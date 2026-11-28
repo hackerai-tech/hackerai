@@ -1,8 +1,13 @@
 import type Stripe from "stripe";
 import { subscriptionTierFromPrice } from "./current-subscription";
+import {
+  invoiceSubscriptionId,
+  stripeObjectId,
+} from "./subscription-payment-failure";
 
 /** A same-tier annual switch must not override a payment or retention decision. */
-export function annualSwitchTier(
+export async function annualSwitchTier(
+  stripe: Pick<Stripe, "invoices" | "invoicePayments">,
   subscription: Stripe.Subscription,
   interval: "month" | "year" = "month",
 ) {
@@ -27,11 +32,81 @@ export function annualSwitchTier(
     item.price.recurring.usage_type !== "licensed" ||
     !invoice ||
     typeof invoice === "string" ||
-    invoice.status !== "paid" ||
     (tier !== "pro" && tier !== "pro-plus" && tier !== "ultra")
   )
     return null;
-  return tier;
+  if (invoice.status === "paid") return tier;
+
+  // An expired annual attempt can remain the latest invoice even though
+  // Stripe discarded the update and the current monthly term is paid.
+  const customer = stripeObjectId(subscription.customer);
+  const origin = invoice.parent?.subscription_details?.metadata;
+  function belongsToSubscription(candidate: Stripe.Invoice) {
+    return (
+      stripeObjectId(candidate.customer) === customer &&
+      invoiceSubscriptionId(candidate) === subscription.id &&
+      candidate.livemode === subscription.livemode &&
+      candidate.currency === item.price.currency
+    );
+  }
+  if (
+    interval !== "month" ||
+    !customer ||
+    typeof subscription.livemode !== "boolean" ||
+    invoice.status !== "void" ||
+    invoice.amount_paid !== 0 ||
+    invoice.billing_reason !== "subscription_update" ||
+    origin?.checkoutType !== "subscription_change" ||
+    origin.checkoutSource !== "annual_switch" ||
+    !belongsToSubscription(invoice) ||
+    !Number.isSafeInteger(item.current_period_start) ||
+    !Number.isSafeInteger(item.current_period_end) ||
+    item.current_period_start >= item.current_period_end
+  ) {
+    return null;
+  }
+
+  const [payments, paidInvoices] = await Promise.all([
+    stripe.invoicePayments.list({ invoice: invoice.id, limit: 100 }),
+    stripe.invoices.list({
+      customer,
+      subscription: subscription.id,
+      status: "paid",
+      limit: 10,
+    }),
+  ]);
+  if (
+    payments.has_more !== false ||
+    payments.data.some(
+      (payment) =>
+        stripeObjectId(payment.invoice) !== invoice.id ||
+        payment.status !== "canceled",
+    )
+  ) {
+    return null;
+  }
+
+  const currentTermIsPaid = paidInvoices.data.some(
+    (paid) =>
+      paid.status === "paid" &&
+      belongsToSubscription(paid) &&
+      paid.lines?.has_more === false &&
+      paid.lines.data.some((line) => {
+        const details = line.parent?.subscription_item_details;
+        return (
+          line.parent?.type === "subscription_item_details" &&
+          details?.subscription === subscription.id &&
+          stripeObjectId(details.subscription_item) === item.id &&
+          details.proration === false &&
+          line.quantity === item.quantity &&
+          stripeObjectId(line.pricing?.price_details?.price) ===
+            item.price.id &&
+          line.period.start === item.current_period_start &&
+          line.period.end === item.current_period_end
+        );
+      }),
+  );
+  return currentTermIsPaid ? tier : null;
 }
 
 export type AnnualSwitchQuote = {
