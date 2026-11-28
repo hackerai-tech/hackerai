@@ -41,9 +41,13 @@ windowsDescribe("native Windows curl through Git Bash", () => {
         for await (const chunk of req) chunks.push(Buffer.from(chunk));
         requests.push(Buffer.concat(chunks).toString());
         res.writeHead(status, { "Content-Type": "application/xml" });
+        const canonical =
+          code === "SignatureDoesNotMatch"
+            ? `<CanonicalRequest>PUT\n/PRIVATE-KEY\nPRIVATE-QUERY\ncontent-length:${req.headers["content-length"]}\nhost:localhost\n</CanonicalRequest>`
+            : "";
         res.end(
           (oversized ? "PRIVATE".repeat(20000) : "") +
-            `<Error><Code>${code ?? "AccessDenied"}</Code><Message>PRIVATE body</Message></Error>`,
+            `<Error><Code>${code ?? "AccessDenied"}</Code><Message>PRIVATE body</Message>${canonical}</Error>`,
         );
       });
       try {
@@ -54,7 +58,13 @@ windowsDescribe("native Windows curl through Git Bash", () => {
         const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}/upload`;
         // Select Windows' own curl, not the MSYS build with its virtual filesystem.
         const curl = windowsSystemExecutable("curl.exe").replaceAll("\\", "/");
-        const command = `curl() { ${legacy ? 'if [ "$1" = "--help" ]; then return 0; fi; ' : ""}${quote(curl)} "$@"; }\n${buildPosixCurlUploadCommand(source.replaceAll("\\", "/"), endpoint, "text/plain")}`;
+        const upload = buildPosixCurlUploadCommand(
+          source.replaceAll("\\", "/"),
+          endpoint,
+          "text/plain",
+          { signedContentLength: Buffer.byteLength(payload) - 1 },
+        );
+        const command = `curl() { ${legacy ? 'if [ "$1" = "--help" ]; then return 0; fi; ' : ""}${quote(curl)} "$@"; }\n${upload}`;
         const spec = buildShellSpawn(shell, "-c", command);
         const result = await run(shell, spec.args, {
           ...spec.options,
@@ -67,13 +77,18 @@ windowsDescribe("native Windows curl through Git Bash", () => {
         expect(result.stdout).toBe("");
         expect(result.stderr).not.toContain("PRIVATE");
         expect(requests).toEqual([payload]);
-        expect(
-          getUploadFailureDiagnostics(endpoint, result.stderr),
-        ).toMatchObject({
+        const diagnostics = getUploadFailureDiagnostics(
+          endpoint,
+          result.stderr,
+        );
+        expect(diagnostics).toMatchObject({
           upload_reported_http_status: status === 403 ? 403 : null,
           upload_reported_storage_code: status === 403 && !legacy ? code : null,
           upload_storage_diagnostic_present: status === 403 && !legacy,
         });
+        expect(diagnostics.upload_canonical_length_check).toBe(
+          code === "SignatureDoesNotMatch" ? "mismatch" : undefined,
+        );
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
         await rm(directory, { recursive: true, force: true });

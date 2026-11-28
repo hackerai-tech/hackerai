@@ -18,6 +18,7 @@ const STORAGE_ERROR_CODES = [
 ] as const;
 type StorageErrorCode = (typeof STORAGE_ERROR_CODES)[number];
 const STORAGE_ERROR_MARKER = "__HACKERAI_UPLOAD_STORAGE_CODE__:";
+const CANONICAL_LENGTH_MARKER = "__HACKERAI_UPLOAD_CANONICAL_LENGTH__:";
 const quote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
 
 /** POSIX curl PUT with a private, transient response file. Never print its body.
@@ -27,10 +28,17 @@ export function buildPosixCurlUploadCommand(
   path: string,
   url: string,
   contentType: string,
-  options: { sslNoRevoke?: boolean } = {},
+  options: { sslNoRevoke?: boolean; signedContentLength?: number } = {},
 ): string {
   const request = `-X PUT -H ${quote(`Content-Type: ${contentType}`)} --data-binary @${quote(path)} ${quote(url)}`;
   const tlsFlags = options.sslNoRevoke ? " --ssl-no-revoke" : "";
+  const signedLength = options.signedContentLength;
+  const signedLengthArgument =
+    signedLength !== undefined &&
+    Number.isSafeInteger(signedLength) &&
+    signedLength >= 0
+      ? String(signedLength)
+      : "";
   const ordinaryUpload = `curl -fsSL${tlsFlags} ${request} -o /dev/null`;
   // FD 4 streams the response through a bounded, best-effort file sink. Always
   // drain the rest so a failed diagnostic write cannot cause curl's EPIPE/23.
@@ -83,17 +91,30 @@ curl_result=$(
 )
 http_status=\${curl_result% *}
 curl_exit=\${curl_result##* }
-if [ "$windows_curl" = 1 ] && [ "$curl_exit" = 22 ]; then
+report_storage_rejection() {
   storage_code=$(LC_ALL=C head -c 8192 "$response_file" 2>/dev/null | LC_ALL=C sed -nE 's@.*<Code>(${STORAGE_ERROR_CODES.join("|")})</Code>.*@\\1@p' | head -n 1)
   printf '${STORAGE_ERROR_MARKER}%s\\n' "\${storage_code:-Unknown}" >&2
+  signed_length='${signedLengthArgument}'
+  if [ "$storage_code" = SignatureDoesNotMatch ] && [ -n "$signed_length" ]; then
+    # Compare the storage-observed header locally. Never emit the canonical
+    # request, query, path, contents, or the header value itself.
+    canonical_length=$(LC_ALL=C sed -nE '/<CanonicalRequest>/,/<\\/CanonicalRequest>/s/^content-length:(0|[1-9][0-9]{0,15})[[:space:]]*$/\\1/p' "$response_file" 2>/dev/null)
+    case "$canonical_length" in
+      ''|*[!0-9]*) ;;
+      "$signed_length") printf '${CANONICAL_LENGTH_MARKER}match\\n' >&2 ;;
+      *) printf '${CANONICAL_LENGTH_MARKER}mismatch\\n' >&2 ;;
+    esac
+  fi
+}
+if [ "$windows_curl" = 1 ] && [ "$curl_exit" = 22 ]; then
+  report_storage_rejection
   exit 22
 fi
 if [ "$curl_exit" -ne 0 ]; then exit "$curl_exit"; fi
 case "$http_status" in
   [45][0-9][0-9])
-    storage_code=$(LC_ALL=C head -c 8192 "$response_file" 2>/dev/null | LC_ALL=C sed -nE 's@.*<Code>(${STORAGE_ERROR_CODES.join("|")})</Code>.*@\\1@p' | head -n 1)
     printf 'curl: (22) The requested URL returned error: %s\\n' "$http_status" >&2
-    printf '${STORAGE_ERROR_MARKER}%s\\n' "\${storage_code:-Unknown}" >&2
+    report_storage_rejection
     exit 22
     ;;
 esac
@@ -110,6 +131,7 @@ export function getUploadFailureDiagnostics(
     upload_reported_http_status: number | null;
     upload_reported_storage_code: StorageErrorCode | null;
     upload_storage_diagnostic_present: boolean;
+    upload_canonical_length_check?: "match" | "mismatch";
     upload_signature_age_ms: number | null;
     upload_signature_ttl_ms: number | null;
     upload_signature_remaining_ms: number | null;
@@ -132,7 +154,7 @@ export function getUploadFailureDiagnostics(
           : "";
     const status = text.match(
       new RegExp(
-        `^(?:Failed to upload file: )?curl: \\(22\\) The requested URL returned error: ([45]\\d{2})(?:\\r?\\n${STORAGE_ERROR_MARKER}(${STORAGE_ERROR_CODES.join("|")}|Unknown))?(?:\\r?\\n)?$`,
+        `^(?:Failed to upload file: )?curl: \\(22\\) The requested URL returned error: ([45]\\d{2})(?:\\r?\\n${STORAGE_ERROR_MARKER}(${STORAGE_ERROR_CODES.join("|")}|Unknown))?(?:\\r?\\n${CANONICAL_LENGTH_MARKER}(match|mismatch))?(?:\\r?\\n)?$`,
       ),
     );
     if (status) {
@@ -140,6 +162,11 @@ export function getUploadFailureDiagnostics(
       fields.upload_storage_diagnostic_present = status[2] !== undefined;
       if (status[2] && status[2] !== "Unknown")
         fields.upload_reported_storage_code = status[2] as StorageErrorCode;
+      if (status[1] === "403" && status[2] === "SignatureDoesNotMatch") {
+        const lengthCheck = status[3];
+        if (lengthCheck === "match" || lengthCheck === "mismatch")
+          fields.upload_canonical_length_check = lengthCheck;
+      }
     }
   } catch {
     // Diagnostics must preserve even an unusual original error.

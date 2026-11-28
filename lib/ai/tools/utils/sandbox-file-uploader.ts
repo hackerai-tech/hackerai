@@ -443,11 +443,12 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
   fullPath: string;
   uploadUrl: string;
   mediaType: string;
+  signedContentLength: number;
   onFailure?: (
     failure: GeneratedFileTransferAttemptFailure,
   ) => void | Promise<void>;
 }): Promise<void> {
-  const { sandbox, fullPath, uploadUrl, mediaType } = args;
+  const { sandbox, fullPath, uploadUrl, mediaType, signedContentLength } = args;
   const fileName = getFileNameFromPath(sandbox, fullPath);
   const sandboxType = getSandboxLogFields(sandbox).sandbox_type;
   const reportFailure = (
@@ -498,7 +499,12 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
     typeof sandbox.files.uploadToUrl === "function"
   ) {
     try {
-      await sandbox.files.uploadToUrl(fullPath, uploadUrl, mediaType);
+      await sandbox.files.uploadToUrl(
+        fullPath,
+        uploadUrl,
+        mediaType,
+        signedContentLength,
+      );
       return;
     } catch (error) {
       reportFailure("native", error);
@@ -523,6 +529,7 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
     fullPath,
     uploadUrl,
     mediaType,
+    { signedContentLength },
   );
   try {
     result = await sandbox.commands.run(
@@ -714,6 +721,7 @@ export async function uploadSandboxFileToConvex(args: {
           fullPath,
           uploadUrl,
           mediaType,
+          signedContentLength: fileSize,
           onFailure: (failure) => {
             transferFailures.push(failure);
             return args.onTransferAttemptFailure?.(failure);

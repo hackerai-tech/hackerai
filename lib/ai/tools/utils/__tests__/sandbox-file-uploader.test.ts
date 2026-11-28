@@ -329,6 +329,7 @@ describe("uploadSandboxFileToConvex", () => {
       "/home/user/report.txt",
       "https://s3.example/upload",
       "application/octet-stream",
+      1234,
     );
     expect(mockConvexAction).toHaveBeenCalledWith(
       expect.anything(),
@@ -833,6 +834,7 @@ describe("uploadSandboxFileToConvex", () => {
         "/home/user/preview.png",
         "https://s3.example/upload",
         "image/png",
+        1234,
       );
       expect(sandbox.commands.run).toHaveBeenNthCalledWith(
         2,

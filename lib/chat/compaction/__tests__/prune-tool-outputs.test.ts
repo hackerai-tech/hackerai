@@ -2318,4 +2318,50 @@ describe("get_terminal_files delivery records", () => {
     ]);
     expect(attachments.get(lastPath)?.fileId).toBe(`file-${delivered - 1}`);
   });
+
+  it.each([
+    ["one oversized text part", []],
+    [
+      "two oversized text parts",
+      [{ type: "text", text: "Earlier report\n".repeat(90_000) }],
+    ],
+  ] as const)("preserves the receipt when fitting %s", (_case, earlierText) => {
+    const delivery = makeDeliveryOutput(1);
+    const path = "/home/user/report-0.txt";
+    const link = `Download [the report](sandbox:${path}).`;
+    // One Agent turn: deliver the file, then answer with a near-1 MiB report.
+    const message = makeAssistantMessage([
+      { type: "step-start" },
+      makeToolPart("get_terminal_files", delivery, { files: [path] }),
+      { type: "step-start" },
+      ...earlierText,
+      { type: "text", text: `${"Finding détail ✓\n".repeat(55_000)}${link}` },
+    ]);
+    const limit = 850 * 1024;
+    expect(estimateSerializedSizeBytes(message.parts)).toBeGreaterThan(
+      1_000_000,
+    );
+
+    const result = compactMessageForStorage(message);
+    const parts = result.message.parts as any[];
+
+    expect(result.afterSizeBytes).toBeLessThanOrEqual(limit);
+    expect(estimateSerializedSizeBytes(parts)).toBe(result.afterSizeBytes);
+    // The receipt and the step boundary before the answer survive in order;
+    // only the answer text is shortened.
+    expect(parts.map((part) => part.type)).toEqual([
+      "tool-get_terminal_files",
+      "step-start",
+      ...earlierText.map((part) => part.type),
+      "text",
+    ]);
+    expect(parts[0].output.deliveryReceipts).toEqual(delivery.deliveryReceipts);
+    expect(parts.at(-1).text).toContain("[truncated for storage]");
+    expect(parts.at(-1).text.endsWith(link)).toBe(true);
+    // The link in the stored answer still resolves after reload.
+    const attachments = resolveSandboxAttachments(parts, [
+      { fileId: "file-0", name: "report-0.txt" } as any,
+    ]);
+    expect(attachments.get(path)?.fileId).toBe("file-0");
+  });
 });
