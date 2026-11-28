@@ -11,6 +11,9 @@ import { createRunTerminalCmd } from "./run-terminal-cmd";
 import { createInteractTerminalSession } from "./interact-terminal-session";
 import { createGetTerminalFiles } from "./get-terminal-files";
 import { createFile, createFileEdit, createFileWrite } from "./file";
+import { createFileViewPreviewUrlResolver } from "./utils/file-view-preview-urls";
+import { getSandboxUploadedFileUrl } from "./utils/sandbox-file-uploader";
+import type { Id } from "@/convex/_generated/dataModel";
 import { createWebSearch } from "./web-search";
 import { createOpenUrlTool } from "./open-url";
 import { createTodoWrite } from "./todo-write";
@@ -112,6 +115,9 @@ export type CreateToolsRuntimePolicy = {
   /** Expose variant hunt tools only when the caller already evaluated the
    * hunt rollout for this user. Starting a hunt re-checks the flag. */
   findingHuntToolsEnabled?: boolean;
+  /** Durable Agent runs only: keep run-minted file-view preview URLs fresh
+   * across tool rebuilds and provider requests (`renewProviderImageUrls`). */
+  renewFileViewPreviewUrls?: boolean;
 };
 
 export type SandboxSessionUsage = {
@@ -342,6 +348,29 @@ export const createTools = (
     auxiliaryVision,
   };
 
+  // One resolver per run so aliases outlive model-specific tool rebuilds.
+  const fileViewPreviewUrls = runtimePolicy.renewFileViewPreviewUrls
+    ? createFileViewPreviewUrlResolver({
+        sign: (fileId) =>
+          getSandboxUploadedFileUrl({
+            fileId: fileId as Id<"files">,
+            userId: userID,
+            signal: runtimePolicy.signal,
+          }),
+        onRenewal: (summary) =>
+          phLogger.event("file_view_preview_url_renewal", {
+            trigger_run_id: triggerRunId,
+            surface: summary.surface,
+            expired_image_count: summary.expired,
+            renewed_image_count: summary.renewed,
+            reused_image_count: summary.reused,
+            failed_image_count: summary.failed,
+            lookup_count: summary.lookups,
+            event_version: 1,
+          }),
+      })
+    : undefined;
+
   const buildTools = (): ToolSet => {
     // Create all available tools. This is intentionally a factory rather than a
     // one-time object so model-specific tool schemas can be rebuilt for
@@ -356,7 +385,7 @@ export const createTools = (
       run_terminal_cmd: createRunTerminalCmd(context),
       interact_terminal_session: createInteractTerminalSession(context),
       get_terminal_files: createGetTerminalFiles(context),
-      file: createFile(context),
+      file: createFile(context, "file", fileViewPreviewUrls),
       file_edit: createFileEdit(context),
       file_write: createFileWrite(context),
       todo_write: createTodoWrite(context),
@@ -560,6 +589,7 @@ export const createTools = (
     stopE2BSandboxRunLeaseHeartbeat,
     setCurrentModelName,
     getToolsForModel,
+    renewFileViewPreviewImageUrls: fileViewPreviewUrls?.renewProviderMessages,
   };
 };
 

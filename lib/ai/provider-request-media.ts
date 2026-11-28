@@ -66,7 +66,7 @@ const imageRepresentation = (
 
 // These untrusted SigV4 hints describe the input snapshot, not URL accessibility
 // or signature/credential validity. Never fetch an image or retain URL material.
-const imageUrlExpiryHint = (
+export const imageUrlExpiryHint = (
   value: unknown,
   nowMs: number,
 ): "expired" | "near" | "later" | "unknown" => {

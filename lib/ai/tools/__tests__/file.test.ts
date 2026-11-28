@@ -16,6 +16,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFile, createFileEdit, createFileWrite } from "../file";
+import { createFileViewPreviewUrlResolver } from "../utils/file-view-preview-urls";
 import {
   getSandboxUploadedFileUrl,
   uploadSandboxFileToConvex,
@@ -1169,6 +1170,111 @@ describe("file tool image view", () => {
           mediaType: "image/png",
         },
       ],
+    });
+  });
+
+  describe("with an Agent-run preview URL resolver", () => {
+    const T0 = Date.UTC(2026, 10, 28, 12, 0, 0);
+    const amzDate = (ms: number) =>
+      new Date(ms)
+        .toISOString()
+        .replace(/[-:]/g, "")
+        .replace(/\.\d{3}/, "");
+    const signedPreview = (signedAtMs: number, sig: string) =>
+      `https://files.s3.us-east-1.amazonaws.com/user-1/shot.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=${amzDate(signedAtMs)}&X-Amz-Expires=900&X-Amz-Signature=${sig}`;
+    const afterExpiry = T0 + 901_000;
+    const viewCommand = () =>
+      jest.fn(async () => ({
+        stdout: JSON.stringify({
+          path: "/tmp/shot.png",
+          mediaType: "image/png",
+          sizeBytes: 68,
+          kind: "image",
+          data: VALID_PNG_BASE64,
+        }),
+        stderr: "",
+        exitCode: 0,
+      }));
+    const viewShot = async (
+      sign: jest.Mock,
+      commandRun: ReturnType<typeof viewCommand>,
+    ) => {
+      let now = T0;
+      const resolver = createFileViewPreviewUrlResolver({
+        sign,
+        now: () => now,
+      });
+      mockUploadSandboxFileToConvex.mockResolvedValue({
+        url: signedPreview(T0, "original"),
+        fileId: "file-1" as never,
+        name: "shot.png",
+        mediaType: "image/png",
+        sizeBytes: 68,
+        tokens: 0,
+      });
+      const context = makeContext(makeSandbox(commandRun), {
+        modelName: "model-kimi-k3",
+      });
+      const tool = createFile(context, "file", resolver);
+      const result = await runTool(tool, {
+        action: "view",
+        path: "/tmp/shot.png",
+        brief: "Inspect the screenshot",
+      });
+      return {
+        context,
+        resolver,
+        result,
+        tool,
+        expire: () => {
+          now = afterExpiry;
+        },
+      };
+    };
+    const imageBlock = (output: unknown) =>
+      (output as { value: Array<{ type: string }> }).value[1];
+
+    test("renews an expired minted preview instead of reusing the cached URL", async () => {
+      const sign = jest.fn(async () => signedPreview(afterExpiry, "renewed"));
+      const commandRun = viewCommand();
+      const { context, resolver, result, tool, expire } = await viewShot(
+        sign,
+        commandRun,
+      );
+
+      await expect(runToModelOutput(tool, result)).resolves.toMatchObject({
+        value: [{}, { url: signedPreview(T0, "original") }],
+      });
+      expire();
+      expect(imageBlock(await runToModelOutput(tool, result))).toEqual({
+        type: "image-url",
+        url: signedPreview(afterExpiry, "renewed"),
+      });
+      // A model-specific schema rebuild shares the run's resolver.
+      const rebuilt = createFile(context, "file", resolver);
+      expect(imageBlock(await runToModelOutput(rebuilt, result))).toEqual({
+        type: "image-url",
+        url: signedPreview(afterExpiry, "renewed"),
+      });
+      expect(sign).toHaveBeenCalledTimes(1);
+      expect(sign).toHaveBeenCalledWith("file-1");
+      expect(mockGetSandboxUploadedFileUrl).not.toHaveBeenCalled();
+      expect(commandRun).toHaveBeenCalledTimes(1);
+    });
+
+    test("keeps the validated inline fallback when renewal fails", async () => {
+      const sign = jest.fn(async () => undefined);
+      const commandRun = viewCommand();
+      const { result, tool, expire } = await viewShot(sign, commandRun);
+      expire();
+
+      expect(imageBlock(await runToModelOutput(tool, result))).toEqual({
+        type: "image-data",
+        data: VALID_PNG_BASE64,
+        mediaType: "image/png",
+      });
+      expect(sign).toHaveBeenCalledTimes(1);
+      expect(commandRun).toHaveBeenCalledTimes(2);
     });
   });
 

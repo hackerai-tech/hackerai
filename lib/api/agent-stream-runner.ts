@@ -880,6 +880,14 @@ export type AgentStreamContext = {
   /** Follow-ups the user sent to this run, read before each model step. */
   steerInbox?: AgentSteerInbox;
   cacheVisionDescription?: AuxiliaryVisionDescriptionCacheWriter;
+  /**
+   * Durable Agent runs only: copy-on-write renewal of expired run-minted
+   * file-view preview URLs before every provider request. Never mutates its
+   * input, re-executes tools or adds a fallback when renewal fails.
+   */
+  renewProviderImageUrls?: (
+    messages: ModelMessage[],
+  ) => Promise<ModelMessage[]>;
   triggerRunId?: string;
   onAgentGuardrail?: (observation: AgentGuardrailObservation) => void;
   providerStreamTimeout?: ProviderStreamTimeoutOptions;
@@ -1615,9 +1623,15 @@ export async function createAgentStream(
     effectiveModelName = getEffectiveModelName(),
     enforceContextBudget = true,
   ): Promise<ModelMessage[]> => {
+    // Held SDK response messages and restored checkpoints can carry a preview
+    // URL past its signed lifetime; project a fresh alias for this request.
+    const renewedMessages =
+      ctx.renewProviderImageUrls && !abortSignal.aborted
+        ? await ctx.renewProviderImageUrls(messages)
+        : messages;
     const toolCallRepair = isInferenceCyberModel(effectiveModelName)
-      ? splitProviderToolCallBatches(messages)
-      : { messages, splitCount: 0 };
+      ? splitProviderToolCallBatches(renewedMessages)
+      : { messages: renewedMessages, splitCount: 0 };
     latestToolCallBatchSplitCount = toolCallRepair.splitCount;
     // Describe images beyond Inference's native per-request budget.
     const visionMessages = isInferenceCyberModel(effectiveModelName)

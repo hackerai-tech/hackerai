@@ -67,6 +67,7 @@ export type GeneratedFileTransferAttemptFailure = ReturnType<
 export async function getSandboxUploadedFileUrl(args: {
   fileId: Id<"files">;
   userId: string;
+  signal?: AbortSignal;
 }): Promise<string | undefined> {
   if (!process.env.NEXT_PUBLIC_CONVEX_URL) {
     throw new Error(
@@ -81,7 +82,7 @@ export async function getSandboxUploadedFileUrl(args: {
     );
   }
 
-  const urls = await getConvexClient().action(
+  const urls = await getConvexClient(args.signal).action(
     api.s3Actions.getFileUrlsByFileIdsAction,
     {
       serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY,

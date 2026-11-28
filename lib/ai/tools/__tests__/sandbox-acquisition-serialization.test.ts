@@ -88,6 +88,7 @@ jest.mock("@/lib/logger", () => ({
 import { createTools } from "..";
 import { createRunTerminalCmd } from "../run-terminal-cmd";
 import { createOpenUrlTool } from "../open-url";
+import { createFile } from "../file";
 import { getPostHogBooleanFlagDecisionForUser } from "@/lib/posthog/server";
 import { E2B_COST_PER_MS } from "../utils/e2b-cost";
 
@@ -103,6 +104,31 @@ describe("sandbox acquisition serialization", () => {
 
   afterEach(() => {
     jest.useRealTimers();
+  });
+
+  it("gives only opted-in runs one preview URL resolver across tool rebuilds", () => {
+    const args: Parameters<typeof createTools> = [
+      "user-1",
+      "chat-1",
+      {} as never,
+      "agent",
+      {} as never,
+    ];
+    const lastResolver = () => jest.mocked(createFile).mock.calls.at(-1)![2];
+
+    const plain = createTools(...args);
+    expect(lastResolver()).toBeUndefined();
+    expect(plain.renewFileViewPreviewImageUrls).toBeUndefined();
+
+    args[22] = { renewFileViewPreviewUrls: true };
+    const run = createTools(...args);
+    const resolver = lastResolver();
+    expect(resolver).toBeDefined();
+    run.getToolsForModel("model-kimi-k3");
+    expect(lastResolver()).toBe(resolver);
+    expect(run.renewFileViewPreviewImageUrls).toBe(
+      resolver!.renewProviderMessages,
+    );
   });
 
   it.each(["PREVIEW", "PRODUCTION"])(
