@@ -20,6 +20,8 @@ const mockPrices = jest.fn();
 const mockPreview = jest.fn();
 const mockUpdate = jest.fn();
 const mockInvoice = jest.fn();
+const mockPaidInvoices = jest.fn();
+const mockInvoicePayments = jest.fn();
 jest.mock("@/lib/actions/billing-context", () => ({
   getBillingActionContext: (...args: unknown[]) => mockContext(...args),
 }));
@@ -38,6 +40,10 @@ jest.mock("@/app/api/stripe", () => ({
     invoices: {
       createPreview: (...args: unknown[]) => mockPreview(...args),
       retrieve: (...args: unknown[]) => mockInvoice(...args),
+      list: (...args: unknown[]) => mockPaidInvoices(...args),
+    },
+    invoicePayments: {
+      list: (...args: unknown[]) => mockInvoicePayments(...args),
     },
   },
 }));
@@ -60,6 +66,9 @@ const yearly = {
 };
 const active = () => ({
   id: "sub_one",
+  customer: "cus_one",
+  currency: "usd",
+  livemode: false,
   status: "active",
   collection_method: "charge_automatically",
   latest_invoice: { id: "in_paid", status: "paid" },
@@ -74,6 +83,50 @@ const active = () => ({
       },
     ],
   },
+});
+const voidAnnualInvoice = () => ({
+  id: "in_void",
+  customer: "cus_one",
+  currency: "usd",
+  livemode: false,
+  status: "void",
+  billing_reason: "subscription_update",
+  amount_paid: 0,
+  parent: {
+    type: "subscription_details",
+    subscription_details: {
+      subscription: "sub_one",
+      metadata: {
+        checkoutType: "subscription_change",
+        checkoutSource: "annual_switch",
+      },
+    },
+  },
+});
+const paidMonthlyLine = () => ({
+  parent: {
+    type: "subscription_item_details",
+    subscription_item_details: {
+      subscription: "sub_one",
+      subscription_item: "si_one",
+      proration: false,
+    },
+  },
+  pricing: { price_details: { price: monthly.id } },
+  quantity: 1,
+  period: { start: now - 100, end: now + 100 },
+});
+const paidMonthlyInvoice = (line = paidMonthlyLine()) => ({
+  ...voidAnnualInvoice(),
+  id: "in_paid",
+  status: "paid",
+  billing_reason: "subscription_cycle",
+  amount_paid: 2900,
+  parent: {
+    type: "subscription_details",
+    subscription_details: { subscription: "sub_one", metadata: {} },
+  },
+  lines: { has_more: false, data: [line] },
 });
 const request = (extra = {}) =>
   ({
@@ -110,6 +163,11 @@ beforeEach(() => {
     items: { data: [{ price: yearly }] },
   });
   mockInvoice.mockResolvedValue({ status: "paid" });
+  mockPaidInvoices.mockResolvedValue({ data: [paidMonthlyInvoice()] });
+  mockInvoicePayments.mockResolvedValue({
+    has_more: false,
+    data: [{ invoice: "in_void", status: "canceled" }],
+  });
 });
 afterEach(() => jest.restoreAllMocks());
 it("quotes annual total and unused monthly credit without a write", async () => {
@@ -123,7 +181,64 @@ it("quotes annual total and unused monthly credit without a write", async () => 
     billingIntervalChanged: true,
   });
   expect(mockUpdate).not.toHaveBeenCalled();
+  expect(mockPaidInvoices).not.toHaveBeenCalled();
+  expect(mockInvoicePayments).not.toHaveBeenCalled();
 });
+
+it("quotes and confirms a fresh annual switch after the prior attempt was voided", async () => {
+  mockSubscriptions.mockResolvedValue({
+    data: [{ ...active(), latest_invoice: voidAnnualInvoice() }],
+  });
+  const response = await POST(request());
+  expect(response.status).toBe(200);
+  const { quote } = await response.json();
+  expect(quote.amountDue).toBe(27350);
+  expect(mockUpdate).not.toHaveBeenCalled();
+  expect(mockPaidInvoices).toHaveBeenCalledWith(
+    expect.objectContaining({
+      customer: "cus_one",
+      subscription: "sub_one",
+      status: "paid",
+    }),
+  );
+  expect(await (await POST(request({ confirm: true, quote }))).json()).toEqual({
+    success: true,
+  });
+  expect(mockUpdate).toHaveBeenCalledTimes(1);
+});
+
+it("rechecks the paid monthly term at confirmation before any write", async () => {
+  mockSubscriptions.mockResolvedValue({
+    data: [{ ...active(), latest_invoice: voidAnnualInvoice() }],
+  });
+  const { quote } = await (await POST(request())).json();
+  const oldLine = {
+    ...paidMonthlyLine(),
+    period: { start: now - 300, end: now - 100 },
+  };
+  mockPaidInvoices.mockResolvedValue({ data: [paidMonthlyInvoice(oldLine)] });
+  expect((await POST(request({ confirm: true, quote }))).status).toBe(409);
+  expect(mockUpdate).not.toHaveBeenCalled();
+});
+
+it.each([
+  { has_more: false, status: "open" },
+  { has_more: true, status: "canceled" },
+])(
+  "retains the payment review block with incomplete payment evidence %j",
+  async ({ has_more, status }) => {
+    mockSubscriptions.mockResolvedValue({
+      data: [{ ...active(), latest_invoice: voidAnnualInvoice() }],
+    });
+    mockInvoicePayments.mockResolvedValue({
+      has_more,
+      data: [{ invoice: "in_void", status }],
+    });
+    expect((await POST(request())).status).toBe(409);
+    expect(mockPreview).not.toHaveBeenCalled();
+    expect(mockUpdate).not.toHaveBeenCalled();
+  },
+);
 it.each([
   { status: "past_due" },
   { status: "unpaid" },
@@ -134,6 +249,13 @@ it.each([
   { pending_update: {} },
   { pause_collection: {} },
   { latest_invoice: { status: "open" } },
+  {
+    latest_invoice: {
+      ...voidAnnualInvoice(),
+      billing_reason: "subscription_cycle",
+    },
+  },
+  { latest_invoice: { ...voidAnnualInvoice(), amount_paid: 100 } },
   { items: { data: [] } },
   { collection_method: "send_invoice" },
 ])("rejects conflicting subscription state %j", async (change) => {

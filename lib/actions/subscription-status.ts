@@ -212,6 +212,18 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
     price?.id,
   );
   const pendingPrice = pendingChange?.price;
+  const canSwitchToAnnual = await annualSwitchTier(
+    stripe,
+    currentSubscription,
+  ).catch((error) => {
+    phLogger.error("billing_subscription_status_action_failed", {
+      event: "billing_subscription_status_action_failed",
+      ...billingFields,
+      stage: "annual_switch_eligibility",
+      error,
+    });
+    return null;
+  });
   return {
     billingAccountAvailable: true,
     ...(renewalPaymentRequired &&
@@ -225,7 +237,7 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
           stripeCustomerId,
         ),
       }),
-    ...(annualSwitchTier(currentSubscription) && { canSwitchToAnnual: true }),
+    ...(canSwitchToAnnual && { canSwitchToAnnual: true }),
     hasActiveSubscription: true,
     cancelAtPeriodEnd,
     currentPeriodEnd,
