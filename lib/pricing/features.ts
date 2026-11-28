@@ -1,5 +1,9 @@
 import type React from "react";
 import { Check } from "lucide-react";
+import {
+  MONTHLY_CREDITS,
+  POINTS_PER_DOLLAR,
+} from "@/lib/rate-limit/usage-pricing";
 
 export { PRICING, type PricingTier } from "./config";
 
@@ -36,6 +40,22 @@ export const proPlusFeatures: Array<PricingFeature> = [
 
 export const ultraFeatures: Array<PricingFeature> = [
   { icon: Check, text: "10x more usage than Pro" },
+  { icon: Check, text: "Priority access to new features" },
+];
+
+export const proPlusMonthlyIncludedUsage = `$${MONTHLY_CREDITS["pro-plus"] / POINTS_PER_DOLLAR} of included usage every month`;
+
+export const proPlusEntryFeatures: Array<PricingFeature> = [
+  proFeatures[0],
+  { icon: Check, text: proPlusMonthlyIncludedUsage },
+  ...proFeatures.slice(2),
+];
+
+export const ultraWithProPlusEntryFeatures: Array<PricingFeature> = [
+  {
+    icon: Check,
+    text: `$${MONTHLY_CREDITS.ultra / POINTS_PER_DOLLAR} of included usage every month`,
+  },
   { icon: Check, text: "Priority access to new features" },
 ];
 

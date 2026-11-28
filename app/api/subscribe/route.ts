@@ -45,6 +45,15 @@ import {
 import { hasActiveSuspensionForUser } from "@/lib/suspensions";
 import { BILLING_ERRORS } from "@/lib/billing/billing-errors";
 import { hasRecentCanceledRenewalAtRisk } from "@/lib/billing/canceled-renewal-invoice";
+import {
+  PRO_PLUS_ENTRY_FLAG,
+  PRO_PLUS_MONTHLY_LOOKUP_KEY,
+  PRO_PLUS_YEARLY_LOOKUP_KEY,
+  isCurrentProPlusPrice,
+  proPlusEntryMetadata,
+  proPlusEntryProperties,
+} from "@/lib/experiments/pro-plus-entry";
+import { resolveProPlusEntryVariant } from "@/lib/experiments/pro-plus-entry.server";
 
 function canManageOrganizationBilling(
   membership: Awaited<
@@ -74,6 +83,8 @@ function isReusableCheckoutSession(
     quantity,
     successUrl,
     cancelUrl,
+    entryMetadata,
+    stripePriceId,
   }: {
     organizationId: string;
     requestedPlan: string;
@@ -81,6 +92,8 @@ function isReusableCheckoutSession(
     quantity: number;
     successUrl: string;
     cancelUrl: string;
+    entryMetadata?: ReturnType<typeof proPlusEntryMetadata>;
+    stripePriceId: string;
   },
 ): boolean {
   if (!session.url) return false;
@@ -94,6 +107,16 @@ function isReusableCheckoutSession(
     return false;
   if (session.metadata?.workOSOrganizationId !== organizationId) return false;
   if (session.metadata?.requestedPlan !== requestedPlan) return false;
+  if (
+    (entryMetadata ||
+      session.metadata?.pricingExperimentKey === PRO_PLUS_ENTRY_FLAG) &&
+    (session.metadata?.pricingExperimentVariant !==
+      entryMetadata?.pricingExperimentVariant ||
+      session.metadata?.pricingExperimentKey !==
+        entryMetadata?.pricingExperimentKey ||
+      session.metadata?.checkoutStripePriceId !== stripePriceId)
+  )
+    return false;
   const previousResolvedPriceLookupKey =
     session.metadata?.resolvedPriceLookupKey;
   if (
@@ -221,6 +244,8 @@ async function findReusableCheckoutSession({
   quantity,
   successUrl,
   cancelUrl,
+  entryMetadata,
+  stripePriceId,
 }: {
   customerId: string;
   organizationId: string;
@@ -229,6 +254,8 @@ async function findReusableCheckoutSession({
   quantity: number;
   successUrl: string;
   cancelUrl: string;
+  entryMetadata?: ReturnType<typeof proPlusEntryMetadata>;
+  stripePriceId: string;
 }): Promise<Stripe.Checkout.Session | undefined> {
   let startingAfter: string | undefined;
 
@@ -247,6 +274,8 @@ async function findReusableCheckoutSession({
         quantity,
         successUrl,
         cancelUrl,
+        entryMetadata,
+        stripePriceId,
       }),
     );
 
@@ -298,6 +327,49 @@ const handleSubscribe = async (req: NextRequest) => {
 
     // Get user details from WorkOS to create a personal organization.
     const user = await workos.userManagement.getUser(userId);
+    const allowedPlans = new Set([
+      "pro-monthly-plan",
+      "pro-plus-monthly-plan",
+      "ultra-monthly-plan",
+      "pro-yearly-plan",
+      "pro-plus-yearly-plan",
+      "ultra-yearly-plan",
+      "team-monthly-plan",
+      "team-yearly-plan",
+    ]);
+    const subscriptionLevel =
+      typeof requestedPlan === "string" && allowedPlans.has(requestedPlan)
+        ? (requestedPlan as
+            | "pro-monthly-plan"
+            | "pro-plus-monthly-plan"
+            | "ultra-monthly-plan"
+            | "pro-yearly-plan"
+            | "pro-plus-yearly-plan"
+            | "ultra-yearly-plan"
+            | "team-monthly-plan"
+            | "team-yearly-plan")
+        : "pro-monthly-plan";
+    const resolvedPriceLookupKey = subscriptionLevel;
+
+    const entryVariant = await resolveProPlusEntryVariant(
+      req,
+      { userId, subscription },
+      user,
+    );
+    if (
+      entryVariant === "test" &&
+      (subscriptionLevel === PRO_MONTHLY_PRICE_LOOKUP_KEY ||
+        subscriptionLevel === PRO_YEARLY_PRICE_LOOKUP_KEY)
+    ) {
+      return json(
+        {
+          error: "Choose an available plan to continue.",
+          code: "pricing_offer_changed",
+        },
+        { status: 409 },
+      );
+    }
+    const entryMetadata = proPlusEntryMetadata(entryVariant);
     await attributeInfluencer(req, {
       userId,
       email: user.email,
@@ -360,33 +432,13 @@ const handleSubscribe = async (req: NextRequest) => {
         });
       }
     }
-    const allowedPlans = new Set([
-      "pro-monthly-plan",
-      "pro-plus-monthly-plan",
-      "ultra-monthly-plan",
-      "pro-yearly-plan",
-      "pro-plus-yearly-plan",
-      "ultra-yearly-plan",
-      "team-monthly-plan",
-      "team-yearly-plan",
-    ]);
-    const subscriptionLevel =
-      typeof requestedPlan === "string" && allowedPlans.has(requestedPlan)
-        ? (requestedPlan as
-            | "pro-monthly-plan"
-            | "pro-plus-monthly-plan"
-            | "ultra-monthly-plan"
-            | "pro-yearly-plan"
-            | "pro-plus-yearly-plan"
-            | "ultra-yearly-plan"
-            | "team-monthly-plan"
-            | "team-yearly-plan")
-        : "pro-monthly-plan";
-    const resolvedPriceLookupKey = subscriptionLevel;
-
     // Quantity is only used for team plans, defaults to 1 for individual plans
     const quantity =
-      requestedQuantity && requestedQuantity >= 1 ? requestedQuantity : 1;
+      entryVariant && !subscriptionLevel.startsWith("team-")
+        ? 1
+        : requestedQuantity && requestedQuantity >= 1
+          ? requestedQuantity
+          : 1;
 
     // Check if user already has an organization
     const existingMemberships =
@@ -483,6 +535,19 @@ const handleSubscribe = async (req: NextRequest) => {
     );
     if (!selectedPrice) {
       return json({ error: "Subscription plan not found" }, { status: 404 });
+    }
+    if (
+      entryVariant === "test" &&
+      (resolvedPriceLookupKey === PRO_PLUS_MONTHLY_LOOKUP_KEY ||
+        resolvedPriceLookupKey === PRO_PLUS_YEARLY_LOOKUP_KEY) &&
+      !isCurrentProPlusPrice(
+        selectedPrice,
+        resolvedPriceLookupKey === PRO_PLUS_MONTHLY_LOOKUP_KEY
+          ? "month"
+          : "year",
+      )
+    ) {
+      return json({ error: "Pro+ price is unavailable" }, { status: 503 });
     }
     if (
       resolvedPriceLookupKey === PRO_MONTHLY_PRICE_LOOKUP_KEY &&
@@ -689,6 +754,8 @@ const handleSubscribe = async (req: NextRequest) => {
       quantity,
       successUrl: successUrl.toString(),
       cancelUrl: cancelUrl.toString(),
+      entryMetadata,
+      stripePriceId: selectedPrice.id,
     });
     const reusedCheckoutSession = Boolean(session);
 
@@ -717,6 +784,8 @@ const handleSubscribe = async (req: NextRequest) => {
           ...(checkoutReason && { checkoutReason }),
           ...(checkoutLimitType && { checkoutLimitType }),
           checkoutType: "new_subscription",
+          ...entryMetadata,
+          ...(entryMetadata && { checkoutStripePriceId: selectedPrice.id }),
         },
         subscription_data: {
           metadata: {
@@ -731,6 +800,7 @@ const handleSubscribe = async (req: NextRequest) => {
             ...(checkoutReason && { checkoutReason }),
             ...(checkoutLimitType && { checkoutLimitType }),
             checkoutType: "new_subscription",
+            ...entryMetadata,
           },
         },
         custom_text: {
@@ -852,6 +922,7 @@ const handleSubscribe = async (req: NextRequest) => {
       PAID_FUNNEL_EVENTS.checkoutStarted,
       paidFunnelProperties({
         userId,
+        ...(entryVariant && proPlusEntryProperties(entryVariant)),
         eventUuid: checkoutStartedEventUuid(checkoutAttemptId),
         org_id: organization.id,
         checkout_attempt_id: checkoutAttemptId,

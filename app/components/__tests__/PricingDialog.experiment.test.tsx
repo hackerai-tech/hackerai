@@ -16,6 +16,7 @@ const mockClearBillingReview = jest.fn();
 let mockBillingReviewRequired = false;
 let mockAuthLoading = false;
 let mockSubscription = "free";
+let mockEntryVariant: "control" | "test" | undefined;
 let mockBilling = {
   data: { hasActiveSubscription: false, cancelAtPeriodEnd: false } as
     | import("@/lib/billing/api-types").SubscriptionCancellationStatus
@@ -45,6 +46,14 @@ jest.mock("@/app/hooks/useUpgrade", () => ({
 }));
 jest.mock("@/app/hooks/useBillingRecoveryStatus", () => ({
   useBillingRecoveryStatus: () => mockBilling,
+}));
+jest.mock("@/app/hooks/useProPlusEntry", () => ({
+  useProPlusEntry: (enabled: boolean) => ({
+    variant: enabled && !mockAuthLoading ? mockEntryVariant : undefined,
+    pending: enabled && mockAuthLoading,
+    failed: false,
+  }),
+  useProPlusEntryExposure: jest.fn(),
 }));
 
 jest.mock("@/app/hooks/useTauri", () => ({ navigateToAuth: jest.fn() }));
@@ -102,6 +111,7 @@ describe("PricingDialog prices and billing status", () => {
     mockBillingReviewRequired = false;
     mockAuthLoading = false;
     mockSubscription = "free";
+    mockEntryVariant = undefined;
     mockBilling = {
       data: { hasActiveSubscription: false, cancelAtPeriodEnd: false },
       isLoading: false,
@@ -265,15 +275,16 @@ describe("PricingDialog prices and billing status", () => {
     mockAuthLoading = true;
     mockBilling.data = undefined;
     const { rerender } = render(<PricingDialog isOpen onClose={jest.fn()} />);
-    expect(screen.getByText("29")).toBeVisible();
-    const proButton = screen.getByRole("button", { name: "Get Pro" });
-    expect(proButton).toBeDisabled();
-    await userEvent.click(proButton);
+    expect(screen.getByText("Loading plans…")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Get Pro" }),
+    ).not.toBeInTheDocument();
     expect(mockHandleUpgrade).not.toHaveBeenCalled();
 
     mockAuthLoading = false;
     mockBilling.isLoading = true;
     rerender(<PricingDialog isOpen onClose={jest.fn()} />);
+    const proButton = screen.getByRole("button", { name: "Get Pro" });
     expect(proButton).toBeDisabled();
     mockBilling.isLoading = false;
     mockBilling.data = {
@@ -282,6 +293,29 @@ describe("PricingDialog prices and billing status", () => {
     };
     rerender(<PricingDialog isOpen onClose={jest.fn()} />);
     expect(proButton).toBeEnabled();
+  });
+
+  it("makes Pro+ the entry offer for both billing intervals", async () => {
+    mockEntryVariant = "test";
+    render(<PricingDialog isOpen onClose={jest.fn()} />);
+    expect(
+      screen.queryByRole("button", { name: "Get Pro" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("60")).toBeVisible();
+    expect(screen.getByText("$60 of included usage every month")).toBeVisible();
+    expect(screen.getByText("200")).toBeVisible();
+
+    await userEvent.click(screen.getByRole("button", { name: "Yearly" }));
+    expect(screen.getByText("50")).toBeVisible();
+    expect(screen.queryByText("24")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Get Pro+" }));
+    expect(mockHandleUpgrade).toHaveBeenCalledWith(
+      "pro-plus-yearly-plan",
+      undefined,
+      undefined,
+      "free",
+      expect.objectContaining({ surface: "pricing_dialog" }),
+    );
   });
 
   it("hides a fast billing check while keeping checkout blocked until it completes", () => {
