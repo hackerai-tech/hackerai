@@ -3950,6 +3950,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       rawPath: string,
       uploadUrl: string,
       contentType: string,
+      signedContentLength?: number,
     ): Promise<void> => {
       const { useBash, path, nativePath, escapePath, escapeValue } =
         await this.shellContext(rawPath);
@@ -4001,6 +4002,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             : buildPosixCurlUploadCommand(uploadPath, uploadUrl, contentType, {
                 sslNoRevoke:
                   this.isWindows() && (await this.detectCurlCaps()).sslNoRevoke,
+                signedContentLength,
               });
       } else if (httpClient === "wget") {
         command = `wget -q --method=PUT --header=${escapedContentType} --body-file=${escapedPath} -O - ${escapedUrl}`;

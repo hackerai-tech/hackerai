@@ -127,7 +127,16 @@ posixDescribe(
             "Content-Type": "application/xml",
           });
           response.end(
-            valid ? "" : "<Error><Code>SignatureDoesNotMatch</Code></Error>",
+            valid
+              ? ""
+              : `<Error><Code>SignatureDoesNotMatch</Code><CanonicalRequest>PUT
+/PRIVATE-OBJECT-KEY
+PRIVATE-SIGNED-QUERY
+content-length:${request.headers["content-length"]}
+host:localhost
+
+content-length;host
+UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
           );
         });
       });
@@ -271,6 +280,7 @@ posixDescribe(
             transfer_attempt_kind: kind,
             upload_reported_http_status: 403,
             upload_reported_storage_code: "SignatureDoesNotMatch",
+            upload_canonical_length_check: "mismatch",
             upload_storage_diagnostic_present: true,
           }),
         ),
