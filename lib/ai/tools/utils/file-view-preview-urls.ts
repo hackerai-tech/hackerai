@@ -22,7 +22,7 @@ export type FileViewPreviewUrlResolver = {
   remember(fileId: string, url: string): void;
   /**
    * Model-output URL for a preview: the current alias while it is not
-   * definitively expired, otherwise one renewal per expired generation.
+   * definitively expired. One later lookup can recover an unavailable signer.
    * Resolves undefined when no usable URL exists; never rejects.
    */
   resolve(fileId: string): Promise<string | undefined>;
@@ -34,16 +34,24 @@ export type FileViewPreviewUrlResolver = {
   renewProviderMessages(messages: ModelMessage[]): Promise<ModelMessage[]>;
 };
 
+type PreviewRenewal = {
+  from: string;
+  attempts: number;
+  result: Promise<string | undefined>;
+  retryAfter?: number;
+};
+
 type PreviewEntry = {
   fileId: string;
   origin: string;
   pathname: string;
   current: string;
-  /** Memoized renewal (success or failure) for the expired `from` generation. */
-  renewal?: { from: string; result: Promise<string | undefined> };
+  renewal?: PreviewRenewal;
 };
 
 const FILE_VIEW_TOOL_NAME = "file";
+const RENEWAL_RETRY_DELAY_MS = 30_000;
+const MAX_RENEWAL_ATTEMPTS = 2;
 
 const parseUrl = (value: string): URL | undefined => {
   try {
@@ -125,23 +133,39 @@ export function createFileViewPreviewUrlResolver(options: {
     counters: { lookups: number },
   ): Promise<string | undefined> => {
     const from = entry.current;
-    if (entry.renewal?.from === from) return entry.renewal.result;
+    const previous = entry.renewal?.from === from ? entry.renewal : undefined;
+    if (
+      previous &&
+      (previous.attempts >= MAX_RENEWAL_ATTEMPTS ||
+        previous.retryAfter === undefined ||
+        now() < previous.retryAfter)
+    ) {
+      return previous.result;
+    }
     counters.lookups++;
-    const result = (async () => {
-      try {
-        const url = await options.sign(entry.fileId);
+    const attempt: PreviewRenewal = {
+      from,
+      attempts: (previous?.attempts ?? 0) + 1,
+      result: Promise.resolve().then(async () => {
+        let url: string | undefined;
+        try {
+          url = await options.sign(entry.fileId);
+        } catch {
+          // An unavailable signer has the same retry policy as an empty result.
+        }
+        if (url === undefined) {
+          attempt.retryAfter = now() + RENEWAL_RETRY_DELAY_MS;
+          return undefined;
+        }
         if (!acceptsReplacement(entry, url)) return undefined;
-        const renewed = url as string;
         // A concurrent remember() may have advanced the generation already.
-        if (entry.current === from) entry.current = renewed;
-        aliases.set(renewed, entry);
-        return renewed;
-      } catch {
-        return undefined;
-      }
-    })();
-    entry.renewal = { from, result };
-    return result;
+        if (entry.current === from) entry.current = url;
+        aliases.set(url, entry);
+        return url;
+      }),
+    };
+    entry.renewal = attempt;
+    return attempt.result;
   };
 
   // One event per renewal attempt: held responses keep old aliases for the

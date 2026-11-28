@@ -195,44 +195,81 @@ describe("file-view preview URL renewal", () => {
     ["an already-expired URL", signed(T0, { sig: "z" })],
     ["a URL without SigV4 expiry", `${ORIGIN}${PATH}?signature=x`],
     ["a missing URL", undefined],
-  ])(
-    "keeps the original request and memoizes the failure for %s",
-    async (_label, replacement) => {
-      const sign = jest.fn(async () => replacement);
-      const { resolver, summaries, advanceTo } = setup(sign);
-      resolver.remember("file-1", original);
-      advanceTo(afterExpiry);
-      const held = [toolImage(original)];
+  ])("keeps the original request after %s", async (_label, replacement) => {
+    const sign = jest.fn(async () => replacement);
+    const { resolver, summaries, advanceTo } = setup(sign);
+    resolver.remember("file-1", original);
+    advanceTo(afterExpiry);
+    const held = [toolImage(original)];
 
-      expect(await resolver.renewProviderMessages(held)).toBe(held);
-      expect(await resolver.renewProviderMessages(held)).toBe(held);
-      await expect(resolver.resolve("file-1")).resolves.toBeUndefined();
-      expect(sign).toHaveBeenCalledTimes(1);
-      expect(summaries).toEqual([
-        {
-          surface: "provider_request",
-          expired: 1,
-          renewed: 0,
-          reused: 0,
-          failed: 1,
-          lookups: 1,
-        },
-      ]);
-    },
-  );
+    expect(await resolver.renewProviderMessages(held)).toBe(held);
+    expect(await resolver.renewProviderMessages(held)).toBe(held);
+    if (replacement !== undefined) advanceTo(afterExpiry + 30_000);
+    await expect(resolver.resolve("file-1")).resolves.toBeUndefined();
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(summaries).toEqual([
+      {
+        surface: "provider_request",
+        expired: 1,
+        renewed: 0,
+        reused: 0,
+        failed: 1,
+        lookups: 1,
+      },
+    ]);
+  });
 
-  it("treats a signer error as a failed renewal", async () => {
-    const sign = jest.fn(async () => {
-      throw new Error("owner lookup failed");
-    });
-    const { resolver, advanceTo } = setup(sign);
+  it("recovers from a signer error on the next eligible call after the cooldown", async () => {
+    const retryAt = afterExpiry + 30_000;
+    const fresh = signed(retryAt, { sig: "retry" });
+    const lookup = deferred<string>();
+    const sign = jest
+      .fn()
+      .mockRejectedValueOnce(new Error("owner lookup failed"))
+      .mockReturnValueOnce(lookup.promise);
+    const { resolver, summaries, advanceTo } = setup(sign);
     resolver.remember("file-1", original);
     advanceTo(afterExpiry);
     const held = [toolImage(original)];
 
     await expect(resolver.renewProviderMessages(held)).resolves.toBe(held);
+    advanceTo(retryAt - 1);
     await expect(resolver.resolve("file-1")).resolves.toBeUndefined();
     expect(sign).toHaveBeenCalledTimes(1);
+
+    advanceTo(retryAt);
+    const retry = Promise.all([
+      resolver.renewProviderMessages(held),
+      resolver.resolve("file-1"),
+    ]);
+    lookup.resolve(fresh);
+    const [projected, modelOutputUrl] = await retry;
+    expect(imageUrls(projected)).toEqual([fresh]);
+    expect(modelOutputUrl).toBe(fresh);
+    expect(imageUrls(await resolver.renewProviderMessages(held))).toEqual([
+      fresh,
+    ]);
+    expect(sign).toHaveBeenCalledTimes(2);
+    expect(summaries.map(({ renewed, failed }) => [renewed, failed])).toEqual([
+      [0, 1],
+      [1, 0],
+    ]);
+  });
+
+  it("limits a persistently unavailable signer to two attempts per expired generation", async () => {
+    const sign = jest.fn().mockResolvedValue(undefined);
+    const { resolver, advanceTo } = setup(sign);
+    resolver.remember("file-1", original);
+    advanceTo(afterExpiry);
+    await expect(resolver.resolve("file-1")).resolves.toBeUndefined();
+
+    advanceTo(afterExpiry + 30_000);
+    await expect(resolver.resolve("file-1")).resolves.toBeUndefined();
+
+    advanceTo(afterExpiry + 120_000);
+    const held = [toolImage(original)];
+    await expect(resolver.renewProviderMessages(held)).resolves.toBe(held);
+    expect(sign).toHaveBeenCalledTimes(2);
   });
 
   it("establishes provenance for a historical preview with one owner lookup", async () => {
