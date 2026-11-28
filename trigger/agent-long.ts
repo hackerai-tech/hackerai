@@ -3268,6 +3268,7 @@ export const agentLongTask = task({
               getBrowserHandoffNotes,
               waitForBrowserHandoff,
               canRecoverBrowserHandoff,
+              renewFileViewPreviewImageUrls,
             } = createTools(
               userId,
               chatId,
@@ -3309,6 +3310,7 @@ export const agentLongTask = task({
                 signal: userStopSignal.signal,
                 onReaderUsage: (usage) => usageTracker.recordReaderUsage(usage),
                 keepE2BLeaseAliveForRun: true,
+                renewFileViewPreviewUrls: true,
                 onBrowserOwnershipLost: () =>
                   stopSignal.abort("browser_ownership_lost"),
                 onBrowserHandoffAbandoned: () =>
@@ -4356,6 +4358,7 @@ export const agentLongTask = task({
               waitForBrowserHandoff,
               steerInbox,
               cacheVisionDescription: cacheAuxiliaryVisionDescription,
+              renewProviderImageUrls: renewFileViewPreviewImageUrls,
               onAgentGuardrail: (observation) =>
                 phLogger.warn("Agent guardrail observed", {
                   event: "agent_guardrail_observed",

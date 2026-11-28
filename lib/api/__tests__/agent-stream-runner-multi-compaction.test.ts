@@ -25,6 +25,7 @@ import {
 import { PLATFORM_AUTHORIZATION_ANNOTATION } from "@/lib/chat/platform-authorization";
 import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
 import { INFERENCE_MAX_IMAGES_PER_REQUEST } from "@/lib/ai/inference";
+import { createFileViewPreviewUrlResolver } from "@/lib/ai/tools/utils/file-view-preview-urls";
 
 const mockStreamText = jest.fn();
 const mockLimitModelImageToolResults = jest.fn();
@@ -909,6 +910,92 @@ describe("createAgentStream repeated compaction", () => {
     mockCompactModelMessagesInRun.mockReset();
     mockGetProviderPromptPressure.mockReset();
     mockSummaryGenerateText.mockReset();
+  });
+
+  it("renews an expired file-view preview in initial and held response messages", async () => {
+    const T0 = Date.UTC(2026, 10, 28, 12, 0, 0);
+    const amzDate = (ms: number) =>
+      new Date(ms)
+        .toISOString()
+        .replace(/[-:]/g, "")
+        .replace(/\.\d{3}/, "");
+    const preview = (signedAtMs: number, sig: string) =>
+      `https://files.s3.us-east-1.amazonaws.com/user/shot.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=${amzDate(signedAtMs)}&X-Amz-Expires=900&X-Amz-Signature=${sig}`;
+    const afterExpiry = T0 + 901_000;
+    let now = T0;
+    const sign = jest.fn(async () => preview(afterExpiry, "renewed"));
+    const resolver = createFileViewPreviewUrlResolver({
+      sign,
+      now: () => now,
+    });
+    resolver.remember("file-1", preview(T0, "original"));
+    now = afterExpiry;
+    // The SDK keeps serialized tool responses from the step that ran `view`.
+    const held: ModelMessage[] = [
+      { role: "user", content: "Inspect the screenshot" },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "view-1",
+            toolName: "file",
+            input: { action: "view", path: "/tmp/shot.png" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "view-1",
+            toolName: "file",
+            output: {
+              type: "content",
+              value: [
+                { type: "text", text: "Viewing image file: shot.png" },
+                { type: "image-url", url: preview(T0, "original") },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+    const snapshot = JSON.parse(JSON.stringify(held));
+    jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce(held);
+    const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+      usedTokens: 1000,
+      maxTokens: 128000,
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        renewProviderImageUrls: resolver.renewProviderMessages,
+        usageTracker: {},
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+      }) as any,
+      state,
+    )) as any;
+
+    expect(JSON.stringify(stream.messages)).toContain(
+      preview(afterExpiry, "renewed"),
+    );
+    expect(JSON.stringify(stream.messages)).not.toContain(
+      preview(T0, "original"),
+    );
+    for (const stepNumber of [1, 2]) {
+      const prepared = await stream.prepareStep({
+        steps: [],
+        stepNumber,
+        messages: held,
+      });
+      const sent = JSON.stringify(prepared.messages);
+      expect(sent).toContain(preview(afterExpiry, "renewed"));
+      expect(sent).not.toContain(preview(T0, "original"));
+    }
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(held).toEqual(snapshot);
   });
 
   it("delivers one runtime checkpoint after a settled tool result across stream retries", async () => {
