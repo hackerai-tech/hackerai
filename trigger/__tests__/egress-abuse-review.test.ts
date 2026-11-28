@@ -516,37 +516,48 @@ describe("other root runs of the account", () => {
   const competing = (timing: Parameters<typeof rootRun>[1]) =>
     rootRun("run_unlinked", timing);
 
-  it("reviews a sole overlapping run after verifying more than 200 history rows", async () => {
-    await seedRun();
-    await link();
-    const olderRuns = Array.from({ length: 200 }, (_, i) =>
-      rootRun(`run_older${i}`, {
-        started: BURST_START - 120_000,
-        finished: BURST_START - 90_000,
-      }),
-    );
-    const getNextPage = jest
-      .fn()
-      .mockResolvedValueOnce({
-        data: olderRuns.slice(99, 199),
-        hasNextPage: () => true,
-        getNextPage: () => getNextPage(),
-      })
-      .mockResolvedValueOnce({
-        data: olderRuns.slice(199),
-        hasNextPage: () => false,
+  it.each([false, true])(
+    "verifies ten complete history pages (overlap on last page: %s)",
+    async (overlap) => {
+      await seedRun();
+      await link();
+      const history = [
+        selectedRun,
+        ...Array.from({ length: 999 }, (_, index) =>
+          rootRun(`run_older${index}`, {
+            started: BURST_START - 120_000,
+            finished:
+              overlap && index === 998
+                ? BURST_START + 30_000
+                : BURST_START - 90_000,
+          }),
+        ),
+      ];
+      let pageIndex = 0;
+      const page = () => ({
+        data: history.slice(pageIndex * 100, (pageIndex + 1) * 100),
+        hasNextPage: () => pageIndex < 9,
+        getNextPage: async () => {
+          pageIndex++;
+          return page();
+        },
       });
-    jest.mocked(runs.list).mockReturnValue({
-      data: [selectedRun, ...olderRuns.slice(0, 99)],
-      hasNextPage: () => true,
-      getNextPage,
-    } as never);
-    classifyAs(concerning);
-    await expect(run()).resolves.toMatchObject({
-      outcome: "authorization_request",
-    });
-    expect(getNextPage).toHaveBeenCalledTimes(2);
-  });
+      jest.mocked(runs.list).mockReturnValue(page() as never);
+      classifyAs(concerning);
+      const result = await run();
+      if (overlap) {
+        expect(result).toMatchObject({
+          outcome: "manual_review",
+          reason: "multiple_runs",
+          diagnostic: { detail: "concurrent_root_run" },
+        });
+        expect(generateText).not.toHaveBeenCalled();
+      } else {
+        expect(result).toMatchObject({ outcome: "authorization_request" });
+        expect(generateText).toHaveBeenCalled();
+      }
+    },
+  );
 
   it("waits for recent Trigger history to settle before interpreting an apparent single run", async () => {
     await seedRun();

@@ -236,7 +236,7 @@ export type EgressAbuseReviewResult =
 const AGENT_TASK = "agent-long";
 // Use Trigger's full page size while keeping the request count bounded.
 const ROOT_RUN_PAGE = 100;
-const MAX_ROOT_PAGES = 4;
+const MAX_ROOT_PAGES = 10;
 /** Allow time for Trigger's run history to catch up before evaluating overlap. */
 const ROOT_HISTORY_SETTLE_MS = 20 * 60_000;
 /** Run timing comes from Trigger's clock, not the collectors'. */
