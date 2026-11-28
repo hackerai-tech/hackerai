@@ -68,14 +68,20 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
   async function upload(
     tempDirectory = directory,
     file = source,
-    options: { path?: string; prefix?: string } = {},
+    options: {
+      path?: string;
+      prefix?: string;
+      signedContentLength?: number;
+    } = {},
   ) {
     return run(
       "/bin/bash",
       [
         "-c",
         (options.prefix ?? "") +
-          buildPosixCurlUploadCommand(file, endpoint, "text/plain"),
+          buildPosixCurlUploadCommand(file, endpoint, "text/plain", {
+            signedContentLength: options.signedContentLength,
+          }),
       ],
       {
         env: { PATH: options.path ?? "/usr/bin:/bin", TMPDIR: tempDirectory },
@@ -140,6 +146,38 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
       expect(requests.map((bytes) => bytes.toString())).toEqual([payload]);
       expect(await readdir(directory)).toEqual([path.basename(source)]);
       expect(await readFile(source, "utf8")).toBe(payload);
+    },
+  );
+
+  it.each([
+    ["content-length:12345", "match"],
+    ["content-length:12346", "mismatch"],
+    ["content-length:12345\ncontent-length:12346", undefined],
+    ["", undefined],
+  ] as const)(
+    "reports only the bounded canonical length comparison for %j",
+    async (canonicalHeader, expected) => {
+      status = 403;
+      body = `<Error><Code>SignatureDoesNotMatch</Code><CanonicalRequest>PUT
+/PRIVATE-KEY
+PRIVATE-QUERY
+${canonicalHeader}
+host:localhost
+</CanonicalRequest>
+content-length:99999
+</Error>`;
+      const result = await upload(directory, source, {
+        signedContentLength: 12345,
+      });
+      expect(result.code).toBe(22);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).not.toMatch(
+        /PRIVATE|CanonicalRequest|12345|12346|99999/,
+      );
+      expect(
+        getUploadFailureDiagnostics(endpoint, result.stderr)
+          .upload_canonical_length_check,
+      ).toBe(expected);
     },
   );
 

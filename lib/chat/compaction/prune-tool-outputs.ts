@@ -1,5 +1,6 @@
 import type { UIMessage } from "ai";
 import { safeCountTokens } from "@/lib/token-utils";
+import { collectSandboxDeliveryReceipts } from "@/lib/chat/sandbox-attachment-links";
 import {
   dropReceiptUnlessExecRetained,
   isStartedTerminalExec,
@@ -861,34 +862,53 @@ const compactNonCompletedPartForStorage = (
   return part;
 };
 
+type TextPart = Extract<
+  UIMessage["parts"][number],
+  { type: "text" | "reasoning" }
+>;
+
+const isTextPart = (part: UIMessage["parts"][number]): part is TextPart =>
+  (part.type === "text" || part.type === "reasoning") &&
+  typeof part.text === "string";
+
+/** Keeps the longest truncation of a text part that `fits` accepts. */
+const truncateTextPartToFit = (
+  part: TextPart,
+  fits: (candidate: UIMessage["parts"][number]) => boolean,
+): UIMessage["parts"][number] | null => {
+  const truncatedTo = (length: number) =>
+    ({
+      ...part,
+      text: truncateStorageString(part.text, length),
+    }) as UIMessage["parts"][number];
+  let best = truncatedTo(0);
+  if (!fits(best)) return null;
+
+  let low = 1;
+  let high = part.text.length;
+  while (low <= high) {
+    const midpoint = Math.floor((low + high) / 2);
+    const candidate = truncatedTo(midpoint);
+    if (fits(candidate)) {
+      best = candidate;
+      low = midpoint + 1;
+    } else {
+      high = midpoint - 1;
+    }
+  }
+  return best;
+};
+
 const fitSinglePartToByteLimit = (
   part: UIMessage["parts"][number],
   byteLimit: number,
   estimateSizeBytes: (value: unknown) => number,
 ): UIMessage["parts"][number] | null => {
-  if (
-    (part.type === "text" || part.type === "reasoning") &&
-    typeof part.text === "string"
-  ) {
-    let low = 0;
-    let high = part.text.length;
-    let best: UIMessage["parts"][number] | null = null;
-
-    while (low <= high) {
-      const midpoint = Math.floor((low + high) / 2);
-      const candidate = {
-        ...part,
-        text: truncateStorageString(part.text, midpoint),
-      } as UIMessage["parts"][number];
-      if (estimateSizeBytes([candidate]) <= byteLimit) {
-        best = candidate;
-        low = midpoint + 1;
-      } else {
-        high = midpoint - 1;
-      }
-    }
-
-    return best;
+  if (isTextPart(part)) {
+    return truncateTextPartToFit(
+      part,
+      (candidate) => estimateSizeBytes([candidate]) <= byteLimit,
+    );
   }
 
   const toolPart = part as ToolPart;
@@ -953,7 +973,47 @@ const enforceStorageByteLimit = (
     afterSizeBytes = estimateSizeBytes(compactedParts);
   }
 
+  // Fit the largest text first. If it cannot make enough space on its own,
+  // continue with the next largest part before giving up the receipt.
+  const fitTextAroundReceipt = (): boolean => {
+    const textParts = compactedParts
+      .flatMap((part, index) =>
+        isTextPart(part) && part.text.length > 0
+          ? [{ part, index, sizeBytes: estimateSizeBytes(part) }]
+          : [],
+      )
+      .sort((a, b) => b.sizeBytes - a.sizeBytes);
+    const fittedParts = compactedParts.slice();
+    let shortenedCount = 0;
+
+    for (const { part, index } of textParts) {
+      const fittedPart = truncateTextPartToFit(part, (candidate) => {
+        fittedParts[index] = candidate;
+        return estimateSizeBytes(fittedParts) <= byteLimit;
+      });
+      shortenedCount++;
+      if (fittedPart) {
+        fittedParts[index] = fittedPart;
+        compactedParts = fittedParts;
+        compactedCount += shortenedCount;
+        afterSizeBytes = estimateSizeBytes(compactedParts);
+        return true;
+      }
+      fittedParts[index] = { ...part, text: "" };
+    }
+
+    return false;
+  };
+
   while (compactedParts.length > 1 && afterSizeBytes > byteLimit) {
+    // Inline sandbox links resolve only through stored delivery receipts, so
+    // shorten text rather than drop a receipt while that alone meets the cap.
+    if (
+      collectSandboxDeliveryReceipts([compactedParts[0]]).length > 0 &&
+      fitTextAroundReceipt()
+    ) {
+      break;
+    }
     compactedParts = compactedParts.slice(1);
     compactedCount++;
     afterSizeBytes = estimateSizeBytes(compactedParts);
