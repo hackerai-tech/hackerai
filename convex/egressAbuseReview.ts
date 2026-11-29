@@ -116,7 +116,8 @@ export async function ownedChat(ctx: QueryCtx, userId: string, chatId: string) {
  * Newest-first bounded scan of one owned chat. Run timing is the persisted
  * generation start and duration of the run's own assistant rows. Where those
  * rows leave the start or end unrecorded, Trigger's execution window of the
- * same run fills it; recorded row timing is never overridden.
+ * same run fills it; otherwise recorded row timing is kept, except that a run
+ * Trigger shows still running is active.
  */
 async function inspectParentRun(
   ctx: QueryCtx,
@@ -143,7 +144,10 @@ async function inspectParentRun(
   const runRows = rows.filter(
     (row) => row.role === "assistant" && row.trigger_run_id === args.runId,
   );
-  const active = chat.active_trigger_run_id === args.runId;
+  // The chat marker can clear before Trigger finishes the run, so a run
+  // Trigger shows still running stays active and its evidence incomplete.
+  const active =
+    chat.active_trigger_run_id === args.runId || trigger?.completedAt === null;
   const starts = runRows.map((row) => row.generation_started_at);
   const timed = starts.length > 0 && starts.every((s) => typeof s === "number");
   const runStart = timed
@@ -479,7 +483,9 @@ async function readExactRun(
  * The review reads every root run Trigger shows executing during the burst
  * and classifies each on its own, so another chat active now does not stop
  * this read: a run that overlapped is read itself, and one that started later
- * cannot have caused the burst. Enforcement re-reads with that guard.
+ * cannot have caused the burst. Block eligibility is decided when enforcement
+ * runs: its re-read restores the guard and the row-timing requirement, so a
+ * concerning run is blocked only if both hold at that moment, as before.
  */
 export const readRunEvidence = query({
   args: { ...runArgs, triggerRun: v.optional(triggerRunValidator) },

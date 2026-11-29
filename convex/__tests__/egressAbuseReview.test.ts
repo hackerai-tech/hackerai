@@ -272,6 +272,31 @@ describe("matchRun", () => {
     ).resolves.toEqual({ status: "disjoint" });
   });
 
+  it("reads a run Trigger shows still running as active after its chat marker clears", async () => {
+    const ctx = reviewDatabase();
+    await seedChat(ctx);
+    delete ctx.tables.messages.find(({ id }: any) => id === "m-assistant")
+      .generation_time_ms;
+    const triggerRun = {
+      startedAt: BURST.burstStart - 6 * MINUTE_MS,
+      completedAt: null,
+    };
+    await expect(
+      invoke("readRunEvidence", ctx, { ...runArgs, triggerRun }),
+    ).resolves.toMatchObject({
+      status: "ok",
+      runEnd: null,
+      coverage: { runActive: true },
+    });
+    // Rows that recorded an end do not finish a run Trigger shows running.
+    ctx.tables.messages.find(
+      ({ id }: any) => id === "m-assistant",
+    ).generation_time_ms = MINUTE_MS;
+    await expect(
+      invoke("readRunEvidence", ctx, { ...runArgs, triggerRun }),
+    ).resolves.toMatchObject({ coverage: { runActive: true } });
+  });
+
   it("rejects malformed Trigger timing and timing for a subagent", async () => {
     const ctx = reviewDatabase();
     await seedChat(ctx);

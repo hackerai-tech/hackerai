@@ -442,15 +442,19 @@ provide a verified peak.
   `linked_run_unlisted`. A listed run whose stored timing places it outside
   the burst is not read further. Where a listed run's stored rows leave its
   start or end unrecorded, Convex uses Trigger's execution window for that
-  run, widened to whole seconds; recorded row timing always takes precedence.
+  run, widened to whole seconds; recorded row timing otherwise takes
+  precedence. A run Trigger shows still running counts as active even after
+  its chat's active-run marker clears.
   Every overlapping run is read and classified, so another chat that is
   active when evidence is read does not stop the review. A listed run still
   active defers the review until the last attempt, which records its
   evidence gap. Enforcement keeps the stricter standard: its re-read places
   the run from stored rows alone and refuses while any other root run of the
-  account is active, so a concerning run that needed Trigger's timing or ran
-  beside another active chat is stored with enforcement pending and the
-  refusal. Deploy Convex before the worker: until the optional timing
+  account is active. Block eligibility is decided at that moment: a
+  concerning run that needed Trigger's timing, or whose read ran beside
+  another active chat that is still active, is stored with enforcement
+  pending and the refusal; once the other chat has finished, the usual
+  enforcement checks decide. Deploy Convex before the worker: until the optional timing
   argument exists, the older validator rejects the read and the attempt is
   retried.
 - **Acquisition links.** Each workspace keeps at most 48 link records across
