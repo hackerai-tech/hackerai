@@ -440,9 +440,19 @@ provide a verified peak.
   run never executed, began after the burst, or completed before it. A missing,
   duplicate or mismatched row, or a failed lookup, is also
   `linked_run_unlisted`. A listed run whose stored timing places it outside
-  the burst is not read further.
-  A root run still active in another chat when evidence is read defers the
-  review until the last attempt, which records `multiple_runs`.
+  the burst is not read further. Where a listed run's stored rows leave its
+  start or end unrecorded, Convex uses Trigger's execution window for that
+  run, widened to whole seconds; recorded row timing always takes precedence.
+  Every overlapping run is read and classified, so another chat that is
+  active when evidence is read does not stop the review. A listed run still
+  active defers the review until the last attempt, which records its
+  evidence gap. Enforcement keeps the stricter standard: its re-read places
+  the run from stored rows alone and refuses while any other root run of the
+  account is active, so a concerning run that needed Trigger's timing or ran
+  beside another active chat is stored with enforcement pending and the
+  refusal. Deploy Convex before the worker: until the optional timing
+  argument exists, the older validator rejects the read and the attempt is
+  retried.
 - **Acquisition links.** Each workspace keeps at most 48 link records across
   runs. Every subagent link goes through the per-link Convex check, and any
   subagent that may have overlapped keeps the case manual. Parent links only
@@ -475,7 +485,7 @@ provide a verified peak.
   `Egress abuse review finished` log, carry a `diagnostic` object of closed
   enums and small counts: `detail` names why the review stopped (for example
   `multiple_sandboxes`, `link_history_trimmed`, `concurrent_run_limit`,
-  `concurrent_run_evidence`, `root_row_limit`, `root_lookup_failed`,
+  `root_row_limit`, `root_lookup_failed`,
   `linked_run_unlisted`, `run_overlap_unknown` or `evidence_gaps` with its
   `gaps` list), alongside counts of verified sandboxes, stored link records
   and linked runs. `plausibleRuns` counts the account root runs Trigger shows

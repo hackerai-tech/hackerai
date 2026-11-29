@@ -128,7 +128,6 @@ export type ReviewDiagnosticDetail =
   | "link_history_invalid"
   // multiple_runs
   | "concurrent_run_limit"
-  | "concurrent_run_evidence"
   // account_runs_unverified
   | "root_history_settling"
   | "root_lookup_failed"
@@ -244,8 +243,17 @@ const unixSeconds = (value: unknown) =>
 
 /** One of the account's Agent root runs that executed during the burst. */
 export type OverlappingRootRun = { runId: string; chatId: string };
+/**
+ * Trigger's execution window of a listed run, widened to whole seconds;
+ * `completedAt` is null while it is still running.
+ */
+type TriggerRunTiming = { startedAt: number; completedAt: number | null };
 type RootRunRead =
-  | { status: "ok"; runs: OverlappingRootRun[] }
+  | {
+      status: "ok";
+      runs: OverlappingRootRun[];
+      timing: Map<string, TriggerRunTiming>;
+    }
   | { status: "unverified"; detail: ReviewDiagnosticDetail };
 
 /**
@@ -296,6 +304,7 @@ async function overlappingRootRuns(
   if (!Array.isArray(rows)) return unverified("root_lookup_failed");
   if (rows.length > MAX_ROOT_ROWS) return unverified("root_row_limit");
   const found = new Map<string, OverlappingRootRun>();
+  const timing = new Map<string, TriggerRunTiming>();
   for (const row of rows) {
     const candidate = row as Partial<Row> | null;
     const runId = candidate?.run_id;
@@ -333,8 +342,12 @@ async function overlappingRootRuns(
     )
       continue;
     found.set(runId, { runId, chatId });
+    timing.set(runId, {
+      startedAt: executedAt * 1_000,
+      completedAt: completedAt === null ? null : (completedAt + 1) * 1_000,
+    });
   }
-  return { status: "ok", runs: [...found.values()] };
+  return { status: "ok", runs: [...found.values()], timing };
 }
 
 /**
@@ -1163,11 +1176,14 @@ async function reviewBurst(
     evidence: ReviewEvidence;
   }> = [];
   for (const run of reviewed) {
+    // Fills only timing the run's stored rows leave unrecorded.
+    const triggerRun = roots.timing.get(run.runId);
     const match = await client.query(api.egressAbuseReview.matchRun, {
       serviceKey,
       userId,
       ...run,
       runKind: "parent",
+      triggerRun,
       ...burst,
     });
     if (match.status === "unavailable") {
@@ -1186,17 +1202,13 @@ async function reviewBurst(
       serviceKey,
       userId,
       ...run,
+      triggerRun,
       ...burst,
     });
     if (read.status === "unavailable") {
       if (read.reason === "subagent_overlap") {
         diagnostic.detail = "subagent_overlap";
         return manual("subagent_unresolved", retained);
-      }
-      if (read.reason === "concurrent_run") {
-        // Another root run is active now; wait for it to finish.
-        diagnostic.detail = "concurrent_run_evidence";
-        return pending("multiple_runs", retained);
       }
       diagnostic.detail =
         read.reason === "run_mismatch"
