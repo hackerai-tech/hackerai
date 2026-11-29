@@ -388,10 +388,12 @@ collector's service state before inferring a stop. The SOCKS health monitor
 probes the traffic path independently of telemetry collection.
 These logs carry no keys, payloads, identities, addresses or destinations.
 
-To verify the monitor in Preview, upload synthetic telemetry above the Preview
-threshold, then trigger `egress-burst-alerts` manually in Preview with a
-`timestamp` two minutes after the synthetic minute. Confirm that the run
-succeeds and logs the expected warning.
+To verify the monitor in Preview, upload complete telemetry for both regions
+for a test minute and its four preceding minutes. Use quiet batches apart
+from synthetic traffic above the Preview threshold in the test minute.
+Trigger `egress-burst-alerts` manually in Preview with a `timestamp` two
+minutes after the test minute. Confirm that the run succeeds and logs the
+expected warning.
 
 Counts are accepted authenticated SOCKS connections, not HTTP requests: one
 connection can carry many requests, and exact request counts are not
