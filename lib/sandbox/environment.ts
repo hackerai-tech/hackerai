@@ -66,3 +66,26 @@ export function resolveEnvironmentConnection<T extends EnvironmentConnection>(
     ) ?? matches.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))[0]
   );
 }
+
+/**
+ * Whether the local Files reader can browse the selected environment, decided
+ * from the live connection list only (never by contacting the machine). Mirrors
+ * accessLocalWorkspaceFiles: cloud is not local, the legacy Desktop alias is
+ * ambiguous with several installations, and Windows has no reader.
+ */
+export function canBrowseSelectedLocalWorkspace(
+  connections:
+    | readonly (EnvironmentConnection & { osInfo?: { platform: string } })[]
+    | undefined,
+  preference: string,
+): boolean {
+  if (!connections || preference === "e2b" || preference === "cloud")
+    return false;
+  if (
+    preference === "desktop" &&
+    connections.filter((connection) => connection.isDesktop).length > 1
+  )
+    return false;
+  const connection = resolveEnvironmentConnection(connections, preference);
+  return !!connection && connection.osInfo?.platform !== "win32";
+}
