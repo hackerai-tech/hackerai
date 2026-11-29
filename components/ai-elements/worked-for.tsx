@@ -22,11 +22,9 @@ import type { ComponentProps, ReactNode } from "react";
 
 export function formatDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "1s";
-  if (ms < 60_000) {
-    const seconds = Math.max(1, Math.round(ms / 1000));
-    return `${seconds}s`;
-  }
-  const totalSeconds = Math.round(ms / 1000);
+  // Round before choosing the unit so 59.5s reads "1m 0s", not "60s".
+  const totalSeconds = Math.max(1, Math.round(ms / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${minutes}m ${seconds}s`;
