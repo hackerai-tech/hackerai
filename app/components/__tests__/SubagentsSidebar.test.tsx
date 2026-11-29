@@ -457,6 +457,36 @@ describe("SubagentsSidebar", () => {
     expect(actions(first)).toHaveClass("opacity-0");
   });
 
+  it("ignores an Escape that dismisses an IME candidate", () => {
+    const closeSidebar = jest.fn();
+    render(
+      <SubagentsSidebar
+        content={{
+          kind: "subagents",
+          parentMessageId: "parent-message",
+          toolCallId: "tool-1",
+        }}
+        closeSidebar={closeSidebar}
+      />,
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /Open Active candidate, Working/i,
+      }),
+    );
+
+    fireEvent.keyDown(document.body, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(document.body, { key: "Escape", keyCode: 229 });
+    expect(
+      screen.getByRole("heading", { name: "Active candidate" }),
+    ).toBeVisible();
+
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    fireEvent.keyDown(document.body, { key: "Escape", isComposing: true });
+    expect(screen.getByRole("heading", { name: "Subagents" })).toBeVisible();
+    expect(closeSidebar).not.toHaveBeenCalled();
+  });
+
   it("groups active and done children, then opens a live child detail", () => {
     const closeSidebar = jest.fn();
     render(

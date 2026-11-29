@@ -212,6 +212,10 @@ describe("ChatLayout responsive accessibility", () => {
       "true",
     );
 
+    fireEvent.keyDown(document, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(document, { key: "Escape", keyCode: 229 });
+    expect(screen.getByRole("dialog", { name: "Task sidebar" })).toBeVisible();
+
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Task sidebar" })).toBeNull();
   });
