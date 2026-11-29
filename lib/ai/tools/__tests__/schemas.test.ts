@@ -273,6 +273,74 @@ describe("agent tool schema descriptions", () => {
     }
   });
 
+  test.each([
+    ["technical_analysis", 12_000, "Technical analysis"],
+    ["evidence", 16_000, "Evidence"],
+  ] as const)(
+    "keeps %s within its existing limit without sending the unsupported maximum",
+    async (field, maximum, label) => {
+      const createSchema = await zodSchema(
+        createVulnerabilityReportToolInputSchema,
+      ).jsonSchema;
+      const updateSchema = await zodSchema(
+        updateVulnerabilityReportToolInputSchema,
+      ).jsonSchema;
+      const changesSchema = updateSchema.properties?.changes;
+      const updateField =
+        typeof changesSchema === "object"
+          ? changesSchema.properties?.[field]
+          : undefined;
+
+      expect(createSchema.required).toContain(field);
+      for (const schema of [createSchema.properties?.[field], updateField]) {
+        expect(schema).not.toHaveProperty("maxLength");
+        expect(schema).toMatchObject({
+          type: "string",
+          minLength: 1,
+          description: expect.stringContaining(maximum.toLocaleString("en-US")),
+        });
+      }
+
+      for (const length of [maximum, maximum + 1]) {
+        const value = "x".repeat(length);
+        const create = {
+          ...validFindingReport(),
+          [field]: `  ${value}  `,
+        };
+        const update = {
+          finding_id: "finding-1",
+          expected_updated_at: 10,
+          reason: "Corrected report text",
+          changes: { [field]: `  ${value}  ` },
+        };
+        for (const [actual, expected] of [
+          [
+            createVulnerabilityReportToolInputSchema.safeParse(create),
+            createVulnerabilityReportInputSchema.safeParse(create),
+          ],
+          [
+            updateVulnerabilityReportToolInputSchema.safeParse(update),
+            updateVulnerabilityReportInputSchema.safeParse(update),
+          ],
+        ]) {
+          expect(findingValidationResult(actual)).toEqual(
+            findingValidationResult(expected),
+          );
+          if (length === maximum) {
+            expect(actual.success).toBe(true);
+          } else {
+            expect(actual.error?.issues).toContainEqual(
+              expect.objectContaining({
+                code: "too_big",
+                message: `${label} must be ${maximum.toLocaleString()} characters or fewer`,
+              }),
+            );
+          }
+        }
+      }
+    },
+  );
+
   test("allows one bounded retry only for an explicitly retryable save failure", () => {
     const description = getDescription(createVulnerabilityReportTool);
 
