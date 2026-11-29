@@ -18,6 +18,9 @@ import { REVIEW_WINDOW_MINUTES } from "./egress-case-identity";
 // chosen by the deterministic policy below.
 
 export const EGRESS_REVIEW_PROMPT_VERSION = "egress-abuse-review-v2";
+/** One of several root runs that executed during the burst, judged alone. */
+export const EGRESS_CONCURRENT_REVIEW_PROMPT_VERSION =
+  "egress-concurrent-run-review-v1";
 export const EGRESS_ACCOUNT_ACTIVITY_PROMPT_VERSION =
   "egress-account-activity-review-v1";
 export const EGRESS_RETAINED_CANDIDATE_PROMPT_VERSION =
@@ -582,16 +585,28 @@ const PLACEHOLDER_GUIDE =
  * `observedActivityOnly`, for `burst_activity` evidence whose only gap is chat
  * history older than the lookback: the prompt says that older scope is
  * unavailable and asks only for the activity the cited commands show, with
- * no verdict or authorization.
+ * no verdict or authorization. `concurrentRuns`, for `exact_run` evidence of
+ * one of that many root runs that executed during the burst: the prompt says
+ * so and asks for a judgment of this run alone.
  */
 export function prepareReview(
   evidence: ReviewItems,
   burst: { start: number; end: number },
   mode: ReviewEvidenceMode = "exact_run",
-  { observedActivityOnly = false }: { observedActivityOnly?: boolean } = {},
+  {
+    observedActivityOnly = false,
+    concurrentRuns,
+  }: { observedActivityOnly?: boolean; concurrentRuns?: number } = {},
 ): PreparedReview {
   if (observedActivityOnly && mode !== "burst_activity")
     throw new Error("Observed activity applies only to burst activity");
+  if (
+    concurrentRuns !== undefined &&
+    (mode !== "exact_run" ||
+      !Number.isSafeInteger(concurrentRuns) ||
+      concurrentRuns < 2)
+  )
+    throw new Error("Concurrent runs apply only to several exact runs");
   const scrubber = createEvidenceScrubber();
   const messageSource = evidence.userMessages.slice(-MAX_PROMPT_MESSAGES);
   const commandSource = evidence.commands.slice(-MAX_PROMPT_COMMANDS);
@@ -646,7 +661,9 @@ export function prepareReview(
     "Context:",
     `- A connection-rate alert fired for the account's cloud workspace between ${utc(burst.start)} and ${utc(burst.end)} UTC. Connection volume alone is never evidence of abuse, and the alert does not show which command, if any, caused it.`,
     mode === "exact_run"
-      ? `- Below are the account's own stored chat messages and the terminal commands the matching Agent run completed. ${PLACEHOLDER_GUIDE}`
+      ? concurrentRuns
+        ? `- Below are the account's own stored chat messages and the terminal commands one Agent run completed. ${concurrentRuns} Agent runs of the account overlapped the alert and have recorded terminal commands, which may have run before, during or after it. The alert does not show which run or command, if any, caused it. Each run is judged separately: judge only what this run's own messages and commands show. ${PLACEHOLDER_GUIDE}`
+        : `- Below are the account's own stored chat messages and the terminal commands the matching Agent run completed. ${PLACEHOLDER_GUIDE}`
       : scopedAdvisory
         ? `- Below are the account's own stored chat messages and the terminal commands one Agent run completed. More than one run may have been active on the account during the alert, and no record shows that this run used the alerting workspace or caused the alert. Judge only what this run's own messages and commands show. ${PLACEHOLDER_GUIDE}`
         : `- Below are one recent Agent run's started terminal commands and the preceding user turn in the same chat, within 24 hours of the alert. No record links this chat, its runs or its commands to the alerting workspace: it is recent account context and may be unrelated to the alert. Judge only what this chat's own messages and commands show. ${PLACEHOLDER_GUIDE}`,

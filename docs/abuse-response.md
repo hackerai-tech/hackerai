@@ -365,16 +365,31 @@ after dispatch. It rechecks the triggering minute, then uses the strongest
 complete minute available in that same window. Incomplete minutes cannot
 provide a verified peak.
 
-- **What it reads.** With a recorded acquisition, only the one chat and
-  Trigger run that acquired the burst's verified workspace and whose
-  persisted generation time overlaps the burst: the account's stored user
-  text and terminal commands with a recorded start receipt. It excludes the contents of command output, interactive terminal
-  input, system or hidden text, attachments, and other chats. If the run cannot
-  be pinned exactly (several plausible runs, a
-  subagent that may have shared the workspace, an unverified workspace, a
-  deleted chat, or incomplete records), it opens a manual case without calling
-  the model. An incomplete telemetry minute or a replay below the current
-  threshold creates no case.
+- **What it reads.** With a recorded acquisition, the chat and Trigger run
+  of every account root run that executed during the burst, up to six: the
+  account's stored user text and terminal commands with a recorded start
+  receipt. It excludes the contents of command output, interactive terminal
+  input, system or hidden text, attachments, and other chats. At least one of
+  those runs must have acquired the burst's verified workspace. A run with no
+  terminal activity in its complete history is read but not classified. If
+  the runs cannot be read completely (more than six runs, a subagent that may
+  have shared the workspace, an unverified workspace, a deleted chat, or
+  incomplete records), it opens a manual case without calling the model. An
+  incomplete telemetry minute or a replay below the current threshold creates
+  no case.
+- **Several runs.** Each run with terminal activity is scrubbed, guarded and
+  classified on its own, so one run's messages never authorize or explain
+  another run's commands. When more than one run is classified, the prompt
+  says how many ran and asks about this run only
+  (`egress-concurrent-run-review-v1`). The burst is cleared only when every
+  classified run meets the `no_case` standard. Otherwise the case records the
+  run that decided it: a run meeting the authorization-request standard,
+  preferring one linked to the workspace, or else the first run left in
+  manual review. A classifier failure leaves only its own run in manual
+  review. Intent confirmation, the authorization-request draft and automatic
+  enforcement apply only to a linked run. A concerning unlinked run is stored
+  as a `multiple_runs` case with its classification and cited locators and no
+  draft.
 - **Evidence provenance.** Each assistant row records who saved its current
   parts (`terminal_evidence_state`). The Agent worker attests its own run's
   saves: `complete`, or `incomplete` when storage compaction dropped or
@@ -409,36 +424,32 @@ provide a verified peak.
   otherwise it stays `no_acquisition_link`. Neither outcome clears the burst
   or produces a draft. Cases created before this mode (record version 1) have
   no account activity; rerunning a review for them does not add it.
-- **Bounded account history.** Truncated chat history leaves overlap
-  uncertain. The worker allows 20 minutes for Trigger run history to settle,
-  then reads up to ten pages of 100 account-tagged `agent-long` runs in its own
-  environment. It checks run IDs, tags, status and timing with one minute of
-  clock skew. If one linked run overlaps and another has unknown timing, the
-  worker can rule the other run out when Trigger confirms the same run and
-  chat, timestamps consistent with the workspace acquisition, and completion
-  before the burst. This requires complete account history and proof for every
-  unplaced link. A run that could have overlapped creates a `multiple_runs`
-  case, even if its workspace link is missing. A missing selected run, exceeded
-  page limit, or unreliable result keeps the case in manual review.
+- **Account root runs.** The worker allows 20 minutes for Trigger run history
+  to settle. Then one TRQL query in its own environment returns the account's
+  `agent-long` runs that began executing by the end of the burst and had not
+  completed before it, with one minute of clock skew. The query reads only run
+  IDs, tags and lifecycle times, so the size of the account's history does not
+  matter. A run that never executed is excluded. Each returned row must have
+  the account tag, exactly one chat tag and consistent timing; the worker
+  checks the bounds again. More than 50 rows (`root_row_limit`), a malformed
+  row, or a failed query keeps the case in manual review. A parent link must
+  agree with Trigger. A link recorded from one minute before the burst start,
+  which allows for clock skew, whose run is not listed, or a listed run under
+  another chat, is `linked_run_unlisted`. An earlier link whose run is not
+  listed is set aside only after one exact-ID lookup of its own row shows the
+  run never executed, began after the burst, or completed before it. A missing,
+  duplicate or mismatched row, or a failed lookup, is also
+  `linked_run_unlisted`. A listed run whose stored timing places it outside
+  the burst is not read further.
+  A root run still active in another chat when evidence is read defers the
+  review until the last attempt, which records `multiple_runs`.
 - **Acquisition links.** Each workspace keeps at most 48 link records across
-  runs. The per-link Convex checks stay capped at 16 links. For complete
-  single-workspace history with more than 16 links, non-final attempts defer
-  until the 20-minute settling period ends. The final attempt can proceed
-  during that period. The lookup uses one TRQL query for the linked run IDs
-  and reads only lifecycle fields and tags. It sets aside a parent link only
-  when its run ID is unique among the links and Trigger shows an `agent-long`
-  run with the account and chat tags, a finished terminal status, an execution
-  start no later than completion, the acquisition inside that execution, and
-  completion before the burst. TRQL times use whole seconds, so each bound is
-  checked at its least favorable value with one minute of clock skew. The
-  worker keeps subagent links, shared run IDs, links with missing, duplicate
-  or malformed rows, and all other links. A failed lookup sets nothing aside.
-  If more than 16 links remain, the review abstains with `too_many_runs`
-  and calls no model. If none remain, it records `no_matching_run` without
-  reading unlinked account
-  activity. The remaining links go through the unchanged per-link, account
-  root, subagent and evidence checks, so setting links aside never clears or
-  blocks by itself. Past 48 the oldest records are
+  runs. Every subagent link goes through the per-link Convex check, and any
+  subagent that may have overlapped keeps the case manual. Parent links only
+  select which overlapping root runs are linked; if no linked run executed
+  during the burst, the review records `no_matching_run` without reading
+  unlinked account activity. Setting links aside never clears or blocks by
+  itself. Past 48 the oldest records are
   evicted, and the store keeps one metadata member with the newest evicted
   time. A review whose six-hour look-back starts at or before that time reads
   the history as incomplete (`link_history_trimmed`); a later window is
@@ -463,16 +474,13 @@ provide a verified peak.
 - **Diagnostics.** A manual or `no_case` result, and the worker's
   `Egress abuse review finished` log, carry a `diagnostic` object of closed
   enums and small counts: `detail` names why the review stopped (for example
-  `multiple_sandboxes`, `link_history_trimmed`, `too_many_runs`,
-  `competing_links`, `concurrent_root_run`, `root_page_limit`,
-  `root_lookup_failed`, `selected_run_absent`, `run_overlap_unknown` or
-  `evidence_gaps` with its `gaps` list), alongside counts of verified
-  sandboxes, stored link records, linked runs and plausible runs.
-  `competingLinksRuledOut` counts unplaced links the Trigger check ruled out
-  before the evidence read. Above the per-link cap, `runLinks` still counts
-  every linked run, `linksFinishedBeforeBurst` counts the links set aside,
-  and `finishedRunLookup: failed` reports a failed lookup. These diagnostics
-  contain closed values and counts.
+  `multiple_sandboxes`, `link_history_trimmed`, `concurrent_run_limit`,
+  `concurrent_run_evidence`, `root_row_limit`, `root_lookup_failed`,
+  `linked_run_unlisted`, `run_overlap_unknown` or `evidence_gaps` with its
+  `gaps` list), alongside counts of verified sandboxes, stored link records
+  and linked runs. `plausibleRuns` counts the account root runs Trigger shows
+  executing during the burst, and `reviewedRuns` counts the runs whose
+  evidence was read. These diagnostics contain closed values and counts.
 - **Account cooldown.** After Convex confirms the stored receipt, a `no_case`
   decision backed by complete exact-run evidence stores a 24-hour
   cooldown for the verified account with the cleared minute's connection
@@ -709,8 +717,8 @@ without reading anything.
   minute and window, and a region, owner reference and
   window that hash to the case's reference and stored digest. Anything else
   returns `closed` with `case_unavailable`, `source_mismatch`,
-  `record_invalid`, `not_overlap_case` or `no_candidate` (a case such as
-  `competing_links` that kept no candidate), and reads no chat.
+  `record_invalid`, `not_overlap_case` or `no_candidate` (a case that kept
+  no candidate because several linked runs overlapped), and reads no chat.
 - **What it reads.** Only the retained candidate run, through the same
   bounded exact-run read as the review: ownership, the deletion fence, the
   run's persisted timing overlapping the burst, subagent overlap, size
