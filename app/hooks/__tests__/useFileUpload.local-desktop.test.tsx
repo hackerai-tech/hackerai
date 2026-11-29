@@ -12,6 +12,7 @@ import {
 } from "@/app/hooks/useTauri";
 import { toast } from "sonner";
 import type { UploadedFileState } from "@/types/file";
+import { getMaxFilesLimitForMode } from "@/lib/utils/file-utils";
 
 // Mirrors GlobalState's synchronous membership, read by getUploadedFiles().
 let storedFiles: UploadedFileState[] = [];
@@ -168,6 +169,23 @@ describe("useFileUpload desktop-local agent attachments", () => {
     expect(getLocalFileMetadata).not.toHaveBeenCalled();
     expect(addUploadedFile).not.toHaveBeenCalled();
     expect(generateS3UploadUrlAction).not.toHaveBeenCalled();
+  });
+
+  it("uses the singular when only one more file fits", async () => {
+    const limit = getMaxFilesLimitForMode("agent");
+    globalState.uploadedFiles = Array.from({ length: limit - 1 }, () => ({
+      uploaded: true,
+    }));
+    jest
+      .mocked(pickLocalFiles)
+      .mockResolvedValueOnce(["/synthetic/one.txt", "/synthetic/two.txt"]);
+    const { result } = renderHook(() => useFileUpload("agent"));
+
+    await act(async () => result.current.handleAttachClick());
+
+    expect(toast.error).toHaveBeenCalledWith(
+      `Only 1 file was added. Maximum ${limit} files allowed.`,
+    );
   });
 
   it("opens camera and unrestricted photos/files without leaking picker settings", () => {

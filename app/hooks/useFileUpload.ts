@@ -194,6 +194,9 @@ const fileFromBase64 = (
   });
 };
 
+const formatFileLimitTruncation = (addedCount: number, maxFiles: number) =>
+  `Only ${addedCount} ${addedCount === 1 ? "file was" : "files were"} added. Maximum ${maxFiles} files allowed.`;
+
 export const useFileUpload = (mode: ChatMode = "ask") => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const webPickerSignalRef = useRef<AbortSignal | undefined>(undefined);
@@ -392,7 +395,7 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
       // Add truncation message
       if (result.truncated) {
         messages.push(
-          `Only ${result.processedCount} files were added. Maximum ${maxFilesLimit} files allowed.`,
+          formatFileLimitTruncation(result.processedCount, maxFilesLimit),
         );
       }
 
@@ -925,7 +928,7 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
       const selectedPaths = paths.slice(0, remainingSlots);
       if (paths.length > selectedPaths.length) {
         toast.error(
-          `Only ${selectedPaths.length} files were added. Maximum ${maxFilesLimit} files allowed.`,
+          formatFileLimitTruncation(selectedPaths.length, maxFilesLimit),
         );
       }
 
