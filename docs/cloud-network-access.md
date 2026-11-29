@@ -323,6 +323,7 @@ A run fails and reaches the environment's existing Trigger error alerts when:
 
 - its configuration is missing or invalid
 - a region has uploaded nothing in the five most recent settled minutes
+- a region's oldest minute is still missing on its final warning scan
 - a collector reported an incomplete minute, dropped events or dropped batches
 - telemetry or the registry cannot be read, or a warning cannot be written or
   recorded
@@ -339,8 +340,10 @@ Wait for it to leave the evaluation window before expecting a clean run.
 #### Missing heartbeat
 
 A `<region> collector heartbeat missing` failure says only that no upload for
-that region was stored for any minute in the window. Compare the window from
-three places before naming a cause:
+that region was stored for any minute in the window. For an isolated gap, the
+`Egress telemetry minute missing` log identifies the region and minute that
+missed its last warning scan. Compare the timestamps from three places before
+naming a cause:
 
 1. The failed run logs `Egress collector heartbeat missing` with the region and
    the exact settled UTC window, `windowStart` (inclusive) to `windowEnd`

@@ -57,6 +57,7 @@ type Failure =
   | { kind: "configuration" }
   | { kind: "state"; region?: E2BCluster }
   | { kind: "heartbeat"; region: E2BCluster }
+  | { kind: "missing_minute"; region: E2BCluster }
   | { kind: "loss"; region: E2BCluster }
   | { kind: "review" };
 
@@ -72,6 +73,8 @@ function describe(failure: Failure) {
         : "alert state could not be recorded";
     case "heartbeat":
       return `${failure.region} collector heartbeat missing`;
+    case "missing_minute":
+      return `${failure.region} collector missed a telemetry minute`;
     case "loss":
       return `${failure.region} collector reported lost telemetry`;
   }
@@ -154,6 +157,7 @@ export async function runEgressBurstAlerts(
     { length: EVALUATED_MINUTES },
     (_, index) => latest - index,
   );
+  const oldest = latest - EVALUATED_MINUTES + 1;
 
   const failures: Failure[] = [];
   const candidates: Candidate[] = [];
@@ -170,18 +174,29 @@ export async function runEgressBurstAlerts(
       failures.push({ kind: "heartbeat", region });
       // The exact settled window, to compare with the collector's journal
       // and the route's receipts; the error text stays fixed for grouping.
-      const first = minutes[minutes.length - 1];
       try {
         logger.warn("Egress collector heartbeat missing", {
           region,
-          firstMinute: first,
+          firstMinute: oldest,
           lastMinute: latest,
-          windowStart: new Date(first * 60_000).toISOString(),
+          windowStart: new Date(oldest * 60_000).toISOString(),
           windowEnd: new Date((latest + 1) * 60_000).toISOString(),
           scheduledAt: new Date(scheduledAt).toISOString(),
         });
       } catch {
         // The recorded heartbeat failure still reports the gap.
+      }
+    } else if (records.at(-1) === null) {
+      // The oldest minute leaves the warning scan after this run. Give newer
+      // minutes their full late-upload window before reporting a gap.
+      failures.push({ kind: "missing_minute", region });
+      try {
+        logger.warn("Egress telemetry minute missing", {
+          region,
+          minute: oldest,
+        });
+      } catch {
+        // The recorded coverage failure still reports the gap.
       }
     }
     records.forEach((record, index) => {
