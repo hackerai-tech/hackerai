@@ -947,6 +947,9 @@ export const SubagentsSidebar = ({
       if (
         event.key !== "Escape" ||
         event.defaultPrevented ||
+        // Escape that dismisses an IME candidate must not close the panel.
+        event.isComposing ||
+        event.keyCode === 229 ||
         hasOpenShortcutOverlay() ||
         document.querySelector('[data-shortcuts-scope="navigation"]')
       )

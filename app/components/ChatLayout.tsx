@@ -124,6 +124,8 @@ function ChatLayoutContent({ children }: { children: React.ReactNode }) {
       // Portaled dialogs manage their own focus and Escape key.
       if (e.defaultPrevented || hasOpenShortcutOverlay()) return;
       if (e.key === "Escape") {
+        // Escape that dismisses an IME candidate must not close the overlay.
+        if (e.isComposing || e.keyCode === 229) return;
         e.preventDefault();
         closeTaskSidebarOverlay();
         return;
