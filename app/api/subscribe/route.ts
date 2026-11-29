@@ -85,6 +85,7 @@ function isReusableCheckoutSession(
     cancelUrl,
     entryMetadata,
     stripePriceId,
+    renewalMessage,
   }: {
     organizationId: string;
     requestedPlan: string;
@@ -94,6 +95,7 @@ function isReusableCheckoutSession(
     cancelUrl: string;
     entryMetadata?: ReturnType<typeof proPlusEntryMetadata>;
     stripePriceId: string;
+    renewalMessage: string;
   },
 ): boolean {
   if (!session.url) return false;
@@ -103,6 +105,8 @@ function isReusableCheckoutSession(
     requestedPlan === PRO_YEARLY_PRICE_LOOKUP_KEY
   )
     return false;
+  // Stripe doesn't let us update the submit text on an open session.
+  if (session.custom_text?.submit?.message !== renewalMessage) return false;
   if (session.success_url !== successUrl || session.cancel_url !== cancelUrl)
     return false;
   if (session.metadata?.workOSOrganizationId !== organizationId) return false;
@@ -246,6 +250,7 @@ async function findReusableCheckoutSession({
   cancelUrl,
   entryMetadata,
   stripePriceId,
+  renewalMessage,
 }: {
   customerId: string;
   organizationId: string;
@@ -256,6 +261,7 @@ async function findReusableCheckoutSession({
   cancelUrl: string;
   entryMetadata?: ReturnType<typeof proPlusEntryMetadata>;
   stripePriceId: string;
+  renewalMessage: string;
 }): Promise<Stripe.Checkout.Session | undefined> {
   let startingAfter: string | undefined;
 
@@ -276,6 +282,7 @@ async function findReusableCheckoutSession({
         cancelUrl,
         entryMetadata,
         stripePriceId,
+        renewalMessage,
       }),
     );
 
@@ -746,6 +753,9 @@ const handleSubscribe = async (req: NextRequest) => {
       }
     }
 
+    const renewalCadence =
+      selectedPrice.recurring?.interval === "year" ? "yearly" : "monthly";
+    const renewalMessage = `Renews ${renewalCadence} until cancelled. Cancel anytime in Settings.`;
     let session = await findReusableCheckoutSession({
       customerId: customer.id,
       organizationId: organization.id,
@@ -756,12 +766,11 @@ const handleSubscribe = async (req: NextRequest) => {
       cancelUrl: cancelUrl.toString(),
       entryMetadata,
       stripePriceId: selectedPrice.id,
+      renewalMessage,
     });
     const reusedCheckoutSession = Boolean(session);
 
     if (!session) {
-      const renewalCadence =
-        selectedPrice.recurring?.interval === "year" ? "yearly" : "monthly";
       session = await stripe.checkout.sessions.create({
         customer: customer.id,
         billing_address_collection: "auto",
@@ -807,7 +816,7 @@ const handleSubscribe = async (req: NextRequest) => {
         },
         custom_text: {
           submit: {
-            message: `Renews ${renewalCadence} until cancelled. Cancel anytime in Settings.`,
+            message: renewalMessage,
           },
         },
         integration_identifier: "hackerai_pricing_kqtmxvra",

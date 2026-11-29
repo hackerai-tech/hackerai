@@ -531,6 +531,68 @@ describe("POST /api/subscribe", () => {
     },
   );
 
+  it.each([
+    {
+      plan: "ultra-yearly-plan",
+      savedCadence: "monthly",
+      expectedPath: "checkout",
+    },
+    {
+      plan: "ultra-yearly-plan",
+      savedCadence: "yearly",
+      expectedPath: "existing-checkout",
+    },
+    {
+      plan: "ultra-monthly-plan",
+      savedCadence: "monthly",
+      expectedPath: "existing-checkout",
+    },
+  ])(
+    "returns $expectedPath for $plan with saved $savedCadence renewal terms",
+    async ({ plan, savedCadence, expectedPath }) => {
+      mockListOrganizationMemberships.mockResolvedValue({
+        data: [{ organizationId: "org_team", role: { slug: "admin" } }],
+      } as never);
+      mockGetOrganization.mockResolvedValue({
+        id: "org_team",
+        stripeCustomerId: "cus_existing_org",
+      } as never);
+      mockRetrieveCustomer.mockResolvedValue({
+        id: "cus_existing_org",
+        metadata: { workOSOrganizationId: "org_team" },
+      } as never);
+      mockListCheckoutSessions.mockResolvedValue({
+        data: [
+          {
+            id: "cs_existing",
+            url: "https://stripe.example/existing-checkout",
+            success_url: "https://hackerai.example/?refresh=entitlements",
+            cancel_url: "https://hackerai.example/",
+            metadata: {
+              workOSOrganizationId: "org_team",
+              requestedPlan: plan,
+              resolvedPriceLookupKey: plan,
+            },
+            custom_text: {
+              submit: {
+                message: `Renews ${savedCadence} until cancelled. Cancel anytime in Settings.`,
+              },
+            },
+          },
+        ],
+        has_more: false,
+      } as never);
+
+      const { POST } = await import("../route");
+      const response = await POST(makeRequest({ plan }));
+
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toMatchObject({
+        url: `https://stripe.example/${expectedPath}`,
+      });
+    },
+  );
+
   it("returns Preview checkout to its branch and rejects a matching session from another branch", async () => {
     const originalEnv = {
       VERCEL: process.env.VERCEL,
