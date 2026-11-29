@@ -147,10 +147,8 @@ import { findActiveTimelineAnchorMessageId } from "./message-timeline-rows";
 import { useCommittedRef, useLatestRef } from "../hooks/useLatestRef";
 import { useDataStreamDispatch } from "./DataStreamProvider";
 import { useBatchedDataStreamAppend } from "@/app/hooks/useBatchedDataStreamAppend";
-import {
-  markSidebarTaskVisited,
-  removeDraft,
-} from "@/lib/utils/client-storage";
+import { removeDraft } from "@/lib/utils/client-storage";
+import { useMarkSidebarTaskVisited } from "@/app/hooks/useMarkSidebarTaskVisited";
 import { parseRateLimitWarning } from "@/lib/utils/parse-rate-limit-warning";
 import { formatTaskUiCopy } from "@/app/utils/task-ui-copy";
 import { finalizeNewChatRoute, getRouteChatIdFromPathname } from "./chat-route";
@@ -923,13 +921,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   const loadedChatDocumentId = chatDataForCurrentChat?._id;
   const lastRunFinishedAt = chatDataForCurrentChat?.last_run_finished_at;
 
-  useEffect(() => {
-    if (!loadedChatDocumentId) return;
-    markSidebarTaskVisited(
-      chatId,
-      Math.max(Date.now(), lastRunFinishedAt ?? 0),
-    );
-  }, [chatId, lastRunFinishedAt, loadedChatDocumentId]);
+  useMarkSidebarTaskVisited({
+    taskId: chatId,
+    enabled: Boolean(loadedChatDocumentId),
+    lastRunFinishedAt,
+  });
 
   const paginatedMessageResults =
     paginatedMessages.results &&
