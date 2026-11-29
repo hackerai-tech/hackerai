@@ -183,9 +183,9 @@ function SubscriptionOffer({
           ) : (
             <Button
               disabled={!price || upgradeLoading}
-              onClick={() => {
+              onClick={async () => {
                 if (!price) return;
-                void handleUpgrade(
+                const result = await handleUpgrade(
                   price.priceLookupKey,
                   undefined,
                   undefined,
@@ -196,6 +196,10 @@ function SubscriptionOffer({
                     reason: "subscription_required",
                   },
                 );
+                if (result === "pricing_offer_changed") {
+                  setPrice(undefined);
+                  setAttempt((value) => value + 1);
+                }
               }}
             >
               {upgradeLoading

@@ -45,7 +45,7 @@ export function useProPlusEntry(enabled: boolean) {
           !error &&
           (data === undefined || (data === null && isValidating)))),
     failed: Boolean(key && error && !data),
-    retry: () => void mutate(),
+    retry: () => void mutate(undefined, { revalidate: true }),
   };
 }
 

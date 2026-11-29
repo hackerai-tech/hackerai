@@ -3,7 +3,7 @@
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { NextRequest } from "next/server";
 
-const mockReadAssignment = jest.fn<() => Promise<string | null>>();
+const mockReadAssignment = jest.fn<() => Promise<unknown>>();
 const mockWriteAssignment = jest.fn<() => Promise<"OK" | null>>();
 const mockFlag = jest.fn<() => Promise<unknown>>();
 const mockListMemberships = jest.fn<() => Promise<unknown>>();
@@ -11,6 +11,7 @@ const mockGetOrganization = jest.fn<() => Promise<unknown>>();
 const mockListCustomers = jest.fn<() => Promise<unknown>>();
 const mockListSubscriptions = jest.fn<() => Promise<unknown>>();
 const mockEvent = jest.fn();
+const mockFlush = jest.fn();
 
 jest.mock("@/lib/rate-limit/redis", () => ({
   createRedisClient: () => ({
@@ -20,13 +21,16 @@ jest.mock("@/lib/rate-limit/redis", () => ({
 }));
 jest.mock("@/app/posthog", () => ({
   __esModule: true,
-  default: () => ({ getFeatureFlagResult: mockFlag }),
+  default: () => ({
+    getFeatureFlagResult: mockFlag,
+    capture: mockEvent,
+    flush: mockFlush,
+  }),
 }));
 jest.mock("next/server", () => ({
   ...jest.requireActual<object>("next/server"),
-  after: jest.fn(),
+  after: (callback: () => void) => callback(),
 }));
-jest.mock("@/lib/posthog/server", () => ({ phLogger: { event: mockEvent } }));
 jest.mock("@/app/api/workos", () => ({
   workos: {
     userManagement: { listOrganizationMemberships: mockListMemberships },
@@ -107,7 +111,10 @@ describe("Pro+ entry assignment", () => {
 
   it("returns the stored winner when the first offer resolves concurrently", async () => {
     mockWriteAssignment.mockResolvedValue(null);
-    mockReadAssignment.mockResolvedValueOnce(null).mockResolvedValue("control");
+    const assignedAt = "2026-01-02T01:23:00Z";
+    mockReadAssignment
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue({ variant: "control", assignedAt });
 
     await expect(
       resolveProPlusEntryVariant(request, session, account),
@@ -123,10 +130,15 @@ describe("Pro+ entry assignment", () => {
         sendFeatureFlagEvents: false,
       },
     );
+    expect(mockEvent).toHaveBeenCalledTimes(2);
+    expect(mockEvent.mock.calls[0]).toEqual(mockEvent.mock.calls[1]);
     expect(mockEvent).toHaveBeenCalledWith(
-      "hac248_pro_plus_entry_assigned",
       expect.objectContaining({
-        pricing_experiment_variant: "control",
+        event: "hac248_pro_plus_entry_assigned",
+        timestamp: new Date(assignedAt),
+        properties: expect.objectContaining({
+          pricing_experiment_variant: "control",
+        }),
       }),
     );
   });

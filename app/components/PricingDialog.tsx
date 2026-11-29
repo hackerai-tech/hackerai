@@ -348,12 +348,19 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
     // If user is free, upgrade directly using checkout
     if (subscription === "free") {
       try {
-        await handleUpgrade(plan, undefined, undefined, subscription, {
-          source: context?.source ?? "plan_card",
-          surface: "pricing_dialog",
-          reason: context?.reason,
-          limit_type: context?.limitType,
-        });
+        const result = await handleUpgrade(
+          plan,
+          undefined,
+          undefined,
+          subscription,
+          {
+            source: context?.source ?? "plan_card",
+            surface: "pricing_dialog",
+            reason: context?.reason,
+            limit_type: context?.limitType,
+          },
+        );
+        if (result === "pricing_offer_changed") entryOffer.retry();
         // Don't close dialog on success - let the redirect happen
       } catch (error) {
         console.error("Upgrade failed:", error);

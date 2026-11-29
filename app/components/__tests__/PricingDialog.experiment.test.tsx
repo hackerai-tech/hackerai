@@ -13,6 +13,7 @@ import {
 const mockHandleUpgrade = jest.fn();
 const mockFetch = jest.fn();
 const mockClearBillingReview = jest.fn();
+const mockRefreshOffer = jest.fn();
 let mockBillingReviewRequired = false;
 let mockAuthLoading = false;
 let mockSubscription = "free";
@@ -52,6 +53,7 @@ jest.mock("@/app/hooks/useProPlusEntry", () => ({
     variant: enabled && !mockAuthLoading ? mockEntryVariant : undefined,
     pending: enabled && mockAuthLoading,
     failed: false,
+    retry: mockRefreshOffer,
   }),
   useProPlusEntryExposure: jest.fn(),
 }));
@@ -316,6 +318,14 @@ describe("PricingDialog prices and billing status", () => {
       "free",
       expect.objectContaining({ surface: "pricing_dialog" }),
     );
+  });
+
+  it("refreshes the catalog after checkout rejects a stale Pro offer", async () => {
+    mockHandleUpgrade.mockResolvedValueOnce("pricing_offer_changed" as never);
+    render(<PricingDialog isOpen onClose={jest.fn()} />);
+    await userEvent.click(screen.getByRole("button", { name: "Get Pro" }));
+    expect(mockRefreshOffer).toHaveBeenCalledTimes(1);
+    expect(mockHandleUpgrade).toHaveBeenCalledTimes(1);
   });
 
   it("hides a fast billing check while keeping checkout blocked until it completes", () => {

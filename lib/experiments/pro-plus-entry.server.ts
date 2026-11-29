@@ -3,7 +3,6 @@ import { v5 as uuidv5 } from "uuid";
 import { stripe } from "@/app/api/stripe";
 import { workos } from "@/app/api/workos";
 import PostHogClient from "@/app/posthog";
-import { phLogger } from "@/lib/posthog/server";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import {
   ANALYTICS_CONSENT_COOKIE_NAME,
@@ -15,9 +14,28 @@ import {
   PRO_PLUS_ENTRY_FLAG,
   isProPlusEntryVariant,
   proPlusEntryProperties,
+  type ProPlusEntryVariant,
 } from "./pro-plus-entry";
 
 type Account = { email: string; createdAt: string };
+type Assignment = { variant: ProPlusEntryVariant; assignedAt?: string };
+
+function readAssignment(value: unknown): Assignment {
+  // Preview initially persisted just the variant. Keep its offer stable.
+  if (isProPlusEntryVariant(value)) return { variant: value };
+  if (
+    value &&
+    typeof value === "object" &&
+    "variant" in value &&
+    "assignedAt" in value &&
+    isProPlusEntryVariant(value.variant) &&
+    typeof value.assignedAt === "string" &&
+    Number.isFinite(Date.parse(value.assignedAt))
+  ) {
+    return { variant: value.variant, assignedAt: value.assignedAt };
+  }
+  throw new Error("Invalid pricing assignment");
+}
 
 async function hasBillingHistory(userId: string, email: string) {
   const [memberships, customers] = await Promise.all([
@@ -76,9 +94,10 @@ export async function resolveProPlusEntryVariant(
     failClosed: process.env.NODE_ENV === "production",
   });
   const assignmentKey = `pricing:${PRO_PLUS_ENTRY_FLAG}:${userId}`;
-  let variant: unknown = await redis.get(assignmentKey);
-  if (variant === null && analyticsAllowed) {
-    const result = await PostHogClient()?.getFeatureFlagResult(
+  let stored: unknown = await redis.get(assignmentKey);
+  const posthog = analyticsAllowed ? PostHogClient() : null;
+  if (stored === null && posthog) {
+    const result = await posthog.getFeatureFlagResult(
       PRO_PLUS_ENTRY_FLAG,
       userId,
       { sendFeatureFlagEvents: false },
@@ -92,23 +111,34 @@ export async function resolveProPlusEntryVariant(
     if (!Number.isFinite(createdAt) || createdAt < start || !user.email) return;
     if (await hasBillingHistory(userId, user.email)) return;
 
-    const stored = await redis.set(assignmentKey, result.variant, { nx: true });
-    variant = stored ? result.variant : await redis.get(assignmentKey);
-    if (variant === null) throw new Error("Missing pricing assignment");
-  }
-  if (variant === null) return;
-  if (!isProPlusEntryVariant(variant))
-    throw new Error("Invalid pricing assignment");
-
-  if (analyticsAllowed) {
-    phLogger.event(PRO_PLUS_ENTRY_ASSIGNED_EVENT, {
-      userId,
-      eventUuid: uuidv5(assignmentKey, uuidv5.URL),
-      ...proPlusEntryProperties(variant),
-      $geoip_disable: true,
-      $process_person_profile: false,
+    const assignment = {
+      variant: result.variant,
+      assignedAt: new Date().toISOString(),
+    };
+    const wasAssigned = await redis.set(assignmentKey, assignment, {
+      nx: true,
     });
-    after(() => phLogger.flush());
+    stored = wasAssigned ? assignment : await redis.get(assignmentKey);
+    if (stored === null) throw new Error("Missing pricing assignment");
+  }
+  if (stored === null) return;
+  const { variant, assignedAt } = readAssignment(stored);
+
+  if (posthog && assignedAt) {
+    after(async () => {
+      posthog.capture({
+        distinctId: userId,
+        event: PRO_PLUS_ENTRY_ASSIGNED_EVENT,
+        uuid: uuidv5(assignmentKey, uuidv5.URL),
+        timestamp: new Date(assignedAt),
+        properties: {
+          ...proPlusEntryProperties(variant),
+          $geoip_disable: true,
+          $process_person_profile: false,
+        },
+      });
+      await posthog.flush();
+    });
   }
   return variant;
 }

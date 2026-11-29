@@ -174,6 +174,12 @@ export const useUpgrade = () => {
 
         if (!res.ok) {
           diagnostics.failed("http_error", res.status);
+          if (data?.code === "pricing_offer_changed") {
+            toast.info("Your plan options changed", {
+              description: "Select a plan from the updated options.",
+            });
+            return "pricing_offer_changed" as const;
+          }
           if (data?.code === "recent_renewal_payment_needs_review") {
             setBillingReviewScope(billingScope);
             toast.error("Your previous subscription payment needs review", {
