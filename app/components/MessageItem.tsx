@@ -60,7 +60,11 @@ const getUserMessagePreview = (text: string) => {
     return lines.slice(0, USER_MESSAGE_PREVIEW_LINE_LIMIT).join("\n");
   }
 
-  return text.slice(0, USER_MESSAGE_PREVIEW_CHAR_LIMIT).trimEnd();
+  // Drop a trailing high surrogate so the cut never leaves half an emoji.
+  return text
+    .slice(0, USER_MESSAGE_PREVIEW_CHAR_LIMIT)
+    .replace(/[\uD800-\uDBFF]$/, "")
+    .trimEnd();
 };
 
 interface MessageItemProps {
