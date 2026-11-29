@@ -32,7 +32,7 @@ const SETTLE_MINUTES = 2;
 /** Re-read recent minutes so a briefly late upload is still evaluated. */
 const EVALUATED_MINUTES = 5;
 const WARNING_TTL_S = 60 * 60;
-/** New warnings per run; later runs handle the rest. */
+/** New warnings per run; later runs handle any still within the window. */
 const MAX_WARNINGS = 20;
 const WARNING_TITLE = "High connection volume";
 /** New abuse reviews per run; the rest are dispatched by the next runs. */
@@ -59,6 +59,7 @@ type Failure =
   | { kind: "heartbeat"; region: E2BCluster }
   | { kind: "missing_minute"; region: E2BCluster }
   | { kind: "loss"; region: E2BCluster }
+  | { kind: "warning_capacity" }
   | { kind: "review" };
 
 function describe(failure: Failure) {
@@ -77,6 +78,8 @@ function describe(failure: Failure) {
       return `${failure.region} collector missed a telemetry minute`;
     case "loss":
       return `${failure.region} collector reported lost telemetry`;
+    case "warning_capacity":
+      return "volume warnings expired before logging";
   }
 }
 
@@ -233,7 +236,7 @@ export async function runEgressBurstAlerts(
   }
 
   candidates.sort((a, b) => b.connections - a.connections);
-  await warnForNewCandidates(redis, candidates, threshold, failures);
+  await warnForNewCandidates(redis, candidates, threshold, oldest, failures);
   if (review) {
     // Retained telemetry recovers work that could not be written to the queue.
     const replayMinutes = Array.from(
@@ -283,6 +286,7 @@ async function warnForNewCandidates(
   redis: NonNullable<ReturnType<typeof createRedisClient>>,
   candidates: Candidate[],
   threshold: number,
+  oldest: number,
   failures: Failure[],
 ) {
   if (!candidates.length) return;
@@ -294,7 +298,11 @@ async function warnForNewCandidates(
     return;
   }
   const pending = candidates.filter((_, index) => marks[index] === null);
-  for (const candidate of pending.slice(0, MAX_WARNINGS)) {
+  // The oldest minute has no later chance to warn. Preserve volume ordering
+  // within each group while giving those warnings the first slots.
+  const expiring = pending.filter(({ minute }) => minute === oldest);
+  const later = pending.filter(({ minute }) => minute !== oldest);
+  for (const candidate of [...expiring, ...later].slice(0, MAX_WARNINGS)) {
     const { region, minute, owner, connections } = candidate;
     try {
       if (owner === "overflow")
@@ -329,9 +337,21 @@ async function warnForNewCandidates(
       failures.push({ kind: "state" });
     }
   }
-  if (pending.length > MAX_WARNINGS)
+  const expired = Math.max(0, expiring.length - MAX_WARNINGS);
+  if (expired) {
+    failures.push({ kind: "warning_capacity" });
+    try {
+      logger.warn(`${WARNING_TITLE} warnings expired before logging`, {
+        minute: oldest,
+        expired,
+      });
+    } catch {
+      // The recorded coverage failure still reports the gap.
+    }
+  }
+  if (pending.length - expired > MAX_WARNINGS)
     logger.warn(`${WARNING_TITLE} warnings deferred to the next run`, {
-      pending: pending.length,
+      pending: pending.length - expired,
       warned: MAX_WARNINGS,
     });
 }

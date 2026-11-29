@@ -327,12 +327,15 @@ A run fails and reaches the environment's existing Trigger error alerts when:
 - a collector reported an incomplete minute, dropped events or dropped batches
 - telemetry or the registry cannot be read, or a warning cannot be written or
   recorded
+- more warnings reach their final scan than the run can log
 - an abuse review cannot be queued or dispatched, or expires before dispatch
 
 Warnings are deduplicated per region, minute and owner. Each run logs up to
-20 new warnings, largest first. Later runs can log the rest while their minute
-is still in the evaluation window. A failed log or write of the deduplication
-mark can be retried in the next run. An uncertain write can repeat the warning.
+20 new warnings. It gives the oldest minute priority on its final scan, then
+uses the remaining slots for the largest warnings. Later runs can log deferred
+warnings while their minute is still in the evaluation window. A failed log
+or write of the deduplication mark can be retried in the next run. An uncertain
+write can repeat the warning.
 
 Incomplete minutes include the first partial minute after initial installation.
 Wait for it to leave the evaluation window before expecting a clean run.

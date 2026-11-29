@@ -291,6 +291,55 @@ it("logs the 20 largest candidates first and the rest next run", async () => {
   );
 });
 
+it("logs an expiring warning ahead of stronger warnings that can wait", async () => {
+  store.delete(telemetryMinuteKey("us", OLDEST));
+  await upload("us", OLDEST, [count(first, 5)]);
+  await upload(
+    "us",
+    MINUTE,
+    Array.from({ length: 20 }, (_, index) => ({
+      ...count(first, 6),
+      owner: index.toString(16).padStart(32, "0"),
+    })),
+  );
+
+  await ok(runEgressBurstAlerts(at()));
+  expect(volumeWarnings()).toHaveLength(20);
+  expect(volumeWarnings()[0][1]).toMatchObject({
+    minute: OLDEST,
+    connections: 5,
+  });
+
+  await ok(runEgressBurstAlerts(at(MINUTE + 1)));
+  expect(volumeWarnings()).toHaveLength(21);
+  expect(volumeWarnings()[20][1]).toMatchObject({
+    minute: MINUTE,
+    connections: 6,
+  });
+});
+
+it("reports incomplete coverage if an expiring warning exceeds the logging limit", async () => {
+  store.delete(telemetryMinuteKey("us", OLDEST));
+  await upload(
+    "us",
+    OLDEST,
+    Array.from({ length: 21 }, (_, index) => ({
+      ...count(first, 6),
+      owner: index.toString(16).padStart(32, "0"),
+    })),
+  );
+
+  const error = await failure(runEgressBurstAlerts(at()));
+  expect(error.failures).toEqual([{ kind: "warning_capacity" }]);
+  expect(volumeWarnings()).toHaveLength(20);
+  expect(logger.warn).toHaveBeenCalledWith(
+    "High connection volume warnings expired before logging",
+    { minute: OLDEST, expired: 1 },
+  );
+  await ok(runEgressBurstAlerts(at(MINUTE + 1)));
+  expect(volumeWarnings()).toHaveLength(20);
+});
+
 it("does not mark a failed warning, and retries next run", async () => {
   await upload("us", MINUTE, [count(first, 5)]);
   jest.mocked(logger.warn).mockImplementationOnce(() => {
