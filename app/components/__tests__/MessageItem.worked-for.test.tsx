@@ -947,6 +947,17 @@ describe("MessageItem user message collapse", () => {
     expect(screen.getByText(/hidden-tail/)).toBeInTheDocument();
   });
 
+  it("does not end a character-limited preview with half of an emoji", () => {
+    const keptText = "a".repeat(1_199);
+
+    renderMessageItem({
+      mode: "ask",
+      message: createUserMessage(`${keptText}😀${"b".repeat(50)}`),
+    });
+
+    expect(screen.getByText(keptText).textContent).toBe(keptText);
+  });
+
   it("shows the full user message and allows collapsing it again", () => {
     const longMessage = Array.from(
       { length: 24 },

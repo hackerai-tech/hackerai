@@ -298,6 +298,37 @@ describe("ReasoningHandler", () => {
     expect(screen.getByText("Reviewing output")).toBeVisible();
   });
 
+  it("does not start the bounded tail with half of an emoji", async () => {
+    const tailText = "y".repeat(5_999);
+    const message = {
+      id: "assistant-long-emoji-boundary",
+      role: "assistant",
+      parts: [
+        {
+          type: "reasoning",
+          state: "streaming",
+          text: `${"x".repeat(7_000)}😀${tailText}`,
+        },
+      ],
+    } as unknown as UIMessage;
+
+    render(
+      <ReasoningHandler
+        message={message}
+        partIndex={0}
+        status="streaming"
+        isLastMessage
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("long-reasoning-preview")).toBeVisible();
+    });
+    expect(screen.getByTestId("long-reasoning-preview-body").textContent).toBe(
+      tailText,
+    );
+  });
+
   it("bounds long reasoning while it is streaming", async () => {
     const message = {
       id: "assistant-long-stream",
