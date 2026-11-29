@@ -309,7 +309,7 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
       return;
     }
 
-    if (capturedPricingCtaImpressionRef.current) {
+    if (!showOffers || capturedPricingCtaImpressionRef.current) {
       return;
     }
     capturedPricingCtaImpressionRef.current = true;
@@ -326,6 +326,7 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
     context?.reason,
     context?.source,
     isOpen,
+    showOffers,
     subscription,
   ]);
 

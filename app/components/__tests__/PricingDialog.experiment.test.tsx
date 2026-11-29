@@ -14,10 +14,12 @@ const mockHandleUpgrade = jest.fn();
 const mockFetch = jest.fn();
 const mockClearBillingReview = jest.fn();
 const mockRefreshOffer = jest.fn();
+const mockPricingImpression = jest.fn();
 let mockBillingReviewRequired = false;
 let mockAuthLoading = false;
 let mockSubscription = "free";
 let mockEntryVariant: "control" | "test" | undefined;
+let mockEntryFailed = false;
 let mockBilling = {
   data: { hasActiveSubscription: false, cancelAtPeriodEnd: false } as
     | import("@/lib/billing/api-types").SubscriptionCancellationStatus
@@ -52,7 +54,7 @@ jest.mock("@/app/hooks/useProPlusEntry", () => ({
   useProPlusEntry: (enabled: boolean) => ({
     variant: enabled && !mockAuthLoading ? mockEntryVariant : undefined,
     pending: enabled && mockAuthLoading,
-    failed: false,
+    failed: enabled && mockEntryFailed,
     retry: mockRefreshOffer,
   }),
   useProPlusEntryExposure: jest.fn(),
@@ -62,7 +64,7 @@ jest.mock("@/app/hooks/useTauri", () => ({ navigateToAuth: jest.fn() }));
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: jest.fn(),
   captureQueuedAuthenticatedEvent: jest.fn(),
-  captureUpgradeCtaImpression: jest.fn(),
+  captureUpgradeCtaImpression: mockPricingImpression,
   getPermittedAnalyticsUserId: () => null,
   subscribeAuthenticatedAnalytics: () => () => {},
 }));
@@ -114,6 +116,7 @@ describe("PricingDialog prices and billing status", () => {
     mockAuthLoading = false;
     mockSubscription = "free";
     mockEntryVariant = undefined;
+    mockEntryFailed = false;
     mockBilling = {
       data: { hasActiveSubscription: false, cancelAtPeriodEnd: false },
       isLoading: false,
@@ -318,6 +321,25 @@ describe("PricingDialog prices and billing status", () => {
       "free",
       expect.objectContaining({ surface: "pricing_dialog" }),
     );
+  });
+
+  it("records the pricing impression once the plan buttons appear", () => {
+    mockAuthLoading = true;
+    const { rerender } = render(<PricingDialog isOpen onClose={jest.fn()} />);
+    expect(screen.getByText("Loading plans…")).toBeVisible();
+    expect(mockPricingImpression).not.toHaveBeenCalled();
+
+    mockAuthLoading = false;
+    mockEntryFailed = true;
+    rerender(<PricingDialog isOpen onClose={jest.fn()} />);
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+    expect(mockPricingImpression).not.toHaveBeenCalled();
+
+    mockEntryFailed = false;
+    mockEntryVariant = "test";
+    rerender(<PricingDialog isOpen onClose={jest.fn()} />);
+    expect(screen.getByRole("button", { name: "Get Pro+" })).toBeVisible();
+    expect(mockPricingImpression).toHaveBeenCalledTimes(1);
   });
 
   it("refreshes the catalog after checkout rejects a stale Pro offer", async () => {
