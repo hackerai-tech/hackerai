@@ -24,7 +24,10 @@ const LONG_REASONING_THRESHOLD = 12_000;
 const LONG_REASONING_TAIL_LENGTH = 6_000;
 
 const getReasoningTail = (content: string): string => {
-  const tail = content.slice(-LONG_REASONING_TAIL_LENGTH);
+  // Drop a leading low surrogate so the cut never leaves half an emoji.
+  const tail = content
+    .slice(-LONG_REASONING_TAIL_LENGTH)
+    .replace(/^[\uDC00-\uDFFF]/, "");
   const firstNewline = tail.indexOf("\n");
 
   return firstNewline >= 0 ? tail.slice(firstNewline + 1) : tail;
