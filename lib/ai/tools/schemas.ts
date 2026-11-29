@@ -989,12 +989,28 @@ export const getNoteTool = tool({
 
 export type GetNoteToolInput = z.infer<typeof getNoteToolInputSchema>;
 
+const findingNonEmptyText = (label: string) =>
+  z.string().trim().min(1, `${label} is required`);
+
 const findingRequiredText = (label: string, max: number) =>
-  z
-    .string()
-    .trim()
-    .min(1, `${label} is required`)
-    .max(max, `${label} must be ${max.toLocaleString()} characters or fewer`);
+  findingNonEmptyText(label).max(
+    max,
+    `${label} must be ${max.toLocaleString()} characters or fewer`,
+  );
+
+// Bedrock rejects maxLength values above 10,000 in tool schemas.
+const findingRequiredLongText = (label: string, max: number) =>
+  findingNonEmptyText(label).superRefine((value, ctx) => {
+    if (value.length > max) {
+      ctx.addIssue({
+        code: "too_big",
+        origin: "string",
+        maximum: max,
+        inclusive: true,
+        message: `${label} must be ${max.toLocaleString()} characters or fewer`,
+      });
+    }
+  });
 
 const findingOptionalText = (label: string, max: number) =>
   z
@@ -1123,16 +1139,21 @@ const findingReportToolFieldsSchema = z
       "Demonstrated impact and its exact security boundary. Label potential consequences and untested access as such; root inside a container does not establish underlying host compromise.",
     ),
     target: findingRequiredText("Target", 1_000),
-    technical_analysis: findingProseText("Technical analysis", 12_000).describe(
-      "Markdown analysis with actual line breaks. Put literal code and escaped strings in code spans or fenced blocks.",
-    ),
+    technical_analysis: findingRequiredLongText("Technical analysis", 12_000)
+      .refine(
+        (value) => !hasEscapedProseFormatting(value),
+        FINDING_PROSE_FORMAT_MESSAGE,
+      )
+      .describe(
+        "Markdown analysis up to 12,000 characters. Use actual line breaks and put literal code and escaped strings in code spans or fenced blocks.",
+      ),
     poc_description: findingProseText("PoC description", 8_000).describe(
       "Numbered Markdown reproduction steps separated by actual line breaks. Keep literal payload characters inside code spans.",
     ),
     poc_script_code: findingRequiredCodeText("PoC script/code", 32_000),
     remediation_steps: findingProseText("Remediation steps", 8_000),
-    evidence: findingRequiredText("Evidence", 16_000).describe(
-      "Literal plain-text observations and captures, displayed without Markdown interpretation. Preserve exact payloads and escapes. For HTTP, include the actual method, URL, relevant request headers/body, response status/headers/body, and capture time. Redact secrets consistently and label redactions and omitted data.",
+    evidence: findingRequiredLongText("Evidence", 16_000).describe(
+      "Literal plain-text observations and captures up to 16,000 characters, displayed without Markdown interpretation. Preserve exact payloads and escapes. For HTTP, include the actual method, URL, relevant request headers/body, response status/headers/body, and capture time. Redact secrets consistently and label redactions and omitted data.",
     ),
     evidence_refs: z.array(z.string().trim().min(1).max(500)).max(8).optional(),
     assumptions: findingProseText("Assumptions", 4_000),
