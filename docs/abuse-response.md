@@ -385,8 +385,11 @@ provide a verified peak.
   classified run meets the `no_case` standard. Otherwise the case records the
   run that decided it: a run meeting the authorization-request standard,
   preferring one linked to the workspace, or else the first run left in
-  manual review. Intent confirmation and automatic enforcement run only for a
-  linked run. A concerning unlinked run stays an operator case.
+  manual review. A classifier failure leaves only its own run in manual
+  review. Intent confirmation, the authorization-request draft and automatic
+  enforcement apply only to a linked run. A concerning unlinked run is stored
+  as a `multiple_runs` case with its classification and cited locators and no
+  draft.
 - **Evidence provenance.** Each assistant row records who saved its current
   parts (`terminal_evidence_state`). The Agent worker attests its own run's
   saves: `complete`, or `incomplete` when storage compaction dropped or
@@ -430,9 +433,14 @@ provide a verified peak.
   the account tag, exactly one chat tag and consistent timing; the worker
   checks the bounds again. More than 50 rows (`root_row_limit`), a malformed
   row, or a failed query keeps the case in manual review. A parent link must
-  agree with Trigger: a link recorded during the burst whose run is not listed,
-  or a listed run under another chat, is `linked_run_unlisted`. A run linked
-  only before the burst that Trigger does not list did not execute during it.
+  agree with Trigger. A link recorded from one minute before the burst start,
+  which allows for clock skew, whose run is not listed, or a listed run under
+  another chat, is `linked_run_unlisted`. An earlier link whose run is not
+  listed is set aside only after one exact-ID lookup of its own row shows the
+  run never executed, began after the burst, or completed before it. A missing,
+  duplicate or mismatched row, or a failed lookup, is also
+  `linked_run_unlisted`. A listed run whose stored timing places it outside
+  the burst is not read further.
   A root run still active in another chat when evidence is read defers the
   review until the last attempt, which records `multiple_runs`.
 - **Acquisition links.** Each workspace keeps at most 48 link records across

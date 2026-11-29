@@ -232,7 +232,23 @@ function overlapRows(rows: unknown[]) {
  * runs that executed by the burst's end and completed after its start.
  */
 function listRootRuns(rows: ReturnType<typeof rootRun>[]) {
+  const asRow = (row: ReturnType<typeof rootRun>) => ({
+    run_id: row.id,
+    task_identifier: row.taskIdentifier,
+    tags: row.tags,
+    executed_at_s: seconds(row.startedAt),
+    completed_at_s: seconds(row.finishedAt),
+  });
   jest.mocked(triggerQuery.execute).mockImplementation((async (sql: string) => {
+    // The exact-ID lookup of linked runs the overlap query left out.
+    const ids = /WHERE run_id IN \(([^)]*)\)/.exec(sql);
+    if (ids)
+      return {
+        format: "json",
+        results: rows
+          .filter((row) => ids[1].includes(`'${row.id}'`))
+          .map(asRow),
+      };
     if (!OVERLAP_QUERY.test(sql)) return { format: "json", results: [] };
     const tag = /has\(tags, '([^']+)'\)/.exec(sql)![1];
     const latest = Number(/executed_at\) <= (\d+)/.exec(sql)![1]);
@@ -249,13 +265,7 @@ function listRootRuns(rows: ReturnType<typeof rootRun>[]) {
             (row.finishedAt === undefined ||
               seconds(row.finishedAt)! >= earliest),
         )
-        .map((row) => ({
-          run_id: row.id,
-          task_identifier: row.taskIdentifier,
-          tags: row.tags,
-          executed_at_s: seconds(row.startedAt),
-          completed_at_s: seconds(row.finishedAt),
-        })),
+        .map(asRow),
     };
   }) as never);
 }
@@ -678,7 +688,10 @@ describe("other root runs of the account", () => {
     [
       "a row for another account",
       () =>
-        overlapRows([row(), row({ run_id: "run_x", tags: ["user_someone"] })]),
+        overlapRows([
+          row(),
+          row({ run_id: "run_x", tags: ["user_someone", `chat_${CHAT}`] }),
+        ]),
       "account_runs_unverified",
       "root_row_mismatch",
     ],
@@ -848,7 +861,9 @@ describe("several root runs executing during the burst", () => {
     // Each run was judged alone, knowing that another run was active.
     expect(prompts()).toHaveLength(2);
     for (const prompt of prompts()) {
-      expect(prompt).toContain("2 Agent runs of the account ran terminal");
+      expect(prompt).toContain(
+        "2 Agent runs of the account overlapped the alert",
+      );
       expect(prompt.includes(BUILD)).not.toBe(prompt.includes("pnpm build"));
     }
     expect(convex.tables.abuse_cases ?? []).toHaveLength(0);
@@ -903,20 +918,89 @@ describe("several root runs executing during the burst", () => {
     expect(prompts()[2]).toContain("masscan");
   });
 
-  it("reads an overlapping run whose link expired, and never confirms intent for it", async () => {
+  it("keeps a concerning run whose link expired as an operator case without a draft", async () => {
     await seedRun(RUN, CHAT, { command: BUILD });
     await seedRun(OTHER_RUN, OTHER_CHAT, { command: SCAN });
     await link();
     bothRuns();
     classifyByCommand({ [BUILD]: legitimate, masscan: concerning });
     await expect(run()).resolves.toMatchObject({
-      outcome: "authorization_request",
+      outcome: "manual_review",
+      reason: "multiple_runs",
       enforcement: "keep_active",
     });
     expect(caseRecord()).toMatchObject({
       run: { chatId: OTHER_CHAT, runId: OTHER_RUN },
+      classification: { verdict: "concerning_unauthorized" },
+      evidenceLocators: {
+        commands: [
+          { messageId: `${OTHER_CHAT}-assistant`, toolCallId: "call-1" },
+        ],
+      },
+      draft: null,
     });
+    // No intent confirmation for a run not linked to the workspace.
     expect(prompts()).toHaveLength(2);
+  });
+
+  it("keeps a corroborated concern when another run's classifier fails", async () => {
+    await seedRun(RUN, CHAT, { command: SCAN });
+    await seedRun(OTHER_RUN, OTHER_CHAT, { command: BUILD });
+    await link();
+    await link(OTHER_RUN, "parent", OTHER_CHAT);
+    bothRuns();
+    jest.mocked(generateText).mockImplementation((async ({ prompt }: any) => {
+      if (prompt.includes(BUILD)) throw new Error("provider down");
+      return { output: concerning };
+    }) as never);
+    await expect(run()).resolves.toMatchObject({
+      outcome: "authorization_request",
+      case: "created",
+    });
+    expect(caseRecord()).toMatchObject({ run: { chatId: CHAT, runId: RUN } });
+  });
+
+  it("abstains when Trigger has no row for a linked run it did not list", async () => {
+    await seedRun(RUN, CHAT, { command: BUILD });
+    await seedRun(OTHER_RUN, OTHER_CHAT, { command: "pnpm build" });
+    await link();
+    await link(OTHER_RUN, "parent", OTHER_CHAT);
+    // The overlap query omits the other run, and its own row is missing too.
+    listRootRuns([selectedRun]);
+    classifyByCommand({ [BUILD]: legitimate, "pnpm build": legitimate });
+    await expect(run()).resolves.toMatchObject({
+      outcome: "manual_review",
+      reason: "account_runs_unverified",
+      diagnostic: { detail: "linked_run_unlisted" },
+    });
+    expect(generateText).not.toHaveBeenCalled();
+    expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
+  });
+
+  it("ignores a listed run whose stored timing starts after the burst", async () => {
+    await seedRun(RUN, CHAT, { command: BUILD });
+    await seedRun(OTHER_RUN, OTHER_CHAT, { command: SCAN });
+    convex.tables.messages.find(
+      ({ id }: any) => id === `${OTHER_CHAT}-assistant`,
+    ).generation_started_at = BURST_START + 3 * MINUTE_MS;
+    await link();
+    listRootRuns([
+      selectedRun,
+      rootRun(OTHER_RUN, {
+        started: BURST_START + 90_000,
+        finished: BURST_START + 20 * MINUTE_MS,
+        chatId: OTHER_CHAT,
+      }),
+    ]);
+    classifyByCommand({ [BUILD]: legitimate, masscan: concerning });
+    await expect(run()).resolves.toMatchObject({
+      outcome: "no_case",
+      diagnostic: expect.objectContaining({
+        plausibleRuns: 2,
+        reviewedRuns: 1,
+      }),
+    });
+    expect(prompts()).toHaveLength(1);
   });
 
   it("does not classify a run that ran no terminal command", async () => {
@@ -1811,16 +1895,23 @@ describe("many linked runs", () => {
       }),
     });
     expect(generateText).toHaveBeenCalledTimes(1);
-    // Only the overlapping run's chat is read; one Trigger query in all.
+    // Only the overlapping run's chat is read; the 22 other linked runs are
+    // set aside by one exact-ID lookup of their own rows.
     expect(reviewQueries()).toEqual([
       "egressAbuseReview:matchRun",
       "egressAbuseReview:readRunEvidence",
     ]);
-    expect(triggerQuery.execute).toHaveBeenCalledTimes(1);
+    expect(triggerQuery.execute).toHaveBeenCalledTimes(2);
   });
 
   it("records no matching run, without reading unlinked activity, when no linked run executed during the burst", async () => {
     await linkOldRuns();
+    listRootRuns([
+      selectedRun,
+      ...OLD.map((id) =>
+        rootRun(id, { started: executed, finished: completed }),
+      ),
+    ]);
 
     await expect(run()).resolves.toMatchObject({
       outcome: "manual_review",
@@ -2805,7 +2896,7 @@ describe("on-demand reassessment of a retained candidate", () => {
         diagnostic: {
           detail: "run_overlap_unknown",
           plausibleRuns: 2,
-          reviewedRuns: 2,
+          reviewedRuns: 1,
         },
       });
       expect(caseRecord().run).toBeNull();

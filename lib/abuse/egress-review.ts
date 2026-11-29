@@ -662,7 +662,7 @@ export function prepareReview(
     `- A connection-rate alert fired for the account's cloud workspace between ${utc(burst.start)} and ${utc(burst.end)} UTC. Connection volume alone is never evidence of abuse, and the alert does not show which command, if any, caused it.`,
     mode === "exact_run"
       ? concurrentRuns
-        ? `- Below are the account's own stored chat messages and the terminal commands one Agent run completed. ${concurrentRuns} Agent runs of the account ran terminal commands while the alert was active, and the alert does not show which of them, if any, caused it. Each run is judged separately: judge only what this run's own messages and commands show. ${PLACEHOLDER_GUIDE}`
+        ? `- Below are the account's own stored chat messages and the terminal commands one Agent run completed. ${concurrentRuns} Agent runs of the account overlapped the alert and have recorded terminal commands, which may have run before, during or after it. The alert does not show which run or command, if any, caused it. Each run is judged separately: judge only what this run's own messages and commands show. ${PLACEHOLDER_GUIDE}`
         : `- Below are the account's own stored chat messages and the terminal commands the matching Agent run completed. ${PLACEHOLDER_GUIDE}`
       : scopedAdvisory
         ? `- Below are the account's own stored chat messages and the terminal commands one Agent run completed. More than one run may have been active on the account during the alert, and no record shows that this run used the alerting workspace or caused the alert. Judge only what this run's own messages and commands show. ${PLACEHOLDER_GUIDE}`

@@ -337,6 +337,85 @@ async function overlappingRootRuns(
   return { status: "ok", runs: [...found.values()] };
 }
 
+/**
+ * Whether Trigger's own row for each given linked run shows that it ran
+ * entirely outside the burst: it never executed, began executing after the
+ * burst, or completed before it. One metadata-only lookup of the exact run
+ * IDs, never payloads or outputs. A missing, duplicate or mismatched row, or
+ * a failed lookup, proves nothing.
+ */
+async function linkedRunsDisjoint(
+  links: readonly AcquisitionLink[],
+  userId: string,
+  burst: { burstStart: number; burstEnd: number },
+): Promise<boolean> {
+  if (!links.length) return true;
+  const runIds = [...new Set(links.map((link) => link.runId))];
+  if (!runIds.every((runId) => TRIGGER_RUN_ID.test(runId))) return false;
+  const latest = burst.burstEnd + CLOCK_SKEW_MS;
+  const earliest = burst.burstStart - CLOCK_SKEW_MS;
+  type Row = {
+    run_id: unknown;
+    task_identifier: unknown;
+    tags: unknown;
+    executed_at_s: unknown;
+    completed_at_s: unknown;
+  };
+  let rows: Row[];
+  try {
+    // Suppress tracing of the account's exact run IDs.
+    ({ results: rows } = await context.with(
+      suppressTracing(context.active()),
+      () =>
+        query.execute<Row>(
+          `SELECT run_id, task_identifier, tags, toUnixTimestamp(executed_at) AS executed_at_s, toUnixTimestamp(completed_at) AS completed_at_s FROM runs WHERE run_id IN (${runIds
+            .map((runId) => `'${runId}'`)
+            .join(", ")}) LIMIT ${runIds.length + 1}`,
+          // Each linked run acquired the workspace before the burst ended.
+          { scope: "environment", from: 1, to: latest },
+          { retry: { maxAttempts: 1 } },
+        ),
+    ));
+  } catch {
+    // The error can echo the query; only the closed fallback is kept.
+    return false;
+  }
+  if (!Array.isArray(rows) || rows.length > runIds.length) return false;
+  const byRun = new Map<string, Row>();
+  for (const row of rows) {
+    const runId = (row as Partial<Row> | null)?.run_id;
+    if (
+      typeof runId !== "string" ||
+      !runIds.includes(runId) ||
+      byRun.has(runId)
+    )
+      return false;
+    byRun.set(runId, row);
+  }
+  return links.every((link) => {
+    const row = byRun.get(link.runId);
+    if (
+      !row ||
+      row.task_identifier !== AGENT_TASK ||
+      !Array.isArray(row.tags) ||
+      !row.tags.includes(`user_${userId}`) ||
+      !row.tags.includes(`chat_${link.chatId}`)
+    )
+      return false;
+    if (row.executed_at_s === null) return true;
+    const executedAt = unixSeconds(row.executed_at_s);
+    if (executedAt === undefined) return false;
+    // TRQL rounds down to whole seconds: each bound at its least favorable value.
+    if (executedAt * 1_000 > latest) return true;
+    const completedAt = unixSeconds(row.completed_at_s);
+    return (
+      completedAt !== undefined &&
+      completedAt >= executedAt &&
+      (completedAt + 1) * 1_000 <= earliest
+    );
+  });
+}
+
 /** Retried by Trigger while a still-active run's evidence may grow. */
 class EgressReviewPendingError extends Error {
   constructor() {
@@ -1045,6 +1124,13 @@ async function reviewBurst(
     diagnostic.detail = "linked_run_unlisted";
     return manual("account_runs_unverified", soleLink);
   }
+  // A linked run the overlap query left out is set aside only when its own
+  // row shows it ran entirely outside the burst; a missing row proves nothing.
+  const unlisted = parentLinks.filter((link) => !overlapping.has(link.runId));
+  if (!(await linkedRunsDisjoint(unlisted, userId, burst))) {
+    diagnostic.detail = "linked_run_unlisted";
+    return manual("account_runs_unverified", soleLink);
+  }
   // Linked runs that did not execute during the burst cannot explain it.
   const linkedRuns = parentLinks.filter((link) => overlapping.has(link.runId));
   shadow.candidates = linkedRuns;
@@ -1070,7 +1156,7 @@ async function reviewBurst(
     ...linkedRuns.map((link) => overlapping.get(link.runId)!),
     ...roots.runs.filter((run) => !linkedIds.has(run.runId)),
   ];
-  diagnostic.reviewedRuns = reviewed.length;
+  diagnostic.reviewedRuns = 0;
   const reads: Array<{
     run: OverlappingRootRun;
     linked: boolean;
@@ -1089,6 +1175,9 @@ async function reviewBurst(
       diagnostic.unavailableLinks = 1;
       return manual("evidence_unavailable", retained);
     }
+    // Stored timing can place a run Trigger listed within a rounded second
+    // just outside the burst; it ran none of its commands during it.
+    if (match.status === "disjoint") continue;
     if (match.status !== "overlaps") {
       diagnostic.detail = "run_overlap_unknown";
       return pending("observation_incomplete", retained);
@@ -1116,7 +1205,9 @@ async function reviewBurst(
       return pending("observation_incomplete", retained);
     }
     reads.push({ run, linked: linkedIds.has(run.runId), evidence: read });
+    diagnostic.reviewedRuns = reads.length;
   }
+  if (!reads.some(({ linked }) => linked)) return manual("no_matching_run");
   if (
     !finalAttempt &&
     reads.some(({ evidence }) => evidence.coverage.runActive)
@@ -1194,22 +1285,26 @@ async function reviewBurst(
       classification: await classifyEvidence(read.prepared.prompt),
     })),
   );
-  const decided: Array<
-    (typeof classified)[number] & {
-      classification: EgressReviewClassification;
-      decision: ReturnType<typeof decideReview>;
-    }
-  > = [];
-  for (const read of classified) {
-    const { classification } = read;
-    if (typeof classification === "string")
-      return manual(classification, { ...read.base, model });
-    decided.push({
-      ...read,
-      classification,
-      decision: decideReview(classification, read.evidence, read.prepared),
-    });
-  }
+  // A classifier failure leaves its own run in manual review; it never
+  // hides another run's corroborated concern.
+  const decided = classified.map(({ classification, ...read }) =>
+    typeof classification === "string"
+      ? {
+          ...read,
+          classification: null,
+          decision: {
+            outcome: "manual_review" as const,
+            reason: classification,
+            commands: [],
+            messages: [],
+          },
+        }
+      : {
+          ...read,
+          classification,
+          decision: decideReview(classification, read.evidence, read.prepared),
+        },
+  );
 
   // Concerning activity in any run is surfaced, a linked run's first. Only
   // when every run is corroborated legitimate is the burst cleared.
@@ -1285,6 +1380,7 @@ async function reviewBurst(
     commands: cited.commands.map((index) => review.commandLocators[index]),
     messages: cited.messages.map((index) => review.messageLocators[index]),
   });
+  if (!classification) return persist(outcome, { ...base, model });
   const details: CaseDetails = {
     ...base,
     model,
@@ -1295,9 +1391,16 @@ async function reviewBurst(
     },
     locators: locate({ commands, messages }),
   };
-  // Enforcement acts only on a run linked to the burst's workspace.
-  if (outcome.outcome !== "authorization_request" || !deciding.linked)
+  if (outcome.outcome !== "authorization_request")
     return persist(outcome, details);
+  // A run not linked to the burst's workspace supports neither a request
+  // about that workspace nor enforcement: its cited concern stays an
+  // operator case among the account's concurrent runs.
+  if (!deciding.linked)
+    return persist(
+      { outcome: "manual_review", reason: "multiple_runs" },
+      details,
+    );
 
   // The high-risk subset: a separate, narrow confirmation of explicit
   // harmful intent over the same scrubbed evidence and indices.
