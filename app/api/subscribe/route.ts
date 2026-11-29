@@ -760,6 +760,8 @@ const handleSubscribe = async (req: NextRequest) => {
     const reusedCheckoutSession = Boolean(session);
 
     if (!session) {
+      const renewalCadence =
+        selectedPrice.recurring?.interval === "year" ? "yearly" : "monthly";
       session = await stripe.checkout.sessions.create({
         customer: customer.id,
         billing_address_collection: "auto",
@@ -805,8 +807,7 @@ const handleSubscribe = async (req: NextRequest) => {
         },
         custom_text: {
           submit: {
-            message:
-              "Renews monthly until cancelled. Cancel anytime in Settings.",
+            message: `Renews ${renewalCadence} until cancelled. Cancel anytime in Settings.`,
           },
         },
         integration_identifier: "hackerai_pricing_kqtmxvra",

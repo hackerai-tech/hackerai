@@ -153,6 +153,12 @@ describe("POST /api/subscribe", () => {
       lastName: "Lovelace",
       createdAt: "2026-06-30T12:00:00.000Z",
     } as never);
+    const planAmounts: Record<string, number> = {
+      "pro-monthly-plan": 2900,
+      "pro-yearly-plan": 28800,
+      "pro-plus-monthly-plan": 6000,
+      "pro-plus-yearly-plan": 60000,
+    };
     mockListPrices.mockImplementation(
       async ({ lookup_keys }: { lookup_keys: string[] }) =>
         ({
@@ -173,14 +179,7 @@ describe("POST /api/subscribe", () => {
                 interval_count: 1,
                 usage_type: "licensed",
               },
-              unit_amount:
-                lookup_keys[0] === "pro-monthly-plan"
-                  ? 2900
-                  : lookup_keys[0] === "pro-yearly-plan"
-                    ? 28800
-                    : lookup_keys[0] === "pro-plus-monthly-plan"
-                      ? 6000
-                      : 4900,
+              unit_amount: planAmounts[lookup_keys[0]] ?? 4900,
               currency: "usd",
             },
           ],
@@ -229,37 +228,48 @@ describe("POST /api/subscribe", () => {
     },
   );
 
-  it("uses the $60 Pro+ Price and persists experiment attribution", async () => {
-    mockResolveEntryVariant.mockResolvedValue("test" as never);
-    mockListOrganizationMemberships.mockResolvedValueOnce({
-      data: [{ organizationId: "org_active", role: { slug: "admin" } }],
-    } as never);
-    mockGetOrganization.mockResolvedValueOnce({
-      id: "org_active",
-      stripeCustomerId: "cus_active",
-    } as never);
-    mockRetrieveCustomer.mockResolvedValueOnce({
-      id: "cus_active",
-      metadata: { workOSOrganizationId: "org_active" },
-    } as never);
-    const { POST } = await import("../route");
-    const response = await POST(makeRequest({ plan: "pro-plus-monthly-plan" }));
-    expect(response.status).toBe(200);
-    const attribution = {
-      pricingExperimentKey: "hac248_pro_plus_entry_plan",
-      pricingExperimentVariant: "test",
-    };
-    expect(mockListPrices).toHaveBeenCalledWith({
-      lookup_keys: ["pro-plus-monthly-plan"],
-    });
-    expect(mockCreateCheckoutSession).toHaveBeenCalledWith(
-      expect.objectContaining({
-        line_items: [{ price: "price_other", quantity: 1 }],
-        metadata: expect.objectContaining(attribution),
-        subscription_data: { metadata: expect.objectContaining(attribution) },
-      }),
-    );
-  });
+  it.each([
+    ["pro-plus-monthly-plan", "monthly"],
+    ["pro-plus-yearly-plan", "yearly"],
+  ])(
+    "uses the Pro+ Price and renewal terms for %s and persists experiment attribution",
+    async (plan, renewal) => {
+      mockResolveEntryVariant.mockResolvedValue("test" as never);
+      mockListOrganizationMemberships.mockResolvedValueOnce({
+        data: [{ organizationId: "org_active", role: { slug: "admin" } }],
+      } as never);
+      mockGetOrganization.mockResolvedValueOnce({
+        id: "org_active",
+        stripeCustomerId: "cus_active",
+      } as never);
+      mockRetrieveCustomer.mockResolvedValueOnce({
+        id: "cus_active",
+        metadata: { workOSOrganizationId: "org_active" },
+      } as never);
+      const { POST } = await import("../route");
+      const response = await POST(makeRequest({ plan }));
+      expect(response.status).toBe(200);
+      const attribution = {
+        pricingExperimentKey: "hac248_pro_plus_entry_plan",
+        pricingExperimentVariant: "test",
+      };
+      expect(mockListPrices).toHaveBeenCalledWith({
+        lookup_keys: [plan],
+      });
+      expect(mockCreateCheckoutSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          line_items: [{ price: "price_other", quantity: 1 }],
+          metadata: expect.objectContaining(attribution),
+          subscription_data: { metadata: expect.objectContaining(attribution) },
+          custom_text: {
+            submit: {
+              message: `Renews ${renewal} until cancelled. Cancel anytime in Settings.`,
+            },
+          },
+        }),
+      );
+    },
+  );
 
   it("blocks checkout creation while the account has an active dispute hold", async () => {
     mockConvexQuery.mockResolvedValueOnce({
