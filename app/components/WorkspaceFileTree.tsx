@@ -18,6 +18,8 @@ import {
   workspaceImageTypes,
   workspaceTextExtensions,
 } from "@/lib/workspace-preview/format";
+import { DESKTOP_BINARY_SAVE_LIMIT } from "@/lib/utils/file-save-limits";
+import { isTauriEnvironment } from "@/app/hooks/useTauri";
 
 export function canPreviewWorkspaceFile(entry: WorkspaceEntry) {
   return (
@@ -27,6 +29,15 @@ export function canPreviewWorkspaceFile(entry: WorkspaceEntry) {
       workspaceTextExtensions.test(entry.name) ||
       !!workspaceImageTypes[entry.name.split(".").pop()?.toLowerCase() ?? ""])
   );
+}
+
+/** Size note for a file too large to preview. Desktop Save has a lower limit
+ * than browser downloads; its Download action explains it without a transfer. */
+export function workspaceSizeNote(size: number) {
+  if (size > WORKSPACE_DOWNLOAD_LIMIT) return "Exceeds 50 MB download limit";
+  if (size > DESKTOP_BINARY_SAVE_LIMIT && isTauriEnvironment())
+    return "Too large to preview · Exceeds 18 MB Desktop Save limit";
+  return "Too large to preview · Download available";
 }
 
 type TreeProps = {
@@ -213,9 +224,7 @@ function Directory({
                   {entry.kind === "file" &&
                     entry.size > WORKSPACE_PREVIEW_LIMIT && (
                       <p className="basis-full px-2 pb-2 text-xs text-muted-foreground">
-                        {entry.size > WORKSPACE_DOWNLOAD_LIMIT
-                          ? "Exceeds 50 MB download limit"
-                          : "Too large to preview · Download available"}
+                        {workspaceSizeNote(entry.size)}
                       </p>
                     )}
                 </li>

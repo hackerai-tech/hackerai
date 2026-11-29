@@ -2,6 +2,11 @@
 
 import { toast } from "sonner";
 import { hasAuthenticatedBefore } from "@/lib/utils/client-storage";
+import {
+  DESKTOP_BINARY_SAVE_LIMIT,
+  DESKTOP_SAVE_LIMIT_MESSAGE,
+  FileTooLargeError,
+} from "@/lib/utils/file-save-limits";
 
 export const DESKTOP_UPDATE_URL =
   "https://github.com/hackerai-tech/hackerai/releases/latest";
@@ -391,11 +396,14 @@ export async function saveFileToLocal(
 }
 
 /** Binary reports use a separate command so older Desktop versions fail safely
- * instead of saving base64 text under a .pdf extension. */
+ * instead of saving base64 text under a .pdf extension. Content over the native
+ * limit rejects with FileTooLargeError before any dialog opens. */
 export async function saveBinaryFileToLocal(
   filename: string,
   content: Uint8Array,
 ): Promise<string | null> {
+  if (content.length > DESKTOP_BINARY_SAVE_LIMIT)
+    throw new FileTooLargeError(DESKTOP_SAVE_LIMIT_MESSAGE);
   const { invoke } = await import("@tauri-apps/api/core");
   let binary = "";
   for (let offset = 0; offset < content.length; offset += 8192)

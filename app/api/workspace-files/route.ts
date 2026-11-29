@@ -292,6 +292,27 @@ function describeFailure(
   };
 }
 
+function relayDisconnectedResponse(error: unknown) {
+  try {
+    if (!isLocalCommandRelayUnsubscribedError(error)) return undefined;
+    const sandboxId = workspaceRequest.shape.sandboxId.safeParse(
+      error.connectionId,
+    );
+    return json(
+      {
+        error: "environment_disconnected",
+        ...(sandboxId.success && sandboxId.data
+          ? { sandboxId: sandboxId.data }
+          : {}),
+      },
+      503,
+    );
+  } catch {
+    // An uninspectable rejection keeps the generic unavailable response.
+    return undefined;
+  }
+}
+
 function failure(error: unknown) {
   if (error instanceof ChatSDKError)
     return json({ error: error.type }, error.statusCode);
@@ -429,7 +450,13 @@ export async function POST(req: NextRequest) {
         outcome: "error",
         duration_ms: Date.now() - started,
       });
-    const response = failure(error);
+    // Only a local reader reached after authorization can return a connection
+    // for the client to recheck. The relay rejected it before publication.
+    const disconnected =
+      access?.reader === "local" && access.step === "run_reader"
+        ? relayDisconnectedResponse(error)
+        : undefined;
+    const response = disconnected ?? failure(error);
     logRejection(response.status, action, () =>
       describeFailure(
         error,
