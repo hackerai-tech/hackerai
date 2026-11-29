@@ -568,12 +568,12 @@ alerts, which keep their own toggle and continue unchanged. Acquisition links
 and queued reviews expire on their own, and existing cases stay available to
 operators.
 
-The alert schedule runs only in Production. In Preview, confirm both regional
-telemetry heartbeats. Upload synthetic traffic above the Preview threshold for
-a pilot workspace with a linked Agent run. Trigger `egress-burst-alerts` manually
-with a `timestamp` two minutes after the synthetic minute. Confirm the monitor
-logs a `High connection volume` warning and the delayed `egress-abuse-review`
-returns a `completed` or `preserved` receipt after the run history has settled.
+The alert schedule runs only in Production. Follow the
+[Preview burst alert procedure](cloud-network-access.md#burst-alerts) with
+synthetic traffic for a pilot workspace with a linked Agent run. Confirm the
+monitor logs a `High connection volume` warning and the delayed
+`egress-abuse-review` returns a `completed` or `preserved` receipt after the
+run history has settled.
 
 ### Run timeline shadow
 
