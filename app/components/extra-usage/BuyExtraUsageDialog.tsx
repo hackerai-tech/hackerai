@@ -27,10 +27,23 @@ export type BundleCapInfo = {
   resumableBundleIds?: readonly string[];
 };
 
+export type PurchaseOptions = {
+  /** The user opted in to turning on extra usage once payment succeeds. */
+  enableExtraUsage: true;
+};
+
+type OnPurchase = (
+  amountDollars: number,
+  bundleId?: string,
+  options?: PurchaseOptions,
+) => Promise<void>;
+
 type BuyExtraUsageDialogProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onPurchase: (amountDollars: number, bundleId?: string) => Promise<void>;
+  onPurchase: OnPurchase;
+  /** Offer an opt-in to turn on extra usage after payment (unchecked). */
+  offerEnableExtraUsage?: boolean;
   bundlesEnabled?: boolean;
   bundleCap?: BundleCapInfo;
   isLoading: boolean;
@@ -102,7 +115,8 @@ const removeCommas = (value: string): string => value.replace(/,/g, "");
 const formatDollars = (value: number) => `$${value.toLocaleString("en-US")}`;
 
 type ContentProps = {
-  onPurchase: (amountDollars: number, bundleId?: string) => Promise<void>;
+  onPurchase: OnPurchase;
+  offerEnableExtraUsage?: boolean;
   bundlesEnabled?: boolean;
   bundleCap?: BundleCapInfo;
   isLoading: boolean;
@@ -124,8 +138,10 @@ const BuyExtraUsageDialogContent = ({
   recommendedAmountDollars,
   bundlesEnabled,
   bundleCap,
+  offerEnableExtraUsage,
 }: ContentProps) => {
   const [selectedBundleId, setSelectedBundleId] = useState<string | null>(null);
+  const [enableExtraUsage, setEnableExtraUsage] = useState(false);
   const isBundleResumable = (bundleId: string) =>
     !!bundleCap?.resumableBundleIds?.includes(bundleId);
   const isBundleAvailable = (bundle: { id: string; creditDollars: number }) =>
@@ -140,6 +156,16 @@ const BuyExtraUsageDialogContent = ({
   // selected but blocked, so it never silently becomes a custom purchase.
   const selectedBundleUnavailable =
     !!selectedBundle && !isBundleAvailable(selectedBundle);
+  // A resumed bundle checkout keeps the Stripe inputs it was created with,
+  // including this choice, so it cannot be changed here.
+  const selectedBundleResumable =
+    !!selectedBundle && isBundleResumable(selectedBundle.id);
+  const showEnableExtraUsage =
+    !!offerEnableExtraUsage && !selectedBundleResumable;
+  const purchaseOptions: PurchaseOptions | undefined =
+    showEnableExtraUsage && enableExtraUsage
+      ? { enableExtraUsage: true }
+      : undefined;
   const [purchaseAmountOverride, setPurchaseAmountOverride] = useState<
     string | null
   >(null);
@@ -208,13 +234,17 @@ const BuyExtraUsageDialogContent = ({
     purchaseAmount !== "" && !isNaN(parsedAmount) && parsedAmount > MAX_AMOUNT;
 
   const handlePurchase = async () => {
-    if (selectedBundle) {
-      if (selectedBundleUnavailable) return;
-      await onPurchase(selectedBundle.creditDollars, selectedBundle.id);
-      return;
+    const amount = selectedBundle?.creditDollars ?? parsedAmount;
+    const bundleId = selectedBundle?.id;
+    if (selectedBundle ? selectedBundleUnavailable : !isValidAmount) return;
+    // Opted-out purchases keep the original call shape.
+    if (purchaseOptions) {
+      await onPurchase(amount, bundleId, purchaseOptions);
+    } else if (bundleId) {
+      await onPurchase(amount, bundleId);
+    } else {
+      await onPurchase(amount);
     }
-    if (!isValidAmount) return;
-    await onPurchase(parsedAmount);
   };
 
   return (
@@ -417,6 +447,23 @@ const BuyExtraUsageDialogContent = ({
           </div>
         </div>
         <div className="flex flex-col gap-3">
+          {showEnableExtraUsage && (
+            <label className="flex cursor-pointer items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={enableExtraUsage}
+                onChange={(e) => setEnableExtraUsage(e.target.checked)}
+                disabled={isLoading}
+                className="size-4 cursor-pointer accent-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              />
+              Turn on extra usage after payment
+            </label>
+          )}
+          {offerEnableExtraUsage && selectedBundleResumable && (
+            <p className="text-xs text-muted-foreground">
+              This checkout keeps the extra usage setting it started with.
+            </p>
+          )}
           <Button
             onClick={handlePurchase}
             disabled={
@@ -429,7 +476,7 @@ const BuyExtraUsageDialogContent = ({
             {isLoading
               ? "Processing..."
               : selectedBundle
-                ? isBundleResumable(selectedBundle.id)
+                ? selectedBundleResumable
                   ? "Resume checkout"
                   : `Pay $${selectedBundle.paidDollars} for $${selectedBundle.creditDollars.toLocaleString("en-US")} credit`
                 : "Purchase"}
@@ -452,6 +499,7 @@ const BuyExtraUsageDialog = ({
   recommendedAmountDollars,
   bundlesEnabled,
   bundleCap,
+  offerEnableExtraUsage,
 }: BuyExtraUsageDialogProps) => {
   const handleOpenChange = (newOpen: boolean) => {
     onOpenChange(newOpen);
@@ -472,6 +520,7 @@ const BuyExtraUsageDialog = ({
             recommendedAmountDollars={recommendedAmountDollars}
             bundlesEnabled={bundlesEnabled}
             bundleCap={bundleCap}
+            offerEnableExtraUsage={offerEnableExtraUsage}
           />
         )}
       </DialogContent>
