@@ -5,7 +5,6 @@ import {
   egressAbuseReviewGate,
   type AcquisitionRunKind,
 } from "@/lib/abuse/egress-review-context";
-import { TELEMETRY_RETENTION_S } from "@/lib/cloud-network/egress-telemetry";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 
 // Diagnostic-only record of which runs began a foreground terminal command on
@@ -44,8 +43,11 @@ export const MAX_START_WORKSPACES = 4;
  * started late in the preceding minute be seen.
  */
 export const START_MARGIN_MINUTES = 1;
-/** Kept as long as the burst telemetry a review can still verify, plus late uploads. */
-const RETENTION_S = TELEMETRY_RETENTION_S + 30 * 60;
+/**
+ * Shadow diagnostics only: kept for a prompt review, two hours plus late
+ * uploads, not for the longer telemetry retention a waiting review uses.
+ */
+const RETENTION_S = 150 * 60;
 const BUDGET_MS = 1_500;
 /** Bounds the identities bound to one client object. */
 const MAX_BOUND_RUNS = 8;

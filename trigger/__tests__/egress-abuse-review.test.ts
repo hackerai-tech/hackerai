@@ -1476,7 +1476,7 @@ it("waits for a run Trigger shows still executing, then reviews its saved eviden
     outcome: "authorization_request",
   });
   expect(wait.for).toHaveBeenCalledTimes(1);
-  expect(wait.for).toHaveBeenCalledWith({ minutes: 20 });
+  expect(wait.for).toHaveBeenCalledWith({ seconds: 20 * 60 });
 });
 
 it("stops waiting for a run that never finishes and records the gap", async () => {
@@ -2546,6 +2546,32 @@ describe("account cooldown after a corroborated legitimate review", () => {
     expect(wait.for).toHaveBeenCalledTimes(1);
     expect(generateText).not.toHaveBeenCalled();
     expect(recordCaseCalls()).toHaveLength(0);
+  });
+
+  it("reviews in full after a wait while the window is still open", async () => {
+    // Before the window closes, a later minute could still escalate.
+    clock.mockReturnValue((NEXT + 25) * MINUTE_MS);
+    await convex.db.insert("chats", { id: CHAT, user_id: first.userId });
+    await link();
+    await nextWindow({ [NEXT]: 900 });
+    const started = NEXT * MINUTE_MS - 5 * MINUTE_MS;
+    listRootRuns([rootRun(RUN, { started, status: "EXECUTING" })]);
+    jest.mocked(wait.for).mockImplementation((async () => {
+      kv.set(
+        reviewCooldownKey(first.userId),
+        JSON.stringify({ v: 1, peak: 900, digest: "e".repeat(64) }),
+      );
+      listRootRuns([
+        rootRun(RUN, { started, finished: started + 30 * MINUTE_MS }),
+      ]);
+    }) as never);
+    classifyAs(legitimate);
+    const result = await run(NEXT, { number: 4, max: 4 });
+    expect(result).not.toEqual({
+      status: "skipped",
+      reason: "cooldown_active",
+    });
+    expect(wait.for).toHaveBeenCalledTimes(1);
   });
 
   it("applies across regions, keyed by the verified account", async () => {

@@ -1152,7 +1152,16 @@ async function reviewBurst(
     (diagnostic.runWaits ?? 0) < MAX_RUN_WAITS
   ) {
     diagnostic.runWaits = (diagnostic.runWaits ?? 0) + 1;
-    await wait.for({ minutes: EGRESS_REVIEW_WAIT_MINUTES });
+    // The last wait ends at the deadline rather than past it.
+    const remaining = burst.burstEnd + EGRESS_REVIEW_RUN_WAIT_MS - Date.now();
+    await wait.for({
+      seconds: Math.max(
+        1,
+        Math.ceil(
+          Math.min(EGRESS_REVIEW_WAIT_MINUTES * 60_000, remaining) / 1_000,
+        ),
+      ),
+    });
     roots = await overlappingRootRuns(userId, burst);
   }
   if (diagnostic.runWaits) {
@@ -1165,6 +1174,8 @@ async function reviewBurst(
         cleared &&
         cleared.digest !== digest &&
         window.complete &&
+        // Only a closed window's peak is final.
+        latestSettled >= windowStart + REVIEW_WINDOW_MINUTES - 1 &&
         cooldownSuppresses(
           cleared,
           Math.max(window.peak.connections, observation.connections),
