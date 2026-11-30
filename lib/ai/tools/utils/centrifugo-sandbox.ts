@@ -120,6 +120,7 @@ import {
   markDesktopStopUnconfirmed,
 } from "./local-sandbox-errors";
 import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
+import { classifyNativeTerminalError } from "@/lib/analytics/desktop-terminal-error-diagnostics";
 
 const VALID_MESSAGE_TYPES = new Set([
   "command_output_unavailable",
@@ -634,6 +635,7 @@ export class CentrifugoSandbox extends EventEmitter {
       /** A Desktop receiver's own error frame carried the exact native
        * stop-unconfirmed message. Never set from output or other hosts. */
       desktopStopUnconfirmed?: true;
+      desktopNativeCommandTimedOut?: true;
     }
   >();
   private readonly reportedNativePathFailures =
@@ -2049,6 +2051,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                     }),
                   },
                   ...(this.connectionInfo.isDesktop === true &&
+                    terminalCursorPublished &&
+                    classifyNativeTerminalError(message.message) ===
+                      "native_command_timeout" && {
+                      desktopNativeCommandTimedOut: true as const,
+                    }),
+                  ...(this.connectionInfo.isDesktop === true &&
                     message.message === STOP_UNCONFIRMED_MESSAGE && {
                       desktopStopUnconfirmed: true as const,
                     }),
@@ -2469,6 +2477,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         {
           signal,
           copyOwnerStage: copyRole && `${copyRole}_native_path_conversion`,
+          retryReturnedNativeTimeout: true,
         },
       );
       const resolved = result.stdout.replace(/\r?\n$/, "");
@@ -2680,6 +2689,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       signal?: AbortSignal;
       /** Reused by each attempt; every attempt is its own command. */
       copyOwnerStage?: AttachmentLocalCopyOwnerStage;
+      /** The Windows path conversion only reads the shell mount mapping. */
+      retryReturnedNativeTimeout?: boolean;
     } = {},
   ): Promise<CommandResult> {
     for (let attempt = 1; attempt <= SETUP_COMMAND_MAX_ATTEMPTS; attempt++) {
@@ -2695,7 +2706,16 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           options.copyOwnerStage,
         );
         options.signal?.throwIfAborted();
-        return result;
+        if (
+          attempt === SETUP_COMMAND_MAX_ATTEMPTS ||
+          !options.retryReturnedNativeTimeout ||
+          !this.commandReceipts.get(result)?.desktopNativeCommandTimedOut
+        )
+          return result;
+        // A new invocation still goes through Desktop’s stop fence.
+        console.warn(
+          "[centrifugo-setup] Windows path conversion timed out, retrying once",
+        );
       } catch (error) {
         throwIfAttachmentAborted(options.signal, error);
         if (
@@ -2708,11 +2728,11 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         console.warn(
           `[centrifugo-setup] command timeout on attempt ${attempt}/${SETUP_COMMAND_MAX_ATTEMPTS}, retrying: ${getErrorMessage(error)}`,
         );
-        await abortableDelay(
-          SETUP_COMMAND_RETRY_DELAY_MS * attempt,
-          options.signal,
-        );
       }
+      await abortableDelay(
+        SETUP_COMMAND_RETRY_DELAY_MS * attempt,
+        options.signal,
+      );
     }
 
     throw new Error("Setup command failed without returning a result");

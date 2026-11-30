@@ -6227,6 +6227,7 @@ describe("CentrifugoSandbox", () => {
       // and auto-resolve commands when publish() is called.
       const origFactory = (require("centrifuge") as { Centrifuge: jest.Mock })
         .Centrifuge;
+      const restoreFactory = origFactory.getMockImplementation()!;
       origFactory.mockImplementation(() => {
         const client = new MockCentrifugeClient();
         const origNewSub = client.newSubscription.bind(client);
@@ -6280,6 +6281,7 @@ describe("CentrifugoSandbox", () => {
         );
         expect(writeCmd.command).toContain("hello world");
       } finally {
+        origFactory.mockImplementation(restoreFactory);
         jest.useFakeTimers();
       }
     }, 15000);
@@ -7771,12 +7773,14 @@ describe("CentrifugoSandbox", () => {
       isDesktop: boolean | undefined,
       platform: string,
       relayed: (command: string) => boolean,
+      operationChannels = false,
     ) {
       const sandbox = new CentrifugoSandbox(
         "user-1",
         {
           ...defaultConnection,
           ...(isDesktop !== undefined && { isDesktop }),
+          ...(operationChannels && { capabilities: { operationChannels } }),
           osInfo: {
             platform,
             arch: "x64",
@@ -7834,6 +7838,120 @@ describe("CentrifugoSandbox", () => {
     afterEach(() => {
       warn.mockRestore();
       info.mockRestore();
+    });
+
+    const pathTimeout = errorFrame("Command timed out after 30000ms");
+    const convertDestination = `/usr/bin/cygpath -w -- '${DEST}'`;
+
+    it.each([
+      ["recovers after one conversion retry", pathTimeout, "exit", true],
+      ["stops after the second native timeout", pathTimeout, "error", true],
+      [
+        "keeps a plain exit 1 terminal",
+        { type: "exit", exitCode: 1 },
+        null,
+        true,
+      ],
+      [
+        "keeps a native error with extra text",
+        errorFrame("Command timed out after 30000ms (unverified)"),
+        null,
+        true,
+      ],
+      [
+        "does not retry an unacknowledged native timeout",
+        pathTimeout,
+        null,
+        false,
+      ],
+    ] as const)("%s", async (_label, first, second, acknowledged) => {
+      const { sandbox, commands } = sandboxFor(
+        true,
+        "win32",
+        (command) => command.startsWith("/usr/bin/cygpath "),
+        true,
+      );
+      const retryId = "22222222-2222-4222-8222-222222222222";
+      jest.mocked(crypto.randomUUID).mockReturnValueOnce(FIXED_UUID);
+      jest.mocked(crypto.randomUUID).mockReturnValueOnce(retryId);
+      const pending = sandbox.files.downloadFromUrl(URL, DEST).then(
+        () => null,
+        (failure: unknown) => failure,
+      );
+
+      async function openConversion(commandId: string) {
+        await jest.advanceTimersByTimeAsync(0);
+        const reply = mockSubscriptions.at(-1)!;
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        reply.emit("publication", {
+          data: { type: "operation_ready", commandId },
+        });
+        await jest.advanceTimersByTimeAsync(0);
+        return reply;
+      }
+
+      const original = await openConversion(FIXED_UUID);
+      original.emit("publication", {
+        data: {
+          ...first,
+          commandId: FIXED_UUID,
+          ...(acknowledged && { sequence: 0, outputProtocol: "ack-v1" }),
+        },
+      });
+      await jest.advanceTimersByTimeAsync(500);
+      if (second) {
+        expect(commands).toEqual([
+          SHELL_PROBE,
+          convertDestination,
+          convertDestination,
+        ]);
+        const reply = await openConversion(retryId);
+        if (second === "exit") {
+          reply.emit("publication", {
+            data: {
+              type: "stdout",
+              commandId: retryId,
+              data: "C:\\Temp\\hackerai-upload\\file.pdf\n",
+              sequence: 0,
+              outputProtocol: "ack-v1",
+            },
+          });
+          reply.emit("publication", {
+            data: {
+              type: "exit",
+              commandId: retryId,
+              exitCode: 0,
+              sequence: 1,
+              outputProtocol: "ack-v1",
+            },
+          });
+        } else {
+          reply.emit("publication", {
+            data: {
+              ...pathTimeout,
+              commandId: retryId,
+              sequence: 0,
+              outputProtocol: "ack-v1",
+            },
+          });
+        }
+      }
+
+      const failure = await pending;
+      if (second === "exit") {
+        expect(failure).toBeNull();
+        expect(
+          commands.filter((command) => command.includes("curl -fsSL")),
+        ).toHaveLength(1);
+      } else {
+        expect(failure).toMatchObject({ failure: "command_failed" });
+        expect(commands).toEqual([
+          SHELL_PROBE,
+          convertDestination,
+          ...(second ? [convertDestination] : []),
+        ]);
+      }
     });
 
     it.each([
