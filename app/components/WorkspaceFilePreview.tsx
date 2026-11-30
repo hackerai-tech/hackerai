@@ -15,6 +15,34 @@ import {
   workspacePreviewDocument,
 } from "@/lib/workspace-preview/format";
 
+// Canonical decimal form (sign, significant digits, exponent) of a JSON
+// number, so "1.5e3" and "1500" compare equal.
+function decimalKey(token: string): string | null {
+  const match = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(token);
+  if (!match) return null;
+  const [, sign, whole, fraction = "", exponent = "0"] = match;
+  const digits = (whole + fraction).replace(/^0+/, "");
+  if (!digits) return "0";
+  // Trim trailing zeros with a scan; /0+$/ backtracks quadratically.
+  let end = digits.length;
+  while (digits[end - 1] === "0") end--;
+  const significant = digits.slice(0, end);
+  const scale =
+    Number(exponent) - fraction.length + digits.length - significant.length;
+  return `${sign}${significant}e${scale}`;
+}
+
+/** True when every number literal in valid JSON survives a parse/stringify round trip. */
+function jsonNumbersRoundTrip(json: string): boolean {
+  for (const [token] of json.matchAll(
+    /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+  )) {
+    if (token.startsWith('"')) continue;
+    if (decimalKey(token) !== decimalKey(String(Number(token)))) return false;
+  }
+  return true;
+}
+
 export type WorkspacePreview = {
   name: string;
   path: string;
@@ -66,7 +94,10 @@ export default function WorkspaceFilePreview({
     if (!/\.json$/i.test(file.name) || source || file.text === undefined)
       return file.text;
     try {
-      return JSON.stringify(JSON.parse(file.text), null, 2);
+      const parsed: unknown = JSON.parse(file.text);
+      return jsonNumbersRoundTrip(file.text)
+        ? JSON.stringify(parsed, null, 2)
+        : file.text;
     } catch {
       return file.text;
     }
