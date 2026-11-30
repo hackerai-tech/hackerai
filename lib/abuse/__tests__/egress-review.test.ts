@@ -109,6 +109,8 @@ describe("evidence preparation", () => {
         "curl -H 'Authorization: Bearer synthetic.token.value' http://10.0.0.7",
         "mysql --password=synthetic-first,synthetic-second;synthetic-third",
         'psql --password="synthetic-esc\\"aped,synthetic-tail" -h db',
+        'mysql --password="synthetic-quoted"synthetic-joined -h db',
+        "mysql --password=synthetic-spaced\\ synthetic-escaped -h db",
         "printf '-----BEGIN RSA PRIVATE KEY-----\\nsyntheticKeyBody' > id_rsa",
       ],
     );
@@ -121,6 +123,8 @@ describe("evidence preparation", () => {
       "synthetic-second",
       "synthetic-third",
       "synthetic-tail",
+      "synthetic-joined",
+      "synthetic-escaped",
       "syntheticKeyBody",
     ])
       expect(prepared.prompt).not.toContain(secret);
