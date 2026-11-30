@@ -132,8 +132,14 @@ release **Desktop hotfix** and record the reason.
 #### Promotion
 
 For the daily release or an authorized Desktop hotfix, use the exact artifacts
-from a successful `Build Desktop App` run, including approval of the
+from a successful `Build Desktop App` run on `main`, including approval of the
 `trusted-signing` Windows job.
+
+For the daily release, match the build's `head_sha` to the newest pending
+shipped Desktop commit on `main`. Wait for that run if it is still running.
+If it fails, awaits signing approval, or its artifacts expire, report the
+blocker and hold publication. For a Desktop hotfix, verify that the selected
+build contains the fix.
 
 1. Copy the numeric run ID from the successful build URL.
 2. Within the seven-day artifact retention window, dispatch promotion from a
@@ -155,8 +161,9 @@ from a successful `Build Desktop App` run, including approval of the
 Promotion verifies the source run, embedded version, required platform assets,
 and updater signatures. It creates the release tag with `GITHUB_TOKEN`.
 
-If no valid candidate artifacts remain, request a new build from trusted `main`
-workflow code, wait for it to pass, then promote its run ID:
+If no valid candidate artifacts remain for an authorized Desktop hotfix,
+request a new build from trusted `main` workflow code. When it passes, verify
+that the new build contains the fix before promoting its run ID.
 
 ```bash
 gh api -X POST repos/{owner}/{repo}/dispatches -f event_type=desktop_build
