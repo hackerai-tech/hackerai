@@ -444,36 +444,51 @@ describe("Desktop binary Save limit", () => {
     },
   );
 
-  it("stops at a stale listed size before fetching more chunks or saving", async () => {
-    mockNative = true;
-    fetchMock.mockImplementation(async (_url, options) =>
-      JSON.parse(options.body).action === "download"
-        ? response({
-            data: btoa("chunk"),
-            size: DESKTOP_BINARY_SAVE_LIMIT + 1,
-            revision: "r1",
-            nextByteOffset: 5,
-          })
-        : response(listing([{ ...file, name: "grew.log" }])),
-    );
-    render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Download grew.log" }),
-    );
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      DESKTOP_SAVE_LIMIT_MESSAGE,
-    );
-    expect(actions().filter((action) => action === "download")).toHaveLength(1);
-    expect(downloadFile).not.toHaveBeenCalled();
-    expect(tracked("workspace_file_download")).toEqual([
-      liveEvent({
-        outcome: "failed",
-        reason: "too_large",
-        source: "workspace",
-        surface: "desktop",
-      }),
-    ]);
-  });
+  it.each([
+    [
+      "the response reports a larger size",
+      () =>
+        response({
+          data: btoa("chunk"),
+          size: DESKTOP_BINARY_SAVE_LIMIT + 1,
+          revision: "r1",
+          nextByteOffset: 5,
+        }),
+    ],
+    [
+      "the server rejects the file as too large",
+      () => response({ error: "file_too_large" }, false),
+    ],
+  ])(
+    "uses the Desktop save limit after %s",
+    async (_case, downloadResponse) => {
+      mockNative = true;
+      fetchMock.mockImplementation(async (_url, options) =>
+        JSON.parse(options.body).action === "download"
+          ? downloadResponse()
+          : response(listing([{ ...file, name: "grew.log" }])),
+      );
+      render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Download grew.log" }),
+      );
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        DESKTOP_SAVE_LIMIT_MESSAGE,
+      );
+      expect(actions().filter((action) => action === "download")).toHaveLength(
+        1,
+      );
+      expect(downloadFile).not.toHaveBeenCalled();
+      expect(tracked("workspace_file_download")).toEqual([
+        liveEvent({
+          outcome: "failed",
+          reason: "too_large",
+          source: "workspace",
+          surface: "desktop",
+        }),
+      ]);
+    },
+  );
 
   it("classifies a native write failure apart from cancellation", async () => {
     mockNative = true;

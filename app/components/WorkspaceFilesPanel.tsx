@@ -476,13 +476,22 @@ export function LiveWorkspaceFilesPanel({
         showRelayDisconnected(cause);
         return;
       }
-      setError(cause instanceof Error ? cause.message : "Unable to read file.");
+      const tooLargeDownload =
+        download &&
+        (cause instanceof FileTooLargeError ||
+          (cause instanceof WorkspaceRequestError &&
+            cause.code === "file_too_large"));
+      setError(
+        tooLargeDownload
+          ? tooLarge
+          : cause instanceof Error
+            ? cause.message
+            : "Unable to read file.",
+      );
       if (download)
         trackDownload(
           "failed",
-          cause instanceof FileTooLargeError ||
-            (cause instanceof WorkspaceRequestError &&
-              cause.code === "file_too_large")
+          tooLargeDownload
             ? "too_large"
             : saving
               ? "write_failed"
