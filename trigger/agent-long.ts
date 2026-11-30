@@ -2332,6 +2332,7 @@ export const agentLongTask = task({
         processedMessages,
         selectedModel,
         sandboxFiles,
+        ownerCheckedUserImageUrls,
         platformAuthorized,
         moderationChecked,
         allowsFreeAbliteration,
@@ -3269,6 +3270,7 @@ export const agentLongTask = task({
               waitForBrowserHandoff,
               canRecoverBrowserHandoff,
               renewFileViewPreviewImageUrls,
+              renewUserImageUiMessages,
             } = createTools(
               userId,
               chatId,
@@ -3311,6 +3313,7 @@ export const agentLongTask = task({
                 onReaderUsage: (usage) => usageTracker.recordReaderUsage(usage),
                 keepE2BLeaseAliveForRun: true,
                 renewFileViewPreviewUrls: true,
+                ownerCheckedUserImageUrls,
                 onBrowserOwnershipLost: () =>
                   stopSignal.abort("browser_ownership_lost"),
                 onBrowserHandoffAbandoned: () =>
@@ -3377,6 +3380,14 @@ export const agentLongTask = task({
             );
             const tools = baseTools;
             const getToolsForModel = getBaseToolsForModel;
+            // Auxiliary vision fetches the same user image URLs the provider
+            // would; give it the same copy-on-write renewal.
+            const withRenewedUserImageUrls = async (
+              messages: UIMessage[],
+            ): Promise<UIMessage[]> =>
+              renewUserImageUiMessages && !userStopSignal.signal.aborted
+                ? await renewUserImageUiMessages(messages)
+                : messages;
             finishE2BIdleLeaseRelease = async () => {
               await stopE2BSandboxRunLeaseHeartbeat();
               await releaseE2BSandboxIdleLease();
@@ -5073,9 +5084,11 @@ export const agentLongTask = task({
                   try {
                     state.finalMessages =
                       await describeImageAttachmentsWithAuxiliaryVision({
-                        messages: omitImageViewToolResultsForProviderRetry(
-                          state.finalMessages,
-                        ).messages,
+                        messages: await withRenewedUserImageUrls(
+                          omitImageViewToolResultsForProviderRetry(
+                            state.finalMessages,
+                          ).messages,
+                        ),
                         requestId: ctx.run.id,
                         userId,
                         chatId,
@@ -5497,10 +5510,11 @@ export const agentLongTask = task({
                         try {
                           recoveredVisionMessages =
                             await describeImageAttachmentsWithAuxiliaryVision({
-                              messages:
+                              messages: await withRenewedUserImageUrls(
                                 omitImageViewToolResultsForProviderRetry(
                                   loopRecoveryMessages ?? state.finalMessages,
                                 ).messages,
+                              ),
                               requestId: ctx.run.id,
                               userId,
                               chatId,

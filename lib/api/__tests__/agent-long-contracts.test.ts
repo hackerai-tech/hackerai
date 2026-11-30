@@ -307,6 +307,22 @@ describe("direct vision and summary recovery contracts", () => {
   );
 });
 
+describe("agent-long user image URL renewal contract", () => {
+  test("both auxiliary-vision recoveries see the provider's renewed user images", () => {
+    // Auxiliary vision fetches the same signed URLs; a stale one returns 403.
+    const calls = Array.from(
+      taskSrc.matchAll(
+        /await describeImageAttachmentsWithAuxiliaryVision\(\{\s*messages: await withRenewedUserImageUrls\(\s*omitImageViewToolResultsForProviderRetry\(/g,
+      ),
+    );
+    expect(calls).toHaveLength(2);
+    // Provenance comes only from this run's owner-checked attachment lookup.
+    expect(taskSrc).toMatch(
+      /renewFileViewPreviewUrls: true,\s*ownerCheckedUserImageUrls,/,
+    );
+  });
+});
+
 describe("agent tool schemas — Head Start bundle boundary", () => {
   test("schema-only tool catalog keeps its assessment helper free of runtime dependencies", () => {
     const importSources = Array.from(

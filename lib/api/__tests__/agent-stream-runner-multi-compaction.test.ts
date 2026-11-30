@@ -998,6 +998,80 @@ describe("createAgentStream repeated compaction", () => {
     expect(held).toEqual(snapshot);
   });
 
+  it("renews an expired owner-checked user image on every prepare and a continuation stream", async () => {
+    const T0 = Date.UTC(2026, 10, 30, 12, 0, 0);
+    const amzDate = (ms: number) =>
+      new Date(ms)
+        .toISOString()
+        .replace(/[-:]/g, "")
+        .replace(/\.\d{3}/, "");
+    const upload = (signedAtMs: number, sig: string) =>
+      `https://files.s3.us-east-1.amazonaws.com/user/upload.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=${amzDate(signedAtMs)}&X-Amz-Expires=900&X-Amz-Signature=${sig}`;
+    const afterExpiry = T0 + 901_000;
+    let now = T0;
+    const sign = jest.fn(async () => upload(afterExpiry, "renewed"));
+    const resolver = createFileViewPreviewUrlResolver({
+      sign,
+      now: () => now,
+    });
+    resolver.rememberUserImage("file-up", upload(T0, "original"));
+    now = afterExpiry;
+    // The user turn the run converted at start, still held by the SDK.
+    const held: ModelMessage[] = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "What is in this image?" },
+          {
+            type: "file",
+            mediaType: "image/png",
+            data: upload(T0, "original"),
+          },
+        ],
+      },
+    ];
+    const snapshot = JSON.parse(JSON.stringify(held));
+    const startStream = async () => {
+      jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce(held);
+      return (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          renewProviderImageUrls: resolver.renewProviderMessages,
+          usageTracker: {},
+          summarizationTracker: {
+            hasSummarized: false,
+            summarizationCount: 0,
+          },
+        }) as any,
+        initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: 128000,
+        }),
+      )) as any;
+    };
+
+    const stream = await startStream();
+    const sentRequests = [JSON.stringify(stream.messages)];
+    for (const stepNumber of [1, 2]) {
+      const prepared = await stream.prepareStep({
+        steps: [],
+        stepNumber,
+        messages: held,
+      });
+      sentRequests.push(JSON.stringify(prepared.messages));
+    }
+    // A continuation builds a new stream from the same run transcript.
+    sentRequests.push(JSON.stringify((await startStream()).messages));
+
+    for (const sent of sentRequests) {
+      expect(sent).toContain(upload(afterExpiry, "renewed"));
+      expect(sent).not.toContain(upload(T0, "original"));
+    }
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(sign).toHaveBeenCalledWith("file-up");
+    expect(held).toEqual(snapshot);
+  });
+
   it("delivers one runtime checkpoint after a settled tool result across stream retries", async () => {
     let elapsed = 899;
     const onExposed = jest.fn();

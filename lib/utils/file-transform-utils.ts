@@ -54,6 +54,13 @@ type ResolvedFileUrlInfo = {
   auxiliaryVisionModel?: string;
 };
 
+/**
+ * A provider-visible user image URL that this server just obtained from the
+ * owner-checked storage lookup for `fileId`. Durable Agent runs use it as the
+ * only provenance for re-signing that exact URL after it expires.
+ */
+export type OwnerCheckedUserImageUrl = { fileId: string; url: string };
+
 type PersistedFileUrlFetchResult = {
   value: ResolvedFileUrlInfo | string | null;
   lookupPath: "metadata" | "legacy_fallback" | "failed";
@@ -620,7 +627,8 @@ const applyUrlsToFileParts = async (
   userId: string,
   subscription?: SubscriptionTier,
   telemetryContext?: PersistedImageReloadTelemetryContext,
-) => {
+): Promise<OwnerCheckedUserImageUrl[]> => {
+  const ownerCheckedUserImageUrls: OwnerCheckedUserImageUrl[] = [];
   const filesNeedingUrls = Array.from(filesToProcess.values()).filter(
     (file) => file.fileId && !file.url,
   );
@@ -821,9 +829,24 @@ const applyUrlsToFileParts = async (
         };
       } else {
         filePart.url = finalUrl;
+        // `collectFilesToProcess` cleared any request URL for stored files, so
+        // a URL here came from the validated owner-checked lookup above.
+        if (
+          mode === "agent" &&
+          isSupportedImage &&
+          file.fileId &&
+          finalUrl === file.url &&
+          messages[messageIndex].role === "user"
+        ) {
+          ownerCheckedUserImageUrls.push({
+            fileId: file.fileId,
+            url: finalUrl,
+          });
+        }
       }
     });
   }
+  return ownerCheckedUserImageUrls;
 };
 
 export const cacheAuxiliaryVisionDescription = async ({
@@ -992,6 +1015,7 @@ export const processMessageFiles = async (
   hasMediaFiles: boolean;
   sandboxFiles: SandboxFile[];
   containsPdfFiles: boolean;
+  ownerCheckedUserImageUrls: OwnerCheckedUserImageUrl[];
 }> => {
   if (!messages.length) {
     return {
@@ -999,6 +1023,7 @@ export const processMessageFiles = async (
       hasMediaFiles: false,
       sandboxFiles: [],
       containsPdfFiles: false,
+      ownerCheckedUserImageUrls: [],
     };
   }
 
@@ -1012,16 +1037,17 @@ export const processMessageFiles = async (
 
   const { hasMedia, files } = collectFilesToProcess(updatedMessages, mode);
 
-  if (files.size > 0) {
-    await applyUrlsToFileParts(
-      updatedMessages,
-      files,
-      mode,
-      userId,
-      subscription,
-      telemetryContext,
-    );
-  }
+  const ownerCheckedUserImageUrls =
+    files.size > 0
+      ? await applyUrlsToFileParts(
+          updatedMessages,
+          files,
+          mode,
+          userId,
+          subscription,
+          telemetryContext,
+        )
+      : [];
 
   const maxFileTokens = subscription
     ? getMaxFileTokens(subscription)
@@ -1042,6 +1068,7 @@ export const processMessageFiles = async (
     hasMediaFiles: hasMedia,
     sandboxFiles,
     containsPdfFiles: containsPdfAttachments(updatedMessages),
+    ownerCheckedUserImageUrls,
   };
 };
 
