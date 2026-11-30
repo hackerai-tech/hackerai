@@ -102,6 +102,21 @@ export const hasUnknownExecutionOutcome = (error: unknown): boolean =>
   "executionOutcome" in error &&
   error.executionOutcome === "unknown";
 
+// Set only by the relay from its own command receipt, never from error text.
+const desktopStopUnconfirmedErrors = new WeakSet<object>();
+
+/** This error's own final command ended in a Desktop receiver's exact native
+ * stop-unconfirmed `error` frame. Returns the same error. */
+export const markDesktopStopUnconfirmed = <T extends object>(error: T): T => {
+  desktopStopUnconfirmedErrors.add(error);
+  return error;
+};
+
+export const isDesktopStopUnconfirmed = (error: unknown): boolean =>
+  typeof error === "object" &&
+  error !== null &&
+  desktopStopUnconfirmedErrors.has(error);
+
 export const isLocalCommandDispatchError = (
   error: unknown,
 ): error is LocalCommandDispatchError =>

@@ -26,7 +26,10 @@ import {
   CloudAcquisitionBudgetExhaustedError,
 } from "@/lib/ai/tools/utils/cloud-acquisition-budget";
 import { phLogger } from "@/lib/posthog/server";
-import { LocalCommandDispatchError } from "@/lib/ai/tools/utils/local-sandbox-errors";
+import {
+  LocalCommandDispatchError,
+  markDesktopStopUnconfirmed,
+} from "@/lib/ai/tools/utils/local-sandbox-errors";
 import { resolveCloudAttachmentDnsPin } from "../cloud-attachment-dns";
 import {
   collectSandboxFiles,
@@ -901,6 +904,78 @@ describe("desktop-local sandbox file helpers", () => {
       consoleErrorSpy.mockRestore();
       consoleWarnSpy.mockRestore();
     }
+  });
+
+  it("selects restart guidance when a later attachment has the verified Desktop failure", () => {
+    const firstFailure = {
+      kind: "localPath",
+      reason: "attachment_disk_full",
+      error: "",
+      exitCode: 1,
+      transientSandboxCommand: false,
+      sandboxReadinessReason: "unknown",
+    } as const;
+    const result = { failedCount: 2, pathRewrites: [] };
+
+    expect(
+      getSandboxUploadUserMessage({
+        ...result,
+        failureDetails: [
+          firstFailure,
+          { ...firstFailure, reason: "attachment_permission_denied" },
+        ],
+      }),
+    ).toContain("has no space");
+
+    expect(
+      getSandboxUploadUserMessage({
+        ...result,
+        failureDetails: [
+          firstFailure,
+          { ...firstFailure, reason: "desktop_stop_unconfirmed" },
+        ],
+      }),
+    ).toContain("Quit and reopen HackerAI Desktop");
+  });
+
+  it("preserves verified Desktop restart guidance through the fallback copy wrapper", async () => {
+    const fallback = markDesktopStopUnconfirmed(
+      new Error("The native terminal rejected the command"),
+    );
+    const copyLocal = jest
+      .fn()
+      .mockRejectedValueOnce(new Error("Permission denied"))
+      .mockRejectedValueOnce(fallback);
+    const sandbox = {
+      files: { copyLocal },
+      commands: {
+        run: jest.fn().mockResolvedValue({
+          exitCode: 0,
+          stdout: "/home/alice/hackerai-upload/fallback/report.pdf",
+          stderr: "",
+        }),
+      },
+    };
+
+    const result = await uploadSandboxFiles(
+      [
+        {
+          kind: "localPath",
+          path: "/private/report.pdf",
+          localPath: "/tmp/hackerai-upload/report.pdf",
+        },
+      ],
+      async () => sandbox,
+    );
+
+    expect(copyLocal).toHaveBeenCalledTimes(2);
+    expect(result.failedCount).toBe(1);
+    expect(getSandboxUploadUserMessage(result)).toContain(
+      "Quit and reopen HackerAI Desktop",
+    );
+    expect(getSandboxUploadFailureMetadata(result)).toMatchObject({
+      upload_failure_reason: "desktop_stop_unconfirmed",
+    });
   });
 
   it("normalizes thrown E2B curl write errors and retries in a writable directory", async () => {
