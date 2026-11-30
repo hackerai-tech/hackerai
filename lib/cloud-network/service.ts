@@ -104,7 +104,9 @@ async function readOwnedNetwork(
   report?.("policy_compare");
   if (info.metadata?.userID !== userId)
     throw new Error("Workspace ownership mismatch");
-  // Replacing egress must not clear an externally managed proxy or transform.
+  // Replacing egress must not clear a credential transform. Proxies are judged
+  // per cluster by hasDesiredEgressProxy: foreign ones are rejected on a
+  // managed cluster, and any proxy is cleared on a direct-egress cluster.
   if (Object.keys(info.network?.rules ?? {}).length)
     throw new Error("Externally managed network configuration");
   return info.network;

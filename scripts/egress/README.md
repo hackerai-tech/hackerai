@@ -87,7 +87,7 @@ attribution does not replace them.
    ```json
    {
      "version": 1,
-     "region": "us",
+     "region": "eu",
      "endpoint": "https://<app host>/api/internal/egress-telemetry",
      "unit": "danted.service"
    }

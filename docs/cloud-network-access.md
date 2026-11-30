@@ -184,8 +184,8 @@ workspaces through the normal controls first, then remove its enrollment.
 
 ### Acceptance
 
-Before enabling for every account, check in each region that an owned HTTPS
-endpoint observes that region's proxy IP for Internet access, an allowed IP or
+Before enabling for every account, check in EU that an owned HTTPS endpoint
+observes the EU proxy IP for Internet access, an allowed IP or
 CIDR destination, and an allowed hostname; that a destination outside a
 restricted policy is denied; and that No internet stays offline. Test uploads
 and downloads in the Agent. Repeat a request after pause and resume, and after
@@ -193,6 +193,11 @@ an existing direct workspace migrates in place with its files intact. With the
 proxy unavailable, the request should fail without reaching the endpoint over
 E2B's shared IP. Record transfer volume and peak concurrent connections before
 deciding proxy capacity.
+
+In US, check that the same endpoint observes an E2B address rather than the
+retired US static IP, that a US workspace that carried the retired proxy keeps
+its files and has none after its next acquisition, and that restricted and No
+internet policies are still enforced.
 
 ### Egress health monitor
 
