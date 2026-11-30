@@ -2,7 +2,10 @@ import { isIPv4, isIPv6 } from "node:net";
 import { domainToASCII } from "node:url";
 import { z } from "zod";
 import type { E2BCluster } from "@/lib/ai/tools/utils/e2b-cluster";
-import { sanitizeResearchText } from "@/lib/research/user-research";
+import {
+  redactResearchSecrets,
+  sanitizeResearchText,
+} from "@/lib/research/user-research";
 import {
   EXACT_RUN_COMMAND_CHARS,
   EXACT_RUN_ITEM_CHARS,
@@ -665,7 +668,11 @@ export function prepareReview(
         ? MAX_EXACT_RUN_ITEM_CHARS
         : MAX_ITEM_CHARS;
   const commands = commandSource.map((command) => {
-    const scrubbed = scrubber.scrub(command.text, maxCommandChars);
+    // Secret values the prompt guard rejects are removed, not the command.
+    const scrubbed = scrubber.scrub(
+      redactResearchSecrets(command.text),
+      maxCommandChars,
+    );
     return { ...scrubbed, truncated: scrubbed.truncated || command.truncated };
   });
   const { coverage } = evidence;

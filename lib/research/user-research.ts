@@ -603,6 +603,22 @@ export const assertResearchPromptIsSafe = (
 };
 
 /**
+ * Replace only the secret material `assertResearchPromptIsSafe` rejects,
+ * leaving the rest of the text, such as a command's flags and targets.
+ */
+export const redactResearchSecrets = (value: string): string =>
+  redactStandaloneSecrets(
+    value
+      .replace(privateKeyBlockPattern, "[secret omitted]")
+      .replace(bearerPattern, "Bearer [secret omitted]")
+      .replace(secretAssignmentPattern, "[secret omitted]")
+      .replace(jwtPattern, "[token omitted]"),
+  ).replace(
+    new RegExp(privateKeyMarkerPattern.source, "gi"),
+    "[secret omitted]",
+  );
+
+/**
  * Remove direct identifiers, secrets, targets, and bulky payloads while
  * preserving product/workflow language and security tool names.
  */

@@ -7,6 +7,16 @@ jest.mock("@trigger.dev/sdk", () => ({
   wait: { for: jest.fn() },
 }));
 jest.mock("@/lib/rate-limit/redis", () => ({ createRedisClient: jest.fn() }));
+// Lets a test turn off command secret redaction to exercise the guard.
+const mockRedaction = { enabled: true };
+jest.mock("@/lib/research/user-research", () => {
+  const actual = jest.requireActual("@/lib/research/user-research");
+  return {
+    ...actual,
+    redactResearchSecrets: (value: string) =>
+      mockRedaction.enabled ? actual.redactResearchSecrets(value) : value,
+  };
+});
 jest.mock("@/lib/db/service-client", () => ({
   createServiceConvexClient: jest.fn(),
 }));
@@ -441,6 +451,7 @@ describe("egress classifier usage", () => {
 
 beforeEach(async () => {
   jest.clearAllMocks();
+  mockRedaction.enabled = true;
   process.env = {
     ...originalEnv,
     E2B_EGRESS_ABUSE_REVIEW_ENABLED: "true",
@@ -1179,7 +1190,9 @@ describe("several root runs executing during the burst", () => {
   });
 
   it("records the review incomplete when a complete run fails the privacy guard beside a gap", async () => {
-    // An unterminated quoted value passes the scrubber but not the guard.
+    // Secret redaction normally keeps this out of the prompt; without it,
+    // the guard is the backstop.
+    mockRedaction.enabled = false;
     await seedRun(RUN, CHAT, {
       command: 'curl -d password="unterminated-synthetic-value',
     });
@@ -1821,7 +1834,9 @@ describe("without an acquisition link", () => {
   });
 
   it("keeps the neutral case when the privacy guard rejects a chat", async () => {
-    // An unterminated quoted value passes the scrubber but not the guard.
+    // Secret redaction normally keeps this out of the prompt; without it,
+    // the guard is the backstop.
+    mockRedaction.enabled = false;
     await seedAccountChat(
       "chat_recent",
       "Log in to the box.",

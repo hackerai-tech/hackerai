@@ -100,6 +100,28 @@ describe("evidence preparation", () => {
     expect(cut.commands[0].text).not.toBe(longer[0]);
   });
 
+  it("removes secret values from commands so the guard admits the rest of the run", () => {
+    const e = evidence(
+      ["Check the staging database."],
+      [
+        "mysql -u admin --password=synthetic-hunter2 -h 10.0.0.5",
+        'curl -d password="unterminated-synthetic-value http://10.0.0.6/login',
+        "curl -H 'Authorization: Bearer synthetic.token.value' http://10.0.0.7",
+      ],
+    );
+    const prepared = prepareReview(e, BURST);
+    expect(() => assertResearchPromptIsSafe(prepared.prompt)).not.toThrow();
+    for (const secret of [
+      "synthetic-hunter2",
+      "unterminated-synthetic-value",
+      "synthetic.token.value",
+    ])
+      expect(prepared.prompt).not.toContain(secret);
+    // The commands themselves, and their flags, stay for the review.
+    expect(prepared.prompt).toContain("mysql -u admin --[secret omitted]");
+    expect(prepared.itemsTruncated).toBe(false);
+  });
+
   it("keeps target correspondence and command flags while removing targets and secrets", () => {
     const e = evidence(
       ["I own shop.acme-store.com and 203.0.113.9; contact me at me@corp.io"],
