@@ -15,20 +15,27 @@ import {
   workspacePreviewDocument,
 } from "@/lib/workspace-preview/format";
 
+// Canonical decimal form (sign, significant digits, exponent) of a JSON
+// number, so "1.5e3" and "1500" compare equal.
+function decimalKey(token: string): string | null {
+  const match = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(token);
+  if (!match) return null;
+  const [, sign, whole, fraction = "", exponent = "0"] = match;
+  const digits = (whole + fraction).replace(/^0+/, "");
+  if (!digits) return "0";
+  const significant = digits.replace(/0+$/, "");
+  const scale =
+    Number(exponent) - fraction.length + digits.length - significant.length;
+  return `${sign}${significant}e${scale}`;
+}
+
 /** True when every number literal in valid JSON survives a parse/stringify round trip. */
 function jsonNumbersRoundTrip(json: string): boolean {
   for (const [token] of json.matchAll(
     /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
   )) {
     if (token.startsWith('"')) continue;
-    const value = Number(token);
-    const mantissa = token.split(/[eE]/)[0];
-    if (
-      !Number.isFinite(value) ||
-      (/^-?\d+$/.test(token) && !Number.isSafeInteger(value)) ||
-      (value === 0 && /[1-9]/.test(mantissa))
-    )
-      return false;
+    if (decimalKey(token) !== decimalKey(String(Number(token)))) return false;
   }
   return true;
 }

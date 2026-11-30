@@ -60,6 +60,18 @@ it("keeps JSON numbers that would not survive reformatting in the Formatted view
   expect(pre).toHaveTextContent("12345678901234567890");
   expect(pre).toHaveTextContent("1e-400");
 });
+it("keeps decimal and exponent literals that would lose precision", () => {
+  const raw = '{"a":12345678901234567.5,"b":9007199254740993e0}';
+  render(
+    <WorkspaceFilePreview
+      {...callbacks}
+      file={{ name: "precise.json", path: "precise.json", text: raw }}
+    />,
+  );
+  const pre = screen.getByText((_, element) => element?.tagName === "PRE");
+  expect(pre).toHaveTextContent("12345678901234567.5");
+  expect(pre).toHaveTextContent("9007199254740993e0");
+});
 it("pretty-prints ordinary JSON in the Formatted view", () => {
   render(
     <WorkspaceFilePreview
