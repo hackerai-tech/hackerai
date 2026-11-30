@@ -2,6 +2,8 @@
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: (config: unknown) => config,
   query: (config: unknown) => config,
+  action: (config: unknown) => config,
+  internalQuery: (config: unknown) => config,
 }));
 import type { UIMessage } from "ai";
 import type { Doc } from "../_generated/dataModel";

@@ -372,16 +372,33 @@ provide a verified peak.
   input, system or hidden text, attachments, and other chats. At least one of
   those runs must have acquired the burst's verified workspace. A run with no
   terminal activity in its complete history is read but not classified. If
-  the runs cannot be read completely (more than six runs, a subagent that may
-  have shared the workspace, an unverified workspace, a deleted chat, or
-  incomplete records), it opens a manual case without calling the model. An
+  the runs cannot be read (more than six runs, a subagent that may have
+  shared the workspace, an unverified workspace, a deleted chat, or a run
+  with no stored rows), it opens a manual case without calling the model. An
   incomplete telemetry minute or a replay below the current threshold creates
   no case.
+- **Long chats and partial evidence.** The review reads a run's chat in up
+  to ten pages of the same bounded scan (`readRunHistoryEvidence`), so a
+  long chat is read whole; past ten pages it is still `history_truncated`.
+  Each page re-checks ownership and the deletion fence. The exact-run prompt
+  carries the newest messages and commands whose stored text fits fixed
+  totals, each item up to its stored length, instead of a fixed count. A run
+  whose evidence still has a gap (truncated or omitted history, items, or
+  tool calls, an active run, or no stored request) is classified, but it can
+  only flag: a concerning verdict that cites a concerning activity against a
+  public target in a cited command records `concerning_uncorroborated` with
+  the `evidence_gaps` diagnostic and the cited locators; anything else stays
+  `observation_incomplete`. While any reviewed run has a gap, no run is
+  cleared, sent an authorization request or blocked. Enforcement still
+  re-reads one bounded scan, so a run whose chat exceeds it is never blocked
+  automatically: its block stays pending with the refusal. Deploy Convex
+  before the worker; until the action exists, the review's read fails and
+  the attempt is retried.
 - **Several runs.** Each run with terminal activity is scrubbed, guarded and
   classified on its own, so one run's messages never authorize or explain
   another run's commands. When more than one run is classified, the prompt
   says how many ran and asks about this run only
-  (`egress-concurrent-run-review-v1`). The burst is cleared only when every
+  (`egress-concurrent-run-review-v2`). The burst is cleared only when every
   classified run meets the `no_case` standard. Otherwise the case records the
   run that decided it: a run meeting the authorization-request standard,
   preferring one linked to the workspace, or else the first run left in

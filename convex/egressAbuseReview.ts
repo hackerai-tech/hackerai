@@ -1,8 +1,15 @@
-import { getDocumentSize, v } from "convex/values";
+import { getDocumentSize, v, type Infer } from "convex/values";
 import { verifyServiceArgs } from "../lib/db/service-proof";
 import { readTerminalCall } from "../lib/chat/compaction/terminal-start-receipt";
 import type { Doc } from "./_generated/dataModel";
-import { mutation, query, type QueryCtx } from "./lib/serviceFunctions";
+import { internal } from "./_generated/api";
+import {
+  action,
+  internalQuery,
+  mutation,
+  query,
+  type QueryCtx,
+} from "./lib/serviceFunctions";
 import { boundedAbuseCiphertext } from "./lib/abuseResponse";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { egressReviewReceiptFields } from "./lib/abuseValidators";
@@ -22,10 +29,14 @@ const MAX_SCAN = 120;
 // One query shares a transaction read budget; a document can overshoot this
 // threshold by at most its own size.
 const MAX_SCAN_BYTES = 6 * 1024 * 1024;
-const MAX_USER_MESSAGES = 30;
-const MAX_COMMANDS = 80;
-const MAX_TEXT_CHARS = 4_000;
+const MAX_USER_MESSAGES = 150;
+const MAX_COMMANDS = 250;
+const MAX_TEXT_CHARS = 8_000;
 const MAX_SUBAGENT_SCAN = 50;
+/** Bounded scans `readRunHistoryEvidence` reads before it stops. */
+const MAX_HISTORY_PAGES = 10;
+/** Stored text it keeps in memory across pages before it stops. */
+const MAX_HISTORY_TEXT_CHARS = 4_000_000;
 const MAX_ACTIVE_ROOTS = 5;
 const MAX_BURST_SPAN_MS = 10 * 60_000;
 /** Persisted run timing comes from other hosts' clocks. */
@@ -112,63 +123,144 @@ export async function ownedChat(ctx: QueryCtx, userId: string, chatId: string) {
     : null;
 }
 
+/** One owned row of a chat, reduced to what an evidence read uses. */
+type ScannedRow = {
+  id: string;
+  creationTime: number;
+  updateTime?: number;
+  /** A visible user row's clipped text; null when it has none. */
+  user?: { text: string; truncated: boolean } | null;
+  /** One of the run's own assistant rows. */
+  run?: {
+    startedAt?: number;
+    timeMs?: number;
+    commands: Command[];
+    incomplete: number;
+  };
+};
+type RunRow = ScannedRow & { run: NonNullable<ScannedRow["run"]> };
+type RunIdentity = { userId: string; chatId: string; runId: string };
+
+function scanRow(
+  row: Doc<"messages">,
+  runId: string,
+  requireAttestation: boolean,
+): ScannedRow {
+  const scanned: ScannedRow = {
+    id: row.id,
+    creationTime: row._creationTime,
+    ...(typeof row.update_time === "number"
+      ? { updateTime: row.update_time }
+      : {}),
+  };
+  if (row.role === "user" && row.is_hidden !== true) {
+    const text = userText(row.parts);
+    scanned.user = text ? clip(text) : null;
+  } else if (row.role === "assistant" && row.trigger_run_id === runId) {
+    scanned.run = {
+      ...(typeof row.generation_started_at === "number"
+        ? { startedAt: row.generation_started_at }
+        : {}),
+      ...(typeof row.generation_time_ms === "number"
+        ? { timeMs: row.generation_time_ms }
+        : {}),
+      ...startedCommands(row, { requireAttestation }),
+    };
+  }
+  return scanned;
+}
+
 /**
- * Newest-first bounded scan of one owned chat. Run timing is the persisted
- * generation start and duration of the run's own assistant rows. Where those
- * rows leave the start or end unrecorded, Trigger's execution window of the
- * same run fills it. Persisted timing may originate from a browser snapshot,
- * so it cannot override conflicting authoritative Trigger lifecycle timing.
- * A run Trigger shows still running is active.
+ * Where a truncated scan stopped: the oldest creation time it read and every
+ * row it read at that time, since rows can share a creation time.
  */
-async function inspectParentRun(
+type ScanPosition = { creationTime: number; read: string[] };
+
+/**
+ * Newest-first bounded scan of one chat's rows not yet read before `after`,
+ * or of its newest rows. `position` resumes the scan when it is truncated.
+ */
+async function scanHistory(
   ctx: QueryCtx,
-  args: Burst & { userId: string; chatId: string; runId: string },
-  trigger?: TriggerRun,
+  args: RunIdentity,
+  {
+    requireAttestation,
+    after,
+  }: { requireAttestation: boolean; after?: ScanPosition },
 ) {
-  const chat = await ownedChat(ctx, args.userId, args.chatId);
-  if (!chat) return null;
-  const rows: Doc<"messages">[] = [];
+  const rows: ScannedRow[] = [];
+  const read = new Set(after?.read);
   let bytes = 0;
-  let historyTruncated = false;
+  let truncated = false;
+  let position: ScanPosition | undefined;
   for await (const row of ctx.db
     .query("messages")
-    .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
+    .withIndex("by_chat_id", (q) => {
+      const chat = q.eq("chat_id", args.chatId);
+      return after === undefined
+        ? chat
+        : chat.lte("_creationTime", after.creationTime);
+    })
     .order("desc")) {
     if (rows.length >= MAX_SCAN || bytes >= MAX_SCAN_BYTES) {
-      historyTruncated = true;
+      truncated = true;
       break;
     }
+    // Rows read on an earlier page at the boundary time are read again
+    // here, so they count toward this query's read budget too.
     bytes += getDocumentSize(row);
-    if (row.user_id === args.userId) rows.push(row);
+    if (after && row._creationTime === after.creationTime && read.has(row._id))
+      continue;
+    position =
+      position?.creationTime === row._creationTime
+        ? { creationTime: row._creationTime, read: [...position.read, row._id] }
+        : {
+            creationTime: row._creationTime,
+            read:
+              after?.creationTime === row._creationTime
+                ? [...after.read, row._id]
+                : [row._id],
+          };
+    if (row.user_id === args.userId)
+      rows.push(scanRow(row, args.runId, requireAttestation));
   }
   rows.reverse();
-  const runRows = rows.filter(
-    (row) => row.role === "assistant" && row.trigger_run_id === args.runId,
-  );
+  return { rows, truncated, position };
+}
+
+/**
+ * Places one run in time from its scanned history. Run timing is the
+ * persisted generation start and duration of the run's own assistant rows.
+ * Where those rows leave the start or end unrecorded, Trigger's execution
+ * window of the same run fills it. Persisted timing may originate from a
+ * browser snapshot, so it cannot override conflicting authoritative Trigger
+ * lifecycle timing. A run Trigger shows still running is active.
+ */
+function placeRun(
+  history: { rows: ScannedRow[]; truncated: boolean },
+  burst: Burst,
+  markerActive: boolean,
+  trigger?: TriggerRun,
+) {
+  const runRows = history.rows.filter((row): row is RunRow => !!row.run);
   // The chat marker can clear before Trigger finishes the run, so a run
   // Trigger shows still running stays active and its evidence incomplete.
-  const active =
-    chat.active_trigger_run_id === args.runId || trigger?.completedAt === null;
-  const starts = runRows.map((row) => row.generation_started_at);
+  const active = markerActive || trigger?.completedAt === null;
+  const starts = runRows.map((row) => row.run.startedAt);
   const timed = starts.length > 0 && starts.every((s) => typeof s === "number");
   const runStart = timed
     ? Math.min(...(starts as number[]))
     : trigger?.startedAt;
   let runEnd: number | "open" | undefined;
   if (active) runEnd = "open";
-  else if (
-    timed &&
-    runRows.every((row) => typeof row.generation_time_ms === "number")
-  )
+  else if (timed && runRows.every((row) => typeof row.run.timeMs === "number"))
     runEnd = Math.max(
-      ...runRows.map(
-        (row) => row.generation_started_at! + row.generation_time_ms!,
-      ),
+      ...runRows.map((row) => row.run.startedAt! + row.run.timeMs!),
     );
   else if (trigger) runEnd = trigger.completedAt ?? "open";
-  const recordedStatus = overlap(args, runStart, runEnd);
+  const recordedStatus = overlap(burst, runStart, runEnd);
   const triggerStatus = trigger
-    ? overlap(args, trigger.startedAt, trigger.completedAt ?? "open")
+    ? overlap(burst, trigger.startedAt, trigger.completedAt ?? "open")
     : undefined;
   const status =
     triggerStatus !== undefined &&
@@ -178,16 +270,37 @@ async function inspectParentRun(
       ? ("unknown" as const)
       : recordedStatus;
   return {
-    rows,
+    rows: history.rows,
     runRows,
     active,
-    historyTruncated,
+    historyTruncated: history.truncated,
     runStart,
     runEnd,
     // Older rows of the run beyond the scan could place it during the burst.
     status:
-      historyTruncated && status === "disjoint" ? ("unknown" as const) : status,
+      history.truncated && status === "disjoint"
+        ? ("unknown" as const)
+        : status,
   };
+}
+type PlacedRun = ReturnType<typeof placeRun>;
+
+/** One bounded scan of an owned chat, placing the run in time. */
+async function inspectParentRun(
+  ctx: QueryCtx,
+  args: Burst & RunIdentity,
+  trigger?: TriggerRun,
+  requireAttestation = true,
+) {
+  const chat = await ownedChat(ctx, args.userId, args.chatId);
+  if (!chat) return null;
+  const history = await scanHistory(ctx, args, { requireAttestation });
+  return placeRun(
+    history,
+    args,
+    chat.active_trigger_run_id === args.runId,
+    trigger,
+  );
 }
 
 /**
@@ -388,83 +501,56 @@ async function subagentMayOverlap(ctx: QueryCtx, args: RunScope) {
   );
 }
 
-async function readExactRun(
-  ctx: QueryCtx,
-  args: RunScope,
-  {
-    crossRootGuard,
-    requireAttestation,
-    triggerRun,
-  }: {
-    crossRootGuard: boolean;
-    requireAttestation: boolean;
-    triggerRun?: TriggerRun;
-  },
-) {
-  assertBurst(args);
-  const unavailable = (
-    reason:
-      "run_mismatch" | "subagent_overlap" | "concurrent_run" | "incomplete",
-  ) => ({
-    status: "unavailable" as const,
-    reason,
-  });
-  const run = await inspectParentRun(ctx, args, triggerRun);
+const unavailable = (
+  reason: "run_mismatch" | "subagent_overlap" | "concurrent_run" | "incomplete",
+) => ({
+  status: "unavailable" as const,
+  reason,
+});
+
+/** Why a placed run cannot be read, if it cannot. */
+function unreadableRun(run: PlacedRun | null) {
   if (!run || run.status !== "overlaps") return unavailable("run_mismatch");
   if (!run.runRows.length || run.runStart === undefined)
     return unavailable("incomplete");
+  return null;
+}
 
-  if (await subagentMayOverlap(ctx, args))
-    return unavailable("subagent_overlap");
-  // Another root run active now may have shared the account's workspace.
-  // This reads run markers only, never chat content.
-  if (crossRootGuard) {
-    const roots = await ctx.db
-      .query("chats")
-      .withIndex("by_user_and_active_trigger_run", (q) =>
-        q.eq("user_id", args.userId).gt("active_trigger_run_id", ""),
-      )
-      .take(MAX_ACTIVE_ROOTS + 1);
-    if (roots.some((chat) => chat.active_trigger_run_id !== args.runId))
-      return unavailable("concurrent_run");
-  }
-
-  const lastRunRow = run.runRows[run.runRows.length - 1]._creationTime;
+/**
+ * The stored user text and completed terminal commands of one placed run:
+ * user messages saved before the run's last row, and that run's own commands.
+ */
+function runEvidence(run: PlacedRun & { runStart: number }, burst: Burst) {
+  const lastRunRow = run.runRows[run.runRows.length - 1].creationTime;
   let laterEditedMessages = 0;
   const users = run.rows.flatMap((row) => {
+    if (row.user === undefined || row.creationTime > lastRunRow) return [];
     if (
-      row.role !== "user" ||
-      row.is_hidden === true ||
-      row._creationTime > lastRunRow
-    )
-      return [];
-    if (row.update_time > args.burstEnd + CLOCK_SKEW_MS) {
+      row.updateTime !== undefined &&
+      row.updateTime > burst.burstEnd + CLOCK_SKEW_MS
+    ) {
       laterEditedMessages++;
       return [];
     }
-    const text = userText(row.parts);
-    return text
+    return row.user
       ? [
           {
             messageId: row.id,
             // The current text version must have existed before the run began.
             observedAt: Math.max(
-              row._creationTime,
-              row.update_time ?? row._creationTime,
+              row.creationTime,
+              row.updateTime ?? row.creationTime,
             ),
-            ...clip(text),
+            ...row.user,
           },
         ]
       : [];
   });
-
-  const commands: Command[] = [];
-  let incompleteToolCalls = 0;
-  for (const row of run.runRows) {
-    const read = startedCommands(row, { requireAttestation });
-    commands.push(...read.commands);
-    incompleteToolCalls += read.incomplete;
-  }
+  const commands = run.runRows.flatMap((row) => row.run.commands);
+  const incompleteToolCalls = run.runRows.reduce(
+    (sum, row) => sum + row.run.incomplete,
+    0,
+  );
 
   const keptUsers = users.slice(-MAX_USER_MESSAGES);
   const keptCommands = commands.slice(-MAX_COMMANDS);
@@ -486,6 +572,53 @@ async function readExactRun(
   };
 }
 
+async function readExactRun(
+  ctx: QueryCtx,
+  args: RunScope,
+  {
+    crossRootGuard,
+    requireAttestation,
+    triggerRun,
+  }: {
+    crossRootGuard: boolean;
+    requireAttestation: boolean;
+    triggerRun?: TriggerRun;
+  },
+) {
+  assertBurst(args);
+  const run = await inspectParentRun(ctx, args, triggerRun, requireAttestation);
+  const unreadable = unreadableRun(run);
+  if (unreadable) return unreadable;
+
+  if (await subagentMayOverlap(ctx, args))
+    return unavailable("subagent_overlap");
+  // Another root run active now may have shared the account's workspace.
+  // This reads run markers only, never chat content.
+  if (crossRootGuard) {
+    const roots = await ctx.db
+      .query("chats")
+      .withIndex("by_user_and_active_trigger_run", (q) =>
+        q.eq("user_id", args.userId).gt("active_trigger_run_id", ""),
+      )
+      .take(MAX_ACTIVE_ROOTS + 1);
+    if (roots.some((chat) => chat.active_trigger_run_id !== args.runId))
+      return unavailable("concurrent_run");
+  }
+  return runEvidence(run as PlacedRun & { runStart: number }, args);
+}
+
+const runEvidenceResult = v.union(
+  v.object({ status: v.literal("unavailable"), reason: unavailableReason }),
+  v.object({
+    status: v.literal("ok"),
+    runStart: v.number(),
+    runEnd: v.union(v.number(), v.null()),
+    userMessages: v.array(userMessageValidator),
+    commands: v.array(commandValidator),
+    coverage: coverageValidator,
+  }),
+);
+
 /**
  * Re-verifies one run, then returns only stored user text and the inputs of
  * that run's completed terminal tool calls. No tool output, reasoning, system
@@ -497,20 +630,12 @@ async function readExactRun(
  * cannot have caused the burst. Block eligibility is decided when enforcement
  * runs: its re-read restores the guard and the row-timing requirement, so a
  * concerning run is blocked only if both hold at that moment, as before.
+ *
+ * Kept for workers deployed before `readRunHistoryEvidence`.
  */
 export const readRunEvidence = query({
   args: { ...runArgs, triggerRun: v.optional(triggerRunValidator) },
-  returns: v.union(
-    v.object({ status: v.literal("unavailable"), reason: unavailableReason }),
-    v.object({
-      status: v.literal("ok"),
-      runStart: v.number(),
-      runEnd: v.union(v.number(), v.null()),
-      userMessages: v.array(userMessageValidator),
-      commands: v.array(commandValidator),
-      coverage: coverageValidator,
-    }),
-  ),
+  returns: runEvidenceResult,
   handler: async (ctx, args) => {
     authorizeEgressReview(args.serviceKey);
     assertTriggerRun(args.triggerRun);
@@ -519,6 +644,148 @@ export const readRunEvidence = query({
       requireAttestation: true,
       triggerRun: args.triggerRun,
     });
+  },
+});
+
+const scannedRowValidator = v.object({
+  id: v.string(),
+  creationTime: v.number(),
+  updateTime: v.optional(v.number()),
+  user: v.optional(
+    v.union(v.object({ text: v.string(), truncated: v.boolean() }), v.null()),
+  ),
+  run: v.optional(
+    v.object({
+      startedAt: v.optional(v.number()),
+      timeMs: v.optional(v.number()),
+      commands: v.array(commandValidator),
+      incomplete: v.number(),
+    }),
+  ),
+});
+const runIdentityArgs = {
+  userId: v.string(),
+  chatId: v.string(),
+  runId: v.string(),
+};
+
+/** One page of an owned chat's history for `readRunHistoryEvidence`. */
+const scanPositionValidator = v.object({
+  creationTime: v.number(),
+  read: v.array(v.string()),
+});
+
+export const scanHistoryPage = internalQuery({
+  args: { ...runIdentityArgs, after: v.optional(scanPositionValidator) },
+  returns: v.union(
+    v.null(),
+    v.object({
+      rows: v.array(scannedRowValidator),
+      truncated: v.boolean(),
+      position: v.optional(scanPositionValidator),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    if (!(await ownedChat(ctx, args.userId, args.chatId))) return null;
+    const page = await scanHistory(ctx, args, {
+      requireAttestation: true,
+      after: args.after,
+    });
+    return {
+      rows: page.rows,
+      truncated: page.truncated,
+      ...(page.position === undefined ? {} : { position: page.position }),
+    };
+  },
+});
+
+/** The run's chat marker and subagent overlap, read after its history. */
+export const readRunState = internalQuery({
+  args: { ...runIdentityArgs, burstStart: v.number(), burstEnd: v.number() },
+  returns: v.union(
+    v.null(),
+    v.object({ markerActive: v.boolean(), subagentOverlap: v.boolean() }),
+  ),
+  handler: async (ctx, args) => {
+    const chat = await ownedChat(ctx, args.userId, args.chatId);
+    if (!chat) return null;
+    return {
+      markerActive: chat.active_trigger_run_id === args.runId,
+      subagentOverlap: await subagentMayOverlap(ctx, args),
+    };
+  },
+});
+
+/**
+ * `readRunEvidence` over the chat's whole history, read in bounded pages of
+ * the same scan instead of stopping at one. Each page re-checks ownership and
+ * the deletion fence; the run's marker and subagents are read after the last
+ * page. A chat longer than `MAX_HISTORY_PAGES` pages, or whose stored text
+ * passes `MAX_HISTORY_TEXT_CHARS`, is still truncated.
+ * The evidence, coverage and refusals are otherwise those of
+ * `readRunEvidence`, which returns the same result for a chat one page holds.
+ */
+export const readRunHistoryEvidence = action({
+  args: { ...runArgs, triggerRun: v.optional(triggerRunValidator) },
+  returns: runEvidenceResult,
+  handler: async (ctx, args): Promise<Infer<typeof runEvidenceResult>> => {
+    authorizeEgressReview(args.serviceKey);
+    assertBurst(args);
+    assertTriggerRun(args.triggerRun);
+    const identity = {
+      userId: args.userId,
+      chatId: args.chatId,
+      runId: args.runId,
+    };
+    // Pages run newest first; each holds its rows oldest first.
+    const pages: ScannedRow[][] = [];
+    let truncated = true;
+    let after: ScanPosition | undefined;
+    let chars = 0;
+    for (
+      let page = 0;
+      page < MAX_HISTORY_PAGES && truncated && chars <= MAX_HISTORY_TEXT_CHARS;
+      page++
+    ) {
+      const read: {
+        rows: ScannedRow[];
+        truncated: boolean;
+        position?: ScanPosition;
+      } | null = await ctx.runQuery(
+        internal.egressAbuseReview.scanHistoryPage,
+        {
+          ...identity,
+          ...(after === undefined ? {} : { after }),
+        },
+      );
+      if (!read) return unavailable("run_mismatch");
+      pages.push(read.rows);
+      for (const row of read.rows)
+        chars +=
+          (row.user?.text.length ?? 0) +
+          (row.run?.commands.reduce((sum, c) => sum + c.text.length, 0) ?? 0);
+      truncated = read.truncated;
+      // A page that read nothing new cannot advance; report truncation.
+      if (truncated && !read.position) break;
+      after = read.position;
+    }
+    const state: { markerActive: boolean; subagentOverlap: boolean } | null =
+      await ctx.runQuery(internal.egressAbuseReview.readRunState, {
+        ...identity,
+        burstStart: args.burstStart,
+        burstEnd: args.burstEnd,
+      });
+    if (!state) return unavailable("run_mismatch");
+    const run = placeRun(
+      { rows: pages.reverse().flat(), truncated },
+      args,
+      state.markerActive,
+      args.triggerRun,
+    );
+    const unreadable = unreadableRun(run);
+    if (unreadable) return unreadable;
+    if (state.subagentOverlap) return unavailable("subagent_overlap");
+    return runEvidence(run as PlacedRun & { runStart: number }, args);
   },
 });
 

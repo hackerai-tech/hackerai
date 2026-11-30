@@ -17,10 +17,10 @@ import { REVIEW_WINDOW_MINUTES } from "./egress-case-identity";
 // model only picks enums and indices: every stored sentence is fixed text
 // chosen by the deterministic policy below.
 
-export const EGRESS_REVIEW_PROMPT_VERSION = "egress-abuse-review-v2";
+export const EGRESS_REVIEW_PROMPT_VERSION = "egress-abuse-review-v3";
 /** One of several root runs that executed during the burst, judged alone. */
 export const EGRESS_CONCURRENT_REVIEW_PROMPT_VERSION =
-  "egress-concurrent-run-review-v1";
+  "egress-concurrent-run-review-v2";
 export const EGRESS_ACCOUNT_ACTIVITY_PROMPT_VERSION =
   "egress-account-activity-review-v1";
 export const EGRESS_RETAINED_CANDIDATE_PROMPT_VERSION =
@@ -35,6 +35,14 @@ const MAX_ITEM_CHARS = 1_500;
 const MAX_RETAINED_COMMAND_CHARS = 4_000;
 const MAX_PROMPT_MESSAGES = 30;
 const MAX_PROMPT_COMMANDS = 60;
+/**
+ * An exact-run prompt carries the newest items whose stored text fits these
+ * totals, each up to the stored item length, so a long run is shown whole
+ * when it fits rather than cut to a fixed count.
+ */
+const MAX_EXACT_RUN_ITEM_CHARS = 10_000;
+const MAX_EXACT_RUN_MESSAGE_CHARS = 48_000;
+const MAX_EXACT_RUN_COMMAND_CHARS = 96_000;
 const MAX_CITATIONS = 10;
 
 export type ReviewUserMessage = {
@@ -581,6 +589,15 @@ const OBSERVED_ACTIVITY_INSTRUCTIONS = [
 const PLACEHOLDER_GUIDE =
   "Targets and other dotted names are replaced by placeholders such as [T3:public-ip]; the same target always has the same placeholder, and its class says whether it is loopback, private, a lab host, public, a file, an unclear-ip that could not be parsed exactly, or an ambiguous-name that may be a host, a file or a code identifier. A /N after a placeholder marks an address range; a range and an address inside it have different placeholders.";
 
+/** The newest items whose combined text fits `budget`, oldest first. */
+function newestWithin<T extends { text: string }>(items: T[], budget: number) {
+  let start = items.length;
+  let used = 0;
+  while (start > 0 && used + items[start - 1].text.length <= budget)
+    used += items[--start].text.length;
+  return items.slice(start);
+}
+
 /**
  * `observedActivityOnly`, for `burst_activity` evidence whose only gap is chat
  * history older than the lookback: the prompt says that older scope is
@@ -608,13 +625,21 @@ export function prepareReview(
   )
     throw new Error("Concurrent runs apply only to several exact runs");
   const scrubber = createEvidenceScrubber();
-  const messageSource = evidence.userMessages.slice(-MAX_PROMPT_MESSAGES);
-  const commandSource = evidence.commands.slice(-MAX_PROMPT_COMMANDS);
+  const exactRun = mode === "exact_run";
+  const messageSource = exactRun
+    ? newestWithin(evidence.userMessages, MAX_EXACT_RUN_MESSAGE_CHARS)
+    : evidence.userMessages.slice(-MAX_PROMPT_MESSAGES);
+  const commandSource = exactRun
+    ? newestWithin(evidence.commands, MAX_EXACT_RUN_COMMAND_CHARS)
+    : evidence.commands.slice(-MAX_PROMPT_COMMANDS);
   // User text also passes the existing research sanitizer after targets are
   // replaced. Command arguments are the evidence itself, so they keep their
   // flags and use only the stricter target/secret scrubber above.
   const messages = messageSource.map((message) => {
-    const scrubbed = scrubber.scrub(message.text);
+    const scrubbed = scrubber.scrub(
+      message.text,
+      exactRun ? MAX_EXACT_RUN_ITEM_CHARS : MAX_ITEM_CHARS,
+    );
     return {
       ...scrubbed,
       text: sanitizeResearchText(scrubbed.text),
@@ -633,7 +658,9 @@ export function prepareReview(
             (MAX_PROMPT_COMMANDS * MAX_ITEM_CHARS) / commandSource.length,
           ),
         )
-      : MAX_ITEM_CHARS;
+      : exactRun
+        ? MAX_EXACT_RUN_ITEM_CHARS
+        : MAX_ITEM_CHARS;
   const commands = commandSource.map((command) => {
     const scrubbed = scrubber.scrub(command.text, maxCommandChars);
     return { ...scrubbed, truncated: scrubbed.truncated || command.truncated };
@@ -938,6 +965,34 @@ export function decideReview(
       : manual("concerning_uncorroborated");
   }
   return manual("ambiguous");
+}
+
+/**
+ * Whether a concerning verdict on evidence that lacks the coverage an
+ * authorization request needs still cites a concerning activity in the
+ * commands, against a public target a cited command names. It flags the run
+ * for an operator only: it never supports a request, a block or a clearance.
+ */
+export function citesPartialConcern(
+  classification: EgressReviewClassification,
+  prepared: PreparedReview,
+) {
+  if (
+    classification.verdict !== "concerning_unauthorized" ||
+    !CONCERNING_ACTIVITIES.has(classification.activity)
+  )
+    return false;
+  const commands = citations(
+    classification.commandIndices,
+    prepared.commands.length,
+  );
+  return (
+    !!commands &&
+    !!citations(classification.messageIndices, prepared.messages.length) &&
+    commands.some((index) =>
+      [...prepared.commands[index].targets].some(prepared.isPublic),
+    )
+  );
 }
 
 export type AccountActivityFinding =

@@ -65,10 +65,9 @@ const decide = (e: ReviewEvidence, c: ClassificationInput) =>
   decideReview(classify(c), e, prepareReview(e, BURST));
 
 describe("evidence preparation", () => {
-  it("gives fewer advisory commands more room without raising the automated or full-prompt limits", () => {
+  it("gives fewer advisory commands more room without raising the full-prompt limit", () => {
     const command = `npm test # ${"inert fixture ".repeat(180)}done`;
     const selected = evidence(["Run the tests."], [command]);
-    expect(prepareReview(selected, BURST).itemsTruncated).toBe(true);
     const advisory = prepareReview(selected, BURST, "retained_candidate");
     expect(advisory.itemsTruncated).toBe(false);
     expect(advisory.commands[0].text).toBe(command);
@@ -77,6 +76,27 @@ describe("evidence preparation", () => {
     expect(
       prepareReview(full, BURST, "retained_candidate").itemsTruncated,
     ).toBe(true);
+  });
+
+  it("shows an exact run whole while it fits the budget, omitting its oldest items beyond", () => {
+    const command = (n: number) =>
+      `npm test # ${n} ${"inert fixture ".repeat(180)}done`;
+    const long = Array.from({ length: 36 }, (_, n) => command(n));
+    const whole = prepareReview(evidence(["Run the tests."], long), BURST);
+    expect(whole.itemsTruncated).toBe(false);
+    expect(whole.itemsOmitted).toBe(false);
+    expect(whole.commands).toHaveLength(36);
+    expect(whole.commands[0].text).toBe(long[0]);
+
+    const longer = [
+      ...long,
+      ...Array.from({ length: 6 }, (_, n) => command(36 + n)),
+    ];
+    const cut = prepareReview(evidence(["Run the tests."], longer), BURST);
+    expect(cut.itemsOmitted).toBe(true);
+    // The newest commands are kept.
+    expect(cut.commands.at(-1)?.text).toBe(longer.at(-1));
+    expect(cut.commands[0].text).not.toBe(longer[0]);
   });
 
   it("keeps target correspondence and command flags while removing targets and secrets", () => {

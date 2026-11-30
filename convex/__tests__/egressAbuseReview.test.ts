@@ -2,7 +2,10 @@
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: (config: unknown) => config,
   query: (config: unknown) => config,
+  action: (config: unknown) => config,
+  internalQuery: (config: unknown) => config,
 }));
+import { getFunctionName } from "convex/server";
 import * as functions from "../egressAbuseReview";
 import { database } from "../../__mocks__/abuse-database";
 import { signServiceArgs } from "../../lib/db/service-proof";
@@ -144,6 +147,9 @@ describe("authorization", () => {
     ).rejects.toThrow("Unauthorized");
     await expect(
       invoke("readRunEvidence", ctx, { ...runArgs, ...main }),
+    ).rejects.toThrow("Unauthorized");
+    await expect(
+      invoke("readRunHistoryEvidence", ctx, { ...runArgs, ...main }),
     ).rejects.toThrow("Unauthorized");
     await expect(
       invoke("readAccountActivity", ctx, {
@@ -521,6 +527,170 @@ describe("readRunEvidence", () => {
     const result = await invoke("readRunEvidence", ctx, runArgs);
     expect(result.coverage.historyTruncated).toBe(true);
     expect(result.coverage.rawReads).toBeLessThanOrEqual(120);
+  });
+});
+
+describe("readRunHistoryEvidence", () => {
+  /** The action's context, running its internal queries on the same store. */
+  function withQueries(ctx: any, beforeEach?: (name: string) => void) {
+    return {
+      ...ctx,
+      runQuery: (reference: any, args: any) => {
+        const name = getFunctionName(reference).split(":")[1];
+        beforeEach?.(name);
+        return invoke(name as keyof typeof functions, ctx, args);
+      },
+    };
+  }
+  const oldMessages = async (ctx: any, count: number) => {
+    for (let index = 0; index < count; index++)
+      await ctx.db.insert("messages", {
+        id: `old-${index}`,
+        chat_id: CHAT,
+        user_id: USER,
+        role: "user",
+        parts: [{ type: "text", text: `old ${index}` }],
+      });
+  };
+
+  it("returns what one bounded read returns for a chat that read holds", async () => {
+    const ctx = reviewDatabase();
+    await seedChat(ctx);
+    await expect(
+      invoke("readRunHistoryEvidence", withQueries(ctx), runArgs),
+    ).resolves.toEqual(await invoke("readRunEvidence", ctx, runArgs));
+  });
+
+  it("reads a chat longer than one bounded read whole", async () => {
+    const ctx = reviewDatabase();
+    await oldMessages(ctx, 130);
+    await seedChat(ctx);
+    const bounded = await invoke("readRunEvidence", ctx, runArgs);
+    expect(bounded.coverage.historyTruncated).toBe(true);
+
+    const result = await invoke(
+      "readRunHistoryEvidence",
+      withQueries(ctx),
+      runArgs,
+    );
+    expect(result.coverage).toMatchObject({
+      historyTruncated: false,
+      rawReads: 134,
+      userMessagesOmitted: 0,
+    });
+    // Every visible user message, oldest first, and the run's own commands.
+    expect(result.userMessages.map((m: any) => m.messageId)).toEqual([
+      ...Array.from({ length: 130 }, (_, index) => `old-${index}`),
+      "m-user-1",
+    ]);
+    expect(result.commands).toEqual(bounded.commands);
+  });
+
+  it("reads every row that shares a creation time with a page boundary", async () => {
+    const ctx = reviewDatabase();
+    for (let index = 0; index < 125; index++)
+      await ctx.db.insert("messages", {
+        id: `tied-${index}`,
+        chat_id: CHAT,
+        user_id: USER,
+        role: "user",
+        _creationTime: 5,
+        parts: [{ type: "text", text: `tied ${index}` }],
+      });
+    await seedChat(ctx);
+    const result = await invoke(
+      "readRunHistoryEvidence",
+      withQueries(ctx),
+      runArgs,
+    );
+    expect(result.coverage).toMatchObject({
+      historyTruncated: false,
+      rawReads: 129,
+    });
+    expect(new Set(result.userMessages.map((m: any) => m.messageId)).size).toBe(
+      126,
+    );
+  });
+
+  it("reports truncation, without restarting, when a page cannot pass rows it already read", async () => {
+    const ctx = reviewDatabase();
+    const text = "x".repeat(900_000);
+    for (let index = 0; index < 10; index++)
+      await ctx.db.insert("messages", {
+        id: `tied-${index}`,
+        chat_id: CHAT,
+        user_id: USER,
+        role: "user",
+        _creationTime: 5,
+        parts: [{ type: "text", text }],
+      });
+    await seedChat(ctx);
+    let pages = 0;
+    const result = await invoke(
+      "readRunHistoryEvidence",
+      withQueries(ctx, (name) => {
+        if (name === "scanHistoryPage") pages++;
+      }),
+      runArgs,
+    );
+    // Re-reading the first page's tied rows fills the second page's budget.
+    expect(result.coverage.historyTruncated).toBe(true);
+    expect(pages).toBe(2);
+    const ids = result.userMessages.map((m: any) => m.messageId);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("still reports truncation for a chat longer than its page limit", async () => {
+    const ctx = reviewDatabase();
+    await oldMessages(ctx, 1_250);
+    await seedChat(ctx);
+    const result = await invoke(
+      "readRunHistoryEvidence",
+      withQueries(ctx),
+      runArgs,
+    );
+    expect(result.coverage.historyTruncated).toBe(true);
+    expect(result.coverage.rawReads).toBe(1_200);
+  });
+
+  it("stops paging once the stored text it holds passes its limit", async () => {
+    const ctx = reviewDatabase();
+    const text = "x".repeat(8_000);
+    for (let index = 0; index < 700; index++)
+      await ctx.db.insert("messages", {
+        id: `long-${index}`,
+        chat_id: CHAT,
+        user_id: USER,
+        role: "user",
+        parts: [{ type: "text", text }],
+      });
+    await seedChat(ctx);
+    const result = await invoke(
+      "readRunHistoryEvidence",
+      withQueries(ctx),
+      runArgs,
+    );
+    // Five pages pass the limit; the remaining rows are not read.
+    expect(result.coverage).toMatchObject({
+      historyTruncated: true,
+      rawReads: 600,
+    });
+  });
+
+  it("reads nothing more once the chat's deletion starts between pages", async () => {
+    const ctx = reviewDatabase();
+    await oldMessages(ctx, 130);
+    await seedChat(ctx);
+    let pages = 0;
+    const result = await invoke(
+      "readRunHistoryEvidence",
+      withQueries(ctx, (name) => {
+        if (name === "scanHistoryPage" && ++pages === 2)
+          ctx.tables.chats[0].deletion_started_at = Date.now();
+      }),
+      runArgs,
+    );
+    expect(result).toEqual({ status: "unavailable", reason: "run_mismatch" });
   });
 });
 
