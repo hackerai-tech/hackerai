@@ -44,6 +44,10 @@ import {
 } from "@/lib/pricing/pro-yearly";
 import { hasActiveSuspensionForUser } from "@/lib/suspensions";
 import { BILLING_ERRORS } from "@/lib/billing/billing-errors";
+import {
+  hasConflictingResume,
+  RESUME_PURCHASE_CONFLICT,
+} from "@/lib/billing/pause-resume-purchase";
 import { hasRecentCanceledRenewalAtRisk } from "@/lib/billing/canceled-renewal-invoice";
 import {
   PRO_PLUS_ENTRY_FLAG,
@@ -653,6 +657,7 @@ const handleSubscribe = async (req: NextRequest) => {
       }
     }
 
+    const newCustomer = !customer;
     if (!customer) {
       // Create new Stripe customer
       customer = await stripe.customers.create({
@@ -687,6 +692,10 @@ const handleSubscribe = async (req: NextRequest) => {
         },
         { status: 409 },
       );
+    }
+
+    if (!newCustomer && (await hasConflictingResume(stripe, customer.id))) {
+      return json(RESUME_PURCHASE_CONFLICT, { status: 409 });
     }
 
     // Shared Preview configuration can point at another branch. Use Vercel's
@@ -858,6 +867,13 @@ const handleSubscribe = async (req: NextRequest) => {
         checkout_reason: checkoutReason,
         checkout_limit_type: checkoutLimitType,
       });
+    }
+
+    // A resume may have started during Checkout creation. Resume checks open
+    // Checkout sessions too. Retire this session before exposing its URL.
+    if (!newCustomer && (await hasConflictingResume(stripe, customer.id))) {
+      await stripe.checkout.sessions.expire(session.id);
+      return json(RESUME_PURCHASE_CONFLICT, { status: 409 });
     }
 
     if (

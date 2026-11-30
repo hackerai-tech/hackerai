@@ -2327,7 +2327,10 @@ describe("POST /api/subscription/webhook", () => {
       resumeAttemptCount: 1,
     };
 
-    function mockPausedPlanPayment(subscriptionStatus = "active") {
+    function mockPausedPlanPayment(
+      subscriptionStatus = "active",
+      latestInvoice = "in_pause_resume",
+    ) {
       mockConstructEvent.mockReturnValue({
         id: "evt_pause_resume_paid",
         type: "invoice.paid",
@@ -2368,7 +2371,7 @@ describe("POST /api/subscription/webhook", () => {
         id: "sub_resumed",
         customer: "cus_paused",
         status: subscriptionStatus,
-        latest_invoice: "in_pause_resume",
+        latest_invoice: latestInvoice,
         metadata: {
           checkoutType: "pause_resume",
           checkoutSource: "pause_resume",
@@ -2514,20 +2517,34 @@ describe("POST /api/subscription/webhook", () => {
       );
     });
 
-    it("never completes the pause from an invoice on an unpaid subscription", async () => {
+    it("reconciles the paid first invoice after a renewal without granting current-period benefits", async () => {
+      mockPausedPlanPayment("active", "in_later_cycle");
+      mockConvexQuery.mockResolvedValue(PAUSE as never);
+      mockPauseClaim();
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      expect(
+        mutationCalls("subscriptionPauses.markResumeSucceeded"),
+      ).toHaveLength(1);
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+    });
+
+    it("asks Stripe to redeliver a paid invoice while the subscription still looks incomplete", async () => {
       mockPausedPlanPayment("incomplete");
       mockConvexQuery.mockResolvedValue(PAUSE as never);
       mockPauseClaim();
       const { POST } = await import("../route");
-
-      const response = await POST(makeWebhookRequest());
-
-      expect(response.status).toBe(200);
-      expect(mockConvexQuery).not.toHaveBeenCalled();
-      expect(mutationCalls("subscriptionPauses.claimResume")).toEqual([]);
-      expect(mutationCalls("subscriptionPauses.markResumeSucceeded")).toEqual(
-        [],
+      await expect(POST(makeWebhookRequest())).rejects.toThrow(
+        "still incomplete",
       );
+      expect(
+        mutationCalls("subscriptionPauses.markResumeSucceeded"),
+      ).toHaveLength(0);
+      expect(mockConvexMutation).not.toHaveBeenCalledWith(
+        "extraUsage.checkAndMarkWebhook",
+        { serviceKey: "service_key", eventId: "evt_pause_resume_paid" },
+      );
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
     });
   });
 

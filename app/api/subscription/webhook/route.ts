@@ -1321,6 +1321,32 @@ async function handleInvoicePaid(
     subscription.status,
   );
   const isCurrentInvoice = latestInvoiceId === invoice.id;
+  // The first invoice settles the pause even when a later billing period has
+  // started. Entitlements and credits below still require the current invoice.
+  if (
+    invoice.billing_reason === "subscription_create" &&
+    !paidAfterCancellation &&
+    metadataString(subscription.metadata, "checkoutType") ===
+      PAUSE_RESUME_CHECKOUT_TYPE
+  ) {
+    const pauseResume = await reconcilePaidPauseResume({
+      subscription,
+      customerId,
+      userIds,
+      paidPlan: { priceId: invoicePriceId, quantity: invoiceQuantity ?? 1 },
+      now: Date.now(),
+    });
+    if (pauseResume !== "resumed") {
+      phLogger.info("subscription_pause_resume_paid_invoice_skipped", {
+        event: "subscription_pause_resume_paid_invoice_skipped",
+        stripe_invoice_id: invoice.id,
+        stripe_subscription_id: subscription.id,
+        stripe_customer_id: customerId,
+        reconciliation: pauseResume,
+      });
+    }
+  }
+
   if (!isEntitledSubscription || !isCurrentInvoice) {
     await recordInvoluntaryChurnEvent({
       stripeEventId,
@@ -1414,31 +1440,6 @@ async function handleInvoicePaid(
       requires_manual_reconciliation: true,
     });
     return;
-  }
-
-  // "Resume now" leaves the pause waiting on this first invoice. Complete it
-  // only from an eligible paid invoice, before other side effects, so a busy
-  // claim throws and Stripe redelivers without repeating them.
-  if (
-    invoice.billing_reason === "subscription_create" &&
-    metadataString(subscription.metadata, "checkoutType") ===
-      PAUSE_RESUME_CHECKOUT_TYPE
-  ) {
-    const pauseResume = await reconcilePaidPauseResume({
-      subscription,
-      customerId,
-      userIds,
-      now: Date.now(),
-    });
-    if (pauseResume !== "resumed") {
-      phLogger.info("subscription_pause_resume_paid_invoice_skipped", {
-        event: "subscription_pause_resume_paid_invoice_skipped",
-        stripe_invoice_id: invoice.id,
-        stripe_subscription_id: subscription.id,
-        stripe_customer_id: customerId,
-        reconciliation: pauseResume,
-      });
-    }
   }
 
   const includedUsagePoints = includedUsagePointsForStripePrice(

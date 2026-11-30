@@ -35,6 +35,8 @@ export const PAUSE_RESUME_PAYMENT_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const PAUSE_RESUME_PAYMENT_RECHECK_MS = 6 * 60 * 60 * 1000;
 
 export const PAUSE_RESUME_PAYMENT_MESSAGES = {
+  unconfirmedRequest:
+    "Stripe hasn’t confirmed your restart. Contact support so we can check the payment before you try again.",
   paymentPageUnavailable:
     "The payment page is unavailable right now. Try again shortly.",
   paymentProcessing:
@@ -50,6 +52,28 @@ const ENTITLED_STATUSES: ReadonlySet<Stripe.Subscription.Status> = new Set([
   "active",
   "trialing",
 ]);
+
+export async function listCustomerSubscriptions(
+  stripe: Stripe,
+  customerId: string,
+): Promise<Stripe.Subscription[]> {
+  const result: Stripe.Subscription[] = [];
+  let startingAfter: string | undefined;
+  for (;;) {
+    const page = await stripe.subscriptions.list({
+      customer: customerId,
+      status: "all",
+      limit: 100,
+      ...(startingAfter && { starting_after: startingAfter }),
+    });
+    result.push(...page.data);
+    if (!page.has_more) return result;
+    const lastId = page.data.at(-1)?.id;
+    if (!lastId || lastId === startingAfter)
+      throw new Error("Incomplete Stripe subscription history");
+    startingAfter = lastId;
+  }
+}
 
 /** A subscription this pause's resume flow created (never the paused one). */
 export function isOwnPauseResumeSubscription(
@@ -243,6 +267,23 @@ export function pendingPaymentHoldUntil(
     createdMs + PAUSE_RESUME_PAYMENT_WINDOW_MS,
     now + PAUSE_RESUME_PAYMENT_RECHECK_MS,
   );
+}
+
+/** An open Checkout that could start another subscription for the customer. */
+export function isOpenSubscriptionCheckout(
+  session: Stripe.Checkout.Session,
+): boolean {
+  return session.mode === "subscription" && session.status === "open";
+}
+
+/** Earliest time automatic resume may act again while `session` is open. */
+export function openCheckoutHoldUntil(
+  session: Stripe.Checkout.Session,
+  now: number,
+): number {
+  const expiresMs =
+    typeof session.expires_at === "number" ? session.expires_at * 1000 : 0;
+  return Math.max(expiresMs, now + PAUSE_RESUME_PAYMENT_RECHECK_MS);
 }
 
 /**

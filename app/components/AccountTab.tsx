@@ -59,6 +59,36 @@ type AccountCancellationStatus = SubscriptionCancellationStatus & {
   statusUnavailable?: boolean;
 };
 
+// Paying the restart invoice happens on Stripe, so the return is a fresh page
+// load or a back/forward cache restore. This tab-scoped marker records only the
+// billing scope that started the payment, so the return can pick up the new
+// entitlements once the pause clears.
+const RESUME_PAYMENT_MARKER_KEY = "hackerai:pause-resume-payment";
+
+function readResumePaymentMarker(): string | null {
+  try {
+    return window.sessionStorage.getItem(RESUME_PAYMENT_MARKER_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeResumePaymentMarker(billingScope: string) {
+  try {
+    window.sessionStorage.setItem(RESUME_PAYMENT_MARKER_KEY, billingScope);
+  } catch {
+    // Storage can be unavailable; the user can still reload after paying.
+  }
+}
+
+function clearResumePaymentMarker() {
+  try {
+    window.sessionStorage.removeItem(RESUME_PAYMENT_MARKER_KEY);
+  } catch {
+    // Nothing to clear when storage is unavailable.
+  }
+}
+
 function formatCancellationDate(currentPeriodEnd?: number) {
   if (!currentPeriodEnd) return null;
 
@@ -355,6 +385,27 @@ const AccountTab = () => {
     return () => window.removeEventListener("pageshow", handlePageShow);
   }, []);
 
+  // After paying the restart invoice, the session still carries Free
+  // entitlements. Refresh once the pause record clears, which can happen after
+  // the return (remount or back/forward restore) while Stripe's webhook is
+  // still processing. The marker is removed before reloading so the refreshed
+  // page cannot loop.
+  const userId = user?.id;
+  useEffect(() => {
+    if (!userId) return;
+    const markerScope = readResumePaymentMarker();
+    if (markerScope === null) return;
+    if (markerScope !== billingScope || subscription !== "free") {
+      clearResumePaymentMarker();
+      return;
+    }
+    // undefined is still loading; a remaining pause means the invoice is
+    // unpaid or not yet processed.
+    if (activePause !== null) return;
+    clearResumePaymentMarker();
+    reloadWithEntitlementRefresh();
+  }, [userId, billingScope, subscription, activePause]);
+
   const handleResumePlan = async () => {
     if (isResumingPlan) return;
 
@@ -364,6 +415,7 @@ const AccountTab = () => {
       if (!result.resumed) {
         // Stripe's hosted invoice shows the price and handles bank approval
         // or a different card. Access returns only once that invoice is paid.
+        if (userId) writeResumePaymentMarker(billingScope);
         window.location.href = result.paymentUrl;
         return;
       }
@@ -374,6 +426,7 @@ const AccountTab = () => {
       );
       // Entitlements come from the WorkOS session, so reload with the same
       // refresh hint the PentestGPT migration uses.
+      clearResumePaymentMarker();
       reloadWithEntitlementRefresh();
     } catch (error) {
       toast.error(

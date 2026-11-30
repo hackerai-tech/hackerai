@@ -10,10 +10,14 @@ import {
 import { BILLING_ERRORS } from "@/lib/billing/billing-errors";
 import {
   PAUSE_RESUME_PAYMENT_MESSAGES,
+  PAUSE_RESUME_PAYMENT_RECHECK_MS,
   classifyPauseResumeSubscriptions,
+  listCustomerSubscriptions,
   customerConfirmedResumeParams,
+  isOpenSubscriptionCheckout,
   isOwnPauseResumeSubscription,
   isPaidPauseResumeSubscription,
+  openCheckoutHoldUntil,
   pendingPaymentHoldUntil,
   pendingResumePayment,
   type PauseResumeSubscriptionState,
@@ -59,13 +63,19 @@ const MANUAL_SURFACE = "account_settings";
 const CRON_SURFACE = "pause_resume_cron";
 
 type ConvexClient = ReturnType<typeof getConvexClient>;
+type ClaimedPause = NonNullable<
+  FunctionReturnType<typeof api.subscriptionPauses.claimResume>
+>;
 
 /** A pause this process holds the serialized resume claim for. */
 type ClaimedResume = {
   convex: ConvexClient;
   key: string;
-  claimed: SubscriptionPauseRecord;
-  /** Status before this claim, restored when the attempt leaves it unpaid. */
+  claimed: ClaimedPause;
+  /**
+   * Caller's pre-claim read. Only a fallback for claims without the origin
+   * Convex records atomically (`claimed.resumeClaimOriginStatus`).
+   */
   priorStatus: SubscriptionPauseRecord["status"];
   trigger: ResumeTrigger;
   now: number;
@@ -92,25 +102,37 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function listCustomerSubscriptions(
+/** An open subscription-mode Checkout that could start a competing plan. */
+async function findOpenSubscriptionCheckout(
   customerId: string,
-): Promise<Stripe.Subscription[]> {
-  const result: Stripe.Subscription[] = [];
+): Promise<Stripe.Checkout.Session | undefined> {
   let startingAfter: string | undefined;
   for (;;) {
-    const page = await stripe.subscriptions.list({
+    const page = await stripe.checkout.sessions.list({
       customer: customerId,
-      status: "all",
+      status: "open",
       limit: 100,
       ...(startingAfter && { starting_after: startingAfter }),
     });
-    result.push(...page.data);
-    if (!page.has_more) return result;
+    const open = page.data.find(isOpenSubscriptionCheckout);
+    if (open) return open;
+    if (!page.has_more) return undefined;
     const lastId = page.data.at(-1)?.id;
     if (!lastId || lastId === startingAfter)
-      throw new Error("Incomplete Stripe subscription history");
+      throw new Error("Incomplete Stripe Checkout history");
     startingAfter = lastId;
   }
+}
+
+function createDefinitelyRejected(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const { type, statusCode } = error as { type?: string; statusCode?: number };
+  return (
+    (type === "StripeInvalidRequestError" &&
+      (statusCode === 400 || statusCode === 404)) ||
+    type === "StripeAuthenticationError" ||
+    type === "StripePermissionError"
+  );
 }
 
 async function resolvePaymentMethodId(
@@ -197,7 +219,7 @@ async function claimResume(
 ): Promise<{
   convex: ConvexClient;
   key: string;
-  claimed: SubscriptionPauseRecord;
+  claimed: ClaimedPause;
 } | null> {
   const convex = getConvexClient();
   const key = serviceKey();
@@ -257,6 +279,18 @@ export async function resumePausedSubscription(
     : resumeWithSavedCard(context);
 }
 
+/** The status this claim started from, as Convex recorded it atomically. */
+function claimOrigin(
+  context: ClaimedResume,
+): SubscriptionPauseRecord["status"] {
+  return context.claimed.resumeClaimOriginStatus ?? context.priorStatus;
+}
+
+/** Automatic resume stays scheduled unless the pause had failed terminally. */
+function automaticRetryRemains(context: ClaimedResume): boolean {
+  return claimOrigin(context) !== "resume_failed";
+}
+
 /**
  * Release an unpaid attempt's claim without consuming the pause: restore its
  * pre-claim status and keep its scheduled resume time, deferred only while
@@ -265,6 +299,7 @@ export async function resumePausedSubscription(
 async function releaseUnpaidClaim(
   context: ClaimedResume,
   holdUntil?: number,
+  resolvedCreateKey?: string,
 ): Promise<boolean> {
   const { convex, key, claimed, now } = context;
   const lastError = claimed.lastResumeError;
@@ -275,12 +310,16 @@ async function releaseUnpaidClaim(
       unchargedClaim: {
         claimedAt: claimed.resumeClaimedAt!,
         attemptCount: claimed.resumeAttemptCount,
-        restoreScheduled: context.priorStatus === "scheduled",
+        restoreScheduled: claimOrigin(context) === "scheduled",
+        ...(resolvedCreateKey !== undefined && {
+          resolvedCreateKey,
+        }),
       },
       ...(lastError !== undefined && { error: lastError }),
       // A terminal failure stays terminal: a manual attempt must not opt the
       // customer back into automatic charges of the card that already failed.
-      ...(context.priorStatus !== "resume_failed" && {
+      // Convex enforces this from the recorded origin as well.
+      ...(automaticRetryRemains(context) && {
         retryAt: Math.max(claimed.resumeAt, holdUntil ?? 0),
       }),
       failedAt: now,
@@ -393,7 +432,7 @@ async function settleExistingSubscription(
       return {
         outcome: "failed",
         failureKind: "unexpected",
-        retryScheduled: context.priorStatus !== "resume_failed",
+        retryScheduled: automaticRetryRemains(context),
         message:
           state.reason === "other_plan_active"
             ? PAUSE_RESUME_PAYMENT_MESSAGES.otherPlanActive
@@ -401,8 +440,66 @@ async function settleExistingSubscription(
       };
     }
     case "payment_pending":
+      if (context.trigger === "cron") {
+        // Automatic resume never offers or inspects the customer's payment
+        // page; it only waits until Stripe can no longer collect it.
+        await releaseUnpaidClaim(
+          context,
+          pendingPaymentHoldUntil(state.subscription, now),
+          state.subscription.metadata.hackeraiResumeRequestKey,
+        );
+        phLogger.info("subscription_pause_resume_payment_pending", {
+          event: "subscription_pause_resume_payment_pending",
+          ...context.analytics,
+          stripe_subscription_id: state.subscription.id,
+        });
+        return {
+          outcome: "payment_pending",
+          stripeSubscriptionId: state.subscription.id,
+        };
+      }
       return offerPendingPayment(context, state.subscription);
   }
+}
+
+/** Another subscription Checkout is open; wait for it instead of creating. */
+async function deferForOpenCheckout(
+  context: ClaimedResume,
+  session: Stripe.Checkout.Session,
+  resolvedCreateKey?: string,
+): Promise<ResumePausedSubscriptionOutcome> {
+  await releaseUnpaidClaim(
+    context,
+    openCheckoutHoldUntil(session, context.now),
+    resolvedCreateKey,
+  );
+  phLogger.warn("subscription_pause_resume_conflict", {
+    event: "subscription_pause_resume_conflict",
+    ...context.analytics,
+    conflict_reason: "checkout_open",
+    stripe_checkout_session_id: session.id,
+  });
+  return {
+    outcome: "failed",
+    failureKind: "unexpected",
+    retryScheduled: automaticRetryRemains(context),
+    message: PAUSE_RESUME_PAYMENT_MESSAGES.otherPaymentPending,
+  };
+}
+
+/** Automatic resume waits out an unresolved customer-confirmed create. */
+async function deferForPendingRequest(
+  context: ClaimedResume,
+  until: number,
+): Promise<ResumePausedSubscriptionOutcome> {
+  await releaseUnpaidClaim(context, until);
+  phLogger.info("subscription_pause_resume_deferred", {
+    event: "subscription_pause_resume_deferred",
+    ...context.analytics,
+    defer_reason: "manual_request_unresolved",
+    retry_at: new Date(until).toISOString(),
+  });
+  return { outcome: "not_claimable" };
 }
 
 async function pendingInvoice(
@@ -431,6 +528,7 @@ async function offerPendingPayment(
   await releaseUnpaidClaim(
     context,
     pendingPaymentHoldUntil(subscription, context.now),
+    subscription.metadata.hackeraiResumeRequestKey,
   );
 
   if (payment.status === "unavailable") {
@@ -443,7 +541,7 @@ async function offerPendingPayment(
     return {
       outcome: "failed",
       failureKind: "unexpected",
-      retryScheduled: context.priorStatus !== "resume_failed",
+      retryScheduled: automaticRetryRemains(context),
       message: PAUSE_RESUME_PAYMENT_MESSAGES.paymentPageUnavailable,
     };
   }
@@ -465,32 +563,114 @@ async function offerPendingPayment(
   return { outcome: "payment_pending", stripeSubscriptionId: subscription.id };
 }
 
+/** A known terminal Stripe object proves this particular create has finished. */
+function terminalResumeRequestKey(
+  history: Stripe.Subscription[],
+  claimed: ClaimedPause,
+) {
+  const key = claimed.resumeCreateKey;
+  if (!key) return undefined;
+  return history.some(
+    (sub) =>
+      (sub.status === "incomplete_expired" || sub.status === "canceled") &&
+      isOwnPauseResumeSubscription(sub, claimed) &&
+      sub.metadata.hackeraiResumeRequestKey === key,
+  )
+    ? key
+    : undefined;
+}
+
 /** "Resume now": create or re-open the hosted first-invoice payment. */
 async function startCustomerConfirmedResume(
   context: ClaimedResume,
 ): Promise<ResumePausedSubscriptionOutcome> {
-  const { claimed } = context;
+  const { claimed, convex, key, now } = context;
+  let request:
+    | FunctionReturnType<
+        typeof api.subscriptionPauses.reserveManualResumeRequest
+      >
+    | undefined;
+  let createSent = false;
   try {
-    const history = await listCustomerSubscriptions(claimed.stripeCustomerId);
+    const history = await listCustomerSubscriptions(
+      stripe,
+      claimed.stripeCustomerId,
+    );
     const state = classifyPauseResumeSubscriptions(history, claimed);
     if (state.kind !== "none") {
       return await settleExistingSubscription(context, state);
     }
 
-    // Keep ambiguous create retries idempotent. A confirmed expired/canceled
-    // predecessor starts a new invoice even inside Stripe’s key retention window.
-    const predecessor = history.find((sub) =>
-      isOwnPauseResumeSubscription(sub, claimed),
-    );
-    const subscription = await stripe.subscriptions.create(
-      customerConfirmedResumeParams(
-        claimed,
-        resumeMetadata(claimed, MANUAL_SURFACE),
-      ),
+    // Persist the key before Stripe sees it, then check Checkout: a regular
+    // checkout created later observes this marker, one created earlier is
+    // listed here. Within the key's horizon every retry replays the same
+    // request, so an ambiguous earlier create can never be duplicated.
+    request = await convex.mutation(
+      api.subscriptionPauses.reserveManualResumeRequest,
       {
-        idempotencyKey: `pause_resume_manual:${claimed.id}:${predecessor?.id ?? "initial"}`,
+        serviceKey: key,
+        pauseId: claimed.id,
+        resumeClaimedAt: claimed.resumeClaimedAt!,
+        resumeAttemptCount: claimed.resumeAttemptCount,
+        now,
+        terminalRequestKey: terminalResumeRequestKey(history, claimed),
       },
     );
+    if (!request) return { outcome: "not_claimable" };
+    if (
+      !request.fresh &&
+      (now >= request.until ||
+        !request.idempotencyKey.startsWith("pause_resume_manual:"))
+    ) {
+      await releaseUnpaidClaim(context, now + PAUSE_RESUME_PAYMENT_RECHECK_MS);
+      phLogger.warn("subscription_pause_resume_needs_reconciliation", {
+        ...context.analytics,
+        requires_manual_reconciliation: true,
+      });
+      return {
+        outcome: "failed",
+        failureKind: "unexpected",
+        retryScheduled: false,
+        message: PAUSE_RESUME_PAYMENT_MESSAGES.unconfirmedRequest,
+      };
+    }
+
+    const checkout = await findOpenSubscriptionCheckout(
+      claimed.stripeCustomerId,
+    );
+    if (checkout) {
+      return await deferForOpenCheckout(
+        context,
+        checkout,
+        request.fresh ? request.idempotencyKey : undefined,
+      );
+    }
+
+    createSent = true;
+    const subscription = await stripe.subscriptions.create(
+      customerConfirmedResumeParams(claimed, {
+        ...resumeMetadata(claimed, MANUAL_SURFACE),
+        hackeraiResumeRequestKey: request.idempotencyKey,
+      }),
+      { idempotencyKey: request.idempotencyKey },
+    );
+
+    if (history.some((existing) => existing.id === subscription.id)) {
+      // Stripe replayed this key's earlier response for a subscription that
+      // has since expired; its page can no longer be paid.
+      await releaseUnpaidClaim(context);
+      phLogger.warn("subscription_pause_resume_replayed", {
+        event: "subscription_pause_resume_replayed",
+        ...context.analytics,
+        stripe_subscription_id: subscription.id,
+      });
+      return {
+        outcome: "failed",
+        failureKind: "unexpected",
+        retryScheduled: automaticRetryRemains(context),
+        message: PAUSE_RESUME_PAYMENT_MESSAGES.unconfirmedRequest,
+      };
+    }
 
     if (isPaidPauseResumeSubscription(subscription, claimed)) {
       // Nothing was due (for example account credit covered the invoice).
@@ -500,7 +680,14 @@ async function startCustomerConfirmedResume(
     return await offerPendingPayment(context, subscription);
   } catch (error) {
     // No card was charged on this path; keep the pause usable as it was.
-    await releaseUnpaidClaim(context);
+    // A key that never reached Stripe is released; a sent one is retained.
+    await releaseUnpaidClaim(
+      context,
+      undefined,
+      request?.fresh && (!createSent || createDefinitelyRejected(error))
+        ? request.idempotencyKey
+        : undefined,
+    );
     phLogger.event(
       PAID_FUNNEL_EVENTS.subscriptionPauseResumeFailed,
       paidFunnelProperties({
@@ -519,7 +706,11 @@ async function startCustomerConfirmedResume(
       outcome: "failed",
       failureKind: "unexpected",
       retryScheduled: false,
-      message: PAUSE_RESUME_PAYMENT_MESSAGES.resumeFailed,
+      // Stripe replays a server error for this key until its horizon.
+      message:
+        request && createSent && !createDefinitelyRejected(error)
+          ? PAUSE_RESUME_PAYMENT_MESSAGES.unconfirmedRequest
+          : PAUSE_RESUME_PAYMENT_MESSAGES.resumeFailed,
     };
   }
 }
@@ -550,13 +741,28 @@ async function resumeWithSavedCard(
   context: ClaimedResume,
 ): Promise<ResumePausedSubscriptionOutcome> {
   const { convex, key, claimed, now } = context;
+  let chargeAttemptCount: number | undefined;
+  const chargeKey = `pause_resume:${claimed.id}:${claimed.resumeAttemptCount}`;
   try {
-    const state = classifyPauseResumeSubscriptions(
-      await listCustomerSubscriptions(claimed.stripeCustomerId),
-      claimed,
+    const history = await listCustomerSubscriptions(
+      stripe,
+      claimed.stripeCustomerId,
     );
+    const state = classifyPauseResumeSubscriptions(history, claimed);
     if (state.kind !== "none") {
       return await settleExistingSubscription(context, state);
+    }
+
+    const terminalRequestKey = terminalResumeRequestKey(history, claimed);
+    // A manual create may still be unresolved at Stripe (lost response,
+    // cached error or a crash before its release); never create beside it.
+    if (claimed.resumeReplayUntil !== undefined && !terminalRequestKey) {
+      return await deferForPendingRequest(
+        context,
+        claimed.resumeReplayUntil > now
+          ? claimed.resumeReplayUntil
+          : now + PAUSE_RESUME_PAYMENT_RECHECK_MS,
+      );
     }
 
     const paymentMethodId = await resolvePaymentMethodId(claimed);
@@ -584,6 +790,52 @@ async function resumeWithSavedCard(
       };
     }
 
+    const checkout = await findOpenSubscriptionCheckout(
+      claimed.stripeCustomerId,
+    );
+    if (checkout) return await deferForOpenCheckout(context, checkout);
+
+    // Only now is the automatic budget spent; earlier exits are uncharged.
+    const attempt = await convex.mutation(
+      api.subscriptionPauses.beginSavedCardResumeAttempt,
+      {
+        serviceKey: key,
+        pauseId: claimed.id,
+        resumeClaimedAt: claimed.resumeClaimedAt!,
+        resumeAttemptCount: claimed.resumeAttemptCount,
+        maxAttempts: PAUSE_RESUME_MAX_ATTEMPTS,
+        terminalRequestKey,
+        now,
+      },
+    );
+    switch (attempt.status) {
+      case "claim_lost":
+        return { outcome: "not_claimable" };
+      case "request_pending":
+        return await deferForPendingRequest(context, attempt.until);
+      case "exhausted":
+        // A crashed final attempt was reconciled above and created nothing.
+        await convex.mutation(api.subscriptionPauses.markResumeFailed, {
+          serviceKey: key,
+          pauseId: claimed.id,
+          error:
+            claimed.lastResumeError ?? "automatic_resume_attempts_exhausted",
+          failedAt: now,
+        });
+        phLogger.warn("subscription_pause_resume_attempts_exhausted", {
+          event: "subscription_pause_resume_attempts_exhausted",
+          ...context.analytics,
+        });
+        return {
+          outcome: "failed",
+          failureKind: "unexpected",
+          retryScheduled: false,
+          message: BILLING_ERRORS.resumePaymentFailed,
+        };
+      case "reserved":
+        chargeAttemptCount = attempt.chargeAttemptCount;
+    }
+
     // Scoped to the claim attempt: a retry after a declined card must be a
     // fresh request, while transport-level retries of this attempt cannot
     // create a second subscription.
@@ -593,10 +845,13 @@ async function resumeWithSavedCard(
         items: [{ price: claimed.stripePriceId, quantity: claimed.quantity }],
         default_payment_method: paymentMethodId,
         payment_behavior: "error_if_incomplete",
-        metadata: resumeMetadata(claimed, CRON_SURFACE),
+        metadata: {
+          ...resumeMetadata(claimed, CRON_SURFACE),
+          hackeraiResumeRequestKey: chargeKey,
+        },
       },
       {
-        idempotencyKey: `pause_resume:${claimed.id}:${claimed.resumeAttemptCount}`,
+        idempotencyKey: chargeKey,
       },
     );
 
@@ -605,13 +860,19 @@ async function resumeWithSavedCard(
   } catch (error) {
     const paymentFailed = isStripeCardError(error);
     const retryScheduled =
-      paymentFailed && claimed.resumeAttemptCount < PAUSE_RESUME_MAX_ATTEMPTS;
+      paymentFailed &&
+      chargeAttemptCount !== undefined &&
+      chargeAttemptCount < PAUSE_RESUME_MAX_ATTEMPTS;
 
     try {
       await convex.mutation(api.subscriptionPauses.markResumeFailed, {
         serviceKey: key,
         pauseId: claimed.id,
         error: errorMessage(error),
+        ...(chargeAttemptCount !== undefined &&
+          (paymentFailed || createDefinitelyRejected(error)) && {
+            rejectedChargeKey: chargeKey,
+          }),
         ...(retryScheduled && { retryAt: now + PAUSE_RESUME_RETRY_DELAY_MS }),
         failedAt: now,
       });
@@ -668,6 +929,7 @@ export async function reconcilePaidPauseResume(args: {
   subscription: Stripe.Subscription;
   customerId: string;
   userIds: readonly string[];
+  paidPlan: { priceId: string; quantity: number };
   now: number;
 }): Promise<PaidPauseResumeReconciliation> {
   const { subscription, customerId, now } = args;
@@ -697,7 +959,11 @@ export async function reconcilePaidPauseResume(args: {
 
   const pause = await findPause();
   if (!pause) return "inactive";
-  if (!isPaidPauseResumeSubscription(subscription, pause)) {
+  if (
+    !isOwnPauseResumeSubscription(subscription, pause) ||
+    args.paidPlan.priceId !== pause.stripePriceId ||
+    args.paidPlan.quantity !== pause.quantity
+  ) {
     phLogger.error("subscription_pause_resume_payment_mismatch", {
       event: "subscription_pause_resume_payment_mismatch",
       pause_id: pause.id,
@@ -708,6 +974,13 @@ export async function reconcilePaidPauseResume(args: {
     });
     return "inactive";
   }
+
+  // The first invoice was paid, but Stripe can deliver it before its
+  // subscription becomes active. Leave the event available for redelivery.
+  if (subscription.status === "incomplete") {
+    throw new Error("Paid pause-resume subscription is still incomplete");
+  }
+  if (subscription.status === "incomplete_expired") return "inactive";
 
   const claim = await claimResume(pause, { manual: true, now });
   if (!claim) {

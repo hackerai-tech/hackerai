@@ -75,6 +75,9 @@ function buildDb(rows: Row[]) {
         return builder;
       }),
       take: jest.fn(async (limit: number) => matches.slice(0, limit)),
+      async *[Symbol.asyncIterator]() {
+        yield* matches;
+      },
     };
     return builder;
   };
@@ -120,6 +123,43 @@ function pauseRow(overrides: Row = {}): Row {
   };
 }
 
+const STALE_MS = 15 * 60 * 1000;
+const HORIZON_MS = 23 * 60 * 60 * 1000;
+
+/** Take a claim and cross the deletion barrier, as the billing worker does. */
+async function claimAuthorized(
+  db: ReturnType<typeof buildDb>,
+  now: number,
+  manual = false,
+) {
+  const { claimResume, authorizeResumeSideEffect } =
+    await import("../subscriptionPauses");
+  const claimed = await (claimResume as any).handler(
+    { db },
+    { serviceKey: "k", pauseId: "pause_1", now, manual, maxAttempts: 3 },
+  );
+  if (claimed) {
+    await (authorizeResumeSideEffect as any).handler(
+      { db },
+      { ...fenceArgs(claimed), authorizedAt: now },
+    );
+  }
+  return claimed;
+}
+
+function fenceArgs(claimed: Row) {
+  return {
+    serviceKey: "k",
+    pauseId: "pause_1",
+    resumeClaimedAt: claimed.resumeClaimedAt,
+    resumeAttemptCount: claimed.resumeAttemptCount,
+  };
+}
+
+function chargeArgs(claimed: Row, now: number) {
+  return { ...fenceArgs(claimed), maxAttempts: 3, now };
+}
+
 describe("subscription pause lifecycle", () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -150,20 +190,11 @@ describe("subscription pause lifecycle", () => {
     expect(second).toBeNull();
   });
 
-  it("preserves the last automatic retry after opening a payment page and ignores a stale release", async () => {
-    const { claimResume, markResumeFailed } =
-      await import("../subscriptionPauses");
+  it("keeps the last automatic charge after a manual page and ignores a stale release", async () => {
+    const pauses = await import("../subscriptionPauses");
+    // Legacy row: its claim count is the charge count.
     const db = buildDb([pauseRow({ resume_attempt_count: 2 })]);
-    const args = {
-      serviceKey: "k",
-      pauseId: "pause_1",
-      now: 5_000,
-      maxAttempts: 3,
-    };
-    const manual = await (claimResume as any).handler(
-      { db },
-      { ...args, manual: true },
-    );
+    const manual = await claimAuthorized(db, 5_000, true);
     const release = {
       serviceKey: "k",
       pauseId: "pause_1",
@@ -173,16 +204,289 @@ describe("subscription pause lifecycle", () => {
         attemptCount: manual.resumeAttemptCount,
       },
     };
-    await (markResumeFailed as any).handler({ db }, release);
-    const automatic = await (claimResume as any).handler(
-      { db },
-      { ...args, now: 7_000 },
-    );
-    expect(automatic?.resumeAttemptCount).toBe(3);
-    await (markResumeFailed as any).handler({ db }, release);
+    await (pauses.markResumeFailed as any).handler({ db }, release);
+
+    const automatic = await claimAuthorized(db, 7_000);
+    expect(automatic).toMatchObject({ resumeAttemptCount: 4 });
+    await expect(
+      (pauses.beginSavedCardResumeAttempt as any).handler(
+        { db },
+        chargeArgs(automatic, 7_000),
+      ),
+    ).resolves.toEqual({ status: "reserved", chargeAttemptCount: 3 });
+
+    await (pauses.markResumeFailed as any).handler({ db }, release);
     expect(await db.get("pause_1")).toMatchObject({
       status: "resuming",
       resume_claimed_at: 7_000,
+    });
+  });
+
+  it("keeps a terminal failure terminal across a stale manual claim", async () => {
+    const pauses = await import("../subscriptionPauses");
+    const db = buildDb([
+      pauseRow({ status: "resume_failed", resume_attempt_count: 3 }),
+    ]);
+    await claimAuthorized(db, 5_000, true);
+
+    // Cron finds the abandoned claim: it restores the failure, never charges.
+    const sweptAt = 5_000 + STALE_MS;
+    await expect(claimAuthorized(db, sweptAt)).resolves.toBeNull();
+    expect(await db.get("pause_1")).toMatchObject({
+      status: "resume_failed",
+      resume_at: 3_000,
+    });
+
+    // A stale manual reclaim retains the origin; its release cannot opt the
+    // customer back into automatic charges, whatever retryAt it sends.
+    await claimAuthorized(db, sweptAt + 1, true);
+    const reclaimed = await claimAuthorized(db, sweptAt + 1 + STALE_MS, true);
+    expect(reclaimed.resumeClaimOriginStatus).toBe("resume_failed");
+    await (pauses.markResumeFailed as any).handler(
+      { db },
+      {
+        serviceKey: "k",
+        pauseId: "pause_1",
+        retryAt: 99_000_000,
+        unchargedClaim: {
+          claimedAt: reclaimed.resumeClaimedAt,
+          attemptCount: reclaimed.resumeAttemptCount,
+        },
+      },
+    );
+    expect(await db.get("pause_1")).toMatchObject({
+      status: "resume_failed",
+      resume_at: 3_000,
+    });
+  });
+
+  it("lets cron reconcile a crashed final charge without granting another", async () => {
+    const pauses = await import("../subscriptionPauses");
+    const db = buildDb([pauseRow({ resume_attempt_count: 2 })]);
+    const last = await claimAuthorized(db, 5_000);
+    await expect(
+      (pauses.beginSavedCardResumeAttempt as any).handler(
+        { db },
+        chargeArgs(last, 5_000),
+      ),
+    ).resolves.toEqual({ status: "reserved", chargeAttemptCount: 3 });
+
+    // The worker crashed after sending the charge. The stale claim stays
+    // claimable so Stripe history can be reconciled, but no new charge.
+    const reconcile = await claimAuthorized(db, 5_000 + STALE_MS);
+    expect(reconcile).toMatchObject({ status: "resuming" });
+    await expect(
+      (pauses.beginSavedCardResumeAttempt as any).handler(
+        { db },
+        chargeArgs(reconcile, 5_000 + STALE_MS),
+      ),
+    ).resolves.toMatchObject({ status: "request_pending" });
+  });
+
+  it("does not spend the final charge when an uncharged claim was never released", async () => {
+    const pauses = await import("../subscriptionPauses");
+    const db = buildDb([
+      pauseRow({ resume_attempt_count: 2, resume_charge_attempt_count: 2 }),
+    ]);
+    await claimAuthorized(db, 5_000, true);
+
+    const automatic = await claimAuthorized(db, 5_000 + STALE_MS);
+    await expect(
+      (pauses.beginSavedCardResumeAttempt as any).handler(
+        { db },
+        chargeArgs(automatic, 5_000 + STALE_MS),
+      ),
+    ).resolves.toEqual({ status: "reserved", chargeAttemptCount: 3 });
+  });
+
+  it("reuses a manual create key until its horizon and blocks automatic charges meanwhile", async () => {
+    const pauses = await import("../subscriptionPauses");
+    const db = buildDb([pauseRow()]);
+    const first = await claimAuthorized(db, 5_000, true);
+    const reserved = await (pauses.reserveManualResumeRequest as any).handler(
+      { db },
+      { ...fenceArgs(first), now: 5_000 },
+    );
+    expect(reserved).toEqual({
+      idempotencyKey: "pause_resume_manual:pause_1:1",
+      requestedAt: 5_000,
+      until: 5_000 + HORIZON_MS,
+      fresh: true,
+    });
+
+    // The create's response was lost and the worker crashed before release.
+    const automatic = await claimAuthorized(db, 5_000 + STALE_MS);
+    expect(automatic.resumeReplayUntil).toBe(5_000 + HORIZON_MS);
+    await expect(
+      (pauses.beginSavedCardResumeAttempt as any).handler(
+        { db },
+        chargeArgs(automatic, 5_000 + STALE_MS),
+      ),
+    ).resolves.toEqual({
+      status: "request_pending",
+      until: 5_000 + HORIZON_MS,
+    });
+    // The stale manual claim's late release neither restores nor unmarks.
+    await (pauses.markResumeFailed as any).handler(
+      { db },
+      {
+        serviceKey: "k",
+        pauseId: "pause_1",
+        retryAt: 9_000,
+        unchargedClaim: {
+          claimedAt: first.resumeClaimedAt,
+          attemptCount: first.resumeAttemptCount,
+          resolvedCreateKey: reserved.idempotencyKey,
+        },
+      },
+    );
+    expect(await db.get("pause_1")).toMatchObject({
+      status: "resuming",
+      resume_create_key: reserved.idempotencyKey,
+    });
+
+    const retryAt = 5_000 + 2 * STALE_MS;
+    const retry = await claimAuthorized(db, retryAt, true);
+    await expect(
+      (pauses.reserveManualResumeRequest as any).handler(
+        { db },
+        { ...fenceArgs(retry), now: retryAt },
+      ),
+    ).resolves.toMatchObject({
+      idempotencyKey: reserved.idempotencyKey,
+      fresh: false,
+    });
+
+    // Time alone cannot prove the earlier Stripe create was unsuccessful.
+    const expiredAt = 5_000 + HORIZON_MS + STALE_MS;
+    const later = await claimAuthorized(db, expiredAt, true);
+    await expect(
+      (pauses.reserveManualResumeRequest as any).handler(
+        { db },
+        { ...fenceArgs(later), now: expiredAt },
+      ),
+    ).resolves.toMatchObject({
+      idempotencyKey: reserved.idempotencyKey,
+      fresh: false,
+    });
+    await expect(
+      (pauses.beginSavedCardResumeAttempt as any).handler(
+        { db },
+        chargeArgs(later, expiredAt),
+      ),
+    ).resolves.toMatchObject({ status: "request_pending" });
+    await expect(
+      (pauses.reserveManualResumeRequest as any).handler(
+        { db },
+        {
+          ...fenceArgs(later),
+          now: expiredAt,
+          terminalRequestKey: reserved.idempotencyKey,
+        },
+      ),
+    ).resolves.toEqual({
+      idempotencyKey: `pause_resume_manual:pause_1:${later.resumeAttemptCount}`,
+      requestedAt: expiredAt,
+      until: expiredAt + HORIZON_MS,
+      fresh: true,
+    });
+  });
+
+  it("forgets a manual key only when its own claim says it was never sent", async () => {
+    const pauses = await import("../subscriptionPauses");
+    const db = buildDb([pauseRow()]);
+    const manual = await claimAuthorized(db, 5_000, true);
+    const reserved = await (pauses.reserveManualResumeRequest as any).handler(
+      { db },
+      { ...fenceArgs(manual), now: 5_000 },
+    );
+    await (pauses.markResumeFailed as any).handler(
+      { db },
+      {
+        serviceKey: "k",
+        pauseId: "pause_1",
+        retryAt: 3_000,
+        unchargedClaim: {
+          claimedAt: manual.resumeClaimedAt,
+          attemptCount: manual.resumeAttemptCount,
+          resolvedCreateKey: reserved.idempotencyKey,
+        },
+      },
+    );
+    const row = await db.get("pause_1");
+    expect(row).toMatchObject({ status: "paused" });
+    expect(row?.resume_create_key).toBeUndefined();
+  });
+
+  it("reports unresolved resumes for the same Stripe customer only", async () => {
+    const { getResumePurchaseState } = await import("../subscriptionPauses");
+    const check = (
+      db: ReturnType<typeof buildDb>,
+      customer: string,
+      now: number,
+    ) =>
+      (getResumePurchaseState as any).handler(
+        { db },
+        { serviceKey: "k", stripeCustomerId: customer, now },
+      );
+    const db = buildDb([
+      pauseRow({
+        resume_create_key: "pause_resume_manual:pause_1:1",
+        resume_create_requested_at: 5_000,
+      }),
+      pauseRow({
+        _id: "pause_live_cron",
+        stripe_customer_id: "cus_2",
+        status: "resuming",
+        resume_claimed_at: 5_000,
+      }),
+      pauseRow({
+        _id: "pause_abandoned_future",
+        stripe_customer_id: "cus_3",
+        status: "resuming",
+        resume_claimed_at: 1_000,
+        resume_at: 99_000_000,
+      }),
+    ]);
+
+    await expect(check(db, "cus_1", 6_000)).resolves.toBe("in_progress");
+    await expect(check(db, "cus_1", 5_000 + HORIZON_MS)).resolves.toBe(
+      "in_progress",
+    );
+    await expect(check(db, "cus_2", 6_000)).resolves.toBe("in_progress");
+    await expect(check(db, "cus_3", 4_000_000)).resolves.toBe("check_stripe");
+    await expect(check(db, "cus_other", 6_000)).resolves.toBe("no_pause");
+  });
+
+  it("restores a legacy claim without a recorded origin as a paused pause", async () => {
+    const pauses = await import("../subscriptionPauses");
+    const db = buildDb([
+      pauseRow({
+        status: "resuming",
+        resume_claimed_at: 1_000,
+        resume_claim_version: 2,
+        resume_attempt_count: 1,
+      }),
+    ]);
+    const reclaimed = await claimAuthorized(db, 1_000 + STALE_MS);
+    expect(reclaimed.resumeClaimOriginStatus).toBe("paused");
+    await (pauses.markResumeFailed as any).handler(
+      { db },
+      {
+        serviceKey: "k",
+        pauseId: "pause_1",
+        retryAt: 9_000,
+        unchargedClaim: {
+          claimedAt: reclaimed.resumeClaimedAt,
+          attemptCount: reclaimed.resumeAttemptCount,
+        },
+      },
+    );
+    expect(await db.get("pause_1")).toMatchObject({
+      status: "paused",
+      resume_at: 9_000,
+      // The legacy claim counted as a charge; a release does not refund it.
+      resume_charge_attempt_count: 1,
     });
   });
 

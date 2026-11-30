@@ -19,9 +19,18 @@ jest.mock("@/lib/auth/entitlement-refresh-navigation", () => ({
   reloadWithEntitlementRefresh: mockReloadWithEntitlementRefresh,
 }));
 
+let mockSubscription = "free";
+let mockAuth: { user: { id: string } | null; organizationId?: string } = {
+  user: { id: "user_1" },
+};
+
+jest.mock("@workos-inc/authkit-nextjs/components", () => ({
+  useAuth: () => mockAuth,
+}));
+
 jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({
-    subscription: "free",
+    subscription: mockSubscription,
     setMigrateFromPentestgptDialogOpen: jest.fn(),
   }),
 }));
@@ -93,6 +102,9 @@ describe("AccountTab while a retention pause is active", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     window.location.hash = "";
+    window.sessionStorage.clear();
+    mockSubscription = "free";
+    mockAuth = { user: { id: "user_1" } };
     mockBillingStatus.mockResolvedValue({
       hasActiveSubscription: false,
       cancelAtPeriodEnd: false,
@@ -137,6 +149,8 @@ describe("AccountTab while a retention pause is active", () => {
 
     expect(screen.queryByText(/plan is paused/i)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Upgrade" })).toBeVisible();
+    // Free without a Stripe restart in progress must not reload the page.
+    expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
   });
 
   it("shows the paused plan with its resume date and resumes on demand", async () => {
@@ -246,5 +260,113 @@ describe("AccountTab while a retention pause is active", () => {
     expect(window.location.hash).toBe("");
     expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Resume now" })).toBeEnabled();
+  });
+
+  describe("returning from Stripe's restart payment", () => {
+    beforeEach(() => {
+      // Billing status is irrelevant here; leave it pending.
+      mockBillingStatus.mockReturnValue(new Promise(() => {}));
+    });
+
+    async function leaveForStripePayment() {
+      setMockQueryResult(pausedRecord({ status: "resume_failed" }));
+      mockResumeSubscription.mockResolvedValue({
+        resumed: false,
+        paymentUrl: "#stripe-resume-invoice",
+      } as never);
+      const view = render(<AccountTab />);
+      await userEvent
+        .setup()
+        .click(screen.getByRole("button", { name: "Resume now" }));
+      await waitFor(() => {
+        expect(window.location.hash).toBe("#stripe-resume-invoice");
+      });
+      return view;
+    }
+
+    it("refreshes entitlements once the paid pause clears, without looping on the refreshed page", async () => {
+      (await leaveForStripePayment()).unmount();
+
+      // Fresh page load: auth and the pause query are both still loading.
+      mockAuth = { user: null };
+      setMockQueryResult(undefined);
+      const view = render(<AccountTab />);
+      mockAuth = { user: { id: "user_1" } };
+      view.rerender(<AccountTab />);
+      expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+
+      setMockQueryResult(null);
+      view.rerender(<AccountTab />);
+      expect(mockReloadWithEntitlementRefresh).toHaveBeenCalledTimes(1);
+
+      // The refreshed page mounts again; it must not refresh a second time.
+      view.unmount();
+      render(<AccountTab />);
+      expect(mockReloadWithEntitlementRefresh).toHaveBeenCalledTimes(1);
+    });
+
+    it("waits while the payment is still processing, then refreshes when the pause clears", async () => {
+      (await leaveForStripePayment()).unmount();
+
+      const view = render(<AccountTab />);
+      expect(screen.getByText("Your Pro+ plan is paused.")).toBeVisible();
+      expect(screen.getByRole("button", { name: "Resume now" })).toBeEnabled();
+      expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+
+      setMockQueryResult(null);
+      view.rerender(<AccountTab />);
+      expect(mockReloadWithEntitlementRefresh).toHaveBeenCalledTimes(1);
+    });
+
+    it("refreshes when the back/forward cache restores the page after payment", async () => {
+      await leaveForStripePayment();
+
+      setMockQueryResult(null);
+      const pageShow = new Event("pageshow");
+      Object.defineProperty(pageShow, "persisted", { value: true });
+      act(() => {
+        window.dispatchEvent(pageShow);
+      });
+
+      expect(mockReloadWithEntitlementRefresh).toHaveBeenCalledTimes(1);
+    });
+
+    it("drops the pending refresh when the account already has paid access", async () => {
+      (await leaveForStripePayment()).unmount();
+
+      mockSubscription = "pro-plus";
+      setMockQueryResult(undefined);
+      render(<AccountTab />).unmount();
+      expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+
+      // A later Free state in this tab is unrelated to that payment.
+      mockSubscription = "free";
+      setMockQueryResult(null);
+      render(<AccountTab />);
+      expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["another user", { user: { id: "user_2" } }],
+      [
+        "another organization",
+        { user: { id: "user_1" }, organizationId: "org_1" },
+      ],
+    ])(
+      "does not refresh for %s in the same tab",
+      async (_label, otherScope) => {
+        (await leaveForStripePayment()).unmount();
+
+        mockAuth = otherScope;
+        setMockQueryResult(null);
+        render(<AccountTab />).unmount();
+        expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+
+        // Returning to the original account later does not revive it.
+        mockAuth = { user: { id: "user_1" } };
+        render(<AccountTab />);
+        expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+      },
+    );
   });
 });

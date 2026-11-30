@@ -22,6 +22,7 @@ const mockRetrieveCustomer = jest.fn();
 const mockUpdateCustomer = jest.fn();
 const mockListCheckoutSessions = jest.fn();
 const mockUpdateCheckoutSession = jest.fn();
+const mockExpireCheckoutSession = jest.fn();
 const mockCreateCheckoutSession = jest.fn();
 const mockPostHogEvent = jest.fn();
 const mockPostHogWarn = jest.fn();
@@ -84,6 +85,7 @@ jest.mock("@/app/api/stripe", () => ({
       sessions: {
         list: mockListCheckoutSessions,
         update: mockUpdateCheckoutSession,
+        expire: mockExpireCheckoutSession,
         create: mockCreateCheckoutSession,
       },
     },
@@ -137,7 +139,9 @@ describe("POST /api/subscribe", () => {
     delete process.env.REFERRAL_PROGRAM_ENABLED;
 
     mockConvexMutation.mockResolvedValue(null);
-    mockConvexQuery.mockResolvedValue(null);
+    mockConvexQuery.mockImplementation(async (_query, args) =>
+      args?.stripeCustomerId ? "check_stripe" : null,
+    );
     mockListSubscriptions.mockResolvedValue({ data: [] } as never);
     mockListInvoicePayments.mockResolvedValue({ data: [] } as never);
 
@@ -362,6 +366,61 @@ describe("POST /api/subscribe", () => {
       }),
     );
   });
+
+  it.each([false, true])(
+    "blocks an open resume invoice, including one created concurrently (%s)",
+    async (duringCreate) => {
+      mockListOrganizationMemberships.mockResolvedValueOnce({
+        data: [{ organizationId: "org_active", role: { slug: "admin" } }],
+      } as never);
+      mockGetOrganization.mockResolvedValueOnce({
+        id: "org_active",
+        stripeCustomerId: "cus_active",
+      } as never);
+      mockRetrieveCustomer.mockResolvedValueOnce({
+        id: "cus_active",
+        metadata: { workOSOrganizationId: "org_active" },
+      } as never);
+      let pending = !duringCreate;
+      mockListSubscriptions.mockImplementation(
+        async ({ status }: { status: string }) =>
+          ({
+            data:
+              status === "all" && pending
+                ? [
+                    {
+                      id: "sub_resume",
+                      status: "incomplete",
+                      metadata: {
+                        checkoutType: "pause_resume",
+                        hackeraiPauseId: "pause_123",
+                      },
+                    },
+                  ]
+                : [],
+          }) as never,
+      );
+      mockCreateCheckoutSession.mockImplementationOnce(async () => {
+        pending = true;
+        return {
+          id: "cs_racing",
+          url: "https://stripe.example/session",
+        } as never;
+      });
+      const { POST } = await import("../route");
+      const response = await POST(makeRequest());
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({
+        code: "subscription_resume_in_progress",
+      });
+      if (duringCreate) {
+        expect(mockExpireCheckoutSession).toHaveBeenCalledWith("cs_racing");
+      } else {
+        expect(mockCreateCheckoutSession).not.toHaveBeenCalled();
+      }
+      mockCreateCheckoutSession.mockReset();
+    },
+  );
 
   it("blocks a second checkout when a recently canceled renewal was paid late", async () => {
     const endedAt = Math.floor(Date.now() / 1000) - 120;
@@ -1320,7 +1379,13 @@ describe("POST /api/subscribe", () => {
       id: "cus_existing",
       metadata: { workOSOrganizationId: "org_team" },
     } as never);
-    mockConvexQuery.mockResolvedValue({ _id: "attribution_1" });
+    mockConvexQuery.mockImplementation(async (_query, args) =>
+      args?.identity === "free_quota:v1:customer"
+        ? { _id: "attribution_1" }
+        : args?.stripeCustomerId
+          ? "check_stripe"
+          : null,
+    );
     const response = await POST(makeRequest({ plan: "pro-monthly-plan" }));
     expect(response.status).toBe(200);
     expect(mockListSubscriptions).toHaveBeenCalledWith({
