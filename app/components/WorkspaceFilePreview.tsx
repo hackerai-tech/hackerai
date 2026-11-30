@@ -15,6 +15,24 @@ import {
   workspacePreviewDocument,
 } from "@/lib/workspace-preview/format";
 
+/** True when every number literal in valid JSON survives a parse/stringify round trip. */
+function jsonNumbersRoundTrip(json: string): boolean {
+  for (const [token] of json.matchAll(
+    /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+  )) {
+    if (token.startsWith('"')) continue;
+    const value = Number(token);
+    const mantissa = token.split(/[eE]/)[0];
+    if (
+      !Number.isFinite(value) ||
+      (/^-?\d+$/.test(token) && !Number.isSafeInteger(value)) ||
+      (value === 0 && /[1-9]/.test(mantissa))
+    )
+      return false;
+  }
+  return true;
+}
+
 export type WorkspacePreview = {
   name: string;
   path: string;
@@ -66,7 +84,10 @@ export default function WorkspaceFilePreview({
     if (!/\.json$/i.test(file.name) || source || file.text === undefined)
       return file.text;
     try {
-      return JSON.stringify(JSON.parse(file.text), null, 2);
+      const parsed: unknown = JSON.parse(file.text);
+      return jsonNumbersRoundTrip(file.text)
+        ? JSON.stringify(parsed, null, 2)
+        : file.text;
     } catch {
       return file.text;
     }
