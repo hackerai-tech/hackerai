@@ -18,6 +18,7 @@ import { insertReceipt } from "./lib/egressReceipts";
 import {
   collectRunEvidence,
   otherRootActive,
+  startedCommands,
   ownedChat,
   readRunHistory,
 } from "./egressAbuseReview";
@@ -348,6 +349,18 @@ async function applyBlockIn(
           row.trigger_run_id !== args.runId)
       )
         return refused("evidence_mismatch");
+      // Every cited command of this row still has a confirmed start, by the
+      // same rule the read applied.
+      const cites = args.commands.filter((c) => c.messageId === id);
+      if (cites.length) {
+        const started = startedCommands(row, { requireAttestation: true });
+        if (
+          !cites.every(({ toolCallId }) =>
+            started.commands.some((call) => call.toolCallId === toolCallId),
+          )
+        )
+          return refused("evidence_mismatch");
+      }
     }
   } else {
     const refusal = await evidenceRefusal(
