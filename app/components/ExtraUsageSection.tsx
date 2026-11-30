@@ -20,6 +20,7 @@ import {
 import {
   getApproximateWeeklyExtraUsageSpend,
   getRecommendedExtraUsagePurchaseAmount,
+  type PurchaseOptions,
 } from "@/app/components/extra-usage/BuyExtraUsageDialog";
 import {
   captureAddCreditCtaClick,
@@ -68,11 +69,21 @@ const ExtraUsageSection = () => {
   // Null when the existing bundle sales gate is closed for this user.
   const bundleCapStatus = refreshedCapStatus ?? baseCapStatus;
   const bundlesEnabled = !!bundleCapStatus;
+  // Bundles whose checkout the server reported as reused before this view's
+  // cap status listed them; cleared when the dialog reopens.
+  const [reusedBundleIds, setReusedBundleIds] = useState<readonly string[]>([]);
+  const resumableBundleIds = [
+    ...(bundleCapStatus?.resumableBundleIds ?? []),
+    ...reusedBundleIds,
+  ];
   const bundleExposure = useRef(false);
   // Reuse one attempt per bundle so a retry resumes its reservation/session.
+  // `enableExtraUsage` is the opt-in this tab sent when the attempt created
+  // its own reservation; null when the reservation came from elsewhere.
   const bundleAttemptRef = useRef<{
     bundleId: string;
     attemptId: string;
+    enableExtraUsage: boolean | null;
   } | null>(null);
   useEffect(() => {
     if (bundleCapStatus && !bundleExposure.current) {
@@ -94,6 +105,10 @@ const ExtraUsageSection = () => {
   const saveUserCustomization = useMutation(
     api.userCustomization.saveUserCustomization,
   );
+  // Offered only once the setting has loaded and is off; buying without the
+  // opt-in leaves the setting unchanged.
+  const offerEnableExtraUsage =
+    userCustomization !== undefined && !userCustomization?.extra_usage_enabled;
 
   // Extra usage settings (balance and auto-reload config)
   const extraUsageSettings = useQuery(api.extraUsage.getExtraUsageSettings);
@@ -116,6 +131,7 @@ const ExtraUsageSection = () => {
   // credit), so an abandoned checkout cannot keep cheaper bundles disabled.
   const refreshBundleCapOnOpen = async () => {
     if (!bundlesEnabled) return;
+    setReusedBundleIds([]);
     if (
       !bundleCapStatus?.resumableBundleIds?.length ||
       reconcilingHoldsRef.current
@@ -212,19 +228,31 @@ const ExtraUsageSection = () => {
   const handlePurchaseCredits = async (
     amountDollars: number,
     bundleId?: string,
+    options?: PurchaseOptions,
   ) => {
     setIsPurchasing(true);
     try {
       const paidDollars = bundleId
         ? getExtraUsageBundle(bundleId).paidDollars
         : amountDollars;
-      const checkoutAttemptId =
+      // Honor the opt-in only while it is offered (extra usage still off).
+      const enableExtraUsage =
+        offerEnableExtraUsage && options?.enableExtraUsage === true;
+      const priorAttempt =
         bundleId && bundleAttemptRef.current?.bundleId === bundleId
-          ? bundleAttemptRef.current.attemptId
-          : newCheckoutAttemptId();
+          ? bundleAttemptRef.current
+          : null;
+      const checkoutAttemptId =
+        priorAttempt?.attemptId ?? newCheckoutAttemptId();
       if (bundleId) {
-        bundleAttemptRef.current = { bundleId, attemptId: checkoutAttemptId };
+        bundleAttemptRef.current = {
+          bundleId,
+          attemptId: checkoutAttemptId,
+          enableExtraUsage: priorAttempt?.enableExtraUsage ?? null,
+        };
       }
+      const knownResumable =
+        !!bundleId && resumableBundleIds.includes(bundleId);
       const result = await createPurchaseSession({
         amountDollars,
         ...(bundleId && { bundleId }),
@@ -236,12 +264,43 @@ const ExtraUsageSection = () => {
           window.location.pathname.length <= 400
             ? window.location.pathname
             : "/",
+        ...(enableExtraUsage && { enableExtraUsageAfterPurchase: true }),
       });
       // A resumed checkout keeps the attempt it was created under; adopt it
       // so retries and start/success analytics share one correlation ID.
       const canonicalAttemptId = result.checkoutAttemptId ?? checkoutAttemptId;
       if (bundleId) {
-        bundleAttemptRef.current = { bundleId, attemptId: canonicalAttemptId };
+        bundleAttemptRef.current = {
+          bundleId,
+          attemptId: canonicalAttemptId,
+          // A reservation this call created carries the opt-in just sent; a
+          // reused one keeps what this attempt recorded, if anything.
+          enableExtraUsage:
+            canonicalAttemptId !== checkoutAttemptId
+              ? null
+              : result.reservationReused
+                ? (priorAttempt?.enableExtraUsage ?? null)
+                : enableExtraUsage,
+        };
+      }
+
+      // A reused bundle reservation keeps its original Stripe inputs, so the
+      // opt-in shown here may not apply. Unless the user chose to resume it
+      // or this tab created it with the same choice, stop before checkout and
+      // offer it as a resume, which hides the choice.
+      if (
+        result.url &&
+        bundleId &&
+        result.reservationReused &&
+        offerEnableExtraUsage &&
+        !knownResumable &&
+        priorAttempt?.enableExtraUsage !== enableExtraUsage
+      ) {
+        setReusedBundleIds((ids) => [...ids, bundleId]);
+        toast.error(
+          "You already have a checkout for this bundle. It keeps the extra usage setting it started with. Select Resume checkout to continue.",
+        );
+        return;
       }
 
       if (result.url) {
@@ -558,10 +617,15 @@ const ExtraUsageSection = () => {
 
       <BuyExtraUsageDialog
         bundlesEnabled={bundlesEnabled}
-        bundleCap={bundleCapStatus ?? undefined}
+        bundleCap={
+          bundleCapStatus
+            ? { ...bundleCapStatus, resumableBundleIds }
+            : undefined
+        }
         open={showBuyDialog}
         onOpenChange={setShowBuyDialog}
         onPurchase={handlePurchaseCredits}
+        offerEnableExtraUsage={offerEnableExtraUsage}
         isLoading={isPurchasing}
         recommendedAmountDollars={recommendedPurchaseAmountDollars}
       />
