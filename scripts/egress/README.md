@@ -50,14 +50,14 @@ attribution does not replace them.
    `/usr/local/lib/hackerai-egress/pam_hackerai_egress.so` (root-owned, 0644).
 2. Create `/etc/hackerai-egress` (root, 0700). Write the region's attribution
    key, the same 64 lowercase hex characters as the application's
-   `E2B_EGRESS_ATTRIBUTION_US_KEY` or `_EU_KEY`, to `attribution.key` and the
+   `E2B_EGRESS_ATTRIBUTION_EU_KEY`, to `attribution.key` and the
    region's telemetry key to `telemetry.key`. Both files must be root-owned,
    mode 0600 and not symlinks; any other file fails closed. Write keys from a
    file or stdin, never command arguments.
 3. Install `hackerai-egress.pam` as `/etc/pam.d/hackerai-egress`, replacing
-   `REGION` with `us` or `eu` and `LEGACY` with the region's existing shared
+   `REGION` with `eu` and `LEGACY` with the region's existing shared
    proxy username, the `username` in that region's
-   `E2B_MANAGED_EGRESS_*_PROXY`. Until both are replaced, every login through
+   `E2B_MANAGED_EGRESS_EU_PROXY`. Until both are replaced, every login through
    the service fails, including the shared one. No per-workspace or other
    system account is created; the shared account stays as it is.
 4. Switch Dante from its `username` method to PAM, keeping every other rule:
@@ -87,7 +87,7 @@ attribution does not replace them.
    ```json
    {
      "version": 1,
-     "region": "us",
+     "region": "eu",
      "endpoint": "https://<app host>/api/internal/egress-telemetry",
      "unit": "danted.service"
    }

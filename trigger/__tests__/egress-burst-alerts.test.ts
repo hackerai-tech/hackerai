@@ -133,13 +133,13 @@ async function upload(
     await ingestTelemetryBatch(redis as never, batch, body, minute * 60_000),
   ).toBe("accepted");
 }
+/** Only managed-egress regions (EU) run a collector; US uses direct egress. */
 async function uploadQuietMinute(minute: number) {
-  await upload("us", minute);
   await upload("eu", minute);
 }
-function removeUsFixtureHistory() {
+function removeEuFixtureHistory() {
   for (let minute = OLDEST; minute <= MINUTE - 2; minute++)
-    store.delete(telemetryMinuteKey("us", minute));
+    store.delete(telemetryMinuteKey("eu", minute));
 }
 const count = (vector: typeof first, connections: number) => ({
   owner: vector.owner,
@@ -173,17 +173,16 @@ beforeEach(async () => {
   // Quiet coverage at the warning deadline for runs through MINUTE + 2.
   for (let minute = OLDEST; minute <= MINUTE - 2; minute++)
     await uploadQuietMinute(minute);
-  await upload("eu", MINUTE);
 });
 afterAll(() => {
   process.env = originalEnv;
 });
 
 it("warns with verified IDs without failing", async () => {
-  await registerAttributedWorkspace("us", first, first.userId, first.sandboxId);
+  await registerAttributedWorkspace("eu", first, first.userId, first.sandboxId);
   // Registered to someone else: never reported as this owner's sandbox.
   store.set(
-    `egress-attribution:v1:us:workspace:${second.workspace}`,
+    `egress-attribution:v1:eu:workspace:${second.workspace}`,
     JSON.stringify({
       userId: "user_other",
       sandboxId: "foreign",
@@ -196,14 +195,14 @@ it("warns with verified IDs without failing", async () => {
     connections: 4,
   };
   // 3 + 2 crosses the threshold; neither workspace does alone.
-  await upload("us", MINUTE, [count(first, 3), count(second, 2), quiet]);
+  await upload("eu", MINUTE, [count(first, 3), count(second, 2), quiet]);
 
   await ok(runEgressBurstAlerts(at()));
   expect(volumeWarnings()).toEqual([
     [
       "High connection volume",
       {
-        region: "us",
+        region: "eu",
         minute: MINUTE,
         ownerRef: first.owner,
         userId: first.userId,
@@ -219,13 +218,13 @@ it("warns with verified IDs without failing", async () => {
 });
 
 it("warns about unattributed overflow without failing", async () => {
-  await upload("us", MINUTE, [], { overflowConnections: 7 });
+  await upload("eu", MINUTE, [], { overflowConnections: 7 });
   await ok(runEgressBurstAlerts(at()));
   expect(volumeWarnings()).toEqual([
     [
       "High connection volume",
       {
-        region: "us",
+        region: "eu",
         minute: MINUTE,
         unattributed: true,
         connections: 7,
@@ -236,7 +235,7 @@ it("warns about unattributed overflow without failing", async () => {
 });
 
 it("deduplicates a logged minute and warns again for a new minute", async () => {
-  await upload("us", MINUTE, [count(first, 9)]);
+  await upload("eu", MINUTE, [count(first, 9)]);
   // Concurrent runs both succeed; at worst the warning is duplicated.
   const results = await Promise.allSettled([
     runEgressBurstAlerts(at()),
@@ -256,8 +255,7 @@ it("deduplicates a logged minute and warns again for a new minute", async () => 
   expect(volumeWarnings()).toHaveLength(afterConcurrent);
 
   // A new minute for the same owner gets its own warning.
-  await upload("us", MINUTE + 2, [count(first, 6)]);
-  await upload("eu", MINUTE + 2);
+  await upload("eu", MINUTE + 2, [count(first, 6)]);
   await ok(runEgressBurstAlerts(at(MINUTE + 2)));
   expect(volumeWarnings()).toHaveLength(afterConcurrent + 1);
   expect(volumeWarnings().at(-1)).toEqual([
@@ -272,7 +270,7 @@ it("logs the 20 largest candidates first and the rest next run", async () => {
     workspace: "f".repeat(32),
     connections: 5 + index,
   }));
-  await upload("us", MINUTE, owners);
+  await upload("eu", MINUTE, owners);
   await ok(runEgressBurstAlerts(at()));
   const loggedCounts = () =>
     volumeWarnings().map(([, data]) => data?.connections);
@@ -292,10 +290,10 @@ it("logs the 20 largest candidates first and the rest next run", async () => {
 });
 
 it("logs an expiring warning ahead of stronger warnings that can wait", async () => {
-  store.delete(telemetryMinuteKey("us", OLDEST));
-  await upload("us", OLDEST, [count(first, 5)]);
+  store.delete(telemetryMinuteKey("eu", OLDEST));
+  await upload("eu", OLDEST, [count(first, 5)]);
   await upload(
-    "us",
+    "eu",
     MINUTE,
     Array.from({ length: 20 }, (_, index) => ({
       ...count(first, 6),
@@ -319,9 +317,9 @@ it("logs an expiring warning ahead of stronger warnings that can wait", async ()
 });
 
 it("reports incomplete coverage if an expiring warning exceeds the logging limit", async () => {
-  store.delete(telemetryMinuteKey("us", OLDEST));
+  store.delete(telemetryMinuteKey("eu", OLDEST));
   await upload(
-    "us",
+    "eu",
     OLDEST,
     Array.from({ length: 21 }, (_, index) => ({
       ...count(first, 6),
@@ -341,7 +339,7 @@ it("reports incomplete coverage if an expiring warning exceeds the logging limit
 });
 
 it("does not mark a failed warning, and retries next run", async () => {
-  await upload("us", MINUTE, [count(first, 5)]);
+  await upload("eu", MINUTE, [count(first, 5)]);
   jest.mocked(logger.warn).mockImplementationOnce(() => {
     throw new Error("log sink unavailable");
   });
@@ -358,7 +356,7 @@ it("does not mark a failed warning, and retries next run", async () => {
 });
 
 it("fails on an uncertain mark after logging and tolerates one duplicate", async () => {
-  await upload("us", MINUTE, [count(first, 5)]);
+  await upload("eu", MINUTE, [count(first, 5)]);
   const set = redis.set.getMockImplementation()!;
   redis.set.mockImplementation(async (key: string, ...rest: unknown[]) => {
     if (key.startsWith("egress-burst:")) throw new Error("timeout");
@@ -376,29 +374,46 @@ it("fails on an uncertain mark after logging and tolerates one duplicate", async
 });
 
 it("evaluates a late upload while its minute is still in the window", async () => {
-  await upload("us", MINUTE - 1);
+  await upload("eu", MINUTE - 1);
   await ok(runEgressBurstAlerts(at()));
   expect(volumeWarnings()).toHaveLength(0);
-  await upload("us", MINUTE, [count(first, 5)]);
+  await upload("eu", MINUTE, [count(first, 5)]);
   await ok(runEgressBurstAlerts(at(MINUTE + 1)));
   expect(volumeWarnings()).toHaveLength(1);
 });
 
-it("does not warn below the threshold or aggregate across regions", async () => {
-  // Different regions are different proxies and never aggregated.
-  await upload("us", MINUTE, [count(first, 4)]);
-  await upload("eu", MINUTE - 1, [count(europe, 4)]);
+it("does not warn below the threshold or aggregate across minutes", async () => {
+  // The threshold applies to one owner's connections within one minute.
+  await upload("eu", MINUTE, [count(first, 4)]);
+  await upload("eu", MINUTE - 1, [count(first, 4)]);
   await ok(runEgressBurstAlerts(at()));
   expect(volumeWarnings()).toHaveLength(0);
 });
 
+it("watches only managed-egress regions, never reading US telemetry", async () => {
+  process.env.E2B_EGRESS_ABUSE_REVIEW_ENABLED = "true";
+  // US uses E2B's direct egress: its collector is gone, so a missing US
+  // heartbeat is not a failure, and leftover US records are never evaluated.
+  await ok(runEgressBurstAlerts(at()));
+  await upload("us", MINUTE, [count(first, 9)], { droppedBatches: 1 });
+  await upload("us", MINUTE - 5, [count(first, 9)]);
+  await ok(runEgressBurstAlerts(at()));
+  expect(volumeWarnings()).toHaveLength(0);
+  expect(tasks.trigger).not.toHaveBeenCalled();
+  const readKeys = redis.mget.mock.calls.flat() as string[];
+  expect(readKeys).toContain(telemetryMinuteKey("eu", MINUTE));
+  expect(
+    readKeys.filter((key) => key.startsWith("egress-telemetry:v1:us:")),
+  ).toEqual([]);
+});
+
 it("fails on a missing collector heartbeat rather than reading it as zero", async () => {
-  // US has uploaded nothing in the evaluated minutes; an older minute does not count.
-  removeUsFixtureHistory();
-  await upload("us", MINUTE - 5);
+  // EU has uploaded nothing in the evaluated minutes; an older minute does not count.
+  removeEuFixtureHistory();
+  await upload("eu", MINUTE - 5);
   const error = await failure(runEgressBurstAlerts(at()));
   expect(error.message).toBe(
-    "Egress attribution alert: us collector heartbeat missing",
+    "Egress attribution alert: eu collector heartbeat missing",
   );
   // The run log names the exact settled window that had no upload.
   const missing = jest
@@ -410,7 +425,7 @@ it("fails on a missing collector heartbeat rather than reading it as zero", asyn
     [
       "Egress collector heartbeat missing",
       {
-        region: "us",
+        region: "eu",
         firstMinute: MINUTE - 4,
         lastMinute: MINUTE,
         windowStart: new Date((MINUTE - 4) * 60_000).toISOString(),
@@ -427,30 +442,30 @@ it.each([false, true])(
   "checks the last opportunity to warn for a missing minute (late upload: %s)",
   async (lateUpload) => {
     const minute = OLDEST;
-    store.delete(telemetryMinuteKey("us", minute));
+    store.delete(telemetryMinuteKey("eu", minute));
     await uploadQuietMinute(minute - 1);
     await uploadQuietMinute(MINUTE - 1);
-    await upload("us", MINUTE);
+    await uploadQuietMinute(MINUTE);
 
     await ok(runEgressBurstAlerts(at(MINUTE - 1)));
     if (lateUpload) {
-      await upload("us", minute, [count(first, 5)]);
+      await upload("eu", minute, [count(first, 5)]);
       await ok(runEgressBurstAlerts(at()));
       expect(volumeWarnings()).toEqual([
         [
           "High connection volume",
-          expect.objectContaining({ region: "us", minute, connections: 5 }),
+          expect.objectContaining({ region: "eu", minute, connections: 5 }),
         ],
       ]);
     } else {
       const error = await failure(runEgressBurstAlerts(at()));
       expect(error.failures).toEqual([
-        { kind: "missing_minute", region: "us" },
+        { kind: "missing_minute", region: "eu" },
       ]);
       expect(logger.warn).toHaveBeenCalledWith(
         "Egress telemetry minute missing",
         {
-          region: "us",
+          region: "eu",
           minute,
         },
       );
@@ -461,14 +476,14 @@ it.each([false, true])(
 it("alerts on an incomplete minute even when the missing event count is unknown", async () => {
   // Startup and a failed journal stream both produce this shape. Neither
   // proves zero traffic, so a continuously broken stream must keep alerting.
-  await upload("us", MINUTE, [], { complete: false });
+  await upload("eu", MINUTE, [], { complete: false });
   const error = await failure(runEgressBurstAlerts(at()));
   expect(error.message).toBe(
-    "Egress attribution alert: us collector reported lost telemetry",
+    "Egress attribution alert: eu collector reported lost telemetry",
   );
   await failure(runEgressBurstAlerts(at()));
   expect(logger.warn).toHaveBeenCalledWith("Egress telemetry incomplete", {
-    region: "us",
+    region: "eu",
     minute: MINUTE,
     complete: false,
     droppedEvents: 0,
@@ -480,22 +495,22 @@ it.each([
   ["dropped events", { complete: false, droppedEvents: 2 }],
   ["dropped batches", { droppedBatches: 1 }],
 ])("fails on reported %s", async (_label, extra) => {
-  await upload("us", MINUTE, [], extra);
+  await upload("eu", MINUTE, [], extra);
   const error = await failure(runEgressBurstAlerts(at()));
   expect(error.message).toBe(
-    "Egress attribution alert: us collector reported lost telemetry",
+    "Egress attribution alert: eu collector reported lost telemetry",
   );
 });
 
 it("fails for lost telemetry but still warns about high volume in that minute", async () => {
-  await upload("us", MINUTE, [count(first, 9)], { droppedBatches: 1 });
+  await upload("eu", MINUTE, [count(first, 9)], { droppedBatches: 1 });
   const error = await failure(runEgressBurstAlerts(at()));
   expect(error.failures.map(({ kind }) => kind)).toEqual(["loss"]);
   expect(volumeWarnings()).toHaveLength(1);
 });
 
 it("fails when the registry cannot be read, and warns on recovery", async () => {
-  await upload("us", MINUTE, [count(first, 5)]);
+  await upload("eu", MINUTE, [count(first, 5)]);
   const read = redis.mget.getMockImplementation()!;
   redis.mget.mockImplementation(async (...keys: string[]) => {
     if (keys[0].startsWith("egress-attribution:")) throw new Error("down");
@@ -535,7 +550,7 @@ it.each<[string, Record<string, string | undefined>]>([
   for (const [name, value] of Object.entries(overrides))
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;
-  await upload("us", MINUTE, [count(first, 9)]);
+  await upload("eu", MINUTE, [count(first, 9)]);
   const error = await failure(runEgressBurstAlerts(at()));
   expect(error.message).toBe(
     "Egress attribution alert: alert configuration is missing or invalid",
@@ -552,14 +567,14 @@ describe("abuse review dispatch", () => {
 
   it("is off by default and still logs the warning", async () => {
     delete process.env.E2B_EGRESS_ABUSE_REVIEW_ENABLED;
-    await upload("us", MINUTE, [count(first, 9)]);
+    await upload("eu", MINUTE, [count(first, 9)]);
     await ok(runEgressBurstAlerts(at()));
     expect(volumeWarnings()).toHaveLength(1);
     expect(trigger()).not.toHaveBeenCalled();
   });
 
   it("dispatches one delayed review per owner window with opaque references only", async () => {
-    await upload("us", MINUTE, [count(first, 9)]);
+    await upload("eu", MINUTE, [count(first, 9)]);
     await ok(runEgressBurstAlerts(at()));
     expect(volumeWarnings()).toHaveLength(1);
     expect(trigger()).toHaveBeenCalledTimes(1);
@@ -570,14 +585,14 @@ describe("abuse review dispatch", () => {
     ];
     expect(id).toBe("egress-abuse-review");
     expect(payload).toEqual({
-      region: "us",
+      region: "eu",
       owner: first.owner,
       minute: MINUTE,
     });
     // Global scope: a raw key would only dedupe within this one scheduled run.
     expect(options).toMatchObject({
       idempotencyKey: expect.stringMatching(
-        /^global:egress-abuse-review:v1:us:/,
+        /^global:egress-abuse-review:v1:eu:/,
       ),
       delay: "29m",
     });
@@ -585,8 +600,7 @@ describe("abuse review dispatch", () => {
 
     // Later runs and the next minute of the same window do not dispatch again.
     await ok(runEgressBurstAlerts(at()));
-    await upload("eu", MINUTE + 1);
-    await upload("us", MINUTE + 1, [count(first, 12)]);
+    await upload("eu", MINUTE + 1, [count(first, 12)]);
     await ok(runEgressBurstAlerts(at(MINUTE + 1)));
     const sameWindow =
       Math.floor(MINUTE / 30) === Math.floor((MINUTE + 1) / 30);
@@ -594,7 +608,7 @@ describe("abuse review dispatch", () => {
   });
 
   it("never dispatches from overflow or incomplete minutes", async () => {
-    await upload("us", MINUTE, [count(first, 9)], {
+    await upload("eu", MINUTE, [count(first, 9)], {
       complete: false,
       overflowConnections: 50,
     });
@@ -607,18 +621,17 @@ describe("abuse review dispatch", () => {
   it("keeps the ten-minute minimum delay for an alert at the end of a window", async () => {
     const minute = MINUTE + 29;
     await uploadQuietMinute(minute - 4);
-    await upload("us", minute, [count(first, 9)]);
-    await upload("eu", minute);
+    await upload("eu", minute, [count(first, 9)]);
     await ok(runEgressBurstAlerts(at(minute)));
     expect(trigger()).toHaveBeenCalledWith(
       "egress-abuse-review",
-      { region: "us", owner: first.owner, minute },
+      { region: "eu", owner: first.owner, minute },
       expect.objectContaining({ delay: "10m" }),
     );
   });
 
   it("dispatches the review even when warning logging fails", async () => {
-    await upload("us", MINUTE, [count(first, 9)]);
+    await upload("eu", MINUTE, [count(first, 9)]);
     jest.mocked(logger.warn).mockImplementationOnce(() => {
       throw new Error("log sink unavailable");
     });
@@ -627,16 +640,18 @@ describe("abuse review dispatch", () => {
     expect(trigger()).toHaveBeenCalledTimes(1);
   });
 
-  it("still dispatches a later region when logging a missing heartbeat throws", async () => {
-    removeUsFixtureHistory();
-    const minute = MINUTE - 1;
+  it("still replays a review when logging a missing heartbeat throws", async () => {
+    removeEuFixtureHistory();
+    // Before the evaluated window, so the heartbeat is missing but the
+    // review replay still reads this minute.
+    const minute = MINUTE - 5;
     await upload("eu", minute, [count(europe, 9)]);
     jest.mocked(logger.warn).mockImplementationOnce(() => {
       throw new Error("log sink unavailable");
     });
 
     const error = await failure(runEgressBurstAlerts(at()));
-    expect(error.failures).toEqual([{ kind: "heartbeat", region: "us" }]);
+    expect(error.failures).toEqual([{ kind: "heartbeat", region: "eu" }]);
     expect(trigger()).toHaveBeenCalledTimes(1);
     expect(trigger()).toHaveBeenCalledWith(
       "egress-abuse-review",
@@ -646,7 +661,7 @@ describe("abuse review dispatch", () => {
   });
 
   it("reports a failed dispatch and retries it on the next run", async () => {
-    await upload("us", MINUTE, [count(first, 9)]);
+    await upload("eu", MINUTE, [count(first, 9)]);
     trigger().mockRejectedValueOnce(new Error("trigger unavailable"));
     const error = await failure(runEgressBurstAlerts(at()));
     expect(error.message).toBe(
@@ -673,8 +688,8 @@ describe("abuse review dispatch", () => {
   it.each(["write failure", "full queue"])(
     "replays an enqueue blocked by %s on the last alert minute without repeating the warning",
     async (reason) => {
-      store.delete(telemetryMinuteKey("us", OLDEST));
-      await upload("us", OLDEST, [count(first, 9)]);
+      store.delete(telemetryMinuteKey("eu", OLDEST));
+      await upload("eu", OLDEST, [count(first, 9)]);
       if (reason === "write failure")
         redis.zadd.mockRejectedValueOnce(new Error("store down"));
       else redis.zcard.mockResolvedValueOnce(2_000);
@@ -689,7 +704,7 @@ describe("abuse review dispatch", () => {
 
   it("gives an untried entry a slot when older submissions keep failing", async () => {
     await upload(
-      "us",
+      "eu",
       MINUTE,
       Array.from({ length: 11 }, (_, index) => ({
         ...count(first, 9),
@@ -706,7 +721,7 @@ describe("abuse review dispatch", () => {
   });
 
   it("removes a stale queue entry with a dispatch mark without reporting expiry", async () => {
-    await upload("us", MINUTE, [count(first, 9)]);
+    await upload("eu", MINUTE, [count(first, 9)]);
     redis.zrem.mockRejectedValueOnce(new Error("queue cleanup failed"));
     await failure(runEgressBurstAlerts(at()));
     expect(queued()).toHaveLength(1);
@@ -722,8 +737,8 @@ describe("abuse review dispatch", () => {
       workspace: "f".repeat(32),
       connections: 9,
     }));
-    store.delete(telemetryMinuteKey("us", OLDEST));
-    await upload("us", OLDEST, owners);
+    store.delete(telemetryMinuteKey("eu", OLDEST));
+    await upload("eu", OLDEST, owners);
     await ok(runEgressBurstAlerts(at()));
     expect(trigger()).toHaveBeenCalledTimes(10);
     expect(logger.warn).toHaveBeenCalledWith(
@@ -746,12 +761,12 @@ describe("abuse review dispatch", () => {
     ).toBe(11);
     expect(queued()).toEqual([]);
     // The review rechecks a minute whose telemetry is still retained.
-    expect(store.has(telemetryMinuteKey("us", OLDEST))).toBe(true);
+    expect(store.has(telemetryMinuteKey("eu", OLDEST))).toBe(true);
   });
 
   it("retries a failed dispatch after its minute leaves the evaluation window", async () => {
-    store.delete(telemetryMinuteKey("us", OLDEST));
-    await upload("us", OLDEST, [count(first, 9)]);
+    store.delete(telemetryMinuteKey("eu", OLDEST));
+    await upload("eu", OLDEST, [count(first, 9)]);
     trigger().mockRejectedValueOnce(new Error("trigger unavailable"));
     const error = await failure(runEgressBurstAlerts(at()));
     expect(error.failures.map(({ kind }) => kind)).toEqual(["review"]);
@@ -773,7 +788,7 @@ describe("abuse review dispatch", () => {
   it.each(["zadd", "zrange"])(
     "fails the run when the review queue %s is unavailable, and recovers",
     async (method) => {
-      await upload("us", MINUTE, [count(first, 9)]);
+      await upload("eu", MINUTE, [count(first, 9)]);
       redis[method].mockRejectedValueOnce(new Error("store down"));
       const error = await failure(runEgressBurstAlerts(at()));
       expect(error.message).toBe(
@@ -789,7 +804,7 @@ describe("abuse review dispatch", () => {
 
   it("reports and removes expired reviews even beyond the first queue page", async () => {
     await upload(
-      "us",
+      "eu",
       MINUTE,
       Array.from({ length: 51 }, (_, index) => ({
         ...count(first, 9),
@@ -821,7 +836,7 @@ describe("abuse review dispatch", () => {
       );
     beforeEach(async () => {
       await registerAttributedWorkspace(
-        "us",
+        "eu",
         first,
         first.userId,
         first.sandboxId,
@@ -835,17 +850,16 @@ describe("abuse review dispatch", () => {
 
     // The review rereads the whole window and is the only cooldown owner.
     it("queues a routine spike for the review without reading the cooldown", async () => {
-      await upload("us", MINUTE, [count(first, 17)]);
+      await upload("eu", MINUTE, [count(first, 17)]);
       await ok(runEgressBurstAlerts(at()));
       expect(dispatchedMinutes()).toEqual([MINUTE]);
       expect(cooldownReads()).toEqual([]);
     });
 
     it("queues the strongest verified minute, including a replayed one", async () => {
-      await upload("us", MINUTE, [count(first, 18)]);
+      await upload("eu", MINUTE, [count(first, 18)]);
       await uploadQuietMinute(MINUTE + 2);
-      await upload("eu", MINUTE + 6);
-      await upload("us", MINUTE + 6, [count(first, 17)]);
+      await upload("eu", MINUTE + 6, [count(first, 17)]);
       await ok(runEgressBurstAlerts(at(MINUTE + 6)));
       expect(dispatchedMinutes()).toEqual([MINUTE]);
       expect(cooldownReads()).toEqual([]);
@@ -854,7 +868,7 @@ describe("abuse review dispatch", () => {
 
   it("still warns about high volume when the review toggle is invalid", async () => {
     process.env.E2B_EGRESS_ABUSE_REVIEW_ENABLED = "yes";
-    await upload("us", MINUTE, [count(first, 9)]);
+    await upload("eu", MINUTE, [count(first, 9)]);
     await ok(runEgressBurstAlerts(at()));
     expect(volumeWarnings()).toHaveLength(1);
     expect(logger.warn).toHaveBeenCalledWith(

@@ -16,6 +16,7 @@ import {
   managedEgressForCluster,
   resolveManagedEgress,
 } from "../managed-egress";
+import { attributedCredential } from "../egress-attribution";
 import fixture from "../../../scripts/egress/tests/credentials.json";
 
 jest.mock("@e2b/code-interpreter", () => {
@@ -588,18 +589,19 @@ describe("acquisition network suboperation reports", () => {
 });
 
 describe("managed egress pilot", () => {
-  // Synthetic fixture values only.
+  // Synthetic fixture values only. Only the EU cluster uses a managed proxy;
+  // US workspaces use E2B's direct egress.
   const PROXY = {
-    address: "us-egress.example.test:1080",
-    username: "qa-egress-us",
-    password: "synthetic-us-proxy-secret",
-  };
-  const EU_PROXY = {
     address: "eu-egress.example.test:1080",
     username: "qa-egress-eu",
     password: "synthetic-eu-proxy-secret",
   };
   const MASKED = { address: PROXY.address, username: PROXY.username };
+  /** The proxy US workspaces carried before US moved to direct egress. */
+  const RETIRED_US = {
+    address: "us-egress.example.test:1080",
+    username: "qa-egress-us",
+  };
   const DENY_ALL = ["0.0.0.0/0"];
   type PilotEnv =
     | "E2B_MANAGED_EGRESS_ENABLED"
@@ -612,8 +614,9 @@ describe("managed egress pilot", () => {
     const values: Record<PilotEnv, string | undefined> = {
       E2B_MANAGED_EGRESS_ENABLED: undefined,
       E2B_MANAGED_EGRESS_USERS: "qa-other, owner",
-      E2B_MANAGED_EGRESS_US_PROXY: JSON.stringify(PROXY),
-      E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify(EU_PROXY),
+      // A leftover US proxy value is never read.
+      E2B_MANAGED_EGRESS_US_PROXY: "not json",
+      E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify(PROXY),
       E2B_MANAGED_EGRESS_DESTINATIONS:
         "api.example.test,example.test,approved.test",
       ...overrides,
@@ -664,8 +667,7 @@ describe("managed egress pilot", () => {
         E2B_MANAGED_EGRESS_ENABLED: enabled,
         E2B_MANAGED_EGRESS_DESTINATIONS: "*",
         E2B_MANAGED_EGRESS_USERS: "owner-other",
-        E2B_MANAGED_EGRESS_US_PROXY: "not json",
-        E2B_MANAGED_EGRESS_EU_PROXY: undefined,
+        E2B_MANAGED_EGRESS_EU_PROXY: "not json",
       });
       const us = workspace("owner", undefined, "us-workspace");
       const eu = workspace("owner", undefined, "eu-workspace");
@@ -683,10 +685,14 @@ describe("managed egress pilot", () => {
     },
   );
 
-  it("applies Settings to a US and an EU workspace through each region's own proxy", async () => {
+  it("applies Settings to an EU workspace through the EU proxy and clears a US workspace's retired proxy", async () => {
     enableEuCluster();
     configure({});
-    const us = workspace("owner", undefined, "us-workspace");
+    const us = workspace(
+      "owner",
+      { allowOut: [], denyOut: [], egressProxy: RETIRED_US },
+      "us-workspace",
+    );
     const eu = workspace("owner", undefined, "eu-workspace");
     inventory({ us: [us.sandboxId], eu: [eu.sandboxId] });
     connectable(us, eu);
@@ -694,17 +700,17 @@ describe("managed egress pilot", () => {
     expect(us.updateNetwork.mock.calls[0][0]).toStrictEqual({
       allowOut: ["api.example.test"],
       denyOut: DENY_ALL,
-      egressProxy: PROXY,
     });
     expect(eu.updateNetwork.mock.calls[0][0]).toStrictEqual({
       allowOut: ["api.example.test"],
       denyOut: DENY_ALL,
-      egressProxy: EU_PROXY,
+      egressProxy: PROXY,
     });
+    expect(us.files.get("/home/user/keep.txt")).toBe("unchanged-file");
     expect(mutation.mock.calls[1][1]).toMatchObject({ success: true });
   });
 
-  it("reconciles an acquired EU workspace with the EU proxy and a listed US workspace with the US proxy", async () => {
+  it("reconciles an acquired EU workspace with the EU proxy and a listed US workspace with direct egress", async () => {
     enableEuCluster();
     configure({});
     const eu = workspace("owner", undefined, "eu-acquired");
@@ -718,18 +724,14 @@ describe("managed egress pilot", () => {
         {
           allowOut: ["api.example.test"],
           denyOut: DENY_ALL,
-          egressProxy: EU_PROXY,
+          egressProxy: PROXY,
         },
         expect.anything(),
       ],
     ]);
     expect(us.updateNetwork.mock.calls).toEqual([
       [
-        {
-          allowOut: ["api.example.test"],
-          denyOut: DENY_ALL,
-          egressProxy: PROXY,
-        },
+        { allowOut: ["api.example.test"], denyOut: DENY_ALL },
         expect.anything(),
       ],
     ]);
@@ -761,10 +763,12 @@ describe("managed egress pilot", () => {
   ])(
     "applies %s as deny-all plus approved destinations through the managed proxy",
     async (_label, saved, allowOut) => {
+      enableEuCluster();
       configure({});
       beginWith(saved);
-      const sandbox = workspace();
-      (Sandbox.connect as jest.Mock).mockResolvedValue(sandbox);
+      const sandbox = workspace("owner", undefined, "eu-workspace");
+      inventory({ eu: [sandbox.sandboxId] });
+      connectable(sandbox);
       const result = await saveNetworkSettings("owner", saved, 2);
       expect(sandbox.updateNetwork.mock.calls[0][0]).toStrictEqual({
         allowOut,
@@ -784,8 +788,8 @@ describe("managed egress pilot", () => {
       denyOut: DENY_ALL,
       egressProxy: MASKED,
     });
-    await ensureCloudNetwork(sandbox as any, "owner", "us");
-    await ensureCloudNetwork(sandbox as any, "owner", "us");
+    await ensureCloudNetwork(sandbox as any, "owner", "eu");
+    await ensureCloudNetwork(sandbox as any, "owner", "eu");
     expect(sandbox.getInfo).toHaveBeenCalledTimes(2);
     expect(sandbox.updateNetwork).not.toHaveBeenCalled();
     expect(mutation).not.toHaveBeenCalled();
@@ -797,7 +801,7 @@ describe("managed egress pilot", () => {
       allowOut: ["api.example.test"],
       denyOut: DENY_ALL,
     });
-    await ensureCloudNetwork(sandbox as any, "owner", "us");
+    await ensureCloudNetwork(sandbox as any, "owner", "eu");
     expect(sandbox.updateNetwork).toHaveBeenCalledWith(
       { allowOut: ["api.example.test"], denyOut: DENY_ALL, egressProxy: PROXY },
       expect.anything(),
@@ -817,11 +821,80 @@ describe("managed egress pilot", () => {
       stored = { allowOut, denyOut };
     });
     await expect(
-      ensureCloudNetwork(sandbox as any, "owner", "us"),
+      ensureCloudNetwork(sandbox as any, "owner", "eu"),
     ).rejects.toThrow("could not be verified");
     expect(mutation.mock.calls[1][1]).toMatchObject({
       success: false,
       releaseLease: false,
+    });
+  });
+
+  describe("retired US proxy", () => {
+    const attributedUs = {
+      address: RETIRED_US.address,
+      username: fixture.vectors[0].username,
+    };
+    it.each<[string, string, typeof RETIRED_US]>([
+      ["shared", "owner", RETIRED_US],
+      ["attributed", "owner", attributedUs],
+      // Direct egress is the same for every account, enrolled or not.
+      ["shared", "qa-other", RETIRED_US],
+    ])(
+      "clears a %s retired proxy from a US workspace for %s in place and keeps it direct",
+      async (_label, enrolled, egressProxy) => {
+        configure({ E2B_MANAGED_EGRESS_USERS: enrolled });
+        const sandbox = workspace("owner", {
+          allowOut: ["api.example.test"],
+          denyOut: DENY_ALL,
+          egressProxy,
+        });
+        await ensureCloudNetwork(sandbox as any, "owner", "us");
+        expect(sandbox.updateNetwork.mock.calls).toEqual([
+          [
+            { allowOut: ["api.example.test"], denyOut: DENY_ALL },
+            expect.anything(),
+          ],
+        ]);
+        expect(mutation.mock.calls[1][1]).toMatchObject({ success: true });
+        expect(sandbox.files.get("/home/user/keep.txt")).toBe("unchanged-file");
+        expect(Sandbox.create).not.toHaveBeenCalled();
+        expect(Sandbox.kill).not.toHaveBeenCalled();
+
+        // The direct workspace is verified once and then left alone.
+        sandbox.updateNetwork.mockClear();
+        mutation.mockClear();
+        await ensureCloudNetwork(sandbox as any, "owner", "us");
+        expect(sandbox.updateNetwork).not.toHaveBeenCalled();
+        expect(mutation).not.toHaveBeenCalled();
+      },
+    );
+
+    it("fails acquisition when the provider readback still carries the retired proxy", async () => {
+      configure({});
+      const sandbox = workspace("owner", {
+        allowOut: ["api.example.test"],
+        denyOut: DENY_ALL,
+        egressProxy: RETIRED_US,
+      });
+      sandbox.updateNetwork.mockImplementation(async () => {});
+      await expect(
+        ensureCloudNetwork(sandbox as any, "owner", "us"),
+      ).rejects.toThrow("could not be verified");
+      expect(mutation.mock.calls[1][1]).toMatchObject({ success: false });
+    });
+
+    it("still rejects a credential transform on a US workspace instead of clearing it", async () => {
+      configure({});
+      const sandbox = workspace("owner", {
+        allowOut: ["api.example.test"],
+        denyOut: DENY_ALL,
+        egressProxy: RETIRED_US,
+        rules: { "api.example.test": [{ transform: {} }] },
+      });
+      await expect(
+        ensureCloudNetwork(sandbox as any, "owner", "us"),
+      ).rejects.toThrow("Externally managed network configuration");
+      expect(sandbox.updateNetwork).not.toHaveBeenCalled();
     });
   });
 
@@ -864,37 +937,36 @@ describe("managed egress pilot", () => {
       },
     ],
     [
-      // No cross-region fallback: a US workspace never accepts the EU proxy.
-      "the other region's proxy",
+      // No cross-region fallback: an EU workspace never accepts the US proxy.
+      "the retired US proxy",
       "owner",
       {
         allowOut: ["api.example.test"],
         denyOut: DENY_ALL,
-        egressProxy: { address: EU_PROXY.address, username: EU_PROXY.username },
+        egressProxy: RETIRED_US,
       },
     ],
   ])(
-    "rejects %s instead of overwriting or clearing it",
+    "rejects %s on an EU workspace instead of overwriting or clearing it",
     async (_label, enrolled, network) => {
       configure({ E2B_MANAGED_EGRESS_USERS: enrolled });
       const sandbox = workspace("owner", network);
       await expect(
-        ensureCloudNetwork(sandbox as any, "owner", "us"),
+        ensureCloudNetwork(sandbox as any, "owner", "eu"),
       ).rejects.toThrow("Externally managed network configuration");
       expect(sandbox.updateNetwork).not.toHaveBeenCalled();
     },
   );
 
   it.each<[string, Parameters<typeof configure>[0]]>([
-    ["missing US proxy", { E2B_MANAGED_EGRESS_US_PROXY: undefined }],
     ["missing EU proxy", { E2B_MANAGED_EGRESS_EU_PROXY: undefined }],
-    ["unparseable proxy", { E2B_MANAGED_EGRESS_US_PROXY: "{" }],
+    ["unparseable proxy", { E2B_MANAGED_EGRESS_EU_PROXY: "{" }],
     [
       "proxy without a port",
       {
-        E2B_MANAGED_EGRESS_US_PROXY: JSON.stringify({
+        E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify({
           ...PROXY,
-          address: "us-egress.example.test",
+          address: "eu-egress.example.test",
         }),
       },
     ],
@@ -902,8 +974,8 @@ describe("managed egress pilot", () => {
       "proxy URL",
       {
         E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify({
-          ...EU_PROXY,
-          address: `socks5://${EU_PROXY.address}`,
+          ...PROXY,
+          address: `socks5://${PROXY.address}`,
         }),
       },
     ],
@@ -911,15 +983,15 @@ describe("managed egress pilot", () => {
       "proxy without credentials",
       {
         E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify({
-          address: EU_PROXY.address,
-          username: EU_PROXY.username,
+          address: PROXY.address,
+          username: PROXY.username,
         }),
       },
     ],
     [
       "password over 255 UTF-8 bytes",
       {
-        E2B_MANAGED_EGRESS_US_PROXY: JSON.stringify({
+        E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify({
           ...PROXY,
           password: "é".repeat(128),
         }),
@@ -928,31 +1000,9 @@ describe("managed egress pilot", () => {
     [
       "unknown proxy field",
       {
-        E2B_MANAGED_EGRESS_US_PROXY: JSON.stringify({
+        E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify({
           ...PROXY,
           dns: "1.1.1.1",
-        }),
-      },
-    ],
-    [
-      "both regions on one host",
-      {
-        E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify({
-          ...EU_PROXY,
-          address: "us-egress.example.test:1081",
-        }),
-      },
-    ],
-    [
-      "both regions on one IP",
-      {
-        E2B_MANAGED_EGRESS_US_PROXY: JSON.stringify({
-          ...PROXY,
-          address: "192.0.2.10:1080",
-        }),
-        E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify({
-          ...EU_PROXY,
-          address: "192.0.2.10:1080",
         }),
       },
     ],
@@ -994,7 +1044,8 @@ describe("managed egress pilot", () => {
         status: 503,
         message: UNAVAILABLE,
       });
-      // Either region's acquisition needs both regional proxies to be valid.
+      // Either region's acquisition needs valid managed configuration, so a
+      // misconfiguration never silently routes an account differently.
       for (const cluster of ["us", "eu"] as const) {
         const sandbox = workspace();
         await expect(
@@ -1034,12 +1085,12 @@ describe("managed egress pilot", () => {
   }
 
   it.each([
-    ["us-east-1", "us", "owner", PROXY],
-    ["us-west-2", "us", "owner", PROXY],
-    ["eu-central-1", "eu", "owner", EU_PROXY],
+    ["us-east-1", "us", "owner", undefined],
+    ["us-west-2", "us", "owner", undefined],
+    ["eu-central-1", "eu", "owner", PROXY],
     ["eu-central-1", "eu", "owner-other", undefined],
-    ["us-west-2", "us", "global", PROXY],
-    ["eu-central-1", "eu", "global", EU_PROXY],
+    ["us-west-2", "us", "global", undefined],
+    ["eu-central-1", "eu", "global", PROXY],
   ] as const)(
     "creates a %s workspace in the %s cluster for %s enrollment with the policy acquisition verifies",
     async (region, cluster, enrolled, proxy) => {
@@ -1149,12 +1200,17 @@ describe("managed egress pilot", () => {
         { allowOut: [], denyOut: DENY_ALL },
       ],
     ])(
-      "applies saved %s unchanged through each region's own proxy",
+      "applies saved %s unchanged, through the EU proxy and directly in the US",
       async (_label, saved, direct) => {
         enableEuCluster();
         configure(GENERAL);
         beginWith(saved);
-        const us = workspace("owner", undefined, "us-workspace");
+        // A US workspace proxied before the move to direct egress.
+        const us = workspace(
+          "owner",
+          { allowOut: [], denyOut: [], egressProxy: RETIRED_US },
+          "us-workspace",
+        );
         const eu = workspace("owner", undefined, "eu-workspace");
         inventory({ us: [us.sandboxId], eu: [eu.sandboxId] });
         connectable(us, eu);
@@ -1163,13 +1219,10 @@ describe("managed egress pilot", () => {
           revision: 3,
           status: "ready",
         });
-        expect(us.updateNetwork.mock.calls[0][0]).toStrictEqual({
-          ...direct,
-          egressProxy: PROXY,
-        });
+        expect(us.updateNetwork.mock.calls[0][0]).toStrictEqual(direct);
         expect(eu.updateNetwork.mock.calls[0][0]).toStrictEqual({
           ...direct,
-          egressProxy: EU_PROXY,
+          egressProxy: PROXY,
         });
         expect(mutation.mock.calls[1][1]).toMatchObject({ success: true });
       },
@@ -1213,10 +1266,7 @@ describe("managed egress pilot", () => {
         expect.objectContaining({ policy: internet, expectedRevision: 0 }),
       );
       expect(sandbox.updateNetwork.mock.calls).toEqual([
-        [
-          { allowOut: [], denyOut: [], egressProxy: EU_PROXY },
-          expect.anything(),
-        ],
+        [{ allowOut: [], denyOut: [], egressProxy: PROXY }, expect.anything()],
       ]);
 
       // A later restriction is reconciled on acquisition without dropping
@@ -1238,7 +1288,7 @@ describe("managed egress pilot", () => {
           {
             allowOut: ["198.51.100.0/24"],
             denyOut: DENY_ALL,
-            egressProxy: EU_PROXY,
+            egressProxy: PROXY,
           },
           expect.anything(),
         ],
@@ -1252,19 +1302,30 @@ describe("managed egress pilot", () => {
 
   describe("per-workspace attribution", () => {
     // Shared vectors, also checked by the PAM module and Python fixture.
-    const [first, second, europe] = fixture.vectors;
-    const OWNER = first.userId;
+    // Only the EU vector is issued now; the US ones are retired identities.
+    const [first, , europe] = fixture.vectors;
+    const OWNER = europe.userId;
+    const EU_KEY = Buffer.from(fixture.attributionKeys.eu, "hex");
     const KEYS = {
-      E2B_EGRESS_ATTRIBUTION_US_KEY: fixture.attributionKeys.us,
       E2B_EGRESS_ATTRIBUTION_EU_KEY: fixture.attributionKeys.eu,
+      // A leftover US key is never read.
+      E2B_EGRESS_ATTRIBUTION_US_KEY: "leftover",
     };
     const APPLIED = { allowOut: ["api.example.test"], denyOut: DENY_ALL };
-    const shared = { us: PROXY, eu: EU_PROXY };
-    const attributed = (vector: typeof first) => ({
-      address: shared[vector.region as "us" | "eu"].address,
-      username: vector.username,
-      password: vector.password,
-    });
+    /** Another EU workspace of the same owner. */
+    const other = attributedCredential(
+      EU_KEY,
+      "eu",
+      OWNER,
+      "isynthetic-workspace-4",
+    )!;
+    const attributed = ({
+      username,
+      password,
+    }: {
+      username: string;
+      password: string;
+    }) => ({ address: PROXY.address, username, password });
     const masked = ({
       address,
       username,
@@ -1306,56 +1367,73 @@ describe("managed egress pilot", () => {
     }
     beforeEach(registry);
 
-    it.each([first, europe])(
-      "moves a $region workspace from the shared identity to its attributed identity after confirming ownership",
-      async (vector) => {
-        enroll();
-        const region = vector.region as "us" | "eu";
-        const sandbox = workspace(
-          OWNER,
-          { ...APPLIED, egressProxy: masked(shared[region]) },
-          vector.sandboxId,
-        );
-        inventory({ [region]: [sandbox.sandboxId] }, OWNER);
-        await ensureCloudNetwork(sandbox as any, OWNER, region);
-        // Same regional address; only the credential changes.
-        expect(sandbox.updateNetwork.mock.calls).toEqual([
-          [{ ...APPLIED, egressProxy: attributed(vector) }, expect.anything()],
-        ]);
-        expect(mutation.mock.calls[1][1]).toMatchObject({ success: true });
-        expect(
-          JSON.parse(
-            store.get(
-              `egress-attribution:v1:${region}:workspace:${vector.workspace}`,
-            )!,
-          ),
-        ).toEqual({
-          userId: OWNER,
-          sandboxId: vector.sandboxId,
-          owner: vector.owner,
-        });
-        expect(sandbox.files.get("/home/user/keep.txt")).toBe("unchanged-file");
-        expect(Sandbox.create).not.toHaveBeenCalled();
-        expect(Sandbox.kill).not.toHaveBeenCalled();
+    it("moves an EU workspace from the shared identity to its attributed identity after confirming ownership", async () => {
+      enroll();
+      const sandbox = workspace(
+        OWNER,
+        { ...APPLIED, egressProxy: MASKED },
+        europe.sandboxId,
+      );
+      inventory({ eu: [sandbox.sandboxId] }, OWNER);
+      await ensureCloudNetwork(sandbox as any, OWNER, "eu");
+      // Same regional address; only the credential changes.
+      expect(sandbox.updateNetwork.mock.calls).toEqual([
+        [{ ...APPLIED, egressProxy: attributed(europe) }, expect.anything()],
+      ]);
+      expect(mutation.mock.calls[1][1]).toMatchObject({ success: true });
+      expect(
+        JSON.parse(
+          store.get(`egress-attribution:v1:eu:workspace:${europe.workspace}`)!,
+        ),
+      ).toEqual({
+        userId: OWNER,
+        sandboxId: europe.sandboxId,
+        owner: europe.owner,
+      });
+      expect(sandbox.files.get("/home/user/keep.txt")).toBe("unchanged-file");
+      expect(Sandbox.create).not.toHaveBeenCalled();
+      expect(Sandbox.kill).not.toHaveBeenCalled();
 
-        // The next acquisition verifies the pinned identity without a write.
-        sandbox.updateNetwork.mockClear();
-        mutation.mockClear();
-        await ensureCloudNetwork(sandbox as any, OWNER, region);
-        expect(sandbox.updateNetwork).not.toHaveBeenCalled();
-        expect(mutation).not.toHaveBeenCalled();
-      },
-    );
+      // The next acquisition verifies the pinned identity without a write.
+      sandbox.updateNetwork.mockClear();
+      mutation.mockClear();
+      await ensureCloudNetwork(sandbox as any, OWNER, "eu");
+      expect(sandbox.updateNetwork).not.toHaveBeenCalled();
+      expect(mutation).not.toHaveBeenCalled();
+    });
+
+    it("clears a US workspace's retired attributed identity while attribution is enabled", async () => {
+      enroll();
+      const sandbox = workspace(
+        OWNER,
+        {
+          ...APPLIED,
+          egressProxy: {
+            address: RETIRED_US.address,
+            username: first.username,
+          },
+        },
+        first.sandboxId,
+      );
+      inventory({ us: [sandbox.sandboxId] }, OWNER);
+      await ensureCloudNetwork(sandbox as any, OWNER, "us");
+      expect(sandbox.updateNetwork.mock.calls).toEqual([
+        [APPLIED, expect.anything()],
+      ]);
+      expect(mutation.mock.calls[1][1]).toMatchObject({ success: true });
+      // Direct egress needs no attribution identity.
+      expect(store.size).toBe(0);
+    });
 
     it("does not attribute before ownership is confirmed by the provider", async () => {
       enroll();
       const sandbox = workspace(
         "someone-else",
-        { ...APPLIED, egressProxy: masked(PROXY) },
-        first.sandboxId,
+        { ...APPLIED, egressProxy: MASKED },
+        europe.sandboxId,
       );
       await expect(
-        ensureCloudNetwork(sandbox as any, OWNER, "us"),
+        ensureCloudNetwork(sandbox as any, OWNER, "eu"),
       ).rejects.toThrow("Workspace ownership mismatch");
       expect(sandbox.updateNetwork).not.toHaveBeenCalled();
       expect(store.size).toBe(0);
@@ -1365,18 +1443,17 @@ describe("managed egress pilot", () => {
       enroll({ E2B_EGRESS_ATTRIBUTION_USERS: undefined });
       const sandbox = workspace(
         OWNER,
-        { ...APPLIED, egressProxy: masked(attributed(first)) },
-        first.sandboxId,
+        { ...APPLIED, egressProxy: masked(attributed(europe)) },
+        europe.sandboxId,
       );
-      inventory({ us: [sandbox.sandboxId] }, OWNER);
-      connectable(sandbox);
+      inventory({ eu: [sandbox.sandboxId] }, OWNER);
       // Not enrolled, a shared-identity workspace stays shared.
       const legacy = workspace(
         OWNER,
-        { ...APPLIED, egressProxy: masked(PROXY) },
-        second.sandboxId,
+        { ...APPLIED, egressProxy: MASKED },
+        "isynthetic-workspace-4",
       );
-      await ensureCloudNetwork(legacy as any, OWNER, "us");
+      await ensureCloudNetwork(legacy as any, OWNER, "eu");
       expect(legacy.updateNetwork).not.toHaveBeenCalled();
 
       const offline: NetworkPolicy = { mode: "offline", allow: [] };
@@ -1386,7 +1463,7 @@ describe("managed egress pilot", () => {
       // E2B's full replacement needs the attributed password, not the shared one.
       expect(sandbox.updateNetwork.mock.calls).toEqual([
         [
-          { allowOut: [], denyOut: DENY_ALL, egressProxy: attributed(first) },
+          { allowOut: [], denyOut: DENY_ALL, egressProxy: attributed(europe) },
           expect.anything(),
         ],
       ]);
@@ -1398,14 +1475,13 @@ describe("managed egress pilot", () => {
         "keys are removed",
         {
           E2B_EGRESS_ATTRIBUTION_USERS: undefined,
-          E2B_EGRESS_ATTRIBUTION_US_KEY: undefined,
           E2B_EGRESS_ATTRIBUTION_EU_KEY: undefined,
         },
       ],
       // A rotated key cannot recognize identities signed with the old one.
       [
         "the regional key changes",
-        { E2B_EGRESS_ATTRIBUTION_US_KEY: "2a".repeat(32) },
+        { E2B_EGRESS_ATTRIBUTION_EU_KEY: "2a".repeat(32) },
       ],
     ])(
       "fails an attributed workspace closed, without clearing it, when %s",
@@ -1413,25 +1489,25 @@ describe("managed egress pilot", () => {
         enroll(overrides);
         const sandbox = workspace(
           OWNER,
-          { ...APPLIED, egressProxy: masked(attributed(first)) },
-          first.sandboxId,
+          { ...APPLIED, egressProxy: masked(attributed(europe)) },
+          europe.sandboxId,
         );
         await expect(
-          ensureCloudNetwork(sandbox as any, OWNER, "us"),
+          ensureCloudNetwork(sandbox as any, OWNER, "eu"),
         ).rejects.toThrow("Externally managed network configuration");
         expect(sandbox.updateNetwork).not.toHaveBeenCalled();
       },
     );
 
     it.each([
-      ["another workspace's attributed identity", masked(attributed(second))],
+      ["another workspace's attributed identity", masked(attributed(other))],
       [
-        "the other region's attributed identity",
-        { address: PROXY.address, username: europe.username },
+        "a retired US attributed identity",
+        { address: PROXY.address, username: first.username },
       ],
       [
         "an attributed name on a different address",
-        { address: EU_PROXY.address, username: first.username },
+        { address: RETIRED_US.address, username: europe.username },
       ],
       [
         "a foreign credential on the shared address",
@@ -1442,10 +1518,10 @@ describe("managed egress pilot", () => {
       const sandbox = workspace(
         OWNER,
         { ...APPLIED, egressProxy },
-        first.sandboxId,
+        europe.sandboxId,
       );
       await expect(
-        ensureCloudNetwork(sandbox as any, OWNER, "us"),
+        ensureCloudNetwork(sandbox as any, OWNER, "eu"),
       ).rejects.toThrow("Externally managed network configuration");
       expect(sandbox.updateNetwork).not.toHaveBeenCalled();
       expect(store.size).toBe(0);
@@ -1458,25 +1534,25 @@ describe("managed egress pilot", () => {
       try {
         const sandbox = workspace(
           OWNER,
-          { ...APPLIED, egressProxy: masked(PROXY) },
-          first.sandboxId,
+          { ...APPLIED, egressProxy: MASKED },
+          europe.sandboxId,
         );
-        inventory({ us: [sandbox.sandboxId] }, OWNER);
-        await ensureCloudNetwork(sandbox as any, OWNER, "us");
+        inventory({ eu: [sandbox.sandboxId] }, OWNER);
+        await ensureCloudNetwork(sandbox as any, OWNER, "eu");
         expect(sandbox.updateNetwork).not.toHaveBeenCalled();
         expect(mutation).not.toHaveBeenCalled();
         expect(warn.mock.calls.map(([line]) => JSON.parse(line))).toEqual([
           {
             event: "egress_attribution_registry_unavailable",
-            region: "us",
+            region: "eu",
             outcome: "kept_shared",
           },
         ]);
 
         registry();
-        await ensureCloudNetwork(sandbox as any, OWNER, "us");
+        await ensureCloudNetwork(sandbox as any, OWNER, "eu");
         expect(sandbox.updateNetwork.mock.calls).toEqual([
-          [{ ...APPLIED, egressProxy: attributed(first) }, expect.anything()],
+          [{ ...APPLIED, egressProxy: attributed(europe) }, expect.anything()],
         ]);
       } finally {
         warn.mockRestore();
@@ -1486,16 +1562,16 @@ describe("managed egress pilot", () => {
     it("fails closed on a registry conflict without writing the workspace", async () => {
       enroll();
       store.set(
-        `egress-attribution:v1:us:owner:${first.owner}`,
+        `egress-attribution:v1:eu:owner:${europe.owner}`,
         JSON.stringify({ userId: "user_other" }),
       );
       const sandbox = workspace(
         OWNER,
-        { ...APPLIED, egressProxy: masked(PROXY) },
-        first.sandboxId,
+        { ...APPLIED, egressProxy: MASKED },
+        europe.sandboxId,
       );
       await expect(
-        ensureCloudNetwork(sandbox as any, OWNER, "us"),
+        ensureCloudNetwork(sandbox as any, OWNER, "eu"),
       ).rejects.toThrow("Egress attribution identity conflict");
       expect(sandbox.updateNetwork).not.toHaveBeenCalled();
     });
@@ -1508,28 +1584,25 @@ describe("managed egress pilot", () => {
         E2B_EGRESS_ATTRIBUTION_ENABLED: "true",
       });
       // The sandbox ID is unknown until create returns.
-      const { sandbox } = await createInEmptyInventory("us-east-1");
+      const { sandbox } = await createInEmptyInventory("eu-central-1");
       expect(
         (Sandbox.create as jest.Mock).mock.calls[0][1].network,
       ).toStrictEqual({
         ...APPLIED,
         egressProxy: PROXY,
       });
-      await ensureCloudNetwork(sandbox, "owner", "us");
+      await ensureCloudNetwork(sandbox, "owner", "eu");
       const [[written]] = (sandbox as any).updateNetwork.mock.calls;
       expect(written.egressProxy).toEqual({
         address: PROXY.address,
         username: expect.stringMatching(/^hae-v1-[0-9a-f]{32}-[0-9a-f]{32}$/),
         password: expect.stringMatching(/^[0-9a-f]{64}$/),
       });
-      // Global attribution never changes the monitor's shared credential.
-      for (const region of ["us", "eu"] as const)
-        expect(
-          managedEgressForCluster(
-            resolveManagedEgress("egress-health-monitor"),
-            region,
-          )?.proxy,
-        ).toEqual(shared[region]);
+      // Global attribution never changes the monitor's shared credential,
+      // and the US cluster has no proxy to probe.
+      const monitor = resolveManagedEgress("egress-health-monitor");
+      expect(managedEgressForCluster(monitor, "eu")?.proxy).toEqual(PROXY);
+      expect(managedEgressForCluster(monitor, "us")).toBeNull();
     });
 
     it.each<[string, Record<string, string | undefined>]>([
@@ -1538,15 +1611,10 @@ describe("managed egress pilot", () => {
         "enrollment without keys",
         {
           ...KEYS,
-          E2B_EGRESS_ATTRIBUTION_US_KEY: undefined,
           E2B_EGRESS_ATTRIBUTION_EU_KEY: undefined,
         },
       ],
-      ["a single regional key", { E2B_EGRESS_ATTRIBUTION_EU_KEY: undefined }],
-      [
-        "one key for both regions",
-        { E2B_EGRESS_ATTRIBUTION_EU_KEY: fixture.attributionKeys.us },
-      ],
+      ["a malformed key", { E2B_EGRESS_ATTRIBUTION_EU_KEY: "2A".repeat(32) }],
       [
         "an attribution key reused for telemetry",
         { E2B_EGRESS_TELEMETRY_US_KEY: fixture.attributionKeys.eu },
@@ -1554,7 +1622,7 @@ describe("managed egress pilot", () => {
       [
         "a shared username in the reserved namespace",
         {
-          E2B_MANAGED_EGRESS_US_PROXY: JSON.stringify({
+          E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify({
             ...PROXY,
             username: "hae-shared",
           }),
@@ -1567,9 +1635,9 @@ describe("managed egress pilot", () => {
         await expect(
           saveNetworkSettings(OWNER, policy, 1),
         ).rejects.toMatchObject({ status: 503, message: UNAVAILABLE });
-        const sandbox = workspace(OWNER, undefined, first.sandboxId);
+        const sandbox = workspace(OWNER, undefined, europe.sandboxId);
         await expect(
-          ensureCloudNetwork(sandbox as any, OWNER, "us"),
+          ensureCloudNetwork(sandbox as any, OWNER, "eu"),
         ).rejects.toMatchObject({ message: UNAVAILABLE });
         expect(sandbox.getInfo).not.toHaveBeenCalled();
         expect(mutation).not.toHaveBeenCalled();

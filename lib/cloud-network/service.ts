@@ -39,8 +39,8 @@ const auth = (userId: string) => ({
   userId,
   serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
 });
-// Revision-only cache for non-enrolled accounts. Managed egress always reads
-// the provider back, so this never holds proxy configuration.
+// Revision-only cache for workspaces without managed egress. Managed egress
+// always reads the provider back, so this never holds proxy configuration.
 const checked = new WeakMap<Sandbox, number>();
 
 /** Closed acquisition-verification steps; never carries policy or settings. */
@@ -104,7 +104,9 @@ async function readOwnedNetwork(
   report?.("policy_compare");
   if (info.metadata?.userID !== userId)
     throw new Error("Workspace ownership mismatch");
-  // Replacing egress must not clear an externally managed proxy or transform.
+  // Replacing egress must not clear a credential transform. Proxies are judged
+  // per cluster by hasDesiredEgressProxy: foreign ones are rejected on a
+  // managed cluster, and any proxy is cleared on a direct-egress cluster.
   if (Object.keys(info.network?.rules ?? {}).length)
     throw new Error("Externally managed network configuration");
   return info.network;
@@ -113,11 +115,13 @@ function matchesNetwork(
   actual: ProviderNetwork,
   policy: NetworkPolicy,
   egress: ManagedEgress | null,
+  cluster: E2BCluster,
   replacesShared = false,
 ) {
   // The exact shared identity being attributed needs a write, not a rejection.
   const proxyMatches =
-    !replacesShared && hasDesiredEgressProxy(actual?.egressProxy, egress);
+    !replacesShared &&
+    hasDesiredEgressProxy(actual?.egressProxy, egress, cluster);
   const network = desiredE2BNetwork(policy, egress);
   return (
     proxyMatches &&
@@ -149,6 +153,7 @@ async function applyToSandbox(
   sandbox: Sandbox,
   userId: string,
   policy: NetworkPolicy,
+  cluster: E2BCluster,
   regionEgress: ManagedEgress | null,
   signal: AbortSignal,
   onWrite: () => void,
@@ -159,15 +164,16 @@ async function applyToSandbox(
     regionEgress,
     signal,
   );
-  if (matchesNetwork(actual, policy, egress, replacesShared)) return;
+  if (matchesNetwork(actual, policy, egress, cluster, replacesShared)) return;
   onWrite();
-  // E2B replaces the whole egress configuration, including the proxy.
+  // E2B replaces the whole egress configuration, including the proxy, so a
+  // direct-egress write also clears a retired proxy.
   await sandbox.updateNetwork(desiredE2BNetwork(policy, egress), {
     signal,
     requestTimeoutMs: 15_000,
   });
   const readback = await readOwnedNetwork(sandbox, userId, signal);
-  if (!matchesNetwork(readback, policy, egress))
+  if (!matchesNetwork(readback, policy, egress, cluster))
     throw new Error("Network readback mismatch");
 }
 
@@ -176,7 +182,11 @@ async function applyNetwork(
   userId: string,
   config: ManagedEgressConfig | null,
   input?: { policy: NetworkPolicy; expectedRevision: number },
-  connected?: { sandbox: Sandbox; egress: ManagedEgress | null },
+  connected?: {
+    sandbox: Sandbox;
+    cluster: E2BCluster;
+    egress: ManagedEgress | null;
+  },
   parentSignal?: AbortSignal,
 ) {
   const client = getConvexClient();
@@ -222,6 +232,7 @@ async function applyNetwork(
         sandbox,
         userId,
         settings.policy,
+        connected.cluster,
         connected.egress,
         signal,
         onWrite,
@@ -260,6 +271,7 @@ async function applyNetwork(
             sandbox,
             userId,
             settings.policy,
+            cluster.cluster,
             egress,
             signal,
             onWrite,
@@ -274,7 +286,8 @@ async function applyNetwork(
       token,
       success: true,
     });
-    if (connected && !config) checked.set(connected.sandbox, settings.revision);
+    if (connected && !connected.egress)
+      checked.set(connected.sandbox, settings.revision);
     return { ...settings, status: "ready" as const };
   } catch {
     await client
@@ -350,6 +363,7 @@ export async function ensureCloudNetwork(
         provider.actual,
         settings.policy,
         provider.egress,
+        cluster,
         provider.replacesShared,
       )
     ) {
@@ -373,7 +387,7 @@ export async function ensureCloudNetwork(
     userId,
     config,
     saved ? undefined : { policy: DEFAULT_NETWORK_POLICY, expectedRevision: 0 },
-    { sandbox, egress },
+    { sandbox, cluster, egress },
     signal,
   );
 }

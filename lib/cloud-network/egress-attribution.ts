@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import type { E2BCluster } from "@/lib/ai/tools/utils/e2b-cluster";
 import { createRedisClient } from "@/lib/rate-limit/redis";
-import type { ManagedEgress } from "./managed-egress";
+import type { ManagedEgress, ManagedEgressCluster } from "./managed-egress";
 
 /**
  * Per-workspace SOCKS5 credentials on the same regional proxy address.
@@ -21,8 +21,8 @@ const KEY_HEX = /^[0-9a-f]{64}$/;
 const IDENTIFIER = /^[A-Za-z0-9_.:-]{1,128}$/;
 export const ATTRIBUTION_REF = /^[0-9a-f]{32}$/;
 
-const KEY_ENV: Record<E2BCluster, string> = {
-  us: "E2B_EGRESS_ATTRIBUTION_US_KEY",
+/** Only managed-egress regions issue attributed credentials. */
+const KEY_ENV: Record<ManagedEgressCluster, string> = {
   eu: "E2B_EGRESS_ATTRIBUTION_EU_KEY",
 };
 export const ATTRIBUTION_KEY_ENV = Object.values(KEY_ENV);
@@ -33,13 +33,13 @@ const TELEMETRY_KEY_ENV = [
 ];
 
 export type EgressAttributionConfig = {
-  keys: Record<E2BCluster, Buffer>;
+  keys: Record<ManagedEgressCluster, Buffer>;
   /** New enrollment. Pinned workspaces are recognized whenever keys exist. */
   enrolled: boolean;
 };
 /** One region's attribution context, selected with that region's proxy. */
 export type RegionAttribution = {
-  region: E2BCluster;
+  region: ManagedEgressCluster;
   key: Buffer;
   enrolled: boolean;
 };
@@ -55,8 +55,8 @@ export type AttributedCredential = {
  * toggle, E2B_EGRESS_ATTRIBUTION_ENABLED is exactly "true" for every such
  * account, unset/empty/"false" for the E2B_EGRESS_ATTRIBUTION_USERS pilot,
  * and anything else throws. Keys are read even without new enrollment so
- * existing attributed workspaces stay recognized; missing keys mean no
- * attribution at all, partial or malformed keys throw.
+ * existing attributed workspaces stay recognized; a missing key means no
+ * attribution at all, a malformed key throws.
  */
 export function parseEgressAttribution(
   userId: string,
@@ -71,27 +71,17 @@ export function parseEgressAttribution(
       .split(",")
       .map((id) => id.trim())
       .includes(userId);
-  const us = env[KEY_ENV.us] || undefined;
   const eu = env[KEY_ENV.eu] || undefined;
-  if (us === undefined && eu === undefined) {
+  if (eu === undefined) {
     if (enrolled) throw new Error("Attribution keys are missing");
     return null;
   }
-  // Keys are generated independently: never shared across regions or with
-  // the telemetry keys configured in the same process.
+  // Keys are generated independently: never shared with the telemetry keys
+  // configured in the same process.
   const telemetry = TELEMETRY_KEY_ENV.map((name) => env[name]);
-  if (
-    !KEY_HEX.test(us ?? "") ||
-    !KEY_HEX.test(eu ?? "") ||
-    us === eu ||
-    telemetry.includes(us) ||
-    telemetry.includes(eu)
-  )
+  if (!KEY_HEX.test(eu) || telemetry.includes(eu))
     throw new Error("Invalid attribution keys");
-  return {
-    keys: { us: Buffer.from(us!, "hex"), eu: Buffer.from(eu!, "hex") },
-    enrolled,
-  };
+  return { keys: { eu: Buffer.from(eu, "hex") }, enrolled };
 }
 
 const hmacHex = (key: Buffer, message: string) =>

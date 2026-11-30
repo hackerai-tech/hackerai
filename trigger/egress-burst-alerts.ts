@@ -17,6 +17,7 @@ import {
   TELEMETRY_RETENTION_S,
   type TelemetryMinute,
 } from "@/lib/cloud-network/egress-telemetry";
+import { MANAGED_EGRESS_CLUSTERS } from "@/lib/cloud-network/managed-egress";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import type { egressAbuseReviewTask } from "./egress-abuse-review";
 
@@ -164,7 +165,8 @@ export async function runEgressBurstAlerts(
 
   const failures: Failure[] = [];
   const candidates: Candidate[] = [];
-  for (const region of TELEMETRY_REGIONS) {
+  // Direct-egress regions have no proxy or collector to watch.
+  for (const region of MANAGED_EGRESS_CLUSTERS) {
     let records;
     try {
       records = await readTelemetryMinutes(redis, region, minutes);
@@ -244,7 +246,7 @@ export async function runEgressBurstAlerts(
       (_, index) => latest - EVALUATED_MINUTES - index,
     );
     const reviews = [...candidates];
-    for (const region of TELEMETRY_REGIONS) {
+    for (const region of MANAGED_EGRESS_CLUSTERS) {
       try {
         const records = await readTelemetryMinutes(
           redis,
