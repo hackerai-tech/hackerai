@@ -382,8 +382,12 @@ provide a verified peak.
   incomplete telemetry minute or a replay below the current threshold creates
   no case.
 - **Long chats and partial evidence.** The review reads a run's chat in up
-  to ten pages of the same bounded scan (`readRunHistoryEvidence`), so a
-  long chat is read whole; past ten pages it is still `history_truncated`.
+  to 30 pages of the same bounded scan (`readRunHistoryEvidence`), so a
+  long chat is read whole; past 30 pages or 4,000,000 characters of stored
+  text it is still `history_truncated`, and the diagnostic's `historyLimit`
+  names the bound (`pages`, `text`, or `stalled` when rows sharing one
+  creation time fill a page). A failed classifier call logs only its error
+  class and finish reason.
   Each page re-checks ownership and the deletion fence. The read and the
   exact-run prompt carry the newest whole messages and commands whose text
   fits 160,000 and 400,000 characters, each item stored up to 32,000

@@ -39,7 +39,7 @@ const MAX_SCAN_BYTES = 6 * 1024 * 1024;
 const MAX_TEXT_CHARS = EXACT_RUN_ITEM_CHARS;
 const MAX_SUBAGENT_SCAN = 50;
 /** Bounded scans `readRunHistoryEvidence` reads before it stops. */
-const MAX_HISTORY_PAGES = 10;
+const MAX_HISTORY_PAGES = 30;
 /** Stored text it keeps in memory across pages before it stops. */
 const MAX_HISTORY_TEXT_CHARS = 4_000_000;
 const MAX_ACTIVE_ROOTS = 5;
@@ -667,6 +667,10 @@ const runEvidenceResult = v.union(
     userMessages: v.array(userMessageValidator),
     commands: v.array(commandValidator),
     coverage: coverageValidator,
+    /** Which bound left a paged history read incomplete. */
+    historyLimit: v.optional(
+      v.union(v.literal("pages"), v.literal("text"), v.literal("stalled")),
+    ),
   }),
 );
 
@@ -802,6 +806,7 @@ export async function readRunHistory(
   let truncated = true;
   let after: ScanPosition | undefined;
   let chars = 0;
+  let stalled = false;
   for (
     let page = 0;
     page < MAX_HISTORY_PAGES && truncated && chars <= MAX_HISTORY_TEXT_CHARS;
@@ -823,9 +828,20 @@ export async function readRunHistory(
         (row.run?.commands.reduce((sum, c) => sum + c.text.length, 0) ?? 0);
     truncated = read.truncated;
     // A page that read nothing new cannot advance; report truncation.
-    if (truncated && !read.position) break;
+    if (truncated && !read.position) {
+      stalled = true;
+      break;
+    }
     after = read.position;
   }
+  // Which bound left the history unread, for diagnostics only.
+  const historyLimit = !truncated
+    ? undefined
+    : stalled
+      ? ("stalled" as const)
+      : chars > MAX_HISTORY_TEXT_CHARS
+        ? ("text" as const)
+        : ("pages" as const);
   const state: RunState | null = await ctx.runQuery(
     internal.egressAbuseReview.readRunState,
     { ...identity, burstStart: args.burstStart, burstEnd: args.burstEnd },
@@ -842,7 +858,8 @@ export async function readRunHistory(
   if (state.subagentOverlap) return unavailable("subagent_overlap");
   if (crossRootGuard && state.otherRootActive)
     return unavailable("concurrent_run");
-  return runEvidence(run as PlacedRun & { runStart: number }, args);
+  const evidence = runEvidence(run as PlacedRun & { runStart: number }, args);
+  return historyLimit ? { ...evidence, historyLimit } : evidence;
 }
 
 /**
