@@ -5,13 +5,21 @@
 //! had resolved when the send failed. `connected` means only that the
 //! underlying connector (as reqwest configures DNS, proxy, TCP and TLS)
 //! returned a connection: never that the request was written or delivered.
-//! DNS, TCP and TLS are not distinguished. Nothing is read from the request
+//! The v1 snapshot does not distinguish DNS, TCP and TLS. Nothing is read from the request
 //! URI, the connection or the error, so the snapshot holds no URL, address,
 //! hostname, header, body, error text or identifier.
 //!
 //! With a separate opt-in, the same record is also read once when a send's
 //! response headers are available, for the read timing of a body that later
 //! timed out. That copy claims only phases the headers support.
+//!
+//! On Windows only, with its own literal opt-in beside the connector channel,
+//! the single call's polls also read hyper-util's own TCP connect callsites
+//! (metadata only, never their fields). A send failure's snapshot then becomes
+//! v2 with a closed TCP progress, but only when every poll of that one call
+//! was observed and the progress agrees with its phase; otherwise it stays the
+//! exact v1. The headers copy is always v1. Progress never claims a DNS
+//! failure, a TLS state or a written request.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -55,6 +63,10 @@ pub struct ConnectorPhaseSnapshot {
     /// Monotonic time of the single call: until it resolved, or until the
     /// snapshot while pending. Null when no single call exists.
     elapsed_ms: Option<u64>,
+    /// Only in v2: the single call's observed TCP progress. Absent from v1.
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp_progress: Option<tcp_progress::TcpProgress>,
 }
 
 fn bounded_elapsed_ms(elapsed: Duration) -> u64 {
@@ -76,6 +88,9 @@ struct TrackerState {
     attempts: Mutex<Attempts>,
     /// Set once any update could not be recorded; the snapshot is then omitted.
     lost: AtomicBool,
+    /// Lock-free marks of the first call's TCP progress, when opted in.
+    #[cfg(windows)]
+    tcp: tcp_progress::TcpMarks,
 }
 
 /// Never waits on the connector path: a contended or poisoned record is marked
@@ -85,6 +100,15 @@ struct TrackerState {
 struct ConnectorPhaseTracker(Arc<TrackerState>);
 
 impl ConnectorPhaseTracker {
+    /// A tracker whose first call's polls also observe TCP progress.
+    #[cfg(windows)]
+    fn observing_tcp() -> Self {
+        Self(Arc::new(TrackerState {
+            tcp: tcp_progress::TcpMarks::requested(),
+            ..TrackerState::default()
+        }))
+    }
+
     fn try_with_attempts<T>(&self, f: impl FnOnce(&mut Attempts) -> T) -> Option<T> {
         match self.0.attempts.try_lock() {
             Ok(mut attempts) => Some(f(&mut attempts)),
@@ -140,10 +164,32 @@ impl ConnectorPhaseTracker {
                 phase,
                 attempts: attempts.count,
                 elapsed_ms: elapsed_ms.map(bounded_elapsed_ms),
+                #[cfg(windows)]
+                tcp_progress: None,
             }
         });
         // Read after the attempt: a failed snapshot also marks the record lost.
         snapshot.filter(|_| !self.0.lost.load(Ordering::SeqCst))
+    }
+
+    /// The send failure's snapshot: v2 with TCP progress only on Windows, when
+    /// opted in, and when that progress is trustworthy for the single call;
+    /// otherwise exactly `snapshot`. The marks are read before the phase, so
+    /// a connection returned in between is rejected rather than understated.
+    fn failure_snapshot(&self) -> Option<ConnectorPhaseSnapshot> {
+        #[cfg(windows)]
+        let marks = self.0.tcp.read();
+        let snapshot = self.snapshot()?;
+        #[cfg(windows)]
+        let snapshot = match marks.and_then(|marks| tcp_progress::progress(marks, &snapshot)) {
+            Some(progress) => ConnectorPhaseSnapshot {
+                version: 2,
+                tcp_progress: Some(progress),
+                ..snapshot
+            },
+            None => snapshot,
+        };
+        Some(snapshot)
     }
 }
 
@@ -204,8 +250,20 @@ where
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let output = std::task::ready!(Pin::new(&mut self.inner).poll(cx));
-        if let Some(tracker) = self.first.take() {
+        let this = &mut *self;
+        let inner = Pin::new(&mut this.inner);
+        // Only the first call's own polls are observed, and only when opted in.
+        #[cfg(windows)]
+        let polled = match &this.first {
+            Some(tracker) if tracker.0.tcp.is_requested() => {
+                tcp_progress::observe(tracker, || inner.poll(cx))
+            }
+            _ => inner.poll(cx),
+        };
+        #[cfg(not(windows))]
+        let polled = inner.poll(cx);
+        let output = std::task::ready!(polled);
+        if let Some(tracker) = this.first.take() {
             tracker.settle_first(output.is_ok());
         }
         Poll::Ready(output)
@@ -253,6 +311,7 @@ impl ConnectorPhaseProbe {
 /// unlayered connector. With one, wraps the existing connector in the
 /// pass-through layer; reqwest still builds the connector, resolver, proxies
 /// and TLS itself.
+#[cfg(test)]
 pub fn observe_connector<H>(
     builder: reqwest::ClientBuilder,
     observer: Option<H>,
@@ -260,10 +319,36 @@ pub fn observe_connector<H>(
 where
     H: FnOnce(ConnectorPhaseSnapshot),
 {
+    observe_connector_with_tcp_progress(builder, observer, false)
+}
+
+/// As `observe_connector`. `tcp_progress` is honored only on Windows and only
+/// beside an observer: the first call's polls then read hyper-util's TCP
+/// connect callsites. Elsewhere it is ignored and the snapshot stays v1.
+pub fn observe_connector_with_tcp_progress<H>(
+    builder: reqwest::ClientBuilder,
+    observer: Option<H>,
+    tcp_progress: bool,
+) -> (reqwest::ClientBuilder, Option<ConnectorPhaseReport<H>>)
+where
+    H: FnOnce(ConnectorPhaseSnapshot),
+{
     let Some(observer) = observer else {
         return (builder, None);
     };
-    let tracker = ConnectorPhaseTracker::default();
+    #[cfg(windows)]
+    let tracker = if tcp_progress {
+        // Registered before the first poll, for the life of the process.
+        tcp_progress::register();
+        ConnectorPhaseTracker::observing_tcp()
+    } else {
+        ConnectorPhaseTracker::default()
+    };
+    #[cfg(not(windows))]
+    let tracker = {
+        let _ = tcp_progress;
+        ConnectorPhaseTracker::default()
+    };
     let builder = builder.connector_layer(ConnectorPhaseLayer(tracker.clone()));
     (builder, Some(ConnectorPhaseReport { tracker, observer }))
 }
@@ -285,7 +370,7 @@ where
         return None;
     }
     Some(move |receipt: A, cause: B, detail: C| {
-        let snapshot = report.map(|report| (report.tracker.snapshot(), report.observer));
+        let snapshot = report.map(|report| (report.tracker.failure_snapshot(), report.observer));
         if let Some(observer) = send_failure_observer {
             observer(receipt, cause, detail);
         }
@@ -293,6 +378,214 @@ where
             observer(snapshot);
         }
     })
+}
+
+/// Windows-only reader of hyper-util's own TCP connect callsites, scoped to
+/// one opted-in connector call's polls.
+#[cfg(windows)]
+mod tcp_progress {
+    use super::{ConnectorPhase, ConnectorPhaseSnapshot, ConnectorPhaseTracker};
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::OnceLock;
+    use tracing::dispatcher::{self, Dispatch};
+    use tracing::level_filters::{LevelFilter, STATIC_MAX_LEVEL};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::{Interest, NoSubscriber, Subscriber};
+    use tracing::{Event, Level, Metadata};
+
+    /// `ConnectingTcpRemote::connect` in the locked hyper-util 0.1.19: DEBUG
+    /// "connecting to" before each TCP attempt, "connected to" after one
+    /// returned a stream. A lock change that moves them fails the loopback
+    /// tests; at run time a connection without them is rejected.
+    const MODULE: &str = "hyper_util::client::legacy::connect::http";
+    const TCP_ATTEMPT_LINE: u32 = 768;
+    const TCP_CONNECTED_LINE: u32 = 771;
+    pub(super) const ATTEMPT: u8 = 1;
+    pub(super) const CONNECTED: u8 = 2;
+
+    /// Metadata only: the event's fields, including the address, are never
+    /// visited.
+    pub(super) fn marker(meta: &Metadata<'_>) -> Option<u8> {
+        if !meta.is_event() || *meta.level() != Level::DEBUG || meta.module_path() != Some(MODULE) {
+            return None;
+        }
+        match meta.line() {
+            Some(TCP_ATTEMPT_LINE) => Some(ATTEMPT),
+            Some(TCP_CONNECTED_LINE) => Some(CONNECTED),
+            _ => None,
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum TcpProgress {
+        /// No TCP attempt was observed. Not a DNS failure: resolution, proxy
+        /// selection or the first poll may simply not have finished.
+        NoTcpAttemptObserved,
+        /// A TCP attempt began and none returned a stream.
+        TcpAttemptObserved,
+        /// A TCP attempt (to the server or a proxy) returned a stream. Not a
+        /// TLS state, a tunnel or a written request.
+        TcpConnected,
+    }
+
+    #[derive(Default)]
+    pub(super) struct TcpMarks {
+        requested: bool,
+        pub(super) seen: AtomicU8,
+        /// A poll of the call ran without this observer in scope.
+        pub(super) unobserved: AtomicBool,
+    }
+
+    impl TcpMarks {
+        pub(super) fn requested() -> Self {
+            Self {
+                requested: true,
+                ..Self::default()
+            }
+        }
+
+        pub(super) fn is_requested(&self) -> bool {
+            self.requested
+        }
+
+        /// The marks, or `None` when not opted in or any poll was unobserved.
+        pub(super) fn read(&self) -> Option<u8> {
+            let seen = self.seen.load(Ordering::SeqCst);
+            (self.requested && !self.unobserved.load(Ordering::SeqCst)).then_some(seen)
+        }
+    }
+
+    /// Progress only for one call whose marks agree with its phase: a
+    /// returned connection must have connected over TCP, and a connection
+    /// needs an attempt. Anything else keeps the v1 snapshot.
+    pub(super) fn progress(marks: u8, snapshot: &ConnectorPhaseSnapshot) -> Option<TcpProgress> {
+        if snapshot.attempts != 1 {
+            return None;
+        }
+        let progress = match marks {
+            0 => TcpProgress::NoTcpAttemptObserved,
+            ATTEMPT => TcpProgress::TcpAttemptObserved,
+            _ if marks == ATTEMPT | CONNECTED => TcpProgress::TcpConnected,
+            _ => return None,
+        };
+        match (snapshot.phase, progress) {
+            (ConnectorPhase::Pending | ConnectorPhase::Failed, _)
+            | (ConnectorPhase::Connected, TcpProgress::TcpConnected) => Some(progress),
+            _ => None,
+        }
+    }
+
+    thread_local! {
+        /// The tracker whose call this thread is polling, only during that poll.
+        static CURRENT: RefCell<Option<ConnectorPhaseTracker>> = const { RefCell::new(None) };
+    }
+
+    struct Callsites;
+
+    impl Subscriber for Callsites {
+        fn register_callsite(&self, meta: &'static Metadata<'static>) -> Interest {
+            if marker(meta).is_some() {
+                Interest::always()
+            } else {
+                Interest::never()
+            }
+        }
+
+        fn enabled(&self, meta: &Metadata<'_>) -> bool {
+            marker(meta).is_some()
+        }
+
+        fn max_level_hint(&self) -> Option<LevelFilter> {
+            Some(LevelFilter::DEBUG)
+        }
+
+        fn event(&self, event: &Event<'_>) {
+            let Some(mark) = marker(event.metadata()) else {
+                return;
+            };
+            let _ = CURRENT.try_with(|current| {
+                if let Ok(current) = current.try_borrow() {
+                    if let Some(tracker) = current.as_ref() {
+                        tracker.0.tcp.seen.fetch_or(mark, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+
+        // No span is ever enabled; these exist only to satisfy the trait.
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// Two process-lifetime dispatches. With more than one registered, tracing
+    /// asks every registered dispatch about a callsite first hit outside any
+    /// scope, rather than only that thread's empty default, so such a hit
+    /// cannot cache `never` for the two callsites. Registering also rebuilds
+    /// callsites already hit. Never a global default.
+    static DISPATCHES: OnceLock<[Dispatch; 2]> = OnceLock::new();
+
+    pub(super) fn register() -> &'static Dispatch {
+        &DISPATCHES.get_or_init(|| [Dispatch::new(Callsites), Dispatch::new(Callsites)])[0]
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_registered() -> bool {
+        DISPATCHES.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn current_is_empty() -> bool {
+        CURRENT.with(|current| current.borrow().is_none())
+    }
+
+    /// Restores the thread's previous tracker, also on unwind.
+    struct Restore(Option<ConnectorPhaseTracker>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            let _ = CURRENT.try_with(|current| {
+                if let Ok(mut current) = current.try_borrow_mut() {
+                    *current = previous;
+                }
+            });
+        }
+    }
+
+    /// Runs one poll with this tracker's dispatch as the thread's scoped
+    /// default. An existing dispatcher is never shadowed: that poll runs
+    /// unchanged and the call's progress is marked unobserved.
+    pub(super) fn observe<T>(tracker: &ConnectorPhaseTracker, poll: impl FnOnce() -> T) -> T {
+        let dispatch = register();
+        let in_scope = Level::DEBUG <= STATIC_MAX_LEVEL
+            && Level::DEBUG <= LevelFilter::current()
+            && dispatcher::get_default(|current| current.is::<NoSubscriber>());
+        // The thread's previous tracker, once this one is installed.
+        let installed = if in_scope {
+            CURRENT
+                .try_with(|current| {
+                    let mut current = current.try_borrow_mut().ok()?;
+                    Some(current.replace(tracker.clone()))
+                })
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let Some(previous) = installed else {
+            tracker.0.tcp.unobserved.store(true, Ordering::SeqCst);
+            return poll();
+        };
+        let _restore = Restore(previous);
+        dispatcher::with_default(dispatch, poll)
+    }
 }
 
 #[cfg(test)]
@@ -812,6 +1105,16 @@ mod tests {
     /// One send through the native composition, with or without the
     /// connector channel. Only proxies differ from the native client.
     async fn send(url: &str, timeout: Duration, observe_phase: bool) -> Sent {
+        send_observed(url, timeout, observe_phase, false).await
+    }
+
+    /// As `send`, with or without the TCP progress opt-in.
+    async fn send_observed(
+        url: &str,
+        timeout: Duration,
+        observe_phase: bool,
+        tcp_progress: bool,
+    ) -> Sent {
         let snapshots = Arc::new(Mutex::new(Vec::new()));
         let delivered = snapshots.clone();
         let phase_observer = observe_phase.then(|| {
@@ -821,7 +1124,8 @@ mod tests {
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy();
-        let (builder, report) = observe_connector(builder, phase_observer);
+        let (builder, report) =
+            observe_connector_with_tcp_progress(builder, phase_observer, tcp_progress);
         let request = builder
             .build()
             .unwrap()
@@ -966,5 +1270,318 @@ mod tests {
         assert!(sent.snapshots.is_empty());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(posts.load(Ordering::SeqCst), 1);
+    }
+
+    /// The one delivered snapshot in its wire form.
+    fn wire(sent: &Sent) -> serde_json::Value {
+        assert_eq!(sent.snapshots.len(), 1);
+        serde_json::to_value(sent.snapshots[0]).unwrap()
+    }
+
+    /// The exact v1 keys: no progress key, whatever the opt-in.
+    fn assert_v1(wire: &serde_json::Value, phase: &str) {
+        let keys: Vec<_> = wire.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            keys,
+            ["attempts", "elapsedMs", "phase", "version"],
+            "{wire}"
+        );
+        assert_eq!(
+            (wire["version"].as_u64(), wire["phase"].as_str()),
+            (Some(1), Some(phase))
+        );
+    }
+
+    #[tokio::test]
+    async fn authorization_connector_tcp_progress_needs_windows_and_its_literal_opt_in() {
+        let url = refused_url().await;
+        let timeout = Duration::from_secs(8);
+        let direct = send(&url, timeout, false).await;
+        let plain = send_observed(&url, timeout, true, false).await;
+        assert_same_failure(&plain, &direct);
+        assert_v1(&wire(&plain), "failed");
+
+        let opted = send_observed(&url, timeout, true, true).await;
+        // The opt-in changes no send result or frozen receipt.
+        assert_same_failure(&opted, &direct);
+        let wire = wire(&opted);
+        if cfg!(windows) {
+            assert_eq!(
+                wire.as_object().unwrap().keys().collect::<Vec<_>>(),
+                ["attempts", "elapsedMs", "phase", "tcpProgress", "version"]
+            );
+            assert_eq!(wire["version"], 2);
+            assert_eq!(wire["phase"], "failed");
+            assert_eq!(wire["attempts"], 1);
+            assert_eq!(wire["tcpProgress"], "tcp_attempt_observed");
+            assert!(!wire.to_string().contains("127.0.0.1"));
+        } else {
+            assert_v1(&wire, "failed");
+        }
+        // Outside a poll the thread's default is still the empty one: never
+        // a global default.
+        #[cfg(windows)]
+        assert!(tracing::dispatcher::get_default(|current| {
+            current.is::<tracing::subscriber::NoSubscriber>()
+        }));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn authorization_connector_tcp_progress_keeps_concurrent_calls_apart() {
+        // One thread interleaves every poll, so any shared or leaked scope
+        // would mix these marks.
+        let refused = refused_url().await;
+        let (stalled, _) = stalled_tls_url().await;
+        let (lost, _) = http_url(false).await;
+        let short = Duration::from_millis(400);
+        let (refusal, stall, response, plain, direct_stall, direct_response) = tokio::join!(
+            send_observed(&refused, Duration::from_secs(8), true, true),
+            send_observed(&stalled, short, true, true),
+            send_observed(&lost, short, true, true),
+            send_observed(&lost, short, true, false),
+            send(&stalled, short, false),
+            send(&lost, short, false),
+        );
+        let progress = |sent: &Sent| {
+            let wire = wire(sent);
+            assert_eq!(
+                (wire["version"].as_u64(), wire["attempts"].as_u64()),
+                (Some(2), Some(1))
+            );
+            (wire["phase"].clone(), wire["tcpProgress"].clone())
+        };
+        assert_eq!(
+            progress(&refusal),
+            ("failed".into(), "tcp_attempt_observed".into())
+        );
+        // TCP returned a stream, then the TLS handshake went unanswered. No
+        // TLS state is claimed.
+        assert_eq!(progress(&stall), ("pending".into(), "tcp_connected".into()));
+        assert_eq!(
+            progress(&response),
+            ("connected".into(), "tcp_connected".into())
+        );
+        assert_v1(&wire(&plain), "connected");
+        assert_same_failure(&stall, &direct_stall);
+        assert_same_failure(&response, &direct_response);
+        assert!(tcp_progress::current_is_empty());
+    }
+
+    /// An existing subscriber that records the same two callsites.
+    #[cfg(windows)]
+    #[derive(Clone, Default)]
+    struct Existing(Arc<std::sync::atomic::AtomicU8>);
+
+    #[cfg(windows)]
+    impl tracing::Subscriber for Existing {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            tcp_progress::marker(meta).is_some()
+        }
+        fn event(&self, event: &tracing::Event<'_>) {
+            if let Some(mark) = tcp_progress::marker(event.metadata()) {
+                self.0.fetch_or(mark, Ordering::SeqCst);
+            }
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn authorization_connector_tcp_progress_never_shadows_an_existing_subscriber() {
+        use tracing::instrument::WithSubscriber;
+        let (url, _) = http_url(false).await;
+        let timeout = Duration::from_millis(300);
+        let existing = Existing::default();
+        let sent = send_observed(&url, timeout, true, true)
+            .with_subscriber(existing.clone())
+            .await;
+        // The existing subscriber still receives both events; this call's
+        // polls were not observed, so its snapshot stays the exact v1.
+        assert_eq!(
+            existing.0.load(Ordering::SeqCst),
+            tcp_progress::ATTEMPT | tcp_progress::CONNECTED
+        );
+        assert_v1(&wire(&sent), "connected");
+        // A later call outside that scope is observed again.
+        let sent = send_observed(&url, timeout, true, true).await;
+        assert_eq!(wire(&sent)["tcpProgress"], "tcp_connected");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn authorization_connector_tcp_progress_survives_unscoped_first_callsite_hits() {
+        const FRESH: &str = "HACKERAI_CONNECTOR_TCP_PROGRESS_FRESH_PROCESS";
+        const NAME: &str = "authorization_connector_diagnostics::tests::\
+            authorization_connector_tcp_progress_survives_unscoped_first_callsite_hits";
+        // Callsite interest and the dispatches live for the process, so the
+        // ordering below is only meaningful in a fresh test process.
+        if std::env::var_os(FRESH).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+                .env(FRESH, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        assert!(!tcp_progress::is_registered());
+        let direct = |url: String, timeout| async move {
+            reqwest::Client::builder()
+                .timeout(timeout)
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(url)
+                .send()
+                .await
+        };
+        // The attempt callsite is first hit before any dispatch exists...
+        // Winsock can take about two seconds to report loopback refusal.
+        assert!(direct(refused_url().await, Duration::from_secs(8))
+            .await
+            .unwrap_err()
+            .is_connect());
+        let (lost, _) = http_url(false).await;
+        let (builder, _report) = observe_connector_with_tcp_progress(
+            reqwest::Client::builder(),
+            Some(|_: ConnectorPhaseSnapshot| {}),
+            true,
+        );
+        drop(builder);
+        assert!(tcp_progress::is_registered());
+        // ...and the connected callsite first outside any scope after them.
+        assert!(direct(lost.clone(), Duration::from_millis(300))
+            .await
+            .unwrap_err()
+            .is_timeout());
+        let sent = send_observed(&lost, Duration::from_millis(300), true, true).await;
+        let wire = wire(&sent);
+        assert_eq!(
+            (wire["phase"].as_str(), wire["tcpProgress"].as_str()),
+            (Some("connected"), Some("tcp_connected"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn authorization_connector_tcp_progress_is_claimed_only_when_trustworthy() {
+        use tcp_progress::{ATTEMPT, CONNECTED};
+        let failure = |tracker: &ConnectorPhaseTracker| {
+            serde_json::to_value(tracker.failure_snapshot().expect("recorded")).unwrap()
+        };
+        let mark = |tracker: &ConnectorPhaseTracker, marks: u8| {
+            tracker.0.tcp.seen.store(marks, Ordering::SeqCst)
+        };
+
+        // One pending call, polled in scope: each consistent mark set.
+        let tracker = ConnectorPhaseTracker::observing_tcp();
+        let mut connecting = connect(&mut layered(&tracker));
+        assert_eq!(poll_once(&mut connecting), Poll::Pending);
+        assert!(tcp_progress::current_is_empty());
+        for (marks, progress) in [
+            (0, "no_tcp_attempt_observed"),
+            (ATTEMPT, "tcp_attempt_observed"),
+            (ATTEMPT | CONNECTED, "tcp_connected"),
+        ] {
+            mark(&tracker, marks);
+            let wire = failure(&tracker);
+            assert_eq!(wire["version"], 2);
+            assert_eq!(
+                (wire["phase"].as_str(), wire["tcpProgress"].as_str()),
+                (Some("pending"), Some(progress))
+            );
+        }
+        // A connection without an attempt is inconsistent.
+        mark(&tracker, CONNECTED);
+        assert_v1(&failure(&tracker), "pending");
+        // A returned connection must have connected over TCP.
+        mark(&tracker, ATTEMPT);
+        *connecting.inner.output.lock().unwrap() = Some(Ok(1));
+        assert_eq!(poll_once(&mut connecting), Poll::Ready(Ok(1)));
+        assert_v1(&failure(&tracker), "connected");
+        mark(&tracker, ATTEMPT | CONNECTED);
+        assert_eq!(failure(&tracker)["tcpProgress"], "tcp_connected");
+        // The headers copy is always v1.
+        let headers = ConnectorPhaseProbe(tracker.clone())
+            .at_headers(Duration::from_secs(60))
+            .unwrap();
+        assert_v1(&serde_json::to_value(headers).unwrap(), "connected");
+        // A second call leaves no single call to describe.
+        let _second = connect(&mut layered(&tracker));
+        assert_v1(&failure(&tracker), "multiple");
+
+        // No call, a call without the opt-in, or a poll outside the scope.
+        let tracker = ConnectorPhaseTracker::observing_tcp();
+        assert_v1(&failure(&tracker), "not_started");
+        let plain = ConnectorPhaseTracker::default();
+        let _pending = connect(&mut layered(&plain));
+        mark(&plain, ATTEMPT);
+        assert_v1(&failure(&plain), "pending");
+        let mut refused = connect(&mut layered(&tracker));
+        *refused.inner.output.lock().unwrap() = Some(Err("refused"));
+        let existing = tracing::Dispatch::new(Existing::default());
+        let output = tracing::dispatcher::with_default(&existing, || poll_once(&mut refused));
+        assert_eq!(output, Poll::Ready(Err("refused")));
+        assert_v1(&failure(&tracker), "failed");
+
+        // A failed call without a TCP attempt makes no DNS claim beyond that.
+        let tracker = ConnectorPhaseTracker::observing_tcp();
+        let mut refused = connect(&mut layered(&tracker));
+        *refused.inner.output.lock().unwrap() = Some(Err("refused"));
+        assert_eq!(poll_once(&mut refused), Poll::Ready(Err("refused")));
+        assert_eq!(
+            failure(&tracker),
+            serde_json::json!({
+                "version": 2,
+                "phase": "failed",
+                "attempts": 1,
+                "elapsedMs": failure(&tracker)["elapsedMs"],
+                "tcpProgress": "no_tcp_attempt_observed",
+            })
+        );
+
+        // A held record is never waited on and still omits only the snapshot.
+        let tracker = ConnectorPhaseTracker::observing_tcp();
+        let _pending = connect(&mut layered(&tracker));
+        mark(&tracker, ATTEMPT | CONNECTED);
+        let holder = Holder::hold(&tracker);
+        assert_eq!(report_failure(&tracker), (1, Vec::new()));
+        assert!(
+            !holder.released(),
+            "the failure observer waited for the lock"
+        );
+        holder.release();
+        assert_eq!(report_failure(&tracker), (1, Vec::new()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn authorization_connector_tcp_progress_scope_is_restored_after_a_panicking_poll() {
+        use tracing::subscriber::NoSubscriber;
+        let tracker = ConnectorPhaseTracker::observing_tcp();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tcp_progress::observe(&tracker, || panic!("synthetic connector panic"))
+        }));
+        assert!(panicked.is_err());
+        assert!(tcp_progress::current_is_empty());
+        assert!(tracing::dispatcher::get_default(|current| current
+            .is::<NoSubscriber>(
+        )));
+        // A nested call never shadows the outer scope and is not observed.
+        let inner = ConnectorPhaseTracker::observing_tcp();
+        tcp_progress::observe(&tracker, || tcp_progress::observe(&inner, || ()));
+        assert_eq!(inner.0.tcp.read(), None);
+        assert_eq!(tracker.0.tcp.read(), Some(0));
+        assert!(tcp_progress::current_is_empty());
     }
 }

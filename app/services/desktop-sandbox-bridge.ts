@@ -2292,7 +2292,10 @@ export class DesktopSandboxBridge {
               if (!connectorOpen) return;
               connectorOpen = false;
               if (receiptFenced()) return;
-              sendConnector = parseNativeAuthorizationSendConnector(value);
+              sendConnector = parseNativeAuthorizationSendConnector(
+                value,
+                this.nativePlatform,
+              );
             };
             connectorChannel = channel;
           } catch {
@@ -2416,6 +2419,10 @@ export class DesktopSandboxBridge {
               ...(ioChannel && { onAuthorizationIoDiagnostic: ioChannel }),
               ...(connectorChannel && {
                 onAuthorizationConnectorDiagnostic: connectorChannel,
+                // Older Windows builds ignore the opt-in and keep v1.
+                ...(this.nativePlatform === "windows" && {
+                  includeConnectorTcpProgress: true,
+                }),
               }),
               ...(responseReadChannel && {
                 onAuthorizationResponseReadDiagnostic: responseReadChannel,

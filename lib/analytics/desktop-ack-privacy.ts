@@ -292,13 +292,18 @@ export function sanitizeDesktopAckEvent<
   )
     return event;
   if (event.properties) {
+    // Read once so the terminal type that admits a diagnostic is the one emitted.
+    const terminalType =
+      event.event === "desktop_ack_delivery_summary"
+        ? undefined
+        : enumerableOwnData(event.properties, "terminalType")?.value;
+    const terminalErrorFinal =
+      event.event === "desktop_ack_command_settled" && terminalType === "error";
     // Native authorization fields survive only as one complete v1 group on a
     // terminal-error final; any invalid member drops the whole group.
-    const nativeAuthorizationDiagnostic =
-      event.event === "desktop_ack_command_settled" &&
-      event.properties.terminalType === "error"
-        ? readNativeAuthorizationDiagnostic(event.properties)
-        : null;
+    const nativeAuthorizationDiagnostic = terminalErrorFinal
+      ? readNativeAuthorizationDiagnostic(event.properties)
+      : null;
     const nativeAuthorization = nativeAuthorizationDiagnostic !== null;
     // The cause group joins only a valid v1 group, and only as the validated
     // data copy. The original cause properties are never read (a getter never
@@ -320,16 +325,17 @@ export function sanitizeDesktopAckEvent<
     });
     // The connector group joins a valid v1 group the same way; an invalid one
     // is dropped alone and never defaults to a phase.
-    const nativeAuthorizationConnector = nativeAuthorization
-      ? readNativeAuthorizationConnector(event.properties)
+    const nativeAuthorizationConnector = nativeAuthorizationDiagnostic
+      ? readNativeAuthorizationConnector(
+          event.properties,
+          nativeAuthorizationDiagnostic.native_platform,
+        )
       : null;
     // The response group is validated on its own, as the same kind of data
     // copy; its validity neither depends on nor admits the send groups.
-    const nativeAuthorizationResponse =
-      event.event === "desktop_ack_command_settled" &&
-      event.properties.terminalType === "error"
-        ? readNativeAuthorizationResponse(event.properties)
-        : null;
+    const nativeAuthorizationResponse = terminalErrorFinal
+      ? readNativeAuthorizationResponse(event.properties)
+      : null;
     // The mitigation group joins only a valid response group, likewise only
     // as the validated data copy.
     const nativeAuthorizationMitigation = nativeAuthorizationResponse
@@ -343,11 +349,9 @@ export function sanitizeDesktopAckEvent<
     );
     // The terminal error kind is independent of every native authorization
     // group, and likewise survives only as the validated data copy.
-    const terminalError =
-      event.event === "desktop_ack_command_settled" &&
-      event.properties.terminalType === "error"
-        ? readDesktopTerminalErrorDiagnostic(event.properties)
-        : null;
+    const terminalError = terminalErrorFinal
+      ? readDesktopTerminalErrorDiagnostic(event.properties)
+      : null;
     // The rejection message class joins only a validated invocation_rejected
     // kind, and likewise survives only as the validated data copy.
     const invocationRejection =
@@ -416,6 +420,7 @@ export function sanitizeDesktopAckEvent<
       Object.keys(properties)
         .filter(
           (key) =>
+            key !== "terminalType" &&
             key !== "terminalAcknowledged" &&
             !NATIVE_AUTHORIZATION_DIAGNOSTIC_PROPERTIES.has(key) &&
             !NATIVE_AUTHORIZATION_CAUSE_PROPERTIES.has(key) &&
@@ -460,6 +465,12 @@ export function sanitizeDesktopAckEvent<
         streamFence,
         !("triggerRunId" in event.properties) && lacksTriggerRunId(properties),
       );
+    if (
+      terminalType === "error" ||
+      terminalType === "exit" ||
+      terminalType === null
+    )
+      event.properties.terminalType = terminalType;
     if (acknowledgement)
       event.properties.terminalAcknowledged = acknowledgement.value;
     // Copy the same validated send snapshot used by the joined receipts.
