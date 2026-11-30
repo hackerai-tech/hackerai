@@ -322,19 +322,18 @@ it("continues on the fallback model when the provider refuses the next request a
   const continuation = prepareProviderRequestRejectionContinuation(request);
   expect(continuation?.preservedCompletedToolCount).toBe(1);
 
+  const fallback = jest
+    .fn()
+    .mockResolvedValue(
+      response([
+        { type: "text-start", id: "answer" },
+        { type: "text-delta", id: "answer", delta: "Saved once." },
+        { type: "text-end", id: "answer" },
+        finish("stop"),
+      ]),
+    );
   const recovered = streamText({
-    model: model(
-      jest
-        .fn()
-        .mockResolvedValue(
-          response([
-            { type: "text-start", id: "answer" },
-            { type: "text-delta", id: "answer", delta: "Saved once." },
-            { type: "text-end", id: "answer" },
-            finish("stop"),
-          ]),
-        ),
-    ),
+    model: model(fallback),
     messages: await convertToModelMessages(continuation!.messages, { tools }),
     tools,
     maxRetries: 0,
@@ -344,6 +343,17 @@ it("continues on the fallback model when the provider refuses the next request a
     stream: recovered.toUIMessageStream(),
   }))
     final = message;
+  // The fallback receives the original call and its unchanged result.
+  const fallbackPrompt = fallback.mock.calls[0][0].prompt as {
+    content: unknown;
+  }[];
+  expect(fallbackPrompt.flatMap((message) => message.content)).toContainEqual(
+    expect.objectContaining({
+      type: "tool-result",
+      toolCallId: "saved-once",
+      output: { type: "json", value: { saved: true } },
+    }),
+  );
   expect(final?.parts).toContainEqual({
     type: "text",
     text: "Saved once.",
