@@ -47,6 +47,7 @@ import * as reassessmentFunctions from "@/convex/egressAbuseReassessment";
 import * as reassessmentActions from "@/convex/egressAbuseReassessmentActions";
 import { database } from "@/__mocks__/abuse-database";
 import { createRedisClient } from "@/lib/rate-limit/redis";
+import { myProvider } from "@/lib/ai/providers";
 import { createServiceConvexClient } from "@/lib/db/service-client";
 import {
   decryptAbuseEvidence,
@@ -72,6 +73,7 @@ import {
 } from "@/lib/cloud-network/egress-telemetry";
 import {
   classifyEvidence,
+  EGRESS_REVIEW_FALLBACK_MODEL_KEY,
   egressAbuseReviewTask,
   runEgressAbuseReview,
 } from "../egress-abuse-review";
@@ -413,6 +415,38 @@ describe("egress classifier usage", () => {
     ]);
   });
 
+  it("retries a content-filter refusal once on the fallback model", async () => {
+    jest
+      .mocked(myProvider.languageModel)
+      .mockImplementation((key: string) => key as never);
+    jest
+      .mocked(generateText)
+      .mockImplementationOnce(async ({ onFinish }) => {
+        await onFinish?.({
+          finishReason: "content-filter",
+          providerMetadata: {},
+        } as never);
+        throw Object.assign(new Error("filtered"), {
+          name: "AI_NoObjectGeneratedError",
+        });
+      })
+      .mockResolvedValueOnce({ output: concerning } as never);
+    await expect(classifyEvidence("fixture prompt")).resolves.toEqual(
+      concerning,
+    );
+    expect(
+      jest.mocked(generateText).mock.calls.map(([request]) => request.model),
+    ).toEqual(["model-grok-4.6", EGRESS_REVIEW_FALLBACK_MODEL_KEY]);
+  });
+
+  it("does not retry other failures on the fallback model", async () => {
+    jest.mocked(generateText).mockRejectedValueOnce(new Error("down"));
+    await expect(classifyEvidence("fixture prompt")).resolves.toBe(
+      "classifier_unavailable",
+    );
+    expect(generateText).toHaveBeenCalledTimes(1);
+  });
+
   it("records why a billed answer was rejected, without its content", async () => {
     jest.mocked(generateText).mockImplementationOnce(async ({ onFinish }) => {
       await onFinish?.({
@@ -452,6 +486,9 @@ describe("egress classifier usage", () => {
 beforeEach(async () => {
   jest.clearAllMocks();
   mockRedaction.enabled = true;
+  jest
+    .mocked(myProvider.languageModel)
+    .mockImplementation(() => "classifier-model" as never);
   process.env = {
     ...originalEnv,
     E2B_EGRESS_ABUSE_REVIEW_ENABLED: "true",

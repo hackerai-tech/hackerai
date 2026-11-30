@@ -506,16 +506,44 @@ function nonnegativeNumber(value: unknown): number | null {
 }
 
 /** Structured enums and indices, with only the provider charge in diagnostics. */
+/**
+ * Grok's provider content filter refuses some evidence, including a stated
+ * intent to harm, which is what a block needs confirmed. Such a call is
+ * retried once on this model, through the same zero-retention routing.
+ */
+export const EGRESS_REVIEW_FALLBACK_MODEL_KEY = "model-kimi-k3";
+
 export async function classifyEvidence<T = EgressReviewClassification>(
   prompt: string,
   schema: z.ZodType<T> = egressReviewClassificationSchema as never,
 ): Promise<T | "classifier_invalid" | "classifier_unavailable"> {
+  const first = await classifyWith(USER_RESEARCH_MODEL_KEY, prompt, schema);
+  if (first.finishReason !== "content-filter") return first.result;
+  try {
+    logger.info("Egress review classifier fallback", {
+      reason: "content-filter",
+    });
+  } catch {
+    // Diagnostics never change the result.
+  }
+  return (await classifyWith(EGRESS_REVIEW_FALLBACK_MODEL_KEY, prompt, schema))
+    .result;
+}
+
+async function classifyWith<T>(
+  modelKey: string,
+  prompt: string,
+  schema: z.ZodType<T>,
+): Promise<{
+  result: T | "classifier_invalid" | "classifier_unavailable";
+  finishReason?: string;
+}> {
   const startedAtMs = Date.now();
   logClassifierUsage({ phase: "started", startedAtMs });
   let finishReason: string | undefined;
   try {
     const result = await generateText({
-      model: myProvider.languageModel(USER_RESEARCH_MODEL_KEY),
+      model: myProvider.languageModel(modelKey),
       output: Output.object({ schema }),
       providerOptions: USER_RESEARCH_PROVIDER_OPTIONS,
       experimental_telemetry: { isEnabled: false },
@@ -540,8 +568,12 @@ export async function classifyEvidence<T = EgressReviewClassification>(
         });
       },
     });
+    finishReason ??= result.finishReason;
     const parsed = schema.safeParse(result.output);
-    return parsed.success ? parsed.data : "classifier_invalid";
+    return {
+      result: parsed.success ? parsed.data : "classifier_invalid",
+      finishReason,
+    };
   } catch (error) {
     // Closed values only: never the error message, which can quote output.
     try {
@@ -556,7 +588,7 @@ export async function classifyEvidence<T = EgressReviewClassification>(
     } catch {
       // Diagnostics never change the result.
     }
-    return "classifier_unavailable";
+    return { result: "classifier_unavailable", finishReason };
   }
 }
 const CLASSIFIER_ERRORS = new Set([
