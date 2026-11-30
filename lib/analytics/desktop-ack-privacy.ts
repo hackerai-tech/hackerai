@@ -320,8 +320,11 @@ export function sanitizeDesktopAckEvent<
     });
     // The connector group joins a valid v1 group the same way; an invalid one
     // is dropped alone and never defaults to a phase.
-    const nativeAuthorizationConnector = nativeAuthorization
-      ? readNativeAuthorizationConnector(event.properties)
+    const nativeAuthorizationConnector = nativeAuthorizationDiagnostic
+      ? readNativeAuthorizationConnector(
+          event.properties,
+          nativeAuthorizationDiagnostic.native_platform,
+        )
       : null;
     // The response group is validated on its own, as the same kind of data
     // copy; its validity neither depends on nor admits the send groups.

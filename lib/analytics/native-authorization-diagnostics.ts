@@ -185,6 +185,13 @@ const CONNECTOR_PHASES = [
 ] as const;
 const MAX_CONNECTOR_ATTEMPTS = 8;
 const CONNECTOR_KEYS = ["version", "phase", "attempts", "elapsedMs"] as const;
+const CONNECTOR_TCP_PROGRESS = [
+  "no_tcp_attempt_observed",
+  "tcp_attempt_observed",
+  "tcp_connected",
+] as const;
+const CONNECTOR_TCP_KEYS = [...CONNECTOR_KEYS, "tcpProgress"] as const;
+type ConnectorTcpProgress = (typeof CONNECTOR_TCP_PROGRESS)[number];
 
 /** `json_error` covers both an unreadable body and an undecodable one. */
 const APPROVALS = [
@@ -785,15 +792,17 @@ export interface NativeAuthorizationSendConnector {
   readonly phase: ConnectorPhase;
   readonly attempts: number;
   readonly elapsedMs: number | null;
+  readonly tcpProgress?: ConnectorTcpProgress;
 }
 
 export interface NativeAuthorizationConnectorDiagnostic {
-  readonly native_authorization_connector_version: 1;
+  readonly native_authorization_connector_version: 1 | 2;
   /** The connector's own state at the send failure; never a request write. */
   readonly native_authorization_connector_phase: ConnectorPhase;
   readonly native_authorization_connector_attempts: number;
   /** The single call's time; null when there is no single call. */
   readonly native_authorization_connector_elapsed_ms: number | null;
+  readonly native_authorization_connector_tcp_progress?: ConnectorTcpProgress;
 }
 
 const CONNECTOR_PROPERTIES = [
@@ -801,6 +810,7 @@ const CONNECTOR_PROPERTIES = [
   "native_authorization_connector_phase",
   "native_authorization_connector_attempts",
   "native_authorization_connector_elapsed_ms",
+  "native_authorization_connector_tcp_progress",
 ] as const satisfies readonly (keyof NativeAuthorizationConnectorDiagnostic)[];
 
 export const NATIVE_AUTHORIZATION_CONNECTOR_PROPERTIES: ReadonlySet<string> =
@@ -824,19 +834,50 @@ const isConnector = (
         elapsedMs === null
       : attempts === 1 && isElapsed(elapsedMs));
 
-/** Copy only the closed native connector schema; anything else is dropped. */
+/** Progress belongs only to a single Windows call. TCP can be to a proxy. */
+function isConnectorTcpProgress(
+  progress: unknown,
+  phase: unknown,
+  attempts: unknown,
+  platform: string | null,
+): progress is ConnectorTcpProgress {
+  return (
+    platform === "windows" &&
+    attempts === 1 &&
+    CONNECTOR_TCP_PROGRESS.some((value) => value === progress) &&
+    (phase === "pending" ||
+      phase === "failed" ||
+      (phase === "connected" && progress === "tcp_connected"))
+  );
+}
+
+/** Copy only the closed native connector schema. The headers path stays v1. */
 export function parseNativeAuthorizationSendConnector(
   value: unknown,
+  platform: string | null,
 ): NativeAuthorizationSendConnector | null {
   try {
-    const values = readClosedObject(value, CONNECTOR_KEYS);
+    const legacy = readClosedObject(value, CONNECTOR_KEYS);
+    const values =
+      legacy ??
+      (platform === "windows"
+        ? readClosedObject(value, CONNECTOR_TCP_KEYS)
+        : null);
     if (!values) return null;
-    const [version, phase, attempts, elapsedMs] = values;
-    if (version !== 1 || !isConnector(phase, attempts, elapsedMs)) return null;
+    const [version, phase, attempts, elapsedMs, tcpProgress] = values;
+    if (!isConnector(phase, attempts, elapsedMs)) return null;
+    if (
+      legacy
+        ? version !== 1
+        : version !== 2 ||
+          !isConnectorTcpProgress(tcpProgress, phase, attempts, platform)
+    )
+      return null;
     return Object.freeze({
       phase,
       attempts,
       elapsedMs,
+      ...(legacy ? {} : { tcpProgress }),
     } as NativeAuthorizationSendConnector);
   } catch {
     return null;
@@ -847,10 +888,16 @@ export function nativeAuthorizationConnectorDiagnostic(
   connector: NativeAuthorizationSendConnector,
 ): NativeAuthorizationConnectorDiagnostic {
   return Object.freeze({
-    native_authorization_connector_version: 1,
+    native_authorization_connector_version:
+      connector.tcpProgress === undefined ? 1 : 2,
     native_authorization_connector_phase: connector.phase,
     native_authorization_connector_attempts: connector.attempts,
     native_authorization_connector_elapsed_ms: connector.elapsedMs,
+    ...(connector.tcpProgress === undefined
+      ? {}
+      : {
+          native_authorization_connector_tcp_progress: connector.tcpProgress,
+        }),
   });
 }
 
@@ -859,20 +906,27 @@ export function nativeAuthorizationConnectorDiagnostic(
  * a missing group is unknown, never `not_started`. */
 export function readNativeAuthorizationConnector(
   source: unknown,
+  platform: NativePlatform | null,
 ): NativeAuthorizationConnectorDiagnostic | null {
   if (typeof source !== "object" || source === null) return null;
   try {
-    const [version, phase, attempts, elapsedMs] = readDataProperties(
-      source,
-      CONNECTOR_PROPERTIES,
-    );
-    return version === 1 && isConnector(phase, attempts, elapsedMs)
-      ? nativeAuthorizationConnectorDiagnostic({
-          phase,
-          attempts,
-          elapsedMs,
-        } as NativeAuthorizationSendConnector)
-      : null;
+    const [version, phase, attempts, elapsedMs, tcpProgress] =
+      readDataProperties(source, CONNECTOR_PROPERTIES);
+    if (!isConnector(phase, attempts, elapsedMs)) return null;
+    if (version === 1 && Object.hasOwn(source, CONNECTOR_PROPERTIES[4]))
+      return null;
+    if (
+      version !== 1 &&
+      (version !== 2 ||
+        !isConnectorTcpProgress(tcpProgress, phase, attempts, platform))
+    )
+      return null;
+    return nativeAuthorizationConnectorDiagnostic({
+      phase,
+      attempts,
+      elapsedMs,
+      ...(version === 2 ? { tcpProgress } : {}),
+    } as NativeAuthorizationSendConnector);
   } catch {
     return null;
   }

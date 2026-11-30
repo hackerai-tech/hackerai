@@ -1549,6 +1549,77 @@ describe("native authorization send receipt", () => {
       expect(JSON.stringify([final, enriched])).not.toContain("PRIVATE");
     });
 
+    it("keeps TCP progress only beside a validated Windows send receipt", () => {
+      const windows = { ...group, native_platform: "windows" };
+      const progress = {
+        ...connector,
+        native_authorization_connector_version: 2,
+        native_authorization_connector_tcp_progress: "tcp_connected",
+      };
+      expect(
+        settle({
+          ...terminalError,
+          nativeAuthorization: windows,
+          nativeAuthorizationConnector: progress,
+        })?.properties,
+      ).toMatchObject({ ...windows, ...progress });
+      expect(
+        enrich({ terminalType: "error", ...windows, ...progress }).properties,
+      ).toEqual({ terminalType: "error", ...windows, ...progress });
+      expect(
+        connectorKeys(
+          settle({
+            ...terminalError,
+            nativeAuthorization: group,
+            nativeAuthorizationConnector: progress,
+          })?.properties,
+        ),
+      ).toEqual([]);
+      expect(
+        enrich({ terminalType: "error", ...group, ...progress }).properties,
+      ).toEqual({ terminalType: "error", ...group });
+    });
+
+    it("omits malformed or accessor-backed progress without reading it", () => {
+      const windows = { ...group, native_platform: "windows" };
+      const progress = "native_authorization_connector_tcp_progress";
+      const getter = jest.fn(() => {
+        throw new Error("PRIVATE");
+      });
+      for (const snapshot of [
+        { ...connector, [progress]: undefined },
+        { ...connector, [progress]: "tcp_connected" },
+        {
+          ...connector,
+          native_authorization_connector_version: 2,
+          [progress]: "tcp_attempt_observed",
+        },
+        Object.defineProperty(
+          { ...connector, native_authorization_connector_version: 2 },
+          progress,
+          { enumerable: true, get: getter },
+        ),
+      ]) {
+        const final = settle({
+          ...terminalError,
+          nativeAuthorization: windows,
+          nativeAuthorizationConnector: snapshot,
+        });
+        expect(connectorKeys(final?.properties)).toEqual([]);
+        const properties = Object.defineProperties(
+          { terminalType: "error", ...windows },
+          Object.getOwnPropertyDescriptors(snapshot),
+        );
+        expect(
+          sanitizeDesktopAckEvent({
+            event: "desktop_ack_command_settled",
+            properties,
+          }).properties,
+        ).toEqual({ terminalType: "error", ...windows });
+      }
+      expect(getter).not.toHaveBeenCalled();
+    });
+
     it("never runs a snapshot getter at before_send and keeps the v1 group", () => {
       let reads = 0;
       const properties: Record<string, unknown> = {

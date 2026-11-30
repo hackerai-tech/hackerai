@@ -9061,6 +9061,129 @@ describe("native authorization send receipt", () => {
       });
     });
 
+    it.each([
+      ["pending", "no_tcp_attempt_observed"],
+      ["failed", "tcp_attempt_observed"],
+      ["connected", "tcp_connected"],
+    ])(
+      "offers and records Windows TCP progress %s/%s",
+      async (phase, tcpProgress) => {
+        const { calls, replies } = await run(
+          (call) => {
+            channels(call).receipt.onmessage!({
+              ...timedOut,
+              platform: "windows",
+            });
+            channels(call).connector.onmessage!({
+              ...connector,
+              version: 2,
+              phase,
+              tcpProgress,
+            });
+            return reject(unavailable);
+          },
+          { nativeOs: "windows" },
+        );
+        expect(calls[0].includeConnectorTcpProgress).toBe(true);
+        expect(sequencedFrames(replies[0])).toEqual([
+          expect.objectContaining({ type: "error", message: unavailable }),
+        ]);
+        const final = finals()[0];
+        const expected = {
+          ...connectorGroup,
+          native_authorization_connector_version: 2,
+          native_authorization_connector_phase: phase,
+          native_authorization_connector_tcp_progress: tcpProgress,
+        };
+        expect(final.properties).toMatchObject(expected);
+        expect(sanitizeDesktopAckEvent(final).properties).toMatchObject(
+          expected,
+        );
+      },
+    );
+
+    it("accepts a legacy Windows snapshot after offering TCP progress", async () => {
+      const { calls } = await run(
+        (call) => {
+          channels(call).receipt.onmessage!({
+            ...timedOut,
+            platform: "windows",
+          });
+          channels(call).connector.onmessage!(connector);
+          return reject(unavailable);
+        },
+        { nativeOs: "windows" },
+      );
+      expect(calls[0].includeConnectorTcpProgress).toBe(true);
+      expect(finals()[0].properties).toMatchObject(connectorGroup);
+      expect(connectorKeys(finals()[0].properties)).toHaveLength(4);
+    });
+
+    const tcpSnapshot = {
+      ...connector,
+      version: 2,
+      tcpProgress: "tcp_connected",
+    };
+    it.each<[string, string, () => unknown]>([
+      ["unsupported platform", "linux", () => tcpSnapshot],
+      ["v1 with progress", "windows", () => ({ ...tcpSnapshot, version: 1 })],
+      ["string version", "windows", () => ({ ...tcpSnapshot, version: "2" })],
+      [
+        "unknown progress",
+        "windows",
+        () => ({ ...tcpSnapshot, tcpProgress: "PRIVATE" }),
+      ],
+      [
+        "connection without a successful TCP mark",
+        "windows",
+        () => ({
+          ...tcpSnapshot,
+          tcpProgress: "tcp_attempt_observed",
+        }),
+      ],
+      [
+        "multiple connector calls",
+        "windows",
+        () => ({
+          ...tcpSnapshot,
+          phase: "multiple",
+          attempts: 2,
+          elapsedMs: null,
+        }),
+      ],
+      [
+        "without a connector call",
+        "windows",
+        () => ({
+          ...tcpSnapshot,
+          phase: "not_started",
+          attempts: 0,
+          elapsedMs: null,
+        }),
+      ],
+      ["extra field", "windows", () => ({ ...tcpSnapshot, host: "PRIVATE" })],
+    ])(
+      "drops a TCP progress snapshot with %s",
+      async (_case, nativeOs, snapshot) => {
+        const { calls } = await run(
+          (call) => {
+            channels(call).receipt.onmessage!({
+              ...timedOut,
+              platform: nativeOs,
+            });
+            channels(call).connector.onmessage!(snapshot());
+            return reject(unavailable);
+          },
+          { nativeOs },
+        );
+        expect(calls[0].includeConnectorTcpProgress).toBe(
+          nativeOs === "windows" ? true : undefined,
+        );
+        expect(connectorKeys(finals()[0].properties)).toEqual([]);
+        expect(nativeKeys(finals()[0].properties)).toHaveLength(8);
+      },
+    );
+
     it("keeps the frozen groups unchanged when an older native app sends no snapshot", async () => {
       const { calls } = await run((call) => {
         sendLegacy(call);
@@ -9326,9 +9449,12 @@ describe("native authorization send receipt", () => {
       jest.mocked(Channel).mockImplementationOnce(() => {
         throw new Error("channel unavailable");
       });
-      const { calls } = await run(() => reject(unavailable));
+      const { calls } = await run(() => reject(unavailable), {
+        nativeOs: "windows",
+      });
       expect(calls[0]).not.toHaveProperty("onAuthorizationDiagnostic");
       expect(calls[0]).not.toHaveProperty("onAuthorizationConnectorDiagnostic");
+      expect(calls[0]).not.toHaveProperty("includeConnectorTcpProgress");
     });
   });
 
@@ -11154,6 +11280,14 @@ describe("native authorization send receipt", () => {
               withConnector({ ...connector, phase: "pending" }),
             ],
             ["a failed call", withConnector({ ...connector, phase: "failed" })],
+            [
+              "a send-only TCP progress snapshot",
+              withConnector({
+                ...connector,
+                version: 2,
+                tcpProgress: "tcp_connected",
+              }),
+            ],
             [
               "no connector call",
               withConnector({

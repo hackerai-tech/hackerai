@@ -354,7 +354,10 @@ export class DesktopAckTelemetry {
         },
       );
       const nativeAuthorizationConnector = nativeAuthorization
-        ? readNativeAuthorizationConnector(result.nativeAuthorizationConnector)
+        ? readNativeAuthorizationConnector(
+            result.nativeAuthorizationConnector,
+            nativeAuthorization.native_platform,
+          )
         : null;
       const nativeAuthorizationResponse =
         result.terminalType === "error"

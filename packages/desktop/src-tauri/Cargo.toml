@@ -74,6 +74,12 @@ windows = { version = "=0.62.2", features = [
   "Win32_System_JobObjects",
   "Win32_System_Threading",
 ] }
+# Already linked through hyper-util at this exact version, without its `log`
+# bridge. Used directly only to read hyper-util's own TCP connect callsites
+# while an opted-in authorization connector call is polled.
+tracing = { version = "=0.1.43", default-features = false, features = ["std"] }
+# The passive diagnostic matches TCP callsites in this exact upstream source.
+hyper-util = { version = "=0.1.19", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5"
