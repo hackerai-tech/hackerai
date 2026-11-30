@@ -49,6 +49,8 @@ import type * as findingHuntValidators from "../findingHuntValidators.js";
 import type * as findingHunts from "../findingHunts.js";
 import type * as findingRetestValidators from "../findingRetestValidators.js";
 import type * as findingRetests from "../findingRetests.js";
+import type * as findingReportValidators from "../findingReportValidators.js";
+import type * as findingReports from "../findingReports.js";
 import type * as findingValidators from "../findingValidators.js";
 import type * as findings from "../findings.js";
 import type * as influencerAnalytics from "../influencerAnalytics.js";
@@ -176,6 +178,8 @@ declare const fullApi: ApiFromModules<{
   findingHunts: typeof findingHunts;
   findingRetestValidators: typeof findingRetestValidators;
   findingRetests: typeof findingRetests;
+  findingReportValidators: typeof findingReportValidators;
+  findingReports: typeof findingReports;
   findingValidators: typeof findingValidators;
   findings: typeof findings;
   influencerAnalytics: typeof influencerAnalytics;
