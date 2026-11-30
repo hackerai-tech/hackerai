@@ -374,7 +374,11 @@ provide a verified peak.
   terminal activity in its complete history is read but not classified. If
   the runs cannot be read (more than six runs, a subagent that may have
   shared the workspace, an unverified workspace, a deleted chat, or a run
-  with no stored rows), it opens a manual case without calling the model. An
+  with no stored rows), it opens a manual case without calling the model.
+  When a linked chat cannot be read, the case also records why
+  (`unavailableChat`: `missing`, `other_owner`, `deleted` or
+  `account_deleting`) and attaches the account's recent activity as operator
+  context, read as in the no-link mode below; it never clears the burst. An
   incomplete telemetry minute or a replay below the current threshold creates
   no case.
 - **Long chats and partial evidence.** The review reads a run's chat in up
@@ -463,9 +467,15 @@ provide a verified peak.
   precedence. A run Trigger shows still running counts as active even after
   its chat's active-run marker clears.
   Every overlapping run is read and classified, so another chat that is
-  active when evidence is read does not stop the review. A listed run still
-  active defers the review until the last attempt, which records its
-  evidence gap. Enforcement keeps the stricter standard: its re-read places
+  active when evidence is read does not stop the review. An Agent run saves
+  its messages only when it finishes, after up to six hours, so while
+  Trigger shows a listed run still executing the review waits in place
+  (`wait.for`, 20 minutes at a time, releasing its queue slot) and lists the
+  runs again, for up to 6.5 hours after the burst; `runWaits` counts the
+  waits. A run still active after that, or whose chat marker has not
+  cleared by the last retry, records its evidence gap. Burst telemetry is
+  kept for eight hours, so a retry after a long wait can still verify the
+  burst. Enforcement keeps the stricter standard: its re-read places
   the run from stored rows alone and refuses while any other chat of the
   account still carries an active-run marker. That guard reads the chat
   markers only, not Trigger's run history. Block eligibility is decided at
@@ -489,7 +499,7 @@ provide a verified peak.
   reconnect: an atomic write replaces the run's newest record only while its
   previous record still covers every six-hour look-back window the replaced
   one did, so a record placing a run before a burst survives later
-  reconnects. Records are kept for the look-back plus the two-hour telemetry
+  reconnects. Records are kept for the look-back plus the eight-hour telemetry
   retention, so a write between a burst and its review cannot trim a record
   the review needs. Unreadable records or metadata make history incomplete
   (`link_history_invalid`); the next write replaces unreadable metadata with a
@@ -725,7 +735,7 @@ candidate chat and run but read none of its evidence, because another run may
 have shared the workspace or the account's other runs could not be ruled out
 (for example, Trigger history beyond the page limit). The record does not say
 which check failed. Rerunning `egress-abuse-review` does not help: the
-telemetry it re-verifies expires after two hours, and the existing case is
+telemetry it re-verifies expires after eight hours, and the existing case is
 preserved.
 To get advisory context on that candidate, trigger `egress-abuse-reassess`
 manually with only the case reference:

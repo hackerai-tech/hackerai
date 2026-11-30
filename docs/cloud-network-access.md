@@ -415,7 +415,7 @@ queue writes. The queue holds up to 2,000 entries. Each run attempts up to
 same idempotency key. Entries over 30 minutes old are removed and reported as
 expired when no dispatch mark exists. Queue and dispatch failures surface as
 errors. Disabling review pauses the queue. Entries still eligible can resume
-when review is enabled again. An idle queue expires two hours after its last
+when review is enabled again. An idle queue expires eight hours after its last
 addition. Before queuing a new case, the monitor skips a routine spike from an
 account under a review cooldown; see
 [Account cooldown](abuse-response.md#automated-egress-burst-review).

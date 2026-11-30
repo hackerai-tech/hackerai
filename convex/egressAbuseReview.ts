@@ -123,6 +123,28 @@ export async function ownedChat(ctx: QueryCtx, userId: string, chatId: string) {
     : null;
 }
 
+/** Why `ownedChat` returned nothing; a closed label for operators. */
+async function chatUnavailableReason(
+  ctx: QueryCtx,
+  userId: string,
+  chatId: string,
+): Promise<"missing" | "other_owner" | "deleted" | "account_deleting"> {
+  const chat = await ctx.db
+    .query("chats")
+    .withIndex("by_chat_id", (q) => q.eq("id", chatId))
+    .unique();
+  if (!chat) return "missing";
+  if (chat.user_id !== userId) return "other_owner";
+  if (chat.deletion_started_at) return "deleted";
+  return "account_deleting";
+}
+const chatUnavailableValidator = v.union(
+  v.literal("missing"),
+  v.literal("other_owner"),
+  v.literal("deleted"),
+  v.literal("account_deleting"),
+);
+
 /** One owned row of a chat, reduced to what an evidence read uses. */
 type ScannedRow = {
   id: string;
@@ -315,7 +337,11 @@ export const matchRun = query({
     runKind: v.union(v.literal("parent"), v.literal("subagent")),
     triggerRun: v.optional(triggerRunValidator),
   },
-  returns: v.object({ status: overlapValidator }),
+  returns: v.object({
+    status: overlapValidator,
+    /** Why the chat is unavailable, when it is. */
+    chat: v.optional(chatUnavailableValidator),
+  }),
   handler: async (ctx, args) => {
     authorizeEgressReview(args.serviceKey);
     assertBurst(args);
@@ -324,10 +350,17 @@ export const matchRun = query({
       throw new Error("Trigger run timing applies to root runs only");
     if (args.runKind === "parent") {
       const run = await inspectParentRun(ctx, args, args.triggerRun);
-      return { status: run ? run.status : ("unavailable" as const) };
+      if (run) return { status: run.status };
+      return {
+        status: "unavailable" as const,
+        chat: await chatUnavailableReason(ctx, args.userId, args.chatId),
+      };
     }
     if (!(await ownedChat(ctx, args.userId, args.chatId)))
-      return { status: "unavailable" as const };
+      return {
+        status: "unavailable" as const,
+        chat: await chatUnavailableReason(ctx, args.userId, args.chatId),
+      };
     const children = await ctx.db
       .query("subagent_runs")
       .withIndex("by_user_and_chat", (q) =>

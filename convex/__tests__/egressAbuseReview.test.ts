@@ -181,14 +181,29 @@ describe("authorization", () => {
 
 describe("matchRun", () => {
   it.each([
-    ["owned by another account", { user_id: "someone_else" }],
-    ["deleted", { deletion_started_at: 1 }],
-  ])("reports a chat %s as unavailable", async (_label, overrides) => {
+    ["owned by another account", { user_id: "someone_else" }, "other_owner"],
+    ["deleted", { deletion_started_at: 1 }, "deleted"],
+  ])(
+    "reports a chat %s as unavailable, and why",
+    async (_label, overrides, chat) => {
+      const ctx = reviewDatabase();
+      await seedChat(ctx, overrides);
+      await expect(
+        invoke("matchRun", ctx, { ...runArgs, runKind: "parent" }),
+      ).resolves.toEqual({ status: "unavailable", chat });
+    },
+  );
+
+  it("reports a missing chat and an account being deleted apart", async () => {
     const ctx = reviewDatabase();
-    await seedChat(ctx, overrides);
+    await expect(
+      invoke("matchRun", ctx, { ...runArgs, runKind: "subagent" }),
+    ).resolves.toEqual({ status: "unavailable", chat: "missing" });
+    await seedChat(ctx);
+    await ctx.db.insert("user_deletion_fences", { user_id: USER });
     await expect(
       invoke("matchRun", ctx, { ...runArgs, runKind: "parent" }),
-    ).resolves.toEqual({ status: "unavailable" });
+    ).resolves.toEqual({ status: "unavailable", chat: "account_deleting" });
   });
 
   it("places a run by its persisted generation time", async () => {

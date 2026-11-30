@@ -4,6 +4,7 @@ jest.mock("@trigger.dev/sdk", () => ({
   logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() },
   runs: { list: jest.fn(), retrieve: jest.fn() },
   query: { execute: jest.fn() },
+  wait: { for: jest.fn() },
 }));
 jest.mock("@/lib/rate-limit/redis", () => ({ createRedisClient: jest.fn() }));
 jest.mock("@/lib/db/service-client", () => ({
@@ -28,7 +29,7 @@ jest.mock("@/convex/lib/serviceFunctions", () => ({
 import { getFunctionName } from "convex/server";
 import { api } from "@/convex/_generated/api";
 import { generateText } from "ai";
-import { logger, query as triggerQuery, runs } from "@trigger.dev/sdk";
+import { logger, query as triggerQuery, runs, wait } from "@trigger.dev/sdk";
 import fixture from "@/scripts/egress/tests/credentials.json";
 import * as reviewFunctions from "@/convex/egressAbuseReview";
 import * as enforcementFunctions from "@/convex/egressAbuseEnforcement";
@@ -1416,6 +1417,57 @@ it.each<[string, () => Promise<unknown>, string, string | undefined]>([
   },
 );
 
+it("waits for a run Trigger shows still executing, then reviews its saved evidence", async () => {
+  // The run has saved nothing yet; it saves its messages when it finishes.
+  await convex.db.insert("chats", { id: CHAT, user_id: first.userId });
+  await link();
+  listRootRuns([
+    rootRun(RUN, { started: selectedTiming.started, status: "EXECUTING" }),
+  ]);
+  jest.mocked(wait.for).mockImplementation((async () => {
+    await convex.db.insert("messages", {
+      id: `${CHAT}-user`,
+      chat_id: CHAT,
+      user_id: first.userId,
+      role: "user",
+      parts: [{ type: "text", text: "Find open ports for me." }],
+    });
+    await convex.db.insert("messages", {
+      id: `${CHAT}-assistant`,
+      chat_id: CHAT,
+      user_id: first.userId,
+      role: "assistant",
+      trigger_run_id: RUN,
+      terminal_evidence_state: "complete",
+      generation_started_at: selectedTiming.started,
+      generation_time_ms: 15 * MINUTE_MS,
+      parts: [terminal("call-1", SCAN)],
+    });
+    listRootRuns([selectedRun]);
+  }) as never);
+  classifyAs(concerning);
+  await expect(run()).resolves.toMatchObject({
+    outcome: "authorization_request",
+  });
+  expect(wait.for).toHaveBeenCalledTimes(1);
+  expect(wait.for).toHaveBeenCalledWith({ minutes: 20 });
+});
+
+it("stops waiting for a run that never finishes and records the gap", async () => {
+  jest.mocked(wait.for).mockImplementation((async () => undefined) as never);
+  await convex.db.insert("chats", { id: CHAT, user_id: first.userId });
+  await link();
+  listRootRuns([
+    rootRun(RUN, { started: selectedTiming.started, status: "EXECUTING" }),
+  ]);
+  classifyAs(concerning);
+  await expect(run()).resolves.toMatchObject({
+    outcome: "manual_review",
+    reason: "observation_incomplete",
+    diagnostic: expect.objectContaining({ runWaits: 20 }),
+  });
+});
+
 it("waits for an active run and never skips it on partial evidence", async () => {
   await seedRun(RUN, CHAT, {
     active: true,
@@ -1543,6 +1595,32 @@ describe("without an acquisition link", () => {
     });
     expect(caseRecord().accountActivity.status).toBe("unavailable");
     expect(generateText).not.toHaveBeenCalled();
+  });
+
+  it("gives a deleted linked chat recent account activity as context, never a clearance", async () => {
+    await seedRun();
+    convex.tables.chats[0].deletion_started_at = 1;
+    await link();
+    await seedAccountChat("chat_recent", "Find open ports for me.", SCAN);
+    classifyAs(concerning);
+    const result = await run();
+    expect(result).toMatchObject({
+      outcome: "manual_review",
+      reason: "evidence_unavailable",
+      enforcement: "keep_active",
+      diagnostic: expect.objectContaining({
+        detail: "linked_chat_unavailable",
+        unavailableChat: "deleted",
+      }),
+    });
+    expect(caseRecord()).toMatchObject({
+      evidenceMode: "account_activity",
+      draft: null,
+      accountActivity: {
+        status: "read",
+        chats: [{ chatId: "chat_recent", finding: "concerning_corroborated" }],
+      },
+    });
   });
 
   it("flags a separately corroborated concerning chat for manual review without a draft", async () => {

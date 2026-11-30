@@ -1,6 +1,6 @@
 import { context } from "@opentelemetry/api";
 import { suppressTracing } from "@opentelemetry/core";
-import { logger, query, schemaTask } from "@trigger.dev/sdk";
+import { logger, query, schemaTask, wait } from "@trigger.dev/sdk";
 import { generateText, Output } from "ai";
 import { ConvexError } from "convex/values";
 import { z } from "zod";
@@ -105,6 +105,17 @@ import {
 /** Matches the burst alert: collectors seal a minute after it ends. */
 const SETTLE_MINUTES = 2;
 export const EGRESS_REVIEW_MAX_ATTEMPTS = 4;
+/**
+ * An Agent run saves its messages only when it finishes, after up to six
+ * hours. While a run that executed during the burst is still running, the
+ * review waits for it, checking again at this interval until this long after
+ * the burst. A wait releases the queue slot and uses no compute.
+ */
+export const EGRESS_REVIEW_RUN_WAIT_MS = 6.5 * 60 * 60_000;
+export const EGRESS_REVIEW_WAIT_MINUTES = 20;
+const MAX_RUN_WAITS = Math.ceil(
+  EGRESS_REVIEW_RUN_WAIT_MS / (EGRESS_REVIEW_WAIT_MINUTES * 60_000),
+);
 
 export const egressAbuseReviewPayloadSchema = z
   .object({
@@ -190,6 +201,10 @@ export type ReviewDiagnostic = {
   reviewedRuns?: number;
   /** Linked runs whose chat was unavailable. */
   unavailableLinks?: number;
+  /** Times the review waited for a run that was still executing. */
+  runWaits?: number;
+  /** Why the first unavailable chat could not be read. */
+  unavailableChat?: "missing" | "other_owner" | "deleted" | "account_deleting";
   /** Another complete minute in this window had more verified connections. */
   windowPeakSelected?: true;
   gaps?: ObservationGap[];
@@ -1016,10 +1031,11 @@ async function reviewBurst(
         links.set(key, link);
     }
   }
-  if (!links.size) {
-    // Nothing links the workspace to a chat. Recent account activity is read
-    // once per case as operator context; it never clears the burst, drafts a
-    // request, or names a chat as its cause.
+  // Recent account activity, read once per case as operator context. It never
+  // clears the burst, drafts a request, or names a chat as its cause.
+  const accountActivityCase = async (
+    reason: (activity: AccountActivityReview) => ManualReason,
+  ): Promise<EgressAbuseReviewResult> => {
     const read = await (async () => {
       const attributionKey = process.env.CONVEX_SERVICE_ROLE_KEY?.trim();
       if (!attributionKey || attributionKey === serviceKey)
@@ -1061,7 +1077,7 @@ async function reviewBurst(
         chats,
       };
     }
-    return manual(accountActivityReason(accountActivity), {
+    return manual(reason(accountActivity), {
       accountActivity,
       ...(classified
         ? {
@@ -1072,7 +1088,9 @@ async function reviewBurst(
           }
         : {}),
     });
-  }
+  };
+  // Nothing links the workspace to a chat.
+  if (!links.size) return accountActivityCase(accountActivityReason);
   diagnostic.runLinks = links.size;
   const linked = [...links.values()];
 
@@ -1083,27 +1101,27 @@ async function reviewBurst(
       .filter((link) => link.kind === "subagent")
       .map(
         async (link) =>
-          (
-            await client.query(api.egressAbuseReview.matchRun, {
-              serviceKey,
-              userId: userId!,
-              chatId: link.chatId,
-              runId: link.runId,
-              runKind: "subagent",
-              ...burst,
-            })
-          ).status,
+          await client.query(api.egressAbuseReview.matchRun, {
+            serviceKey,
+            userId: userId!,
+            chatId: link.chatId,
+            runId: link.runId,
+            runKind: "subagent",
+            ...burst,
+          }),
       ),
   );
   const unavailableSubagents = subagentMatches.filter(
-    (status) => status === "unavailable",
-  ).length;
-  if (unavailableSubagents) {
+    ({ status }) => status === "unavailable",
+  );
+  if (unavailableSubagents.length) {
     diagnostic.detail = "linked_chat_unavailable";
-    diagnostic.unavailableLinks = unavailableSubagents;
-    return manual("evidence_unavailable");
+    diagnostic.unavailableLinks = unavailableSubagents.length;
+    diagnostic.unavailableChat = unavailableSubagents[0].chat;
+    // The run's own chat cannot be read; recent activity is context only.
+    return accountActivityCase(() => "evidence_unavailable");
   }
-  if (subagentMatches.some((status) => status !== "disjoint")) {
+  if (subagentMatches.some(({ status }) => status !== "disjoint")) {
     diagnostic.detail = "subagent_link";
     return manual("subagent_unresolved");
   }
@@ -1122,7 +1140,21 @@ async function reviewBurst(
     diagnostic.detail = "root_history_settling";
     return manual("account_runs_unverified", soleLink);
   }
-  const roots = await overlappingRootRuns(userId, burst);
+  let roots = await overlappingRootRuns(userId, burst);
+  // A run still executing has not saved the messages a review reads, so the
+  // review waits for it instead of recording an incomplete case.
+  const stillRunning = (read: RootRunRead) =>
+    read.status === "ok" &&
+    read.runs.some((run) => read.timing.get(run.runId)?.completedAt === null);
+  while (
+    stillRunning(roots) &&
+    Date.now() - burst.burstEnd < EGRESS_REVIEW_RUN_WAIT_MS &&
+    (diagnostic.runWaits ?? 0) < MAX_RUN_WAITS
+  ) {
+    diagnostic.runWaits = (diagnostic.runWaits ?? 0) + 1;
+    await wait.for({ minutes: EGRESS_REVIEW_WAIT_MINUTES });
+    roots = await overlappingRootRuns(userId, burst);
+  }
   if (roots.status === "unverified") {
     diagnostic.detail = roots.detail;
     return manual("account_runs_unverified", soleLink);
@@ -1194,7 +1226,9 @@ async function reviewBurst(
     if (match.status === "unavailable") {
       diagnostic.detail = "linked_chat_unavailable";
       diagnostic.unavailableLinks = 1;
-      return manual("evidence_unavailable", retained);
+      diagnostic.unavailableChat = match.chat;
+      // The run's own chat cannot be read; recent activity is context only.
+      return accountActivityCase(() => "evidence_unavailable");
     }
     // Stored timing can place a run Trigger listed within a rounded second
     // just outside the burst; it ran none of its commands during it.
