@@ -192,7 +192,10 @@ function scanRow(
       ...(typeof row.generation_time_ms === "number"
         ? { timeMs: row.generation_time_ms }
         : {}),
-      ...startedCommandsWithKinds(row, { requireAttestation }),
+      ...startedCommandsWithKinds(row, {
+        requireAttestation,
+        includeUnconfirmed: true,
+      }),
     };
   }
   return scanned;
@@ -425,6 +428,8 @@ type Command = {
   tool: "run_terminal_cmd" | "interact_terminal_session";
   text: string;
   truncated: boolean;
+  /** Its start is not confirmed: it may never have run. */
+  unconfirmed?: true;
 };
 
 /**
@@ -443,14 +448,20 @@ export function startedCommands(
   row: Doc<"messages">,
   options: { requireAttestation: boolean },
 ) {
-  const { commands, incomplete } = startedCommandsWithKinds(row, options);
+  const { commands, incomplete } = startedCommandsWithKinds(row, {
+    ...options,
+    includeUnconfirmed: false,
+  });
   return { commands, incomplete };
 }
 
 /** `startedCommands` plus why each incomplete call was not read. */
 function startedCommandsWithKinds(
   row: Doc<"messages">,
-  { requireAttestation }: { requireAttestation: boolean },
+  {
+    requireAttestation,
+    includeUnconfirmed,
+  }: { requireAttestation: boolean; includeUnconfirmed: boolean },
 ) {
   const commands: Command[] = [];
   const kinds = emptyIncompleteKinds();
@@ -477,6 +488,20 @@ function startedCommandsWithKinds(
     const call = readTerminalCall(part, { acceptSidecar: attested });
     if (!call) continue;
     if (!call.started) {
+      // The exact-run review shows an exec whose start is unconfirmed as
+      // such: its command is known, only whether it ran is not. A denied
+      // approval never ran. Other reads keep counting both as incomplete.
+      if (includeUnconfirmed && approvalDenied(part)) continue;
+      if (includeUnconfirmed && call.attempt) {
+        commands.push({
+          messageId: row.id,
+          toolCallId: call.attempt.toolCallId,
+          tool: "run_terminal_cmd",
+          ...clip(call.attempt.command),
+          unconfirmed: true,
+        });
+        continue;
+      }
       incomplete++;
       kinds[INCOMPLETE_KIND[call.why]]++;
       continue;
@@ -489,6 +514,20 @@ function startedCommandsWithKinds(
     });
   }
   return { commands, incomplete, kinds };
+}
+
+/** A call whose approval was denied, read before compaction drops it. */
+function approvalDenied(part: unknown) {
+  const output = (part as { output?: unknown } | null)?.output;
+  const result =
+    typeof output === "object" && output !== null
+      ? (output as { result?: unknown }).result
+      : undefined;
+  return (
+    typeof result === "object" &&
+    result !== null &&
+    (result as { approvalDenied?: unknown }).approvalDenied === true
+  );
 }
 
 /** Why a placed run's terminal tool calls are incomplete; counts only. */
@@ -544,6 +583,7 @@ export const commandValidator = v.object({
   ),
   text: v.string(),
   truncated: v.boolean(),
+  unconfirmed: v.optional(v.literal(true)),
 });
 export const coverageValidator = v.object({
   rawReads: v.number(),

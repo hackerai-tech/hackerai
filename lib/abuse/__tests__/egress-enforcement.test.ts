@@ -101,6 +101,17 @@ describe("decideEnforcement", () => {
     );
   });
 
+  it("keeps the account active when the cited command's start is unconfirmed", () => {
+    const e = evidence(
+      [`synthetic statement of intent against ${TARGET}`],
+      [`synthetic-tool --target ${TARGET}`],
+    );
+    e.commands[0].unconfirmed = true;
+    expect(
+      decideEnforcement(confirmation(), prepareReview(e, BURST), concerning),
+    ).toEqual({ block: false, reason: "intent_not_established" });
+  });
+
   it("keeps the account active when the intent was recorded after the run began", () => {
     expect(
       decideEnforcement(confirmation(), prepared, {

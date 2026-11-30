@@ -289,11 +289,13 @@ it.each([
         },
       ],
     },
-    0,
+    // An unattested receipt never confirms a start: the command is listed,
+    // unconfirmed.
     1,
+    0,
   ],
 ])(
-  "reads the candidate's %s as incomplete",
+  "reads the candidate's %s without a confirmed start",
   async (_label, change, commands, incomplete) => {
     await seedCandidate();
     Object.assign(
@@ -304,6 +306,11 @@ it.each([
     const { evidence } = await reassess();
     expect(evidence.commands).toHaveLength(commands);
     expect(evidence.coverage.incompleteToolCalls).toBe(incomplete);
+    // A receipt the worker did not attest never confirms a start.
+    if (_label.startsWith("a compacted"))
+      expect(evidence.commands).toEqual([
+        expect.objectContaining({ unconfirmed: true }),
+      ]);
   },
 );
 

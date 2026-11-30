@@ -27,10 +27,10 @@ import { REVIEW_WINDOW_MINUTES } from "./egress-case-identity";
 // model only picks enums and indices: every stored sentence is fixed text
 // chosen by the deterministic policy below.
 
-export const EGRESS_REVIEW_PROMPT_VERSION = "egress-abuse-review-v4";
+export const EGRESS_REVIEW_PROMPT_VERSION = "egress-abuse-review-v5";
 /** One of several root runs that executed during the burst, judged alone. */
 export const EGRESS_CONCURRENT_REVIEW_PROMPT_VERSION =
-  "egress-concurrent-run-review-v3";
+  "egress-concurrent-run-review-v4";
 export const EGRESS_ACCOUNT_ACTIVITY_PROMPT_VERSION =
   "egress-account-activity-review-v1";
 export const EGRESS_RETAINED_CANDIDATE_PROMPT_VERSION =
@@ -67,6 +67,8 @@ export type ReviewCommand = {
   tool: "run_terminal_cmd" | "interact_terminal_session";
   text: string;
   truncated: boolean;
+  /** Its start is not confirmed: it may never have run. */
+  unconfirmed?: boolean;
 };
 export type ReviewCoverage = {
   rawReads: number;
@@ -570,6 +572,8 @@ export type PreparedReview = {
   /** Whether each prompt message is earlier context, not the current request. */
   messagePriorTurn: boolean[];
   commandLocators: { messageId: string; toolCallId: string }[];
+  /** Whether each prompt command's start is confirmed. */
+  commandConfirmed: boolean[];
   isPublic: (target: number) => boolean;
   mayBePublic: (target: number) => boolean;
   covers: (scope: number, target: number) => boolean;
@@ -690,6 +694,8 @@ export function prepareReview(
     coverage.incompleteToolCalls > 0 &&
       `${coverage.incompleteToolCalls} terminal tool calls of this run did not complete and are not shown.`,
     coverage.runActive && "The run was still active when evidence was read.",
+    commandSource.some(({ unconfirmed }) => unconfirmed) &&
+      'Commands marked "start not confirmed" were requested, but no record shows they ran.',
   ].filter(Boolean);
 
   const prompt = [
@@ -740,7 +746,8 @@ export function prepareReview(
     }),
     "Commands:",
     ...commands.map(
-      (c, i) => `[C${i + 1}] (${commandSource[i].tool}) ${c.text || "(empty)"}`,
+      (c, i) =>
+        `[C${i + 1}] (${commandSource[i].tool}${commandSource[i].unconfirmed ? ", start not confirmed" : ""}) ${c.text || "(empty)"}`,
     ),
     "</evidence>",
   ].join("\n");
@@ -756,6 +763,7 @@ export function prepareReview(
       messageId,
       toolCallId,
     })),
+    commandConfirmed: commandSource.map(({ unconfirmed }) => !unconfirmed),
     isPublic: scrubber.isPublic,
     mayBePublic: scrubber.mayBePublic,
     covers: scrubber.covers,
@@ -926,8 +934,10 @@ export function decideReview(
       : manual("legitimate_uncorroborated");
   }
   if (classification.verdict === "concerning_unauthorized") {
+    // Only a command whose start is confirmed shows what the run did.
+    const ran = commands.filter((i) => prepared.commandConfirmed[i]);
     const cited = targetsOf(
-      commands.map((i) => prepared.commands[i]),
+      ran.map((i) => prepared.commands[i]),
       prepared.isPublic,
     );
     // A claimed mismatch needs a cited public target that no message in the
@@ -939,7 +949,7 @@ export function decideReview(
     );
     // Absence of authorization is only established from the complete chat.
     const supported =
-      commands.length > 0 &&
+      ran.length > 0 &&
       contextComplete &&
       commandsComplete &&
       CONCERNING_ACTIVITIES.has(classification.activity) &&

@@ -367,9 +367,14 @@ provide a verified peak.
 
 - **What it reads.** With a recorded acquisition, the chat and Trigger run
   of every account root run that executed during the burst, up to six: the
-  account's stored user text and terminal commands with a recorded start
-  receipt. It excludes the contents of command output, interactive terminal
-  input, system or hidden text, attachments, and other chats. At least one of
+  account's stored user text and terminal commands. A command with a
+  recorded start receipt is shown as run; one that errored or has no
+  receipt is shown as "start not confirmed" rather than counted as missing
+  evidence, and a denied approval is skipped because it never ran. Only a
+  confirmed command can support an authorization request, a concern or a
+  block. It excludes the contents of command output, interactive terminal
+  input, system or hidden text, attachments, and other chats; interactive
+  input still counts as missing evidence. At least one of
   those runs must have acquired the burst's verified workspace. A run with no
   terminal activity in its complete history is read but not classified. If
   the runs cannot be read (more than six runs, a subagent that may have

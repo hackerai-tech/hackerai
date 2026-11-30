@@ -109,6 +109,11 @@ export type TerminalCall =
       started: false;
       /** Why the call is not read, for closed diagnostics only. */
       why: "interactive" | "not_completed" | "no_start_receipt";
+      /**
+       * An exec's own command when its start is unconfirmed: it may or may
+       * not have run. Never set for interactive input.
+       */
+      attempt?: { toolCallId: string; command: string };
     };
 
 /**
@@ -130,21 +135,25 @@ export function readTerminalCall(
   if (part.type !== "tool-run_terminal_cmd") return undefined;
   if (input?.action && input.action !== "exec") return undefined;
   const command = input?.command;
+  const attempt =
+    typeof part.toolCallId === "string" &&
+    part.toolCallId &&
+    part.toolCallId.length <= 128 &&
+    typeof command === "string" &&
+    command.trim()
+      ? { attempt: { toolCallId: part.toolCallId, command } }
+      : {};
   if (part.state !== "output-available")
-    return { started: false, why: "not_completed" };
+    return { started: false, why: "not_completed", ...attempt };
   if (
     !(
       hasTerminalStartReceipt(part.output) ||
       (acceptSidecar && hasCompactStartReceipt(part))
     ) ||
-    typeof part.toolCallId !== "string" ||
-    !part.toolCallId ||
-    part.toolCallId.length > 128 ||
-    typeof command !== "string" ||
-    !command.trim()
+    !attempt.attempt
   )
-    return { started: false, why: "no_start_receipt" };
-  return { started: true, toolCallId: part.toolCallId, command };
+    return { started: false, why: "no_start_receipt", ...attempt };
+  return { started: true, ...attempt.attempt };
 }
 
 /**

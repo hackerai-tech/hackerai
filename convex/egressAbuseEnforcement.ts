@@ -223,10 +223,13 @@ async function evidenceRefusal(
   );
   if (
     !args.messageIds.every((id) => users.has(id)) ||
+    // A block acts only on commands whose start is confirmed.
     !args.commands.every(({ messageId, toolCallId }) =>
       evidence.commands.some(
         (call) =>
-          call.messageId === messageId && call.toolCallId === toolCallId,
+          call.messageId === messageId &&
+          call.toolCallId === toolCallId &&
+          !call.unconfirmed,
       ),
     )
   )
