@@ -45,6 +45,29 @@ const runArgs = {
 };
 type Burst = { burstStart: number; burstEnd: number };
 
+/**
+ * Trigger's own execution window for a root run, in milliseconds widened to
+ * whole seconds: `completedAt` is null while Trigger shows it still running.
+ * Used only where the run's stored rows cannot place it in time.
+ */
+const triggerRunValidator = v.object({
+  startedAt: v.number(),
+  completedAt: v.union(v.number(), v.null()),
+});
+type TriggerRun = { startedAt: number; completedAt: number | null };
+
+function assertTriggerRun(run: TriggerRun | undefined) {
+  if (
+    run &&
+    (!Number.isSafeInteger(run.startedAt) ||
+      run.startedAt <= 0 ||
+      (run.completedAt !== null &&
+        (!Number.isSafeInteger(run.completedAt) ||
+          run.completedAt < run.startedAt)))
+  )
+    throw new Error("Invalid Trigger run timing");
+}
+
 function assertBurst({ burstStart, burstEnd }: Burst) {
   if (
     !Number.isSafeInteger(burstStart) ||
@@ -91,11 +114,15 @@ export async function ownedChat(ctx: QueryCtx, userId: string, chatId: string) {
 
 /**
  * Newest-first bounded scan of one owned chat. Run timing is the persisted
- * generation start and duration of the run's own assistant rows.
+ * generation start and duration of the run's own assistant rows. Where those
+ * rows leave the start or end unrecorded, Trigger's execution window of the
+ * same run fills it; otherwise recorded row timing is kept, except that a run
+ * Trigger shows still running is active.
  */
 async function inspectParentRun(
   ctx: QueryCtx,
   args: Burst & { userId: string; chatId: string; runId: string },
+  trigger?: TriggerRun,
 ) {
   const chat = await ownedChat(ctx, args.userId, args.chatId);
   if (!chat) return null;
@@ -117,10 +144,15 @@ async function inspectParentRun(
   const runRows = rows.filter(
     (row) => row.role === "assistant" && row.trigger_run_id === args.runId,
   );
-  const active = chat.active_trigger_run_id === args.runId;
+  // The chat marker can clear before Trigger finishes the run, so a run
+  // Trigger shows still running stays active and its evidence incomplete.
+  const active =
+    chat.active_trigger_run_id === args.runId || trigger?.completedAt === null;
   const starts = runRows.map((row) => row.generation_started_at);
   const timed = starts.length > 0 && starts.every((s) => typeof s === "number");
-  const runStart = timed ? Math.min(...(starts as number[])) : undefined;
+  const runStart = timed
+    ? Math.min(...(starts as number[]))
+    : trigger?.startedAt;
   let runEnd: number | "open" | undefined;
   if (active) runEnd = "open";
   else if (
@@ -132,6 +164,7 @@ async function inspectParentRun(
         (row) => row.generation_started_at! + row.generation_time_ms!,
       ),
     );
+  else if (trigger) runEnd = trigger.completedAt ?? "open";
   const status = overlap(args, runStart, runEnd);
   return {
     rows,
@@ -156,13 +189,17 @@ export const matchRun = query({
   args: {
     ...runArgs,
     runKind: v.union(v.literal("parent"), v.literal("subagent")),
+    triggerRun: v.optional(triggerRunValidator),
   },
   returns: v.object({ status: overlapValidator }),
   handler: async (ctx, args) => {
     authorizeEgressReview(args.serviceKey);
     assertBurst(args);
+    assertTriggerRun(args.triggerRun);
+    if (args.triggerRun && args.runKind !== "parent")
+      throw new Error("Trigger run timing applies to root runs only");
     if (args.runKind === "parent") {
-      const run = await inspectParentRun(ctx, args);
+      const run = await inspectParentRun(ctx, args, args.triggerRun);
       return { status: run ? run.status : ("unavailable" as const) };
     }
     if (!(await ownedChat(ctx, args.userId, args.chatId)))
@@ -294,7 +331,11 @@ export const coverageValidator = v.object({
 
 type RunScope = Burst & { userId: string; chatId: string; runId: string };
 
-/** Re-read the same bounded evidence at the point of enforcement. */
+/**
+ * Re-read the same bounded evidence at the point of enforcement. Blocking
+ * keeps the stricter standard: row timing alone must place the run, and no
+ * other root run of the account may be active now.
+ */
 export const collectRunEvidence = (ctx: QueryCtx, args: RunScope) =>
   readExactRun(ctx, args, { crossRootGuard: true, requireAttestation: true });
 
@@ -342,7 +383,12 @@ async function readExactRun(
   {
     crossRootGuard,
     requireAttestation,
-  }: { crossRootGuard: boolean; requireAttestation: boolean },
+    triggerRun,
+  }: {
+    crossRootGuard: boolean;
+    requireAttestation: boolean;
+    triggerRun?: TriggerRun;
+  },
 ) {
   assertBurst(args);
   const unavailable = (
@@ -352,7 +398,7 @@ async function readExactRun(
     status: "unavailable" as const,
     reason,
   });
-  const run = await inspectParentRun(ctx, args);
+  const run = await inspectParentRun(ctx, args, triggerRun);
   if (!run || run.status !== "overlaps") return unavailable("run_mismatch");
   if (!run.runRows.length || run.runStart === undefined)
     return unavailable("incomplete");
@@ -430,12 +476,19 @@ async function readExactRun(
 }
 
 /**
- * Re-verifies the single matched run, then returns only stored user text and
- * the inputs of that run's completed terminal tool calls. No tool output,
- * reasoning, system or hidden text, files, or other runs' parts.
+ * Re-verifies one run, then returns only stored user text and the inputs of
+ * that run's completed terminal tool calls. No tool output, reasoning, system
+ * or hidden text, files, or other runs' parts.
+ *
+ * The review reads every root run Trigger shows executing during the burst
+ * and classifies each on its own, so another chat active now does not stop
+ * this read: a run that overlapped is read itself, and one that started later
+ * cannot have caused the burst. Block eligibility is decided when enforcement
+ * runs: its re-read restores the guard and the row-timing requirement, so a
+ * concerning run is blocked only if both hold at that moment, as before.
  */
 export const readRunEvidence = query({
-  args: runArgs,
+  args: { ...runArgs, triggerRun: v.optional(triggerRunValidator) },
   returns: v.union(
     v.object({ status: v.literal("unavailable"), reason: unavailableReason }),
     v.object({
@@ -449,7 +502,12 @@ export const readRunEvidence = query({
   ),
   handler: async (ctx, args) => {
     authorizeEgressReview(args.serviceKey);
-    return collectRunEvidence(ctx, args);
+    assertTriggerRun(args.triggerRun);
+    return readExactRun(ctx, args, {
+      crossRootGuard: false,
+      requireAttestation: true,
+      triggerRun: args.triggerRun,
+    });
   },
 });
 

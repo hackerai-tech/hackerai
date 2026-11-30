@@ -258,10 +258,9 @@ it("reads only the retained candidate of an overlap case and adds one audit read
   ])
     expect(convex.tables[table] ?? []).toHaveLength(0);
 
-  // The review and enforcement read keeps its cross-root guard.
+  // The enforcement re-read keeps its cross-root guard.
   await expect(
-    (review.readRunEvidence as any).handler(convex, {
-      serviceKey: KEY,
+    review.collectRunEvidence(convex as any, {
       userId: USER,
       chatId: CHAT,
       runId: RUN,

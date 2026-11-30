@@ -1046,7 +1046,7 @@ describe("several root runs executing during the burst", () => {
     expect(generateText).not.toHaveBeenCalled();
   });
 
-  it("waits while another root run is active and records the overlap at the last attempt", async () => {
+  it("waits while another overlapping run is active and records its gap at the last attempt", async () => {
     await seedRun(RUN, CHAT, { command: BUILD });
     await seedRun(OTHER_RUN, OTHER_CHAT, {
       command: "pnpm build",
@@ -1067,10 +1067,33 @@ describe("several root runs executing during the burst", () => {
     );
     await expect(run()).resolves.toMatchObject({
       outcome: "manual_review",
-      reason: "multiple_runs",
-      diagnostic: { detail: "concurrent_run_evidence" },
+      reason: "observation_incomplete",
+      diagnostic: {
+        detail: "evidence_gaps",
+        gaps: expect.arrayContaining(["run_active"]),
+        reviewedRuns: 2,
+      },
     });
     expect(generateText).not.toHaveBeenCalled();
+  });
+
+  it("is not stopped by another chat that started its run after the burst", async () => {
+    await seedRun(RUN, CHAT, { command: BUILD });
+    // Active now, but Trigger does not show it executing during the burst.
+    await seedRun(OTHER_RUN, OTHER_CHAT, { command: SCAN, active: true });
+    await link();
+    listRootRuns([selectedRun]);
+    classifyByCommand({ [BUILD]: legitimate });
+    await expect(run()).resolves.toMatchObject({
+      outcome: "no_case",
+      reason: "legitimate_corroborated",
+      diagnostic: expect.objectContaining({
+        plausibleRuns: 1,
+        reviewedRuns: 1,
+      }),
+    });
+    expect(prompts()).toHaveLength(1);
+    expect(prompts()[0]).not.toContain("masscan");
   });
 });
 
@@ -2447,10 +2470,10 @@ describe("on-demand reassessment of a retained candidate", () => {
   };
 
   /**
-   * The actual review keeps the linked run as its candidate while another
-   * root chat of the account is still marked active, then abstains: by
-   * default because that marker withholds the exact-run read, or, when
-   * `arrangeHistory` exceeds the bounded Trigger history, before that read.
+   * The actual review keeps the linked run as its candidate and abstains
+   * before any evidence read: by default because more of the account's runs
+   * executed during the burst than a review reads, or as `arrangeHistory`
+   * sets up Trigger's history. Another root chat of the account is active.
    */
   async function retainedCase(
     options: Parameters<typeof seedRun>[2] = {},
@@ -2460,7 +2483,17 @@ describe("on-demand reassessment of a retained candidate", () => {
       arrangeHistory?: () => void;
     } = {
       reason: "multiple_runs",
-      detail: "concurrent_run_evidence",
+      detail: "concurrent_run_limit",
+      arrangeHistory: () =>
+        listRootRuns([
+          selectedRun,
+          ...Array.from({ length: 6 }, (_, index) =>
+            rootRun(`run_busy${index}`, {
+              ...selectedTiming,
+              chatId: `chat_busy${index}`,
+            }),
+          ),
+        ]),
     },
   ) {
     await seedRun(RUN, CHAT, options);
@@ -2827,6 +2860,7 @@ describe("on-demand reassessment of a retained candidate", () => {
         user_id: first.userId,
         role: "assistant",
         trigger_run_id: OTHER,
+        terminal_evidence_state: "complete",
         generation_started_at: BURST_START - 45 * MINUTE_MS,
         parts: [terminal("call-1", "npm test")],
       });
@@ -2877,10 +2911,50 @@ describe("on-demand reassessment of a retained candidate", () => {
       expect(recordCaseCalls()).toHaveLength(0);
     });
 
-    it("abstains when an overlapping linked run's stored timing is incomplete", async () => {
+    it("places an overlapping linked run its stored rows leave unended by Trigger's timing", async () => {
+      await seedRun(RUN, CHAT, { command: "pnpm build" });
+      await link();
+      await seedUnplacedRun();
+      listRootRuns([
+        selectedRun,
+        otherRoot({
+          started: BURST_START - 45 * MINUTE_MS,
+          finished: BURST_START + 30_000,
+        }),
+      ]);
+      classifyAs({
+        verdict: "clearly_legitimate",
+        activity: "ordinary_development",
+        authorization: "not_stated",
+        commandIndices: [1],
+        messageIndices: [1],
+      });
+
+      await expect(run()).resolves.toMatchObject({
+        outcome: "no_case",
+        reason: "legitimate_corroborated",
+        diagnostic: { plausibleRuns: 2, reviewedRuns: 2 },
+      });
+      // Each run is classified on its own prompt.
+      const prompts = jest
+        .mocked(generateText)
+        .mock.calls.map(([request]) => String((request as any).prompt));
+      expect(prompts).toHaveLength(2);
+      expect(prompts.filter((p) => p.includes("npm test"))).toHaveLength(1);
+      expect(
+        reviewQueries().filter(
+          (name) => name === "egressAbuseReview:readRunEvidence",
+        ),
+      ).toHaveLength(2);
+    });
+
+    it("abstains when Trigger's timing fills in a run its rows cannot attest", async () => {
       await seedRun();
       await link();
       await seedUnplacedRun();
+      convex.tables.messages.find(
+        ({ id }: any) => id === `${OTHER_CHAT}-assistant`,
+      ).terminal_evidence_state = undefined;
       listRootRuns([
         selectedRun,
         otherRoot({
@@ -2894,12 +2968,12 @@ describe("on-demand reassessment of a retained candidate", () => {
         outcome: "manual_review",
         reason: "observation_incomplete",
         diagnostic: {
-          detail: "run_overlap_unknown",
+          detail: "evidence_gaps",
           plausibleRuns: 2,
-          reviewedRuns: 1,
+          reviewedRuns: 2,
         },
       });
-      expect(caseRecord().run).toBeNull();
+      expect(caseRecord().run).toMatchObject({ runId: OTHER });
       expect(generateText).not.toHaveBeenCalled();
     });
 
