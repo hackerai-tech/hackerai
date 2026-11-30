@@ -1345,6 +1345,32 @@ it("places a run its newest rows leave unresolved from the chat's whole history"
   expect(caseRecord().run).toMatchObject({ runId: RUN });
 });
 
+it("records the fallback model on a case it classified", async () => {
+  await seedRun();
+  await link();
+  jest
+    .mocked(generateText)
+    .mockImplementationOnce(async ({ onFinish }) => {
+      await onFinish?.({
+        finishReason: "content-filter",
+        providerMetadata: {},
+      } as never);
+      throw Object.assign(new Error("filtered"), {
+        name: "AI_NoObjectGeneratedError",
+      });
+    })
+    .mockResolvedValueOnce({ output: concerning } as never)
+    // The intent confirmation gives no usable answer, so a case remains.
+    .mockResolvedValue({ output: {} } as never);
+  await expect(run()).resolves.toMatchObject({
+    outcome: "authorization_request",
+    case: "created",
+  });
+  expect(caseRecord().model).toMatchObject({
+    key: EGRESS_REVIEW_FALLBACK_MODEL_KEY,
+  });
+});
+
 it("finds a run by its pre-burst acquisition after it re-acquired the workspace", async () => {
   await seedRun();
   await link();

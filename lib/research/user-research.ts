@@ -529,6 +529,13 @@ const unterminatedPrivateKeyPattern =
  */
 const secretAssignmentRedactionPattern =
   /\b((?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|secret|password|authorization|private[_-]?key))\b\s*[:=]\s*(?:"(?:\\[\s\S]|[^"\\])*"?|'[^']*'?|\\[\s\S]|[^\s"'\\])+/gi;
+/**
+ * An Authorization header's optional scheme and its credential. A
+ * credential has no spaces or quotes, so a header inside a quoted argument
+ * stops at its closing quote.
+ */
+const authorizationHeaderRedactionPattern =
+  /\b(?:proxy-)?authorization\s*[:=]\s*(?:[a-z][a-z0-9_-]*\s+)?[^\s'"]+/gi;
 const standaloneSecretPatterns = [
   /\bsk-(?:proj-|svcacct-)?[a-zA-Z0-9_-]{20,}\b/gi,
   /\b(?:gh[pousr]_[a-zA-Z0-9]{20,255}|github_pat_[a-zA-Z0-9_]{20,255})\b/gi,
@@ -621,6 +628,8 @@ export const redactResearchSecrets = (value: string): string =>
       .replace(privateKeyBlockPattern, "[secret omitted]")
       // A key without its END marker: everything after BEGIN is key material.
       .replace(unterminatedPrivateKeyPattern, "[secret omitted]")
+      // An Authorization value is a scheme and its credentials.
+      .replace(authorizationHeaderRedactionPattern, "[secret omitted]")
       .replace(bearerPattern, "Bearer [secret omitted]")
       .replace(secretAssignmentRedactionPattern, "[secret omitted]")
       .replace(jwtPattern, "[token omitted]"),

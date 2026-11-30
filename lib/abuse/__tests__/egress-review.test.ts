@@ -111,6 +111,9 @@ describe("evidence preparation", () => {
         'psql --password="synthetic-esc\\"aped,synthetic-tail" -h db',
         'mysql --password="synthetic-quoted"synthetic-joined -h db',
         "mysql --password=synthetic-spaced\\ synthetic-escaped -h db",
+        "curl -H 'Authorization: Basic c3ludGhldGljQmFzaWM=' http://10.0.0.8",
+        "mysql --password='synthetic-literal\\' -h 10.0.0.9",
+        "app --password='synthetic-pa\\'synthetic-ss'",
         "printf '-----BEGIN RSA PRIVATE KEY-----\\nsyntheticKeyBody' > id_rsa",
       ],
     );
@@ -125,11 +128,21 @@ describe("evidence preparation", () => {
       "synthetic-tail",
       "synthetic-joined",
       "synthetic-escaped",
+      "c3ludGhldGljQmFzaWM=",
+      "synthetic-literal",
+      "synthetic-ss",
       "syntheticKeyBody",
     ])
       expect(prepared.prompt).not.toContain(secret);
     // The commands themselves, and their flags, stay for the review.
     expect(prepared.prompt).toContain("mysql -u admin --[secret omitted]");
+    // A header or quoted value ends where the shell ends it; targets stay.
+    expect(prepared.prompt).toMatch(
+      /-H '\[secret omitted\]' http:\/\/\[T\d+:private-ip\]/,
+    );
+    expect(prepared.prompt).toMatch(
+      /mysql --\[secret omitted\] -h \[T\d+:private-ip\]/,
+    );
     expect(prepared.itemsTruncated).toBe(false);
   });
 
