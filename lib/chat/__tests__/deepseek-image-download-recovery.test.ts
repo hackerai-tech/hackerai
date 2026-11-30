@@ -16,6 +16,7 @@ import {
 // Body shape of the observed OpenRouter rejection for DeepSeek 1017.
 const MARKER = "Downloaded image content cannot exceed 30MB";
 const SYSTEM = "Platform rules: keep authorization annotations intact.";
+const emittedToolImageUrl = "https://files.example.test/tool/probe.png";
 
 const json = (status: number, body: unknown, headers = {}) =>
   new Response(JSON.stringify(body), {
@@ -144,12 +145,14 @@ async function run({
   modelId = DEEPSEEK_1017_SLUG,
   state = { attempted: false },
   controller = new AbortController(),
+  includeToolImage = false,
 }: {
   replies: Reply[];
   messages?: ModelMessage[];
   modelId?: string;
   state?: ProviderRequestSizeRecoveryState;
   controller?: AbortController;
+  includeToolImage?: boolean;
 }) {
   const fetch = jest.fn(async (_url: unknown, _init?: RequestInit) => {
     const reply = replies.shift();
@@ -176,6 +179,15 @@ async function run({
           executions.push(input);
           return { observed: input.target };
         },
+        ...(includeToolImage && {
+          toModelOutput: ({ output }) => ({
+            type: "content",
+            value: [
+              { type: "text", text: JSON.stringify(output) },
+              { type: "image-url", url: emittedToolImageUrl },
+            ],
+          }),
+        }),
       }),
     },
     stopWhen: stepCountIs(3),
@@ -207,9 +219,10 @@ const imageUrls = (body: Body) =>
 const placeholder = { type: "text", text: DEEPSEEK_IMAGE_OMITTED_TEXT };
 
 describe("DeepSeek 1017 downloaded-image recovery through the OpenRouter SDK", () => {
-  it("retries once with the four newest user images and keeps that allocation for the run", async () => {
+  it("keeps the four newest user images after a later tool step returns an image", async () => {
     const h = await run({
       replies: [imageRejection(), toolCallTurn(), textTurn()],
+      includeToolImage: true,
     });
 
     expect(h.errors).toEqual([]);
@@ -230,13 +243,23 @@ describe("DeepSeek 1017 downloaded-image recovery through the OpenRouter SDK", (
     // The SDK rebuilds step two from the original messages; the run's
     // allocation keeps the omitted images out instead of risking a repeat 413.
     expect(h.executions).toEqual([{ target: "new" }]);
-    expect(imageUrls(nextStep)).toEqual([3, 4, 5, 6].map(imageUrl));
+    expect(imageUrls(nextStep)).toEqual([
+      ...[3, 4, 5, 6].map(imageUrl),
+      emittedToolImageUrl,
+    ]);
     expect(nextStep.messages.slice(0, retry.messages.length)).toEqual(
       retry.messages,
     );
     expect(nextStep.messages.slice(retry.messages.length)).toMatchObject([
       { role: "assistant", tool_calls: [{ id: "call_new" }] },
-      { role: "tool", tool_call_id: "call_new" },
+      {
+        role: "tool",
+        tool_call_id: "call_new",
+        content: [
+          { type: "text", text: '{"observed":"new"}' },
+          { type: "image_url", image_url: { url: emittedToolImageUrl } },
+        ],
+      },
     ]);
     expect(h.compact).not.toHaveBeenCalled();
     expect(getProviderRequestSizeRecoveryDiagnostics(h.state, 413)).toEqual({
@@ -286,6 +309,34 @@ describe("DeepSeek 1017 downloaded-image recovery through the OpenRouter SDK", (
     expect(h.text).toBe("Reviewed images.");
     expect(h.requests).toHaveLength(2);
     expect(imageUrls(h.requests[1].body)).toEqual([3, 1, 2, 3].map(imageUrl));
+  });
+
+  it("leaves inline user images in place when applying a spent retry's allocation", async () => {
+    const h = await run({
+      state: {
+        attempted: false,
+        imageDownload: { stage: "retry_stream_returned", omittedCount: 2 },
+      },
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "file",
+              data: new Uint8Array([137, 80, 78, 71]),
+              mediaType: "image/png",
+            },
+            ...[1, 2, 3, 4, 5, 6].map(image),
+          ],
+        },
+      ],
+      replies: [textTurn()],
+    });
+    expect(h.requests).toHaveLength(1);
+    expect(imageUrls(h.requests[0].body)).toEqual([
+      "data:image/png;base64,iVBORw==",
+      ...[3, 4, 5, 6].map(imageUrl),
+    ]);
   });
 
   const inline = conversation();

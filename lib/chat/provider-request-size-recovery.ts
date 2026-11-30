@@ -69,7 +69,10 @@ export function getProviderRequestSizeRecoveryDiagnostics(
 }
 
 type Prompt = ProviderRequestRetryParams["prompt"];
-type UserPart = Extract<Prompt[number], { role: "user" }>["content"][number];
+type PromptPart = Exclude<
+  Prompt[number],
+  { role: "system" }
+>["content"][number];
 
 /**
  * Conservative retry allocation. The app caps normal user images separately,
@@ -103,7 +106,9 @@ const isDeepSeekImageDownloadRejection = (error: unknown): boolean => {
 const isImageMediaType = (mediaType: unknown) =>
   typeof mediaType === "string" && /^image\//i.test(mediaType);
 
-const isUserImagePart = (part: UserPart) =>
+const isImageFilePart = (
+  part: PromptPart,
+): part is Extract<PromptPart, { type: "file" }> =>
   part.type === "file" && isImageMediaType(part.mediaType);
 
 const isHttpsImage = (data: unknown) => {
@@ -117,19 +122,26 @@ const isHttpsImage = (data: unknown) => {
   }
 };
 
-/** Count provider wire parts, including repeated URLs. Decline mixed image inputs. */
-const countUserHttpsImages = (prompt: Prompt): number | undefined => {
+/** Count individual HTTPS user image parts, including repeated URLs. */
+const countUserHttpsImages = (
+  prompt: Prompt,
+  { allowMixedMedia = false }: { allowMixedMedia?: boolean } = {},
+): number | undefined => {
   let count = 0;
   for (const message of prompt) {
-    if (message.role === "system") continue;
+    if (
+      message.role === "system" ||
+      (allowMixedMedia && message.role !== "user")
+    )
+      continue;
     for (const part of message.content) {
       if (message.role === "user") {
-        if (part.type !== "file" || !isImageMediaType(part.mediaType)) continue;
-        if (!isHttpsImage(part.data)) return;
-        count++;
+        if (!isImageFilePart(part)) continue;
+        if (isHttpsImage(part.data)) count++;
+        else if (!allowMixedMedia) return;
         continue;
       }
-      if (part.type === "file" && isImageMediaType(part.mediaType)) return;
+      if (isImageFilePart(part)) return;
       if (
         part.type === "tool-result" &&
         part.output.type === "content" &&
@@ -152,7 +164,8 @@ const omitOlderUserImages = (prompt: Prompt, count: number): Prompt => {
     if (!remaining || message.role !== "user") return message;
     const before = remaining;
     const content = message.content.map((part) => {
-      if (!remaining || !isUserImagePart(part)) return part;
+      if (!remaining || !isImageFilePart(part) || !isHttpsImage(part.data))
+        return part;
       remaining--;
       return { type: "text" as const, text: DEEPSEEK_IMAGE_OMITTED_TEXT };
     });
@@ -180,10 +193,13 @@ export function withProviderRequestSizeRecovery(
         const state = options.state;
         const deepSeek = isDeepSeek1017OpenRouter(model);
         const priorImageRetry = state.imageDownload?.omittedCount !== undefined;
-        // Reapply the budget to the current prompt, including newly added images.
+        // Initial retry eligibility excludes mixed media. Later tool images
+        // must not bring back user images the retry already left out.
         const currentImageCount =
           deepSeek && priorImageRetry
-            ? (countUserHttpsImages(requestedParams.prompt) ?? 0)
+            ? (countUserHttpsImages(requestedParams.prompt, {
+                allowMixedMedia: true,
+              }) ?? 0)
             : 0;
         const excessImages =
           currentImageCount - DEEPSEEK_IMAGE_DOWNLOAD_RETAINED_IMAGES;
