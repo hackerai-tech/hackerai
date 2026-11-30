@@ -114,6 +114,7 @@ describe("evidence preparation", () => {
         "curl -H 'Authorization: Basic c3ludGhldGljQmFzaWM=' http://10.0.0.8",
         "mysql --password='synthetic-literal\\' -h 10.0.0.9",
         "app --password='synthetic-pa\\'synthetic-ss'",
+        "app --password='synthetic-pb\\' synthetic-st' --verbose",
         "printf '-----BEGIN RSA PRIVATE KEY-----\\nsyntheticKeyBody' > id_rsa",
       ],
     );
@@ -131,14 +132,17 @@ describe("evidence preparation", () => {
       "c3ludGhldGljQmFzaWM=",
       "synthetic-literal",
       "synthetic-ss",
+      "synthetic-st",
       "syntheticKeyBody",
     ])
       expect(prepared.prompt).not.toContain(secret);
     // The commands themselves, and their flags, stay for the review.
     expect(prepared.prompt).toContain("mysql -u admin --[secret omitted]");
     // A header or quoted value ends where the shell ends it; targets stay.
-    expect(prepared.prompt).toMatch(
-      /-H '\[secret omitted\]' http:\/\/\[T\d+:private-ip\]/,
+    expect(prepared.prompt).toContain("app --[secret omitted] --verbose");
+    const basic = e.commands.findIndex(({ text }) => text.includes("Basic"));
+    expect(prepared.commands[basic].text).toMatch(
+      /^curl -H '\[secret omitted\]' http:\/\/\[T\d+:private-ip\]$/,
     );
     expect(prepared.prompt).toMatch(
       /mysql --\[secret omitted\] -h \[T\d+:private-ip\]/,

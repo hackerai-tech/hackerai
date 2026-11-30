@@ -526,9 +526,12 @@ const unterminatedPrivateKeyPattern =
  * `secretAssignmentPattern` for redaction: the value is the whole shell
  * argument, any run of quoted parts, escaped characters and other non-space
  * characters, so nothing the shell would pass as part of it is left behind.
+ * Inside single quotes, `\'` is literal in a shell but an escaped quote in
+ * most other languages; it is read as an escape only when another quote
+ * follows, so neither reading leaves part of the value behind.
  */
 const secretAssignmentRedactionPattern =
-  /\b((?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|secret|password|authorization|private[_-]?key))\b\s*[:=]\s*(?:"(?:\\[\s\S]|[^"\\])*"?|'[^']*'?|\\[\s\S]|[^\s"'\\])+/gi;
+  /\b((?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|secret|password|authorization|private[_-]?key))\b\s*[:=]\s*(?:"(?:\\[\s\S]|[^"\\])*"?|'(?:\\'(?=[^']*')|[^'])*'?|\\[\s\S]|[^\s"'\\])+/gi;
 /**
  * An Authorization header's optional scheme and its credential. A
  * credential has no spaces or quotes, so a header inside a quoted argument
