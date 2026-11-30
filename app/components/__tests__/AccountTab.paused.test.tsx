@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { resetMockConvexQueries, setMockQueryResult } from "convex/react";
 
@@ -92,6 +92,7 @@ function pausedRecord(overrides: Record<string, unknown> = {}) {
 describe("AccountTab while a retention pause is active", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    window.location.hash = "";
     mockBillingStatus.mockResolvedValue({
       hasActiveSubscription: false,
       cancelAtPeriodEnd: false,
@@ -172,19 +173,18 @@ describe("AccountTab while a retention pause is active", () => {
     expect(mockReloadWithEntitlementRefresh).toHaveBeenCalledTimes(1);
   });
 
-  it("explains a failed automatic resume and surfaces the error on retry", async () => {
+  it("sends a failed automatic restart to Stripe's payment page without restoring access", async () => {
     setMockQueryResult(pausedRecord({ status: "resume_failed" }));
-    mockResumeSubscription.mockRejectedValue(
-      new Error(
-        "We couldn't charge your saved payment method. Update it and try again.",
-      ) as never,
-    );
+    mockResumeSubscription.mockResolvedValue({
+      resumed: false,
+      paymentUrl: "#stripe-resume-invoice",
+    } as never);
 
     render(<AccountTab />);
 
     expect(
       screen.getByText(
-        /couldn't resume it automatically with your saved card/i,
+        "We couldn't restart it with your saved card. Resume to approve the payment or use a different card.",
       ),
     ).toBeVisible();
 
@@ -192,10 +192,58 @@ describe("AccountTab while a retention pause is active", () => {
     await user.click(screen.getByRole("button", { name: "Resume now" }));
 
     await waitFor(() => {
+      expect(window.location.hash).toBe("#stripe-resume-invoice");
+    });
+    expect(mockResumeSubscription).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Opening…" })).toBeDisabled();
+    expect(mockToastSuccess).not.toHaveBeenCalled();
+    expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+  });
+
+  it("lets the user try again after coming back from Stripe without paying", async () => {
+    setMockQueryResult(pausedRecord({ status: "resume_failed" }));
+    mockResumeSubscription.mockResolvedValue({
+      resumed: false,
+      paymentUrl: "#stripe-resume-invoice",
+    } as never);
+
+    render(<AccountTab />);
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Resume now" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Opening…" })).toBeDisabled();
+    });
+
+    // Back button restores the page from the back/forward cache.
+    const pageShow = new Event("pageshow");
+    Object.defineProperty(pageShow, "persisted", { value: true });
+    act(() => {
+      window.dispatchEvent(pageShow);
+    });
+
+    expect(screen.getByText("Your Pro+ plan is paused.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Resume now" })).toBeEnabled();
+    expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+  });
+
+  it("surfaces an error opening the payment step and keeps the button usable", async () => {
+    setMockQueryResult(pausedRecord({ status: "resume_failed" }));
+    mockResumeSubscription.mockRejectedValue(
+      new Error("Could not open the payment page. Please try again.") as never,
+    );
+
+    render(<AccountTab />);
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Resume now" }));
+
+    await waitFor(() => {
       expect(mockToastError).toHaveBeenCalledWith(
-        "We couldn't charge your saved payment method. Update it and try again.",
+        "Could not open the payment page. Please try again.",
       );
     });
+    expect(window.location.hash).toBe("");
     expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Resume now" })).toBeEnabled();
   });

@@ -87,6 +87,10 @@ export async function GET(request: Request) {
           counts.failed += 1;
           if (result.retryScheduled) counts.retryScheduled += 1;
           break;
+        // The customer's own first-invoice payment is open or settling;
+        // automatic resume waits for it rather than charging a second time.
+        case "payment_required":
+        case "payment_pending":
         case "not_claimable":
           counts.skipped += 1;
           break;

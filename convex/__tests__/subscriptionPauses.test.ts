@@ -150,6 +150,42 @@ describe("subscription pause lifecycle", () => {
     expect(second).toBeNull();
   });
 
+  it("preserves the last automatic retry after opening a payment page and ignores a stale release", async () => {
+    const { claimResume, markResumeFailed } =
+      await import("../subscriptionPauses");
+    const db = buildDb([pauseRow({ resume_attempt_count: 2 })]);
+    const args = {
+      serviceKey: "k",
+      pauseId: "pause_1",
+      now: 5_000,
+      maxAttempts: 3,
+    };
+    const manual = await (claimResume as any).handler(
+      { db },
+      { ...args, manual: true },
+    );
+    const release = {
+      serviceKey: "k",
+      pauseId: "pause_1",
+      retryAt: 7_000,
+      unchargedClaim: {
+        claimedAt: manual.resumeClaimedAt,
+        attemptCount: manual.resumeAttemptCount,
+      },
+    };
+    await (markResumeFailed as any).handler({ db }, release);
+    const automatic = await (claimResume as any).handler(
+      { db },
+      { ...args, now: 7_000 },
+    );
+    expect(automatic?.resumeAttemptCount).toBe(3);
+    await (markResumeFailed as any).handler({ db }, release);
+    expect(await db.get("pause_1")).toMatchObject({
+      status: "resuming",
+      resume_claimed_at: 7_000,
+    });
+  });
+
   it("lets a user retry manually after automatic attempts are exhausted", async () => {
     const { claimResume } = await import("../subscriptionPauses");
     const rows = [

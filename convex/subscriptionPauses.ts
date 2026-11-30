@@ -474,6 +474,14 @@ export const markResumeFailed = mutation({
     serviceKey: v.string(),
     pauseId: v.id("subscription_pauses"),
     error: v.optional(v.string()),
+    // Opening or reopening a hosted invoice takes a claim but makes no charge.
+    unchargedClaim: v.optional(
+      v.object({
+        claimedAt: v.number(),
+        attemptCount: v.number(),
+        restoreScheduled: v.optional(v.boolean()),
+      }),
+    ),
     /** When set, the pause stays resumable and is retried at this time. */
     retryAt: v.optional(v.number()),
     failedAt: v.optional(v.number()),
@@ -482,8 +490,25 @@ export const markResumeFailed = mutation({
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
     const failedAt = args.failedAt ?? Date.now();
+    if (args.unchargedClaim) {
+      const row = await ctx.db.get(args.pauseId);
+      if (
+        row?.status !== "resuming" ||
+        row.resume_claimed_at !== args.unchargedClaim.claimedAt ||
+        row.resume_attempt_count !== args.unchargedClaim.attemptCount
+      ) {
+        return null;
+      }
+    }
     await ctx.db.patch(args.pauseId, {
-      status: args.retryAt === undefined ? "resume_failed" : "paused",
+      ...(args.unchargedClaim && {
+        resume_attempt_count: Math.max(0, args.unchargedClaim.attemptCount - 1),
+      }),
+      status: args.unchargedClaim?.restoreScheduled
+        ? "scheduled"
+        : args.retryAt === undefined
+          ? "resume_failed"
+          : "paused",
       ...(args.retryAt !== undefined && { resume_at: args.retryAt }),
       last_resume_error: normalizeResumeError(args.error),
       resume_claimed_at: undefined,

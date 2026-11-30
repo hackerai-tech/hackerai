@@ -345,12 +345,28 @@ const AccountTab = () => {
     }
   };
 
+  // Returning from Stripe with the browser's back button can restore this page
+  // from the back/forward cache with the button still pending.
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) setIsResumingPlan(false);
+    };
+    window.addEventListener("pageshow", handlePageShow);
+    return () => window.removeEventListener("pageshow", handlePageShow);
+  }, []);
+
   const handleResumePlan = async () => {
     if (isResumingPlan) return;
 
     setIsResumingPlan(true);
     try {
       const result = await resumeSubscription();
+      if (!result.resumed) {
+        // Stripe's hosted invoice shows the price and handles bank approval
+        // or a different card. Access returns only once that invoice is paid.
+        window.location.href = result.paymentUrl;
+        return;
+      }
       toast.success(
         result.alreadyActive
           ? "Your plan is already active. Refreshing your account..."
@@ -577,7 +593,7 @@ const AccountTab = () => {
         {pausedPlan && (
           <div
             role="status"
-            className="mt-3 flex flex-col gap-3 rounded-md border border-border bg-muted/40 px-3 py-3 text-sm sm:flex-row sm:items-center sm:justify-between"
+            className="mt-3 flex flex-col gap-3 rounded-md border border-border bg-muted/40 px-3 py-3 text-sm md:flex-row md:items-center md:justify-between"
           >
             <div className="flex min-w-0 items-start gap-3">
               <PauseCircle
@@ -589,7 +605,7 @@ const AccountTab = () => {
                   {`Your ${getPlanDisplayName(pausedPlan.subscriptionTier)} plan is paused.`}
                 </span>{" "}
                 {pausedPlan.status === "resume_failed"
-                  ? "We couldn't resume it automatically with your saved card. Update your payment method, then resume."
+                  ? "We couldn't restart it with your saved card. Resume to approve the payment or use a different card."
                   : pausedPlanResumeDate
                     ? `It resumes automatically on ${pausedPlanResumeDate}. Resume sooner anytime.`
                     : "It resumes automatically on the scheduled date. Resume sooner anytime."}
@@ -599,7 +615,7 @@ const AccountTab = () => {
               type="button"
               variant="outline"
               size="sm"
-              className="shrink-0"
+              className="ml-7 shrink-0 self-start md:ml-0 md:self-auto"
               disabled={isResumingPlan}
               onClick={() => void handleResumePlan()}
             >
@@ -609,7 +625,7 @@ const AccountTab = () => {
                     aria-hidden="true"
                     className="h-4 w-4 animate-spin"
                   />
-                  Resuming...
+                  Opening…
                 </>
               ) : (
                 <>
