@@ -179,7 +179,7 @@ const UNKNOWN_CLASSES = [
 export type DesktopInvocationUnknownClass = (typeof UNKNOWN_CLASSES)[number];
 
 /** stream_lifecycle.rs `STOP_UNCONFIRMED`, the public product message. */
-const STOP_UNCONFIRMED_MESSAGE =
+export const STOP_UNCONFIRMED_MESSAGE =
   "Desktop could not confirm an earlier command stopped. New commands are blocked for this session. Close and reopen Desktop before running more commands.";
 
 // stream_lifecycle.rs admission denials, first in the source after

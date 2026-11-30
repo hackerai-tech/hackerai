@@ -61,6 +61,7 @@ import {
 } from "@/packages/local/src/centrifugo-transport";
 import {
   getSandboxUploadFailureMetadata,
+  getSandboxUploadUserMessage,
   uploadSandboxFiles,
 } from "@/lib/utils/sandbox-file-utils";
 import { getLocalCopyFailureContext } from "../local-copy-failure-context";
@@ -7948,6 +7949,122 @@ describe("CentrifugoSandbox", () => {
         error.mockRestore();
       }
     });
+
+    // stream_lifecycle.rs STOP_UNCONFIRMED, as the Desktop bridge relays it.
+    const STOP =
+      "Desktop could not confirm an earlier command stopped. New commands are blocked for this session. Close and reopen Desktop before running more commands.";
+    const STOP_GUIDANCE =
+      "Desktop could not confirm an earlier command stopped. Quit and reopen HackerAI Desktop, then try the attachment again.";
+    const GENERIC =
+      "Failed to upload 1 attachment to the computer. Please try again.";
+    const isDownload = (c: string) => c.includes("curl -fsSL");
+    const isCopy = (c: string) => c.includes("cp -f");
+    const urlFile = { kind: "url" as const, url: URL, localPath: DEST };
+    const copyFile = {
+      kind: "localPath" as const,
+      path: "/Users/PRIVATE/report.pdf",
+      localPath: DEST,
+    };
+    it.each([
+      [
+        "Desktop download",
+        true,
+        "darwin",
+        urlFile,
+        isDownload,
+        [errorFrame(STOP)],
+        STOP_GUIDANCE,
+      ],
+      [
+        "Desktop local copy",
+        true,
+        "darwin",
+        copyFile,
+        isCopy,
+        [errorFrame(STOP)],
+        STOP_GUIDANCE,
+      ],
+      [
+        "Desktop shell probe",
+        true,
+        "win32",
+        copyFile,
+        (c: string) => c === SHELL_PROBE,
+        [errorFrame(STOP)],
+        STOP_GUIDANCE,
+      ],
+      // A non-Desktop or unknown runner's identical message is not native.
+      [
+        "runner download",
+        false,
+        "darwin",
+        urlFile,
+        isDownload,
+        [errorFrame(STOP)],
+        GENERIC,
+      ],
+      [
+        "unknown-host copy",
+        undefined,
+        "darwin",
+        copyFile,
+        isCopy,
+        [errorFrame(STOP)],
+        GENERIC,
+      ],
+      // Copied prose: in command output, or not the exact native message.
+      [
+        "Desktop stderr",
+        true,
+        "darwin",
+        urlFile,
+        isDownload,
+        [
+          { type: "stderr", data: STOP },
+          { type: "exit", exitCode: 1 },
+        ],
+        GENERIC,
+      ],
+      [
+        "Desktop wrapped message",
+        true,
+        "darwin",
+        copyFile,
+        isCopy,
+        [errorFrame(`${STOP} PRIVATE`)],
+        GENERIC,
+      ],
+      [
+        "Desktop unrelated error",
+        true,
+        "darwin",
+        urlFile,
+        isDownload,
+        [errorFrame("spawn /bin/bash ENOENT")],
+        GENERIC,
+      ],
+    ] as const)(
+      "guides only a %s's own exact stop-unconfirmed error frame",
+      async (_name, isDesktop, platform, file, relayed, frames, expected) => {
+        const { sandbox } = sandboxFor(isDesktop, platform, relayed);
+        const pending = uploadSandboxFiles([file], async () => sandbox);
+        for (let i = 0; i < 20 && mockSubscriptions.length === 0; i++)
+          await jest.advanceTimersByTimeAsync(0);
+        const [first, ...rest] = frames;
+        await sendTerminal(first);
+        for (const frame of rest)
+          mockSubscriptions.at(-1)!.emit("publication", {
+            data: { commandId: FIXED_UUID, ...frame },
+          });
+        const result = await pending;
+        expect(result.failedCount).toBe(1);
+        expect(getSandboxUploadUserMessage(result)).toBe(expected);
+        expect(
+          getSandboxUploadFailureMetadata(result)?.upload_failure_reason ===
+            "desktop_stop_unconfirmed",
+        ).toBe(expected === STOP_GUIDANCE);
+      },
+    );
   });
 
   describe("command receiver rejection diagnostics", () => {
