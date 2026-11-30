@@ -401,11 +401,107 @@ describe("POST /api/fraud/webhook", () => {
     expect(mockUpdateCustomer).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps a failed customer lookup retryable before cleanup", async () => {
+  it.each(["fraudulent", "duplicate"])(
+    "acknowledges a %s dispute only after durable review for its deleted customer",
+    async (reason) => {
+      mockConstructEvent.mockImplementation(() => ({
+        id: "evt_dispute",
+        type: "charge.dispute.created",
+        data: {
+          object: {
+            id: "dp_fraudulent",
+            reason,
+            amount: 4200,
+            charge: "ch_disputed",
+            created: 1_788_000_000,
+          },
+        },
+      }));
+      mockResolveUserIdsFromCustomer.mockResolvedValue({
+        userIds: [],
+        orgId: null,
+        reason: "customer_deleted",
+      } as never);
+      let reviewRecorded = false;
+      mockConvexMutation.mockImplementation(async (operation: unknown) => {
+        if (operation === "extraUsage.claimWebhookProcessing") {
+          return reviewRecorded
+            ? { state: "review_required", acknowledgeReview: true }
+            : { state: "acquired" };
+        }
+        if (operation === "extraUsage.markFraudWebhookReviewRequired") {
+          reviewRecorded = true;
+          return null;
+        }
+        throw new Error("Unexpected fraud mutation");
+      });
+
+      const { POST } = await import("../route");
+      const response = await POST(makeRequest());
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        received: true,
+        reviewRequired: true,
+      });
+      expect(mockConvexMutation).toHaveBeenCalledWith(
+        "extraUsage.markFraudWebhookReviewRequired",
+        expect.objectContaining({
+          eventId: "evt_dispute",
+          claimToken: expect.any(String),
+          customerId: "cus_deleted",
+          reason: "deleted_customer_dispute",
+        }),
+      );
+      expect((await POST(makeRequest())).status).toBe(200);
+      expect(mockRetrieveCharge).toHaveBeenCalledTimes(1);
+      expect(mockResolveUserIdsFromCustomer).toHaveBeenCalledTimes(1);
+      expect(
+        mockConvexMutation.mock.calls.map(([operation]) => operation),
+      ).toEqual([
+        "extraUsage.claimWebhookProcessing",
+        "extraUsage.markFraudWebhookReviewRequired",
+        "extraUsage.claimWebhookProcessing",
+      ]);
+      expect(mockListCheckoutSessions).not.toHaveBeenCalled();
+      expect(mockListSubscriptions).not.toHaveBeenCalled();
+      expect(mockListPaymentMethods).not.toHaveBeenCalled();
+      expect(mockUpdateCustomer).not.toHaveBeenCalled();
+      expect(mockUpdateCharge).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a deleted-customer dispute retryable when recording review fails", async () => {
     mockResolveUserIdsFromCustomer.mockResolvedValue({
       userIds: [],
       orgId: null,
-      reason: "lookup_failed",
+      reason: "customer_deleted",
+    } as never);
+    mockConvexMutation.mockImplementation(async (operation: unknown) => {
+      if (operation === "extraUsage.claimWebhookProcessing")
+        return { state: "acquired" };
+      if (operation === "extraUsage.markFraudWebhookReviewRequired")
+        throw new Error("storage failure");
+      throw new Error("Unexpected fraud mutation");
+    });
+
+    const { POST } = await import("../route");
+    const response = await POST(makeRequest());
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: "Review record failed" });
+    expect(mockListSubscriptions).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "lookup_failed",
+    "legacy_user_metadata",
+    "missing_workos_organization_metadata",
+    "no_active_memberships",
+  ])("keeps a %s user lookup retryable before cleanup", async (reason) => {
+    mockResolveUserIdsFromCustomer.mockResolvedValue({
+      userIds: [],
+      orgId: null,
+      reason,
     } as never);
 
     const { POST } = await import("../route");

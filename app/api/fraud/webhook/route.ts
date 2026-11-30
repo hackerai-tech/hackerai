@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { stripe } from "@/app/api/stripe";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { api } from "@/convex/_generated/api";
+import type { FunctionReturnType } from "convex/server";
 import Stripe from "stripe";
 import { resolveUserIdsFromCustomer as resolveStripeCustomerUsers } from "@/lib/billing/resolve-customer-users";
 import {
@@ -9,6 +10,7 @@ import {
   logStripeWebhookSignatureVerificationFailed,
 } from "@/lib/billing/stripe-webhook-logging";
 import { refundChargeForEFW } from "@/lib/billing/fraud-refund";
+import { DELETED_CUSTOMER_DISPUTE_REVIEW } from "@/lib/billing/fraud-webhook-review";
 import {
   isTerminalPaymentMethodDetachError,
   isTerminalStripeResourceError,
@@ -256,15 +258,21 @@ async function suspendCustomerUsers({
   sourceReason?: string;
   chargeId?: string | null;
   sourceCreatedUnix: number;
-}): Promise<"cleanup" | "resolved" | "mixed"> {
+}): Promise<
+  "cleanup" | "resolved" | "mixed" | typeof DELETED_CUSTOMER_DISPUTE_REVIEW
+> {
   const { userIds, orgId, reason } =
     await resolveUserIdsFromCustomer(customerId);
   if (reason === "lookup_failed") {
     throw new Error("Cannot verify fraud suspension users");
   }
-  // A missing mapping can be repaired between deliveries. Keep the claim
-  // retryable rather than acknowledging a fraud event without an app hold.
   if (userIds.length === 0) {
+    // Stripe deletion is permanent. Route these disputes to durable review,
+    // since another delivery cannot restore the Stripe customer mapping.
+    if (reason === "customer_deleted" && category !== "early_fraud_warning") {
+      return DELETED_CUSTOMER_DISPUTE_REVIEW;
+    }
+    // Other missing mappings can be repaired between deliveries.
     throw new Error("Cannot identify fraud suspension users");
   }
   let resolvedCount = 0;
@@ -328,6 +336,9 @@ async function blockFraudulentUser(
     chargeId,
     sourceCreatedUnix,
   });
+  if (disposition === DELETED_CUSTOMER_DISPUTE_REVIEW) {
+    return { customerId, reason: disposition };
+  }
   if (disposition === "mixed") {
     return { customerId, reason: "mixed_support_resolution" };
   }
@@ -480,6 +491,9 @@ async function handleDisputeCreated(
       chargeId,
       sourceCreatedUnix: dispute.created,
     });
+    if (disposition === DELETED_CUSTOMER_DISPUTE_REVIEW) {
+      return { customerId, reason: disposition };
+    }
     if (disposition === "mixed") {
       return { customerId, reason: "mixed_support_resolution" };
     }
@@ -591,14 +605,9 @@ export async function POST(req: NextRequest) {
   // a `pending` row in a single transaction; only one caller wins.
   // Stale `pending` claims (>10 min) are reclaimable so a crashed first
   // attempt doesn't permanently block Stripe's retries.
-  let claimState:
-    | "acquired"
-    | "already_processed"
-    | "handler_completed"
-    | "claim_held"
-    | "review_required";
+  let claim: FunctionReturnType<typeof api.extraUsage.claimWebhookProcessing>;
   try {
-    const result = await getConvexClient().mutation(
+    claim = await getConvexClient().mutation(
       api.extraUsage.claimWebhookProcessing,
       {
         serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
@@ -607,7 +616,6 @@ export async function POST(req: NextRequest) {
         claimToken,
       },
     );
-    claimState = result.state;
   } catch (error) {
     console.error("[Fraud Webhook] Claim failed:", error);
     return NextResponse.json(
@@ -616,10 +624,17 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const { state: claimState } = claim;
   if (claimState === "already_processed") {
     return NextResponse.json({ received: true });
   }
   if (claimState === "review_required") {
+    if (
+      event.type === "charge.dispute.created" &&
+      claim.acknowledgeReview === true
+    ) {
+      return NextResponse.json({ received: true, reviewRequired: true });
+    }
     console.error(
       `[Fraud Webhook] Manual review required for event ${event.id}`,
     );
@@ -690,6 +705,15 @@ export async function POST(req: NextRequest) {
           { error: "Review record failed" },
           { status: 500 },
         );
+      }
+      if (
+        event.type === "charge.dispute.created" &&
+        outcome.reason === DELETED_CUSTOMER_DISPUTE_REVIEW
+      ) {
+        console.warn(
+          `[Fraud Webhook] Deleted-customer dispute queued for review: ${event.id}`,
+        );
+        return NextResponse.json({ received: true, reviewRequired: true });
       }
       console.error(
         `[Fraud Webhook] Manual review required for event ${event.id} (${outcome.reason})`,
