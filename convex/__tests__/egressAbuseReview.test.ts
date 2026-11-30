@@ -586,6 +586,32 @@ describe("readRunHistoryEvidence", () => {
     expect(result.commands).toEqual(bounded.commands);
   });
 
+  it("reads every row that shares a creation time with a page boundary", async () => {
+    const ctx = reviewDatabase();
+    for (let index = 0; index < 125; index++)
+      await ctx.db.insert("messages", {
+        id: `tied-${index}`,
+        chat_id: CHAT,
+        user_id: USER,
+        role: "user",
+        _creationTime: 5,
+        parts: [{ type: "text", text: `tied ${index}` }],
+      });
+    await seedChat(ctx);
+    const result = await invoke(
+      "readRunHistoryEvidence",
+      withQueries(ctx),
+      runArgs,
+    );
+    expect(result.coverage).toMatchObject({
+      historyTruncated: false,
+      rawReads: 129,
+    });
+    expect(new Set(result.userMessages.map((m: any) => m.messageId)).size).toBe(
+      126,
+    );
+  });
+
   it("still reports truncation for a chat longer than its page limit", async () => {
     const ctx = reviewDatabase();
     await oldMessages(ctx, 1_250);

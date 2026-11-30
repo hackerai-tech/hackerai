@@ -820,10 +820,13 @@ async function reviewBurst(
       reason: EnforcementReason;
       refusal?: BlockRefusal;
     },
+    /** Another reviewed run had a gap; the receipt covers the whole review. */
+    reviewGap = false,
   ) => {
     const { coverage: run, accountActivity: activity } = details;
     const coverage: ReviewCoverageState = run
-      ? !details.promptIncomplete &&
+      ? !reviewGap &&
+        !details.promptIncomplete &&
         !run.historyTruncated &&
         !run.userMessagesOmitted &&
         !run.commandsOmitted &&
@@ -858,13 +861,14 @@ async function reviewBurst(
       reason: EnforcementReason;
       refusal?: BlockRefusal;
     } = { decision: "keep_active", reason: keepActiveReason(decision) },
+    reviewGap = false,
   ): Promise<EgressAbuseReviewResult> => {
     const result = await client.mutation(api.egressAbuseReview.recordCase, {
       serviceKey,
       reference,
       digest,
       ciphertext: encryptRecord(decision, details),
-      receipt: buildReceipt(decision, details, enforcement),
+      receipt: buildReceipt(decision, details, enforcement, reviewGap),
     });
     if (result.outcome === "existing")
       return { status: "preserved", case: "existing" };
@@ -1332,8 +1336,12 @@ async function reviewBurst(
     const flag = flagged.find(({ linked }) => linked) ?? flagged[0];
     if (!flag) return manual("observation_incomplete", decided[gapped].base);
     const { commands, messages } = flag.decision;
+    const decision = {
+      outcome: "manual_review",
+      reason: "concerning_uncorroborated",
+    } as const;
     return persist(
-      { outcome: "manual_review", reason: "concerning_uncorroborated" },
+      decision,
       {
         ...flag.base,
         model,
@@ -1347,6 +1355,8 @@ async function reviewBurst(
           messages: messages.map((i) => flag.prepared.messageLocators[i]),
         },
       },
+      { decision: "keep_active", reason: keepActiveReason(decision) },
+      true,
     );
   }
   const deciding =

@@ -171,39 +171,59 @@ function scanRow(
 }
 
 /**
- * Newest-first bounded scan of one chat's rows created before `before`, or of
- * its newest rows. `oldest` resumes the scan when it is truncated.
+ * Where a truncated scan stopped: the oldest creation time it read and every
+ * row it read at that time, since rows can share a creation time.
+ */
+type ScanPosition = { creationTime: number; read: string[] };
+
+/**
+ * Newest-first bounded scan of one chat's rows not yet read before `after`,
+ * or of its newest rows. `position` resumes the scan when it is truncated.
  */
 async function scanHistory(
   ctx: QueryCtx,
   args: RunIdentity,
   {
     requireAttestation,
-    before,
-  }: { requireAttestation: boolean; before?: number },
+    after,
+  }: { requireAttestation: boolean; after?: ScanPosition },
 ) {
   const rows: ScannedRow[] = [];
+  const read = new Set(after?.read);
   let bytes = 0;
   let truncated = false;
-  let oldest: number | undefined;
+  let position: ScanPosition | undefined;
   for await (const row of ctx.db
     .query("messages")
     .withIndex("by_chat_id", (q) => {
       const chat = q.eq("chat_id", args.chatId);
-      return before === undefined ? chat : chat.lt("_creationTime", before);
+      return after === undefined
+        ? chat
+        : chat.lte("_creationTime", after.creationTime);
     })
     .order("desc")) {
+    if (after && row._creationTime === after.creationTime && read.has(row._id))
+      continue;
     if (rows.length >= MAX_SCAN || bytes >= MAX_SCAN_BYTES) {
       truncated = true;
       break;
     }
     bytes += getDocumentSize(row);
-    oldest = row._creationTime;
+    position =
+      position?.creationTime === row._creationTime
+        ? { creationTime: row._creationTime, read: [...position.read, row._id] }
+        : {
+            creationTime: row._creationTime,
+            read:
+              after?.creationTime === row._creationTime
+                ? [...after.read, row._id]
+                : [row._id],
+          };
     if (row.user_id === args.userId)
       rows.push(scanRow(row, args.runId, requireAttestation));
   }
   rows.reverse();
-  return { rows, truncated, oldest };
+  return { rows, truncated, position };
 }
 
 /**
@@ -648,26 +668,31 @@ const runIdentityArgs = {
 };
 
 /** One page of an owned chat's history for `readRunHistoryEvidence`. */
+const scanPositionValidator = v.object({
+  creationTime: v.number(),
+  read: v.array(v.string()),
+});
+
 export const scanHistoryPage = internalQuery({
-  args: { ...runIdentityArgs, before: v.optional(v.number()) },
+  args: { ...runIdentityArgs, after: v.optional(scanPositionValidator) },
   returns: v.union(
     v.null(),
     v.object({
       rows: v.array(scannedRowValidator),
       truncated: v.boolean(),
-      oldest: v.optional(v.number()),
+      position: v.optional(scanPositionValidator),
     }),
   ),
   handler: async (ctx, args) => {
     if (!(await ownedChat(ctx, args.userId, args.chatId))) return null;
     const page = await scanHistory(ctx, args, {
       requireAttestation: true,
-      before: args.before,
+      after: args.after,
     });
     return {
       rows: page.rows,
       truncated: page.truncated,
-      ...(page.oldest === undefined ? {} : { oldest: page.oldest }),
+      ...(page.position === undefined ? {} : { position: page.position }),
     };
   },
 });
@@ -713,7 +738,7 @@ export const readRunHistoryEvidence = action({
     // Pages run newest first; each holds its rows oldest first.
     const pages: ScannedRow[][] = [];
     let truncated = true;
-    let before: number | undefined;
+    let after: ScanPosition | undefined;
     let chars = 0;
     for (
       let page = 0;
@@ -723,12 +748,12 @@ export const readRunHistoryEvidence = action({
       const read: {
         rows: ScannedRow[];
         truncated: boolean;
-        oldest?: number;
+        position?: ScanPosition;
       } | null = await ctx.runQuery(
         internal.egressAbuseReview.scanHistoryPage,
         {
           ...identity,
-          ...(before === undefined ? {} : { before }),
+          ...(after === undefined ? {} : { after }),
         },
       );
       if (!read) return unavailable("run_mismatch");
@@ -738,7 +763,7 @@ export const readRunHistoryEvidence = action({
           (row.user?.text.length ?? 0) +
           (row.run?.commands.reduce((sum, c) => sum + c.text.length, 0) ?? 0);
       truncated = read.truncated;
-      before = read.oldest;
+      after = read.position;
     }
     const state: { markerActive: boolean; subagentOverlap: boolean } | null =
       await ctx.runQuery(internal.egressAbuseReview.readRunState, {

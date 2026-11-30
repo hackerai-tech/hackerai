@@ -1078,6 +1078,25 @@ describe("several root runs executing during the burst", () => {
     });
   });
 
+  it("records the review incomplete when a complete run is flagged beside a gap", async () => {
+    await seedRun(RUN, CHAT, { command: SCAN });
+    await seedRun(OTHER_RUN, OTHER_CHAT, { command: BUILD });
+    convex.tables.messages.find(
+      ({ id }: any) => id === `${OTHER_CHAT}-assistant`,
+    ).terminal_evidence_state = "incomplete";
+    await link();
+    bothRuns();
+    classifyByCommand({ masscan: concerning, [BUILD]: legitimate });
+    await expect(run()).resolves.toMatchObject({
+      outcome: "manual_review",
+      reason: "concerning_uncorroborated",
+    });
+    expect(caseRecord().run).toMatchObject({ runId: RUN });
+    expect(convex.tables.egress_review_receipts).toEqual([
+      expect.objectContaining({ coverage: "incomplete" }),
+    ]);
+  });
+
   it("does not flag a concern whose cited command names no public target", async () => {
     await seedRun(RUN, CHAT, { command: BUILD });
     await seedRun(OTHER_RUN, OTHER_CHAT, { command: "nmap 127.0.0.1" });
