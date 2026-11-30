@@ -524,10 +524,11 @@ const unterminatedPrivateKeyPattern =
   /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----[\s\S]*/gi;
 /**
  * `secretAssignmentPattern` for redaction: the value runs to whitespace or
- * its closing quote, so a comma or semicolon inside it is not left behind.
+ * its closing quote, skipping escaped characters, so a comma, semicolon or
+ * escaped quote inside it is not left behind.
  */
 const secretAssignmentRedactionPattern =
-  /\b((?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|secret|password|authorization|private[_-]?key))\b\s*[:=]\s*(?:"[^"]*"?|'[^']*'?|\S+)/gi;
+  /\b((?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|secret|password|authorization|private[_-]?key))\b\s*[:=]\s*(?:"(?:\\[\s\S]|[^"\\])*"?|'(?:\\[\s\S]|[^'\\])*'?|\S+)/gi;
 const standaloneSecretPatterns = [
   /\bsk-(?:proj-|svcacct-)?[a-zA-Z0-9_-]{20,}\b/gi,
   /\b(?:gh[pousr]_[a-zA-Z0-9]{20,255}|github_pat_[a-zA-Z0-9_]{20,255})\b/gi,
