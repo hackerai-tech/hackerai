@@ -278,8 +278,8 @@ describe("matchRun", () => {
         triggerRun: { startedAt: started, completedAt: started + MINUTE_MS },
       }),
     ).resolves.toEqual({ status: "disjoint" });
-    // Conflicting persisted and authoritative Trigger timing cannot prove
-    // that the run was outside an earlier burst.
+    // Stored timing cannot set aside a run authoritative Trigger timing
+    // shows executing during an earlier burst.
     const earlier = {
       burstStart: BURST.burstStart - 60 * MINUTE_MS,
       burstEnd: BURST.burstEnd - 60 * MINUTE_MS,
@@ -290,10 +290,21 @@ describe("matchRun", () => {
         ...earlier,
         triggerRun: { startedAt: earlier.burstStart, completedAt: null },
       }),
+    ).resolves.toEqual({ status: "overlaps" });
+    // Stored timing inside the burst and Trigger timing outside it stay
+    // unplaced.
+    await expect(
+      invoke("matchRun", ctx, {
+        ...parent,
+        triggerRun: {
+          startedAt: BURST.burstEnd + 30 * MINUTE_MS,
+          completedAt: BURST.burstEnd + 40 * MINUTE_MS,
+        },
+      }),
     ).resolves.toEqual({ status: "unknown" });
   });
 
-  it("does not exclude a run when persisted timing conflicts with Trigger lifecycle timing", async () => {
+  it("reads a run Trigger shows executing whatever its stored timing says, unlike enforcement", async () => {
     const ctx = reviewDatabase();
     await seedChat(ctx);
     const row = ctx.tables.messages.find(({ id }: any) => id === "m-assistant");
@@ -310,7 +321,19 @@ describe("matchRun", () => {
         runKind: "parent",
         triggerRun,
       }),
-    ).resolves.toEqual({ status: "unknown" });
+    ).resolves.toEqual({ status: "overlaps" });
+    await expect(
+      invoke("readRunEvidence", ctx, { ...runArgs, triggerRun }),
+    ).resolves.toMatchObject({ status: "ok" });
+    // Enforcement places the run from stored timing alone.
+    await expect(
+      functions.collectRunEvidence(ctx, {
+        userId: USER,
+        chatId: CHAT,
+        runId: RUN,
+        ...BURST,
+      }),
+    ).resolves.toEqual({ status: "unavailable", reason: "run_mismatch" });
 
     row.generation_started_at = triggerRun.startedAt;
     row.generation_time_ms = triggerRun.completedAt - triggerRun.startedAt;

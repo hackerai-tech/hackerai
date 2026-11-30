@@ -460,11 +460,13 @@ provide a verified peak.
   listed is set aside only after one exact-ID lookup of its own row shows the
   run never executed, began after the burst, or completed before it. A missing,
   duplicate or mismatched row, or a failed lookup, is also
-  `linked_run_unlisted`. A listed run whose stored timing places it outside
-  the burst is not read further. Where a listed run's stored rows leave its
-  start or end unrecorded, Convex uses Trigger's execution window for that
-  run, widened to whole seconds; recorded row timing otherwise takes
-  precedence. A run Trigger shows still running counts as active even after
+  `linked_run_unlisted`. Where a listed run's stored rows leave its start or
+  end unrecorded, Convex uses Trigger's execution window for that run,
+  widened to whole seconds. Stored timing can come from a browser snapshot,
+  so it never sets aside a run Trigger shows executing during the burst: such
+  a run is read and classified. A conflict the other way leaves the run
+  unplaced (`run_overlap_unknown`). Enforcement still places the run from
+  stored timing alone. A run Trigger shows still running counts as active even after
   its chat's active-run marker clears.
   Every overlapping run is read and classified, so another chat that is
   active when evidence is read does not stop the review. An Agent run saves

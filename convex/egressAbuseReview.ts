@@ -284,12 +284,18 @@ function placeRun(
   const triggerStatus = trigger
     ? overlap(burst, trigger.startedAt, trigger.completedAt ?? "open")
     : undefined;
+  // Trigger's lifecycle is authoritative. When it shows the run executing
+  // during the burst, conflicting stored timing cannot set the run aside, so
+  // the run is read; otherwise a conflict leaves it unplaced. Enforcement
+  // re-reads without Trigger's timing and still requires stored timing.
   const status =
     triggerStatus !== undefined &&
     recordedStatus !== "unknown" &&
     triggerStatus !== "unknown" &&
     recordedStatus !== triggerStatus
-      ? ("unknown" as const)
+      ? triggerStatus === "overlaps"
+        ? ("overlaps" as const)
+        : ("unknown" as const)
       : recordedStatus;
   return {
     rows: history.rows,

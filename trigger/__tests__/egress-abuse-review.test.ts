@@ -978,7 +978,7 @@ describe("several root runs executing during the burst", () => {
     expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
   });
 
-  it("keeps review pending when listed and stored run timing conflict", async () => {
+  it("reads a run Trigger shows executing during the burst despite conflicting stored timing", async () => {
     await seedRun(RUN, CHAT, { command: BUILD });
     await seedRun(OTHER_RUN, OTHER_CHAT, { command: SCAN });
     convex.tables.messages.find(
@@ -994,16 +994,14 @@ describe("several root runs executing during the burst", () => {
       }),
     ]);
     classifyByCommand({ [BUILD]: legitimate, masscan: concerning });
+    // Stored timing cannot hide the run: it is read, and its concern keeps
+    // the burst from being cleared.
     await expect(run()).resolves.toMatchObject({
       outcome: "manual_review",
-      reason: "observation_incomplete",
-      diagnostic: expect.objectContaining({
-        detail: "run_overlap_unknown",
-        plausibleRuns: 2,
-        reviewedRuns: 1,
-      }),
+      reason: "multiple_runs",
     });
-    expect(prompts()).toHaveLength(0);
+    expect(prompts()).toHaveLength(2);
+    expect(prompts().some((p) => p.includes("masscan"))).toBe(true);
     expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
   });
 
