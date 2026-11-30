@@ -835,6 +835,10 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
     ],
     processed_webhooks: [{ _id: "webhook", event_id: "evt_1" }],
     processed_checkout_sessions: [{ _id: "checkout", session_key: "cs_1" }],
+    finding_report_schedules: [
+      { _id: "schedule-user", user_id: userId, runs: [] },
+      { _id: "schedule-other", user_id: otherUserId, runs: [] },
+    ],
     user_deletion_fences: [
       { _id: "fence-user", user_id: userId, started_at: 1 },
       { _id: "fence-other", user_id: otherUserId, started_at: 1 },
@@ -975,6 +979,9 @@ describe("userDeletion", () => {
       ).toBe(false);
     }
 
+    expect(
+      row(tables, "finding_report_schedules", "schedule-other"),
+    ).toBeTruthy();
     expect(row(tables, "chats", "chat-other")).toBeTruthy();
     expect(
       row(tables, "finding_variant_hunts", "variant-hunt-user"),

@@ -1,3 +1,4 @@
+import { reportRun, reportTiming } from "./findingReportValidators";
 import { userInputQuestionsValidator } from "./lib/userInputQuestions";
 import { queuedMessageSettingsValidator } from "./lib/queuedMessageSettings";
 import {
@@ -614,6 +615,23 @@ export default defineSchema({
       searchField: "content",
       filterFields: ["user_id"],
     }),
+
+  finding_report_schedules: defineTable({
+    user_id: v.string(),
+    organization_id: v.optional(v.string()),
+    name: v.string(),
+    timing: reportTiming,
+    state: v.union(
+      v.literal("active"),
+      v.literal("paused"),
+      v.literal("archived"),
+    ),
+    next_at: v.union(v.number(), v.null()),
+    revision: v.number(),
+    runs: v.array(reportRun),
+  })
+    .index("by_user_and_state", ["user_id", "state"])
+    .index("by_state_and_next_at", ["state", "next_at"]),
 
   findings: defineTable({
     project_id: v.optional(v.id("projects")),

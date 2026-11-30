@@ -1,0 +1,371 @@
+"use client";
+
+import Link from "next/link";
+import { CalendarClock, ChevronDown, MoreHorizontal, Plus } from "lucide-react";
+import { useState } from "react";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { getSourceMessageHref } from "@/lib/findings/source-message";
+import {
+  describeTiming,
+  formatNextRun,
+  type ScheduleDefinition,
+} from "@/lib/schedules/recurrence";
+import {
+  useFindingReports,
+  useFindingReportRun,
+  updateFindingReport,
+  type ReportSchedule,
+  type ReportRun,
+} from "@/app/hooks/useFindingReports";
+import { ScheduleEditor } from "./ScheduleEditor";
+
+function ReportContents({ id, run }: { id: string; run: ReportRun }) {
+  const { data, error, mutate } = useFindingReportRun(id, run.at);
+  if (error)
+    return (
+      <Button variant="ghost" onClick={() => void mutate()}>
+        Retry loading report
+      </Button>
+    );
+  if (!data)
+    return (
+      <p className="py-2 text-sm text-muted-foreground">Loading report…</p>
+    );
+  if (!data.entries.length)
+    return (
+      <p className="py-2 text-sm text-muted-foreground">
+        {run.newCount + run.repeatCount > 0
+          ? "These findings are no longer available."
+          : "No saved findings in this report."}
+      </p>
+    );
+
+  return (
+    <div className="space-y-3 py-3">
+      {[false, true].map((repeated) => {
+        const entries = data.entries.filter(
+          (entry) => entry.repeated === repeated,
+        );
+        if (entries.length === 0) return null;
+        return (
+          <section key={String(repeated)} className="space-y-1">
+            <h4 className="text-xs font-medium text-muted-foreground">
+              {repeated ? "Also in previous report" : "New to this report"}
+            </h4>
+            <ul className="divide-y divide-border">
+              {entries.map((entry) => (
+                <li
+                  key={entry.findingId}
+                  className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 py-2 text-sm"
+                >
+                  <Link
+                    href={`/findings?finding=${encodeURIComponent(entry.findingId)}`}
+                    className="min-w-0 break-words hover:underline"
+                  >
+                    {entry.title}
+                  </Link>
+                  <Link
+                    href={getSourceMessageHref(entry.chatId, entry.messageId)}
+                    className="shrink-0 text-xs text-muted-foreground hover:underline"
+                    aria-label={`Source message for ${entry.title}`}
+                  >
+                    Source message
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </section>
+        );
+      })}
+      {run.clipped && (
+        <Link
+          href="/findings"
+          className="text-xs text-muted-foreground underline"
+        >
+          View all Findings
+        </Link>
+      )}
+    </div>
+  );
+}
+
+function ScheduleRow({
+  schedule,
+  enabled,
+  pending,
+  onEdit,
+  onAction,
+  onDelete,
+  openRun,
+  onToggleRun,
+}: {
+  schedule: ReportSchedule;
+  enabled: boolean;
+  pending: boolean;
+  onEdit: () => void;
+  onAction: (action: "run" | "pause" | "resume" | "archive") => void;
+  onDelete: () => void;
+  openRun?: number;
+  onToggleRun: (at: number) => void;
+}) {
+  const archived = schedule.state === "archived";
+  const active = schedule.state === "active";
+  const timezone =
+    schedule.timing.type === "weekly" ? schedule.timing.timezone : undefined;
+
+  return (
+    <article className="rounded-xl border border-border px-4 py-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 space-y-1">
+          <h2 className="break-words text-sm font-semibold">{schedule.name}</h2>
+          <p className="text-xs text-muted-foreground">
+            {archived
+              ? "Archived"
+              : active
+                ? describeTiming(schedule.timing)
+                : "Paused"}
+            {active && schedule.nextAt !== null && (
+              <>
+                {" "}
+                · Next {formatNextRun(schedule.nextAt, { timeZone: timezone })}
+              </>
+            )}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-1">
+          {!archived && enabled && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={pending}
+              onClick={() => onAction("run")}
+            >
+              Run now
+            </Button>
+          )}
+          {!archived && (enabled || active) && (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={pending}
+              onClick={() => onAction(active ? "pause" : "resume")}
+            >
+              {active ? "Pause" : "Resume"}
+            </Button>
+          )}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                disabled={pending}
+                aria-label={`Actions for ${schedule.name}`}
+              >
+                <MoreHorizontal />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              {!archived && enabled && (
+                <DropdownMenuItem onSelect={onEdit}>Edit</DropdownMenuItem>
+              )}
+              {archived ? (
+                <DropdownMenuItem variant="destructive" onSelect={onDelete}>
+                  Delete schedule and history
+                </DropdownMenuItem>
+              ) : (
+                <DropdownMenuItem onSelect={() => onAction("archive")}>
+                  Archive schedule
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      </div>
+      {schedule.runs.length > 0 && (
+        <div className="mt-3 divide-y divide-border border-t border-border">
+          {schedule.runs.map((run) => (
+            <div key={run.at}>
+              {run.status === "completed" ? (
+                <>
+                  <button
+                    className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 py-2 text-left text-xs"
+                    type="button"
+                    aria-expanded={openRun === run.at}
+                    onClick={() => onToggleRun(run.at)}
+                  >
+                    <ChevronDown
+                      className={`size-3.5 ${openRun === run.at ? "" : "-rotate-90"}`}
+                    />
+                    <span className="font-medium">
+                      {formatNextRun(run.at, { timeZone: timezone })}
+                    </span>
+                    <span className="text-muted-foreground">
+                      {run.newCount} new · {run.repeatCount} repeated
+                    </span>
+                  </button>
+                  {openRun === run.at && (
+                    <ReportContents id={schedule.id} run={run} />
+                  )}
+                </>
+              ) : (
+                <p className="py-2 text-xs text-muted-foreground">
+                  {formatNextRun(run.at, { timeZone: timezone })} ·{" "}
+                  {run.status === "failed" ? "Could not generate" : "Skipped"}
+                </p>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </article>
+  );
+}
+
+export function SchedulesPage() {
+  const { data, error, mutate } = useFindingReports();
+  const [editor, setEditor] = useState<ReportSchedule | "new">();
+  const [pending, setPending] = useState<string>();
+  const [openReport, setOpenReport] = useState<{ id: string; at: number }>();
+  const [confirmDelete, setConfirmDelete] = useState<ReportSchedule>();
+
+  async function action(
+    schedule: ReportSchedule,
+    kind: "run" | "pause" | "resume" | "archive" | "delete",
+  ) {
+    setPending(schedule.id);
+    try {
+      const result = await updateFindingReport(kind, schedule.id);
+      await mutate();
+      if (result.at) setOpenReport({ id: schedule.id, at: result.at });
+    } catch (issue) {
+      toast.error(
+        issue instanceof Error
+          ? issue.message
+          : "Could not update the schedule.",
+      );
+    } finally {
+      setPending(undefined);
+    }
+  }
+
+  async function save(definition: ScheduleDefinition) {
+    await updateFindingReport(
+      "save",
+      editor === "new" ? undefined : editor?.id,
+      definition,
+    );
+    await mutate();
+  }
+
+  return (
+    <main className="h-full overflow-y-auto">
+      <div className="mx-auto max-w-4xl space-y-5 px-4 py-6 sm:px-6">
+        <header className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-semibold">Schedules</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Reports from your saved{" "}
+              <Link href="/findings" className="underline underline-offset-2">
+                Findings
+              </Link>
+              .
+            </p>
+          </div>
+          {data?.enabled && (
+            <Button size="sm" onClick={() => setEditor("new")}>
+              <Plus /> New schedule
+            </Button>
+          )}
+        </header>
+        {error && (
+          <Button variant="outline" onClick={() => void mutate()}>
+            Retry loading schedules
+          </Button>
+        )}
+        {!data && !error && (
+          <p className="text-sm text-muted-foreground">Loading schedules…</p>
+        )}
+        {data?.schedules.length === 0 && (
+          <div className="flex min-h-40 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border p-5 text-center">
+            <CalendarClock className="size-5 text-muted-foreground" />
+            <p className="text-sm">
+              {data.enabled
+                ? "No schedules yet"
+                : "Schedules are unavailable for this account."}
+            </p>
+          </div>
+        )}
+        {data?.schedules.map((schedule) => (
+          <ScheduleRow
+            key={schedule.id}
+            schedule={schedule}
+            enabled={data.enabled}
+            pending={pending === schedule.id}
+            onEdit={() => setEditor(schedule)}
+            onAction={(kind) => void action(schedule, kind)}
+            onDelete={() => setConfirmDelete(schedule)}
+            openRun={openReport?.id === schedule.id ? openReport.at : undefined}
+            onToggleRun={(at) =>
+              setOpenReport((previous) =>
+                previous?.id === schedule.id && previous.at === at
+                  ? undefined
+                  : { id: schedule.id, at },
+              )
+            }
+          />
+        ))}
+      </div>
+      {editor && (
+        <ScheduleEditor
+          initial={editor === "new" ? undefined : editor}
+          onClose={() => setEditor(undefined)}
+          onSave={save}
+        />
+      )}
+      <AlertDialog
+        open={!!confirmDelete}
+        onOpenChange={(open) => {
+          if (!open) setConfirmDelete(undefined);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Delete this schedule and its report history?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              Saved Findings remain available.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (confirmDelete) void action(confirmDelete, "delete");
+              }}
+            >
+              Delete schedule
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </main>
+  );
+}

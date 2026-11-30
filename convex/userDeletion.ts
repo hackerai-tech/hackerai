@@ -20,6 +20,7 @@ export const USER_DELETION_TABLE_POLICY = {
     "files",
     "feedback",
     "findings",
+    "finding_report_schedules",
     "finding_sources",
     "finding_agent_retest_runs",
     "finding_variant_hunts",
@@ -470,6 +471,11 @@ async function cleanupUserDataForUser(
     "by_user_and_created",
     (q) => q.eq("user_id", userId),
   );
+  const findingReportSchedulesBatch = await collectByIndexBatch<
+    Doc<"finding_report_schedules">
+  >(ctx, budget, "finding_report_schedules", "by_user_and_state", (q) =>
+    q.eq("user_id", userId),
+  );
   const findingSourcesBatch = await collectByIndexBatch<Doc<"finding_sources">>(
     ctx,
     budget,
@@ -606,6 +612,7 @@ async function cleanupUserDataForUser(
     chatsBatch,
     filesBatch,
     findingsBatch,
+    findingReportSchedulesBatch,
     findingSourcesBatch,
     findingAgentRetestsBatch,
     findingVariantHuntsBatch,
@@ -730,6 +737,13 @@ async function cleanupUserDataForUser(
   await deleteDocs(ctx, stats, "projects", projects, mode);
   await deleteFiles(ctx, stats, files, mode);
   await deleteDocs(ctx, stats, "findings", findings, mode);
+  await deleteDocs(
+    ctx,
+    stats,
+    "finding_report_schedules",
+    findingReportSchedulesBatch.docs,
+    mode,
+  );
   await deleteDocs(ctx, stats, "finding_sources", findingSources, mode);
   await deleteDocs(
     ctx,

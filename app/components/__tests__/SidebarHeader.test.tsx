@@ -39,6 +39,10 @@ jest.mock("@/app/contexts/GlobalState", () => ({
     isCheckingProPlan: mockIsCheckingProPlan,
   }),
 }));
+let mockSchedulesVisible = false;
+jest.mock("@/app/hooks/useFindingReports", () => ({
+  useFindingReports: () => ({ data: { visible: mockSchedulesVisible } }),
+}));
 jest.mock("@/app/hooks/useChats", () => ({
   useChats: jest.fn(),
 }));
@@ -58,6 +62,29 @@ describe("SidebarHeaderContent", () => {
     jest.clearAllMocks();
     mockSubscription = "free";
     mockIsCheckingProPlan = false;
+    mockSchedulesVisible = false;
+    mockPathname = "/";
+  });
+
+  it("places the active Schedules link after Findings and keeps Search a button", () => {
+    mockPathname = "/schedules";
+    mockSchedulesVisible = true;
+    render(
+      <SidebarHeaderContent
+        handleCloseSidebar={jest.fn()}
+        isCollapsed={false}
+      />,
+    );
+
+    const findings = screen.getByRole("button", { name: "Open findings" });
+    const schedules = screen.getByRole("link", { name: "Schedules" });
+    expect(
+      findings.compareDocumentPosition(schedules) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(schedules).toHaveAttribute("href", "/schedules");
+    expect(schedules).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("button", { name: "Search" })).toBeVisible();
   });
 
   it("shows the sidebar button instead of the HackerAI icon when collapsed", () => {
