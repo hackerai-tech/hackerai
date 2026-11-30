@@ -178,6 +178,25 @@ describe("MarkdownTable", () => {
     expect(items[0].data["text/plain"].content).toBe("Notes\tline 1 line 2");
   });
 
+  it("keeps repeated spaces inside a cell when exporting", () => {
+    render(
+      <MarkdownTable>
+        <tbody>
+          <tr>
+            <td>
+              <code>{"printf 'a  b'"}</code>
+            </td>
+          </tr>
+        </tbody>
+      </MarkdownTable>,
+    );
+
+    fireEvent.click(screen.getByTitle("Download as CSV"));
+    expect(mockedDownloadFile).toHaveBeenCalledWith(
+      expect.objectContaining({ content: "\"printf 'a  b'\"" }),
+    );
+  });
+
   it("uses the same safe TSV for the plain-text clipboard fallback", async () => {
     clipboardWrite.mockRejectedValueOnce(new Error("rich copy unavailable"));
 
