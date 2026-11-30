@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { getUserInitials } from "./user-initials";
 import { redirectToPricing } from "../hooks/usePricingDialog";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useIsStandalone } from "@/hooks/use-is-standalone";
@@ -278,21 +279,6 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
     }
   };
 
-  const getUserInitials = () => {
-    const firstName = user.firstName?.charAt(0)?.toUpperCase() || "";
-    const lastName = user.lastName?.charAt(0)?.toUpperCase() || "";
-    if (firstName && lastName) {
-      return firstName + lastName;
-    }
-    if (firstName) {
-      return firstName;
-    }
-    if (lastName) {
-      return lastName;
-    }
-    return user.email?.charAt(0)?.toUpperCase() || "U";
-  };
-
   const getDisplayName = () => {
     if (user.firstName && user.lastName) {
       return `${user.firstName} ${user.lastName}`;
@@ -341,7 +327,7 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
                     alt={getDisplayName()}
                   />
                   <AvatarFallback className="text-xs">
-                    {getUserInitials()}
+                    {getUserInitials(user)}
                   </AvatarFallback>
                 </Avatar>
               </button>
@@ -363,7 +349,7 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
                   alt={getDisplayName()}
                 />
                 <AvatarFallback className="text-xs">
-                  {getUserInitials()}
+                  {getUserInitials(user)}
                 </AvatarFallback>
               </Avatar>
               <div className="flex-1 min-w-0">
