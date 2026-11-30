@@ -258,33 +258,41 @@ describe("resumePausedSubscription", () => {
     expect(mockCreateSubscription).not.toHaveBeenCalled();
   });
 
-  it("does no Stripe work when deletion wins before side-effect authorization", async () => {
-    mockConvexMutation.mockImplementation((async (name: string) => {
-      if (name === "subscriptionPauses.claimResume") {
-        return pauseRecord({
-          status: "resuming",
-          resumeAttemptCount: 1,
-          resumeClaimedAt: NOW,
-          resumeClaimVersion: 2,
-        });
-      }
-      if (name === "subscriptionPauses.authorizeResumeSideEffect") {
-        return false;
-      }
-      return null;
-    }) as never);
-    const { resumePausedSubscription } = await import("../pause-resume");
+  it.each(["manual", "cron"] as const)(
+    "stops a %s resume before contacting Stripe when deletion wins authorization",
+    async (trigger) => {
+      mockConvexMutation.mockImplementation((async (name: string) => {
+        if (name === "subscriptionPauses.claimResume") {
+          return pauseRecord({
+            status: "resuming",
+            resumeAttemptCount: 1,
+            resumeClaimedAt: NOW,
+            resumeClaimVersion: 2,
+          });
+        }
+        if (name === "subscriptionPauses.authorizeResumeSideEffect") {
+          return false;
+        }
+        return null;
+      }) as never);
+      const { resumePausedSubscription } = await import("../pause-resume");
 
-    await expect(
-      resumePausedSubscription(pauseRecord() as never, {
-        trigger: "cron",
-        now: NOW,
-      }),
-    ).resolves.toEqual({ outcome: "not_claimable" });
-    expect(mockListSubscriptions).not.toHaveBeenCalled();
-    expect(mockRetrievePaymentMethod).not.toHaveBeenCalled();
-    expect(mockCreateSubscription).not.toHaveBeenCalled();
-  });
+      await expect(
+        resumePausedSubscription(pauseRecord() as never, {
+          trigger,
+          now: NOW,
+        }),
+      ).resolves.toEqual({ outcome: "not_claimable" });
+      expect(mockConvexMutation).toHaveBeenCalledWith(
+        "subscriptionPauses.authorizeResumeSideEffect",
+        expect.objectContaining({ pauseId: "pause_1" }),
+      );
+      expect(mockListSubscriptions).not.toHaveBeenCalled();
+      expect(mockRetrieveInvoice).not.toHaveBeenCalled();
+      expect(mockRetrievePaymentMethod).not.toHaveBeenCalled();
+      expect(mockCreateSubscription).not.toHaveBeenCalled();
+    },
+  );
 
   it("marks the pause superseded when the customer already has a live subscription", async () => {
     mockListSubscriptions.mockResolvedValue({
