@@ -25,7 +25,14 @@ function recoveryCode(file: string) {
   let loopBody = "";
   let visionCall = "";
   let backgroundSave = "";
+  let visionRenewal = "";
   const visit = (node: ts.Node) => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      node.name.getText(source) === "withRenewedUserImageUrls"
+    ) {
+      visionRenewal = `const ${node.getText(source)};`;
+    }
     if (
       ts.isVariableDeclaration(node) &&
       [
@@ -62,7 +69,8 @@ function recoveryCode(file: string) {
     throw new Error(`Missing loop recovery assembly in ${file}`);
   }
   return ts.transpileModule(
-    `const ${declarations.get("loopRecoverySourceMessageId")};
+    `${visionRenewal}
+     const ${declarations.get("loopRecoverySourceMessageId")};
      const ${declarations.get("loopRecoveryMessages")};
      const ${declarations.get("imageRecovery")};
      let recoveredVisionMessages;
@@ -80,7 +88,9 @@ it.each([
   ["background", "../../../trigger/agent-long.ts", true],
 ] as const)(
   "%s preserves loop progress in %s when image recovery overlaps (vision=%s)",
-  async (_caller, file, vision) => {
+  async (caller, file, vision) => {
+    const originalImageUrl = "https://example.invalid/synthetic.png";
+    const renewedImageUrl = `${originalImageUrl}?renewed=1`;
     const completed = [
       {
         id: "primary",
@@ -116,7 +126,7 @@ it.each([
                 {
                   type: "file",
                   mediaType: "image/png",
-                  url: "https://example.invalid/synthetic.png",
+                  url: originalImageUrl,
                 },
               ]
             : []),
@@ -128,6 +138,16 @@ it.each([
       providerRejectedMultimodalToolResults: true,
     };
     const saveMessage = jest.fn();
+    const renewUserImageUiMessages = jest.fn(async (messages: UIMessage[]) =>
+      messages.map((message) => ({
+        ...message,
+        parts: message.parts.map((part) =>
+          part.type === "file" && part.url === originalImageUrl
+            ? { ...part, url: renewedImageUrl }
+            : part,
+        ),
+      })),
+    );
     const describeImageAttachmentsWithAuxiliaryVision = jest.fn(
       async ({ messages }: { messages: UIMessage[] }) =>
         messages.map((message) => ({
@@ -153,6 +173,7 @@ it.each([
       shouldRetryWithoutImageToolResults: false,
       omitImageViewToolResultsForProviderRetry,
       describeImageAttachmentsWithAuxiliaryVision,
+      renewUserImageUiMessages,
       generateId: () => "continuation",
       AGENT_LOOP_CONTINUATION_PROMPT,
       usageTracker: { prepareModelRetry: jest.fn() },
@@ -210,6 +231,15 @@ it.each([
     if (vision) {
       expect(describeImageAttachmentsWithAuxiliaryVision).toHaveBeenCalledTimes(
         1,
+      );
+      expect(
+        describeImageAttachmentsWithAuxiliaryVision.mock.calls[0][0].messages[0]
+          .parts,
+      ).toContainEqual(
+        expect.objectContaining({
+          type: "file",
+          url: caller === "background" ? renewedImageUrl : originalImageUrl,
+        }),
       );
       expect(state.finalMessages[0].parts).toContainEqual({
         type: "text",
