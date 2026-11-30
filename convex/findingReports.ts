@@ -335,7 +335,16 @@ export const generate = mutation({
       findings.slice(0, REPORT_FINDING_LIMIT).map(({ _id }) => _id),
       previous?.entries ?? [],
     );
-    const next = tick ? nextScheduledTime(row.timing, now) : row.next_at;
+    let next = row.next_at;
+    if (tick) {
+      // A timing whose next run cannot be found pauses; throwing here would
+      // roll back the tick and leave the schedule due forever.
+      try {
+        next = nextScheduledTime(row.timing, now);
+      } catch {
+        next = null;
+      }
+    }
     await ctx.db.patch(row._id, {
       ...(tick
         ? { next_at: next, state: next === null ? "paused" : "active" }
@@ -351,5 +360,37 @@ export const generate = mutation({
       ],
     });
     return at;
+  },
+});
+
+/** Delay before the dispatcher retries a tick whose generation threw. */
+export const DUE_RETRY_DELAY_MS = 15 * 60_000;
+
+/**
+ * Moves a failing tick out of the due window so one schedule that keeps
+ * throwing cannot hold a slot in every dispatcher batch.
+ */
+export const deferDue = mutation({
+  args: {
+    serviceKey: v.string(),
+    ...idField,
+    dueAt: v.number(),
+    revision: v.number(),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const row = await ctx.db.get(args.id);
+    if (
+      !row ||
+      row.state !== "active" ||
+      row.next_at !== args.dueAt ||
+      row.revision !== args.revision
+    )
+      return null;
+    await ctx.db.patch(row._id, {
+      next_at: Math.max(Date.now(), args.dueAt) + DUE_RETRY_DELAY_MS,
+    });
+    return null;
   },
 });

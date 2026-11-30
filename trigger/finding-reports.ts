@@ -31,12 +31,23 @@ export const dispatchFindingReports = schedules.task({
           } catch {
             access = "unavailable";
           }
-          await db.mutation(api.findingReports.generate, {
-            serviceKey,
-            id: row.id,
-            userId: row.userId,
-            tick: { dueAt: row.dueAt, revision: row.revision, access },
-          });
+          try {
+            await db.mutation(api.findingReports.generate, {
+              serviceKey,
+              id: row.id,
+              userId: row.userId,
+              tick: { dueAt: row.dueAt, revision: row.revision, access },
+            });
+          } catch (error) {
+            // Back off this schedule so it cannot occupy a due slot every minute.
+            await db.mutation(api.findingReports.deferDue, {
+              serviceKey,
+              id: row.id,
+              dueAt: row.dueAt,
+              revision: row.revision,
+            });
+            throw error;
+          }
         }),
       );
       failed += outcomes.filter(

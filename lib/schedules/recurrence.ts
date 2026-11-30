@@ -84,6 +84,12 @@ export function validateSchedule(input: unknown): ScheduleDefinition {
   return { name, timing: cleanTiming };
 }
 
+/**
+ * A once-weekly time that falls in a DST gap is next valid two weeks out, so
+ * the scan covers the current day plus three weeks.
+ */
+const RECURRENCE_SCAN_DAYS = 22;
+
 /** Clock schedules skip nonexistent DST times and run once at the first repeated time. */
 export function nextScheduledTime(
   timing: ScheduleTiming,
@@ -112,7 +118,7 @@ export function nextScheduledTime(
     Number(local.day),
   );
   const [hour, minute] = timing.time.split(":").map(Number);
-  for (let day = 0; day < 9; day++) {
+  for (let day = 0; day < RECURRENCE_SCAN_DAYS; day++) {
     const calendarDate = new Date(date + day * 86400000);
     if (!timing.weekdays.includes(calendarDate.getUTCDay())) continue;
     const wallTime = calendarDate.getTime() + hour * 3600000 + minute * 60000;

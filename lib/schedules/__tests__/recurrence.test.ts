@@ -28,6 +28,15 @@ describe("schedule recurrence", () => {
       at("2026-03-09T07:30:00Z"),
     );
   });
+  it("reaches a once-weekly run two weeks out when the next one is in a DST gap", () => {
+    // Sunday 02:30 on Mar 14, 2027 does not exist in New York.
+    expect(
+      nextScheduledTime(
+        weekly("02:30", [0], "America/New_York"),
+        at("2027-03-07T07:30:00Z"),
+      ),
+    ).toBe(at("2027-03-21T06:30:00Z"));
+  });
   it("does not fire twice during the repeated fall-back hour", () => {
     expect(nextScheduledTime(weekly("01:30"), at("2026-11-01T05:00:00Z"))).toBe(
       at("2026-11-01T06:30:00Z"),

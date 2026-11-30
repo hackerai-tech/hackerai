@@ -13,7 +13,13 @@ jest.mock("../lib/userDeletionFence", () => ({
   isUserDeletionFenced: jest.fn().mockResolvedValue(false),
 }));
 
-const { generate, readRun, setState } = require("../findingReports");
+const {
+  deferDue,
+  DUE_RETRY_DELAY_MS,
+  generate,
+  readRun,
+  setState,
+} = require("../findingReports");
 const service = { serviceKey: "test-key", userId: "owner", id: "schedule" };
 
 function finding(id: string, owner = "owner") {
@@ -152,5 +158,31 @@ describe("scheduled Findings reports", () => {
     ]);
     expect(schedule.next_at).toBe(1_000_000);
     expect(ctx.db.query).not.toHaveBeenCalled();
+  });
+
+  it("pauses instead of staying due when the next run cannot be found", async () => {
+    // A rolled-back tick kept next_at due, so the row reclaimed a dispatcher slot every minute.
+    const { ctx, schedule } = fixture();
+    schedule.timing = {
+      type: "weekly",
+      time: "09:00",
+      weekdays: [],
+      timezone: "UTC",
+    } as never;
+    jest.spyOn(Date, "now").mockReturnValue(100_000);
+    const tick = { dueAt: 100_000, revision: 0, access: "eligible" };
+    expect(await generate.handler(ctx, { ...service, tick })).toBe(100_000);
+    expect(schedule).toMatchObject({ state: "paused", next_at: null });
+    expect(schedule.runs).toHaveLength(1);
+  });
+
+  it("moves a failing tick out of the due window only while it is current", async () => {
+    const { ctx, schedule } = fixture();
+    jest.spyOn(Date, "now").mockReturnValue(160_000);
+    const args = { serviceKey: "test-key", id: "schedule", dueAt: 100_000 };
+    await deferDue.handler(ctx, { ...args, revision: 1 });
+    expect(schedule.next_at).toBe(100_000);
+    await deferDue.handler(ctx, { ...args, revision: 0 });
+    expect(schedule.next_at).toBe(160_000 + DUE_RETRY_DELAY_MS);
   });
 });
