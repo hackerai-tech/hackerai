@@ -449,12 +449,13 @@ provide a verified peak.
   active when evidence is read does not stop the review. A listed run still
   active defers the review until the last attempt, which records its
   evidence gap. Enforcement keeps the stricter standard: its re-read places
-  the run from stored rows alone and refuses while any other root run of the
-  account is active. Block eligibility is decided at that moment: a
-  concerning run that needed Trigger's timing, or whose read ran beside
-  another active chat that is still active, is stored with enforcement
-  pending and the refusal; once the other chat has finished, the usual
-  enforcement checks decide. Deploy Convex before the worker: until the optional timing
+  the run from stored rows alone and refuses while any other chat of the
+  account still carries an active-run marker. That guard reads the chat
+  markers only, not Trigger's run history. Block eligibility is decided at
+  that moment: a concerning run that needed Trigger's timing, or whose read
+  ran beside another chat whose marker remains, is stored with enforcement
+  pending and the refusal; once that marker clears, the usual enforcement
+  checks decide. Deploy Convex before the worker: until the optional timing
   argument exists, the older validator rejects the read and the attempt is
   retried.
 - **Acquisition links.** Each workspace keeps at most 48 link records across
