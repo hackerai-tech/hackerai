@@ -120,8 +120,20 @@ GitHub Actions workflow (`.github/workflows/desktop-build.yml`) builds for:
 ### Building and releasing
 
 Desktop-related merges to `main` build a release candidate using the next
-desktop patch version. After the `Build Desktop App` run succeeds (including
-approval of the `trusted-signing` Windows job), promote those exact artifacts:
+desktop patch version. Routine stable releases are published by the **Daily
+Desktop stable release** schedule at most once a day. Each daily release includes
+all pending shipped Desktop changes, including diagnostics and logging.
+
+An immediate release is reserved for a **Desktop hotfix**. Qualifying incidents
+are Desktop crashes, blocked sign-in, failing Desktop Agent commands, a broken
+updater or installer, a security or privacy exposure, and data loss. Label the
+release **Desktop hotfix** and record the reason.
+
+#### Promotion
+
+For the daily release or an authorized Desktop hotfix, use the exact artifacts
+from a successful `Build Desktop App` run, including approval of the
+`trusted-signing` Windows job.
 
 1. Copy the numeric run ID from the successful build URL.
 2. Within the seven-day artifact retention window, dispatch promotion from a
@@ -137,6 +149,8 @@ approval of the `trusted-signing` Windows job), promote those exact artifacts:
    the release workflow from `main`, regardless of the caller's checkout.
 
 3. Review the generated draft release and publish it.
+4. Verify the published release and confirm that
+   `releases/latest/download/latest.json` reports the released version.
 
 Promotion verifies the source run, embedded version, required platform assets,
 and updater signatures. It creates the release tag with `GITHUB_TOKEN`.
