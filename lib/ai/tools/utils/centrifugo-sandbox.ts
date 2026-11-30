@@ -2663,13 +2663,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           }
         }
       }
-      const probeError = persistenceCommandError(
+      throw this.persistenceErrorForCommand(
         "Failed to detect local shell",
         probe,
       );
-      throw this.commandReceipts.get(probe)?.desktopStopUnconfirmed
-        ? markDesktopStopUnconfirmed(probeError)
-        : probeError;
     }
     this.shellKind = probe.stdout.trim() === "$BASH_VERSION" ? "cmd" : "bash";
     return this.shellKind;
@@ -2790,8 +2787,18 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       signal,
     });
     if (result.exitCode !== 0) {
-      throw persistenceCommandError("Failed to create directory", result);
+      throw this.persistenceErrorForCommand(
+        "Failed to create directory",
+        result,
+      );
     }
+  }
+
+  private persistenceErrorForCommand(message: string, result: CommandResult) {
+    const error = persistenceCommandError(message, result);
+    return this.commandReceipts.get(result)?.desktopStopUnconfirmed
+      ? markDesktopStopUnconfirmed(error)
+      : error;
   }
 
   // Cache for the detected HTTP client, and whether a probe found it.
@@ -3466,7 +3473,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               { displayName: i === 0 ? `Writing: ${fileName}` : "", signal },
             );
             if (result.exitCode !== 0) {
-              throw persistenceCommandError("Failed to write file", result);
+              throw this.persistenceErrorForCommand(
+                "Failed to write file",
+                result,
+              );
             }
           }
           // files.write replaces existing checkpoints, as the native and POSIX paths do.
@@ -3476,7 +3486,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             { displayName: "", signal },
           );
           if (decodeResult.exitCode !== 0) {
-            throw persistenceCommandError(
+            throw this.persistenceErrorForCommand(
               "Failed to decode file",
               decodeResult,
             );
@@ -3500,7 +3510,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             signal,
           });
           if (result.exitCode !== 0) {
-            throw persistenceCommandError("Failed to write file", result);
+            throw this.persistenceErrorForCommand(
+              "Failed to write file",
+              result,
+            );
           }
           return;
         }
@@ -3522,7 +3535,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             { displayName: offset === 0 ? `Writing: ${fileName}` : "", signal },
           );
           if (result.exitCode !== 0) {
-            throw persistenceCommandError("Failed to write file", result);
+            throw this.persistenceErrorForCommand(
+              "Failed to write file",
+              result,
+            );
           }
         }
       }

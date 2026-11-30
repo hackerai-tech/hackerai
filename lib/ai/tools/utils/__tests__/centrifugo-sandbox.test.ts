@@ -8095,6 +8095,42 @@ describe("CentrifugoSandbox", () => {
         });
       },
     );
+
+    it.each([
+      ["helper directory creation", "mkdir -p ", STOP, STOP_GUIDANCE],
+      ["helper script write", "printf '%s' ", STOP, STOP_GUIDANCE],
+      ["ordinary directory failure", "mkdir -p ", "Permission denied", GENERIC],
+    ] as const)(
+      "preserves the attachment error during Windows PowerShell %s",
+      async (_stage, commandStart, errorMessage, expected) => {
+        const { sandbox, commands } = sandboxFor(true, "win32", (command) =>
+          command.startsWith(commandStart),
+        );
+        Object.assign(sandbox, {
+          shellKind: "bash",
+          httpClient: "powershell",
+          powerShellExecutable: "powershell.exe",
+        });
+        const pending = uploadSandboxFiles(
+          [{ ...urlFile, localPath: "C:\\Users\\Public\\attachment.pdf" }],
+          async () => sandbox,
+        );
+        for (let i = 0; i < 20 && mockSubscriptions.length === 0; i++)
+          await jest.advanceTimersByTimeAsync(0);
+        await sendTerminal(errorFrame(errorMessage));
+        const result = await pending;
+
+        expect(result.failedCount).toBe(1);
+        expect(commands.some((command) => command.includes(" -File "))).toBe(
+          false,
+        );
+        expect(getSandboxUploadUserMessage(result)).toBe(expected);
+        expect(
+          getSandboxUploadFailureMetadata(result)?.upload_failure_reason ===
+            "desktop_stop_unconfirmed",
+        ).toBe(expected === STOP_GUIDANCE);
+      },
+    );
   });
 
   describe("command receiver rejection diagnostics", () => {
