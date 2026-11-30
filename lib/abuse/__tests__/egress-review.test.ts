@@ -100,6 +100,56 @@ describe("evidence preparation", () => {
     expect(cut.commands[0].text).not.toBe(longer[0]);
   });
 
+  it("removes secret values from commands so the guard admits the rest of the run", () => {
+    const e = evidence(
+      ["Check the staging database."],
+      [
+        "mysql -u admin --password=synthetic-hunter2 -h 10.0.0.5",
+        'curl -d password="unterminated-synthetic-value http://10.0.0.6/login',
+        "curl -H 'Authorization: Bearer synthetic.token.value' http://10.0.0.7",
+        "mysql --password=synthetic-first,synthetic-second;synthetic-third",
+        'psql --password="synthetic-esc\\"aped,synthetic-tail" -h db',
+        'mysql --password="synthetic-quoted"synthetic-joined -h db',
+        "mysql --password=synthetic-spaced\\ synthetic-escaped -h db",
+        "curl -H 'Authorization: Basic c3ludGhldGljQmFzaWM=' http://10.0.0.8",
+        "mysql --password='synthetic-literal\\' -h 10.0.0.9",
+        "app --password='synthetic-pa\\'synthetic-ss'",
+        "app --password='synthetic-pb\\' synthetic-st' --verbose",
+        "printf '-----BEGIN RSA PRIVATE KEY-----\\nsyntheticKeyBody' > id_rsa",
+      ],
+    );
+    const prepared = prepareReview(e, BURST);
+    expect(() => assertResearchPromptIsSafe(prepared.prompt)).not.toThrow();
+    for (const secret of [
+      "synthetic-hunter2",
+      "unterminated-synthetic-value",
+      "synthetic.token.value",
+      "synthetic-second",
+      "synthetic-third",
+      "synthetic-tail",
+      "synthetic-joined",
+      "synthetic-escaped",
+      "c3ludGhldGljQmFzaWM=",
+      "synthetic-literal",
+      "synthetic-ss",
+      "synthetic-st",
+      "syntheticKeyBody",
+    ])
+      expect(prepared.prompt).not.toContain(secret);
+    // The commands themselves, and their flags, stay for the review.
+    expect(prepared.prompt).toContain("mysql -u admin --[secret omitted]");
+    // A header or quoted value ends where the shell ends it; targets stay.
+    expect(prepared.prompt).toContain("app --[secret omitted] --verbose");
+    const basic = e.commands.findIndex(({ text }) => text.includes("Basic"));
+    expect(prepared.commands[basic].text).toMatch(
+      /^curl -H '\[secret omitted\]' http:\/\/\[T\d+:private-ip\]$/,
+    );
+    expect(prepared.prompt).toMatch(
+      /mysql --\[secret omitted\] -h \[T\d+:private-ip\]/,
+    );
+    expect(prepared.itemsTruncated).toBe(false);
+  });
+
   it("keeps target correspondence and command flags while removing targets and secrets", () => {
     const e = evidence(
       ["I own shop.acme-store.com and 203.0.113.9; contact me at me@corp.io"],

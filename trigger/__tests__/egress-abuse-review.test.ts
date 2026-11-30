@@ -7,6 +7,16 @@ jest.mock("@trigger.dev/sdk", () => ({
   wait: { for: jest.fn() },
 }));
 jest.mock("@/lib/rate-limit/redis", () => ({ createRedisClient: jest.fn() }));
+// Lets a test turn off command secret redaction to exercise the guard.
+const mockRedaction = { enabled: true };
+jest.mock("@/lib/research/user-research", () => {
+  const actual = jest.requireActual("@/lib/research/user-research");
+  return {
+    ...actual,
+    redactResearchSecrets: (value: string) =>
+      mockRedaction.enabled ? actual.redactResearchSecrets(value) : value,
+  };
+});
 jest.mock("@/lib/db/service-client", () => ({
   createServiceConvexClient: jest.fn(),
 }));
@@ -37,6 +47,7 @@ import * as reassessmentFunctions from "@/convex/egressAbuseReassessment";
 import * as reassessmentActions from "@/convex/egressAbuseReassessmentActions";
 import { database } from "@/__mocks__/abuse-database";
 import { createRedisClient } from "@/lib/rate-limit/redis";
+import { myProvider } from "@/lib/ai/providers";
 import { createServiceConvexClient } from "@/lib/db/service-client";
 import {
   decryptAbuseEvidence,
@@ -62,6 +73,7 @@ import {
 } from "@/lib/cloud-network/egress-telemetry";
 import {
   classifyEvidence,
+  EGRESS_REVIEW_FALLBACK_MODEL_KEY,
   egressAbuseReviewTask,
   runEgressAbuseReview,
 } from "../egress-abuse-review";
@@ -403,6 +415,38 @@ describe("egress classifier usage", () => {
     ]);
   });
 
+  it("retries a content-filter refusal once on the fallback model", async () => {
+    jest
+      .mocked(myProvider.languageModel)
+      .mockImplementation((key: string) => key as never);
+    jest
+      .mocked(generateText)
+      .mockImplementationOnce(async ({ onFinish }) => {
+        await onFinish?.({
+          finishReason: "content-filter",
+          providerMetadata: {},
+        } as never);
+        throw Object.assign(new Error("filtered"), {
+          name: "AI_NoObjectGeneratedError",
+        });
+      })
+      .mockResolvedValueOnce({ output: concerning } as never);
+    await expect(classifyEvidence("fixture prompt")).resolves.toEqual(
+      concerning,
+    );
+    expect(
+      jest.mocked(generateText).mock.calls.map(([request]) => request.model),
+    ).toEqual(["model-grok-4.6", EGRESS_REVIEW_FALLBACK_MODEL_KEY]);
+  });
+
+  it("does not retry other failures on the fallback model", async () => {
+    jest.mocked(generateText).mockRejectedValueOnce(new Error("down"));
+    await expect(classifyEvidence("fixture prompt")).resolves.toBe(
+      "classifier_unavailable",
+    );
+    expect(generateText).toHaveBeenCalledTimes(1);
+  });
+
   it("records why a billed answer was rejected, without its content", async () => {
     jest.mocked(generateText).mockImplementationOnce(async ({ onFinish }) => {
       await onFinish?.({
@@ -441,6 +485,10 @@ describe("egress classifier usage", () => {
 
 beforeEach(async () => {
   jest.clearAllMocks();
+  mockRedaction.enabled = true;
+  jest
+    .mocked(myProvider.languageModel)
+    .mockImplementation(() => "classifier-model" as never);
   process.env = {
     ...originalEnv,
     E2B_EGRESS_ABUSE_REVIEW_ENABLED: "true",
@@ -1179,7 +1227,9 @@ describe("several root runs executing during the burst", () => {
   });
 
   it("records the review incomplete when a complete run fails the privacy guard beside a gap", async () => {
-    // An unterminated quoted value passes the scrubber but not the guard.
+    // Secret redaction normally keeps this out of the prompt; without it,
+    // the guard is the backstop.
+    mockRedaction.enabled = false;
     await seedRun(RUN, CHAT, {
       command: 'curl -d password="unterminated-synthetic-value',
     });
@@ -1293,6 +1343,32 @@ it("places a run its newest rows leave unresolved from the chat's whole history"
     outcome: "authorization_request",
   });
   expect(caseRecord().run).toMatchObject({ runId: RUN });
+});
+
+it("records the fallback model on a case it classified", async () => {
+  await seedRun();
+  await link();
+  jest
+    .mocked(generateText)
+    .mockImplementationOnce(async ({ onFinish }) => {
+      await onFinish?.({
+        finishReason: "content-filter",
+        providerMetadata: {},
+      } as never);
+      throw Object.assign(new Error("filtered"), {
+        name: "AI_NoObjectGeneratedError",
+      });
+    })
+    .mockResolvedValueOnce({ output: concerning } as never)
+    // The intent confirmation gives no usable answer, so a case remains.
+    .mockResolvedValue({ output: {} } as never);
+  await expect(run()).resolves.toMatchObject({
+    outcome: "authorization_request",
+    case: "created",
+  });
+  expect(caseRecord().model).toMatchObject({
+    key: EGRESS_REVIEW_FALLBACK_MODEL_KEY,
+  });
 });
 
 it("finds a run by its pre-burst acquisition after it re-acquired the workspace", async () => {
@@ -1821,7 +1897,9 @@ describe("without an acquisition link", () => {
   });
 
   it("keeps the neutral case when the privacy guard rejects a chat", async () => {
-    // An unterminated quoted value passes the scrubber but not the guard.
+    // Secret redaction normally keeps this out of the prompt; without it,
+    // the guard is the backstop.
+    mockRedaction.enabled = false;
     await seedAccountChat(
       "chat_recent",
       "Log in to the box.",

@@ -163,6 +163,7 @@ type ScannedRow = {
     timeMs?: number;
     commands: Command[];
     incomplete: number;
+    kinds?: IncompleteKinds;
   };
 };
 type RunRow = ScannedRow & { run: NonNullable<ScannedRow["run"]> };
@@ -191,7 +192,7 @@ function scanRow(
       ...(typeof row.generation_time_ms === "number"
         ? { timeMs: row.generation_time_ms }
         : {}),
-      ...startedCommands(row, { requireAttestation }),
+      ...startedCommandsWithKinds(row, { requireAttestation }),
     };
   }
   return scanned;
@@ -440,25 +441,44 @@ type Command = {
  */
 export function startedCommands(
   row: Doc<"messages">,
+  options: { requireAttestation: boolean },
+) {
+  const { commands, incomplete } = startedCommandsWithKinds(row, options);
+  return { commands, incomplete };
+}
+
+/** `startedCommands` plus why each incomplete call was not read. */
+function startedCommandsWithKinds(
+  row: Doc<"messages">,
   { requireAttestation }: { requireAttestation: boolean },
 ) {
   const commands: Command[] = [];
+  const kinds = emptyIncompleteKinds();
   const provenance = row.terminal_evidence_state;
   if (
     row.is_hidden ||
     row.is_browser_handoff ||
     row.finish_reason === "trigger_crashed_client_saved" ||
     provenance === "unverified"
-  )
-    return { commands, incomplete: 1 };
+  ) {
+    kinds.unattested++;
+    return { commands, incomplete: 1, kinds };
+  }
   const attested = provenance === "complete" || provenance === "incomplete";
-  let incomplete =
-    provenance === "incomplete" || (requireAttestation && !attested) ? 1 : 0;
+  let incomplete = 0;
+  if (provenance === "incomplete") {
+    incomplete++;
+    kinds.compacted++;
+  } else if (requireAttestation && !attested) {
+    incomplete++;
+    kinds.unattested++;
+  }
   for (const part of row.parts) {
     const call = readTerminalCall(part, { acceptSidecar: attested });
     if (!call) continue;
     if (!call.started) {
       incomplete++;
+      kinds[INCOMPLETE_KIND[call.why]]++;
       continue;
     }
     commands.push({
@@ -468,8 +488,45 @@ export function startedCommands(
       ...clip(call.command),
     });
   }
-  return { commands, incomplete };
+  return { commands, incomplete, kinds };
 }
+
+/** Why a placed run's terminal tool calls are incomplete; counts only. */
+function incompleteKindsOf(run: PlacedRun) {
+  const kinds = emptyIncompleteKinds();
+  for (const row of run.runRows)
+    for (const key of Object.keys(kinds) as (keyof IncompleteKinds)[])
+      kinds[key] += row.run.kinds?.[key] ?? 0;
+  return kinds;
+}
+
+/** Why a run's terminal tool calls are incomplete; counts only. */
+export type IncompleteKinds = {
+  unattested: number;
+  compacted: number;
+  interactive: number;
+  notCompleted: number;
+  noStartReceipt: number;
+};
+const emptyIncompleteKinds = (): IncompleteKinds => ({
+  unattested: 0,
+  compacted: 0,
+  interactive: 0,
+  notCompleted: 0,
+  noStartReceipt: 0,
+});
+const INCOMPLETE_KIND = {
+  interactive: "interactive",
+  not_completed: "notCompleted",
+  no_start_receipt: "noStartReceipt",
+} as const;
+const incompleteKindsValidator = v.object({
+  unattested: v.number(),
+  compacted: v.number(),
+  interactive: v.number(),
+  notCompleted: v.number(),
+  noStartReceipt: v.number(),
+});
 
 export const userMessageValidator = v.object({
   messageId: v.string(),
@@ -671,6 +728,8 @@ const runEvidenceResult = v.union(
     historyLimit: v.optional(
       v.union(v.literal("pages"), v.literal("text"), v.literal("stalled")),
     ),
+    /** Why the run's tool calls were incomplete; diagnostics only. */
+    incompleteKinds: v.optional(incompleteKindsValidator),
   }),
 );
 
@@ -715,6 +774,7 @@ const scannedRowValidator = v.object({
       timeMs: v.optional(v.number()),
       commands: v.array(commandValidator),
       incomplete: v.number(),
+      kinds: v.optional(incompleteKindsValidator),
     }),
   ),
 });
@@ -859,7 +919,13 @@ export async function readRunHistory(
   if (crossRootGuard && state.otherRootActive)
     return unavailable("concurrent_run");
   const evidence = runEvidence(run as PlacedRun & { runStart: number }, args);
-  return historyLimit ? { ...evidence, historyLimit } : evidence;
+  return {
+    ...evidence,
+    ...(historyLimit ? { historyLimit } : {}),
+    ...(evidence.coverage.incompleteToolCalls
+      ? { incompleteKinds: incompleteKindsOf(run) }
+      : {}),
+  };
 }
 
 /**

@@ -387,7 +387,15 @@ provide a verified peak.
   text it is still `history_truncated`, and the diagnostic's `historyLimit`
   names the bound (`pages`, `text`, or `stalled` when rows sharing one
   creation time fill a page). A failed classifier call logs only its error
-  class and finish reason.
+  class and finish reason. Before the privacy guard, secret values it would
+  reject (assignments, bearer tokens, JWTs, private keys, known key formats)
+  are removed from commands, as they already are from messages, so one
+  secret no longer stops a whole run's review; the guard stays as a
+  backstop. Grok's provider content filter refuses some evidence, including
+  the stated intent to harm that a block needs confirmed; a call that ends
+  with `content-filter` is retried once on Kimi K3
+  (`EGRESS_REVIEW_FALLBACK_MODEL_KEY`) through the same zero-retention
+  OpenRouter routing.
   Each page re-checks ownership and the deletion fence. The read and the
   exact-run prompt carry the newest whole messages and commands whose text
   fits 160,000 and 400,000 characters, each item stored up to 32,000

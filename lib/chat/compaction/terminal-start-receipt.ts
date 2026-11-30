@@ -105,7 +105,11 @@ export type TerminalCall =
       toolCallId: string;
       command: string;
     }
-  | { started: false };
+  | {
+      started: false;
+      /** Why the call is not read, for closed diagnostics only. */
+      why: "interactive" | "not_completed" | "no_start_receipt";
+    };
 
 /**
  * How the egress review reads one message part: a started exec with its
@@ -120,12 +124,15 @@ export function readTerminalCall(
   const part = (isRecord(raw) ? raw : {}) as TerminalPart;
   const input = isRecord(part.input) ? part.input : undefined;
   if (part.type === "tool-interact_terminal_session")
-    return input?.action === "send" ? { started: false } : undefined;
+    return input?.action === "send"
+      ? { started: false, why: "interactive" }
+      : undefined;
   if (part.type !== "tool-run_terminal_cmd") return undefined;
   if (input?.action && input.action !== "exec") return undefined;
   const command = input?.command;
+  if (part.state !== "output-available")
+    return { started: false, why: "not_completed" };
   if (
-    part.state !== "output-available" ||
     !(
       hasTerminalStartReceipt(part.output) ||
       (acceptSidecar && hasCompactStartReceipt(part))
@@ -136,7 +143,7 @@ export function readTerminalCall(
     typeof command !== "string" ||
     !command.trim()
   )
-    return { started: false };
+    return { started: false, why: "no_start_receipt" };
   return { started: true, toolCallId: part.toolCallId, command };
 }
 

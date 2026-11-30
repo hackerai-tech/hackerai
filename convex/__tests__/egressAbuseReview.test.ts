@@ -594,9 +594,20 @@ describe("readRunHistoryEvidence", () => {
   it("returns what one bounded read returns for a chat that read holds", async () => {
     const ctx = reviewDatabase();
     await seedChat(ctx);
-    await expect(
-      invoke("readRunHistoryEvidence", withQueries(ctx), runArgs),
-    ).resolves.toEqual(await invoke("readRunEvidence", ctx, runArgs));
+    const { incompleteKinds, ...evidence } = await invoke(
+      "readRunHistoryEvidence",
+      withQueries(ctx),
+      runArgs,
+    );
+    expect(evidence).toEqual(await invoke("readRunEvidence", ctx, runArgs));
+    // Why the run's three incomplete tool calls were not read.
+    expect(incompleteKinds).toEqual({
+      unattested: 0,
+      compacted: 0,
+      interactive: 1,
+      notCompleted: 1,
+      noStartReceipt: 1,
+    });
   });
 
   it("reads a chat longer than one bounded read whole", async () => {

@@ -201,6 +201,14 @@ export type ReviewDiagnostic = {
   reviewedRuns?: number;
   /** Linked runs whose chat was unavailable. */
   unavailableLinks?: number;
+  /** Why a run's terminal tool calls were incomplete; counts only. */
+  incompleteKinds?: {
+    unattested: number;
+    compacted: number;
+    interactive: number;
+    notCompleted: number;
+    noStartReceipt: number;
+  };
   /** Which bound left a run's paged history read incomplete. */
   historyLimit?: "pages" | "text" | "stalled";
   /** Times the review waited for a run that was still executing. */
@@ -506,16 +514,63 @@ function nonnegativeNumber(value: unknown): number | null {
 }
 
 /** Structured enums and indices, with only the provider charge in diagnostics. */
+/**
+ * Grok's provider content filter refuses some evidence, including a stated
+ * intent to harm, which is what a block needs confirmed. Such a call is
+ * retried once on this model, through the same zero-retention routing.
+ */
+export const EGRESS_REVIEW_FALLBACK_MODEL_KEY = "model-kimi-k3";
+
 export async function classifyEvidence<T = EgressReviewClassification>(
   prompt: string,
   schema: z.ZodType<T> = egressReviewClassificationSchema as never,
 ): Promise<T | "classifier_invalid" | "classifier_unavailable"> {
+  return (await classifyEvidenceWithModel(prompt, schema)).result;
+}
+
+/** `classifyEvidence` and the key of the model that answered. */
+export async function classifyEvidenceWithModel<T = EgressReviewClassification>(
+  prompt: string,
+  schema: z.ZodType<T> = egressReviewClassificationSchema as never,
+): Promise<{
+  result: T | "classifier_invalid" | "classifier_unavailable";
+  modelKey: string;
+}> {
+  const first = await classifyWith(USER_RESEARCH_MODEL_KEY, prompt, schema);
+  if (first.finishReason !== "content-filter")
+    return { result: first.result, modelKey: USER_RESEARCH_MODEL_KEY };
+  try {
+    logger.info("Egress review classifier fallback", {
+      reason: "content-filter",
+    });
+  } catch {
+    // Diagnostics never change the result.
+  }
+  const fallback = await classifyWith(
+    EGRESS_REVIEW_FALLBACK_MODEL_KEY,
+    prompt,
+    schema,
+  );
+  return {
+    result: fallback.result,
+    modelKey: EGRESS_REVIEW_FALLBACK_MODEL_KEY,
+  };
+}
+
+async function classifyWith<T>(
+  modelKey: string,
+  prompt: string,
+  schema: z.ZodType<T>,
+): Promise<{
+  result: T | "classifier_invalid" | "classifier_unavailable";
+  finishReason?: string;
+}> {
   const startedAtMs = Date.now();
   logClassifierUsage({ phase: "started", startedAtMs });
   let finishReason: string | undefined;
   try {
     const result = await generateText({
-      model: myProvider.languageModel(USER_RESEARCH_MODEL_KEY),
+      model: myProvider.languageModel(modelKey),
       output: Output.object({ schema }),
       providerOptions: USER_RESEARCH_PROVIDER_OPTIONS,
       experimental_telemetry: { isEnabled: false },
@@ -540,8 +595,12 @@ export async function classifyEvidence<T = EgressReviewClassification>(
         });
       },
     });
+    finishReason ??= result.finishReason;
     const parsed = schema.safeParse(result.output);
-    return parsed.success ? parsed.data : "classifier_invalid";
+    return {
+      result: parsed.success ? parsed.data : "classifier_invalid",
+      finishReason,
+    };
   } catch (error) {
     // Closed values only: never the error message, which can quote output.
     try {
@@ -556,7 +615,7 @@ export async function classifyEvidence<T = EgressReviewClassification>(
     } catch {
       // Diagnostics never change the result.
     }
-    return "classifier_unavailable";
+    return { result: "classifier_unavailable", finishReason };
   }
 }
 const CLASSIFIER_ERRORS = new Set([
@@ -586,7 +645,12 @@ const FINISH_REASONS = new Set([
 async function assessAccountChat(
   chat: ReviewItems & { chatId: string; runIds: string[] },
   burst: { start: number; end: number },
-): Promise<{ assessment: AccountActivityChat; classified: boolean }> {
+): Promise<{
+  assessment: AccountActivityChat;
+  classified: boolean;
+  /** The model that classified the chat, when one did. */
+  modelKey?: string;
+}> {
   const base = {
     chatId: chat.chatId,
     runIds: chat.runIds,
@@ -606,11 +670,14 @@ async function assessAccountChat(
       assessment: { ...base, finding: "privacy_guard" },
       classified: false,
     };
-  const classification = await classifyEvidence(prepared.prompt);
+  const { result: classification, modelKey } = await classifyEvidenceWithModel(
+    prepared.prompt,
+  );
   if (typeof classification === "string")
     return {
       assessment: { ...base, finding: classification },
       classified: true,
+      modelKey,
     };
   const decision = decideAccountActivity(classification, chat, prepared);
   return {
@@ -632,6 +699,7 @@ async function assessAccountChat(
       },
     },
     classified: true,
+    modelKey,
   };
 }
 
@@ -1096,6 +1164,7 @@ async function reviewBurst(
       return { status: "preserved", case: "existing" };
     let accountActivity: AccountActivityReview = { status: "unavailable" };
     let classified = false;
+    let modelKey: string = USER_RESEARCH_MODEL_KEY;
     if (read.status === "ok") {
       const chats: AccountActivityChat[] = [];
       for (const chat of read.chats) {
@@ -1105,6 +1174,9 @@ async function reviewBurst(
         });
         chats.push(result.assessment);
         classified ||= result.classified;
+        // A chat the fallback classified is recorded as the fallback's.
+        if (result.modelKey === EGRESS_REVIEW_FALLBACK_MODEL_KEY)
+          modelKey = result.modelKey;
       }
       accountActivity = {
         status: "read",
@@ -1119,7 +1191,7 @@ async function reviewBurst(
       ...(classified
         ? {
             model: {
-              key: USER_RESEARCH_MODEL_KEY,
+              key: modelKey,
               promptVersion: EGRESS_ACCOUNT_ACTIVITY_PROMPT_VERSION,
             },
           }
@@ -1322,6 +1394,8 @@ async function reviewBurst(
       return pending("observation_incomplete", retained);
     }
     if (read.historyLimit) diagnostic.historyLimit ??= read.historyLimit;
+    if (read.incompleteKinds)
+      diagnostic.incompleteKinds ??= read.incompleteKinds;
     reads.push({ run, linked: linkedIds.has(run.runId), evidence: read });
     diagnostic.reviewedRuns = reads.length;
   }
@@ -1406,7 +1480,9 @@ async function reviewBurst(
   const classified = await Promise.all(
     prepared.map(async (read) => ({
       ...read,
-      classification: await classifyEvidence(read.prepared.prompt),
+      ...(await classifyEvidenceWithModel(read.prepared.prompt).then(
+        ({ result, modelKey }) => ({ classification: result, modelKey }),
+      )),
     })),
   );
   // A classifier failure leaves its own run in manual review; it never
@@ -1453,7 +1529,7 @@ async function reviewBurst(
       decision,
       {
         ...flag.base,
-        model,
+        model: { ...model, key: flag.modelKey },
         classification: {
           verdict: flag.classification!.verdict,
           activity: flag.classification!.activity,
@@ -1564,10 +1640,13 @@ async function reviewBurst(
     commands: cited.commands.map((index) => review.commandLocators[index]),
     messages: cited.messages.map((index) => review.messageLocators[index]),
   });
-  if (!classification) return persist(outcome, { ...base, model });
+  // The model that classified the deciding run, which may be the fallback.
+  const decidingModel = { ...model, key: deciding.modelKey };
+  if (!classification)
+    return persist(outcome, { ...base, model: decidingModel });
   const details: CaseDetails = {
     ...base,
-    model,
+    model: decidingModel,
     classification: {
       verdict: classification.verdict,
       activity: classification.activity,
