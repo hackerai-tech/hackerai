@@ -1751,7 +1751,7 @@ export const createFile = (
                 const details = missingFinds
                   .map(
                     (m) =>
-                      `Edit #${m.index}: "${m.find.length > 50 ? m.find.slice(0, 50) + "..." : m.find}"`,
+                      `Edit #${m.index}: "${m.find.length > 50 ? m.find.slice(0, 50).replace(/[\uD800-\uDBFF]$/, "") + "..." : m.find}"`,
                   )
                   .join("\n");
                 return {

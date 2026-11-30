@@ -228,7 +228,8 @@ const buildPlaceholderFromParts = (
         (input?.action
           ? `${input.action} ${input.session ?? ""}`.trim()
           : "unknown");
-      const shortCmd = cmd.length > 80 ? cmd.slice(0, 77) + "..." : cmd;
+      const shortCmd =
+        cmd.length > 80 ? sliceStorageText(cmd, 0, 77) + "..." : cmd;
       const exitCode =
         output?.exitCode ??
         output?.exit_code ??
