@@ -52,42 +52,18 @@ import type {
 import type { SubscriptionTier } from "@/types";
 import { BillingRecoveryPanel } from "./BillingRecoveryPanel";
 import { reloadWithEntitlementRefresh } from "@/lib/auth/entitlement-refresh-navigation";
+import {
+  clearResumePaymentMarker,
+  readResumePaymentMarker,
+  resumePaymentMarkerMatches,
+  writeResumePaymentMarker,
+} from "@/lib/auth/resume-payment-marker";
 
 type AccountCancellationStatus = SubscriptionCancellationStatus & {
   subscription: SubscriptionTier;
   billingScope: string;
   statusUnavailable?: boolean;
 };
-
-// Paying the restart invoice happens on Stripe, so the return is a fresh page
-// load or a back/forward cache restore. This tab-scoped marker records only the
-// billing scope that started the payment, so the return can pick up the new
-// entitlements once the pause clears.
-const RESUME_PAYMENT_MARKER_KEY = "hackerai:pause-resume-payment";
-
-function readResumePaymentMarker(): string | null {
-  try {
-    return window.sessionStorage.getItem(RESUME_PAYMENT_MARKER_KEY);
-  } catch {
-    return null;
-  }
-}
-
-function writeResumePaymentMarker(billingScope: string) {
-  try {
-    window.sessionStorage.setItem(RESUME_PAYMENT_MARKER_KEY, billingScope);
-  } catch {
-    // Storage can be unavailable; the user can still reload after paying.
-  }
-}
-
-function clearResumePaymentMarker() {
-  try {
-    window.sessionStorage.removeItem(RESUME_PAYMENT_MARKER_KEY);
-  } catch {
-    // Nothing to clear when storage is unavailable.
-  }
-}
 
 function formatCancellationDate(currentPeriodEnd?: number) {
   if (!currentPeriodEnd) return null;
@@ -388,22 +364,34 @@ const AccountTab = () => {
   // After paying the restart invoice, the session still carries Free
   // entitlements. Refresh once the pause record clears, which can happen after
   // the return (remount or back/forward restore) while Stripe's webhook is
-  // still processing. The marker is removed before reloading so the refreshed
-  // page cannot loop.
+  // still processing. The marker is consumed before reloading so the refreshed
+  // page cannot loop, and only by the check that removes it, so concurrent
+  // checks refresh at most once.
   const userId = user?.id;
   useEffect(() => {
     if (!userId) return;
-    const markerScope = readResumePaymentMarker();
-    if (markerScope === null) return;
-    if (markerScope !== billingScope || subscription !== "free") {
+    const marker = readResumePaymentMarker();
+    if (marker === null) return;
+    if (subscription !== "free") {
       clearResumePaymentMarker();
       return;
     }
-    // undefined is still loading; a remaining pause means the invoice is
-    // unpaid or not yet processed.
-    if (activePause !== null) return;
-    clearResumePaymentMarker();
-    reloadWithEntitlementRefresh();
+    let current = true;
+    void resumePaymentMarkerMatches(marker, billingScope).then((matches) => {
+      // Another account seen in this tab ends that payment's refresh, even
+      // if this view has since changed.
+      if (!matches) {
+        clearResumePaymentMarker(marker);
+        return;
+      }
+      // undefined is still loading; a remaining pause means the invoice is
+      // unpaid or not yet processed. A newer check owns any later change.
+      if (!current || activePause !== null) return;
+      if (clearResumePaymentMarker(marker)) reloadWithEntitlementRefresh();
+    });
+    return () => {
+      current = false;
+    };
   }, [userId, billingScope, subscription, activePause]);
 
   const handleResumePlan = async () => {
@@ -415,7 +403,7 @@ const AccountTab = () => {
       if (!result.resumed) {
         // Stripe's hosted invoice shows the price and handles bank approval
         // or a different card. Access returns only once that invoice is paid.
-        if (userId) writeResumePaymentMarker(billingScope);
+        if (userId) await writeResumePaymentMarker(billingScope);
         window.location.href = result.paymentUrl;
         return;
       }

@@ -1,8 +1,26 @@
 import "@testing-library/jest-dom";
+import { webcrypto } from "node:crypto";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { resetMockConvexQueries, setMockQueryResult } from "convex/react";
+import { RESUME_PAYMENT_MARKER_KEY } from "@/lib/auth/resume-payment-marker";
+
+// jsdom has no SubtleCrypto; use Node's real Web Crypto and observe digests so
+// tests can wait for every pending marker check before asserting.
+const mockDigest = jest.fn((algorithm: string, data: Uint8Array) =>
+  webcrypto.subtle.digest(algorithm, data),
+);
+const testCrypto = {
+  getRandomValues: (array: Uint8Array) => webcrypto.getRandomValues(array),
+  subtle: { digest: mockDigest },
+};
+async function settleMarkerChecks() {
+  await act(async () => {
+    await Promise.allSettled(mockDigest.mock.results.map((r) => r.value));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
 
 const mockResumeSubscription = jest.fn();
 const mockReloadWithEntitlementRefresh = jest.fn();
@@ -103,6 +121,10 @@ describe("AccountTab while a retention pause is active", () => {
     jest.clearAllMocks();
     window.location.hash = "";
     window.sessionStorage.clear();
+    Object.defineProperty(globalThis, "crypto", {
+      configurable: true,
+      value: testCrypto,
+    });
     mockSubscription = "free";
     mockAuth = { user: { id: "user_1" } };
     mockBillingStatus.mockResolvedValue({
@@ -284,6 +306,23 @@ describe("AccountTab while a retention pause is active", () => {
       return view;
     }
 
+    const storedMarker = () =>
+      window.sessionStorage.getItem(RESUME_PAYMENT_MARKER_KEY);
+
+    it("stores only a salted digest of the paying account", async () => {
+      mockAuth = { user: { id: "user_1" }, organizationId: "org_1" };
+      (await leaveForStripePayment()).unmount();
+      const first = storedMarker();
+      expect(first).toMatch(/^v1\.[0-9a-f]{32}\.[0-9a-f]{64}$/);
+      expect(first).not.toContain("user_1");
+      expect(first).not.toContain("org_1");
+
+      // Each payment uses a fresh salt, so records are not linkable.
+      window.location.hash = "";
+      (await leaveForStripePayment()).unmount();
+      expect(storedMarker()).not.toBe(first);
+    });
+
     it("refreshes entitlements once the paid pause clears, without looping on the refreshed page", async () => {
       (await leaveForStripePayment()).unmount();
 
@@ -293,15 +332,21 @@ describe("AccountTab while a retention pause is active", () => {
       const view = render(<AccountTab />);
       mockAuth = { user: { id: "user_1" } };
       view.rerender(<AccountTab />);
+      await settleMarkerChecks();
       expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+      expect(storedMarker()).not.toBeNull();
 
       setMockQueryResult(null);
       view.rerender(<AccountTab />);
-      expect(mockReloadWithEntitlementRefresh).toHaveBeenCalledTimes(1);
+      await waitFor(() => {
+        expect(mockReloadWithEntitlementRefresh).toHaveBeenCalledTimes(1);
+      });
+      expect(storedMarker()).toBeNull();
 
       // The refreshed page mounts again; it must not refresh a second time.
       view.unmount();
       render(<AccountTab />);
+      await settleMarkerChecks();
       expect(mockReloadWithEntitlementRefresh).toHaveBeenCalledTimes(1);
     });
 
@@ -309,13 +354,16 @@ describe("AccountTab while a retention pause is active", () => {
       (await leaveForStripePayment()).unmount();
 
       const view = render(<AccountTab />);
+      await settleMarkerChecks();
       expect(screen.getByText("Your Pro+ plan is paused.")).toBeVisible();
       expect(screen.getByRole("button", { name: "Resume now" })).toBeEnabled();
       expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
 
       setMockQueryResult(null);
       view.rerender(<AccountTab />);
-      expect(mockReloadWithEntitlementRefresh).toHaveBeenCalledTimes(1);
+      await waitFor(() => {
+        expect(mockReloadWithEntitlementRefresh).toHaveBeenCalledTimes(1);
+      });
     });
 
     it("refreshes when the back/forward cache restores the page after payment", async () => {
@@ -328,7 +376,58 @@ describe("AccountTab while a retention pause is active", () => {
         window.dispatchEvent(pageShow);
       });
 
+      await waitFor(() => {
+        expect(mockReloadWithEntitlementRefresh).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    it("refreshes only once when several views verify the same payment", async () => {
+      (await leaveForStripePayment()).unmount();
+
+      mockDigest.mockClear();
+
+      setMockQueryResult(null);
+      render(<AccountTab />);
+      render(<AccountTab />);
+      await settleMarkerChecks();
+
+      // Both views verified the record; only the one that consumed it reloads.
+      expect(mockDigest).toHaveBeenCalledTimes(2);
       expect(mockReloadWithEntitlementRefresh).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not refresh a check that finishes after the account changed", async () => {
+      (await leaveForStripePayment()).unmount();
+
+      setMockQueryResult(null);
+      const view = render(<AccountTab />);
+      // The session changes before the original account's check resolves.
+      mockAuth = { user: null };
+      view.rerender(<AccountTab />);
+      await settleMarkerChecks();
+
+      expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+      // The payment still belongs to the original account.
+      expect(storedMarker()).not.toBeNull();
+      mockAuth = { user: { id: "user_1" } };
+      view.rerender(<AccountTab />);
+      await waitFor(() => {
+        expect(mockReloadWithEntitlementRefresh).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    it("does not consume a payment record that was replaced during the check", async () => {
+      (await leaveForStripePayment()).unmount();
+
+      setMockQueryResult(null);
+      render(<AccountTab />);
+      // A newer payment replaces the record before this check resolves.
+      const replacement = `v1.${"0".repeat(32)}.${"f".repeat(64)}`;
+      window.sessionStorage.setItem(RESUME_PAYMENT_MARKER_KEY, replacement);
+      await settleMarkerChecks();
+
+      expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+      expect(storedMarker()).toBe(replacement);
     });
 
     it("drops the pending refresh when the account already has paid access", async () => {
@@ -337,12 +436,13 @@ describe("AccountTab while a retention pause is active", () => {
       mockSubscription = "pro-plus";
       setMockQueryResult(undefined);
       render(<AccountTab />).unmount();
-      expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+      expect(storedMarker()).toBeNull();
 
       // A later Free state in this tab is unrelated to that payment.
       mockSubscription = "free";
       setMockQueryResult(null);
       render(<AccountTab />);
+      await settleMarkerChecks();
       expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
     });
 
@@ -360,13 +460,58 @@ describe("AccountTab while a retention pause is active", () => {
         mockAuth = otherScope;
         setMockQueryResult(null);
         render(<AccountTab />).unmount();
+        await waitFor(() => expect(storedMarker()).toBeNull());
         expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
 
         // Returning to the original account later does not revive it.
         mockAuth = { user: { id: "user_1" } };
         render(<AccountTab />);
+        await settleMarkerChecks();
         expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
       },
     );
+
+    it.each([
+      ["a legacy raw account marker", "user_1:"],
+      ["a malformed marker", "v1.not-a-salt.not-a-digest"],
+    ])("clears %s without refreshing", async (_label, value) => {
+      window.sessionStorage.setItem(RESUME_PAYMENT_MARKER_KEY, value);
+      setMockQueryResult(null);
+
+      render(<AccountTab />);
+      await settleMarkerChecks();
+
+      expect(storedMarker()).toBeNull();
+      expect(mockDigest).not.toHaveBeenCalled();
+      expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+    });
+
+    it("still opens Stripe but keeps no marker without Web Crypto", async () => {
+      Object.defineProperty(globalThis, "crypto", {
+        configurable: true,
+        value: undefined,
+      });
+
+      (await leaveForStripePayment()).unmount();
+
+      expect(storedMarker()).toBeNull();
+      setMockQueryResult(null);
+      render(<AccountTab />);
+      expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+    });
+
+    it("does not refresh an existing marker it cannot verify without Web Crypto", async () => {
+      (await leaveForStripePayment()).unmount();
+      Object.defineProperty(globalThis, "crypto", {
+        configurable: true,
+        value: undefined,
+      });
+
+      setMockQueryResult(null);
+      render(<AccountTab />);
+
+      await waitFor(() => expect(storedMarker()).toBeNull());
+      expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+    });
   });
 });
