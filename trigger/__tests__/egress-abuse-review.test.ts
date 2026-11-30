@@ -977,7 +977,7 @@ describe("several root runs executing during the burst", () => {
     expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
   });
 
-  it("ignores a listed run whose stored timing starts after the burst", async () => {
+  it("keeps review pending when listed and stored run timing conflict", async () => {
     await seedRun(RUN, CHAT, { command: BUILD });
     await seedRun(OTHER_RUN, OTHER_CHAT, { command: SCAN });
     convex.tables.messages.find(
@@ -994,13 +994,16 @@ describe("several root runs executing during the burst", () => {
     ]);
     classifyByCommand({ [BUILD]: legitimate, masscan: concerning });
     await expect(run()).resolves.toMatchObject({
-      outcome: "no_case",
+      outcome: "manual_review",
+      reason: "observation_incomplete",
       diagnostic: expect.objectContaining({
+        detail: "run_overlap_unknown",
         plausibleRuns: 2,
         reviewedRuns: 1,
       }),
     });
-    expect(prompts()).toHaveLength(1);
+    expect(prompts()).toHaveLength(0);
+    expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
   });
 
   it("does not classify a run that ran no terminal command", async () => {
