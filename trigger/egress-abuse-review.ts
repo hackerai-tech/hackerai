@@ -201,6 +201,14 @@ export type ReviewDiagnostic = {
   reviewedRuns?: number;
   /** Linked runs whose chat was unavailable. */
   unavailableLinks?: number;
+  /** Why a run's terminal tool calls were incomplete; counts only. */
+  incompleteKinds?: {
+    unattested: number;
+    compacted: number;
+    interactive: number;
+    notCompleted: number;
+    noStartReceipt: number;
+  };
   /** Which bound left a run's paged history read incomplete. */
   historyLimit?: "pages" | "text" | "stalled";
   /** Times the review waited for a run that was still executing. */
@@ -1354,6 +1362,8 @@ async function reviewBurst(
       return pending("observation_incomplete", retained);
     }
     if (read.historyLimit) diagnostic.historyLimit ??= read.historyLimit;
+    if (read.incompleteKinds)
+      diagnostic.incompleteKinds ??= read.incompleteKinds;
     reads.push({ run, linked: linkedIds.has(run.runId), evidence: read });
     diagnostic.reviewedRuns = reads.length;
   }
