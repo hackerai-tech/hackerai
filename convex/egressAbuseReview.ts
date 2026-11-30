@@ -116,8 +116,9 @@ export async function ownedChat(ctx: QueryCtx, userId: string, chatId: string) {
  * Newest-first bounded scan of one owned chat. Run timing is the persisted
  * generation start and duration of the run's own assistant rows. Where those
  * rows leave the start or end unrecorded, Trigger's execution window of the
- * same run fills it; otherwise recorded row timing is kept, except that a run
- * Trigger shows still running is active.
+ * same run fills it. Persisted timing may originate from a browser snapshot,
+ * so it cannot override conflicting authoritative Trigger lifecycle timing.
+ * A run Trigger shows still running is active.
  */
 async function inspectParentRun(
   ctx: QueryCtx,
@@ -165,7 +166,17 @@ async function inspectParentRun(
       ),
     );
   else if (trigger) runEnd = trigger.completedAt ?? "open";
-  const status = overlap(args, runStart, runEnd);
+  const recordedStatus = overlap(args, runStart, runEnd);
+  const triggerStatus = trigger
+    ? overlap(args, trigger.startedAt, trigger.completedAt ?? "open")
+    : undefined;
+  const status =
+    triggerStatus !== undefined &&
+    recordedStatus !== "unknown" &&
+    triggerStatus !== "unknown" &&
+    recordedStatus !== triggerStatus
+      ? ("unknown" as const)
+      : recordedStatus;
   return {
     rows,
     runRows,

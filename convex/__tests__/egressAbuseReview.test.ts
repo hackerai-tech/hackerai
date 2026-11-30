@@ -257,8 +257,8 @@ describe("matchRun", () => {
         triggerRun: { startedAt: started, completedAt: started + MINUTE_MS },
       }),
     ).resolves.toEqual({ status: "disjoint" });
-    // The recorded start still places the run after an earlier burst,
-    // whatever Trigger reports.
+    // Conflicting persisted and authoritative Trigger timing cannot prove
+    // that the run was outside an earlier burst.
     const earlier = {
       burstStart: BURST.burstStart - 60 * MINUTE_MS,
       burstEnd: BURST.burstEnd - 60 * MINUTE_MS,
@@ -269,7 +269,37 @@ describe("matchRun", () => {
         ...earlier,
         triggerRun: { startedAt: earlier.burstStart, completedAt: null },
       }),
-    ).resolves.toEqual({ status: "disjoint" });
+    ).resolves.toEqual({ status: "unknown" });
+  });
+
+  it("does not exclude a run when persisted timing conflicts with Trigger lifecycle timing", async () => {
+    const ctx = reviewDatabase();
+    await seedChat(ctx);
+    const row = ctx.tables.messages.find(({ id }: any) => id === "m-assistant");
+    row.generation_started_at = BURST.burstEnd + 60 * MINUTE_MS;
+    row.generation_time_ms = MINUTE_MS;
+
+    const triggerRun = {
+      startedAt: BURST.burstStart - MINUTE_MS,
+      completedAt: BURST.burstEnd,
+    };
+    await expect(
+      invoke("matchRun", ctx, {
+        ...runArgs,
+        runKind: "parent",
+        triggerRun,
+      }),
+    ).resolves.toEqual({ status: "unknown" });
+
+    row.generation_started_at = triggerRun.startedAt;
+    row.generation_time_ms = triggerRun.completedAt - triggerRun.startedAt;
+    await expect(
+      invoke("matchRun", ctx, {
+        ...runArgs,
+        runKind: "parent",
+        triggerRun,
+      }),
+    ).resolves.toEqual({ status: "overlaps" });
   });
 
   it("reads a run Trigger shows still running as active after its chat marker clears", async () => {
