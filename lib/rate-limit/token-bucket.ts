@@ -32,6 +32,7 @@ import {
 } from "@/lib/limit-pressure";
 import { isUserRateLimitKey } from "./key-cleanup";
 import {
+  MONTHLY_CREDITS,
   NORMAL_USAGE_MULTIPLIER,
   POINTS_PER_DOLLAR,
   includedPointsToExtraUsagePoints,
@@ -594,15 +595,6 @@ export const calculateRawModelUsageCostDollars = ({
 // =============================================================================
 // Budget Limits
 // =============================================================================
-
-/** Monthly credit amounts per tier. */
-const MONTHLY_CREDITS: Record<string, number> = {
-  free: 0,
-  pro: 250_000,
-  "pro-plus": 600_000, // $60
-  ultra: 2_000_000, // $200
-  team: 400_000, // $40
-};
 
 /**
  * Get monthly budget limit for a subscription tier (shared between agent and ask modes).

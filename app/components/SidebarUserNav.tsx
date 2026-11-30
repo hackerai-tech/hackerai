@@ -91,7 +91,7 @@ const UpgradeBanner = ({ isCollapsed }: { isCollapsed: boolean }) => {
       surface: "sidebar_upgrade_banner",
       source: "sidebar",
       from_tier: subscription,
-      cta_text: "Upgrade to Pro",
+      cta_text: "View plans",
     });
   };
 
@@ -107,13 +107,13 @@ const UpgradeBanner = ({ isCollapsed }: { isCollapsed: boolean }) => {
                 size="sm"
                 className="h-8 w-full border-0 bg-premium-bg px-2 text-premium-text hover:bg-premium-hover"
                 onClick={handleUpgrade}
-                aria-label="Upgrade to Pro"
+                aria-label="View plans"
               >
                 <Zap className="size-4 fill-current" />
               </Button>
             </TooltipTrigger>
             <TooltipContent side="right">
-              <p>Upgrade to Pro</p>
+              <p>View plans</p>
             </TooltipContent>
           </Tooltip>
         </TooltipProvider>
@@ -126,12 +126,12 @@ const UpgradeBanner = ({ isCollapsed }: { isCollapsed: boolean }) => {
       <button
         type="button"
         onClick={handleUpgrade}
-        aria-label="Upgrade to Pro and unlock more features"
+        aria-label="View upgrade plans"
         className="bg-muted/50 hover:bg-muted/80 border-sidebar-border hover:border-violet-500/70 dark:hover:border-violet-400/70 flex w-full cursor-pointer items-center gap-3 rounded-xl border p-3 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
       >
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <p className="text-foreground truncate text-sm font-medium leading-none">
-            Upgrade to Pro
+            View plans
           </p>
           <p className="text-muted-foreground truncate text-xs">
             Unlock more features
