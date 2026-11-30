@@ -240,70 +240,64 @@ describe("ExtraUsageSection turn on after payment", () => {
     );
   });
 
-  it.each([
-    { returnedAttempt: "test-attempt", resumes: true },
-    { returnedAttempt: "attempt-other-tab", resumes: false },
-    { returnedAttempt: undefined, resumes: false },
-  ])(
-    "handles a bundle retry with returned attempt $returnedAttempt",
-    async ({ returnedAttempt, resumes }) => {
-      mockQueryResult = {
-        extra_usage_enabled: false,
-        balanceDollars: 0,
-        policyVersion: "bundle-cap-v1",
-        periodMonth: "2026-11",
-        resetsAt: Date.now() + 86_400_000,
-        capDollars: 2000,
-        usedDollars: 0,
-        pendingDollars: 0,
-        remainingDollars: 2000,
-        historyComplete: true,
-        resumableBundleIds: [],
-      };
-      const checkoutUrl = `${window.location.href.split("#")[0]}#stripe-own`;
-      let bundleCalls = 0;
-      mockCreatePurchaseSession.mockImplementation(async (args) => {
-        if (!("bundleId" in args)) return { released: false };
-        bundleCalls++;
-        // The first request establishes this tab's attempt with Extra Usage off.
-        // The retry may be routed to someone else's reservation for the bundle.
-        return bundleCalls === 1
-          ? {
-              url: null,
-              error: "Checkout is taking longer than expected.",
-              errorCode: "bundle_checkout_pending",
-              retryable: true,
-              checkoutAttemptId: "test-attempt",
-            }
-          : {
-              url: checkoutUrl,
-              checkoutSessionId: "cs_own",
-              checkoutAttemptId: returnedAttempt,
-              reservationReused: true,
-            };
+  it("requires explicit resume when a replacement checkout uses the same attempt ID", async () => {
+    mockQueryResult = {
+      extra_usage_enabled: false,
+      balanceDollars: 0,
+      policyVersion: "bundle-cap-v1",
+      periodMonth: "2026-11",
+      resetsAt: Date.now() + 86_400_000,
+      capDollars: 2000,
+      usedDollars: 0,
+      pendingDollars: 0,
+      remainingDollars: 2000,
+      historyComplete: true,
+      resumableBundleIds: [],
+    };
+    const pendingResult = {
+      url: null,
+      errorCode: "bundle_checkout_pending",
+      retryable: true,
+      checkoutAttemptId: "test-attempt",
+    };
+    mockCreatePurchaseSession
+      .mockResolvedValueOnce(pendingResult)
+      // The first hold can expire and this checked retry can create a replacement
+      // even if the client never receives the server's response.
+      .mockRejectedValueOnce(new Error("Checkout response lost"))
+      .mockResolvedValueOnce({
+        url: `${window.location.href}#stripe-replacement`,
+        checkoutSessionId: "cs_replacement",
+        checkoutAttemptId: "test-attempt",
+        reservationReused: true,
       });
-      openBuyDialog();
+    openBuyDialog();
 
-      const buy = screen.getByRole("button", { name: "Buy bundle" });
-      fireEvent.click(buy);
-      await waitFor(() => expect(mockToastError).toHaveBeenCalledTimes(1));
-      fireEvent.click(buy);
-      if (resumes) {
-        await waitFor(() => expect(window.location.hash).toBe("#stripe-own"));
-      } else {
-        await waitFor(() =>
-          expect(screen.getByLabelText("Resumable bundles")).toHaveTextContent(
-            "usage-250-v1",
-          ),
-        );
-        expect(window.location.hash).toBe("");
-      }
-      expect(mockCreatePurchaseSession).toHaveBeenLastCalledWith(
-        expect.objectContaining({ checkoutAttemptId: "test-attempt" }),
+    const buy = screen.getByRole("button", { name: "Buy bundle" });
+    fireEvent.click(buy);
+    await waitFor(() => expect(mockToastError).toHaveBeenCalledTimes(1));
+    const logError = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Buy bundle and opt in" }),
       );
-      expect(mockCreatePurchaseSession.mock.lastCall?.[0]).not.toHaveProperty(
-        "enableExtraUsageAfterPurchase",
-      );
-    },
-  );
+      await waitFor(() => expect(mockToastError).toHaveBeenCalledTimes(2));
+    } finally {
+      logError.mockRestore();
+    }
+    expect(mockCreatePurchaseSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({ enableExtraUsageAfterPurchase: true }),
+    );
+
+    fireEvent.click(buy);
+    await waitFor(() =>
+      expect(screen.getByLabelText("Resumable bundles")).toHaveTextContent(
+        "usage-250-v1",
+      ),
+    );
+    expect(window.location.hash).toBe("");
+    expect(mockCreatePurchaseSession.mock.lastCall?.[0]).not.toHaveProperty(
+      "enableExtraUsageAfterPurchase",
+    );
+  });
 });

@@ -78,12 +78,9 @@ const ExtraUsageSection = () => {
   ];
   const bundleExposure = useRef(false);
   // Reuse one attempt per bundle so a retry resumes its reservation/session.
-  // `enableExtraUsage` is the opt-in this tab sent when the attempt created
-  // its own reservation; null when the reservation came from elsewhere.
   const bundleAttemptRef = useRef<{
     bundleId: string;
     attemptId: string;
-    enableExtraUsage: boolean | null;
   } | null>(null);
   useEffect(() => {
     if (bundleCapStatus && !bundleExposure.current) {
@@ -238,18 +235,12 @@ const ExtraUsageSection = () => {
       // Honor the opt-in only while it is offered (extra usage still off).
       const enableExtraUsage =
         offerEnableExtraUsage && options?.enableExtraUsage === true;
-      const priorAttempt =
-        bundleId && bundleAttemptRef.current?.bundleId === bundleId
-          ? bundleAttemptRef.current
-          : null;
       const checkoutAttemptId =
-        priorAttempt?.attemptId ?? newCheckoutAttemptId();
+        bundleId && bundleAttemptRef.current?.bundleId === bundleId
+          ? bundleAttemptRef.current.attemptId
+          : newCheckoutAttemptId();
       if (bundleId) {
-        bundleAttemptRef.current = {
-          bundleId,
-          attemptId: checkoutAttemptId,
-          enableExtraUsage: priorAttempt?.enableExtraUsage ?? null,
-        };
+        bundleAttemptRef.current = { bundleId, attemptId: checkoutAttemptId };
       }
       const knownResumable =
         !!bundleId && resumableBundleIds.includes(bundleId);
@@ -269,35 +260,22 @@ const ExtraUsageSection = () => {
       // A resumed checkout keeps the attempt it was created under; adopt it
       // so retries and start/success analytics share one correlation ID.
       const canonicalAttemptId = result.checkoutAttemptId ?? checkoutAttemptId;
-      const sameAttempt = result.checkoutAttemptId === checkoutAttemptId;
-      const priorEnableExtraUsage = sameAttempt
-        ? (priorAttempt?.enableExtraUsage ?? null)
-        : null;
       if (bundleId) {
         bundleAttemptRef.current = {
           bundleId,
           attemptId: canonicalAttemptId,
-          // A reservation this call created carries the opt-in just sent; a
-          // reused one keeps what this attempt recorded, if anything.
-          enableExtraUsage: !sameAttempt
-            ? null
-            : result.reservationReused
-              ? priorEnableExtraUsage
-              : enableExtraUsage,
         };
       }
 
-      // A reused bundle reservation keeps its original Stripe inputs, so the
-      // opt-in shown here may not apply. Unless the user chose to resume it
-      // or this tab created it with the same choice, stop before checkout and
-      // offer it as a resume, which hides the choice.
+      // A reused checkout keeps its original opt-in. A replacement reservation
+      // can reuse the same attempt ID, so require the explicit Resume action
+      // whenever the dialog offered a new opt-in.
       if (
         result.url &&
         bundleId &&
         result.reservationReused &&
         offerEnableExtraUsage &&
-        !knownResumable &&
-        priorEnableExtraUsage !== enableExtraUsage
+        !knownResumable
       ) {
         setReusedBundleIds((ids) => [...ids, bundleId]);
         toast.error(
