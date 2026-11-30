@@ -269,18 +269,21 @@ const ExtraUsageSection = () => {
       // A resumed checkout keeps the attempt it was created under; adopt it
       // so retries and start/success analytics share one correlation ID.
       const canonicalAttemptId = result.checkoutAttemptId ?? checkoutAttemptId;
+      const sameAttempt = result.checkoutAttemptId === checkoutAttemptId;
+      const priorEnableExtraUsage = sameAttempt
+        ? (priorAttempt?.enableExtraUsage ?? null)
+        : null;
       if (bundleId) {
         bundleAttemptRef.current = {
           bundleId,
           attemptId: canonicalAttemptId,
           // A reservation this call created carries the opt-in just sent; a
           // reused one keeps what this attempt recorded, if anything.
-          enableExtraUsage:
-            canonicalAttemptId !== checkoutAttemptId
-              ? null
-              : result.reservationReused
-                ? (priorAttempt?.enableExtraUsage ?? null)
-                : enableExtraUsage,
+          enableExtraUsage: !sameAttempt
+            ? null
+            : result.reservationReused
+              ? priorEnableExtraUsage
+              : enableExtraUsage,
         };
       }
 
@@ -294,7 +297,7 @@ const ExtraUsageSection = () => {
         result.reservationReused &&
         offerEnableExtraUsage &&
         !knownResumable &&
-        priorAttempt?.enableExtraUsage !== enableExtraUsage
+        priorEnableExtraUsage !== enableExtraUsage
       ) {
         setReusedBundleIds((ids) => [...ids, bundleId]);
         toast.error(
