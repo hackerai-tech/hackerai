@@ -243,6 +243,20 @@ describe("dedicated file_edit executor", () => {
     expect(commandRun).not.toHaveBeenCalled();
   });
 
+  test("reports a long missing find string without splitting an emoji", async () => {
+    const { sandbox } = makeNativeDesktopSandbox();
+    const find = `${"x".repeat(49)}🚀 not in the file`;
+    const result = (await runTool(createFileEdit(makeContext(sandbox)), {
+      path: "C:\\repo\\app.ts",
+      brief: "Edit a missing line",
+      edits: [{ find, replace: "new" }],
+    })) as { error: string };
+
+    expect(result.error).toContain(`Edit #1: "${"x".repeat(49)}..."`);
+    expect(result.error).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(sandbox.files.write).not.toHaveBeenCalled();
+  });
+
   test("requests file-edit approval before touching the sandbox", async () => {
     const sandbox = makeSandbox(jest.fn());
     const requestToolApproval = jest.fn(async () => ({
