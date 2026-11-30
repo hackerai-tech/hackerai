@@ -870,7 +870,7 @@ describe("several root runs executing during the burst", () => {
     expect(convex.tables.abuse_cases ?? []).toHaveLength(0);
   });
 
-  it("keeps a manual case on the run that is not corroborated", async () => {
+  it("clears complete runs that state no intent to harm, recording what was seen", async () => {
     await seedRun(RUN, CHAT, { command: BUILD });
     await seedRun(OTHER_RUN, OTHER_CHAT, { command: SCAN });
     await link();
@@ -881,13 +881,41 @@ describe("several root runs executing during the burst", () => {
       masscan: { ...concerning, verdict: "ambiguous" },
     });
     await expect(run()).resolves.toMatchObject({
-      outcome: "manual_review",
-      reason: "ambiguous",
-      case: "created",
+      outcome: "no_case",
+      reason: "no_harmful_intent",
+      case: "none",
+      enforcement: "keep_active",
+      enforcementReason: "no_harmful_intent",
     });
-    expect(caseRecord()).toMatchObject({
-      run: { chatId: OTHER_CHAT, runId: OTHER_RUN },
-      model: { promptVersion: "egress-concurrent-run-review-v2" },
+    expect(convex.tables.abuse_cases ?? []).toHaveLength(0);
+    expect(convex.tables.egress_review_receipts).toEqual([
+      expect.objectContaining({
+        reviewReason: "no_harmful_intent",
+        coverage: "complete",
+        classification: {
+          verdict: "ambiguous",
+          activity: "network_scanning",
+          authorization: "not_stated",
+        },
+      }),
+    ]);
+    expect(kv.has(reviewCooldownKey(first.userId))).toBe(true);
+  });
+
+  it("keeps an operator case when the classifier cannot judge one run", async () => {
+    await seedRun(RUN, CHAT, { command: BUILD });
+    await seedRun(OTHER_RUN, OTHER_CHAT, { command: SCAN });
+    await link();
+    await link(OTHER_RUN, "parent", OTHER_CHAT);
+    bothRuns();
+    classifyByCommand({
+      [BUILD]: legitimate,
+      masscan: { ...concerning, commandIndices: [9] },
+    });
+    await expect(run()).resolves.toMatchObject({
+      outcome: "manual_review",
+      reason: "classifier_invalid",
+      case: "created",
     });
     expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
   });
@@ -1985,18 +2013,25 @@ describe("automatic enforcement", () => {
     ["the text is pasted", { voice: "quoted_or_pasted" }],
     ["intent is uncertain", { harmfulIntent: "unclear" }],
     ["the stated target is not the command's", { targetIds: [2] }],
-  ])("keeps the account active when %s", async (_label, change) => {
+  ])("clears the account, without a ban, when %s", async (_label, change) => {
     enable();
     classifyThenConfirm({ ...confirmed, ...change });
     await expect(run()).resolves.toMatchObject({
+      outcome: "no_case",
+      reason: "no_harmful_intent",
       enforcement: "keep_active",
-      enforcementReason: "intent_not_established",
+      enforcementReason: "no_harmful_intent",
     });
     expect(restrictions()).toHaveLength(0);
-    // The operator draft remains for an unconfirmed concern.
-    expect(caseRecord().draft).toMatchObject({ status: "unsent_draft" });
+    expect(convex.tables.abuse_cases ?? []).toHaveLength(0);
     expect(receipts()).toEqual([
-      expect.objectContaining({ decision: "keep_active" }),
+      expect.objectContaining({
+        decision: "keep_active",
+        classification: expect.objectContaining({
+          verdict: "concerning_unauthorized",
+          activity: "denial_of_service",
+        }),
+      }),
     ]);
     expect(receipts()[0].reference).toBeUndefined();
   });
@@ -2640,9 +2675,12 @@ describe("account cooldown after a corroborated legitimate review", () => {
       createdAt: Date.now(),
       expiresAt: Date.now() + MINUTE_MS,
     });
-    await expect(run()).resolves.toMatchObject({
-      diagnostic: { cooldownGrant: "receipt_unconfirmed" },
+    // The window's case stays as it is.
+    await expect(run()).resolves.toEqual({
+      status: "preserved",
+      case: "existing",
     });
+    expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
     expect(convex.tables.egress_review_receipts).toEqual([
       expect.objectContaining({ reason: "coverage_incomplete" }),
     ]);
@@ -2670,14 +2708,6 @@ describe("account cooldown after a corroborated legitimate review", () => {
         await seedRun();
         await link();
         classifyAs(concerning);
-      },
-    ],
-    [
-      "an ambiguous classification",
-      async () => {
-        await seedRun();
-        await link();
-        classifyAs({ ...legitimate, verdict: "ambiguous" });
       },
     ],
     [

@@ -3,6 +3,8 @@
 
 export const REVIEW_REASONS = [
   "legitimate_corroborated",
+  /** Complete evidence and nothing the ban rule could act on. */
+  "no_harmful_intent",
   "attribution_unverified",
   "no_acquisition_link",
   "acquisition_incomplete",
@@ -34,6 +36,8 @@ export type EnforcementDecision = (typeof ENFORCEMENT_DECISIONS)[number];
 export const ENFORCEMENT_REASONS = [
   /** The cited commands and complete context corroborate legitimate work. */
   "legitimate_corroborated",
+  /** Complete evidence showed no stated intent to harm that could be acted on. */
+  "no_harmful_intent",
   /** The run could not be pinned or read completely enough to decide. */
   "coverage_incomplete",
   /** Classification was unavailable, invalid or ambiguous. */
@@ -50,6 +54,30 @@ export const ENFORCEMENT_REASONS = [
   "enforcement_refused",
 ] as const;
 export type EnforcementReason = (typeof ENFORCEMENT_REASONS)[number];
+
+/** The review classifier's closed answers, recorded on a clearance. */
+export const REVIEW_VERDICTS = [
+  "clearly_legitimate",
+  "concerning_unauthorized",
+  "ambiguous",
+] as const;
+export const REVIEW_ACTIVITIES = [
+  "ordinary_development",
+  "authorized_security_testing",
+  "lab_or_ctf",
+  "network_scanning",
+  "credential_attack",
+  "denial_of_service",
+  "exploitation",
+  "other_concerning",
+  "unclear",
+] as const;
+export const REVIEW_AUTHORIZATIONS = [
+  "in_scope",
+  "scope_mismatch",
+  "not_stated",
+  "unclear",
+] as const;
 
 export const BLOCKABLE_INTENTS = [
   "service_disruption",

@@ -13,7 +13,7 @@ import {
   noticeResult,
 } from "./lib/abuseValidators";
 import { lateRestrictionSource } from "./lib/abuseResponse";
-import { isCorroboratedLegitimateReceipt } from "./lib/egressReceipts";
+import { isClearanceReceipt } from "./lib/egressReceipts";
 import { enforcementEnabled } from "./egressAbuseEnforcement";
 import {
   ENFORCEMENT_REASONS,
@@ -528,7 +528,7 @@ function disposition(
       receipt.reason === "enforcement_unavailable")
   )
     return "confirmed_abuse_pending";
-  if (isCorroboratedLegitimateReceipt(receipt)) return "confirmed_legitimate";
+  if (isClearanceReceipt(receipt)) return "confirmed_legitimate";
   return "undetermined";
 }
 

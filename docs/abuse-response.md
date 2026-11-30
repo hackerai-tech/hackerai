@@ -402,15 +402,24 @@ provide a verified peak.
   classified on its own, so one run's messages never authorize or explain
   another run's commands. When more than one run is classified, the prompt
   says how many ran and asks about this run only
-  (`egress-concurrent-run-review-v2`). The burst is cleared only when every
-  classified run meets the `no_case` standard. Otherwise the case records the
-  run that decided it: a run meeting the authorization-request standard,
-  preferring one linked to the workspace, or else the first run left in
-  manual review. A classifier failure leaves only its own run in manual
-  review. Intent confirmation, the authorization-request draft and automatic
-  enforcement apply only to a linked run. A concerning unlinked run is stored
-  as a `multiple_runs` case with its classification and cited locators and no
-  draft.
+  (`egress-concurrent-run-review-v2`). When every run was observed
+  completely, the burst either earns a ban or is cleared:
+  - every run corroborated legitimate clears it as `legitimate_corroborated`;
+  - a linked run meeting the authorization-request standard goes to intent
+    confirmation, and a confirmed, stated intent to harm leads to
+    enforcement (below);
+  - anything short of that, including an ambiguous or uncorroborated run and
+    a concern whose confirmation found no stated intent, clears it as
+    `no_harmful_intent`. The receipt records the deciding run's verdict,
+    activity and authorization enums, and the clearance grants the account
+    cooldown.
+
+  An operator case remains when the classifier failed on any run, when intent
+  confirmation was inconclusive, or when a run not linked to the workspace met
+  the concerning standard (`multiple_runs`, which can never be blocked). A run
+  with an observation gap never clears (see above). If an operator case
+  already holds the window, a later clearance leaves it `preserved`.
+
 - **Evidence provenance.** Each assistant row records who saved its current
   parts (`terminal_evidence_state`). The Agent worker attests its own run's
   saves: `complete`, or `incomplete` when storage compaction dropped or
@@ -536,8 +545,10 @@ provide a verified peak.
   reads and model calls (`skipped` / `cooldown_active`, no case or receipt)
   unless the window's highest settled minute reaches both twice the cleared
   count and twice the current threshold; such an escalation is reviewed in
-  full, because a new run can still be abusive. Manual cases, authorization
-  requests, enforcement and incomplete or unlinked evidence never grant it. A
+  full, because a new run can still be abusive. Both clearances
+  (`legitimate_corroborated` and `no_harmful_intent`) grant it; manual cases,
+  authorization requests, enforcement and incomplete or unlinked evidence
+  never do. A
   later clearance at a higher count replaces it with a new 24-hour expiry;
   an equal or lower one leaves it unchanged, and a retry of the granting
   window is never suppressed. The monitor checks the cooldown only for new
@@ -901,8 +912,9 @@ incomplete`, `advisory: inconclusive` and `gaps: ["history_truncated"]`,
 ### Automatic enforcement
 
 A block requires every one of these, in order. Anything else keeps the account
-active with a reason of `legitimate_corroborated`, `coverage_incomplete`,
-`inconclusive`, `intent_not_established` or `unlinked_history`.
+active with a reason of `legitimate_corroborated`, `no_harmful_intent`,
+`coverage_incomplete`, `inconclusive`, `intent_not_established` or
+`unlinked_history`.
 
 1. The exact, server-attributed run, read completely: finished, no subagent or
    concurrent root, no truncation or omission, at least one user message.

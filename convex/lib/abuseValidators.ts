@@ -7,7 +7,10 @@ import {
   EVIDENCE_MODES,
   NOTICE_RESULTS,
   REVIEW_COVERAGE,
+  REVIEW_ACTIVITIES,
+  REVIEW_AUTHORIZATIONS,
   REVIEW_REASONS,
+  REVIEW_VERDICTS,
 } from "../../lib/abuse/egress-outcomes";
 
 export const abuseStatus = v.union(
@@ -232,6 +235,14 @@ export const egressReviewReceiptFields = {
   ),
   refusal: v.optional(blockRefusal),
   intentKind: v.optional(blockableIntent),
+  /** What the classifier concluded about the run that decided a clearance. */
+  classification: v.optional(
+    v.object({
+      verdict: literals(REVIEW_VERDICTS),
+      activity: literals(REVIEW_ACTIVITIES),
+      authorization: literals(REVIEW_AUTHORIZATIONS),
+    }),
+  ),
   createdAt: v.number(),
   expiresAt: v.number(),
 };

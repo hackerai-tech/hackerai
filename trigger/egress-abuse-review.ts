@@ -1419,33 +1419,42 @@ async function reviewBurst(
       true,
     );
   }
-  const deciding =
-    concerningRuns.find(({ linked }) => linked) ??
-    concerningRuns[0] ??
-    decided.find(({ decision }) => decision.outcome === "manual_review");
-  if (!deciding) {
-    const [{ base }] = decided;
-    const decision = {
-      outcome: "no_case",
-      reason: "legitimate_corroborated",
-    } as const;
+  // Every run was observed completely. A ban needs a stated intent to harm
+  // (below); anything short of that clears the burst, unless a classifier
+  // failed or a run not linked to the workspace showed a corroborated concern.
+  const clear = async (
+    reason: "legitimate_corroborated" | "no_harmful_intent",
+    from: (typeof decided)[number],
+  ): Promise<EgressAbuseReviewResult> => {
+    const decision = { outcome: "no_case", reason } as const;
     const saveClearance = () =>
       client.mutation(api.egressAbuseReview.recordReceipt, {
         serviceKey,
         digest,
-        ...buildReceipt(decision, base, {
+        ...buildReceipt(decision, from.base, {
           decision: "keep_active",
-          reason: "legitimate_corroborated",
+          reason,
         }),
+        ...(from.classification
+          ? {
+              classification: {
+                verdict: from.classification.verdict,
+                activity: from.classification.activity,
+                authorization: from.classification.authorization,
+              },
+            }
+          : {}),
         caseOutcome: "none",
       });
     let confirmedLegitimate = false;
     try {
       // The digest makes a retry after a lost reply idempotent. Reuse the
       // classification already in memory rather than running the task again.
-      confirmedLegitimate =
-        (await saveClearance().catch(saveClearance)).confirmedLegitimate ===
-        true;
+      const saved = await saveClearance().catch(saveClearance);
+      // An operator case already holds this window; it stays as it is.
+      if (saved.outcome === "existing" && !saved.confirmedLegitimate)
+        return { status: "preserved", case: "existing" };
+      confirmedLegitimate = saved.confirmedLegitimate === true;
     } catch {
       logger.warn("Egress abuse review receipt could not be confirmed", {
         decision: "keep_active",
@@ -1466,12 +1475,26 @@ async function reviewBurst(
     return {
       status: "completed",
       outcome: "no_case",
-      reason: decision.reason,
+      reason,
       case: "none",
       enforcement: "keep_active",
-      enforcementReason: "legitimate_corroborated",
+      enforcementReason: reason,
     };
-  }
+  };
+  // A run the classifier could not judge cannot be cleared.
+  const unjudged = decided.find(
+    ({ classification, decision }) =>
+      !classification || decision.reason === "classifier_invalid",
+  );
+  const unlinkedConcern = concerningRuns.some(({ linked }) => !linked);
+  const deciding =
+    concerningRuns.find(({ linked }) => linked) ??
+    concerningRuns[0] ??
+    unjudged ??
+    decided.find(({ decision }) => decision.outcome === "manual_review");
+  if (!deciding) return clear("legitimate_corroborated", decided[0]);
+  if (deciding.decision.outcome === "manual_review" && !unjudged)
+    return clear("no_harmful_intent", deciding);
   const {
     decision,
     classification,
@@ -1526,11 +1549,20 @@ async function reviewBurst(
         runStart: evidence.runStart,
       });
   }
-  if (!check.block)
+  if (!check.block) {
+    // No stated intent to harm: clear it, unless the confirmation could not
+    // decide or another run still needs an operator.
+    if (
+      check.reason === "intent_not_established" &&
+      !unjudged &&
+      !unlinkedConcern
+    )
+      return clear("no_harmful_intent", deciding);
     return persist(outcome, details, {
       decision: "keep_active",
       reason: check.reason,
     });
+  }
 
   const blockRecord = (
     status: CaseEnforcementRecord["decision"],

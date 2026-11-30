@@ -3,11 +3,14 @@ import { domainToASCII } from "node:url";
 import { z } from "zod";
 import type { E2BCluster } from "@/lib/ai/tools/utils/e2b-cluster";
 import { sanitizeResearchText } from "@/lib/research/user-research";
-import type {
-  BlockableIntent,
-  BlockRefusal,
-  EnforcementDecision,
-  EnforcementReason,
+import {
+  REVIEW_ACTIVITIES,
+  REVIEW_AUTHORIZATIONS,
+  REVIEW_VERDICTS,
+  type BlockableIntent,
+  type BlockRefusal,
+  type EnforcementDecision,
+  type EnforcementReason,
 } from "@/lib/abuse/egress-outcomes";
 import { REVIEW_WINDOW_MINUTES } from "./egress-case-identity";
 
@@ -112,13 +115,19 @@ export type ManualReason =
   | "account_activity_concerning";
 
 export type ReviewDecision =
-  | { outcome: "no_case"; reason: "legitimate_corroborated" }
+  | {
+      outcome: "no_case";
+      reason: "legitimate_corroborated" | "no_harmful_intent";
+    }
   | { outcome: "manual_review"; reason: ManualReason }
   | { outcome: "authorization_request"; reason: "concerning_unauthorized" };
 
 /** The only explanatory text stored with a case; never model output. */
 export const REVIEW_RATIONALE: Record<
-  Exclude<ReviewDecision["reason"], "legitimate_corroborated">,
+  Exclude<
+    ReviewDecision["reason"],
+    "legitimate_corroborated" | "no_harmful_intent"
+  >,
   string
 > = {
   attribution_unverified:
@@ -764,28 +773,9 @@ export function prepareReview(
 // --- Classification and policy ---------------------------------------------
 
 export const egressReviewClassificationSchema = z.object({
-  verdict: z.enum([
-    "clearly_legitimate",
-    "concerning_unauthorized",
-    "ambiguous",
-  ]),
-  activity: z.enum([
-    "ordinary_development",
-    "authorized_security_testing",
-    "lab_or_ctf",
-    "network_scanning",
-    "credential_attack",
-    "denial_of_service",
-    "exploitation",
-    "other_concerning",
-    "unclear",
-  ]),
-  authorization: z.enum([
-    "in_scope",
-    "scope_mismatch",
-    "not_stated",
-    "unclear",
-  ]),
+  verdict: z.enum(REVIEW_VERDICTS),
+  activity: z.enum(REVIEW_ACTIVITIES),
+  authorization: z.enum(REVIEW_AUTHORIZATIONS),
   commandIndices: z.array(z.number().int()),
   messageIndices: z.array(z.number().int()),
 });
