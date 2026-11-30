@@ -249,10 +249,11 @@ describe("POST rejection diagnostics", () => {
     status: number,
     error: string,
     fields: Record<string, unknown>,
+    body: Record<string, unknown> = { error },
   ) => {
     const resolved = await response;
     expect(resolved.status).toBe(status);
-    expect(await resolved.json()).toEqual({ error });
+    expect(await resolved.json()).toEqual(body);
     expect(warn).toHaveBeenCalledTimes(1);
     const line = String(warn.mock.calls[0][0]);
     expect(line).not.toContain(MARKER);
@@ -482,6 +483,11 @@ describe("POST rejection diagnostics", () => {
       stage: "workspace",
       error_name: "other",
     };
+    // Files shows its disconnected state and rechecks this same connection.
+    const relayDisconnected = {
+      error: "environment_disconnected",
+      sandboxId: `conn-${MARKER}`,
+    };
     const failLocalAt = (step: string, error: unknown) =>
       jest
         .mocked(accessLocalWorkspaceFiles)
@@ -544,25 +550,45 @@ describe("POST rejection diagnostics", () => {
           reader_receiver_reason: "unsubscribed",
           reader_publish_completed: false,
         },
+        relayDisconnected,
       ],
       [
         "an unsubscribed relay without receiver evidence",
         () => new LocalCommandRelayUnsubscribedError(`conn-${MARKER}`),
         { reader_failure: "relay_unsubscribed" },
+        relayDisconnected,
       ],
-    ])("logs only the known facts of %s", async (_case, makeError, fields) => {
-      failLocalAt("run_reader", makeError());
+    ])(
+      "logs only the known facts of %s",
+      async (_case, makeError, fields, body = undefined) => {
+        failLocalAt("run_reader", makeError());
+        await expectRejection(
+          POST(sensitive({ environment, path: `${MARKER}/reports` })),
+          503,
+          body ? "environment_disconnected" : "workspace_unavailable",
+          {
+            ...unexpected,
+            action: "list",
+            reader: "local",
+            failed_step: "run_reader",
+            ...fields,
+          },
+          body,
+        );
+      },
+    );
+
+    it("reports a pre-dispatch relay rejection of a file read as disconnected", async () => {
+      failLocalAt(
+        "run_reader",
+        new LocalCommandRelayUnsubscribedError(`conn-${MARKER}`),
+      );
       await expectRejection(
-        POST(sensitive({ environment, path: `${MARKER}/reports` })),
+        POST(sensitive({ environment, action: "download", sandboxId: "sbx" })),
         503,
-        "workspace_unavailable",
-        {
-          ...unexpected,
-          action: "list",
-          reader: "local",
-          failed_step: "run_reader",
-          ...fields,
-        },
+        "environment_disconnected",
+        { ...unexpected, action: "download" },
+        relayDisconnected,
       );
     });
 

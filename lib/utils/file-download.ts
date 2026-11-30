@@ -5,6 +5,7 @@ import {
   saveFileToLocal,
   saveBinaryFileToLocal,
 } from "@/app/hooks/useTauri";
+import { FileTooLargeError } from "./file-save-limits";
 
 /**
  * Options for file download/save operations.
@@ -90,7 +91,11 @@ export async function downloadFile({
           error,
         );
       toast.error(
-        unsupported ? "Update Desktop to save reports" : "Failed to save file",
+        unsupported
+          ? "Update Desktop to save reports"
+          : error instanceof FileTooLargeError
+            ? error.message
+            : "Failed to save file",
       );
       return {
         outcome: "failed",

@@ -20,10 +20,17 @@ import {
 } from "lucide-react";
 import {
   elapsedMs,
+  saveFailureReason,
   telemetryNow,
   trackWorkspaceFiles,
+  type WorkspaceDownloadFailureReason,
 } from "@/lib/analytics/workspace-files";
-import { WorkspaceFileTree } from "./WorkspaceFileTree";
+import {
+  binarySaveLimit,
+  DESKTOP_SAVE_LIMIT_MESSAGE,
+  FileTooLargeError,
+} from "@/lib/utils/file-save-limits";
+import { WorkspaceFileTree, workspaceSizeNote } from "./WorkspaceFileTree";
 import WorkspaceFilePreview, {
   type WorkspacePreview,
 } from "./WorkspaceFilePreview";
@@ -80,6 +87,26 @@ const errors: Record<string, string> = {
   select_environment:
     "Select a specific connected computer before browsing files.",
 };
+/** A rejected Files request. `sandboxId` is the server-resolved owner
+ * connection, present only on `environment_disconnected`. */
+class WorkspaceRequestError extends Error {
+  constructor(
+    readonly code: unknown,
+    readonly sandboxId?: string,
+  ) {
+    super(
+      (typeof code === "string" && errors[code]) ||
+        "Workspace unavailable. Reconnect your environment and refresh.",
+    );
+  }
+}
+/** Relay presence rejected the request before dispatch: nothing ran. */
+const isRelayDisconnected = (error: unknown): error is WorkspaceRequestError =>
+  error instanceof WorkspaceRequestError &&
+  error.code === "environment_disconnected";
+/** Bounded listing rechecks after a relay disconnect (about 90 seconds in
+ * total). Refresh stays available after they run out. */
+const RELAY_RECHECK_DELAYS_MS = [2_000, 4_000, 8_000, 15_000, 30_000, 30_000];
 const sizeLabel = (size: number) =>
   size < 1024
     ? `${size} B`
@@ -121,6 +148,8 @@ export function LiveWorkspaceFilesPanel({
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<WorkspacePreview | null>(null);
   const [savedOpen, setSavedOpen] = useState(false);
+  // Index into RELAY_RECHECK_DELAYS_MS while waiting for the relay; else null.
+  const [relayRecheck, setRelayRecheck] = useState<number | null>(null);
   const sandboxId = useRef<string | undefined>(undefined);
   const fileRequest = useRef<AbortController | null>(null);
   const resume = useRef(false);
@@ -152,14 +181,28 @@ export function LiveWorkspaceFilesPanel({
       });
       const data = await response.json();
       if (!response.ok)
-        throw new Error(
-          errors[data.error] ??
-            "Workspace unavailable. Reconnect your environment and refresh.",
+        throw new WorkspaceRequestError(
+          data.error,
+          typeof data.sandboxId === "string" ? data.sandboxId : undefined,
         );
       return data;
     },
     [chatId, environment],
   );
+  /** Show the existing disconnected state for a verified pre-dispatch relay
+   * rejection, then recheck the listing on the same connection. A request
+   * that had no connection yet pins the owner connection the server resolved;
+   * the server rejects a different connection, so another machine is never
+   * opened. Saves and previews are never replayed. */
+  const showRelayDisconnected = useCallback((cause: WorkspaceRequestError) => {
+    if (!sandboxId.current) sandboxId.current = cause.sandboxId;
+    fileRequest.current?.abort();
+    setFileBusy(false);
+    setPreview(null);
+    setListing(null);
+    setStatus((previous) => ({ ...previous, state: "disconnected" }));
+    setRelayRecheck(sandboxId.current ? 0 : null);
+  }, []);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -177,6 +220,7 @@ export function LiveWorkspaceFilesPanel({
     fileRequest.current?.abort();
     setFileBusy(false);
     setPreview(null);
+    setRelayRecheck(null);
     const action = resume.current ? "resume" : "list";
     resume.current = false;
     request(action, { path, search: query, offset }, controller.signal)
@@ -187,13 +231,56 @@ export function LiveWorkspaceFilesPanel({
         setListing(data.entries ? data : null);
       })
       .catch((cause) => {
-        if (!controller.signal.aborted) setError(cause.message);
+        if (controller.signal.aborted) return;
+        if (isRelayDisconnected(cause)) showRelayDisconnected(cause);
+        else setError(cause.message);
       })
       .finally(() => {
         if (!controller.signal.aborted) setBusy(false);
       });
     return () => controller.abort();
-  }, [request, path, query, offset, version]);
+  }, [request, path, query, offset, version, showRelayDisconnected]);
+
+  // Recheck only the current listing, pinned to the same connection, and keep
+  // the disconnected state visible meanwhile. Navigation, refresh, scope
+  // changes and unmount cancel a pending recheck and ignore its late result.
+  useEffect(() => {
+    const delay =
+      relayRecheck === null ? undefined : RELAY_RECHECK_DELAYS_MS[relayRecheck];
+    const pinned = sandboxId.current;
+    if (relayRecheck === null || delay === undefined || !pinned) return;
+    const controller = new AbortController();
+    const next = () => setRelayRecheck(relayRecheck + 1);
+    const timer = setTimeout(() => {
+      request(
+        "list",
+        { path, search: query, offset, sandboxId: pinned },
+        controller.signal,
+      )
+        .then((data) => {
+          if (controller.signal.aborted) return;
+          if (data.sandboxId && data.sandboxId !== pinned) {
+            setRelayRecheck(null);
+            setError(errors.workspace_changed);
+            return;
+          }
+          if (!data.entries && data.state === "disconnected") return next();
+          setRelayRecheck(null);
+          setStatus(data);
+          setListing(data.entries ? data : null);
+        })
+        .catch((cause) => {
+          if (controller.signal.aborted) return;
+          if (isRelayDisconnected(cause)) return next();
+          setRelayRecheck(null);
+          setError(cause.message);
+        });
+    }, delay);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [relayRecheck, request, path, query, offset]);
 
   useEffect(() => () => fileRequest.current?.abort(), []);
   useEffect(
@@ -214,13 +301,13 @@ export function LiveWorkspaceFilesPanel({
     download: boolean,
     selectedPath?: string,
   ) => {
-    fileRequest.current?.abort();
-    const controller = new AbortController();
-    fileRequest.current = controller;
-    setFileBusy(true);
-    setError(null);
     const started = telemetryNow();
     const entryPoint = onOpenFile ? "computer_files" : "other";
+    const native = isTauriEnvironment();
+    const saveLimit = binarySaveLimit(native);
+    const tooLarge = native
+      ? DESKTOP_SAVE_LIMIT_MESSAGE
+      : errors.file_too_large;
     const trackPreview = (outcome: "success" | "failed" | "unavailable") =>
       trackWorkspaceFiles("workspace_file_preview", {
         outcome,
@@ -230,7 +317,7 @@ export function LiveWorkspaceFilesPanel({
       });
     const trackDownload = (
       outcome: "success" | "initiated" | "canceled" | "failed",
-      reason?: "unsupported_native" | "unavailable",
+      reason?: WorkspaceDownloadFailureReason,
     ) =>
       trackWorkspaceFiles("workspace_file_download", {
         outcome,
@@ -240,8 +327,21 @@ export function LiveWorkspaceFilesPanel({
         reason,
         duration_ms: elapsedMs(started),
       });
+    // A listed size over the limit is explained before any transfer starts.
+    if (download && native && entry.size > saveLimit) {
+      setError(tooLarge);
+      trackDownload("failed", "too_large");
+      return;
+    }
+    fileRequest.current?.abort();
+    const controller = new AbortController();
+    fileRequest.current = controller;
+    setFileBusy(true);
+    setError(null);
     // Binary content has no preview; that format limit is not a failed read.
     let unsupported = false;
+    // Set once every byte is loaded: later failures are save failures.
+    let saving = false;
     try {
       const filePath =
         selectedPath ?? (path ? `${path}/${entry.name}` : entry.name);
@@ -265,6 +365,14 @@ export function LiveWorkspaceFilesPanel({
       for (;;) {
         const chunk = Uint8Array.from(atob(data.data), (c) => c.charCodeAt(0));
         total += chunk.length;
+        // An absent or stale listed size: stop at the reported size or at the
+        // bytes counted so far, before fetching more chunks.
+        if (
+          download &&
+          native &&
+          (Number(data.size) > saveLimit || total > saveLimit)
+        )
+          throw new FileTooLargeError(tooLarge);
         if (
           total > WORKSPACE_DOWNLOAD_LIMIT ||
           data.size !== expectedSize ||
@@ -291,12 +399,13 @@ export function LiveWorkspaceFilesPanel({
         position += chunk.length;
       }
       if (download) {
-        if (isTauriEnvironment()) {
+        saving = true;
+        if (native) {
           const saved = await downloadFile({
             filename: entry.name,
             content: bytes,
           });
-          trackDownload(saved.outcome, saved.reason);
+          trackDownload(saved.outcome, saveFailureReason(saved));
         } else {
           const url = URL.createObjectURL(new Blob([bytes]));
           const link = document.createElement("a");
@@ -360,13 +469,35 @@ export function LiveWorkspaceFilesPanel({
         trackPreview("success");
       }
     } catch (cause) {
-      if (!controller.signal.aborted) {
-        setError(
-          cause instanceof Error ? cause.message : "Unable to read file.",
-        );
-        if (download) trackDownload("failed");
-        else if (!unsupported) trackPreview("failed");
+      if (controller.signal.aborted) return;
+      if (isRelayDisconnected(cause)) {
+        if (download) trackDownload("failed", "unavailable");
+        else trackPreview("unavailable");
+        showRelayDisconnected(cause);
+        return;
       }
+      const tooLargeDownload =
+        download &&
+        (cause instanceof FileTooLargeError ||
+          (cause instanceof WorkspaceRequestError &&
+            cause.code === "file_too_large"));
+      setError(
+        tooLargeDownload
+          ? tooLarge
+          : cause instanceof Error
+            ? cause.message
+            : "Unable to read file.",
+      );
+      if (download)
+        trackDownload(
+          "failed",
+          tooLargeDownload
+            ? "too_large"
+            : saving
+              ? "write_failed"
+              : "transfer_failed",
+        );
+      else if (!unsupported) trackPreview("failed");
     } finally {
       if (!controller.signal.aborted) setFileBusy(false);
     }
@@ -620,11 +751,19 @@ export function LiveWorkspaceFilesPanel({
               busy={fileBusy}
               selected={preview?.path}
               load={async (folderPath, pageOffset, signal) => {
-                const data = await request(
-                  "list",
-                  { path: folderPath, offset: pageOffset },
-                  signal,
-                );
+                let data;
+                try {
+                  data = await request(
+                    "list",
+                    { path: folderPath, offset: pageOffset },
+                    signal,
+                  );
+                } catch (cause) {
+                  if (signal.aborted || !isRelayDisconnected(cause))
+                    throw cause;
+                  showRelayDisconnected(cause);
+                  return null;
+                }
                 if (signal.aborted) return null;
                 if (!data.entries) {
                   setStatus(data);
@@ -714,9 +853,7 @@ export function LiveWorkspaceFilesPanel({
                           {entry.kind === "file" &&
                             entry.size > WORKSPACE_PREVIEW_LIMIT && (
                               <span className="block text-xs text-muted-foreground">
-                                {entry.size > WORKSPACE_DOWNLOAD_LIMIT
-                                  ? "Exceeds 50 MB download limit"
-                                  : "Too large to preview · Download available"}
+                                {workspaceSizeNote(entry.size)}
                               </span>
                             )}
                         </span>

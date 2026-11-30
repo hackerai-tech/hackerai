@@ -43,8 +43,10 @@ import {
 import WorkspaceFilePreview from "./WorkspaceFilePreview";
 import {
   elapsedMs,
+  saveFailureReason,
   telemetryNow,
   trackWorkspaceFiles,
+  type WorkspaceDownloadFailureReason,
 } from "@/lib/analytics/workspace-files";
 import { downloadFile } from "@/lib/utils/file-download";
 import { isTauriEnvironment } from "../hooks/useTauri";
@@ -647,7 +649,7 @@ function LoadedFilePreview({
     const started = telemetryNow();
     const track = (
       outcome: "success" | "initiated" | "canceled" | "failed",
-      reason?: "unsupported_native",
+      reason?: WorkspaceDownloadFailureReason,
     ) =>
       trackWorkspaceFiles("workspace_file_download", {
         outcome,
@@ -663,7 +665,7 @@ function LoadedFilePreview({
           filename: loaded.file.name,
           content: loaded.bytes,
         });
-        track(result.outcome, result.reason);
+        track(result.outcome, saveFailureReason(result));
       } else {
         const url = URL.createObjectURL(new Blob([loaded.bytes]));
         const link = document.createElement("a");
@@ -676,7 +678,8 @@ function LoadedFilePreview({
         track("initiated");
       }
     } catch (cause) {
-      track("failed");
+      // The snapshot bytes are already loaded; only the save handoff failed.
+      track("failed", "write_failed");
       setError(cause instanceof Error ? cause.message : "Download failed.");
     } finally {
       setBusy(false);
