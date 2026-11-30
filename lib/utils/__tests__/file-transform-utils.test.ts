@@ -971,6 +971,105 @@ describe("processMessageFiles image size guards", () => {
     );
   });
 
+  it("reports renewal provenance only for owner-checked user images it keeps provider-visible", async () => {
+    mockConvexAction.mockResolvedValue([
+      fileUrlInfo("https://storage.example/user.png", { sizeBytes: 100 }),
+      fileUrlInfo("https://storage.example/report.pdf", {
+        mediaType: "application/pdf",
+        name: "report.pdf",
+        sizeBytes: 100,
+      }),
+      null,
+      fileUrlInfo("https://storage.example/broken.png", { sizeBytes: 100 }),
+      fileUrlInfo("https://storage.example/assistant.png", { sizeBytes: 100 }),
+    ]);
+    global.fetch = jest.fn(async (url: string) =>
+      responseLike({
+        body: streamBody(
+          String(url).includes("broken")
+            ? new TextEncoder().encode("not a png")
+            : VALID_PNG_BYTES,
+        ),
+      }),
+    ) as any;
+
+    const result = await processMessageFiles(
+      [
+        {
+          id: "m1",
+          role: "user",
+          parts: [
+            {
+              type: "file",
+              mediaType: "image/png",
+              fileId: "file_user",
+              name: "user.png",
+              // A client URL is never provenance; storage's URL replaces it.
+              url: "https://client.example/user.png",
+            },
+            {
+              type: "file",
+              mediaType: "application/pdf",
+              fileId: "file_pdf",
+              name: "report.pdf",
+            },
+            {
+              type: "file",
+              mediaType: "image/png",
+              fileId: "file_unowned",
+              name: "other.png",
+              url: "https://client.example/other.png",
+            },
+            {
+              type: "file",
+              mediaType: "image/png",
+              fileId: "file_broken",
+              name: "broken.png",
+            },
+            {
+              type: "file",
+              mediaType: "image/png",
+              url: "data:image/png;base64,AA",
+            },
+          ],
+        },
+        {
+          id: "m2",
+          role: "assistant",
+          parts: [
+            {
+              type: "file",
+              mediaType: "image/png",
+              fileId: "file_assistant",
+              name: "assistant.png",
+            },
+          ],
+        },
+      ] as any,
+      "agent",
+      "user123",
+      "/home/user/upload",
+      "pro",
+    );
+
+    expect(mockConvexAction).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        userId: "user123",
+        fileIds: [
+          "file_user",
+          "file_pdf",
+          "file_unowned",
+          "file_broken",
+          "file_assistant",
+        ],
+      }),
+    );
+    expect(result.ownerCheckedUserImageUrls).toEqual([
+      { fileId: "file_user", url: "https://storage.example/user.png" },
+    ]);
+  });
+
   it("does not stage a client-supplied URL when storage resolution fails", async () => {
     mockConvexAction.mockResolvedValue([null]);
 

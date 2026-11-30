@@ -11,9 +11,13 @@ import { createRunTerminalCmd } from "./run-terminal-cmd";
 import { createInteractTerminalSession } from "./interact-terminal-session";
 import { createGetTerminalFiles } from "./get-terminal-files";
 import { createFile, createFileEdit, createFileWrite } from "./file";
-import { createFileViewPreviewUrlResolver } from "./utils/file-view-preview-urls";
+import {
+  createFileViewPreviewUrlResolver,
+  type FileViewPreviewUrlRenewalSummary,
+} from "./utils/file-view-preview-urls";
 import { getSandboxUploadedFileUrl } from "./utils/sandbox-file-uploader";
 import type { Id } from "@/convex/_generated/dataModel";
+import type { OwnerCheckedUserImageUrl } from "@/lib/utils/file-transform-utils";
 import { createWebSearch } from "./web-search";
 import { createOpenUrlTool } from "./open-url";
 import { createTodoWrite } from "./todo-write";
@@ -118,6 +122,9 @@ export type CreateToolsRuntimePolicy = {
   /** Durable Agent runs only: keep run-minted file-view preview URLs fresh
    * across tool rebuilds and provider requests (`renewProviderImageUrls`). */
   renewFileViewPreviewUrls?: boolean;
+  /** With `renewFileViewPreviewUrls`: the user image URLs this run's
+   * `processMessageFiles` call obtained from the owner-checked lookup. */
+  ownerCheckedUserImageUrls?: readonly OwnerCheckedUserImageUrl[];
 };
 
 export type SandboxSessionUsage = {
@@ -349,6 +356,18 @@ export const createTools = (
   };
 
   // One resolver per run so aliases outlive model-specific tool rebuilds.
+  const renewalEvent =
+    (event: string) => (summary: FileViewPreviewUrlRenewalSummary) =>
+      phLogger.event(event, {
+        trigger_run_id: triggerRunId,
+        surface: summary.surface,
+        expired_image_count: summary.expired,
+        renewed_image_count: summary.renewed,
+        reused_image_count: summary.reused,
+        failed_image_count: summary.failed,
+        lookup_count: summary.lookups,
+        event_version: 1,
+      });
   const fileViewPreviewUrls = runtimePolicy.renewFileViewPreviewUrls
     ? createFileViewPreviewUrlResolver({
         sign: (fileId) =>
@@ -357,19 +376,13 @@ export const createTools = (
             userId: userID,
             signal: runtimePolicy.signal,
           }),
-        onRenewal: (summary) =>
-          phLogger.event("file_view_preview_url_renewal", {
-            trigger_run_id: triggerRunId,
-            surface: summary.surface,
-            expired_image_count: summary.expired,
-            renewed_image_count: summary.renewed,
-            reused_image_count: summary.reused,
-            failed_image_count: summary.failed,
-            lookup_count: summary.lookups,
-            event_version: 1,
-          }),
+        onRenewal: renewalEvent("file_view_preview_url_renewal"),
+        onUserImageRenewal: renewalEvent("user_image_url_renewal"),
       })
     : undefined;
+  for (const { fileId, url } of runtimePolicy.ownerCheckedUserImageUrls ?? []) {
+    fileViewPreviewUrls?.rememberUserImage(fileId, url);
+  }
 
   const buildTools = (): ToolSet => {
     // Create all available tools. This is intentionally a factory rather than a
@@ -590,6 +603,7 @@ export const createTools = (
     setCurrentModelName,
     getToolsForModel,
     renewFileViewPreviewImageUrls: fileViewPreviewUrls?.renewProviderMessages,
+    renewUserImageUiMessages: fileViewPreviewUrls?.renewUserImageUiMessages,
   };
 };
 
