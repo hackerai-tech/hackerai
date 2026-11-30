@@ -9,13 +9,16 @@ export type ReceiptFields = Omit<
   "createdAt" | "expiresAt"
 >;
 
-export function isCorroboratedLegitimateReceipt(receipt: ReceiptFields) {
+/** A clearance on complete exact-run evidence, which grants the cooldown. */
+export function isClearanceReceipt(receipt: ReceiptFields) {
   return (
     receipt.decision === "keep_active" &&
     receipt.evidenceMode === "exact_run" &&
     receipt.coverage === "complete" &&
-    receipt.reason === "legitimate_corroborated" &&
-    receipt.reviewReason === "legitimate_corroborated"
+    ((receipt.reason === "legitimate_corroborated" &&
+      receipt.reviewReason === "legitimate_corroborated") ||
+      (receipt.reason === "no_harmful_intent" &&
+        receipt.reviewReason === "no_harmful_intent"))
   );
 }
 
@@ -51,7 +54,7 @@ export async function insertReceipt(
       ...(existing &&
         existing.expiresAt > now &&
         existing.caseOutcome === "none" &&
-        isCorroboratedLegitimateReceipt(existing) && {
+        isClearanceReceipt(existing) && {
           confirmedLegitimate: true,
         }),
     };
@@ -68,6 +71,6 @@ export async function insertReceipt(
   return {
     outcome: "created",
     ...(fields.caseOutcome === "none" &&
-      isCorroboratedLegitimateReceipt(fields) && { confirmedLegitimate: true }),
+      isClearanceReceipt(fields) && { confirmedLegitimate: true }),
   };
 }

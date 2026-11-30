@@ -79,18 +79,19 @@ describe("evidence preparation", () => {
   });
 
   it("shows an exact run whole while it fits the budget, omitting its oldest items beyond", () => {
+    // About 20,500 characters each; 19 fit the 400,000-character budget.
     const command = (n: number) =>
-      `npm test # ${n} ${"inert fixture ".repeat(180)}done`;
-    const long = Array.from({ length: 36 }, (_, n) => command(n));
+      `npm test # ${n} ${"inert fixture ".repeat(1_460)}done`;
+    const long = Array.from({ length: 19 }, (_, n) => command(n));
     const whole = prepareReview(evidence(["Run the tests."], long), BURST);
     expect(whole.itemsTruncated).toBe(false);
     expect(whole.itemsOmitted).toBe(false);
-    expect(whole.commands).toHaveLength(36);
+    expect(whole.commands).toHaveLength(19);
     expect(whole.commands[0].text).toBe(long[0]);
 
     const longer = [
       ...long,
-      ...Array.from({ length: 6 }, (_, n) => command(36 + n)),
+      ...Array.from({ length: 3 }, (_, n) => command(19 + n)),
     ];
     const cut = prepareReview(evidence(["Run the tests."], longer), BURST);
     expect(cut.itemsOmitted).toBe(true);

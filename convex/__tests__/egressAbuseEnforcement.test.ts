@@ -7,6 +7,7 @@ jest.mock("../lib/serviceFunctions", () => ({
   internalMutation: (config: unknown) => config,
 }));
 import { webcrypto } from "node:crypto";
+import { getFunctionName } from "convex/server";
 import { signServiceArgs } from "../../lib/db/service-proof";
 import {
   VERIFIED_EGRESS_BLOCK_SCOPE,
@@ -175,6 +176,104 @@ const restrictiveTables = [
 ];
 const rowCounts = (ctx: any) =>
   restrictiveTables.map((table) => (ctx.tables[table] ?? []).length);
+
+/** An action context whose internal calls run the actual handlers. */
+function actionContext(ctx: any) {
+  const modules: Record<string, any> = {
+    egressAbuseReview: review,
+    egressAbuseEnforcement: enforcement,
+  };
+  const run = (reference: any, args: any) => {
+    const [module, name] = getFunctionName(reference).split(":");
+    return modules[module][name].handler(ctx, args);
+  };
+  return { ...ctx, runQuery: run, runMutation: run };
+}
+
+describe("applyBlockWithHistory", () => {
+  const longChat = async (ctx: any) => {
+    // Earlier turns push the run past one bounded scan.
+    for (let index = 0; index < 130; index++)
+      await ctx.db.insert("messages", {
+        id: `m-earlier-${index}`,
+        chat_id: CHAT,
+        user_id: USER,
+        role: "user",
+        parts: [{ type: "text", text: `synthetic earlier turn ${index}` }],
+      });
+    await seed(ctx);
+  };
+  const historyArgs = async (ctx: any) => {
+    const current = await review.readRunHistory(
+      actionContext(ctx),
+      { ...burst, userId: USER, chatId: CHAT, runId: RUN },
+      { crossRootGuard: true },
+    );
+    return verifiedBlockArgs(ctx, {
+      evidenceFingerprint:
+        current.status === "ok"
+          ? await egressEvidenceFingerprint(current)
+          : "0".repeat(64),
+    });
+  };
+
+  it("blocks a run whose chat is longer than one bounded scan", async () => {
+    const ctx = database();
+    await longChat(ctx);
+    const args = await historyArgs(ctx);
+    // The bounded re-read cannot see the whole chat.
+    await expect(call(enforcement, "applyBlock", ctx, args)).resolves.toEqual({
+      outcome: "refused",
+      refusal: "evidence_mismatch",
+    });
+    await expect(
+      call(enforcement, "applyBlockWithHistory", actionContext(ctx), args),
+    ).resolves.toEqual({
+      outcome: "applied",
+      restriction: "created",
+      notice: "queued",
+    });
+    expect(ctx.tables.user_suspensions).toHaveLength(1);
+  });
+
+  it("refuses evidence that does not match the whole history", async () => {
+    const ctx = database();
+    await longChat(ctx);
+    const args = await historyArgs(ctx);
+    await expect(
+      call(enforcement, "applyBlockWithHistory", actionContext(ctx), {
+        ...(await verifiedBlockArgs(ctx, {
+          evidenceFingerprint: "a".repeat(64),
+        })),
+      }),
+    ).resolves.toEqual({ outcome: "refused", refusal: "evidence_mismatch" });
+    expect(args.evidenceFingerprint).not.toBe("a".repeat(64));
+    expect(rowCounts(ctx)).toEqual([0, 0, 0, 0, 0, 0]);
+  });
+
+  it("re-checks the cited request and active runs when it commits", async () => {
+    const ctx = database();
+    await longChat(ctx);
+    const { serviceKey: _key, ...args } = await historyArgs(ctx);
+    // Edited after the burst: what the review read no longer stands.
+    const request = ctx.tables.messages.find(({ id }: any) => id === "m-user");
+    request.update_time = burst.burstEnd + 10 * MINUTE_MS;
+    await expect(
+      call(enforcement, "commitVerifiedBlock", ctx, args),
+    ).resolves.toEqual({ outcome: "refused", refusal: "evidence_mismatch" });
+    delete request.update_time;
+    // Another chat of the account is running now.
+    await ctx.db.insert("chats", {
+      id: "chat_other",
+      user_id: USER,
+      active_trigger_run_id: "run_other",
+    });
+    await expect(
+      call(enforcement, "commitVerifiedBlock", ctx, args),
+    ).resolves.toEqual({ outcome: "refused", refusal: "run_active" });
+    expect(rowCounts(ctx)).toEqual([0, 0, 0, 0, 0, 0]);
+  });
+});
 
 describe("applyBlock", () => {
   it("creates the case, restriction, local revocation, response and notice together", async () => {

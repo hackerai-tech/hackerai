@@ -181,14 +181,29 @@ describe("authorization", () => {
 
 describe("matchRun", () => {
   it.each([
-    ["owned by another account", { user_id: "someone_else" }],
-    ["deleted", { deletion_started_at: 1 }],
-  ])("reports a chat %s as unavailable", async (_label, overrides) => {
+    ["owned by another account", { user_id: "someone_else" }, "other_owner"],
+    ["deleted", { deletion_started_at: 1 }, "deleted"],
+  ])(
+    "reports a chat %s as unavailable, and why",
+    async (_label, overrides, chat) => {
+      const ctx = reviewDatabase();
+      await seedChat(ctx, overrides);
+      await expect(
+        invoke("matchRun", ctx, { ...runArgs, runKind: "parent" }),
+      ).resolves.toEqual({ status: "unavailable", chat });
+    },
+  );
+
+  it("reports a missing chat and an account being deleted apart", async () => {
     const ctx = reviewDatabase();
-    await seedChat(ctx, overrides);
+    await expect(
+      invoke("matchRun", ctx, { ...runArgs, runKind: "subagent" }),
+    ).resolves.toEqual({ status: "unavailable", chat: "missing" });
+    await seedChat(ctx);
+    await ctx.db.insert("user_deletion_fences", { user_id: USER });
     await expect(
       invoke("matchRun", ctx, { ...runArgs, runKind: "parent" }),
-    ).resolves.toEqual({ status: "unavailable" });
+    ).resolves.toEqual({ status: "unavailable", chat: "account_deleting" });
   });
 
   it("places a run by its persisted generation time", async () => {
@@ -263,8 +278,8 @@ describe("matchRun", () => {
         triggerRun: { startedAt: started, completedAt: started + MINUTE_MS },
       }),
     ).resolves.toEqual({ status: "disjoint" });
-    // Conflicting persisted and authoritative Trigger timing cannot prove
-    // that the run was outside an earlier burst.
+    // Stored timing cannot set aside a run authoritative Trigger timing
+    // shows executing during an earlier burst.
     const earlier = {
       burstStart: BURST.burstStart - 60 * MINUTE_MS,
       burstEnd: BURST.burstEnd - 60 * MINUTE_MS,
@@ -275,10 +290,21 @@ describe("matchRun", () => {
         ...earlier,
         triggerRun: { startedAt: earlier.burstStart, completedAt: null },
       }),
+    ).resolves.toEqual({ status: "overlaps" });
+    // Stored timing inside the burst and Trigger timing outside it stay
+    // unplaced.
+    await expect(
+      invoke("matchRun", ctx, {
+        ...parent,
+        triggerRun: {
+          startedAt: BURST.burstEnd + 30 * MINUTE_MS,
+          completedAt: BURST.burstEnd + 40 * MINUTE_MS,
+        },
+      }),
     ).resolves.toEqual({ status: "unknown" });
   });
 
-  it("does not exclude a run when persisted timing conflicts with Trigger lifecycle timing", async () => {
+  it("reads a run Trigger shows executing whatever its stored timing says, unlike enforcement", async () => {
     const ctx = reviewDatabase();
     await seedChat(ctx);
     const row = ctx.tables.messages.find(({ id }: any) => id === "m-assistant");
@@ -295,7 +321,19 @@ describe("matchRun", () => {
         runKind: "parent",
         triggerRun,
       }),
-    ).resolves.toEqual({ status: "unknown" });
+    ).resolves.toEqual({ status: "overlaps" });
+    await expect(
+      invoke("readRunEvidence", ctx, { ...runArgs, triggerRun }),
+    ).resolves.toMatchObject({ status: "ok" });
+    // Enforcement places the run from stored timing alone.
+    await expect(
+      functions.collectRunEvidence(ctx, {
+        userId: USER,
+        chatId: CHAT,
+        runId: RUN,
+        ...BURST,
+      }),
+    ).resolves.toEqual({ status: "unavailable", reason: "run_mismatch" });
 
     row.generation_started_at = triggerRun.startedAt;
     row.generation_time_ms = triggerRun.completedAt - triggerRun.startedAt;

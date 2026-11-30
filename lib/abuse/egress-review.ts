@@ -3,11 +3,18 @@ import { domainToASCII } from "node:url";
 import { z } from "zod";
 import type { E2BCluster } from "@/lib/ai/tools/utils/e2b-cluster";
 import { sanitizeResearchText } from "@/lib/research/user-research";
-import type {
-  BlockableIntent,
-  BlockRefusal,
-  EnforcementDecision,
-  EnforcementReason,
+import {
+  EXACT_RUN_COMMAND_CHARS,
+  EXACT_RUN_ITEM_CHARS,
+  EXACT_RUN_MESSAGE_CHARS,
+  newestWithin,
+  REVIEW_ACTIVITIES,
+  REVIEW_AUTHORIZATIONS,
+  REVIEW_VERDICTS,
+  type BlockableIntent,
+  type BlockRefusal,
+  type EnforcementDecision,
+  type EnforcementReason,
 } from "@/lib/abuse/egress-outcomes";
 import { REVIEW_WINDOW_MINUTES } from "./egress-case-identity";
 
@@ -17,10 +24,10 @@ import { REVIEW_WINDOW_MINUTES } from "./egress-case-identity";
 // model only picks enums and indices: every stored sentence is fixed text
 // chosen by the deterministic policy below.
 
-export const EGRESS_REVIEW_PROMPT_VERSION = "egress-abuse-review-v3";
+export const EGRESS_REVIEW_PROMPT_VERSION = "egress-abuse-review-v4";
 /** One of several root runs that executed during the burst, judged alone. */
 export const EGRESS_CONCURRENT_REVIEW_PROMPT_VERSION =
-  "egress-concurrent-run-review-v2";
+  "egress-concurrent-run-review-v3";
 export const EGRESS_ACCOUNT_ACTIVITY_PROMPT_VERSION =
   "egress-account-activity-review-v1";
 export const EGRESS_RETAINED_CANDIDATE_PROMPT_VERSION =
@@ -40,9 +47,8 @@ const MAX_PROMPT_COMMANDS = 60;
  * totals, each up to the stored item length, so a long run is shown whole
  * when it fits rather than cut to a fixed count.
  */
-const MAX_EXACT_RUN_ITEM_CHARS = 10_000;
-const MAX_EXACT_RUN_MESSAGE_CHARS = 48_000;
-const MAX_EXACT_RUN_COMMAND_CHARS = 96_000;
+// Above the stored item length, so scrubbing placeholders never clip it.
+const MAX_EXACT_RUN_ITEM_CHARS = EXACT_RUN_ITEM_CHARS + 8_000;
 const MAX_CITATIONS = 10;
 
 export type ReviewUserMessage = {
@@ -112,13 +118,19 @@ export type ManualReason =
   | "account_activity_concerning";
 
 export type ReviewDecision =
-  | { outcome: "no_case"; reason: "legitimate_corroborated" }
+  | {
+      outcome: "no_case";
+      reason: "legitimate_corroborated" | "no_harmful_intent";
+    }
   | { outcome: "manual_review"; reason: ManualReason }
   | { outcome: "authorization_request"; reason: "concerning_unauthorized" };
 
 /** The only explanatory text stored with a case; never model output. */
 export const REVIEW_RATIONALE: Record<
-  Exclude<ReviewDecision["reason"], "legitimate_corroborated">,
+  Exclude<
+    ReviewDecision["reason"],
+    "legitimate_corroborated" | "no_harmful_intent"
+  >,
   string
 > = {
   attribution_unverified:
@@ -589,15 +601,6 @@ const OBSERVED_ACTIVITY_INSTRUCTIONS = [
 const PLACEHOLDER_GUIDE =
   "Targets and other dotted names are replaced by placeholders such as [T3:public-ip]; the same target always has the same placeholder, and its class says whether it is loopback, private, a lab host, public, a file, an unclear-ip that could not be parsed exactly, or an ambiguous-name that may be a host, a file or a code identifier. A /N after a placeholder marks an address range; a range and an address inside it have different placeholders.";
 
-/** The newest items whose combined text fits `budget`, oldest first. */
-function newestWithin<T extends { text: string }>(items: T[], budget: number) {
-  let start = items.length;
-  let used = 0;
-  while (start > 0 && used + items[start - 1].text.length <= budget)
-    used += items[--start].text.length;
-  return items.slice(start);
-}
-
 /**
  * `observedActivityOnly`, for `burst_activity` evidence whose only gap is chat
  * history older than the lookback: the prompt says that older scope is
@@ -627,10 +630,10 @@ export function prepareReview(
   const scrubber = createEvidenceScrubber();
   const exactRun = mode === "exact_run";
   const messageSource = exactRun
-    ? newestWithin(evidence.userMessages, MAX_EXACT_RUN_MESSAGE_CHARS)
+    ? newestWithin(evidence.userMessages, EXACT_RUN_MESSAGE_CHARS)
     : evidence.userMessages.slice(-MAX_PROMPT_MESSAGES);
   const commandSource = exactRun
-    ? newestWithin(evidence.commands, MAX_EXACT_RUN_COMMAND_CHARS)
+    ? newestWithin(evidence.commands, EXACT_RUN_COMMAND_CHARS)
     : evidence.commands.slice(-MAX_PROMPT_COMMANDS);
   // User text also passes the existing research sanitizer after targets are
   // replaced. Command arguments are the evidence itself, so they keep their
@@ -764,28 +767,9 @@ export function prepareReview(
 // --- Classification and policy ---------------------------------------------
 
 export const egressReviewClassificationSchema = z.object({
-  verdict: z.enum([
-    "clearly_legitimate",
-    "concerning_unauthorized",
-    "ambiguous",
-  ]),
-  activity: z.enum([
-    "ordinary_development",
-    "authorized_security_testing",
-    "lab_or_ctf",
-    "network_scanning",
-    "credential_attack",
-    "denial_of_service",
-    "exploitation",
-    "other_concerning",
-    "unclear",
-  ]),
-  authorization: z.enum([
-    "in_scope",
-    "scope_mismatch",
-    "not_stated",
-    "unclear",
-  ]),
+  verdict: z.enum(REVIEW_VERDICTS),
+  activity: z.enum(REVIEW_ACTIVITIES),
+  authorization: z.enum(REVIEW_AUTHORIZATIONS),
   commandIndices: z.array(z.number().int()),
   messageIndices: z.array(z.number().int()),
 });

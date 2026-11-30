@@ -1,6 +1,6 @@
 import { context } from "@opentelemetry/api";
 import { suppressTracing } from "@opentelemetry/core";
-import { logger, query, schemaTask } from "@trigger.dev/sdk";
+import { logger, query, schemaTask, wait } from "@trigger.dev/sdk";
 import { generateText, Output } from "ai";
 import { ConvexError } from "convex/values";
 import { z } from "zod";
@@ -105,6 +105,17 @@ import {
 /** Matches the burst alert: collectors seal a minute after it ends. */
 const SETTLE_MINUTES = 2;
 export const EGRESS_REVIEW_MAX_ATTEMPTS = 4;
+/**
+ * An Agent run saves its messages only when it finishes, after up to six
+ * hours. While a run that executed during the burst is still running, the
+ * review waits for it, checking again at this interval until this long after
+ * the burst. A wait releases the queue slot and uses no compute.
+ */
+export const EGRESS_REVIEW_RUN_WAIT_MS = 6.5 * 60 * 60_000;
+export const EGRESS_REVIEW_WAIT_MINUTES = 20;
+const MAX_RUN_WAITS = Math.ceil(
+  EGRESS_REVIEW_RUN_WAIT_MS / (EGRESS_REVIEW_WAIT_MINUTES * 60_000),
+);
 
 export const egressAbuseReviewPayloadSchema = z
   .object({
@@ -190,6 +201,10 @@ export type ReviewDiagnostic = {
   reviewedRuns?: number;
   /** Linked runs whose chat was unavailable. */
   unavailableLinks?: number;
+  /** Times the review waited for a run that was still executing. */
+  runWaits?: number;
+  /** Why the first unavailable chat could not be read. */
+  unavailableChat?: "missing" | "other_owner" | "deleted" | "account_deleting";
   /** Another complete minute in this window had more verified connections. */
   windowPeakSelected?: true;
   gaps?: ObservationGap[];
@@ -1016,10 +1031,11 @@ async function reviewBurst(
         links.set(key, link);
     }
   }
-  if (!links.size) {
-    // Nothing links the workspace to a chat. Recent account activity is read
-    // once per case as operator context; it never clears the burst, drafts a
-    // request, or names a chat as its cause.
+  // Recent account activity, read once per case as operator context. It never
+  // clears the burst, drafts a request, or names a chat as its cause.
+  const accountActivityCase = async (
+    reason: (activity: AccountActivityReview) => ManualReason,
+  ): Promise<EgressAbuseReviewResult> => {
     const read = await (async () => {
       const attributionKey = process.env.CONVEX_SERVICE_ROLE_KEY?.trim();
       if (!attributionKey || attributionKey === serviceKey)
@@ -1061,7 +1077,7 @@ async function reviewBurst(
         chats,
       };
     }
-    return manual(accountActivityReason(accountActivity), {
+    return manual(reason(accountActivity), {
       accountActivity,
       ...(classified
         ? {
@@ -1072,7 +1088,9 @@ async function reviewBurst(
           }
         : {}),
     });
-  }
+  };
+  // Nothing links the workspace to a chat.
+  if (!links.size) return accountActivityCase(accountActivityReason);
   diagnostic.runLinks = links.size;
   const linked = [...links.values()];
 
@@ -1083,27 +1101,27 @@ async function reviewBurst(
       .filter((link) => link.kind === "subagent")
       .map(
         async (link) =>
-          (
-            await client.query(api.egressAbuseReview.matchRun, {
-              serviceKey,
-              userId: userId!,
-              chatId: link.chatId,
-              runId: link.runId,
-              runKind: "subagent",
-              ...burst,
-            })
-          ).status,
+          await client.query(api.egressAbuseReview.matchRun, {
+            serviceKey,
+            userId: userId!,
+            chatId: link.chatId,
+            runId: link.runId,
+            runKind: "subagent",
+            ...burst,
+          }),
       ),
   );
   const unavailableSubagents = subagentMatches.filter(
-    (status) => status === "unavailable",
-  ).length;
-  if (unavailableSubagents) {
+    ({ status }) => status === "unavailable",
+  );
+  if (unavailableSubagents.length) {
     diagnostic.detail = "linked_chat_unavailable";
-    diagnostic.unavailableLinks = unavailableSubagents;
-    return manual("evidence_unavailable");
+    diagnostic.unavailableLinks = unavailableSubagents.length;
+    diagnostic.unavailableChat = unavailableSubagents[0].chat;
+    // The run's own chat cannot be read; recent activity is context only.
+    return accountActivityCase(() => "evidence_unavailable");
   }
-  if (subagentMatches.some((status) => status !== "disjoint")) {
+  if (subagentMatches.some(({ status }) => status !== "disjoint")) {
     diagnostic.detail = "subagent_link";
     return manual("subagent_unresolved");
   }
@@ -1122,7 +1140,53 @@ async function reviewBurst(
     diagnostic.detail = "root_history_settling";
     return manual("account_runs_unverified", soleLink);
   }
-  const roots = await overlappingRootRuns(userId, burst);
+  let roots = await overlappingRootRuns(userId, burst);
+  // A run still executing has not saved the messages a review reads, so the
+  // review waits for it instead of recording an incomplete case.
+  const stillRunning = (read: RootRunRead) =>
+    read.status === "ok" &&
+    read.runs.some((run) => read.timing.get(run.runId)?.completedAt === null);
+  while (
+    stillRunning(roots) &&
+    Date.now() - burst.burstEnd < EGRESS_REVIEW_RUN_WAIT_MS &&
+    (diagnostic.runWaits ?? 0) < MAX_RUN_WAITS
+  ) {
+    diagnostic.runWaits = (diagnostic.runWaits ?? 0) + 1;
+    // The last wait ends at the deadline rather than past it.
+    const remaining = burst.burstEnd + EGRESS_REVIEW_RUN_WAIT_MS - Date.now();
+    await wait.for({
+      seconds: Math.max(
+        1,
+        Math.ceil(
+          Math.min(EGRESS_REVIEW_WAIT_MINUTES * 60_000, remaining) / 1_000,
+        ),
+      ),
+    });
+    roots = await overlappingRootRuns(userId, burst);
+  }
+  if (diagnostic.runWaits) {
+    // Another review of this account may have cleared it while this one
+    // waited. Its cooldown covers this burst as it would have at the start,
+    // so the same messages are not read and classified again.
+    try {
+      const [cleared] = await readReviewCooldowns(redis, [userId]);
+      if (
+        cleared &&
+        cleared.digest !== digest &&
+        window.complete &&
+        // Only a closed window's peak is final.
+        latestSettled >= windowStart + REVIEW_WINDOW_MINUTES - 1 &&
+        cooldownSuppresses(
+          cleared,
+          Math.max(window.peak.connections, observation.connections),
+          threshold,
+        )
+      )
+        return { status: "skipped", reason: "cooldown_active" };
+    } catch {
+      // An unreadable cooldown means a full review.
+    }
+  }
   if (roots.status === "unverified") {
     diagnostic.detail = roots.detail;
     return manual("account_runs_unverified", soleLink);
@@ -1194,7 +1258,9 @@ async function reviewBurst(
     if (match.status === "unavailable") {
       diagnostic.detail = "linked_chat_unavailable";
       diagnostic.unavailableLinks = 1;
-      return manual("evidence_unavailable", retained);
+      diagnostic.unavailableChat = match.chat;
+      // The run's own chat cannot be read; recent activity is context only.
+      return accountActivityCase(() => "evidence_unavailable");
     }
     // Stored timing can place a run Trigger listed within a rounded second
     // just outside the burst; it ran none of its commands during it.
@@ -1364,33 +1430,42 @@ async function reviewBurst(
       true,
     );
   }
-  const deciding =
-    concerningRuns.find(({ linked }) => linked) ??
-    concerningRuns[0] ??
-    decided.find(({ decision }) => decision.outcome === "manual_review");
-  if (!deciding) {
-    const [{ base }] = decided;
-    const decision = {
-      outcome: "no_case",
-      reason: "legitimate_corroborated",
-    } as const;
+  // Every run was observed completely. A ban needs a stated intent to harm
+  // (below); anything short of that clears the burst, unless a classifier
+  // failed or a run not linked to the workspace showed a corroborated concern.
+  const clear = async (
+    reason: "legitimate_corroborated" | "no_harmful_intent",
+    from: (typeof decided)[number],
+  ): Promise<EgressAbuseReviewResult> => {
+    const decision = { outcome: "no_case", reason } as const;
     const saveClearance = () =>
       client.mutation(api.egressAbuseReview.recordReceipt, {
         serviceKey,
         digest,
-        ...buildReceipt(decision, base, {
+        ...buildReceipt(decision, from.base, {
           decision: "keep_active",
-          reason: "legitimate_corroborated",
+          reason,
         }),
+        ...(from.classification
+          ? {
+              classification: {
+                verdict: from.classification.verdict,
+                activity: from.classification.activity,
+                authorization: from.classification.authorization,
+              },
+            }
+          : {}),
         caseOutcome: "none",
       });
     let confirmedLegitimate = false;
     try {
       // The digest makes a retry after a lost reply idempotent. Reuse the
       // classification already in memory rather than running the task again.
-      confirmedLegitimate =
-        (await saveClearance().catch(saveClearance)).confirmedLegitimate ===
-        true;
+      const saved = await saveClearance().catch(saveClearance);
+      // An operator case already holds this window; it stays as it is.
+      if (saved.outcome === "existing" && !saved.confirmedLegitimate)
+        return { status: "preserved", case: "existing" };
+      confirmedLegitimate = saved.confirmedLegitimate === true;
     } catch {
       logger.warn("Egress abuse review receipt could not be confirmed", {
         decision: "keep_active",
@@ -1411,12 +1486,30 @@ async function reviewBurst(
     return {
       status: "completed",
       outcome: "no_case",
-      reason: decision.reason,
+      reason,
       case: "none",
       enforcement: "keep_active",
-      enforcementReason: "legitimate_corroborated",
+      enforcementReason: reason,
     };
-  }
+  };
+  // A run the classifier could not judge cannot be cleared.
+  const unjudged = decided.find(
+    ({ classification, decision }) =>
+      !classification || decision.reason === "classifier_invalid",
+  );
+  const unlinkedConcern = concerningRuns.some(({ linked }) => !linked);
+  // Intent confirmation reads one linked run; another linked concern would
+  // go unconfirmed, so only a single one can be cleared.
+  const singleLinkedConcern =
+    concerningRuns.filter(({ linked }) => linked).length === 1;
+  const deciding =
+    concerningRuns.find(({ linked }) => linked) ??
+    concerningRuns[0] ??
+    unjudged ??
+    decided.find(({ decision }) => decision.outcome === "manual_review");
+  if (!deciding) return clear("legitimate_corroborated", decided[0]);
+  if (deciding.decision.outcome === "manual_review" && !unjudged)
+    return clear("no_harmful_intent", deciding);
   const {
     decision,
     classification,
@@ -1471,11 +1564,21 @@ async function reviewBurst(
         runStart: evidence.runStart,
       });
   }
-  if (!check.block)
+  if (!check.block) {
+    // No stated intent to harm: clear it, unless the confirmation could not
+    // decide or another run still needs an operator.
+    if (
+      check.reason === "intent_not_established" &&
+      !unjudged &&
+      !unlinkedConcern &&
+      singleLinkedConcern
+    )
+      return clear("no_harmful_intent", deciding);
     return persist(outcome, details, {
       decision: "keep_active",
       reason: check.reason,
     });
+  }
 
   const blockRecord = (
     status: CaseEnforcementRecord["decision"],
@@ -1537,11 +1640,15 @@ async function reviewBurst(
       },
       { ...inputs, serviceKey },
     );
-    applied = await client.mutation(api.egressAbuseEnforcement.applyBlock, {
-      ...inputs,
-      serviceKey: enforcementKey,
-      reviewProof: String(proof.serviceKey),
-    });
+    // Reads the run's whole history, as the review did, before blocking.
+    applied = await client.action(
+      api.egressAbuseEnforcement.applyBlockWithHistory,
+      {
+        ...inputs,
+        serviceKey: enforcementKey,
+        reviewProof: String(proof.serviceKey),
+      },
+    );
   } catch (error) {
     // A lost response may have committed: a retry returns `existing_block`,
     // and a last-attempt fallback finds the case and preserves it.

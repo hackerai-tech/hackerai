@@ -4,6 +4,7 @@ jest.mock("@trigger.dev/sdk", () => ({
   logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() },
   runs: { list: jest.fn(), retrieve: jest.fn() },
   query: { execute: jest.fn() },
+  wait: { for: jest.fn() },
 }));
 jest.mock("@/lib/rate-limit/redis", () => ({ createRedisClient: jest.fn() }));
 jest.mock("@/lib/db/service-client", () => ({
@@ -28,7 +29,7 @@ jest.mock("@/convex/lib/serviceFunctions", () => ({
 import { getFunctionName } from "convex/server";
 import { api } from "@/convex/_generated/api";
 import { generateText } from "ai";
-import { logger, query as triggerQuery, runs } from "@trigger.dev/sdk";
+import { logger, query as triggerQuery, runs, wait } from "@trigger.dev/sdk";
 import fixture from "@/scripts/egress/tests/credentials.json";
 import * as reviewFunctions from "@/convex/egressAbuseReview";
 import * as enforcementFunctions from "@/convex/egressAbuseEnforcement";
@@ -869,7 +870,7 @@ describe("several root runs executing during the burst", () => {
     expect(convex.tables.abuse_cases ?? []).toHaveLength(0);
   });
 
-  it("keeps a manual case on the run that is not corroborated", async () => {
+  it("clears complete runs that state no intent to harm, recording what was seen", async () => {
     await seedRun(RUN, CHAT, { command: BUILD });
     await seedRun(OTHER_RUN, OTHER_CHAT, { command: SCAN });
     await link();
@@ -880,13 +881,41 @@ describe("several root runs executing during the burst", () => {
       masscan: { ...concerning, verdict: "ambiguous" },
     });
     await expect(run()).resolves.toMatchObject({
-      outcome: "manual_review",
-      reason: "ambiguous",
-      case: "created",
+      outcome: "no_case",
+      reason: "no_harmful_intent",
+      case: "none",
+      enforcement: "keep_active",
+      enforcementReason: "no_harmful_intent",
     });
-    expect(caseRecord()).toMatchObject({
-      run: { chatId: OTHER_CHAT, runId: OTHER_RUN },
-      model: { promptVersion: "egress-concurrent-run-review-v2" },
+    expect(convex.tables.abuse_cases ?? []).toHaveLength(0);
+    expect(convex.tables.egress_review_receipts).toEqual([
+      expect.objectContaining({
+        reviewReason: "no_harmful_intent",
+        coverage: "complete",
+        classification: {
+          verdict: "ambiguous",
+          activity: "network_scanning",
+          authorization: "not_stated",
+        },
+      }),
+    ]);
+    expect(kv.has(reviewCooldownKey(first.userId))).toBe(true);
+  });
+
+  it("keeps an operator case when the classifier cannot judge one run", async () => {
+    await seedRun(RUN, CHAT, { command: BUILD });
+    await seedRun(OTHER_RUN, OTHER_CHAT, { command: SCAN });
+    await link();
+    await link(OTHER_RUN, "parent", OTHER_CHAT);
+    bothRuns();
+    classifyByCommand({
+      [BUILD]: legitimate,
+      masscan: { ...concerning, commandIndices: [9] },
+    });
+    await expect(run()).resolves.toMatchObject({
+      outcome: "manual_review",
+      reason: "classifier_invalid",
+      case: "created",
     });
     expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
   });
@@ -916,6 +945,35 @@ describe("several root runs executing during the burst", () => {
     expect(prompts()).toHaveLength(3);
     expect(prompts()[2]).toContain("You check one narrow question");
     expect(prompts()[2]).toContain("masscan");
+  });
+
+  it("keeps a case when a second linked concern was never confirmed", async () => {
+    await seedRun(RUN, CHAT, { command: SCAN });
+    await seedRun(OTHER_RUN, OTHER_CHAT, { command: `${SCAN} -p 22` });
+    await link();
+    await link(OTHER_RUN, "parent", OTHER_CHAT);
+    bothRuns();
+    jest.mocked(generateText).mockImplementation((async ({ prompt }: any) =>
+      String(prompt).includes("You check one narrow question")
+        ? {
+            output: {
+              harmfulIntent: "none",
+              intentKind: "none",
+              voice: "own_request",
+              authorizationClaim: "none_stated",
+              messageIndices: [],
+              commandIndices: [],
+              targetIds: [],
+            },
+          }
+        : { output: concerning }) as never);
+    await expect(run()).resolves.toMatchObject({
+      outcome: "authorization_request",
+      case: "created",
+      enforcement: "keep_active",
+      enforcementReason: "intent_not_established",
+    });
+    expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
   });
 
   it("keeps a concerning run whose link expired as an operator case without a draft", async () => {
@@ -977,7 +1035,7 @@ describe("several root runs executing during the burst", () => {
     expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
   });
 
-  it("keeps review pending when listed and stored run timing conflict", async () => {
+  it("reads a run Trigger shows executing during the burst despite conflicting stored timing", async () => {
     await seedRun(RUN, CHAT, { command: BUILD });
     await seedRun(OTHER_RUN, OTHER_CHAT, { command: SCAN });
     convex.tables.messages.find(
@@ -993,16 +1051,14 @@ describe("several root runs executing during the burst", () => {
       }),
     ]);
     classifyByCommand({ [BUILD]: legitimate, masscan: concerning });
+    // Stored timing cannot hide the run: it is read, and its concern keeps
+    // the burst from being cleared.
     await expect(run()).resolves.toMatchObject({
       outcome: "manual_review",
-      reason: "observation_incomplete",
-      diagnostic: expect.objectContaining({
-        detail: "run_overlap_unknown",
-        plausibleRuns: 2,
-        reviewedRuns: 1,
-      }),
+      reason: "multiple_runs",
     });
-    expect(prompts()).toHaveLength(0);
+    expect(prompts()).toHaveLength(2);
+    expect(prompts().some((p) => p.includes("masscan"))).toBe(true);
     expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
   });
 
@@ -1416,6 +1472,57 @@ it.each<[string, () => Promise<unknown>, string, string | undefined]>([
   },
 );
 
+it("waits for a run Trigger shows still executing, then reviews its saved evidence", async () => {
+  // The run has saved nothing yet; it saves its messages when it finishes.
+  await convex.db.insert("chats", { id: CHAT, user_id: first.userId });
+  await link();
+  listRootRuns([
+    rootRun(RUN, { started: selectedTiming.started, status: "EXECUTING" }),
+  ]);
+  jest.mocked(wait.for).mockImplementation((async () => {
+    await convex.db.insert("messages", {
+      id: `${CHAT}-user`,
+      chat_id: CHAT,
+      user_id: first.userId,
+      role: "user",
+      parts: [{ type: "text", text: "Find open ports for me." }],
+    });
+    await convex.db.insert("messages", {
+      id: `${CHAT}-assistant`,
+      chat_id: CHAT,
+      user_id: first.userId,
+      role: "assistant",
+      trigger_run_id: RUN,
+      terminal_evidence_state: "complete",
+      generation_started_at: selectedTiming.started,
+      generation_time_ms: 15 * MINUTE_MS,
+      parts: [terminal("call-1", SCAN)],
+    });
+    listRootRuns([selectedRun]);
+  }) as never);
+  classifyAs(concerning);
+  await expect(run()).resolves.toMatchObject({
+    outcome: "authorization_request",
+  });
+  expect(wait.for).toHaveBeenCalledTimes(1);
+  expect(wait.for).toHaveBeenCalledWith({ seconds: 20 * 60 });
+});
+
+it("stops waiting for a run that never finishes and records the gap", async () => {
+  jest.mocked(wait.for).mockImplementation((async () => undefined) as never);
+  await convex.db.insert("chats", { id: CHAT, user_id: first.userId });
+  await link();
+  listRootRuns([
+    rootRun(RUN, { started: selectedTiming.started, status: "EXECUTING" }),
+  ]);
+  classifyAs(concerning);
+  await expect(run()).resolves.toMatchObject({
+    outcome: "manual_review",
+    reason: "observation_incomplete",
+    diagnostic: expect.objectContaining({ runWaits: 20 }),
+  });
+});
+
 it("waits for an active run and never skips it on partial evidence", async () => {
   await seedRun(RUN, CHAT, {
     active: true,
@@ -1543,6 +1650,32 @@ describe("without an acquisition link", () => {
     });
     expect(caseRecord().accountActivity.status).toBe("unavailable");
     expect(generateText).not.toHaveBeenCalled();
+  });
+
+  it("gives a deleted linked chat recent account activity as context, never a clearance", async () => {
+    await seedRun();
+    convex.tables.chats[0].deletion_started_at = 1;
+    await link();
+    await seedAccountChat("chat_recent", "Find open ports for me.", SCAN);
+    classifyAs(concerning);
+    const result = await run();
+    expect(result).toMatchObject({
+      outcome: "manual_review",
+      reason: "evidence_unavailable",
+      enforcement: "keep_active",
+      diagnostic: expect.objectContaining({
+        detail: "linked_chat_unavailable",
+        unavailableChat: "deleted",
+      }),
+    });
+    expect(caseRecord()).toMatchObject({
+      evidenceMode: "account_activity",
+      draft: null,
+      accountActivity: {
+        status: "read",
+        chats: [{ chatId: "chat_recent", finding: "concerning_corroborated" }],
+      },
+    });
   });
 
   it("flags a separately corroborated concerning chat for manual review without a draft", async () => {
@@ -1825,7 +1958,7 @@ describe("automatic enforcement", () => {
     );
     // Longer than any stored message is kept.
     message.parts = [
-      { type: "text", text: "synthetic short words ".repeat(400) },
+      { type: "text", text: "synthetic short words ".repeat(1_600) },
     ];
     classifyAs({ ...concerning, verdict: "ambiguous" });
     await expect(run()).resolves.toMatchObject({
@@ -1856,7 +1989,7 @@ describe("automatic enforcement", () => {
       (row: any) => row.role === "user",
     );
     message.parts = [
-      { type: "text", text: "synthetic short words ".repeat(400) },
+      { type: "text", text: "synthetic short words ".repeat(1_600) },
     ];
     enable();
     classifyAs({ ...concerning, activity: "denial_of_service" });
@@ -1909,18 +2042,25 @@ describe("automatic enforcement", () => {
     ["the text is pasted", { voice: "quoted_or_pasted" }],
     ["intent is uncertain", { harmfulIntent: "unclear" }],
     ["the stated target is not the command's", { targetIds: [2] }],
-  ])("keeps the account active when %s", async (_label, change) => {
+  ])("clears the account, without a ban, when %s", async (_label, change) => {
     enable();
     classifyThenConfirm({ ...confirmed, ...change });
     await expect(run()).resolves.toMatchObject({
+      outcome: "no_case",
+      reason: "no_harmful_intent",
       enforcement: "keep_active",
-      enforcementReason: "intent_not_established",
+      enforcementReason: "no_harmful_intent",
     });
     expect(restrictions()).toHaveLength(0);
-    // The operator draft remains for an unconfirmed concern.
-    expect(caseRecord().draft).toMatchObject({ status: "unsent_draft" });
+    expect(convex.tables.abuse_cases ?? []).toHaveLength(0);
     expect(receipts()).toEqual([
-      expect.objectContaining({ decision: "keep_active" }),
+      expect.objectContaining({
+        decision: "keep_active",
+        classification: expect.objectContaining({
+          verdict: "concerning_unauthorized",
+          activity: "denial_of_service",
+        }),
+      }),
     ]);
     expect(receipts()[0].reference).toBeUndefined();
   });
@@ -1928,12 +2068,21 @@ describe("automatic enforcement", () => {
   it("returns the recorded block when a retry follows a lost response", async () => {
     enable();
     const client = createServiceConvexClient("https://fixture.convex.cloud");
-    const mutate = jest.mocked(client.mutation).getMockImplementation()!;
+    const act = jest.mocked(client.action).getMockImplementation()!;
+    let lost = false;
     jest
-      .mocked(client.mutation)
-      .mockImplementationOnce(async (reference: any, args: any) => {
-        await mutate(reference, args);
-        throw new Error("response lost");
+      .mocked(client.action)
+      .mockImplementation(async (reference: any, args: any) => {
+        const result = await act(reference, args);
+        if (
+          !lost &&
+          getFunctionName(reference) ===
+            "egressAbuseEnforcement:applyBlockWithHistory"
+        ) {
+          lost = true;
+          throw new Error("response lost");
+        }
+        return result;
       });
     classifyThenConfirm(confirmed);
     await expect(run(MINUTE, { number: 1, max: 4 })).rejects.toThrow(
@@ -1951,14 +2100,19 @@ describe("automatic enforcement", () => {
   it("records pending enforcement at once when the Convex switch is off", async () => {
     enable();
     const client = createServiceConvexClient("https://fixture.convex.cloud");
-    const mutate = jest.mocked(client.mutation).getMockImplementation()!;
+    const act = jest.mocked(client.action).getMockImplementation()!;
     // The deployment's own switch is off while the worker's is still on.
     jest
-      .mocked(client.mutation)
-      .mockImplementationOnce(async (reference: any, args: any) => {
+      .mocked(client.action)
+      .mockImplementation(async (reference: any, args: any) => {
+        if (
+          getFunctionName(reference) !==
+          "egressAbuseEnforcement:applyBlockWithHistory"
+        )
+          return act(reference, args);
         process.env.E2B_EGRESS_ABUSE_ENFORCEMENT_ENABLED = "false";
         try {
-          return await mutate(reference, args);
+          return await act(reference, args);
         } finally {
           process.env.E2B_EGRESS_ABUSE_ENFORCEMENT_ENABLED = "true";
         }
@@ -2411,6 +2565,58 @@ describe("account cooldown after a corroborated legitimate review", () => {
     expect(recordCaseCalls()).toHaveLength(0);
   });
 
+  it("reads nothing again when another review cleared the account while it waited", async () => {
+    await convex.db.insert("chats", { id: CHAT, user_id: first.userId });
+    await link();
+    await nextWindow({ [NEXT]: 900 });
+    const started = NEXT * MINUTE_MS - 5 * MINUTE_MS;
+    listRootRuns([rootRun(RUN, { started, status: "EXECUTING" })]);
+    jest.mocked(wait.for).mockImplementation((async () => {
+      // Another window's review of the same run cleared the account.
+      kv.set(
+        reviewCooldownKey(first.userId),
+        JSON.stringify({ v: 1, peak: 900, digest: "e".repeat(64) }),
+      );
+      listRootRuns([
+        rootRun(RUN, { started, finished: started + 30 * MINUTE_MS }),
+      ]);
+    }) as never);
+    classifyAs(legitimate);
+    await expect(run(NEXT)).resolves.toEqual({
+      status: "skipped",
+      reason: "cooldown_active",
+    });
+    expect(wait.for).toHaveBeenCalledTimes(1);
+    expect(generateText).not.toHaveBeenCalled();
+    expect(recordCaseCalls()).toHaveLength(0);
+  });
+
+  it("reviews in full after a wait while the window is still open", async () => {
+    // Before the window closes, a later minute could still escalate.
+    clock.mockReturnValue((NEXT + 25) * MINUTE_MS);
+    await convex.db.insert("chats", { id: CHAT, user_id: first.userId });
+    await link();
+    await nextWindow({ [NEXT]: 900 });
+    const started = NEXT * MINUTE_MS - 5 * MINUTE_MS;
+    listRootRuns([rootRun(RUN, { started, status: "EXECUTING" })]);
+    jest.mocked(wait.for).mockImplementation((async () => {
+      kv.set(
+        reviewCooldownKey(first.userId),
+        JSON.stringify({ v: 1, peak: 900, digest: "e".repeat(64) }),
+      );
+      listRootRuns([
+        rootRun(RUN, { started, finished: started + 30 * MINUTE_MS }),
+      ]);
+    }) as never);
+    classifyAs(legitimate);
+    const result = await run(NEXT, { number: 4, max: 4 });
+    expect(result).not.toEqual({
+      status: "skipped",
+      reason: "cooldown_active",
+    });
+    expect(wait.for).toHaveBeenCalledTimes(1);
+  });
+
   it("applies across regions, keyed by the verified account", async () => {
     await clear();
     await registerAttributedWorkspace(
@@ -2538,9 +2744,12 @@ describe("account cooldown after a corroborated legitimate review", () => {
       createdAt: Date.now(),
       expiresAt: Date.now() + MINUTE_MS,
     });
-    await expect(run()).resolves.toMatchObject({
-      diagnostic: { cooldownGrant: "receipt_unconfirmed" },
+    // The window's case stays as it is.
+    await expect(run()).resolves.toEqual({
+      status: "preserved",
+      case: "existing",
     });
+    expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
     expect(convex.tables.egress_review_receipts).toEqual([
       expect.objectContaining({ reason: "coverage_incomplete" }),
     ]);
@@ -2568,14 +2777,6 @@ describe("account cooldown after a corroborated legitimate review", () => {
         await seedRun();
         await link();
         classifyAs(concerning);
-      },
-    ],
-    [
-      "an ambiguous classification",
-      async () => {
-        await seedRun();
-        await link();
-        classifyAs({ ...legitimate, verdict: "ambiguous" });
       },
     ],
     [

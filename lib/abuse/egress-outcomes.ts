@@ -3,6 +3,8 @@
 
 export const REVIEW_REASONS = [
   "legitimate_corroborated",
+  /** Complete evidence and nothing the ban rule could act on. */
+  "no_harmful_intent",
   "attribution_unverified",
   "no_acquisition_link",
   "acquisition_incomplete",
@@ -34,6 +36,8 @@ export type EnforcementDecision = (typeof ENFORCEMENT_DECISIONS)[number];
 export const ENFORCEMENT_REASONS = [
   /** The cited commands and complete context corroborate legitimate work. */
   "legitimate_corroborated",
+  /** Complete evidence showed no stated intent to harm that could be acted on. */
+  "no_harmful_intent",
   /** The run could not be pinned or read completely enough to decide. */
   "coverage_incomplete",
   /** Classification was unavailable, invalid or ambiguous. */
@@ -50,6 +54,51 @@ export const ENFORCEMENT_REASONS = [
   "enforcement_refused",
 ] as const;
 export type EnforcementReason = (typeof ENFORCEMENT_REASONS)[number];
+
+/** The review classifier's closed answers, recorded on a clearance. */
+export const REVIEW_VERDICTS = [
+  "clearly_legitimate",
+  "concerning_unauthorized",
+  "ambiguous",
+] as const;
+export const REVIEW_ACTIVITIES = [
+  "ordinary_development",
+  "authorized_security_testing",
+  "lab_or_ctf",
+  "network_scanning",
+  "credential_attack",
+  "denial_of_service",
+  "exploitation",
+  "other_concerning",
+  "unclear",
+] as const;
+export const REVIEW_AUTHORIZATIONS = [
+  "in_scope",
+  "scope_mismatch",
+  "not_stated",
+  "unclear",
+] as const;
+
+/**
+ * Stored text an exact-run read returns and its prompt carries, newest first:
+ * whole items up to these totals. Well inside the review model's context.
+ */
+export const EXACT_RUN_MESSAGE_CHARS = 160_000;
+export const EXACT_RUN_COMMAND_CHARS = 400_000;
+/** One stored message or command is clipped beyond this length. */
+export const EXACT_RUN_ITEM_CHARS = 32_000;
+
+/** The newest items whose combined text fits `budget`, oldest first. */
+export function newestWithin<T extends { text: string }>(
+  items: T[],
+  budget: number,
+) {
+  let start = items.length;
+  let used = 0;
+  while (start > 0 && used + items[start - 1].text.length <= budget)
+    used += items[--start].text.length;
+  return items.slice(start);
+}
 
 export const BLOCKABLE_INTENTS = [
   "service_disruption",

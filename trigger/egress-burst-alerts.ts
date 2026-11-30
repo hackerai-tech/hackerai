@@ -47,9 +47,9 @@ const REVIEW_QUEUE_READ = 250;
 const REVIEW_QUEUE_CAPACITY = 2_000;
 /**
  * The review rereads its minute's telemetry, kept for TELEMETRY_RETENTION_S
- * (two hours). It waits at least ten minutes and until the window settles.
- * Retries can add about 45 minutes more, so an older queued minute is reported
- * and removed rather than dispatched to a review that could no longer verify it.
+ * (eight hours, so a review that waits for a running run can still verify
+ * it). Dispatch stays prompt: an older queued minute is reported and removed
+ * rather than dispatched late.
  */
 const REVIEW_QUEUE_RETENTION_MINUTES = 30;
 

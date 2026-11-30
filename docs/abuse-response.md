@@ -374,39 +374,52 @@ provide a verified peak.
   terminal activity in its complete history is read but not classified. If
   the runs cannot be read (more than six runs, a subagent that may have
   shared the workspace, an unverified workspace, a deleted chat, or a run
-  with no stored rows), it opens a manual case without calling the model. An
+  with no stored rows), it opens a manual case without calling the model.
+  When a linked chat cannot be read, the case also records why
+  (`unavailableChat`: `missing`, `other_owner`, `deleted` or
+  `account_deleting`) and attaches the account's recent activity as operator
+  context, read as in the no-link mode below; it never clears the burst. An
   incomplete telemetry minute or a replay below the current threshold creates
   no case.
 - **Long chats and partial evidence.** The review reads a run's chat in up
   to ten pages of the same bounded scan (`readRunHistoryEvidence`), so a
   long chat is read whole; past ten pages it is still `history_truncated`.
-  Each page re-checks ownership and the deletion fence. The exact-run prompt
-  carries the newest messages and commands whose stored text fits fixed
-  totals, each item up to its stored length, instead of a fixed count. A run
+  Each page re-checks ownership and the deletion fence. The read and the
+  exact-run prompt carry the newest whole messages and commands whose text
+  fits 160,000 and 400,000 characters, each item stored up to 32,000
+  characters; that is well inside the review model's context. A run
   whose evidence still has a gap (truncated or omitted history, items, or
   tool calls, an active run, or no stored request) is classified, but it can
   only flag: a concerning verdict that cites a concerning activity against a
   public target in a cited command records `concerning_uncorroborated` with
   the `evidence_gaps` diagnostic and the cited locators; anything else stays
   `observation_incomplete`. While any reviewed run has a gap, no run is
-  cleared, sent an authorization request or blocked. Enforcement still
-  re-reads one bounded scan, so a run whose chat exceeds it is never blocked
-  automatically: its block stays pending with the refusal. Deploy Convex
-  before the worker; until the action exists, the review's read fails and
-  the attempt is retried.
+  cleared, sent an authorization request or blocked. Enforcement re-reads
+  the same whole history (see Automatic enforcement). Deploy Convex before
+  the worker; until the actions exist, the review's read or block call fails
+  and the attempt is retried.
 - **Several runs.** Each run with terminal activity is scrubbed, guarded and
   classified on its own, so one run's messages never authorize or explain
   another run's commands. When more than one run is classified, the prompt
   says how many ran and asks about this run only
-  (`egress-concurrent-run-review-v2`). The burst is cleared only when every
-  classified run meets the `no_case` standard. Otherwise the case records the
-  run that decided it: a run meeting the authorization-request standard,
-  preferring one linked to the workspace, or else the first run left in
-  manual review. A classifier failure leaves only its own run in manual
-  review. Intent confirmation, the authorization-request draft and automatic
-  enforcement apply only to a linked run. A concerning unlinked run is stored
-  as a `multiple_runs` case with its classification and cited locators and no
-  draft.
+  (`egress-concurrent-run-review-v3`). When every run was observed
+  completely, the burst either earns a ban or is cleared:
+  - every run corroborated legitimate clears it as `legitimate_corroborated`;
+  - a linked run meeting the authorization-request standard goes to intent
+    confirmation, and a confirmed, stated intent to harm leads to
+    enforcement (below);
+  - anything short of that, including an ambiguous or uncorroborated run and
+    a concern whose confirmation found no stated intent, clears it as
+    `no_harmful_intent`. The receipt records the deciding run's verdict,
+    activity and authorization enums, and the clearance grants the account
+    cooldown.
+
+  An operator case remains when the classifier failed on any run, when intent
+  confirmation was inconclusive, or when a run not linked to the workspace met
+  the concerning standard (`multiple_runs`, which can never be blocked). A run
+  with an observation gap never clears (see above). If an operator case
+  already holds the window, a later clearance leaves it `preserved`.
+
 - **Evidence provenance.** Each assistant row records who saved its current
   parts (`terminal_evidence_state`). The Agent worker attests its own run's
   saves: `complete`, or `incomplete` when storage compaction dropped or
@@ -456,16 +469,26 @@ provide a verified peak.
   listed is set aside only after one exact-ID lookup of its own row shows the
   run never executed, began after the burst, or completed before it. A missing,
   duplicate or mismatched row, or a failed lookup, is also
-  `linked_run_unlisted`. A listed run whose stored timing places it outside
-  the burst is not read further. Where a listed run's stored rows leave its
-  start or end unrecorded, Convex uses Trigger's execution window for that
-  run, widened to whole seconds; recorded row timing otherwise takes
-  precedence. A run Trigger shows still running counts as active even after
+  `linked_run_unlisted`. Where a listed run's stored rows leave its start or
+  end unrecorded, Convex uses Trigger's execution window for that run,
+  widened to whole seconds. Stored timing can come from a browser snapshot,
+  so it never sets aside a run Trigger shows executing during the burst: such
+  a run is read and classified. A conflict the other way leaves the run
+  unplaced (`run_overlap_unknown`). Enforcement still places the run from
+  stored timing alone. A run Trigger shows still running counts as active even after
   its chat's active-run marker clears.
   Every overlapping run is read and classified, so another chat that is
-  active when evidence is read does not stop the review. A listed run still
-  active defers the review until the last attempt, which records its
-  evidence gap. Enforcement keeps the stricter standard: its re-read places
+  active when evidence is read does not stop the review. An Agent run saves
+  its messages only when it finishes, after up to six hours, so while
+  Trigger shows a listed run still executing the review waits in place
+  (`wait.for`, 20 minutes at a time, releasing its queue slot) and lists the
+  runs again, for up to 6.5 hours after the burst; `runWaits` counts the
+  waits. If another review cleared the account while this one waited, its
+  cooldown covers this burst as it would have at the start, and the same
+  messages are not read again. A run still active after that, or whose chat marker has not
+  cleared by the last retry, records its evidence gap. Burst telemetry is
+  kept for eight hours, so a retry after a long wait can still verify the
+  burst. Enforcement keeps the stricter standard: its re-read places
   the run from stored rows alone and refuses while any other chat of the
   account still carries an active-run marker. That guard reads the chat
   markers only, not Trigger's run history. Block eligibility is decided at
@@ -489,7 +512,7 @@ provide a verified peak.
   reconnect: an atomic write replaces the run's newest record only while its
   previous record still covers every six-hour look-back window the replaced
   one did, so a record placing a run before a burst survives later
-  reconnects. Records are kept for the look-back plus the two-hour telemetry
+  reconnects. Records are kept for the look-back plus the eight-hour telemetry
   retention, so a write between a burst and its review cannot trim a record
   the review needs. Unreadable records or metadata make history incomplete
   (`link_history_invalid`); the next write replaces unreadable metadata with a
@@ -522,8 +545,10 @@ provide a verified peak.
   reads and model calls (`skipped` / `cooldown_active`, no case or receipt)
   unless the window's highest settled minute reaches both twice the cleared
   count and twice the current threshold; such an escalation is reviewed in
-  full, because a new run can still be abusive. Manual cases, authorization
-  requests, enforcement and incomplete or unlinked evidence never grant it. A
+  full, because a new run can still be abusive. Both clearances
+  (`legitimate_corroborated` and `no_harmful_intent`) grant it; manual cases,
+  authorization requests, enforcement and incomplete or unlinked evidence
+  never do. A
   later clearance at a higher count replaces it with a new 24-hour expiry;
   an equal or lower one leaves it unchanged, and a retry of the granting
   window is never suppressed. The monitor checks the cooldown only for new
@@ -725,7 +750,7 @@ candidate chat and run but read none of its evidence, because another run may
 have shared the workspace or the account's other runs could not be ruled out
 (for example, Trigger history beyond the page limit). The record does not say
 which check failed. Rerunning `egress-abuse-review` does not help: the
-telemetry it re-verifies expires after two hours, and the existing case is
+telemetry it re-verifies expires after eight hours, and the existing case is
 preserved.
 To get advisory context on that candidate, trigger `egress-abuse-reassess`
 manually with only the case reference:
@@ -887,8 +912,9 @@ incomplete`, `advisory: inconclusive` and `gaps: ["history_truncated"]`,
 ### Automatic enforcement
 
 A block requires every one of these, in order. Anything else keeps the account
-active with a reason of `legitimate_corroborated`, `coverage_incomplete`,
-`inconclusive`, `intent_not_established` or `unlinked_history`.
+active with a reason of `legitimate_corroborated`, `no_harmful_intent`,
+`coverage_incomplete`, `inconclusive`, `intent_not_established` or
+`unlinked_history`.
 
 1. The exact, server-attributed run, read completely: finished, no subagent or
    concurrent root, no truncation or omission, at least one user message.
@@ -909,8 +935,12 @@ active with a reason of `legitimate_corroborated`, `coverage_incomplete`,
    age (at most 24 hours), account, chat ownership, deletion fence, finished
    run and subagents, and every cited message and started tool call. A proof
    from the review worker binds the decision to this deployment and these
-   exact inputs. Convex re-reads the bounded evidence and checks its
-   fingerprint before applying a block. The mutation
+   exact inputs. Convex re-reads the run's whole history
+   (`applyBlockWithHistory`, the same paged read as the review, with stored
+   timing only and no other active root run) and checks its fingerprint and
+   citations. The commit transaction then re-checks the case, account, chat,
+   active runs and each cited row, refusing a request edited after the burst.
+   `applyBlock` keeps the single bounded re-read for older workers. The commit
    refuses any existing case for the window, including manual, resolved or
    erased ones, so it never acts retroactively.
 

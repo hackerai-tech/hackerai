@@ -58,12 +58,13 @@ export function keepActiveReason(
 ): Extract<
   EnforcementReason,
   | "legitimate_corroborated"
+  | "no_harmful_intent"
   | "coverage_incomplete"
   | "inconclusive"
   | "intent_not_established"
   | "unlinked_history"
 > {
-  if (decision.outcome === "no_case") return "legitimate_corroborated";
+  if (decision.outcome === "no_case") return decision.reason;
   if (decision.outcome === "authorization_request")
     return "intent_not_established";
   if (decision.reason === "account_activity_concerning")
