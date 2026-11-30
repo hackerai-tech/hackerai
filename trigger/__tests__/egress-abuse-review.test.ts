@@ -1182,6 +1182,38 @@ describe("several root runs executing during the burst", () => {
   });
 });
 
+it("places a run its newest rows leave unresolved from the chat's whole history", async () => {
+  await seedRun();
+  await link();
+  // Later turns push the run's first row past one bounded scan, which sees
+  // only the run's last row, saved long after the burst.
+  for (let index = 0; index < 125; index++)
+    await convex.db.insert("messages", {
+      id: `later-${index}`,
+      chat_id: CHAT,
+      user_id: first.userId,
+      role: "user",
+      parts: [{ type: "text", text: `Later turn ${index}.` }],
+    });
+  await convex.db.insert("messages", {
+    id: `${CHAT}-assistant-late`,
+    chat_id: CHAT,
+    user_id: first.userId,
+    role: "assistant",
+    trigger_run_id: RUN,
+    terminal_evidence_state: "complete",
+    generation_started_at: BURST_START + 120 * MINUTE_MS,
+    generation_time_ms: MINUTE_MS,
+    parts: [terminal("call-late", "npm test")],
+  });
+  classifyAs(concerning);
+  // Read whole, the run's complete evidence supports a request.
+  await expect(run()).resolves.toMatchObject({
+    outcome: "authorization_request",
+  });
+  expect(caseRecord().run).toMatchObject({ runId: RUN });
+});
+
 it("finds a run by its pre-burst acquisition after it re-acquired the workspace", async () => {
   await seedRun();
   await link();

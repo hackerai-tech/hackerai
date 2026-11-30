@@ -1199,10 +1199,8 @@ async function reviewBurst(
     // Stored timing can place a run Trigger listed within a rounded second
     // just outside the burst; it ran none of its commands during it.
     if (match.status === "disjoint") continue;
-    if (match.status !== "overlaps") {
-      diagnostic.detail = "run_overlap_unknown";
-      return pending("observation_incomplete", retained);
-    }
+    // An unknown match comes from one bounded scan; the paged read below can
+    // still place the run from its whole history.
     const read = await client.action(
       api.egressAbuseReview.readRunHistoryEvidence,
       { serviceKey, userId, ...run, triggerRun, ...burst },
@@ -1213,9 +1211,11 @@ async function reviewBurst(
         return manual("subagent_unresolved", retained);
       }
       diagnostic.detail =
-        read.reason === "run_mismatch"
-          ? "evidence_run_mismatch"
-          : "evidence_incomplete";
+        read.reason !== "run_mismatch"
+          ? "evidence_incomplete"
+          : match.status === "unknown"
+            ? "run_overlap_unknown"
+            : "evidence_run_mismatch";
       return pending("observation_incomplete", retained);
     }
     reads.push({ run, linked: linkedIds.has(run.runId), evidence: read });
