@@ -1429,14 +1429,15 @@ mod tests {
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success(), "{stdout}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}\n{stderr}");
             assert!(stdout.contains("1 passed"), "{stdout}");
             return;
         }
         assert!(!tcp_progress::is_registered());
-        let direct = |url: String| async move {
+        let direct = |url: String, timeout| async move {
             reqwest::Client::builder()
-                .timeout(Duration::from_millis(300))
+                .timeout(timeout)
                 .no_proxy()
                 .build()
                 .unwrap()
@@ -1445,7 +1446,11 @@ mod tests {
                 .await
         };
         // The attempt callsite is first hit before any dispatch exists...
-        assert!(direct(refused_url().await).await.unwrap_err().is_connect());
+        // Winsock can take about two seconds to report loopback refusal.
+        assert!(direct(refused_url().await, Duration::from_secs(3))
+            .await
+            .unwrap_err()
+            .is_connect());
         let (lost, _) = http_url(false).await;
         let (builder, _report) = observe_connector_with_tcp_progress(
             reqwest::Client::builder(),
@@ -1455,7 +1460,10 @@ mod tests {
         drop(builder);
         assert!(tcp_progress::is_registered());
         // ...and the connected callsite first outside any scope after them.
-        assert!(direct(lost.clone()).await.unwrap_err().is_timeout());
+        assert!(direct(lost.clone(), Duration::from_millis(300))
+            .await
+            .unwrap_err()
+            .is_timeout());
         let sent = send_observed(&lost, Duration::from_millis(300), true, true).await;
         let wire = wire(&sent);
         assert_eq!(
