@@ -472,7 +472,9 @@ provide a verified peak.
   Trigger shows a listed run still executing the review waits in place
   (`wait.for`, 20 minutes at a time, releasing its queue slot) and lists the
   runs again, for up to 6.5 hours after the burst; `runWaits` counts the
-  waits. A run still active after that, or whose chat marker has not
+  waits. If another review cleared the account while this one waited, its
+  cooldown covers this burst as it would have at the start, and the same
+  messages are not read again. A run still active after that, or whose chat marker has not
   cleared by the last retry, records its evidence gap. Burst telemetry is
   kept for eight hours, so a retry after a long wait can still verify the
   burst. Enforcement keeps the stricter standard: its re-read places

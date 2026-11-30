@@ -1155,6 +1155,27 @@ async function reviewBurst(
     await wait.for({ minutes: EGRESS_REVIEW_WAIT_MINUTES });
     roots = await overlappingRootRuns(userId, burst);
   }
+  if (diagnostic.runWaits) {
+    // Another review of this account may have cleared it while this one
+    // waited. Its cooldown covers this burst as it would have at the start,
+    // so the same messages are not read and classified again.
+    try {
+      const [cleared] = await readReviewCooldowns(redis, [userId]);
+      if (
+        cleared &&
+        cleared.digest !== digest &&
+        window.complete &&
+        cooldownSuppresses(
+          cleared,
+          Math.max(window.peak.connections, observation.connections),
+          threshold,
+        )
+      )
+        return { status: "skipped", reason: "cooldown_active" };
+    } catch {
+      // An unreadable cooldown means a full review.
+    }
+  }
   if (roots.status === "unverified") {
     diagnostic.detail = roots.detail;
     return manual("account_runs_unverified", soleLink);

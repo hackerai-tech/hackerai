@@ -2489,6 +2489,32 @@ describe("account cooldown after a corroborated legitimate review", () => {
     expect(recordCaseCalls()).toHaveLength(0);
   });
 
+  it("reads nothing again when another review cleared the account while it waited", async () => {
+    await convex.db.insert("chats", { id: CHAT, user_id: first.userId });
+    await link();
+    await nextWindow({ [NEXT]: 900 });
+    const started = NEXT * MINUTE_MS - 5 * MINUTE_MS;
+    listRootRuns([rootRun(RUN, { started, status: "EXECUTING" })]);
+    jest.mocked(wait.for).mockImplementation((async () => {
+      // Another window's review of the same run cleared the account.
+      kv.set(
+        reviewCooldownKey(first.userId),
+        JSON.stringify({ v: 1, peak: 900, digest: "e".repeat(64) }),
+      );
+      listRootRuns([
+        rootRun(RUN, { started, finished: started + 30 * MINUTE_MS }),
+      ]);
+    }) as never);
+    classifyAs(legitimate);
+    await expect(run(NEXT)).resolves.toEqual({
+      status: "skipped",
+      reason: "cooldown_active",
+    });
+    expect(wait.for).toHaveBeenCalledTimes(1);
+    expect(generateText).not.toHaveBeenCalled();
+    expect(recordCaseCalls()).toHaveLength(0);
+  });
+
   it("applies across regions, keyed by the verified account", async () => {
     await clear();
     await registerAttributedWorkspace(
