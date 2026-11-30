@@ -173,7 +173,7 @@ const IncludedUsageCard = ({ subscription }: IncludedUsageCardProps) => {
                     (
                     {projection.daysRemaining <= 1
                       ? "less than a day"
-                      : `~${Math.round(projection.daysRemaining)} days`}
+                      : `~${Math.round(projection.daysRemaining)} ${Math.round(projection.daysRemaining) === 1 ? "day" : "days"}`}
                     )
                   </>
                 )}

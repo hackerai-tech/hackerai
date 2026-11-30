@@ -860,7 +860,7 @@ function renderTodoTool(part: MessagePart, idx: number) {
         action={isStoppedToolPart(part) ? stoppedTodoAction : failedTodoAction}
         target={
           todoInput?.todos?.length
-            ? `${todoInput.todos.length} items`
+            ? `${todoInput.todos.length} ${todoInput.todos.length === 1 ? "item" : "items"}`
             : undefined
         }
       />

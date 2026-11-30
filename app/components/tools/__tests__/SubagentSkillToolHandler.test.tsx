@@ -63,4 +63,24 @@ describe("SubagentSkillToolHandler", () => {
       screen.queryByText("Long catalog description"),
     ).not.toBeInTheDocument();
   });
+
+  it("uses the singular label when a search without a query finds one skill", () => {
+    render(
+      <SubagentSkillToolHandler
+        status="ready"
+        toolName="search_skills"
+        part={{
+          toolCallId: "search-2",
+          state: "output-available",
+          input: {},
+          output: {
+            success: true,
+            results: [{ id: "vulnerabilities/idor" }],
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByText("1 result")).toBeVisible();
+  });
 });

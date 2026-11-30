@@ -36,7 +36,8 @@ const searchTarget = (part: any): string | undefined => {
     return part.input.category.trim();
   }
   if (Array.isArray(part.output?.results)) {
-    return `${part.output.results.length} results`;
+    const count = part.output.results.length;
+    return `${count} ${count === 1 ? "result" : "results"}`;
   }
   return undefined;
 };
