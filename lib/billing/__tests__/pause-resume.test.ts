@@ -1515,22 +1515,26 @@ describe("reconcilePaidPauseResume", () => {
     }
   });
 
-  async function reconcile(subscription = paidSubscription()) {
+  async function reconcile(
+    subscription = paidSubscription(),
+    paidPlan = { priceId: "price_pro_plus", quantity: 1 },
+  ) {
     const { reconcilePaidPauseResume } = await import("../pause-resume");
     return reconcilePaidPauseResume({
       subscription: subscription as never,
       customerId: "cus_123",
       userIds: ["user_123"],
-      paidPlan: {
-        priceId: subscription.items.data[0].price.id,
-        quantity: subscription.items.data[0].quantity ?? 1,
-      },
+      paidPlan,
       now: NOW,
     });
   }
 
-  it("completes the pause from its paid first invoice through the serialized claim", async () => {
-    await expect(reconcile()).resolves.toBe("resumed");
+  it("completes the original one-seat pause when the subscription changes after its first invoice", async () => {
+    const currentSubscription = {
+      ...paidSubscription(),
+      items: { data: [{ quantity: 2, price: { id: "price_other" } }] },
+    };
+    await expect(reconcile(currentSubscription)).resolves.toBe("resumed");
 
     expect(mockConvexMutation).toHaveBeenCalledWith(
       "subscriptionPauses.claimResume",
@@ -1599,14 +1603,16 @@ describe("reconcilePaidPauseResume", () => {
   });
 
   it.each([
-    [
-      "a different price",
-      { items: { data: [{ quantity: 1, price: { id: "price_other" } }] } },
-    ],
-    [
-      "a different quantity",
-      { items: { data: [{ quantity: 3, price: { id: "price_pro_plus" } }] } },
-    ],
+    ["a different price", { priceId: "price_other", quantity: 1 }],
+    ["a different quantity", { priceId: "price_pro_plus", quantity: 3 }],
+  ])("rejects a first invoice with %s", async (_label, paidPlan) => {
+    await expect(reconcile(paidSubscription(), paidPlan)).resolves.toBe(
+      "inactive",
+    );
+    expect(mockConvexMutation).not.toHaveBeenCalled();
+  });
+
+  it.each([
     ["another customer", { customer: "cus_other" }],
     ["the paused subscription itself", { id: "sub_old" }],
   ])("does not complete the pause for %s", async (_label, overrides) => {
