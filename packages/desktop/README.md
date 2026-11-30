@@ -120,8 +120,26 @@ GitHub Actions workflow (`.github/workflows/desktop-build.yml`) builds for:
 ### Building and releasing
 
 Desktop-related merges to `main` build a release candidate using the next
-desktop patch version. After the `Build Desktop App` run succeeds (including
-approval of the `trusted-signing` Windows job), promote those exact artifacts:
+desktop patch version. Routine stable releases are published by the **Daily
+Desktop stable release** schedule at most once a day. Each daily release includes
+all pending shipped Desktop changes, including diagnostics and logging.
+
+An immediate release is reserved for a **Desktop hotfix**. Qualifying incidents
+are Desktop crashes, blocked sign-in, failing Desktop Agent commands, a broken
+updater or installer, a security or privacy exposure, and data loss. Label the
+release **Desktop hotfix** and record the reason.
+
+#### Promotion
+
+For the daily release or an authorized Desktop hotfix, use the exact artifacts
+from a successful `Build Desktop App` run on `main`, including approval of the
+`trusted-signing` Windows job.
+
+For the daily release, match the build's `head_sha` to the newest pending
+shipped Desktop commit on `main`. Wait for that run if it is still running.
+If it fails, awaits signing approval, or its artifacts expire, report the
+blocker and hold publication. For a Desktop hotfix, verify that the selected
+build contains the fix.
 
 1. Copy the numeric run ID from the successful build URL.
 2. Within the seven-day artifact retention window, dispatch promotion from a
@@ -137,12 +155,15 @@ approval of the `trusted-signing` Windows job), promote those exact artifacts:
    the release workflow from `main`, regardless of the caller's checkout.
 
 3. Review the generated draft release and publish it.
+4. Verify the published release and confirm that
+   `releases/latest/download/latest.json` reports the released version.
 
 Promotion verifies the source run, embedded version, required platform assets,
 and updater signatures. It creates the release tag with `GITHUB_TOKEN`.
 
-If no valid candidate artifacts remain, request a new build from trusted `main`
-workflow code, wait for it to pass, then promote its run ID:
+If no valid candidate artifacts remain for an authorized Desktop hotfix,
+request a new build from trusted `main` workflow code. When it passes, verify
+that the new build contains the fix before promoting its run ID.
 
 ```bash
 gh api -X POST repos/{owner}/{repo}/dispatches -f event_type=desktop_build
