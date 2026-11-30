@@ -19,6 +19,7 @@ import { ShareDialog } from "./ShareDialog";
 import { navigateToAuth } from "@/app/hooks/useTauri";
 import { captureUpgradeCtaImpression } from "@/lib/analytics/client";
 import { formatTaskTitle } from "@/app/utils/task-ui-copy";
+import type { FileMessage } from "@/lib/workspace-preview/chat-files";
 
 interface ChatHeaderProps {
   hasMessages: boolean;
@@ -37,6 +38,8 @@ interface ChatHeaderProps {
   isExistingChat?: boolean;
   isChatNotFound?: boolean;
   branchedFromChatTitle?: string;
+  messages?: readonly FileMessage[];
+  hasOlderMessages?: boolean;
 }
 
 const ChatHeader: React.FC<ChatHeaderProps> = ({
@@ -49,6 +52,8 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
   isExistingChat = false,
   isChatNotFound = false,
   branchedFromChatTitle,
+  messages,
+  hasOlderMessages,
 }) => {
   const { user, loading } = useAuth();
   const {
@@ -285,7 +290,11 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
                 </Button>
               )}
               {isExistingChat && id && user && (
-                <WorkspaceFilesShortcut chatId={id} />
+                <WorkspaceFilesShortcut
+                  chatId={id}
+                  messages={messages}
+                  hasOlderMessages={hasOlderMessages}
+                />
               )}
               {/* Share button stays in the desktop layout so title loading does not shift it. */}
               <button
