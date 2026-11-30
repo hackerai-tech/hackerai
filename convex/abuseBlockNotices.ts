@@ -528,7 +528,12 @@ function disposition(
       receipt.reason === "enforcement_unavailable")
   )
     return "confirmed_abuse_pending";
-  if (isClearanceReceipt(receipt)) return "confirmed_legitimate";
+  // A no-intent clearance is not corroborated legitimate work.
+  if (
+    isClearanceReceipt(receipt) &&
+    receipt.reason === "legitimate_corroborated"
+  )
+    return "confirmed_legitimate";
   return "undetermined";
 }
 

@@ -80,6 +80,12 @@ async function receiptStore() {
   });
   await write(9, { ...legitimate, evidenceMode: "none", coverage: "not_read" });
   await write(12, { ...legitimate, reason: "inconclusive" });
+  // A clearance without stated intent is not corroborated legitimate work.
+  await write(14, {
+    ...legitimate,
+    reason: "no_harmful_intent",
+    reviewReason: "no_harmful_intent",
+  });
   await write(13, {
     ...pendingBlock,
     reason: "enforcement_refused",
@@ -103,13 +109,14 @@ const handler = (notices.reviewDispositions as any).handler;
 describe("abuseBlockNotices:reviewDispositions", () => {
   it("reports only strict persisted receipts as confirmed, in input order", async () => {
     const { ctx } = await receiptStore();
-    const order = [11, 10, 12, 13, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+    const order = [14, 11, 10, 12, 13, 9, 8, 7, 6, 5, 4, 3, 2, 1];
     await expect(
       handler(ctx, {
         serviceKey: DISPATCH_KEY,
         digests: order.map(digest),
       }),
     ).resolves.toEqual([
+      "undetermined",
       "missing",
       "missing",
       "undetermined",

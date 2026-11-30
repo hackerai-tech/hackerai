@@ -1498,6 +1498,10 @@ async function reviewBurst(
       !classification || decision.reason === "classifier_invalid",
   );
   const unlinkedConcern = concerningRuns.some(({ linked }) => !linked);
+  // Intent confirmation reads one linked run; another linked concern would
+  // go unconfirmed, so only a single one can be cleared.
+  const singleLinkedConcern =
+    concerningRuns.filter(({ linked }) => linked).length === 1;
   const deciding =
     concerningRuns.find(({ linked }) => linked) ??
     concerningRuns[0] ??
@@ -1566,7 +1570,8 @@ async function reviewBurst(
     if (
       check.reason === "intent_not_established" &&
       !unjudged &&
-      !unlinkedConcern
+      !unlinkedConcern &&
+      singleLinkedConcern
     )
       return clear("no_harmful_intent", deciding);
     return persist(outcome, details, {

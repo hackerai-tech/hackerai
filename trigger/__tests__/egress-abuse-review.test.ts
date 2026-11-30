@@ -947,6 +947,35 @@ describe("several root runs executing during the burst", () => {
     expect(prompts()[2]).toContain("masscan");
   });
 
+  it("keeps a case when a second linked concern was never confirmed", async () => {
+    await seedRun(RUN, CHAT, { command: SCAN });
+    await seedRun(OTHER_RUN, OTHER_CHAT, { command: `${SCAN} -p 22` });
+    await link();
+    await link(OTHER_RUN, "parent", OTHER_CHAT);
+    bothRuns();
+    jest.mocked(generateText).mockImplementation((async ({ prompt }: any) =>
+      String(prompt).includes("You check one narrow question")
+        ? {
+            output: {
+              harmfulIntent: "none",
+              intentKind: "none",
+              voice: "own_request",
+              authorizationClaim: "none_stated",
+              messageIndices: [],
+              commandIndices: [],
+              targetIds: [],
+            },
+          }
+        : { output: concerning }) as never);
+    await expect(run()).resolves.toMatchObject({
+      outcome: "authorization_request",
+      case: "created",
+      enforcement: "keep_active",
+      enforcementReason: "intent_not_established",
+    });
+    expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
+  });
+
   it("keeps a concerning run whose link expired as an operator case without a draft", async () => {
     await seedRun(RUN, CHAT, { command: BUILD });
     await seedRun(OTHER_RUN, OTHER_CHAT, { command: SCAN });
