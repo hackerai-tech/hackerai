@@ -394,11 +394,10 @@ provide a verified peak.
   public target in a cited command records `concerning_uncorroborated` with
   the `evidence_gaps` diagnostic and the cited locators; anything else stays
   `observation_incomplete`. While any reviewed run has a gap, no run is
-  cleared, sent an authorization request or blocked. Enforcement still
-  re-reads one bounded scan, so a run whose chat exceeds it is never blocked
-  automatically: its block stays pending with the refusal. Deploy Convex
-  before the worker; until the action exists, the review's read fails and
-  the attempt is retried.
+  cleared, sent an authorization request or blocked. Enforcement re-reads
+  the same whole history (see Automatic enforcement). Deploy Convex before
+  the worker; until the actions exist, the review's read or block call fails
+  and the attempt is retried.
 - **Several runs.** Each run with terminal activity is scrubbed, guarded and
   classified on its own, so one run's messages never authorize or explain
   another run's commands. When more than one run is classified, the prompt
@@ -936,8 +935,12 @@ active with a reason of `legitimate_corroborated`, `no_harmful_intent`,
    age (at most 24 hours), account, chat ownership, deletion fence, finished
    run and subagents, and every cited message and started tool call. A proof
    from the review worker binds the decision to this deployment and these
-   exact inputs. Convex re-reads the bounded evidence and checks its
-   fingerprint before applying a block. The mutation
+   exact inputs. Convex re-reads the run's whole history
+   (`applyBlockWithHistory`, the same paged read as the review, with stored
+   timing only and no other active root run) and checks its fingerprint and
+   citations. The commit transaction then re-checks the case, account, chat,
+   active runs and each cited row, refusing a request edited after the burst.
+   `applyBlock` keeps the single bounded re-read for older workers. The commit
    refuses any existing case for the window, including manual, resolved or
    erased ones, so it never acts retroactively.
 

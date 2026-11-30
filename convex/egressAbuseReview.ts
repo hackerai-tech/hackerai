@@ -8,6 +8,7 @@ import {
   internalQuery,
   mutation,
   query,
+  type ActionCtx,
   type QueryCtx,
 } from "./lib/serviceFunctions";
 import { boundedAbuseCiphertext } from "./lib/abuseResponse";
@@ -517,6 +518,23 @@ export const collectCandidateRunEvidence = (ctx: QueryCtx, args: RunScope) =>
   readExactRun(ctx, args, { crossRootGuard: false, requireAttestation: false });
 
 /**
+ * Another root run active now may have shared the account's workspace. This
+ * reads run markers only, never chat content.
+ */
+export async function otherRootActive(
+  ctx: QueryCtx,
+  args: { userId: string; runId: string },
+) {
+  const roots = await ctx.db
+    .query("chats")
+    .withIndex("by_user_and_active_trigger_run", (q) =>
+      q.eq("user_id", args.userId).gt("active_trigger_run_id", ""),
+    )
+    .take(MAX_ACTIVE_ROOTS + 1);
+  return roots.some((chat) => chat.active_trigger_run_id !== args.runId);
+}
+
+/**
  * Subagents of a run share its workspace, but their commands are not stored
  * as chat messages: callers abstain whenever one may have overlapped.
  */
@@ -635,18 +653,8 @@ async function readExactRun(
 
   if (await subagentMayOverlap(ctx, args))
     return unavailable("subagent_overlap");
-  // Another root run active now may have shared the account's workspace.
-  // This reads run markers only, never chat content.
-  if (crossRootGuard) {
-    const roots = await ctx.db
-      .query("chats")
-      .withIndex("by_user_and_active_trigger_run", (q) =>
-        q.eq("user_id", args.userId).gt("active_trigger_run_id", ""),
-      )
-      .take(MAX_ACTIVE_ROOTS + 1);
-    if (roots.some((chat) => chat.active_trigger_run_id !== args.runId))
-      return unavailable("concurrent_run");
-  }
+  if (crossRootGuard && (await otherRootActive(ctx, args)))
+    return unavailable("concurrent_run");
   return runEvidence(run as PlacedRun & { runStart: number }, args);
 }
 
@@ -747,7 +755,11 @@ export const readRunState = internalQuery({
   args: { ...runIdentityArgs, burstStart: v.number(), burstEnd: v.number() },
   returns: v.union(
     v.null(),
-    v.object({ markerActive: v.boolean(), subagentOverlap: v.boolean() }),
+    v.object({
+      markerActive: v.boolean(),
+      subagentOverlap: v.boolean(),
+      otherRootActive: v.boolean(),
+    }),
   ),
   handler: async (ctx, args) => {
     const chat = await ownedChat(ctx, args.userId, args.chatId);
@@ -755,9 +767,83 @@ export const readRunState = internalQuery({
     return {
       markerActive: chat.active_trigger_run_id === args.runId,
       subagentOverlap: await subagentMayOverlap(ctx, args),
+      otherRootActive: await otherRootActive(ctx, args),
     };
   },
 });
+
+type RunState = {
+  markerActive: boolean;
+  subagentOverlap: boolean;
+  otherRootActive: boolean;
+};
+
+/**
+ * The exact-run evidence of one run over its chat's whole history, read in
+ * bounded pages from an action. `crossRootGuard` and stored-only timing are
+ * the enforcement re-read's standard, as in `collectRunEvidence`.
+ */
+export async function readRunHistory(
+  ctx: ActionCtx,
+  args: RunScope,
+  {
+    triggerRun,
+    crossRootGuard,
+  }: { triggerRun?: TriggerRun; crossRootGuard: boolean },
+) {
+  assertBurst(args);
+  const identity = {
+    userId: args.userId,
+    chatId: args.chatId,
+    runId: args.runId,
+  };
+  // Pages run newest first; each holds its rows oldest first.
+  const pages: ScannedRow[][] = [];
+  let truncated = true;
+  let after: ScanPosition | undefined;
+  let chars = 0;
+  for (
+    let page = 0;
+    page < MAX_HISTORY_PAGES && truncated && chars <= MAX_HISTORY_TEXT_CHARS;
+    page++
+  ) {
+    const read: {
+      rows: ScannedRow[];
+      truncated: boolean;
+      position?: ScanPosition;
+    } | null = await ctx.runQuery(internal.egressAbuseReview.scanHistoryPage, {
+      ...identity,
+      ...(after === undefined ? {} : { after }),
+    });
+    if (!read) return unavailable("run_mismatch");
+    pages.push(read.rows);
+    for (const row of read.rows)
+      chars +=
+        (row.user?.text.length ?? 0) +
+        (row.run?.commands.reduce((sum, c) => sum + c.text.length, 0) ?? 0);
+    truncated = read.truncated;
+    // A page that read nothing new cannot advance; report truncation.
+    if (truncated && !read.position) break;
+    after = read.position;
+  }
+  const state: RunState | null = await ctx.runQuery(
+    internal.egressAbuseReview.readRunState,
+    { ...identity, burstStart: args.burstStart, burstEnd: args.burstEnd },
+  );
+  if (!state) return unavailable("run_mismatch");
+  const run = placeRun(
+    { rows: pages.reverse().flat(), truncated },
+    args,
+    state.markerActive,
+    triggerRun,
+  );
+  const unreadable = unreadableRun(run);
+  if (unreadable) return unreadable;
+  if (state.subagentOverlap) return unavailable("subagent_overlap");
+  if (crossRootGuard && state.otherRootActive)
+    return unavailable("concurrent_run");
+  return runEvidence(run as PlacedRun & { runStart: number }, args);
+}
 
 /**
  * `readRunEvidence` over the chat's whole history, read in bounded pages of
@@ -773,62 +859,11 @@ export const readRunHistoryEvidence = action({
   returns: runEvidenceResult,
   handler: async (ctx, args): Promise<Infer<typeof runEvidenceResult>> => {
     authorizeEgressReview(args.serviceKey);
-    assertBurst(args);
     assertTriggerRun(args.triggerRun);
-    const identity = {
-      userId: args.userId,
-      chatId: args.chatId,
-      runId: args.runId,
-    };
-    // Pages run newest first; each holds its rows oldest first.
-    const pages: ScannedRow[][] = [];
-    let truncated = true;
-    let after: ScanPosition | undefined;
-    let chars = 0;
-    for (
-      let page = 0;
-      page < MAX_HISTORY_PAGES && truncated && chars <= MAX_HISTORY_TEXT_CHARS;
-      page++
-    ) {
-      const read: {
-        rows: ScannedRow[];
-        truncated: boolean;
-        position?: ScanPosition;
-      } | null = await ctx.runQuery(
-        internal.egressAbuseReview.scanHistoryPage,
-        {
-          ...identity,
-          ...(after === undefined ? {} : { after }),
-        },
-      );
-      if (!read) return unavailable("run_mismatch");
-      pages.push(read.rows);
-      for (const row of read.rows)
-        chars +=
-          (row.user?.text.length ?? 0) +
-          (row.run?.commands.reduce((sum, c) => sum + c.text.length, 0) ?? 0);
-      truncated = read.truncated;
-      // A page that read nothing new cannot advance; report truncation.
-      if (truncated && !read.position) break;
-      after = read.position;
-    }
-    const state: { markerActive: boolean; subagentOverlap: boolean } | null =
-      await ctx.runQuery(internal.egressAbuseReview.readRunState, {
-        ...identity,
-        burstStart: args.burstStart,
-        burstEnd: args.burstEnd,
-      });
-    if (!state) return unavailable("run_mismatch");
-    const run = placeRun(
-      { rows: pages.reverse().flat(), truncated },
-      args,
-      state.markerActive,
-      args.triggerRun,
-    );
-    const unreadable = unreadableRun(run);
-    if (unreadable) return unreadable;
-    if (state.subagentOverlap) return unavailable("subagent_overlap");
-    return runEvidence(run as PlacedRun & { runStart: number }, args);
+    return readRunHistory(ctx, args, {
+      triggerRun: args.triggerRun,
+      crossRootGuard: false,
+    });
   },
 });
 

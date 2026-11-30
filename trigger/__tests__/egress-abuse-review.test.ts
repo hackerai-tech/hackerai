@@ -2039,12 +2039,21 @@ describe("automatic enforcement", () => {
   it("returns the recorded block when a retry follows a lost response", async () => {
     enable();
     const client = createServiceConvexClient("https://fixture.convex.cloud");
-    const mutate = jest.mocked(client.mutation).getMockImplementation()!;
+    const act = jest.mocked(client.action).getMockImplementation()!;
+    let lost = false;
     jest
-      .mocked(client.mutation)
-      .mockImplementationOnce(async (reference: any, args: any) => {
-        await mutate(reference, args);
-        throw new Error("response lost");
+      .mocked(client.action)
+      .mockImplementation(async (reference: any, args: any) => {
+        const result = await act(reference, args);
+        if (
+          !lost &&
+          getFunctionName(reference) ===
+            "egressAbuseEnforcement:applyBlockWithHistory"
+        ) {
+          lost = true;
+          throw new Error("response lost");
+        }
+        return result;
       });
     classifyThenConfirm(confirmed);
     await expect(run(MINUTE, { number: 1, max: 4 })).rejects.toThrow(
@@ -2062,14 +2071,19 @@ describe("automatic enforcement", () => {
   it("records pending enforcement at once when the Convex switch is off", async () => {
     enable();
     const client = createServiceConvexClient("https://fixture.convex.cloud");
-    const mutate = jest.mocked(client.mutation).getMockImplementation()!;
+    const act = jest.mocked(client.action).getMockImplementation()!;
     // The deployment's own switch is off while the worker's is still on.
     jest
-      .mocked(client.mutation)
-      .mockImplementationOnce(async (reference: any, args: any) => {
+      .mocked(client.action)
+      .mockImplementation(async (reference: any, args: any) => {
+        if (
+          getFunctionName(reference) !==
+          "egressAbuseEnforcement:applyBlockWithHistory"
+        )
+          return act(reference, args);
         process.env.E2B_EGRESS_ABUSE_ENFORCEMENT_ENABLED = "false";
         try {
-          return await mutate(reference, args);
+          return await act(reference, args);
         } finally {
           process.env.E2B_EGRESS_ABUSE_ENFORCEMENT_ENABLED = "true";
         }

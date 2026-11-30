@@ -1635,11 +1635,15 @@ async function reviewBurst(
       },
       { ...inputs, serviceKey },
     );
-    applied = await client.mutation(api.egressAbuseEnforcement.applyBlock, {
-      ...inputs,
-      serviceKey: enforcementKey,
-      reviewProof: String(proof.serviceKey),
-    });
+    // Reads the run's whole history, as the review did, before blocking.
+    applied = await client.action(
+      api.egressAbuseEnforcement.applyBlockWithHistory,
+      {
+        ...inputs,
+        serviceKey: enforcementKey,
+        reviewProof: String(proof.serviceKey),
+      },
+    );
   } catch (error) {
     // A lost response may have committed: a retry returns `existing_block`,
     // and a last-attempt fallback finds the case and preserves it.
