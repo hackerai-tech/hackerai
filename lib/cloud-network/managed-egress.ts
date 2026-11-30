@@ -247,9 +247,10 @@ export function desiredE2BNetwork(
 /**
  * Compares E2B's masked proxy readback (the password is never returned).
  * Returns false when the desired proxy is absent so the writer can set it, and
- * when a direct-egress cluster still carries its retired proxy so the writer
- * clears it. On a managed cluster any other present proxy is foreign and is
- * rejected, never replaced or cleared.
+ * for any proxy on a direct-egress cluster so the writer clears it: only
+ * HackerAI's managed egress writes proxies to these workspaces, and the US
+ * identity is retired. On a managed cluster any other present proxy is
+ * foreign and is rejected, never replaced or cleared.
  */
 export function hasDesiredEgressProxy(
   actual: ProxyReadback,
