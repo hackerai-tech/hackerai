@@ -34,24 +34,24 @@ it.each([false, true])(
     const egress = {
       proxy,
       destinations: "*" as const,
-      attribution: { region: "us" as const, key: KEYS.us, enrolled: true },
+      attribution: { region: "eu" as const, key: KEYS.eu, enrolled: true },
     };
     const actual = {
       address: proxy.address,
-      username: pinned ? first.username : proxy.username,
+      username: pinned ? europe.username : proxy.username,
     };
     try {
       const pending = selectWorkspaceEgress(
         egress,
         actual,
-        first.userId,
-        first.sandboxId,
+        europe.userId,
+        europe.sandboxId,
       );
       await jest.advanceTimersByTimeAsync(2000);
       const result = await pending;
       expect(result.egress?.proxy).toEqual(
         pinned
-          ? { ...proxy, username: first.username, password: first.password }
+          ? { ...proxy, username: europe.username, password: europe.password }
           : proxy,
       );
       expect(result.replacesShared).toBe(false);
@@ -161,7 +161,6 @@ describe("attributed credentials", () => {
 
 describe("attribution configuration", () => {
   const keys = {
-    E2B_EGRESS_ATTRIBUTION_US_KEY: fixture.attributionKeys.us,
     E2B_EGRESS_ATTRIBUTION_EU_KEY: fixture.attributionKeys.eu,
   };
 
@@ -172,6 +171,22 @@ describe("attribution configuration", () => {
         E2B_EGRESS_ATTRIBUTION_ENABLED: "false",
       }),
     ).toBeNull();
+  });
+
+  // US uses direct egress: its retired key neither enables nor breaks EU.
+  it("ignores a retired US key", () => {
+    expect(
+      parseEgressAttribution("owner", {
+        E2B_EGRESS_ATTRIBUTION_US_KEY: fixture.attributionKeys.us,
+      }),
+    ).toBeNull();
+    const config = parseEgressAttribution("owner", {
+      ...keys,
+      E2B_EGRESS_ATTRIBUTION_US_KEY: "not-a-key",
+      E2B_EGRESS_ATTRIBUTION_USERS: "owner",
+    });
+    expect(config?.enrolled).toBe(true);
+    expect(Object.keys(config!.keys)).toEqual(["eu"]);
   });
 
   it.each([
@@ -192,7 +207,6 @@ describe("attribution configuration", () => {
       ...env,
     });
     expect(config?.enrolled).toBe(enrolled);
-    expect(config?.keys.us.toString("hex")).toBe(fixture.attributionKeys.us);
     expect(config?.keys.eu.toString("hex")).toBe(fixture.attributionKeys.eu);
   });
 
@@ -200,8 +214,11 @@ describe("attribution configuration", () => {
     ["enrollment without keys", { E2B_EGRESS_ATTRIBUTION_USERS: "owner" }],
     ["an invalid toggle", { ...keys, E2B_EGRESS_ATTRIBUTION_ENABLED: "TRUE" }],
     [
-      "one regional key",
-      { E2B_EGRESS_ATTRIBUTION_US_KEY: keys.E2B_EGRESS_ATTRIBUTION_US_KEY },
+      "enrollment with only a retired US key",
+      {
+        E2B_EGRESS_ATTRIBUTION_US_KEY: fixture.attributionKeys.us,
+        E2B_EGRESS_ATTRIBUTION_ENABLED: "true",
+      },
     ],
     [
       "an uppercase key",
@@ -212,21 +229,14 @@ describe("attribution configuration", () => {
     ],
     [
       "a short key",
-      { ...keys, E2B_EGRESS_ATTRIBUTION_US_KEY: "1f".repeat(31) },
-    ],
-    [
-      "one key for both regions",
-      {
-        ...keys,
-        E2B_EGRESS_ATTRIBUTION_EU_KEY: keys.E2B_EGRESS_ATTRIBUTION_US_KEY,
-      },
+      { ...keys, E2B_EGRESS_ATTRIBUTION_EU_KEY: "e7".repeat(31) },
     ],
     // Attribution and telemetry keys are generated independently.
     [
       "an attribution key reused for telemetry",
       {
         ...keys,
-        E2B_EGRESS_TELEMETRY_EU_KEY: keys.E2B_EGRESS_ATTRIBUTION_US_KEY,
+        E2B_EGRESS_TELEMETRY_US_KEY: keys.E2B_EGRESS_ATTRIBUTION_EU_KEY,
       },
     ],
   ])("rejects %s", (_label, env) => {

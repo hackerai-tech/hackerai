@@ -1,16 +1,10 @@
 import { CommandExitError, Sandbox } from "@e2b/code-interpreter";
 import { logger, schedules } from "@trigger.dev/sdk";
 import {
-  DEFAULT_TRIGGER_RUN_REGION,
   EUROPE_TRIGGER_RUN_REGION,
   type TriggerRunRegion,
 } from "@/lib/api/trigger-region";
-import {
-  E2B_EU_DOMAIN,
-  getE2BClusterRouting,
-  type E2BCluster,
-  type E2BConnectionOptions,
-} from "@/lib/ai/tools/utils/e2b-cluster";
+import { getE2BClusterRouting } from "@/lib/ai/tools/utils/e2b-cluster";
 import {
   getE2BErrorKind,
   type E2BErrorKind,
@@ -19,10 +13,11 @@ import { CURRENT_E2B_SANDBOX_VERSION } from "@/lib/ai/tools/utils/e2b-sandbox-ve
 import {
   managedEgressForCluster,
   resolveManagedEgress,
+  type ManagedEgressCluster,
 } from "@/lib/cloud-network/managed-egress";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 
-// Defensive synthetic check of each region's managed egress: a disposable
+// Defensive synthetic check of each managed-egress region: a disposable
 // sandbox on that region's E2B cluster and proxy makes one fixed HTTPS request
 // to an endpoint HackerAI owns, and the reported source IP must equal the
 // region's independently configured static IP. It never routes customer work.
@@ -68,13 +63,9 @@ const probeCommand = (b: ProbeBudgets) =>
   ].join(" ");
 
 const MONITORS: Record<
-  E2BCluster,
+  ManagedEgressCluster,
   { triggerRegion: TriggerRunRegion; expectedIpEnv: string }
 > = {
-  us: {
-    triggerRegion: DEFAULT_TRIGGER_RUN_REGION,
-    expectedIpEnv: "E2B_EGRESS_MONITOR_US_IP",
-  },
   eu: {
     triggerRegion: EUROPE_TRIGGER_RUN_REGION,
     expectedIpEnv: "E2B_EGRESS_MONITOR_EU_IP",
@@ -97,7 +88,7 @@ const FAILURE_MESSAGES: Record<FailureReason, string> = {
 /** Messages are fixed text: never provider errors, output or configuration. */
 export class EgressHealthError extends Error {
   constructor(
-    readonly region: E2BCluster,
+    readonly region: ManagedEgressCluster,
     readonly reasons: FailureReason[],
   ) {
     super(
@@ -128,7 +119,7 @@ export function parseTraceIp(body: string, maxBytes: number): string | null {
  * Unset, empty or "false" leaves the monitor off. Any other value but exactly
  * "true" is a configuration error, as with the managed egress toggle.
  */
-function monitorEnabled(region: E2BCluster) {
+function monitorEnabled(region: ManagedEgressCluster) {
   const value = process.env.E2B_EGRESS_MONITOR_ENABLED;
   if (value === "true") return true;
   if (!value || value === "false") return false;
@@ -136,7 +127,10 @@ function monitorEnabled(region: E2BCluster) {
 }
 
 /** Validates everything before any provider call; failures are generic. */
-function resolveProbeSetup(region: E2BCluster, budgets: ProbeBudgets) {
+function resolveProbeSetup(
+  region: ManagedEgressCluster,
+  budgets: ProbeBudgets,
+) {
   try {
     const monitor = MONITORS[region];
     if (!budgetsAreConsistent(budgets)) throw new Error();
@@ -145,18 +139,8 @@ function resolveProbeSetup(region: E2BCluster, budgets: ProbeBudgets) {
     if (process.env.E2B_MANAGED_EGRESS_ENABLED !== "true") throw new Error();
     const cluster = getE2BClusterRouting(monitor.triggerRegion).createCluster;
     if (cluster.cluster !== region) throw new Error();
-    const euDomain = process.env.E2B_EU_DOMAIN?.trim() || E2B_EU_DOMAIN;
-    // US customer sandboxes use the process key and default domain; make that
-    // explicit so a US probe can never reach the EU cluster.
-    const connection: E2BConnectionOptions | undefined =
-      region === "us"
-        ? {
-            apiKey: process.env.E2B_API_KEY?.trim() ?? "",
-            domain: process.env.E2B_DOMAIN?.trim() || "e2b.app",
-          }
-        : cluster.connectionOptions;
+    const connection = cluster.connectionOptions;
     if (!connection?.apiKey) throw new Error();
-    if (region === "us" && connection.domain === euDomain) throw new Error();
     // With general mode the user ID is never consulted.
     const egress = managedEgressForCluster(
       resolveManagedEgress("egress-health-monitor"),
@@ -272,11 +256,11 @@ async function probeEgress(
 // duplicate runs in one window from counting twice; the streak is consecutive
 // when the previous window is also marked. The TTL outlives the next check.
 const STREAK_TTL_S = (3 * INTERVAL_MS) / 1000;
-const unavailableKey = (region: E2BCluster, window: number) =>
+const unavailableKey = (region: ManagedEgressCluster, window: number) =>
   `egress-health:${region}:unavailable:${window}`;
 
 export type EgressHealthResult = {
-  region: E2BCluster;
+  region: ManagedEgressCluster;
   status: "disabled" | "healthy" | "unavailable";
 };
 
@@ -286,7 +270,7 @@ export type EgressHealthResult = {
  * returns without reading other configuration or calling any service.
  */
 export async function runEgressHealthCheck(
-  region: E2BCluster,
+  region: ManagedEgressCluster,
   scheduledAt: Date,
   budgets: ProbeBudgets = PROBE_BUDGETS,
 ): Promise<EgressHealthResult> {
@@ -344,7 +328,10 @@ export async function runEgressHealthCheck(
   return { region, status: status === "healthy" ? "healthy" : "unavailable" };
 }
 
-const monitorTask = <TId extends string>(id: TId, region: E2BCluster) =>
+const monitorTask = <TId extends string>(
+  id: TId,
+  region: ManagedEgressCluster,
+) =>
   schedules.task({
     id,
     // Production only, on the five-minute boundary with no window offset.
@@ -361,5 +348,4 @@ const monitorTask = <TId extends string>(id: TId, region: E2BCluster) =>
     run: (payload) => runEgressHealthCheck(region, payload.timestamp),
   });
 
-export const egressHealthUsTask = monitorTask("egress-health-us", "us");
 export const egressHealthEuTask = monitorTask("egress-health-eu", "eu");
