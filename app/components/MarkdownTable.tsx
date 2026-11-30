@@ -8,12 +8,23 @@ import {
   serializeSpreadsheetTsv,
 } from "@/lib/utils/spreadsheet-export";
 
+// Read a cell with each line break as a space: textContent drops <br>
+// entirely, which would glue "line 1<br>line 2" into "line 1line 2".
+// Other spacing is kept, since inline code can show repeated spaces.
+function cellText(cell: Element): string {
+  const clone = cell.cloneNode(true) as Element;
+  for (const br of Array.from(clone.querySelectorAll("br"))) {
+    br.replaceWith(" ");
+  }
+  return (clone.textContent || "").replace(/\r\n?|\n/g, " ").trim();
+}
+
 function extractTableData(tableEl: HTMLTableElement): string[][] {
   const rows: string[][] = [];
   for (const row of Array.from(tableEl.rows)) {
     const cells: string[] = [];
     for (const cell of Array.from(row.cells)) {
-      cells.push(cell.textContent?.trim() || "");
+      cells.push(cellText(cell));
     }
     rows.push(cells);
   }
@@ -24,7 +35,7 @@ function serializeSpreadsheetTableHtml(tableEl: HTMLTableElement): string {
   const clone = tableEl.cloneNode(true) as HTMLTableElement;
 
   for (const cell of Array.from(clone.querySelectorAll("th, td"))) {
-    const value = cell.textContent || "";
+    const value = cellText(cell);
     if (neutralizeSpreadsheetFormula(value) !== value) {
       cell.insertBefore(document.createTextNode("'"), cell.firstChild);
     }
