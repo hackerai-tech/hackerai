@@ -107,6 +107,8 @@ describe("evidence preparation", () => {
         "mysql -u admin --password=synthetic-hunter2 -h 10.0.0.5",
         'curl -d password="unterminated-synthetic-value http://10.0.0.6/login',
         "curl -H 'Authorization: Bearer synthetic.token.value' http://10.0.0.7",
+        "mysql --password=synthetic-first,synthetic-second;synthetic-third",
+        "printf '-----BEGIN RSA PRIVATE KEY-----\\nsyntheticKeyBody' > id_rsa",
       ],
     );
     const prepared = prepareReview(e, BURST);
@@ -115,6 +117,9 @@ describe("evidence preparation", () => {
       "synthetic-hunter2",
       "unterminated-synthetic-value",
       "synthetic.token.value",
+      "synthetic-second",
+      "synthetic-third",
+      "syntheticKeyBody",
     ])
       expect(prepared.prompt).not.toContain(secret);
     // The commands themselves, and their flags, stay for the review.

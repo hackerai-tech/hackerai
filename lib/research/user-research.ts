@@ -520,6 +520,14 @@ const jwtPattern = /\beyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b/g;
 const privateKeyBlockPattern =
   /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----[\s\S]*?-----END(?: [A-Z0-9]+)* PRIVATE KEY-----/gi;
 const privateKeyMarkerPattern = /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----/i;
+const unterminatedPrivateKeyPattern =
+  /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----[\s\S]*/gi;
+/**
+ * `secretAssignmentPattern` for redaction: the value runs to whitespace or
+ * its closing quote, so a comma or semicolon inside it is not left behind.
+ */
+const secretAssignmentRedactionPattern =
+  /\b((?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|secret|password|authorization|private[_-]?key))\b\s*[:=]\s*(?:"[^"]*"?|'[^']*'?|\S+)/gi;
 const standaloneSecretPatterns = [
   /\bsk-(?:proj-|svcacct-)?[a-zA-Z0-9_-]{20,}\b/gi,
   /\b(?:gh[pousr]_[a-zA-Z0-9]{20,255}|github_pat_[a-zA-Z0-9_]{20,255})\b/gi,
@@ -610,12 +618,11 @@ export const redactResearchSecrets = (value: string): string =>
   redactStandaloneSecrets(
     value
       .replace(privateKeyBlockPattern, "[secret omitted]")
+      // A key without its END marker: everything after BEGIN is key material.
+      .replace(unterminatedPrivateKeyPattern, "[secret omitted]")
       .replace(bearerPattern, "Bearer [secret omitted]")
-      .replace(secretAssignmentPattern, "[secret omitted]")
+      .replace(secretAssignmentRedactionPattern, "[secret omitted]")
       .replace(jwtPattern, "[token omitted]"),
-  ).replace(
-    new RegExp(privateKeyMarkerPattern.source, "gi"),
-    "[secret omitted]",
   );
 
 /**
