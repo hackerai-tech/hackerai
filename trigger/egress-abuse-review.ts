@@ -519,7 +519,7 @@ function nonnegativeNumber(value: unknown): number | null {
  * intent to harm, which is what a block needs confirmed. Such a call is
  * retried once on this model, through the same zero-retention routing.
  */
-export const EGRESS_REVIEW_FALLBACK_MODEL_KEY = "model-kimi-k3";
+export const EGRESS_REVIEW_FALLBACK_MODEL_KEY = "model-deepseek-v4-pro-0813";
 
 export async function classifyEvidence<T = EgressReviewClassification>(
   prompt: string,

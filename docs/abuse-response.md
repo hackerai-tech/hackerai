@@ -393,7 +393,7 @@ provide a verified peak.
   secret no longer stops a whole run's review; the guard stays as a
   backstop. Grok's provider content filter refuses some evidence, including
   the stated intent to harm that a block needs confirmed; a call that ends
-  with `content-filter` is retried once on Kimi K3
+  with `content-filter` is retried once on DeepSeek V4 Pro
   (`EGRESS_REVIEW_FALLBACK_MODEL_KEY`) through the same zero-retention
   OpenRouter routing.
   Each page re-checks ownership and the deletion fence. The read and the
