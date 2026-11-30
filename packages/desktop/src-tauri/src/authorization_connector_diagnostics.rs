@@ -1447,7 +1447,7 @@ mod tests {
         };
         // The attempt callsite is first hit before any dispatch exists...
         // Winsock can take about two seconds to report loopback refusal.
-        assert!(direct(refused_url().await, Duration::from_secs(3))
+        assert!(direct(refused_url().await, Duration::from_secs(8))
             .await
             .unwrap_err()
             .is_connect());

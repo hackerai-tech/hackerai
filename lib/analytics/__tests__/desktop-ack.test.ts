@@ -1580,6 +1580,30 @@ describe("native authorization send receipt", () => {
       ).toEqual({ terminalType: "error", ...group });
     });
 
+    it("never admits Windows TCP progress from an accessor terminal type", () => {
+      const terminalType = jest
+        .fn()
+        .mockReturnValueOnce("error")
+        .mockReturnValue("exit");
+      const properties = Object.defineProperty(
+        {
+          ...group,
+          native_platform: "windows",
+          ...connector,
+          native_authorization_connector_version: 2,
+          native_authorization_connector_tcp_progress: "tcp_connected",
+        },
+        "terminalType",
+        { enumerable: true, get: terminalType },
+      );
+      const output = sanitizeDesktopAckEvent({
+        event: "desktop_ack_command_settled",
+        properties,
+      });
+      expect(terminalType).not.toHaveBeenCalled();
+      expect(output.properties).toEqual({});
+    });
+
     it("omits malformed or accessor-backed progress without reading it", () => {
       const windows = { ...group, native_platform: "windows" };
       const progress = "native_authorization_connector_tcp_progress";
