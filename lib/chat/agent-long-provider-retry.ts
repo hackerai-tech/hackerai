@@ -12,6 +12,7 @@ import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import type { ToolResultCycle } from "@/lib/chat/tool-loop-observer";
 import type { SubscriptionTier } from "@/types";
 import { OUTPUT_LIMIT_FINISH_REASON } from "@/lib/chat/stop-conditions";
+import { isProviderRequestRejectionError } from "@/lib/utils/error-utils";
 import {
   isStaticToolUIPart,
   type UIMessage,
@@ -433,6 +434,39 @@ export const prepareProviderPromptRejectionContinuation = (
     ? continuation
     : undefined;
 };
+
+/**
+ * Continue once on the run's fallback model after a provider refused the next
+ * request before generating anything, such as Amazon Bedrock rejecting a tool
+ * schema after earlier steps completed. The same model would be refused again,
+ * so a fallback equal to the refused step's model declines.
+ */
+export const prepareProviderRequestRejectionContinuation = ({
+  error,
+  failedModel,
+  retryModel,
+  messages,
+  cancelled,
+  alreadyRetried,
+  competingRecovery,
+}: {
+  error: unknown;
+  /** The model of the refused step, not the run's initial model. */
+  failedModel: string;
+  retryModel: string;
+  messages: UIMessage[];
+  cancelled: boolean;
+  alreadyRetried: boolean;
+  /** Another recovery or stop condition owns this failure. */
+  competingRecovery: boolean;
+}): ProviderDisconnectContinuation | undefined =>
+  !cancelled &&
+  !alreadyRetried &&
+  !competingRecovery &&
+  retryModel !== failedModel &&
+  isProviderRequestRejectionError(error)
+    ? prepareProviderPromptRejectionContinuation(messages)
+    : undefined;
 
 export type GrokBedrockContextRecoveryReason =
   | "eligible"
