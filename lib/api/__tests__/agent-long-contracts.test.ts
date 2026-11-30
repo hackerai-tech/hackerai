@@ -1818,7 +1818,12 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       /const uncertainToolOutcome\s*=\s*hasUncertainProviderToolOutcome\(\s*lastAssistantMessageParts/,
     );
     expect(taskSrc).toMatch(
-      /const providerDisconnectContinuation\s*=\s*grokContextContinuation\s*\?\?\s*\(!uncertainToolOutcome &&/,
+      /const providerDisconnectContinuation\s*=\s*grokContextContinuation\s*\?\?\s*requestRejectionContinuation\s*\?\?\s*\(!uncertainToolOutcome &&/,
+    );
+    // A refused request is judged against the refused step's model; after a
+    // Cyber handoff the run's initial model is a different route.
+    expect(taskSrc).toMatch(
+      /prepareProviderRequestRejectionContinuation\(\{\s*error: state\.providerError,\s*failedModel: activeModelName,\s*retryModel: fallbackModel,/,
     );
     expect(taskSrc).toMatch(
       /hasCandidate:[\s\S]{0,550}Boolean\(grokContextPlan\)\) &&\s*!isTrustedBrowserHandoffReadFailure\(\s*streamError,\s*state\.providerError,\s*\) &&\s*!confirmedFailureLoop &&\s*!uncertainToolOutcome &&/,
