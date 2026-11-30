@@ -2794,9 +2794,15 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     }
   }
 
+  /** This relay's own `result` ended in a Desktop receiver's exact native
+   * stop-unconfirmed `error` frame. Copies, output and other hosts are false. */
+  isDesktopStopUnconfirmedResult(result: CommandResult): boolean {
+    return this.commandReceipts.get(result)?.desktopStopUnconfirmed === true;
+  }
+
   private persistenceErrorForCommand(message: string, result: CommandResult) {
     const error = persistenceCommandError(message, result);
-    return this.commandReceipts.get(result)?.desktopStopUnconfirmed
+    return this.isDesktopStopUnconfirmedResult(result)
       ? markDesktopStopUnconfirmed(error)
       : error;
   }
@@ -2867,7 +2873,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
   }
 
   private throwIfAttachmentProbeStopUnconfirmed(result: CommandResult): void {
-    if (this.commandReceipts.get(result)?.desktopStopUnconfirmed) {
+    if (this.isDesktopStopUnconfirmedResult(result)) {
       throw markDesktopStopUnconfirmed(new Error(STOP_UNCONFIRMED_MESSAGE));
     }
   }
@@ -3652,7 +3658,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           new Error(`Failed to prepare local file: ${failureDetail}`),
           { exitCode: result.exitCode },
         );
-        if (this.commandReceipts.get(result)?.desktopStopUnconfirmed)
+        if (this.isDesktopStopUnconfirmedResult(result))
           markDesktopStopUnconfirmed(copyError);
         throw recordLocalCopyFailure(copyError, {
           shell: destCtx.useBash ? "bash" : "cmd",
@@ -3951,7 +3957,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 `  diagnostics: ${diagnosticOutput}`,
             );
             // Only the final attempt's own receipt.
-            if (this.commandReceipts.get(result)?.desktopStopUnconfirmed)
+            if (this.isDesktopStopUnconfirmedResult(result))
               markDesktopStopUnconfirmed(downloadError);
             throw recordAttachmentDownloadFailure(downloadError, {
               platform: this.isWindows()

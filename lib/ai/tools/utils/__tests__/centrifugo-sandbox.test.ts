@@ -5479,6 +5479,51 @@ describe("CentrifugoSandbox", () => {
       expect(result.exitCode).toBe(-1);
       expect(result.stderr).toContain("command not found");
     });
+
+    // stream_lifecycle.rs STOP_UNCONFIRMED, as the Desktop bridge relays it.
+    const STOP =
+      "Desktop could not confirm an earlier command stopped. New commands are blocked for this session. Close and reopen Desktop before running more commands.";
+    const errorOf = (message: string) => ({ type: "error", message });
+    it.each([
+      ["a Desktop receiver's exact error frame", true, [errorOf(STOP)], true],
+      ["a non-Desktop runner's identical frame", false, [errorOf(STOP)], false],
+      ["an unknown host's identical frame", undefined, [errorOf(STOP)], false],
+      ["a wrapped Desktop message", true, [errorOf(`${STOP} x`)], false],
+      [
+        "the message copied into Desktop stderr",
+        true,
+        [
+          { type: "stderr", data: STOP },
+          { type: "exit", exitCode: 1 },
+        ],
+        false,
+      ],
+    ] as const)(
+      "reports stop-unconfirmed only for %s",
+      async (_case, isDesktop, frames, expected) => {
+        const sandbox = createSandbox(
+          isDesktop === undefined ? {} : ({ isDesktop } as object),
+        );
+        const { promise } = startCommand(sandbox, "reader", {
+          timeoutMs: 5000,
+        });
+        await jest.advanceTimersByTimeAsync(0);
+        const sub = mockSubscriptions[0];
+        sub.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        for (const frame of frames)
+          sub.emit("publication", {
+            data: { commandId: FIXED_UUID, ...frame },
+          });
+        const result = await promise;
+
+        expect(sandbox.isDesktopStopUnconfirmedResult(result)).toBe(expected);
+        // Only this relay's own result object carries the receipt.
+        expect(sandbox.isDesktopStopUnconfirmedResult({ ...result })).toBe(
+          false,
+        );
+      },
+    );
   });
 
   describe("commands.run command filtering", () => {

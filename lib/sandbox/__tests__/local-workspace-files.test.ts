@@ -8,13 +8,16 @@ import { workspaceRequest } from "../workspace-files";
 const query = jest.fn();
 const run = jest.fn();
 const close = jest.fn();
+const isDesktopStopUnconfirmedResult = jest.fn();
 jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: () => ({ query }),
 }));
 jest.mock("@/lib/ai/tools/utils/centrifugo-sandbox", () => ({
-  CentrifugoSandbox: jest
-    .fn()
-    .mockImplementation(() => ({ commands: { run }, close })),
+  CentrifugoSandbox: jest.fn().mockImplementation(() => ({
+    commands: { run },
+    close,
+    isDesktopStopUnconfirmedResult,
+  })),
 }));
 const input = (extra = {}) =>
   workspaceRequest.parse({ chatId: "chat", action: "list", ...extra });
@@ -22,6 +25,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   query.mockReset();
   run.mockReset();
+  isDesktopStopUnconfirmedResult.mockReset().mockReturnValue(false);
   process.env.CONVEX_SERVICE_ROLE_KEY = "test";
   process.env.CENTRIFUGO_WS_URL = "wss://test.invalid";
   process.env.CENTRIFUGO_TOKEN_SECRET = "test";
@@ -89,6 +93,24 @@ it("releases the relay on failures and preserves a file-change error", async () 
   ).rejects.toMatchObject({ code: "file_changed" });
   expect(close).toHaveBeenCalled();
 });
+
+it.each([
+  [true, "desktop_stop_unconfirmed"],
+  [false, "local_reader_unavailable"],
+] as const)(
+  "maps a failed reader whose own receipt stop-unconfirmed is %s to %s",
+  async (stopUnconfirmed, code) => {
+    const failed = { exitCode: -1, stdout: "", stderr: "reader failed" };
+    run.mockResolvedValue(failed);
+    isDesktopStopUnconfirmedResult.mockImplementation(
+      (result) => result === failed && stopUnconfirmed,
+    );
+    await expect(
+      accessLocalWorkspaceFiles("owner", "environment:machine", input()),
+    ).rejects.toMatchObject({ code, status: 503 });
+    expect(close).toHaveBeenCalled();
+  },
+);
 
 it.each([
   ["lookup", () => query.mockReset().mockRejectedValue(new Error("relay"))],

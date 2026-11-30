@@ -5,7 +5,10 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { LiveWorkspaceFilesPanel as WorkspaceFilesPanel } from "../WorkspaceFilesPanel";
+import {
+  LiveWorkspaceFilesPanel as WorkspaceFilesPanel,
+  WorkspaceFilesPanel as FilesPanel,
+} from "../WorkspaceFilesPanel";
 import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import { downloadFile } from "@/lib/utils/file-download";
 import {
@@ -36,6 +39,10 @@ jest.mock("@/lib/analytics/client", () => ({
 }));
 jest.mock("../AllFilesDialog", () => ({
   AllFilesDialog: () => <div>Saved artifacts dialog</div>,
+}));
+jest.mock("../ChatFilesPanel", () => ({ ChatFilesPanel: () => null }));
+jest.mock("../../contexts/GlobalState", () => ({
+  useGlobalState: () => ({ sandboxPreference: "desktop-environment:qa" }),
 }));
 jest.mock("@/lib/utils/file-download", () => ({ downloadFile: jest.fn() }));
 jest.mock("../../hooks/useTauri", () => ({
@@ -106,6 +113,53 @@ it("navigates, searches and refreshes the pinned live workspace, then previews e
   expect(tracked("workspace_file_preview")).toEqual([
     liveEvent({ outcome: "success", surface: "web" }),
   ]);
+});
+
+it("reconnects after reopening Files when Desktop replaces a fenced connection", async () => {
+  fetchMock
+    .mockResolvedValueOnce(response({ ...listing([file]), sandboxId: "old" }))
+    .mockResolvedValueOnce(
+      response({ error: "desktop_stop_unconfirmed" }, false),
+    )
+    .mockResolvedValueOnce(
+      response({
+        ...listing([{ ...file, name: "reconnected.txt" }]),
+        sandboxId: "new",
+      }),
+    );
+  const { rerender } = render(<FilesPanel chatId="chat" messages={[]} />);
+  fireEvent.click(screen.getByRole("button", { name: "Workspace" }));
+  await screen.findByRole("button", { name: "Preview report.txt" });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Refresh workspace files" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Quit and reopen HackerAI Desktop, then close and reopen Workspace Files.",
+  );
+
+  rerender(<FilesPanel chatId="chat" messages={[]} openRequest={1} />);
+  fireEvent.click(screen.getByRole("button", { name: "Workspace" }));
+  expect(
+    await screen.findByRole("button", { name: "Preview reconnected.txt" }),
+  ).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(
+    fetchMock.mock.calls.map(
+      ([, request]) => JSON.parse(request.body).sandboxId,
+    ),
+  ).toEqual([undefined, "old", undefined]);
+});
+
+it("explains a generic local reader failure", async () => {
+  fetchMock.mockResolvedValue(
+    response({ error: "local_reader_unavailable" }, false),
+  );
+  await act(async () => {
+    render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+  });
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Local browsing requires Python 3 on this connected Mac or Linux environment.",
+  );
 });
 
 it("offers explicit resume for a paused workspace and keeps saved artifacts accessible", async () => {

@@ -130,7 +130,13 @@ export async function accessLocalWorkspaceFiles(
       { timeoutMs: 15_000, displayName: "Browse workspace files" },
     );
     if (result.exitCode !== 0)
-      throw new WorkspaceFileError("local_reader_unavailable", 503);
+      throw new WorkspaceFileError(
+        // Only this reader result's own validated Desktop receipt; never output.
+        sandbox.isDesktopStopUnconfirmedResult(result)
+          ? "desktop_stop_unconfirmed"
+          : "local_reader_unavailable",
+        503,
+      );
     progress.step = "decode";
     const parsed = JSON.parse(result.stdout);
     if (parsed.error) {
