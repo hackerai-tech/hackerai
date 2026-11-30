@@ -1292,7 +1292,12 @@ async function reviewBurst(
   }
   for (const { prepared: review, base } of prepared)
     if (!passesPrivacyGuard(review.prompt))
-      return manual("privacy_guard", base);
+      return persist(
+        { outcome: "manual_review", reason: "privacy_guard" },
+        base,
+        undefined,
+        gapped !== -1,
+      );
 
   const classified = await Promise.all(
     prepared.map(async (read) => ({

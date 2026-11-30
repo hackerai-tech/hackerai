@@ -202,13 +202,15 @@ async function scanHistory(
         : chat.lte("_creationTime", after.creationTime);
     })
     .order("desc")) {
-    if (after && row._creationTime === after.creationTime && read.has(row._id))
-      continue;
     if (rows.length >= MAX_SCAN || bytes >= MAX_SCAN_BYTES) {
       truncated = true;
       break;
     }
+    // Rows read on an earlier page at the boundary time are read again
+    // here, so they count toward this query's read budget too.
     bytes += getDocumentSize(row);
+    if (after && row._creationTime === after.creationTime && read.has(row._id))
+      continue;
     position =
       position?.creationTime === row._creationTime
         ? { creationTime: row._creationTime, read: [...position.read, row._id] }
@@ -763,6 +765,8 @@ export const readRunHistoryEvidence = action({
           (row.user?.text.length ?? 0) +
           (row.run?.commands.reduce((sum, c) => sum + c.text.length, 0) ?? 0);
       truncated = read.truncated;
+      // A page that read nothing new cannot advance; report truncation.
+      if (truncated && !read.position) break;
       after = read.position;
     }
     const state: { markerActive: boolean; subagentOverlap: boolean } | null =

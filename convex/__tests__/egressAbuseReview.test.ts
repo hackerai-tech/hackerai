@@ -612,6 +612,34 @@ describe("readRunHistoryEvidence", () => {
     );
   });
 
+  it("reports truncation, without restarting, when a page cannot pass rows it already read", async () => {
+    const ctx = reviewDatabase();
+    const text = "x".repeat(900_000);
+    for (let index = 0; index < 10; index++)
+      await ctx.db.insert("messages", {
+        id: `tied-${index}`,
+        chat_id: CHAT,
+        user_id: USER,
+        role: "user",
+        _creationTime: 5,
+        parts: [{ type: "text", text }],
+      });
+    await seedChat(ctx);
+    let pages = 0;
+    const result = await invoke(
+      "readRunHistoryEvidence",
+      withQueries(ctx, (name) => {
+        if (name === "scanHistoryPage") pages++;
+      }),
+      runArgs,
+    );
+    // Re-reading the first page's tied rows fills the second page's budget.
+    expect(result.coverage.historyTruncated).toBe(true);
+    expect(pages).toBe(2);
+    const ids = result.userMessages.map((m: any) => m.messageId);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
   it("still reports truncation for a chat longer than its page limit", async () => {
     const ctx = reviewDatabase();
     await oldMessages(ctx, 1_250);

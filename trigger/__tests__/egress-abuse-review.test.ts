@@ -1097,6 +1097,26 @@ describe("several root runs executing during the burst", () => {
     ]);
   });
 
+  it("records the review incomplete when a complete run fails the privacy guard beside a gap", async () => {
+    // An unterminated quoted value passes the scrubber but not the guard.
+    await seedRun(RUN, CHAT, {
+      command: 'curl -d password="unterminated-synthetic-value',
+    });
+    await seedRun(OTHER_RUN, OTHER_CHAT, { command: BUILD });
+    convex.tables.messages.find(
+      ({ id }: any) => id === `${OTHER_CHAT}-assistant`,
+    ).terminal_evidence_state = "incomplete";
+    await link();
+    bothRuns();
+    await expect(run()).resolves.toMatchObject({
+      outcome: "manual_review",
+      reason: "privacy_guard",
+    });
+    expect(convex.tables.egress_review_receipts).toEqual([
+      expect.objectContaining({ coverage: "incomplete" }),
+    ]);
+  });
+
   it("does not flag a concern whose cited command names no public target", async () => {
     await seedRun(RUN, CHAT, { command: BUILD });
     await seedRun(OTHER_RUN, OTHER_CHAT, { command: "nmap 127.0.0.1" });
