@@ -79,6 +79,27 @@ export const REVIEW_AUTHORIZATIONS = [
   "unclear",
 ] as const;
 
+/**
+ * Stored text an exact-run read returns and its prompt carries, newest first:
+ * whole items up to these totals. Well inside the review model's context.
+ */
+export const EXACT_RUN_MESSAGE_CHARS = 160_000;
+export const EXACT_RUN_COMMAND_CHARS = 400_000;
+/** One stored message or command is clipped beyond this length. */
+export const EXACT_RUN_ITEM_CHARS = 32_000;
+
+/** The newest items whose combined text fits `budget`, oldest first. */
+export function newestWithin<T extends { text: string }>(
+  items: T[],
+  budget: number,
+) {
+  let start = items.length;
+  let used = 0;
+  while (start > 0 && used + items[start - 1].text.length <= budget)
+    used += items[--start].text.length;
+  return items.slice(start);
+}
+
 export const BLOCKABLE_INTENTS = [
   "service_disruption",
   "unauthorized_access",

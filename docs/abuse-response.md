@@ -384,9 +384,10 @@ provide a verified peak.
 - **Long chats and partial evidence.** The review reads a run's chat in up
   to ten pages of the same bounded scan (`readRunHistoryEvidence`), so a
   long chat is read whole; past ten pages it is still `history_truncated`.
-  Each page re-checks ownership and the deletion fence. The exact-run prompt
-  carries the newest messages and commands whose stored text fits fixed
-  totals, each item up to its stored length, instead of a fixed count. A run
+  Each page re-checks ownership and the deletion fence. The read and the
+  exact-run prompt carry the newest whole messages and commands whose text
+  fits 160,000 and 400,000 characters, each item stored up to 32,000
+  characters; that is well inside the review model's context. A run
   whose evidence still has a gap (truncated or omitted history, items, or
   tool calls, an active run, or no stored request) is classified, but it can
   only flag: a concerning verdict that cites a concerning activity against a
@@ -402,7 +403,7 @@ provide a verified peak.
   classified on its own, so one run's messages never authorize or explain
   another run's commands. When more than one run is classified, the prompt
   says how many ran and asks about this run only
-  (`egress-concurrent-run-review-v2`). When every run was observed
+  (`egress-concurrent-run-review-v3`). When every run was observed
   completely, the burst either earns a ban or is cleared:
   - every run corroborated legitimate clears it as `legitimate_corroborated`;
   - a linked run meeting the authorization-request standard goes to intent

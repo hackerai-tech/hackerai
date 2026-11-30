@@ -15,6 +15,12 @@ import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { egressReviewReceiptFields } from "./lib/abuseValidators";
 import { insertReceipt } from "./lib/egressReceipts";
 import { authorizeEgressReview } from "./lib/egressReviewAuth";
+import {
+  EXACT_RUN_COMMAND_CHARS,
+  EXACT_RUN_ITEM_CHARS,
+  EXACT_RUN_MESSAGE_CHARS,
+  newestWithin,
+} from "../lib/abuse/egress-outcomes";
 
 // Read-only evidence lookups and a create-or-preserve case write for the
 // automated egress burst review. Authorized only by the dedicated review key,
@@ -29,9 +35,7 @@ const MAX_SCAN = 120;
 // One query shares a transaction read budget; a document can overshoot this
 // threshold by at most its own size.
 const MAX_SCAN_BYTES = 6 * 1024 * 1024;
-const MAX_USER_MESSAGES = 150;
-const MAX_COMMANDS = 250;
-const MAX_TEXT_CHARS = 8_000;
+const MAX_TEXT_CHARS = EXACT_RUN_ITEM_CHARS;
 const MAX_SUBAGENT_SCAN = 50;
 /** Bounded scans `readRunHistoryEvidence` reads before it stops. */
 const MAX_HISTORY_PAGES = 10;
@@ -591,8 +595,8 @@ function runEvidence(run: PlacedRun & { runStart: number }, burst: Burst) {
     0,
   );
 
-  const keptUsers = users.slice(-MAX_USER_MESSAGES);
-  const keptCommands = commands.slice(-MAX_COMMANDS);
+  const keptUsers = newestWithin(users, EXACT_RUN_MESSAGE_CHARS);
+  const keptCommands = newestWithin(commands, EXACT_RUN_COMMAND_CHARS);
   return {
     status: "ok" as const,
     runStart: run.runStart,

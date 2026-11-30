@@ -1929,7 +1929,7 @@ describe("automatic enforcement", () => {
     );
     // Longer than any stored message is kept.
     message.parts = [
-      { type: "text", text: "synthetic short words ".repeat(400) },
+      { type: "text", text: "synthetic short words ".repeat(1_600) },
     ];
     classifyAs({ ...concerning, verdict: "ambiguous" });
     await expect(run()).resolves.toMatchObject({
@@ -1960,7 +1960,7 @@ describe("automatic enforcement", () => {
       (row: any) => row.role === "user",
     );
     message.parts = [
-      { type: "text", text: "synthetic short words ".repeat(400) },
+      { type: "text", text: "synthetic short words ".repeat(1_600) },
     ];
     enable();
     classifyAs({ ...concerning, activity: "denial_of_service" });
