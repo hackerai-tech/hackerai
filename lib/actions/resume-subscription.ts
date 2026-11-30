@@ -5,6 +5,7 @@ import { getBillingActionContext } from "@/lib/actions/billing-context";
 import { BILLING_ERRORS } from "@/lib/billing/billing-errors";
 import type { ResumeSubscriptionResult } from "@/lib/billing/api-types";
 import { resumePausedSubscription } from "@/lib/billing/pause-resume";
+import { PAUSE_RESUME_PAYMENT_MESSAGES } from "@/lib/billing/pause-resume-payment";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { phLogger } from "@/lib/posthog/server";
 
@@ -44,6 +45,11 @@ export default async function resumeSubscriptionAction(): Promise<ResumeSubscrip
         stripeSubscriptionId: result.stripeSubscriptionId,
         alreadyActive: true,
       };
+    case "payment_required":
+      // Nothing is charged until the customer confirms on Stripe's page.
+      return { resumed: false, paymentUrl: result.paymentUrl };
+    case "payment_pending":
+      throw new Error(PAUSE_RESUME_PAYMENT_MESSAGES.paymentProcessing);
     case "not_claimable":
       // Another resume (cron or a second click) is already in flight.
       throw new Error(BILLING_ERRORS.noPausedSubscription);

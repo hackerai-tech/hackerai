@@ -1176,6 +1176,25 @@ export default defineSchema({
     resume_claimed_at: v.optional(v.number()),
     resume_claim_version: v.optional(v.number()),
     resume_side_effect_authorized_at: v.optional(v.number()),
+    // Status the current claim started from, retained across stale reclaims.
+    // Missing on claims taken before this field existed (treated as paused).
+    resume_claim_origin_status: v.optional(
+      v.union(
+        v.literal("scheduled"),
+        v.literal("paused"),
+        v.literal("resume_failed"),
+      ),
+    ),
+    // Saved-card charge attempts; claims alone no longer consume the budget.
+    // Missing on older rows, whose resume_attempt_count counted charges.
+    resume_charge_attempt_count: v.optional(v.number()),
+    // Unresolved manual or saved-card create, persisted before contacting Stripe.
+    resume_create_key: v.optional(v.string()),
+    resume_create_requested_at: v.optional(v.number()),
+    // A saved-card create's exact card and counted charge, so its original
+    // request can be reissued under the same key without another charge.
+    resume_create_payment_method_id: v.optional(v.string()),
+    resume_create_charge_attempt_count: v.optional(v.number()),
     last_resume_attempt_at: v.optional(v.number()),
     last_resume_error: v.optional(v.string()),
     resumed_at: v.optional(v.number()),
@@ -1187,6 +1206,10 @@ export default defineSchema({
     .index("by_user_status", ["user_id", "status"])
     .index("by_organization_requested", ["organization_id", "requested_at"])
     .index("by_stripe_subscription_id", ["stripe_subscription_id"])
+    .index("by_stripe_customer_requested", [
+      "stripe_customer_id",
+      "requested_at",
+    ])
     .index("by_status_resume_at", ["status", "resume_at"]),
 
   // Privacy-safe Stripe lifecycle facts for involuntary churn and recovery.

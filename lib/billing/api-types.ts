@@ -185,9 +185,16 @@ export type PauseSubscriptionResult = {
   alreadyScheduled: boolean;
 };
 
-export type ResumeSubscriptionResult = {
-  resumed: true;
-  stripeSubscriptionId?: string;
-  /** The customer already had a live subscription, so nothing was created. */
-  alreadyActive: boolean;
-};
+export type ResumeSubscriptionResult =
+  | {
+      resumed: true;
+      stripeSubscriptionId?: string;
+      /** The customer already had a live subscription, so nothing was created. */
+      alreadyActive: boolean;
+    }
+  | {
+      /** Nothing was charged; the plan resumes once this invoice is paid. */
+      resumed: false;
+      /** Stripe-hosted invoice page (https://invoice.stripe.com only). */
+      paymentUrl: string;
+    };

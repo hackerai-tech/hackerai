@@ -33,6 +33,7 @@ const mockListRefunds = jest.fn();
 const mockCreateRefund = jest.fn();
 const mockListMemberships = jest.fn();
 const mockConvexMutation = jest.fn();
+const mockConvexQuery = jest.fn();
 const mockFreezeRateLimitBucketForDelinquency = jest.fn();
 const mockResetRateLimitBucketAfterPayment = jest.fn();
 const mockRestoreAnnualAllowanceSchedule = jest.fn();
@@ -104,6 +105,7 @@ jest.mock("@/app/api/workos", () => ({
 jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: () => ({
     mutation: mockConvexMutation,
+    query: mockConvexQuery,
   }),
 }));
 
@@ -136,6 +138,10 @@ jest.mock("@/convex/_generated/api", () => ({
     },
     subscriptionPauses: {
       markPauseEffective: "subscriptionPauses.markPauseEffective",
+      getActivePauseForUser: "subscriptionPauses.getActivePauseForUser",
+      claimResume: "subscriptionPauses.claimResume",
+      authorizeResumeSideEffect: "subscriptionPauses.authorizeResumeSideEffect",
+      markResumeSucceeded: "subscriptionPauses.markResumeSucceeded",
     },
   },
 }));
@@ -2300,6 +2306,246 @@ describe("POST /api/subscription/webhook", () => {
         retained_mrr_dollars: 58,
       }),
     );
+  });
+
+  describe("paused plan resumed from Stripe's hosted invoice", () => {
+    const PAUSE = {
+      id: "pause_1",
+      userId: "user_paused",
+      organizationId: "org_paused",
+      stripeCustomerId: "cus_paused",
+      stripeSubscriptionId: "sub_paused",
+      stripePriceId: "price_pro_plus",
+      stripePriceLookupKey: "pro-plus-monthly-plan",
+      subscriptionTier: "pro-plus",
+      quantity: 1,
+      pauseMonths: 2,
+      requestedAt: 1_780_000_000_000,
+      pauseEffectiveAt: 1_785_000_000_000,
+      resumeAt: 1_800_000_000_000,
+      status: "paused",
+      resumeAttemptCount: 1,
+    };
+
+    function mockPausedPlanPayment(
+      subscriptionStatus = "active",
+      latestInvoice = "in_pause_resume",
+    ) {
+      mockConstructEvent.mockReturnValue({
+        id: "evt_pause_resume_paid",
+        type: "invoice.paid",
+        created: 1_795_000_100,
+        data: {
+          object: {
+            id: "in_pause_resume",
+            customer: "cus_paused",
+            amount_paid: 6000,
+            currency: "usd",
+            billing_reason: "subscription_create",
+            parent: { subscription_details: { subscription: "sub_resumed" } },
+            lines: {
+              data: [
+                subscriptionInvoiceLine(
+                  "sub_resumed",
+                  "price_pro_plus",
+                  6000,
+                  1,
+                ),
+              ],
+            },
+            status_transitions: { paid_at: 1_795_000_000 },
+          },
+        },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_paused",
+        metadata: { workOSOrganizationId: "org_paused" },
+      } as never);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([{ userId: "user_paused" }]),
+      } as never);
+      mockRetrieveSubscription.mockResolvedValue({
+        id: "sub_resumed",
+        customer: "cus_paused",
+        status: subscriptionStatus,
+        latest_invoice: latestInvoice,
+        metadata: {
+          checkoutType: "pause_resume",
+          checkoutSource: "pause_resume",
+          checkoutSurface: "account_settings",
+          hackeraiPauseId: "pause_1",
+          hackeraiResumedFromSubscriptionId: "sub_paused",
+        },
+        items: {
+          data: [
+            {
+              quantity: 1,
+              current_period_end: 1_797_600_000,
+              price: {
+                id: "price_pro_plus",
+                lookup_key: "pro-plus-monthly-plan",
+                unit_amount: 6000,
+                recurring: { interval: "month", interval_count: 1 },
+                product: {
+                  id: "prod_pro_plus",
+                  name: "HackerAI Pro Plus",
+                  metadata: {},
+                },
+              },
+            },
+          ],
+        },
+      } as never);
+      mockListSubscriptions.mockReturnValue([]);
+    }
+
+    function mockPauseClaim({ claimable = true } = {}) {
+      mockConvexMutation.mockImplementation((mutation) => {
+        if (mutation === "subscriptionPauses.claimResume") {
+          return Promise.resolve(
+            claimable
+              ? {
+                  ...PAUSE,
+                  status: "resuming",
+                  resumeAttemptCount: 2,
+                  resumeClaimedAt: 1_795_000_100_000,
+                  resumeClaimVersion: 2,
+                }
+              : null,
+          );
+        }
+        if (mutation === "subscriptionPauses.authorizeResumeSideEffect") {
+          return Promise.resolve(true);
+        }
+        if (mutation === "involuntaryChurn.recordEvent") {
+          return Promise.resolve({
+            inserted: false,
+            priorFailureSeen: false,
+            recoveryResult: undefined,
+          });
+        }
+        return Promise.resolve({ alreadyProcessed: false });
+      });
+    }
+
+    function mutationCalls(name: string) {
+      return mockConvexMutation.mock.calls.filter(
+        ([mutation]) => mutation === name,
+      );
+    }
+
+    it("completes the pause once its first invoice is actually paid", async () => {
+      mockPausedPlanPayment();
+      mockConvexQuery.mockResolvedValue(PAUSE as never);
+      mockPauseClaim();
+      const { POST } = await import("../route");
+
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      expect(mockConvexQuery).toHaveBeenCalledWith(
+        "subscriptionPauses.getActivePauseForUser",
+        { serviceKey: "service_key", userId: "user_paused" },
+      );
+      expect(mutationCalls("subscriptionPauses.claimResume")).toEqual([
+        [
+          "subscriptionPauses.claimResume",
+          expect.objectContaining({ pauseId: "pause_1", manual: true }),
+        ],
+      ]);
+      expect(mutationCalls("subscriptionPauses.markResumeSucceeded")).toEqual([
+        [
+          "subscriptionPauses.markResumeSucceeded",
+          expect.objectContaining({
+            pauseId: "pause_1",
+            resumedStripeSubscriptionId: "sub_resumed",
+          }),
+        ],
+      ]);
+      expect(mockPostHogEvent).toHaveBeenCalledWith(
+        PAID_FUNNEL_EVENTS.subscriptionPauseResumed,
+        expect.objectContaining({
+          resume_trigger: "manual",
+          stripe_subscription_id: "sub_resumed",
+          $insert_id: `${PAID_FUNNEL_EVENTS.subscriptionPauseResumed}:pause_1`,
+        }),
+      );
+      expect(mockConvexMutation).toHaveBeenCalledWith(
+        "extraUsage.checkAndMarkWebhook",
+        { serviceKey: "service_key", eventId: "evt_pause_resume_paid" },
+      );
+    });
+
+    it("acknowledges a duplicate delivery after the pause already resumed", async () => {
+      mockPausedPlanPayment();
+      mockConvexQuery.mockResolvedValue(null as never);
+      mockPauseClaim();
+      const { POST } = await import("../route");
+
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      expect(mutationCalls("subscriptionPauses.claimResume")).toEqual([]);
+      expect(mutationCalls("subscriptionPauses.markResumeSucceeded")).toEqual(
+        [],
+      );
+      expect(mockPostHogEvent).not.toHaveBeenCalledWith(
+        PAID_FUNNEL_EVENTS.subscriptionPauseResumed,
+        expect.anything(),
+      );
+    });
+
+    it("fails the delivery for Stripe to retry while another resume holds the claim", async () => {
+      mockPausedPlanPayment();
+      mockConvexQuery.mockResolvedValue(PAUSE as never);
+      mockPauseClaim({ claimable: false });
+      const { POST } = await import("../route");
+
+      await expect(POST(makeWebhookRequest())).rejects.toThrow("in progress");
+
+      expect(mutationCalls("subscriptionPauses.markResumeSucceeded")).toEqual(
+        [],
+      );
+      // Nothing else ran, so the redelivery cannot repeat paid side effects.
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+      expect(mockConvexMutation).not.toHaveBeenCalledWith(
+        "extraUsage.checkAndMarkWebhook",
+        { serviceKey: "service_key", eventId: "evt_pause_resume_paid" },
+      );
+    });
+
+    it("reconciles the paid first invoice after a renewal without granting current-period benefits", async () => {
+      mockPausedPlanPayment("active", "in_later_cycle");
+      mockConvexQuery.mockResolvedValue(PAUSE as never);
+      mockPauseClaim();
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      expect(
+        mutationCalls("subscriptionPauses.markResumeSucceeded"),
+      ).toHaveLength(1);
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+    });
+
+    it("asks Stripe to redeliver a paid invoice while the subscription still looks incomplete", async () => {
+      mockPausedPlanPayment("incomplete");
+      mockConvexQuery.mockResolvedValue(PAUSE as never);
+      mockPauseClaim();
+      const { POST } = await import("../route");
+      await expect(POST(makeWebhookRequest())).rejects.toThrow(
+        "still incomplete",
+      );
+      expect(
+        mutationCalls("subscriptionPauses.markResumeSucceeded"),
+      ).toHaveLength(0);
+      expect(mockConvexMutation).not.toHaveBeenCalledWith(
+        "extraUsage.checkAndMarkWebhook",
+        { serviceKey: "service_key", eventId: "evt_pause_resume_paid" },
+      );
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+    });
   });
 
   it("emits recovery when invoice.paid arrives before the failure webhook", async () => {

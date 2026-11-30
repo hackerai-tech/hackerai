@@ -25,8 +25,8 @@ export type PauseDurationMonths = (typeof PAUSE_DURATION_MONTH_OPTIONS)[number];
 /** Minimum gap between two pauses for the same user. */
 export const PAUSE_COOLDOWN_DAYS = 180;
 
-/** Automatic resume retries before the pause is marked as failed. */
-export const PAUSE_RESUME_MAX_ATTEMPTS = 3;
+/** Shared with Convex, which enforces the same budget on operator releases. */
+export { PAUSE_RESUME_MAX_ATTEMPTS } from "@/convex/lib/subscriptionPauseResume";
 /** Delay between automatic resume retries after a retryable payment failure. */
 export const PAUSE_RESUME_RETRY_DELAY_MS = 24 * 60 * 60 * 1000;
 
