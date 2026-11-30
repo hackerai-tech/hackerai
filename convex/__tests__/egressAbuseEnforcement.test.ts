@@ -262,6 +262,15 @@ describe("applyBlockWithHistory", () => {
       call(enforcement, "commitVerifiedBlock", ctx, args),
     ).resolves.toEqual({ outcome: "refused", refusal: "evidence_mismatch" });
     delete request.update_time;
+    // A cited command whose start is no longer confirmed since the read.
+    const assistant = ctx.tables.messages.find(
+      ({ id }: any) => id === "m-assistant",
+    );
+    assistant.terminal_evidence_state = "unverified";
+    await expect(
+      call(enforcement, "commitVerifiedBlock", ctx, args),
+    ).resolves.toEqual({ outcome: "refused", refusal: "evidence_mismatch" });
+    assistant.terminal_evidence_state = "complete";
     // Another chat of the account is running now.
     await ctx.db.insert("chats", {
       id: "chat_other",

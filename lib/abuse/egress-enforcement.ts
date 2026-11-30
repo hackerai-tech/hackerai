@@ -205,8 +205,14 @@ export function decideEnforcement(
     !targets.length
   )
     return notEstablished;
-  // Both independent passes must point at the same recorded action.
-  if (!commands.every((index) => decision.commands.includes(index)))
+  // Both independent passes must point at the same recorded action, one
+  // whose start is confirmed.
+  if (
+    !commands.every(
+      (index) =>
+        decision.commands.includes(index) && prepared.commandConfirmed[index],
+    )
+  )
     return notEstablished;
   if (
     !messages.every(

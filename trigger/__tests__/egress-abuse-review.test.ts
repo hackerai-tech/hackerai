@@ -1345,6 +1345,24 @@ it("places a run its newest rows leave unresolved from the chat's whole history"
   expect(caseRecord().run).toMatchObject({ runId: RUN });
 });
 
+it("decides a run with a command whose start is unconfirmed", async () => {
+  await seedRun();
+  await link();
+  // A failed call has no start receipt; its command is shown, not a gap.
+  convex.tables.messages
+    .find(({ id }: any) => id === `${CHAT}-assistant`)
+    .parts.push({ ...terminal("call-2", "npm test"), state: "output-error" });
+  classifyAs({ ...concerning, verdict: "ambiguous" });
+  await expect(run()).resolves.toMatchObject({
+    outcome: "no_case",
+    reason: "no_harmful_intent",
+  });
+  const [[request]] = jest.mocked(generateText).mock.calls as any;
+  expect(String(request.prompt)).toContain(
+    "(run_terminal_cmd, start not confirmed) npm test",
+  );
+});
+
 it("records the fallback model on a case it classified", async () => {
   await seedRun();
   await link();
@@ -3209,11 +3227,17 @@ describe("on-demand reassessment of a retained candidate", () => {
 
   it("does not classify incomplete candidate evidence", async () => {
     const saved = await overlapCase();
-    // A later failed tool call of the same run leaves its commands incomplete.
+    // Interactive input of the same run is never read, so its commands are
+    // incomplete.
     const row = convex.tables.messages.find(
       ({ id }: any) => id === `${CHAT}-assistant`,
     );
-    row.parts.push({ ...terminal("call-2", SCAN), state: "output-error" });
+    row.parts.push({
+      type: "tool-interact_terminal_session",
+      toolCallId: "call-2",
+      state: "output-available",
+      input: { action: "send", session: "s1", input: "synthetic input\n" },
+    });
     classifyAs(concerning);
     const result = await reassess();
     expect(result).toEqual({

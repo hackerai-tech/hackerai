@@ -450,10 +450,19 @@ describe("readRunEvidence", () => {
         text: "nmap -sV 203.0.113.5",
         truncated: false,
       },
+      // An errored call is shown, but its start is not confirmed.
+      {
+        messageId: "m-assistant",
+        toolCallId: "call-2",
+        tool: "run_terminal_cmd",
+        text: "curl https://example.net",
+        truncated: false,
+        unconfirmed: true,
+      },
     ]);
-    // Denied and errored commands and interactive input are not evidence.
+    // A denied command never ran; interactive input is never read.
     expect(result.coverage).toMatchObject({
-      incompleteToolCalls: 3,
+      incompleteToolCalls: 1,
       historyTruncated: false,
       runActive: false,
     });
@@ -472,9 +481,9 @@ describe("readRunEvidence", () => {
   });
 
   it.each([
-    ["saved before terminal evidence provenance", undefined, 1, 4],
+    ["saved before terminal evidence provenance", undefined, 2, 2],
     ["saved from a browser snapshot", "unverified", 0, 1],
-    ["saved by a worker whose compaction lost evidence", "incomplete", 1, 4],
+    ["saved by a worker whose compaction lost evidence", "incomplete", 2, 2],
   ])(
     "counts a run row %s as incomplete",
     async (_label, provenance, commands, incomplete) => {
@@ -544,7 +553,10 @@ describe("readRunEvidence", () => {
       // The recorded start is kept; only the missing end comes from Trigger.
       runStart: BURST.burstStart - 5 * MINUTE_MS,
       runEnd: triggerRun.completedAt,
-      commands: [expect.objectContaining({ toolCallId: "call-1" })],
+      commands: [
+        expect.objectContaining({ toolCallId: "call-1" }),
+        expect.objectContaining({ toolCallId: "call-2", unconfirmed: true }),
+      ],
     });
     await expect(
       functions.collectRunEvidence(ctx, { ...runArgs, triggerRun } as any),
@@ -600,13 +612,14 @@ describe("readRunHistoryEvidence", () => {
       runArgs,
     );
     expect(evidence).toEqual(await invoke("readRunEvidence", ctx, runArgs));
-    // Why the run's three incomplete tool calls were not read.
+    // Only interactive input stays unread; the errored call is listed
+    // unconfirmed and the denied one never ran.
     expect(incompleteKinds).toEqual({
       unattested: 0,
       compacted: 0,
       interactive: 1,
-      notCompleted: 1,
-      noStartReceipt: 1,
+      notCompleted: 0,
+      noStartReceipt: 0,
     });
   });
 

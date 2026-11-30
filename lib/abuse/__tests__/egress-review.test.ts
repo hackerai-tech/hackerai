@@ -445,6 +445,33 @@ describe("review policy", () => {
     ).toMatchObject({ outcome: "authorization_request" });
   });
 
+  it("shows an unconfirmed command but never requests authorization on it", () => {
+    const concerning = {
+      verdict: "concerning_unauthorized",
+      activity: "network_scanning",
+      authorization: "not_stated",
+      commandIndices: [1],
+    } as const;
+    const e = evidence(["scan it"], ["masscan 203.0.113.0/24"]);
+    e.commands[0].unconfirmed = true;
+    const prepared = prepareReview(e, BURST);
+    expect(prepared.prompt).toContain(
+      "[C1] (run_terminal_cmd, start not confirmed) masscan",
+    );
+    expect(prepared.prompt).toContain(
+      'Commands marked "start not confirmed" were requested',
+    );
+    expect(prepared.commandConfirmed).toEqual([false]);
+    // The same evidence with a confirmed start supports a request.
+    expect(decide(e, concerning)).toMatchObject({
+      reason: "concerning_uncorroborated",
+    });
+    e.commands[0].unconfirmed = undefined;
+    expect(decide(e, concerning)).toMatchObject({
+      outcome: "authorization_request",
+    });
+  });
+
   it("clears authorized testing only for exact or provably contained cited scope", () => {
     const legit = {
       verdict: "clearly_legitimate",
