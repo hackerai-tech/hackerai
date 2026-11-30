@@ -32,6 +32,7 @@ import {
 import {
   accountActivityReason,
   buildCaseRecord,
+  citesPartialConcern,
   decideAccountActivity,
   decideReview,
   EGRESS_ACCOUNT_ACTIVITY_PROMPT_VERSION,
@@ -1198,13 +1199,10 @@ async function reviewBurst(
       diagnostic.detail = "run_overlap_unknown";
       return pending("observation_incomplete", retained);
     }
-    const read = await client.query(api.egressAbuseReview.readRunEvidence, {
-      serviceKey,
-      userId,
-      ...run,
-      triggerRun,
-      ...burst,
-    });
+    const read = await client.action(
+      api.egressAbuseReview.readRunHistoryEvidence,
+      { serviceKey, userId, ...run, triggerRun, ...burst },
+    );
     if (read.status === "unavailable") {
       if (read.reason === "subagent_overlap") {
         diagnostic.detail = "subagent_overlap";
@@ -1278,14 +1276,15 @@ async function reviewBurst(
       base: detailsOf(read.run, read.evidence, review),
     };
   });
-  // Every run must be completely observed before any model call.
-  for (const { evidence, prepared: review, base } of prepared) {
-    const gaps = observationGaps(evidence, review);
-    if (gaps.length) {
-      diagnostic.detail = "evidence_gaps";
-      diagnostic.gaps = [...gaps];
-      return manual("observation_incomplete", base);
-    }
+  // A run observed incompletely is still classified, but only to flag a
+  // concern; it never clears the burst or supports a request.
+  const gaps = prepared.map(({ evidence, prepared: review }) =>
+    observationGaps(evidence, review),
+  );
+  const gapped = gaps.findIndex((runGaps) => runGaps.length > 0);
+  if (gapped !== -1) {
+    diagnostic.detail = "evidence_gaps";
+    diagnostic.gaps = [...gaps[gapped]];
   }
   for (const { prepared: review, base } of prepared)
     if (!passesPrivacyGuard(review.prompt))
@@ -1323,6 +1322,33 @@ async function reviewBurst(
   const concerningRuns = decided.filter(
     ({ decision }) => decision.outcome === "authorization_request",
   );
+  if (gapped !== -1) {
+    // With any run observed incompletely, a cited concern in any run is an
+    // operator flag, never a request or a block; nothing is cleared.
+    const flagged = decided.filter(
+      ({ classification, prepared: review }) =>
+        classification && citesPartialConcern(classification, review),
+    );
+    const flag = flagged.find(({ linked }) => linked) ?? flagged[0];
+    if (!flag) return manual("observation_incomplete", decided[gapped].base);
+    const { commands, messages } = flag.decision;
+    return persist(
+      { outcome: "manual_review", reason: "concerning_uncorroborated" },
+      {
+        ...flag.base,
+        model,
+        classification: {
+          verdict: flag.classification!.verdict,
+          activity: flag.classification!.activity,
+          authorization: flag.classification!.authorization,
+        },
+        locators: {
+          commands: commands.map((i) => flag.prepared.commandLocators[i]),
+          messages: messages.map((i) => flag.prepared.messageLocators[i]),
+        },
+      },
+    );
+  }
   const deciding =
     concerningRuns.find(({ linked }) => linked) ??
     concerningRuns[0] ??
