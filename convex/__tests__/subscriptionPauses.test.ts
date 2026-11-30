@@ -157,7 +157,12 @@ function fenceArgs(claimed: Row) {
 }
 
 function chargeArgs(claimed: Row, now: number) {
-  return { ...fenceArgs(claimed), maxAttempts: 3, now };
+  return {
+    ...fenceArgs(claimed),
+    maxAttempts: 3,
+    now,
+    paymentMethodId: "pm_1",
+  };
 }
 
 describe("subscription pause lifecycle", () => {
@@ -213,7 +218,7 @@ describe("subscription pause lifecycle", () => {
         { db },
         chargeArgs(automatic, 7_000),
       ),
-    ).resolves.toEqual({ status: "reserved", chargeAttemptCount: 3 });
+    ).resolves.toMatchObject({ status: "reserved", chargeAttemptCount: 3 });
 
     await (pauses.markResumeFailed as any).handler({ db }, release);
     expect(await db.get("pause_1")).toMatchObject({
@@ -260,27 +265,80 @@ describe("subscription pause lifecycle", () => {
     });
   });
 
-  it("lets cron reconcile a crashed final charge without granting another", async () => {
+  it("reissues an interrupted final charge under its pinned request without granting another", async () => {
     const pauses = await import("../subscriptionPauses");
     const db = buildDb([pauseRow({ resume_attempt_count: 2 })]);
+    const begin = (claimed: Row, now: number, paymentMethodId?: string) =>
+      (pauses.beginSavedCardResumeAttempt as any).handler(
+        { db },
+        { ...chargeArgs(claimed, now), paymentMethodId },
+      );
+    const release = (claimed: Row, retryAt: number) =>
+      (pauses.markResumeFailed as any).handler(
+        { db },
+        {
+          serviceKey: "k",
+          pauseId: "pause_1",
+          retryAt,
+          unchargedClaim: {
+            claimedAt: claimed.resumeClaimedAt,
+            attemptCount: claimed.resumeAttemptCount,
+          },
+        },
+      );
     const last = await claimAuthorized(db, 5_000);
-    await expect(
-      (pauses.beginSavedCardResumeAttempt as any).handler(
-        { db },
-        chargeArgs(last, 5_000),
-      ),
-    ).resolves.toEqual({ status: "reserved", chargeAttemptCount: 3 });
+    const original = {
+      idempotencyKey: "pause_resume:pause_1:3",
+      paymentMethodId: "pm_1",
+      chargeAttemptCount: 3,
+    };
+    await expect(begin(last, 5_000, "pm_1")).resolves.toEqual({
+      status: "reserved",
+      ...original,
+    });
 
-    // The worker crashed after sending the charge. The stale claim stays
-    // claimable so Stripe history can be reconciled, but no new charge.
+    // The worker crashed around sending it. The stale claim gets the exact
+    // original request back, even with another card now on file.
     const reconcile = await claimAuthorized(db, 5_000 + STALE_MS);
-    expect(reconcile).toMatchObject({ status: "resuming" });
-    await expect(
-      (pauses.beginSavedCardResumeAttempt as any).handler(
-        { db },
-        chargeArgs(reconcile, 5_000 + STALE_MS),
-      ),
-    ).resolves.toMatchObject({ status: "request_pending" });
+    await expect(begin(reconcile, 5_000 + STALE_MS, "pm_2")).resolves.toEqual({
+      status: "replay",
+      ...original,
+    });
+    // The crashed worker's late decline cannot overwrite the newer claim.
+    await (pauses.markResumeFailed as any).handler(
+      { db },
+      {
+        serviceKey: "k",
+        pauseId: "pause_1",
+        rejectedChargeKey: original.idempotencyKey,
+        claim: { claimedAt: 5_000, attemptCount: last.resumeAttemptCount },
+      },
+    );
+    expect(await db.get("pause_1")).toMatchObject({
+      status: "resuming",
+      resume_create_key: original.idempotencyKey,
+    });
+
+    // An unconfirmed response is rechecked on schedule despite the spent budget.
+    const recheckAt = 5_000 + 2 * STALE_MS;
+    await release(reconcile, recheckAt);
+    const recheck = await claimAuthorized(db, recheckAt);
+    await expect(begin(recheck, recheckAt)).resolves.toEqual({
+      status: "replay",
+      ...original,
+    });
+    expect(await db.get("pause_1")).toMatchObject({
+      resume_charge_attempt_count: 3,
+    });
+
+    // Past the replay horizon it is neither reissued nor replaced.
+    const expiredAt = 5_000 + HORIZON_MS;
+    await release(recheck, expiredAt);
+    const expired = await claimAuthorized(db, expiredAt);
+    await expect(begin(expired, expiredAt, "pm_1")).resolves.toEqual({
+      status: "request_pending",
+      until: expiredAt,
+    });
   });
 
   it("does not spend the final charge when an uncharged claim was never released", async () => {
@@ -296,7 +354,7 @@ describe("subscription pause lifecycle", () => {
         { db },
         chargeArgs(automatic, 5_000 + STALE_MS),
       ),
-    ).resolves.toEqual({ status: "reserved", chargeAttemptCount: 3 });
+    ).resolves.toMatchObject({ status: "reserved", chargeAttemptCount: 3 });
   });
 
   it("reuses a manual create key until its horizon and blocks automatic charges meanwhile", async () => {

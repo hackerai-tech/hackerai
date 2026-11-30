@@ -1173,6 +1173,10 @@ export default defineSchema({
     // Unresolved manual or saved-card create, persisted before contacting Stripe.
     resume_create_key: v.optional(v.string()),
     resume_create_requested_at: v.optional(v.number()),
+    // A saved-card create's exact card and counted charge, so its original
+    // request can be reissued under the same key without another charge.
+    resume_create_payment_method_id: v.optional(v.string()),
+    resume_create_charge_attempt_count: v.optional(v.number()),
     last_resume_attempt_at: v.optional(v.number()),
     last_resume_error: v.optional(v.string()),
     resumed_at: v.optional(v.number()),

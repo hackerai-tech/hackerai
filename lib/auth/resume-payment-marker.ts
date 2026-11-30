@@ -50,17 +50,27 @@ export function readResumePaymentMarker(): string | null {
   return null;
 }
 
-export async function writeResumePaymentMarker(scope: string): Promise<void> {
+/**
+ * Compute a record without touching storage, so a caller can drop it if the
+ * account changed while the digest was pending. Null when Web Crypto is
+ * unavailable; the customer can still pay without it.
+ */
+export async function createResumePaymentMarker(
+  scope: string,
+): Promise<string | null> {
   try {
     const salt = toHex(globalThis.crypto.getRandomValues(new Uint8Array(16)));
-    const digest = await digestScope(salt, scope);
-    window.sessionStorage.setItem(
-      RESUME_PAYMENT_MARKER_KEY,
-      `${VERSION}.${salt}.${digest}`,
-    );
+    return `${VERSION}.${salt}.${await digestScope(salt, scope)}`;
   } catch {
-    // The customer can still pay when Web Crypto or storage is unavailable.
-    clearResumePaymentMarker();
+    return null;
+  }
+}
+
+export function storeResumePaymentMarker(record: string): void {
+  try {
+    window.sessionStorage.setItem(RESUME_PAYMENT_MARKER_KEY, record);
+  } catch {
+    // Storage is unavailable; the refresh after payment is best-effort.
   }
 }
 

@@ -422,6 +422,69 @@ describe("POST /api/subscribe", () => {
     },
   );
 
+  it.each([
+    ["retires a newly created session", false],
+    ["leaves an already issued session open", true],
+  ])(
+    "withholds the URL when the post-create resume check fails and %s",
+    async (_label, reused) => {
+      mockListOrganizationMemberships.mockResolvedValueOnce({
+        data: [{ organizationId: "org_team", role: { slug: "admin" } }],
+      } as never);
+      mockGetOrganization.mockResolvedValueOnce({
+        id: "org_team",
+        stripeCustomerId: "cus_existing_org",
+      } as never);
+      mockRetrieveCustomer.mockResolvedValueOnce({
+        id: "cus_existing_org",
+        metadata: { workOSOrganizationId: "org_team" },
+      } as never);
+      if (reused) {
+        mockListCheckoutSessions.mockResolvedValueOnce({
+          data: [
+            {
+              id: "cs_existing",
+              url: "https://stripe.example/existing-checkout",
+              success_url: "https://hackerai.example/?refresh=entitlements",
+              cancel_url: "https://hackerai.example/",
+              metadata: {
+                workOSOrganizationId: "org_team",
+                requestedPlan: "ultra-monthly-plan",
+              },
+              custom_text: {
+                submit: {
+                  message:
+                    "Renews monthly until cancelled. Cancel anytime in Settings.",
+                },
+              },
+            },
+          ],
+          has_more: false,
+        } as never);
+      }
+      let gateReads = 0;
+      mockConvexQuery.mockImplementation(async (_query, args) => {
+        if (!args?.stripeCustomerId) return null;
+        gateReads += 1;
+        if (gateReads === 2) throw new Error("Convex unavailable");
+        return "check_stripe";
+      });
+
+      const { POST } = await import("../route");
+      const response = await POST(makeRequest({ plan: "ultra-monthly-plan" }));
+
+      expect(response.status).toBe(500);
+      await expect(response.json()).resolves.toEqual({
+        error: "Convex unavailable",
+      });
+      if (reused) {
+        expect(mockExpireCheckoutSession).not.toHaveBeenCalled();
+      } else {
+        expect(mockExpireCheckoutSession).toHaveBeenCalledWith("cs_123");
+      }
+    },
+  );
+
   it("blocks a second checkout when a recently canceled renewal was paid late", async () => {
     const endedAt = Math.floor(Date.now() / 1000) - 120;
     mockListOrganizationMemberships.mockResolvedValueOnce({

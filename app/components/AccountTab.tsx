@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { Button } from "@/components/ui/button";
 import { useGlobalState } from "@/app/contexts/GlobalState";
@@ -54,9 +54,10 @@ import { BillingRecoveryPanel } from "./BillingRecoveryPanel";
 import { reloadWithEntitlementRefresh } from "@/lib/auth/entitlement-refresh-navigation";
 import {
   clearResumePaymentMarker,
+  createResumePaymentMarker,
   readResumePaymentMarker,
   resumePaymentMarkerMatches,
-  writeResumePaymentMarker,
+  storeResumePaymentMarker,
 } from "@/lib/auth/resume-payment-marker";
 
 type AccountCancellationStatus = SubscriptionCancellationStatus & {
@@ -123,7 +124,11 @@ const AccountTab = () => {
   const [showDeleteAccount, setShowDeleteAccount] = useState(false);
   const [showCancelDialog, setShowCancelDialog] = useState(false);
   const [isKeepingPlan, setIsKeepingPlan] = useState(false);
-  const [isResumingPlan, setIsResumingPlan] = useState(false);
+  // The billing scope whose "Resume now" request is outstanding, so another
+  // account or organization never sees that button as pending.
+  const [resumingScope, setResumingScope] = useState<string | null>(null);
+  const isResumingPlan = resumingScope === billingScope;
+  const resumeRunRef = useRef<object | null>(null);
   const [isOpeningBillingPortal, setIsOpeningBillingPortal] = useState(false);
   // Paused plans drop to the free tier, so the pause record is the only
   // signal that a "Resume now" action applies.
@@ -351,11 +356,25 @@ const AccountTab = () => {
     }
   };
 
+  // A "Resume now" request belongs to the account, organization and mounted
+  // view that started it. Ending any of those abandons it: its late result
+  // must not navigate, write or clear a payment marker, toast or reload.
+  // Layout timing invalidates it in the same commit that shows the new scope.
+  useLayoutEffect(
+    () => () => {
+      resumeRunRef.current = null;
+      setResumingScope(null);
+    },
+    [billingScope],
+  );
+
   // Returning from Stripe with the browser's back button can restore this page
   // from the back/forward cache with the button still pending.
   useEffect(() => {
     const handlePageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) setIsResumingPlan(false);
+      if (!event.persisted) return;
+      resumeRunRef.current = null;
+      setResumingScope(null);
     };
     window.addEventListener("pageshow", handlePageShow);
     return () => window.removeEventListener("pageshow", handlePageShow);
@@ -395,15 +414,24 @@ const AccountTab = () => {
   }, [userId, billingScope, subscription, activePause]);
 
   const handleResumePlan = async () => {
-    if (isResumingPlan) return;
+    if (resumeRunRef.current !== null) return;
 
-    setIsResumingPlan(true);
+    const run = {};
+    const scope = billingScope;
+    const isCurrent = () => resumeRunRef.current === run;
+    resumeRunRef.current = run;
+    // Only this record may be cleared later, never one written after it.
+    const markerAtStart = readResumePaymentMarker();
+    setResumingScope(scope);
     try {
       const result = await resumeSubscription();
+      if (!isCurrent()) return;
       if (!result.resumed) {
         // Stripe's hosted invoice shows the price and handles bank approval
         // or a different card. Access returns only once that invoice is paid.
-        if (userId) await writeResumePaymentMarker(billingScope);
+        const marker = userId ? await createResumePaymentMarker(scope) : null;
+        if (!isCurrent()) return;
+        if (marker) storeResumePaymentMarker(marker);
         window.location.href = result.paymentUrl;
         return;
       }
@@ -414,13 +442,15 @@ const AccountTab = () => {
       );
       // Entitlements come from the WorkOS session, so reload with the same
       // refresh hint the PentestGPT migration uses.
-      clearResumePaymentMarker();
+      if (markerAtStart !== null) clearResumePaymentMarker(markerAtStart);
       reloadWithEntitlementRefresh();
     } catch (error) {
+      if (!isCurrent()) return;
+      resumeRunRef.current = null;
+      setResumingScope(null);
       toast.error(
         error instanceof Error ? error.message : "Failed to resume plan",
       );
-      setIsResumingPlan(false);
     }
   };
 

@@ -284,6 +284,109 @@ describe("AccountTab while a retention pause is active", () => {
     expect(screen.getByRole("button", { name: "Resume now" })).toBeEnabled();
   });
 
+  describe("a Resume now request that outlives its view", () => {
+    function deferred<T>() {
+      let resolve!: (value: T) => void;
+      let reject!: (error: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    beforeEach(() => {
+      mockBillingStatus.mockReturnValue(new Promise(() => {}));
+      setMockQueryResult(pausedRecord());
+    });
+
+    it.each([
+      [
+        "Stripe's payment page",
+        (request: ReturnType<typeof deferred<unknown>>) =>
+          request.resolve({
+            resumed: false,
+            paymentUrl: "#stripe-resume-invoice",
+          }),
+      ],
+      [
+        "a resumed plan",
+        (request: ReturnType<typeof deferred<unknown>>) =>
+          request.resolve({
+            resumed: true,
+            stripeSubscriptionId: "sub_new",
+            alreadyActive: false,
+          }),
+      ],
+      [
+        "an error",
+        (request: ReturnType<typeof deferred<unknown>>) =>
+          request.reject(new Error("Could not open the payment page.")),
+      ],
+    ])(
+      "ignores %s returned after switching organization",
+      async (_label, settle) => {
+        const request = deferred<unknown>();
+        mockResumeSubscription.mockReturnValue(request.promise as never);
+        const view = render(<AccountTab />);
+        await userEvent
+          .setup()
+          .click(screen.getByRole("button", { name: "Resume now" }));
+        expect(screen.getByRole("button", { name: "Opening…" })).toBeDisabled();
+
+        mockAuth = { user: { id: "user_1" }, organizationId: "org_1" };
+        view.rerender(<AccountTab />);
+        expect(
+          screen.getByRole("button", { name: "Resume now" }),
+        ).toBeEnabled();
+
+        await act(async () => {
+          settle(request);
+          await request.promise.catch(() => {});
+        });
+        await settleMarkerChecks();
+
+        expect(window.location.hash).toBe("");
+        expect(
+          window.sessionStorage.getItem(RESUME_PAYMENT_MARKER_KEY),
+        ).toBeNull();
+        expect(mockToastSuccess).not.toHaveBeenCalled();
+        expect(mockToastError).not.toHaveBeenCalled();
+        expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+        expect(
+          screen.getByRole("button", { name: "Resume now" }),
+        ).toBeEnabled();
+      },
+    );
+
+    it("does not replace a newer payment record when the view closes during its digest", async () => {
+      mockResumeSubscription.mockResolvedValue({
+        resumed: false,
+        paymentUrl: "#stripe-resume-invoice",
+      } as never);
+      const digest = deferred<ArrayBuffer>();
+      mockDigest.mockImplementationOnce(() => digest.promise);
+      const view = render(<AccountTab />);
+      await userEvent
+        .setup()
+        .click(screen.getByRole("button", { name: "Resume now" }));
+      await waitFor(() => expect(mockDigest).toHaveBeenCalledTimes(1));
+
+      view.unmount();
+      const newer = `v1.${"0".repeat(32)}.${"f".repeat(64)}`;
+      window.sessionStorage.setItem(RESUME_PAYMENT_MARKER_KEY, newer);
+      await act(async () => {
+        digest.resolve(new ArrayBuffer(32));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      expect(window.sessionStorage.getItem(RESUME_PAYMENT_MARKER_KEY)).toBe(
+        newer,
+      );
+      expect(window.location.hash).toBe("");
+    });
+  });
+
   describe("returning from Stripe's restart payment", () => {
     beforeEach(() => {
       // Billing status is irrelevant here; leave it pending.

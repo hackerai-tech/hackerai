@@ -871,7 +871,29 @@ const handleSubscribe = async (req: NextRequest) => {
 
     // A resume may have started during Checkout creation. Resume checks open
     // Checkout sessions too. Retire this session before exposing its URL.
-    if (!newCustomer && (await hasConflictingResume(stripe, customer.id))) {
+    let resumeConflict: boolean;
+    try {
+      resumeConflict =
+        !newCustomer && (await hasConflictingResume(stripe, customer.id));
+    } catch (error) {
+      // Unverified: never expose the URL. A session created here was never
+      // returned, so retiring it cannot interrupt a payment; a reused one
+      // may already be in the customer's hands.
+      if (!reusedCheckoutSession) {
+        try {
+          await stripe.checkout.sessions.expire(session.id);
+        } catch {
+          logger.warn("Could not expire an unreturned Checkout Session", {
+            event: "billing.checkout_session_expire_failed",
+            request_id: requestId,
+            route: "/api/subscribe",
+            stripe_checkout_session_id: session.id,
+          });
+        }
+      }
+      throw error;
+    }
+    if (resumeConflict) {
       await stripe.checkout.sessions.expire(session.id);
       return json(RESUME_PURCHASE_CONFLICT, { status: 409 });
     }

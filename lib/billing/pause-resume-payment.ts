@@ -33,6 +33,12 @@ export type PauseResumeTarget = {
 export const PAUSE_RESUME_PAYMENT_WINDOW_MS = 24 * 60 * 60 * 1000;
 /** Lower bound so an overdue Stripe expiry cannot make the cron spin hourly. */
 export const PAUSE_RESUME_PAYMENT_RECHECK_MS = 6 * 60 * 60 * 1000;
+/**
+ * Automatic resume retries a transient read failure, or rechecks an
+ * unconfirmed saved-card create under its original key, after this long. It
+ * leaves many hourly cron runs inside the key's replay horizon.
+ */
+export const PAUSE_RESUME_TRANSIENT_RETRY_MS = 60 * 60 * 1000;
 
 export const PAUSE_RESUME_PAYMENT_MESSAGES = {
   unconfirmedRequest:

@@ -163,6 +163,41 @@ const releasedClaimFields = {
   resume_claim_origin_status: undefined,
 } as const;
 
+const clearedCreateRequestFields = {
+  resume_create_key: undefined,
+  resume_create_requested_at: undefined,
+  resume_create_payment_method_id: undefined,
+  resume_create_charge_attempt_count: undefined,
+} as const;
+
+/** Automatic (saved-card) create keys; manual keys use `pause_resume_manual:`. */
+const SAVED_CARD_REQUEST_KEY_PREFIX = "pause_resume:";
+
+/**
+ * The exact saved-card create `row` already counted, while Stripe still
+ * replays its key. Legacy requests without a pinned card are never reissued.
+ */
+function replayableSavedCardRequest(
+  row: Doc<"subscription_pauses">,
+  now: number,
+) {
+  const until = resumeReplayUntil(row);
+  if (
+    until === undefined ||
+    now >= until ||
+    !row.resume_create_key?.startsWith(SAVED_CARD_REQUEST_KEY_PREFIX) ||
+    row.resume_create_payment_method_id === undefined ||
+    row.resume_create_charge_attempt_count === undefined
+  ) {
+    return null;
+  }
+  return {
+    idempotencyKey: row.resume_create_key,
+    paymentMethodId: row.resume_create_payment_method_id,
+    chargeAttemptCount: row.resume_create_charge_attempt_count,
+  };
+}
+
 async function latestPauseForUser(
   ctx: { db: QueryCtx["db"] },
   userId: string,
@@ -419,6 +454,7 @@ export const claimResume = mutation({
     v.object({
       ...subscriptionPauseValidator.fields,
       resumeCreateKey: v.optional(v.string()),
+      resumeCreatePaymentMethodId: v.optional(v.string()),
     }),
     v.null(),
   ),
@@ -461,8 +497,14 @@ export const claimResume = mutation({
         return null;
       }
       // An exhausted budget still lets automatic resume reconcile a stale
-      // claim; `beginSavedCardResumeAttempt` refuses another charge.
-      if (!staleClaim && chargeAttempts >= args.maxAttempts) return null;
+      // claim or an unresolved create; `beginSavedCardResumeAttempt` refuses
+      // another charge.
+      if (
+        !staleClaim &&
+        chargeAttempts >= args.maxAttempts &&
+        row.resume_create_key === undefined
+      )
+        return null;
     }
 
     // resume_attempt_count is the claim sequence (fencing token and cron
@@ -484,6 +526,7 @@ export const claimResume = mutation({
       ? {
           ...toSubscriptionPause(claimed),
           resumeCreateKey: claimed.resume_create_key,
+          resumeCreatePaymentMethodId: claimed.resume_create_payment_method_id,
         }
       : null;
   },
@@ -586,6 +629,7 @@ export const reserveManualResumeRequest = mutation({
     // The claim sequence is monotonic, so this key is never reused.
     const idempotencyKey = `pause_resume_manual:${row._id}:${row.resume_attempt_count}`;
     await ctx.db.patch(row._id, {
+      ...clearedCreateRequestFields,
       resume_create_key: idempotencyKey,
       resume_create_requested_at: args.now,
       updated_at: args.now,
@@ -599,10 +643,19 @@ export const reserveManualResumeRequest = mutation({
   },
 });
 
+const savedCardRequestFields = {
+  idempotencyKey: v.string(),
+  paymentMethodId: v.string(),
+  chargeAttemptCount: v.number(),
+};
+
 /**
- * Count a saved-card charge immediately before the automatic create is sent.
- * Refuses while a manual create may be unresolved or once the automatic
- * budget is spent, so reconciling a crashed claim never grants another charge.
+ * Count a saved-card charge and pin its exact request (key, card, charge
+ * number) immediately before the automatic create is sent. An unresolved
+ * saved-card request is handed back unchanged for reissue under its original
+ * key while Stripe still replays it, without counting another charge. Refuses
+ * while any other create may be unresolved or once the automatic budget is
+ * spent, so reconciling a crashed claim never grants another charge.
  */
 export const beginSavedCardResumeAttempt = mutation({
   args: {
@@ -613,9 +666,12 @@ export const beginSavedCardResumeAttempt = mutation({
     maxAttempts: v.number(),
     now: v.number(),
     terminalRequestKey: v.optional(v.string()),
+    /** Required to reserve a new charge; a reissue uses the pinned card. */
+    paymentMethodId: v.optional(v.string()),
   },
   returns: v.union(
-    v.object({ status: v.literal("reserved"), chargeAttemptCount: v.number() }),
+    v.object({ status: v.literal("reserved"), ...savedCardRequestFields }),
+    v.object({ status: v.literal("replay"), ...savedCardRequestFields }),
     v.object({
       status: v.literal("request_pending"),
       until: v.number(),
@@ -634,7 +690,10 @@ export const beginSavedCardResumeAttempt = mutation({
       until !== undefined &&
       args.terminalRequestKey !== row.resume_create_key
     ) {
-      return { status: "request_pending" as const, until };
+      const replay = replayableSavedCardRequest(row, args.now);
+      return replay
+        ? { status: "replay" as const, ...replay }
+        : { status: "request_pending" as const, until };
     }
     const charges = chargeAttemptCount(row);
     if (
@@ -643,14 +702,26 @@ export const beginSavedCardResumeAttempt = mutation({
     ) {
       return { status: "exhausted" as const };
     }
+    // A caller that cannot pin its card (including an older worker during a
+    // deploy) sends nothing; its claim expires and is reconciled.
+    if (args.paymentMethodId === undefined) {
+      return { status: "claim_lost" as const };
+    }
 
+    const request = {
+      idempotencyKey: `${SAVED_CARD_REQUEST_KEY_PREFIX}${row._id}:${row.resume_attempt_count}`,
+      paymentMethodId: args.paymentMethodId,
+      chargeAttemptCount: charges + 1,
+    };
     await ctx.db.patch(row._id, {
-      resume_create_key: `pause_resume:${row._id}:${row.resume_attempt_count}`,
+      resume_create_key: request.idempotencyKey,
       resume_create_requested_at: args.now,
-      resume_charge_attempt_count: charges + 1,
+      resume_create_payment_method_id: request.paymentMethodId,
+      resume_create_charge_attempt_count: request.chargeAttemptCount,
+      resume_charge_attempt_count: request.chargeAttemptCount,
       updated_at: args.now,
     });
-    return { status: "reserved" as const, chargeAttemptCount: charges + 1 };
+    return { status: "reserved" as const, ...request };
   },
 });
 
@@ -684,6 +755,10 @@ export const markResumeFailed = mutation({
     error: v.optional(v.string()),
     /** A saved-card create that Stripe definitively rejected. */
     rejectedChargeKey: v.optional(v.string()),
+    /** Apply only while this exact claim still holds the pause. */
+    claim: v.optional(
+      v.object({ claimedAt: v.number(), attemptCount: v.number() }),
+    ),
     /**
      * Release a claim that made no charge (opening a hosted invoice, a
      * conflict or a deferral). Only the exact claim may release it; the pause
@@ -731,29 +806,28 @@ export const markResumeFailed = mutation({
         status: origin,
         ...(retryAt !== undefined && { resume_at: retryAt }),
         ...(released.resolvedCreateKey !== undefined &&
-          released.resolvedCreateKey === row.resume_create_key && {
-            resume_create_key: undefined,
-            resume_create_requested_at: undefined,
-          }),
+          released.resolvedCreateKey === row.resume_create_key &&
+          clearedCreateRequestFields),
         last_resume_error: normalizeResumeError(args.error),
         ...releasedClaimFields,
         updated_at: failedAt,
       });
       return null;
     }
-    if (args.rejectedChargeKey !== undefined) {
+    if (args.rejectedChargeKey !== undefined || args.claim !== undefined) {
       const row = await ctx.db.get(args.pauseId);
       if (
         row?.status !== "resuming" ||
-        row.resume_create_key !== args.rejectedChargeKey
+        (args.rejectedChargeKey !== undefined &&
+          row.resume_create_key !== args.rejectedChargeKey) ||
+        (args.claim !== undefined &&
+          (row.resume_claimed_at !== args.claim.claimedAt ||
+            row.resume_attempt_count !== args.claim.attemptCount))
       )
         return null;
     }
     await ctx.db.patch(args.pauseId, {
-      ...(args.rejectedChargeKey !== undefined && {
-        resume_create_key: undefined,
-        resume_create_requested_at: undefined,
-      }),
+      ...(args.rejectedChargeKey !== undefined && clearedCreateRequestFields),
       status: args.retryAt === undefined ? "resume_failed" : "paused",
       ...(args.retryAt !== undefined && { resume_at: args.retryAt }),
       last_resume_error: normalizeResumeError(args.error),
