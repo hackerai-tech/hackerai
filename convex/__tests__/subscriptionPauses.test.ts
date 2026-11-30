@@ -1,4 +1,11 @@
-import { describe, it, expect, jest, beforeEach } from "@jest/globals";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from "@jest/globals";
 
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: jest.fn((config: any) => config),
@@ -209,7 +216,9 @@ describe("subscription pause lifecycle", () => {
         attemptCount: manual.resumeAttemptCount,
       },
     };
-    await (pauses.markResumeFailed as any).handler({ db }, release);
+    await expect(
+      (pauses.markResumeFailed as any).handler({ db }, release),
+    ).resolves.toEqual({ applied: true, retryScheduled: true });
 
     const automatic = await claimAuthorized(db, 7_000);
     expect(automatic).toMatchObject({ resumeAttemptCount: 4 });
@@ -220,7 +229,10 @@ describe("subscription pause lifecycle", () => {
       ),
     ).resolves.toMatchObject({ status: "reserved", chargeAttemptCount: 3 });
 
-    await (pauses.markResumeFailed as any).handler({ db }, release);
+    // The stale claim's late release reports that it scheduled nothing.
+    await expect(
+      (pauses.markResumeFailed as any).handler({ db }, release),
+    ).resolves.toEqual({ applied: false, retryScheduled: false });
     expect(await db.get("pause_1")).toMatchObject({
       status: "resuming",
       resume_claimed_at: 7_000,
@@ -474,6 +486,55 @@ describe("subscription pause lifecycle", () => {
     const row = await db.get("pause_1");
     expect(row).toMatchObject({ status: "paused" });
     expect(row?.resume_create_key).toBeUndefined();
+  });
+
+  it("clears only the request a terminal failure proved, and only under its claim", async () => {
+    const pauses = await import("../subscriptionPauses");
+    const pendingKey = "pause_resume_manual:pause_1:1";
+    const db = buildDb([
+      pauseRow({
+        resume_create_key: pendingKey,
+        resume_create_requested_at: 1_000,
+      }),
+    ]);
+    const fail = (claimed: Row, resolvedCreateKey: string) =>
+      (pauses.markResumeFailed as any).handler(
+        { db },
+        {
+          serviceKey: "k",
+          pauseId: "pause_1",
+          error: "no_payment_method",
+          claim: {
+            claimedAt: claimed.resumeClaimedAt,
+            attemptCount: claimed.resumeAttemptCount,
+          },
+          resolvedCreateKey,
+        },
+      );
+
+    // A different (older) request is not the pending one: it stays held.
+    const automatic = await claimAuthorized(db, 5_000);
+    await expect(
+      fail(automatic, "pause_resume_manual:pause_1:0"),
+    ).resolves.toEqual({ applied: true, retryScheduled: false });
+    expect(await db.get("pause_1")).toMatchObject({
+      status: "resume_failed",
+      resume_create_key: pendingKey,
+    });
+
+    const manual = await claimAuthorized(db, 6_000, true);
+    // A lost claim changes nothing.
+    await expect(fail(automatic, pendingKey)).resolves.toEqual({
+      applied: false,
+      retryScheduled: false,
+    });
+    await expect(fail(manual, pendingKey)).resolves.toMatchObject({
+      applied: true,
+    });
+    const row = await db.get("pause_1");
+    expect(row).toMatchObject({ status: "resume_failed" });
+    expect(row?.resume_create_key).toBeUndefined();
+    expect(row?.resume_create_requested_at).toBeUndefined();
   });
 
   it("reports unresolved resumes for the same Stripe customer only", async () => {
@@ -817,5 +878,160 @@ describe("subscription pause lifecycle", () => {
       ),
     ).resolves.toEqual({ deletedCount: 1, hasMore: false });
     expect(rows.map((row) => row._id)).toEqual(["pause_shared_org"]);
+  });
+});
+
+describe("operator release of a verified saved-card request", () => {
+  const REQUESTED_AT = 5_000;
+  /** Replay horizon plus drain margin after the request was recorded. */
+  const CUTOFF = REQUESTED_AT + HORIZON_MS + STALE_MS;
+  let serverTime: { mockRestore(): void } | undefined;
+
+  function atServerTime(ms: number) {
+    serverTime?.mockRestore();
+    serverTime = jest.spyOn(Date, "now").mockReturnValue(ms);
+  }
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockIsUserDeletionFenced.mockResolvedValue(false);
+  });
+
+  afterEach(() => {
+    serverTime?.mockRestore();
+    serverTime = undefined;
+  });
+
+  /** An automatic charge whose worker crashed after reserving it. */
+  async function crashedCharge(chargesBefore: number) {
+    const pauses = await import("../subscriptionPauses");
+    const db = buildDb([
+      pauseRow({
+        resume_attempt_count: chargesBefore,
+        resume_charge_attempt_count: chargesBefore,
+      }),
+    ]);
+    const automatic = await claimAuthorized(db, REQUESTED_AT);
+    const charge = await (pauses.beginSavedCardResumeAttempt as any).handler(
+      { db },
+      chargeArgs(automatic, REQUESTED_AT),
+    );
+    expect(charge).toMatchObject({
+      status: "reserved",
+      chargeAttemptCount: chargesBefore + 1,
+    });
+    return { db, key: charge.idempotencyKey as string };
+  }
+
+  async function release(
+    db: ReturnType<typeof buildDb>,
+    claimed: Row,
+    createKey: string,
+  ) {
+    const { releaseVerifiedResumeRequest } =
+      await import("../subscriptionPauses");
+    return (releaseVerifiedResumeRequest as any).handler(
+      { db },
+      { ...fenceArgs(claimed), createKey },
+    );
+  }
+
+  it("fails a released final charge terminally, keeps its count and leaves the due scan", async () => {
+    const pauses = await import("../subscriptionPauses");
+    const { db, key } = await crashedCharge(2);
+    const operator = await claimAuthorized(db, CUTOFF, true);
+    atServerTime(CUTOFF + 1_000);
+
+    await expect(release(db, operator, key)).resolves.toEqual({
+      applied: true,
+      status: "resume_failed",
+    });
+    const row = await db.get("pause_1");
+    expect(row).toMatchObject({
+      status: "resume_failed",
+      resume_charge_attempt_count: 3,
+      last_resume_error: "automatic_resume_attempts_exhausted",
+    });
+    expect(row?.resume_create_key).toBeUndefined();
+    expect(row?.resume_claimed_at).toBeUndefined();
+    await expect(
+      (pauses.listDueResumes as any).handler(
+        { db },
+        { serviceKey: "k", now: CUTOFF + 2_000 },
+      ),
+    ).resolves.toEqual([]);
+    await expect(
+      (pauses.getResumePurchaseState as any).handler(
+        { db },
+        { serviceKey: "k", stripeCustomerId: "cus_1", now: CUTOFF + 2_000 },
+      ),
+    ).resolves.toBe("check_stripe");
+  });
+
+  it("returns an earlier released charge to the pause so the remaining budget continues", async () => {
+    const pauses = await import("../subscriptionPauses");
+    const { db, key } = await crashedCharge(0);
+    const operator = await claimAuthorized(db, CUTOFF, true);
+    atServerTime(CUTOFF + 1_000);
+
+    await expect(release(db, operator, key)).resolves.toEqual({
+      applied: true,
+      status: "paused",
+    });
+    expect(await db.get("pause_1")).toMatchObject({
+      status: "paused",
+      resume_at: 3_000,
+      resume_charge_attempt_count: 1,
+    });
+
+    const automatic = await claimAuthorized(db, CUTOFF + 2_000);
+    await expect(
+      (pauses.beginSavedCardResumeAttempt as any).handler(
+        { db },
+        chargeArgs(automatic, CUTOFF + 2_000),
+      ),
+    ).resolves.toMatchObject({ status: "reserved", chargeAttemptCount: 2 });
+  });
+
+  it("refuses an early, stale, foreign or mismatched release and holds the pause meanwhile", async () => {
+    const { db, key } = await crashedCharge(2);
+    const pending = { status: "resuming", resume_create_key: key };
+
+    // Claimed before the drain margin ended: a late replay could still land.
+    const early = await claimAuthorized(db, CUTOFF - 1, true);
+    atServerTime(CUTOFF + 1_000);
+    await expect(release(db, early, key)).resolves.toEqual({
+      applied: false,
+      reason: "replay_window_open",
+    });
+    expect(await db.get("pause_1")).toMatchObject(pending);
+
+    // A claim that outlived its window cannot release either.
+    atServerTime(CUTOFF - 1 + STALE_MS);
+    await expect(release(db, early, key)).resolves.toEqual({
+      applied: false,
+      reason: "claim_stale",
+    });
+
+    const fresh = await claimAuthorized(db, CUTOFF + STALE_MS, true);
+    atServerTime(CUTOFF + STALE_MS + 1_000);
+    // While it holds the pause, neither cron nor a click can dispatch.
+    await expect(
+      claimAuthorized(db, CUTOFF + STALE_MS + 1_000),
+    ).resolves.toBeNull();
+    await expect(
+      claimAuthorized(db, CUTOFF + STALE_MS + 1_000, true),
+    ).resolves.toBeNull();
+    await expect(release(db, fresh, "pause_resume:pause_1:1")).resolves.toEqual(
+      { applied: false, reason: "key_mismatch" },
+    );
+    await expect(
+      release(db, { ...fresh, resumeAttemptCount: 1 }, key),
+    ).resolves.toEqual({ applied: false, reason: "claim_not_held" });
+    expect(await db.get("pause_1")).toMatchObject(pending);
+
+    await expect(release(db, fresh, key)).resolves.toMatchObject({
+      applied: true,
+    });
   });
 });

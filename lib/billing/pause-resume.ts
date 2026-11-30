@@ -1,5 +1,5 @@
 import type Stripe from "stripe";
-import type { FunctionReturnType } from "convex/server";
+import type { FunctionArgs, FunctionReturnType } from "convex/server";
 
 import { stripe } from "@/app/api/stripe";
 import { api } from "@/convex/_generated/api";
@@ -55,6 +55,7 @@ export type ResumePausedSubscriptionOutcome =
   | {
       outcome: "failed";
       failureKind: "payment_failed" | "no_payment_method" | "unexpected";
+      /** Convex confirmed automatic resume will try this pause again. */
       retryScheduled: boolean;
       message: string;
     };
@@ -65,10 +66,21 @@ const CRON_SURFACE = "pause_resume_cron";
 /** Saved-card (automatic) create keys; manual ones are `pause_resume_manual:`. */
 const SAVED_CARD_REQUEST_KEY_PREFIX = "pause_resume:";
 
+/** Terminal state for a saved-card resume subscription canceled after creation. */
+const RESUME_SUBSCRIPTION_CANCELED_ERROR = "resume_subscription_canceled";
+
 type ConvexClient = ReturnType<typeof getConvexClient>;
 type ClaimedPause = NonNullable<
   FunctionReturnType<typeof api.subscriptionPauses.claimResume>
 >;
+/** What Convex applied for a failure or release; never assumed from intent. */
+type FailureWrite = FunctionReturnType<
+  typeof api.subscriptionPauses.markResumeFailed
+>;
+const FAILURE_NOT_WRITTEN: FailureWrite = {
+  applied: false,
+  retryScheduled: false,
+};
 
 /** A pause this process holds the serialized resume claim for. */
 type ClaimedResume = {
@@ -310,51 +322,64 @@ function automaticRetryRemains(context: ClaimedResume): boolean {
 }
 
 /**
+ * Record a failure or release for this claim. A failed write, a lost claim
+ * or an older Convex deployment's `null` all report nothing scheduled; the
+ * claim then expires and the next claimant re-reads Stripe.
+ */
+async function writeResumeFailure(
+  context: ClaimedResume,
+  args: Omit<
+    FunctionArgs<typeof api.subscriptionPauses.markResumeFailed>,
+    "serviceKey" | "pauseId" | "failedAt"
+  >,
+): Promise<FailureWrite> {
+  const { convex, key, claimed, now } = context;
+  try {
+    const write: FailureWrite | null = await convex.mutation(
+      api.subscriptionPauses.markResumeFailed,
+      { serviceKey: key, pauseId: claimed.id, ...args, failedAt: now },
+    );
+    return write?.applied === true ? write : FAILURE_NOT_WRITTEN;
+  } catch (error) {
+    phLogger.error("subscription_pause_resume_state_update_failed", {
+      event: "subscription_pause_resume_state_update_failed",
+      ...context.analytics,
+      error,
+    });
+    return FAILURE_NOT_WRITTEN;
+  }
+}
+
+/**
  * Release an unpaid attempt's claim without consuming the pause: restore its
  * pre-claim status and keep its scheduled resume time, deferred only while
  * one of this pause's invoices could still be paid.
  */
-async function releaseUnpaidClaim(
+function releaseUnpaidClaim(
   context: ClaimedResume,
   {
     holdUntil,
     resolvedCreateKey,
     error,
   }: { holdUntil?: number; resolvedCreateKey?: string; error?: string } = {},
-): Promise<boolean> {
-  const { convex, key, claimed, now } = context;
+): Promise<FailureWrite> {
+  const { claimed } = context;
   const lastError = error ?? claimed.lastResumeError;
-  try {
-    await convex.mutation(api.subscriptionPauses.markResumeFailed, {
-      serviceKey: key,
-      pauseId: claimed.id,
-      unchargedClaim: {
-        claimedAt: claimed.resumeClaimedAt!,
-        attemptCount: claimed.resumeAttemptCount,
-        restoreScheduled: claimOrigin(context) === "scheduled",
-        ...(resolvedCreateKey !== undefined && {
-          resolvedCreateKey,
-        }),
-      },
-      ...(lastError !== undefined && { error: lastError }),
-      // A terminal failure stays terminal: a manual attempt must not opt the
-      // customer back into automatic charges of the card that already failed.
-      // Convex enforces this from the recorded origin as well.
-      ...(automaticRetryRemains(context) && {
-        retryAt: Math.max(claimed.resumeAt, holdUntil ?? 0),
-      }),
-      failedAt: now,
-    });
-    return true;
-  } catch (error) {
-    // The claim expires on its own; the next claimant re-reads Stripe.
-    phLogger.error("subscription_pause_resume_state_update_failed", {
-      event: "subscription_pause_resume_state_update_failed",
-      ...context.analytics,
-      error,
-    });
-    return false;
-  }
+  return writeResumeFailure(context, {
+    unchargedClaim: {
+      claimedAt: claimed.resumeClaimedAt!,
+      attemptCount: claimed.resumeAttemptCount,
+      restoreScheduled: claimOrigin(context) === "scheduled",
+      ...(resolvedCreateKey !== undefined && { resolvedCreateKey }),
+    },
+    ...(lastError !== undefined && { error: lastError }),
+    // A terminal failure stays terminal: a manual attempt must not opt the
+    // customer back into automatic charges of the card that already failed.
+    // Convex enforces this from the recorded origin as well.
+    ...(automaticRetryRemains(context) && {
+      retryAt: Math.max(claimed.resumeAt, holdUntil ?? 0),
+    }),
+  });
 }
 
 /** Terminal writes apply only while this exact claim holds the pause. */
@@ -447,7 +472,7 @@ async function settleExistingSubscription(
       };
     }
     case "conflict": {
-      await releaseUnpaidClaim(context, {
+      const release = await releaseUnpaidClaim(context, {
         holdUntil: pendingPaymentHoldUntil(state.subscription, now),
       });
       phLogger.warn("subscription_pause_resume_conflict", {
@@ -460,7 +485,7 @@ async function settleExistingSubscription(
       return {
         outcome: "failed",
         failureKind: "unexpected",
-        retryScheduled: automaticRetryRemains(context),
+        retryScheduled: release.retryScheduled,
         message:
           state.reason === "other_plan_active"
             ? PAUSE_RESUME_PAYMENT_MESSAGES.otherPlanActive
@@ -496,7 +521,7 @@ async function deferForOpenCheckout(
   session: Stripe.Checkout.Session,
   resolvedCreateKey?: string,
 ): Promise<ResumePausedSubscriptionOutcome> {
-  await releaseUnpaidClaim(context, {
+  const release = await releaseUnpaidClaim(context, {
     holdUntil: openCheckoutHoldUntil(session, context.now),
     resolvedCreateKey,
   });
@@ -509,7 +534,7 @@ async function deferForOpenCheckout(
   return {
     outcome: "failed",
     failureKind: "unexpected",
-    retryScheduled: automaticRetryRemains(context),
+    retryScheduled: release.retryScheduled,
     message: PAUSE_RESUME_PAYMENT_MESSAGES.otherPaymentPending,
   };
 }
@@ -526,7 +551,7 @@ async function deferForPendingRequest(
   const replayUntil = claimed.resumeReplayUntil ?? now;
   const until =
     replayUntil > now ? replayUntil : now + PAUSE_RESUME_PAYMENT_RECHECK_MS;
-  await releaseUnpaidClaim(context, { holdUntil: until });
+  const release = await releaseUnpaidClaim(context, { holdUntil: until });
   // Only Stripe's request log can prove such a create made no charge.
   const needsOperator =
     replayUntil <= now ||
@@ -537,7 +562,9 @@ async function deferForPendingRequest(
       event: "subscription_pause_resume_deferred",
       ...context.analytics,
       defer_reason: "request_unresolved",
-      retry_at: new Date(until).toISOString(),
+      ...(release.retryScheduled && {
+        retry_at: new Date(until).toISOString(),
+      }),
       ...(needsOperator && { requires_manual_reconciliation: true }),
     },
   );
@@ -578,7 +605,7 @@ async function offerPendingPayment(
     await pendingInvoice(subscription),
     context.claimed,
   );
-  await releaseUnpaidClaim(context, {
+  const release = await releaseUnpaidClaim(context, {
     holdUntil: pendingPaymentHoldUntil(subscription, context.now),
     resolvedCreateKey: subscription.metadata.hackeraiResumeRequestKey,
   });
@@ -593,7 +620,7 @@ async function offerPendingPayment(
     return {
       outcome: "failed",
       failureKind: "unexpected",
-      retryScheduled: automaticRetryRemains(context),
+      retryScheduled: release.retryScheduled,
       message: PAUSE_RESUME_PAYMENT_MESSAGES.paymentPageUnavailable,
     };
   }
@@ -636,6 +663,54 @@ function terminalResumeRequestKey(
     : undefined;
 }
 
+/**
+ * The subscription `requestKey` (a pinned saved-card create) produced, now
+ * canceled. Its charge is final, so the request is terminal without freeing
+ * another charge, whatever Stripe's idempotency cache still returns for it.
+ */
+function canceledSavedCardSubscription(
+  subscriptions: readonly Stripe.Subscription[],
+  claimed: ClaimedPause,
+  requestKey = claimed.resumeCreateKey,
+): Stripe.Subscription | undefined {
+  if (!requestKey?.startsWith(SAVED_CARD_REQUEST_KEY_PREFIX)) return undefined;
+  return subscriptions.find(
+    (sub) =>
+      sub.status === "canceled" &&
+      isOwnPauseResumeSubscription(sub, claimed) &&
+      sub.metadata.hackeraiResumeRequestKey === requestKey,
+  );
+}
+
+/**
+ * Settle a canceled saved-card resume: clear its request and fail the pause
+ * terminally, so automatic resume never charges again and nothing reports a
+ * resume. The customer may still restart from account settings, and a paid
+ * first invoice still reconciles through `reconcilePaidPauseResume`.
+ */
+async function settleCanceledResume(
+  context: ClaimedResume,
+  subscription: Stripe.Subscription,
+): Promise<ResumePausedSubscriptionOutcome> {
+  const write = await writeResumeFailure(context, {
+    error: RESUME_SUBSCRIPTION_CANCELED_ERROR,
+    claim: claimFence(context),
+    resolvedCreateKey: subscription.metadata.hackeraiResumeRequestKey,
+  });
+  phLogger.warn("subscription_pause_resume_canceled", {
+    event: "subscription_pause_resume_canceled",
+    ...context.analytics,
+    stripe_subscription_id: subscription.id,
+    state_recorded: write.applied,
+  });
+  return {
+    outcome: "failed",
+    failureKind: "unexpected",
+    retryScheduled: write.retryScheduled,
+    message: PAUSE_RESUME_PAYMENT_MESSAGES.restartCanceled,
+  };
+}
+
 /** "Resume now": create or re-open the hosted first-invoice payment. */
 async function startCustomerConfirmedResume(
   context: ClaimedResume,
@@ -653,6 +728,8 @@ async function startCustomerConfirmedResume(
     if (state.kind !== "none") {
       return await settleExistingSubscription(context, state);
     }
+    const canceled = canceledSavedCardSubscription(history, claimed);
+    if (canceled) return await settleCanceledResume(context, canceled);
 
     // Persist the key before Stripe sees it. Within the key's horizon every
     // retry replays the same request, so an ambiguous earlier create can
@@ -677,7 +754,7 @@ async function startCustomerConfirmedResume(
       // A manual click never sends a saved-card request. Automatic resume
       // reissues a pinned one under its key on its own schedule.
       const cronReissues = savedCardRequestReplayable(claimed, now);
-      await releaseUnpaidClaim(context, {
+      const release = await releaseUnpaidClaim(context, {
         holdUntil: cronReissues
           ? undefined
           : now + PAUSE_RESUME_PAYMENT_RECHECK_MS,
@@ -691,7 +768,7 @@ async function startCustomerConfirmedResume(
       return {
         outcome: "failed",
         failureKind: "unexpected",
-        retryScheduled: false,
+        retryScheduled: release.retryScheduled,
         message: PAUSE_RESUME_PAYMENT_MESSAGES.unconfirmedRequest,
       };
     }
@@ -716,7 +793,7 @@ async function startCustomerConfirmedResume(
     if (history.some((existing) => existing.id === subscription.id)) {
       // Stripe replayed this key's earlier response for a subscription that
       // has since expired; its page can no longer be paid.
-      await releaseUnpaidClaim(context);
+      const release = await releaseUnpaidClaim(context);
       phLogger.warn("subscription_pause_resume_replayed", {
         event: "subscription_pause_resume_replayed",
         ...context.analytics,
@@ -725,7 +802,7 @@ async function startCustomerConfirmedResume(
       return {
         outcome: "failed",
         failureKind: "unexpected",
-        retryScheduled: automaticRetryRemains(context),
+        retryScheduled: release.retryScheduled,
         message: PAUSE_RESUME_PAYMENT_MESSAGES.unconfirmedRequest,
       };
     }
@@ -738,22 +815,19 @@ async function startCustomerConfirmedResume(
     return await offerPendingPayment(context, subscription);
   } catch (error) {
     // No card was charged on this path; keep the pause usable as it was.
-    // A key that never reached Stripe is released; a sent one is retained.
-    await releaseUnpaidClaim(context, {
+    // A key that never reached Stripe, or whose own first request Stripe
+    // rejected, is released. A replay's rejection (authentication,
+    // permission, validation or idempotency) can precede execution and says
+    // nothing about the original request, so that key is retained.
+    const unconfirmed =
+      createSent &&
+      request != null &&
+      (!request.fresh || !createDefinitelyRejected(error));
+    const release = await releaseUnpaidClaim(context, {
       resolvedCreateKey:
-        request?.fresh && (!createSent || createDefinitelyRejected(error))
-          ? request.idempotencyKey
-          : undefined,
+        request?.fresh && !unconfirmed ? request.idempotencyKey : undefined,
     });
-    phLogger.event(
-      PAID_FUNNEL_EVENTS.subscriptionPauseResumeFailed,
-      paidFunnelProperties({
-        ...context.analytics,
-        failure_kind: "unexpected",
-        retry_scheduled: false,
-        $insert_id: `${PAID_FUNNEL_EVENTS.subscriptionPauseResumeFailed}:${claimed.id}:${claimed.resumeAttemptCount}`,
-      }),
-    );
+    emitResumeFailed(context, "unexpected", release.retryScheduled);
     phLogger.error("subscription_pause_resume_failed", {
       event: "subscription_pause_resume_failed",
       ...context.analytics,
@@ -762,12 +836,11 @@ async function startCustomerConfirmedResume(
     return {
       outcome: "failed",
       failureKind: "unexpected",
-      retryScheduled: false,
+      retryScheduled: release.retryScheduled,
       // Stripe replays a server error for this key until its horizon.
-      message:
-        request && createSent && !createDefinitelyRejected(error)
-          ? PAUSE_RESUME_PAYMENT_MESSAGES.unconfirmedRequest
-          : PAUSE_RESUME_PAYMENT_MESSAGES.resumeFailed,
+      message: unconfirmed
+        ? PAUSE_RESUME_PAYMENT_MESSAGES.unconfirmedRequest
+        : PAUSE_RESUME_PAYMENT_MESSAGES.resumeFailed,
     };
   }
 }
@@ -797,6 +870,11 @@ type SavedCardRequest = {
   idempotencyKey: string;
   paymentMethodId: string;
   chargeAttemptCount: number;
+  /**
+   * Resent under a key an earlier claim already sent. Stripe may answer with
+   * the original's cached result or with a rejection of this resend alone.
+   */
+  replay: boolean;
 };
 
 /** Built only from immutable pause fields and the pinned request. */
@@ -828,6 +906,8 @@ async function resumeWithSavedCard(
     if (state.kind !== "none") {
       return await settleExistingSubscription(context, state);
     }
+    const canceled = canceledSavedCardSubscription(history, claimed);
+    if (canceled) return await settleCanceledResume(context, canceled);
 
     const terminalRequestKey = terminalResumeRequestKey(history, claimed);
     // An earlier create may still be unresolved at Stripe (lost response,
@@ -842,26 +922,18 @@ async function resumeWithSavedCard(
       ? undefined
       : await resolvePaymentMethodId(claimed);
     if (!reissue && !paymentMethodId) {
-      await convex.mutation(api.subscriptionPauses.markResumeFailed, {
-        serviceKey: key,
-        pauseId: claimed.id,
+      // A request history proved terminal is cleared with the failure, so it
+      // stops holding regular checkout; any other request is kept.
+      const write = await writeResumeFailure(context, {
         error: "no_payment_method",
         claim: claimFence(context),
-        failedAt: now,
+        resolvedCreateKey: terminalRequestKey,
       });
-      phLogger.event(
-        PAID_FUNNEL_EVENTS.subscriptionPauseResumeFailed,
-        paidFunnelProperties({
-          ...context.analytics,
-          failure_kind: "no_payment_method",
-          retry_scheduled: false,
-          $insert_id: `${PAID_FUNNEL_EVENTS.subscriptionPauseResumeFailed}:${claimed.id}:${claimed.resumeAttemptCount}`,
-        }),
-      );
+      emitResumeFailed(context, "no_payment_method", write.retryScheduled);
       return {
         outcome: "failed",
         failureKind: "no_payment_method",
-        retryScheduled: false,
+        retryScheduled: write.retryScheduled,
         message: PAYMENT_METHOD_MISSING_MESSAGE,
       };
     }
@@ -889,12 +961,10 @@ async function resumeWithSavedCard(
     }
     if (attempt.status === "exhausted") {
       // A crashed final attempt was reconciled above and created nothing.
-      await convex.mutation(api.subscriptionPauses.markResumeFailed, {
-        serviceKey: key,
-        pauseId: claimed.id,
+      const write = await writeResumeFailure(context, {
         error: claimed.lastResumeError ?? "automatic_resume_attempts_exhausted",
         claim: claimFence(context),
-        failedAt: now,
+        resolvedCreateKey: terminalRequestKey,
       });
       phLogger.warn("subscription_pause_resume_attempts_exhausted", {
         event: "subscription_pause_resume_attempts_exhausted",
@@ -903,7 +973,7 @@ async function resumeWithSavedCard(
       return {
         outcome: "failed",
         failureKind: "unexpected",
-        retryScheduled: false,
+        retryScheduled: write.retryScheduled,
         message: BILLING_ERRORS.resumePaymentFailed,
       };
     }
@@ -912,14 +982,22 @@ async function resumeWithSavedCard(
       // unkeyed charge.
       throw new Error("Saved-card resume request is not pinned");
     }
-    request = attempt;
+    request = {
+      idempotencyKey: attempt.idempotencyKey,
+      paymentMethodId: attempt.paymentMethodId,
+      chargeAttemptCount: attempt.chargeAttemptCount,
+      replay: attempt.status === "replay",
+    };
 
     // The key belongs to this charge: a retry after a declined card is a new
     // request, while every resend of this one replays Stripe's result.
     const subscription = await stripe.subscriptions.create(
-      savedCardResumeParams(claimed, attempt),
-      { idempotencyKey: attempt.idempotencyKey },
+      savedCardResumeParams(claimed, request),
+      { idempotencyKey: request.idempotencyKey },
     );
+    if (request.replay) {
+      return await settleReplayedSubscription(context, request, subscription);
+    }
 
     await recordCreatedSubscription(context, subscription);
     return { outcome: "resumed", stripeSubscriptionId: subscription.id };
@@ -928,6 +1006,86 @@ async function resumeWithSavedCard(
       ? await settleSavedCardCreateError(context, request, error)
       : await retryBeforeCharge(context, error);
   }
+}
+
+/**
+ * A replay may return Stripe's cached response from the original create,
+ * which shows that subscription as it was then. Settle by its current state;
+ * if that cannot be read, keep the request pinned and record nothing.
+ */
+async function settleReplayedSubscription(
+  context: ClaimedResume,
+  request: SavedCardRequest,
+  replayed: Stripe.Subscription,
+): Promise<ResumePausedSubscriptionOutcome> {
+  let current: Stripe.Subscription;
+  try {
+    current = await stripe.subscriptions.retrieve(replayed.id);
+  } catch (error) {
+    return holdUnconfirmedRequest(context, request, error);
+  }
+  const canceled = canceledSavedCardSubscription(
+    [current],
+    context.claimed,
+    request.idempotencyKey,
+  );
+  if (canceled) return settleCanceledResume(context, canceled);
+  const state = classifyPauseResumeSubscriptions([current], context.claimed);
+  if (state.kind !== "none") return settleExistingSubscription(context, state);
+  // For example expired: the next run's history settles the request.
+  return holdUnconfirmedRequest(
+    context,
+    request,
+    new Error(`Replayed resume subscription is ${current.status}`),
+  );
+}
+
+/**
+ * Stripe may have charged under this request, or its outcome is otherwise
+ * unproven. Keep it counted once and pinned (it holds regular checkout); the
+ * next run rechecks history and reissues it under the same key. Past the
+ * replay horizon only an operator can resolve it.
+ */
+async function holdUnconfirmedRequest(
+  context: ClaimedResume,
+  request: SavedCardRequest,
+  error: unknown,
+): Promise<ResumePausedSubscriptionOutcome> {
+  const release = await releaseUnpaidClaim(context, {
+    holdUntil: context.now + PAUSE_RESUME_TRANSIENT_RETRY_MS,
+    error: errorMessage(error),
+  });
+  emitResumeFailed(context, "unexpected", release.retryScheduled);
+  phLogger.error("subscription_pause_resume_unconfirmed", {
+    event: "subscription_pause_resume_unconfirmed",
+    ...context.analytics,
+    charge_attempt_count: request.chargeAttemptCount,
+    request_replayed: request.replay,
+    error,
+  });
+  return {
+    outcome: "failed",
+    failureKind: "unexpected",
+    retryScheduled: release.retryScheduled,
+    message: errorMessage(error),
+  };
+}
+
+function emitResumeFailed(
+  context: ClaimedResume,
+  failureKind: string,
+  retryScheduled: boolean,
+): void {
+  const { claimed } = context;
+  phLogger.event(
+    PAID_FUNNEL_EVENTS.subscriptionPauseResumeFailed,
+    paidFunnelProperties({
+      ...context.analytics,
+      failure_kind: failureKind,
+      retry_scheduled: retryScheduled,
+      $insert_id: `${PAID_FUNNEL_EVENTS.subscriptionPauseResumeFailed}:${claimed.id}:${claimed.resumeAttemptCount}`,
+    }),
+  );
 }
 
 /**
@@ -940,7 +1098,7 @@ async function retryBeforeCharge(
   error: unknown,
 ): Promise<ResumePausedSubscriptionOutcome> {
   const message = errorMessage(error);
-  await releaseUnpaidClaim(context, {
+  const release = await releaseUnpaidClaim(context, {
     holdUntil: context.now + PAUSE_RESUME_TRANSIENT_RETRY_MS,
     error: message,
   });
@@ -953,7 +1111,7 @@ async function retryBeforeCharge(
   return {
     outcome: "failed",
     failureKind: "unexpected",
-    retryScheduled: automaticRetryRemains(context),
+    retryScheduled: release.retryScheduled,
     message,
   };
 }
@@ -964,62 +1122,31 @@ async function settleSavedCardCreateError(
   request: SavedCardRequest,
   error: unknown,
 ): Promise<ResumePausedSubscriptionOutcome> {
-  const { convex, key, claimed, now } = context;
-  const failedEvent = (failureKind: string, retryScheduled: boolean) =>
-    phLogger.event(
-      PAID_FUNNEL_EVENTS.subscriptionPauseResumeFailed,
-      paidFunnelProperties({
-        ...context.analytics,
-        failure_kind: failureKind,
-        retry_scheduled: retryScheduled,
-        $insert_id: `${PAID_FUNNEL_EVENTS.subscriptionPauseResumeFailed}:${claimed.id}:${claimed.resumeAttemptCount}`,
-      }),
-    );
+  const { now } = context;
+  // A card error is the executed request's result, which Stripe also
+  // replays from its cache. Other rejections of a resend (authentication,
+  // permission, validation, idempotency) can precede execution and prove
+  // nothing about the original request.
   const paymentFailed = isStripeCardError(error);
-
-  if (!paymentFailed && !createDefinitelyRejected(error)) {
-    // Stripe may have charged. Keep the request counted once and pinned;
-    // the next run rechecks history and reissues it under the same key.
-    // Past the replay horizon only an operator can resolve it.
-    await releaseUnpaidClaim(context, {
-      holdUntil: now + PAUSE_RESUME_TRANSIENT_RETRY_MS,
-      error: errorMessage(error),
-    });
-    failedEvent("unexpected", true);
-    phLogger.error("subscription_pause_resume_unconfirmed", {
-      event: "subscription_pause_resume_unconfirmed",
-      ...context.analytics,
-      charge_attempt_count: request.chargeAttemptCount,
-      error,
-    });
-    return {
-      outcome: "failed",
-      failureKind: "unexpected",
-      retryScheduled: true,
-      message: errorMessage(error),
-    };
+  if (!paymentFailed && (request.replay || !createDefinitelyRejected(error))) {
+    return holdUnconfirmedRequest(context, request, error);
   }
 
-  const retryScheduled =
-    paymentFailed && request.chargeAttemptCount < PAUSE_RESUME_MAX_ATTEMPTS;
-  try {
-    await convex.mutation(api.subscriptionPauses.markResumeFailed, {
-      serviceKey: key,
-      pauseId: claimed.id,
-      error: errorMessage(error),
-      rejectedChargeKey: request.idempotencyKey,
-      claim: claimFence(context),
-      ...(retryScheduled && { retryAt: now + PAUSE_RESUME_RETRY_DELAY_MS }),
-      failedAt: now,
-    });
-  } catch (markError) {
-    phLogger.error("subscription_pause_resume_state_update_failed", {
-      event: "subscription_pause_resume_state_update_failed",
-      ...context.analytics,
-      error: markError,
-    });
-  }
-  failedEvent(paymentFailed ? "payment_failed" : "unexpected", retryScheduled);
+  const write = await writeResumeFailure(context, {
+    error: errorMessage(error),
+    rejectedChargeKey: request.idempotencyKey,
+    claim: claimFence(context),
+    ...(paymentFailed &&
+      request.chargeAttemptCount < PAUSE_RESUME_MAX_ATTEMPTS && {
+        retryAt: now + PAUSE_RESUME_RETRY_DELAY_MS,
+      }),
+  });
+  const { retryScheduled } = write;
+  emitResumeFailed(
+    context,
+    paymentFailed ? "payment_failed" : "unexpected",
+    retryScheduled,
+  );
   if (!paymentFailed) {
     phLogger.error("subscription_pause_resume_failed", {
       event: "subscription_pause_resume_failed",

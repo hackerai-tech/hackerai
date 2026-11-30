@@ -3,7 +3,10 @@ import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel";
 import { validateServiceKey } from "./lib/utils";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
-import { DELETION_COORDINATED_RESUME_CLAIM_VERSION } from "./lib/subscriptionPauseResume";
+import {
+  DELETION_COORDINATED_RESUME_CLAIM_VERSION,
+  PAUSE_RESUME_MAX_ATTEMPTS,
+} from "./lib/subscriptionPauseResume";
 
 const MAX_DUE_RESUMES = 50;
 const MAX_USER_PAUSE_ROWS = 20;
@@ -13,6 +16,13 @@ const STALE_RESUME_CLAIM_MS = 15 * 60 * 1000;
 const MAX_RESUME_ERROR_LENGTH = 500;
 /** Leave clock and delivery margin inside Stripe's 24-hour key replay window. */
 const MANUAL_RESUME_REQUEST_HORIZON_MS = 23 * 60 * 60 * 1000;
+/**
+ * After a key's replay horizon no new sender may replay it. A worker admitted
+ * just before the horizon still holds its claim, and finishes, within this
+ * margin, which exceeds every deployed function duration that sends a create.
+ */
+const RESUME_REQUEST_DRAIN_MS = STALE_RESUME_CLAIM_MS;
+const ATTEMPTS_EXHAUSTED_ERROR = "automatic_resume_attempts_exhausted";
 
 const claimOriginStatusValidator = v.union(
   v.literal("scheduled"),
@@ -748,6 +758,17 @@ export const markResumeSucceeded = mutation({
   },
 });
 
+const resumeFailureResultValidator = v.object({
+  /** The write applied; false when the claim, or its request, was lost. */
+  applied: v.boolean(),
+  /** Automatic resume will try this pause again on its own. */
+  retryScheduled: v.boolean(),
+});
+const RESUME_FAILURE_NOT_APPLIED = {
+  applied: false,
+  retryScheduled: false,
+} as const;
+
 export const markResumeFailed = mutation({
   args: {
     serviceKey: v.string(),
@@ -759,6 +780,11 @@ export const markResumeFailed = mutation({
     claim: v.optional(
       v.object({ claimedAt: v.number(), attemptCount: v.number() }),
     ),
+    /**
+     * With `claim`: a request a Stripe object proved terminal. Cleared only
+     * while it is still the pending one; any other request is kept.
+     */
+    resolvedCreateKey: v.optional(v.string()),
     /**
      * Release a claim that made no charge (opening a hosted invoice, a
      * conflict or a deferral). Only the exact claim may release it; the pause
@@ -778,7 +804,7 @@ export const markResumeFailed = mutation({
     retryAt: v.optional(v.number()),
     failedAt: v.optional(v.number()),
   },
-  returns: v.null(),
+  returns: resumeFailureResultValidator,
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
     const failedAt = args.failedAt ?? Date.now();
@@ -790,7 +816,7 @@ export const markResumeFailed = mutation({
         row.resume_claimed_at !== released.claimedAt ||
         row.resume_attempt_count !== released.attemptCount
       ) {
-        return null;
+        return RESUME_FAILURE_NOT_APPLIED;
       }
       const origin =
         row.resume_claim_origin_status ??
@@ -812,8 +838,9 @@ export const markResumeFailed = mutation({
         ...releasedClaimFields,
         updated_at: failedAt,
       });
-      return null;
+      return { applied: true, retryScheduled: origin !== "resume_failed" };
     }
+    let clearsRequest = args.rejectedChargeKey !== undefined;
     if (args.rejectedChargeKey !== undefined || args.claim !== undefined) {
       const row = await ctx.db.get(args.pauseId);
       if (
@@ -824,17 +851,97 @@ export const markResumeFailed = mutation({
           (row.resume_claimed_at !== args.claim.claimedAt ||
             row.resume_attempt_count !== args.claim.attemptCount))
       )
-        return null;
+        return RESUME_FAILURE_NOT_APPLIED;
+      clearsRequest ||=
+        args.claim !== undefined &&
+        args.resolvedCreateKey !== undefined &&
+        args.resolvedCreateKey === row.resume_create_key;
     }
+    const retryScheduled = args.retryAt !== undefined;
     await ctx.db.patch(args.pauseId, {
-      ...(args.rejectedChargeKey !== undefined && clearedCreateRequestFields),
-      status: args.retryAt === undefined ? "resume_failed" : "paused",
+      ...(clearsRequest && clearedCreateRequestFields),
+      status: retryScheduled ? "paused" : "resume_failed",
       ...(args.retryAt !== undefined && { resume_at: args.retryAt }),
       last_resume_error: normalizeResumeError(args.error),
       ...releasedClaimFields,
       updated_at: failedAt,
     });
-    return null;
+    return { applied: true, retryScheduled };
+  },
+});
+
+/**
+ * Operator-only release of an unresolved create after Stripe confirmed that
+ * every request under its key ended without creating a subscription or
+ * collecting payment (see docs/billing/pause-resume-reconciliation.md).
+ *
+ * Applies only to the exact authorized, unexpired claim taken after the
+ * key's replay horizon and drain margin, by server time, so no sender can
+ * still dispatch the key and the operator's Stripe read postdates them all.
+ * A released final saved-card charge fails terminally (only the customer may
+ * restart it); otherwise the pause returns to its prior status. The spent
+ * charge count is kept either way.
+ */
+export const releaseVerifiedResumeRequest = mutation({
+  args: {
+    serviceKey: v.string(),
+    pauseId: v.id("subscription_pauses"),
+    resumeClaimedAt: v.number(),
+    resumeAttemptCount: v.number(),
+    createKey: v.string(),
+  },
+  returns: v.union(
+    v.object({ applied: v.literal(true), status: claimOriginStatusValidator }),
+    v.object({
+      applied: v.literal(false),
+      reason: v.union(
+        v.literal("claim_not_held"),
+        v.literal("claim_stale"),
+        v.literal("key_mismatch"),
+        v.literal("replay_window_open"),
+      ),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const now = Date.now();
+    const row = await ctx.db.get(args.pauseId);
+    if (!holdsAuthorizedClaim(row, args)) {
+      return { applied: false as const, reason: "claim_not_held" as const };
+    }
+    if (
+      args.resumeClaimedAt > now ||
+      now - args.resumeClaimedAt >= STALE_RESUME_CLAIM_MS
+    ) {
+      return { applied: false as const, reason: "claim_stale" as const };
+    }
+    const requestedAt = row.resume_create_requested_at;
+    if (row.resume_create_key !== args.createKey || requestedAt === undefined) {
+      return { applied: false as const, reason: "key_mismatch" as const };
+    }
+    const cutoff =
+      requestedAt + MANUAL_RESUME_REQUEST_HORIZON_MS + RESUME_REQUEST_DRAIN_MS;
+    if (args.resumeClaimedAt < cutoff) {
+      return { applied: false as const, reason: "replay_window_open" as const };
+    }
+
+    const origin = row.resume_claim_origin_status ?? "paused";
+    const budgetSpent = chargeAttemptCount(row) >= PAUSE_RESUME_MAX_ATTEMPTS;
+    // Restoring a due pause whose budget is spent would leave cron listing a
+    // pause it can never claim.
+    const status: ClaimOriginStatus =
+      origin === "resume_failed" || budgetSpent ? "resume_failed" : origin;
+    await ctx.db.patch(row._id, {
+      status,
+      ...clearedCreateRequestFields,
+      ...(status === "resume_failed" &&
+        origin !== "resume_failed" && {
+          last_resume_error: row.last_resume_error ?? ATTEMPTS_EXHAUSTED_ERROR,
+        }),
+      ...releasedClaimFields,
+      updated_at: now,
+    });
+    return { applied: true as const, status };
   },
 });
 

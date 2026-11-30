@@ -12,6 +12,7 @@ import { PAUSE_RESUME_RETRY_DELAY_MS } from "@/lib/billing/retention-offers";
 
 const mockListSubscriptions = jest.fn();
 const mockCreateSubscription = jest.fn();
+const mockRetrieveSubscription = jest.fn();
 const mockRetrieveInvoice = jest.fn();
 const mockRetrievePaymentMethod = jest.fn();
 const mockListPaymentMethods = jest.fn();
@@ -28,6 +29,7 @@ jest.mock("@/app/api/stripe", () => ({
     subscriptions: {
       list: mockListSubscriptions,
       create: mockCreateSubscription,
+      retrieve: mockRetrieveSubscription,
     },
     invoices: {
       retrieve: mockRetrieveInvoice,
@@ -155,6 +157,37 @@ function mutationCalls(name: string) {
     .map(([, args]) => args as Record<string, unknown>);
 }
 
+const SAVED_CARD_KEY = "pause_resume:pause_1:1";
+
+/** A subscription the automatic (saved-card) resume created. */
+function savedCardSubscription(overrides: Record<string, unknown> = {}) {
+  return resumeSubscription({
+    id: "sub_new",
+    status: "active",
+    latest_invoice: "in_new",
+    metadata: {
+      checkoutType: "pause_resume",
+      checkoutSource: "pause_resume",
+      checkoutSurface: "pause_resume_cron",
+      hackeraiPauseId: "pause_1",
+      hackeraiResumedFromSubscriptionId: "sub_old",
+      hackeraiResumeRequestKey: SAVED_CARD_KEY,
+    },
+    ...overrides,
+  });
+}
+
+function expectNotResumed() {
+  expect(mockConvexMutation).not.toHaveBeenCalledWith(
+    "subscriptionPauses.markResumeSucceeded",
+    expect.anything(),
+  );
+  expect(mockPostHogEvent).not.toHaveBeenCalledWith(
+    PAID_FUNNEL_EVENTS.subscriptionPauseResumed,
+    expect.anything(),
+  );
+}
+
 const MANUAL_KEY = "pause_resume_manual:pause_1:1";
 const MANUAL_REQUEST_UNTIL = NOW + 23 * HOUR_MS;
 
@@ -169,6 +202,14 @@ function reservedCharge(
     paymentMethodId: args.paymentMethodId,
     chargeAttemptCount,
   };
+}
+
+/**
+ * Convex applying a failure or release for the live claim. Mirrors its
+ * contract: only a write with `retryAt` leaves the pause automatically due.
+ */
+function appliedFailure(args: Record<string, unknown>) {
+  return { applied: true, retryScheduled: args.retryAt !== undefined };
 }
 
 /**
@@ -205,6 +246,8 @@ function mockConvexMutations(
         };
       case "subscriptionPauses.beginSavedCardResumeAttempt":
         return reservedCharge(args, 1);
+      case "subscriptionPauses.markResumeFailed":
+        return appliedFailure(args);
       default:
         return null;
     }
@@ -242,6 +285,9 @@ describe("resumePausedSubscription", () => {
       id: "sub_new",
       status: "active",
     } as never);
+    mockRetrieveSubscription.mockResolvedValue(
+      savedCardSubscription() as never,
+    );
   });
 
   afterEach(() => {
@@ -516,7 +562,8 @@ describe("resumePausedSubscription", () => {
     expect(result).toEqual({
       outcome: "failed",
       failureKind: "unexpected",
-      retryScheduled: false,
+      // Convex confirmed the automatic resume stays scheduled.
+      retryScheduled: true,
       message: PAUSE_RESUME_PAYMENT_MESSAGES.unconfirmedRequest,
     });
     // Restored as paused with its original automatic resume, not terminal.
@@ -719,40 +766,115 @@ describe("resumePausedSubscription", () => {
     resumeCreatePaymentMethodId: "pm_original",
   };
 
-  it("reissues an interrupted saved-card charge exactly, without spending another attempt", async () => {
-    mockConvexMutations(
-      { ...pinnedCharge, resumeReplayUntil: NOW + 20 * HOUR_MS },
-      {
-        "subscriptionPauses.beginSavedCardResumeAttempt": () => ({
-          status: "replay",
-          idempotencyKey: "pause_resume:pause_1:1",
-          paymentMethodId: "pm_original",
-          chargeAttemptCount: 1,
-        }),
-      },
-    );
+  it("replays the first claim's exact create in a later claim and settles by the current subscription", async () => {
+    // Convex pins the first claim's request and hands it to the next claim.
+    let pinned: Record<string, unknown> | undefined;
+    let claims = 0;
+    mockConvexMutation.mockImplementation((async (
+      name: string,
+      args: Record<string, unknown>,
+    ) => {
+      switch (name) {
+        case "subscriptionPauses.claimResume":
+          claims += 1;
+          return pauseRecord({
+            status: "resuming",
+            resumeAttemptCount: claims,
+            resumeClaimedAt: args.now,
+            resumeClaimVersion: 2,
+            resumeClaimOriginStatus: "paused",
+            ...(pinned && {
+              resumeCreateKey: pinned.idempotencyKey,
+              resumeCreatePaymentMethodId: pinned.paymentMethodId,
+              resumeReplayUntil: NOW + 23 * HOUR_MS,
+            }),
+          });
+        case "subscriptionPauses.authorizeResumeSideEffect":
+          return true;
+        case "subscriptionPauses.beginSavedCardResumeAttempt":
+          if (pinned) return { status: "replay", ...pinned };
+          pinned = {
+            idempotencyKey: `pause_resume:pause_1:${args.resumeAttemptCount}`,
+            paymentMethodId: args.paymentMethodId,
+            chargeAttemptCount: 1,
+          };
+          return { status: "reserved", ...pinned };
+        case "subscriptionPauses.markResumeFailed":
+          return appliedFailure(args);
+        default:
+          return null;
+      }
+    }) as never);
     const { resumePausedSubscription } = await import("../pause-resume");
 
+    // First claim: the response is lost.
+    mockCreateSubscription.mockRejectedValueOnce(
+      Object.assign(new Error("An unknown error occurred"), {
+        type: "StripeAPIError",
+        statusCode: 500,
+      }) as never,
+    );
     await expect(
       resumePausedSubscription(pauseRecord() as never, {
         trigger: "cron",
         now: NOW,
       }),
-    ).resolves.toEqual({ outcome: "resumed", stripeSubscriptionId: "sub_new" });
-    // Same key, card and metadata as the original, so Stripe replays it.
-    expect(mockCreateSubscription).toHaveBeenCalledWith(
-      expect.objectContaining({
-        default_payment_method: "pm_original",
-        metadata: expect.objectContaining({
-          hackeraiResumeRequestKey: "pause_resume:pause_1:1",
-        }),
-      }),
-      { idempotencyKey: "pause_resume:pause_1:1" },
+    ).resolves.toMatchObject({ outcome: "failed", retryScheduled: true });
+
+    // An hour later the customer has a different card on file, and Stripe
+    // answers the replay with its cached snapshot of the original create.
+    mockRetrievePaymentMethod.mockResolvedValue({
+      id: "pm_new",
+      customer: "cus_123",
+    } as never);
+    mockCreateSubscription.mockResolvedValueOnce(
+      savedCardSubscription() as never,
     );
-    expect(mockRetrievePaymentMethod).not.toHaveBeenCalled();
+    mockRetrieveSubscription.mockResolvedValue(
+      savedCardSubscription() as never,
+    );
+    await expect(
+      resumePausedSubscription(
+        pauseRecord({
+          stripePaymentMethodId: "pm_new",
+          resumeAttemptCount: 1,
+        }) as never,
+        { trigger: "cron", now: NOW + HOUR_MS },
+      ),
+    ).resolves.toEqual({ outcome: "resumed", stripeSubscriptionId: "sub_new" });
+
+    // Any drift in the create (card, plan, metadata, key) would make Stripe
+    // reject the replay or charge a second time.
+    const [first, second] = mockCreateSubscription.mock.calls;
+    expect(second).toEqual(first);
+    expect(first).toEqual([
+      {
+        customer: "cus_123",
+        items: [{ price: "price_pro_plus", quantity: 1 }],
+        default_payment_method: "pm_123",
+        payment_behavior: "error_if_incomplete",
+        metadata: {
+          checkoutType: "pause_resume",
+          checkoutSource: "pause_resume",
+          checkoutSurface: "pause_resume_cron",
+          hackeraiPauseId: "pause_1",
+          hackeraiResumedFromSubscriptionId: "sub_old",
+          hackeraiResumeRequestKey: SAVED_CARD_KEY,
+        },
+      },
+      { idempotencyKey: SAVED_CARD_KEY },
+    ]);
+    // The replay re-read the subscription and spent no further charge.
+    expect(mockRetrieveSubscription).toHaveBeenCalledWith("sub_new");
     expect(
       mutationCalls("subscriptionPauses.beginSavedCardResumeAttempt"),
-    ).toEqual([expect.objectContaining({ paymentMethodId: undefined })]);
+    ).toEqual([
+      expect.objectContaining({ paymentMethodId: "pm_123" }),
+      expect.objectContaining({ paymentMethodId: undefined }),
+    ]);
+    expect(mutationCalls("subscriptionPauses.markResumeSucceeded")).toEqual([
+      expect.objectContaining({ resumedStripeSubscriptionId: "sub_new" }),
+    ]);
   });
 
   it("keeps an unconfirmed saved-card charge pinned and rechecks it within the replay window", async () => {
@@ -893,6 +1015,353 @@ describe("resumePausedSubscription", () => {
       expect.objectContaining({ retryAt: NOW + 20 * HOUR_MS }),
     ]);
   });
+
+  const replayPinnedCharge = {
+    "subscriptionPauses.beginSavedCardResumeAttempt": () => ({
+      status: "replay",
+      idempotencyKey: SAVED_CARD_KEY,
+      paymentMethodId: "pm_original",
+      chargeAttemptCount: 1,
+    }),
+  };
+  const pinnedClaim = {
+    ...pinnedCharge,
+    resumeReplayUntil: NOW + 20 * HOUR_MS,
+  };
+  /** The terminal write that settles a canceled saved-card restart. */
+  const canceledSettlement = {
+    serviceKey: "service-key",
+    pauseId: "pause_1",
+    error: "resume_subscription_canceled",
+    claim: { claimedAt: NOW, attemptCount: 2 },
+    resolvedCreateKey: SAVED_CARD_KEY,
+    failedAt: NOW,
+  };
+
+  it("settles a replay whose cached success is now canceled, without resuming or charging again", async () => {
+    mockConvexMutations(pinnedClaim, replayPinnedCharge);
+    // Stripe's idempotency cache returns the original, then-active snapshot.
+    mockCreateSubscription.mockResolvedValue(savedCardSubscription() as never);
+    mockRetrieveSubscription.mockResolvedValue(
+      savedCardSubscription({ status: "canceled" }) as never,
+    );
+    const { resumePausedSubscription } = await import("../pause-resume");
+
+    const result = await resumePausedSubscription(pauseRecord() as never, {
+      trigger: "cron",
+      now: NOW,
+    });
+
+    expect(result).toEqual({
+      outcome: "failed",
+      failureKind: "unexpected",
+      retryScheduled: false,
+      message: PAUSE_RESUME_PAYMENT_MESSAGES.restartCanceled,
+    });
+    // Terminal (no retryAt) and the exact request is cleared.
+    expect(mutationCalls("subscriptionPauses.markResumeFailed")).toEqual([
+      canceledSettlement,
+    ]);
+    expectNotResumed();
+  });
+
+  it.each(["cron", "manual"] as const)(
+    "settles a canceled saved-card restart found in history before any create (%s)",
+    async (trigger) => {
+      mockConvexMutations(pinnedClaim);
+      mockListSubscriptions.mockResolvedValue({
+        data: [savedCardSubscription({ status: "canceled" })],
+      } as never);
+      const { resumePausedSubscription } = await import("../pause-resume");
+
+      const result = await resumePausedSubscription(pauseRecord() as never, {
+        trigger,
+        now: NOW,
+      });
+
+      expect(result).toMatchObject({
+        outcome: "failed",
+        retryScheduled: false,
+        message: PAUSE_RESUME_PAYMENT_MESSAGES.restartCanceled,
+      });
+      expect(mockCreateSubscription).not.toHaveBeenCalled();
+      expect(
+        mutationCalls("subscriptionPauses.beginSavedCardResumeAttempt"),
+      ).toEqual([]);
+      expect(
+        mutationCalls("subscriptionPauses.reserveManualResumeRequest"),
+      ).toEqual([]);
+      expect(mutationCalls("subscriptionPauses.markResumeFailed")).toEqual([
+        canceledSettlement,
+      ]);
+      expectNotResumed();
+    },
+  );
+
+  it("keeps a replayed request pinned when its subscription cannot be re-read", async () => {
+    mockConvexMutations(pinnedClaim, replayPinnedCharge);
+    mockCreateSubscription.mockResolvedValue(savedCardSubscription() as never);
+    mockRetrieveSubscription.mockRejectedValue(
+      new Error("stripe connection reset") as never,
+    );
+    const { resumePausedSubscription } = await import("../pause-resume");
+
+    const result = await resumePausedSubscription(pauseRecord() as never, {
+      trigger: "cron",
+      now: NOW,
+    });
+
+    expect(result).toMatchObject({ outcome: "failed", retryScheduled: true });
+    expect(mutationCalls("subscriptionPauses.markResumeFailed")).toEqual([
+      {
+        serviceKey: "service-key",
+        pauseId: "pause_1",
+        unchargedClaim: {
+          claimedAt: NOW,
+          attemptCount: 2,
+          restoreScheduled: false,
+        },
+        error: "stripe connection reset",
+        retryAt: NOW + HOUR_MS,
+        failedAt: NOW,
+      },
+    ]);
+    expectNotResumed();
+  });
+
+  it.each([
+    ["permission (403)", { type: "StripePermissionError", statusCode: 403 }],
+    [
+      "validation (400)",
+      { type: "StripeInvalidRequestError", statusCode: 400 },
+    ],
+    ["idempotency (400)", { type: "StripeIdempotencyError", statusCode: 400 }],
+  ])(
+    "keeps a replayed request pinned when Stripe rejects the resend: %s",
+    async (_label, rejection) => {
+      mockConvexMutations(pinnedClaim, replayPinnedCharge);
+      mockCreateSubscription.mockRejectedValue(
+        Object.assign(new Error("Resend rejected"), rejection) as never,
+      );
+      const { resumePausedSubscription } = await import("../pause-resume");
+
+      const result = await resumePausedSubscription(pauseRecord() as never, {
+        trigger: "cron",
+        now: NOW,
+      });
+
+      expect(result).toMatchObject({
+        outcome: "failed",
+        failureKind: "unexpected",
+        retryScheduled: true,
+      });
+      // The original may still have charged: nothing is cleared or counted.
+      expect(mutationCalls("subscriptionPauses.markResumeFailed")).toEqual([
+        {
+          serviceKey: "service-key",
+          pauseId: "pause_1",
+          unchargedClaim: {
+            claimedAt: NOW,
+            attemptCount: 2,
+            restoreScheduled: false,
+          },
+          error: "Resend rejected",
+          retryAt: NOW + HOUR_MS,
+          failedAt: NOW,
+        },
+      ]);
+      expect(
+        mutationCalls("subscriptionPauses.beginSavedCardResumeAttempt"),
+      ).toHaveLength(1);
+    },
+  );
+
+  it("settles a replayed request by Stripe's cached card decline", async () => {
+    mockConvexMutations(pinnedClaim, replayPinnedCharge);
+    mockCreateSubscription.mockRejectedValue({
+      type: "StripeCardError",
+      message: "Your card was declined.",
+    } as never);
+    const { resumePausedSubscription } = await import("../pause-resume");
+
+    const result = await resumePausedSubscription(pauseRecord() as never, {
+      trigger: "cron",
+      now: NOW,
+    });
+
+    expect(result).toMatchObject({
+      failureKind: "payment_failed",
+      retryScheduled: true,
+    });
+    expect(mutationCalls("subscriptionPauses.markResumeFailed")).toEqual([
+      expect.objectContaining({
+        rejectedChargeKey: SAVED_CARD_KEY,
+        claim: { claimedAt: NOW, attemptCount: 2 },
+        retryAt: NOW + PAUSE_RESUME_RETRY_DELAY_MS,
+      }),
+    ]);
+  });
+
+  it("fails terminally when Stripe rejects a fresh request's own parameters", async () => {
+    mockCreateSubscription.mockRejectedValue(
+      Object.assign(new Error("No such price"), {
+        type: "StripeInvalidRequestError",
+        statusCode: 400,
+      }) as never,
+    );
+    const { resumePausedSubscription } = await import("../pause-resume");
+
+    const result = await resumePausedSubscription(pauseRecord() as never, {
+      trigger: "cron",
+      now: NOW,
+    });
+
+    expect(result).toMatchObject({ outcome: "failed", retryScheduled: false });
+    expect(mutationCalls("subscriptionPauses.markResumeFailed")).toEqual([
+      {
+        serviceKey: "service-key",
+        pauseId: "pause_1",
+        error: "No such price",
+        rejectedChargeKey: SAVED_CARD_KEY,
+        claim: { claimedAt: NOW, attemptCount: 1 },
+        failedAt: NOW,
+      },
+    ]);
+  });
+
+  it.each([
+    [
+      "a stale claim's no-op",
+      () => ({ applied: false, retryScheduled: false }),
+    ],
+    [
+      "a failed write",
+      () => {
+        throw new Error("convex unavailable");
+      },
+    ],
+    ["an older deployment's null", () => null],
+  ])(
+    "reports no retry for a declined charge after %s",
+    async (_label, markResumeFailed) => {
+      mockConvexMutations(
+        {},
+        { "subscriptionPauses.markResumeFailed": markResumeFailed },
+      );
+      mockCreateSubscription.mockRejectedValue({
+        type: "StripeCardError",
+        message: "Your card was declined.",
+      } as never);
+      const { resumePausedSubscription } = await import("../pause-resume");
+
+      const result = await resumePausedSubscription(pauseRecord() as never, {
+        trigger: "cron",
+        now: NOW,
+      });
+
+      expect(result).toMatchObject({
+        failureKind: "payment_failed",
+        retryScheduled: false,
+      });
+      expect(mockPostHogEvent).toHaveBeenCalledWith(
+        PAID_FUNNEL_EVENTS.subscriptionPauseResumeFailed,
+        expect.objectContaining({ retry_scheduled: false }),
+      );
+    },
+  );
+
+  it("reports no retry for an open-Checkout deferral its stale claim could not release", async () => {
+    mockConvexMutations(
+      {},
+      {
+        "subscriptionPauses.markResumeFailed": () => ({
+          applied: false,
+          retryScheduled: false,
+        }),
+      },
+    );
+    mockListCheckoutSessions.mockResolvedValue({
+      data: [openCheckout()],
+      has_more: false,
+    } as never);
+    const { resumePausedSubscription } = await import("../pause-resume");
+
+    await expect(
+      resumePausedSubscription(pauseRecord() as never, {
+        trigger: "cron",
+        now: NOW,
+      }),
+    ).resolves.toMatchObject({ outcome: "failed", retryScheduled: false });
+  });
+
+  const expiredManualRequest = {
+    resumeCreateKey: MANUAL_KEY,
+    resumeReplayUntil: NOW + 20 * HOUR_MS,
+  };
+  it.each([
+    [
+      "no card remains",
+      () => {
+        mockConvexMutations(expiredManualRequest);
+        mockRetrievePaymentMethod.mockResolvedValue({
+          id: "pm_123",
+          customer: "cus_other",
+        } as never);
+        mockRetrieveCustomer.mockResolvedValue({
+          id: "cus_123",
+          invoice_settings: { default_payment_method: null },
+        } as never);
+        mockListPaymentMethods.mockResolvedValue({ data: [] } as never);
+      },
+    ],
+    [
+      "the automatic budget is spent",
+      () =>
+        mockConvexMutations(expiredManualRequest, {
+          "subscriptionPauses.beginSavedCardResumeAttempt": () => ({
+            status: "exhausted",
+          }),
+        }),
+    ],
+  ])(
+    "clears a request history proved terminal when %s",
+    async (_label, arrange) => {
+      arrange();
+      mockListSubscriptions.mockResolvedValue({
+        data: [
+          resumeSubscription({
+            id: "sub_expired",
+            status: "incomplete_expired",
+            metadata: {
+              ...resumeSubscription().metadata,
+              hackeraiResumeRequestKey: MANUAL_KEY,
+            },
+          }),
+        ],
+      } as never);
+      const { resumePausedSubscription } = await import("../pause-resume");
+
+      const result = await resumePausedSubscription(pauseRecord() as never, {
+        trigger: "cron",
+        now: NOW,
+      });
+
+      expect(result).toMatchObject({
+        outcome: "failed",
+        retryScheduled: false,
+      });
+      expect(mockCreateSubscription).not.toHaveBeenCalled();
+      expect(mutationCalls("subscriptionPauses.markResumeFailed")).toEqual([
+        expect.objectContaining({
+          claim: { claimedAt: NOW, attemptCount: 1 },
+          resolvedCreateKey: MANUAL_KEY,
+        }),
+      ]);
+      expect(mutationCalls("subscriptionPauses.markResumeFailed")).toEqual([
+        expect.not.objectContaining({ retryAt: expect.anything() }),
+      ]);
+    },
+  );
 });
 
 describe("manual resume on Stripe's hosted invoice page", () => {
@@ -908,17 +1377,6 @@ describe("manual resume on Stripe's hosted invoice page", () => {
       trigger: "manual",
       now: NOW,
     });
-  }
-
-  function expectNoResumeSuccess() {
-    expect(mockConvexMutation).not.toHaveBeenCalledWith(
-      "subscriptionPauses.markResumeSucceeded",
-      expect.anything(),
-    );
-    expect(mockPostHogEvent).not.toHaveBeenCalledWith(
-      PAID_FUNNEL_EVENTS.subscriptionPauseResumed,
-      expect.anything(),
-    );
   }
 
   beforeEach(() => {
@@ -1030,7 +1488,7 @@ describe("manual resume on Stripe's hosted invoice page", () => {
     expect(mutationCalls("subscriptionPauses.markResumeFailed")).toEqual([
       expect.objectContaining({ pauseId: "pause_1", retryAt: resumeAt }),
     ]);
-    expectNoResumeSuccess();
+    expectNotResumed();
   });
 
   it("re-opens the same unpaid invoice on a repeated click instead of creating another subscription", async () => {
@@ -1050,7 +1508,7 @@ describe("manual resume on Stripe's hosted invoice page", () => {
     });
     expect(mockRetrieveInvoice).toHaveBeenCalledWith("in_resume");
     expect(mockCreateSubscription).not.toHaveBeenCalled();
-    expectNoResumeSuccess();
+    expectNotResumed();
   });
 
   it("starts a fresh payment once Stripe has expired an abandoned one", async () => {
@@ -1136,7 +1594,7 @@ describe("manual resume on Stripe's hosted invoice page", () => {
         retryScheduled: true,
         message: PAUSE_RESUME_PAYMENT_MESSAGES.paymentPageUnavailable,
       });
-      expectNoResumeSuccess();
+      expectNotResumed();
     },
   );
 
@@ -1158,7 +1616,7 @@ describe("manual resume on Stripe's hosted invoice page", () => {
       message: PAUSE_RESUME_PAYMENT_MESSAGES.paymentPageUnavailable,
     });
     expect(mockCreateSubscription).not.toHaveBeenCalled();
-    expectNoResumeSuccess();
+    expectNotResumed();
   });
 
   it("reports a paid invoice whose subscription is still settling as pending", async () => {
@@ -1176,7 +1634,7 @@ describe("manual resume on Stripe's hosted invoice page", () => {
       stripeSubscriptionId: "sub_pending",
     });
     expect(mockCreateSubscription).not.toHaveBeenCalled();
-    expectNoResumeSuccess();
+    expectNotResumed();
   });
 
   it("completes immediately only when Stripe reports nothing left to pay", async () => {
@@ -1288,7 +1746,7 @@ describe("manual resume on Stripe's hosted invoice page", () => {
       retryScheduled: true,
       message: PAUSE_RESUME_PAYMENT_MESSAGES.unconfirmedRequest,
     });
-    expectNoResumeSuccess();
+    expectNotResumed();
     expect(mutationCalls("subscriptionPauses.markResumeFailed")).toEqual([
       expect.objectContaining({
         unchargedClaim: expect.not.objectContaining({
@@ -1312,6 +1770,26 @@ describe("manual resume on Stripe's hosted invoice page", () => {
       message: PAUSE_RESUME_PAYMENT_MESSAGES.unconfirmedRequest,
     });
     // The key may have reached Stripe, so it is kept for the next retry.
+    const [release] = mutationCalls("subscriptionPauses.markResumeFailed");
+    expect(release?.unchargedClaim).not.toHaveProperty("resolvedCreateKey");
+  });
+
+  it("keeps an earlier manual key when Stripe rejects only its resend", async () => {
+    mockCreateSubscription.mockRejectedValue({
+      type: "StripePermissionError",
+      statusCode: 403,
+      message: "This key cannot create subscriptions",
+    } as never);
+
+    const result = await resumeManually(
+      { resumeAt: NOW + 30 * DAY_MS },
+      reusedRequest,
+    );
+
+    expect(result).toMatchObject({
+      outcome: "failed",
+      message: PAUSE_RESUME_PAYMENT_MESSAGES.unconfirmedRequest,
+    });
     const [release] = mutationCalls("subscriptionPauses.markResumeFailed");
     expect(release?.unchargedClaim).not.toHaveProperty("resolvedCreateKey");
   });

@@ -52,6 +52,8 @@ export const PAUSE_RESUME_PAYMENT_MESSAGES = {
   otherPlanActive:
     "Another plan is already active on this account. Refresh to see it.",
   resumeFailed: "We couldn't start your plan payment. Try again shortly.",
+  restartCanceled:
+    "Your restarted plan was canceled. Resume again to start a new plan payment.",
 } as const;
 
 const ENTITLED_STATUSES: ReadonlySet<Stripe.Subscription.Status> = new Set([
