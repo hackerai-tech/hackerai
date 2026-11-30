@@ -201,6 +201,8 @@ export type ReviewDiagnostic = {
   reviewedRuns?: number;
   /** Linked runs whose chat was unavailable. */
   unavailableLinks?: number;
+  /** Which bound left a run's paged history read incomplete. */
+  historyLimit?: "pages" | "text" | "stalled";
   /** Times the review waited for a run that was still executing. */
   runWaits?: number;
   /** Why the first unavailable chat could not be read. */
@@ -510,6 +512,7 @@ export async function classifyEvidence<T = EgressReviewClassification>(
 ): Promise<T | "classifier_invalid" | "classifier_unavailable"> {
   const startedAtMs = Date.now();
   logClassifierUsage({ phase: "started", startedAtMs });
+  let finishReason: string | undefined;
   try {
     const result = await generateText({
       model: myProvider.languageModel(USER_RESEARCH_MODEL_KEY),
@@ -517,11 +520,14 @@ export async function classifyEvidence<T = EgressReviewClassification>(
       providerOptions: USER_RESEARCH_PROVIDER_OPTIONS,
       experimental_telemetry: { isEnabled: false },
       temperature: 0,
-      maxOutputTokens: 2_000,
+      // Reasoning tokens count toward this limit; a long prompt can spend
+      // most of a small one before the answer, cutting off its JSON.
+      maxOutputTokens: 8_000,
       maxRetries: 1,
       prompt,
       // The SDK may reject a billed response during structured output validation.
-      onFinish: ({ providerMetadata }) => {
+      onFinish: ({ providerMetadata, finishReason: reason }) => {
+        finishReason = reason;
         const billing = providerMetadata?.openrouter?.usage;
         const charge =
           billing !== null && typeof billing === "object" && "cost" in billing
@@ -536,10 +542,41 @@ export async function classifyEvidence<T = EgressReviewClassification>(
     });
     const parsed = schema.safeParse(result.output);
     return parsed.success ? parsed.data : "classifier_invalid";
-  } catch {
+  } catch (error) {
+    // Closed values only: never the error message, which can quote output.
+    try {
+      logger.warn("Egress review classifier failed", {
+        error: CLASSIFIER_ERRORS.has((error as Error)?.name)
+          ? (error as Error).name
+          : "other",
+        finishReason: FINISH_REASONS.has(finishReason ?? "")
+          ? finishReason
+          : "none",
+      });
+    } catch {
+      // Diagnostics never change the result.
+    }
     return "classifier_unavailable";
   }
 }
+const CLASSIFIER_ERRORS = new Set([
+  "AI_NoObjectGeneratedError",
+  "AI_APICallError",
+  "AI_RetryError",
+  "AI_JSONParseError",
+  "AI_TypeValidationError",
+  "AbortError",
+  "TimeoutError",
+]);
+const FINISH_REASONS = new Set([
+  "stop",
+  "length",
+  "content-filter",
+  "tool-calls",
+  "error",
+  "other",
+  "unknown",
+]);
 
 /**
  * Advisory review of one recent chat that is not linked to the burst. Each
@@ -1284,6 +1321,7 @@ async function reviewBurst(
             : "evidence_run_mismatch";
       return pending("observation_incomplete", retained);
     }
+    if (read.historyLimit) diagnostic.historyLimit ??= read.historyLimit;
     reads.push({ run, linked: linkedIds.has(run.runId), evidence: read });
     diagnostic.reviewedRuns = reads.length;
   }

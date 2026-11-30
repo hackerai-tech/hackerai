@@ -673,6 +673,7 @@ describe("readRunHistoryEvidence", () => {
     );
     // Re-reading the first page's tied rows fills the second page's budget.
     expect(result.coverage.historyTruncated).toBe(true);
+    expect(result.historyLimit).toBe("stalled");
     expect(pages).toBe(2);
     const ids = result.userMessages.map((m: any) => m.messageId);
     expect(new Set(ids).size).toBe(ids.length);
@@ -680,7 +681,7 @@ describe("readRunHistoryEvidence", () => {
 
   it("still reports truncation for a chat longer than its page limit", async () => {
     const ctx = reviewDatabase();
-    await oldMessages(ctx, 1_250);
+    await oldMessages(ctx, 3_650);
     await seedChat(ctx);
     const result = await invoke(
       "readRunHistoryEvidence",
@@ -688,7 +689,8 @@ describe("readRunHistoryEvidence", () => {
       runArgs,
     );
     expect(result.coverage.historyTruncated).toBe(true);
-    expect(result.coverage.rawReads).toBe(1_200);
+    expect(result.coverage.rawReads).toBe(3_600);
+    expect(result.historyLimit).toBe("pages");
   });
 
   it("stops paging once the stored text it holds passes its limit", async () => {
@@ -713,6 +715,7 @@ describe("readRunHistoryEvidence", () => {
       historyTruncated: true,
       rawReads: 600,
     });
+    expect(result.historyLimit).toBe("text");
   });
 
   it("reads nothing more once the chat's deletion starts between pages", async () => {

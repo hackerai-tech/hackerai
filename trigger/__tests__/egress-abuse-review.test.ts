@@ -403,6 +403,31 @@ describe("egress classifier usage", () => {
     ]);
   });
 
+  it("records why a billed answer was rejected, without its content", async () => {
+    jest.mocked(generateText).mockImplementationOnce(async ({ onFinish }) => {
+      await onFinish?.({
+        finishReason: "length",
+        providerMetadata: { openrouter: { usage: { cost: 0.05 } } },
+      } as never);
+      throw Object.assign(new Error("fixture model output"), {
+        name: "AI_NoObjectGeneratedError",
+      });
+    });
+    await expect(classifyEvidence("fixture prompt")).resolves.toBe(
+      "classifier_unavailable",
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      "Egress review classifier failed",
+      { error: "AI_NoObjectGeneratedError", finishReason: "length" },
+    );
+    expect(JSON.stringify(jest.mocked(logger.warn).mock.calls)).not.toContain(
+      "fixture model output",
+    );
+    expect(jest.mocked(generateText).mock.calls[0][0]).toMatchObject({
+      maxOutputTokens: 8_000,
+    });
+  });
+
   it("keeps the classifier working when usage logging fails", async () => {
     jest.mocked(logger.info).mockImplementationOnce(() => {
       throw new Error("logging unavailable");
