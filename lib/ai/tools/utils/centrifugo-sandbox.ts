@@ -117,7 +117,9 @@ import {
   getLocalFileRequestFailure,
   hasUnknownExecutionOutcome,
   isLocalCommandRelayUnsubscribedError,
+  markDesktopStopUnconfirmed,
 } from "./local-sandbox-errors";
+import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
 
 const VALID_MESSAGE_TYPES = new Set([
   "command_output_unavailable",
@@ -629,6 +631,9 @@ export class CentrifugoSandbox extends EventEmitter {
       lastReceivedSequence: number;
       /** The received frame type that settled this result. */
       terminal: AttachmentCommandTerminal;
+      /** A Desktop receiver's own error frame carried the exact native
+       * stop-unconfirmed message. Never set from output or other hosts. */
+      desktopStopUnconfirmed?: true;
     }
   >();
   private readonly reportedNativePathFailures =
@@ -2043,6 +2048,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                       ),
                     }),
                   },
+                  ...(this.connectionInfo.isDesktop === true &&
+                    message.message === STOP_UNCONFIRMED_MESSAGE && {
+                      desktopStopUnconfirmed: true as const,
+                    }),
                 });
                 resolve(completed);
               };
@@ -2533,7 +2542,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             // Diagnostics cannot replace the original guarded failure.
           }
         }
-        throw new NativePathResolutionError(
+        const resolutionError = new NativePathResolutionError(
           failure,
           receiverMode
             ? {
@@ -2542,6 +2551,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               }
             : undefined,
         );
+        throw receipt?.desktopStopUnconfirmed
+          ? markDesktopStopUnconfirmed(resolutionError)
+          : resolutionError;
       }
       nativePaths?.set(path, resolved);
       return resolved;
@@ -2651,7 +2663,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           }
         }
       }
-      throw persistenceCommandError("Failed to detect local shell", probe);
+      throw this.persistenceErrorForCommand(
+        "Failed to detect local shell",
+        probe,
+      );
     }
     this.shellKind = probe.stdout.trim() === "$BASH_VERSION" ? "cmd" : "bash";
     return this.shellKind;
@@ -2772,8 +2787,24 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       signal,
     });
     if (result.exitCode !== 0) {
-      throw persistenceCommandError("Failed to create directory", result);
+      throw this.persistenceErrorForCommand(
+        "Failed to create directory",
+        result,
+      );
     }
+  }
+
+  /** This relay's own `result` ended in a Desktop receiver's exact native
+   * stop-unconfirmed `error` frame. Copies, output and other hosts are false. */
+  isDesktopStopUnconfirmedResult(result: CommandResult): boolean {
+    return this.commandReceipts.get(result)?.desktopStopUnconfirmed === true;
+  }
+
+  private persistenceErrorForCommand(message: string, result: CommandResult) {
+    const error = persistenceCommandError(message, result);
+    return this.isDesktopStopUnconfirmedResult(result)
+      ? markDesktopStopUnconfirmed(error)
+      : error;
   }
 
   // Cache for the detected HTTP client, and whether a probe found it.
@@ -2841,6 +2872,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     }
   }
 
+  private throwIfAttachmentProbeStopUnconfirmed(result: CommandResult): void {
+    if (this.isDesktopStopUnconfirmedResult(result)) {
+      throw markDesktopStopUnconfirmed(new Error(STOP_UNCONFIRMED_MESSAGE));
+    }
+  }
+
   private async resolvePowerShellExecutable(
     signal?: AbortSignal,
   ): Promise<string> {
@@ -2868,6 +2905,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         { displayName: "", timeoutMs: 5_000, signal },
       );
       signal?.throwIfAborted();
+      this.throwIfAttachmentProbeStopUnconfirmed(result);
       if (
         result.exitCode === 0 &&
         result.stdout.trim() === "hackerai-powershell-ready"
@@ -3017,6 +3055,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         shell === "bash" ? "command -v curl || true" : "where curl 2>nul",
         { displayName: "", signal },
       );
+      this.throwIfAttachmentProbeStopUnconfirmed(curlCheck);
       if (
         curlCheck.exitCode === 0 &&
         /curl(?:\.exe)?/i.test(curlCheck.stdout)
@@ -3440,7 +3479,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               { displayName: i === 0 ? `Writing: ${fileName}` : "", signal },
             );
             if (result.exitCode !== 0) {
-              throw persistenceCommandError("Failed to write file", result);
+              throw this.persistenceErrorForCommand(
+                "Failed to write file",
+                result,
+              );
             }
           }
           // files.write replaces existing checkpoints, as the native and POSIX paths do.
@@ -3450,7 +3492,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             { displayName: "", signal },
           );
           if (decodeResult.exitCode !== 0) {
-            throw persistenceCommandError(
+            throw this.persistenceErrorForCommand(
               "Failed to decode file",
               decodeResult,
             );
@@ -3474,7 +3516,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             signal,
           });
           if (result.exitCode !== 0) {
-            throw persistenceCommandError("Failed to write file", result);
+            throw this.persistenceErrorForCommand(
+              "Failed to write file",
+              result,
+            );
           }
           return;
         }
@@ -3496,7 +3541,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             { displayName: offset === 0 ? `Writing: ${fileName}` : "", signal },
           );
           if (result.exitCode !== 0) {
-            throw persistenceCommandError("Failed to write file", result);
+            throw this.persistenceErrorForCommand(
+              "Failed to write file",
+              result,
+            );
           }
         }
       }
@@ -3606,21 +3654,21 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       if (result.exitCode !== 0) {
         const failureDetail =
           result.stderr || result.stdout || `exit status ${result.exitCode}`;
-        throw recordLocalCopyFailure(
-          Object.assign(
-            new Error(`Failed to prepare local file: ${failureDetail}`),
-            { exitCode: result.exitCode },
-          ),
-          {
-            shell: destCtx.useBash ? "bash" : "cmd",
-            receiverMode: () => this.receiverMode(),
-            sourcePath: sourceCtx.path,
-            destinationPath: destCtx.path,
-            stderr: result.stderr,
-            // Only this relay's returned result has a receipt.
-            receipt: this.commandReceipts.get(result),
-          },
+        const copyError = Object.assign(
+          new Error(`Failed to prepare local file: ${failureDetail}`),
+          { exitCode: result.exitCode },
         );
+        if (this.isDesktopStopUnconfirmedResult(result))
+          markDesktopStopUnconfirmed(copyError);
+        throw recordLocalCopyFailure(copyError, {
+          shell: destCtx.useBash ? "bash" : "cmd",
+          receiverMode: () => this.receiverMode(),
+          sourcePath: sourceCtx.path,
+          destinationPath: destCtx.path,
+          stderr: result.stderr,
+          // Only this relay's returned result has a receipt.
+          receipt: this.commandReceipts.get(result),
+        });
       }
     },
 
@@ -3900,34 +3948,35 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               path,
               nativePath,
             ]);
-            throw recordAttachmentDownloadFailure(
-              new Error(
-                `Failed to download file: ${safeStderr}\n` +
-                  `  source: [redacted-url]\n` +
-                  `  destination: [redacted-destination-path]\n` +
-                  `  command: ${httpClient}\n` +
-                  `  exitCode: ${result.exitCode}\n` +
-                  `  diagnostics: ${diagnosticOutput}`,
-              ),
-              {
-                platform: this.isWindows()
-                  ? "windows"
-                  : ["linux", "darwin", "freebsd", "openbsd"].includes(
-                        this.connectionInfo.osInfo?.platform ?? "",
-                      )
-                    ? "posix"
-                    : "unknown",
-                shell: useBash ? "bash" : "cmd",
-                httpClient,
-                exitCode: result.exitCode,
-                stderr: result.stderr,
-                directoryProbe,
-                clientSelection,
-                ...(curlProgress && { curlProgressStdout: result.stdout }),
-                // Only this relay's returned result has a receipt.
-                terminal: this.commandReceipts.get(result)?.terminal,
-              },
+            const downloadError = new Error(
+              `Failed to download file: ${safeStderr}\n` +
+                `  source: [redacted-url]\n` +
+                `  destination: [redacted-destination-path]\n` +
+                `  command: ${httpClient}\n` +
+                `  exitCode: ${result.exitCode}\n` +
+                `  diagnostics: ${diagnosticOutput}`,
             );
+            // Only the final attempt's own receipt.
+            if (this.isDesktopStopUnconfirmedResult(result))
+              markDesktopStopUnconfirmed(downloadError);
+            throw recordAttachmentDownloadFailure(downloadError, {
+              platform: this.isWindows()
+                ? "windows"
+                : ["linux", "darwin", "freebsd", "openbsd"].includes(
+                      this.connectionInfo.osInfo?.platform ?? "",
+                    )
+                  ? "posix"
+                  : "unknown",
+              shell: useBash ? "bash" : "cmd",
+              httpClient,
+              exitCode: result.exitCode,
+              stderr: result.stderr,
+              directoryProbe,
+              clientSelection,
+              ...(curlProgress && { curlProgressStdout: result.stdout }),
+              // Only this relay's returned result has a receipt.
+              terminal: this.commandReceipts.get(result)?.terminal,
+            });
           }
         } finally {
           await cleanupPowerShellScript?.().catch(() => undefined);

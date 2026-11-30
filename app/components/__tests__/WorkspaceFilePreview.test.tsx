@@ -45,3 +45,47 @@ it("renders Markdown in a sandboxed document and retains raw source for download
   );
   expect(callbacks.onDownload).toHaveBeenCalled();
 });
+it("keeps JSON numbers that would not survive reformatting in the Formatted view", () => {
+  const raw = '{"id":12345678901234567890,"t":1e-400}';
+  render(
+    <WorkspaceFilePreview
+      {...callbacks}
+      file={{ name: "ids.json", path: "ids.json", text: raw }}
+    />,
+  );
+  expect(
+    screen.getByRole("button", { name: "Formatted", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  const pre = screen.getByText((_, element) => element?.tagName === "PRE");
+  expect(pre).toHaveTextContent("12345678901234567890");
+  expect(pre).toHaveTextContent("1e-400");
+});
+it("keeps decimal and exponent literals that would lose precision", () => {
+  const raw = '{"a":12345678901234567.5,"b":9007199254740993e0}';
+  render(
+    <WorkspaceFilePreview
+      {...callbacks}
+      file={{ name: "precise.json", path: "precise.json", text: raw }}
+    />,
+  );
+  const pre = screen.getByText((_, element) => element?.tagName === "PRE");
+  expect(pre).toHaveTextContent("12345678901234567.5");
+  expect(pre).toHaveTextContent("9007199254740993e0");
+});
+it("pretty-prints ordinary JSON in the Formatted view", () => {
+  render(
+    <WorkspaceFilePreview
+      {...callbacks}
+      file={{
+        name: "data.json",
+        path: "data.json",
+        text: '{"a":0.1,"b":[1.5e3,-0,0.0],"c":"9007199254740993"}',
+      }}
+    />,
+  );
+  expect(
+    screen.getByText((_, element) => element?.tagName === "PRE").textContent,
+  ).toBe(
+    '{\n  "a": 0.1,\n  "b": [\n    1500,\n    0,\n    0\n  ],\n  "c": "9007199254740993"\n}',
+  );
+});

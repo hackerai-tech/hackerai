@@ -33,6 +33,8 @@ export const TodoToolHandler = memo(function TodoToolHandler({
 }: TodoToolHandlerProps) {
   const { toolCallId, state, input, output, errorText } = part;
   const todoInput = input as TodoWriteInput;
+  const todoCount = todoInput?.todos?.length || 0;
+  const todoCountLabel = `${todoCount} ${todoCount === 1 ? "item" : "items"}`;
   const isStoppedByUser = isUserStoppedToolError(errorText);
   const stoppedTodoAction = todoInput?.merge
     ? "Stopped updating to-do list"
@@ -60,7 +62,7 @@ export const TodoToolHandler = memo(function TodoToolHandler({
           action={
             todoInput?.merge ? "Updating to-do list" : "Creating to-do list"
           }
-          target={`${todoInput?.todos?.length || 0} items`}
+          target={todoCountLabel}
           isShimmer={true}
         />
       ) : null;
@@ -91,11 +93,7 @@ export const TodoToolHandler = memo(function TodoToolHandler({
           key={toolCallId}
           icon={<ListTodo />}
           action={isStoppedByUser ? stoppedTodoAction : failedTodoAction}
-          target={
-            todoInput?.todos?.length
-              ? `${todoInput.todos.length} items`
-              : undefined
-          }
+          target={todoCount ? todoCountLabel : undefined}
         />
       );
 

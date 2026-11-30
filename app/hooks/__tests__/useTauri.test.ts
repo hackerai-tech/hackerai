@@ -9,8 +9,13 @@ import {
   pickLocalFiles,
   pickLocalFolder,
   readLocalFile,
+  saveBinaryFileToLocal,
   writeGeneratedTextAttachment,
 } from "../useTauri";
+import {
+  DESKTOP_BINARY_SAVE_LIMIT,
+  FileTooLargeError,
+} from "@/lib/utils/file-save-limits";
 
 jest.mock("@tauri-apps/api/core", () => ({
   invoke: jest.fn(),
@@ -249,5 +254,36 @@ describe("local attachment feedback after the caller's scope ends", () => {
     expect(mockToastError).toHaveBeenCalledWith(
       "Failed to save pasted text locally",
     );
+  });
+});
+
+describe("saveBinaryFileToLocal", () => {
+  // Desktop rejects base64 longer than 24 MiB; any longer payload fails only
+  // after the whole file was encoded and sent.
+  const NATIVE_BASE64_LIMIT = 24 * 1024 * 1024;
+
+  beforeEach(() => mockInvoke.mockReset());
+
+  it("sends exactly the largest payload the native command accepts", async () => {
+    mockInvoke.mockResolvedValue("/chosen/dump.bin");
+    await expect(
+      saveBinaryFileToLocal(
+        "dump.bin",
+        new Uint8Array(DESKTOP_BINARY_SAVE_LIMIT),
+      ),
+    ).resolves.toBe("/chosen/dump.bin");
+    const [command, args] = mockInvoke.mock.calls[0];
+    expect(command).toBe("save_binary_file_with_dialog");
+    expect(args.contentBase64.length).toBeLessThanOrEqual(NATIVE_BASE64_LIMIT);
+  });
+
+  it("rejects one byte over without opening the native dialog", async () => {
+    await expect(
+      saveBinaryFileToLocal(
+        "dump.bin",
+        new Uint8Array(DESKTOP_BINARY_SAVE_LIMIT + 1),
+      ),
+    ).rejects.toBeInstanceOf(FileTooLargeError);
+    expect(mockInvoke).not.toHaveBeenCalled();
   });
 });

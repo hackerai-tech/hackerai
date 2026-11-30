@@ -5,9 +5,16 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { LiveWorkspaceFilesPanel as WorkspaceFilesPanel } from "../WorkspaceFilesPanel";
+import {
+  LiveWorkspaceFilesPanel as WorkspaceFilesPanel,
+  WorkspaceFilesPanel as FilesPanel,
+} from "../WorkspaceFilesPanel";
 import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import { downloadFile } from "@/lib/utils/file-download";
+import {
+  DESKTOP_BINARY_SAVE_LIMIT,
+  DESKTOP_SAVE_LIMIT_MESSAGE,
+} from "@/lib/utils/file-save-limits";
 let mockNative = false;
 const tracked = (event: string) =>
   (captureQueuedAuthenticatedEvent as jest.Mock).mock.calls
@@ -32,6 +39,10 @@ jest.mock("@/lib/analytics/client", () => ({
 }));
 jest.mock("../AllFilesDialog", () => ({
   AllFilesDialog: () => <div>Saved artifacts dialog</div>,
+}));
+jest.mock("../ChatFilesPanel", () => ({ ChatFilesPanel: () => null }));
+jest.mock("../../contexts/GlobalState", () => ({
+  useGlobalState: () => ({ sandboxPreference: "desktop-environment:qa" }),
 }));
 jest.mock("@/lib/utils/file-download", () => ({ downloadFile: jest.fn() }));
 jest.mock("../../hooks/useTauri", () => ({
@@ -102,6 +113,53 @@ it("navigates, searches and refreshes the pinned live workspace, then previews e
   expect(tracked("workspace_file_preview")).toEqual([
     liveEvent({ outcome: "success", surface: "web" }),
   ]);
+});
+
+it("reconnects after reopening Files when Desktop replaces a fenced connection", async () => {
+  fetchMock
+    .mockResolvedValueOnce(response({ ...listing([file]), sandboxId: "old" }))
+    .mockResolvedValueOnce(
+      response({ error: "desktop_stop_unconfirmed" }, false),
+    )
+    .mockResolvedValueOnce(
+      response({
+        ...listing([{ ...file, name: "reconnected.txt" }]),
+        sandboxId: "new",
+      }),
+    );
+  const { rerender } = render(<FilesPanel chatId="chat" messages={[]} />);
+  fireEvent.click(screen.getByRole("button", { name: "Workspace" }));
+  await screen.findByRole("button", { name: "Preview report.txt" });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Refresh workspace files" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Quit and reopen HackerAI Desktop, then close and reopen Workspace Files.",
+  );
+
+  rerender(<FilesPanel chatId="chat" messages={[]} openRequest={1} />);
+  fireEvent.click(screen.getByRole("button", { name: "Workspace" }));
+  expect(
+    await screen.findByRole("button", { name: "Preview reconnected.txt" }),
+  ).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(
+    fetchMock.mock.calls.map(
+      ([, request]) => JSON.parse(request.body).sandboxId,
+    ),
+  ).toEqual([undefined, "old", undefined]);
+});
+
+it("explains a generic local reader failure", async () => {
+  fetchMock.mockResolvedValue(
+    response({ error: "local_reader_unavailable" }, false),
+  );
+  await act(async () => {
+    render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+  });
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Local browsing requires Python 3 on this connected Mac or Linux environment.",
+  );
 });
 
 it("offers explicit resume for a paused workspace and keeps saved artifacts accessible", async () => {
@@ -304,7 +362,12 @@ it.each([
   [
     "a rejected read",
     response({ error: "file_changed" }, false),
-    { outcome: "failed" },
+    { outcome: "failed", reason: "transfer_failed" },
+  ],
+  [
+    "a read the server rejects as too large",
+    response({ error: "file_too_large" }, false),
+    { outcome: "failed", reason: "too_large" },
   ],
   [
     "a status without bytes",
@@ -391,4 +454,247 @@ it.each([
     expect(document.querySelector('[aria-busy="true"]')).toBeNull(),
   );
   expect(tracked("workspace_file_preview")).toEqual(expected);
+});
+
+describe("Desktop binary Save limit", () => {
+  const actions = () =>
+    fetchMock.mock.calls.map(([, options]) => JSON.parse(options.body).action);
+
+  it.each([
+    ["Desktop at the exact limit", true, DESKTOP_BINARY_SAVE_LIMIT, true],
+    ["Desktop one byte over", true, DESKTOP_BINARY_SAVE_LIMIT + 1, false],
+    ["the browser over the Desktop limit", false, 30 * 1024 * 1024, true],
+  ])(
+    "decides from the listed size on %s before any transfer",
+    async (_case, native, size, transfers) => {
+      mockNative = native;
+      fetchMock.mockImplementation(async (_url, options) =>
+        JSON.parse(options.body).action === "download"
+          ? response({ error: "file_changed" }, false)
+          : response(listing([{ ...file, name: "dump.bin", size }])),
+      );
+      render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Download dump.bin" }),
+      );
+      await waitFor(() =>
+        expect(tracked("workspace_file_download")).toHaveLength(1),
+      );
+      expect(actions().includes("download")).toBe(transfers);
+      if (!transfers) {
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          DESKTOP_SAVE_LIMIT_MESSAGE,
+        );
+        expect(tracked("workspace_file_download")).toEqual([
+          liveEvent({
+            outcome: "failed",
+            reason: "too_large",
+            source: "workspace",
+            surface: "desktop",
+          }),
+        ]);
+      }
+      expect(downloadFile).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [
+      "the response reports a larger size",
+      () =>
+        response({
+          data: btoa("chunk"),
+          size: DESKTOP_BINARY_SAVE_LIMIT + 1,
+          revision: "r1",
+          nextByteOffset: 5,
+        }),
+    ],
+    [
+      "the server rejects the file as too large",
+      () => response({ error: "file_too_large" }, false),
+    ],
+  ])(
+    "uses the Desktop save limit after %s",
+    async (_case, downloadResponse) => {
+      mockNative = true;
+      fetchMock.mockImplementation(async (_url, options) =>
+        JSON.parse(options.body).action === "download"
+          ? downloadResponse()
+          : response(listing([{ ...file, name: "grew.log" }])),
+      );
+      render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Download grew.log" }),
+      );
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        DESKTOP_SAVE_LIMIT_MESSAGE,
+      );
+      expect(actions().filter((action) => action === "download")).toHaveLength(
+        1,
+      );
+      expect(downloadFile).not.toHaveBeenCalled();
+      expect(tracked("workspace_file_download")).toEqual([
+        liveEvent({
+          outcome: "failed",
+          reason: "too_large",
+          source: "workspace",
+          surface: "desktop",
+        }),
+      ]);
+    },
+  );
+
+  it("classifies a native write failure apart from cancellation", async () => {
+    mockNative = true;
+    (downloadFile as jest.Mock).mockResolvedValue({ outcome: "failed" });
+    fetchMock.mockImplementation(async (_url, options) =>
+      JSON.parse(options.body).action === "download"
+        ? response({ data: btoa("hello"), size: 5, revision: "r1" })
+        : response(listing([file])),
+    );
+    render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Download report.txt" }),
+    );
+    await waitFor(() =>
+      expect(tracked("workspace_file_download")).toEqual([
+        liveEvent({
+          outcome: "failed",
+          reason: "write_failed",
+          source: "workspace",
+          surface: "desktop",
+        }),
+      ]),
+    );
+  });
+});
+
+describe("a relay that rejected the request before dispatch", () => {
+  const relayDown = () =>
+    response({ error: "environment_disconnected", sandboxId: "conn-a" }, false);
+  const bodies = () =>
+    fetchMock.mock.calls.map(([, options]) => JSON.parse(options.body));
+  const disconnected = () =>
+    screen.queryByText(/This computer is disconnected/);
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+  const advance = (ms: number) =>
+    act(async () => {
+      await jest.advanceTimersByTimeAsync(ms);
+    });
+
+  it("shows the disconnected state, then recovers the listing on the same connection", async () => {
+    fetchMock
+      .mockResolvedValueOnce(relayDown())
+      .mockResolvedValueOnce(relayDown())
+      .mockResolvedValue(response({ ...listing([file]), sandboxId: "conn-a" }));
+    await act(async () => {
+      render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+    });
+    expect(disconnected()).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await advance(2_000);
+    expect(disconnected()).toBeVisible();
+    await advance(4_000);
+    expect(
+      await screen.findByRole("button", { name: "Preview report.txt" }),
+    ).toBeVisible();
+    expect(disconnected()).not.toBeInTheDocument();
+    // The first request had no connection; every recheck pins the one the
+    // server resolved for this owner.
+    expect(bodies().map((body) => body.sandboxId)).toEqual([
+      undefined,
+      "conn-a",
+      "conn-a",
+    ]);
+    expect(bodies().every((body) => body.action === "list")).toBe(true);
+    await advance(120_000);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops at a changed connection instead of opening or retrying it", async () => {
+    fetchMock
+      .mockResolvedValueOnce(relayDown())
+      .mockResolvedValue(response({ error: "workspace_changed" }, false));
+    await act(async () => {
+      render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+    });
+    await advance(2_000);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "The workspace changed",
+    );
+    await advance(120_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies()[1]).toMatchObject({ action: "list", sandboxId: "conn-a" });
+  });
+
+  it("does not start an unpinned recheck when the rejection has no connection", async () => {
+    fetchMock.mockResolvedValue(
+      response({ error: "environment_disconnected" }, false),
+    );
+    await act(async () => {
+      render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+    });
+    expect(disconnected()).toBeVisible();
+    await advance(120_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not recheck after another failure or after unmount", async () => {
+    fetchMock.mockResolvedValueOnce(
+      response({ error: "workspace_unavailable" }, false),
+    );
+    const first = render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+    await advance(0);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Workspace unavailable",
+    );
+    await advance(120_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(relayDown());
+    const second = render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+    await advance(0);
+    expect(disconnected()).toBeVisible();
+    second.unmount();
+    await advance(120_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not replay a download that the relay rejected", async () => {
+    mockNative = true;
+    fetchMock.mockImplementation(async (_url, options) => {
+      const body = JSON.parse(options.body);
+      if (body.action === "download") return relayDown();
+      return response(listing([file]));
+    });
+    await act(async () => {
+      render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+    });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Download report.txt" }),
+    );
+    await advance(0);
+    expect(disconnected()).toBeVisible();
+    await advance(2_000);
+    expect(
+      await screen.findByRole("button", { name: "Download report.txt" }),
+    ).toBeVisible();
+    expect(bodies().map((body) => body.action)).toEqual([
+      "list",
+      "download",
+      "list",
+    ]);
+    expect(downloadFile).not.toHaveBeenCalled();
+    expect(tracked("workspace_file_download")).toEqual([
+      liveEvent({
+        outcome: "failed",
+        reason: "unavailable",
+        source: "workspace",
+        surface: "desktop",
+      }),
+    ]);
+  });
 });

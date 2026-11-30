@@ -1,4 +1,4 @@
-import type { ModelMessage } from "ai";
+import type { ModelMessage, UIMessage } from "ai";
 import {
   createFileViewPreviewUrlResolver,
   type FileViewPreviewUrlRenewalSummary,
@@ -310,5 +310,240 @@ describe("file-view preview URL renewal", () => {
         lookups: 1,
       },
     ]);
+  });
+});
+
+describe("owner-checked user image URL renewal", () => {
+  const UPLOAD = "/user-1/upload-abc.png";
+  const original = signed(T0, { path: UPLOAD });
+  const afterExpiry = T0 + (LIFETIME_S + 1) * 1000;
+  const renewed = signed(afterExpiry, { path: UPLOAD, sig: "b" });
+
+  const userImages = (...urls: Array<string | URL>): ModelMessage => ({
+    role: "user",
+    content: [
+      { type: "text", text: "what is this?" },
+      ...urls.map((url) =>
+        url instanceof URL
+          ? { type: "image" as const, image: url }
+          : { type: "file" as const, mediaType: "image/png", data: url },
+      ),
+    ],
+  });
+  const uiImage = (url: string, fileId = "file-up"): UIMessage => ({
+    id: "u1",
+    role: "user",
+    parts: [
+      { type: "text", text: "what is this?" },
+      { type: "file", mediaType: "image/png", url, fileId } as never,
+    ],
+  });
+  const userUrls = (messages: Array<ModelMessage | UIMessage>) =>
+    messages.flatMap((message) => {
+      const parts =
+        "parts" in message
+          ? message.parts
+          : Array.isArray(message.content)
+            ? message.content
+            : [];
+      return (parts as Array<Record<string, unknown>>).flatMap((part) => {
+        const value =
+          part.type === "image" ? part.image : (part.data ?? part.url);
+        return part.type === "image" || part.type === "file"
+          ? [value instanceof URL ? `URL:${value.href}` : String(value)]
+          : [];
+      });
+    });
+
+  function userSetup(sign: jest.Mock) {
+    let now = T0;
+    const fileViewSummaries: FileViewPreviewUrlRenewalSummary[] = [];
+    const summaries: FileViewPreviewUrlRenewalSummary[] = [];
+    const resolver = createFileViewPreviewUrlResolver({
+      sign,
+      now: () => now,
+      onRenewal: (summary) => fileViewSummaries.push(summary),
+      onUserImageRenewal: (summary) => summaries.push(summary),
+    });
+    return {
+      resolver,
+      summaries,
+      fileViewSummaries,
+      advanceTo: (ms: number) => {
+        now = ms;
+      },
+    };
+  }
+
+  it("renews an expired user image once for provider and auxiliary-vision projections without mutating inputs", async () => {
+    const lookup = deferred<string>();
+    const sign = jest.fn(() => lookup.promise);
+    const { resolver, summaries, fileViewSummaries, advanceTo } =
+      userSetup(sign);
+    resolver.rememberUserImage("file-up", original);
+    advanceTo(afterExpiry);
+
+    const assistant: ModelMessage = { role: "assistant", content: "Looking." };
+    const held = [userImages(original, new URL(original)), assistant];
+    const ui = [uiImage(original)];
+    const snapshot = JSON.parse(JSON.stringify({ held, ui }));
+
+    const pending = Promise.all([
+      resolver.renewProviderMessages(held),
+      resolver.renewUserImageUiMessages(ui),
+    ]);
+    lookup.resolve(renewed);
+    const [provider, auxiliary] = await pending;
+
+    // Each representation keeps its type: string data stays a string.
+    expect(userUrls(provider)).toEqual([renewed, `URL:${renewed}`]);
+    expect(userUrls(auxiliary)).toEqual([renewed]);
+    expect(provider[1]).toBe(assistant);
+    expect(JSON.parse(JSON.stringify({ held, ui }))).toEqual(snapshot);
+    expect(held[0]).not.toBe(provider[0]);
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(sign).toHaveBeenCalledWith("file-up");
+    expect(summaries).toEqual([
+      {
+        surface: "provider_request",
+        expired: 1,
+        renewed: 1,
+        reused: 0,
+        failed: 0,
+        lookups: 1,
+      },
+    ]);
+    expect(fileViewSummaries).toEqual([]);
+
+    // Later prepares and continuations still carry the old alias: reuse the
+    // fresh generation without another lookup or event.
+    expect(
+      userUrls(await resolver.renewProviderMessages([userImages(original)])),
+    ).toEqual([renewed]);
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(summaries).toHaveLength(1);
+
+    // When the fresh generation expires too, one new lookup replaces it.
+    const later = afterExpiry + (LIFETIME_S + 1) * 1000;
+    const third = signed(later, { path: UPLOAD, sig: "c" });
+    sign.mockResolvedValueOnce(third);
+    advanceTo(later);
+    expect(
+      userUrls(await resolver.renewUserImageUiMessages([uiImage(renewed)])),
+    ).toEqual([third]);
+    expect(
+      userUrls(await resolver.renewProviderMessages([userImages(original)])),
+    ).toEqual([third]);
+    expect(sign).toHaveBeenCalledTimes(2);
+    expect(summaries.at(-1)?.surface).toBe("auxiliary_vision");
+  });
+
+  it("keeps file-tool lookups independent of registered user image URLs", async () => {
+    const sign = jest.fn(async () => renewed);
+    const { resolver } = userSetup(sign);
+    resolver.rememberUserImage("file-up", original);
+
+    await expect(resolver.resolve("file-up")).resolves.toBe(renewed);
+    expect(sign).toHaveBeenCalledWith("file-up");
+    expect(sign).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not look up fresh, unregistered, inline, tool or non-user images", async () => {
+    const sign = jest.fn(async () => renewed);
+    const { resolver, summaries, advanceTo } = userSetup(sign);
+    resolver.rememberUserImage("file-up", original);
+
+    const fresh = [userImages(original)];
+    expect(await resolver.renewProviderMessages(fresh)).toBe(fresh);
+    const freshUi = [uiImage(original)];
+    expect(await resolver.renewUserImageUiMessages(freshUi)).toBe(freshUi);
+
+    advanceTo(afterExpiry);
+    // Same object, older signature: a pair reconstructed from history.
+    const imported = signed(T0 - 60_000, { path: UPLOAD, sig: "old" });
+    const untouched: ModelMessage[] = [
+      userImages(imported, "data:image/png;base64,iVBORw0KGgo="),
+      // A user-image alias inside a file tool result is not a user image.
+      toolImage(original),
+      { role: "assistant", content: [{ type: "image", image: original }] },
+    ];
+    expect(await resolver.renewProviderMessages(untouched)).toBe(untouched);
+    // An inbound UI part pairing a known fileId with a URL this run never
+    // obtained is not authority to re-sign.
+    const importedUi = [uiImage(imported, "file-up")];
+    expect(await resolver.renewUserImageUiMessages(importedUi)).toBe(
+      importedUi,
+    );
+    expect(sign).not.toHaveBeenCalled();
+    expect(summaries).toEqual([]);
+  });
+
+  it.each([
+    ["HTTP", signed(T0, { origin: "http://cdn.test", path: UPLOAD })],
+    ["internal-address", signed(T0, { origin: "https://169.254.169.254" })],
+    ["unparseable", "not a url"],
+  ])("never registers an %s user image URL", async (_label, url) => {
+    const sign = jest.fn(async () => renewed);
+    const { resolver, advanceTo } = userSetup(sign);
+    resolver.rememberUserImage("file-up", url);
+    advanceTo(afterExpiry);
+    const held = [userImages(url)];
+
+    expect(await resolver.renewProviderMessages(held)).toBe(held);
+    expect(sign).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a different object path", signed(afterExpiry, { path: "/user-2/x.png" })],
+    [
+      "a different origin",
+      signed(afterExpiry, { origin: "https://attacker.example", path: UPLOAD }),
+    ],
+    ["an already-expired URL", signed(T0, { path: UPLOAD, sig: "z" })],
+    ["a malformed URL", "https://"],
+  ])("keeps the original user image after %s", async (_label, replacement) => {
+    const sign = jest.fn(async () => replacement);
+    const { resolver, summaries, advanceTo } = userSetup(sign);
+    resolver.rememberUserImage("file-up", original);
+    advanceTo(afterExpiry);
+    const held = [userImages(original)];
+    const ui = [uiImage(original)];
+
+    expect(await resolver.renewProviderMessages(held)).toBe(held);
+    expect(await resolver.renewUserImageUiMessages(ui)).toBe(ui);
+    // A rejected replacement is memoized for this expired generation.
+    advanceTo(afterExpiry + 120_000);
+    expect(await resolver.renewProviderMessages(held)).toBe(held);
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(summaries).toEqual([
+      {
+        surface: "provider_request",
+        expired: 1,
+        renewed: 0,
+        reused: 0,
+        failed: 1,
+        lookups: 1,
+      },
+    ]);
+  });
+
+  it("returns the existing request when the signer is unavailable and bounds retries per generation", async () => {
+    const sign = jest.fn().mockRejectedValue(new Error("convex unavailable"));
+    const { resolver, advanceTo } = userSetup(sign);
+    resolver.rememberUserImage("file-up", original);
+    advanceTo(afterExpiry);
+    const held = [userImages(original)];
+    const ui = [uiImage(original)];
+
+    await expect(resolver.renewProviderMessages(held)).resolves.toBe(held);
+    await expect(resolver.renewUserImageUiMessages(ui)).resolves.toBe(ui);
+    expect(sign).toHaveBeenCalledTimes(1);
+
+    advanceTo(afterExpiry + 30_000);
+    await expect(resolver.renewProviderMessages(held)).resolves.toBe(held);
+    advanceTo(afterExpiry + 120_000);
+    await expect(resolver.renewProviderMessages(held)).resolves.toBe(held);
+    await expect(resolver.renewUserImageUiMessages(ui)).resolves.toBe(ui);
+    expect(sign).toHaveBeenCalledTimes(2);
   });
 });

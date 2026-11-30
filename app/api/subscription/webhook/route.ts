@@ -65,6 +65,7 @@ import {
   PAUSE_RESUME_CHECKOUT_TYPE,
   subscriptionPauseFromMetadata,
 } from "@/lib/billing/retention-offers";
+import { proPlusEntryPropertiesFromMetadata } from "@/lib/experiments/pro-plus-entry";
 import {
   proMonthlyPricingAssignmentFromMetadata,
   proMonthlyPricingExperimentProperties,
@@ -1007,6 +1008,7 @@ function emitInvoicePaidRevenueAnalytics({
         stripe_price_id: invoicePrice.id,
         charged_amount_dollars: amountPaidDollars,
         ...proMonthlyPricingExperimentProperties(pricingExperiment),
+        ...proPlusEntryPropertiesFromMetadata(subscription.metadata),
         $insert_id: `${PAID_FUNNEL_EVENTS.invoicePaid}:${stripeEventId}:${uid}`,
         $set: {
           subscription_tier: tier,
@@ -1745,6 +1747,7 @@ async function handleInvoicePaid(
         stripe_price_id: invoicePrice.id,
         charged_amount_dollars: invoiceAmountPaidDollars,
         ...proMonthlyPricingExperimentProperties(pricingExperiment),
+        ...proPlusEntryPropertiesFromMetadata(subscription.metadata),
         $set: {
           subscription_tier: tier,
           last_subscription_started_at: new Date().toISOString(),
@@ -2277,6 +2280,7 @@ async function handleSubscriptionRefund(
         stripe_refund_id: refund.id,
         stripe_price_id: price?.id,
         ...proMonthlyPricingExperimentProperties(pricingExperiment),
+        ...proPlusEntryPropertiesFromMetadata(resolved.subscription.metadata),
         $insert_id: `${PAID_FUNNEL_EVENTS.subscriptionRefunded}:${refund.id}:${userId}`,
       }),
     );
@@ -2413,6 +2417,8 @@ async function handleCheckoutSessionCompleted(
         charged_amount_dollars: centsToDollars(session.amount_total),
         payment_status: session.payment_status,
         ...proMonthlyPricingExperimentProperties(pricingExperiment),
+        ...(proPlusEntryPropertiesFromMetadata(existingMetadata) ??
+          proPlusEntryPropertiesFromMetadata(session.metadata)),
         $insert_id: `${PAID_FUNNEL_EVENTS.checkoutSucceeded}:${session.id}`,
         $set: {
           last_checkout_succeeded_at: new Date().toISOString(),
@@ -2833,6 +2839,7 @@ async function recordCancellationCompleted(args: {
         stripe_subscription_id: args.subscription.id,
         stripe_price_id: args.price?.id,
         ...proMonthlyPricingExperimentProperties(pricingExperiment),
+        ...proPlusEntryPropertiesFromMetadata(args.subscription.metadata),
         $insert_id: cancellationCompletionInsertId(
           args.subscription.id,
           cancellationReasonId,

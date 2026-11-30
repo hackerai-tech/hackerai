@@ -3,6 +3,7 @@
 import { v4 as uuidv4 } from "uuid";
 import { captureQueuedAuthenticatedEvent } from "./client";
 import { isTauriEnvironment } from "@/app/hooks/useTauri";
+import type { DownloadFileResult } from "@/lib/utils/file-download";
 
 /**
  * Files panel adoption and outcome telemetry. Properties are closed enums and
@@ -11,6 +12,18 @@ import { isTauriEnvironment } from "@/app/hooks/useTauri";
 type EntryPoint = "computer_files" | "other";
 type PreviewKind = "saved_attachment" | "captured_result" | "live_workspace";
 type DownloadKind = PreviewKind | "workspace_snapshot";
+/**
+ * Why a download failed. `too_large`: the file exceeds this client's save
+ * limit before it was written. `transfer_failed`: reading the
+ * bytes failed. `write_failed`: the save dialog or write failed after the bytes
+ * loaded. Cancellation is an outcome, never a failure reason.
+ */
+export type WorkspaceDownloadFailureReason =
+  | "unsupported_native"
+  | "unavailable"
+  | "too_large"
+  | "transfer_failed"
+  | "write_failed";
 
 type WorkspaceFilesEvents = {
   /** The chat header rendered an enabled Files shortcut (once per chat per mounted header). */
@@ -38,10 +51,21 @@ type WorkspaceFilesEvents = {
     source: "chat" | "workspace";
     file_kind: DownloadKind;
     entry_point: EntryPoint;
-    reason?: "unsupported_native" | "unavailable";
+    reason?: WorkspaceDownloadFailureReason;
     duration_ms?: number;
   };
 };
+
+/** downloadFile resolves `failed` only after its content loaded: a dialog or
+ * write failure. Loader errors reject the call, and Files callers check the
+ * save limit before handing bytes over. */
+export function saveFailureReason(
+  result: DownloadFileResult,
+): WorkspaceDownloadFailureReason | undefined {
+  return result.outcome === "failed"
+    ? (result.reason ?? "write_failed")
+    : undefined;
+}
 
 const MAX_DURATION_MS = 600_000;
 

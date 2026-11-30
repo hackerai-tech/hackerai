@@ -2,6 +2,8 @@
 jest.mock("../../convex/lib/serviceFunctions", () => ({
   mutation: (config: unknown) => config,
   query: (config: unknown) => config,
+  action: (config: unknown) => config,
+  internalQuery: (config: unknown) => config,
   internalMutation: (config: unknown) => config,
 }));
 import { getFunctionName } from "convex/server";

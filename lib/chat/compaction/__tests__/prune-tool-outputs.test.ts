@@ -97,6 +97,29 @@ describe("pruneToolOutputs", () => {
     },
   );
 
+  it("shortens long terminal commands without splitting an emoji", () => {
+    const command = `${"a".repeat(76)}🚀${"b".repeat(20)}`;
+    const messages = [
+      makeAssistantMessage([
+        makeToolPart(
+          "run_terminal_cmd",
+          { exitCode: 0, stdout: "x".repeat(5000) },
+          { command },
+        ),
+      ]),
+      makeAssistantMessage(
+        [makeToolPart("file", { content: "recent" }, { path: "/tmp/recent" })],
+        "new",
+      ),
+    ];
+
+    const result = pruneToolOutputs(messages, 1, NO_MIN);
+    const placeholder = (result.messages[0].parts[0] as any).output as string;
+
+    expect(placeholder).toContain(`ran '${"a".repeat(76)}...'`);
+    expect(placeholder).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+  });
+
   it("returns messages unchanged when total tool output tokens are within budget", () => {
     const messages: UIMessage[] = [
       makeUserMessage("hello"),

@@ -3323,6 +3323,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
               isExistingChat={isExistingChat}
               isChatNotFound={isChatNotFound}
               branchedFromChatTitle={branchedFromChatTitle}
+              messages={messages}
+              hasOlderMessages={
+                paginatedMessages.status === "CanLoadMore" ||
+                paginatedMessages.status === "LoadingMore"
+              }
             />
 
             {usesCloudRecovery && (

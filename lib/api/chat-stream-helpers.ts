@@ -281,7 +281,9 @@ export function emitTokenBucketThresholdWarning(
   writer: UIMessageStreamWriter,
   ctx: TokenBucketEmitContext,
 ): void {
-  const remainingPercent = Math.max(0, Math.round(100 - ctx.usedPercent));
+  // 0 means exhausted to the client, so only a spent bucket may round to it.
+  const remainingPercent =
+    ctx.usedPercent >= 100 ? 0 : Math.max(1, Math.round(100 - ctx.usedPercent));
   const severity: "info" | "warning" =
     ctx.usedPercent >= 90 ? "warning" : "info";
   writeRateLimitWarning(writer, {

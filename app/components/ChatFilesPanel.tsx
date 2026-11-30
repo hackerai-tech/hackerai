@@ -19,22 +19,34 @@ import {
   workspaceImageTypes,
   workspaceTextExtensions,
 } from "@/lib/workspace-preview/format";
-import {
-  WORKSPACE_PREVIEW_LIMIT,
-  WORKSPACE_DOWNLOAD_LIMIT,
-} from "@/lib/sandbox/workspace-files";
+import { WORKSPACE_PREVIEW_LIMIT } from "@/lib/sandbox/workspace-files";
 import {
   downloadFile,
   type DownloadFileResult,
 } from "@/lib/utils/file-download";
 import {
+  binarySaveLimit,
+  DESKTOP_SAVE_LIMIT_MESSAGE,
+  FileTooLargeError,
+} from "@/lib/utils/file-save-limits";
+import { isTauriEnvironment } from "@/app/hooks/useTauri";
+import {
   elapsedMs,
+  saveFailureReason,
   telemetryNow,
   trackWorkspaceFiles,
+  type WorkspaceDownloadFailureReason,
 } from "@/lib/analytics/workspace-files";
 const DiffView = dynamic(() => import("./DiffView").then((m) => m.DiffView), {
   ssr: false,
 });
+
+/** The stored file or its signed URL no longer exists. */
+class SavedFileUnavailableError extends Error {
+  constructor(message = "Saved file is unavailable.") {
+    super(message);
+  }
+}
 
 // Cancelling the body aborts a rejected transfer. Cleanup failures must not
 // replace the error the user sees.
@@ -47,14 +59,16 @@ function discard(stream: { cancel(): Promise<void> } | null | undefined) {
 async function readBounded(
   response: Response,
   limit: number,
+  tooLargeMessage?: string,
 ): Promise<Uint8Array<ArrayBuffer>> {
   if (!response.ok || !response.body) {
     discard(response.body);
     throw new Error("Saved file is unavailable.");
   }
+  // A declared length can reject early; only counted bytes can accept.
   if (Number(response.headers.get("content-length")) > limit) {
     discard(response.body);
-    throw new Error("File exceeds the size limit for this action.");
+    throw new FileTooLargeError(tooLargeMessage);
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -64,8 +78,7 @@ async function readBounded(
       const { value, done } = await reader.read();
       if (done) break;
       size += value.length;
-      if (size > limit)
-        throw new Error("File exceeds the size limit for this action.");
+      if (size > limit) throw new FileTooLargeError(tooLargeMessage);
       chunks.push(value);
     }
   } finally {
@@ -213,6 +226,7 @@ export function CapturedFilePreview({
     setError("");
     const started = telemetryNow();
     let result: DownloadFileResult;
+    let reason: WorkspaceDownloadFailureReason | undefined;
     let failure: string | undefined;
     try {
       if (file.text !== undefined)
@@ -222,20 +236,36 @@ export function CapturedFilePreview({
         });
       else if (file.saved?.fileId) {
         const fileId = file.saved.fileId;
+        const native = isTauriEnvironment();
+        const limit = binarySaveLimit(native);
+        const tooLarge = native ? DESKTOP_SAVE_LIMIT_MESSAGE : undefined;
+        // Stored metadata rejects before any transfer; the bounded read still
+        // enforces the limit when metadata is absent or stale.
+        const declared = file.saved.sizeBytes ?? file.saved.size;
+        if (native && typeof declared === "number" && declared > limit)
+          throw new FileTooLargeError(tooLarge);
         result = await downloadFile({
           filename,
           // Loaded after the browser picker opens, which needs the click's activation.
           // Signed URLs expire; resolve a fresh one from the stored file on every attempt.
           content: async () => {
             const url = await getUrl({ fileId });
-            if (!url) throw new Error("Saved file is unavailable.");
-            return readBounded(await fetch(url), WORKSPACE_DOWNLOAD_LIMIT);
+            if (!url) throw new SavedFileUnavailableError();
+            return readBounded(await fetch(url), limit, tooLarge);
           },
           mimeType: file.saved.mediaType || "application/octet-stream",
         });
-      } else throw new Error("This file has no saved download.");
+      } else
+        throw new SavedFileUnavailableError("This file has no saved download.");
+      reason = saveFailureReason(result);
     } catch (cause) {
       result = { outcome: "failed" };
+      reason =
+        cause instanceof FileTooLargeError
+          ? "too_large"
+          : cause instanceof SavedFileUnavailableError
+            ? "unavailable"
+            : "transfer_failed";
       // Network failures surface as TypeError("Failed to fetch"); give a next step instead.
       failure =
         cause instanceof Error && !(cause instanceof TypeError) && cause.message
@@ -250,7 +280,7 @@ export function CapturedFilePreview({
       // Activity and standalone viewers share this preview; keep their
       // downloads, but separate them from the Computer Files tabs.
       entry_point: visible === undefined ? "other" : "computer_files",
-      reason: result.reason,
+      reason,
       duration_ms: elapsedMs(started),
     });
     // Cancel is a no-op. Failures keep an inline reason beside the retry action.

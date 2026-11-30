@@ -13,8 +13,7 @@ const UsageTab = () => {
       <div className="space-y-6">
         <div className="py-4">
           <p className="text-sm text-muted-foreground">
-            Upgrade to Pro, Ultra, or Team to access detailed usage tracking and
-            limits.
+            Choose a paid plan to see detailed usage and limits.
           </p>
         </div>
       </div>

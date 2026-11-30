@@ -128,6 +128,34 @@ describe("sendRateLimitWarnings", () => {
     );
   });
 
+  it.each([
+    { monthlyRemaining: 0.4, remainingPercent: 1 },
+    { monthlyRemaining: 0, remainingPercent: 0 },
+  ])(
+    "reports $remainingPercent% remaining when $monthlyRemaining of 100 points are left",
+    ({ monthlyRemaining, remainingPercent }) => {
+      const writer = makeWriter();
+
+      sendRateLimitWarnings(writer, {
+        subscription: "pro",
+        mode: "ask",
+        rateLimitInfo: {
+          ...emptyMonthlyBucket,
+          monthly: { remaining: monthlyRemaining, limit: 100, resetTime },
+        },
+      });
+
+      expect(writer.write).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            warningType: "token-bucket",
+            remainingPercent,
+          }),
+        }),
+      );
+    },
+  );
+
   it("does not show extra usage active when the extra-usage monthly cap is exhausted", () => {
     const writer = makeWriter();
 

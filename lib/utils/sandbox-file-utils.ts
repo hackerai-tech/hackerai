@@ -46,7 +46,11 @@ import {
   getLocalCopyFailureContext,
   type LocalCopyFailureContext,
 } from "@/lib/ai/tools/utils/local-copy-failure-context";
-import { hasUnknownExecutionOutcome } from "@/lib/ai/tools/utils/local-sandbox-errors";
+import {
+  hasUnknownExecutionOutcome,
+  isDesktopStopUnconfirmed,
+  markDesktopStopUnconfirmed,
+} from "@/lib/ai/tools/utils/local-sandbox-errors";
 
 import { createHash, randomUUID } from "node:crypto";
 import { UIMessage } from "ai";
@@ -86,6 +90,7 @@ export type SandboxUploadResult = {
 };
 
 export type SandboxUploadFailureReason =
+  | "desktop_stop_unconfirmed"
   | "local_command_no_response"
   | "local_command_unavailable"
   | "local_file_prepare_failed"
@@ -369,6 +374,8 @@ const classifySandboxUploadFailureReason = (
   error: unknown,
   sandboxReadinessReason: SandboxReadinessFailureReason,
 ): SandboxUploadFailureReason => {
+  // Relay receipt provenance only; matching error prose is never enough.
+  if (isDesktopStopUnconfirmed(error)) return "desktop_stop_unconfirmed";
   const finalReason =
     file.kind === "url" && error instanceof Error
       ? finalUrlTransferReasons.get(error)
@@ -1481,6 +1488,9 @@ const stageSandboxFile = async (
       );
       copyAttachmentCommandFailureContext(fallbackError, combinedError);
       copyAttachmentDownloadFailureContext(fallbackError, combinedError);
+      // Final attempt only: the first transfer's cause never carries over.
+      if (isDesktopStopUnconfirmed(fallbackError))
+        markDesktopStopUnconfirmed(combinedError);
       if (file.kind === "localPath") {
         // Final attempt only: a thrown retry has no returned-copy context.
         copyLocalCopyFailureContext(fallbackError, combinedError);
@@ -2006,8 +2016,17 @@ export const getSandboxUploadFailureMetadata = (
 export const getSandboxUploadUserMessage = (
   result: SandboxUploadResult,
 ): string => {
-  const reason = result.failureDetails?.[0]?.reason;
+  // The Desktop fence blocks every attachment on this connection, even when
+  // an earlier file in the batch failed for a different reason.
+  if (
+    result.failureDetails?.some(
+      ({ reason }) => reason === "desktop_stop_unconfirmed",
+    )
+  ) {
+    return "Desktop could not confirm an earlier command stopped. Quit and reopen HackerAI Desktop, then try the attachment again.";
+  }
 
+  const reason = result.failureDetails?.[0]?.reason;
   switch (reason) {
     case "local_command_no_response":
       return "The selected computer stopped responding while preparing the attachment. Reconnect it in Remote Control, then try again.";

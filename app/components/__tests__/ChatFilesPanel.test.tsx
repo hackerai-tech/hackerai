@@ -3,12 +3,17 @@ import { ChatFilesPanel, CapturedFilePreview } from "../ChatFilesPanel";
 import { collectChatFiles } from "@/lib/workspace-preview/chat-files";
 import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import { WORKSPACE_DOWNLOAD_LIMIT } from "@/lib/sandbox/workspace-files";
+import {
+  DESKTOP_BINARY_SAVE_LIMIT,
+  DESKTOP_SAVE_LIMIT_MESSAGE,
+} from "@/lib/utils/file-save-limits";
 const tracked = (event: string) =>
   (captureQueuedAuthenticatedEvent as jest.Mock).mock.calls
     .filter(([call]) => call.event === event)
     .map(([call]) => call.properties);
-const savedDownload = (outcome: string, surface: string) => ({
+const savedDownload = (outcome: string, surface: string, reason?: string) => ({
   outcome,
+  ...(reason && { reason }),
   source: "chat",
   file_kind: "saved_attachment",
   entry_point: "other",
@@ -229,7 +234,7 @@ it("resolves a fresh signed URL on each click instead of retrying an expired one
     ),
   );
   expect(tracked("workspace_file_download")).toEqual([
-    savedDownload("failed", "web"),
+    savedDownload("failed", "web", "transfer_failed"),
   ]);
   fireEvent.click(button);
   await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
@@ -243,7 +248,7 @@ it("resolves a fresh signed URL on each click instead of retrying an expired one
     expect(screen.queryByRole("status")).not.toBeInTheDocument(),
   );
   expect(tracked("workspace_file_download")).toEqual([
-    savedDownload("failed", "web"),
+    savedDownload("failed", "web", "transfer_failed"),
     savedDownload("success", "web"),
   ]);
 });
@@ -290,7 +295,7 @@ it.each([
     "failed",
     () => mockSaveBinary.mockRejectedValue("disk full"),
     "The file could not be saved. Try again.",
-    undefined,
+    "write_failed",
   ],
   [
     "failed",
@@ -326,15 +331,30 @@ it.each([
 
 it.each([
   [
-    "oversized",
+    "a Desktop-oversized",
+    true,
+    { ok: true, length: DESKTOP_BINARY_SAVE_LIMIT + 1 },
+    DESKTOP_SAVE_LIMIT_MESSAGE,
+    "too_large",
+  ],
+  [
+    "a browser-oversized",
+    false,
     { ok: true, length: WORKSPACE_DOWNLOAD_LIMIT + 1 },
     "File exceeds the size limit for this action.",
+    "too_large",
   ],
-  ["rejected", { ok: false, length: 10 }, "Saved file is unavailable."],
+  [
+    "a rejected",
+    true,
+    { ok: false, length: 10 },
+    "Saved file is unavailable.",
+    "transfer_failed",
+  ],
 ] as const)(
-  "cancels a %s saved-file body and keeps the user-facing reason",
-  async (_case, { ok, length }, message) => {
-    mockTauri = true;
+  "cancels %s saved-file body and keeps the user-facing reason",
+  async (_case, native, { ok, length }, message, reason) => {
+    mockTauri = native;
     // Cleanup failure must not replace the reason shown to the user.
     const cancel = jest.fn(async () => {
       throw new Error("cancel failed");
@@ -355,17 +375,42 @@ it.each([
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(getReader).not.toHaveBeenCalled();
     expect(mockSaveBinary).not.toHaveBeenCalled();
+    expect(tracked("workspace_file_download")).toEqual([
+      savedDownload("failed", native ? "desktop" : "web", reason),
+    ]);
   },
 );
 
-it("still reads a saved file whose declared size equals the limit", async () => {
+it("rejects a saved file whose stored size exceeds Desktop Save before any transfer", async () => {
+  mockTauri = true;
+  const [oversized] = JSON.parse(persistedReport);
+  oversized.fileDetails[0].sizeBytes = DESKTOP_BINARY_SAVE_LIMIT + 1;
+  render(<ChatFilesPanel messages={[oversized]} />);
+  fireEvent.click(screen.getByRole("button", { name: /report\.pdf/ }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Download saved file" }),
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("status")).toHaveTextContent(
+      DESKTOP_SAVE_LIMIT_MESSAGE,
+    ),
+  );
+  expect(getUrl).not.toHaveBeenCalled();
+  expect(global.fetch).not.toHaveBeenCalled();
+  expect(mockSaveBinary).not.toHaveBeenCalled();
+  expect(tracked("workspace_file_download")).toEqual([
+    savedDownload("failed", "desktop", "too_large"),
+  ]);
+});
+
+it("still reads a saved file whose declared size equals the Desktop limit", async () => {
   mockTauri = true;
   mockSaveBinary.mockResolvedValue("/Users/me/report.pdf");
   getUrl.mockResolvedValue("https://signed/report");
   global.fetch = signedOnlyFetch({
     "https://signed/report": {
       ...bytesResponse(pdfBytes),
-      headers: { get: () => String(WORKSPACE_DOWNLOAD_LIMIT) },
+      headers: { get: () => String(DESKTOP_BINARY_SAVE_LIMIT) },
     },
   }) as unknown as typeof fetch;
   fireEvent.click(await openPersistedReport());

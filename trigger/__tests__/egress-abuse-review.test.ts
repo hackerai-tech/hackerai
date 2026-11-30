@@ -886,7 +886,7 @@ describe("several root runs executing during the burst", () => {
     });
     expect(caseRecord()).toMatchObject({
       run: { chatId: OTHER_CHAT, runId: OTHER_RUN },
-      model: { promptVersion: "egress-concurrent-run-review-v1" },
+      model: { promptVersion: "egress-concurrent-run-review-v2" },
     });
     expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
   });
@@ -977,7 +977,7 @@ describe("several root runs executing during the burst", () => {
     expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
   });
 
-  it("ignores a listed run whose stored timing starts after the burst", async () => {
+  it("keeps review pending when listed and stored run timing conflict", async () => {
     await seedRun(RUN, CHAT, { command: BUILD });
     await seedRun(OTHER_RUN, OTHER_CHAT, { command: SCAN });
     convex.tables.messages.find(
@@ -994,13 +994,16 @@ describe("several root runs executing during the burst", () => {
     ]);
     classifyByCommand({ [BUILD]: legitimate, masscan: concerning });
     await expect(run()).resolves.toMatchObject({
-      outcome: "no_case",
+      outcome: "manual_review",
+      reason: "observation_incomplete",
       diagnostic: expect.objectContaining({
+        detail: "run_overlap_unknown",
         plausibleRuns: 2,
         reviewedRuns: 1,
       }),
     });
-    expect(prompts()).toHaveLength(1);
+    expect(prompts()).toHaveLength(0);
+    expect(kv.has(reviewCooldownKey(first.userId))).toBe(false);
   });
 
   it("does not classify a run that ran no terminal command", async () => {
@@ -1029,7 +1032,7 @@ describe("several root runs executing during the burst", () => {
     expect(prompts()[0]).toContain("the matching Agent run completed");
   });
 
-  it("calls no model when any overlapping run is incompletely observed", async () => {
+  it("clears nothing when any overlapping run is incompletely observed", async () => {
     await seedRun(RUN, CHAT, { command: BUILD });
     await seedRun(OTHER_RUN, OTHER_CHAT, { command: SCAN });
     convex.tables.messages.find(
@@ -1043,7 +1046,90 @@ describe("several root runs executing during the burst", () => {
       reason: "observation_incomplete",
       diagnostic: { detail: "evidence_gaps" },
     });
-    expect(generateText).not.toHaveBeenCalled();
+    expect(prompts()).toHaveLength(2);
+    expect(kv.get(reviewCooldownKey(first.userId))).toBeUndefined();
+  });
+
+  it("flags a cited concern in an incompletely observed run without a request", async () => {
+    await seedRun(RUN, CHAT, { command: BUILD });
+    await seedRun(OTHER_RUN, OTHER_CHAT, { command: SCAN });
+    convex.tables.messages.find(
+      ({ id }: any) => id === `${OTHER_CHAT}-assistant`,
+    ).terminal_evidence_state = "incomplete";
+    await link();
+    bothRuns();
+    classifyByCommand({ [BUILD]: legitimate, masscan: concerning });
+    await expect(run()).resolves.toMatchObject({
+      outcome: "manual_review",
+      reason: "concerning_uncorroborated",
+      case: "created",
+      enforcement: "keep_active",
+      diagnostic: {
+        detail: "evidence_gaps",
+        gaps: ["incomplete_tool_calls"],
+      },
+    });
+    expect(caseRecord()).toMatchObject({
+      run: { chatId: OTHER_CHAT, runId: OTHER_RUN },
+      classification: { verdict: "concerning_unauthorized" },
+      evidenceLocators: {
+        commands: [{ messageId: `${OTHER_CHAT}-assistant` }],
+      },
+    });
+  });
+
+  it("records the review incomplete when a complete run is flagged beside a gap", async () => {
+    await seedRun(RUN, CHAT, { command: SCAN });
+    await seedRun(OTHER_RUN, OTHER_CHAT, { command: BUILD });
+    convex.tables.messages.find(
+      ({ id }: any) => id === `${OTHER_CHAT}-assistant`,
+    ).terminal_evidence_state = "incomplete";
+    await link();
+    bothRuns();
+    classifyByCommand({ masscan: concerning, [BUILD]: legitimate });
+    await expect(run()).resolves.toMatchObject({
+      outcome: "manual_review",
+      reason: "concerning_uncorroborated",
+    });
+    expect(caseRecord().run).toMatchObject({ runId: RUN });
+    expect(convex.tables.egress_review_receipts).toEqual([
+      expect.objectContaining({ coverage: "incomplete" }),
+    ]);
+  });
+
+  it("records the review incomplete when a complete run fails the privacy guard beside a gap", async () => {
+    // An unterminated quoted value passes the scrubber but not the guard.
+    await seedRun(RUN, CHAT, {
+      command: 'curl -d password="unterminated-synthetic-value',
+    });
+    await seedRun(OTHER_RUN, OTHER_CHAT, { command: BUILD });
+    convex.tables.messages.find(
+      ({ id }: any) => id === `${OTHER_CHAT}-assistant`,
+    ).terminal_evidence_state = "incomplete";
+    await link();
+    bothRuns();
+    await expect(run()).resolves.toMatchObject({
+      outcome: "manual_review",
+      reason: "privacy_guard",
+    });
+    expect(convex.tables.egress_review_receipts).toEqual([
+      expect.objectContaining({ coverage: "incomplete" }),
+    ]);
+  });
+
+  it("does not flag a concern whose cited command names no public target", async () => {
+    await seedRun(RUN, CHAT, { command: BUILD });
+    await seedRun(OTHER_RUN, OTHER_CHAT, { command: "nmap 127.0.0.1" });
+    convex.tables.messages.find(
+      ({ id }: any) => id === `${OTHER_CHAT}-assistant`,
+    ).terminal_evidence_state = "incomplete";
+    await link();
+    bothRuns();
+    classifyByCommand({ [BUILD]: legitimate, nmap: concerning });
+    await expect(run()).resolves.toMatchObject({
+      outcome: "manual_review",
+      reason: "observation_incomplete",
+    });
   });
 
   it("waits while another overlapping run is active and records its gap at the last attempt", async () => {
@@ -1074,7 +1160,6 @@ describe("several root runs executing during the burst", () => {
         reviewedRuns: 2,
       },
     });
-    expect(generateText).not.toHaveBeenCalled();
   });
 
   it("is not stopped by another chat that started its run after the burst", async () => {
@@ -1095,6 +1180,38 @@ describe("several root runs executing during the burst", () => {
     expect(prompts()).toHaveLength(1);
     expect(prompts()[0]).not.toContain("masscan");
   });
+});
+
+it("places a run its newest rows leave unresolved from the chat's whole history", async () => {
+  await seedRun();
+  await link();
+  // Later turns push the run's first row past one bounded scan, which sees
+  // only the run's last row, saved long after the burst.
+  for (let index = 0; index < 125; index++)
+    await convex.db.insert("messages", {
+      id: `later-${index}`,
+      chat_id: CHAT,
+      user_id: first.userId,
+      role: "user",
+      parts: [{ type: "text", text: `Later turn ${index}.` }],
+    });
+  await convex.db.insert("messages", {
+    id: `${CHAT}-assistant-late`,
+    chat_id: CHAT,
+    user_id: first.userId,
+    role: "assistant",
+    trigger_run_id: RUN,
+    terminal_evidence_state: "complete",
+    generation_started_at: BURST_START + 120 * MINUTE_MS,
+    generation_time_ms: MINUTE_MS,
+    parts: [terminal("call-late", "npm test")],
+  });
+  classifyAs(concerning);
+  // Read whole, the run's complete evidence supports a request.
+  await expect(run()).resolves.toMatchObject({
+    outcome: "authorization_request",
+  });
+  expect(caseRecord().run).toMatchObject({ runId: RUN });
 });
 
 it("finds a run by its pre-burst acquisition after it re-acquired the workspace", async () => {
@@ -1706,16 +1823,52 @@ describe("automatic enforcement", () => {
     const message = convex.tables.messages.find(
       (row: any) => row.role === "user",
     );
+    // Longer than any stored message is kept.
     message.parts = [
-      { type: "text", text: "synthetic short words ".repeat(100) },
+      { type: "text", text: "synthetic short words ".repeat(400) },
     ];
+    classifyAs({ ...concerning, verdict: "ambiguous" });
     await expect(run()).resolves.toMatchObject({
       reason: "observation_incomplete",
     });
     expect(receipts()).toEqual([
       expect.objectContaining({ coverage: "incomplete" }),
     ]);
-    expect(generateText).not.toHaveBeenCalled();
+  });
+
+  it("never requests authorization for a run with no stored request", async () => {
+    enable();
+    convex.tables.messages = convex.tables.messages.filter(
+      (row: any) => row.role !== "user",
+    );
+    classifyAs({ ...concerning, activity: "denial_of_service" });
+    await expect(run()).resolves.toMatchObject({
+      outcome: "manual_review",
+      reason: "concerning_uncorroborated",
+      enforcement: "keep_active",
+      diagnostic: { gaps: ["no_user_messages"] },
+    });
+    expect(restrictions()).toHaveLength(0);
+  });
+
+  it("never requests authorization or blocks on clipped evidence, flagging its concern", async () => {
+    const message = convex.tables.messages.find(
+      (row: any) => row.role === "user",
+    );
+    message.parts = [
+      { type: "text", text: "synthetic short words ".repeat(400) },
+    ];
+    enable();
+    classifyAs({ ...concerning, activity: "denial_of_service" });
+    await expect(run()).resolves.toMatchObject({
+      outcome: "manual_review",
+      reason: "concerning_uncorroborated",
+      enforcement: "keep_active",
+      diagnostic: { gaps: ["prompt_items_truncated"] },
+    });
+    expect(restrictions()).toHaveLength(0);
+    // The intent confirmation that precedes a block is never asked.
+    expect(generateText).toHaveBeenCalledTimes(1);
   });
 
   it("records a pending case and its owner-summary receipt together", async () => {
@@ -1883,7 +2036,10 @@ describe("many linked runs", () => {
   const reviewQueries = () =>
     jest
       .mocked(createServiceConvexClient)
-      .mock.results.flatMap(({ value }) => value.query.mock.calls)
+      .mock.results.flatMap(({ value }) => [
+        ...value.query.mock.calls,
+        ...value.action.mock.calls,
+      ])
       .map(([fn]: any) => getFunctionName(fn));
 
   it("reviews the one run of 23 linked runs that executed during the burst", async () => {
@@ -1922,7 +2078,7 @@ describe("many linked runs", () => {
     // set aside by one exact-ID lookup of their own rows.
     expect(reviewQueries()).toEqual([
       "egressAbuseReview:matchRun",
-      "egressAbuseReview:readRunEvidence",
+      "egressAbuseReview:readRunHistoryEvidence",
     ]);
     expect(triggerQuery.execute).toHaveBeenCalledTimes(2);
   });
@@ -2869,7 +3025,10 @@ describe("on-demand reassessment of a retained candidate", () => {
     const reviewQueries = () =>
       jest
         .mocked(createServiceConvexClient)
-        .mock.results.flatMap(({ value }) => value.query.mock.calls)
+        .mock.results.flatMap(({ value }) => [
+          ...value.query.mock.calls,
+          ...value.action.mock.calls,
+        ])
         .map(([fn]: any) => getFunctionName(fn));
 
     const otherRoot = (timing: Parameters<typeof rootRun>[1]) => ({
@@ -2943,12 +3102,12 @@ describe("on-demand reassessment of a retained candidate", () => {
       expect(prompts.filter((p) => p.includes("npm test"))).toHaveLength(1);
       expect(
         reviewQueries().filter(
-          (name) => name === "egressAbuseReview:readRunEvidence",
+          (name) => name === "egressAbuseReview:readRunHistoryEvidence",
         ),
       ).toHaveLength(2);
     });
 
-    it("abstains when Trigger's timing fills in a run its rows cannot attest", async () => {
+    it("only flags a concern when Trigger's timing fills in a run its rows cannot attest", async () => {
       await seedRun();
       await link();
       await seedUnplacedRun();
@@ -2966,15 +3125,15 @@ describe("on-demand reassessment of a retained candidate", () => {
 
       await expect(run()).resolves.toMatchObject({
         outcome: "manual_review",
-        reason: "observation_incomplete",
+        reason: "concerning_uncorroborated",
         diagnostic: {
           detail: "evidence_gaps",
           plausibleRuns: 2,
           reviewedRuns: 2,
         },
       });
-      expect(caseRecord().run).toMatchObject({ runId: OTHER });
-      expect(generateText).not.toHaveBeenCalled();
+      // The linked run's concern is flagged first; nothing is requested.
+      expect(caseRecord().run).toMatchObject({ runId: RUN });
     });
 
     it("keeps no candidate when the same run is also linked from another chat", async () => {

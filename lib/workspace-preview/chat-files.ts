@@ -21,7 +21,7 @@ type Part = {
   type: string;
   toolCallId?: string;
   state?: string;
-  input?: Record<string, any>;
+  input?: unknown;
   output?: any;
 };
 export type FileMessage = {
@@ -55,7 +55,7 @@ const legacyActions: Record<string, string> = {
 /** Unified `file`, dedicated `file_write`/`file_edit`, and legacy tool names. */
 function actionOf(
   type: string,
-  input: Record<string, any>,
+  input: Record<string, unknown>,
 ): string | undefined {
   if (type === "tool-file") return text(input.action);
   if (type === "tool-file_write")
@@ -143,10 +143,11 @@ export function collectChatFiles(
         part.state !== "output-available" ||
         !part.toolCallId ||
         !part.input ||
+        typeof part.input !== "object" ||
         part.output?.error
       )
         continue;
-      const input = part.input;
+      const input = part.input as Record<string, unknown>;
       const output = part.output;
       const action = actionOf(part.type, input);
       if (!action) continue;
@@ -199,7 +200,7 @@ export function collectChatFiles(
             ? snapshot.capturedAt
             : undefined,
         partial,
-        detail: input.range
+        detail: Array.isArray(input.range)
           ? `Captured lines ${input.range[0]}–${input.range[1] === -1 ? "end" : input.range[1]}`
           : partial
             ? "Partial capture"

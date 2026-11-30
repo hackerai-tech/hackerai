@@ -12,9 +12,16 @@ import {
   freeFeatures,
   proFeatures,
   proPlusFeatures,
+  proPlusEntryFeatures,
   teamFeatures,
   ultraFeatures,
+  ultraWithProPlusEntryFeatures,
 } from "@/lib/pricing/features";
+import {
+  useProPlusEntry,
+  useProPlusEntryExposure,
+} from "@/app/hooks/useProPlusEntry";
+import { useAuth } from "@workos-inc/authkit-nextjs/components";
 
 type BillingFrequency = "monthly" | "yearly";
 type PaidPlanKey = keyof typeof PRICING;
@@ -63,6 +70,17 @@ const ctaClassName =
 
 export function PricingPlans() {
   const [frequency, setFrequency] = useState<BillingFrequency>("monthly");
+  const { user } = useAuth();
+  const entryOffer = useProPlusEntry(true);
+  const proPlusEntry = entryOffer.variant === "test";
+  const showOffers = !entryOffer.pending && !entryOffer.failed;
+  useProPlusEntryExposure(
+    showOffers ? entryOffer.variant : undefined,
+    "pricing_page",
+  );
+  const visiblePlans = proPlusEntry
+    ? plans.filter(({ key }) => key !== "pro")
+    : plans;
 
   return (
     <>
@@ -83,92 +101,135 @@ export function PricingPlans() {
         </div>
       </div>
 
-      <div className="mt-7 grid gap-px overflow-hidden rounded-2xl border border-border bg-border md:grid-cols-2 xl:grid-cols-4">
-        {plans.map((plan) => {
-          const recommended = plan.key === RECOMMENDED_PLAN;
-          const price = plan.key === "free" ? 0 : PRICING[plan.key][frequency];
+      {entryOffer.pending && (
+        <p role="status" className="mt-7 text-sm text-muted-foreground">
+          Loading plans…
+        </p>
+      )}
+      {entryOffer.failed && (
+        <div role="status" className="mt-7 text-sm">
+          <p>Pricing is temporarily unavailable.</p>
+          <button
+            type="button"
+            className={cn(ctaClassName, "mt-3")}
+            onClick={entryOffer.retry}
+          >
+            Try again
+          </button>
+        </div>
+      )}
+      {showOffers && (
+        <div
+          className={cn(
+            "mt-7 grid gap-px overflow-hidden rounded-2xl border border-border bg-border md:grid-cols-2",
+            proPlusEntry ? "xl:grid-cols-3" : "xl:grid-cols-4",
+          )}
+        >
+          {visiblePlans.map((plan) => {
+            const recommended = plan.key === RECOMMENDED_PLAN;
+            const price =
+              plan.key === "free" ? 0 : PRICING[plan.key][frequency];
+            let { features, description } = plan;
+            let featureHeader: string | null = plan.featureHeader;
+            if (proPlusEntry && plan.key === "pro-plus") {
+              features = proPlusEntryFeatures;
+              featureHeader = PLAN_HEADERS.pro;
+              description = "For regular security work";
+            } else if (proPlusEntry && plan.key === "ultra") {
+              features = ultraWithProPlusEntryFeatures;
+              featureHeader = "Everything in Pro+, plus:";
+            }
 
-          return (
-            <article
-              key={plan.key}
-              aria-label={`${plan.name} plan`}
-              className={cn(
-                "relative flex flex-col bg-background p-5 sm:p-6",
-                recommended && "bg-[#1a1a1a] ring-1 ring-inset ring-[#b9b7ff]",
-              )}
-            >
-              <div className="sm:flex sm:items-start sm:justify-between sm:gap-4 md:block">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-lg font-semibold">{plan.name}</h3>
-                    {recommended ? (
-                      <span className="font-mono text-[10px] font-medium uppercase tracking-widest text-[#b9b7ff] md:hidden xl:inline">
-                        Recommended
-                      </span>
-                    ) : null}
-                  </div>
-                  <p className="mt-1 text-sm leading-5 text-muted-foreground">
-                    {plan.description}
-                  </p>
-                </div>
-                <div className="mt-4 sm:mt-0 sm:shrink-0 sm:text-right md:mt-8 md:text-left">
-                  <div className="flex items-baseline gap-1 sm:justify-end md:justify-start">
-                    <span className="text-4xl font-semibold tracking-tight">
-                      ${price}
-                    </span>
-                    <span className="text-xs text-muted-foreground">
-                      /month
-                    </span>
-                  </div>
-                  <p className="mt-1 max-w-[230px] text-xs leading-5 text-muted-foreground">
-                    {plan.key === "free"
-                      ? "Free usage and availability vary by location."
-                      : billingDetail(plan.key, frequency)}
-                  </p>
-                </div>
-              </div>
-
-              <Link
-                href="/signup"
+            return (
+              <article
+                key={plan.key}
+                aria-label={`${plan.name} plan`}
                 className={cn(
-                  ctaClassName,
-                  "order-3 mt-5 w-full sm:order-2",
-                  recommended
-                    ? "border-white bg-white text-black hover:bg-white/90"
-                    : "border-border text-foreground hover:bg-accent",
+                  "relative flex flex-col bg-background p-5 sm:p-6",
+                  recommended &&
+                    "bg-[#1a1a1a] ring-1 ring-inset ring-[#b9b7ff]",
+                  proPlusEntry && recommended && "max-md:-order-1",
                 )}
               >
-                {plan.key === "free" ? "Create account" : `Choose ${plan.name}`}
-                <ArrowRight className="size-4" aria-hidden="true" />
-              </Link>
+                <div className="sm:flex sm:items-start sm:justify-between sm:gap-4 md:block">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-lg font-semibold">{plan.name}</h3>
+                      {recommended ? (
+                        <span className="font-mono text-[10px] font-medium uppercase tracking-widest text-[#b9b7ff] md:hidden xl:inline">
+                          Recommended
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="mt-1 text-sm leading-5 text-muted-foreground">
+                      {description}
+                    </p>
+                  </div>
+                  <div className="mt-4 sm:mt-0 sm:shrink-0 sm:text-right md:mt-8 md:text-left">
+                    <div className="flex items-baseline gap-1 sm:justify-end md:justify-start">
+                      <span className="text-4xl font-semibold tracking-tight">
+                        ${price}
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        /month
+                      </span>
+                    </div>
+                    <p className="mt-1 max-w-[230px] text-xs leading-5 text-muted-foreground">
+                      {plan.key === "free"
+                        ? "Free usage and availability vary by location."
+                        : billingDetail(plan.key, frequency)}
+                    </p>
+                  </div>
+                </div>
 
-              <div className="order-2 mt-5 flex-1 sm:order-3 sm:mt-7">
-                {plan.featureHeader ? (
-                  <p className="text-sm font-medium">{plan.featureHeader}</p>
-                ) : null}
-                <ul
+                <Link
+                  href={
+                    user && proPlusEntry && plan.key !== "free"
+                      ? "/?pricing_surface=pricing_page&pricing_source=public_pricing#pricing"
+                      : "/signup"
+                  }
                   className={cn(
-                    "space-y-3 text-sm",
-                    plan.featureHeader && "mt-3",
+                    ctaClassName,
+                    "order-3 mt-5 w-full sm:order-2",
+                    recommended
+                      ? "border-white bg-white text-black hover:bg-white/90"
+                      : "border-border text-foreground hover:bg-accent",
                   )}
                 >
-                  {plan.features.map((feature) => (
-                    <li key={feature.text} className="flex items-start gap-2.5">
-                      <Check
-                        className="mt-0.5 size-4 shrink-0"
-                        aria-hidden="true"
-                      />
-                      <span className="text-muted-foreground">
-                        {feature.text}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            </article>
-          );
-        })}
-      </div>
+                  {plan.key === "free"
+                    ? "Create account"
+                    : `Choose ${plan.name}`}
+                  <ArrowRight className="size-4" aria-hidden="true" />
+                </Link>
+
+                <div className="order-2 mt-5 flex-1 sm:order-3 sm:mt-7">
+                  {featureHeader ? (
+                    <p className="text-sm font-medium">{featureHeader}</p>
+                  ) : null}
+                  <ul
+                    className={cn("space-y-3 text-sm", featureHeader && "mt-3")}
+                  >
+                    {features.map((feature) => (
+                      <li
+                        key={feature.text}
+                        className="flex items-start gap-2.5"
+                      >
+                        <Check
+                          className="mt-0.5 size-4 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span className="text-muted-foreground">
+                          {feature.text}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
 
       <section
         aria-label="Team plan"
@@ -178,16 +239,19 @@ export function PricingPlans() {
           <div>
             <h2 className="text-2xl font-semibold">Team</h2>
             <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-              Everything in Pro for every seat, plus shared billing and seat
-              management for a group of practitioners.
+              {proPlusEntry
+                ? "Paid models and Cloud Agents for each seat, plus shared billing and seat management."
+                : "Everything in Pro for every seat, plus shared billing and seat management for a group of practitioners."}
             </p>
             <ul className="mt-4 flex flex-wrap gap-x-6 gap-y-2 text-sm text-muted-foreground">
-              {teamFeatures.map((feature) => (
-                <li key={feature.text} className="flex items-center gap-2">
-                  <Check className="size-4" aria-hidden="true" />
-                  {feature.text}
-                </li>
-              ))}
+              {(proPlusEntry ? teamFeatures.slice(1) : teamFeatures).map(
+                (feature) => (
+                  <li key={feature.text} className="flex items-center gap-2">
+                    <Check className="size-4" aria-hidden="true" />
+                    {feature.text}
+                  </li>
+                ),
+              )}
             </ul>
           </div>
           <div className="flex flex-wrap items-center gap-6 lg:justify-end">

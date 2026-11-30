@@ -1,4 +1,5 @@
 import {
+  canBrowseSelectedLocalWorkspace,
   connectionMatchesPreference,
   environmentPreference,
   localEnvironmentIdentity,
@@ -61,4 +62,38 @@ it("continues resolving legacy selections without matching different sessions", 
   expect(
     environmentPreference({ connectionId: "legacy", isDesktop: true }),
   ).toBe("desktop");
+});
+
+it("browses only a live, unambiguous, non-Windows selected environment", () => {
+  const mac = { ...newSession, osInfo: { platform: "darwin" } };
+  const desktop = {
+    ...mac,
+    connectionId: "desk",
+    environmentId: "desk-env",
+    isDesktop: true,
+  };
+  // The live session the backend reader would pin to.
+  expect(canBrowseSelectedLocalWorkspace([mac], "new")).toBe(true);
+  expect(
+    canBrowseSelectedLocalWorkspace([desktop], "desktop-environment:desk-env"),
+  ).toBe(true);
+  expect(canBrowseSelectedLocalWorkspace([desktop], "desktop")).toBe(true);
+  // A disconnected selection is not rescued by an unrelated live connection.
+  expect(canBrowseSelectedLocalWorkspace([unrelated], "new")).toBe(false);
+  expect(canBrowseSelectedLocalWorkspace(undefined, "new")).toBe(false);
+  expect(canBrowseSelectedLocalWorkspace([mac], "e2b")).toBe(false);
+  // The backend asks the user to choose rather than guessing an installation.
+  expect(
+    canBrowseSelectedLocalWorkspace(
+      [desktop, { ...desktop, connectionId: "desk-2", environmentId: "x" }],
+      "desktop",
+    ),
+  ).toBe(false);
+  // The backend reports Windows as unsupported.
+  expect(
+    canBrowseSelectedLocalWorkspace(
+      [{ ...mac, osInfo: { platform: "win32" } }],
+      "new",
+    ),
+  ).toBe(false);
 });

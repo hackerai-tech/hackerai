@@ -196,6 +196,84 @@ describe("BuyExtraUsageDialog", () => {
   });
 });
 
+describe("BuyExtraUsageDialog extra usage opt-in", () => {
+  const renderDialog = (
+    props: Partial<Parameters<typeof BuyExtraUsageDialog>[0]> = {},
+  ) => {
+    const onPurchase = jest.fn(async () => {});
+    render(
+      <BuyExtraUsageDialog
+        open
+        onOpenChange={jest.fn()}
+        onPurchase={onPurchase}
+        isLoading={false}
+        paymentMethodMode="checkout"
+        bundlesEnabled
+        {...props}
+      />,
+    );
+    return onPurchase;
+  };
+  const optIn = () =>
+    screen.queryByRole("checkbox", {
+      name: "Turn on extra usage after payment",
+    });
+
+  it("is not offered unless the caller asks for it", () => {
+    renderDialog();
+    expect(optIn()).not.toBeInTheDocument();
+  });
+
+  it("buys without turning extra usage on unless the user opts in", () => {
+    const onPurchase = renderDialog({ offerEnableExtraUsage: true });
+    expect(optIn()).not.toBeChecked();
+
+    fireEvent.change(screen.getByLabelText("Purchase amount"), {
+      target: { value: "$75" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Purchase" }));
+    expect(onPurchase).toHaveBeenLastCalledWith(75);
+
+    fireEvent.click(optIn()!);
+    fireEvent.click(screen.getByRole("button", { name: "Purchase" }));
+    expect(onPurchase).toHaveBeenLastCalledWith(75, undefined, {
+      enableExtraUsage: true,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /\$250 credit/ }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Pay $200 for $250 credit" }),
+    );
+    expect(onPurchase).toHaveBeenLastCalledWith(250, "usage-250-v1", {
+      enableExtraUsage: true,
+    });
+  });
+
+  it("hides the choice for a resumed bundle checkout, which keeps its original setting", () => {
+    const onPurchase = renderDialog({
+      offerEnableExtraUsage: true,
+      bundleCap: {
+        capDollars: 2000,
+        remainingDollars: 0,
+        resetsAt: Date.UTC(2026, 11, 1),
+        resumableBundleIds: ["usage-1000-v1"],
+      },
+    });
+    // Opting in first must not carry over into the resumed checkout.
+    fireEvent.click(optIn()!);
+    fireEvent.click(screen.getByRole("button", { name: /\$1,000 credit/ }));
+
+    expect(optIn()).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "This checkout keeps the extra usage setting it started with.",
+      ),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Resume checkout" }));
+    expect(onPurchase).toHaveBeenCalledWith(1000, "usage-1000-v1");
+  });
+});
+
 describe("ExtraUsageSection bundle checkout", () => {
   it("reconciles holds on open and adopts the checkout's original attempt ID", async () => {
     convexReact.setMockQueryResult({

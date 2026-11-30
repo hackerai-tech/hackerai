@@ -32,6 +32,7 @@ import {
 import {
   accountActivityReason,
   buildCaseRecord,
+  citesPartialConcern,
   decideAccountActivity,
   decideReview,
   EGRESS_ACCOUNT_ACTIVITY_PROMPT_VERSION,
@@ -819,10 +820,13 @@ async function reviewBurst(
       reason: EnforcementReason;
       refusal?: BlockRefusal;
     },
+    /** Another reviewed run had a gap; the receipt covers the whole review. */
+    reviewGap = false,
   ) => {
     const { coverage: run, accountActivity: activity } = details;
     const coverage: ReviewCoverageState = run
-      ? !details.promptIncomplete &&
+      ? !reviewGap &&
+        !details.promptIncomplete &&
         !run.historyTruncated &&
         !run.userMessagesOmitted &&
         !run.commandsOmitted &&
@@ -857,13 +861,14 @@ async function reviewBurst(
       reason: EnforcementReason;
       refusal?: BlockRefusal;
     } = { decision: "keep_active", reason: keepActiveReason(decision) },
+    reviewGap = false,
   ): Promise<EgressAbuseReviewResult> => {
     const result = await client.mutation(api.egressAbuseReview.recordCase, {
       serviceKey,
       reference,
       digest,
       ciphertext: encryptRecord(decision, details),
-      receipt: buildReceipt(decision, details, enforcement),
+      receipt: buildReceipt(decision, details, enforcement, reviewGap),
     });
     if (result.outcome === "existing")
       return { status: "preserved", case: "existing" };
@@ -1194,26 +1199,23 @@ async function reviewBurst(
     // Stored timing can place a run Trigger listed within a rounded second
     // just outside the burst; it ran none of its commands during it.
     if (match.status === "disjoint") continue;
-    if (match.status !== "overlaps") {
-      diagnostic.detail = "run_overlap_unknown";
-      return pending("observation_incomplete", retained);
-    }
-    const read = await client.query(api.egressAbuseReview.readRunEvidence, {
-      serviceKey,
-      userId,
-      ...run,
-      triggerRun,
-      ...burst,
-    });
+    // An unknown match comes from one bounded scan; the paged read below can
+    // still place the run from its whole history.
+    const read = await client.action(
+      api.egressAbuseReview.readRunHistoryEvidence,
+      { serviceKey, userId, ...run, triggerRun, ...burst },
+    );
     if (read.status === "unavailable") {
       if (read.reason === "subagent_overlap") {
         diagnostic.detail = "subagent_overlap";
         return manual("subagent_unresolved", retained);
       }
       diagnostic.detail =
-        read.reason === "run_mismatch"
-          ? "evidence_run_mismatch"
-          : "evidence_incomplete";
+        read.reason !== "run_mismatch"
+          ? "evidence_incomplete"
+          : match.status === "unknown"
+            ? "run_overlap_unknown"
+            : "evidence_run_mismatch";
       return pending("observation_incomplete", retained);
     }
     reads.push({ run, linked: linkedIds.has(run.runId), evidence: read });
@@ -1278,18 +1280,24 @@ async function reviewBurst(
       base: detailsOf(read.run, read.evidence, review),
     };
   });
-  // Every run must be completely observed before any model call.
-  for (const { evidence, prepared: review, base } of prepared) {
-    const gaps = observationGaps(evidence, review);
-    if (gaps.length) {
-      diagnostic.detail = "evidence_gaps";
-      diagnostic.gaps = [...gaps];
-      return manual("observation_incomplete", base);
-    }
+  // A run observed incompletely is still classified, but only to flag a
+  // concern; it never clears the burst or supports a request.
+  const gaps = prepared.map(({ evidence, prepared: review }) =>
+    observationGaps(evidence, review),
+  );
+  const gapped = gaps.findIndex((runGaps) => runGaps.length > 0);
+  if (gapped !== -1) {
+    diagnostic.detail = "evidence_gaps";
+    diagnostic.gaps = [...gaps[gapped]];
   }
   for (const { prepared: review, base } of prepared)
     if (!passesPrivacyGuard(review.prompt))
-      return manual("privacy_guard", base);
+      return persist(
+        { outcome: "manual_review", reason: "privacy_guard" },
+        base,
+        undefined,
+        gapped !== -1,
+      );
 
   const classified = await Promise.all(
     prepared.map(async (read) => ({
@@ -1323,6 +1331,39 @@ async function reviewBurst(
   const concerningRuns = decided.filter(
     ({ decision }) => decision.outcome === "authorization_request",
   );
+  if (gapped !== -1) {
+    // With any run observed incompletely, a cited concern in any run is an
+    // operator flag, never a request or a block; nothing is cleared.
+    const flagged = decided.filter(
+      ({ classification, prepared: review }) =>
+        classification && citesPartialConcern(classification, review),
+    );
+    const flag = flagged.find(({ linked }) => linked) ?? flagged[0];
+    if (!flag) return manual("observation_incomplete", decided[gapped].base);
+    const { commands, messages } = flag.decision;
+    const decision = {
+      outcome: "manual_review",
+      reason: "concerning_uncorroborated",
+    } as const;
+    return persist(
+      decision,
+      {
+        ...flag.base,
+        model,
+        classification: {
+          verdict: flag.classification!.verdict,
+          activity: flag.classification!.activity,
+          authorization: flag.classification!.authorization,
+        },
+        locators: {
+          commands: commands.map((i) => flag.prepared.commandLocators[i]),
+          messages: messages.map((i) => flag.prepared.messageLocators[i]),
+        },
+      },
+      { decision: "keep_active", reason: keepActiveReason(decision) },
+      true,
+    );
+  }
   const deciding =
     concerningRuns.find(({ linked }) => linked) ??
     concerningRuns[0] ??

@@ -152,6 +152,51 @@ describe("MarkdownTable", () => {
     );
   });
 
+  it("exports a line break inside a cell as a space", async () => {
+    render(
+      <MarkdownTable>
+        <tbody>
+          <tr>
+            <td>Notes</td>
+            <td>
+              line 1<br />
+              line 2
+            </td>
+          </tr>
+        </tbody>
+      </MarkdownTable>,
+    );
+
+    fireEvent.click(screen.getByTitle("Download as CSV"));
+    expect(mockedDownloadFile).toHaveBeenCalledWith(
+      expect.objectContaining({ content: '"Notes","line 1 line 2"' }),
+    );
+
+    fireEvent.click(screen.getByTitle("Copy table"));
+    await waitFor(() => expect(clipboardWrite).toHaveBeenCalledTimes(1));
+    const [items] = clipboardWrite.mock.calls[0] as [[TestClipboardItem]];
+    expect(items[0].data["text/plain"].content).toBe("Notes\tline 1 line 2");
+  });
+
+  it("keeps repeated spaces inside a cell when exporting", () => {
+    render(
+      <MarkdownTable>
+        <tbody>
+          <tr>
+            <td>
+              <code>{"printf 'a  b'"}</code>
+            </td>
+          </tr>
+        </tbody>
+      </MarkdownTable>,
+    );
+
+    fireEvent.click(screen.getByTitle("Download as CSV"));
+    expect(mockedDownloadFile).toHaveBeenCalledWith(
+      expect.objectContaining({ content: "\"printf 'a  b'\"" }),
+    );
+  });
+
   it("uses the same safe TSV for the plain-text clipboard fallback", async () => {
     clipboardWrite.mockRejectedValueOnce(new Error("rich copy unavailable"));
 

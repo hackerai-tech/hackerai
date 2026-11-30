@@ -61,6 +61,7 @@ import {
 } from "@/packages/local/src/centrifugo-transport";
 import {
   getSandboxUploadFailureMetadata,
+  getSandboxUploadUserMessage,
   uploadSandboxFiles,
 } from "@/lib/utils/sandbox-file-utils";
 import { getLocalCopyFailureContext } from "../local-copy-failure-context";
@@ -5478,6 +5479,51 @@ describe("CentrifugoSandbox", () => {
       expect(result.exitCode).toBe(-1);
       expect(result.stderr).toContain("command not found");
     });
+
+    // stream_lifecycle.rs STOP_UNCONFIRMED, as the Desktop bridge relays it.
+    const STOP =
+      "Desktop could not confirm an earlier command stopped. New commands are blocked for this session. Close and reopen Desktop before running more commands.";
+    const errorOf = (message: string) => ({ type: "error", message });
+    it.each([
+      ["a Desktop receiver's exact error frame", true, [errorOf(STOP)], true],
+      ["a non-Desktop runner's identical frame", false, [errorOf(STOP)], false],
+      ["an unknown host's identical frame", undefined, [errorOf(STOP)], false],
+      ["a wrapped Desktop message", true, [errorOf(`${STOP} x`)], false],
+      [
+        "the message copied into Desktop stderr",
+        true,
+        [
+          { type: "stderr", data: STOP },
+          { type: "exit", exitCode: 1 },
+        ],
+        false,
+      ],
+    ] as const)(
+      "reports stop-unconfirmed only for %s",
+      async (_case, isDesktop, frames, expected) => {
+        const sandbox = createSandbox(
+          isDesktop === undefined ? {} : ({ isDesktop } as object),
+        );
+        const { promise } = startCommand(sandbox, "reader", {
+          timeoutMs: 5000,
+        });
+        await jest.advanceTimersByTimeAsync(0);
+        const sub = mockSubscriptions[0];
+        sub.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        for (const frame of frames)
+          sub.emit("publication", {
+            data: { commandId: FIXED_UUID, ...frame },
+          });
+        const result = await promise;
+
+        expect(sandbox.isDesktopStopUnconfirmedResult(result)).toBe(expected);
+        // Only this relay's own result object carries the receipt.
+        expect(sandbox.isDesktopStopUnconfirmedResult({ ...result })).toBe(
+          false,
+        );
+      },
+    );
   });
 
   describe("commands.run command filtering", () => {
@@ -7948,6 +7994,188 @@ describe("CentrifugoSandbox", () => {
         error.mockRestore();
       }
     });
+
+    // stream_lifecycle.rs STOP_UNCONFIRMED, as the Desktop bridge relays it.
+    const STOP =
+      "Desktop could not confirm an earlier command stopped. New commands are blocked for this session. Close and reopen Desktop before running more commands.";
+    const STOP_GUIDANCE =
+      "Desktop could not confirm an earlier command stopped. Quit and reopen HackerAI Desktop, then try the attachment again.";
+    const GENERIC =
+      "Failed to upload 1 attachment to the computer. Please try again.";
+    const isDownload = (c: string) => c.includes("curl -fsSL");
+    const isCopy = (c: string) => c.includes("cp -f");
+    const urlFile = { kind: "url" as const, url: URL, localPath: DEST };
+    const copyFile = {
+      kind: "localPath" as const,
+      path: "/Users/PRIVATE/report.pdf",
+      localPath: DEST,
+    };
+    it.each([
+      [
+        "Desktop download",
+        true,
+        "darwin",
+        urlFile,
+        isDownload,
+        [errorFrame(STOP)],
+        STOP_GUIDANCE,
+      ],
+      [
+        "Desktop local copy",
+        true,
+        "darwin",
+        copyFile,
+        isCopy,
+        [errorFrame(STOP)],
+        STOP_GUIDANCE,
+      ],
+      [
+        "Desktop shell probe",
+        true,
+        "win32",
+        copyFile,
+        (c: string) => c === SHELL_PROBE,
+        [errorFrame(STOP)],
+        STOP_GUIDANCE,
+      ],
+      // A non-Desktop or unknown runner's identical message is not native.
+      [
+        "runner download",
+        false,
+        "darwin",
+        urlFile,
+        isDownload,
+        [errorFrame(STOP)],
+        GENERIC,
+      ],
+      [
+        "unknown-host copy",
+        undefined,
+        "darwin",
+        copyFile,
+        isCopy,
+        [errorFrame(STOP)],
+        GENERIC,
+      ],
+      // Copied prose: in command output, or not the exact native message.
+      [
+        "Desktop stderr",
+        true,
+        "darwin",
+        urlFile,
+        isDownload,
+        [
+          { type: "stderr", data: STOP },
+          { type: "exit", exitCode: 1 },
+        ],
+        GENERIC,
+      ],
+      [
+        "Desktop wrapped message",
+        true,
+        "darwin",
+        copyFile,
+        isCopy,
+        [errorFrame(`${STOP} PRIVATE`)],
+        GENERIC,
+      ],
+      [
+        "Desktop unrelated error",
+        true,
+        "darwin",
+        urlFile,
+        isDownload,
+        [errorFrame("spawn /bin/bash ENOENT")],
+        GENERIC,
+      ],
+    ] as const)(
+      "guides only a %s's own exact stop-unconfirmed error frame",
+      async (_name, isDesktop, platform, file, relayed, frames, expected) => {
+        const { sandbox } = sandboxFor(isDesktop, platform, relayed);
+        const pending = uploadSandboxFiles([file], async () => sandbox);
+        for (let i = 0; i < 20 && mockSubscriptions.length === 0; i++)
+          await jest.advanceTimersByTimeAsync(0);
+        const [first, ...rest] = frames;
+        await sendTerminal(first);
+        for (const frame of rest)
+          mockSubscriptions.at(-1)!.emit("publication", {
+            data: { commandId: FIXED_UUID, ...frame },
+          });
+        const result = await pending;
+        expect(result.failedCount).toBe(1);
+        expect(getSandboxUploadUserMessage(result)).toBe(expected);
+        expect(
+          getSandboxUploadFailureMetadata(result)?.upload_failure_reason ===
+            "desktop_stop_unconfirmed",
+        ).toBe(expected === STOP_GUIDANCE);
+      },
+    );
+    it.each([
+      [
+        "native path conversion",
+        (command: string) => command.startsWith("/usr/bin/cygpath"),
+      ],
+      [
+        "curl discovery",
+        (command: string) => command === "command -v curl || true",
+      ],
+      [
+        "PowerShell discovery",
+        (command: string) => command.startsWith("powershell.exe -NoLogo"),
+      ],
+    ] as const)(
+      "preserves Desktop restart guidance during Windows %s",
+      async (_stage, relayed) => {
+        const { sandbox } = sandboxFor(true, "win32", relayed);
+        Object.assign(sandbox, { shellKind: "bash", httpClient: null });
+        const pending = uploadSandboxFiles([urlFile], async () => sandbox);
+        for (let i = 0; i < 20 && mockSubscriptions.length === 0; i++)
+          await jest.advanceTimersByTimeAsync(0);
+        await sendTerminal(errorFrame(STOP));
+        const result = await pending;
+
+        expect(getSandboxUploadUserMessage(result)).toBe(STOP_GUIDANCE);
+        expect(getSandboxUploadFailureMetadata(result)).toMatchObject({
+          upload_failure_reason: "desktop_stop_unconfirmed",
+        });
+      },
+    );
+
+    it.each([
+      ["helper directory creation", "mkdir -p ", STOP, STOP_GUIDANCE],
+      ["helper script write", "printf '%s' ", STOP, STOP_GUIDANCE],
+      ["ordinary directory failure", "mkdir -p ", "Permission denied", GENERIC],
+    ] as const)(
+      "preserves the attachment error during Windows PowerShell %s",
+      async (_stage, commandStart, errorMessage, expected) => {
+        const { sandbox, commands } = sandboxFor(true, "win32", (command) =>
+          command.startsWith(commandStart),
+        );
+        Object.assign(sandbox, {
+          shellKind: "bash",
+          httpClient: "powershell",
+          powerShellExecutable: "powershell.exe",
+        });
+        const pending = uploadSandboxFiles(
+          [{ ...urlFile, localPath: "C:\\Users\\Public\\attachment.pdf" }],
+          async () => sandbox,
+        );
+        for (let i = 0; i < 20 && mockSubscriptions.length === 0; i++)
+          await jest.advanceTimersByTimeAsync(0);
+        await sendTerminal(errorFrame(errorMessage));
+        const result = await pending;
+
+        expect(result.failedCount).toBe(1);
+        expect(commands.some((command) => command.includes(" -File "))).toBe(
+          false,
+        );
+        expect(getSandboxUploadUserMessage(result)).toBe(expected);
+        expect(
+          getSandboxUploadFailureMetadata(result)?.upload_failure_reason ===
+            "desktop_stop_unconfirmed",
+        ).toBe(expected === STOP_GUIDANCE);
+      },
+    );
   });
 
   describe("command receiver rejection diagnostics", () => {
