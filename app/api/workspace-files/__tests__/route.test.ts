@@ -578,6 +578,24 @@ describe("POST rejection diagnostics", () => {
       },
     );
 
+    it("keeps Desktop stop-unconfirmed as its own closed reader code", async () => {
+      failLocalAt(
+        "run_reader",
+        new WorkspaceFileError("desktop_stop_unconfirmed", 503),
+      );
+      await expectRejection(
+        POST(sensitive({ environment, path: `${MARKER}/reports` })),
+        503,
+        "desktop_stop_unconfirmed",
+        {
+          reason: "workspace_file_error",
+          stage: "workspace",
+          action: "list",
+          error_code: "desktop_stop_unconfirmed",
+        },
+      );
+    });
+
     it("reports a pre-dispatch relay rejection of a file read as disconnected", async () => {
       failLocalAt(
         "run_reader",

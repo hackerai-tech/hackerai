@@ -109,6 +109,7 @@ const WORKSPACE_ERROR_CODES = new Set([
   "select_environment",
   "workspace_changed",
   "local_reader_unavailable",
+  "desktop_stop_unconfirmed",
   "not_found",
   "invalid_request",
   "unreadable_path",

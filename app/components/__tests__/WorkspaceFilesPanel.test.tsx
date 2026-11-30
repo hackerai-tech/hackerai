@@ -108,6 +108,23 @@ it("navigates, searches and refreshes the pinned live workspace, then previews e
   ]);
 });
 
+it.each([
+  [
+    "desktop_stop_unconfirmed",
+    "Desktop could not confirm an earlier command stopped. Quit and reopen HackerAI Desktop, then refresh Workspace Files.",
+  ],
+  [
+    "local_reader_unavailable",
+    "Local browsing requires Python 3 on this connected Mac or Linux environment.",
+  ],
+])("explains a %s listing failure", async (error, message) => {
+  fetchMock.mockResolvedValue(response({ error }, false));
+  await act(async () => {
+    render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+  });
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
+});
+
 it("offers explicit resume for a paused workspace and keeps saved artifacts accessible", async () => {
   fetchMock
     .mockResolvedValueOnce(response({ state: "paused", sandboxId: "owned" }))

@@ -84,6 +84,8 @@ const errors: Record<string, string> = {
     "The file changed during download. Try again after it finishes writing.",
   local_reader_unavailable:
     "Local browsing requires Python 3 on this connected Mac or Linux environment.",
+  desktop_stop_unconfirmed:
+    "Desktop could not confirm an earlier command stopped. Quit and reopen HackerAI Desktop, then refresh Workspace Files.",
   select_environment:
     "Select a specific connected computer before browsing files.",
 };
