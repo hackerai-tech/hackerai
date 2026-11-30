@@ -906,6 +906,38 @@ describe("desktop-local sandbox file helpers", () => {
     }
   });
 
+  it("selects restart guidance when a later attachment has the verified Desktop failure", () => {
+    const firstFailure = {
+      kind: "localPath",
+      reason: "attachment_disk_full",
+      error: "",
+      exitCode: 1,
+      transientSandboxCommand: false,
+      sandboxReadinessReason: "unknown",
+    } as const;
+    const result = { failedCount: 2, pathRewrites: [] };
+
+    expect(
+      getSandboxUploadUserMessage({
+        ...result,
+        failureDetails: [
+          firstFailure,
+          { ...firstFailure, reason: "attachment_permission_denied" },
+        ],
+      }),
+    ).toContain("has no space");
+
+    expect(
+      getSandboxUploadUserMessage({
+        ...result,
+        failureDetails: [
+          firstFailure,
+          { ...firstFailure, reason: "desktop_stop_unconfirmed" },
+        ],
+      }),
+    ).toContain("Quit and reopen HackerAI Desktop");
+  });
+
   it("preserves verified Desktop restart guidance through the fallback copy wrapper", async () => {
     const fallback = markDesktopStopUnconfirmed(
       new Error("The native terminal rejected the command"),

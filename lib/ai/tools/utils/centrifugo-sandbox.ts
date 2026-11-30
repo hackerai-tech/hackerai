@@ -2542,7 +2542,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             // Diagnostics cannot replace the original guarded failure.
           }
         }
-        throw new NativePathResolutionError(
+        const resolutionError = new NativePathResolutionError(
           failure,
           receiverMode
             ? {
@@ -2551,6 +2551,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               }
             : undefined,
         );
+        throw receipt?.desktopStopUnconfirmed
+          ? markDesktopStopUnconfirmed(resolutionError)
+          : resolutionError;
       }
       nativePaths?.set(path, resolved);
       return resolved;
@@ -2856,6 +2859,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     }
   }
 
+  private throwIfAttachmentProbeStopUnconfirmed(result: CommandResult): void {
+    if (this.commandReceipts.get(result)?.desktopStopUnconfirmed) {
+      throw markDesktopStopUnconfirmed(new Error(STOP_UNCONFIRMED_MESSAGE));
+    }
+  }
+
   private async resolvePowerShellExecutable(
     signal?: AbortSignal,
   ): Promise<string> {
@@ -2883,6 +2892,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         { displayName: "", timeoutMs: 5_000, signal },
       );
       signal?.throwIfAborted();
+      this.throwIfAttachmentProbeStopUnconfirmed(result);
       if (
         result.exitCode === 0 &&
         result.stdout.trim() === "hackerai-powershell-ready"
@@ -3032,6 +3042,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         shell === "bash" ? "command -v curl || true" : "where curl 2>nul",
         { displayName: "", signal },
       );
+      this.throwIfAttachmentProbeStopUnconfirmed(curlCheck);
       if (
         curlCheck.exitCode === 0 &&
         /curl(?:\.exe)?/i.test(curlCheck.stdout)

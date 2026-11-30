@@ -8065,6 +8065,36 @@ describe("CentrifugoSandbox", () => {
         ).toBe(expected === STOP_GUIDANCE);
       },
     );
+    it.each([
+      [
+        "native path conversion",
+        (command: string) => command.startsWith("/usr/bin/cygpath"),
+      ],
+      [
+        "curl discovery",
+        (command: string) => command === "command -v curl || true",
+      ],
+      [
+        "PowerShell discovery",
+        (command: string) => command.startsWith("powershell.exe -NoLogo"),
+      ],
+    ] as const)(
+      "preserves Desktop restart guidance during Windows %s",
+      async (_stage, relayed) => {
+        const { sandbox } = sandboxFor(true, "win32", relayed);
+        Object.assign(sandbox, { shellKind: "bash", httpClient: null });
+        const pending = uploadSandboxFiles([urlFile], async () => sandbox);
+        for (let i = 0; i < 20 && mockSubscriptions.length === 0; i++)
+          await jest.advanceTimersByTimeAsync(0);
+        await sendTerminal(errorFrame(STOP));
+        const result = await pending;
+
+        expect(getSandboxUploadUserMessage(result)).toBe(STOP_GUIDANCE);
+        expect(getSandboxUploadFailureMetadata(result)).toMatchObject({
+          upload_failure_reason: "desktop_stop_unconfirmed",
+        });
+      },
+    );
   });
 
   describe("command receiver rejection diagnostics", () => {
