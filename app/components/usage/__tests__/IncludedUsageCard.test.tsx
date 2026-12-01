@@ -1,0 +1,116 @@
+import "@testing-library/jest-dom";
+import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import { act, render, screen } from "@testing-library/react";
+import { SWRConfig } from "swr";
+import type { SubscriptionTier } from "@/types";
+
+type Status = {
+  monthlyStatusConfirmed: boolean;
+  monthly: {
+    remaining: number;
+    limit: number;
+    used: number;
+    usagePercentage: number;
+    resetTime: string | null;
+  };
+  monthlyBudgetUsd: number;
+};
+
+const mockGetStatus =
+  jest.fn<(args: { subscription: SubscriptionTier }) => Promise<Status>>();
+let mockDailyUsage: { date: string; costDollars: number }[] | undefined;
+jest.mock("convex/react", () => ({
+  useAction: () => mockGetStatus,
+  useQuery: (_query: unknown, args: unknown) =>
+    args === "skip" ? undefined : mockDailyUsage,
+}));
+jest.mock("@workos-inc/authkit-nextjs/components", () => ({
+  useAuth: () => ({ user: { id: "test-user" }, loading: false }),
+}));
+
+const { IncludedUsageCard } = require("../IncludedUsageCard");
+
+// Points are 1/10,000 of a dollar, so 400_000 renders as "$40.00".
+const status = (remaining: number, limit = 500_000): Status => ({
+  monthlyStatusConfirmed: true,
+  monthly: {
+    remaining,
+    limit,
+    used: limit - remaining,
+    usagePercentage: ((limit - remaining) / limit) * 100,
+    resetTime: null,
+  },
+  monthlyBudgetUsd: limit / 10_000,
+});
+
+const deferred = () => {
+  let resolve!: (value: Status) => void;
+  const promise = new Promise<Status>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+};
+
+const renderCard = (subscription: SubscriptionTier) => {
+  const cache = new Map();
+  const ui = (tier: SubscriptionTier) => (
+    <SWRConfig value={{ provider: () => cache, dedupingInterval: 0 }}>
+      <IncludedUsageCard subscription={tier} />
+    </SWRConfig>
+  );
+  const view = render(ui(subscription));
+  return { rerender: (tier: SubscriptionTier) => view.rerender(ui(tier)) };
+};
+
+describe("IncludedUsageCard", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockDailyUsage = [{ date: "2026-11-30", costDollars: 1 }];
+  });
+
+  it("refreshes the balance when recorded usage changes the daily aggregate", async () => {
+    mockGetStatus.mockResolvedValueOnce(status(400_000));
+    const { rerender } = renderCard("pro");
+    expect(await screen.findByText("$40.00")).toBeInTheDocument();
+
+    // A re-render with an unchanged aggregate must not trigger another fetch.
+    mockDailyUsage = [{ date: "2026-11-30", costDollars: 1 }];
+    await act(async () => rerender("pro"));
+    expect(mockGetStatus).toHaveBeenCalledTimes(1);
+
+    mockGetStatus.mockResolvedValueOnce(status(350_000));
+    mockDailyUsage = [{ date: "2026-11-30", costDollars: 6 }];
+    rerender("pro");
+
+    expect(await screen.findByText("$35.00")).toBeInTheDocument();
+    expect(screen.queryByText("$40.00")).not.toBeInTheDocument();
+    expect(mockGetStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the new plan's balance when the previous plan's request finishes late", async () => {
+    const proRequest = deferred();
+    const ultraRequest = deferred();
+    mockGetStatus
+      .mockReturnValueOnce(proRequest.promise)
+      .mockReturnValueOnce(ultraRequest.promise);
+
+    const { rerender } = renderCard("pro");
+    rerender("ultra");
+    expect(mockGetStatus).toHaveBeenNthCalledWith(1, { subscription: "pro" });
+    expect(mockGetStatus).toHaveBeenNthCalledWith(2, { subscription: "ultra" });
+
+    await act(async () => ultraRequest.resolve(status(1_000_000, 2_000_000)));
+    expect(await screen.findByText("$100.00")).toBeInTheDocument();
+
+    await act(async () => proRequest.resolve(status(400_000)));
+    expect(screen.getByText("$100.00")).toBeInTheDocument();
+    expect(screen.queryByText("$40.00")).not.toBeInTheDocument();
+  });
+
+  it("does not request a paid balance for Free", () => {
+    renderCard("free");
+
+    expect(screen.getByText("Unable to load usage.")).toBeInTheDocument();
+    expect(mockGetStatus).not.toHaveBeenCalled();
+  });
+});
