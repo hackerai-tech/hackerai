@@ -1,7 +1,9 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useAction, useQuery } from "convex/react";
+import useSWR from "swr";
+import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { api } from "@/convex/_generated/api";
 import { RefreshCw, Info, TrendingDown } from "lucide-react";
 import {
@@ -26,6 +28,8 @@ type TokenUsageStatus = {
 };
 
 const POINTS_PER_DOLLAR = 10_000;
+// Bounded refresh while the card is visible; SWR pauses it in hidden tabs.
+const INCLUDED_USAGE_REFRESH_MS = 60_000;
 
 const formatPointsAsDollars = (points: number): string => {
   const dollars = points / POINTS_PER_DOLLAR;
@@ -70,8 +74,8 @@ interface IncludedUsageCardProps {
 }
 
 const IncludedUsageCard = ({ subscription }: IncludedUsageCardProps) => {
-  const [tokenUsage, setTokenUsage] = useState<TokenUsageStatus | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
+  const { user, loading: authLoading } = useAuth();
+  const isPaid = subscription !== "free";
 
   const getAgentRateLimitStatus = useAction(
     api.rateLimitStatus.getAgentRateLimitStatus,
@@ -79,29 +83,54 @@ const IncludedUsageCard = ({ subscription }: IncludedUsageCardProps) => {
 
   const dailyUsage = useQuery(
     api.usageLogs.getDailyUsageSummary,
-    subscription !== "free" ? { days: 7 } : "skip",
+    isPaid ? { days: 7 } : "skip",
   );
 
-  const fetchTokenUsage = useCallback(async () => {
-    if (subscription === "free") {
-      setTokenUsage(null);
-      return;
-    }
+  // One key per user and plan: a late response for a previous plan or account
+  // is discarded instead of replacing the current balance.
+  const {
+    data: tokenUsage,
+    isLoading: isFetchingUsage,
+    mutate: refreshTokenUsage,
+  } = useSWR(
+    isPaid && user && !authLoading
+      ? (["included-usage-card", user.id, subscription] as const)
+      : null,
+    async ([, , tier]): Promise<TokenUsageStatus> => {
+      const status = await getAgentRateLimitStatus({ subscription: tier });
+      if (!status.monthlyStatusConfirmed) {
+        throw new Error("Included usage balance could not be confirmed");
+      }
+      return status;
+    },
+    {
+      revalidateOnFocus: true,
+      revalidateOnReconnect: true,
+      // Let SWR back off and retry while a cached error pauses polling.
+      refreshInterval: INCLUDED_USAGE_REFRESH_MS,
+      onError: (error: unknown) => {
+        console.error("Failed to fetch token usage:", error);
+      },
+    },
+  );
+  const isLoading = isPaid && (authLoading || isFetchingUsage);
 
-    setIsLoading(true);
-    try {
-      const status = await getAgentRateLimitStatus({ subscription });
-      setTokenUsage(status);
-    } catch (error) {
-      console.error("Failed to fetch token usage:", error);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [subscription, getAgentRateLimitStatus]);
-
+  // The daily aggregate is a reactive Convex query, so it changes as soon as
+  // new usage is recorded. Refresh the balance then too, so the two figures on
+  // this card do not drift apart until the next interval or focus.
+  const dailyUsageSignature = dailyUsage ? JSON.stringify(dailyUsage) : null;
+  const lastDailyUsageSignatureRef = useRef<string | null>(null);
   useEffect(() => {
-    fetchTokenUsage();
-  }, [fetchTokenUsage]);
+    const previous = lastDailyUsageSignatureRef.current;
+    lastDailyUsageSignatureRef.current = dailyUsageSignature;
+    if (
+      previous !== null &&
+      dailyUsageSignature !== null &&
+      previous !== dailyUsageSignature
+    ) {
+      void refreshTokenUsage();
+    }
+  }, [dailyUsageSignature, refreshTokenUsage]);
 
   const projection = useMemo(() => {
     if (!tokenUsage || !dailyUsage || !tokenUsage.monthly.resetTime) {
