@@ -143,3 +143,130 @@ it("still blocks a live scoped read that returns an active suspension", async ()
   ).rejects.toMatchObject({ statusCode: 403 });
   expect(globalThis.fetch).toHaveBeenCalledTimes(1);
 });
+
+describe("partial-save history read deadline", () => {
+  const historyRead = (init?: RequestInit) => {
+    const wire = JSON.parse(String(init?.body));
+    expect(wire.path).toBe("userSuspensions:getActiveChatAccessBlockByUser");
+    expect(wire.args[0].serviceKey).toMatch(/^hmac1\./);
+  };
+
+  it("aborts a silent first read at its deadline and accepts one clear retry", async () => {
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const transport = jest
+      .fn<typeof fetch>()
+      .mockImplementationOnce(async (_input, init) => {
+        historyRead(init);
+        signals.push(init?.signal);
+        // Request sent, no headers: settles only when its signal aborts.
+        return new Promise<Response>((_resolve, reject) =>
+          init?.signal?.addEventListener("abort", () =>
+            reject(init.signal?.reason),
+          ),
+        );
+      })
+      .mockImplementation(async (_input, init) => {
+        historyRead(init);
+        signals.push(init?.signal);
+        return clearResponse();
+      });
+    globalThis.fetch = transport;
+    const { getConvexClient } = await import("../db/convex-client");
+    const sharedClient = getConvexClient();
+    const { assertUserCanAccessChatHistory } = await import("../suspensions");
+
+    await expect(
+      assertUserCanAccessChatHistory("synthetic-user", {
+        retryNetworkFailure: true,
+        signal: new AbortController().signal,
+        attemptTimeoutMs: 25,
+      }),
+    ).resolves.toBeUndefined();
+    expect(transport).toHaveBeenCalledTimes(2);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+    expect(console.warn).toHaveBeenCalledWith(
+      expect.stringContaining('"reason":"deadline_exceeded"'),
+    );
+
+    // A caller that does not opt in keeps the shared, unbounded client.
+    expect(getConvexClient()).toBe(sharedClient);
+    await expect(
+      assertUserCanAccessChatHistory("unrelated-user", {
+        retryNetworkFailure: true,
+        signal: new AbortController().signal,
+      }),
+    ).resolves.toBeUndefined();
+    expect(signals[2]).toBeUndefined();
+  });
+
+  it("fails closed as unavailable after two silent reads, even if the transport ignores abort", async () => {
+    const releases: (() => void)[] = [];
+    const transport = jest.fn<typeof fetch>(async (_input, init) => {
+      historyRead(init);
+      return new Promise<Response>((resolve) =>
+        releases.push(() => resolve(clearResponse())),
+      );
+    });
+    globalThis.fetch = transport;
+    const { assertUserCanAccessChatHistory } = await import("../suspensions");
+    try {
+      await expect(
+        assertUserCanAccessChatHistory("synthetic-user", {
+          retryNetworkFailure: true,
+          attemptTimeoutMs: 25,
+        }),
+      ).rejects.toMatchObject({
+        type: "offline",
+        surface: "database",
+        statusCode: 503,
+      });
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(console.warn).toHaveBeenCalledWith(
+        expect.stringContaining('"retry_failure":"deadline_exceeded"'),
+      );
+      expect(console.info).not.toHaveBeenCalledWith(
+        expect.stringContaining("read_succeeded"),
+      );
+    } finally {
+      for (const release of releases) release();
+    }
+  });
+
+  it("does not retry caller cancellation of a silent read", async () => {
+    let started!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const transport = jest.fn<typeof fetch>(
+      async (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(init.signal?.reason),
+          );
+          started();
+        }),
+    );
+    globalThis.fetch = transport;
+    const { assertUserCanAccessChatHistory } = await import("../suspensions");
+    const controller = new AbortController();
+    const result = assertUserCanAccessChatHistory("synthetic-user", {
+      retryNetworkFailure: true,
+      signal: controller.signal,
+      attemptTimeoutMs: 60_000,
+    });
+    const outcome = result.then(
+      () => "incorrectly allowed",
+      (error: unknown) => error,
+    );
+    await pending;
+    // Shaped like a retryable transport failure, but owned by the caller.
+    controller.abort(new TypeError("fetch failed"));
+    expect(await outcome).toBe(controller.signal.reason);
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(transport.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(console.warn).not.toHaveBeenCalledWith(
+      expect.stringContaining("history_access_gate_read_retry"),
+    );
+  });
+});

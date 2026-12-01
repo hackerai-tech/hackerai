@@ -12,6 +12,9 @@ import { verifyAgentRunCorrelationToken } from "@/lib/api/agent-run-correlation"
 
 import { CLIENT_SAVED_FINISH_REASON } from "@/lib/chat/stop-conditions";
 const MAX_PARTIAL_SAVE_BODY_BYTES = 4 * 1024 * 1024;
+// Two history reads plus the gate's 250ms backoff settle within ~8.25s, well
+// inside the route's 30s limit and before its first 10s slow-request snapshot.
+const PARTIAL_SAVE_HISTORY_READ_ATTEMPT_TIMEOUT_MS = 4_000;
 const PARTIAL_SAVE_RATE_LIMIT_MAX_REQUESTS = 60;
 const PARTIAL_SAVE_RATE_LIMIT_WINDOW_SECONDS = 10 * 60;
 const PARTIAL_SAVE_RATE_LIMIT_SCRIPT = `
@@ -289,6 +292,7 @@ export const createAgentPartialSavePost =
       await assertUserCanAccessChatHistory(userId, {
         retryNetworkFailure: true,
         signal: req.signal,
+        attemptTimeoutMs: PARTIAL_SAVE_HISTORY_READ_ATTEMPT_TIMEOUT_MS,
       });
       stage = "rate_limit";
       await assertPartialSaveRateLimit(userId);
