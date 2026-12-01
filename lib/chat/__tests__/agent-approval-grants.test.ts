@@ -324,10 +324,31 @@ describe("agent approval grants", () => {
     ["evaluator", "eval 'npm test'"],
     ["environment dispatcher", "env npm test"],
     ["privilege dispatcher", "sudo npm test"],
+    ["timeout", "timeout 30 npm test"],
+    ["GNU timeout", "gtimeout 30 npm test"],
+    ["nohup", "nohup npm test"],
+    ["nice", "nice -n 5 npm test"],
+    ["setsid", "setsid npm test"],
+    ["stdbuf", "stdbuf -oL npm test"],
+    ["builtin", "builtin eval 'npm test'"],
   ])("rejects a reusable %s wrapper", (_description, target) => {
     expect(
       deriveAgentApprovalTargetGrant(request("terminal_execute", target)),
     ).toBeNull();
+  });
+
+  it("does not let a stored run-wrapper prefix approve another wrapped command", () => {
+    expect(
+      matchesAgentApprovalTargetGrant(
+        request("terminal_execute", "timeout 30 npm publish"),
+        {
+          kind: "terminal_command",
+          executable: "timeout",
+          argv: ["timeout", "30"],
+          targetPrefix: '["agent-command-prefix-v2",["timeout","30"]]',
+        },
+      ),
+    ).toBe(false);
   });
 
   it.each([
