@@ -10,7 +10,10 @@ import {
   getProviderStatusCode,
   isInvalidImageInputError,
 } from "@/lib/utils/error-utils";
-import { getOpenRouterStreamErrorContext } from "@/lib/utils/openrouter-stream-error-context";
+import {
+  getOpenRouterStreamErrorContext,
+  getSameCallDeepSeekImageDownloadPriorParts,
+} from "@/lib/utils/openrouter-stream-error-context";
 import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
 import { describeOpenRouterRequestJsonEscape } from "../openrouter-request-json-escape";
 import { withOpenRouterStreamErrorContext } from "../openrouter-stream-error-context";
@@ -401,11 +404,12 @@ const open = async (
   headers: unknown,
   cancel = jest.fn(),
   bedrock = false,
+  modelId = "synthetic",
 ) => {
   const model: LanguageModel = {
     specificationVersion: "v3",
     provider: "openrouter",
-    modelId: "synthetic",
+    modelId,
     supportedUrls: {},
     doGenerate: jest.fn(),
     doStream: jest.fn().mockResolvedValue({
@@ -744,4 +748,258 @@ it("delivers diagnostic-only context to existing Ask and Agent error sinks witho
     errorSpy.mockRestore();
     logSpy.mockRestore();
   }
+});
+
+describe("DeepSeek 1017 downloaded-image prior-part diagnostic", () => {
+  const MARKER = "Downloaded image content cannot exceed 30MB";
+  const imageError = () => ({ code: 413, message: MARKER });
+  const sse = (events: unknown[]) =>
+    new Response(
+      events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") +
+        "data: [DONE]\n\n",
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  const chunk = (delta: unknown) => ({
+    id: "gen-prior",
+    model: DEEPSEEK_1017_SLUG,
+    choices: [{ index: 0, delta, finish_reason: null }],
+  });
+  const readAll = async (stream: ReadableStream<unknown>) => {
+    const reader = stream.getReader();
+    const parts: unknown[] = [];
+    for (let next = await reader.read(); !next.done; next = await reader.read())
+      parts.push(next.value);
+    return parts;
+  };
+  const errorOf = (parts: unknown[]) =>
+    (parts as Array<{ type: string; error?: unknown }>).find(
+      (part) => part.type === "error",
+    )?.error;
+
+  /** Parse one returned SSE body with the real OpenRouter SDK, wrapped and unwrapped. */
+  async function sdkCall(
+    events: unknown[],
+    { modelId = DEEPSEEK_1017_SLUG, error = imageError() as unknown } = {},
+  ) {
+    const body = [...events, { error }];
+    const fetch = jest.fn(async () => sse(body));
+    const provider = createOpenRouter({ apiKey: "synthetic-unused", fetch });
+    const params = {
+      prompt: [
+        {
+          role: "user" as const,
+          content: [{ type: "text" as const, text: "s" }],
+        },
+      ],
+    };
+    const wrapped = withOpenRouterStreamErrorContext(provider.chat(modelId));
+    if (typeof wrapped === "string") throw new Error("Expected model");
+    const parts = await readAll((await wrapped.doStream(params)).stream);
+    const unwrapped = await readAll(
+      (await provider.chat(modelId).doStream(params)).stream,
+    );
+    expect(fetch).toHaveBeenCalledTimes(2);
+    // Forwarded parts and their order are unchanged by the observation.
+    expect(parts).toEqual(unwrapped);
+    const emitted = errorOf(parts);
+    expect(emitted).toMatchObject(error as object);
+    return emitted;
+  }
+
+  it.each([
+    { name: "only the error", events: [], expected: "metadata_only" },
+    {
+      name: "response metadata without content",
+      events: [{ id: "gen-meta", model: DEEPSEEK_1017_SLUG, choices: [] }],
+      expected: "metadata_only",
+    },
+    {
+      name: "partial text",
+      events: [chunk({ content: "partial" })],
+      expected: "nonmetadata",
+    },
+    {
+      name: "a complete tool call",
+      events: [
+        chunk({
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_prior",
+              type: "function",
+              function: { name: "probe", arguments: "{}" },
+            },
+          ],
+        }),
+      ],
+      expected: "nonmetadata",
+    },
+  ])(
+    "classifies parts the SDK emitted before the exact 413 after $name",
+    async ({ events, expected }) => {
+      const error = await sdkCall(events);
+      expect(getSameCallDeepSeekImageDownloadPriorParts(error)).toBe(expected);
+      // Shared context and classification fields stay unchanged.
+      expect(getOpenRouterStreamErrorContext(error)).toEqual({
+        version: 1,
+        source: "sdk_error_part",
+        headers: "present",
+        association: "same_call",
+      });
+      expect(JSON.stringify(extractErrorDetails(error))).not.toMatch(
+        /metadata_only|nonmetadata|prior/i,
+      );
+    },
+  );
+
+  it("reaches the Agent error sink as the same emitted object", async () => {
+    const fetch = jest.fn(async () => sse([{ error: imageError() }]));
+    const errors: unknown[] = [];
+    const result = streamText({
+      model: withProviderStreamTimeout(
+        withOpenRouterStreamErrorContext(
+          createOpenRouter({ apiKey: "synthetic-unused", fetch }).chat(
+            DEEPSEEK_1017_SLUG,
+          ),
+        ),
+        { timeoutMs: 1000 },
+      ),
+      prompt: "synthetic",
+      maxRetries: 0,
+      onError: ({ error }) => {
+        errors.push(error);
+      },
+    });
+    const parts = [];
+    for await (const part of result.fullStream) parts.push(part);
+    expect(errors).toHaveLength(1);
+    expect(errorOf(parts)).toBe(errors[0]);
+    expect(getSameCallDeepSeekImageDownloadPriorParts(errors[0])).toBe(
+      "metadata_only",
+    );
+  });
+
+  it.each([
+    { name: "another model", modelId: "x-ai/grok-4.6" },
+    { name: "status 400", error: { code: 400, message: MARKER } },
+    { name: "string status", error: { code: "413", message: MARKER } },
+    {
+      name: "another 413",
+      error: { code: 413, message: "Request entity too large" },
+    },
+  ])("declines $name", async ({ modelId, error }) => {
+    const emitted = await sdkCall([], { modelId, error });
+    expect(getSameCallDeepSeekImageDownloadPriorParts(emitted)).toBeUndefined();
+    expect(getOpenRouterStreamErrorContext(emitted)?.association).toBe(
+      "same_call",
+    );
+  });
+
+  const openDeepSeek = (parts: unknown[]) =>
+    open(parts, undefined, undefined, false, DEEPSEEK_1017_SLUG);
+
+  it.each([
+    { name: "no parts", prior: [], expected: "metadata_only" },
+    {
+      name: "stream start and response metadata",
+      prior: [
+        { type: "stream-start", warnings: [] },
+        { type: "response-metadata", id: "gen-meta" },
+      ],
+      expected: "metadata_only",
+    },
+    {
+      name: "reasoning",
+      prior: [{ type: "reasoning-delta", id: "r", delta: "x" }],
+      expected: "nonmetadata",
+    },
+    {
+      name: "a raw chunk",
+      prior: [{ type: "raw", rawValue: {} }],
+      expected: "nonmetadata",
+    },
+    {
+      name: "an unknown part",
+      prior: [{ type: "synthetic-future-part" }],
+      expected: "nonmetadata",
+    },
+    {
+      name: "an earlier error",
+      prior: [{ type: "error", error: { code: 502 } }],
+      expected: "nonmetadata",
+    },
+  ])(
+    "measures $name before the error and forwards the same parts in order",
+    async ({ prior, expected }) => {
+      const error = imageError();
+      const parts = [...prior, { type: "error", error }, { type: "finish" }];
+      const { result } = await openDeepSeek(parts);
+      const forwarded = await readAll(result.stream);
+      expect(forwarded).toHaveLength(parts.length);
+      forwarded.forEach((part, index) => expect(part).toBe(parts[index]));
+      expect(getSameCallDeepSeekImageDownloadPriorParts(error)).toBe(expected);
+    },
+  );
+
+  it("does not invoke error accessors", async () => {
+    const getter = jest.fn(() => MARKER);
+    const error = Object.defineProperty({ code: 413 }, "message", {
+      enumerable: true,
+      get: getter,
+    });
+    const part = { type: "error", error };
+    const { result } = await openDeepSeek([part]);
+    expect((await result.stream.getReader().read()).value).toBe(part);
+    expect(getter).not.toHaveBeenCalled();
+    expect(getSameCallDeepSeekImageDownloadPriorParts(error)).toBeUndefined();
+    expect(getOpenRouterStreamErrorContext(error)?.association).toBe(
+      "same_call",
+    );
+  });
+
+  it("keeps overlapping calls isolated and declines a reused error", async () => {
+    const afterText = imageError();
+    const errorOnly = imageError();
+    const [a, b] = await Promise.all([
+      openDeepSeek([
+        { type: "text-delta", id: "t", delta: "x" },
+        { type: "error", error: afterText },
+      ]),
+      openDeepSeek([{ type: "error", error: errorOnly }]),
+    ]);
+    await readAll(b.result.stream);
+    await readAll(a.result.stream);
+    expect(getSameCallDeepSeekImageDownloadPriorParts(afterText)).toBe(
+      "nonmetadata",
+    );
+    expect(getSameCallDeepSeekImageDownloadPriorParts(errorOnly)).toBe(
+      "metadata_only",
+    );
+
+    const reused = Object.freeze(imageError());
+    for (let call = 0; call < 2; call++)
+      await readAll(
+        (await openDeepSeek([{ type: "error", error: reused }])).result.stream,
+      );
+    expect(getOpenRouterStreamErrorContext(reused)?.association).toBe(
+      "ambiguous",
+    );
+    expect(getSameCallDeepSeekImageDownloadPriorParts(reused)).toBeUndefined();
+  });
+
+  it("snapshots each repeated error against its own preceding parts", async () => {
+    const first = imageError();
+    const second = imageError();
+    const { result } = await openDeepSeek([
+      { type: "error", error: first },
+      { type: "error", error: second },
+    ]);
+    await readAll(result.stream);
+    expect(getSameCallDeepSeekImageDownloadPriorParts(first)).toBe(
+      "metadata_only",
+    );
+    expect(getSameCallDeepSeekImageDownloadPriorParts(second)).toBe(
+      "nonmetadata",
+    );
+  });
 });
