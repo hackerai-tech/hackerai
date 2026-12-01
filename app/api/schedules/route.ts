@@ -1,12 +1,19 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { ChatSDKError } from "@/lib/errors";
+import { phLogger } from "@/lib/posthog/server";
 import { canUseSchedules } from "@/lib/schedules/access";
 import { validateSchedule } from "@/lib/schedules/recurrence";
+import {
+  SCHEDULE_EVENT,
+  scheduleEventProperties,
+  scheduleOutcome,
+  type ScheduleEvent,
+} from "@/lib/schedules/telemetry";
 import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
 
 const privateHeaders = { "Cache-Control": "private, no-store" };
@@ -18,6 +25,7 @@ async function context(req: NextRequest) {
   return {
     enabled,
     organizationId,
+    userId,
     owner: { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, userId },
   };
 }
@@ -73,9 +81,43 @@ export async function GET(req: NextRequest) {
   }
 }
 
+type Tracked = { userId: string } & Omit<ScheduleEvent, "outcome">;
+const TRACKED_ACTIONS = new Set<string>([
+  "save",
+  "pause",
+  "resume",
+  "archive",
+  "delete",
+  "run",
+]);
+
 export async function POST(req: NextRequest) {
+  let tracked: Tracked | undefined;
+  const response = await handlePost(req, (fields) => {
+    tracked = fields;
+  });
+  if (tracked) {
+    // Observability must never change the response.
+    try {
+      const { userId, ...event } = tracked;
+      phLogger.event(SCHEDULE_EVENT, {
+        ...scheduleEventProperties({
+          ...event,
+          outcome: scheduleOutcome(response.status),
+        }),
+        userId,
+      });
+      after(() => phLogger.flush());
+    } catch {
+      /* best effort */
+    }
+  }
+  return response;
+}
+
+async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
   try {
-    const { enabled, owner, organizationId } = await context(req);
+    const { enabled, owner, organizationId, userId } = await context(req);
     const body = await req.json().catch(() => null);
     if (!body || typeof body.action !== "string")
       return failure("Choose an action.", 400);
@@ -84,6 +126,18 @@ export async function POST(req: NextRequest) {
       typeof body.id === "string"
         ? (body.id as Id<"finding_report_schedules">)
         : undefined;
+    if (TRACKED_ACTIONS.has(action)) {
+      const cadence = body.definition?.timing?.type;
+      track({
+        userId,
+        operation: action as Tracked["operation"],
+        ...(action === "run" && { trigger: "manual" as const }),
+        ...(action === "save" && {
+          created: !id,
+          ...(["once", "interval", "weekly"].includes(cadence) && { cadence }),
+        }),
+      });
+    }
     if (action !== "save" && !id) return failure("Choose a schedule.", 400);
     if (!enabled && !["pause", "archive", "delete"].includes(action)) {
       return failure("Schedules are unavailable for this account.", 403);

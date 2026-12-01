@@ -3,6 +3,36 @@ import { api } from "@/convex/_generated/api";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { getCurrentAgentEntitlementContext } from "@/lib/db/actions";
 import { canUseSchedules } from "@/lib/schedules/access";
+import { phLogger } from "@/lib/posthog/server";
+import {
+  SCHEDULE_EVENT,
+  scheduleEventProperties,
+  type ScheduleEvent,
+} from "@/lib/schedules/telemetry";
+
+const RUN_STATUS = {
+  eligible: "completed",
+  ineligible: "skipped",
+  unavailable: "failed",
+} as const;
+
+function captureScheduledRun(
+  userId: string,
+  event: Pick<ScheduleEvent, "outcome" | "run_status">,
+) {
+  try {
+    phLogger.event(SCHEDULE_EVENT, {
+      ...scheduleEventProperties({
+        operation: "run",
+        trigger: "scheduled",
+        ...event,
+      }),
+      userId,
+    });
+  } catch {
+    /* best effort */
+  }
+}
 
 export const dispatchFindingReports = schedules.task({
   id: "dispatch-finding-reports",
@@ -32,13 +62,20 @@ export const dispatchFindingReports = schedules.task({
             access = "unavailable";
           }
           try {
-            await db.mutation(api.findingReports.generate, {
+            const at = await db.mutation(api.findingReports.generate, {
               serviceKey,
               id: row.id,
               userId: row.userId,
               tick: { dueAt: row.dueAt, revision: row.revision, access },
             });
+            // A fenced (stale) tick returns null and generated nothing.
+            if (at !== null)
+              captureScheduledRun(row.userId, {
+                outcome: "success",
+                run_status: RUN_STATUS[access],
+              });
           } catch (error) {
+            captureScheduledRun(row.userId, { outcome: "failed" });
             // Back off this schedule so it cannot occupy a due slot every minute.
             await db.mutation(api.findingReports.deferDue, {
               serviceKey,
@@ -56,6 +93,7 @@ export const dispatchFindingReports = schedules.task({
     }
     if (failed)
       logger.warn("Could not generate all due findings reports", { failed });
+    if (due.length) await phLogger.flush();
     return { due: due.length, failed };
   },
 });

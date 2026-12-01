@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { CalendarClock, ChevronDown, MoreHorizontal, Plus } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,7 +21,12 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 import { getSourceMessageHref } from "@/lib/findings/source-message";
+import {
+  SCHEDULE_EVENT,
+  scheduleEventProperties,
+} from "@/lib/schedules/telemetry";
 import {
   describeTiming,
   formatNextRun,
@@ -244,6 +249,30 @@ export function SchedulesPage() {
   const [pending, setPending] = useState<string>();
   const [openReport, setOpenReport] = useState<{ id: string; at: number }>();
   const [confirmDelete, setConfirmDelete] = useState<ReportSchedule>();
+  const viewed = useRef(false);
+
+  // Exposure: the sidebar also loads this data, so count only this page.
+  useEffect(() => {
+    if (!data || viewed.current) return;
+    viewed.current = true;
+    captureAuthenticatedEvent(
+      SCHEDULE_EVENT,
+      scheduleEventProperties({
+        operation: "view",
+        outcome: "success",
+        enabled: data.enabled,
+        schedule_count: data.schedules.length,
+      }),
+    );
+  }, [data]);
+
+  useEffect(() => {
+    if (!openReport) return;
+    captureAuthenticatedEvent(
+      SCHEDULE_EVENT,
+      scheduleEventProperties({ operation: "open_report", outcome: "success" }),
+    );
+  }, [openReport]);
 
   async function action(
     schedule: ReportSchedule,
