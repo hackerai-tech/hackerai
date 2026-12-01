@@ -11,6 +11,7 @@ import {
 } from "@/lib/ai/tools/utils/e2b-errors";
 import { CURRENT_E2B_SANDBOX_VERSION } from "@/lib/ai/tools/utils/e2b-sandbox-version";
 import {
+  isManagedEgressCluster,
   managedEgressForCluster,
   resolveManagedEgress,
   type ManagedEgressCluster,
@@ -117,12 +118,17 @@ export function parseTraceIp(body: string, maxBytes: number): string | null {
 
 /**
  * Unset, empty or "false" leaves the monitor off. Any other value but exactly
- * "true" is a configuration error, as with the managed egress toggle.
+ * "true" is a configuration error, as with the managed egress toggle. A region
+ * whose proxy is paused has nothing to probe.
  */
 function monitorEnabled(region: ManagedEgressCluster) {
   const value = process.env.E2B_EGRESS_MONITOR_ENABLED;
-  if (value === "true") return true;
   if (!value || value === "false") return false;
+  try {
+    if (value === "true") return isManagedEgressCluster(region);
+  } catch {
+    // An invalid proxied-cluster list is reported below as configuration.
+  }
   throw new EgressHealthError(region, ["configuration"]);
 }
 
