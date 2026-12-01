@@ -220,6 +220,9 @@ function usesPublishedLegacyDesktopCommands(version: string): boolean {
   return patch >= 1 && patch <= 72;
 }
 
+/** The version lookup's first deadline; its class is recorded at this point. */
+const NATIVE_VERSION_LOOKUP_DEADLINE_MS = 500;
+
 /** Distinguishes the 500ms deadline from a native lookup resolving undefined. */
 const NATIVE_VERSION_LOOKUP_TIMED_OUT = Symbol("native version lookup timeout");
 
@@ -1083,10 +1086,18 @@ export class DesktopSandboxBridge {
       generation,
       analyticsOwner,
     );
-    this.nativeAppVersion = nativeVersion.version;
-    this.nativeVersionLookup = nativeVersion.lookup;
     if (wasStopped()) throw new Error("Desktop bridge stopped during startup");
-    // Only a start that is still current may publish its late observation.
+    // Every adapter choice below reads this version, so a timed-out lookup
+    // gets the rest of its existing late window on that same IPC first.
+    const version = nativeVersion.pending
+      ? ((await this.settleTimedOutNativeVersion(nativeVersion.pending)) ??
+        nativeVersion.version)
+      : nativeVersion.version;
+    if (wasStopped()) throw new Error("Desktop bridge stopped during startup");
+    // Only a start that is still current may commit its version or publish
+    // its late observation. The lookup class still records the 500ms result.
+    this.nativeAppVersion = version;
+    this.nativeVersionLookup = nativeVersion.lookup;
     this.nativeVersionLate = nativeVersion.late;
     const osInfo = await this.getOsInfo();
     if (wasStopped()) throw new Error("Desktop bridge stopped during startup");
@@ -1618,8 +1629,9 @@ export class DesktopSandboxBridge {
 
   /**
    * Observation only, of the same timed-out IPC: no new IPC, timer or wait,
-   * and selection never reads it. A settlement after the window or after a
-   * newer start records nothing; only the closed class is kept. Any failure
+   * and selection never reads it; startup commits from that IPC separately.
+   * A settlement after the window or after a newer start records nothing.
+   * Only the closed class is kept. Any failure
    * here omits the observation and never reaches the lookup or a rejection.
    */
   private observeLateNativeVersion(
@@ -1737,6 +1749,58 @@ export class DesktopSandboxBridge {
     this.nativeVersionLateTimer = undefined;
   }
 
+  /**
+   * The same timed-out version IPC, awaited at most until its existing late
+   * window ends. Only a well-formed native version is returned; a rejection,
+   * malformed value or no answer returns undefined and keeps "unknown", which
+   * never selects the published legacy commands. No new IPC is made.
+   */
+  private async settleTimedOutNativeVersion({
+    call,
+    startedAt,
+  }: {
+    call: Promise<unknown>;
+    startedAt: number;
+  }): Promise<string | undefined> {
+    const elapsed = diagnosticElapsedSince(startedAt);
+    if (
+      elapsed === undefined ||
+      elapsed > DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS
+    )
+      return undefined;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const settled = await Promise.race([
+        call.then(
+          (value) => {
+            // A busy WebView can delay the timer callback past its deadline.
+            const settledAt = diagnosticElapsedSince(startedAt);
+            return settledAt !== undefined &&
+              settledAt <= DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS
+              ? classifyNativeVersion(value)
+              : undefined;
+          },
+          () => undefined,
+        ),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(
+            () => resolve(undefined),
+            DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS - elapsed,
+          );
+        }),
+      ]);
+      return settled?.lookup === "resolved_published_legacy" ||
+        settled?.lookup === "resolved_other"
+        ? settled.version
+        : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private async lookupNativeAppVersion(
     generation: number,
     owner: string | undefined,
@@ -1744,6 +1808,7 @@ export class DesktopSandboxBridge {
     version: string;
     lookup: DesktopNativeVersionLookup;
     late?: NativeVersionLateObservation;
+    pending?: { call: Promise<unknown>; startedAt: number };
   }> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -1755,7 +1820,7 @@ export class DesktopSandboxBridge {
         new Promise<typeof NATIVE_VERSION_LOOKUP_TIMED_OUT>((resolve) => {
           timer = setTimeout(
             () => resolve(NATIVE_VERSION_LOOKUP_TIMED_OUT),
-            500,
+            NATIVE_VERSION_LOOKUP_DEADLINE_MS,
           );
         }),
       ]);
@@ -1769,6 +1834,7 @@ export class DesktopSandboxBridge {
             generation,
             owner,
           ),
+          ...(startedAt !== undefined && { pending: { call, startedAt } }),
         };
       // Diagnostics must not delay or prevent recovery.
       return classifyNativeVersion(version);

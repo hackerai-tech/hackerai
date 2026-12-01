@@ -72,7 +72,8 @@ export const DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS = 3_000;
 /**
  * How that same timed-out lookup IPC settled within
  * DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS of its start, for the same start
- * generation. Observation only: the 500ms deadline's selection is unchanged.
+ * generation. Observation only: startup separately awaits that same IPC to
+ * the same bound before selecting, so a settled version is already committed.
  * - pending: unsettled when the failure was read, while the window was open.
  * - unresolved: no settlement inside the window, including a later one.
  */
