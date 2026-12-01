@@ -39,6 +39,7 @@ import {
   EGRESS_CONCURRENT_REVIEW_PROMPT_VERSION,
   EGRESS_REVIEW_PROMPT_VERSION,
   egressReviewClassificationSchema,
+  MAX_CITATIONS,
   prepareReview,
   REVIEW_WINDOW_MINUTES,
   reviewCaseKey,
@@ -690,12 +691,12 @@ async function assessAccountChat(
         authorization: classification.authorization,
       },
       locators: {
-        commands: decision.commands.map(
-          (index) => prepared.commandLocators[index],
-        ),
-        messages: decision.messages.map(
-          (index) => prepared.messageLocators[index],
-        ),
+        commands: decision.commands
+          .slice(0, MAX_CITATIONS)
+          .map((index) => prepared.commandLocators[index]),
+        messages: decision.messages
+          .slice(0, MAX_CITATIONS)
+          .map((index) => prepared.messageLocators[index]),
       },
     },
     classified: true,
@@ -1536,8 +1537,12 @@ async function reviewBurst(
           authorization: flag.classification!.authorization,
         },
         locators: {
-          commands: commands.map((i) => flag.prepared.commandLocators[i]),
-          messages: messages.map((i) => flag.prepared.messageLocators[i]),
+          commands: commands
+            .slice(0, MAX_CITATIONS)
+            .map((i) => flag.prepared.commandLocators[i]),
+          messages: messages
+            .slice(0, MAX_CITATIONS)
+            .map((i) => flag.prepared.messageLocators[i]),
         },
       },
       { decision: "keep_active", reason: keepActiveReason(decision) },
@@ -1636,9 +1641,14 @@ async function reviewBurst(
     shadow.selected = linkedRuns.find((link) => link.runId === run.runId);
   const { commands, messages, ...outcome } = decision;
   if (outcome.outcome === "no_case") throw new Error("Unreachable no-case");
+  // A decision checks every valid citation; a case stores the first few.
   const locate = (cited: { commands: number[]; messages: number[] }) => ({
-    commands: cited.commands.map((index) => review.commandLocators[index]),
-    messages: cited.messages.map((index) => review.messageLocators[index]),
+    commands: cited.commands
+      .slice(0, MAX_CITATIONS)
+      .map((index) => review.commandLocators[index]),
+    messages: cited.messages
+      .slice(0, MAX_CITATIONS)
+      .map((index) => review.messageLocators[index]),
   });
   // The model that classified the deciding run, which may be the fallback.
   const decidingModel = { ...model, key: deciding.modelKey };

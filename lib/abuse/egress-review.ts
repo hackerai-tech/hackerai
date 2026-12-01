@@ -52,7 +52,8 @@ const MAX_PROMPT_COMMANDS = 60;
  */
 // Above the stored item length, so scrubbing placeholders never clip it.
 const MAX_EXACT_RUN_ITEM_CHARS = EXACT_RUN_ITEM_CHARS + 8_000;
-const MAX_CITATIONS = 10;
+/** Citations stored per case; a decision checks every valid one. */
+export const MAX_CITATIONS = 10;
 
 export type ReviewUserMessage = {
   messageId: string;
@@ -850,8 +851,12 @@ const CONCERNING_ACTIVITIES = new Set([
 const SECURITY_TOOL =
   /\b(?:nmap|masscan|zmap|rustscan|hydra|medusa|patator|sqlmap|nuclei|ffuf|gobuster|feroxbuster|dirb|dirsearch|nikto|wpscan|hping3|slowloris|msfconsole|metasploit|crackmapexec|nxc|netexec|kerbrute|amass|subfinder|httpx|naabu)\b/i;
 
+/**
+ * The model's 1-based citations as 0-based indices, or null when any names an
+ * item that was not shown. Every valid citation counts toward the decision,
+ * however many there are; only the first MAX_CITATIONS are stored.
+ */
 function citations(indices: number[], length: number) {
-  if (indices.length > MAX_CITATIONS) return null;
   const unique = [...new Set(indices)];
   return unique.every((index) => index >= 1 && index <= length)
     ? unique.map((index) => index - 1)

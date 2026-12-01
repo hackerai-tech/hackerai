@@ -27,7 +27,6 @@ export {
 } from "@/lib/abuse/egress-outcomes";
 export const BLOCK_NOTICE_SENDER = "abuse@hackerai.co";
 const MAX_CITATIONS = 10;
-const MAX_TARGETS = 5;
 
 /** Exactly "true" enables; anything else, including unset, is off. */
 export function egressAbuseEnforcementGate(
@@ -135,8 +134,8 @@ export function buildIntentConfirmationPrompt(prepared: PreparedReview) {
   ].join("\n");
 }
 
+/** As in the review: every valid citation is checked, however many. */
 function citations(indices: number[], length: number) {
-  if (indices.length > MAX_CITATIONS) return null;
   const unique = [...new Set(indices)];
   return unique.every((index) => index >= 1 && index <= length)
     ? unique.map((index) => index - 1)
@@ -180,12 +179,7 @@ export function decideEnforcement(
     prepared.commands.length,
   );
   const targets = [...new Set(confirmation.targetIds)];
-  if (
-    !messages ||
-    !commands ||
-    targets.length > MAX_TARGETS ||
-    !targets.every(Number.isSafeInteger)
-  )
+  if (!messages || !commands || !targets.every(Number.isSafeInteger))
     return { block: false, reason: "inconclusive" };
   const notEstablished: EnforcementCheck = {
     block: false,
@@ -242,11 +236,12 @@ export function decideEnforcement(
     )
   )
     return notEstablished;
+  // Every citation was verified above; the block records the first few.
   return {
     block: true,
     intentKind: confirmation.intentKind as BlockableIntent,
-    commands,
-    messages,
+    commands: commands.slice(0, MAX_CITATIONS),
+    messages: messages.slice(0, MAX_CITATIONS),
   };
 }
 

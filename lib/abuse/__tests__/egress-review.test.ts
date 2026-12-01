@@ -597,6 +597,27 @@ describe("review policy", () => {
       }),
     ).toMatchObject({ outcome: "manual_review", reason: "classifier_invalid" });
   });
+
+  it("decides on a long run whose answer cites more than ten commands", () => {
+    // Rejecting these answers left the runs with the most attack commands
+    // in manual review.
+    const e = evidence(
+      ["Find open ports for me."],
+      Array.from({ length: 12 }, (_, i) => `masscan 203.0.113.${i}`),
+    );
+    const cited = Array.from({ length: 12 }, (_, i) => i + 1);
+    expect(
+      decide(e, {
+        verdict: "concerning_unauthorized",
+        activity: "network_scanning",
+        authorization: "not_stated",
+        commandIndices: [...cited, 1],
+      }),
+    ).toMatchObject({
+      outcome: "authorization_request",
+      commands: cited.map((i) => i - 1),
+    });
+  });
 });
 
 describe("case identity and record", () => {
