@@ -12,7 +12,7 @@ const columns: ReadonlyArray<{ title: string; links: readonly FooterLink[] }> =
     {
       title: "Product",
       links: [
-        { href: "/product", label: "Product" },
+        { href: "/product", label: "Overview" },
         { href: "/pricing", label: "Pricing" },
         { href: "/download", label: "Download" },
       ],
