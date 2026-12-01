@@ -187,19 +187,37 @@ function nativePathOutputShape(value: string) {
 const NATIVE_PATH_STDERR_SCAN_CODE_UNITS = 2048;
 
 type NativePathStderrFamily =
-  "empty" | "utility_name_prefix" | "runtime_fatal_shape" | "unknown";
+  | "empty"
+  | "utility_name_prefix"
+  | "runtime_fatal_shape"
+  | "shell_command_not_found"
+  | "shell_no_such_file"
+  | "unknown";
 
 /**
  * Classify returned conversion stderr by a fixed leading text shape only. A
  * shape is not proof of its producer or cause, and no text is retained.
  */
-function nativePathStderrFamily(stderr: string): NativePathStderrFamily {
+function nativePathStderrFamily(
+  stderr: string,
+  exitCode: number,
+): NativePathStderrFamily {
   if (stderr.length === 0) return "empty";
   const line = stderr
     .slice(0, NATIVE_PATH_STDERR_SCAN_CODE_UNITS)
     .split(/[\r\n]/, 1)[0];
   // MSYS2 cygpath.cc leads its own messages with its program name.
   if (/^cygpath(?:\.exe)?: /.test(line)) return "utility_name_prefix";
+  if (exitCode === 127) {
+    const shellReport =
+      /^(?:\/(?:usr\/)?bin\/)?bash(?:\.exe)?: (?:line \d{1,8}: )?\/usr\/bin\/cygpath: (command not found|No such file or directory)$/.exec(
+        line,
+      );
+    if (shellReport)
+      return shellReport[1] === "command not found"
+        ? "shell_command_not_found"
+        : "shell_no_such_file";
+  }
   // MSYS2/Cygwin api_fatal: "<n> [<thread>] <program> (<pid>) <path>: *** fatal error".
   if (
     /^ {0,16}\d{1,12} \[[A-Za-z0-9_]{1,32}\] /.test(line) &&
@@ -2538,7 +2556,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   result.exitCode <= 255
                     ? result.exitCode
                     : "other",
-                stderr_family: nativePathStderrFamily(result.stderr),
+                stderr_family: nativePathStderrFamily(
+                  result.stderr,
+                  result.exitCode,
+                ),
               }),
               ...(failure === "non_absolute_output" && {
                 stdout_shape_version: 1,

@@ -6626,12 +6626,40 @@ describe("CentrifugoSandbox", () => {
         "runtime_fatal_shape",
       ],
       [2, "", "command_failed", 2, "empty"],
-      // The name is not leading text: no utility family is inferred.
+      // Classify exact shell reports for exit 127 without inferring their cause.
       [
         127,
         "bash: /usr/bin/cygpath: command not found",
         "missing_utility",
         127,
+        "shell_command_not_found",
+      ],
+      [
+        127,
+        "/usr/bin/bash: line 1: /usr/bin/cygpath: No such file or directory\r\nPRIVATE",
+        "command_failed",
+        127,
+        "shell_no_such_file",
+      ],
+      [
+        127,
+        "bash: line 1: /usr/bin/other: command not found",
+        "missing_utility",
+        127,
+        "unknown",
+      ],
+      [
+        127,
+        "bash: /usr/bin/cygpath: No such file or directory PRIVATE",
+        "command_failed",
+        127,
+        "unknown",
+      ],
+      [
+        1,
+        "bash: /usr/bin/cygpath: No such file or directory",
+        "command_failed",
+        1,
         "unknown",
       ],
       [
