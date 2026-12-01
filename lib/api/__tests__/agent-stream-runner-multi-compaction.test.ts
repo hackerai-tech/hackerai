@@ -25,6 +25,7 @@ import {
 import { PLATFORM_AUTHORIZATION_ANNOTATION } from "@/lib/chat/platform-authorization";
 import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
 import { INFERENCE_MAX_IMAGES_PER_REQUEST } from "@/lib/ai/inference";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { createFileViewPreviewUrlResolver } from "@/lib/ai/tools/utils/file-view-preview-urls";
 
 const mockStreamText = jest.fn();
@@ -2685,6 +2686,92 @@ describe("createAgentStream repeated compaction", () => {
       }
     },
   );
+
+  it("passes the effective Grok Bedrock key to rolling compaction and sends its checkpoint", async () => {
+    mockGetProviderPromptPressure.mockReturnValue(null);
+    const original = [uiMessage("initial", "Continue")];
+    const state = initAgentStreamState(original, {
+      usedTokens: 1_000,
+      maxTokens: 234_000,
+    });
+    // The prepared request exceeded the Grok route's 234K budget.
+    state.lastStepInputTokens = 279_271;
+    const stream = (await createAgentStream(
+      GROK_4_6_BEDROCK_MODEL_KEY,
+      createTestStreamContext({
+        agentModelContextEnabled: true,
+        selectedModelOverride: "hackerai-max",
+        trackedProvider: {
+          languageModel: () => ({ modelId: "x-ai/grok-4.6" }),
+        },
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: () => 0,
+        },
+        summarizationTracker: {
+          hasSummarized: true,
+          summarizationCount: 1,
+          recordSummarization: jest.fn(),
+          recordSummarizationUsage: jest.fn(),
+        },
+      }) as any,
+      state,
+    )) as any;
+    mockCompactModelMessagesInRun.mockResolvedValue({
+      summaryMessage: uiMessage(
+        "summary",
+        "<context_summary>Finding F-1 preserved</context_summary>",
+      ),
+      summarizationUsage: {},
+    });
+
+    const prepared = await stream.prepareStep({
+      steps: [{ toolResults: [] }],
+      stepNumber: 1,
+      messages: [
+        {
+          role: "user",
+          content: `Test fixture.test${" ordinary".repeat(100_000)}`,
+        },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "check-f1",
+              toolName: "run_terminal_cmd",
+              input: { command: "printf F-1" },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "check-f1",
+              toolName: "run_terminal_cmd",
+              output: { type: "text", value: "F-1 confirmed" },
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        nextStepModelName: GROK_4_6_BEDROCK_MODEL_KEY,
+        maxTokens: 234_000,
+      }),
+    );
+    // The compacted request passes the unchanged route-aware send guard.
+    const sent = JSON.stringify(prepared.messages);
+    expect(sent).toContain("Finding F-1 preserved");
+    expect(sent).not.toContain(" ordinary ordinary");
+    expect(mockRunSummarizationStep).not.toHaveBeenCalled();
+    expect(state.finalMessages).toEqual(original);
+  });
 
   it.each([
     ["x-ai/grok-4.6", 234_000],
