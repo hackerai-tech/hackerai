@@ -131,7 +131,7 @@ export class WorkspaceFileError extends Error {
  * No shell commands, file content, or filenames are interpolated as Python.
  */
 export const WORKSPACE_READER_PYTHON = String.raw`
-import os, sys, json, base64, stat, hashlib, errno
+import os, sys, json, base64, stat, hashlib, errno, re
 request = json.loads(base64.b64decode(sys.argv[1]))
 root = sys.argv[2] if len(sys.argv) > 2 else None
 fds = []
@@ -199,7 +199,9 @@ try:
                 kind = 'symlink' if stat.S_ISLNK(info.st_mode) else 'directory' if stat.S_ISDIR(info.st_mode) else 'file' if stat.S_ISREG(info.st_mode) else 'other'
                 entries.append(dict(name=entry.name, kind=kind, size=info.st_size, modified=int(info.st_mtime * 1000)))
         phase = None
-        entries.sort(key=lambda e: (e['kind'] != 'directory', e['name']))
+        # Folders first, then natural order: scan-2 before scan-10, case-insensitive.
+        # Odd split positions are ASCII digit runs, so compared items share a type.
+        entries.sort(key=lambda e: (e['kind'] != 'directory', [int(p) if i % 2 else p.casefold() for i, p in enumerate(re.split('([0-9]+)', e['name']))], e['name']))
         offset = request['offset']
         print(json.dumps(dict(root=root, entries=entries[offset:offset+100], total=len(entries), nextOffset=offset+100 if offset+100 < len(entries) else None)))
     else:

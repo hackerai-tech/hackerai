@@ -449,6 +449,23 @@ exec(reader, dict(__name__='__main__'))
     ).toEqual(["report-102.txt"]);
   });
 
+  it("lists folders first, then names in numeric and case-insensitive order", () => {
+    for (const name of ["scan-10.txt", "scan-2.txt", "Beta.txt", "alpha.txt"])
+      writeFileSync(join(root, name), "x");
+    mkdirSync(join(root, "run-10"));
+    mkdirSync(join(root, "run-9"));
+    expect(
+      read({}).entries.map((entry: { name: string }) => entry.name),
+    ).toEqual([
+      "run-9",
+      "run-10",
+      "alpha.txt",
+      "Beta.txt",
+      "scan-2.txt",
+      "scan-10.txt",
+    ]);
+  });
+
   it("rejects oversized files and special files instead of hanging or returning partial downloads", () => {
     writeFileSync(join(root, "large"), Buffer.alloc(1025));
     expect(read({ action: "download", path: "large" })).toEqual({
