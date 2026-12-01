@@ -1,6 +1,7 @@
 import type { ReceiverCleanupReason } from "@/lib/centrifugo/receiver-diagnostics";
 import type {
   CloudAttachmentDnsDecision,
+  CloudAttachmentEgressListShape,
   CloudAttachmentNetworkRefusal,
 } from "@/lib/utils/cloud-attachment-dns";
 
@@ -732,6 +733,7 @@ export type AttachmentDownloadDnsFallback = {
   decision: CloudAttachmentDnsDecision | "unavailable";
   retryResult: "not_attempted" | "nonzero" | "unobserved" | "threw";
   networkReason?: CloudAttachmentNetworkRefusal;
+  egressListShape?: CloudAttachmentEgressListShape;
 };
 type DnsFallbackContext = {
   attachment_download_dns_fallback_version: 1;
@@ -739,6 +741,8 @@ type DnsFallbackContext = {
   attachment_download_dns_fallback_retry_result: AttachmentDownloadDnsFallback["retryResult"];
   attachment_download_dns_fallback_network_version?: 1;
   attachment_download_dns_fallback_network_reason?: CloudAttachmentNetworkRefusal;
+  /** Only beside `egress_list_restricted`; a list shape, not the policy. */
+  attachment_download_dns_fallback_egress_list_shape?: CloudAttachmentEgressListShape;
 };
 type AnyFailureContext = Partial<
   ResultContext &
@@ -957,6 +961,13 @@ export function recordAttachmentDownloadDnsFallback(
             attachment_download_dns_fallback_network_version: 1 as const,
             attachment_download_dns_fallback_network_reason:
               input.networkReason,
+            ...(input.networkReason === "egress_list_restricted" &&
+            input.egressListShape
+              ? {
+                  attachment_download_dns_fallback_egress_list_shape:
+                    input.egressListShape,
+                }
+              : {}),
           }
         : {}),
     });

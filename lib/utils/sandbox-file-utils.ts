@@ -1151,9 +1151,10 @@ const downloadFileToSandbox = async (
           sandbox,
           url,
           signal,
-          (decision, networkReason) => {
+          (decision, networkReason, egressListShape) => {
             fallback.decision = decision;
             fallback.networkReason = networkReason;
+            fallback.egressListShape = egressListShape;
           },
         );
       } catch (error) {
