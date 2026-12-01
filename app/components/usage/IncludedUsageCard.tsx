@@ -101,9 +101,8 @@ const IncludedUsageCard = ({ subscription }: IncludedUsageCardProps) => {
     {
       revalidateOnFocus: true,
       revalidateOnReconnect: true,
+      // Let SWR back off and retry while a cached error pauses polling.
       refreshInterval: INCLUDED_USAGE_REFRESH_MS,
-      // SWR skips interval refreshes while an error is cached.
-      errorRetryCount: 2,
       onError: (error: unknown) => {
         console.error("Failed to fetch token usage:", error);
       },

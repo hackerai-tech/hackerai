@@ -110,12 +110,15 @@ describe("IncludedUsageCard", () => {
     expect(screen.queryByText("$40.00")).not.toBeInTheDocument();
   });
 
-  it("recovers from a failed refresh and keeps polling without an aggregate change", async () => {
+  it("resumes polling after three failed requests without an aggregate change", async () => {
     jest.useFakeTimers();
+    const retryJitter = jest.spyOn(Math, "random").mockReturnValue(0.5);
     const logError = jest.spyOn(console, "error").mockImplementation(() => {});
     const refreshError = new Error("Temporary balance service error");
     mockGetStatus
       .mockResolvedValueOnce(status(400_000))
+      .mockRejectedValueOnce(refreshError)
+      .mockRejectedValueOnce(refreshError)
       .mockRejectedValueOnce(refreshError)
       .mockResolvedValueOnce(status(350_000))
       .mockResolvedValueOnce(status(300_000));
@@ -132,17 +135,38 @@ describe("IncludedUsageCard", () => {
       );
       expect(screen.getByText("$40.00")).toBeInTheDocument();
 
+      // The next two attempts fail after backoffs of 10 and 20 seconds.
       await act(() => jest.advanceTimersByTimeAsync(30_000));
+      expect(logError).toHaveBeenCalledTimes(3);
+      expect(screen.getByText("$40.00")).toBeInTheDocument();
+
+      await act(() => jest.advanceTimersByTimeAsync(40_000));
       expect(screen.getByText("$35.00")).toBeInTheDocument();
 
-      await act(() => jest.advanceTimersByTimeAsync(30_000));
+      await act(() => jest.advanceTimersByTimeAsync(50_000));
       expect(screen.getByText("$30.00")).toBeInTheDocument();
-      expect(mockGetStatus).toHaveBeenCalledTimes(4);
+      expect(mockGetStatus).toHaveBeenCalledTimes(6);
     } finally {
       unmount();
       logError.mockRestore();
+      retryJitter.mockRestore();
       jest.useRealTimers();
     }
+  });
+
+  it("refreshes the last balance when the connection returns", async () => {
+    mockGetStatus.mockResolvedValueOnce(status(400_000));
+    renderCard("pro");
+    expect(await screen.findByText("$40.00")).toBeInTheDocument();
+
+    mockGetStatus.mockResolvedValueOnce(status(350_000));
+    await act(async () => {
+      window.dispatchEvent(new Event("offline"));
+      window.dispatchEvent(new Event("online"));
+    });
+
+    expect(await screen.findByText("$35.00")).toBeInTheDocument();
+    expect(mockGetStatus).toHaveBeenCalledTimes(2);
   });
 
   it("does not request a paid balance for Free", () => {
