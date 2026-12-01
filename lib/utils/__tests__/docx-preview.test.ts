@@ -37,6 +37,36 @@ it("extracts a DOCX whose package relationship names another main part", async (
   );
 });
 
+it("appends footnote and endnote text, skipping separator notes", async () => {
+  const w = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`;
+  const rel = (id: string, kind: string) =>
+    `<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${kind}" Target="${kind}.xml"/>`;
+  const zip = new JSZip();
+  zip.file(
+    "word/document.xml",
+    `<?xml version="1.0"?><w:document ${w}><w:body><w:p><w:r><w:t>Findings</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p></w:body></w:document>`,
+  );
+  zip.file(
+    "word/_rels/document.xml.rels",
+    `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rel("rId1", "footnotes")}${rel("rId2", "endnotes")}</Relationships>`,
+  );
+  zip.file(
+    "word/footnotes.xml",
+    `<?xml version="1.0"?><w:footnotes ${w}><w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote><w:footnote w:type="continuationNotice" w:id="1"><w:p><w:r><w:t>Continued on next page</w:t></w:r></w:p></w:footnote><w:footnote w:id="2"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> Source: internal audit</w:t></w:r></w:p></w:footnote></w:footnotes>`,
+  );
+  zip.file(
+    "word/endnotes.xml",
+    `<?xml version="1.0"?><w:endnotes ${w}><w:endnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:endnote><w:endnote w:id="1"><w:p><w:r><w:t>Scope excludes R&amp;D hosts</w:t></w:r></w:p></w:endnote></w:endnotes>`,
+  );
+  const text = await extractDocxPreview(
+    await zip.generateAsync({ type: "arraybuffer" }),
+  );
+  expect(text).toContain("Findings");
+  expect(text).toContain("Footnotes:\n1. Source: internal audit");
+  expect(text).toContain("Endnotes:\n1. Scope excludes R&D hosts");
+  expect(text).not.toContain("Continued on next page");
+});
+
 it("rejects malformed documents", async () => {
   await expect(extractDocxPreview(new ArrayBuffer(10))).rejects.toThrow();
 });

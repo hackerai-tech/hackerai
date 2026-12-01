@@ -2,6 +2,7 @@
  * @jest-environment node
  */
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
+import JSZip from "jszip";
 
 jest.mock("../lib/serviceFunctions", () => ({
   action: jest.fn((config: any) => config),
@@ -116,20 +117,20 @@ const saveAskFile = async (
   return saveCall?.[1].content as string | undefined;
 };
 
-describe("Ask text attachments with a byte order mark", () => {
-  beforeEach(async () => {
-    jest.clearAllMocks();
-    delete process.env.UPSTASH_REDIS_REST_URL;
-    delete process.env.UPSTASH_REDIS_REST_TOKEN;
-    const { generateS3DownloadUrl, getS3ObjectSizeBytes, getStoredS3Location } =
-      await import("../s3Utils");
-    (getStoredS3Location as jest.Mock<any>).mockReturnValue(undefined);
-    (generateS3DownloadUrl as jest.Mock<any>).mockResolvedValue(
-      "https://s3.example/download",
-    );
-    (getS3ObjectSizeBytes as jest.Mock<any>).mockResolvedValue(1024);
-  });
+beforeEach(async () => {
+  jest.clearAllMocks();
+  delete process.env.UPSTASH_REDIS_REST_URL;
+  delete process.env.UPSTASH_REDIS_REST_TOKEN;
+  const { generateS3DownloadUrl, getS3ObjectSizeBytes, getStoredS3Location } =
+    await import("../s3Utils");
+  (getStoredS3Location as jest.Mock<any>).mockReturnValue(undefined);
+  (generateS3DownloadUrl as jest.Mock<any>).mockResolvedValue(
+    "https://s3.example/download",
+  );
+  (getS3ObjectSizeBytes as jest.Mock<any>).mockResolvedValue(1024);
+});
 
+describe("Ask text attachments with a byte order mark", () => {
   it.each([
     ["UTF-16LE", utf16le(TEXT)],
     ["UTF-16BE", utf16be(TEXT)],
@@ -165,4 +166,24 @@ describe("Ask text attachments with a byte order mark", () => {
     expect(content).toContain("10.0.0.5");
     expect(content).not.toContain("\u0000");
   });
+});
+
+it("includes footnote text in a saved .docx attachment", async () => {
+  const w = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`;
+  const zip = new JSZip();
+  zip.file(
+    "word/document.xml",
+    `<w:document ${w}><w:body><w:p><w:r><w:t>Findings</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:body></w:document>`,
+  );
+  zip.file(
+    "word/footnotes.xml",
+    `<w:footnotes ${w}><w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:id="1"><w:p><w:r><w:t>Source: internal audit</w:t></w:r></w:p></w:footnote></w:footnotes>`,
+  );
+  const content = await saveAskFile(
+    await zip.generateAsync({ type: "uint8array" }),
+    "report.docx",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  );
+  expect(content).toContain("Findings");
+  expect(content).toContain("Footnotes:\n1. Source: internal audit");
 });

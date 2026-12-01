@@ -17,6 +17,7 @@ import { decode } from "gpt-tokenizer";
 import { getDocument } from "pdfjs-serverless";
 import { CSVLoader } from "@langchain/community/document_loaders/fs/csv";
 import mammoth from "mammoth";
+import JSZip from "jszip";
 import WordExtractor from "word-extractor";
 import { isBinaryFile } from "isbinaryfile";
 import { internal } from "./_generated/api";
@@ -48,6 +49,7 @@ import {
   normalizeImageMediaType,
   validateImageBytes,
 } from "../lib/utils/image-validation";
+import { withDocxNotes } from "../lib/utils/docx-notes";
 import {
   FILE_TOKEN_PERCENT,
   MAX_TOKENS_PAID,
@@ -638,7 +640,10 @@ const processDocxFile = async (
     } else {
       // Use mammoth for .docx files
       const result = await mammoth.extractRawText({ buffer });
-      completeText = result.value;
+      completeText = await withDocxNotes(
+        result.value,
+        await JSZip.loadAsync(buffer),
+      );
     }
 
     const tokens = safeCountTokens(completeText);
