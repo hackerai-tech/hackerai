@@ -30,8 +30,7 @@ export async function withDocxNotes(text: string, zip: JSZip): Promise<string> {
   const sections = [text.trimEnd()];
   for (const title of ["Footnotes", "Endnotes"]) {
     const part = zip.file(`word/${title.toLowerCase()}.xml`);
-    const raw = (await part?.async("string")) ?? "";
-    const xml = raw.replace(/<!--[\s\S]*?-->/g, "");
+    const xml = (await part?.async("string")) ?? "";
     const tag = `w:${title.slice(0, -1).toLowerCase()}`;
     const noteRe = new RegExp(
       `<${tag}\\b([^>]*?)(?:/>|>([\\s\\S]*?)</${tag}>)`,

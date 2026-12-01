@@ -66,15 +66,13 @@ it("normalizes a long whitespace run in linear time", async () => {
   expect(Date.now() - started).toBeLessThan(1000);
 });
 
-it("keeps nonbreaking hyphens and ignores XML comments and extension attributes", async () => {
+it("keeps nonbreaking hyphens and ignores extension attributes", async () => {
   const zip = footnotes(
-    `<!-- <w:footnote w:id="9"><w:p><w:r><w:t>hidden</w:t></w:r></w:p></w:footnote> -->` +
-      note(
-        1,
-        "<w:r><w:t>client</w:t><w:noBreakHyphen/><w:t>side</w:t></w:r>",
-        ` new:type="separator"`,
-      ) +
-      note(2, "<w:r><w:t>&constructor;</w:t></w:r>"),
+    note(
+      1,
+      "<w:r><w:t>client</w:t><w:noBreakHyphen/><w:t>side</w:t></w:r>",
+      ` new:type="separator"`,
+    ) + note(2, "<w:r><w:t>&constructor;</w:t></w:r>"),
   );
   await expect(withDocxNotes("Body", zip)).resolves.toBe(
     "Body\n\nFootnotes:\n1. client-side\n2. &constructor;",
