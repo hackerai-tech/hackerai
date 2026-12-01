@@ -217,6 +217,12 @@ export type ReviewDiagnostic = {
     unconfirmedRunning?: number;
     unconfirmedError?: number;
     unconfirmedOther?: number;
+    /** Unattested rows, by why the worker's attestation is missing. */
+    unattestedHidden?: number;
+    unattestedHandoff?: number;
+    unattestedClientSaved?: number;
+    unattestedUnverified?: number;
+    unattestedUnrecorded?: number;
   };
   /** Which bound left a run's paged history read incomplete. */
   historyLimit?: "pages" | "text" | "stalled";
