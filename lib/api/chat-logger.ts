@@ -40,6 +40,11 @@ import {
   type WideEventBuilder,
 } from "@/lib/logger";
 import type { ChatApiEndpoint } from "@/lib/api/agent-endpoints";
+import type { ProviderFailedImageReferenceDiagnostics } from "@/lib/ai/provider-failed-image-reference";
+import type {
+  ProviderImageReferenceMatchCounts,
+  ProviderRequestMediaCounts,
+} from "@/lib/ai/provider-request-media";
 import type {
   AgentPermissionMode,
   ChatMode,
@@ -219,6 +224,97 @@ function posthogProviderException(
   // or serialize those properties even when the top-level message is safe.
   return enriched;
 }
+
+const isCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+const IMAGE_DIAGNOSTIC_SHARED_KEYS = [
+  "user_image_parts",
+  "tool_image_parts",
+  "url_expiry_hint_expired_images",
+  "url_expiry_hint_near_images",
+  "url_expiry_hint_later_images",
+  "url_expiry_hint_unknown_images",
+  "user_url_images_with_file_reference_match",
+  "user_url_images_without_file_reference_match",
+] as const;
+
+const IMAGE_DIAGNOSTIC_MEDIA_KEYS = [
+  "url_images",
+  ...IMAGE_DIAGNOSTIC_SHARED_KEYS,
+] as const satisfies readonly (keyof ProviderRequestMediaCounts)[];
+
+const IMAGE_DIAGNOSTIC_MATCH_KEYS = [
+  "image_parts",
+  ...IMAGE_DIAGNOSTIC_SHARED_KEYS,
+] as const satisfies readonly (keyof ProviderImageReferenceMatchCounts)[];
+
+const FAILED_IMAGE_REFERENCE_STATUSES: Record<
+  ProviderFailedImageReferenceDiagnostics["status"],
+  true
+> = {
+  matched: true,
+  unmatched: true,
+  redacted: true,
+  unavailable: true,
+  ambiguous: true,
+  bounded: true,
+  unreadable: true,
+};
+
+const FAILED_IMAGE_REFERENCE_CANDIDATE_COUNTS: Record<
+  NonNullable<ProviderFailedImageReferenceDiagnostics["candidate_count"]>,
+  true
+> = { none: true, one: true, multiple: true };
+
+/**
+ * Flat, parseable image-fetch evidence for a rejected provider request. The
+ * PostHog OTLP exporter truncates each attribute to 2,000 characters and keeps
+ * at most 80 attributes, so the nested provider_request can arrive as invalid
+ * JSON or be dropped. This projection holds only safe-integer counts and closed
+ * enums (worst case well under 2,000 characters); callers place it beside
+ * request_id, ahead of variable-length error fields. Never add URLs or text.
+ */
+const getProviderImageDiagnostic = (
+  category: ProviderErrorCategory,
+  providerRequest: ProviderRequestDiagnostics | undefined,
+): Record<string, number | string> | undefined => {
+  if (category !== "provider_4xx") return undefined;
+  try {
+    const media = providerRequest?.media_counts;
+    if (!media || !isCount(media.url_images) || media.url_images === 0)
+      return undefined;
+
+    const diagnostic: Record<string, number | string> = {};
+    for (const key of IMAGE_DIAGNOSTIC_MEDIA_KEYS) {
+      const value = media[key];
+      if (isCount(value)) diagnostic[key] = value;
+    }
+    const failed = providerRequest.failed_image_reference;
+    const status = failed?.status;
+    if (
+      failed &&
+      typeof status === "string" &&
+      FAILED_IMAGE_REFERENCE_STATUSES[status] === true
+    ) {
+      diagnostic.failed_reference_status = status;
+      const candidateCount = failed.candidate_count;
+      if (
+        typeof candidateCount === "string" &&
+        FAILED_IMAGE_REFERENCE_CANDIDATE_COUNTS[candidateCount] === true
+      )
+        diagnostic.failed_reference_candidate_count = candidateCount;
+      for (const key of IMAGE_DIAGNOSTIC_MATCH_KEYS) {
+        const value = failed.matches?.[key];
+        if (isCount(value)) diagnostic[`failed_reference_${key}`] = value;
+      }
+    }
+    return diagnostic;
+  } catch {
+    // Optional diagnostics cannot prevent the underlying error from being logged.
+    return undefined;
+  }
+};
 
 const truncateLogString = (value: string, maxLength = 500): string =>
   value.length > maxLength ? `${value.slice(0, maxLength)}...` : value;
@@ -947,8 +1043,16 @@ export function createChatLogger(config: ChatLoggerConfig) {
         );
       }
 
+      const providerImageDiagnostic = getProviderImageDiagnostic(
+        category,
+        providerRequest,
+      );
       const phContext = {
         ...builder.getDiagnosticContext(),
+        // Keep within the first OTLP attributes; see getProviderImageDiagnostic.
+        ...(providerImageDiagnostic && {
+          provider_image_diagnostic_v1: providerImageDiagnostic,
+        }),
         event: providerErrorEventName(category),
         chatId: config.chatId,
         endpoint: config.endpoint,
