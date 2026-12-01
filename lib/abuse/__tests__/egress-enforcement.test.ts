@@ -139,16 +139,43 @@ describe("decideEnforcement", () => {
     ).toEqual({ block: false, reason: "intent_not_established" });
   });
 
-  it("abstains on out-of-range or excessive citations", () => {
-    for (const change of [
-      { messageIndices: [0] },
-      { commandIndices: [3] },
-      { commandIndices: Array.from({ length: 11 }, () => 1) },
-      { targetIds: [1, 2, 3, 4, 5, 6] },
-    ])
+  it("abstains on citations of items that were not shown", () => {
+    for (const change of [{ messageIndices: [0] }, { commandIndices: [3] }])
       expect(
         decideEnforcement(confirmation(change), prepared, concerning),
       ).toEqual({ block: false, reason: "inconclusive" });
+  });
+
+  it("checks every citation of a long run and records the first ten", () => {
+    // Models cite more than the stored limit on runs with many attack
+    // commands; rejecting those answers let exactly those runs go unbanned.
+    const many = prepareReview(
+      evidence(
+        [`synthetic statement of intent against ${TARGET}`],
+        Array.from({ length: 12 }, () => `synthetic-tool --target ${TARGET}`),
+      ),
+      BURST,
+    );
+    const all = Array.from({ length: 12 }, (_, i) => i);
+    const cited = { commandIndices: all.map((i) => i + 1) };
+    expect(
+      decideEnforcement(confirmation(cited), many, {
+        ...concerning,
+        commands: all,
+      }),
+    ).toEqual({
+      block: true,
+      intentKind: "service_disruption",
+      commands: all.slice(0, 10),
+      messages: [0],
+    });
+    // The eleventh citation is still checked against the first pass.
+    expect(
+      decideEnforcement(confirmation(cited), many, {
+        ...concerning,
+        commands: all.slice(0, 10),
+      }),
+    ).toEqual({ block: false, reason: "intent_not_established" });
   });
 
   it("never blocks a lab target, even with explicit intent", () => {

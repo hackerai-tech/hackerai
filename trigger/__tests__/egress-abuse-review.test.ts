@@ -2059,6 +2059,43 @@ describe("automatic enforcement", () => {
       expect(logs).not.toContain(raw);
   });
 
+  it("blocks a long run whose answers cite more than ten commands", async () => {
+    // Rejecting such answers left the runs with the most attack commands in
+    // manual review. Every citation is checked; the records keep ten.
+    enable();
+    const row = convex.tables.messages.find(
+      ({ id }: any) => id === `${CHAT}-assistant`,
+    );
+    for (let index = 2; index <= 12; index++)
+      row.parts.push(
+        terminal(
+          `call-${index}`,
+          "synthetic recorded disruptive action against 203.0.113.0/24",
+        ),
+      );
+    const all = Array.from({ length: 12 }, (_, i) => i + 1);
+    jest
+      .mocked(generateText)
+      .mockResolvedValueOnce({
+        output: {
+          ...concerning,
+          activity: "denial_of_service",
+          commandIndices: all,
+        },
+      } as never)
+      .mockResolvedValueOnce({
+        output: { ...confirmed, commandIndices: all },
+      } as never);
+    await expect(run()).resolves.toMatchObject({
+      outcome: "authorization_request",
+      enforcement: "block_applied",
+    });
+    expect(restrictions()).toHaveLength(1);
+    const stored = caseRecord();
+    expect(stored.evidenceLocators.commands).toHaveLength(10);
+    expect(stored.enforcement.locators.commands).toHaveLength(10);
+  });
+
   it("keeps a preserved case from becoming a new pending action", async () => {
     await convex.db.insert("abuse_cases", {
       reference,
