@@ -1,5 +1,7 @@
 export type ActiveRuntimeBudget = {
   getElapsedTimeMs: () => number;
+  /** Read-only; true only while an explicit pause is in effect. */
+  isPaused: () => boolean;
   pause: () => void;
   resume: () => void;
   dispose: () => void;
@@ -129,5 +131,7 @@ export function createActiveRuntimeBudget({
 
   schedule();
 
-  return { getElapsedTimeMs, pause, resume, dispose };
+  const isPaused = () => paused && !disposed && !exceeded;
+
+  return { getElapsedTimeMs, isPaused, pause, resume, dispose };
 }
