@@ -22,8 +22,9 @@ const noteText = (body = "") =>
   [...body.matchAll(TEXT_PART)]
     .map((m) => (m[1] !== undefined ? decodeXml(m[1]) : m[2] ? "\t" : "\n"))
     .join("")
-    // Start only at a whitespace run's first character to stay linear.
-    .replace(/(?<!\s)\s*\n\s*/g, "\n")
+    // Collapse spaces around breaks but keep tabs; start each match at the
+    // run's first character so long runs stay linear.
+    .replace(/(?<![ \n])[ \n]*\n[ \n]*/g, "\n")
     .trim();
 
 /** Mammoth's extractRawText skips footnotes and endnotes; append their text. */

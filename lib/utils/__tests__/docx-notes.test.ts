@@ -46,11 +46,11 @@ it("keeps line breaks and tabs inside a note", async () => {
   const zip = footnotes(
     note(
       1,
-      "<w:r><w:t>Allow</w:t><w:br/><w:t>listed</w:t><w:tab/><w:t>hosts</w:t></w:r>",
+      "<w:r><w:t>Allow</w:t><w:br/><w:t>listed</w:t><w:tab/><w:t>hosts</w:t><w:br/><w:tab/><w:t>B</w:t></w:r>",
     ),
   );
   await expect(withDocxNotes("Body", zip)).resolves.toBe(
-    "Body\n\nFootnotes:\n1. Allow\nlisted\thosts",
+    "Body\n\nFootnotes:\n1. Allow\nlisted\thosts\n\tB",
   );
 });
 
