@@ -220,7 +220,10 @@ function usesPublishedLegacyDesktopCommands(version: string): boolean {
   return patch >= 1 && patch <= 72;
 }
 
-/** Distinguishes the 500ms deadline from a native lookup resolving undefined. */
+/** The version lookup's first deadline; its class is recorded at this point. */
+const NATIVE_VERSION_LOOKUP_DEADLINE_MS = 500;
+
+/** Distinguishes the 500ms timer from a lookup without an in-window result. */
 const NATIVE_VERSION_LOOKUP_TIMED_OUT = Symbol("native version lookup timeout");
 
 /**
@@ -241,7 +244,16 @@ function classifyNativeVersion(value: unknown): {
   return { version: "unknown", lookup: "invalid" };
 }
 
-/** Monotonic diagnostics clock. A missing or failing clock only omits evidence. */
+interface NativeVersionSettlement {
+  readonly elapsedMs: number;
+  readonly version: string;
+  readonly lookup: Exclude<
+    DesktopNativeVersionLateLookup,
+    "pending" | "unresolved"
+  >;
+}
+
+/** Read the monotonic clock when it returns a finite timestamp. */
 function readDiagnosticClock(): number | undefined {
   try {
     const now = performance.now();
@@ -1083,10 +1095,18 @@ export class DesktopSandboxBridge {
       generation,
       analyticsOwner,
     );
-    this.nativeAppVersion = nativeVersion.version;
-    this.nativeVersionLookup = nativeVersion.lookup;
     if (wasStopped()) throw new Error("Desktop bridge stopped during startup");
-    // Only a start that is still current may publish its late observation.
+    // Every adapter choice below reads this version, so a timed-out lookup
+    // gets the rest of its existing late window on that same IPC first.
+    const version = nativeVersion.pending
+      ? ((await this.settleTimedOutNativeVersion(nativeVersion.pending)) ??
+        nativeVersion.version)
+      : nativeVersion.version;
+    if (wasStopped()) throw new Error("Desktop bridge stopped during startup");
+    // Only a start that is still current may commit its version or publish
+    // its late observation. The lookup class still records the 500ms result.
+    this.nativeAppVersion = version;
+    this.nativeVersionLookup = nativeVersion.lookup;
     this.nativeVersionLate = nativeVersion.late;
     const osInfo = await this.getOsInfo();
     if (wasStopped()) throw new Error("Desktop bridge stopped during startup");
@@ -1617,44 +1637,28 @@ export class DesktopSandboxBridge {
   }
 
   /**
-   * Observation only, of the same timed-out IPC: no new IPC, timer or wait,
-   * and selection never reads it. A settlement after the window or after a
-   * newer start records nothing; only the closed class is kept. Any failure
-   * here omits the observation and never reaches the lookup or a rejection.
+   * Keep the closed classification from the same in-window settlement used
+   * for adapter selection. A superseded start records nothing.
    */
   private observeLateNativeVersion(
-    call: Promise<unknown>,
+    settlement: Promise<NativeVersionSettlement | undefined>,
     startedAt: number | undefined,
     generation: number,
     owner: string | undefined,
   ): NativeVersionLateObservation | undefined {
     if (startedAt === undefined) return undefined;
-    try {
-      const late: NativeVersionLateObservation = { startedAt, owner };
-      const record = (settled: NativeVersionLateObservation["settled"]) => {
-        try {
-          const elapsed = diagnosticElapsedSince(startedAt);
-          if (
-            generation === this.startupGeneration &&
-            elapsed !== undefined &&
-            elapsed <= DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS &&
-            settled
-          ) {
-            late.settled = settled;
-            late.report?.(settled);
-          }
-        } catch {
-          // Diagnostics only.
+    const late: NativeVersionLateObservation = { startedAt, owner };
+    void settlement.then((result) => {
+      try {
+        if (result && generation === this.startupGeneration) {
+          late.settled = result.lookup;
+          late.report?.(result.lookup);
         }
-      };
-      void Promise.resolve(call).then(
-        (value) => record(classifyNativeVersion(value).lookup),
-        () => record("rejected"),
-      );
-      return late;
-    } catch {
-      return undefined;
-    }
+      } catch {
+        // Diagnostics only.
+      }
+    });
+    return late;
   }
 
   /**
@@ -1737,6 +1741,34 @@ export class DesktopSandboxBridge {
     this.nativeVersionLateTimer = undefined;
   }
 
+  /** Wait only for the remainder of the original lookup's window. */
+  private async settleTimedOutNativeVersion({
+    call,
+    startedAt,
+  }: {
+    call: Promise<NativeVersionSettlement | undefined>;
+    startedAt: number;
+  }): Promise<string | undefined> {
+    const elapsed = diagnosticElapsedSince(startedAt);
+    const remaining =
+      elapsed === undefined
+        ? 0
+        : Math.max(0, DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS - elapsed);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // A settled in-window result wins even if startup resumes at the deadline.
+      const result = await Promise.race([
+        call,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), remaining);
+        }),
+      ]);
+      return result?.version;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private async lookupNativeAppVersion(
     generation: number,
     owner: string | undefined,
@@ -1744,38 +1776,71 @@ export class DesktopSandboxBridge {
     version: string;
     lookup: DesktopNativeVersionLookup;
     late?: NativeVersionLateObservation;
+    pending?: {
+      call: Promise<NativeVersionSettlement | undefined>;
+      startedAt: number;
+    };
   }> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const { invoke } = await import("@tauri-apps/api/core");
       const startedAt = readDiagnosticClock();
-      const call = invoke<unknown>("plugin:app|version");
-      const version = await Promise.race([
+      const settle = (
+        value: unknown,
+        rejected = false,
+      ): NativeVersionSettlement | undefined => {
+        const elapsedMs =
+          startedAt === undefined
+            ? undefined
+            : diagnosticElapsedSince(startedAt);
+        // A delayed timer callback cannot make an expired result eligible.
+        if (
+          elapsedMs === undefined ||
+          elapsedMs > DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS
+        )
+          return undefined;
+        return {
+          ...(rejected
+            ? { version: "unknown", lookup: "rejected" }
+            : classifyNativeVersion(value)),
+          elapsedMs,
+        };
+      };
+      const call = invoke<unknown>("plugin:app|version").then(
+        (value) => settle(value),
+        () => settle(undefined, true),
+      );
+      const initial = await Promise.race([
         call,
         new Promise<typeof NATIVE_VERSION_LOOKUP_TIMED_OUT>((resolve) => {
           timer = setTimeout(
             () => resolve(NATIVE_VERSION_LOOKUP_TIMED_OUT),
-            500,
+            NATIVE_VERSION_LOOKUP_DEADLINE_MS,
           );
         }),
       ]);
-      if (version === NATIVE_VERSION_LOOKUP_TIMED_OUT)
-        return {
-          version: "unknown",
-          lookup: "timeout",
-          late: this.observeLateNativeVersion(
-            call,
-            startedAt,
-            generation,
-            owner,
-          ),
-        };
-      // Diagnostics must not delay or prevent recovery.
-      return classifyNativeVersion(version);
+      if (
+        initial &&
+        initial !== NATIVE_VERSION_LOOKUP_TIMED_OUT &&
+        initial.elapsedMs <= NATIVE_VERSION_LOOKUP_DEADLINE_MS
+      )
+        return initial;
+      return {
+        version:
+          initial === NATIVE_VERSION_LOOKUP_TIMED_OUT
+            ? "unknown"
+            : (initial?.version ?? "unknown"),
+        lookup: "timeout",
+        late: this.observeLateNativeVersion(call, startedAt, generation, owner),
+        ...(initial === NATIVE_VERSION_LOOKUP_TIMED_OUT &&
+          startedAt !== undefined && {
+            pending: { call, startedAt },
+          }),
+      };
     } catch {
       return { version: "unknown", lookup: "rejected" };
     } finally {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
     }
   }
 

@@ -4097,7 +4097,10 @@ describe("file_stat receiver diagnostics", () => {
   );
 
   /** Starts with a controlled version lookup; fake timers drive its deadline. */
-  async function startWithLookup(lookup: () => Promise<unknown>) {
+  async function startWithLookup(
+    lookup: () => Promise<unknown>,
+    { atWindowEnd = false } = {},
+  ) {
     mockUseAuthorizedNative = true;
     const original = mockInvokeHandler;
     mockInvokeHandler = (cmd, args) =>
@@ -4110,6 +4113,10 @@ describe("file_stat receiver diagnostics", () => {
     const registeredBeforeDeadline =
       config.connectDesktop.mock.calls.length > 0;
     await jest.advanceTimersByTimeAsync(1);
+    // A timed-out lookup holds startup only to its existing 3s late window;
+    // read past it so the late class is deterministic.
+    if (!registeredBeforeDeadline)
+      await jest.advanceTimersByTimeAsync(atWindowEnd ? 2_500 : 2_501);
     await started;
     // Neither adapter reports a missing command, so no fallback may occur.
     mockInvokeHandler = async (cmd, args) =>
@@ -4181,8 +4188,8 @@ describe("file_stat receiver diagnostics", () => {
       lookup: () => new Promise(() => {}),
       nativeVersionLookup: "timeout",
       deadline: true,
-      // Read inside the late window, before any settlement.
-      late: { nativeVersionLateLookup: "pending" },
+      // Startup already waited out the late window without a settlement.
+      late: { nativeVersionLateLookup: "unresolved" },
       ...authorizedDenial,
     },
   ])(
@@ -4228,45 +4235,62 @@ describe("file_stat receiver diagnostics", () => {
     },
   );
 
-  it("keeps a timeout when the lookup resolves a legacy version late", async () => {
+  it("commits a legacy version from the same late lookup before any selection", async () => {
     jest.useFakeTimers();
-    // Settles after startup, inside the bounded late window. waitFor advances
-    // fake timers while polling, so leave room before the first read.
-    const started = await startWithLookup(
+    mockUseAuthorizedNative = true;
+    const lookup = jest.fn(
       () =>
         new Promise((resolve) => setTimeout(() => resolve("0.0.72"), 2_500)),
     );
+    const original = mockInvokeHandler;
+    mockInvokeHandler = (cmd, args) =>
+      cmd === "plugin:app|version" ? lookup() : original(cmd, args);
+    const config = buildConfig();
+    const bridge = new DesktopSandboxBridge(config);
     try {
-      getPublicationHandler()({ data: statMessage("stat-before-late") });
-      await waitFor(() => expect(fileErrors()).toHaveLength(1));
-      // The late result settles after startup and must not change selection.
-      await jest.advanceTimersByTimeAsync(2_000);
-      getPublicationHandler()({ data: statMessage("stat-after-late") });
-      await waitFor(() => expect(fileErrors()).toHaveLength(2));
+      const started = bridge.start();
+      await jest.advanceTimersByTimeAsync(2_499);
+      // Startup prepares the version before any adapter choice or registration.
+      expect(config.connectDesktop).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      await started;
+      expect(config.connectDesktop).toHaveBeenCalledTimes(1);
+      const { invoke } = await import("@tauri-apps/api/core");
+      const startup = (invoke as jest.Mock).mock.calls.map(([cmd]) => cmd);
+      // The legacy probe and OS lookup, never an authorized or new-only one.
+      expect(startup).toContain("desktop_file_request");
+      expect(startup).not.toContain("probe_desktop_file_bridge");
+      expect(startup).not.toContain("get_desktop_os_info");
+      expect(
+        startup.filter((cmd) => String(cmd).startsWith("authorized_")),
+      ).toEqual([]);
+      expect(lookup).toHaveBeenCalledTimes(1);
 
-      // Only the separate late observation reflects the settlement.
-      expect(fileErrors().map((error) => error.receiverDiagnostic)).toEqual([
-        {
+      mockInvokeHandler = async (cmd, args) =>
+        cmd === "desktop_file_request"
+          ? reject("PRIVATE legacy native failure")
+          : original(cmd, args);
+      mockSubscription.publish.mockClear();
+      (invoke as jest.Mock).mockClear();
+      getPublicationHandler()({ data: statMessage("stat-late-legacy") });
+      await waitFor(() => expect(fileErrors()).toHaveLength(1));
+
+      // The class still records the 500ms deadline; selection uses the commit.
+      expect(fileErrors()[0]).toEqual({
+        type: "file_error",
+        requestId: "stat-late-legacy",
+        message: "PRIVATE legacy native failure",
+        receiverDiagnostic: {
           version: 1,
           stage: "native_invoke",
-          adapter: "authorized_native",
+          adapter: "published_legacy_native",
           nativeVersionLookup: "timeout",
-          nativeVersionLateLookup: "pending",
         },
-        {
-          version: 1,
-          stage: "native_invoke",
-          adapter: "authorized_native",
-          nativeVersionLookup: "timeout",
-          nativeVersionLateLookup: "resolved_published_legacy",
-        },
-      ]);
-      expect(fileIpc(started.invoke)).toEqual([
-        "authorized_desktop_file_request",
-        "authorized_desktop_file_request",
-      ]);
+      });
+      expect(fileIpc(invoke as jest.Mock)).toEqual(["desktop_file_request"]);
+      expect(lookup).toHaveBeenCalledTimes(1);
     } finally {
-      await started.bridge.stop();
+      await bridge.stop();
       jest.useRealTimers();
     }
   });
@@ -4325,54 +4349,65 @@ describe("file_stat receiver diagnostics", () => {
       name: string;
       settle?: Settle;
       settleAt?: number;
-      readAt: number;
-      late: string;
+      /** When startup registers: the settlement, else the window's end. */
+      registeredAt: number;
+      /** The committed legacy adapter, or the unchanged authorized denial. */
+      legacy?: true;
+      late?: string;
     }>([
       {
         name: "a delayed published 0.0.71",
         settle: resolveWith("0.0.71"),
         settleAt: 1_500,
-        readAt: 2_000,
-        late: "resolved_published_legacy",
+        registeredAt: 1_500,
+        legacy: true,
       },
       {
         name: "a late authorized-capable version",
         settle: resolveWith("0.0.74"),
         settleAt: 1_500,
-        readAt: 2_000,
+        registeredAt: 1_500,
         late: "resolved_other",
       },
       {
-        // Also proves the observer's rejection handler never leaks one.
+        // Also proves neither rejection handler leaks one.
         name: "a late rejection",
         settle: (_resolve, rejectLookup) =>
           rejectLookup(new Error("PRIVATE lookup failure 0.0.71")),
         settleAt: 1_500,
-        readAt: 2_000,
+        registeredAt: 1_500,
         late: "rejected",
+      },
+      {
+        // A malformed answer is not a version and never selects legacy.
+        name: "a late malformed version",
+        settle: resolveWith("0.0.71-PRIVATE"),
+        settleAt: 1_500,
+        registeredAt: 1_500,
+        late: "invalid",
       },
       {
         name: "0.0.71 exactly at the window's end",
         settle: resolveWith("0.0.71"),
         settleAt: 3_000,
-        readAt: 3_500,
-        late: "resolved_published_legacy",
+        registeredAt: 3_000,
+        legacy: true,
       },
       {
         name: "0.0.71 just after the window",
         settle: resolveWith("0.0.71"),
         settleAt: 3_001,
-        readAt: 3_500,
+        registeredAt: 3_000,
         late: "unresolved",
       },
       {
-        name: "a lookup still pending inside the window",
-        readAt: 500,
-        late: "pending",
+        name: "a lookup that never settles",
+        registeredAt: 3_000,
+        late: "unresolved",
       },
     ])(
-      "reports $late for $name without changing startup or selection",
-      async ({ settle, settleAt, readAt, late }) => {
+      "selects from $name within the existing window and never downgrades otherwise",
+      async ({ settle, settleAt, registeredAt, legacy, late }) => {
         jest.useFakeTimers();
         const lookup = jest.fn(
           () =>
@@ -4386,26 +4421,54 @@ describe("file_stat receiver diagnostics", () => {
         const bridge = new DesktopSandboxBridge(config);
         try {
           const started = bridge.start();
-          await jest.advanceTimersByTimeAsync(499);
-          // The original deadline still gates registration.
+          await jest.advanceTimersByTimeAsync(registeredAt - 1);
+          // Never registered before the version is settled or the window ends.
           expect(config.connectDesktop).not.toHaveBeenCalled();
           await jest.advanceTimersByTimeAsync(1);
           await started;
+          const { invoke: startupInvoke } =
+            await import("@tauri-apps/api/core");
+          const startup = (startupInvoke as jest.Mock).mock.calls.map(
+            ([cmd]) => cmd,
+          );
+          // Startup made exactly the IPC its committed adapter allows.
+          expect(startup.includes("probe_desktop_file_bridge")).toBe(!legacy);
+          expect(startup.includes("get_desktop_os_info")).toBe(!legacy);
           expect(config.connectDesktop).toHaveBeenCalledWith(
             expect.objectContaining({
-              capabilities: expect.objectContaining({ files: false }),
+              capabilities: expect.objectContaining({ files: !!legacy }),
+              ...(legacy && {
+                osInfo: expect.objectContaining({ platform: "darwin" }),
+              }),
             }),
           );
           const invoke = await resetObservedCalls();
-          await jest.advanceTimersByTimeAsync(readAt - 500);
+          // Read past the window so no late class can still be pending.
+          await jest.advanceTimersByTimeAsync(3_001 - registeredAt);
 
           getPublicationHandler()({ data: statMessage("stat-acl") });
-          await waitFor(() => expect(fileErrors()).toHaveLength(1));
+          await waitFor(() =>
+            expect(mockSubscription.publish).toHaveBeenCalled(),
+          );
 
-          expect(fileErrors()).toEqual([aclStatError(late)]);
-          // One authorized operation: no downgrade, no re-selection from the
-          // late value, and no new version IPC.
-          expect(fileIpc(invoke)).toEqual(["authorized_desktop_file_request"]);
+          if (legacy) {
+            // The published binary's own command answers; nothing is denied.
+            expect(fileErrors()).toEqual([]);
+            expect(mockSubscription.publish).toHaveBeenCalledWith(
+              expect.objectContaining({
+                type: "file_stat_result",
+                requestId: "stat-acl",
+              }),
+            );
+            expect(fileIpc(invoke)).toEqual(["desktop_file_request"]);
+          } else {
+            expect(fileErrors()).toEqual([aclStatError(late!)]);
+            // One authorized operation: no downgrade and no repeat.
+            expect(fileIpc(invoke)).toEqual([
+              "authorized_desktop_file_request",
+            ]);
+          }
+          // No new version IPC.
           expect(lookup).toHaveBeenCalledTimes(1);
           expect(
             JSON.stringify(mockSubscription.publish.mock.calls),
@@ -4417,6 +4480,164 @@ describe("file_stat receiver diagnostics", () => {
         }
       },
     );
+
+    it.each([
+      { phase: "before the initial timer", elapsed: 100 },
+      { phase: "after the initial timer", elapsed: 1_500 },
+    ])(
+      "rejects an expired legacy result with delayed callbacks $phase",
+      async ({ elapsed }) => {
+        jest.useFakeTimers();
+        let resolveLookup!: (value: unknown) => void;
+        installAclDenied(
+          () =>
+            new Promise((resolve) => {
+              resolveLookup = resolve;
+            }),
+        );
+        const bridge = new DesktopSandboxBridge(buildConfig());
+        let clock: jest.SpyInstance | undefined;
+        try {
+          const started = bridge.start();
+          await jest.advanceTimersByTimeAsync(elapsed);
+          // Model an IPC completion delivered after the deadline while the
+          // WebView has not yet run the deadline timer callback.
+          clock = jest.spyOn(performance, "now").mockReturnValue(3_001);
+          resolveLookup("0.0.71");
+          await started;
+          const invoke = await resetObservedCalls();
+
+          getPublicationHandler()({ data: statMessage("stat-acl") });
+          await waitFor(() => expect(fileErrors()).toHaveLength(1));
+          expect(fileErrors()).toEqual([aclStatError("unresolved")]);
+          expect(fileIpc(invoke)).toEqual(["authorized_desktop_file_request"]);
+        } finally {
+          clock?.mockRestore();
+          await bridge.stop();
+          jest.useRealTimers();
+        }
+      },
+    );
+
+    it("uses the in-window legacy result when the clock crosses the deadline after settlement", async () => {
+      jest.useFakeTimers();
+      let resolveLookup!: (value: unknown) => void;
+      installAclDenied(
+        () =>
+          new Promise((resolve) => {
+            resolveLookup = resolve;
+          }),
+      );
+      const bridge = new DesktopSandboxBridge(buildConfig());
+      let clock: jest.SpyInstance | undefined;
+      try {
+        const started = bridge.start();
+        await jest.advanceTimersByTimeAsync(1_500);
+        clock = jest
+          .spyOn(performance, "now")
+          .mockReturnValueOnce(2_999.95)
+          .mockReturnValue(3_000.05);
+        resolveLookup("0.0.71");
+        await started;
+        const invoke = await resetObservedCalls();
+
+        getPublicationHandler()({ data: statMessage("stat-acl") });
+        await waitFor(() =>
+          expect(mockSubscription.publish).toHaveBeenCalledWith(
+            expect.objectContaining({
+              type: "file_stat_result",
+              requestId: "stat-acl",
+            }),
+          ),
+        );
+        expect(fileIpc(invoke)).toEqual(["desktop_file_request"]);
+      } finally {
+        clock?.mockRestore();
+        await bridge.stop();
+        jest.useRealTimers();
+      }
+    });
+
+    it("sends the published binary's own terminal command after a late 0.0.71", async () => {
+      jest.useFakeTimers();
+      installAclDenied(
+        () =>
+          new Promise((resolve) => setTimeout(() => resolve("0.0.71"), 1_500)),
+      );
+      const bridge = new DesktopSandboxBridge(buildConfig());
+      try {
+        const started = bridge.start();
+        await jest.advanceTimersByTimeAsync(1_500);
+        await started;
+        const invoke = await resetObservedCalls();
+        mockInvokeHandler = async (cmd) => {
+          if (cmd !== "execute_stream_command")
+            throw new Error(`Command ${cmd} not allowed by ACL`);
+          capturedChannel?.onmessage?.({ type: "exit", exitCode: 0 });
+        };
+        getPublicationHandler()({
+          data: {
+            type: "command",
+            commandId: "late-legacy-command",
+            command: "printf safe",
+            authorizationId: "a".repeat(64),
+            targetConnectionId: "conn-123",
+          },
+        });
+        await waitFor(() =>
+          expect(invoke).toHaveBeenCalledWith(
+            "execute_stream_command",
+            expect.objectContaining({ command: "printf safe" }),
+          ),
+        );
+        expect(
+          invoke.mock.calls
+            .map(([cmd]) => cmd)
+            .filter((cmd) => String(cmd).startsWith("execute_")),
+        ).toEqual(["execute_stream_command"]);
+      } finally {
+        await bridge.stop();
+        jest.useRealTimers();
+      }
+    });
+
+    it("commits nothing when stopped while preparing a timed-out version", async () => {
+      jest.useFakeTimers();
+      let resolveLookup!: (value: unknown) => void;
+      installAclDenied(
+        () =>
+          new Promise((resolve) => {
+            resolveLookup = resolve;
+          }),
+      );
+      const config = buildConfig();
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        const started = bridge.start();
+        const failure = expect(started).rejects.toThrow(
+          "stopped during startup",
+        );
+        await jest.advanceTimersByTimeAsync(1_000);
+        await bridge.stop();
+        resolveLookup("0.0.71");
+        await jest.advanceTimersByTimeAsync(0);
+        await failure;
+        expect(config.connectDesktop).not.toHaveBeenCalled();
+        const { invoke } = await import("@tauri-apps/api/core");
+        // No startup IPC after the version: no OS info, probe or stdin probe.
+        expect(
+          (invoke as jest.Mock).mock.calls
+            .map(([cmd]) => cmd)
+            .filter(
+              (cmd) =>
+                cmd !== "plugin:app|version" && cmd !== "get_environment_id",
+            ),
+        ).toEqual([]);
+      } finally {
+        await bridge.stop();
+        jest.useRealTimers();
+      }
+    });
 
     it("never attributes a stopped start's late version to the next start", async () => {
       jest.useFakeTimers();
@@ -4443,17 +4664,23 @@ describe("file_stat receiver diagnostics", () => {
         await staleFailure;
 
         const current = bridge.start();
-        await jest.advanceTimersByTimeAsync(500);
-        await current;
-        const invoke = await resetObservedCalls();
-        // Inside both calls' windows, but it belongs to the stopped start.
+        await jest.advanceTimersByTimeAsync(1_000);
+        // Inside both calls' windows, while the current start is still
+        // preparing its version, but it belongs to the stopped start.
         resolveStale("0.0.71");
-        await jest.advanceTimersByTimeAsync(0);
+        await jest.advanceTimersByTimeAsync(2_001);
+        await current;
+        const { invoke: startupInvoke } = await import("@tauri-apps/api/core");
+        // The stale answer selected nothing for the current start.
+        expect(
+          (startupInvoke as jest.Mock).mock.calls.map(([cmd]) => cmd),
+        ).toContain("probe_desktop_file_bridge");
+        const invoke = await resetObservedCalls();
 
         getPublicationHandler()({ data: statMessage("stat-acl") });
         await waitFor(() => expect(fileErrors()).toHaveLength(1));
 
-        expect(fileErrors()).toEqual([aclStatError("pending")]);
+        expect(fileErrors()).toEqual([aclStatError("unresolved")]);
         expect(fileIpc(invoke)).toEqual(["authorized_desktop_file_request"]);
         expect(lookup).toHaveBeenCalledTimes(2);
       } finally {
@@ -4469,7 +4696,7 @@ describe("file_stat receiver diagnostics", () => {
       let clock: jest.SpyInstance | undefined;
       try {
         const started = bridge.start();
-        await jest.advanceTimersByTimeAsync(500);
+        await jest.advanceTimersByTimeAsync(3_000);
         await started;
         const invoke = await resetObservedCalls();
         clock = jest.spyOn(performance, "now").mockImplementation(() => {
@@ -4528,7 +4755,9 @@ describe("file_stat receiver diagnostics", () => {
         const bridge = new DesktopSandboxBridge(buildConfig());
         const t0 = performance.now();
         const started = bridge.start();
-        await jest.advanceTimersByTimeAsync(500);
+        // An unsettled lookup returns from startup exactly at the window's
+        // inclusive end, the only point a stat can still read pending.
+        await jest.advanceTimersByTimeAsync(3_000);
         await started;
         const invoke = await resetObservedCalls();
         await beforeStat?.(t0);
@@ -4541,22 +4770,12 @@ describe("file_stat receiver diagnostics", () => {
       }
 
       it.each([
-        {
-          name: "a delayed published 0.0.71",
-          settleAt: 1_500 as number | undefined,
-          outcome: "resolved_published_legacy",
-        },
-        // Inclusive bound: this settlement reports before the expiry timer.
-        {
-          name: "0.0.71 exactly at the window's end",
-          settleAt: 3_000,
-          outcome: "resolved_published_legacy",
-        },
+        // In-window settlements commit at startup and never reach a denial.
         // The lookup's own settlement just past the bound does not qualify;
         // the window's timer reports instead.
         {
           name: "0.0.71 just after the window",
-          settleAt: 3_001,
+          settleAt: 3_001 as number | undefined,
           outcome: "unresolved",
         },
         {
@@ -4577,18 +4796,15 @@ describe("file_stat receiver diagnostics", () => {
           );
           const { bridge, invoke, t0 } = await failWhilePending(lookup);
           try {
+            // Still exactly at the window's end: expiry reports nothing
+            // before 3001ms, and no settlement qualified.
+            expect(performance.now() - t0).toBe(3_000);
             expect(lateEvents()).toEqual([]);
+            await jest.advanceTimersByTimeAsync(1);
+            expect(lateEvents()).toHaveLength(1);
             // A second exact denial in the same start does not arm again.
             getPublicationHandler()({ data: statMessage("stat-acl-2") });
             await waitFor(() => expect(fileErrors()).toHaveLength(2));
-            // At exactly 3000ms only an in-window settlement has reported;
-            // expiry reports nothing before 3001ms.
-            await jest.advanceTimersByTimeAsync(t0 + 3_000 - performance.now());
-            expect(lateEvents()).toHaveLength(
-              settleAt !== undefined && settleAt <= 3_000 ? 1 : 0,
-            );
-            await jest.advanceTimersByTimeAsync(1);
-            expect(lateEvents()).toHaveLength(1);
             await jest.advanceTimersByTimeAsync(5_000);
 
             expect(lateEvents()).toEqual([
@@ -4727,9 +4943,12 @@ describe("file_stat receiver diagnostics", () => {
 
       it("never arms for a pending lookup beside another authorized rejection", async () => {
         jest.useFakeTimers();
-        const started = await startWithLookup(() => new Promise(() => {}));
+        const started = await startWithLookup(() => new Promise(() => {}), {
+          atWindowEnd: true,
+        });
         try {
           getPublicationHandler()({ data: statMessage("stat-other") });
+          await jest.advanceTimersByTimeAsync(0);
           await waitFor(() => expect(fileErrors()).toHaveLength(1));
           expect(fileErrors()[0]).toMatchObject({
             message: "Desktop operation was not authorized",
