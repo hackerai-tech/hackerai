@@ -4,10 +4,12 @@
  * response arrives, so no request body is retained while the stream is read.
  * Only counts and lengths are reported; never content, names, IDs, or URLs.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   AMAZON_BEDROCK_ONLY_ROUTING,
   OPENROUTER_US_BASE_URL,
 } from "./grok-bedrock";
+import type { OpenRouterWireObserverEvent } from "./openrouter-stream-completion";
 import { describeBedrockStreamRejection } from "./openrouter-tool-pairing-diagnostic";
 
 const GROK_4_6_SLUG = "x-ai/grok-4.6";
@@ -174,4 +176,123 @@ export function reportGrokBedrockPromptCapRejection(
   } catch {
     return false;
   }
+}
+
+/** Whether the selected fetch had a request shape, or the bounded reason it had none. */
+export type GrokBedrockWireRequest =
+  | "described"
+  | "size_guard_rejection"
+  | "unmeasured_body"
+  | "unparsed_body"
+  | "not_matched";
+
+/** The observer's first terminal; a later frame is never inspected. */
+export type GrokBedrockWireTerminal =
+  | "none"
+  | "finish"
+  | "error_suppressed"
+  | "error_reported"
+  | "error_not_reported";
+
+/**
+ * What the selected outbound fetch of one opted-in SDK stream call observed,
+ * read when that call emits its error part. A call whose fetch could not be
+ * bound to it, or that bound more than one fetch, has no observations.
+ */
+export type GrokBedrockWireObservation =
+  | Readonly<{ version: 1; association: "unavailable" | "ambiguous" }>
+  | (Readonly<{
+      version: 1;
+      association: "same_call";
+      request: GrokBedrockWireRequest;
+      observer: "attached" | "unattached";
+      terminal: GrokBedrockWireTerminal;
+    }> &
+      Partial<GrokBedrockRequestShape>);
+
+type WireAttempt = {
+  request?: GrokBedrockWireRequest;
+  shape?: GrokBedrockRequestShape;
+  observer: "attached" | "unattached";
+  terminal: GrokBedrockWireTerminal;
+};
+type WireCall = { claims: number; attempt?: WireAttempt };
+
+// Never shared across calls: each opted-in doStream runs in its own store.
+const wireCalls = new AsyncLocalStorage<WireCall>();
+
+/**
+ * Scope one opted-in SDK stream call so the outbound fetch it makes can bind
+ * its selected attempt to it. Reading the snapshot never changes the call.
+ */
+export function createGrokBedrockWireCall() {
+  const call: WireCall = { claims: 0 };
+  return {
+    run: <T>(operation: () => PromiseLike<T>): Promise<T> =>
+      wireCalls.run(call, async () => operation()),
+    snapshot: (): GrokBedrockWireObservation => {
+      if (call.claims > 1)
+        return Object.freeze({ version: 1, association: "ambiguous" });
+      const attempt = call.attempt;
+      if (!attempt?.request)
+        return Object.freeze({ version: 1, association: "unavailable" });
+      return Object.freeze({
+        version: 1,
+        association: "same_call",
+        request: attempt.request,
+        observer: attempt.observer,
+        terminal: attempt.terminal,
+        ...attempt.shape,
+      });
+    },
+  };
+}
+
+/**
+ * Claim one patched fetch for the enclosing opted-in call. Call synchronously
+ * at fetch entry. Direct calls have no scope; a second claim is ambiguous.
+ */
+export function claimGrokBedrockWireAttempt(): WireAttempt | undefined {
+  const call = wireCalls.getStore();
+  if (!call) return undefined;
+  call.claims++;
+  if (call.claims > 1) return undefined;
+  call.attempt = { observer: "unattached", terminal: "none" };
+  return call.attempt;
+}
+
+/**
+ * Observer hooks for the selected response of one fetch. Keeps the v1 wire
+ * event as it was and records only closed states on the claimed attempt.
+ */
+export function grokBedrockWireHooks(
+  attempt: WireAttempt | undefined,
+  request: GrokBedrockWireRequest,
+  shape: GrokBedrockRequestShape | undefined,
+): {
+  onErrorTerminal?: (error: unknown) => void;
+  onObserverEvent?: (event: OpenRouterWireObserverEvent) => void;
+} {
+  let reported = false;
+  if (attempt) {
+    attempt.request = request;
+    attempt.shape = shape;
+  }
+  return {
+    ...(shape && {
+      onErrorTerminal: (error: unknown) => {
+        reported = reportGrokBedrockPromptCapRejection(shape, error);
+      },
+    }),
+    ...(attempt && {
+      onObserverEvent: (event: OpenRouterWireObserverEvent) => {
+        if (event === "attached") attempt.observer = "attached";
+        else if (event === "finish") attempt.terminal = "finish";
+        else if (event === "error_suppressed")
+          attempt.terminal = "error_suppressed";
+        else
+          attempt.terminal = reported ? "error_reported" : "error_not_reported";
+      },
+    }),
+  };
 }

@@ -12,6 +12,16 @@ import {
   AMAZON_BEDROCK_ONLY_ROUTING,
   OPENROUTER_US_BASE_URL,
 } from "../grok-bedrock";
+import {
+  claimGrokBedrockWireAttempt,
+  createGrokBedrockWireCall,
+} from "../grok-bedrock-prompt-cap-diagnostic";
+import { withOpenRouterStreamErrorContext } from "../openrouter-stream-error-context";
+import {
+  getOpenRouterStreamErrorContext,
+  getSameCallGrokBedrockPromptContextLimit,
+  getSameCallGrokBedrockWireObservation,
+} from "@/lib/utils/openrouter-stream-error-context";
 
 const EVENT = "openrouter_grok_bedrock_prompt_cap_diagnostic";
 const US_CHAT = `${OPENROUTER_US_BASE_URL}/chat/completions`;
@@ -91,6 +101,7 @@ const run = async ({
   providerOptions = BEDROCK as Record<string, any>,
   messages = userMessages(1),
   abortSignal,
+  wrapper,
 }: {
   fetch: jest.Mock;
   baseURL?: string;
@@ -98,16 +109,19 @@ const run = async ({
   providerOptions?: Record<string, any>;
   messages?: ModelMessage[];
   abortSignal?: AbortSignal;
+  /** Production wrapper options; omitted runs the bare SDK model. */
+  wrapper?: Parameters<typeof withOpenRouterStreamErrorContext>[1];
 }) => {
   const errors: unknown[] = [];
+  const model = createOpenRouter({
+    apiKey: "synthetic-unused",
+    baseURL,
+    fetch: createOpenRouterPatchFetch(
+      fetch as unknown as typeof globalThis.fetch,
+    ),
+  }).chat(modelId);
   const result = streamText({
-    model: createOpenRouter({
-      apiKey: "synthetic-unused",
-      baseURL,
-      fetch: createOpenRouterPatchFetch(
-        fetch as unknown as typeof globalThis.fetch,
-      ),
-    }).chat(modelId),
+    model: wrapper ? withOpenRouterStreamErrorContext(model, wrapper) : model,
     messages,
     tools: {
       canary_tool: tool({
@@ -524,10 +538,13 @@ it("pairs a PDF sandbox retry rejection with the retry body", async () => {
   const { sent, fetch } = fakeFetch((_body, index) =>
     index === 0 ? parserFailure("bad") : rejectionStream(rejection(3_280_000)),
   );
+  const wire = createGrokBedrockWireCall();
   await drain(
-    await createOpenRouterPatchFetch(fetch as never)(US_CHAT, {
-      body: JSON.stringify(pdfBody()),
-    }),
+    await wire.run(() =>
+      createOpenRouterPatchFetch(fetch as never)(US_CHAT, {
+        body: JSON.stringify(pdfBody()),
+      }),
+    ),
   );
   expect(sent).toHaveLength(2);
   expect(parsedReports()).toEqual([
@@ -537,6 +554,11 @@ it("pairs a PDF sandbox retry rejection with the retry body", async () => {
       text_part_count: 2,
     }),
   ]);
+  expect(wire.snapshot()).toMatchObject({
+    association: "same_call",
+    request_bytes: utf8(sent[1]),
+    file_part_count: 0,
+  });
 });
 
 it("pairs a Cloudflare parser retry rejection with the retry body", async () => {
@@ -560,4 +582,212 @@ it("pairs a Cloudflare parser retry rejection with the retry body", async () => 
       file_part_count: 1,
     }),
   ]);
+});
+
+// The Bedrock route's production wrapper options (lib/ai/providers.ts).
+const BEDROCK_WRAPPER = {
+  bedrockToolPairingDiagnostic: true,
+  bedrockStreamRejectionDiagnostic: true,
+};
+
+it("binds the selected fetch's request shape to the same SDK call's rejection", async () => {
+  const { sent, fetch } = fakeFetch(() =>
+    rejectionStream(rejection(3_280_000)),
+  );
+  const { errors } = await run({
+    fetch,
+    messages: userMessages(3),
+    wrapper: BEDROCK_WRAPPER,
+  });
+
+  expect(errors).toHaveLength(1);
+  // The v1 wire event is unchanged; the observation carries the same counts.
+  expect(reports()).toHaveLength(1);
+  const {
+    event: _event,
+    diagnostic_version: _version,
+    source: _source,
+    prompt_tokens: _promptTokens,
+    max_tokens: _maxTokens,
+    ...shape
+  } = parsedReports()[0];
+  expect(shape.request_bytes).toBe(utf8(sent[0]));
+  const observation = getSameCallGrokBedrockWireObservation(errors[0]);
+  expect(observation).toEqual({
+    version: 1,
+    association: "same_call",
+    request: "described",
+    observer: "attached",
+    terminal: "error_reported",
+    ...shape,
+  });
+  // Stored beside the error context, so serialized error details are unchanged.
+  expect(getOpenRouterStreamErrorContext(errors[0])).not.toHaveProperty("wire");
+  for (const forbidden of [
+    "CANARY",
+    "canary",
+    "gen-",
+    "openrouter.ai",
+    "amazon-bedrock",
+    "x-ai",
+    "xai.",
+  ])
+    expect(JSON.stringify(observation)).not.toContain(forbidden);
+});
+
+it("records a finish frame that kept a later same-response rejection from the wire event", async () => {
+  const { fetch } = fakeFetch(() =>
+    sse(
+      frame({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) +
+        frame({ error: rejection(3_280_000) }) +
+        "data: [DONE]\n\n",
+    ),
+  );
+  const { errors } = await run({ fetch, wrapper: BEDROCK_WRAPPER });
+
+  // The SDK still forwards the exact rejection after the finish frame.
+  expect(errors).toHaveLength(1);
+  expect(getSameCallGrokBedrockPromptContextLimit(errors[0])).toEqual({
+    promptTokens: 3_280_000,
+    maxTokens: 524_288,
+  });
+  expect(reports()).toEqual([]);
+  expect(getSameCallGrokBedrockWireObservation(errors[0])).toMatchObject({
+    association: "same_call",
+    request: "described",
+    observer: "attached",
+    terminal: "finish",
+    message_count: 1,
+  });
+});
+
+it.each([
+  ["the global endpoint", { baseURL: "https://openrouter.ai/api/v1" }],
+  [
+    "model fallbacks",
+    {
+      providerOptions: {
+        openrouter: {
+          ...BEDROCK.openrouter,
+          models: ["x-ai/grok-4.6", "z-ai/glm-5.3"],
+        },
+      },
+    },
+  ],
+])("records that %s had no request shape", async (_name, options) => {
+  const { fetch } = fakeFetch(() => rejectionStream(rejection(3_280_000)));
+  const { errors } = await run({ fetch, ...options, wrapper: BEDROCK_WRAPPER });
+  expect(reports()).toEqual([]);
+  expect(getSameCallGrokBedrockWireObservation(errors[0])).toEqual({
+    version: 1,
+    association: "same_call",
+    request: "not_matched",
+    observer: "attached",
+    terminal: "error_not_reported",
+  });
+});
+
+it("keeps each overlapping wrapped call's observation with its own request", async () => {
+  const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
+  let arrived!: () => void;
+  const allArrived = new Promise<void>((resolve) => (arrived = resolve));
+  const { sent, fetch } = fakeFetch(() => {
+    const body = new ReadableStream<Uint8Array>({
+      start: (c) => void controllers.push(c),
+    });
+    if (controllers.length === 3) arrived();
+    return sse(body);
+  });
+  const calls = [1, 4, 2].map((count) =>
+    run({ fetch, messages: userMessages(count), wrapper: BEDROCK_WRAPPER }),
+  );
+  await allArrived;
+  const indexOf = (count: number) =>
+    sent.findIndex((body) => JSON.parse(body).messages.length === count);
+  const encode = (value: string) => new TextEncoder().encode(value);
+  // Finish in a different order than the requests were sent.
+  for (const [count, value] of [
+    [4, frame({ error: rejection(3_350_000) })],
+    [
+      2,
+      frame({
+        choices: [
+          { index: 0, delta: { content: "ok" }, finish_reason: "stop" },
+        ],
+      }) + "data: [DONE]\n\n",
+    ],
+    [1, frame({ error: rejection(3_280_000) })],
+  ] as const) {
+    controllers[indexOf(count)].enqueue(encode(value));
+    controllers[indexOf(count)].close();
+  }
+  const [one, four, two] = await Promise.all(calls);
+
+  expect(two).toEqual({ errors: [], text: "ok" });
+  for (const [result, count] of [
+    [one, 1],
+    [four, 4],
+  ] as const) {
+    expect(result.errors).toHaveLength(1);
+    expect(
+      getSameCallGrokBedrockWireObservation(result.errors[0]),
+    ).toMatchObject({
+      association: "same_call",
+      terminal: "error_reported",
+      message_count: count,
+      request_bytes: utf8(sent[indexOf(count)]),
+    });
+  }
+});
+
+it("records a Stop-suppressed rejection without emitting the wire event", async () => {
+  let upstream!: ReadableStreamDefaultController<Uint8Array>;
+  const { fetch } = fakeFetch(() =>
+    sse(new ReadableStream({ start: (c) => void (upstream = c) })),
+  );
+  const abort = new AbortController();
+  const wire = createGrokBedrockWireCall();
+  const response = await wire.run(() =>
+    createOpenRouterPatchFetch(fetch as never)(US_CHAT, {
+      body: JSON.stringify(directBody()),
+      signal: abort.signal,
+    }),
+  );
+  const reader = response.body!.getReader();
+  const pending = reader.read();
+  abort.abort();
+  upstream.enqueue(
+    new TextEncoder().encode(frame({ error: rejection(3_280_000) })),
+  );
+  upstream.close();
+  await pending;
+  await reader.read().catch(() => undefined);
+  expect(reports()).toEqual([]);
+  expect(wire.snapshot()).toMatchObject({
+    association: "same_call",
+    request: "described",
+    observer: "attached",
+    terminal: "error_suppressed",
+  });
+});
+
+it("binds no fetch outside an opted-in call and declines a call that made two", async () => {
+  const { fetch } = fakeFetch(() => rejectionStream(rejection(3_280_000)));
+  const patched = createOpenRouterPatchFetch(fetch as never);
+  expect(claimGrokBedrockWireAttempt()).toBeUndefined();
+  const wire = createGrokBedrockWireCall();
+  await wire.run(async () => {
+    for (let attempt = 0; attempt < 2; attempt++)
+      await drain(
+        await patched(US_CHAT, { body: JSON.stringify(directBody()) }),
+      );
+  });
+  expect(wire.snapshot()).toEqual({ version: 1, association: "ambiguous" });
+  // The scope never changes the v1 wire event.
+  expect(reports()).toHaveLength(2);
+
+  // A wrapper without the Bedrock opt-in records nothing.
+  const { errors } = await run({ fetch, wrapper: {} });
+  expect(errors).toHaveLength(1);
+  expect(getSameCallGrokBedrockWireObservation(errors[0])).toBeUndefined();
 });
