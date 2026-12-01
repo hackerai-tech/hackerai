@@ -164,12 +164,14 @@ const lastStagingFailedEvent = () =>
     .filter((event) => event?.event === "sandbox_attachment_staging_failed")
     .at(-1);
 
-/** Only the closed decision and eligible network reason reach both consumers. */
+/** Only the closed decision, eligible network reason and list shape reach
+ * both consumers. */
 const expectDnsFallback = (
   result: Awaited<ReturnType<typeof uploadSandboxFiles>>,
   decision: string,
   retryResult: string,
   networkReason?: string,
+  egressListShape?: string,
 ) => {
   const expected = {
     attachment_download_dns_fallback_version: 1,
@@ -179,6 +181,11 @@ const expectDnsFallback = (
       ? {
           attachment_download_dns_fallback_network_version: 1,
           attachment_download_dns_fallback_network_reason: networkReason,
+        }
+      : {}),
+    ...(egressListShape
+      ? {
+          attachment_download_dns_fallback_egress_list_shape: egressListShape,
         }
       : {}),
   };
@@ -297,24 +304,125 @@ it.each([
 });
 
 const NOT_OPEN = "network_not_verified_open";
-it.each([
+const RESTRICTED = "egress_list_restricted";
+const unreadableEntry = Object.defineProperty(["placeholder"], 0, {
+  get() {
+    throw new Error("private list detail");
+  },
+});
+it.each<[string, unknown, string, string | undefined, string | undefined]>([
   [
     "restricted egress",
     { network: { allowOut: ["a.example"], denyOut: ["0.0.0.0/0"] } },
     NOT_OPEN,
-    "egress_list_restricted",
+    RESTRICTED,
+    "other",
   ],
   [
     "offline egress",
     { network: { allowOut: [], denyOut: ["0.0.0.0/0"] } },
     NOT_OPEN,
-    "egress_list_restricted",
+    RESTRICTED,
+    "empty_allow_deny_all_ipv4",
+  ],
+  [
+    "deny-all among other deny entries",
+    { network: { allowOut: [], denyOut: ["private.example", "0.0.0.0/0"] } },
+    NOT_OPEN,
+    RESTRICTED,
+    "empty_allow_deny_all_ipv4",
   ],
   [
     "an allowlist alone",
     { network: { allowOut: ["a.example"], denyOut: [] } },
     NOT_OPEN,
-    "egress_list_restricted",
+    RESTRICTED,
+    "other",
+  ],
+  [
+    "an allowlist naming the attachment host",
+    {
+      network: {
+        allowOut: ["a.example", "files.example.com"],
+        denyOut: ["0.0.0.0/0"],
+      },
+    },
+    NOT_OPEN,
+    RESTRICTED,
+    "attachment_host_listed",
+  ],
+  // Only exact literals are compared: wildcards, CIDRs and other spellings
+  // are not evaluated as covering the host or its address.
+  [
+    "a wildcard allow entry",
+    { network: { allowOut: ["*.example.com"], denyOut: ["0.0.0.0/0"] } },
+    NOT_OPEN,
+    RESTRICTED,
+    "other",
+  ],
+  [
+    "an allowed CIDR containing the address",
+    { network: { allowOut: ["93.184.216.0/24"], denyOut: ["0.0.0.0/0"] } },
+    NOT_OPEN,
+    RESTRICTED,
+    "other",
+  ],
+  [
+    "differently spelled attachment hosts",
+    {
+      network: {
+        allowOut: ["FILES.example.com", "files.example.com."],
+        denyOut: ["0.0.0.0/0"],
+      },
+    },
+    NOT_OPEN,
+    RESTRICTED,
+    "other",
+  ],
+  [
+    "deny-all without an explicit allow list",
+    { network: { denyOut: ["0.0.0.0/0"] } },
+    NOT_OPEN,
+    RESTRICTED,
+    "other",
+  ],
+  [
+    "non-canonical deny-all entries",
+    { network: { allowOut: [], denyOut: ["0.0.0.0/00", "0.0.0.0", "::/0"] } },
+    NOT_OPEN,
+    RESTRICTED,
+    "other",
+  ],
+  [
+    "the attachment host beyond the evaluated entries",
+    {
+      network: {
+        allowOut: [...Array(100).fill("a.example"), "files.example.com"],
+        denyOut: [],
+      },
+    },
+    NOT_OPEN,
+    RESTRICTED,
+    "other",
+  ],
+  [
+    "deny-all beyond the evaluated entries",
+    {
+      network: {
+        allowOut: [],
+        denyOut: [...Array(100).fill("private.example"), "0.0.0.0/0"],
+      },
+    },
+    NOT_OPEN,
+    RESTRICTED,
+    "other",
+  ],
+  [
+    "an unreadable allow entry",
+    { network: { allowOut: unreadableEntry, denyOut: ["0.0.0.0/0"] } },
+    NOT_OPEN,
+    RESTRICTED,
+    "other",
   ],
   [
     "an egress proxy",
@@ -326,96 +434,129 @@ it.each([
     },
     NOT_OPEN,
     "egress_proxy_present",
+    undefined,
   ],
   [
     "egress rules",
     { network: { ...OPEN_NETWORK, rules: { "a.example": [{}] } } },
     NOT_OPEN,
     "egress_rules_present",
+    undefined,
   ],
   [
     "disabled internet access",
     { network: OPEN_NETWORK, allowInternetAccess: false },
     NOT_OPEN,
     "internet_access_disabled",
+    undefined,
   ],
   // Unknown or malformed state is not verified open, not proven restricted.
-  ["no network description", {}, NOT_OPEN, "network_absent"],
-  ["a null network description", { network: null }, NOT_OPEN, "network_absent"],
+  ["no network description", {}, NOT_OPEN, "network_absent", undefined],
+  [
+    "a null network description",
+    { network: null },
+    NOT_OPEN,
+    "network_absent",
+    undefined,
+  ],
   [
     "a malformed network description",
     { network: [] },
     NOT_OPEN,
     "network_malformed",
+    undefined,
   ],
   [
     "a false network description",
     { network: false },
     NOT_OPEN,
     "network_malformed",
+    undefined,
   ],
-  ["a non-object provider description", false, NOT_OPEN, "info_malformed"],
+  [
+    "a non-object provider description",
+    false,
+    NOT_OPEN,
+    "info_malformed",
+    undefined,
+  ],
   [
     "a null allow list",
     { network: { allowOut: null } },
     NOT_OPEN,
     "egress_list_null",
+    undefined,
   ],
   [
     "a null deny list",
     { network: { denyOut: null } },
     NOT_OPEN,
     "egress_list_null",
+    undefined,
   ],
   [
     "null allow before restricted deny",
     { network: { allowOut: null, denyOut: ["private.example"] } },
     NOT_OPEN,
     "egress_list_null",
+    undefined,
   ],
   [
     "disabled internet before missing network",
     { allowInternetAccess: false },
     NOT_OPEN,
     "internet_access_disabled",
+    undefined,
   ],
   [
     "malformed egress rules",
     { network: { ...OPEN_NETWORK, rules: [] } },
     NOT_OPEN,
     "egress_rules_malformed",
+    undefined,
   ],
   [
     "a malformed deny list",
     { network: { allowOut: [], denyOut: "0.0.0.0/0" } },
     NOT_OPEN,
     "egress_list_malformed",
+    undefined,
   ],
   [
     "an unavailable network description",
     new Error("private provider detail"),
     "network_info_unavailable",
     undefined,
+    undefined,
   ],
 ])(
   "never pins around %s and keeps the original failure",
-  async (_, info, decision, networkReason) => {
+  async (_, info, decision, networkReason, egressListShape) => {
     const sandbox = cloudSandbox({ failure: exit(28, RESOLVING), info });
     const result = await uploadSandboxFiles([file], async () => sandbox, {
       retryAfterReconnectOnTransientFailure: true,
     });
 
     expectOriginalResolvingFailure(result);
-    expectDnsFallback(result, decision, "not_attempted", networkReason);
+    expectDnsFallback(
+      result,
+      decision,
+      "not_attempted",
+      networkReason,
+      egressListShape,
+    );
     const metadata = JSON.stringify(
       dnsFallbackFields(getSandboxUploadFailureMetadata(result)),
     );
     for (const privateValue of [
       "a.example",
+      "files.example.com",
       "private.example",
       "proxy.example",
       "0.0.0.0/0",
+      "93.184.216",
       "private provider detail",
+      "private list detail",
     ])
       expect(metadata).not.toContain(privateValue);
     expect(sandbox.getInfo).toHaveBeenCalledTimes(1);
@@ -723,6 +864,45 @@ it("observes a refusal without changing the gate's property-read order", async (
   expect(onDecision.mock.calls).toEqual([
     ["network_not_verified_open", "egress_list_null"],
   ]);
+  expect(mockDns.resolvers).toHaveLength(0);
+});
+
+it("reports the list shape from the lists the gate read, once, without changing the refusal", async () => {
+  const reads: string[] = [];
+  const lists: Record<string, unknown> = {
+    allowOut: ["files.example.com"],
+    denyOut: ["0.0.0.0/0"],
+  };
+  const network = {};
+  for (const key of ["allowOut", "denyOut", "egressProxy", "rules"])
+    Object.defineProperty(network, key, {
+      get() {
+        reads.push(key);
+        return lists[key];
+      },
+    });
+  const sandbox = cloudSandbox({
+    failure: exit(28, RESOLVING),
+    info: { network },
+  });
+  const onDecision = jest.fn(() => {
+    throw new Error("observer failure");
+  });
+
+  await expect(
+    resolveCloudAttachmentDnsPin(
+      sandbox as unknown as AnySandbox,
+      file.url,
+      undefined,
+      onDecision,
+    ),
+  ).resolves.toBeNull();
+  // Each field is read once by the gate; the shape adds no second read.
+  expect(reads).toEqual(["allowOut", "denyOut", "egressProxy", "rules"]);
+  expect(onDecision.mock.calls).toEqual([
+    ["network_not_verified_open", RESTRICTED, "attachment_host_listed"],
+  ]);
+  expect(sandbox.getInfo).toHaveBeenCalledTimes(1);
   expect(mockDns.resolvers).toHaveLength(0);
 });
 
