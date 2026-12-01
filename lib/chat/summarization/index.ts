@@ -10,6 +10,7 @@ import {
   hasStructuredCompactionSummary,
 } from "@/lib/chat/summarization/compaction-policy";
 import { isInferenceCyberModel } from "@/lib/ai/inference";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 
 import {
   UIMessage,
@@ -102,6 +103,9 @@ const SUMMARIZATION_RETRY_MODEL_BY_MODE: Record<ChatMode, string> = {
 };
 const SUMMARIZATION_RETRY_FALLBACK_MODEL_SLUGS = [KIMI_K3_SLUG] as const;
 const SUMMARIZATION_ATTEMPT_ERROR_KEY = "__hackeraiSummarizationAttempt";
+// Final summary-only recovery for a rolling Grok Bedrock checkpoint whose
+// policy chain ends in a GLM Flash timeout. Registered with a 1M context.
+const GROK_ROLLING_TIMEOUT_RECOVERY_MODEL = "model-deepseek-v4-pro-0813";
 
 const getLanguageModelId = (
   languageModel: LanguageModel,
@@ -554,6 +558,7 @@ const generateSummaryTextWithRetry = async ({
   onRetry,
   compactionPolicy,
   persistence = "durable",
+  nextStepModelName,
 }: {
   messagesToSummarize: UIMessage[];
   modelMessages?: ModelMessage[];
@@ -572,6 +577,8 @@ const generateSummaryTextWithRetry = async ({
   onRetry?: () => void;
   compactionPolicy?: CompactionModelPolicy;
   persistence?: "durable" | "run_scoped";
+  /** Set only by the ordinary rolling continuation; see compactModelMessagesInRun. */
+  nextStepModelName?: string;
 }): Promise<
   Awaited<ReturnType<typeof generateSummaryText>> & {
     languageModel: LanguageModel;
@@ -606,7 +613,9 @@ const generateSummaryTextWithRetry = async ({
         ]),
       ];
       let servedModel: string | undefined;
+      let grokTimeoutRecovery = false;
       try {
+        // The array iterator is live, so the one appended recovery model runs.
         for (const [index, modelName] of models.entries()) {
           abortSignal?.throwIfAborted();
           const languageModel = myProvider.languageModel(modelName);
@@ -614,6 +623,7 @@ const generateSummaryTextWithRetry = async ({
           // Expanded Max recovery needs the same complete-checkpoint safeguards
           // even when the separate moderation compaction experiment is paused.
           const isStructuredRecovery =
+            grokTimeoutRecovery ||
             (assignment.expandedAgentContext === true &&
               !isInferenceCyberModel(modelName)) ||
             (assignment.flagEnabled === true &&
@@ -649,9 +659,11 @@ const generateSummaryTextWithRetry = async ({
                 // returning; retain bounded recovery and cancellation.
                 timeout: isInferenceCyberModel(modelName)
                   ? 120_000
-                  : isStructuredRecovery
-                    ? 75_000
-                    : 60_000,
+                  : grokTimeoutRecovery
+                    ? 60_000
+                    : isStructuredRecovery
+                      ? 75_000
+                      : 60_000,
                 // GLM shares this budget between mandatory reasoning and text.
                 maxOutputTokens: isStructuredRecovery ? 16384 : 8192,
                 structuredSummary: isStructuredRecovery,
@@ -697,6 +709,18 @@ const generateSummaryTextWithRetry = async ({
               index === 0 ? "primary" : "fallback",
               modelName,
             );
+            if (
+              !abortSignal?.aborted &&
+              nextStepModelName === GROK_4_6_BEDROCK_MODEL_KEY &&
+              index === models.length - 1 &&
+              modelName === COMPACTION_FALLBACK_MODEL &&
+              isCompactionTimeout(error)
+            ) {
+              grokTimeoutRecovery = true;
+              models.push(GROK_ROLLING_TIMEOUT_RECOVERY_MODEL);
+              onRetry?.();
+              continue;
+            }
             if (
               abortSignal?.aborted ||
               index === models.length - 1 ||
@@ -932,6 +956,12 @@ export interface CompactModelMessagesInRunOptions {
   hasExistingSummary: boolean;
   onPhaseDuration?: ContextCompactionPhaseReporter;
   registerBackgroundWork?: BackgroundWorkRegistrar;
+  /**
+   * Effective model key of the step this checkpoint prepares. Pass it only from
+   * the ordinary rolling continuation: for Grok Bedrock, a policy chain ending
+   * in a GLM Flash timeout gets one final DeepSeek V4 Pro attempt.
+   */
+  nextStepModelName?: string;
 }
 
 export interface InRunModelCompactionResult {
@@ -972,6 +1002,7 @@ export const compactModelMessagesInRun = async ({
   onPhaseDuration,
   registerBackgroundWork,
   compactionPolicy,
+  nextStepModelName,
 }: CompactModelMessagesInRunOptions): Promise<InRunModelCompactionResult | null> => {
   const summarizationThreshold = getSummarizationThresholdTokens(maxTokens);
   const compactionReason = getCompactionLogReason({
@@ -1031,6 +1062,7 @@ export const compactModelMessagesInRun = async ({
       onPhaseDuration,
       compactionPolicy,
       persistence: "run_scoped",
+      nextStepModelName,
     });
     const transcriptSave = startTranscriptSave({
       messages: [],

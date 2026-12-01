@@ -2779,6 +2779,7 @@ export async function createAgentStream(
               maxTokens: activeContextBudget,
               providerPromptPressure,
               compactionIndex: ctx.summarizationTracker.summarizationCount + 1,
+              nextStepModelName: effectiveModelInfo.modelName,
               hasExistingSummary:
                 ctx.summarizationTracker.hasSummarized ||
                 state.finalMessages.some((message) =>

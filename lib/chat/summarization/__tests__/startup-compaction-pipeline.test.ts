@@ -4,6 +4,7 @@ import type { LanguageModel } from "ai";
 import { APICallError, type UIMessage, type UIMessageStreamWriter } from "ai";
 import {
   afterAll,
+  afterEach,
   beforeEach,
   describe,
   expect,
@@ -953,4 +954,245 @@ describe("startup compaction through the real AI SDK", () => {
       );
     },
   );
+
+  describe("rolling Grok Bedrock checkpoint after a GLM Flash timeout", () => {
+    const GROK_BEDROCK = "model-grok-4.6-bedrock";
+    const DEEPSEEK_PRO = "model-deepseek-v4-pro-0813";
+    const finding =
+      "Finding F-1: IDOR on /api/orders confirmed for fixture.test; PID 73142 still running.";
+    const history = [
+      {
+        role: "user" as const,
+        content: `Scope fixture.test only. ${finding} `.repeat(200),
+      },
+    ];
+    const timeoutError = () =>
+      new DOMException("Synthetic GLM timeout", "TimeoutError");
+    const EdgeResponse: typeof Response =
+      require("next/dist/compiled/@edge-runtime/primitives/fetch").Response;
+    let glm: MockLanguageModelV3;
+    let payloads: Record<string, any>[];
+    let deepSeekPro: LanguageModel;
+    let deepSeekProResponse: () => Response;
+    let deadlines: number[];
+    let restoreTimeout: () => void;
+
+    beforeEach(() => {
+      // Inference -> DeepSeek V4.1 Flash -> GLM Flash; the shared DeepSeek
+      // V4.1 Flash mock times out, so the chain reaches GLM last.
+      enableInference();
+      models.set(
+        INFERENCE,
+        new MockLanguageModelV3({
+          doGenerate: async () => {
+            throw new Error("Synthetic Inference failure");
+          },
+        }),
+      );
+      glm = new MockLanguageModelV3({
+        doGenerate: async () => {
+          throw timeoutError();
+        },
+      });
+      models.set("model-glm-5.3-flash", glm);
+      payloads = [];
+      deepSeekProResponse = () =>
+        new EdgeResponse(
+          JSON.stringify({
+            id: "gen-deepseek-pro-fixture",
+            created: 0,
+            model: "deepseek/deepseek-v4-pro-0813",
+            provider: "Fixture",
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: "assistant",
+                  content: jsonCheckpoint("agent", finding),
+                },
+                finish_reason: "stop",
+              },
+            ],
+            usage: {
+              prompt_tokens: 100,
+              completion_tokens: 50,
+              total_tokens: 150,
+            },
+          }),
+          { headers: { "content-type": "application/json" } },
+        );
+      deepSeekPro = createOpenRouter({
+        apiKey: "synthetic-not-a-credential",
+        fetch: async (_url, init) => {
+          payloads.push(JSON.parse(String(init?.body)));
+          return deepSeekProResponse();
+        },
+      }).chat("deepseek/deepseek-v4-pro-0813");
+      models.set(DEEPSEEK_PRO, deepSeekPro);
+      // Record each SDK total deadline without changing its behavior.
+      deadlines = [];
+      const original = AbortSignal.timeout.bind(AbortSignal);
+      const spy = jest
+        .spyOn(AbortSignal, "timeout")
+        .mockImplementation((ms) => {
+          deadlines.push(ms);
+          return original(ms);
+        });
+      restoreTimeout = () => spy.mockRestore();
+    });
+    afterEach(() => restoreTimeout());
+
+    const compact = (nextStepModelName?: string, abortSignal?: AbortSignal) =>
+      compactModelMessagesInRun({
+        modelMessages: history,
+        transcriptModelMessages: history,
+        subscription: "ultra",
+        languageModel: primary,
+        mode: "agent",
+        writer,
+        chatId: "synthetic-grok-rolling",
+        maxTokens: 234_000,
+        compactionIndex: 1,
+        hasExistingSummary: false,
+        abortSignal,
+        nextStepModelName,
+        compactionPolicy: new CompactionModelPolicy({
+          userId: "synthetic",
+          runId: "synthetic",
+          chatId: "synthetic-grok-rolling",
+          mode: "agent",
+          subscription: "ultra",
+          baselineModel: GROK_BEDROCK,
+          platformAuthorized: false,
+          expandedAgentContext: true,
+          onDiscardedUsage: jest.fn(),
+        }),
+      });
+    const servedAttempts = () =>
+      recordEvent.mock.calls
+        .filter(([event]) => event === "compaction_model_attempt_finished")
+        .map(([, properties]) => {
+          const { served_model, outcome, failure_reason } =
+            properties as Record<string, unknown>;
+          return [served_model, outcome, failure_reason];
+        });
+
+    it("adds one structured DeepSeek V4 Pro attempt capped at 60 seconds", async () => {
+      const result = await compact(GROK_BEDROCK);
+
+      expect(result?.summaryText).toContain(`## Current State\n${finding}`);
+      expect(glm.doGenerateCalls).toHaveLength(1);
+      expect(payloads).toHaveLength(1);
+      expect(payloads[0]).toMatchObject({
+        model: "deepseek/deepseek-v4-pro-0813",
+        max_tokens: 16384,
+        reasoning: { enabled: true, effort: "low" },
+        provider: {
+          sort: "latency",
+          require_parameters: true,
+          data_collection: "deny",
+        },
+        response_format: {
+          type: "json_schema",
+          json_schema: { strict: true },
+        },
+      });
+      expect(payloads[0].provider).not.toHaveProperty("order");
+      expect(payloads[0]).not.toHaveProperty("tools");
+      expect(deadlines.at(-1)).toBe(60_000);
+      expect(servedAttempts()).toEqual([
+        [INFERENCE, "error", "provider_error"],
+        [DEEPSEEK_1017, "error", "timeout"],
+        ["model-glm-5.3-flash", "error", "timeout"],
+        [DEEPSEEK_PRO, "completed", null],
+      ]);
+      expect(saveSummary).not.toHaveBeenCalled(); // Rolling stays run-scoped.
+    });
+
+    it.each([
+      { case: "another route", next: "model-grok-4.6", fail: timeoutError },
+      { case: "no explicit route", next: undefined, fail: timeoutError },
+      {
+        // Without Inference, expanded GLM Flash is first and DeepSeek V4.1
+        // Flash (shared timeout mock) is the last planned attempt.
+        case: "a chain not ending in GLM Flash",
+        next: GROK_BEDROCK,
+        fail: timeoutError,
+        inference: false,
+      },
+      {
+        case: "a non-timeout failure",
+        next: GROK_BEDROCK,
+        fail: () =>
+          new APICallError({
+            message: "Synthetic 503",
+            url: "https://synthetic.invalid",
+            requestBodyValues: {},
+            statusCode: 503,
+            isRetryable: true,
+          }),
+      },
+    ])("keeps the existing stop path for $case", async (scenario) => {
+      const { next, fail } = scenario;
+      if ("inference" in scenario)
+        mockInferenceConfigured.mockReturnValue(false);
+      glm.doGenerate = async () => {
+        throw fail();
+      };
+
+      await expect(compact(next)).resolves.toBeNull();
+      expect(payloads).toHaveLength(0);
+      expect(writer.write).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ status: "failed" }),
+        }),
+      );
+    });
+
+    it("does not recover after the caller cancels", async () => {
+      const controller = new AbortController();
+      glm.doGenerate = async () => {
+        controller.abort();
+        throw timeoutError();
+      };
+
+      await expect(
+        compact(GROK_BEDROCK, controller.signal),
+      ).rejects.toBeDefined();
+      expect(payloads).toHaveLength(0);
+    });
+
+    it.each(["timeout", "invalid"] as const)(
+      "stops after one failed DeepSeek V4 Pro attempt (%s)",
+      async (kind) => {
+        deepSeekProResponse = () => {
+          if (kind === "timeout") throw timeoutError();
+          return new EdgeResponse(
+            JSON.stringify({
+              id: "gen-invalid-fixture",
+              created: 0,
+              model: "deepseek/deepseek-v4-pro-0813",
+              choices: [
+                {
+                  index: 0,
+                  message: { role: "assistant", content: "Not a checkpoint" },
+                  finish_reason: "stop",
+                },
+              ],
+            }),
+            { headers: { "content-type": "application/json" } },
+          );
+        };
+
+        await expect(compact(GROK_BEDROCK)).resolves.toBeNull();
+        expect(payloads).toHaveLength(1);
+        expect(glm.doGenerateCalls).toHaveLength(1);
+        expect(servedAttempts().at(-1)).toEqual([
+          DEEPSEEK_PRO,
+          "error",
+          kind === "timeout" ? "timeout" : "missing_sections",
+        ]);
+      },
+    );
+  });
 });
