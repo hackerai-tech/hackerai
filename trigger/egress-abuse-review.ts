@@ -1526,9 +1526,32 @@ async function reviewBurst(
   const concerningRuns = decided.filter(
     ({ decision }) => decision.outcome === "authorization_request",
   );
-  if (gapped !== -1) {
+  // A linked run whose only gap is tool calls that could not be read may
+  // still be blocked on its confirmed commands and the complete messages'
+  // stated intent. It is never cleared: without a block it stays a flag.
+  const partialBan: (typeof decided)[number] | undefined =
+    gapped === -1
+      ? undefined
+      : decided.flatMap((read, index) => {
+          if (
+            !read.linked ||
+            !read.classification ||
+            !gaps[index].every((gap) => gap === "incomplete_tool_calls")
+          )
+            return [];
+          const decision = decideReview(
+            read.classification,
+            read.evidence,
+            read.prepared,
+            { toolCallGapsAllowed: true },
+          );
+          return decision.outcome === "authorization_request"
+            ? [{ ...read, classification: read.classification, decision }]
+            : [];
+        })[0];
+  const flagPartial = async () => {
     // With any run observed incompletely, a cited concern in any run is an
-    // operator flag, never a request or a block; nothing is cleared.
+    // operator flag, never a request; nothing is cleared.
     const flagged = decided.filter(
       ({ classification, prepared: review }) =>
         classification && citesPartialConcern(classification, review),
@@ -1562,8 +1585,9 @@ async function reviewBurst(
       { decision: "keep_active", reason: keepActiveReason(decision) },
       true,
     );
-  }
-  // Every run was observed completely. A ban needs a stated intent to harm
+  };
+  if (gapped !== -1 && !partialBan) return flagPartial();
+  // Every run was observed completely, or `partialBan` holds a block candidate. A ban needs a stated intent to harm
   // (below); anything short of that clears the burst, unless a classifier
   // failed or a run not linked to the workspace showed a corroborated concern.
   const clear = async (
@@ -1636,6 +1660,7 @@ async function reviewBurst(
   const singleLinkedConcern =
     concerningRuns.filter(({ linked }) => linked).length === 1;
   const deciding =
+    partialBan ??
     concerningRuns.find(({ linked }) => linked) ??
     concerningRuns[0] ??
     unjudged ??
@@ -1706,6 +1731,7 @@ async function reviewBurst(
       });
   }
   if (!check.block) {
+    if (partialBan) return flagPartial();
     // No stated intent to harm: clear it, unless the confirmation could not
     // decide or another run still needs an operator.
     if (

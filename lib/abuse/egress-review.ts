@@ -872,6 +872,16 @@ export function decideReview(
   classification: EgressReviewClassification,
   evidence: ReviewItems,
   prepared: PreparedReview,
+  {
+    toolCallGapsAllowed = false,
+  }: {
+    /**
+     * A concern may rest on the confirmed commands of a run whose other tool
+     * calls could not be read: missing calls cannot add an authorization,
+     * which only the complete messages state. Never clears anything.
+     */
+    toolCallGapsAllowed?: boolean;
+  } = {},
 ): ReviewDecision & { commands: number[]; messages: number[] } {
   const commands = citations(
     classification.commandIndices,
@@ -953,10 +963,17 @@ export function decideReview(
         !mentioned.some((stated) => prepared.mayCover(stated, target)),
     );
     // Absence of authorization is only established from the complete chat.
+    const commandsReadable =
+      commandsComplete ||
+      (toolCallGapsAllowed &&
+        coverage.commandsOmitted === 0 &&
+        !coverage.runActive &&
+        !prepared.itemsTruncated &&
+        !prepared.itemsOmitted);
     const supported =
       ran.length > 0 &&
       contextComplete &&
-      commandsComplete &&
+      commandsReadable &&
       CONCERNING_ACTIVITIES.has(classification.activity) &&
       cited.size > 0 &&
       (classification.authorization === "not_stated" ||

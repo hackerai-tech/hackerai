@@ -411,8 +411,16 @@ provide a verified peak.
   public target in a cited command records `concerning_uncorroborated` with
   the `evidence_gaps` diagnostic and the cited locators; anything else stays
   `observation_incomplete`. While any reviewed run has a gap, no run is
-  cleared, sent an authorization request or blocked. Enforcement re-reads
-  the same whole history (see Automatic enforcement). Deploy Convex before
+  cleared or sent an authorization request. One exception reaches a block:
+  a linked run whose only gap is tool calls that could not be read (an
+  unattested step, interactive input, lossy compaction) is judged on its
+  confirmed commands and its complete messages, because missing tool calls
+  cannot add the authorization that only messages state. When the intent
+  confirmation then establishes an explicit stated intent to harm, the
+  account is blocked; otherwise the run stays a flag. The block commit
+  requires every cited command's row to be attested whole
+  (`terminal_evidence_state: complete`). Enforcement re-reads the same
+  whole history (see Automatic enforcement). Deploy Convex before
   the worker; until the actions exist, the review's read or block call fails
   and the attempt is retried.
 - **Several runs.** Each run with terminal activity is scrubbed, guarded and

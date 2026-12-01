@@ -2059,6 +2059,47 @@ describe("automatic enforcement", () => {
       expect(logs).not.toContain(raw);
   });
 
+  describe("a run with another unreadable step", () => {
+    beforeEach(async () => {
+      // A browser snapshot of another step of the same run.
+      await convex.db.insert("messages", {
+        id: `${CHAT}-assistant-snapshot`,
+        chat_id: CHAT,
+        user_id: first.userId,
+        role: "assistant",
+        trigger_run_id: RUN,
+        terminal_evidence_state: "unverified",
+        generation_started_at: BURST_START - 4 * MINUTE_MS,
+        generation_time_ms: 14 * MINUTE_MS,
+        parts: [terminal("call-snapshot", "synthetic unreadable step")],
+      });
+    });
+
+    it("blocks on the stated intent and the confirmed command", async () => {
+      enable();
+      classifyThenConfirm(confirmed);
+      await expect(run()).resolves.toMatchObject({
+        outcome: "authorization_request",
+        enforcement: "block_applied",
+        enforcementReason: "harmful_intent_confirmed",
+      });
+      expect(restrictions()).toHaveLength(1);
+    });
+
+    it("flags, and never clears, when intent is not established", async () => {
+      enable();
+      classifyThenConfirm({ ...confirmed, harmfulIntent: "none" });
+      await expect(run()).resolves.toMatchObject({
+        outcome: "manual_review",
+        reason: "concerning_uncorroborated",
+        enforcement: "keep_active",
+      });
+      expect(restrictions()).toEqual([]);
+      // An operator case, not a clearance.
+      expect(convex.tables.abuse_cases).toHaveLength(1);
+    });
+  });
+
   it("blocks a long run whose answers cite more than ten commands", async () => {
     // Rejecting such answers left the runs with the most attack commands in
     // manual review. Every citation is checked; the records keep ten.
