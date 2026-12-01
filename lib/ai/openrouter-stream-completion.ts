@@ -1,7 +1,12 @@
 import { createParser } from "eventsource-parser";
 
 /** Observe wire terminals before the provider adapter can synthesize a finish on EOF. */
-export function createOpenRouterCompletionObserver() {
+export function createOpenRouterCompletionObserver(
+  options: {
+    /** Called at most once, with the wire error of an error terminal. */
+    onErrorTerminal?: (error: unknown) => void;
+  } = {},
+) {
   const decoder = new TextDecoder();
   let terminalObserved = false;
   const parser = createParser({
@@ -18,6 +23,11 @@ export function createOpenRouterCompletionObserver() {
       if ("error" in value && value.error != null) {
         // Preserve the adapter's original provider error, including its status.
         terminalObserved = true;
+        try {
+          options.onErrorTerminal?.(value.error);
+        } catch {
+          // Diagnostics must not change terminal detection or the stream.
+        }
         return;
       }
       if (!("choices" in value) || !Array.isArray(value.choices)) return;

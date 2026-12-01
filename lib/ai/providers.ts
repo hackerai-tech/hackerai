@@ -17,6 +17,11 @@ import {
 } from "./grok-bedrock";
 import { createOpenRouterCompletionObserver } from "./openrouter-stream-completion";
 import {
+  describeGrokBedrockRequest,
+  reportGrokBedrockPromptCapRejection,
+  type GrokBedrockRequestShape,
+} from "./grok-bedrock-prompt-cap-diagnostic";
+import {
   recordOpenRouterBodyFailureContext,
   type OpenRouterBodyFailurePhase,
 } from "@/lib/utils/openrouter-stream-error-context";
@@ -982,14 +987,23 @@ const createOpenRouterRequestTooLargeResponse = (
 
 const enforceOpenRouterRequestSizeLimit = (
   init: RequestInit,
-): { init: RequestInit; rejection?: Response } => {
+): {
+  init: RequestInit;
+  rejection?: Response;
+  /** UTF-8 length of the returned string body, when that is what is sent. */
+  bodyBytes?: number;
+  /** The object serialized into the returned body when it was rewritten. */
+  rewrittenBody?: unknown;
+} => {
   if (typeof init.body !== "string") return { init };
 
   const requestBytesBefore = getUtf8ByteLength(init.body);
-  if (requestBytesBefore <= OPENROUTER_REQUEST_MAX_BYTES) return { init };
+  if (requestBytesBefore <= OPENROUTER_REQUEST_MAX_BYTES)
+    return { init, bodyBytes: requestBytesBefore };
 
   const requestId = globalThis.crypto.randomUUID();
   let fallbackBody: string | undefined;
+  let fallbackObject: unknown;
   let requestContext: { model?: string; userId?: string } = {};
   let diagnostics: OpenRouterRequestSizeDiagnostics = {
     messageCount: 0,
@@ -1038,6 +1052,7 @@ const enforceOpenRouterRequestSizeLimit = (
 
     if (sandboxFallback.changed || removedToolMediaPartCount > 0) {
       fallbackBody = JSON.stringify(recoveryBody);
+      fallbackObject = recoveryBody;
     }
   } catch {
     // Only valid JSON request bodies can use the attachment fallback.
@@ -1065,7 +1080,11 @@ const enforceOpenRouterRequestSizeLimit = (
     });
     const headers = new Headers(init.headers);
     headers.delete("content-length");
-    return { init: { ...init, headers, body: fallbackBody } };
+    return {
+      init: { ...init, headers, body: fallbackBody },
+      bodyBytes: requestBytesAfter,
+      rewrittenBody: fallbackObject,
+    };
   }
 
   logOpenRouterRequestSizeGuard({
@@ -1112,10 +1131,17 @@ export const enrichOpenRouterStreamError = (
 /** Retain response IDs when the response body fails after headers arrived. */
 export const attachOpenRouterStreamErrorMetadata = (
   response: Response,
-  options: { expectChatCompletion?: boolean; signal?: AbortSignal | null } = {},
+  options: {
+    expectChatCompletion?: boolean;
+    signal?: AbortSignal | null;
+    /** Observes this response's wire error terminal unless it was cancelled. */
+    onErrorTerminal?: (error: unknown) => void;
+  } = {},
 ): Response => {
   if (!response.ok || !response.body) return response;
 
+  const { onErrorTerminal } = options;
+  let cancelled = false;
   const observer =
     options.expectChatCompletion &&
     response.headers
@@ -1123,9 +1149,15 @@ export const attachOpenRouterStreamErrorMetadata = (
       ?.split(";", 1)[0]
       .trim()
       .toLowerCase() === "text/event-stream"
-      ? createOpenRouterCompletionObserver()
+      ? createOpenRouterCompletionObserver(
+          onErrorTerminal && {
+            onErrorTerminal: (error) => {
+              if (!cancelled && !options.signal?.aborted)
+                onErrorTerminal(error);
+            },
+          },
+        )
       : undefined;
-  let cancelled = false;
   const reader = response.body.getReader();
   const responseHeaders = Object.fromEntries(response.headers.entries());
   const responseStatus = response.status;
@@ -1237,28 +1269,58 @@ export const createOpenRouterPatchFetch =
       }
     }
 
-    const fetchWithinRequestLimit = async (
-      requestInit: RequestInit,
-    ): Promise<Response> => {
-      const guarded = enforceOpenRouterRequestSizeLimit(requestInit);
-      if (guarded.rejection) return guarded.rejection;
-      return fetchImplementation(url, guarded.init);
-    };
-
     const requestUrl = new URL(
       typeof url === "string" ? url : url instanceof URL ? url.href : url.url,
     );
-    const wrapResponse = (response: Response) =>
+
+    /**
+     * One actual fetch and the numeric shape of the exact body it sent. A
+     * local size-guard rejection never reached the provider and has no shape.
+     */
+    type Attempt = { response: Response; shape?: GrokBedrockRequestShape };
+    const fetchWithinRequestLimit = async (
+      requestInit: RequestInit,
+      requestBody: unknown,
+    ): Promise<Attempt> => {
+      const guarded = enforceOpenRouterRequestSizeLimit(requestInit);
+      if (guarded.rejection) return { response: guarded.rejection };
+      const shape = describeGrokBedrockRequest(
+        requestUrl,
+        guarded.rewrittenBody ?? requestBody,
+        guarded.bodyBytes,
+      );
+      return { response: await fetchImplementation(url, guarded.init), shape };
+    };
+    const withAttemptHeader = (
+      attempt: Attempt,
+      name: string,
+      value: string,
+    ): Attempt => ({
+      ...attempt,
+      response: withPrivateResponseHeader(attempt.response, name, value),
+    });
+
+    const wrapResponse = ({ response, shape }: Attempt) =>
       attachOpenRouterStreamErrorMetadata(response, {
         expectChatCompletion:
           requestUrl.pathname.endsWith("/chat/completions") &&
           isRecord(parsedRequestBody) &&
           parsedRequestBody.stream === true,
         signal: nextInit.signal,
+        ...(shape && {
+          onErrorTerminal: (error: unknown) => {
+            reportGrokBedrockPromptCapRejection(shape, error);
+          },
+        }),
       });
 
-    const initialResponse = await fetchWithinRequestLimit(nextInit);
-    const parserFailure = await classifyPdfParserFailure(initialResponse);
+    const initialResponse = await fetchWithinRequestLimit(
+      nextInit,
+      parsedRequestBody,
+    );
+    const parserFailure = await classifyPdfParserFailure(
+      initialResponse.response,
+    );
     if (!parserFailure) {
       return wrapResponse(initialResponse);
     }
@@ -1283,12 +1345,12 @@ export const createOpenRouterPatchFetch =
       }
 
       logPdfParserRecovery("unknown", "sandbox", parserFailure);
-      const sandboxResponse = await fetchWithinRequestLimit({
-        ...nextInit,
-        body: JSON.stringify(sandboxBody.body),
-      });
+      const sandboxResponse = await fetchWithinRequestLimit(
+        { ...nextInit, body: JSON.stringify(sandboxBody.body) },
+        sandboxBody.body,
+      );
       return wrapResponse(
-        withPrivateResponseHeader(
+        withAttemptHeader(
           sandboxResponse,
           PDF_PARSER_RECOVERY_HEADER,
           "sandbox",
@@ -1312,12 +1374,12 @@ export const createOpenRouterPatchFetch =
       }
 
       logPdfParserRecovery("cloudflare-ai", "sandbox", parserFailure);
-      const sandboxResponse = await fetchWithinRequestLimit({
-        ...nextInit,
-        body: JSON.stringify(sandboxBody.body),
-      });
+      const sandboxResponse = await fetchWithinRequestLimit(
+        { ...nextInit, body: JSON.stringify(sandboxBody.body) },
+        sandboxBody.body,
+      );
       return wrapResponse(
-        withPrivateResponseHeader(
+        withAttemptHeader(
           sandboxResponse,
           PDF_PARSER_RECOVERY_HEADER,
           "sandbox",
@@ -1335,15 +1397,16 @@ export const createOpenRouterPatchFetch =
     }
 
     logPdfParserRecovery("mistral-ocr", "cloudflare-ai", parserFailure);
-    const cloudflareResponse = await fetchWithinRequestLimit({
-      ...nextInit,
-      body: JSON.stringify(cloudflareBody.body),
-    });
-    const cloudflareFailure =
-      await classifyPdfParserFailure(cloudflareResponse);
+    const cloudflareResponse = await fetchWithinRequestLimit(
+      { ...nextInit, body: JSON.stringify(cloudflareBody.body) },
+      cloudflareBody.body,
+    );
+    const cloudflareFailure = await classifyPdfParserFailure(
+      cloudflareResponse.response,
+    );
     if (!cloudflareFailure) {
       return wrapResponse(
-        withPrivateResponseHeader(
+        withAttemptHeader(
           cloudflareResponse,
           PDF_PARSER_ENGINE_HEADER,
           "cloudflare-ai",
@@ -1366,16 +1429,12 @@ export const createOpenRouterPatchFetch =
     }
 
     logPdfParserRecovery("cloudflare-ai", "sandbox", cloudflareFailure);
-    const sandboxResponse = await fetchWithinRequestLimit({
-      ...nextInit,
-      body: JSON.stringify(sandboxBody.body),
-    });
+    const sandboxResponse = await fetchWithinRequestLimit(
+      { ...nextInit, body: JSON.stringify(sandboxBody.body) },
+      sandboxBody.body,
+    );
     return wrapResponse(
-      withPrivateResponseHeader(
-        sandboxResponse,
-        PDF_PARSER_RECOVERY_HEADER,
-        "sandbox",
-      ),
+      withAttemptHeader(sandboxResponse, PDF_PARSER_RECOVERY_HEADER, "sandbox"),
     );
   };
 
