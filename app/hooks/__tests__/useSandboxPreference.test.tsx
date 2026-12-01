@@ -47,10 +47,13 @@ jest.mock("@/app/services/desktop-sandbox-bridge", () => ({
 
 const mockCaptureAuthenticatedEvent = jest.fn();
 const mockPermittedAnalyticsUser = jest.fn<() => string | null>();
+const mockSubscribeAuthenticatedAnalytics = jest.fn<
+  (listener: () => void) => () => void
+>(() => jest.fn());
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: mockCaptureAuthenticatedEvent,
   getPermittedAnalyticsUserId: mockPermittedAnalyticsUser,
-  subscribeAuthenticatedAnalytics: jest.fn(() => jest.fn()),
+  subscribeAuthenticatedAnalytics: mockSubscribeAuthenticatedAnalytics,
 }));
 
 jest.mock("sonner", () => ({
@@ -826,6 +829,31 @@ describe("useSandboxPreference", () => {
         view.unmount();
       }
     });
+
+    it.each([true, false])(
+      "preserves only the same consent period (withdrawn: %s)",
+      async (withdrawn) => {
+        const { view, report } = await stopDuringRecovery();
+        try {
+          const [notifyAnalytics] =
+            mockSubscribeAuthenticatedAnalytics.mock.calls.at(-1)!;
+          act(() => {
+            if (withdrawn) {
+              mockPermittedAnalyticsUser.mockReturnValue(null);
+              notifyAnalytics();
+              mockPermittedAnalyticsUser.mockReturnValue("user-a");
+            }
+            notifyAnalytics();
+          });
+          commit(view, false, true);
+          expect(report.mock.calls).toEqual(
+            withdrawn ? [] : [["authenticated"]],
+          );
+        } finally {
+          view.unmount();
+        }
+      },
+    );
 
     it("drops a late commit when the host has not run the expiry timer", async () => {
       const { view, report } = await stopDuringRecovery({ fakeTimers: true });

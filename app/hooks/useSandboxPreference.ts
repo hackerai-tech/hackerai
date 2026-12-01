@@ -738,9 +738,15 @@ export function useSandboxPreference(
 
   useEffect(() => {
     // Auth/account and consent changes invalidate pending aggregates too.
-    const unsubscribe = subscribeAuthenticatedAnalytics(() =>
-      bridgeTelemetry.reset(),
-    );
+    const unsubscribe = subscribeAuthenticatedAnalytics(() => {
+      bridgeTelemetry.reset();
+      if (
+        heartbeatAuthSettlement &&
+        getPermittedAnalyticsUserId() !== heartbeatAuthSettlement.ownerId
+      ) {
+        clearHeartbeatAuthSettlement();
+      }
+    });
     const flush = () => bridgeTelemetry.flush();
     window.addEventListener("pagehide", flush);
     return () => {
