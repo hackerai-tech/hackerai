@@ -168,6 +168,7 @@ beforeEach(async () => {
     ...originalEnv,
     E2B_EGRESS_BURST_ALERTS_ENABLED: "true",
     E2B_EGRESS_BURST_THRESHOLD: "5",
+    E2B_MANAGED_EGRESS_CLUSTERS: "eu",
   };
   fakeRedis();
   // Quiet coverage at the warning deadline for runs through MINUTE + 2.
@@ -541,11 +542,21 @@ it.each([undefined, "", "false"])(
   },
 );
 
+it("watches no region while every proxy is paused", async () => {
+  delete process.env.E2B_MANAGED_EGRESS_CLUSTERS;
+  // Leftover telemetry from a workspace not yet cleared is not read.
+  await upload("eu", MINUTE, [count(first, 9)]);
+  await ok(runEgressBurstAlerts(at()));
+  expect(volumeWarnings()).toHaveLength(0);
+  expect(redis.mget).not.toHaveBeenCalled();
+});
+
 it.each<[string, Record<string, string | undefined>]>([
   ["an invalid toggle", { E2B_EGRESS_BURST_ALERTS_ENABLED: "TRUE" }],
   ["no explicit threshold", { E2B_EGRESS_BURST_THRESHOLD: undefined }],
   ["a zero threshold", { E2B_EGRESS_BURST_THRESHOLD: "0" }],
   ["a fractional threshold", { E2B_EGRESS_BURST_THRESHOLD: "2.5" }],
+  ["an unknown proxied cluster", { E2B_MANAGED_EGRESS_CLUSTERS: "eu,us" }],
 ])("fails with a configuration error on %s", async (_label, overrides) => {
   for (const [name, value] of Object.entries(overrides))
     if (value === undefined) delete process.env[name];

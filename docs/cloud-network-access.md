@@ -45,14 +45,19 @@ explicitly saves this setting.
 ## Managed egress
 
 Server-managed SOCKS5 egress routes cloud workspace TCP traffic through an
-owned proxy with a static public IP. Only the E2B EU cluster uses it; E2B US
-workspaces use E2B's direct egress (see [Direct US egress](#direct-us-egress)).
+owned proxy with a static public IP. Only the E2B EU cluster can use it, and
+only while `E2B_MANAGED_EGRESS_CLUSTERS` lists it; E2B US workspaces use E2B's
+direct egress (see [Direct US egress](#direct-us-egress)).
 It is disabled by default. It can be enabled for every account, or for exact pilot accounts.
 Set the same values in the web server and the Agent worker for the
 environment, so network settings and sandbox acquisition agree. The values are
 fixed for each process lifetime. Cloud plan authorization is unchanged: the
 setting only affects accounts that can already use cloud workspaces.
 
+- `E2B_MANAGED_EGRESS_CLUSTERS`: comma-separated clusters whose proxy is in
+  use; `eu` is the only accepted entry. Unset or empty pauses managed egress
+  for every account (see [Pausing a proxy](#pausing-a-proxy)). An unknown
+  entry fails every account closed.
 - `E2B_MANAGED_EGRESS_ENABLED`: exactly `true` enrolls every account and
   ignores the pilot list. Unset, empty or `false` keeps the pilot list below.
   Any other value, including `TRUE`, `1` or surrounding whitespace, fails every
@@ -69,8 +74,9 @@ setting only affects accounts that can already use cloud workspaces.
   hostname allowlist. `*` combined with any other entry, wildcards, IP
   addresses, single labels, URLs, paths and ports are rejected.
 
-The standing configuration for general egress is `E2B_MANAGED_EGRESS_ENABLED=true`,
-`E2B_MANAGED_EGRESS_DESTINATIONS=*` and the EU proxy.
+General egress through the EU proxy is `E2B_MANAGED_EGRESS_CLUSTERS=eu`,
+`E2B_MANAGED_EGRESS_ENABLED=true`, `E2B_MANAGED_EGRESS_DESTINATIONS=*` and the
+EU proxy.
 
 A workspace's egress follows the E2B cluster that hosts it. That cluster comes
 from the existing Trigger region routing: `us-east-1` and `us-west-2` select
@@ -138,6 +144,21 @@ used and can be retired. UDP and direct TCP from US workspaces use E2B's own
 shared addresses, so destinations that allowlisted the US static IP no longer
 see US traffic from it.
 
+### Pausing a proxy
+
+Removing `eu` from `E2B_MANAGED_EGRESS_CLUSTERS` in both processes moves EU
+workspaces to E2B's direct egress the same way: new workspaces get no proxy,
+and an existing one has the EU proxy cleared in place on its next acquisition
+or Settings save, with its files preserved. The proxy, destination and
+attribution variables are not read while paused, the EU health monitor reports
+`disabled`, and burst alerts skip EU, so a stopped EU collector raises no
+failure. An unused EU workspace keeps tunneling until its next acquisition, so
+keep the proxy running until paused workspaces have been acquired.
+
+Adding `eu` back resumes the proxy: each EU workspace regains it through the
+in-place update described in [Migration](#migration). If the two processes
+disagree, one clears the proxy that the other sets, so change both together.
+
 ### Migration
 
 Enable general egress in Preview before Production, with the same values in
@@ -175,9 +196,9 @@ To preserve customer workspaces:
   enrollment.
 - To undo a configuration change that made workspaces unavailable, restore the
   previous values in both processes.
-- Returning existing workspaces to direct egress, or moving them to a new proxy
-  identity, is not supported by configuration alone and needs a deliberate,
-  reviewed migration.
+- Moving existing workspaces to a new proxy identity is not supported by
+  configuration alone and needs a deliberate, reviewed migration. To return
+  them to direct egress, [pause the proxy](#pausing-a-proxy).
 
 For pilot accounts, which use disposable workspaces, delete the account's
 workspaces through the normal controls first, then remove its enrollment.
@@ -214,8 +235,10 @@ or changed.
 The monitor is off until the Agent worker sets
 `E2B_EGRESS_MONITOR_ENABLED=true`, and needs:
 
-- general managed egress (`E2B_MANAGED_EGRESS_ENABLED=true`) with the EU
-  proxy; a hostname list must include the probe host;
+- general managed egress (`E2B_MANAGED_EGRESS_ENABLED=true`) with EU listed in
+  `E2B_MANAGED_EGRESS_CLUSTERS` and the EU proxy; a hostname list must include
+  the probe host. While EU is paused the run reports `disabled` without
+  creating a sandbox;
 - the EU E2B credentials used for customer sandboxes;
 - `E2B_EGRESS_MONITOR_EU_IP`: the expected static public IPv4 address, set
   independently of the proxy configuration;
@@ -332,8 +355,9 @@ region and minute that counts as high volume. There is no default threshold.
 Choose it from observed telemetry before enabling. An invalid toggle or a
 missing, zero or fractional threshold fails the run.
 
-Each run reads the five most recent settled minutes for EU, the only
-managed-egress region, so a briefly late upload is still evaluated. US
+Each run reads the five most recent settled minutes for each region listed in
+`E2B_MANAGED_EGRESS_CLUSTERS`, so a briefly late upload is still evaluated. A
+paused or direct-egress region is not read. US
 telemetry is no longer evaluated, so a stopped US collector raises no failure. The run logs a `High connection volume`
 warning in Trigger when an owner's total across its workspaces, or the
 connections beyond the collector's identity bound, reaches the threshold. The

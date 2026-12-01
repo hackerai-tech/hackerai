@@ -17,7 +17,7 @@ import {
   TELEMETRY_RETENTION_S,
   type TelemetryMinute,
 } from "@/lib/cloud-network/egress-telemetry";
-import { MANAGED_EGRESS_CLUSTERS } from "@/lib/cloud-network/managed-egress";
+import { proxiedEgressClusters } from "@/lib/cloud-network/managed-egress";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import type { egressAbuseReviewTask } from "./egress-abuse-review";
 
@@ -100,11 +100,17 @@ function resolveConfig() {
   const threshold = egressBurstThreshold();
   const review = egressAbuseReviewGate();
   const redis = createRedisClient();
-  if (enabled !== "true" || threshold === null || !redis)
+  let regions;
+  try {
+    regions = proxiedEgressClusters();
+  } catch {
+    regions = null;
+  }
+  if (enabled !== "true" || threshold === null || !redis || !regions)
     throw new EgressBurstAlertError([{ kind: "configuration" }]);
   if (review === "invalid")
     logger.warn("Invalid egress abuse review configuration");
-  return { threshold, redis, review: review === "on" };
+  return { threshold, redis, review: review === "on", regions };
 }
 
 type Candidate = {
@@ -152,7 +158,7 @@ export async function runEgressBurstAlerts(
 ): Promise<EgressBurstAlertResult> {
   const config = resolveConfig();
   if (!config) return { status: "disabled" };
-  const { threshold, redis, review } = config;
+  const { threshold, redis, review, regions } = config;
   const latest =
     Math.floor(new Date(scheduledAt).getTime() / 60_000) - SETTLE_MINUTES;
   if (!Number.isSafeInteger(latest))
@@ -166,7 +172,7 @@ export async function runEgressBurstAlerts(
   const failures: Failure[] = [];
   const candidates: Candidate[] = [];
   // Direct-egress regions have no proxy or collector to watch.
-  for (const region of MANAGED_EGRESS_CLUSTERS) {
+  for (const region of regions) {
     let records;
     try {
       records = await readTelemetryMinutes(redis, region, minutes);
@@ -246,7 +252,7 @@ export async function runEgressBurstAlerts(
       (_, index) => latest - EVALUATED_MINUTES - index,
     );
     const reviews = [...candidates];
-    for (const region of MANAGED_EGRESS_CLUSTERS) {
+    for (const region of regions) {
       try {
         const records = await readTelemetryMinutes(
           redis,

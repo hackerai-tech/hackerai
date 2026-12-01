@@ -54,6 +54,7 @@ const CONFIGURED_ENV = [
   "E2B_EU_DOMAIN",
   "E2B_TEMPLATE",
   "E2B_EU_TEMPLATE",
+  "E2B_MANAGED_EGRESS_CLUSTERS",
   "E2B_MANAGED_EGRESS_ENABLED",
   "E2B_MANAGED_EGRESS_USERS",
   "E2B_MANAGED_EGRESS_US_PROXY",
@@ -604,6 +605,7 @@ describe("managed egress pilot", () => {
   };
   const DENY_ALL = ["0.0.0.0/0"];
   type PilotEnv =
+    | "E2B_MANAGED_EGRESS_CLUSTERS"
     | "E2B_MANAGED_EGRESS_ENABLED"
     | "E2B_MANAGED_EGRESS_USERS"
     | "E2B_MANAGED_EGRESS_US_PROXY"
@@ -612,6 +614,7 @@ describe("managed egress pilot", () => {
   const UNAVAILABLE = "Managed network egress is unavailable for this account.";
   function configure(overrides: Partial<Record<PilotEnv, string | undefined>>) {
     const values: Record<PilotEnv, string | undefined> = {
+      E2B_MANAGED_EGRESS_CLUSTERS: "eu",
       E2B_MANAGED_EGRESS_ENABLED: undefined,
       E2B_MANAGED_EGRESS_USERS: "qa-other, owner",
       // A leftover US proxy value is never read.
@@ -894,6 +897,47 @@ describe("managed egress pilot", () => {
       await expect(
         ensureCloudNetwork(sandbox as any, "owner", "us"),
       ).rejects.toThrow("Externally managed network configuration");
+      expect(sandbox.updateNetwork).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("paused EU proxy", () => {
+    it("clears the EU proxy from an EU workspace in place without reading proxy configuration", async () => {
+      configure({
+        E2B_MANAGED_EGRESS_CLUSTERS: undefined,
+        E2B_MANAGED_EGRESS_ENABLED: "true",
+        E2B_MANAGED_EGRESS_EU_PROXY: "not json",
+      });
+      const sandbox = workspace("owner", {
+        allowOut: ["api.example.test"],
+        denyOut: DENY_ALL,
+        egressProxy: MASKED,
+      });
+      await ensureCloudNetwork(sandbox as any, "owner", "eu");
+      expect(sandbox.updateNetwork.mock.calls).toEqual([
+        [
+          { allowOut: ["api.example.test"], denyOut: DENY_ALL },
+          expect.anything(),
+        ],
+      ]);
+      expect(mutation.mock.calls[1][1]).toMatchObject({ success: true });
+      expect(sandbox.files.get("/home/user/keep.txt")).toBe("unchanged-file");
+
+      sandbox.updateNetwork.mockClear();
+      await ensureCloudNetwork(sandbox as any, "owner", "eu");
+      expect(sandbox.updateNetwork).not.toHaveBeenCalled();
+    });
+
+    it("fails closed on an unknown proxied cluster", async () => {
+      configure({ E2B_MANAGED_EGRESS_CLUSTERS: "eu,us" });
+      const sandbox = workspace("owner", {
+        allowOut: ["api.example.test"],
+        denyOut: DENY_ALL,
+        egressProxy: MASKED,
+      });
+      await expect(
+        ensureCloudNetwork(sandbox as any, "owner", "eu"),
+      ).rejects.toThrow(UNAVAILABLE);
       expect(sandbox.updateNetwork).not.toHaveBeenCalled();
     });
   });

@@ -63,6 +63,7 @@ beforeEach(() => {
     delete process.env[key];
   Object.assign(process.env, {
     E2B_EGRESS_MONITOR_ENABLED: "true",
+    E2B_MANAGED_EGRESS_CLUSTERS: "eu",
     E2B_MANAGED_EGRESS_ENABLED: "true",
     E2B_MANAGED_EGRESS_DESTINATIONS: "*",
     E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify(EU_PROXY),
@@ -427,11 +428,28 @@ describe("setup", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
+  it("does not probe a region whose proxy is paused", async () => {
+    delete process.env.E2B_MANAGED_EGRESS_CLUSTERS;
+
+    await expect(runEgressHealthCheck("eu", T0)).resolves.toEqual({
+      region: "eu",
+      status: "disabled",
+    });
+    expect(createRedisClient).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it.each<[string, () => void]>([
     [
       "a mistyped monitor toggle",
       () => {
         process.env.E2B_EGRESS_MONITOR_ENABLED = "TRUE";
+      },
+    ],
+    [
+      "an unknown proxied cluster",
+      () => {
+        process.env.E2B_MANAGED_EGRESS_CLUSTERS = "EU";
       },
     ],
     [
