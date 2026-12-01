@@ -182,10 +182,14 @@ const getMessage = (data: RateLimitWarningData, timeString: string): string => {
     toCents(data.limitDollars) > 0
   ) {
     // Derive the percent from the cent-rounded amounts shown beside it, so
-    // "$0.20 of $0.25" never reads as 79%.
+    // "$0.20 of $0.25" never reads as 79%. Exhausted buckets return above,
+    // so usage remains here: cap at 99% even when cents round up to the limit.
     const usedDollars = toCents(data.usedDollars);
     const limitDollars = toCents(data.limitDollars);
-    const usedPercent = Math.round((usedDollars / limitDollars) * 100);
+    const usedPercent = Math.min(
+      99,
+      Math.round((usedDollars / limitDollars) * 100),
+    );
     return `You've used $${usedDollars.toFixed(2)} of $${limitDollars.toFixed(2)} (${usedPercent}%). ${monthlyReset(`Resets ${timeString}.`)}`;
   }
 

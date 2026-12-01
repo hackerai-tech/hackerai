@@ -283,6 +283,42 @@ describe("RateLimitWarning", () => {
     );
   });
 
+  it("keeps the shown percent below 100 while usage remains", () => {
+    render(
+      <RateLimitWarning
+        data={{
+          ...monthlyWarning,
+          remainingPercent: 1,
+          usedDollars: 59.75,
+          limitDollars: 60,
+        }}
+        onDismiss={jest.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("rate-limit-warning")).toHaveTextContent(
+      "You've used $59.75 of $60.00 (99%).",
+    );
+  });
+
+  it("keeps the shown percent below 100 when used cents round up to the limit", () => {
+    render(
+      <RateLimitWarning
+        data={{
+          ...monthlyWarning,
+          remainingPercent: 1,
+          usedDollars: 59.996,
+          limitDollars: 60,
+        }}
+        onDismiss={jest.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("rate-limit-warning")).toHaveTextContent(
+      "You've used $60.00 of $60.00 (99%).",
+    );
+  });
+
   it("renders legacy Pro Agent run cap copy without upgrade or add-credit CTAs", () => {
     render(
       <RateLimitWarning
