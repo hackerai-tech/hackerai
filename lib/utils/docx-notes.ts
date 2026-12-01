@@ -1,26 +1,24 @@
 import type JSZip from "jszip";
 
-const NAMED: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-};
+const NAMED = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 // One pass, so an escaped "&amp;#38;" stays "&#38;" instead of decoding twice.
 const decodeXml = (text: string) =>
-  text.replace(/&(?:#x([\da-f]+)|#(\d+)|(\w+));/gi, (ref, hex, dec, name) => {
-    const code = hex ? parseInt(hex, 16) : Number(dec);
-    if (name) return NAMED[name] ?? ref;
-    return code <= 0x10ffff ? String.fromCodePoint(code) : ref;
-  });
+  text.replace(
+    /&(?:#x([\da-f]+)|#(\d+)|(amp|lt|gt|quot|apos));/gi,
+    (ref, hex, dec, name) => {
+      const code = hex ? parseInt(hex, 16) : Number(dec);
+      if (name) return NAMED[name as keyof typeof NAMED] ?? ref;
+      return code <= 0x10ffff ? String.fromCodePoint(code) : ref;
+    },
+  );
 // Separator and continuation notes are page furniture, not note content.
-const FURNITURE = /w:type\s*=\s*["'](?:separator|continuation)/;
+const FURNITURE = /(?:^|\s)w:type\s*=\s*["'](?:separator|continuation)/;
+const MARKS: Record<string, string> = { tab: "\t", noBreakHyphen: "-" };
 const TEXT_PART =
-  /<w:t(?:\s[^>]*)?>([^<]*)|<w:(tab)\s*\/>|<w:(?:br|cr)\b|<\/w:p>/g;
+  /<w:t(?:\s[^>]*)?>([^<]*)|<w:(tab|noBreakHyphen)\s*\/>|<w:(?:br|cr)\b|<\/w:p>/g;
 const noteText = (body = "") =>
   [...body.matchAll(TEXT_PART)]
-    .map((m) => (m[1] !== undefined ? decodeXml(m[1]) : m[2] ? "\t" : "\n"))
+    .map((m) => (m[1] !== undefined ? decodeXml(m[1]) : (MARKS[m[2]] ?? "\n")))
     .join("")
     // Collapse spaces around breaks but keep tabs; start each match at the
     // run's first character so long runs stay linear.
@@ -32,7 +30,8 @@ export async function withDocxNotes(text: string, zip: JSZip): Promise<string> {
   const sections = [text.trimEnd()];
   for (const title of ["Footnotes", "Endnotes"]) {
     const part = zip.file(`word/${title.toLowerCase()}.xml`);
-    const xml = (await part?.async("string")) ?? "";
+    const raw = (await part?.async("string")) ?? "";
+    const xml = raw.replace(/<!--[\s\S]*?-->/g, "");
     const tag = `w:${title.slice(0, -1).toLowerCase()}`;
     const noteRe = new RegExp(
       `<${tag}\\b([^>]*?)(?:/>|>([\\s\\S]*?)</${tag}>)`,
