@@ -620,7 +620,43 @@ describe("readRunHistoryEvidence", () => {
       interactive: 1,
       notCompleted: 0,
       noStartReceipt: 0,
+      unconfirmedPending: 1,
     });
+  });
+
+  it("says why listed commands have no start receipt, from closed fields only", async () => {
+    const ctx = reviewDatabase();
+    await seedChat(ctx);
+    const row = ctx.tables.messages.find(({ id }: any) => id === "m-assistant");
+    const exec = (id: string, output: unknown) => ({
+      ...command(id, "SECRET COMMAND"),
+      output,
+    });
+    row.parts.push(
+      exec("call-text", "SECRET SUMMARY"),
+      exec("call-error", {
+        result: { output: "", exitCode: 1, error: "SECRET ERROR" },
+      }),
+      exec("call-unknown", {
+        result: { exitCode: null, executionOutcome: "unknown" },
+      }),
+      exec("call-timeout", { result: { status: "running", timedOut: true } }),
+      exec("call-other", { result: { output: "SECRET OUTPUT", exitCode: 0 } }),
+    );
+    const { incompleteKinds } = await invoke(
+      "readRunHistoryEvidence",
+      withQueries(ctx),
+      runArgs,
+    );
+    expect(incompleteKinds).toMatchObject({
+      unconfirmedPending: 1,
+      unconfirmedTextOutput: 1,
+      unconfirmedError: 1,
+      unconfirmedOutcomeUnknown: 1,
+      unconfirmedRunning: 1,
+      unconfirmedOther: 1,
+    });
+    expect(JSON.stringify(incompleteKinds)).not.toContain("SECRET");
   });
 
   it("reads a chat longer than one bounded read whole", async () => {
