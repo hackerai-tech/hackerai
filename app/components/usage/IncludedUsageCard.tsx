@@ -96,8 +96,13 @@ const IncludedUsageCard = ({ subscription }: IncludedUsageCardProps) => {
     isPaid && user && !authLoading
       ? (["included-usage-card", user.id, subscription] as const)
       : null,
-    ([, , tier]): Promise<TokenUsageStatus> =>
-      getAgentRateLimitStatus({ subscription: tier }),
+    async ([, , tier]): Promise<TokenUsageStatus> => {
+      const status = await getAgentRateLimitStatus({ subscription: tier });
+      if (!status.monthlyStatusConfirmed) {
+        throw new Error("Included usage balance could not be confirmed");
+      }
+      return status;
+    },
     {
       revalidateOnFocus: true,
       revalidateOnReconnect: true,

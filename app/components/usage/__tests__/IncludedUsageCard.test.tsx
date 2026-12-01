@@ -169,6 +169,36 @@ describe("IncludedUsageCard", () => {
     expect(mockGetStatus).toHaveBeenCalledTimes(2);
   });
 
+  it("preserves the last confirmed balance when a refresh returns an unconfirmed fallback", async () => {
+    jest.useFakeTimers();
+    const logError = jest.spyOn(console, "error").mockImplementation(() => {});
+    mockGetStatus
+      .mockResolvedValueOnce(status(400_000))
+      .mockResolvedValueOnce({
+        ...status(500_000),
+        monthlyStatusConfirmed: false,
+      })
+      .mockResolvedValueOnce(status(350_000));
+    const { unmount } = renderCard("pro");
+
+    try {
+      await act(() => jest.advanceTimersByTimeAsync(0));
+      expect(screen.getByText("$40.00")).toBeInTheDocument();
+
+      await act(() => jest.advanceTimersByTimeAsync(60_000));
+      expect(mockGetStatus).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("$40.00")).toBeInTheDocument();
+
+      await act(() => jest.advanceTimersByTimeAsync(30_000));
+      expect(mockGetStatus).toHaveBeenCalledTimes(3);
+      expect(screen.getByText("$35.00")).toBeInTheDocument();
+    } finally {
+      unmount();
+      logError.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+
   it("does not request a paid balance for Free", () => {
     renderCard("free");
 
