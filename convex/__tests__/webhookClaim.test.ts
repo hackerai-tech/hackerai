@@ -529,6 +529,54 @@ describe("purgeOldProcessedWebhooks", () => {
   });
 });
 
+describe("deleted-customer dispute review", () => {
+  async function recordReview(ctx: any, claimToken = "token_new") {
+    const { markFraudWebhookReviewRequired } = await import("../extraUsage");
+    return (markFraudWebhookReviewRequired as any).handler(ctx, {
+      serviceKey: SERVICE_KEY,
+      eventId: EVENT_ID,
+      claimToken,
+      customerId: "cus_deleted",
+      reason: "deleted_customer_dispute",
+    });
+  }
+
+  it("acknowledges repeat delivery from the durable claim and preserves review", async () => {
+    const { ctx, rows } = makeMockCtx();
+    expect(await callClaim(ctx)).toEqual({ state: "acquired" });
+    await recordReview(ctx);
+
+    expect(await callClaim(ctx)).toEqual({
+      state: "review_required",
+      acknowledgeReview: true,
+    });
+    await expect(callFinalize(ctx)).rejects.toThrow("manual reconciliation");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      status: "review_required",
+      source_id: "dp_123",
+      review_customer_id: "cus_deleted",
+      review_reason: "deleted_customer_dispute",
+    });
+  });
+
+  it("refuses to relabel a claim whose Stripe cleanup already began", async () => {
+    const { ctx, rows } = makeMockCtx([
+      {
+        _id: "id-1",
+        event_id: EVENT_ID,
+        source_id: "dp_123",
+        status: "cleanup_started",
+        claim_token: "token_new",
+        processed_at: Date.now(),
+      },
+    ]);
+
+    await expect(recordReview(ctx)).rejects.toThrow();
+    expect(rows[0].status).toBe("cleanup_started");
+  });
+});
+
 describe("completeFraudWebhookReview", () => {
   beforeEach(() => {
     jest.clearAllMocks();
