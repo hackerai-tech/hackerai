@@ -29,14 +29,62 @@ export async function hasActiveSuspensionForUser(userId: string) {
   return suspension?.status === "active";
 }
 
-export async function getActiveChatAccessBlockForUser(userId: string) {
-  return await getConvexClient().query(
+/** A supplied signal cancels only this read, without altering the shared client. */
+export async function getActiveChatAccessBlockForUser(
+  userId: string,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  return await getConvexClient(signal).query(
     api.userSuspensions.getActiveChatAccessBlockByUser,
     {
       serviceKey,
       userId,
     },
   );
+}
+
+/** Raised only by a history read's own opt-in attempt deadline. */
+class HistoryAccessReadDeadlineError extends Error {
+  override name = "TimeoutError";
+  constructor() {
+    super("History access read deadline exceeded");
+  }
+}
+
+/**
+ * One history read on a scoped client whose transport aborts at the caller's
+ * signal or this attempt's deadline. The await is bounded even if a stalled
+ * transport ignores its signal.
+ */
+async function readChatAccessBlockWithinDeadline(
+  userId: string,
+  timeoutMs: number,
+  callerSignal?: AbortSignal,
+) {
+  const deadline = new AbortController();
+  const signal = callerSignal
+    ? AbortSignal.any([callerSignal, deadline.signal])
+    : deadline.signal;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    const aborted = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(
+        () => deadline.abort(new HistoryAccessReadDeadlineError()),
+        timeoutMs,
+      );
+    });
+    return await Promise.race([
+      getActiveChatAccessBlockForUser(userId, signal),
+      aborted,
+    ]);
+  } finally {
+    clearTimeout(timer);
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
 }
 
 /**
@@ -115,29 +163,56 @@ export async function assertUserCanStartBillingTransaction(userId: string) {
   throw new Error(BILLING_ERRORS.accountSuspended);
 }
 
-/** Partial-save preflight may retry one failed transport read before any writes. */
+/**
+ * Partial-save preflight may retry one failed transport read before any writes.
+ * With `attemptTimeoutMs`, each read is bounded and one expired first read uses
+ * that same retry; two expired reads fail closed as temporarily unavailable.
+ * Callers without it keep the shared client and their existing timing.
+ */
 export async function assertUserCanAccessChatHistory(
   userId: string,
-  options?: { retryNetworkFailure?: boolean; signal?: AbortSignal },
+  options?: {
+    retryNetworkFailure?: boolean;
+    signal?: AbortSignal;
+    attemptTimeoutMs?: number;
+  },
 ) {
   options?.signal?.throwIfAborted();
+  const timeoutMs = options?.attemptTimeoutMs;
+  const read = () =>
+    timeoutMs === undefined
+      ? getActiveChatAccessBlockForUser(userId)
+      : readChatAccessBlockWithinDeadline(userId, timeoutMs, options?.signal);
+  // Only this gate's own deadline, never caller cancellation.
+  const isOwnDeadline = (error: unknown) =>
+    error instanceof HistoryAccessReadDeadlineError &&
+    !options?.signal?.aborted;
+  const unavailable = () =>
+    new ChatSDKError(
+      "offline:database",
+      "History access read deadline exceeded",
+    );
   let suspension;
   try {
-    suspension = await getActiveChatAccessBlockForUser(userId);
+    suspension = await read();
     options?.signal?.throwIfAborted();
   } catch (error) {
+    const deadlineExceeded = isOwnDeadline(error);
     if (
       !options?.retryNetworkFailure ||
-      !(error instanceof TypeError) ||
-      error.message !== "fetch failed"
+      !(
+        deadlineExceeded ||
+        (error instanceof TypeError && error.message === "fetch failed")
+      )
     ) {
-      throw error;
+      throw deadlineExceeded ? unavailable() : error;
     }
     options.signal?.throwIfAborted();
     const fields = {
       user_id: userId,
-      reason: "network_fetch_failed",
+      reason: deadlineExceeded ? "deadline_exceeded" : "network_fetch_failed",
       retry_limit: 1,
+      ...(timeoutMs !== undefined ? { attempt_timeout_ms: timeoutMs } : {}),
     };
     console.warn(
       JSON.stringify({ event: "history_access_gate_read_retry", ...fields }),
@@ -145,7 +220,7 @@ export async function assertUserCanAccessChatHistory(
     try {
       await delay(250, undefined, { signal: options.signal });
       options.signal?.throwIfAborted();
-      suspension = await getActiveChatAccessBlockForUser(userId);
+      suspension = await read();
       options.signal?.throwIfAborted();
       console.info(
         JSON.stringify({
@@ -156,14 +231,18 @@ export async function assertUserCanAccessChatHistory(
         }),
       );
     } catch (retryError) {
+      const retryDeadlineExceeded = isOwnDeadline(retryError);
       console.warn(
         JSON.stringify({
           event: "history_access_gate_read_retry_result",
           ...fields,
           outcome: options.signal?.aborted ? "canceled" : "exhausted",
+          ...(retryDeadlineExceeded
+            ? { retry_failure: "deadline_exceeded" }
+            : {}),
         }),
       );
-      throw retryError;
+      throw retryDeadlineExceeded ? unavailable() : retryError;
     }
   }
   if (!suspension) return;

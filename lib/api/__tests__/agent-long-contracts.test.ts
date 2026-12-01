@@ -703,7 +703,7 @@ describe("agent-long chat UI — completion reconciliation", () => {
     );
     expect(agentPartialSaveRouteSrc).toMatch(/getUserID\(req\)/);
     expect(agentPartialSaveRouteSrc).toMatch(
-      /await assertUserCanAccessChatHistory\(userId,\s*\{\s*retryNetworkFailure:\s*true,\s*signal:\s*req\.signal,?\s*\}\)/,
+      /await assertUserCanAccessChatHistory\(userId,\s*\{\s*retryNetworkFailure:\s*true,\s*signal:\s*req\.signal,\s*attemptTimeoutMs:\s*PARTIAL_SAVE_HISTORY_READ_ATTEMPT_TIMEOUT_MS,?\s*\}\)/,
     );
     expect(agentPartialSaveRouteSrc).toMatch(
       /getChatById\(\{\s*id:\s*body\.chatId\s*\}\)/,
