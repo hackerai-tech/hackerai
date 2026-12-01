@@ -21,7 +21,8 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { captureAuthenticatedEvent } from "@/lib/analytics/client";
+import { v4 as uuidv4 } from "uuid";
+import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import { getSourceMessageHref } from "@/lib/findings/source-message";
 import {
   SCHEDULE_EVENT,
@@ -255,23 +256,29 @@ export function SchedulesPage() {
   useEffect(() => {
     if (!data || viewed.current) return;
     viewed.current = true;
-    captureAuthenticatedEvent(
-      SCHEDULE_EVENT,
-      scheduleEventProperties({
+    // Queued so a view before PostHog finishes loading is not dropped.
+    captureQueuedAuthenticatedEvent({
+      event: SCHEDULE_EVENT,
+      properties: scheduleEventProperties({
         operation: "view",
         outcome: "success",
         enabled: data.enabled,
         schedule_count: data.schedules.length,
       }),
-    );
+      dedupeKey: uuidv4(),
+    });
   }, [data]);
 
   useEffect(() => {
     if (!openReport) return;
-    captureAuthenticatedEvent(
-      SCHEDULE_EVENT,
-      scheduleEventProperties({ operation: "open_report", outcome: "success" }),
-    );
+    captureQueuedAuthenticatedEvent({
+      event: SCHEDULE_EVENT,
+      properties: scheduleEventProperties({
+        operation: "open_report",
+        outcome: "success",
+      }),
+      dedupeKey: uuidv4(),
+    });
   }, [openReport]);
 
   async function action(
