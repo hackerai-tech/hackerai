@@ -209,6 +209,14 @@ export type ReviewDiagnostic = {
     interactive: number;
     notCompleted: number;
     noStartReceipt: number;
+    /** Listed execs without a start receipt, by the closed shape of their result. */
+    unconfirmedPending?: number;
+    unconfirmedTextOutput?: number;
+    unconfirmedNoResult?: number;
+    unconfirmedOutcomeUnknown?: number;
+    unconfirmedRunning?: number;
+    unconfirmedError?: number;
+    unconfirmedOther?: number;
   };
   /** Which bound left a run's paged history read incomplete. */
   historyLimit?: "pages" | "text" | "stalled";

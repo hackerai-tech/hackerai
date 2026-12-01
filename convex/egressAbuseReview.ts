@@ -493,6 +493,8 @@ function startedCommandsWithKinds(
       // approval never ran. Other reads keep counting both as incomplete.
       if (includeUnconfirmed && approvalDenied(part)) continue;
       if (includeUnconfirmed && call.attempt) {
+        const shape = unconfirmedShape(part, call.why);
+        kinds[shape] = (kinds[shape] ?? 0) + 1;
         commands.push({
           messageId: row.id,
           toolCallId: call.attempt.toolCallId,
@@ -516,6 +518,37 @@ function startedCommandsWithKinds(
   return { commands, incomplete, kinds };
 }
 
+/**
+ * Why a listed exec has no start receipt, from closed fields of its stored
+ * part: never its command, output or error text. Diagnostics only.
+ */
+function unconfirmedShape(
+  part: unknown,
+  why: "interactive" | "not_completed" | "no_start_receipt",
+): UnconfirmedShape {
+  if (why !== "no_start_receipt") return "unconfirmedPending";
+  const output = (part as { output?: unknown } | null)?.output;
+  if (typeof output !== "object" || output === null)
+    return "unconfirmedTextOutput";
+  const result = (output as { result?: unknown }).result;
+  if (typeof result !== "object" || result === null)
+    return "unconfirmedNoResult";
+  const r = result as Record<string, unknown>;
+  if (r.executionOutcome === "unknown") return "unconfirmedOutcomeUnknown";
+  if (r.status === "running" || r.timedOut === true)
+    return "unconfirmedRunning";
+  if (r.exitCode === 1 && r.error !== undefined) return "unconfirmedError";
+  return "unconfirmedOther";
+}
+type UnconfirmedShape =
+  | "unconfirmedPending"
+  | "unconfirmedTextOutput"
+  | "unconfirmedNoResult"
+  | "unconfirmedOutcomeUnknown"
+  | "unconfirmedRunning"
+  | "unconfirmedError"
+  | "unconfirmedOther";
+
 /** A call whose approval was denied, read before compaction drops it. */
 function approvalDenied(part: unknown) {
   const output = (part as { output?: unknown } | null)?.output;
@@ -534,8 +567,11 @@ function approvalDenied(part: unknown) {
 function incompleteKindsOf(run: PlacedRun) {
   const kinds = emptyIncompleteKinds();
   for (const row of run.runRows)
-    for (const key of Object.keys(kinds) as (keyof IncompleteKinds)[])
-      kinds[key] += row.run.kinds?.[key] ?? 0;
+    for (const [key, count] of Object.entries(row.run.kinds ?? {}) as [
+      keyof IncompleteKinds,
+      number,
+    ][])
+      kinds[key] = (kinds[key] ?? 0) + count;
   return kinds;
 }
 
@@ -546,7 +582,7 @@ export type IncompleteKinds = {
   interactive: number;
   notCompleted: number;
   noStartReceipt: number;
-};
+} & Partial<Record<UnconfirmedShape, number>>;
 const emptyIncompleteKinds = (): IncompleteKinds => ({
   unattested: 0,
   compacted: 0,
@@ -565,6 +601,13 @@ const incompleteKindsValidator = v.object({
   interactive: v.number(),
   notCompleted: v.number(),
   noStartReceipt: v.number(),
+  unconfirmedPending: v.optional(v.number()),
+  unconfirmedTextOutput: v.optional(v.number()),
+  unconfirmedNoResult: v.optional(v.number()),
+  unconfirmedOutcomeUnknown: v.optional(v.number()),
+  unconfirmedRunning: v.optional(v.number()),
+  unconfirmedError: v.optional(v.number()),
+  unconfirmedOther: v.optional(v.number()),
 });
 
 export const userMessageValidator = v.object({
@@ -962,7 +1005,8 @@ export async function readRunHistory(
   return {
     ...evidence,
     ...(historyLimit ? { historyLimit } : {}),
-    ...(evidence.coverage.incompleteToolCalls
+    ...(evidence.coverage.incompleteToolCalls ||
+    evidence.commands.some((command) => command.unconfirmed)
       ? { incompleteKinds: incompleteKindsOf(run) }
       : {}),
   };
