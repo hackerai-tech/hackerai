@@ -13,6 +13,7 @@ import type { SandboxPreference } from "@/types/chat";
 import { toast } from "sonner";
 import type {
   DesktopSandboxBridge,
+  HeartbeatAuthSettlementOutcome,
   NativeAuthFrontendState,
 } from "@/app/services/desktop-sandbox-bridge";
 import {
@@ -23,6 +24,7 @@ import {
 import { getDesktopFileFailure } from "@/lib/centrifugo/desktop-file-errors";
 import {
   captureAuthenticatedEvent,
+  getPermittedAnalyticsUserId,
   subscribeAuthenticatedAnalytics,
 } from "@/lib/analytics/client";
 import { isEnvironmentPreference } from "@/lib/sandbox/environment";
@@ -36,6 +38,7 @@ import {
   readConvexAuthProviderState,
   type ConvexAuthProviderState,
 } from "@/lib/auth/convex-auth-diagnostics";
+import { LOCAL_SANDBOX_PRESENCE_GRACE_MS } from "@/lib/centrifugo/presence";
 
 export type DesktopBridgeStatus =
   "idle" | "connecting" | "connected" | "failed";
@@ -125,6 +128,7 @@ const bridgeTelemetry = new DesktopRelayTelemetry(captureAuthenticatedEvent);
 let nativeAuthFrontendSnapshot: {
   state: NativeAuthFrontendState;
   ownerId?: string;
+  consumer: symbol;
 } | null = null;
 
 function readNativeAuthFrontendState(): NativeAuthFrontendState {
@@ -154,6 +158,87 @@ function notifyRegistrationAuthWaiters(): void {
 function advanceBridgeGeneration(): void {
   bridgeGeneration += 1;
   notifyRegistrationAuthWaiters();
+  checkHeartbeatAuthSettlement();
+}
+
+// Diagnostics only: at most one pending observation of the next committed
+// Convex auth result after a heartbeat auth stop the bridge offered. Bound to
+// this mounted consumer, the stop's bridge generation and session owner.
+// It never wakes, starts or stops a bridge.
+let heartbeatAuthSettlement: {
+  generation: number;
+  ownerId: string;
+  consumer: symbol;
+  deadline: number;
+  report: (outcome: HeartbeatAuthSettlementOutcome) => void;
+  timer: ReturnType<typeof setTimeout>;
+} | null = null;
+
+function clearHeartbeatAuthSettlement(): void {
+  if (!heartbeatAuthSettlement) return;
+  clearTimeout(heartbeatAuthSettlement.timer);
+  heartbeatAuthSettlement = null;
+}
+
+function checkHeartbeatAuthSettlement(expired = false): void {
+  const pending = heartbeatAuthSettlement;
+  if (!pending) return;
+  const snapshot = nativeAuthFrontendSnapshot;
+  if (
+    pending.generation !== bridgeGeneration ||
+    snapshot?.consumer !== pending.consumer ||
+    snapshot.ownerId !== pending.ownerId ||
+    getPermittedAnalyticsUserId() !== pending.ownerId
+  ) {
+    clearHeartbeatAuthSettlement();
+    return;
+  }
+
+  const loading = snapshot.state === "owner_present_convex_loading";
+  if (loading && !expired) return;
+  clearHeartbeatAuthSettlement();
+
+  // A suspended webview can commit before its overdue timer callback runs.
+  // Do not attribute a settled result outside the observed time window.
+  if (!loading && !(performance.now() < pending.deadline)) return;
+  try {
+    if (loading) pending.report("unsettled");
+    if (snapshot.state === "owner_present_convex_authenticated")
+      pending.report("authenticated");
+    if (snapshot.state === "owner_present_convex_unauthenticated")
+      pending.report("unauthenticated");
+  } catch {
+    // Diagnostics only.
+  }
+}
+
+function observeHeartbeatAuthSettlement(
+  generation: number,
+  ownerId: string | undefined,
+  report: (outcome: HeartbeatAuthSettlementOutcome) => void,
+): void {
+  const snapshot = nativeAuthFrontendSnapshot;
+  if (
+    heartbeatAuthSettlement ||
+    generation !== bridgeGeneration ||
+    ownerId === undefined ||
+    snapshot?.ownerId !== ownerId ||
+    getPermittedAnalyticsUserId() !== ownerId ||
+    snapshot.state !== "owner_present_convex_loading"
+  )
+    return;
+  const pending = {
+    generation,
+    ownerId,
+    consumer: snapshot.consumer,
+    deadline: performance.now() + LOCAL_SANDBOX_PRESENCE_GRACE_MS,
+    report,
+    timer: setTimeout(() => {
+      if (heartbeatAuthSettlement === pending)
+        checkHeartbeatAuthSettlement(true);
+    }, LOCAL_SANDBOX_PRESENCE_GRACE_MS),
+  };
+  heartbeatAuthSettlement = pending;
 }
 
 function createRegistrationAuthGate(
@@ -234,6 +319,7 @@ export function useSandboxPreference(
     useState<DesktopBridgeStatus>("idle");
   const [desktopBridgeRetryAttempt, setDesktopBridgeRetryAttempt] = useState(0);
   const [desktopEnvironmentId, setDesktopEnvironmentId] = useState<string>();
+  const [authConsumer] = useState(() => Symbol());
 
   const convexAuth = useConvexAuth();
   const nativeAuthFrontendState: NativeAuthFrontendState = !isAuthenticated
@@ -248,15 +334,25 @@ export function useSandboxPreference(
     const snapshot = {
       state: nativeAuthFrontendState,
       ownerId: committedOwnerId,
+      consumer: authConsumer,
     };
     nativeAuthFrontendSnapshot = snapshot;
     notifyRegistrationAuthWaiters();
+    checkHeartbeatAuthSettlement();
     return () => {
       if (nativeAuthFrontendSnapshot === snapshot) {
         nativeAuthFrontendSnapshot = null;
       }
     };
-  }, [nativeAuthFrontendState, committedOwnerId]);
+  }, [nativeAuthFrontendState, committedOwnerId, authConsumer]);
+  useLayoutEffect(
+    () => () => {
+      if (heartbeatAuthSettlement?.consumer === authConsumer) {
+        clearHeartbeatAuthSettlement();
+      }
+    },
+    [authConsumer],
+  );
 
   const [sandboxPreference, setSandboxPreferenceState] =
     useState<SandboxPreference>(() => {
@@ -519,6 +615,12 @@ export function useSandboxPreference(
                     generation,
                     startOwnerId,
                   ),
+                  observeHeartbeatAuthSettlement: (report) =>
+                    observeHeartbeatAuthSettlement(
+                      generation,
+                      startOwnerId,
+                      report,
+                    ),
                   onConnectionState: (state, environmentId) => {
                     if (generation !== bridgeGeneration) return;
                     desktopReturnReporter.onState(
