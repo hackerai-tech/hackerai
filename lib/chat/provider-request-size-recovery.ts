@@ -79,8 +79,9 @@ type PromptPart = Exclude<
  * and four of our largest test fixtures fit the observed download budget.
  */
 const DEEPSEEK_IMAGE_DOWNLOAD_RETAINED_IMAGES = 4;
-const DEEPSEEK_IMAGE_DOWNLOAD_MARKER = "Downloaded image content cannot exceed";
-const MAX_INSPECTED_REJECTION_CHARS = 16_384;
+export const DEEPSEEK_IMAGE_DOWNLOAD_MARKER =
+  "Downloaded image content cannot exceed";
+export const MAX_INSPECTED_REJECTION_CHARS = 16_384;
 export const DEEPSEEK_IMAGE_OMITTED_TEXT =
   "[An earlier image attachment was left out of this model request because the model provider rejected the combined size of the images it had to download. The original file is still attached. If a sandbox path is available, inspect the file there.]";
 

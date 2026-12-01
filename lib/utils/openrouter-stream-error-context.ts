@@ -8,6 +8,13 @@ export type BedrockStreamRejection = Readonly<{
   promptContextLimit?: Readonly<{ promptTokens: number; maxTokens: number }>;
 }>;
 
+/**
+ * Whether the same call forwarded any SDK part other than `stream-start` or
+ * `response-metadata` before its exact DeepSeek 1017 downloaded-image 413
+ * error part. Unknown parts and earlier error parts count as `nonmetadata`.
+ */
+export type DeepSeekImageDownloadPriorParts = "metadata_only" | "nonmetadata";
+
 export type OpenRouterStreamErrorContext = Readonly<{
   version: 1;
   source: "sdk_error_part";
@@ -25,6 +32,7 @@ const contexts = new WeakMap<
     context: OpenRouterStreamErrorContext;
     /** Kept beside, not in, the context so error details stay unchanged. */
     wire?: GrokBedrockWireObservation;
+    deepSeekImageDownloadPriorParts?: DeepSeekImageDownloadPriorParts;
   }
 >();
 
@@ -55,6 +63,20 @@ export function getSameCallGrokBedrockWireObservation(
     : undefined;
 }
 
+/**
+ * Prior-part evidence for this exact DeepSeek 1017 downloaded-image error
+ * object and call. Reuse across calls is ambiguous and declines.
+ */
+export function getSameCallDeepSeekImageDownloadPriorParts(
+  error: unknown,
+): DeepSeekImageDownloadPriorParts | undefined {
+  if (error === null || typeof error !== "object") return undefined;
+  const entry = contexts.get(error);
+  return entry?.context.association === "same_call"
+    ? entry.deepSeekImageDownloadPriorParts
+    : undefined;
+}
+
 /** Read only context associated with this exact emitted error object. */
 export function getOpenRouterStreamErrorContext(
   error: unknown,
@@ -70,6 +92,7 @@ export function recordOpenRouterStreamErrorContext(
   call: object,
   context: OpenRouterStreamErrorContext,
   wire?: GrokBedrockWireObservation,
+  deepSeekImageDownloadPriorParts?: DeepSeekImageDownloadPriorParts,
 ): void {
   if (error === null || typeof error !== "object") return;
   const previous = contexts.get(error);
@@ -85,7 +108,14 @@ export function recordOpenRouterStreamErrorContext(
             association: "ambiguous",
           }),
         }
-      : { call, context: Object.freeze(context), ...(wire && { wire }) },
+      : {
+          call,
+          context: Object.freeze(context),
+          ...(wire && { wire }),
+          ...(deepSeekImageDownloadPriorParts && {
+            deepSeekImageDownloadPriorParts,
+          }),
+        },
   );
 }
 

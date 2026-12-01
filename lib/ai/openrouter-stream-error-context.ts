@@ -9,6 +9,10 @@ import {
   type OpenRouterStreamErrorContext,
 } from "@/lib/utils/openrouter-stream-error-context";
 import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
+import {
+  DEEPSEEK_IMAGE_DOWNLOAD_MARKER,
+  MAX_INSPECTED_REJECTION_CHARS,
+} from "@/lib/chat/provider-request-size-recovery";
 import { createGrokBedrockWireCall } from "./grok-bedrock-prompt-cap-diagnostic";
 import {
   describeOpenRouterRequestJsonEscape,
@@ -71,6 +75,34 @@ function headerContext(headers: unknown): OpenRouterStreamErrorContext {
   };
 }
 
+/** An own data property; accessors and absent keys are not evidence. */
+function ownValue(value: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  return descriptor && "value" in descriptor ? descriptor.value : undefined;
+}
+
+/** The exact DeepSeek 1017 in-band 413 that carries the fixed download marker. */
+function isDeepSeekImageDownloadErrorPart(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  try {
+    return (
+      (ownValue(error, "code") === 413 ||
+        ownValue(error, "statusCode") === 413) &&
+      ["message", "responseBody"].some((key) => {
+        const text = ownValue(error, key);
+        return (
+          typeof text === "string" &&
+          text
+            .slice(0, MAX_INSPECTED_REJECTION_CHARS)
+            .includes(DEEPSEEK_IMAGE_DOWNLOAD_MARKER)
+        );
+      })
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Observe same-call SDK error parts without replacing errors or stream values. */
 export function withOpenRouterStreamErrorContext(
   model: LanguageModel,
@@ -82,7 +114,7 @@ export function withOpenRouterStreamErrorContext(
 ): LanguageModel {
   if (typeof model === "string" || model.specificationVersion !== "v3")
     return model;
-  const inspectJsonEscape = model.modelId === DEEPSEEK_1017_SLUG;
+  const deepSeek1017 = model.modelId === DEEPSEEK_1017_SLUG;
   return wrapLanguageModel({
     model,
     middleware: {
@@ -108,6 +140,7 @@ export function withOpenRouterStreamErrorContext(
         const call = {};
         let jsonEscapeReported = false;
         let toolPairingReported = false;
+        let priorNonMetadataPart = false;
         let context: OpenRouterStreamErrorContext;
         try {
           context = headerContext(result.response?.headers);
@@ -124,8 +157,12 @@ export function withOpenRouterStreamErrorContext(
           stream: result.stream.pipeThrough(
             new TransformStream<StreamPart, StreamPart>({
               transform(part, controller) {
+                let metadataPart = false;
                 try {
-                  if (part.type === "error") {
+                  const type = part.type;
+                  metadataPart =
+                    type === "stream-start" || type === "response-metadata";
+                  if (type === "error") {
                     const bedrockRejection =
                       options.bedrockStreamRejectionDiagnostic
                         ? describeBedrockStreamRejection(part.error)
@@ -141,9 +178,16 @@ export function withOpenRouterStreamErrorContext(
                       bedrockRejection?.promptContextLimit
                         ? wire?.snapshot()
                         : undefined,
+                      // Measured before this part updates the call's history.
+                      deepSeek1017 &&
+                        isDeepSeekImageDownloadErrorPart(part.error)
+                        ? priorNonMetadataPart
+                          ? "nonmetadata"
+                          : "metadata_only"
+                        : undefined,
                     );
                     if (
-                      inspectJsonEscape &&
+                      deepSeek1017 &&
                       !jsonEscapeReported &&
                       isOpenRouterJsonEscapeRejection(part.error)
                     ) {
@@ -173,6 +217,8 @@ export function withOpenRouterStreamErrorContext(
                 } catch {
                   // Diagnostics must not interfere with forwarding the original part.
                 }
+                // Unknown, unreadable and error parts conservatively count.
+                if (deepSeek1017 && !metadataPart) priorNonMetadataPart = true;
                 controller.enqueue(part);
               },
             }),
