@@ -35,10 +35,10 @@ const splitsSurrogatePair = (text: string, index: number): boolean => {
 
 // Character caps drop a pair they would split, so the result stays within the
 // cap and never gains a lone surrogate. Existing lone surrogates pass through.
-const sliceHead = (text: string, chars: number): string =>
+export const sliceHead = (text: string, chars: number): string =>
   text.slice(0, splitsSurrogatePair(text, chars) ? chars - 1 : chars);
 
-const sliceTail = (text: string, chars: number): string => {
+export const sliceTail = (text: string, chars: number): string => {
   const start = text.length - chars;
   return text.slice(splitsSurrogatePair(text, start) ? start + 1 : start);
 };

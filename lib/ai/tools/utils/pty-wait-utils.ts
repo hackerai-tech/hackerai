@@ -1,3 +1,4 @@
+import { sliceHead, sliceTail } from "@/lib/utils/terminal-executor";
 import type { PtySession } from "./pty-session-manager";
 import type { PtyExitResult } from "./pty-exited-promise";
 
@@ -144,11 +145,11 @@ export function capOutput(text: string, maxBytes: number = 8 * 1024): string {
   if (text.length <= maxBytes) return text;
   const head = Math.floor(maxBytes * 0.7);
   const tail = maxBytes - head - 64;
-  return (
-    text.slice(0, head) +
-    `\n...[truncated ${text.length - head - tail} bytes]...\n` +
-    text.slice(-tail)
-  );
+  // Surrogate-safe cuts: a lone surrogate makes OpenRouter reject the request.
+  const start = sliceHead(text, head);
+  const end = sliceTail(text, tail);
+  const dropped = text.length - start.length - end.length;
+  return start + `\n...[truncated ${dropped} bytes]...\n` + end;
 }
 
 /**
