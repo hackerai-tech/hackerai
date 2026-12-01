@@ -1,5 +1,6 @@
 import { describe, it, expect } from "@jest/globals";
 import { rethrowBrowserHandoffReadError } from "@/lib/ai/browser-handoff/read-error";
+import { APICallError } from "ai";
 import {
   isCancellationError,
   classifyProviderOverflowError,
@@ -15,6 +16,7 @@ import {
   isProviderContentBlockedFinishReasonError,
   isProviderContentFilterFinishReason,
   isProviderStreamTerminatedError,
+  isProviderRequestRejectionError,
   isRetriableProviderStreamDisconnectError,
 } from "../error-utils";
 
@@ -896,5 +898,57 @@ describe("isCancellationError", () => {
     expect(
       isCancellationError(new TypeError("terminated"), controller.signal),
     ).toBe(false);
+  });
+});
+
+describe("provider request rejections", () => {
+  // The Nov 29 Max failure: Bedrock refused the request's tool definitions.
+  const bedrockSchemaRejection = () =>
+    new APICallError({
+      message:
+        "[Amazon Bedrock] tools[8].parameters: 'maxLength' must not exceed 10000.",
+      url: "https://us.openrouter.ai/api/v1/chat/completions",
+      requestBodyValues: {},
+      statusCode: 400,
+      isRetryable: false,
+    });
+
+  it("recognizes a refused request, which is not a disconnect", () => {
+    const error = bedrockSchemaRejection();
+    expect(isProviderRequestRejectionError(error)).toBe(true);
+    expect(isRetriableProviderStreamDisconnectError(error)).toBe(false);
+    expect(
+      isProviderRequestRejectionError(
+        apiCallError({ statusCode: 404, message: "No endpoints found" }),
+      ),
+    ).toBe(true);
+  });
+
+  it("leaves size, media, content, rate-limit, auth, server and local failures to their own handling", () => {
+    for (const error of [
+      apiCallError({ statusCode: 400, message: "context_length_exceeded" }),
+      apiCallError({
+        statusCode: 400,
+        message: "Downloaded image content cannot exceed 10MB",
+      }),
+      apiCallError({ statusCode: 413, message: "Payload too large" }),
+      apiCallError({ statusCode: 429, message: "Rate limited" }),
+      apiCallError({ statusCode: 401, message: "Unauthorized" }),
+      apiCallError({ statusCode: 403, message: "Forbidden" }),
+      apiCallError({ statusCode: 500 }),
+      createProviderContentBlockedFinishReasonError(),
+      apiCallError({
+        statusCode: 400,
+        message: "Request too large for the local guard",
+        responseHeaders: {
+          "x-hackerai-openrouter-request-size-guard": "rejected",
+        },
+      }),
+      Object.assign(new Error("Image analysis failed"), {
+        statusCode: 400,
+        origin: "auxiliary_vision",
+      }),
+    ])
+      expect(isProviderRequestRejectionError(error)).toBe(false);
   });
 });

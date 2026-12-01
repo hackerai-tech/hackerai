@@ -154,6 +154,7 @@ const MODEL_RECOVERY_REASONS = [
   "content_filter",
   "provider_disconnect_continuation",
   "grok_bedrock_context_continuation",
+  "provider_request_rejection_continuation",
   "empty_answer",
   "empty_answer_continuation",
   "vision_summary_recovery",

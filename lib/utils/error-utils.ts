@@ -633,6 +633,31 @@ export const isRetriableProviderStreamDisconnectError = (
   );
 };
 
+const PROVIDER_REQUEST_REJECTION_STATUSES = new Set([400, 404, 422]);
+
+/**
+ * The provider refused the request itself, such as Amazon Bedrock rejecting a
+ * tool schema, rather than failing while generating. Another model route can
+ * accept the same request. Size, media, content, rate-limit, auth and local
+ * failures keep their own handling.
+ */
+export const isProviderRequestRejectionError = (error: unknown): boolean => {
+  if (
+    isTrustedBrowserHandoffReadFailure(error) ||
+    isLocalOpenRouterRequestSizeGuardError(error)
+  )
+    return false;
+  const details = extractErrorDetails(error);
+  if (details.errorOrigin !== undefined) return false;
+  const statusCode = getProviderStatusCode(details);
+  return (
+    getProviderErrorCategory(details) === "provider_4xx" &&
+    statusCode !== undefined &&
+    PROVIDER_REQUEST_REJECTION_STATUSES.has(statusCode) &&
+    classifyProviderOverflowError(error) === null
+  );
+};
+
 export interface ProviderAttempt {
   status_code?: number;
   message: string;

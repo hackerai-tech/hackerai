@@ -354,6 +354,7 @@ import {
   getNextProviderDisconnectRetryModel,
   prepareGrokBedrockContextRecovery,
   prepareProviderDisconnectContinuation,
+  prepareProviderRequestRejectionContinuation,
   type ProviderDisconnectContinuationRejection,
   PROVIDER_DISCONNECT_CONTINUATION_PROMPT,
   getProviderRetryUsageOptions,
@@ -5346,10 +5347,32 @@ export const agentLongTask = task({
                       let continuationRejection:
                         | ProviderDisconnectContinuationRejection
                         | "not_evaluated" = "not_evaluated";
+                      // Another recovery or stop owns these failures, so a
+                      // prompt rejection cannot start its own continuation.
+                      const competingPromptRejectionRecovery =
+                        uncertainToolOutcome ||
+                        agentLongDurationExceeded ||
+                        state.stoppedDueToStepLimit ||
+                        state.stoppedDueToElapsedTimeout ||
+                        state.stoppedDueToBudgetExhaustion ||
+                        state.stoppedDueToAgentRunSpendCap ||
+                        state.stoppedDueToPostSummarizationIncomplete ||
+                        providerContentBlocked ||
+                        loopTriggeredRetry ||
+                        confirmedFailureLoop ||
+                        terminalEmptyResponse ||
+                        shouldRecoverAbliterationStreamError ||
+                        shouldRetryWithVisionSummary ||
+                        shouldRetryWithoutImageToolResults ||
+                        state.providerRejectedMultimodalToolResults ||
+                        Boolean(finishContinuation) ||
+                        isTrustedBrowserHandoffReadFailure(
+                          streamError,
+                          state.providerError,
+                        );
                       // Grok 4.6 on Bedrock rejected this step's prompt as
                       // over its window after the stream opened. One
-                      // context-checked DeepSeek continuation may follow;
-                      // other rejections keep the existing handling.
+                      // context-checked DeepSeek continuation may follow.
                       const grokContextRejection =
                         getSameCallGrokBedrockPromptContextLimit(
                           state.providerError,
@@ -5363,27 +5386,7 @@ export const agentLongTask = task({
                             cancelled:
                               isAborted || userStopSignal.signal.aborted,
                             alreadyRetried: isRetryWithFallback,
-                            competingRecovery:
-                              uncertainToolOutcome ||
-                              agentLongDurationExceeded ||
-                              state.stoppedDueToStepLimit ||
-                              state.stoppedDueToElapsedTimeout ||
-                              state.stoppedDueToBudgetExhaustion ||
-                              state.stoppedDueToAgentRunSpendCap ||
-                              state.stoppedDueToPostSummarizationIncomplete ||
-                              providerContentBlocked ||
-                              loopTriggeredRetry ||
-                              confirmedFailureLoop ||
-                              terminalEmptyResponse ||
-                              shouldRecoverAbliterationStreamError ||
-                              shouldRetryWithVisionSummary ||
-                              shouldRetryWithoutImageToolResults ||
-                              state.providerRejectedMultimodalToolResults ||
-                              Boolean(finishContinuation) ||
-                              isTrustedBrowserHandoffReadFailure(
-                                streamError,
-                                state.providerError,
-                              ),
+                            competingRecovery: competingPromptRejectionRecovery,
                             messages: normalizedFinishedMessages,
                             buildRecoveryMessages:
                               withProviderDisconnectContinuationPrompt,
@@ -5405,8 +5408,29 @@ export const agentLongTask = task({
                           : undefined;
                       const grokContextContinuation =
                         grokContextPlan?.continuation;
+                      // A provider that refused the request itself (not its
+                      // size or content) continues once on the fallback model.
+                      // Where Auto's full retry already applies (nothing to
+                      // preserve yet), that retry keeps the failure.
+                      const requestRejectionContinuation =
+                        hasTerminalProviderStreamError
+                          ? prepareProviderRequestRejectionContinuation({
+                              error: state.providerError,
+                              failedModel: activeModelName,
+                              retryModel: fallbackModel,
+                              messages: normalizedFinishedMessages,
+                              cancelled:
+                                isAborted || userStopSignal.signal.aborted,
+                              alreadyRetried: isRetryWithFallback,
+                              competingRecovery:
+                                competingPromptRejectionRecovery ||
+                                Boolean(plannedGrokContextRecovery) ||
+                                (isAutoModel && shouldRetryWithFallback),
+                            })
+                          : undefined;
                       const providerDisconnectContinuation =
                         grokContextContinuation ??
+                        requestRejectionContinuation ??
                         (!uncertainToolOutcome &&
                         (hasTerminalProviderStreamError ||
                           terminalEmptyResponse) &&
@@ -5634,21 +5658,23 @@ export const agentLongTask = task({
                                   ? "image_tool_result_rejection"
                                   : grokContextContinuation
                                     ? "grok_bedrock_context_continuation"
-                                    : shouldContinueAfterProviderDisconnect
-                                      ? "provider_disconnect_continuation"
-                                      : providerContentBlocked
-                                        ? "content_filter"
-                                        : stoppedDueToAssistantContentLoop
-                                          ? "assistant_content_loop"
-                                          : state.stoppedDueToDoomLoop
-                                            ? "doom_loop"
-                                            : shouldRetryInterruptedToolInput
-                                              ? "interrupted_tool_input"
-                                              : shouldRetryNonDurableOutputLimit
-                                                ? "non_durable_output_limit"
-                                                : shouldRetryReasoningOnlyProviderError
-                                                  ? "reasoning_only_provider_error"
-                                                  : "incomplete_stream";
+                                    : requestRejectionContinuation
+                                      ? "provider_request_rejection_continuation"
+                                      : shouldContinueAfterProviderDisconnect
+                                        ? "provider_disconnect_continuation"
+                                        : providerContentBlocked
+                                          ? "content_filter"
+                                          : stoppedDueToAssistantContentLoop
+                                            ? "assistant_content_loop"
+                                            : state.stoppedDueToDoomLoop
+                                              ? "doom_loop"
+                                              : shouldRetryInterruptedToolInput
+                                                ? "interrupted_tool_input"
+                                                : shouldRetryNonDurableOutputLimit
+                                                  ? "non_durable_output_limit"
+                                                  : shouldRetryReasoningOnlyProviderError
+                                                    ? "reasoning_only_provider_error"
+                                                    : "incomplete_stream";
                         const blockedProviderModel = providerContentBlocked
                           ? state.responseModel
                           : undefined;
@@ -5731,10 +5757,12 @@ export const agentLongTask = task({
                           !shouldRetryWithVisionSummary
                         ) {
                           recordProviderDisconnectRecoveryAttempt({
-                            // The rejection is attributed to its own step.
-                            failedModel: grokContextContinuation
-                              ? activeModelName
-                              : selectedModel,
+                            // A rejection is attributed to its own step.
+                            failedModel:
+                              grokContextContinuation ||
+                              requestRejectionContinuation
+                                ? activeModelName
+                                : selectedModel,
                             retryModel,
                             continuation: providerDisconnectContinuation,
                           });
