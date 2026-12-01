@@ -1,3 +1,5 @@
+import { withDocxNotes } from "./docx-notes";
+
 /** Extract document text only: no document HTML, scripts, or external resources. */
 export async function extractDocxPreview(buffer: ArrayBuffer): Promise<string> {
   const { default: JSZip } = await import("jszip");
@@ -36,5 +38,5 @@ export async function extractDocxPreview(buffer: ArrayBuffer): Promise<string> {
   }
   const { extractRawText } = await import("mammoth");
   const result = await extractRawText({ arrayBuffer: buffer });
-  return result.value;
+  return withDocxNotes(result.value, zip);
 }
