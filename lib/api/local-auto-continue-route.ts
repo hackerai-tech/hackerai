@@ -16,13 +16,11 @@ import {
   type LocalAutoContinueCancelReason,
   type LocalAutoContinueReason,
   type LocalAutoContinueState,
-  type LocalAutoContinueVariant,
 } from "@/lib/chat/local-auto-continue";
 import {
   createLocalAutoContinueTelemetry,
-  getLocalAutoContinueVariant,
   type LocalAutoContinueOutcome,
-} from "@/lib/experiments/agent-local-auto-continue.server";
+} from "@/lib/analytics/agent-local-auto-continue";
 
 const serviceKey = () => process.env.CONVEX_SERVICE_ROLE_KEY!;
 
@@ -35,7 +33,6 @@ type Decision = {
   reason?: LocalAutoContinueReason;
   stopReason?: string;
   stoppedAt: number;
-  variant?: LocalAutoContinueVariant;
 };
 
 const eventContext = (userId: string, decision: Decision) => ({
@@ -44,7 +41,6 @@ const eventContext = (userId: string, decision: Decision) => ({
   stoppedRunId: decision.stoppedRunId,
   stopReason: decision.stopReason,
   stoppedAt: decision.stoppedAt,
-  variant: decision.variant,
 });
 
 function recordOutcome(
@@ -63,7 +59,7 @@ function recordOutcome(
 }
 
 async function withTelemetry<T>(
-  run: (telemetry: Telemetry, posthog: PostHog | null) => Promise<T>,
+  run: (telemetry: Telemetry) => Promise<T>,
 ): Promise<T> {
   let posthog: PostHog | null = null;
   try {
@@ -72,7 +68,7 @@ async function withTelemetry<T>(
     posthog = null;
   }
   try {
-    return await run(createLocalAutoContinueTelemetry(posthog), posthog);
+    return await run(createLocalAutoContinueTelemetry(posthog));
   } finally {
     // Bounded so an analytics outage cannot hold the request.
     await posthog?.shutdown(1000).catch(() => undefined);
@@ -467,7 +463,7 @@ function parseBody(raw: unknown): ReportBody | undefined {
  * is connected again after an outage, from any page, so a stopped run
  * continues even when its chat is not open. The server decides everything:
  * which stops belong to that exact native session, whether each is still
- * eligible, the experiment arm, the cap, and the single start.
+ * eligible, the cap, and the single start.
  */
 export const createLocalAutoContinuePost =
   ({
@@ -551,16 +547,13 @@ export const createLocalAutoContinuePost =
     if (!page.candidates.length && !page.settled.length && page.isDone)
       return NextResponse.json({ pending: false });
 
-    return withTelemetry(async (telemetry, posthog) => {
-      let variant: LocalAutoContinueVariant | undefined | null = null;
+    return withTelemetry(async (telemetry) => {
       let pending = false;
       // Stops the caller cannot claim yet stay waiting, so read past them.
       for (let pages = 1; ; pages++) {
         for (const decision of page.settled)
           recordOutcome(telemetry, userId, decision);
         for (const { stoppedRunId } of page.candidates) {
-          if (variant === null)
-            variant = await getLocalAutoContinueVariant(userId, posthog);
           const claim = await convex.mutation(
             api.agentLocalAutoContinues.claimReturn,
             {
@@ -568,7 +561,10 @@ export const createLocalAutoContinuePost =
               userId,
               stoppedRunId,
               connectionId: body.connectionId,
-              ...(variant ? { variant } : {}),
+              // Compatibility field: Convex deployments from the experiment
+              // only start a continuation for "test". Fully rolled out, so it
+              // is always sent, whichever of Web and Convex deploys first.
+              variant: "test",
             },
           );
           if (!claim.claimed) {
@@ -576,11 +572,9 @@ export const createLocalAutoContinuePost =
             continue;
           }
           const { decision } = claim;
-          if (claim.exposed && decision.variant)
-            telemetry.exposed({
-              ...eventContext(userId, decision),
-              variant: decision.variant,
-            });
+          // Convex exposes only stops still eligible at the return, so an
+          // opted-out account or a lapsed stop records no exposure.
+          if (claim.exposed) telemetry.exposed(eventContext(userId, decision));
           if (decision.state !== "starting") {
             recordOutcome(telemetry, userId, decision);
             continue;
