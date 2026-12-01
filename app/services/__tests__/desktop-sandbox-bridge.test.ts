@@ -4481,7 +4481,45 @@ describe("file_stat receiver diagnostics", () => {
       },
     );
 
-    it("keeps the authorized adapter when the deadline callback is delayed", async () => {
+    it.each([
+      { phase: "before the initial timer", elapsed: 100 },
+      { phase: "after the initial timer", elapsed: 1_500 },
+    ])(
+      "rejects an expired legacy result with delayed callbacks $phase",
+      async ({ elapsed }) => {
+        jest.useFakeTimers();
+        let resolveLookup!: (value: unknown) => void;
+        installAclDenied(
+          () =>
+            new Promise((resolve) => {
+              resolveLookup = resolve;
+            }),
+        );
+        const bridge = new DesktopSandboxBridge(buildConfig());
+        let clock: jest.SpyInstance | undefined;
+        try {
+          const started = bridge.start();
+          await jest.advanceTimersByTimeAsync(elapsed);
+          // Model an IPC completion delivered after the deadline while the
+          // WebView has not yet run the deadline timer callback.
+          clock = jest.spyOn(performance, "now").mockReturnValue(3_001);
+          resolveLookup("0.0.71");
+          await started;
+          const invoke = await resetObservedCalls();
+
+          getPublicationHandler()({ data: statMessage("stat-acl") });
+          await waitFor(() => expect(fileErrors()).toHaveLength(1));
+          expect(fileErrors()).toEqual([aclStatError("unresolved")]);
+          expect(fileIpc(invoke)).toEqual(["authorized_desktop_file_request"]);
+        } finally {
+          clock?.mockRestore();
+          await bridge.stop();
+          jest.useRealTimers();
+        }
+      },
+    );
+
+    it("uses the in-window legacy result when the clock crosses the deadline after settlement", async () => {
       jest.useFakeTimers();
       let resolveLookup!: (value: unknown) => void;
       installAclDenied(
@@ -4495,17 +4533,24 @@ describe("file_stat receiver diagnostics", () => {
       try {
         const started = bridge.start();
         await jest.advanceTimersByTimeAsync(1_500);
-        // Model an IPC completion delivered after the deadline while the
-        // WebView has not yet run the deadline timer callback.
-        clock = jest.spyOn(performance, "now").mockReturnValue(3_001);
+        clock = jest
+          .spyOn(performance, "now")
+          .mockReturnValueOnce(2_999.95)
+          .mockReturnValue(3_000.05);
         resolveLookup("0.0.71");
         await started;
         const invoke = await resetObservedCalls();
 
         getPublicationHandler()({ data: statMessage("stat-acl") });
-        await waitFor(() => expect(fileErrors()).toHaveLength(1));
-        expect(fileErrors()).toEqual([aclStatError("unresolved")]);
-        expect(fileIpc(invoke)).toEqual(["authorized_desktop_file_request"]);
+        await waitFor(() =>
+          expect(mockSubscription.publish).toHaveBeenCalledWith(
+            expect.objectContaining({
+              type: "file_stat_result",
+              requestId: "stat-acl",
+            }),
+          ),
+        );
+        expect(fileIpc(invoke)).toEqual(["desktop_file_request"]);
       } finally {
         clock?.mockRestore();
         await bridge.stop();
