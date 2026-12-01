@@ -59,7 +59,10 @@ const renderCard = (subscription: SubscriptionTier) => {
     </SWRConfig>
   );
   const view = render(ui(subscription));
-  return { rerender: (tier: SubscriptionTier) => view.rerender(ui(tier)) };
+  return {
+    rerender: (tier: SubscriptionTier) => view.rerender(ui(tier)),
+    unmount: view.unmount,
+  };
 };
 
 describe("IncludedUsageCard", () => {
@@ -105,6 +108,41 @@ describe("IncludedUsageCard", () => {
     await act(async () => proRequest.resolve(status(400_000)));
     expect(screen.getByText("$100.00")).toBeInTheDocument();
     expect(screen.queryByText("$40.00")).not.toBeInTheDocument();
+  });
+
+  it("recovers from a failed refresh and keeps polling without an aggregate change", async () => {
+    jest.useFakeTimers();
+    const logError = jest.spyOn(console, "error").mockImplementation(() => {});
+    const refreshError = new Error("Temporary balance service error");
+    mockGetStatus
+      .mockResolvedValueOnce(status(400_000))
+      .mockRejectedValueOnce(refreshError)
+      .mockResolvedValueOnce(status(350_000))
+      .mockResolvedValueOnce(status(300_000));
+    const { unmount } = renderCard("pro");
+
+    try {
+      await act(() => jest.advanceTimersByTimeAsync(0));
+      expect(screen.getByText("$40.00")).toBeInTheDocument();
+
+      await act(() => jest.advanceTimersByTimeAsync(60_000));
+      expect(logError).toHaveBeenCalledWith(
+        "Failed to fetch token usage:",
+        refreshError,
+      );
+      expect(screen.getByText("$40.00")).toBeInTheDocument();
+
+      await act(() => jest.advanceTimersByTimeAsync(30_000));
+      expect(screen.getByText("$35.00")).toBeInTheDocument();
+
+      await act(() => jest.advanceTimersByTimeAsync(30_000));
+      expect(screen.getByText("$30.00")).toBeInTheDocument();
+      expect(mockGetStatus).toHaveBeenCalledTimes(4);
+    } finally {
+      unmount();
+      logError.mockRestore();
+      jest.useRealTimers();
+    }
   });
 
   it("does not request a paid balance for Free", () => {
