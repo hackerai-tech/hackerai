@@ -364,6 +364,28 @@ describe("security validation subagent runtime contracts", () => {
     );
   });
 
+  it("arms the cap diagnostic before subagent setup with the platform attempt clock", () => {
+    const source = read("trigger/subagent.ts");
+    expectMarkerOrder(
+      source,
+      "const hardCapMarker = createSubagentHardCapMarker({",
+      "await assertUserCanMakeCostIncurringRequest(row.user_id);",
+    );
+    const markerContext = source.slice(
+      source.indexOf("const hardCapMarker = createSubagentHardCapMarker({"),
+      source.indexOf(
+        "await assertUserCanMakeCostIncurringRequest(row.user_id);",
+      ),
+    );
+    expect(markerContext).toContain(
+      "hardCapMs: SUBAGENT_MAX_DURATION_SECONDS * 1_000",
+    );
+    expect(markerContext).not.toMatch(/user_id|userId/);
+    expect(markerContext).toContain(
+      "triggerUsage.getCurrent().compute.attempt.durationMs",
+    );
+  });
+
   it("keeps reporting out of the validation-only runtime", () => {
     const contracts = read("lib/ai/subagents/contracts.ts");
     const parent = read("trigger/agent-long.ts");

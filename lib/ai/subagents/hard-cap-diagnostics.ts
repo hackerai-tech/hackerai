@@ -1,0 +1,221 @@
+/**
+ * One content-free snapshot shortly before Trigger's maxDuration kills a
+ * subagent run. A run killed at the compute cap never reaches its catch or
+ * finally, so without this marker it leaves no typed phase behind.
+ *
+ * Observation only: it owns one timer, never aborts, awaits, retries or
+ * persists anything, and swallows every failure.
+ */
+
+/** Emit this long before the compute cap so the log can export before kill. */
+export const SUBAGENT_HARD_CAP_MARKER_LEAD_MS = 60_000;
+// Compute time can trail wall time across suspended waits. Re-check instead of
+// emitting early; never more than this many times per run.
+const MAX_RECHECKS = 32;
+const MIN_RECHECK_MS = 1_000;
+
+const RUNTIME_STAGES = new Set([
+  "authorization",
+  "billing_setup",
+  "context_resolution",
+  "sandbox_acquisition",
+  "sandbox_identity_validation",
+  "generation",
+  "result_validation",
+  "evidence_verification",
+  "result_finalization",
+  "usage_settlement",
+  "persistence",
+]);
+
+const CLEANUP_STEPS = new Set([
+  "approval_waits",
+  "provider_history",
+  "pty_sessions",
+  "browser_sessions",
+  "analytics_flush",
+]);
+
+export type SubagentHardCapState =
+  | { lifecyclePhase: "setup" }
+  | {
+      lifecyclePhase: "runtime" | "cleanup";
+      runtimeStage: string;
+      cleanupStep?: string;
+      activeBudgetFiredAtMs?: number;
+      activeBudgetFiredStage?: string;
+      activeElapsedMs: number;
+      activeBudgetPaused: boolean;
+      providerCallInFlight: boolean;
+      providerCallCount: number;
+      stepCount: number;
+      generationAttempt: number;
+      triggerSignalAborted: boolean;
+      activeAbortAborted: boolean;
+    };
+
+type Context = {
+  subagent_id: string;
+  parent_trigger_run_id: string;
+  trigger_run_id: string;
+  environment: string;
+};
+
+const closed = (value: string | undefined, allowed: Set<string>) =>
+  value === undefined ? null : allowed.has(value) ? value : "other";
+
+const boundedMs = (value: number) =>
+  Number.isFinite(value) ? Math.max(0, Math.round(value)) : null;
+
+const boundedCount = (value: number) =>
+  Number.isFinite(value)
+    ? Math.min(10_000, Math.max(0, Math.trunc(value)))
+    : null;
+
+export function createSubagentHardCapMarker({
+  context,
+  hardCapMs,
+  activeBudgetMs,
+  startedAtMs,
+  readComputeMs,
+  readState,
+  emit,
+}: {
+  context: Context;
+  hardCapMs: number;
+  activeBudgetMs: number;
+  startedAtMs: number;
+  /** Compute duration for this Trigger attempt, as sampled for maxDuration. */
+  readComputeMs: () => number;
+  readState: () => SubagentHardCapState;
+  emit: (fields: Record<string, unknown>) => void;
+}): { dispose: () => void } {
+  const markerAtMs = hardCapMs - SUBAGENT_HARD_CAP_MARKER_LEAD_MS;
+  let disposed = false;
+  let emitted = false;
+  let rechecks = 0;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+  const elapsed = (): { ms: number; source: "trigger_compute" | "wall" } => {
+    try {
+      const computeMs = readComputeMs();
+      if (Number.isFinite(computeMs) && computeMs > 0) {
+        return { ms: computeMs, source: "trigger_compute" };
+      }
+    } catch {
+      // Fall back to wall time when the worker cannot provide a sample.
+    }
+    return { ms: Math.max(0, Date.now() - startedAtMs), source: "wall" };
+  };
+
+  const schedule = (delayMs: number) => {
+    timeoutId = setTimeout(check, delayMs);
+    timeoutId.unref?.();
+  };
+
+  const snapshot = (
+    elapsedNow: ReturnType<typeof elapsed>,
+  ): Record<string, unknown> => {
+    const wallElapsedMs = Math.max(0, Date.now() - startedAtMs);
+    const base = {
+      subagent_id: context.subagent_id,
+      parent_trigger_run_id: context.parent_trigger_run_id,
+      trigger_run_id: context.trigger_run_id,
+      environment: context.environment,
+      timestamp: new Date(Date.now()).toISOString(),
+      level: "warn",
+      event: "subagent_pre_hard_cap_snapshot",
+      service: "hackerai-subagent",
+      request_id: context.trigger_run_id,
+      hard_cap_ms: hardCapMs,
+      active_budget_ms: activeBudgetMs,
+      lead_ms: SUBAGENT_HARD_CAP_MARKER_LEAD_MS,
+      elapsed_source: elapsedNow.source,
+      elapsed_ms: boundedMs(elapsedNow.ms),
+      wall_elapsed_ms: boundedMs(wallElapsedMs),
+      recheck_count: rechecks,
+    };
+    let state: SubagentHardCapState;
+    try {
+      state = readState();
+    } catch {
+      return { ...base, hard_cap_phase: "unknown" };
+    }
+    if (state.lifecyclePhase === "setup") {
+      return {
+        ...base,
+        hard_cap_phase: "setup_before_budget",
+        lifecycle_phase: "setup",
+        active_budget_fired: false,
+      };
+    }
+    const firedAtMs = state.activeBudgetFiredAtMs;
+    const fired = firedAtMs !== undefined;
+    return {
+      ...base,
+      hard_cap_phase:
+        state.lifecyclePhase === "cleanup"
+          ? "cleanup"
+          : fired
+            ? "active_budget_fired"
+            : "active_budget_not_fired",
+      lifecycle_phase: state.lifecyclePhase,
+      runtime_stage: closed(state.runtimeStage, RUNTIME_STAGES),
+      cleanup_step: closed(state.cleanupStep, CLEANUP_STEPS),
+      active_budget_fired: fired,
+      active_budget_fired_stage: closed(
+        state.activeBudgetFiredStage,
+        RUNTIME_STAGES,
+      ),
+      ms_since_active_budget_fired: fired
+        ? boundedMs(Date.now() - firedAtMs)
+        : null,
+      active_elapsed_ms: boundedMs(state.activeElapsedMs),
+      // Approval, slot and auto-review waits pause the active budget.
+      active_budget_paused: state.activeBudgetPaused === true,
+      provider_call_in_flight: state.providerCallInFlight === true,
+      provider_call_count: boundedCount(state.providerCallCount),
+      step_count: boundedCount(state.stepCount),
+      generation_attempt: boundedCount(state.generationAttempt),
+      trigger_signal_aborted: state.triggerSignalAborted === true,
+      active_abort_aborted: state.activeAbortAborted === true,
+    };
+  };
+
+  function check() {
+    timeoutId = undefined;
+    if (disposed || emitted) return;
+    try {
+      const elapsedNow = elapsed();
+      const remainingMs = markerAtMs - elapsedNow.ms;
+      if (remainingMs > 0) {
+        // Not near the cap yet. Stop silently rather than emit early.
+        if (rechecks >= MAX_RECHECKS) return;
+        rechecks += 1;
+        schedule(Math.max(MIN_RECHECK_MS, remainingMs));
+        return;
+      }
+      emitted = true;
+      emit(snapshot(elapsedNow));
+    } catch {
+      // Diagnostics must never change task execution or settlement.
+    }
+  }
+
+  try {
+    schedule(Math.max(0, markerAtMs - elapsed().ms));
+  } catch {
+    // Diagnostics must never change task execution or settlement.
+  }
+
+  return {
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+        timeoutId = undefined;
+      }
+    },
+  };
+}

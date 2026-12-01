@@ -21,7 +21,9 @@ describe("createActiveRuntimeBudget", () => {
     });
 
     jest.advanceTimersByTime(400);
+    expect(budget.isPaused()).toBe(false);
     budget.pause();
+    expect(budget.isPaused()).toBe(true);
     expect(budget.getElapsedTimeMs()).toBe(400);
 
     jest.advanceTimersByTime(7 * 24 * 60 * 60 * 1_000);
@@ -29,6 +31,7 @@ describe("createActiveRuntimeBudget", () => {
     expect(onExceeded).not.toHaveBeenCalled();
 
     budget.resume();
+    expect(budget.isPaused()).toBe(false);
     jest.advanceTimersByTime(599);
     expect(onExceeded).not.toHaveBeenCalled();
 

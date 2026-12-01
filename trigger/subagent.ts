@@ -59,6 +59,10 @@ import {
 } from "@/lib/ai/provider-stream-timeout";
 import { createSubagentProviderHistory } from "@/lib/ai/subagents/provider-history";
 import {
+  createSubagentHardCapMarker,
+  type SubagentHardCapState,
+} from "@/lib/ai/subagents/hard-cap-diagnostics";
+import {
   SUBAGENT_MAX_ACTIVE_SECONDS,
   SUBAGENT_MAX_DURATION_SECONDS,
   SUBAGENT_MAX_STEPS,
@@ -488,6 +492,26 @@ export const subagentTask = task({
       flushProviderHistory: () =>
         providerHistory.flush(true, "cancellation_hook"),
     });
+    // A run killed at maxDuration skips catch and finally. Leave one typed,
+    // content-free phase snapshot shortly before that cap.
+    let readHardCapState: () => SubagentHardCapState = () => ({
+      lifecyclePhase: "setup",
+    });
+    const hardCapMarker = createSubagentHardCapMarker({
+      context: {
+        subagent_id: row.subagent_id,
+        parent_trigger_run_id: row.parent_trigger_run_id,
+        trigger_run_id: ctx.run.id,
+        environment: ctx.environment.type,
+      },
+      hardCapMs: SUBAGENT_MAX_DURATION_SECONDS * 1_000,
+      activeBudgetMs: SUBAGENT_MAX_ACTIVE_SECONDS * 1_000,
+      startedAtMs: startedAt,
+      readComputeMs: () => triggerUsage.getCurrent().compute.attempt.durationMs,
+      readState: () => readHardCapState(),
+      emit: (fields) =>
+        triggerLogger.warn("[subagent] pre hard cap snapshot", fields),
+    });
     try {
       // Keep authorization failures inside setup finalization so an unattached
       // reservation cannot remain queued. Terminal persisted results are reused
@@ -506,6 +530,7 @@ export const subagentTask = task({
           throw new Error("Subagent became unavailable during attachment");
         }
         cancellationCleanup.delete(ctx.run.id);
+        hardCapMarker.dispose();
         return await reusePersistedTerminalState(
           terminalRow,
           ctx.run.id,
@@ -573,6 +598,7 @@ export const subagentTask = task({
         });
       }
       cancellationCleanup.delete(ctx.run.id);
+      hardCapMarker.dispose();
       metadata
         .set("status", status)
         .set("failureCode", failureCode)
@@ -588,6 +614,8 @@ export const subagentTask = task({
     let freeMonthlyCostLimitExceeded = false;
     let freeMonthlyAccountingFailed = false;
     let runtimeAuthorizationRevoked = false;
+    let activeBudgetFiredAtMs: number | undefined;
+    let activeBudgetFiredStage: string | undefined;
     const abortFromParent = () => activeAbort.abort();
     triggerSignal.addEventListener("abort", abortFromParent, { once: true });
     if (triggerSignal.aborted) abortFromParent();
@@ -595,6 +623,8 @@ export const subagentTask = task({
       maxDurationMs: SUBAGENT_MAX_ACTIVE_SECONDS * 1_000,
       onExceeded: () => {
         activeTimedOut = true;
+        activeBudgetFiredAtMs = Date.now();
+        activeBudgetFiredStage = runtimeStage;
         activeAbort.abort();
       },
     });
@@ -640,6 +670,26 @@ export const subagentTask = task({
     metadata
       .set("selectedModel", selectedModel)
       .set("activeModel", activeModelName);
+    let hardCapLifecyclePhase: "runtime" | "cleanup" = "runtime";
+    let hardCapCleanupStep: string | undefined;
+    readHardCapState = () => {
+      const provider = providerHistory.inFlightSnapshot();
+      return {
+        lifecyclePhase: hardCapLifecyclePhase,
+        runtimeStage,
+        cleanupStep: hardCapCleanupStep,
+        activeBudgetFiredAtMs,
+        activeBudgetFiredStage,
+        activeElapsedMs: activeRuntimeBudget.getElapsedTimeMs(),
+        activeBudgetPaused: activeRuntimeBudget.isPaused(),
+        providerCallInFlight: provider.lastCallPending,
+        providerCallCount: provider.callCount,
+        stepCount,
+        generationAttempt,
+        triggerSignalAborted: triggerSignal.aborted,
+        activeAbortAborted: activeAbort.signal.aborted,
+      };
+    };
 
     const assertRuntimeAuthorized = async (): Promise<void> => {
       try {
@@ -2449,17 +2499,29 @@ export const subagentTask = task({
         .set("runtimeErrorCategory", outerRuntimeDiagnostics.category);
       throw error;
     } finally {
-      // A stopped stream can stop awaiting a tool callback that still holds a
-      // Session waitpoint. Settle it before the task returns.
-      await approvalSessionWaits.finish();
-      providerHistory.flush(activeAbort.signal.aborted);
-      activeRuntimeBudget.dispose();
-      triggerSignal.removeEventListener("abort", abortFromParent);
-      cancellationCleanup.delete(ctx.run.id);
-      await ptySessionManager.closeAll(row.subagent_id).catch(() => undefined);
-      await cleanupBrowserSessions();
-      await phLogger.flush().catch(() => undefined);
-      await posthog?.shutdown().catch(() => undefined);
+      hardCapLifecyclePhase = "cleanup";
+      try {
+        // A stopped stream can stop awaiting a tool callback that still holds a
+        // Session waitpoint. Settle it before the task returns.
+        hardCapCleanupStep = "approval_waits";
+        await approvalSessionWaits.finish();
+        hardCapCleanupStep = "provider_history";
+        providerHistory.flush(activeAbort.signal.aborted);
+        activeRuntimeBudget.dispose();
+        triggerSignal.removeEventListener("abort", abortFromParent);
+        cancellationCleanup.delete(ctx.run.id);
+        hardCapCleanupStep = "pty_sessions";
+        await ptySessionManager
+          .closeAll(row.subagent_id)
+          .catch(() => undefined);
+        hardCapCleanupStep = "browser_sessions";
+        await cleanupBrowserSessions();
+        hardCapCleanupStep = "analytics_flush";
+        await phLogger.flush().catch(() => undefined);
+        await posthog?.shutdown().catch(() => undefined);
+      } finally {
+        hardCapMarker.dispose();
+      }
     }
   },
 });
