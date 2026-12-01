@@ -182,6 +182,20 @@ describe("pty-wait-utils", () => {
     );
   });
 
+  // OpenRouter rejects request JSON containing a lone surrogate, so a cut
+  // through an emoji must drop the whole character, and the marker must count it.
+  it.each([
+    ["head", "a".repeat(5733) + "🔥".repeat(3000)],
+    ["tail", "a".repeat(5734) + "🔥".repeat(3000) + "b"],
+  ])("never splits an emoji at the %s cut", (_cut, text) => {
+    const capped = capOutput(text);
+    expect(capped.isWellFormed()).toBe(true);
+
+    const [, dropped] = capped.match(/\[truncated (\d+) bytes\]/)!;
+    const marker = `\n...[truncated ${dropped} bytes]...\n`;
+    expect(Number(dropped)).toBe(text.length - (capped.length - marker.length));
+  });
+
   // Expected values are the text a terminal displays for the same bytes.
   it.each([
     ["a BEL-terminated title", "ok\x1b]0;title\x07red", "okred"],
