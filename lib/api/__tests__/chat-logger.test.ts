@@ -2608,6 +2608,365 @@ describe("createChatLogger provider stream termination", () => {
   });
 });
 
+describe("createChatLogger provider image diagnostic", () => {
+  const CANARY = "CANARY_IMAGE_DIAGNOSTIC_FIXTURE";
+  const imageUrl = `https://fixture-bucket.s3.amazonaws.com/${CANARY}.png`;
+  const mediaCounts = {
+    image_parts: 3,
+    user_image_parts: 2,
+    assistant_image_parts: 0,
+    tool_image_parts: 1,
+    other_image_parts: 0,
+    url_images: 3,
+    url_expiry_hint_expired_images: 1,
+    url_expiry_hint_near_images: 0,
+    url_expiry_hint_later_images: 1,
+    url_expiry_hint_unknown_images: 1,
+    user_url_images_with_file_reference_match: 1,
+    user_url_images_without_file_reference_match: 1,
+    inline_images: 0,
+    provider_id_images: 0,
+    unknown_images: 0,
+    pdf_file_parts: 0,
+    other_file_parts: 0,
+  };
+  const matches = {
+    image_parts: 1,
+    user_image_parts: 1,
+    assistant_image_parts: 0,
+    tool_image_parts: 0,
+    other_image_parts: 0,
+    url_expiry_hint_expired_images: 1,
+    url_expiry_hint_near_images: 0,
+    url_expiry_hint_later_images: 0,
+    url_expiry_hint_unknown_images: 0,
+    user_url_images_with_file_reference_match: 0,
+    user_url_images_without_file_reference_match: 1,
+  };
+  // Production-sized request shape. Unexpected raw fields stand in for any
+  // URL material that must never reach the compact diagnostic.
+  const providerRequest = {
+    model: "model-fixture-vision",
+    requested_model_slug: "fixture-provider/fixture-vision-model",
+    step_index: 7,
+    source: "prepare_step",
+    message_count: 31,
+    role_counts: { system: 1, user: 12, assistant: 12, tool: 6 },
+    content_part_counts: {
+      text: 24,
+      image: 2,
+      file: 1,
+      "tool-call": 6,
+      "tool-result": 6,
+      reasoning: 4,
+    },
+    media_counts: { ...mediaCounts, raw_reference: imageUrl },
+    failed_image_reference: {
+      diagnostic_version: 1,
+      status: "matched",
+      candidate_count: "one",
+      observation: "error_boundary",
+      matches: { ...matches, raw_reference: imageUrl },
+    },
+    last_message_role: "user",
+    last_message_content_types: ["text", "image"],
+    trailing_assistant_has_tool_call: false,
+    serialized_message_bytes: 412345,
+    estimated_serialized_message_tokens: 103086,
+    context_used_tokens: 118000,
+    context_max_tokens: 200000,
+    context_used_percent: 59,
+    system_tokens: 12000,
+    max_output_tokens: 32000,
+    tool_count: 24,
+    active_tool_count: 24,
+    active_tools_mode: "all",
+    reasoning_enabled: true,
+    reasoning_effort: "medium",
+    fallback_model_count: 3,
+    fallback_model_slugs: [
+      "fixture-provider/fixture-fallback-model-a",
+      "fixture-provider/fixture-fallback-model-b",
+      "fixture-provider/fixture-fallback-model-c",
+    ],
+    has_user_attribution: true,
+    has_multimodal_tool_results: true,
+    platform_authorization_annotation_appended: false,
+    max_tool_calls_per_assistant: 3,
+    unmatched_tool_call_count: 0,
+    unmatched_tool_result_count: 0,
+    duplicate_tool_call_count: 0,
+    invalid_tool_call_name_count: 0,
+    invalid_tool_result_name_count: 0,
+    tool_call_batches_split: 0,
+  };
+  const expectedDiagnostic = {
+    url_images: 3,
+    user_image_parts: 2,
+    tool_image_parts: 1,
+    url_expiry_hint_expired_images: 1,
+    url_expiry_hint_near_images: 0,
+    url_expiry_hint_later_images: 1,
+    url_expiry_hint_unknown_images: 1,
+    user_url_images_with_file_reference_match: 1,
+    user_url_images_without_file_reference_match: 1,
+    failed_reference_status: "matched",
+    failed_reference_candidate_count: "one",
+    failed_reference_image_parts: 1,
+    failed_reference_user_image_parts: 1,
+    failed_reference_tool_image_parts: 0,
+    failed_reference_url_expiry_hint_expired_images: 1,
+    failed_reference_url_expiry_hint_near_images: 0,
+    failed_reference_url_expiry_hint_later_images: 0,
+    failed_reference_url_expiry_hint_unknown_images: 0,
+    failed_reference_user_url_images_with_file_reference_match: 0,
+    failed_reference_user_url_images_without_file_reference_match: 1,
+  };
+  // A provider 400 wrapper around an upstream image-fetch 403.
+  const imageFetchError = (statusCode = 400) =>
+    Object.assign(new Error("Provider returned error"), {
+      name: "AI_APICallError",
+      statusCode,
+      responseBody: JSON.stringify({
+        error: {
+          code: statusCode,
+          message: "Provider returned error",
+          metadata: {
+            provider_name: "FixtureProvider",
+            raw: `Failed to fetch image from '${imageUrl}': 403 Forbidden`,
+          },
+        },
+      }),
+      isRetryable: false,
+    });
+
+  // Exercise the real phLogger and OTLP encoder; only the network is faked.
+  const exportProviderErrorAttributes = async (
+    extraContext: Record<string, unknown> = {},
+  ) => {
+    const originalFetch = global.fetch;
+    const originalToken = process.env.POSTHOG_PROJECT_TOKEN;
+    const originalKey = process.env.NEXT_PUBLIC_POSTHOG_KEY;
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    const fetchMock = jest.fn(async (..._args: unknown[]) => ({ ok: true }));
+    process.env.POSTHOG_PROJECT_TOKEN = "synthetic-project-token";
+    delete process.env.NEXT_PUBLIC_POSTHOG_KEY;
+    global.fetch = fetchMock as unknown as typeof fetch;
+    try {
+      let isolatedLogger: any;
+      let logs: any;
+      jest.isolateModules(() => {
+        isolatedLogger = require("../chat-logger");
+        logs = require("../../posthog/logs");
+      });
+      isolatedLogger
+        .createChatLogger({
+          chatId: "chat_image_fetch_403",
+          endpoint: "/api/agent-long",
+        })
+        .recordProviderError(imageFetchError(), {
+          mode: "agent",
+          model: providerRequest.model,
+          requestedModelSlug: providerRequest.requested_model_slug,
+          providerRequest,
+          ...extraContext,
+        });
+      await logs.flushPostHogLogs();
+      const exports = fetchMock.mock.calls.filter(([url]) =>
+        String(url).endsWith("/i/v1/logs"),
+      );
+      expect(exports).toHaveLength(1);
+      const records = JSON.parse((exports[0][1] as { body: string }).body)
+        .resourceLogs[0].scopeLogs[0].logRecords;
+      expect(records).toHaveLength(1);
+      return new Map<string, Record<string, unknown>>(
+        records[0].attributes.map(
+          (attribute: { key: string; value: Record<string, unknown> }) => [
+            attribute.key,
+            attribute.value,
+          ],
+        ),
+      );
+    } finally {
+      global.fetch = originalFetch;
+      if (originalToken === undefined) delete process.env.POSTHOG_PROJECT_TOKEN;
+      else process.env.POSTHOG_PROJECT_TOKEN = originalToken;
+      if (originalKey !== undefined)
+        process.env.NEXT_PUBLIC_POSTHOG_KEY = originalKey;
+      errorSpy.mockRestore();
+    }
+  };
+
+  it("exports parseable image evidence when the provider_request export is truncated", async () => {
+    const attributes = await exportProviderErrorAttributes();
+
+    expect(attributes.get("provider_error_category")).toEqual({
+      stringValue: "provider_4xx",
+    });
+    // The existing export is unchanged and still hits the 2,000-character cap.
+    const providerRequestExport = attributes.get("provider_request")
+      ?.stringValue as string;
+    expect(providerRequestExport).toHaveLength(2003);
+    expect(providerRequestExport.endsWith("...")).toBe(true);
+    expect(() => JSON.parse(providerRequestExport)).toThrow();
+
+    const diagnostic = attributes.get("provider_image_diagnostic_v1")
+      ?.stringValue as string;
+    expect(JSON.parse(diagnostic)).toEqual(expectedDiagnostic);
+    expect(diagnostic).not.toContain(CANARY);
+  });
+
+  it("keeps the image evidence when later error attributes exceed the OTLP count cap", async () => {
+    // Synthetic pressure: 120 extra context fields follow the diagnostic context.
+    const attributes = await exportProviderErrorAttributes(
+      Object.fromEntries(
+        Array.from({ length: 120 }, (_, i) => [`fixture_context_${i}`, i]),
+      ),
+    );
+
+    expect(attributes.size).toBe(80);
+    expect(attributes.has("provider_request")).toBe(false);
+    expect(
+      JSON.parse(
+        attributes.get("provider_image_diagnostic_v1")?.stringValue as string,
+      ),
+    ).toEqual(expectedDiagnostic);
+  });
+
+  it("stays below the attribute cap and drops values outside the safe contract", () => {
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    const phErrorSpy = jest
+      .spyOn(phLogger, "error")
+      .mockImplementation(() => {});
+    const record = (request: unknown) => {
+      createChatLogger({
+        chatId: "chat_image_diagnostic_bounds",
+        endpoint: "/api/agent-long",
+      }).recordProviderError(imageFetchError(), {
+        mode: "agent",
+        providerRequest: request,
+      });
+      return (phErrorSpy.mock.calls.at(-1)![1] as Record<string, unknown>)
+        .provider_image_diagnostic_v1 as Record<string, unknown>;
+    };
+    const max = (counts: Record<string, number>) =>
+      Object.fromEntries(
+        Object.keys(counts).map((key) => [key, Number.MAX_SAFE_INTEGER]),
+      );
+    try {
+      const largest = record({
+        ...providerRequest,
+        media_counts: max(mediaCounts),
+        failed_image_reference: {
+          diagnostic_version: 1,
+          status: "unavailable",
+          candidate_count: "multiple",
+          matches: max(matches),
+        },
+      });
+      expect(Object.keys(largest)).toEqual(Object.keys(expectedDiagnostic));
+      expect(JSON.stringify(largest).length).toBeLessThan(2000);
+
+      const invalid = record({
+        ...providerRequest,
+        media_counts: {
+          ...mediaCounts,
+          user_image_parts: -1,
+          tool_image_parts: 1.5,
+          url_expiry_hint_expired_images: CANARY,
+          url_expiry_hint_near_images: Number.MAX_SAFE_INTEGER + 1,
+        },
+        failed_image_reference: {
+          diagnostic_version: 1,
+          status: CANARY,
+          candidate_count: "one",
+          matches,
+        },
+      });
+      expect(invalid).toEqual({
+        url_images: 3,
+        url_expiry_hint_later_images: 1,
+        url_expiry_hint_unknown_images: 1,
+        user_url_images_with_file_reference_match: 1,
+        user_url_images_without_file_reference_match: 1,
+      });
+    } finally {
+      errorSpy.mockRestore();
+      phErrorSpy.mockRestore();
+    }
+  });
+
+  it("logs the provider error when the optional image diagnostic cannot be read", () => {
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    const phErrorSpy = jest
+      .spyOn(phLogger, "error")
+      .mockImplementation(() => {});
+    // The existing JSON logger skips non-enumerable fields. Only the new
+    // projection would read this accessor.
+    const unreadableRequest = Object.defineProperty(
+      { ...providerRequest },
+      "media_counts",
+      {
+        enumerable: false,
+        get() {
+          throw new Error("Unreadable fixture projection");
+        },
+      },
+    );
+    try {
+      createChatLogger({
+        chatId: "chat_image_diagnostic_unreadable",
+        endpoint: "/api/agent-long",
+      }).recordProviderError(imageFetchError(), {
+        mode: "agent",
+        providerRequest: unreadableRequest,
+      });
+      expect(phErrorSpy).toHaveBeenCalledTimes(1);
+      const fields = phErrorSpy.mock.calls[0][1] as Record<string, unknown>;
+      expect(fields).not.toHaveProperty("provider_image_diagnostic_v1");
+      expect(fields.provider_request).toBe(unreadableRequest);
+    } finally {
+      errorSpy.mockRestore();
+      phErrorSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    ["provider 5xx", 502, providerRequest],
+    ["rate limits", 429, providerRequest],
+    [
+      "requests without URL images",
+      400,
+      { ...providerRequest, media_counts: { ...mediaCounts, url_images: 0 } },
+    ],
+    [
+      "requests without media counts",
+      400,
+      { ...providerRequest, media_counts: undefined },
+    ],
+  ])("omits the image diagnostic for %s", (_label, statusCode, request) => {
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    const phErrorSpy = jest
+      .spyOn(phLogger, "error")
+      .mockImplementation(() => {});
+    try {
+      createChatLogger({
+        chatId: "chat_image_diagnostic_absent",
+        endpoint: "/api/agent-long",
+      }).recordProviderError(imageFetchError(statusCode), {
+        mode: "agent",
+        providerRequest: request,
+      });
+      const fields = phErrorSpy.mock.calls[0][1] as Record<string, unknown>;
+      expect(fields).not.toHaveProperty("provider_image_diagnostic_v1");
+      expect(fields.provider_request).toBe(request);
+    } finally {
+      errorSpy.mockRestore();
+      phErrorSpy.mockRestore();
+    }
+  });
+});
+
 describe("createChatLogger ChatSDKError metadata", () => {
   it("keeps wide event error metadata compact and drops bulky nested diagnostics", () => {
     const logSpy = jest.spyOn(console, "log").mockImplementation(() => {});
