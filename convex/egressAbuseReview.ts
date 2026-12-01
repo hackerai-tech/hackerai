@@ -466,13 +466,18 @@ function startedCommandsWithKinds(
   const commands: Command[] = [];
   const kinds = emptyIncompleteKinds();
   const provenance = row.terminal_evidence_state;
-  if (
-    row.is_hidden ||
-    row.is_browser_handoff ||
-    row.finish_reason === "trigger_crashed_client_saved" ||
-    provenance === "unverified"
-  ) {
+  const unattestedBy: UnattestedCause | undefined = row.is_hidden
+    ? "unattestedHidden"
+    : row.is_browser_handoff
+      ? "unattestedHandoff"
+      : row.finish_reason === "trigger_crashed_client_saved"
+        ? "unattestedClientSaved"
+        : provenance === "unverified"
+          ? "unattestedUnverified"
+          : undefined;
+  if (unattestedBy) {
     kinds.unattested++;
+    kinds[unattestedBy] = 1;
     return { commands, incomplete: 1, kinds };
   }
   const attested = provenance === "complete" || provenance === "incomplete";
@@ -483,6 +488,7 @@ function startedCommandsWithKinds(
   } else if (requireAttestation && !attested) {
     incomplete++;
     kinds.unattested++;
+    kinds.unattestedUnrecorded = 1;
   }
   for (const part of row.parts) {
     const call = readTerminalCall(part, { acceptSidecar: attested });
@@ -540,6 +546,18 @@ function unconfirmedShape(
   if (r.exitCode === 1 && r.error !== undefined) return "unconfirmedError";
   return "unconfirmedOther";
 }
+/** Why a row's terminal evidence is not attested by the Agent worker. */
+type UnattestedCause =
+  /** A hidden row. */
+  | "unattestedHidden"
+  /** A browser handoff row. */
+  | "unattestedHandoff"
+  /** Saved by the browser after the run ended without a worker save. */
+  | "unattestedClientSaved"
+  /** Saved by the browser or crash recovery while the run was live. */
+  | "unattestedUnverified"
+  /** Saved before attestation was recorded. */
+  | "unattestedUnrecorded";
 type UnconfirmedShape =
   | "unconfirmedPending"
   | "unconfirmedTextOutput"
@@ -582,7 +600,7 @@ export type IncompleteKinds = {
   interactive: number;
   notCompleted: number;
   noStartReceipt: number;
-} & Partial<Record<UnconfirmedShape, number>>;
+} & Partial<Record<UnconfirmedShape | UnattestedCause, number>>;
 const emptyIncompleteKinds = (): IncompleteKinds => ({
   unattested: 0,
   compacted: 0,
@@ -608,6 +626,11 @@ const incompleteKindsValidator = v.object({
   unconfirmedRunning: v.optional(v.number()),
   unconfirmedError: v.optional(v.number()),
   unconfirmedOther: v.optional(v.number()),
+  unattestedHidden: v.optional(v.number()),
+  unattestedHandoff: v.optional(v.number()),
+  unattestedClientSaved: v.optional(v.number()),
+  unattestedUnverified: v.optional(v.number()),
+  unattestedUnrecorded: v.optional(v.number()),
 });
 
 export const userMessageValidator = v.object({

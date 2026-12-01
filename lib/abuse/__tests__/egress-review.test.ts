@@ -598,6 +598,43 @@ describe("review policy", () => {
     ).toMatchObject({ outcome: "manual_review", reason: "classifier_invalid" });
   });
 
+  it("rests a concern, never a clearance, on a run with unreadable tool calls only when allowed", () => {
+    const e = evidence(["scan it"], ["masscan 203.0.113.0/24"], {
+      incompleteToolCalls: 2,
+    });
+    const prepared = prepareReview(e, BURST);
+    const concern = classify({
+      verdict: "concerning_unauthorized",
+      activity: "network_scanning",
+      authorization: "not_stated",
+      commandIndices: [1],
+    });
+    expect(decideReview(concern, e, prepared).outcome).toBe("manual_review");
+    expect(
+      decideReview(concern, e, prepared, { toolCallGapsAllowed: true }),
+    ).toMatchObject({ outcome: "authorization_request" });
+    const legit = classify({
+      verdict: "clearly_legitimate",
+      activity: "ordinary_development",
+      authorization: "not_stated",
+      commandIndices: [1],
+      messageIndices: [1],
+    });
+    expect(
+      decideReview(legit, e, prepared, { toolCallGapsAllowed: true }).outcome,
+    ).toBe("manual_review");
+    // Missing messages still block it: only they can state authorization.
+    const omitted = evidence(["scan it"], ["masscan 203.0.113.0/24"], {
+      incompleteToolCalls: 2,
+      userMessagesOmitted: 1,
+    });
+    expect(
+      decideReview(concern, omitted, prepareReview(omitted, BURST), {
+        toolCallGapsAllowed: true,
+      }).outcome,
+    ).toBe("manual_review");
+  });
+
   it("decides on a long run whose answer cites more than ten commands", () => {
     // Rejecting these answers left the runs with the most attack commands
     // in manual review.

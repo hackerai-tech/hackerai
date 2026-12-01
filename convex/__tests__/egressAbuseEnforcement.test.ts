@@ -236,6 +236,40 @@ describe("applyBlockWithHistory", () => {
     expect(ctx.tables.user_suspensions).toHaveLength(1);
   });
 
+  it("blocks on attested cited commands while another row of the run is unreadable", async () => {
+    const ctx = database();
+    await longChat(ctx);
+    const assistant = ctx.tables.messages.find(
+      ({ id }: any) => id === "m-assistant",
+    );
+    // A browser snapshot of another step: its tool calls cannot be read.
+    await ctx.db.insert("messages", {
+      ...assistant,
+      _id: undefined,
+      id: "m-assistant-snapshot",
+      terminal_evidence_state: "unverified",
+    });
+    const args = await historyArgs(ctx);
+    await expect(call(enforcement, "applyBlock", ctx, args)).resolves.toEqual({
+      outcome: "refused",
+      refusal: "evidence_mismatch",
+    });
+    // The cited command's own row must be attested whole.
+    assistant.terminal_evidence_state = "incomplete";
+    const { serviceKey: _key, ...commitArgs } = args;
+    await expect(
+      call(enforcement, "commitVerifiedBlock", ctx, commitArgs),
+    ).resolves.toEqual({ outcome: "refused", refusal: "evidence_mismatch" });
+    assistant.terminal_evidence_state = "complete";
+    await expect(
+      call(enforcement, "applyBlockWithHistory", actionContext(ctx), args),
+    ).resolves.toEqual({
+      outcome: "applied",
+      restriction: "created",
+      notice: "queued",
+    });
+  });
+
   it("refuses evidence that does not match the whole history", async () => {
     const ctx = database();
     await longChat(ctx);

@@ -624,6 +624,28 @@ describe("readRunHistoryEvidence", () => {
     });
   });
 
+  it.each([
+    [{ terminal_evidence_state: "unverified" }, "unattestedUnverified"],
+    [
+      { finish_reason: "trigger_crashed_client_saved" },
+      "unattestedClientSaved",
+    ],
+    [{ terminal_evidence_state: undefined }, "unattestedUnrecorded"],
+  ])("says why a run row is unattested (%j)", async (change, cause) => {
+    const ctx = reviewDatabase();
+    await seedChat(ctx);
+    Object.assign(
+      ctx.tables.messages.find(({ id }: any) => id === "m-assistant"),
+      change,
+    );
+    const { incompleteKinds } = await invoke(
+      "readRunHistoryEvidence",
+      withQueries(ctx),
+      runArgs,
+    );
+    expect(incompleteKinds).toMatchObject({ unattested: 1, [cause]: 1 });
+  });
+
   it("says why listed commands have no start receipt, from closed fields only", async () => {
     const ctx = reviewDatabase();
     await seedChat(ctx);

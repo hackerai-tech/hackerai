@@ -198,6 +198,15 @@ type RunEvidenceRead = Awaited<ReturnType<typeof collectRunEvidence>>;
 async function evidenceRefusal(
   evidence: RunEvidenceRead,
   args: BlockArgs,
+  {
+    toolCallGapsAllowed = false,
+  }: {
+    /**
+     * The paged read only: its commit re-checks that every cited command's
+     * row is fully attested, so other unreadable tool calls may remain.
+     */
+    toolCallGapsAllowed?: boolean;
+  } = {},
 ): Promise<BlockResult | null> {
   if (evidence.status !== "ok")
     return refused(
@@ -213,7 +222,10 @@ async function evidenceRefusal(
     coverage.historyTruncated ||
     coverage.userMessagesOmitted ||
     coverage.commandsOmitted ||
-    coverage.incompleteToolCalls ||
+    // Tool calls that could not be read cannot add the authorization that
+    // only the complete messages state; cited commands still need a
+    // confirmed start (below) in a fully attested row (at commit).
+    (coverage.incompleteToolCalls && !toolCallGapsAllowed) ||
     (await egressEvidenceFingerprint(evidence)) !== args.evidenceFingerprint
   )
     return refused("evidence_mismatch");
@@ -269,7 +281,9 @@ export const applyBlockWithHistory = action({
     const request = await checkBlockRequest(args);
     if (request) return request;
     const evidence = await readRunHistory(ctx, args, { crossRootGuard: true });
-    const refusal = await evidenceRefusal(evidence, args);
+    const refusal = await evidenceRefusal(evidence, args, {
+      toolCallGapsAllowed: true,
+    });
     if (refusal) return refusal;
     return ctx.runMutation(
       internal.egressAbuseEnforcement.commitVerifiedBlock,
@@ -353,6 +367,9 @@ async function applyBlockIn(
       // same rule the read applied.
       const cites = args.commands.filter((c) => c.messageId === id);
       if (cites.length) {
+        // A cited command's row is one the Agent worker attested whole.
+        if (row.terminal_evidence_state !== "complete")
+          return refused("evidence_mismatch");
         const started = startedCommands(row, { requireAttestation: true });
         if (
           !cites.every(({ toolCallId }) =>
