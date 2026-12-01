@@ -104,7 +104,10 @@ import { generateTitleFromUserMessageWithWriter } from "@/lib/actions";
 import { createTrackedProvider } from "@/lib/ai/providers";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
-import { getSameCallGrokBedrockPromptContextLimit } from "@/lib/utils/openrouter-stream-error-context";
+import {
+  getSameCallGrokBedrockPromptContextLimit,
+  getSameCallGrokBedrockWireObservation,
+} from "@/lib/utils/openrouter-stream-error-context";
 import {
   AGENT_PROVIDER_IDLE_TIMEOUT_MS,
   AGENT_PROVIDER_TOTAL_TIMEOUT_MS,
@@ -5578,6 +5581,10 @@ export const agentLongTask = task({
                             openRouterMetadata: state.providerErrorMetadata,
                           },
                         );
+                        const grokContextWire =
+                          getSameCallGrokBedrockWireObservation(
+                            state.providerError,
+                          );
                         triggerLogger.info("Provider recovery decision", {
                           event: "provider_recovery_decision",
                           service: "agent-long",
@@ -5622,6 +5629,9 @@ export const agentLongTask = task({
                           ...(plannedGrokContextRecovery && {
                             grok_bedrock_context_recovery:
                               plannedGrokContextRecovery.reason,
+                          }),
+                          ...(grokContextWire && {
+                            grok_bedrock_wire: grokContextWire,
                           }),
                           ...getProviderOutputDiagnostics(
                             lastAssistantMessageParts,

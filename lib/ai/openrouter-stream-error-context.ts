@@ -9,6 +9,7 @@ import {
   type OpenRouterStreamErrorContext,
 } from "@/lib/utils/openrouter-stream-error-context";
 import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
+import { createGrokBedrockWireCall } from "./grok-bedrock-prompt-cap-diagnostic";
 import {
   describeOpenRouterRequestJsonEscape,
   isOpenRouterJsonEscapeRejection,
@@ -90,9 +91,13 @@ export function withOpenRouterStreamErrorContext(
       wrapStream: async ({ doStream }) => {
         const inspectToolPairing =
           options.bedrockToolPairingDiagnostic === true;
+        // Scope only this opted-in call so its own outbound fetch binds to it.
+        const wire = options.bedrockStreamRejectionDiagnostic
+          ? createGrokBedrockWireCall()
+          : undefined;
         let result: StreamResult;
         try {
-          result = await doStream();
+          result = await (wire ? wire.run(doStream) : doStream());
         } catch (error) {
           if (inspectToolPairing)
             reportBedrockToolPairingRejection(error, "sdk_http_rejection", () =>
@@ -131,6 +136,11 @@ export function withOpenRouterStreamErrorContext(
                       bedrockRejection
                         ? { ...context, bedrockRejection }
                         : context,
+                      // The observer has already seen these bytes: it reads
+                      // each chunk before the SDK can parse it.
+                      bedrockRejection?.promptContextLimit
+                        ? wire?.snapshot()
+                        : undefined,
                     );
                     if (
                       inspectJsonEscape &&

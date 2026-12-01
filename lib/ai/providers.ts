@@ -15,11 +15,16 @@ import {
   GROK_4_6_BEDROCK_MODEL_KEY,
   OPENROUTER_US_BASE_URL,
 } from "./grok-bedrock";
-import { createOpenRouterCompletionObserver } from "./openrouter-stream-completion";
 import {
+  createOpenRouterCompletionObserver,
+  type OpenRouterWireObserverEvent,
+} from "./openrouter-stream-completion";
+import {
+  claimGrokBedrockWireAttempt,
   describeGrokBedrockRequest,
-  reportGrokBedrockPromptCapRejection,
+  grokBedrockWireHooks,
   type GrokBedrockRequestShape,
+  type GrokBedrockWireRequest,
 } from "./grok-bedrock-prompt-cap-diagnostic";
 import {
   recordOpenRouterBodyFailureContext,
@@ -1136,11 +1141,20 @@ export const attachOpenRouterStreamErrorMetadata = (
     signal?: AbortSignal | null;
     /** Observes this response's wire error terminal unless it was cancelled. */
     onErrorTerminal?: (error: unknown) => void;
+    /** Diagnostic only: this response's observer states, never its frames. */
+    onObserverEvent?: (event: OpenRouterWireObserverEvent) => void;
   } = {},
 ): Response => {
   if (!response.ok || !response.body) return response;
 
-  const { onErrorTerminal } = options;
+  const { onErrorTerminal, onObserverEvent } = options;
+  const notify = (event: OpenRouterWireObserverEvent) => {
+    try {
+      onObserverEvent?.(event);
+    } catch {
+      // Diagnostics must not change terminal detection or the stream.
+    }
+  };
   let cancelled = false;
   const observer =
     options.expectChatCompletion &&
@@ -1150,14 +1164,18 @@ export const attachOpenRouterStreamErrorMetadata = (
       .trim()
       .toLowerCase() === "text/event-stream"
       ? createOpenRouterCompletionObserver(
-          onErrorTerminal && {
+          (onErrorTerminal || onObserverEvent) && {
             onErrorTerminal: (error) => {
-              if (!cancelled && !options.signal?.aborted)
-                onErrorTerminal(error);
+              if (cancelled || options.signal?.aborted)
+                return notify("error_suppressed");
+              onErrorTerminal?.(error);
+              notify("error");
             },
+            onFinishTerminal: () => notify("finish"),
           },
         )
       : undefined;
+  if (observer) notify("attached");
   const reader = response.body.getReader();
   const responseHeaders = Object.fromEntries(response.headers.entries());
   const responseStatus = response.status;
@@ -1228,6 +1246,8 @@ export const attachOpenRouterStreamErrorMetadata = (
 export const createOpenRouterPatchFetch =
   (fetchImplementation: typeof fetch = globalThis.fetch): typeof fetch =>
   async (url, init) => {
+    // Bind before any await: only the opted-in SDK call's own scope is visible.
+    const wireAttempt = claimGrokBedrockWireAttempt();
     let nextInit: RequestInit = {
       ...init,
       headers: withOpenRouterMetadataHeader(init?.headers),
@@ -1277,19 +1297,35 @@ export const createOpenRouterPatchFetch =
      * One actual fetch and the numeric shape of the exact body it sent. A
      * local size-guard rejection never reached the provider and has no shape.
      */
-    type Attempt = { response: Response; shape?: GrokBedrockRequestShape };
+    type Attempt = {
+      response: Response;
+      request: GrokBedrockWireRequest;
+      shape?: GrokBedrockRequestShape;
+    };
     const fetchWithinRequestLimit = async (
       requestInit: RequestInit,
       requestBody: unknown,
     ): Promise<Attempt> => {
       const guarded = enforceOpenRouterRequestSizeLimit(requestInit);
-      if (guarded.rejection) return { response: guarded.rejection };
+      if (guarded.rejection)
+        return { response: guarded.rejection, request: "size_guard_rejection" };
+      const sentBody = guarded.rewrittenBody ?? requestBody;
       const shape = describeGrokBedrockRequest(
         requestUrl,
-        guarded.rewrittenBody ?? requestBody,
+        sentBody,
         guarded.bodyBytes,
       );
-      return { response: await fetchImplementation(url, guarded.init), shape };
+      return {
+        response: await fetchImplementation(url, guarded.init),
+        shape,
+        request: shape
+          ? "described"
+          : guarded.bodyBytes === undefined
+            ? "unmeasured_body"
+            : sentBody === undefined
+              ? "unparsed_body"
+              : "not_matched",
+      };
     };
     const withAttemptHeader = (
       attempt: Attempt,
@@ -1300,18 +1336,15 @@ export const createOpenRouterPatchFetch =
       response: withPrivateResponseHeader(attempt.response, name, value),
     });
 
-    const wrapResponse = ({ response, shape }: Attempt) =>
+    /** Only the selected attempt is observed and bound to the claimed call. */
+    const wrapResponse = ({ response, request, shape }: Attempt) =>
       attachOpenRouterStreamErrorMetadata(response, {
         expectChatCompletion:
           requestUrl.pathname.endsWith("/chat/completions") &&
           isRecord(parsedRequestBody) &&
           parsedRequestBody.stream === true,
         signal: nextInit.signal,
-        ...(shape && {
-          onErrorTerminal: (error: unknown) => {
-            reportGrokBedrockPromptCapRejection(shape, error);
-          },
-        }),
+        ...grokBedrockWireHooks(wireAttempt, request, shape),
       });
 
     const initialResponse = await fetchWithinRequestLimit(

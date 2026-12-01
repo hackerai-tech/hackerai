@@ -1,3 +1,5 @@
+import type { GrokBedrockWireObservation } from "@/lib/ai/grok-bedrock-prompt-cap-diagnostic";
+
 export type BedrockStreamRejection = Readonly<{
   parameter: "absent" | "image" | "tool_pairing" | "context_limit" | "other";
   rawFormat: "absent" | "text" | "object" | "unsupported";
@@ -21,6 +23,8 @@ const contexts = new WeakMap<
   {
     call: object | null;
     context: OpenRouterStreamErrorContext;
+    /** Kept beside, not in, the context so error details stay unchanged. */
+    wire?: GrokBedrockWireObservation;
   }
 >();
 
@@ -33,6 +37,21 @@ export function getSameCallGrokBedrockPromptContextLimit(error: unknown) {
   const context = getOpenRouterStreamErrorContext(error);
   return context?.association === "same_call"
     ? context.bedrockRejection?.promptContextLimit
+    : undefined;
+}
+
+/**
+ * What the same call's selected outbound fetch observed for its exact Grok
+ * 4.6 prompt-context rejection. Counts and closed states only; read-only.
+ */
+export function getSameCallGrokBedrockWireObservation(
+  error: unknown,
+): GrokBedrockWireObservation | undefined {
+  if (error === null || typeof error !== "object") return undefined;
+  const entry = contexts.get(error);
+  return entry?.context.association === "same_call" &&
+    entry.context.bedrockRejection?.promptContextLimit
+    ? entry.wire
     : undefined;
 }
 
@@ -50,6 +69,7 @@ export function recordOpenRouterStreamErrorContext(
   error: unknown,
   call: object,
   context: OpenRouterStreamErrorContext,
+  wire?: GrokBedrockWireObservation,
 ): void {
   if (error === null || typeof error !== "object") return;
   const previous = contexts.get(error);
@@ -65,7 +85,7 @@ export function recordOpenRouterStreamErrorContext(
             association: "ambiguous",
           }),
         }
-      : { call, context: Object.freeze(context) },
+      : { call, context: Object.freeze(context), ...(wire && { wire }) },
   );
 }
 
