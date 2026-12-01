@@ -20,8 +20,6 @@ export const LOCAL_AUTO_CONTINUE_CAP_WINDOW_MS = 5 * 60_000;
  */
 export const LOCAL_AUTO_CONTINUE_START_LEASE_MS = 2 * 60_000;
 
-export type LocalAutoContinueVariant = "control" | "test";
-
 export const LOCAL_AUTO_CONTINUE_STATES = [
   /** Eligible; waiting for the same Desktop session to come back. */
   "awaiting_return",
@@ -29,7 +27,7 @@ export const LOCAL_AUTO_CONTINUE_STATES = [
   "ineligible",
   /** The computer came back and the manual prompt stays. */
   "manual",
-  /** Came back in the test arm after the chat's cap was reached. */
+  /** Came back after the chat's cap was reached. */
   "suppressed",
   /** The user acted before it continued. */
   "cancelled",
@@ -53,7 +51,7 @@ export const LOCAL_AUTO_CONTINUE_REASONS = [
   "usage_limit",
   "stop_too_old",
   "account_deleting",
-  // manual / suppressed
+  // manual / suppressed; "control" is only on rows from the HAC-275 experiment
   "control",
   "user_opt_out",
   "cap",

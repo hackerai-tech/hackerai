@@ -9,6 +9,7 @@ import {
 } from "@jest/globals";
 import { getFunctionName } from "convex/server";
 import { NextRequest, NextResponse } from "next/server";
+import { v5 as uuidv5 } from "uuid";
 import { api } from "@/convex/_generated/api";
 
 /**
@@ -200,14 +201,10 @@ jest.mock("@/lib/auth/get-user-id", () => ({
 }));
 
 const mockCapture = jest.fn();
-const mockFlag = jest.fn<() => Promise<unknown>>();
+const mockPostHogClient = jest.fn<() => unknown>();
 jest.mock("@/app/posthog", () => ({
   __esModule: true,
-  default: () => ({
-    capture: mockCapture,
-    getFeatureFlagResult: mockFlag,
-    shutdown: async () => undefined,
-  }),
+  default: () => mockPostHogClient(),
 }));
 
 const { createLocalAutoContinuePost, cancelLocalAutoContinuesForChat } =
@@ -325,17 +322,19 @@ const chatNotice = () =>
 const startBodies = async () =>
   Promise.all(startAgent.mock.calls.map(([req]) => req.clone().json()));
 
-const events = (name: string) =>
+type CapturedEvent = {
+  event: string;
+  uuid: string;
+  properties: Record<string, unknown>;
+};
+const captured = (name: string) =>
   mockCapture.mock.calls
-    .map(
-      ([event]) =>
-        event as { event: string; properties: Record<string, unknown> },
-    )
-    .filter((event) => event.event === name)
-    .map((event) => event.properties);
-
-const variant = (value: "control" | "test") =>
-  mockFlag.mockResolvedValue({ enabled: true, variant: value });
+    .map(([event]) => event as CapturedEvent)
+    .filter((event) => event.event === name);
+const events = (name: string) =>
+  captured(name).map((event) => event.properties);
+/** Version 1's event ID derivation, kept so releases dedupe one stop. */
+const stopEventId = (key: string[]) => uuidv5(JSON.stringify(key), uuidv5.URL);
 
 /** A message saved in the stopped chat after its stop. */
 function messageSince(role: "user" | "assistant", at = now + 1) {
@@ -373,8 +372,10 @@ beforeEach(() => {
   jest.spyOn(Date, "now").mockImplementation(() => now);
   process.env.CONVEX_SERVICE_ROLE_KEY = "service-key";
   mockCapture.mockReset();
-  mockFlag.mockReset();
-  variant("test");
+  mockPostHogClient.mockReset().mockReturnValue({
+    capture: mockCapture,
+    shutdown: async () => undefined,
+  });
   startAgent.mockReset().mockImplementation(async () => startedRun());
   cancelAgent.mockReset().mockResolvedValue(NextResponse.json({}));
   // The stopped connection, and the same Desktop session registering again.
@@ -420,20 +421,49 @@ describe("automatic continuation after a Desktop comes back", () => {
     expect(startAgent.mock.calls[0][0].headers.get("cookie")).toBe(
       "session=fixture",
     );
-    expect(events("agent_local_auto_continue_exposed")).toEqual([
-      expect.objectContaining({
+    // Content-free and unattributed to the retired experiment. Version 2
+    // marks the rolled-out behavior; the UUIDs are derived from the stop
+    // exactly as version 1 derived them, so monitoring dedupes retried and
+    // cross-release reports of one stop.
+    const [exposure] = captured("agent_local_auto_continue_exposed");
+    const [outcome] = captured("agent_local_auto_continue_outcome");
+    expect(captured("agent_local_auto_continue_exposed")).toHaveLength(1);
+    expect(captured("agent_local_auto_continue_outcome")).toHaveLength(1);
+    expect(exposure).toEqual({
+      distinctId: "owner",
+      event: "agent_local_auto_continue_exposed",
+      uuid: stopEventId(["agent_local_auto_continue_exposed", "run_stopped"]),
+      properties: {
+        telemetry_version: 2,
+        chat_id: "chat",
         stopped_run_id: "run_stopped",
-        experiment_variant: "test",
-        "$feature/agent-local-auto-continue-v1": "test",
-      }),
-    ]);
-    expect(events("agent_local_auto_continue_outcome")).toEqual([
-      expect.objectContaining({
+        local_stop_reason: "selected_host_recovery_expired",
+        stop_age_ms: 0,
+        exposure_surface: "desktop_return",
+        $geoip_disable: true,
+        $process_person_profile: false,
+      },
+    });
+    expect(outcome).toEqual({
+      distinctId: "owner",
+      event: "agent_local_auto_continue_outcome",
+      uuid: stopEventId([
+        "agent_local_auto_continue_outcome",
+        "run_stopped",
+        "started",
+      ]),
+      properties: {
+        telemetry_version: 2,
+        chat_id: "chat",
+        stopped_run_id: "run_stopped",
+        local_stop_reason: "selected_host_recovery_expired",
+        stop_age_ms: 0,
         outcome: "started",
-        stopped_run_id: "run_stopped",
         continued_run_id: "run_continued",
-      }),
-    ]);
+        $geoip_disable: true,
+        $process_person_profile: false,
+      },
+    });
 
     expect(await chatNotice()).toEqual({
       state: "started",
@@ -444,23 +474,6 @@ describe("automatic continuation after a Desktop comes back", () => {
     // A later reconnect of the same session finds nothing left to continue.
     await report();
     expect(startAgent).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps the manual prompt in the control arm and records the exposure", async () => {
-    variant("control");
-    await recordStop();
-    await report();
-    await report();
-
-    expect(startAgent).not.toHaveBeenCalled();
-    expect(events("agent_local_auto_continue_exposed")).toEqual([
-      expect.objectContaining({ experiment_variant: "control" }),
-    ]);
-    expect(events("agent_local_auto_continue_outcome")).toEqual([
-      expect.objectContaining({ outcome: "manual", reason: "control" }),
-    ]);
-    // The chat shows today's manual Resume prompt, nothing new.
-    expect(await chatNotice()).toBeNull();
   });
 
   it("honors an account's manual Resume preference before exposing or starting a continuation", async () => {
@@ -512,13 +525,27 @@ describe("automatic continuation after a Desktop comes back", () => {
     expect(await chatNotice()).toBeNull();
   });
 
-  it("behaves as control without an exposure when the flag is unavailable", async () => {
-    mockFlag.mockRejectedValue(new Error("PostHog unavailable"));
+  it.each([
+    ["not configured", () => mockPostHogClient.mockReturnValue(null)],
+    [
+      "failing",
+      () =>
+        mockCapture.mockImplementation(() => {
+          throw new Error("PostHog unavailable");
+        }),
+    ],
+  ])("continues once when analytics is %s", async (_name, breakAnalytics) => {
+    breakAnalytics();
     await recordStop();
-    await report();
+    const responses = await Promise.all([report(), report()]);
 
-    expect(startAgent).not.toHaveBeenCalled();
-    expect(events("agent_local_auto_continue_exposed")).toEqual([]);
+    expect(responses.map((response) => response.status)).toEqual([200, 200]);
+    expect(startAgent).toHaveBeenCalledTimes(1);
+    expect(await chatNotice()).toEqual({
+      state: "started",
+      stoppedRunId: "run_stopped",
+      continuedRunId: "run_continued",
+    });
   });
 
   it("does not continue for another computer or a relaunch of this one", async () => {

@@ -3,14 +3,14 @@ import { api } from "@/convex/_generated/api";
 import { getConvexClient, setConvexUrl } from "@/lib/db/convex-client";
 import { getLocalStopDiagnostic } from "@/lib/chat/local-connection-stop";
 import { isDesktopPreference } from "@/lib/sandbox/environment";
-import { createLocalAutoContinueTelemetry } from "@/lib/experiments/agent-local-auto-continue.server";
+import { createLocalAutoContinueTelemetry } from "@/lib/analytics/agent-local-auto-continue";
 import type { AgentLongPayload } from "./agent-long";
 
 /**
  * Records a Desktop run's lost-connection stop after the run released its
  * chat, so the server can continue it once when the same Desktop session
- * comes back (HAC-275). Both experiment arms record it; the arm is only read
- * at the return. Never throws: a failure leaves the manual Resume prompt.
+ * comes back (HAC-275). Never throws: a failure leaves the manual Resume
+ * prompt.
  */
 export async function recordLocalAutoContinueStop({
   payload,

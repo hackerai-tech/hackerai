@@ -1,40 +1,20 @@
 import type { PostHog } from "posthog-node";
 import { v5 as uuidv5 } from "uuid";
-import { getPostHogFlagWithoutExposure } from "@/lib/posthog/flag-assignment";
 import type {
   LocalAutoContinueReason,
   LocalAutoContinueState,
-  LocalAutoContinueVariant,
 } from "@/lib/chat/local-auto-continue";
 
-/** HAC-275 experiment: control keeps the manual Resume prompt. */
-export const AGENT_LOCAL_AUTO_CONTINUE_FLAG = "agent-local-auto-continue-v1";
 export const AGENT_LOCAL_AUTO_CONTINUE_EXPOSURE_EVENT =
   "agent_local_auto_continue_exposed";
 export const AGENT_LOCAL_AUTO_CONTINUE_OUTCOME_EVENT =
   "agent_local_auto_continue_outcome";
 
 /**
- * The user's arm, without recording exposure. Undefined means the flag was
- * absent or unavailable: the caller behaves as control and records no
- * exposure, so the experiment only counts real assignments.
+ * Version 2 records eligible returns and their outcomes without experiment
+ * attribution. Version 1 events came from the control/test experiment.
  */
-export async function getLocalAutoContinueVariant(
-  userId: string,
-  posthog: Pick<PostHog, "getFeatureFlagResult"> | null,
-): Promise<LocalAutoContinueVariant | undefined> {
-  if (!userId || !posthog) return undefined;
-  try {
-    const variant = await getPostHogFlagWithoutExposure(
-      posthog,
-      AGENT_LOCAL_AUTO_CONTINUE_FLAG,
-      userId,
-    );
-    return variant === "control" || variant === "test" ? variant : undefined;
-  } catch {
-    return undefined;
-  }
-}
+const TELEMETRY_VERSION = 2;
 
 /** Closed, content-free fields shared by every auto-continue event. */
 export type LocalAutoContinueEventContext = {
@@ -43,7 +23,6 @@ export type LocalAutoContinueEventContext = {
   stoppedRunId: string;
   stopReason?: string;
   stoppedAt?: number;
-  variant?: LocalAutoContinueVariant;
 };
 
 export type LocalAutoContinueOutcome =
@@ -55,17 +34,12 @@ export type LocalAutoContinueOutcome =
   | "stop_failed";
 
 const baseProperties = (context: LocalAutoContinueEventContext) => ({
-  telemetry_version: 1,
+  telemetry_version: TELEMETRY_VERSION,
   chat_id: context.chatId,
   stopped_run_id: context.stoppedRunId,
   ...(context.stopReason && { local_stop_reason: context.stopReason }),
   ...(context.stoppedAt !== undefined && {
     stop_age_ms: Math.max(0, Date.now() - context.stoppedAt),
-  }),
-  ...(context.variant && {
-    experiment_key: AGENT_LOCAL_AUTO_CONTINUE_FLAG,
-    experiment_variant: context.variant,
-    [`$feature/${AGENT_LOCAL_AUTO_CONTINUE_FLAG}`]: context.variant,
   }),
   $geoip_disable: true,
   $process_person_profile: false,
@@ -96,12 +70,8 @@ export function createLocalAutoContinueTelemetry(
     }
   };
   return {
-    /** Both arms, once per stop, when its own computer came back in time. */
-    exposed(
-      context: LocalAutoContinueEventContext & {
-        variant: LocalAutoContinueVariant;
-      },
-    ) {
+    /** Once per stop, when its own computer came back while still eligible. */
+    exposed(context: LocalAutoContinueEventContext) {
       capture(
         AGENT_LOCAL_AUTO_CONTINUE_EXPOSURE_EVENT,
         [context.stoppedRunId],
