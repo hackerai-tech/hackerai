@@ -182,10 +182,13 @@ const getMessage = (data: RateLimitWarningData, timeString: string): string => {
     toCents(data.limitDollars) > 0
   ) {
     // Derive the percent from the cent-rounded amounts shown beside it, so
-    // "$0.20 of $0.25" never reads as 79%.
+    // "$0.20 of $0.25" never reads as 79%. Usage remains in this branch, so
+    // a share just under the limit shows 99%, not a rounded-up 100%.
     const usedDollars = toCents(data.usedDollars);
     const limitDollars = toCents(data.limitDollars);
-    const usedPercent = Math.round((usedDollars / limitDollars) * 100);
+    const rounded = Math.round((usedDollars / limitDollars) * 100);
+    const usedPercent =
+      usedDollars < limitDollars ? Math.min(99, rounded) : rounded;
     return `You've used $${usedDollars.toFixed(2)} of $${limitDollars.toFixed(2)} (${usedPercent}%). ${monthlyReset(`Resets ${timeString}.`)}`;
   }
 
