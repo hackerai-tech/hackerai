@@ -216,6 +216,29 @@ test("HTTPS links, GFM autolinks and local paths keep their behavior", () => {
   assert.equal(localAttributes.dir, "auto");
 });
 
+test("scheduled report routes navigate in the app; look-alike file paths do not", () => {
+  const html = renderAssistantMarkdown(
+    "[Finding](/findings?finding=f-1) · [source](/c/task-1#message=m-1) · [Manage](/schedules) · [notes](/findings/report.md)",
+    delivery(),
+  );
+  const links = anchors(html).map(attributes);
+  for (const href of [
+    "/findings?finding=f-1",
+    "/c/task-1#message=m-1",
+    "/schedules",
+  ]) {
+    const link = links.find((candidate) => candidate.href === href);
+    assert.ok(link, `${href} in ${html}`);
+    assert.equal(link.target, undefined);
+    assert.match(link.class, /^text-link\b/);
+  }
+  assert.equal(
+    links.some(({ href }) => href?.includes("report.md")),
+    false,
+    html,
+  );
+});
+
 // Exact href and visible label of every navigable link, plus the visible text.
 const rendered = (html) => {
   const dom = new JSDOM(html);
