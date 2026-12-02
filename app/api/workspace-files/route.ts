@@ -11,7 +11,6 @@ import {
 } from "@/lib/suspensions";
 import { getChatById } from "@/lib/db/actions";
 import { ChatSDKError, ERROR_SURFACES, ERROR_TYPES } from "@/lib/errors";
-import { phLogger } from "@/lib/posthog/server";
 import { getExecutionRegionForVercelRequest } from "@/lib/api/trigger-region";
 import { CloudWorkspaceUnavailableError } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import { getAttachmentDownloadFailureContext } from "@/lib/ai/tools/utils/attachment-download-diagnostics";
@@ -342,8 +341,6 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const started = Date.now();
-  let userId: string | undefined;
   let action: string | undefined;
   const progress: { stage: Stage } = { stage: "request" };
   let access: WorkspaceAccess | undefined;
@@ -377,7 +374,7 @@ export async function POST(req: NextRequest) {
     const input = parsed.data;
     action = input.action;
     const auth = await authorize(req, input.chatId, progress);
-    userId = auth.userId;
+    const userId = auth.userId;
     const preference = input.environment ?? auth.chat.sandbox_type ?? "e2b";
     const local = preference !== "e2b" && preference !== "cloud";
     if (!local && auth.subscription === "free")
@@ -436,21 +433,8 @@ export async function POST(req: NextRequest) {
           access,
         );
     access = undefined;
-    phLogger.event("workspace_files_operation", {
-      userId,
-      action,
-      outcome: "success",
-      duration_ms: Date.now() - started,
-    });
     return json(result);
   } catch (error) {
-    if (userId)
-      phLogger.event("workspace_files_operation", {
-        userId,
-        action,
-        outcome: "error",
-        duration_ms: Date.now() - started,
-      });
     // Only a local reader reached after authorization can return a connection
     // for the client to recheck. The relay rejected it before publication.
     const disconnected =

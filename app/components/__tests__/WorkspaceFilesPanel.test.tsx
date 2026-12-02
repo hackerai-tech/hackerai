@@ -9,24 +9,12 @@ import {
   LiveWorkspaceFilesPanel as WorkspaceFilesPanel,
   WorkspaceFilesPanel as FilesPanel,
 } from "../WorkspaceFilesPanel";
-import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import { downloadFile } from "@/lib/utils/file-download";
 import {
   DESKTOP_BINARY_SAVE_LIMIT,
   DESKTOP_SAVE_LIMIT_MESSAGE,
 } from "@/lib/utils/file-save-limits";
 let mockNative = false;
-const tracked = (event: string) =>
-  (captureQueuedAuthenticatedEvent as jest.Mock).mock.calls
-    .filter(([call]) => call.event === event)
-    .map(([call]) => call.properties);
-const liveEvent = (properties: Record<string, unknown>) => ({
-  file_kind: "live_workspace",
-  entry_point: "other",
-  telemetry_version: 1,
-  duration_ms: expect.any(Number),
-  ...properties,
-});
 
 jest.mock("../ComputerCodeBlock", () => ({
   ComputerCodeBlock: ({ children }: { children: string }) => (
@@ -34,9 +22,6 @@ jest.mock("../ComputerCodeBlock", () => ({
   ),
 }));
 
-jest.mock("@/lib/analytics/client", () => ({
-  captureQueuedAuthenticatedEvent: jest.fn(() => true),
-}));
 jest.mock("../AllFilesDialog", () => ({
   AllFilesDialog: () => <div>Saved artifacts dialog</div>,
 }));
@@ -64,7 +49,6 @@ beforeEach(() => {
   mockNative = false;
   global.fetch = fetchMock;
   fetchMock.mockReset();
-  (captureQueuedAuthenticatedEvent as jest.Mock).mockClear();
   (downloadFile as jest.Mock).mockReset();
 });
 
@@ -108,11 +92,6 @@ it("navigates, searches and refreshes the pinned live workspace, then previews e
   expect(
     await screen.findByRole("button", { name: "Open folder reports" }),
   ).toBeVisible();
-  // Visibility is reported by the Computer workspace, not by this mount.
-  expect(tracked("workspace_files_viewed")).toEqual([]);
-  expect(tracked("workspace_file_preview")).toEqual([
-    liveEvent({ outcome: "success", surface: "web" }),
-  ]);
 });
 
 it("reconnects after reopening Files when Desktop replaces a fenced connection", async () => {
@@ -240,8 +219,6 @@ it("aborts an in-flight preview when navigating away and never displays its late
     resolvePreview(response({ data: btoa("OLD PREVIEW") })),
   );
   expect(screen.queryByText("OLD PREVIEW")).not.toBeInTheDocument();
-  // An intentional abort is neither a success nor a failure.
-  expect(tracked("workspace_file_preview")).toEqual([]);
 });
 
 it.each(["Tree view", "List view", "Grid view"])(
@@ -352,9 +329,6 @@ it("passes exact chunked binary bytes to native Save and preserves cancellation"
       content: bytes,
     }),
   );
-  expect(tracked("workspace_file_download")).toEqual([
-    liveEvent({ outcome: "canceled", source: "workspace", surface: "desktop" }),
-  ]);
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
@@ -362,21 +336,21 @@ it.each([
   [
     "a rejected read",
     response({ error: "file_changed" }, false),
-    { outcome: "failed", reason: "transfer_failed" },
+    /The file changed during download/,
   ],
   [
     "a read the server rejects as too large",
     response({ error: "file_too_large" }, false),
-    { outcome: "failed", reason: "too_large" },
+    /This file exceeds the limit for this action/,
   ],
   [
     "a status without bytes",
     response({ state: "disconnected", sandboxId: "owned" }),
-    { outcome: "failed", reason: "unavailable" },
+    /This computer is disconnected/,
   ],
 ])(
-  "reports %s as a failed download without invoking the save",
-  async (_case, downloadResponse, expected) => {
+  "explains %s without invoking the save",
+  async (_case, downloadResponse, message) => {
     fetchMock.mockImplementation(async (_url, options) =>
       JSON.parse(options.body).action === "download"
         ? downloadResponse
@@ -386,16 +360,12 @@ it.each([
     fireEvent.click(
       await screen.findByRole("button", { name: "Download report.txt" }),
     );
-    await waitFor(() =>
-      expect(tracked("workspace_file_download")).toEqual([
-        liveEvent({ ...expected, source: "workspace", surface: "web" }),
-      ]),
-    );
+    expect(await screen.findByText(message)).toBeVisible();
     expect(downloadFile).not.toHaveBeenCalled();
   },
 );
 
-it("reports a browser anchor download as initiated, not as a confirmed save", async () => {
+it("starts a browser anchor download on the web instead of native Save", async () => {
   const originalCreate = URL.createObjectURL;
   const originalRevoke = URL.revokeObjectURL;
   URL.createObjectURL = jest.fn(() => "blob:live");
@@ -414,9 +384,8 @@ it("reports a browser anchor download as initiated, not as a confirmed save", as
       await screen.findByRole("button", { name: "Download report.txt" }),
     );
     await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
-    expect(tracked("workspace_file_download")).toEqual([
-      liveEvent({ outcome: "initiated", source: "workspace", surface: "web" }),
-    ]);
+    expect(downloadFile).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   } finally {
     click.mockRestore();
     URL.createObjectURL = originalCreate;
@@ -426,21 +395,21 @@ it("reports a browser anchor download as initiated, not as a confirmed save", as
 
 it.each([
   [
-    "unavailable for a status without bytes",
+    "a status without bytes",
     response({ state: "disconnected", sandboxId: "owned" }),
-    [liveEvent({ outcome: "unavailable", surface: "web" })],
+    /This computer is disconnected/,
   ],
   [
-    "failed for a rejected read",
+    "a rejected read",
     response({ error: "rate_limited" }, false),
-    [liveEvent({ outcome: "failed", surface: "web" })],
+    /Too many file requests/,
   ],
   [
-    "nothing for an unsupported binary format",
+    "an unsupported binary format",
     response({ data: btoa("\u0000\u0001"), size: 2, revision: "r1" }),
-    [],
+    /This binary file has no preview/,
   ],
-])("reports a live preview as %s", async (_case, previewResponse, expected) => {
+])("explains a live preview of %s", async (_case, previewResponse, message) => {
   fetchMock.mockImplementation(async (_url, options) =>
     JSON.parse(options.body).action === "preview"
       ? previewResponse
@@ -449,11 +418,7 @@ it.each([
   render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
   fireEvent.click(screen.getByRole("button", { name: "List view" }));
   fireEvent.click(await screen.findByRole("button", { name: "Preview notes" }));
-  // The read has settled once the file request is no longer busy.
-  await waitFor(() =>
-    expect(document.querySelector('[aria-busy="true"]')).toBeNull(),
-  );
-  expect(tracked("workspace_file_preview")).toEqual(expected);
+  expect(await screen.findByText(message)).toBeVisible();
 });
 
 describe("Desktop binary Save limit", () => {
@@ -477,23 +442,13 @@ describe("Desktop binary Save limit", () => {
       fireEvent.click(
         await screen.findByRole("button", { name: "Download dump.bin" }),
       );
-      await waitFor(() =>
-        expect(tracked("workspace_file_download")).toHaveLength(1),
+      // The limit message, or the stubbed transfer's rejection, settles it.
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        transfers
+          ? /The file changed during download/
+          : DESKTOP_SAVE_LIMIT_MESSAGE,
       );
       expect(actions().includes("download")).toBe(transfers);
-      if (!transfers) {
-        expect(screen.getByRole("alert")).toHaveTextContent(
-          DESKTOP_SAVE_LIMIT_MESSAGE,
-        );
-        expect(tracked("workspace_file_download")).toEqual([
-          liveEvent({
-            outcome: "failed",
-            reason: "too_large",
-            source: "workspace",
-            surface: "desktop",
-          }),
-        ]);
-      }
       expect(downloadFile).not.toHaveBeenCalled();
     },
   );
@@ -533,40 +488,8 @@ describe("Desktop binary Save limit", () => {
         1,
       );
       expect(downloadFile).not.toHaveBeenCalled();
-      expect(tracked("workspace_file_download")).toEqual([
-        liveEvent({
-          outcome: "failed",
-          reason: "too_large",
-          source: "workspace",
-          surface: "desktop",
-        }),
-      ]);
     },
   );
-
-  it("classifies a native write failure apart from cancellation", async () => {
-    mockNative = true;
-    (downloadFile as jest.Mock).mockResolvedValue({ outcome: "failed" });
-    fetchMock.mockImplementation(async (_url, options) =>
-      JSON.parse(options.body).action === "download"
-        ? response({ data: btoa("hello"), size: 5, revision: "r1" })
-        : response(listing([file])),
-    );
-    render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Download report.txt" }),
-    );
-    await waitFor(() =>
-      expect(tracked("workspace_file_download")).toEqual([
-        liveEvent({
-          outcome: "failed",
-          reason: "write_failed",
-          source: "workspace",
-          surface: "desktop",
-        }),
-      ]),
-    );
-  });
 });
 
 describe("a relay that rejected the request before dispatch", () => {
@@ -688,13 +611,5 @@ describe("a relay that rejected the request before dispatch", () => {
       "list",
     ]);
     expect(downloadFile).not.toHaveBeenCalled();
-    expect(tracked("workspace_file_download")).toEqual([
-      liveEvent({
-        outcome: "failed",
-        reason: "unavailable",
-        source: "workspace",
-        surface: "desktop",
-      }),
-    ]);
   });
 });

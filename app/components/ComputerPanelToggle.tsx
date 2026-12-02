@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import useSWR from "swr";
 import { Folder } from "lucide-react";
 import { useConvex, useConvexAuth } from "convex/react";
@@ -8,7 +8,6 @@ import type { FunctionReturnType } from "convex/server";
 import { api } from "@/convex/_generated/api";
 import { useGlobalState } from "../contexts/GlobalState";
 import { SAVED_CHAT_FILES_PAGE_SIZE } from "../hooks/useSavedChatFiles";
-import { trackWorkspaceFiles } from "@/lib/analytics/workspace-files";
 import {
   collectChatFiles,
   type FileMessage,
@@ -119,32 +118,19 @@ export function WorkspaceFilesShortcut({
     !!chatId &&
     (!free || localReadable || loadedFiles || savedFiles);
 
-  // Refs survive effect replay, so each chat reports once per mounted header.
-  const exposedChats = useRef(new Set<string>());
-  useEffect(() => {
-    if (
-      shown &&
-      !exposedChats.current.has(chatId) &&
-      trackWorkspaceFiles("workspace_files_header_exposed", {})
-    ) {
-      exposedChats.current.add(chatId);
-    }
-  }, [shown, chatId]);
-
   if (!shown || !chatId) return null;
   return (
     <button
       type="button"
       aria-label="Open files"
       data-testid="files-shortcut-button"
-      onClick={() => {
-        trackWorkspaceFiles("workspace_files_header_clicked", {});
+      onClick={() =>
         openSidebar({
           kind: "workspace-files",
           chatId,
           toolCallId: `workspace-files:${chatId}`,
-        });
-      }}
+        })
+      }
       className={`inline-flex h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-full px-3 text-sm font-medium transition-colors hover:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background max-md:-my-1.5 max-md:h-11 max-md:w-11 max-md:px-0 ${sidebarOpen ? "bg-muted" : ""}`}
     >
       <Folder
