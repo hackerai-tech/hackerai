@@ -1506,6 +1506,13 @@ export async function createAgentStream(
   let streamHasImageViewResults =
     !ctx.auxiliaryVisionEnabled &&
     uiMessagesContainImageViewResult(state.finalMessages);
+  // Ergo is text-only: once a run has an image result it stays on Grok, even
+  // after compaction removes the image from context.
+  const pinMaxVisionRoute = () => {
+    if (streamHasImageViewResults && routeModelName === MAX_ERGO_MODEL_KEY)
+      routeModelName = GROK_4_6_BEDROCK_MODEL_KEY;
+  };
+  pinMaxVisionRoute();
   let streamHasPdfAttachments = state.finalMessages.some((message) =>
     message.parts?.some(
       (part) => part.type === "file" && part.mediaType === "application/pdf",
@@ -2526,6 +2533,7 @@ export async function createAgentStream(
           toolResultsContainImageViewResult(toolResults)
         ) {
           streamHasImageViewResults = true;
+          pinMaxVisionRoute();
         }
         const effectiveModelInfo = getEffectiveModelInfo(generationStepIndex);
 

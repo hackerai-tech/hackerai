@@ -7007,8 +7007,17 @@ export const agentLongTask = task({
       // Finish any exposure-time feedback reservation, then record a terminal
       // outcome for runs that ended before normal completion reporting.
       await taskOutcomeSurvey?.flush?.().catch(() => undefined);
+      const fallbackOutcome =
+        userStopSignal.signal.aborted || triggerSignal.aborted
+          ? "aborted"
+          : "error";
       maxModelTelemetry?.recordTerminal({
-        outcome: userStopSignal.signal.aborted ? "aborted" : "error",
+        outcome: fallbackOutcome,
+        abortSource: resolveAgentAbortSource({
+          stopSource: stopSignal.source,
+          outcome: fallbackOutcome,
+          requestCancelled: triggerSignal.aborted,
+        }),
         naturalCompletion: false,
         finishReason: terminalAgentState?.streamFinishReason,
         responseModel: terminalAgentState?.responseModel,
