@@ -2,6 +2,7 @@ import {
   describeTiming,
   formatClockTime,
   formatNextRun,
+  nextRunAfterTick,
   nextScheduledTime,
   validateSchedule,
   type ScheduleTiming,
@@ -13,6 +14,21 @@ const weekly = (
   timezone = "America/Chicago",
 ): ScheduleTiming => ({ type: "weekly", time, weekdays, timezone });
 describe("schedule recurrence", () => {
+  it("keeps an interval on its cadence when the dispatcher runs late", () => {
+    const every30 = { type: "interval", minutes: 30 } as const;
+    const due = at("2026-12-02T10:00:00Z");
+    // Basing the next run on the dispatch time made a 30-minute schedule run every 31 minutes.
+    expect(nextRunAfterTick(every30, due, due + 70_000)).toBe(
+      at("2026-12-02T10:30:00Z"),
+    );
+    // After an outage, missed slots are skipped instead of run back to back.
+    expect(nextRunAfterTick(every30, due, at("2026-12-02T11:05:00Z"))).toBe(
+      at("2026-12-02T11:30:00Z"),
+    );
+    expect(nextRunAfterTick(every30, due, at("2026-12-02T11:00:00Z"))).toBe(
+      at("2026-12-02T11:30:00Z"),
+    );
+  });
   it("respects a weekday and explicit time zone", () => {
     expect(
       nextScheduledTime(weekly("09:00", [1]), at("2026-11-06T12:00:00Z")),
