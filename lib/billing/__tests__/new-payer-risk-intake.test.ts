@@ -106,6 +106,7 @@ describe("queueNewPayerRiskScore", () => {
           riskLevel: "elevated",
           wallet: "google_pay",
           declinedCardsBefore: 2,
+          declinedCardsCapped: false,
           signedUpAt: Date.parse("2026-11-30T10:00:00.000Z"),
         },
       },
@@ -113,6 +114,43 @@ describe("queueNewPayerRiskScore", () => {
         delay: new Date(CHARGE_SECONDS * 1000 + DAY_MS),
         idempotencyKey: "new-payer-risk:in_1",
       }),
+    );
+  });
+
+  it("marks the declined-card count as a lower bound when the charge cap is reached", async () => {
+    mockRetrieveInvoice.mockResolvedValue(paidInvoice(2_000));
+    mockRetrieveIntent.mockResolvedValue({
+      latest_charge: {
+        status: "succeeded",
+        created: CHARGE_SECONDS,
+        amount: 2_000,
+      },
+    });
+    const autoPagingToArray = jest.fn(async (options: { limit: number }) =>
+      Array.from({ length: options.limit }, () => ({
+        status: "failed",
+        payment_method_details: { card: { fingerprint: "same_card" } },
+      })),
+    );
+    mockListCharges.mockReturnValue({ autoPagingToArray });
+    mockGetUser.mockResolvedValue({ createdAt: "2026-11-30T10:00:00.000Z" });
+
+    await queueNewPayerRiskScore({
+      invoiceId: "in_capped",
+      customerId: "cus_1",
+      userId: "user_1",
+    });
+
+    expect(autoPagingToArray).toHaveBeenCalledWith({ limit: 1_000 });
+    expect(mockTrigger).toHaveBeenCalledWith(
+      "new-payer-risk-score",
+      expect.objectContaining({
+        payment: expect.objectContaining({
+          declinedCardsBefore: 1,
+          declinedCardsCapped: true,
+        }),
+      }),
+      expect.anything(),
     );
   });
 

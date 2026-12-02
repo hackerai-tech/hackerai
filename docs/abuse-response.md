@@ -1104,7 +1104,9 @@ first-day AI cost and distinct chats from `usage_logs`, computes points in
 `lib/abuse/new-payer-risk.ts` and records a `new_payer_risk_scored` PostHog
 event for every scored account, including low scores, so missed fraud stays
 measurable. First-day counts read at most 2,000 usage rows; past that they are
-lower bounds and the event sets `usage_truncated`.
+lower bounds and the event sets `usage_truncated`. Likewise, the declined-card
+lookup reads at most 1,000 earlier charges and sets `declined_cards_capped`
+when it stops there.
 
 Accounts at or above `NEW_PAYER_REVIEW_THRESHOLD` also get the review in
 `lib/abuse/new-payer-review.ts`. It reads the visible text of the account's

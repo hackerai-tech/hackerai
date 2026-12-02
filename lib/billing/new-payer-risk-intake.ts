@@ -80,6 +80,8 @@ export async function queueNewPayerRiskScore(args: {
           fingerprint: attempt.payment_method_details?.card?.fingerprint,
         })),
       ),
+      // At the cap the count is a lower bound; older pages went unread.
+      declinedCardsCapped: earlier.length >= MAX_EARLIER_CHARGES,
       signedUpAt: parseTime(user.createdAt),
     },
   };

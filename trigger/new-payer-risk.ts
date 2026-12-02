@@ -41,6 +41,7 @@ export const newPayerRiskPayloadSchema = z.object({
     riskLevel: z.string().nullable(),
     wallet: z.string().nullable(),
     declinedCardsBefore: z.number().int().nonnegative(),
+    declinedCardsCapped: z.boolean().default(false),
     signedUpAt: z.number().int().positive().nullable(),
   }),
 });
@@ -125,6 +126,7 @@ export const newPayerRiskScoreTask = schemaTask({
       stripe_risk_level: payload.payment.riskLevel,
       wallet: payload.payment.wallet,
       declined_cards_before: payload.payment.declinedCardsBefore,
+      declined_cards_capped: payload.payment.declinedCardsCapped,
       signed_up_known: payload.payment.signedUpAt !== null,
       used_before_paying: usage.usedBeforePaying,
       first_day_cost_dollars: usage.firstDayCostDollars,
