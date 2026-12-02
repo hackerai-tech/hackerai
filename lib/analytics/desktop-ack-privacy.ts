@@ -111,6 +111,7 @@ const ALLOWED_PROPERTIES = new Set([
   "terminalExitCode",
   "telemetry_sampled",
   "telemetry_sample_rate",
+  "telemetry_detail_sample_rate",
   ...AGE_PROPERTIES,
 ]);
 

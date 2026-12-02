@@ -12,6 +12,10 @@ jest.mock("@/lib/analytics/client", () => ({
   getIdentifiedAnalyticsUserId: jest.fn(),
   subscribeAuthenticatedAnalytics: jest.fn(() => () => {}),
 }));
+// Select every routine response so paint timing is observable here.
+jest.mock("@/lib/analytics/diagnostic-sampling", () => ({
+  sampleDiagnosticOperation: () => true,
+}));
 
 describe("rendered response measurement", () => {
   beforeEach(() => {
