@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useAction } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
+import { isMacPlatform } from "@/lib/keyboard-shortcuts";
 import { isPdfFile, isTextViewableFile } from "@/lib/utils/file-utils";
 import { LocalDesktopFile } from "@/types/file";
 import { useFileUrlCacheContext } from "../contexts/FileUrlCacheContext";
@@ -192,11 +193,33 @@ export const FileContentViewer = ({
     };
   }, [isOpen, file, fileId, localPath, resolveFileUrl]);
 
+  const preRef = useRef<HTMLPreElement>(null);
   useEffect(() => {
     if (!isOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
+      // The overlay does not take focus, so the browser's select all would
+      // otherwise select the chat page behind it instead of the file text.
+      const target = e.target;
+      const isMac = isMacPlatform();
+      if (
+        preRef.current &&
+        e.key.toLowerCase() === "a" &&
+        (isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        !e.isComposing &&
+        !e.defaultPrevented &&
+        !(
+          target instanceof HTMLElement &&
+          (target.isContentEditable ||
+            target.closest("input, textarea, select, [contenteditable]"))
+        )
+      ) {
+        e.preventDefault();
+        window.getSelection()?.selectAllChildren(preRef.current);
+      }
     };
 
     window.addEventListener("keydown", handleKeyDown);
@@ -335,7 +358,9 @@ export const FileContentViewer = ({
                 whiteSpace: "pre-wrap",
               }}
             >
-              <pre className="max-w-full whitespace-pre-wrap">{content}</pre>
+              <pre ref={preRef} className="max-w-full whitespace-pre-wrap">
+                {content}
+              </pre>
               {truncated && (
                 <p className="mt-4 text-xs italic text-muted-foreground">
                   Preview truncated. Open the original file to view its full
