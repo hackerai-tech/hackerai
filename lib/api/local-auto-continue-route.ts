@@ -561,10 +561,6 @@ export const createLocalAutoContinuePost =
               userId,
               stoppedRunId,
               connectionId: body.connectionId,
-              // Compatibility field: Convex deployments from the experiment
-              // only start a continuation for "test". Fully rolled out, so it
-              // is always sent, whichever of Web and Convex deploys first.
-              variant: "test",
             },
           );
           if (!claim.claimed) {
