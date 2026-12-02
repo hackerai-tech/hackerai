@@ -15,6 +15,7 @@ import {
   remarkBareUrlSuffixes,
 } from "@/lib/chat/markdown-autolinks";
 import { rehypeMarkdownDirection } from "@/lib/chat/markdown-direction";
+import { isInAppHref } from "@/lib/chat/in-app-links";
 import {
   SANDBOX_ATTACHMENT_HREF_PREFIX,
   remarkSandboxAttachmentLinks,
@@ -44,6 +45,18 @@ const MarkdownLink: NonNullable<Components["a"]> = ({ children, href }) => {
       <span dir="auto">
         <SandboxAttachmentLink href={href}>{children}</SandboxAttachmentLink>
       </span>
+    );
+  }
+  if (isInAppHref(href)) {
+    return (
+      // Same tab: the destination is this app, not an external page.
+      <a
+        href={href}
+        dir="auto"
+        className="text-link hover:text-link/80 hover:underline transition-colors duration-200"
+      >
+        {children}
+      </a>
     );
   }
   // Local file paths: clickable in Tauri, plain text on web

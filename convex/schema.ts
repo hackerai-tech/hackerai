@@ -629,6 +629,9 @@ export default defineSchema({
     next_at: v.union(v.number(), v.null()),
     revision: v.number(),
     runs: v.array(reportRun),
+    // The chat that receives this schedule's reports, and when it last did.
+    chat_id: v.optional(v.string()),
+    posted_at: v.optional(v.number()),
   })
     .index("by_user_and_state", ["user_id", "state"])
     .index("by_state_and_next_at", ["state", "next_at"]),

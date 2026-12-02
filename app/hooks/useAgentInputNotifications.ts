@@ -13,6 +13,7 @@ import {
   isPendingAgentInput,
   listenForDesktopNotificationOpen,
   readAgentInputNotificationsEnabled,
+  SCHEDULE_REPORT_NOTIFICATION_TITLE,
   showBrowserAgentInputNotification,
   showDesktopAgentInputNotification,
   type AgentInputTransport,
@@ -90,4 +91,45 @@ export function useAgentInputNotifications(
       });
     }
   }, [openChat, pending, tracker, transport, userId]);
+}
+
+/**
+ * Alerts an opted-in browser when a scheduled report reaches a chat. Like
+ * Agent waits, the first snapshot is a baseline, so only reports posted while
+ * this tab is open alert. Desktop's native alert has a fixed input title, so
+ * Desktop relies on the sidebar's unread marker instead.
+ */
+export function useScheduleReportNotifications(userId: string): void {
+  const openChat = useOpenChat();
+  const posts = useQuery(api.findingReports.reportPosts, {});
+  const [tracker] = useState(createAgentInputNotificationTracker);
+  const mountedRef = useRef(true);
+
+  // A claim still queued after sign-out or an account switch must not alert.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    for (const item of tracker.observe(posts)) {
+      void deliverAgentInputNotification({
+        userId,
+        requestId: item.requestId,
+        shouldDeliver: () =>
+          mountedRef.current &&
+          readAgentInputNotificationsEnabled(userId) &&
+          !isDocumentForeground() &&
+          getBrowserNotificationPermission() === "granted",
+        show: () =>
+          showBrowserAgentInputNotification(
+            item,
+            openChat,
+            SCHEDULE_REPORT_NOTIFICATION_TITLE,
+          ),
+      });
+    }
+  }, [openChat, posts, tracker, userId]);
 }

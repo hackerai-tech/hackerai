@@ -17,6 +17,8 @@ export type AgentInputTransport = "desktop" | "browser";
 
 /** Fixed, content-free title. Desktop sets the same title natively. */
 export const AGENT_INPUT_NOTIFICATION_TITLE = "HackerAI needs your input";
+/** Fixed, content-free title for a scheduled report posted to a chat. */
+export const SCHEDULE_REPORT_NOTIFICATION_TITLE = "New scheduled report";
 /** Native click events carry only a chat ID, validated again here. */
 export const AGENT_INPUT_NOTIFICATION_OPEN_EVENT =
   "agent-input-notification-open";
@@ -337,13 +339,13 @@ export async function requestBrowserNotificationPermission(): Promise<AgentInput
 export function showBrowserAgentInputNotification(
   item: PendingAgentInput,
   openChat: (chatId: string) => void,
+  title: string = AGENT_INPUT_NOTIFICATION_TITLE,
 ): boolean {
   if (getBrowserNotificationPermission() !== "granted") return false;
   try {
-    const notification = new window.Notification(
-      AGENT_INPUT_NOTIFICATION_TITLE,
-      { tag: item.requestId },
-    );
+    const notification = new window.Notification(title, {
+      tag: item.requestId,
+    });
     notification.onclick = () => {
       window.focus();
       openChat(item.chatId);

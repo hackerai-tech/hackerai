@@ -12,6 +12,7 @@ import {
 type Pending = Array<{ chatId: string; requestId: string }> | undefined;
 
 let mockPending: Pending;
+let mockReportPosts: Pending;
 const mockPush = jest.fn();
 const mockRouter = { push: mockPush };
 const mockInvoke = jest.fn<(...args: unknown[]) => Promise<unknown>>();
@@ -19,8 +20,14 @@ let mockOpenListener: ((event: { payload: unknown }) => void) | null = null;
 let mockConvexAuthenticated = true;
 
 jest.mock("convex/react", () => ({
-  useQuery: (_query: unknown, args: unknown) =>
-    args === "skip" ? undefined : mockPending,
+  useQuery: (query: unknown, args: unknown) => {
+    if (args === "skip") return undefined;
+    const { getFunctionName } =
+      jest.requireActual<typeof import("convex/server")>("convex/server");
+    return getFunctionName(query as never) === "findingReports:reportPosts"
+      ? mockReportPosts
+      : mockPending;
+  },
   useConvexAuth: () => ({
     isAuthenticated: mockConvexAuthenticated,
     isLoading: !mockConvexAuthenticated,
@@ -115,6 +122,10 @@ function renderTab() {
       mockPending = next;
       view.rerender(<AgentInputNotifications />);
     },
+    updateReports(next: Pending) {
+      mockReportPosts = next;
+      view.rerender(<AgentInputNotifications />);
+    },
   };
 }
 
@@ -122,6 +133,7 @@ describe("AgentInputNotifications", () => {
   beforeEach(() => {
     localStorage.clear();
     mockPending = undefined;
+    mockReportPosts = undefined;
     mockPush.mockReset();
     mockInvoke.mockReset();
     mockOpenListener = null;
@@ -167,6 +179,33 @@ describe("AgentInputNotifications", () => {
     tab.update([waitA, waitB]);
     await flush();
     expect(MockNotification.instances).toHaveLength(1);
+  });
+
+  it("alerts for a report posted after the baseline and opens its chat", async () => {
+    const report = { chatId: "report-1", requestId: "schedule-report:s:2" };
+    const tab = renderTab();
+    tab.updateReports([
+      { chatId: "report-1", requestId: "schedule-report:s:1" },
+    ]);
+    await flush();
+    expect(MockNotification.instances).toHaveLength(0);
+
+    tab.updateReports([report]);
+    await waitFor(() => expect(MockNotification.instances).toHaveLength(1));
+    expect(MockNotification.instances[0].title).toBe("New scheduled report");
+    act(() => MockNotification.instances[0].onclick?.());
+    expect(mockPush).toHaveBeenCalledWith("/c/report-1");
+  });
+
+  it("does not alert for reports while notifications are off", async () => {
+    writeAgentInputNotificationsEnabled("user-1", false);
+    const tab = renderTab();
+    tab.updateReports([]);
+    tab.updateReports([
+      { chatId: "report-1", requestId: "schedule-report:s:1" },
+    ]);
+    await flush();
+    expect(MockNotification.instances).toHaveLength(0);
   });
 
   it("takes its baseline only after Convex auth resolves", async () => {
