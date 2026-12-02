@@ -71,6 +71,7 @@ const IDLE_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 // subscribed (matching Desktop's cadence) so a brief WebSocket drop on a
 // long-lived connection stays inside the reconnect grace window.
 const RELAY_HEARTBEAT_INTERVAL_MS = 30 * 1000;
+const RELAY_HEARTBEAT_TIMEOUT_MS = 10_000;
 
 // Production Convex URL - hardcoded for the published package
 const PRODUCTION_CONVEX_URL = "https://convex.haiusercontent.com";
@@ -317,6 +318,7 @@ type LocalSandboxClientOptions = {
 
 export class LocalSandboxClient {
   private convexHttp: ConvexHttpClient;
+  private readonly readinessHttp: ConvexHttpClient;
   private centrifuge?: Centrifuge;
   private subscription?: Subscription;
   private userId?: string;
@@ -345,6 +347,15 @@ export class LocalSandboxClient {
     private readonly options: LocalSandboxClientOptions = {},
   ) {
     this.convexHttp = new ConvexHttpClient(config.convexUrl);
+    // Keep the deadline and mutation queue separate from token refresh and
+    // disconnect. Abort the fetch so a stale heartbeat cannot hold retries.
+    this.readinessHttp = new ConvexHttpClient(config.convexUrl, {
+      fetch: (input, init) =>
+        fetch(input, {
+          ...init,
+          signal: AbortSignal.timeout(RELAY_HEARTBEAT_TIMEOUT_MS),
+        }),
+    });
     this.lastActivityTime = Date.now();
     this.processRunner = new ProcessRunner(this.commandIdentity);
     this.setupProcessRunnerListeners();
@@ -1281,14 +1292,12 @@ export class LocalSandboxClient {
   // Owner- and token-validated; records the heartbeat without changing
   // connection membership. Fails once the connection is no longer active.
   private async markReady(): Promise<void> {
-    await this.convexHttp.mutation(
+    await this.readinessHttp.mutation(
       api.localSandbox.ready as never,
       {
         token: this.config.token,
         connectionId: this.connectionId,
       } as never,
-      // A slow heartbeat must not block token refresh or disconnect.
-      { skipQueue: true },
     );
   }
 

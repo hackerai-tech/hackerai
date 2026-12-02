@@ -1,7 +1,15 @@
+/** @jest-environment node */
+
 const mockStopAll = jest.fn();
 const mockConfirmProcessTermination = jest.fn().mockResolvedValue(true);
 const mockSpawn = jest.fn();
 const mockCommandIdentity = jest.fn();
+
+jest.mock("convex/browser", () => ({
+  ConvexHttpClient: jest.fn().mockImplementation(() => ({
+    mutation: jest.fn().mockResolvedValue(null),
+  })),
+}));
 
 jest.mock("../command-identity", () => ({
   commandIdentityFromEnvironment: () => mockCommandIdentity(),
@@ -36,6 +44,7 @@ jest.mock("../private-artifact-hardening", () => ({
 
 import { preparePrivateArtifactStorage } from "../private-artifact-hardening";
 import { LocalSandboxClient } from "../index";
+import { ConvexHttpClient } from "convex/browser";
 import { EventEmitter } from "events";
 
 const config = {
@@ -325,11 +334,12 @@ describe("LocalSandboxClient cleanup", () => {
       centrifugoToken: "relay-token",
       centrifugoWsUrl: "wss://relay.example.test/connection/websocket",
     });
-    (
-      client as unknown as {
-        convexHttp: { mutation: jest.Mock };
-      }
-    ).convexHttp.mutation = mutation;
+    const clients = client as unknown as {
+      convexHttp: { mutation: jest.Mock };
+      readinessHttp: { mutation: jest.Mock };
+    };
+    clients.convexHttp.mutation = mutation;
+    clients.readinessHttp.mutation = mutation;
     (
       client as unknown as {
         setupCentrifugo: () => Promise<void>;
@@ -366,17 +376,19 @@ describe("LocalSandboxClient cleanup", () => {
     );
 
     markRelayReady();
-    await start;
-    expect(mutation).toHaveBeenNthCalledWith(
-      2,
-      "localSandbox:ready",
-      { token: config.token, connectionId: "connection-1" },
-      { skipQueue: true },
-    );
-    expect(logSpy.mock.calls.flat().join("\n")).toContain(
-      "Local sandbox is ready",
-    );
-    logSpy.mockRestore();
+    try {
+      await start;
+      expect(mutation).toHaveBeenNthCalledWith(2, "localSandbox:ready", {
+        token: config.token,
+        connectionId: "connection-1",
+      });
+      expect(logSpy.mock.calls.flat().join("\n")).toContain(
+        "Local sandbox is ready",
+      );
+    } finally {
+      await client.cleanup();
+      logSpy.mockRestore();
+    }
   });
 
   describe("relay heartbeat", () => {
@@ -416,10 +428,12 @@ describe("LocalSandboxClient cleanup", () => {
       });
       const internals = client as unknown as {
         convexHttp: { mutation: typeof mutation };
+        readinessHttp: { mutation: typeof mutation };
         setupCentrifugo: () => Promise<void>;
         subscription?: FakeSubscription;
       };
       internals.convexHttp.mutation = mutation;
+      internals.readinessHttp.mutation = mutation;
       internals.setupCentrifugo = async () => {
         internals.subscription = subscription;
       };
@@ -503,6 +517,50 @@ describe("LocalSandboxClient cleanup", () => {
       expect(readyAt).toHaveLength(4);
 
       await client.cleanup();
+    });
+
+    it("aborts a stalled readiness request and sends the queued reconnect heartbeat", async () => {
+      // Node's native AbortSignal timer does not use Jest's fake clock.
+      jest.spyOn(AbortSignal, "timeout").mockImplementation((delay) => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(), delay);
+        return controller.signal;
+      });
+      const network = jest.spyOn(globalThis, "fetch").mockImplementation(
+        async (_input, init) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () =>
+              reject(init.signal?.reason),
+            );
+          }),
+      );
+      let calls = 0;
+      const { client, subscription, readyAt } = await startConnectedClient(
+        async () => {
+          if (++calls !== 2) return null;
+          const options = jest.mocked(ConvexHttpClient).mock.calls.at(-1)?.[1];
+          const transport = options?.fetch ?? globalThis.fetch;
+          await transport(`${config.convexUrl}/api/mutation`, {
+            method: "POST",
+          });
+          return null;
+        },
+      );
+
+      try {
+        await jest.advanceTimersByTimeAsync(30_000);
+        const signal = network.mock.calls[0]?.[1]?.signal;
+        expect(readyAt).toHaveLength(2);
+        subscription.emit("subscribed", {});
+        await jest.advanceTimersByTimeAsync(9_999);
+        expect(readyAt).toHaveLength(2);
+
+        await jest.advanceTimersByTimeAsync(1);
+        expect(signal?.aborted).toBe(true);
+        expect(readyAt).toHaveLength(3);
+      } finally {
+        await client.cleanup();
+      }
     });
   });
 });
