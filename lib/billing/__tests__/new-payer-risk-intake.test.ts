@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 
 const mockRetrieveInvoice = jest.fn<(...args: unknown[]) => Promise<unknown>>();
 const mockRetrieveIntent = jest.fn<(...args: unknown[]) => Promise<unknown>>();
-const mockListCharges = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+const mockListCharges = jest.fn<(...args: unknown[]) => unknown>();
 const mockGetUser = jest.fn<(...args: unknown[]) => Promise<unknown>>();
 const mockTrigger = jest.fn<(...args: unknown[]) => Promise<unknown>>();
 
@@ -59,8 +59,9 @@ describe("queueNewPayerRiskScore", () => {
         payment_method_details: { card: { wallet: { type: "google_pay" } } },
       },
     });
-    mockListCharges.mockResolvedValue({
-      data: [
+    mockListCharges.mockReturnValue({
+      // All pages, as Stripe's auto-pagination returns them.
+      autoPagingToArray: async () => [
         {
           status: "failed",
           payment_method_details: { card: { fingerprint: "a" } },

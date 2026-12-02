@@ -15,9 +15,9 @@ import {
 const MAX_FIRST_DAY_ROWS = 2_000;
 
 /**
- * Usage counts for a new payer's risk score: whether the user had any usage in
- * the week before paying, and their AI cost and distinct chats in the first day
- * after. Reads usage ledger rows only, never message content.
+ * Usage counts for a new payer's risk score: whether the user sent or received
+ * any message in the week before paying, and their AI cost and distinct chats
+ * in the first day after. Returns counts only, never message content.
  */
 export const usageSummary = query({
   args: {
@@ -34,9 +34,11 @@ export const usageSummary = query({
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
 
+    // Free requests never write usage_logs, so use before paying is any
+    // stored message in the window.
     const before = await ctx.db
-      .query("usage_logs")
-      .withIndex("by_user", (q) =>
+      .query("messages")
+      .withIndex("by_user_id", (q) =>
         q
           .eq("user_id", args.userId)
           .gte("_creationTime", args.paidAt - NEW_PAYER_FREE_USE_WINDOW_MS)

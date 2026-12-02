@@ -13,6 +13,9 @@ import type {
   newPayerRiskScoreTask,
 } from "@/trigger/new-payer-risk";
 
+/** Bounds the decline lookup for a customer under heavy card testing. */
+const MAX_EARLIER_CHARGES = 1_000;
+
 /** Off unless explicitly enabled for the web deployment. */
 export function newPayerRiskScoringEnabled(): boolean {
   return process.env.NEW_PAYER_RISK_SCORING_ENABLED === "true";
@@ -48,14 +51,17 @@ export async function queueNewPayerRiskScore(args: {
     return "no_charge";
 
   const paidAt = charge.created * 1000;
-  const earlier = await stripe.charges.list({
-    customer: args.customerId,
-    created: {
-      gte: Math.floor((paidAt - NEW_PAYER_DECLINE_WINDOW_MS) / 1000),
-      lt: charge.created,
-    },
-    limit: 100,
-  });
+  // Card testing can leave more than one page of failures in the window.
+  const earlier = await stripe.charges
+    .list({
+      customer: args.customerId,
+      created: {
+        gte: Math.floor((paidAt - NEW_PAYER_DECLINE_WINDOW_MS) / 1000),
+        lt: charge.created,
+      },
+      limit: 100,
+    })
+    .autoPagingToArray({ limit: MAX_EARLIER_CHARGES });
   const user = await workos.userManagement.getUser(args.userId);
 
   const payload: NewPayerRiskPayload = {
@@ -69,7 +75,7 @@ export async function queueNewPayerRiskScore(args: {
       riskLevel: charge.outcome?.risk_level ?? null,
       wallet: charge.payment_method_details?.card?.wallet?.type ?? null,
       declinedCardsBefore: countDeclinedCards(
-        earlier.data.map((attempt) => ({
+        earlier.map((attempt) => ({
           status: attempt.status,
           fingerprint: attempt.payment_method_details?.card?.fingerprint,
         })),

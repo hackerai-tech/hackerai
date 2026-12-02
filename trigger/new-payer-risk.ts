@@ -1,5 +1,6 @@
 import { logger, schemaTask } from "@trigger.dev/sdk";
 import { generateText, Output } from "ai";
+import { v5 as uuidv5 } from "uuid";
 import { z } from "zod";
 import { api } from "@/convex/_generated/api";
 import { getConvexClient, setConvexUrl } from "@/lib/db/convex-client";
@@ -107,10 +108,12 @@ export const newPayerRiskScoreTask = schemaTask({
     });
     const score = scoreNewPayer(payload.payment, usage);
 
+    // One event per paid start, even if a retry captures again.
+    const scoreInsertId = `new_payer_risk:${payload.stripeInvoiceId}:${NEW_PAYER_RISK_VERSION}`;
     phLogger.event("new_payer_risk_scored", {
       userId: payload.userId,
-      // One score per paid start, even if a retry captures again.
-      $insert_id: `new_payer_risk:${payload.stripeInvoiceId}:${NEW_PAYER_RISK_VERSION}`,
+      eventUuid: uuidv5(scoreInsertId, uuidv5.URL),
+      $insert_id: scoreInsertId,
       risk_version: NEW_PAYER_RISK_VERSION,
       risk_points: score.points,
       risk_signals: score.signals,
@@ -153,9 +156,11 @@ export const newPayerRiskScoreTask = schemaTask({
     });
 
     // Labels and counts only: never message text or model output text.
+    const reviewInsertId = `new_payer_ai_review:${payload.stripeInvoiceId}:${NEW_PAYER_REVIEW_VERSION}`;
     phLogger.event("new_payer_ai_reviewed", {
       userId: payload.userId,
-      $insert_id: `new_payer_ai_review:${payload.stripeInvoiceId}:${NEW_PAYER_REVIEW_VERSION}`,
+      eventUuid: uuidv5(reviewInsertId, uuidv5.URL),
+      $insert_id: reviewInsertId,
       review_version: NEW_PAYER_REVIEW_VERSION,
       risk_version: NEW_PAYER_RISK_VERSION,
       risk_points: score.points,

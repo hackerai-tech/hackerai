@@ -1098,11 +1098,13 @@ it is off by default. When a single-user subscription starts with a paid
 invoice, the Stripe webhook collects payment facts after responding (Radar risk
 level, wallet type, amount, distinct cards declined in the previous day and
 signup time) and schedules the `new-payer-risk-score` Trigger task for 24 hours
-after the charge. That task reads the user's `usage_logs` counts (any usage in
-the week before paying, first-day AI cost and distinct chats), computes points in
+after the charge. That task checks whether the user has any stored message in
+the week before paying (Free requests do not write `usage_logs`), reads
+first-day AI cost and distinct chats from `usage_logs`, computes points in
 `lib/abuse/new-payer-risk.ts` and records a `new_payer_risk_scored` PostHog
 event for every scored account, including low scores, so missed fraud stays
-measurable.
+measurable. First-day counts read at most 2,000 usage rows; past that they are
+lower bounds and the event sets `usage_truncated`.
 
 Accounts at or above `NEW_PAYER_REVIEW_THRESHOLD` also get the review in
 `lib/abuse/new-payer-review.ts`. It reads the visible text of the account's

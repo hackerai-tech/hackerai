@@ -47,6 +47,8 @@ function createCtx(tables: Record<string, Row[]>) {
               .sort((a, b) => a._creationTime - b._creationTime);
           return {
             unique: async () => rows()[0] ?? null,
+            first: async () => rows()[0] ?? null,
+            take: async (count: number) => rows().slice(0, count),
             order: () => ({
               async *[Symbol.asyncIterator]() {
                 yield* rows();
@@ -138,5 +140,38 @@ describe("reviewMessages", () => {
     });
     expect(result.messages).toHaveLength(120);
     expect(result.truncated).toBe(true);
+  });
+});
+
+describe("usageSummary", () => {
+  async function usageSummary(tables: Record<string, Row[]>) {
+    const { usageSummary: fn } =
+      (await import("../newPayerRisk")) as unknown as {
+        usageSummary: {
+          handler: (
+            ctx: unknown,
+            args: { serviceKey: string; userId: string; paidAt: number },
+          ) => Promise<{ usedBeforePaying: boolean }>;
+        };
+      };
+    return fn.handler(createCtx(tables), {
+      serviceKey: "key",
+      userId: "user_1",
+      paidAt: PAID_AT,
+    });
+  }
+
+  it("counts Free use before paying, which writes messages but no usage ledger", async () => {
+    const free = await usageSummary({
+      messages: [message("free_chat", PAID_AT - 2 * 24 * HOUR)],
+      usage_logs: [],
+    });
+    expect(free.usedBeforePaying).toBe(true);
+
+    const stale = await usageSummary({
+      messages: [message("old_chat", PAID_AT - 8 * 24 * HOUR)],
+      usage_logs: [],
+    });
+    expect(stale.usedBeforePaying).toBe(false);
   });
 });
