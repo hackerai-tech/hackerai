@@ -85,7 +85,8 @@ export function useAuthFromAuthKit(
   const matchesToken = deps.matchesToken ?? tokenMatchesWorkOSSession;
   // AuthKit's token store (seeded from a one-shot cookie), its cached token
   // and the profile-wide shared tab token are not bound to this committed
-  // session. Only a token issued for it may reach Convex from any path.
+  // session. Only an unexpired token issued for it may reach Convex from any
+  // path, including the cached cooldown and exception fallbacks.
   const isUsableToken = useCallback(
     (token: string | null | undefined): token is string =>
       !!token &&
