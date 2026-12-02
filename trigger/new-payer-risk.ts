@@ -1,13 +1,33 @@
 import { logger, schemaTask } from "@trigger.dev/sdk";
+import { generateText, Output } from "ai";
 import { z } from "zod";
 import { api } from "@/convex/_generated/api";
 import { getConvexClient, setConvexUrl } from "@/lib/db/convex-client";
 import { phLogger } from "@/lib/posthog/server";
+import { myProvider } from "@/lib/ai/providers";
+import {
+  AMAZON_BEDROCK_ONLY_ROUTING,
+  GROK_4_6_BEDROCK_MODEL_KEY,
+} from "@/lib/ai/grok-bedrock";
+import {
+  USER_RESEARCH_MODEL_KEY,
+  USER_RESEARCH_PROVIDER_OPTIONS,
+} from "@/lib/research/user-research";
+import {
+  isResearchContentFilterRefusal,
+  ResearchContentFilterError,
+} from "@/lib/research/structured-output-diagnostics";
 import {
   NEW_PAYER_RISK_VERSION,
   NEW_PAYER_REVIEW_THRESHOLD,
   scoreNewPayer,
 } from "@/lib/abuse/new-payer-risk";
+import {
+  NEW_PAYER_REVIEW_VERSION,
+  newPayerReviewSchema,
+  reviewNewPayer,
+  type ClassifyNewPayer,
+} from "@/lib/abuse/new-payer-review";
 
 export const newPayerRiskPayloadSchema = z.object({
   convexUrl: z.string().min(1),
@@ -26,15 +46,54 @@ export const newPayerRiskPayloadSchema = z.object({
 
 export type NewPayerRiskPayload = z.infer<typeof newPayerRiskPayloadSchema>;
 
+// Zero data retention on both routes, as for user research.
+const REVIEW_ROUTES = {
+  xai: {
+    modelKey: USER_RESEARCH_MODEL_KEY,
+    providerOptions: USER_RESEARCH_PROVIDER_OPTIONS,
+  },
+  bedrock: {
+    modelKey: GROK_4_6_BEDROCK_MODEL_KEY,
+    providerOptions: {
+      openrouter: {
+        ...USER_RESEARCH_PROVIDER_OPTIONS.openrouter,
+        provider: {
+          ...USER_RESEARCH_PROVIDER_OPTIONS.openrouter.provider,
+          ...AMAZON_BEDROCK_ONLY_ROUTING,
+        },
+      },
+    },
+  },
+} as const;
+
+const classifyNewPayer: ClassifyNewPayer = async (route, prompt) => {
+  const { modelKey, providerOptions } = REVIEW_ROUTES[route];
+  const result = await generateText({
+    model: myProvider.languageModel(modelKey),
+    output: Output.object({ schema: newPayerReviewSchema }),
+    providerOptions,
+    experimental_telemetry: { isEnabled: false },
+    temperature: 0,
+    // Reasoning tokens count toward this limit.
+    maxOutputTokens: 4_000,
+    maxRetries: 1,
+    prompt,
+  });
+  if (result.finishReason === "content-filter")
+    throw new ResearchContentFilterError();
+  return result.output;
+};
+
 /**
  * Shadow risk score for a new paying account, run 24 hours after its first
- * payment. It records points to PostHog for comparison with later Stripe
- * outcomes and takes no action on the account.
+ * payment. Accounts at the review threshold also get an AI review of their
+ * redacted messages. Points and review labels go to PostHog for comparison
+ * with later Stripe outcomes; nothing acts on the account.
  */
 export const newPayerRiskScoreTask = schemaTask({
   id: "new-payer-risk-score",
   schema: newPayerRiskPayloadSchema,
-  maxDuration: 60,
+  maxDuration: 5 * 60,
   retry: { maxAttempts: 3 },
   run: async (payload) => {
     const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
@@ -76,6 +135,52 @@ export const newPayerRiskScoreTask = schemaTask({
       signals: score.signals,
       wouldReview: score.wouldReview,
     });
-    return { version: NEW_PAYER_RISK_VERSION, ...score };
+    if (!score.wouldReview)
+      return { version: NEW_PAYER_RISK_VERSION, ...score };
+
+    const excerpt = await getConvexClient().query(
+      api.newPayerRisk.reviewMessages,
+      {
+        serviceKey,
+        userId: payload.userId,
+        paidAt: payload.payment.paidAt,
+      },
+    );
+    const { result, messagesIncluded } = await reviewNewPayer({
+      messages: excerpt.messages,
+      classify: classifyNewPayer,
+      isContentFilterRefusal: isResearchContentFilterRefusal,
+    });
+
+    // Labels and counts only: never message text or model output text.
+    phLogger.event("new_payer_ai_reviewed", {
+      userId: payload.userId,
+      $insert_id: `new_payer_ai_review:${payload.stripeInvoiceId}:${NEW_PAYER_REVIEW_VERSION}`,
+      review_version: NEW_PAYER_REVIEW_VERSION,
+      risk_version: NEW_PAYER_RISK_VERSION,
+      risk_points: score.points,
+      stripe_invoice_id: payload.stripeInvoiceId,
+      review_status: result.status,
+      ...(result.status === "labeled"
+        ? {
+            review_verdict: result.verdict,
+            review_categories: result.categories,
+            review_confidence: result.confidence,
+            review_route: result.route,
+          }
+        : {}),
+      messages_available: excerpt.messages.length,
+      messages_reviewed: messagesIncluded,
+      messages_truncated:
+        excerpt.truncated || messagesIncluded < excerpt.messages.length,
+    });
+    await phLogger.flush();
+
+    logger.info("New payer reviewed", { status: result.status });
+    return {
+      version: NEW_PAYER_RISK_VERSION,
+      ...score,
+      reviewStatus: result.status,
+    };
   },
 });

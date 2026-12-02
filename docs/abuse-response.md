@@ -1089,10 +1089,11 @@ uncertain send and its reconciliation, and the summary while dispatch is off.
 ## New payer risk points
 
 New paying accounts can receive a shadow risk score 24 hours after their first
-payment, so payment fraud can be studied without reviewing every account. The
-score is measurement only: it blocks, limits or notifies nobody.
+payment, and the riskiest receive an AI review, so payment fraud can be studied
+without reviewing every account. Both are measurement only: they block, limit
+or notify nobody.
 
-Set `NEW_PAYER_RISK_SCORING_ENABLED=true` on the web deployment to turn it on;
+Set `NEW_PAYER_RISK_SCORING_ENABLED=true` on the web deployment to turn both on;
 it is off by default. When a single-user subscription starts with a paid
 invoice, the Stripe webhook collects payment facts after responding (Radar risk
 level, wallet type, amount, distinct cards declined in the previous day and
@@ -1100,12 +1101,25 @@ signup time) and schedules the `new-payer-risk-score` Trigger task for 24 hours
 after the charge. That task reads the user's `usage_logs` counts (any usage in
 the week before paying, first-day AI cost and distinct chats), computes points in
 `lib/abuse/new-payer-risk.ts` and records a `new_payer_risk_scored` PostHog
-event. It never reads message content.
+event for every scored account, including low scores, so missed fraud stays
+measurable.
 
-Change `NEW_PAYER_RISK_VERSION` with any weight or signal change so recorded
-scores stay comparable. Compare scores with later disputes and early fraud
-warnings before using the threshold for any review or enforcement. To roll
-back, unset the variable; already-scheduled runs only record events.
+Accounts at or above `NEW_PAYER_REVIEW_THRESHOLD` also get the review in
+`lib/abuse/new-payer-review.ts`. It reads the visible text of the account's
+messages from the week before paying through the day after, leaving out hidden
+messages, tool output and chats being deleted. The text is redacted with the
+user research rules (identifiers, code and command arguments removed) and sent
+to Grok 4.6 with zero data retention, retrying on Amazon Bedrock if xAI
+refuses. The model may only pick a verdict, abuse categories and a confidence.
+The `new_payer_ai_reviewed` PostHog event stores those labels, the review status
+and message counts; message text and model prose are never stored.
+
+Change `NEW_PAYER_RISK_VERSION` with any weight or signal change, and
+`NEW_PAYER_REVIEW_VERSION` with any prompt or label change, so recorded results
+stay comparable. Compare scores and labels with later disputes and early fraud
+warnings before using either for enforcement. To roll back, unset the variable;
+runs already scheduled still score and review, so cancel queued
+`new-payer-risk-score` runs in Trigger to stop them.
 
 ## Resolution and evidence lifecycle
 

@@ -7,6 +7,7 @@ import {
   type QueryCtx,
 } from "./lib/serviceFunctions";
 import { validateUserResearchServiceKey } from "./lib/userResearchAuth";
+import { extractMessageText } from "./lib/messageText";
 import {
   researchCohortReportValidator,
   researchCoverageValidator,
@@ -72,28 +73,6 @@ const researchMode = (
   if (value === "agent" || value === "agent-long") return "agent";
   return "unknown";
 };
-
-const extractText = (parts: unknown[]): string =>
-  parts
-    .flatMap((part) => {
-      if (
-        !part ||
-        typeof part !== "object" ||
-        !("type" in part) ||
-        !("text" in part)
-      ) {
-        return [];
-      }
-      const candidate = part as { type?: unknown; text?: unknown };
-      return candidate.type === "text" && typeof candidate.text === "string"
-        ? [candidate.text]
-        : [];
-    })
-    .join("\n")
-    .trim()
-    .slice(0, MAX_MESSAGE_CHARS)
-    // Convex cannot serialize a surrogate pair split by the UTF-16 limit.
-    .replace(/[\uD800-\uDBFF]$/, "");
 
 const getRunningResearchMember = async (
   ctx: ResearchCtx,
@@ -595,7 +574,7 @@ export const getMessageExcerpt = query({
         ) {
           return [];
         }
-        const text = extractText(message.parts);
+        const text = extractMessageText(message.parts, MAX_MESSAGE_CHARS);
         return text ? [{ role: message.role, text }] : [];
       });
 
