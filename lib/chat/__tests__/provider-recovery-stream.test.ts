@@ -33,6 +33,7 @@ import {
 import { getProviderToolCallDiagnostics } from "../provider-tool-call-batches";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 
 const descriptors = ["WritableStream", "structuredClone"].map(
   (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
@@ -359,6 +360,75 @@ it("continues on the fallback model when the provider refuses the next request a
     text: "Saved once.",
     state: "done",
   });
+  expect(execute).toHaveBeenCalledTimes(1);
+});
+
+it("continues a rate-limited Ergo step on Grok without repeating completed tools", async () => {
+  // Dec 2: Bedrock rate-limited Ergo after 15 completed steps. A 429 is no
+  // disconnect, so the Max run failed without trying its Grok fallback.
+  const execute = jest.fn(async () => ({ saved: true }));
+  const tools = { save: tool({ inputSchema: z.object({}), execute }) };
+  const rateLimit = new APICallError({
+    message:
+      "[Amazon Bedrock] amazon/ergo-1.0 is temporarily rate-limited upstream.",
+    url: "https://us.openrouter.ai/api/v1/chat/completions",
+    requestBodyValues: {},
+    statusCode: 429,
+    isRetryable: true,
+  });
+  let failure: unknown;
+  const primary = streamText({
+    model: model(
+      jest
+        .fn()
+        .mockResolvedValueOnce(
+          response([
+            {
+              type: "tool-call",
+              toolCallId: "saved-once",
+              toolName: "save",
+              input: "{}",
+            },
+            finish("tool-calls"),
+          ]),
+        )
+        .mockRejectedValueOnce(rateLimit),
+    ),
+    messages: [{ role: "user", content: "Save, then tell me what happened." }],
+    tools,
+    stopWhen: stepCountIs(3),
+    maxRetries: 0,
+    onError: ({ error }) => {
+      failure = error;
+    },
+  });
+  let limited: UIMessage | undefined;
+  for await (const message of readUIMessageStream({
+    stream: primary.toUIMessageStream(),
+    onError: () => {},
+  }))
+    limited = message;
+
+  expect(isRetriableProviderStreamDisconnectError(failure)).toBe(false);
+  const request = {
+    error: failure,
+    failedModel: MAX_ERGO_MODEL_KEY,
+    retryModel: GROK_4_6_BEDROCK_MODEL_KEY,
+    messages: [limited!],
+    cancelled: false,
+    alreadyRetried: false,
+    competingRecovery: false,
+  };
+  const continuation = prepareProviderRequestRejectionContinuation(request);
+  expect(continuation?.preservedCompletedToolCount).toBe(1);
+  // Grok keeps its existing handling: a rate limit there is not continued.
+  expect(
+    prepareProviderRequestRejectionContinuation({
+      ...request,
+      failedModel: GROK_4_6_BEDROCK_MODEL_KEY,
+      retryModel: DEEPSEEK_1017_MODEL_KEY,
+    }),
+  ).toBeUndefined();
   expect(execute).toHaveBeenCalledTimes(1);
 });
 
