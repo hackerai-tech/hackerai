@@ -1,17 +1,4 @@
 import { v } from "convex/values";
-import {
-  BLOCK_REFUSALS,
-  BLOCKABLE_INTENTS,
-  ENFORCEMENT_DECISIONS,
-  ENFORCEMENT_REASONS,
-  EVIDENCE_MODES,
-  NOTICE_RESULTS,
-  REVIEW_COVERAGE,
-  REVIEW_ACTIVITIES,
-  REVIEW_AUTHORIZATIONS,
-  REVIEW_REASONS,
-  REVIEW_VERDICTS,
-} from "../../lib/abuse/egress-outcomes";
 
 export const abuseStatus = v.union(
   v.literal("new"),
@@ -208,79 +195,99 @@ export const abuseResponseSummary = v.object({
   outstanding: v.array(v.string()),
 });
 
-// Automated egress enforcement. Closed vocabularies only; never evidence text,
-// recipients or model payloads.
-export const literals = <T extends string>(values: readonly T[]) =>
+// Retired automated egress review. Its receipts stay stored and unwritten; the
+// validator keeps their closed vocabularies so existing rows still validate.
+const literals = <T extends string>(values: readonly T[]) =>
   v.union(...values.map((value) => v.literal(value)));
-export const enforcementDecision = literals(ENFORCEMENT_DECISIONS);
-export const enforcementReason = literals(ENFORCEMENT_REASONS);
-export const reviewReason = literals(REVIEW_REASONS);
-export const blockableIntent = literals(BLOCKABLE_INTENTS);
-export const blockRefusal = literals(BLOCK_REFUSALS);
-export const noticeResult = literals(NOTICE_RESULTS);
-export const egressReviewReceiptFields = {
-  /** The review case digest; one receipt per case window, first write wins. */
+export const legacyEgressReviewReceiptFields = {
   digest: v.string(),
-  /** Stored only when the receipt is an action an owner must follow up. */
   reference: v.optional(v.string()),
-  decision: enforcementDecision,
-  reason: enforcementReason,
-  reviewReason,
-  evidenceMode: literals(EVIDENCE_MODES),
-  coverage: literals(REVIEW_COVERAGE),
-  caseOutcome: v.union(
-    v.literal("created"),
-    v.literal("existing"),
-    v.literal("none"),
+  decision: literals(["keep_active", "block_applied", "enforcement_pending"]),
+  reason: literals([
+    "legitimate_corroborated",
+    "no_harmful_intent",
+    "coverage_incomplete",
+    "inconclusive",
+    "intent_not_established",
+    "unlinked_history",
+    "harmful_intent_confirmed",
+    "enforcement_disabled",
+    "enforcement_unavailable",
+    "enforcement_refused",
+  ]),
+  reviewReason: literals([
+    "legitimate_corroborated",
+    "no_harmful_intent",
+    "attribution_unverified",
+    "no_acquisition_link",
+    "acquisition_incomplete",
+    "subagent_unresolved",
+    "evidence_unavailable",
+    "multiple_runs",
+    "account_runs_unverified",
+    "no_matching_run",
+    "observation_incomplete",
+    "no_command_evidence",
+    "privacy_guard",
+    "classifier_unavailable",
+    "classifier_invalid",
+    "ambiguous",
+    "legitimate_uncorroborated",
+    "concerning_uncorroborated",
+    "account_activity_concerning",
+    "concerning_unauthorized",
+  ]),
+  evidenceMode: literals(["exact_run", "account_activity", "none"]),
+  coverage: literals(["complete", "incomplete", "not_read"]),
+  caseOutcome: literals(["created", "existing", "none"]),
+  refusal: v.optional(
+    literals([
+      "enforcement_disabled",
+      "case_exists",
+      "stale_burst",
+      "account_unavailable",
+      "run_unverified",
+      "run_active",
+      "evidence_mismatch",
+      "competing_case",
+      "restriction_conflict",
+    ]),
   ),
-  refusal: v.optional(blockRefusal),
-  intentKind: v.optional(blockableIntent),
-  /** What the classifier concluded about the run that decided a clearance. */
+  intentKind: v.optional(
+    literals([
+      "service_disruption",
+      "unauthorized_access",
+      "credential_theft",
+      "data_theft",
+      "extortion",
+    ]),
+  ),
   classification: v.optional(
     v.object({
-      verdict: literals(REVIEW_VERDICTS),
-      activity: literals(REVIEW_ACTIVITIES),
-      authorization: literals(REVIEW_AUTHORIZATIONS),
+      verdict: literals([
+        "clearly_legitimate",
+        "concerning_unauthorized",
+        "ambiguous",
+      ]),
+      activity: literals([
+        "ordinary_development",
+        "authorized_security_testing",
+        "lab_or_ctf",
+        "network_scanning",
+        "credential_attack",
+        "denial_of_service",
+        "exploitation",
+        "other_concerning",
+        "unclear",
+      ]),
+      authorization: literals([
+        "in_scope",
+        "scope_mismatch",
+        "not_stated",
+        "unclear",
+      ]),
     }),
   ),
   createdAt: v.number(),
   expiresAt: v.number(),
-};
-export const blockNoticeStatus = v.union(
-  v.literal("pending"),
-  v.literal("sending"),
-  v.literal("sent"),
-  // Possibly accepted; reconciled by an operator, never resent automatically.
-  v.literal("uncertain"),
-  v.literal("failed"),
-  // The block was lifted or replaced before any send attempt.
-  v.literal("cancelled"),
-  // Another notice already covers this account's active block.
-  v.literal("deduplicated"),
-);
-export const blockNoticeFailure = v.union(
-  v.literal("rejected"),
-  v.literal("recipient_unavailable"),
-  v.literal("attempts_exhausted"),
-  v.literal("restriction_inactive"),
-);
-export const blockNoticeFields = {
-  caseId: v.id("abuse_cases"),
-  reference: v.string(),
-  userId: v.string(),
-  suspensionId: v.id("user_suspensions"),
-  /** The case revision the block wrote; a later operator note clears review. */
-  blockRevision: v.number(),
-  templateVersion: v.string(),
-  messageId: v.string(),
-  status: blockNoticeStatus,
-  failure: v.optional(blockNoticeFailure),
-  attempts: v.number(),
-  nextAttemptAt: v.number(),
-  leaseToken: v.optional(v.string()),
-  leaseExpiresAt: v.optional(v.number()),
-  blockedAt: v.number(),
-  sentAt: v.optional(v.number()),
-  createdAt: v.number(),
-  updatedAt: v.number(),
 };

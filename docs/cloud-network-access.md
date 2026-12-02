@@ -374,7 +374,6 @@ A run fails and reaches the environment's existing Trigger error alerts when:
 - telemetry or the registry cannot be read, or a warning cannot be written or
   recorded
 - more warnings reach their final scan than the run can log
-- an abuse review cannot be queued or dispatched, or expires before dispatch
 
 Warnings are deduplicated per region, minute and owner. Each run logs up to
 20 new warnings. It gives the oldest minute priority on its final scan, then
@@ -445,48 +444,6 @@ Counts are accepted authenticated SOCKS connections, not HTTP requests: one
 connection can carry many requests, and exact request counts are not
 available.
 
-With `E2B_EGRESS_ABUSE_REVIEW_ENABLED=true` in the web server, Agent worker
-and Convex, each burst from a complete minute is also handed to the read-only
-`egress-abuse-review` task, once per owner reference, region and 30-minute UTC
-window, after a short delay so the active run can persist its messages.
-Overflow and incomplete minutes are never reviewed. The payload carries only
-the region, owner reference and minute. Unset or `false` disables review. An
-invalid value warns and disables review while original alerts continue. See
-[Automated egress burst review](abuse-response.md#automated-egress-burst-review).
-
-The Redis queue keeps deferred reviews beyond the five-minute alert window.
-The worker replays retained telemetry up to 30 minutes old to recover failed
-queue writes. The queue holds up to 2,000 entries. Each run attempts up to
-10 dispatches, prioritizing untried entries within its batch. Retries use the
-same idempotency key. Entries over 30 minutes old are removed and reported as
-expired when no dispatch mark exists. Queue and dispatch failures surface as
-errors. Disabling review pauses the queue. Entries still eligible can resume
-when review is enabled again. An idle queue expires eight hours after its last
-addition. Before queuing a new case, the monitor skips a routine spike from an
-account under a review cooldown; see
-[Account cooldown](abuse-response.md#automated-egress-burst-review).
-
-While the toggle is on, every successful cloud acquisition with a server chat
-and Trigger run also records a short-lived link from the verified workspace to
-that chat, run and time, after ownership and network verification. The write is
-best effort and not awaited, so a store outage cannot delay or fail an
-acquisition. The review selects each run's latest acquisition before the
-burst ended and checks the run's persisted timing for overlap. It uses up to
-48 records per workspace from the six hours before the burst and up to 16
-distinct runs. Records evicted past that bound make any review whose window
-reaches them incomplete and route the case to manual review. A
-run's repeated reconnects are coalesced atomically without losing the record
-that places it before a burst; see
-[Acquisition links](abuse-response.md#automated-egress-burst-review). The
-older per-run format expires on its original six-hour schedule. These links
-are separate from attribution credentials.
-`E2B_EGRESS_RUN_TIMELINE_SHADOW_ENABLED=true` adds a diagnostic-only run
-timeline at the same boundary; see
-[Run timeline shadow](abuse-response.md#run-timeline-shadow).
-`E2B_EGRESS_TERMINAL_START_SHADOW_ENABLED=true` separately records verified
-foreground terminal starts on that client; see
-[Terminal start shadow](abuse-response.md#terminal-start-shadow).
-
 ### Coverage and delivery
 
 Counts are lower bounds and only cover attributed credentials:
@@ -536,8 +493,3 @@ it was given:
   deliberate, reviewed migration.
 - To stop alerts, set `E2B_EGRESS_BURST_ALERTS_ENABLED=false`. Stopping the
   collector does not affect traffic.
-- To stop burst reviews and acquisition links, set
-  `E2B_EGRESS_ABUSE_REVIEW_ENABLED=false` in the web server, Agent worker and
-  Convex. This is separate from alerts, which continue unchanged under their
-  own toggle. Existing links and queued reviews expire on their own, and
-  existing cases stay available to operators.

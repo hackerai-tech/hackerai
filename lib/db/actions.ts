@@ -35,7 +35,6 @@ import {
 } from "@/lib/token-utils";
 import { fixIncompleteMessageParts } from "@/lib/chat/chat-processor";
 import { compactMessageForStorage } from "@/lib/chat/compaction/prune-tool-outputs";
-import { terminalEvidenceAfterCompaction } from "@/lib/chat/compaction/terminal-start-receipt";
 import type {
   AgentToolApprovalPendingRequest,
   SubscriptionTier,
@@ -1176,7 +1175,6 @@ export async function saveMessage({
   triggerRunId,
   expectedActiveTriggerRunId,
   clientSnapshot,
-  attestTerminalEvidence,
   signal,
   usage,
   updateOnly,
@@ -1202,12 +1200,6 @@ export async function saveMessage({
   triggerRunId?: string;
   expectedActiveTriggerRunId?: string;
   clientSnapshot?: boolean;
-  /**
-   * Set only by the Agent worker for its own run's assistant messages, whose
-   * parts it produced: the save records whether storage compaction kept every
-   * terminal call the egress review reads (see terminal-start-receipt.ts).
-   */
-  attestTerminalEvidence?: boolean;
   signal?: AbortSignal;
   usage?: Record<string, unknown>;
   updateOnly?: boolean;
@@ -1270,10 +1262,6 @@ export async function saveMessage({
       any
     >[];
     persistenceDiagnostics = getMessagePersistenceDiagnostics(partsForSave);
-    const terminalEvidenceState =
-      attestTerminalEvidence && message.role === "assistant"
-        ? terminalEvidenceAfterCompaction(convexSafeParts, partsForSave)
-        : undefined;
     if (
       message.role === "assistant" &&
       persistenceDiagnostics.parts_size_bytes > LARGE_MESSAGE_SAVE_WARNING_BYTES
@@ -1337,15 +1325,12 @@ export async function saveMessage({
       signal || clientSnapshot
         ? createServiceConvexClient(getConvexUrl(), { signal })
         : getConvexClient();
-    let saveArgs = terminalEvidenceState
-      ? { ...mutationArgs, terminalEvidenceState }
-      : mutationArgs;
-    for (let attemptIndex = 0; ;) {
+    for (let attemptIndex = 0; ; attemptIndex++) {
       signal?.throwIfAborted();
       try {
         const result = await client.mutation(
           api.messages.saveMessage,
-          saveArgs,
+          mutationArgs,
         );
         if (attemptIndex > 0) {
           try {
@@ -1377,20 +1362,6 @@ export async function saveMessage({
         return result;
       } catch (error) {
         signal?.throwIfAborted();
-        // An older Convex validator rejects this field before writing. Try
-        // once without it; the save then carries no enforcement attestation.
-        if (
-          saveArgs !== mutationArgs &&
-          error instanceof Error &&
-          error.message
-            .split("\n\n", 1)[0]
-            ?.includes(
-              "ArgumentValidationError: Object contains extra field `terminalEvidenceState` that is not in the validator.",
-            )
-        ) {
-          saveArgs = mutationArgs;
-          continue;
-        }
         const retryReason = getRetryableSaveMessageErrorReason(error);
         const retryDelayMs = SAVE_MESSAGE_RETRY_DELAYS_MS[attemptIndex];
         if (!retryReason || retryDelayMs === undefined) {
@@ -1425,7 +1396,6 @@ export async function saveMessage({
         );
         if (signal) await abortableDelay(retryDelayMs, signal);
         else await waitForRetryDelay(retryDelayMs);
-        attemptIndex++;
       }
     }
   } catch (error) {
