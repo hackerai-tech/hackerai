@@ -8,6 +8,10 @@ import {
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
+import {
+  ERGO_1_SLUG,
+  MAX_ERGO_MODEL_KEY,
+} from "@/lib/experiments/max-ergo-keys";
 import { customProvider } from "ai";
 import { withOpenRouterStreamErrorContext } from "./openrouter-stream-error-context";
 import {
@@ -1507,7 +1511,11 @@ export const getOpenRouterProviderRoutingForModel = (
   | { sort: "latency"; data_collection: "deny" }
   | typeof AMAZON_BEDROCK_ONLY_ROUTING
   | undefined => {
-  if (modelName === GROK_4_6_BEDROCK_MODEL_KEY) {
+  // Max pins both Grok and the Ergo experiment arm to Amazon Bedrock.
+  if (
+    modelName === GROK_4_6_BEDROCK_MODEL_KEY ||
+    modelName === MAX_ERGO_MODEL_KEY
+  ) {
     return AMAZON_BEDROCK_ONLY_ROUTING;
   }
   if (modelSlug === GLM_5_3_FLASH_SLUG) {
@@ -1544,6 +1552,8 @@ const buildProviderMap = (
     "model-deepseek-v4-flash-vision": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
     "model-deepseek-v4-flash-vision-pro": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
     "model-kimi-k3": or(KIMI_K3_SLUG),
+    // Text-only Max experiment arm; Bedrock routing is keyed by this name.
+    [MAX_ERGO_MODEL_KEY]: or(ERGO_1_SLUG),
     "fallback-agent-model": or(GROK_4_6_SLUG),
     "fallback-ask-model": or(GROK_4_6_SLUG),
     // GLM supports the title schema and requires reasoning to stay enabled.
@@ -1605,6 +1615,7 @@ export const modelDisplayNames: Record<ModelName, string> &
   "model-deepseek-v4-flash-vision": "DeepSeek V4.1 Flash",
   "model-deepseek-v4-flash-vision-pro": "DeepSeek V4.1 Flash",
   [DEEPSEEK_1017_MODEL_KEY]: "DeepSeek V4.1 Flash 1017",
+  [MAX_ERGO_MODEL_KEY]: "Amazon Ergo",
   "model-kimi-k3": "Moonshot Kimi K3",
   "fallback-agent-model": "Auto, an intelligent model router built by HackerAI",
   "fallback-ask-model": "Auto, an intelligent model router built by HackerAI",

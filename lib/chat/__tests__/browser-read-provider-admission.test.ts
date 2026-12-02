@@ -1416,6 +1416,7 @@ describe("Agent final usage settlement with an active goal", () => {
       agentPermissionMode: undefined,
       analyticsRequestContext: undefined,
       routingExperimentContext: undefined,
+      maxModelTelemetry: undefined,
     }) as () => Promise<void>;
     return {
       run,

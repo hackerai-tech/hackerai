@@ -11,6 +11,7 @@ import {
 } from "@/lib/chat/summarization/compaction-policy";
 import { isInferenceCyberModel } from "@/lib/ai/inference";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 
 import {
   UIMessage,
@@ -711,7 +712,9 @@ const generateSummaryTextWithRetry = async ({
             );
             if (
               !abortSignal?.aborted &&
-              nextStepModelName === GROK_4_6_BEDROCK_MODEL_KEY &&
+              // Both Max experiment arms keep the same compaction recovery.
+              (nextStepModelName === GROK_4_6_BEDROCK_MODEL_KEY ||
+                nextStepModelName === MAX_ERGO_MODEL_KEY) &&
               index === models.length - 1 &&
               modelName === COMPACTION_FALLBACK_MODEL &&
               isCompactionTimeout(error)
