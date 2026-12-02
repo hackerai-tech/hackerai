@@ -173,6 +173,13 @@ jest.mock("@/lib/suspensions", () => ({
   hasActiveSuspensionForUser: mockHasActiveSuspensionForUser,
 }));
 
+const mockNewPayerRiskScoringEnabled = jest.fn(() => false);
+const mockQueueNewPayerRiskScore = jest.fn(() => Promise.resolve("queued"));
+jest.mock("@/lib/billing/new-payer-risk-intake", () => ({
+  newPayerRiskScoringEnabled: mockNewPayerRiskScoringEnabled,
+  queueNewPayerRiskScore: mockQueueNewPayerRiskScore,
+}));
+
 /** Build the request-body and header boundary used by isolated webhook tests. */
 function makeWebhookRequest({
   body = "{}",
@@ -2262,10 +2269,18 @@ describe("POST /api/subscription/webhook", () => {
       product: "prod_pro",
     } as never);
 
+    mockNewPayerRiskScoringEnabled.mockReturnValueOnce(true);
+
     const { POST } = await import("../route");
     const response = await POST(makeWebhookRequest());
 
     expect(response.status).toBe(200);
+    // A single-user paid start is queued for its shadow risk score.
+    expect(mockQueueNewPayerRiskScore).toHaveBeenCalledWith({
+      invoiceId: "in_historical_price",
+      customerId: "cus_historical_price",
+      userId: "user_historical_price",
+    });
     expect(mockRetrievePrice).toHaveBeenCalledWith("price_pro_29");
     expect(mockConvexMutation).toHaveBeenCalledWith(
       "unitEconomics.recordRevenueEvent",

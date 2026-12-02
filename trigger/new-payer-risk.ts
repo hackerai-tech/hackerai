@@ -1,0 +1,81 @@
+import { logger, schemaTask } from "@trigger.dev/sdk";
+import { z } from "zod";
+import { api } from "@/convex/_generated/api";
+import { getConvexClient, setConvexUrl } from "@/lib/db/convex-client";
+import { phLogger } from "@/lib/posthog/server";
+import {
+  NEW_PAYER_RISK_VERSION,
+  NEW_PAYER_REVIEW_THRESHOLD,
+  scoreNewPayer,
+} from "@/lib/abuse/new-payer-risk";
+
+export const newPayerRiskPayloadSchema = z.object({
+  convexUrl: z.string().min(1),
+  userId: z.string().min(1),
+  stripeCustomerId: z.string().min(1),
+  stripeInvoiceId: z.string().min(1),
+  payment: z.object({
+    paidAt: z.number().int().positive(),
+    amountCents: z.number().int().nonnegative(),
+    riskLevel: z.string().nullable(),
+    wallet: z.string().nullable(),
+    declinedCardsBefore: z.number().int().nonnegative(),
+    signedUpAt: z.number().int().positive().nullable(),
+  }),
+});
+
+export type NewPayerRiskPayload = z.infer<typeof newPayerRiskPayloadSchema>;
+
+/**
+ * Shadow risk score for a new paying account, run 24 hours after its first
+ * payment. It records points to PostHog for comparison with later Stripe
+ * outcomes and takes no action on the account.
+ */
+export const newPayerRiskScoreTask = schemaTask({
+  id: "new-payer-risk-score",
+  schema: newPayerRiskPayloadSchema,
+  maxDuration: 60,
+  retry: { maxAttempts: 3 },
+  run: async (payload) => {
+    const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
+    if (!serviceKey) throw new Error("CONVEX_SERVICE_ROLE_KEY is not set");
+    setConvexUrl(payload.convexUrl);
+
+    const usage = await getConvexClient().query(api.newPayerRisk.usageSummary, {
+      serviceKey,
+      userId: payload.userId,
+      paidAt: payload.payment.paidAt,
+    });
+    const score = scoreNewPayer(payload.payment, usage);
+
+    phLogger.event("new_payer_risk_scored", {
+      userId: payload.userId,
+      // One score per paid start, even if a retry captures again.
+      $insert_id: `new_payer_risk:${payload.stripeInvoiceId}:${NEW_PAYER_RISK_VERSION}`,
+      risk_version: NEW_PAYER_RISK_VERSION,
+      risk_points: score.points,
+      risk_signals: score.signals,
+      would_review: score.wouldReview,
+      review_threshold: NEW_PAYER_REVIEW_THRESHOLD,
+      stripe_customer_id: payload.stripeCustomerId,
+      stripe_invoice_id: payload.stripeInvoiceId,
+      first_payment_cents: payload.payment.amountCents,
+      stripe_risk_level: payload.payment.riskLevel,
+      wallet: payload.payment.wallet,
+      declined_cards_before: payload.payment.declinedCardsBefore,
+      signed_up_known: payload.payment.signedUpAt !== null,
+      used_before_paying: usage.usedBeforePaying,
+      first_day_cost_dollars: usage.firstDayCostDollars,
+      first_day_chats: usage.firstDayChats,
+      usage_truncated: usage.truncated,
+    });
+    await phLogger.flush();
+
+    logger.info("New payer risk scored", {
+      points: score.points,
+      signals: score.signals,
+      wouldReview: score.wouldReview,
+    });
+    return { version: NEW_PAYER_RISK_VERSION, ...score };
+  },
+});

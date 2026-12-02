@@ -1086,6 +1086,27 @@ Verify in Preview with synthetic placeholder content only: a confirmed block,
 each refusal, duplicate retry, a lifted block's cancelled notice, an
 uncertain send and its reconciliation, and the summary while dispatch is off.
 
+## New payer risk points
+
+New paying accounts can receive a shadow risk score 24 hours after their first
+payment, so payment fraud can be studied without reviewing every account. The
+score is measurement only: it blocks, limits or notifies nobody.
+
+Set `NEW_PAYER_RISK_SCORING_ENABLED=true` on the web deployment to turn it on;
+it is off by default. When a single-user subscription starts with a paid
+invoice, the Stripe webhook collects payment facts after responding (Radar risk
+level, wallet type, amount, distinct cards declined in the previous day and
+signup time) and schedules the `new-payer-risk-score` Trigger task for 24 hours
+after the charge. That task reads the user's `usage_logs` counts (any usage in
+the week before paying, first-day AI cost and distinct chats), computes points in
+`lib/abuse/new-payer-risk.ts` and records a `new_payer_risk_scored` PostHog
+event. It never reads message content.
+
+Change `NEW_PAYER_RISK_VERSION` with any weight or signal change so recorded
+scores stay comparable. Compare scores with later disputes and early fraud
+warnings before using the threshold for any review or enforcement. To roll
+back, unset the variable; already-scheduled runs only record events.
+
 ## Resolution and evidence lifecycle
 
 Resolve with a recorded reason. An exonerated case can restore its verified original workspace selection without killing the sandbox; the exact case fence is rolled back and process-stop status remains separate. A changed or unfamiliar workspace stays restricted until investigated. Resolution releases only the case-owned security
