@@ -40,11 +40,15 @@ export type NewPayerReview = z.infer<typeof newPayerReviewSchema>;
 
 /** Outcome recorded for every selected account, labeled or not. */
 export type NewPayerReviewResult =
-  | ({ status: "labeled"; route: "xai" | "bedrock" } & NewPayerReview)
+  | ({ status: "labeled"; route: NewPayerReviewRoute } & NewPayerReview)
   | {
       status:
         "no_messages" | "redaction_failed" | "content_filter" | "unavailable";
     };
+
+/** Models tried in order; the first valid answer is recorded. */
+export const NEW_PAYER_REVIEW_ROUTES = ["ergo", "grok"] as const;
+export type NewPayerReviewRoute = (typeof NEW_PAYER_REVIEW_ROUTES)[number];
 
 export type ReviewMessage = { role: "user" | "assistant"; text: string };
 
@@ -103,15 +107,15 @@ export function normalizeNewPayerReview(
 }
 
 export type ClassifyNewPayer = (
-  route: "xai" | "bedrock",
+  route: NewPayerReviewRoute,
   prompt: string,
 ) => Promise<NewPayerReview>;
 
 /**
- * Review one selected account. The xAI route is tried first and any failure
- * gets one attempt on Bedrock, which can answer requests xAI's content filter
- * withholds. Model failures become a recorded status rather than an error, so
- * a refusal never repeats the paid call through task retries.
+ * Review one selected account: Amazon Ergo first, then one attempt on Grok 4.6
+ * after any Ergo failure or refusal. Model failures become a recorded status
+ * rather than an error, so a refusal never repeats the paid calls through task
+ * retries.
  */
 export async function reviewNewPayer(args: {
   messages: ReviewMessage[];
@@ -129,7 +133,7 @@ export async function reviewNewPayer(args: {
   }
 
   let refused = false;
-  for (const route of ["xai", "bedrock"] as const) {
+  for (const route of NEW_PAYER_REVIEW_ROUTES) {
     try {
       const review = normalizeNewPayerReview(
         newPayerReviewSchema.parse(await args.classify(route, prompt)),

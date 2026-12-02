@@ -5,11 +5,8 @@ import { z } from "zod";
 import { api } from "@/convex/_generated/api";
 import { getConvexClient, setConvexUrl } from "@/lib/db/convex-client";
 import { phLogger } from "@/lib/posthog/server";
-import { myProvider } from "@/lib/ai/providers";
-import {
-  AMAZON_BEDROCK_ONLY_ROUTING,
-  GROK_4_6_BEDROCK_MODEL_KEY,
-} from "@/lib/ai/grok-bedrock";
+import { ABUSE_REVIEW_MODEL_KEY, myProvider } from "@/lib/ai/providers";
+import { AMAZON_BEDROCK_ONLY_ROUTING } from "@/lib/ai/grok-bedrock";
 import {
   USER_RESEARCH_MODEL_KEY,
   USER_RESEARCH_PROVIDER_OPTIONS,
@@ -48,14 +45,11 @@ export const newPayerRiskPayloadSchema = z.object({
 
 export type NewPayerRiskPayload = z.infer<typeof newPayerRiskPayloadSchema>;
 
-// Zero data retention on both routes, as for user research.
+// Zero data retention on both routes. Ergo is pinned to Amazon Bedrock, its
+// full-precision first-party host, which does not accept temperature.
 const REVIEW_ROUTES = {
-  xai: {
-    modelKey: USER_RESEARCH_MODEL_KEY,
-    providerOptions: USER_RESEARCH_PROVIDER_OPTIONS,
-  },
-  bedrock: {
-    modelKey: GROK_4_6_BEDROCK_MODEL_KEY,
+  ergo: {
+    modelKey: ABUSE_REVIEW_MODEL_KEY,
     providerOptions: {
       openrouter: {
         ...USER_RESEARCH_PROVIDER_OPTIONS.openrouter,
@@ -65,17 +59,23 @@ const REVIEW_ROUTES = {
         },
       },
     },
+    temperature: undefined,
+  },
+  grok: {
+    modelKey: USER_RESEARCH_MODEL_KEY,
+    providerOptions: USER_RESEARCH_PROVIDER_OPTIONS,
+    temperature: 0,
   },
 } as const;
 
 const classifyNewPayer: ClassifyNewPayer = async (route, prompt) => {
-  const { modelKey, providerOptions } = REVIEW_ROUTES[route];
+  const { modelKey, providerOptions, temperature } = REVIEW_ROUTES[route];
   const result = await generateText({
     model: myProvider.languageModel(modelKey),
     output: Output.object({ schema: newPayerReviewSchema }),
     providerOptions,
     experimental_telemetry: { isEnabled: false },
-    temperature: 0,
+    temperature,
     // Reasoning tokens count toward this limit.
     maxOutputTokens: 4_000,
     maxRetries: 1,

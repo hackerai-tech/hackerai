@@ -50,9 +50,9 @@ describe("reviewNewPayer", () => {
     confidence: "high",
   };
 
-  it("retries a refused review on Bedrock and records its labels", async () => {
+  it("falls back to Grok after an Ergo refusal and records its labels", async () => {
     const classify = jest.fn<ClassifyNewPayer>(async (route) => {
-      if (route === "xai") throw refusal;
+      if (route === "ergo") throw refusal;
       return labeled;
     });
     await expect(
@@ -60,7 +60,7 @@ describe("reviewNewPayer", () => {
     ).resolves.toEqual({
       result: {
         status: "labeled",
-        route: "bedrock",
+        route: "grok",
         verdict: "abuse",
         categories: ["phishing"],
         confidence: "high",

@@ -1113,8 +1113,9 @@ Accounts at or above `NEW_PAYER_REVIEW_THRESHOLD` also get the review in
 messages from the week before paying through the day after, leaving out hidden
 messages, tool output and chats being deleted. The text is redacted with the
 user research rules (identifiers, code and command arguments removed) and sent
-to Grok 4.6 with zero data retention, retrying on Amazon Bedrock if xAI
-refuses. The model may only pick a verdict, abuse categories and a confidence.
+with zero data retention to Amazon Ergo 1.0 on Amazon Bedrock, falling back to
+Grok 4.6 if Ergo fails or refuses. The model may only pick a verdict, abuse
+categories and a confidence.
 The `new_payer_ai_reviewed` PostHog event stores those labels, the review status
 and message counts; message text and model prose are never stored.
 
