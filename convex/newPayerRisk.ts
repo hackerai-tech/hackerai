@@ -81,6 +81,11 @@ const MAX_REVIEW_MESSAGE_CHARS = 4_000;
  * carry large tool output, so the budget counts whole stored documents.
  */
 const REVIEW_READ_BYTES = 6 * 1024 * 1024;
+/**
+ * Distinct chats checked for deletion. Each check is one index read, so this
+ * keeps the query far below Convex's per-query index range limit.
+ */
+const MAX_REVIEW_CHAT_LOOKUPS = 500;
 
 /**
  * Visible text of a new payer's messages from the week before their first
@@ -136,6 +141,10 @@ export const reviewMessages = query({
       }
       let deleting = chatDeleting.get(message.chat_id);
       if (deleting === undefined) {
+        if (chatDeleting.size >= MAX_REVIEW_CHAT_LOOKUPS) {
+          truncated = true;
+          break;
+        }
         const chat = await ctx.db
           .query("chats")
           .withIndex("by_chat_id", (q) => q.eq("id", message.chat_id))

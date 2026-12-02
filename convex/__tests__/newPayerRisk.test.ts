@@ -141,6 +141,21 @@ describe("reviewMessages", () => {
     expect(result.messages).toHaveLength(120);
     expect(result.truncated).toBe(true);
   });
+  it("stops checking chats at the lookup cap instead of exceeding Convex read limits", async () => {
+    const deletedChats = Array.from({ length: 501 }, (_, index) =>
+      chat(`deleted_${index}`, { deletion_started_at: 1 }),
+    );
+    const result = await reviewMessages({
+      chats: [...deletedChats, chat("chat_1")],
+      messages: [
+        ...deletedChats.map((row, index) =>
+          message(`gone_${index}`, PAID_AT + index, { chat_id: row.id }),
+        ),
+        message("after_cap", PAID_AT + 1_000),
+      ],
+    });
+    expect(result).toEqual({ messages: [], truncated: true });
+  });
 });
 
 describe("usageSummary", () => {
