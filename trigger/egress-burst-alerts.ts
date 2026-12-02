@@ -1,32 +1,20 @@
-import { idempotencyKeys, logger, schedules, tasks } from "@trigger.dev/sdk";
+import { logger, schedules } from "@trigger.dev/sdk";
 import type { E2BCluster } from "@/lib/ai/tools/utils/e2b-cluster";
-import { egressAbuseReviewGate } from "@/lib/abuse/egress-review-context";
-import {
-  REVIEW_WINDOW_MINUTES,
-  reviewCaseKey,
-  reviewWindowStart,
-} from "@/lib/abuse/egress-review";
-import {
-  ATTRIBUTION_REF,
-  resolveAttribution,
-} from "@/lib/cloud-network/egress-attribution";
+import { resolveAttribution } from "@/lib/cloud-network/egress-attribution";
 import {
   egressBurstThreshold,
   readTelemetryMinutes,
-  TELEMETRY_REGIONS,
-  TELEMETRY_RETENTION_S,
   type TelemetryMinute,
 } from "@/lib/cloud-network/egress-telemetry";
 import { proxiedEgressClusters } from "@/lib/cloud-network/managed-egress";
 import { createRedisClient } from "@/lib/rate-limit/redis";
-import type { egressAbuseReviewTask } from "./egress-abuse-review";
 
 // Operator monitor only: per-owner volumes of accepted attributed SOCKS
 // connections, aggregated across that owner's workspaces in one region and
 // minute. It never blocks, suspends or rate-limits anyone.
 //
 // High volume is logged as a warning in Trigger and the run succeeds. Failures
-// in configuration, telemetry, warning state or review dispatch fail the run.
+// in configuration, telemetry or warning state fail the run.
 
 /** Collectors seal a minute after it ends; evaluate settled minutes only. */
 const SETTLE_MINUTES = 2;
@@ -36,23 +24,6 @@ const WARNING_TTL_S = 60 * 60;
 /** New warnings per run; later runs handle any still within the window. */
 const MAX_WARNINGS = 20;
 const WARNING_TITLE = "High connection volume";
-/** New abuse reviews per run; the rest are dispatched by the next runs. */
-const MAX_REVIEWS = 10;
-const REVIEW_MARK_TTL_S = 2 * 60 * 60;
-/** Lets most active runs persist their messages before review. */
-const MIN_REVIEW_DELAY_MINUTES = 10;
-/** Reviews not yet dispatched, one per case, scored by burst minute. */
-const REVIEW_QUEUE_KEY = "egress-abuse-review:v1:dispatch-queue";
-/** Oldest entries read per run; at most MAX_REVIEWS of them are dispatched. */
-const REVIEW_QUEUE_READ = 250;
-const REVIEW_QUEUE_CAPACITY = 2_000;
-/**
- * The review rereads its minute's telemetry, kept for TELEMETRY_RETENTION_S
- * (eight hours, so a review that waits for a running run can still verify
- * it). Dispatch stays prompt: an older queued minute is reported and removed
- * rather than dispatched late.
- */
-const REVIEW_QUEUE_RETENTION_MINUTES = 30;
 
 type Failure =
   | { kind: "configuration" }
@@ -60,15 +31,12 @@ type Failure =
   | { kind: "heartbeat"; region: E2BCluster }
   | { kind: "missing_minute"; region: E2BCluster }
   | { kind: "loss"; region: E2BCluster }
-  | { kind: "warning_capacity" }
-  | { kind: "review" };
+  | { kind: "warning_capacity" };
 
 function describe(failure: Failure) {
   switch (failure.kind) {
     case "configuration":
       return "alert configuration is missing or invalid";
-    case "review":
-      return "abuse review could not be dispatched";
     case "state":
       return failure.region
         ? `${failure.region} telemetry could not be read`
@@ -98,7 +66,6 @@ function resolveConfig() {
   const enabled = process.env.E2B_EGRESS_BURST_ALERTS_ENABLED;
   if (!enabled || enabled === "false") return null;
   const threshold = egressBurstThreshold();
-  const review = egressAbuseReviewGate();
   const redis = createRedisClient();
   let regions;
   try {
@@ -108,9 +75,7 @@ function resolveConfig() {
   }
   if (enabled !== "true" || threshold === null || !redis || !regions)
     throw new EgressBurstAlertError([{ kind: "configuration" }]);
-  if (review === "invalid")
-    logger.warn("Invalid egress abuse review configuration");
-  return { threshold, redis, review: review === "on", regions };
+  return { threshold, redis, regions };
 }
 
 type Candidate = {
@@ -120,8 +85,6 @@ type Candidate = {
   owner: string;
   connections: number;
   workspaces: string[];
-  /** The minute reported no loss, so its counts are verified complete. */
-  complete: boolean;
 };
 
 function ownerBursts(
@@ -129,7 +92,6 @@ function ownerBursts(
   minute: number,
   record: TelemetryMinute,
   threshold: number,
-  complete: boolean,
 ) {
   const owners = new Map<string, Candidate>();
   for (const [owner, workspace, connections] of record.counts) {
@@ -139,7 +101,6 @@ function ownerBursts(
       owner,
       connections: 0,
       workspaces: [],
-      complete,
     };
     entry.connections += connections;
     entry.workspaces.push(workspace);
@@ -158,7 +119,7 @@ export async function runEgressBurstAlerts(
 ): Promise<EgressBurstAlertResult> {
   const config = resolveConfig();
   if (!config) return { status: "disabled" };
-  const { threshold, redis, review, regions } = config;
+  const { threshold, redis, regions } = config;
   const latest =
     Math.floor(new Date(scheduledAt).getTime() / 60_000) - SETTLE_MINUTES;
   if (!Number.isSafeInteger(latest))
@@ -235,52 +196,13 @@ export async function runEgressBurstAlerts(
           owner: "overflow",
           connections: record.overflowConnections,
           workspaces: [],
-          complete,
         });
-      candidates.push(
-        ...ownerBursts(region, minute, record, threshold, complete),
-      );
+      candidates.push(...ownerBursts(region, minute, record, threshold));
     });
   }
 
   candidates.sort((a, b) => b.connections - a.connections);
   await warnForNewCandidates(redis, candidates, threshold, oldest, failures);
-  if (review) {
-    // Retained telemetry recovers work that could not be written to the queue.
-    const replayMinutes = Array.from(
-      { length: REVIEW_QUEUE_RETENTION_MINUTES - EVALUATED_MINUTES + 1 },
-      (_, index) => latest - EVALUATED_MINUTES - index,
-    );
-    const reviews = [...candidates];
-    for (const region of regions) {
-      try {
-        const records = await readTelemetryMinutes(
-          redis,
-          region,
-          replayMinutes,
-        );
-        records.forEach((record, index) => {
-          if (
-            record?.complete &&
-            !record.droppedEvents &&
-            !record.droppedBatches
-          )
-            reviews.push(
-              ...ownerBursts(
-                region,
-                replayMinutes[index],
-                record,
-                threshold,
-                true,
-              ),
-            );
-        });
-      } catch {
-        failures.push({ kind: "review" });
-      }
-    }
-    await dispatchReviews(redis, reviews, failures, latest);
-  }
 
   if (failures.length) throw new EgressBurstAlertError(failures);
   return { status: "ok" };
@@ -361,229 +283,6 @@ async function warnForNewCandidates(
     logger.warn(`${WARNING_TITLE} warnings deferred to the next run`, {
       pending: pending.length - expired,
       warned: MAX_WARNINGS,
-    });
-}
-
-const reviewMarkKey = (caseKey: string) => `${caseKey}:dispatched`;
-const reviewRetryKey = (caseKey: string) => `${caseKey}:retry-after`;
-
-type QueuedReview = {
-  key: string;
-  region: E2BCluster;
-  owner: string;
-  minute: number;
-};
-
-/** The member is the case key, which is also the review's idempotency key. */
-function decodeQueuedReview(
-  member: unknown,
-  score: unknown,
-): QueuedReview | null {
-  if (typeof member !== "string") return null;
-  const minute = Number(score);
-  const [, , region, owner] = member.split(":");
-  if (
-    !Number.isSafeInteger(minute) ||
-    !TELEMETRY_REGIONS.includes(region as E2BCluster) ||
-    !ATTRIBUTION_REF.test(owner ?? "") ||
-    member !==
-      reviewCaseKey(region as E2BCluster, owner, reviewWindowStart(minute))
-  )
-    return null;
-  return { key: member, region: region as E2BCluster, owner, minute };
-}
-
-/**
- * Hands verified, complete owner bursts to the read-only abuse review, one per
- * owner, region and 30-minute UTC window. The payload carries opaque
- * references only.
- *
- * Each candidate not yet dispatched is first added to a Redis queue, scored
- * by its minute, so a review deferred by the per-run cap or a failed dispatch
- * survives its minute leaving the evaluation window. Every run then drains
- * the oldest entries, with or without new candidates. A global idempotency
- * key per case dedupes overlapping runs, sustained bursts and a dispatch
- * whose outcome was uncertain; the Redis mark only avoids asking Trigger
- * again. An entry leaves the queue after its dispatch is marked. Any store or
- * dispatch failure fails the run, and an entry too old for the review to
- * recheck its telemetry is removed only as a reported failure.
- *
- * The monitor applies no review cooldown: it sees only threshold-crossing
- * minutes, while the review rereads the whole window before deciding.
- */
-async function dispatchReviews(
-  redis: NonNullable<ReturnType<typeof createRedisClient>>,
-  candidates: Candidate[],
-  failures: Failure[],
-  latest: number,
-) {
-  const oldest = latest - REVIEW_QUEUE_RETENTION_MINUTES;
-  try {
-    const outdated = await redis.zrange<string[]>(
-      REVIEW_QUEUE_KEY,
-      "-inf",
-      oldest - 1,
-      {
-        byScore: true,
-        offset: 0,
-        count: REVIEW_QUEUE_READ,
-      },
-    );
-    if (outdated.length) {
-      const marks = await redis.mget<unknown[]>(...outdated.map(reviewMarkKey));
-      await redis.zrem(REVIEW_QUEUE_KEY, ...outdated);
-      const expired = marks.filter((mark) => mark === null).length;
-      if (expired > 0) {
-        failures.push({ kind: "review" });
-        logger.warn("Egress abuse reviews expired before dispatch", {
-          expired,
-        });
-      }
-    }
-  } catch {
-    failures.push({ kind: "review" });
-    return;
-  }
-  const byCase = new Map<string, Candidate>();
-  for (const candidate of candidates) {
-    if (candidate.owner === "overflow" || !candidate.complete) continue;
-    const key = reviewCaseKey(
-      candidate.region,
-      candidate.owner,
-      reviewWindowStart(candidate.minute),
-    );
-    // Review the strongest verified spike, including a replayed minute.
-    const earlier = byCase.get(key);
-    if (!earlier || candidate.connections > earlier.connections)
-      byCase.set(key, candidate);
-  }
-  if (byCase.size) {
-    try {
-      const keys = [...byCase.keys()];
-      const marks = await redis.mget<unknown[]>(...keys.map(reviewMarkKey));
-      const fresh = keys.filter((_, index) => marks[index] === null);
-      if (fresh.length) {
-        const [existing, count] = await Promise.all([
-          redis.zmscore(REVIEW_QUEUE_KEY, fresh),
-          redis.zcard(REVIEW_QUEUE_KEY),
-        ]);
-        if (existing?.length !== fresh.length)
-          throw new Error("Incomplete queue lookup");
-        const missing = fresh.filter((_, index) => existing[index] === null);
-        const remaining = Math.max(0, REVIEW_QUEUE_CAPACITY - count);
-        if (missing.length > remaining) failures.push({ kind: "review" });
-        const [first, ...rest] = missing.slice(0, remaining).map((key) => ({
-          score: byCase.get(key)!.minute,
-          member: key,
-        }));
-        if (first) {
-          // NX keeps the minute an entry was first queued with.
-          await redis.zadd(REVIEW_QUEUE_KEY, { nx: true }, first, ...rest);
-          await redis.expire(REVIEW_QUEUE_KEY, TELEMETRY_RETENTION_S);
-        }
-      }
-    } catch {
-      // The candidates stay in the evaluation window for the next run.
-      failures.push({ kind: "review" });
-    }
-  }
-
-  let raw: unknown[];
-  try {
-    raw = await redis.zrange<unknown[]>(REVIEW_QUEUE_KEY, oldest, latest, {
-      byScore: true,
-      offset: 0,
-      count: REVIEW_QUEUE_READ,
-      withScores: true,
-    });
-  } catch {
-    failures.push({ kind: "review" });
-    return;
-  }
-  const due: QueuedReview[] = [];
-  const invalid: string[] = [];
-  if (raw.length % 2 !== 0) failures.push({ kind: "review" });
-  for (let index = 0; index + 1 < raw.length; index += 2) {
-    const entry = decodeQueuedReview(raw[index], raw[index + 1]);
-    if (entry && entry.minute >= oldest) due.push(entry);
-    else {
-      failures.push({ kind: "review" });
-      const member = raw[index];
-      if (typeof member === "string") invalid.push(member);
-    }
-  }
-  if (invalid.length) {
-    try {
-      await redis.zrem(REVIEW_QUEUE_KEY, ...invalid);
-    } catch {
-      // Already reported; the next run removes them.
-    }
-  }
-  if (!due.length) return;
-
-  let marks: unknown[];
-  let retries: (number | null)[];
-  try {
-    [marks, retries] = await Promise.all([
-      redis.mget<unknown[]>(...due.map(({ key }) => reviewMarkKey(key))),
-      redis.mget<(number | null)[]>(
-        ...due.map(({ key }) => reviewRetryKey(key)),
-      ),
-    ]);
-  } catch {
-    failures.push({ kind: "review" });
-    return;
-  }
-  const done = due.filter((_, index) => marks[index] !== null);
-  // Preserve chronological order within each group and give untried work priority.
-  const pending = due
-    .map((entry, index) => ({
-      entry,
-      mark: marks[index],
-      retry: retries[index],
-    }))
-    .filter(({ mark, retry }) => mark === null && (retry ?? 0) <= latest)
-    .sort((a, b) => Number(a.retry !== null) - Number(b.retry !== null))
-    .map(({ entry }) => entry);
-  for (const { key, region, owner, minute } of pending.slice(0, MAX_REVIEWS)) {
-    try {
-      const last = reviewWindowStart(minute) + REVIEW_WINDOW_MINUTES - 1;
-      const delay = Math.max(MIN_REVIEW_DELAY_MINUTES, last - latest);
-      await tasks.trigger<typeof egressAbuseReviewTask>(
-        "egress-abuse-review",
-        { region, owner, minute },
-        {
-          idempotencyKey: await idempotencyKeys.create(key, {
-            scope: "global",
-          }),
-          idempotencyKeyTTL: "1d",
-          delay: `${delay}m`,
-        },
-      );
-      await redis.set(reviewMarkKey(key), "1", { ex: REVIEW_MARK_TTL_S });
-      done.push({ key, region, owner, minute });
-    } catch {
-      failures.push({ kind: "review" });
-      try {
-        await redis.set(reviewRetryKey(key), latest + 1, {
-          ex: REVIEW_QUEUE_RETENTION_MINUTES * 60,
-        });
-      } catch {
-        // The failure is already surfaced. Keep the entry for the next pass.
-      }
-    }
-  }
-  if (done.length)
-    try {
-      await redis.zrem(REVIEW_QUEUE_KEY, ...done.map(({ key }) => key));
-    } catch {
-      // Marked entries are removed by the next run.
-      failures.push({ kind: "review" });
-    }
-  if (pending.length > MAX_REVIEWS || raw.length / 2 >= REVIEW_QUEUE_READ)
-    logger.warn("Egress abuse reviews deferred to the next run", {
-      pending: pending.length,
-      dispatched: Math.min(pending.length, MAX_REVIEWS),
     });
 }
 

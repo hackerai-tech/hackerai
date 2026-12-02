@@ -20,7 +20,7 @@ export const MAX_TELEMETRY_BODY_BYTES = 128 * 1024;
 export const MAX_BATCH_IDENTITIES = 1000;
 export const TELEMETRY_FRESHNESS_S = 300;
 /** Accepted batches are kept long enough for late evaluation, not history. */
-export const TELEMETRY_RETENTION_S = 8 * 60 * 60;
+export const TELEMETRY_RETENTION_S = 2 * 60 * 60;
 export function egressBurstThreshold(env: NodeJS.ProcessEnv = process.env) {
   const value = env.E2B_EGRESS_BURST_THRESHOLD ?? "";
   return /^[1-9]\d{0,8}$/.test(value) ? Number(value) : null;

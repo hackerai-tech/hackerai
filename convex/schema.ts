@@ -32,8 +32,7 @@ import {
   abuseCaseFields,
   abuseEventFields,
   abuseResponseFields,
-  blockNoticeFields,
-  egressReviewReceiptFields,
+  legacyEgressReviewReceiptFields,
 } from "./lib/abuseValidators";
 import { taskOutcomeFields } from "./taskOutcomeValidators";
 import { retainedTailValidator } from "./lib/retainedTail";
@@ -268,15 +267,9 @@ export default defineSchema({
   abuse_responses: defineTable(abuseResponseFields).index("by_caseId", [
     "caseId",
   ]),
-  // One fixed account notice per automated block; never a recipient address.
-  abuse_block_notices: defineTable(blockNoticeFields)
-    .index("by_caseId", ["caseId"])
-    .index("by_status_and_nextAttemptAt", ["status", "nextAttemptAt"])
-    .index("by_userId_and_status", ["userId", "status"])
-    .index("by_status_and_updatedAt", ["status", "updatedAt"])
-    .index("by_createdAt", ["createdAt"]),
-  // Sanitized enums per automated egress review, for owner summaries.
-  egress_review_receipts: defineTable(egressReviewReceiptFields)
+  // Sanitized enums from the retired automated egress review. Read-only:
+  // nothing writes or purges these rows.
+  egress_review_receipts: defineTable(legacyEgressReviewReceiptFields)
     .index("by_digest", ["digest"])
     .index("by_createdAt", ["createdAt"])
     .index("by_decision_and_createdAt", ["decision", "createdAt"])
@@ -587,11 +580,7 @@ export default defineSchema({
     generation_time_ms: v.optional(v.number()),
     finish_reason: v.optional(v.string()),
     trigger_run_id: v.optional(v.string()),
-    // Private provenance of an assistant row's current parts for the egress
-    // review: the Agent worker attested them (`complete`, or `incomplete`
-    // when storage compaction lost terminal evidence), or a browser snapshot
-    // or crash recovery wrote them (`unverified`). Absent on older rows and
-    // other writers; never copied to another chat.
+    // Legacy provenance from the retired egress review; no longer written.
     terminal_evidence_state: v.optional(
       v.union(
         v.literal("complete"),
