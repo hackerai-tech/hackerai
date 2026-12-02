@@ -895,9 +895,11 @@ export const saveFile = action({
         const normalizedMediaType =
           normalizeImageMediaType(args.mediaType) ?? args.mediaType;
         if (isSupportedImageMediaType(normalizedMediaType)) {
+          // Validate by the sniffed format: browsers derive File.type from the
+          // extension, so a valid PNG named .jpg is accepted here and its
+          // provider media type is corrected when the message is sent.
           const validation = validateImageBytes(
             new Uint8Array(await file.arrayBuffer()),
-            normalizedMediaType,
           );
           if (!validation.valid) {
             throw new ConvexError({
