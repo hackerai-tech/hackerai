@@ -44,10 +44,13 @@ explicitly saves this setting.
 
 ## Managed egress
 
-Server-managed SOCKS5 egress routes cloud workspace TCP traffic through an
-owned proxy with a static public IP. Only the E2B EU cluster can use it, and
-only while `E2B_MANAGED_EGRESS_CLUSTERS` lists it; E2B US workspaces use E2B's
-direct egress (see [Direct US egress](#direct-us-egress)).
+Server-managed SOCKS5 egress routes cloud workspace TCP traffic through a
+proxy with a static public IP. The E2B EU cluster uses HackerAI's own proxy
+host. The E2B US cluster uses a pool of third-party static IPs, each account
+pinned to one address (see [US static IP pool](#us-static-ip-pool)). A
+cluster uses its proxy only while `E2B_MANAGED_EGRESS_CLUSTERS` lists it;
+otherwise its workspaces use E2B's direct egress (see
+[Direct US egress](#direct-us-egress)).
 It is disabled by default. It can be enabled for every account, or for exact pilot accounts.
 Set the same values in the web server and the Agent worker for the
 environment, so network settings and sandbox acquisition agree. The values are
@@ -55,9 +58,9 @@ fixed for each process lifetime. Cloud plan authorization is unchanged: the
 setting only affects accounts that can already use cloud workspaces.
 
 - `E2B_MANAGED_EGRESS_CLUSTERS`: comma-separated clusters whose proxy is in
-  use; `eu` is the only accepted entry. Unset or empty pauses managed egress
-  for every account (see [Pausing a proxy](#pausing-a-proxy)). An unknown
-  entry fails every account closed.
+  use; `eu` and `us` are the accepted entries. Unset or empty pauses managed
+  egress for every account (see [Pausing a proxy](#pausing-a-proxy)). An
+  unknown entry fails every account closed.
 - `E2B_MANAGED_EGRESS_ENABLED`: exactly `true` enrolls every account and
   ignores the pilot list. Unset, empty or `false` keeps the pilot list below.
   Any other value, including `TRUE`, `1` or surrounding whitespace, fails every
@@ -69,6 +72,9 @@ setting only affects accounts that can already use cloud workspaces.
   exactly `address` (`host:port`), a dedicated nonempty `username` and
   `password`, each at most 255 UTF-8 bytes. `E2B_MANAGED_EGRESS_US_PROXY` is
   no longer read.
+- `E2B_MANAGED_EGRESS_US_POOL` and `E2B_MANAGED_EGRESS_US_ASSIGNMENTS`: the
+  US pool, read only while `us` is listed (see
+  [US static IP pool](#us-static-ip-pool)).
 - `E2B_MANAGED_EGRESS_DESTINATIONS`: either `*` alone, for general egress, or
   comma-separated exact, lowercase DNS names, for a
   hostname allowlist. `*` combined with any other entry, wildcards, IP
@@ -127,8 +133,9 @@ or cleared.
 
 ### Direct US egress
 
-E2B US workspaces no longer use a managed proxy, for any account. New US
-workspaces are created with the saved policy only. A running or resumed US
+E2B US workspaces no longer use the AWS US proxy, for any account. Unless
+the [US static IP pool](#us-static-ip-pool) is in use for an enrolled
+account, new US workspaces are created with the saved policy only. A running or resumed US
 workspace that still carries the retired US proxy, with the shared or its
 attributed credential, has it cleared in place the next time it is acquired
 or its owner saves Settings: the writer sends the saved policy without a
@@ -143,6 +150,74 @@ The US proxy host, its collector, `E2B_MANAGED_EGRESS_US_PROXY`,
 used and can be retired. UDP and direct TCP from US workspaces use E2B's own
 shared addresses, so destinations that allowlisted the US static IP no longer
 see US traffic from it.
+
+### US static IP pool
+
+While `E2B_MANAGED_EGRESS_CLUSTERS` lists `us`, enrolled accounts' E2B US
+workspaces tunnel TCP through a pool of third-party static datacenter IPs
+instead of E2B's shared addresses; accounts that are not enrolled keep direct
+egress. A pilot needs only three values, set identically in the web server
+and the Agent worker:
+
+```text
+E2B_MANAGED_EGRESS_CLUSTERS=us
+E2B_MANAGED_EGRESS_US_POOL={"addresses":["<ip>:<port>", ...],"username":"...","password":"..."}
+E2B_MANAGED_EGRESS_US_ASSIGNMENTS=<user ID>=<ip>:<port>,<user ID>=<ip>:<port>
+```
+
+A pin enrolls its account like `E2B_MANAGED_EGRESS_USERS`, which, like the
+global toggle, also still enrolls accounts (with a hashed address).
+`E2B_MANAGED_EGRESS_DESTINATIONS` is not needed: a hostname list must also be
+enforced on the proxy, which a third-party pool cannot do, so the pool always
+uses general egress, and the list is read only while HackerAI's own EU proxy
+is in use.
+
+- `E2B_MANAGED_EGRESS_US_POOL`: server-only JSON with exactly `addresses`
+  (1 to 256 distinct `host:port` SOCKS5 endpoints), and the pool's shared
+  `username` and `password`, each at most 255 UTF-8 bytes.
+- `E2B_MANAGED_EGRESS_US_ASSIGNMENTS`: comma-separated
+  `<WorkOS user ID>=<address>` pins. Every pinned address must be in the pool,
+  and an account may be pinned once. An account enrolled without a pin gets a
+  stable address hashed from its user ID over the pool's address order, so
+  reordering, adding or removing addresses can move unpinned accounts.
+
+A malformed pool or pin fails every enrolled account closed with the generic
+error, like other invalid configuration; it never falls back to direct egress.
+An entry only enrolls the account named before its `=`, so a typo never
+enrolls anyone else.
+
+The provider cannot verify attributed credentials and HackerAI runs no
+collector or health monitor on it, so the pool has no
+[per-workspace attribution](#per-workspace-attribution), burst alerts or
+`egress-health` task, even while EU attribution is enabled. Operators map an
+abuse report on a pool IP to its accounts through the pins and the
+`managed_egress_traffic_sample` events below.
+
+Unlike the EU proxy, every proxy found on a US workspace is a HackerAI
+identity: a pool address, the retired AWS US proxy, or an address the account
+was moved from. Acquisition and Settings saves therefore rewrite any
+mismatching proxy in place, to the account's current pool address or, for an
+account that left the pilot or while `us` is paused, to direct egress, with
+readback verification and files kept. Moving a pin, removing an account from
+the pilot and pausing are all safe, in-place changes. A credential transform
+is still rejected rather than rewritten.
+
+E2B readback omits the password, so a workspace keeps the password it was
+written with. Changing the pool password on the provider breaks tunneled TCP
+for every pool workspace until its proxy is rewritten; to rotate it, change
+the `username` as well, so that each workspace's next acquisition rewrites its
+proxy.
+
+Each acquisition by an enrolled US account reads the workspace's cumulative
+`eth0` byte counters with a five-second command, without delaying
+acquisition, and records a `managed_egress_traffic_sample` PostHog event with
+the pool address, sandbox ID and `rx_bytes`/`tx_bytes`. Daily volume per
+address is the sum over its workspaces of each workspace's counter growth;
+counters restart with a new workspace. They bound proxied volume from above,
+since they also count E2B's command and file traffic and UDP, which E2B sends
+directly. Use them to size the number of accounts per address before widening
+the pilot; the pool provider's terms may treat sustained high volume per IP
+as excessive.
 
 ### Pausing a proxy
 

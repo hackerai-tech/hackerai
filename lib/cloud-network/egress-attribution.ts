@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import type { E2BCluster } from "@/lib/ai/tools/utils/e2b-cluster";
 import { createRedisClient } from "@/lib/rate-limit/redis";
-import type { ManagedEgress, ManagedEgressCluster } from "./managed-egress";
+import type { ManagedEgress, OwnedProxyCluster } from "./managed-egress";
 
 /**
  * Per-workspace SOCKS5 credentials on the same regional proxy address.
@@ -21,8 +21,8 @@ const KEY_HEX = /^[0-9a-f]{64}$/;
 const IDENTIFIER = /^[A-Za-z0-9_.:-]{1,128}$/;
 export const ATTRIBUTION_REF = /^[0-9a-f]{32}$/;
 
-/** Only managed-egress regions issue attributed credentials. */
-const KEY_ENV: Record<ManagedEgressCluster, string> = {
+/** Only regions on HackerAI's own proxy hosts issue attributed credentials. */
+const KEY_ENV: Record<OwnedProxyCluster, string> = {
   eu: "E2B_EGRESS_ATTRIBUTION_EU_KEY",
 };
 export const ATTRIBUTION_KEY_ENV = Object.values(KEY_ENV);
@@ -33,13 +33,13 @@ const TELEMETRY_KEY_ENV = [
 ];
 
 export type EgressAttributionConfig = {
-  keys: Record<ManagedEgressCluster, Buffer>;
+  keys: Record<OwnedProxyCluster, Buffer>;
   /** New enrollment. Pinned workspaces are recognized whenever keys exist. */
   enrolled: boolean;
 };
 /** One region's attribution context, selected with that region's proxy. */
 export type RegionAttribution = {
-  region: ManagedEgressCluster;
+  region: OwnedProxyCluster;
   key: Buffer;
   enrolled: boolean;
 };

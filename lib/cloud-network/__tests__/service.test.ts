@@ -58,6 +58,8 @@ const CONFIGURED_ENV = [
   "E2B_MANAGED_EGRESS_ENABLED",
   "E2B_MANAGED_EGRESS_USERS",
   "E2B_MANAGED_EGRESS_US_PROXY",
+  "E2B_MANAGED_EGRESS_US_POOL",
+  "E2B_MANAGED_EGRESS_US_ASSIGNMENTS",
   "E2B_MANAGED_EGRESS_EU_PROXY",
   "E2B_MANAGED_EGRESS_DESTINATIONS",
   "E2B_EGRESS_ATTRIBUTION_ENABLED",
@@ -609,6 +611,8 @@ describe("managed egress pilot", () => {
     | "E2B_MANAGED_EGRESS_ENABLED"
     | "E2B_MANAGED_EGRESS_USERS"
     | "E2B_MANAGED_EGRESS_US_PROXY"
+    | "E2B_MANAGED_EGRESS_US_POOL"
+    | "E2B_MANAGED_EGRESS_US_ASSIGNMENTS"
     | "E2B_MANAGED_EGRESS_EU_PROXY"
     | "E2B_MANAGED_EGRESS_DESTINATIONS";
   const UNAVAILABLE = "Managed network egress is unavailable for this account.";
@@ -901,6 +905,263 @@ describe("managed egress pilot", () => {
     });
   });
 
+  describe("US static IP pool", () => {
+    // Synthetic documentation-range addresses sharing one login, like the
+    // third-party pool: no attribution, collector or health monitor.
+    const POOL = {
+      addresses: [
+        "198.51.100.10:1081",
+        "198.51.100.11:1081",
+        "198.51.100.12:1081",
+      ],
+      username: "qa-pool-user",
+      password: "synthetic-pool-secret",
+    };
+    const PINNED = "198.51.100.11:1081";
+    const pool = (address: string) => ({
+      address,
+      username: POOL.username,
+      password: POOL.password,
+    });
+    const masked = (address: string) => ({ address, username: POOL.username });
+    const APPLIED = { allowOut: ["api.example.test"], denyOut: DENY_ALL };
+    function usPool(
+      overrides: Partial<Record<PilotEnv, string | undefined>> = {},
+    ) {
+      // The minimal pilot configuration: the pins alone enroll accounts, and
+      // the pool ignores the pilot list and the hostname list.
+      configure({
+        E2B_MANAGED_EGRESS_CLUSTERS: "us",
+        E2B_MANAGED_EGRESS_USERS: undefined,
+        E2B_MANAGED_EGRESS_US_POOL: JSON.stringify(POOL),
+        E2B_MANAGED_EGRESS_US_ASSIGNMENTS: `qa-other=198.51.100.10:1081, owner=${PINNED}`,
+        E2B_MANAGED_EGRESS_DESTINATIONS: undefined,
+        // EU stays paused, so its proxy value is never read.
+        E2B_MANAGED_EGRESS_EU_PROXY: "not json",
+        ...overrides,
+      });
+    }
+    const poolAddressFor = (userId: string) =>
+      managedEgressForCluster(resolveManagedEgress(userId), "us")?.proxy
+        .address;
+
+    it("tunnels an enrolled account's US workspace through its pinned pool address in place", async () => {
+      usPool();
+      const sandbox = workspace("owner", APPLIED);
+      await ensureCloudNetwork(sandbox as any, "owner", "us");
+      expect(sandbox.updateNetwork.mock.calls).toEqual([
+        [{ ...APPLIED, egressProxy: pool(PINNED) }, expect.anything()],
+      ]);
+      expect(mutation.mock.calls[1][1]).toMatchObject({ success: true });
+      expect(sandbox.files.get("/home/user/keep.txt")).toBe("unchanged-file");
+      expect(Sandbox.create).not.toHaveBeenCalled();
+      expect(Sandbox.kill).not.toHaveBeenCalled();
+
+      // Verified from the provider on every acquisition, never rewritten.
+      sandbox.updateNetwork.mockClear();
+      mutation.mockClear();
+      await ensureCloudNetwork(sandbox as any, "owner", "us");
+      expect(sandbox.getInfo).toHaveBeenCalled();
+      expect(sandbox.updateNetwork).not.toHaveBeenCalled();
+      expect(mutation).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, { address: string; username: string }]>([
+      ["the retired shared US proxy", RETIRED_US],
+      [
+        "a retired attributed US identity",
+        { address: RETIRED_US.address, username: fixture.vectors[0].username },
+      ],
+      ["another pool address after the pin moved", masked(POOL.addresses[0])],
+    ])(
+      "rewrites %s to the account's pool address instead of rejecting it",
+      async (_label, egressProxy) => {
+        usPool();
+        const sandbox = workspace("owner", { ...APPLIED, egressProxy });
+        await ensureCloudNetwork(sandbox as any, "owner", "us");
+        expect(sandbox.updateNetwork.mock.calls).toEqual([
+          [{ ...APPLIED, egressProxy: pool(PINNED) }, expect.anything()],
+        ]);
+        expect(mutation.mock.calls[1][1]).toMatchObject({ success: true });
+        expect(sandbox.files.get("/home/user/keep.txt")).toBe("unchanged-file");
+      },
+    );
+
+    it.each<[string, Partial<Record<PilotEnv, string | undefined>>]>([
+      [
+        "the account's pin is removed",
+        { E2B_MANAGED_EGRESS_US_ASSIGNMENTS: "qa-other=198.51.100.10:1081" },
+      ],
+      ["the pool is paused", { E2B_MANAGED_EGRESS_CLUSTERS: undefined }],
+    ])(
+      "returns a US workspace to direct egress in place when %s",
+      async (_label, overrides) => {
+        usPool(overrides);
+        const sandbox = workspace("owner", {
+          ...APPLIED,
+          egressProxy: masked(PINNED),
+        });
+        await ensureCloudNetwork(sandbox as any, "owner", "us");
+        expect(sandbox.updateNetwork.mock.calls).toEqual([
+          [APPLIED, expect.anything()],
+        ]);
+        expect(mutation.mock.calls[1][1]).toMatchObject({ success: true });
+        expect(sandbox.files.get("/home/user/keep.txt")).toBe("unchanged-file");
+      },
+    );
+
+    it("fails acquisition when the provider readback omits the pool proxy after a write", async () => {
+      usPool();
+      const sandbox = workspace("owner", APPLIED);
+      sandbox.updateNetwork.mockImplementation(async () => {});
+      await expect(
+        ensureCloudNetwork(sandbox as any, "owner", "us"),
+      ).rejects.toThrow("could not be verified");
+      expect(mutation.mock.calls[1][1]).toMatchObject({ success: false });
+    });
+
+    it("still rejects a credential transform on a pool workspace instead of rewriting it", async () => {
+      usPool();
+      const sandbox = workspace("owner", {
+        ...APPLIED,
+        egressProxy: masked(PINNED),
+        rules: { "api.example.test": [{ transform: {} }] },
+      });
+      await expect(
+        ensureCloudNetwork(sandbox as any, "owner", "us"),
+      ).rejects.toThrow("Externally managed network configuration");
+      expect(sandbox.updateNetwork).not.toHaveBeenCalled();
+    });
+
+    it("always uses general egress through the pool, even with a hostname list set", async () => {
+      usPool({ E2B_MANAGED_EGRESS_DESTINATIONS: "approved.test" });
+      expect(
+        managedEgressForCluster(resolveManagedEgress("owner"), "us"),
+      ).toEqual({ proxy: pool(PINNED), destinations: "*", attribution: null });
+      const sandbox = workspace("owner", APPLIED);
+      await ensureCloudNetwork(sandbox as any, "owner", "us");
+      expect(sandbox.updateNetwork.mock.calls).toEqual([
+        [{ ...APPLIED, egressProxy: pool(PINNED) }, expect.anything()],
+      ]);
+    });
+
+    it("keeps an unpinned enrolled account on one stable pool address", () => {
+      usPool({
+        E2B_MANAGED_EGRESS_USERS: "owner,user-a,user-b,user-c",
+        E2B_MANAGED_EGRESS_US_ASSIGNMENTS: undefined,
+      });
+      for (const user of ["owner", "user-a", "user-b", "user-c"]) {
+        const address = poolAddressFor(user);
+        expect(POOL.addresses).toContain(address);
+        expect(poolAddressFor(user)).toBe(address);
+      }
+      // A pin overrides the hashed address.
+      process.env.E2B_MANAGED_EGRESS_US_ASSIGNMENTS = `owner=${PINNED}`;
+      expect(poolAddressFor("owner")).toBe(PINNED);
+    });
+
+    it("never attributes a pool workspace, even while EU attribution is enabled", () => {
+      enableEuCluster();
+      usPool({
+        E2B_MANAGED_EGRESS_CLUSTERS: "eu,us",
+        E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify(PROXY),
+        // HackerAI's own EU proxy still needs its destinations.
+        E2B_MANAGED_EGRESS_DESTINATIONS: "*",
+      });
+      Object.assign(process.env, {
+        E2B_EGRESS_ATTRIBUTION_ENABLED: "true",
+        E2B_EGRESS_ATTRIBUTION_EU_KEY: fixture.attributionKeys.eu,
+      });
+      const config = resolveManagedEgress("owner");
+      expect(managedEgressForCluster(config, "us")).toEqual({
+        proxy: pool(PINNED),
+        destinations: "*",
+        attribution: null,
+      });
+      expect(managedEgressForCluster(config, "eu")?.attribution).toMatchObject({
+        region: "eu",
+        enrolled: true,
+      });
+    });
+
+    it.each<[string, Partial<Record<PilotEnv, string | undefined>>]>([
+      ["a missing pool", { E2B_MANAGED_EGRESS_US_POOL: undefined }],
+      ["a malformed pool", { E2B_MANAGED_EGRESS_US_POOL: "not json" }],
+      [
+        "an empty pool",
+        {
+          E2B_MANAGED_EGRESS_US_POOL: JSON.stringify({
+            ...POOL,
+            addresses: [],
+          }),
+        },
+      ],
+      [
+        "a duplicated pool address",
+        {
+          E2B_MANAGED_EGRESS_US_POOL: JSON.stringify({
+            ...POOL,
+            addresses: [PINNED, PINNED],
+          }),
+        },
+      ],
+      [
+        "an address with a path",
+        {
+          E2B_MANAGED_EGRESS_US_POOL: JSON.stringify({
+            ...POOL,
+            addresses: ["198.51.100.10:1081/x"],
+          }),
+        },
+      ],
+      [
+        "an unexpected pool field",
+        {
+          E2B_MANAGED_EGRESS_US_POOL: JSON.stringify({ ...POOL, region: "us" }),
+        },
+      ],
+      [
+        "a pin outside the pool",
+        { E2B_MANAGED_EGRESS_US_ASSIGNMENTS: "owner=203.0.113.9:1081" },
+      ],
+      [
+        "an account pinned twice",
+        {
+          E2B_MANAGED_EGRESS_US_ASSIGNMENTS: `owner=${PINNED},owner=${POOL.addresses[0]}`,
+        },
+      ],
+      ["a malformed pin", { E2B_MANAGED_EGRESS_US_ASSIGNMENTS: "owner=" }],
+      [
+        "another account's malformed pin",
+        {
+          E2B_MANAGED_EGRESS_US_ASSIGNMENTS: `owner=${PINNED},qa-other=198.51.100.10`,
+        },
+      ],
+    ])(
+      "fails an enrolled account closed on %s without any provider call",
+      async (_label, overrides) => {
+        usPool(overrides);
+        const sandbox = workspace("owner", APPLIED);
+        await expect(
+          ensureCloudNetwork(sandbox as any, "owner", "us"),
+        ).rejects.toThrow(UNAVAILABLE);
+        expect(sandbox.getInfo).not.toHaveBeenCalled();
+        expect(sandbox.updateNetwork).not.toHaveBeenCalled();
+        expect(mutation).not.toHaveBeenCalled();
+      },
+    );
+
+    it("never reads pool configuration for an account that is not enrolled", async () => {
+      usPool({
+        E2B_MANAGED_EGRESS_US_ASSIGNMENTS: "qa-other=198.51.100.10:1081",
+        E2B_MANAGED_EGRESS_US_POOL: "not json",
+      });
+      const sandbox = workspace("owner", APPLIED);
+      await ensureCloudNetwork(sandbox as any, "owner", "us");
+      expect(sandbox.updateNetwork).not.toHaveBeenCalled();
+    });
+  });
+
   describe("paused EU proxy", () => {
     it("clears the EU proxy from an EU workspace in place without reading proxy configuration", async () => {
       configure({
@@ -929,7 +1190,7 @@ describe("managed egress pilot", () => {
     });
 
     it("fails closed on an unknown proxied cluster", async () => {
-      configure({ E2B_MANAGED_EGRESS_CLUSTERS: "eu,us" });
+      configure({ E2B_MANAGED_EGRESS_CLUSTERS: "eu,ap" });
       const sandbox = workspace("owner", {
         allowOut: ["api.example.test"],
         denyOut: DENY_ALL,
