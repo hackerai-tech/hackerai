@@ -825,6 +825,33 @@ describe("useAuthFromAuthKit", () => {
       view.unmount();
     });
 
+    it.each([
+      ["keeps a still-valid cached token", 500, true],
+      ["refuses an expired cached token", 1_000, false],
+    ])(
+      "%s after session reconciliation",
+      async (_label, elapsedMs, expectToken) => {
+        const expiring = jwt({ ...claims, exp: now / 1000 + 1 });
+        cachedToken = expiring;
+        mockGetAccessToken.mockResolvedValue(undefined);
+        const reconciliation = deferred<{ error: string }>();
+        mockRefreshAuth.mockImplementation((options) =>
+          options ? Promise.resolve(undefined) : reconciliation.promise,
+        );
+        const view = renderHook(() => useAuthFromAuthKit(mockDeps));
+        const tokenRequest = view.result.current.fetchAccessToken();
+
+        await act(async () => {});
+        expect(mockRefreshAuth).toHaveBeenCalledWith();
+
+        jest.setSystemTime(now + elapsedMs);
+        await act(async () => {
+          reconciliation.resolve({ error: "Temporary session check failure" });
+          expect(await tokenRequest).toBe(expectToken ? expiring : null);
+        });
+      },
+    );
+
     it("refuses this session's expired cached token in forced-refresh fallbacks until recovery obtains an unexpired one", async () => {
       const expiring = jwt({ ...claims, exp: now / 1000 + 60 });
       cachedToken = expiring;
