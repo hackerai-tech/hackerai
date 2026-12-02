@@ -9,3 +9,31 @@ export async function canUseSchedules(
   if (subscription === "free") return false;
   return getPostHogFeatureFlagForUser(SCHEDULES_FLAG, userId);
 }
+
+const AGENT_CHECK_TIMEOUT_MS = 2_000;
+
+/**
+ * For Agent runs: a slow or failed check counts as unavailable, so a flag
+ * outage hides the schedule tool instead of delaying or failing the run.
+ */
+export async function canAgentUseSchedules(
+  userId: string,
+  subscription: SubscriptionTier | undefined,
+): Promise<boolean> {
+  if (!subscription) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return (
+      (await Promise.race([
+        canUseSchedules(userId, subscription),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), AGENT_CHECK_TIMEOUT_MS);
+        }),
+      ])) === true
+    );
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}

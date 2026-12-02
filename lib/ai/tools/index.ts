@@ -45,6 +45,7 @@ import {
   createRecordFindingHuntCandidate,
   createStartFindingHunt,
 } from "./finding-hunts";
+import { createManageSchedules } from "./schedules";
 // match tool removed — usage analytics showed it wasn't being used enough to justify
 // the added complexity. The agent should use run_terminal_cmd with rg instead.
 // import { createMatch } from "./match";
@@ -119,6 +120,10 @@ export type CreateToolsRuntimePolicy = {
   /** Expose variant hunt tools only when the caller already evaluated the
    * hunt rollout for this user. Starting a hunt re-checks the flag. */
   findingHuntToolsEnabled?: boolean;
+  /** Present only when the caller already found Schedules available for this
+   * user; carries the request's organization for saved schedules. The tool
+   * re-checks access on every call. */
+  scheduleTools?: { organizationId?: string };
   /** Durable Agent runs only: keep run-minted file-view preview URLs fresh
    * across tool rebuilds and provider requests (`renewProviderImageUrls`). */
   renewFileViewPreviewUrls?: boolean;
@@ -430,6 +435,12 @@ export const createTools = (
         complete_finding_hunt: createCompleteFindingHunt(
           context,
           () => sandbox,
+        ),
+      }),
+      ...(runtimePolicy.scheduleTools && {
+        manage_schedules: createManageSchedules(
+          context,
+          runtimePolicy.scheduleTools.organizationId,
         ),
       }),
       ...(notesEnabled && {

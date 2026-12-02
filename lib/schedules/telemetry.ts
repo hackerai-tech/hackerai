@@ -18,6 +18,8 @@ export interface ScheduleEvent {
   operation: ScheduleOperation;
   outcome: "success" | "rejected" | "failed";
   trigger?: "manual" | "scheduled";
+  /** Set for changes the Agent made from chat; page actions omit it. */
+  source?: "agent";
   created?: boolean;
   cadence?: "once" | "interval" | "weekly";
   run_status?: "completed" | "skipped" | "failed";
@@ -32,6 +34,7 @@ export function scheduleEventProperties(event: ScheduleEvent) {
     operation: event.operation,
     outcome: event.outcome,
     ...(event.trigger && { trigger: event.trigger }),
+    ...(event.source && { source: event.source }),
     ...(event.created !== undefined && { created: event.created }),
     ...(event.cadence && { cadence: event.cadence }),
     ...(event.run_status && { run_status: event.run_status }),
