@@ -192,7 +192,7 @@ const DEEPSEEK_PRO_RECOVERY_CHAIN = ["model-glm-5.3", "model-kimi-k3"] as const;
 /**
  * First recovery for a durable Max Agent run: Grok 4.6 on Amazon Bedrock
  * before DeepSeek 1017. It serves legacy xAI-direct Grok runs, since Bedrock
- * can answer requests xAI refuses, and the text-only Ergo experiment arm.
+ * can answer requests xAI refuses, and text-only Max Ergo.
  */
 export const getMaxAgentFirstRecoveryModel = ({
   mode,

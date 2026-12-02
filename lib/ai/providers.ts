@@ -1514,7 +1514,7 @@ export const getOpenRouterProviderRoutingForModel = (
   | { sort: "latency"; data_collection: "deny" }
   | typeof AMAZON_BEDROCK_ONLY_ROUTING
   | undefined => {
-  // Max pins both Grok and the Ergo experiment arm to Amazon Bedrock.
+  // Max pins both Grok and Ergo to Amazon Bedrock.
   if (
     modelName === GROK_4_6_BEDROCK_MODEL_KEY ||
     modelName === MAX_ERGO_MODEL_KEY

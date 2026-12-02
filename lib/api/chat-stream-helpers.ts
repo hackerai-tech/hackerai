@@ -959,7 +959,7 @@ export function getRetryFallbackModel(
   selectedModelOverride?: SelectedModel,
   _media: { hasImageInputs?: boolean } = {},
 ): ModelName {
-  // The text-only Max Ergo arm keeps Grok 4.6 on Bedrock as its fallback.
+  // Text-only Max Ergo keeps Grok 4.6 on Bedrock as its fallback.
   if (modelName === MAX_ERGO_MODEL_KEY) return GROK_4_6_BEDROCK_MODEL_KEY;
   // Max serves Grok 4.6 only through Amazon Bedrock. Every Max route recovers
   // on DeepSeek 1017 with its own literal max reasoning.
@@ -1268,7 +1268,7 @@ export function buildProviderOptions(
   const usesFixedMaxGrokReasoning =
     isGrok46 && options.selectedModelOverride === "hackerai-max";
   // GLM titles need mandatory reasoning, kept low for the small output budget.
-  // The Max Ergo arm uses the same fixed high effort as Grok Max.
+  // Max Ergo uses the same fixed high effort as Grok Max.
   const reasoning =
     modelName === MAX_ERGO_MODEL_KEY
       ? { enabled: true, effort: "high" }
