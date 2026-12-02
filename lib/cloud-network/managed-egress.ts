@@ -222,20 +222,46 @@ function poolProxyFor(
 }
 
 /**
- * E2B_MANAGED_EGRESS_ENABLED=true enrolls every account. Unset, empty or
- * "false" keeps the exact pilot list. Any other value throws: a mistyped
- * global toggle must not silently route everyone through direct egress.
+ * Whether a proxied pool cluster pins this account. Only the account named on
+ * the left of an entry is matched here, so a malformed entry never enrolls
+ * anyone else; poolProxyFor validates every entry for enrolled accounts.
  */
-function isEnrolled(userId: string, env: NodeJS.ProcessEnv) {
+function isPinned(
+  userId: string,
+  clusters: ManagedEgressCluster[],
+  env: NodeJS.ProcessEnv,
+) {
+  return clusters.some(
+    (cluster) =>
+      isPoolCluster(cluster) &&
+      (env[POOL_ENV[cluster].assignments] ?? "")
+        .split(",")
+        .some((entry) => entry.split("=")[0].trim() === userId),
+  );
+}
+
+/**
+ * E2B_MANAGED_EGRESS_ENABLED=true enrolls every account. Unset, empty or
+ * "false" keeps the exact pilot list, plus every account pinned to a proxied
+ * pool address. Any other value throws: a mistyped global toggle must not
+ * silently route everyone through direct egress.
+ */
+function isEnrolled(
+  userId: string,
+  clusters: ManagedEgressCluster[],
+  env: NodeJS.ProcessEnv,
+) {
   const enabled = env.E2B_MANAGED_EGRESS_ENABLED;
   if (enabled === "true") return true;
   if (enabled && enabled !== "false") throw new ManagedEgressUnavailableError();
-  return new Set(
-    (env.E2B_MANAGED_EGRESS_USERS ?? "")
-      .split(",")
-      .map((id) => id.trim())
-      .filter(Boolean),
-  ).has(userId);
+  return (
+    new Set(
+      (env.E2B_MANAGED_EGRESS_USERS ?? "")
+        .split(",")
+        .map((id) => id.trim())
+        .filter(Boolean),
+    ).has(userId) || isPinned(userId, clusters, env)
+  );
 }
 
 function parseDestinations(value = ""): Destinations {
@@ -255,16 +281,16 @@ function parseDestinations(value = ""): Destinations {
 /**
  * Returns null, without reading the proxy configuration, while no cluster is
  * proxied and for every account that is not enrolled. An enrolled account
- * needs every proxied region's proxy and valid destinations whichever region
- * it uses: missing or malformed configuration throws, so a proxied region
- * never falls back to direct egress.
+ * needs every proxied region's proxy, and valid destinations while an owned
+ * proxy is in use, whichever region it uses: missing or malformed
+ * configuration throws, so a proxied region never falls back to direct egress.
  */
 export function resolveManagedEgress(
   userId: string,
   env: NodeJS.ProcessEnv = process.env,
 ): ManagedEgressConfig | null {
   const clusters = proxiedEgressClusters(env);
-  if (!clusters.length || !isEnrolled(userId, env)) return null;
+  if (!clusters.length || !isEnrolled(userId, clusters, env)) return null;
   try {
     const proxies = Object.fromEntries(
       clusters.map((cluster) => [
@@ -285,7 +311,11 @@ export function resolveManagedEgress(
       throw new Error("Shared username uses the attributed prefix");
     return {
       proxies,
-      destinations: parseDestinations(env.E2B_MANAGED_EGRESS_DESTINATIONS),
+      // Pool clusters always use general egress, so the hostname list is
+      // read only while one of HackerAI's own proxies is in use.
+      destinations: clusters.some(isOwnedProxyCluster)
+        ? parseDestinations(env.E2B_MANAGED_EGRESS_DESTINATIONS)
+        : "*",
       attribution,
     };
   } catch {
@@ -309,7 +339,9 @@ export function managedEgressForCluster(
   const { attribution } = config;
   return {
     proxy,
-    destinations: config.destinations,
+    // A hostname list must also be enforced on the proxy, which a third-party
+    // pool cannot do, so pool clusters always use general egress.
+    destinations: isPoolCluster(cluster) ? "*" : config.destinations,
     // Only HackerAI's own proxy hosts can verify attributed credentials.
     attribution:
       attribution && isOwnedProxyCluster(cluster)

@@ -928,12 +928,14 @@ describe("managed egress pilot", () => {
     function usPool(
       overrides: Partial<Record<PilotEnv, string | undefined>> = {},
     ) {
+      // The minimal pilot configuration: the pins alone enroll accounts, and
+      // the pool ignores the pilot list and the hostname list.
       configure({
         E2B_MANAGED_EGRESS_CLUSTERS: "us",
-        E2B_MANAGED_EGRESS_USERS: "owner",
+        E2B_MANAGED_EGRESS_USERS: undefined,
         E2B_MANAGED_EGRESS_US_POOL: JSON.stringify(POOL),
         E2B_MANAGED_EGRESS_US_ASSIGNMENTS: `qa-other=198.51.100.10:1081, owner=${PINNED}`,
-        E2B_MANAGED_EGRESS_DESTINATIONS: "*",
+        E2B_MANAGED_EGRESS_DESTINATIONS: undefined,
         // EU stays paused, so its proxy value is never read.
         E2B_MANAGED_EGRESS_EU_PROXY: "not json",
         ...overrides,
@@ -987,8 +989,8 @@ describe("managed egress pilot", () => {
 
     it.each<[string, Partial<Record<PilotEnv, string | undefined>>]>([
       [
-        "the account leaves the pilot",
-        { E2B_MANAGED_EGRESS_USERS: "qa-other" },
+        "the account's pin is removed",
+        { E2B_MANAGED_EGRESS_US_ASSIGNMENTS: "qa-other=198.51.100.10:1081" },
       ],
       ["the pool is paused", { E2B_MANAGED_EGRESS_CLUSTERS: undefined }],
     ])(
@@ -1031,6 +1033,18 @@ describe("managed egress pilot", () => {
       expect(sandbox.updateNetwork).not.toHaveBeenCalled();
     });
 
+    it("always uses general egress through the pool, even with a hostname list set", async () => {
+      usPool({ E2B_MANAGED_EGRESS_DESTINATIONS: "approved.test" });
+      expect(
+        managedEgressForCluster(resolveManagedEgress("owner"), "us"),
+      ).toEqual({ proxy: pool(PINNED), destinations: "*", attribution: null });
+      const sandbox = workspace("owner", APPLIED);
+      await ensureCloudNetwork(sandbox as any, "owner", "us");
+      expect(sandbox.updateNetwork.mock.calls).toEqual([
+        [{ ...APPLIED, egressProxy: pool(PINNED) }, expect.anything()],
+      ]);
+    });
+
     it("keeps an unpinned enrolled account on one stable pool address", () => {
       usPool({
         E2B_MANAGED_EGRESS_USERS: "owner,user-a,user-b,user-c",
@@ -1051,6 +1065,8 @@ describe("managed egress pilot", () => {
       usPool({
         E2B_MANAGED_EGRESS_CLUSTERS: "eu,us",
         E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify(PROXY),
+        // HackerAI's own EU proxy still needs its destinations.
+        E2B_MANAGED_EGRESS_DESTINATIONS: "*",
       });
       Object.assign(process.env, {
         E2B_EGRESS_ATTRIBUTION_ENABLED: "true",
@@ -1114,7 +1130,13 @@ describe("managed egress pilot", () => {
           E2B_MANAGED_EGRESS_US_ASSIGNMENTS: `owner=${PINNED},owner=${POOL.addresses[0]}`,
         },
       ],
-      ["a malformed pin", { E2B_MANAGED_EGRESS_US_ASSIGNMENTS: "owner" }],
+      ["a malformed pin", { E2B_MANAGED_EGRESS_US_ASSIGNMENTS: "owner=" }],
+      [
+        "another account's malformed pin",
+        {
+          E2B_MANAGED_EGRESS_US_ASSIGNMENTS: `owner=${PINNED},qa-other=198.51.100.10`,
+        },
+      ],
     ])(
       "fails an enrolled account closed on %s without any provider call",
       async (_label, overrides) => {
@@ -1131,7 +1153,7 @@ describe("managed egress pilot", () => {
 
     it("never reads pool configuration for an account that is not enrolled", async () => {
       usPool({
-        E2B_MANAGED_EGRESS_USERS: "qa-other",
+        E2B_MANAGED_EGRESS_US_ASSIGNMENTS: "qa-other=198.51.100.10:1081",
         E2B_MANAGED_EGRESS_US_POOL: "not json",
       });
       const sandbox = workspace("owner", APPLIED);

@@ -155,20 +155,36 @@ see US traffic from it.
 
 While `E2B_MANAGED_EGRESS_CLUSTERS` lists `us`, enrolled accounts' E2B US
 workspaces tunnel TCP through a pool of third-party static datacenter IPs
-instead of E2B's shared addresses. Enrollment is the same pilot list or
-global toggle as above; accounts that are not enrolled keep direct egress.
+instead of E2B's shared addresses; accounts that are not enrolled keep direct
+egress. A pilot needs only three values, set identically in the web server
+and the Agent worker:
+
+```text
+E2B_MANAGED_EGRESS_CLUSTERS=us
+E2B_MANAGED_EGRESS_US_POOL={"addresses":["<ip>:<port>", ...],"username":"...","password":"..."}
+E2B_MANAGED_EGRESS_US_ASSIGNMENTS=<user ID>=<ip>:<port>,<user ID>=<ip>:<port>
+```
+
+A pin enrolls its account like `E2B_MANAGED_EGRESS_USERS`, which, like the
+global toggle, also still enrolls accounts (with a hashed address).
+`E2B_MANAGED_EGRESS_DESTINATIONS` is not needed: a hostname list must also be
+enforced on the proxy, which a third-party pool cannot do, so the pool always
+uses general egress, and the list is read only while HackerAI's own EU proxy
+is in use.
 
 - `E2B_MANAGED_EGRESS_US_POOL`: server-only JSON with exactly `addresses`
   (1 to 256 distinct `host:port` SOCKS5 endpoints), and the pool's shared
   `username` and `password`, each at most 255 UTF-8 bytes.
-- `E2B_MANAGED_EGRESS_US_ASSIGNMENTS`: optional comma-separated
+- `E2B_MANAGED_EGRESS_US_ASSIGNMENTS`: comma-separated
   `<WorkOS user ID>=<address>` pins. Every pinned address must be in the pool,
-  and an account may be pinned once. An enrolled account without a pin gets a
+  and an account may be pinned once. An account enrolled without a pin gets a
   stable address hashed from its user ID over the pool's address order, so
   reordering, adding or removing addresses can move unpinned accounts.
 
 A malformed pool or pin fails every enrolled account closed with the generic
 error, like other invalid configuration; it never falls back to direct egress.
+An entry only enrolls the account named before its `=`, so a typo never
+enrolls anyone else.
 
 The provider cannot verify attributed credentials and HackerAI runs no
 collector or health monitor on it, so the pool has no

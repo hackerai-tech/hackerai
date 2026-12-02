@@ -16,13 +16,17 @@ beforeEach(() => {
   jest.clearAllMocks();
   process.env = {
     ...originalEnv,
+    // The minimal pilot configuration: the pin alone enrolls the account.
     E2B_MANAGED_EGRESS_CLUSTERS: "us",
-    E2B_MANAGED_EGRESS_USERS: "owner",
     E2B_MANAGED_EGRESS_US_POOL: JSON.stringify(POOL),
     E2B_MANAGED_EGRESS_US_ASSIGNMENTS: "owner=198.51.100.11:1081",
-    E2B_MANAGED_EGRESS_DESTINATIONS: "*",
   };
-  delete process.env.E2B_MANAGED_EGRESS_ENABLED;
+  for (const name of [
+    "E2B_MANAGED_EGRESS_ENABLED",
+    "E2B_MANAGED_EGRESS_USERS",
+    "E2B_MANAGED_EGRESS_DESTINATIONS",
+  ])
+    delete process.env[name];
 });
 afterAll(() => {
   process.env = originalEnv;
@@ -57,7 +61,8 @@ it.each<[string, () => void, string, "us" | "eu"]>([
   [
     "an account outside the pilot",
     () => {
-      process.env.E2B_MANAGED_EGRESS_USERS = "qa-other";
+      process.env.E2B_MANAGED_EGRESS_US_ASSIGNMENTS =
+        "qa-other=198.51.100.11:1081";
     },
     "owner",
     "us",
