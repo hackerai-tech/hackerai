@@ -233,8 +233,8 @@ function describeSchemaFailure(
 function describeFailure(
   error: unknown,
   stage: Stage,
-  // Only for a list request; adds fixed labels to an unexpected failure.
-  listAccess?: WorkspaceAccess,
+  // List and Cloud resume pass fixed access labels for unexpected failures.
+  access?: WorkspaceAccess,
 ): Rejection {
   if (error instanceof AuthorizationRejection)
     return { reason: error.reason, stage };
@@ -279,13 +279,13 @@ function describeFailure(
       error instanceof Error && ERROR_NAMES.has(error.name)
         ? error.name
         : "other",
-    ...(stage === "workspace" && listAccess
+    ...(stage === "workspace" && access
       ? {
-          reader: listAccess.reader,
-          ...(listAccess.step && ACCESS_STEPS.has(listAccess.step)
-            ? { failed_step: listAccess.step }
+          reader: access.reader,
+          ...(access.step && ACCESS_STEPS.has(access.step)
+            ? { failed_step: access.step }
             : {}),
-          ...(listAccess.reader === "local" && listAccess.step === "run_reader"
+          ...(access.reader === "local" && access.step === "run_reader"
             ? describeLocalReaderDispatch(error)
             : {}),
         }
@@ -458,12 +458,12 @@ export async function POST(req: NextRequest) {
         ? relayDisconnectedResponse(error)
         : undefined;
     const response = disconnected ?? failure(error);
+    const workspaceDiagnostics =
+      action === "list" || (action === "resume" && access?.reader === "cloud")
+        ? access
+        : undefined;
     logRejection(response.status, action, () =>
-      describeFailure(
-        error,
-        progress.stage,
-        action === "list" ? access : undefined,
-      ),
+      describeFailure(error, progress.stage, workspaceDiagnostics),
     );
     return response;
   }

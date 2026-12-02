@@ -476,6 +476,60 @@ describe("POST rejection diagnostics", () => {
     });
   });
 
+  it("logs the Cloud resume failure step without exposing provider details", async () => {
+    jest
+      .mocked(accessCloudWorkspaceFiles)
+      .mockImplementationOnce(
+        async (_userId, _region, _input, progress = {}) => {
+          progress.step = "connect";
+          throw new Error(`https://${MARKER}.e2b.dev/home/user/${MARKER}`);
+        },
+      );
+
+    await expectRejection(
+      POST(sensitive({ action: "resume", sandboxId: `sbx-${MARKER}` })),
+      503,
+      "workspace_unavailable",
+      {
+        reason: "unexpected_error",
+        stage: "workspace",
+        action: "resume",
+        error_name: "other",
+        reader: "cloud",
+        failed_step: "connect",
+      },
+    );
+  });
+
+  it("keeps Local resume warnings scoped to the existing fields", async () => {
+    jest
+      .mocked(accessLocalWorkspaceFiles)
+      .mockImplementationOnce(
+        async (_userId, _preference, _input, _root, progress = {}) => {
+          progress.step = "run_reader";
+          throw new Error(MARKER);
+        },
+      );
+
+    await expectRejection(
+      POST(
+        sensitive({
+          action: "resume",
+          environment: "desktop-environment:machine",
+          sandboxId: `sbx-${MARKER}`,
+        }),
+      ),
+      503,
+      "workspace_unavailable",
+      {
+        reason: "unexpected_error",
+        stage: "workspace",
+        action: "resume",
+        error_name: "other",
+      },
+    );
+  });
+
   describe("local reader dispatch failures", () => {
     const environment = "desktop-environment:machine";
     const unexpected = {
