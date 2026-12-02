@@ -4,6 +4,9 @@ import type JSZip from "jszip";
 const RUBY = /<w:ruby\b[^>]*(?<!\/)>((?:(?!<w:ruby\b)[\s\S])*?)<\/w:ruby>/g;
 const PART = /<w:(rt|rubyBase)\b[^>]*(?<!\/)>([\s\S]*?)<\/w:\1>/g;
 const TEXT = /<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g;
+// Mammoth matches this exact type and resolves any namespace prefix.
+const OFFICE_DOCUMENT =
+  /\bType\s*=\s*["']http:\/\/schemas\.openxmlformats\.org\/officeDocument\/2006\/relationships\/officeDocument["']/;
 const text = (xml: string) => [...xml.matchAll(TEXT)].map((m) => m[1]).join("");
 
 /** Mammoth drops phonetic guides (w:ruby) with their base text; inline each as "base(reading)". */
@@ -13,8 +16,8 @@ export async function inlineDocxRuby(zip: JSZip): Promise<boolean> {
   // mammoth resolves (first related part that exists, else word/document.xml) and the notes.
   const rels = (await zip.file("_rels/.rels")?.async("string")) ?? "";
   const main =
-    [...rels.matchAll(/<Relationship\b[^>]*>/g)]
-      .filter(([el]) => /\bType\s*=\s*["'][^"']*\/officeDocument["']/.test(el))
+    [...rels.matchAll(/<(?:[\w.-]+:)?Relationship\b[^>]*>/g)]
+      .filter(([el]) => OFFICE_DOCUMENT.test(el))
       .map(([el]) => /\bTarget\s*=\s*["']\/?([^"']+)["']/.exec(el)?.[1])
       .find((target) => target && zip.file(target)) ?? "word/document.xml";
   for (const name of [main, "word/footnotes.xml", "word/endnotes.xml"]) {
