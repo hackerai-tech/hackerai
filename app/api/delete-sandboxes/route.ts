@@ -1,6 +1,10 @@
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { after, NextRequest } from "next/server";
 import { terminateCloudSandboxesForUser } from "@/lib/ai/tools/utils/cloud-sandbox";
+import {
+  assertNoCloudResumeFailureHold,
+  CloudWorkspaceUnavailableError,
+} from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import { getActiveTriggerRunsForUser } from "@/lib/db/actions";
 import { cancelSubagentsForUserDeletion } from "@/lib/db/subagents";
 import { closeAndCancelAgentResources } from "@/lib/api/agent-deletion-cleanup";
@@ -8,6 +12,8 @@ import { phLogger } from "@/lib/posthog/server";
 
 export const maxDuration = 60;
 const SANDBOX_DELETION_REASON = "terminal-sandbox-deleted";
+const RECOVERY_HOLD_ERROR =
+  "To protect files in a Cloud workspace that may need recovery, sandbox deletion is blocked. Please contact HackerAI Support for help.";
 
 export async function POST(req: NextRequest) {
   try {
@@ -27,6 +33,9 @@ export async function POST(req: NextRequest) {
         headers: { "Content-Type": "application/json" },
       });
     }
+
+    // Check before stopping runs. The cleanup claim repeats this atomically.
+    await assertNoCloudResumeFailureHold(userId);
 
     const activeAgentResources = await getActiveTriggerRunsForUser({ userId });
     if (activeAgentResources.hasMore) {
@@ -73,6 +82,18 @@ export async function POST(req: NextRequest) {
     // completed without exposing internal sandbox topology.
     return new Response(null, { status: 204 });
   } catch (error) {
+    if (
+      CloudWorkspaceUnavailableError.getCleanupClaimFailureReason(error) ===
+      "resume_failure_hold"
+    ) {
+      return new Response(
+        JSON.stringify({
+          code: "workspace_recovery_hold",
+          error: RECOVERY_HOLD_ERROR,
+        }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      );
+    }
     console.error("Error deleting sandboxes:", error);
     return new Response(
       JSON.stringify({ error: "Failed to delete sandboxes" }),

@@ -6,6 +6,7 @@ jest.mock("@/lib/suspensions", () => ({
 import type { Sandbox } from "@e2b/code-interpreter";
 import {
   assertCloudWorkspaceAvailable,
+  assertNoCloudResumeFailureHold,
   claimE2BDiskRecovery,
   claimCloudWorkspaceCleanup,
   CloudWorkspaceUnavailableError,
@@ -16,10 +17,13 @@ import {
 
 const mockGet = jest.fn();
 const mockEval = jest.fn();
+const mockExists = jest.fn();
 let mockConfigured = true;
 jest.mock("@/lib/rate-limit/redis", () => ({
   createRedisClient: () =>
-    mockConfigured ? { get: mockGet, eval: mockEval } : null,
+    mockConfigured
+      ? { get: mockGet, eval: mockEval, exists: mockExists }
+      : null,
 }));
 const recovered = {
   version: 1,
@@ -37,6 +41,7 @@ describe("cloud workspace guard", () => {
     mockConfigured = true;
     mockGet.mockResolvedValue(null);
     mockEval.mockResolvedValue(1);
+    mockExists.mockResolvedValue(0);
     process.env = { ...originalEnv };
   });
   afterAll(() => {
@@ -290,6 +295,70 @@ describe("cloud workspace guard", () => {
       CloudWorkspaceUnavailableError,
     );
   });
+
+  it.each([
+    ["ordinary reset", false, undefined, "1"],
+    ["account deletion", true, undefined, ""],
+    [
+      "abuse containment",
+      false,
+      {
+        token: "abuse:case",
+        sandboxId: "verified-destination",
+        region: "us-east-1" as const,
+      },
+      "",
+    ],
+  ])(
+    "limits the atomic resume-failure hold to an ordinary reset (%s)",
+    async (_path, permanent, containment, hold) => {
+      mockGet.mockResolvedValue(recovered);
+      await claimCloudWorkspaceCleanup("user-1", permanent, containment);
+      const [, keys, args] = mockEval.mock.calls[0];
+      expect(keys[3]).toBe("cloud_resume_failures:v1:user-1");
+      expect(args[2]).toBe(hold);
+    },
+  );
+
+  it("reports an atomic recovery hold with its own reason and returns no cleanup fence", async () => {
+    mockEval.mockResolvedValue(2);
+    await expect(
+      claimCloudWorkspaceCleanup("user-1", false),
+    ).rejects.toMatchObject({
+      name: "CloudWorkspaceUnavailableError",
+      cleanupClaimFailureReason: "resume_failure_hold",
+    });
+    expect(mockEval).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["present", 1, "resume_failure_hold"],
+    ["absent", 0, undefined],
+    ["unreadable", "error", "store_error"],
+    ["unconfigured in Production", "unconfigured", "store_unavailable"],
+  ])(
+    "preflights the resume-failure key when %s, without parsing it",
+    async (_kind, exists, reason) => {
+      if (exists === "error")
+        mockExists.mockRejectedValue(new Error("private-store-error"));
+      else if (exists === "unconfigured") {
+        mockConfigured = false;
+        process.env = { ...process.env, NODE_ENV: "production" };
+      } else mockExists.mockResolvedValue(exists);
+      const preflight = assertNoCloudResumeFailureHold("user-1");
+      if (reason)
+        await expect(preflight).rejects.toMatchObject({
+          cleanupClaimFailureReason: reason,
+        });
+      else await expect(preflight).resolves.toBeUndefined();
+      if (mockConfigured)
+        expect(mockExists).toHaveBeenCalledWith(
+          "cloud_resume_failures:v1:user-1",
+        );
+      expect(mockGet).not.toHaveBeenCalled();
+      expect(mockEval).not.toHaveBeenCalled();
+    },
+  );
 
   it("cannot renew a client without its user registration, or after the guard denies it", async () => {
     const sandbox = { sandboxId: "verified-destination" } as Sandbox;

@@ -5,6 +5,10 @@ import { terminateCloudSandboxesForUser } from "@/lib/ai/tools/utils/cloud-sandb
 import { getActiveTriggerRunsForUser } from "@/lib/db/actions";
 import { cancelSubagentsForUserDeletion } from "@/lib/db/subagents";
 import { closeAndCancelAgentResources } from "@/lib/api/agent-deletion-cleanup";
+import {
+  assertNoCloudResumeFailureHold,
+  CloudWorkspaceUnavailableError,
+} from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import { POST } from "../route";
 
 jest.mock("next/server", () => ({ after: jest.fn() }));
@@ -13,6 +17,10 @@ jest.mock("@/lib/auth/get-user-id", () => ({
 }));
 jest.mock("@/lib/ai/tools/utils/cloud-sandbox", () => ({
   terminateCloudSandboxesForUser: jest.fn(),
+}));
+jest.mock("@/lib/ai/tools/utils/cloud-workspace-guard", () => ({
+  ...jest.requireActual("@/lib/ai/tools/utils/cloud-workspace-guard"),
+  assertNoCloudResumeFailureHold: jest.fn(),
 }));
 jest.mock("@/lib/db/actions", () => ({
   getActiveTriggerRunsForUser: jest.fn(),
@@ -43,6 +51,14 @@ const mockCancelSubagentsForUserDeletion =
   cancelSubagentsForUserDeletion as jest.MockedFunction<
     typeof cancelSubagentsForUserDeletion
   >;
+const mockAssertNoCloudResumeFailureHold = jest.mocked(
+  assertNoCloudResumeFailureHold,
+);
+const recoveryHoldBody = {
+  code: "workspace_recovery_hold",
+  error:
+    "To protect files in a Cloud workspace that may need recovery, sandbox deletion is blocked. Please contact HackerAI Support for help.",
+};
 const mockCloseAndCancelAgentResources =
   closeAndCancelAgentResources as jest.MockedFunction<
     typeof closeAndCancelAgentResources
@@ -158,11 +174,71 @@ describe("POST /api/delete-sandboxes", () => {
       "terminal-sandbox-deleted",
     );
     expect(mockTerminateCloudSandboxesForUser).toHaveBeenCalledWith("user_123");
+    expect(mockAssertNoCloudResumeFailureHold).toHaveBeenCalledWith("user_123");
+    expect(
+      mockAssertNoCloudResumeFailureHold.mock.invocationCallOrder[0],
+    ).toBeLessThan(mockGetActiveTriggerRunsForUser.mock.invocationCallOrder[0]);
     expect(
       mockCloseAndCancelAgentResources.mock.invocationCallOrder[0],
     ).toBeLessThan(
       mockTerminateCloudSandboxesForUser.mock.invocationCallOrder[0],
     );
+  });
+
+  it("returns a recovery-hold 409 before stopping Agent or validation runs", async () => {
+    mockAssertNoCloudResumeFailureHold.mockRejectedValueOnce(
+      new CloudWorkspaceUnavailableError("resume_failure_hold"),
+    );
+
+    const response = await POST({} as any);
+
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual(recoveryHoldBody);
+    expect(mockGetActiveTriggerRunsForUser).not.toHaveBeenCalled();
+    expect(mockCancelSubagentsForUserDeletion).not.toHaveBeenCalled();
+    expect(mockCloseAndCancelAgentResources).not.toHaveBeenCalled();
+    expect(mockTerminateCloudSandboxesForUser).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("returns the same 409 when the atomic cleanup claim finds a hold recorded after preflight", async () => {
+    mockTerminateCloudSandboxesForUser.mockRejectedValueOnce(
+      new CloudWorkspaceUnavailableError("resume_failure_hold"),
+    );
+
+    const response = await POST({} as any);
+
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual(recoveryHoldBody);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it.each(["store_error", "claim_conflict"] as const)(
+    "keeps other unavailable-workspace reasons (%s) as generic failures",
+    async (reason) => {
+      mockTerminateCloudSandboxesForUser.mockRejectedValueOnce(
+        new CloudWorkspaceUnavailableError(reason),
+      );
+
+      const response = await POST({} as any);
+
+      expect(response.status).toBe(500);
+      await expect(response.json()).resolves.toEqual({
+        error: "Failed to delete sandboxes",
+      });
+    },
+  );
+
+  it("does not stop runs when the recovery-hold preflight cannot read the store", async () => {
+    mockAssertNoCloudResumeFailureHold.mockRejectedValueOnce(
+      new CloudWorkspaceUnavailableError("store_error"),
+    );
+
+    const response = await POST({} as any);
+
+    expect(response.status).toBe(500);
+    expect(mockGetActiveTriggerRunsForUser).not.toHaveBeenCalled();
+    expect(mockTerminateCloudSandboxesForUser).not.toHaveBeenCalled();
   });
 
   it("stops before termination when active Agent cleanup is not bounded", async () => {
