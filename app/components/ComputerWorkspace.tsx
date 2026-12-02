@@ -41,13 +41,6 @@ import {
   type LoadedWorkspaceFile,
 } from "./WorkspaceFilesPanel";
 import WorkspaceFilePreview from "./WorkspaceFilePreview";
-import {
-  elapsedMs,
-  saveFailureReason,
-  telemetryNow,
-  trackWorkspaceFiles,
-  type WorkspaceDownloadFailureReason,
-} from "@/lib/analytics/workspace-files";
 import { downloadFile } from "@/lib/utils/file-download";
 import { isTauriEnvironment } from "../hooks/useTauri";
 import { useComputerSidebarOverlay } from "@/hooks/use-workspace-layout";
@@ -169,27 +162,6 @@ export function ComputerWorkspace({
     },
     [],
   );
-
-  // Background mounts keep tabs alive while hidden; count only what users see.
-  // Refs survive effect replay, so each chat reports once per mounted workspace.
-  const exposedChat = useRef<string | null>(null);
-  const viewedChat = useRef<string | null>(null);
-  useEffect(() => {
-    if (!open) return;
-    if (
-      exposedChat.current !== chatId &&
-      trackWorkspaceFiles("workspace_files_exposed", {})
-    ) {
-      exposedChat.current = chatId;
-    }
-    if (
-      active === "files" &&
-      viewedChat.current !== chatId &&
-      trackWorkspaceFiles("workspace_files_viewed", {})
-    ) {
-      viewedChat.current = chatId;
-    }
-  }, [open, active, chatId]);
 
   // Reconcile explicit open requests before rendering the selected panel. Streaming
   // updates and Activity timeline navigation retain the user's selected tab.
@@ -597,7 +569,6 @@ export function ComputerWorkspace({
                   return file ? (
                     <CapturedFilePreview
                       file={file}
-                      visible={open && active === tab.id}
                       compact={phone}
                       onClose={() => closeTab(tab.id)}
                     />
@@ -646,26 +617,12 @@ function LoadedFilePreview({
   const download = async () => {
     setBusy(true);
     setError("");
-    const started = telemetryNow();
-    const track = (
-      outcome: "success" | "initiated" | "canceled" | "failed",
-      reason?: WorkspaceDownloadFailureReason,
-    ) =>
-      trackWorkspaceFiles("workspace_file_download", {
-        outcome,
-        source: "workspace",
-        file_kind: "workspace_snapshot",
-        entry_point: "computer_files",
-        reason,
-        duration_ms: elapsedMs(started),
-      });
     try {
       if (isTauriEnvironment()) {
-        const result = await downloadFile({
+        await downloadFile({
           filename: loaded.file.name,
           content: loaded.bytes,
         });
-        track(result.outcome, saveFailureReason(result));
       } else {
         const url = URL.createObjectURL(new Blob([loaded.bytes]));
         const link = document.createElement("a");
@@ -675,11 +632,8 @@ function LoadedFilePreview({
         link.click();
         link.remove();
         setTimeout(() => URL.revokeObjectURL(url), 30_000);
-        track("initiated");
       }
     } catch (cause) {
-      // The snapshot bytes are already loaded; only the save handoff failed.
-      track("failed", "write_failed");
       setError(cause instanceof Error ? cause.message : "Download failed.");
     } finally {
       setBusy(false);

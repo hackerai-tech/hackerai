@@ -14,7 +14,12 @@
 
 import { OperationChannelRouter } from "./operation-channels";
 import { ConvexHttpClient } from "convex/browser";
-import { Centrifuge, Subscription, PublicationContext } from "centrifuge";
+import {
+  Centrifuge,
+  Subscription,
+  SubscriptionState,
+  PublicationContext,
+} from "centrifuge";
 import WebSocket from "ws";
 import { spawn, ChildProcess } from "child_process";
 import os from "os";
@@ -60,6 +65,12 @@ const IDLE_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
 
 // Idle check interval: check every 5 minutes
 const IDLE_CHECK_INTERVAL_MS = 5 * 60 * 1000;
+
+// Presence sweeps retire a registered connection that is missing from the
+// relay once its last heartbeat is older than two minutes. Refresh it while
+// subscribed (matching Desktop's cadence) so a brief WebSocket drop on a
+// long-lived connection stays inside the reconnect grace window.
+const RELAY_HEARTBEAT_INTERVAL_MS = 30 * 1000;
 
 // Production Convex URL - hardcoded for the published package
 const PRODUCTION_CONVEX_URL = "https://convex.haiusercontent.com";
@@ -324,6 +335,10 @@ export class LocalSandboxClient {
   private relayTransport: string | null = null;
   private privateArtifactStorageReady = false;
   private privateArtifactNamespace?: string;
+  private heartbeatTimer?: NodeJS.Timeout;
+  private heartbeatInFlight = false;
+  private heartbeatRequested = false;
+  private heartbeatFailing = false;
 
   constructor(
     private config: Config,
@@ -501,13 +516,8 @@ export class LocalSandboxClient {
         result.centrifugoWsUrl,
         result.centrifugoToken,
       );
-      await this.convexHttp.mutation(
-        api.localSandbox.ready as never,
-        {
-          token: this.config.token,
-          connectionId: this.connectionId,
-        } as never,
-      );
+      await this.markReady();
+      this.startHeartbeat();
       console.log(
         chalk.green(
           `✓ Connected to command relay (${this.relayTransport ?? "unknown transport"})`,
@@ -1268,6 +1278,87 @@ export class LocalSandboxClient {
     }
   }
 
+  // Owner- and token-validated; records the heartbeat without changing
+  // connection membership. Fails once the connection is no longer active.
+  private async markReady(): Promise<void> {
+    await this.convexHttp.mutation(
+      api.localSandbox.ready as never,
+      {
+        token: this.config.token,
+        connectionId: this.connectionId,
+      } as never,
+      // A slow heartbeat must not block token refresh or disconnect.
+      { skipQueue: true },
+    );
+  }
+
+  private startHeartbeat(): void {
+    // Mark fresh as soon as the relay resubscribes after a transient drop.
+    this.subscription?.on("subscribed", () => this.requestHeartbeat());
+    this.scheduleHeartbeat();
+  }
+
+  private scheduleHeartbeat(): void {
+    if (this.isShuttingDown) return;
+    if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
+    this.heartbeatTimer = setTimeout(() => {
+      this.heartbeatTimer = undefined;
+      this.requestHeartbeat();
+    }, RELAY_HEARTBEAT_INTERVAL_MS);
+  }
+
+  // Serialized: at most one heartbeat in flight; a request that arrives
+  // meanwhile runs once after it settles.
+  private requestHeartbeat(): void {
+    if (this.isShuttingDown) return;
+    if (this.heartbeatInFlight) {
+      this.heartbeatRequested = true;
+      return;
+    }
+    if (this.heartbeatTimer) {
+      clearTimeout(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+    // Only a subscribed client is live; heartbeats while disconnected would
+    // hide a relay that never comes back from the presence sweep.
+    if (this.subscription?.state !== SubscriptionState.Subscribed) {
+      this.scheduleHeartbeat();
+      return;
+    }
+    this.heartbeatInFlight = true;
+    void this.markReady()
+      .then(
+        () => {
+          if (this.heartbeatFailing && !this.isShuttingDown) {
+            console.log(chalk.green("✓ Relay heartbeat restored"));
+          }
+          this.heartbeatFailing = false;
+        },
+        (error: unknown) => {
+          if (this.isShuttingDown || this.heartbeatFailing) return;
+          this.heartbeatFailing = true;
+          const message =
+            error instanceof Error ? error.message : String(error);
+          console.warn(chalk.yellow(`⚠️  Relay heartbeat failed: ${message}`));
+        },
+      )
+      .finally(() => {
+        this.heartbeatInFlight = false;
+        if (this.heartbeatRequested) {
+          this.heartbeatRequested = false;
+          this.requestHeartbeat();
+        } else {
+          this.scheduleHeartbeat();
+        }
+      });
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
+    this.heartbeatTimer = undefined;
+    this.heartbeatRequested = false;
+  }
+
   private startIdleCheck(): void {
     this.idleCheckInterval = setInterval(() => {
       const idleTime = Date.now() - this.lastActivityTime;
@@ -1305,6 +1396,7 @@ export class LocalSandboxClient {
 
     this.isShuttingDown = true;
     this.stopIdleCheck();
+    this.stopHeartbeat();
 
     // Stop all PTY sessions
     this.processRunner.stopAll();
