@@ -90,12 +90,29 @@ describe("saveFullOutputToFile", () => {
           new LocalFileRequestError("dispatch_error", "PRIVATE error"),
         );
       const event = jest.spyOn(phLogger, "event").mockImplementation(() => {});
+      const info = jest.spyOn(console, "info").mockImplementation(() => {});
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
       try {
         await saveFullOutputToFile(sandbox as any, "PRIVATE output");
-        const outcomes = event.mock.calls.filter(
-          ([name]) => name === "terminal_output_persistence_result",
+        // The canonical result is the only PostHog event for every save.
+        expect(event.mock.calls.map(([name]) => name)).toEqual([
+          "terminal_output_persistence_result",
+        ]);
+        const outcomes = event.mock.calls;
+        const consoleEvents = [...info.mock.calls, ...warn.mock.calls].map(
+          ([line]) => JSON.parse(line as string),
         );
-        expect(outcomes).toHaveLength(1);
+        if (result === "saved") expect(consoleEvents).toEqual([]);
+        else {
+          // Recovered and failed saves keep the structured console event
+          // with the same metadata as the canonical result.
+          expect(consoleEvents).toHaveLength(1);
+          const { timestamp, level, event: name, ...fields } = consoleEvents[0];
+          expect(name).toBe("terminal_output_persistence_failure");
+          expect(level).toBe(result === "recovered" ? "info" : "warn");
+          expect(typeof timestamp).toBe("string");
+          expect(outcomes[0][1]).toEqual(fields);
+        }
         expect(outcomes[0][1]).toMatchObject({
           result,
           client_surface: "desktop",
@@ -107,9 +124,13 @@ describe("saveFullOutputToFile", () => {
           expect(outcomes[0][1]).toMatchObject({
             local_file_failure: "dispatch_error",
           });
-        expect(JSON.stringify(event.mock.calls)).not.toContain("PRIVATE");
+        expect(JSON.stringify([event.mock.calls, consoleEvents])).not.toContain(
+          "PRIVATE",
+        );
       } finally {
         event.mockRestore();
+        info.mockRestore();
+        warn.mockRestore();
       }
     },
   );
@@ -137,7 +158,7 @@ describe("saveFullOutputToFile", () => {
       ).toBeNull();
       expect(sandbox.files.write).toHaveBeenCalledTimes(1);
       expect(event).toHaveBeenCalledWith(
-        "terminal_output_persistence_failure",
+        "terminal_output_persistence_result",
         expect.objectContaining({
           failure_category: "aborted",
           failure_stage: "write_output",
@@ -223,7 +244,7 @@ describe("saveFullOutputToFile", () => {
       ).resolves.toBeNull();
       expect(sandbox.files.write).not.toHaveBeenCalled();
       expect(eventSpy).toHaveBeenCalledWith(
-        "terminal_output_persistence_failure",
+        "terminal_output_persistence_result",
         expect.objectContaining({
           failure_stage: "ensure_directory",
           result: "failed",
@@ -359,7 +380,7 @@ describe("saveFullOutputToFile", () => {
       expect.stringContaining('"failure_category":"transport"'),
     );
     expect(eventSpy).toHaveBeenCalledWith(
-      "terminal_output_persistence_failure",
+      "terminal_output_persistence_result",
       expect.objectContaining({
         provider: "desktop",
         attempt_count: 2,
@@ -437,7 +458,7 @@ describe("saveFullOutputToFile", () => {
     expect(payload).not.toContain("private command output");
     expect(payload).not.toContain("/private/user/evidence.txt");
     expect(eventSpy).toHaveBeenCalledWith(
-      "terminal_output_persistence_failure",
+      "terminal_output_persistence_result",
       expect.objectContaining({
         provider: "desktop",
         attempt_count: 1,

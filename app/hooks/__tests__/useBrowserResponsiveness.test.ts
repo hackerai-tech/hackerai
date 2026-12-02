@@ -44,6 +44,8 @@ describe("browser responsiveness summaries", () => {
         scroll_count: 1,
         input_frame_delay_max_ms: expect.any(Number),
         scroll_frame_gap_max_ms: expect.any(Number),
+        performance_event_version: 2,
+        telemetry_sample_rate: 0.02,
       }),
     );
     expect(
@@ -100,12 +102,19 @@ describe("browser responsiveness summaries", () => {
     }
   });
 
-  it("uses stable user sampling", () => {
-    const selected = Array.from({ length: 1000 }, (_, i) => `user-${i}`).filter(
-      sampleBrowserPerformance,
-    );
-    expect(selected.length).toBeGreaterThan(80);
-    expect(selected.length).toBeLessThan(120);
-    expect(selected.every(sampleBrowserPerformance)).toBe(true);
+  it("samples a stable 2% of users from within the former 10% cohort", () => {
+    // The version 1 cohort: the same hash, modulo 10.
+    const formerCohort = (userId: string) => {
+      let hash = 0;
+      for (let i = 0; i < userId.length; i++)
+        hash = (hash * 31 + userId.charCodeAt(i)) | 0;
+      return (hash >>> 0) % 10 === 0;
+    };
+    const users = Array.from({ length: 20_000 }, (_, i) => `user_${i}`);
+    const selected = users.filter(sampleBrowserPerformance);
+    expect(selected.length).toBeGreaterThan(320);
+    expect(selected.length).toBeLessThan(480);
+    expect(selected.every(formerCohort)).toBe(true);
+    expect(users.filter(sampleBrowserPerformance)).toEqual(selected);
   });
 });

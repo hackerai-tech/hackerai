@@ -111,6 +111,10 @@ type DesktopAckSettlement = Readonly<AcknowledgedCommandSettlement> & {
     >;
 };
 
+/** Start/final cohort rate. Diagnostic finals outside it are still emitted
+ * with an inclusion probability of 1; summaries count every command. */
+const DETAIL_SAMPLE_RATE = 0.01;
+
 const emptyCounts = () => ({
   startedCount: 0,
   settledCount: 0,
@@ -263,13 +267,15 @@ export class DesktopAckTelemetry {
     }
     const generation = this.generation;
     const dedupeKey = JSON.stringify([context.connectionId, context.commandId]);
-    const sampled = sampleDiagnosticOperation(dedupeKey);
+    // The same key and hash keep each sampled start paired with its final.
+    const sampled = sampleDiagnosticOperation(dedupeKey, DETAIL_SAMPLE_RATE);
     const properties = {
       ...this.properties,
       commandId: context.commandId,
       ...(context.chatId && { chatId: context.chatId }),
       ...(context.triggerRunId && { triggerRunId: context.triggerRunId }),
       telemetry_sampled: sampled,
+      telemetry_detail_sample_rate: DETAIL_SAMPLE_RATE,
     };
     this.markActivity();
     this.counts.startedCount++;
@@ -280,7 +286,7 @@ export class DesktopAckTelemetry {
         "desktop_ack_command_started",
         {
           ...properties,
-          telemetry_sample_rate: 0.1,
+          telemetry_sample_rate: DETAIL_SAMPLE_RATE,
         },
         dedupeKey,
       );
@@ -429,7 +435,7 @@ export class DesktopAckTelemetry {
         "desktop_ack_command_settled",
         {
           ...properties,
-          telemetry_sample_rate: diagnostic ? 1 : 0.1,
+          telemetry_sample_rate: diagnostic ? 1 : DETAIL_SAMPLE_RATE,
           outcome: result.outcome,
           reason: result.reason,
           ...(result.reason === "stopped" &&

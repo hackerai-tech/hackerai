@@ -154,10 +154,6 @@ const emitPersistenceFailure = (args: {
     ...(args.telemetry?.userId && { userId: args.telemetry.userId }),
     ...fields,
   });
-  phLogger.event("terminal_output_persistence_failure", {
-    ...(args.telemetry?.userId && { userId: args.telemetry.userId }),
-    ...fields,
-  });
 };
 
 /** Builds a stable, non-identifying output directory for one chat scope. */

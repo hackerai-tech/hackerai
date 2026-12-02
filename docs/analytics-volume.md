@@ -20,13 +20,28 @@ no X evidence and are not inferred to be X traffic.
 
 ## Customer-visible performance
 
-`chat_visible_response_performance` records one best-effort summary per new
-Ask/Agent POST for an already identified, consent-eligible browser user. GET
-reconnects and loaded history do not start samples. Correlate by `sample_id`,
-`chat_id`, and `trigger_run_id` when available. Retain errors, aborts, navigation,
-superseded requests, and null first-text timings; null is not a fast response.
+`chat_visible_response_performance` measures new Ask/Agent POSTs for an
+already identified, consent-eligible browser user. GET reconnects and loaded
+history do not start samples. Correlate by `sample_id`, `chat_id`, and
+`trigger_run_id` when available. Null first-text timings are not fast responses.
 Use `visible_text_observed=true` and `backgrounded=false` for foreground latency
 percentiles, and report the excluded/missing share alongside them.
+
+Version 1 (`performance_event_version=1`) emits every response with
+`telemetry_sample_rate=1`. Version 2 emits a routine response only when its
+opaque `sample_id` falls in the stable 10% hash selection, with
+`telemetry_sample_rate=0.1`. Routine means a completed, never-backgrounded
+response with visible text, first visible text under 10 seconds, every
+inter-update gap under 5 seconds and under 30 seconds from the last visible text
+to finish. Every other version 2 response is emitted with
+`telemetry_sample_rate=1`: errors, aborts, navigation, superseded requests,
+missing visible text, backgrounding, first text at 10 seconds or later, a gap of
+5 seconds or more, or a tail of 30 seconds or more. Weight each event by
+`1 / coalesce(telemetry_sample_rate, 1)` for response counts, shares and
+percentiles; the rate is the exact inclusion probability, so versions can be
+combined in one weighted query. Unweighted version 2 counts and percentiles are
+biased toward slow and exceptional responses. A slow-response rate is the
+weighted retained count over the weighted total, not over raw events.
 
 `first_visible_text_ms` starts at transport dispatch and ends after a DOM text
 commit and two animation-frame callbacks, when a rendered text element intersects
@@ -58,14 +73,21 @@ during that interval. If the only matching evidence is a
 **tool activity, original client visibility unknown**. With only the text
 sample, both tool activity and original client visibility are unknown.
 
-`chat_browser_responsiveness` uses stable 10% sampling of identified users.
+`chat_browser_responsiveness` uses stable sampling of identified users by a
+hash of the user ID. Version 1 (`performance_event_version=1`) selected 10%
+(`telemetry_sample_rate=0.1`). Version 2 selects 2% (`telemetry_sample_rate=0.02`);
+its users are a subset of the version 1 cohort, so a selected user keeps
+reporting across the boundary and dropped users stop. Selected users keep the
+same metrics, windows and consent protections.
 It aggregates textarea input-to-frame delay, frame gaps during scrolling,
 Long Tasks, and Event Timing entry counts/durations for at most one minute, flushing on
 visibility change, page hide, and cleanup. Idle windows emit nothing. API support
 booleans distinguish unsupported metrics from observed zeroes. Frame delays are
 main-thread proxies, not compositor frame rates. The maximum Event Timing entry
 duration is not the standardized INP statistic. Compare per-user distributions;
-do not multiply sampled-user counts into exact totals.
+do not multiply sampled-user counts into exact totals. Filter by version when
+comparing periods across the cohort change; the smaller cohort widens the
+uncertainty of tail percentiles.
 
 Both events contain only bounded metadata, timings, counts, and correlation IDs.
 They do not capture message text, keys, DOM content, selectors, or raw browser
@@ -138,15 +160,23 @@ include the loaded frontend commit when available; worker version alone cannot
 identify the Desktop frontend. Deduplicate by event name, connection and command.
 
 Schema version 1 emits every identified command's start/final. Version 2 keeps
-stable 10% command samples, selected by hashing connection/command IDs at start.
-Sampled starts and finals carry `telemetry_sampled=true`. Every incomplete,
-canceled, error-frame, nonzero/unknown-exit, retry/resume/publish-failure or
-30-second-plus settlement is retained, including unsampled commands; these
-extra finals carry `telemetry_sampled=false`. `telemetry_sample_rate` is 1 for
-always-retained diagnostic finals and 0.1 for routine sampled details. For
-unbiased detailed coverage and latency distributions, filter version 2 to
-`telemetry_sampled=true` on **both** sides, including diagnostic finals in that
-cohort. Do not divide all retained finals by sampled starts.
+stable command samples, selected by hashing connection/command IDs at start;
+the same key selects the final. Sampled starts and finals carry
+`telemetry_sampled=true`. Every incomplete, canceled, error-frame,
+nonzero/unknown-exit, retry/resume/publish-failure or 30-second-plus
+settlement is retained, including unsampled commands; these extra finals carry
+`telemetry_sampled=false`. `telemetry_sample_rate` is the event's inclusion
+probability: 1 for always-retained diagnostic finals (sampled or not) and the
+detail cohort rate for routine sampled starts and finals.
+
+Earlier version 2 builds sampled 10% and omit `telemetry_detail_sample_rate`.
+Current builds sample a 1% subset of those commands and add
+`telemetry_detail_sample_rate=0.01` to every start and final, including
+diagnostic finals. Treat a missing value as 0.1. For unbiased detailed coverage
+and latency distributions, filter version 2 to `telemetry_sampled=true` on
+**both** sides, including diagnostic finals in that cohort, group or weight by
+the detail cohort rate, and never pool raw cohorts from mixed builds. Do not
+divide all retained finals by sampled starts.
 
 `desktop_ack_delivery_summary` carries unsampled version 2 counters for every
 consent-eligible identified command, independently of detail sampling. One bridge
@@ -203,6 +233,16 @@ resume or publish-failure evidence; never claim a retransmission alone proves
 recovery. Counts, pending bytes and duration are frozen before buffer release,
 including when native invocation or publication has not returned. No command
 text, stdout/stderr, error message, paths or environment values are collected.
+
+## Terminal output persistence
+
+`terminal_output_persistence_result` is the canonical PostHog outcome, emitted
+once per eligible full-output save as `saved`, `recovered` or `failed`. Recovered
+and failed results carry the failure metadata. The structured console log named
+`terminal_output_persistence_failure` keeps that same metadata for recovered and
+failed saves; PostHog no longer receives a duplicate event by that name. Use
+`result in ('recovered', 'failed')` on the canonical event in place of the old
+PostHog failure event.
 
 ## Terminal call timing logs
 
