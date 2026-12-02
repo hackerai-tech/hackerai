@@ -1,7 +1,7 @@
 "use client";
 
-import { memo } from "react";
-import { useRouter } from "next/navigation";
+import { memo, type ReactNode } from "react";
+import Link from "next/link";
 import { CalendarClock } from "lucide-react";
 import type { ChatStatus, SidebarToolError } from "@/types/chat";
 import ToolBlock from "@/components/ui/tool-block";
@@ -50,6 +50,25 @@ function failureContent(toolCallId: string, error: unknown): SidebarToolError {
   };
 }
 
+/** A real link, so Schedules can open in a new tab or be copied. */
+function SchedulesLink({
+  label,
+  children,
+}: {
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <Link
+      href="/schedules"
+      aria-label={label}
+      className="flex max-w-full rounded-[15px] transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      {children}
+    </Link>
+  );
+}
+
 export const ScheduleToolHandler = memo(function ScheduleToolHandler({
   part,
   status,
@@ -57,7 +76,6 @@ export const ScheduleToolHandler = memo(function ScheduleToolHandler({
   part: any;
   status: ChatStatus;
 }) {
-  const router = useRouter();
   const { toolCallId = "", state, input, output } = part;
   const result = output?.result ?? output;
   const icon = <CalendarClock aria-hidden="true" />;
@@ -88,27 +106,27 @@ export const ScheduleToolHandler = memo(function ScheduleToolHandler({
   if (action === "list") {
     const count = Array.isArray(result.schedules) ? result.schedules.length : 0;
     return (
-      <ToolBlock
-        icon={icon}
-        action="Read schedules"
-        target={`${count} ${count === 1 ? "schedule" : "schedules"}`}
-        isClickable
-        onClick={() => router.push("/schedules")}
-        accessibleLabel="Read schedules. Open Schedules"
-      />
+      <SchedulesLink label="Read schedules. Open Schedules">
+        <ToolBlock
+          icon={icon}
+          action="Read schedules"
+          target={`${count} ${count === 1 ? "schedule" : "schedules"}`}
+        />
+      </SchedulesLink>
     );
   }
 
   const name =
     typeof result.schedule?.name === "string" ? result.schedule.name : "";
   return (
-    <ToolBlock
-      icon={icon}
-      action={DONE[action] ?? "Schedule saved"}
-      target={name || undefined}
-      isClickable
-      onClick={() => router.push("/schedules")}
-      accessibleLabel={`${DONE[action] ?? "Schedule saved"}. Open Schedules`}
-    />
+    <SchedulesLink
+      label={`${DONE[action] ?? "Schedule saved"}. Open Schedules`}
+    >
+      <ToolBlock
+        icon={icon}
+        action={DONE[action] ?? "Schedule saved"}
+        target={name || undefined}
+      />
+    </SchedulesLink>
   );
 });

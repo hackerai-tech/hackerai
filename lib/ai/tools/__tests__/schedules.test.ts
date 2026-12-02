@@ -82,8 +82,28 @@ describe("manage_schedules", () => {
       .mockRejectedValueOnce(new Error("network"));
     await expect(
       run({ action: "update", schedule_id: "schedule-1", name: "Renamed" }),
-    ).resolves.toMatchObject({ success: true, action: "update" });
+    ).resolves.toMatchObject({
+      success: true,
+      action: "update",
+      schedule_id: "schedule-1",
+    });
     expect(mutation).toHaveBeenCalledTimes(1);
+  });
+
+  it("propagates cancellation during the read-back", async () => {
+    const { createManageSchedules } = await load();
+    const controller = new AbortController();
+    const cancelled = new Error("aborted");
+    query.mockResolvedValueOnce([row()]).mockImplementationOnce(async () => {
+      controller.abort();
+      throw cancelled;
+    });
+    await expect(
+      (createManageSchedules(context) as any).execute(
+        { action: "pause", schedule_id: "schedule-1" },
+        { ...options, abortSignal: controller.signal },
+      ),
+    ).rejects.toBe(cancelled);
   });
 
   it("changes nothing for an account without Schedules, but still lets it pause", async () => {

@@ -273,14 +273,19 @@ export const createManageSchedules = (
         }
         outcome = "success";
         // The change is committed; failing to read it back must not report
-        // it as failed and invite a duplicate create.
+        // it as failed and invite a duplicate create. Cancellation still
+        // propagates.
         const saved = await list().then(
           (rows) => rows.find((row) => row.id === id),
-          () => undefined,
+          (error) => {
+            if (abortSignal?.aborted) throw error;
+            return undefined;
+          },
         );
         return {
           success: true as const,
           action,
+          schedule_id: id,
           ...(saved && { schedule: describeSchedule(saved) }),
           manage_url: "/schedules",
         };
