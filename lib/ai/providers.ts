@@ -1503,6 +1503,9 @@ export const MINIMAX_M3_SLUG = "minimax/minimax-m3";
 // Vision, so the lossy description hop is paid only when both direct routes fail.
 export const AUXILIARY_VISION_SLUG = MINIMAX_M3_SLUG;
 export const DEEPSEEK_V4_PRO_0813_SLUG = "deepseek/deepseek-v4-pro-0813";
+// Internal classifier for the shadow new-payer abuse review; never a chat model.
+export const AMAZON_ERGO_1_SLUG = "amazon/ergo-1.0";
+export const ABUSE_REVIEW_MODEL_KEY = "abuse-review-model";
 
 export const getOpenRouterProviderRoutingForModel = (
   modelSlug: string,
@@ -1561,6 +1564,7 @@ const buildProviderMap = (
     // Image understanding for text-only routes. The resulting description is
     // injected as untrusted text; this model never becomes the active agent.
     "auxiliary-vision-model": or(AUXILIARY_VISION_SLUG),
+    [ABUSE_REVIEW_MODEL_KEY]: or(AMAZON_ERGO_1_SLUG),
   } as Record<string, any>;
 };
 
@@ -1621,6 +1625,7 @@ export const modelDisplayNames: Record<ModelName, string> &
   "fallback-ask-model": "Auto, an intelligent model router built by HackerAI",
   "title-generator-model": "GLM 5.3 Flash",
   "auxiliary-vision-model": "Auxiliary vision model",
+  [ABUSE_REVIEW_MODEL_KEY]: "Amazon Ergo 1.0",
 };
 
 export const getModelDisplayName = (modelName: ModelName): string => {

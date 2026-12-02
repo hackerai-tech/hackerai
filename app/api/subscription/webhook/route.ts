@@ -72,6 +72,10 @@ import {
   proMonthlyPricingExperimentProperties,
 } from "@/lib/experiments/pro-monthly-pricing";
 import { hasActiveSuspensionForUser } from "@/lib/suspensions";
+import {
+  newPayerRiskScoringEnabled,
+  queueNewPayerRiskScore,
+} from "@/lib/billing/new-payer-risk-intake";
 
 const WEBHOOK_LOG_PREFIX = "[Subscription Webhook]";
 const WEBHOOK_LOG_CONTEXT = {
@@ -1722,6 +1726,30 @@ async function handleInvoicePaid(
             orgId,
             tier,
           },
+        );
+      }
+
+      // Shadow fraud measurement for single-user paid starts. It runs after
+      // the response and never changes this webhook's outcome.
+      const [riskUserId] = userIds;
+      if (
+        userIds.length === 1 &&
+        riskUserId &&
+        invoice.id &&
+        newPayerRiskScoringEnabled()
+      ) {
+        const invoiceId = invoice.id;
+        after(() =>
+          queueNewPayerRiskScore({
+            invoiceId,
+            customerId,
+            userId: riskUserId,
+          }).catch((error) => {
+            console.warn("[Subscription Webhook] New payer risk not queued:", {
+              invoiceId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }),
         );
       }
     }
