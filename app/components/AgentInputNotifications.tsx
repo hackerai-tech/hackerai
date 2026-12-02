@@ -7,6 +7,7 @@ import { isTauriEnvironment } from "@/app/hooks/useTauri";
 import {
   useAgentInputNotifications,
   useDesktopNotificationOpen,
+  useScheduleReportNotifications,
 } from "@/app/hooks/useAgentInputNotifications";
 import {
   detectAgentInputTransport,
@@ -43,6 +44,11 @@ function AgentInputNotificationSubscriber({
   return null;
 }
 
+function ScheduleReportNotificationSubscriber({ userId }: { userId: string }) {
+  useScheduleReportNotifications(userId);
+  return null;
+}
+
 function DesktopNotificationOpener() {
   useDesktopNotificationOpen();
   return null;
@@ -73,6 +79,9 @@ export function AgentInputNotifications() {
           userId={userId}
           transport={transport}
         />
+      )}
+      {enabled && isAuthenticated && transport === "browser" && (
+        <ScheduleReportNotificationSubscriber key={userId} userId={userId} />
       )}
     </>
   );

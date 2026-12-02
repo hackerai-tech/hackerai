@@ -22,7 +22,7 @@ const copy = {
   },
   browser: {
     description:
-      "Alert me when Agent needs an answer or approval. Works while a HackerAI tab is open.",
+      "Alert me when Agent needs an answer or approval, or a scheduled report arrives. Works while a HackerAI tab is open.",
     blocked:
       "Notifications are blocked for this site. Allow them in your browser's site settings",
   },

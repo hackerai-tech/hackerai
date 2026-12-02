@@ -156,6 +156,13 @@ function ScheduleRow({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1">
+          {schedule.chatId && (
+            <Button asChild variant="ghost" size="sm">
+              <Link href={`/c/${encodeURIComponent(schedule.chatId)}`}>
+                Open chat
+              </Link>
+            </Button>
+          )}
           {!archived && enabled && (
             <Button
               variant="outline"

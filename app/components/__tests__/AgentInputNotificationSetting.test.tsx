@@ -81,7 +81,7 @@ describe("AgentInputNotificationSetting", () => {
     const toggle = await waitFor(getSwitch);
     expect(toggle).toHaveAttribute("aria-checked", "false");
     expect(toggle).toHaveAccessibleDescription(
-      "Alert me when Agent needs an answer or approval. Works while a HackerAI tab is open.",
+      "Alert me when Agent needs an answer or approval, or a scheduled report arrives. Works while a HackerAI tab is open.",
     );
     expect(requestPermission).not.toHaveBeenCalled();
   });

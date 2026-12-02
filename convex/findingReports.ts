@@ -1,6 +1,12 @@
 import { ConvexError, v } from "convex/values";
-import type { Id } from "./_generated/dataModel";
-import { mutation, query, type QueryCtx } from "./lib/serviceFunctions";
+import type { Doc, Id } from "./_generated/dataModel";
+import {
+  mutation,
+  query,
+  type MutationCtx,
+  type QueryCtx,
+} from "./lib/serviceFunctions";
+import { createChatHistoryAccess } from "./lib/chatHistoryAccess";
 import { validateServiceKey } from "./lib/utils";
 import {
   assertUserCanAccessChatHistory,
@@ -19,6 +25,12 @@ import {
   REPORT_FINDING_LIMIT,
   REPORT_HISTORY_LIMIT,
 } from "../lib/schedules/report-history";
+import {
+  formatReportMessage,
+  newReportChatId,
+  shouldPostReport,
+  type ReportChatEntry,
+} from "../lib/schedules/report-chat";
 
 const ownerArgs = { serviceKey: v.string(), userId: v.string() };
 const idField = { id: v.id("finding_report_schedules") };
@@ -68,6 +80,7 @@ export const list = query({
       nextAt: v.union(v.number(), v.null()),
       state: scheduleState,
       runs: v.array(historyEntry),
+      chatId: v.optional(v.string()),
     }),
   ),
   handler: async (ctx, args) => {
@@ -84,6 +97,7 @@ export const list = query({
         timing: row.timing,
         nextAt: row.next_at,
         state: row.state,
+        ...(row.chat_id && { chatId: row.chat_id }),
         runs: row.runs.map(({ at, entries, clipped, status }) => {
           const repeatCount = entries.filter((entry) => entry.repeated).length;
           return {
@@ -269,6 +283,94 @@ export const due = query({
   },
 });
 
+/**
+ * Posts a report into the schedule's chat, creating one when the schedule has
+ * none or its chat was deleted, and marks the chat as having a new result.
+ */
+async function postReportToChat(
+  ctx: MutationCtx,
+  row: Doc<"finding_report_schedules">,
+  at: number,
+  report: { name: string; clipped: boolean; entries: ReportChatEntry[] },
+): Promise<string> {
+  const existing = row.chat_id
+    ? await ctx.db
+        .query("chats")
+        .withIndex("by_chat_id", (q) => q.eq("id", row.chat_id!))
+        .first()
+    : null;
+  const chat =
+    existing &&
+    existing.user_id === row.user_id &&
+    existing.deletion_started_at === undefined
+      ? existing
+      : null;
+  let chatId: string;
+  if (chat) {
+    chatId = chat.id;
+    await ctx.db.patch(chat._id, { update_time: at, last_run_finished_at: at });
+  } else {
+    chatId = newReportChatId(crypto.randomUUID());
+    await ctx.db.insert("chats", {
+      id: chatId,
+      title: report.name,
+      user_id: row.user_id,
+      update_time: at,
+      last_run_finished_at: at,
+    });
+    await createChatHistoryAccess(ctx, chatId, row.user_id);
+    // Models expect a conversation to open with a user turn, so the chat
+    // starts with the request this schedule stands for.
+    const intro = `Scheduled report: ${report.name}`;
+    await ctx.db.insert("messages", {
+      id: crypto.randomUUID(),
+      chat_id: chatId,
+      user_id: row.user_id,
+      role: "user",
+      parts: [{ type: "text", text: intro }],
+      content: intro,
+      update_time: at,
+    });
+  }
+  const text = formatReportMessage(report);
+  await ctx.db.insert("messages", {
+    id: crypto.randomUUID(),
+    chat_id: chatId,
+    user_id: row.user_id,
+    role: "assistant",
+    parts: [{ type: "text", text }],
+    content: text,
+    update_time: at,
+  });
+  return chatId;
+}
+
+/** Reports posted to the signed-in user's chats, for in-app notifications. */
+export const reportPosts = query({
+  args: {},
+  returns: v.array(v.object({ chatId: v.string(), requestId: v.string() })),
+  handler: async (ctx) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return [];
+    if (await isUserDeletionFenced(ctx.db, identity.subject)) return [];
+    if (await isUserBlockedFromChatHistory(ctx, identity.subject)) return [];
+    const rows = await ctx.db
+      .query("finding_report_schedules")
+      .withIndex("by_user_and_state", (q) => q.eq("user_id", identity.subject))
+      .take(MAX_SCHEDULES);
+    return rows.flatMap((row) =>
+      row.chat_id && row.posted_at !== undefined
+        ? [
+            {
+              chatId: row.chat_id,
+              requestId: `schedule-report:${row._id}:${row.posted_at}`,
+            },
+          ]
+        : [],
+    );
+  },
+});
+
 export const generate = mutation({
   args: {
     ...ownerArgs,
@@ -331,10 +433,31 @@ export const generate = mutation({
             .order("desc")
             .take(REPORT_FINDING_LIMIT + 1);
     const previous = row.runs.find((run) => run.status === "completed");
+    const reported = findings.slice(0, REPORT_FINDING_LIMIT);
     const entries = groupReportEntries(
-      findings.slice(0, REPORT_FINDING_LIMIT).map(({ _id }) => _id),
+      reported.map(({ _id }) => _id),
       previous?.entries ?? [],
     );
+    const clipped = findings.length > REPORT_FINDING_LIMIT;
+    const newCount = entries.filter((entry) => !entry.repeated).length;
+    const posted =
+      status === "completed" &&
+      shouldPostReport({ hasChat: row.chat_id !== undefined, newCount })
+        ? await postReportToChat(ctx, row, at, {
+            name: row.name,
+            clipped,
+            entries: entries.map(({ findingId, repeated }) => {
+              const finding = reported.find(({ _id }) => _id === findingId)!;
+              return {
+                title: finding.title,
+                findingId: finding.finding_id,
+                chatId: finding.chat_id,
+                messageId: finding.message_id,
+                repeated,
+              };
+            }),
+          })
+        : null;
     let next = row.next_at;
     if (tick) {
       // A timing whose next run cannot be found pauses; throwing here would
@@ -349,11 +472,12 @@ export const generate = mutation({
       ...(tick
         ? { next_at: next, state: next === null ? "paused" : "active" }
         : {}),
+      ...(posted && { chat_id: posted, posted_at: at }),
       runs: [
         {
           at,
           entries,
-          clipped: findings.length > REPORT_FINDING_LIMIT,
+          clipped,
           status,
         },
         ...row.runs.slice(0, REPORT_HISTORY_LIMIT - 1),

@@ -49,12 +49,32 @@ function fixture() {
     ["a", finding("a")],
     ["foreign", finding("foreign", "someone-else")],
   ]);
+  const inserted: { table: string; doc: Record<string, unknown> }[] = [];
+  const chats = new Map<string, Record<string, unknown>>();
   const ctx = {
     db: {
       get: async (id: string) => rows.get(id) ?? null,
       patch: async (id: string, patch: object) =>
-        Object.assign(rows.get(id)!, patch),
+        Object.assign(rows.get(id) ?? chats.get(id)!, patch),
+      insert: async (table: string, doc: Record<string, unknown>) => {
+        inserted.push({ table, doc });
+        if (table === "chats")
+          chats.set(doc.id as string, { ...doc, _id: doc.id });
+        return doc.id;
+      },
       query: jest.fn().mockImplementation((table) => {
+        if (table === "chats")
+          return {
+            withIndex: (
+              _index: string,
+              filter: (q: {
+                eq: (key: string, value: string) => string;
+              }) => string,
+            ) => ({
+              first: async () =>
+                chats.get(filter({ eq: (_k, value) => value })) ?? null,
+            }),
+          };
         expect(table).toBe("findings");
         return {
           withIndex: (
@@ -85,7 +105,9 @@ function fixture() {
       }),
     },
   };
-  return { ctx, rows, schedule };
+  const messages = () =>
+    inserted.filter(({ table }) => table === "messages").map(({ doc }) => doc);
+  return { ctx, rows, schedule, chats, messages };
 }
 
 describe("scheduled Findings reports", () => {
@@ -158,6 +180,48 @@ describe("scheduled Findings reports", () => {
     ]);
     expect(schedule.next_at).toBe(1_000_000);
     expect(ctx.db.query).not.toHaveBeenCalled();
+    expect(schedule).not.toHaveProperty("chat_id");
+  });
+
+  it("posts the first report to a new chat, then only runs with new Findings", async () => {
+    const { ctx, rows, schedule, chats, messages } = fixture();
+    const now = jest.spyOn(Date, "now").mockReturnValue(100_000);
+    await generate.handler(ctx, service);
+    const chatId = (schedule as { chat_id?: string }).chat_id!;
+    expect(chats.get(chatId)).toMatchObject({
+      user_id: "owner",
+      title: "Weekly digest",
+      last_run_finished_at: 100_000,
+    });
+    expect(messages().map(({ role }) => role)).toEqual(["user", "assistant"]);
+    expect(messages()[1].content).toContain(
+      "[source](/c/task-a#message=message-a)",
+    );
+
+    now.mockReturnValue(170_000);
+    await generate.handler(ctx, service);
+    expect(messages()).toHaveLength(2);
+
+    rows.set("b", finding("b"));
+    now.mockReturnValue(240_000);
+    await generate.handler(ctx, service);
+    expect(messages()).toHaveLength(3);
+    expect(messages()[2]).toMatchObject({ chat_id: chatId, role: "assistant" });
+    expect(messages()[2].content).toContain("1 new Finding,");
+    expect(chats.get(chatId)!.last_run_finished_at).toBe(240_000);
+    expect(schedule).toMatchObject({ posted_at: 240_000 });
+  });
+
+  it("starts a new report chat when the previous one was deleted", async () => {
+    const { ctx, schedule, chats, messages } = fixture();
+    jest.spyOn(Date, "now").mockReturnValue(100_000);
+    Object.assign(schedule, { chat_id: "report-gone" });
+    await generate.handler(ctx, service);
+    const chatId = (schedule as { chat_id?: string }).chat_id!;
+    expect(chatId).not.toBe("report-gone");
+    expect(chatId.startsWith("report-")).toBe(true);
+    expect(chats.has(chatId)).toBe(true);
+    expect(messages()[0]).toMatchObject({ chat_id: chatId, role: "user" });
   });
 
   it("pauses instead of staying due when the next run cannot be found", async () => {
