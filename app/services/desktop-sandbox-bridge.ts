@@ -574,6 +574,34 @@ type NativeAuthInvocation = {
   tokenDecision: ClosedConvexAuthTokenDecision;
 };
 
+/**
+ * The first committed Convex auth result its owner observed for the same page,
+ * session owner and bridge generation after a heartbeat auth stop, or
+ * "unsettled" when the owner's window closed with Convex still loading. This
+ * is frontend SDK state only: not relay presence or the backend principal.
+ */
+export type HeartbeatAuthSettlementOutcome =
+  "authenticated" | "unauthenticated" | "unsettled";
+
+const HEARTBEAT_AUTH_SETTLEMENT_EVENT =
+  "desktop_bridge_heartbeat_auth_settlement";
+// Our token recovery holds Convex in loading; only these invocations qualify.
+const HEARTBEAT_AUTH_RECOVERY_PROVIDER_STATES =
+  new Set<ConvexAuthProviderState>([
+    "token_recovery",
+    "authkit_loading_and_token_recovery",
+  ]);
+
+/** Coarse latency from the stop's monotonic read; never a timestamp. */
+function heartbeatAuthSettlementLatency(startedAt: number | undefined) {
+  const elapsed =
+    startedAt === undefined ? undefined : diagnosticElapsedSince(startedAt);
+  if (elapsed === undefined) return "unavailable";
+  if (elapsed < 1_000) return "lt_1s";
+  if (elapsed < 5_000) return "1s_5s";
+  return elapsed < 30_000 ? "5s_30s" : "30s_plus";
+}
+
 // The committed provider's latest token attempt is telemetry context only: it
 // does not identify the token a heartbeat/token callback actually carried.
 function readNativeAuthTokenDecision(
@@ -707,6 +735,16 @@ interface DesktopBridgeConfig {
    * belongs to the current session.
    */
   registrationAuthGate?: (signal: AbortSignal) => true | Promise<void>;
+  /**
+   * Diagnostics only. Offered once, after a heartbeat's own authentication
+   * stop has completed, when that heartbeat was invoked during our token
+   * recovery and Convex was still loading at the stop. The owner may call
+   * `report` at most once while the same page, session owner and bridge
+   * generation remain; ignoring the offer is always safe.
+   */
+  observeHeartbeatAuthSettlement?: (
+    report: (outcome: HeartbeatAuthSettlementOutcome) => void,
+  ) => void;
 }
 
 type NativeAuthStateReaders = Pick<
@@ -916,11 +954,28 @@ export class DesktopSandboxBridge {
       )
         return;
       if (isUnauthenticatedConvexError(error)) {
+        const diagnostics = nativeAuthDiagnostics(
+          error,
+          invocation,
+          this.config,
+        );
         this.logRelayState("disconnected", {
           reason: "heartbeat_unauthenticated",
-          ...nativeAuthDiagnostics(error, invocation, this.config),
+          ...diagnostics,
         });
+        const settlement = this.heartbeatAuthSettlementReport(
+          connectionId,
+          invocation,
+          diagnostics,
+        );
         this.terminateClient("unauthenticated");
+        if (settlement) {
+          try {
+            this.config.observeHeartbeatAuthSettlement?.(settlement);
+          } catch {
+            // Diagnostics only.
+          }
+        }
         return;
       }
       this.consecutiveHeartbeatFailures += 1;
@@ -939,6 +994,67 @@ export class DesktopSandboxBridge {
       if (this.heartbeatInFlightGeneration === generation) {
         this.heartbeatInFlightGeneration = null;
       }
+    }
+  }
+
+  /**
+   * The one-shot report for an exact heartbeat auth stop that the stop's own
+   * fields cannot settle: invoked during our token recovery and still loading
+   * at the stop. Carries only the stop's existing correlation fields and is
+   * bound to the analytics owner read at the stop.
+   */
+  private heartbeatAuthSettlementReport(
+    connectionId: string,
+    invocation: NativeAuthInvocation,
+    diagnostics: Record<string, string | number>,
+  ): ((outcome: HeartbeatAuthSettlementOutcome) => void) | undefined {
+    try {
+      const owner = readAnalyticsOwner();
+      if (
+        !this.config.observeHeartbeatAuthSettlement ||
+        invocation.convexFunction !== "localSandbox:heartbeatDesktop" ||
+        !HEARTBEAT_AUTH_RECOVERY_PROVIDER_STATES.has(
+          invocation.providerState,
+        ) ||
+        diagnostics.native_auth_frontend_state !==
+          "owner_present_convex_loading" ||
+        !owner
+      )
+        return undefined;
+      const startedAt = readDiagnosticClock();
+      const { native_launch_id, native_page_generation } = this.nativeLifecycle;
+      const requestId = diagnostics.convex_request_id;
+      let open = true;
+      return (outcome) => {
+        if (!open) return;
+        open = false;
+        try {
+          if (readAnalyticsOwner() !== owner) return;
+          captureQueuedAuthenticatedEvent({
+            event: HEARTBEAT_AUTH_SETTLEMENT_EVENT,
+            properties: {
+              connectionId,
+              version: 1,
+              outcome,
+              ...(outcome !== "unsettled" && {
+                latency: heartbeatAuthSettlementLatency(startedAt),
+              }),
+              ...(typeof requestId === "string" && {
+                convex_request_id: requestId,
+              }),
+              ...(native_launch_id !== undefined && {
+                native_launch_id,
+                native_page_generation,
+              }),
+            },
+            dedupeKey: connectionId,
+          });
+        } catch {
+          // Diagnostics only.
+        }
+      };
+    } catch {
+      return undefined;
     }
   }
 

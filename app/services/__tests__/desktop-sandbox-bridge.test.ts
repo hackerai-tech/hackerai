@@ -2094,6 +2094,249 @@ describe("native auth frontend state on authentication stops", () => {
     }
   });
 
+  describe("heartbeat auth settlement offer", () => {
+    const SETTLEMENT_EVENT = "desktop_bridge_heartbeat_auth_settlement";
+    const LIFECYCLE = {
+      launchId: "0123456789abcdef0123456789abcdef",
+      previousExit: "clean",
+      previousWebProcessTermination: "none",
+      pageGeneration: 3,
+      webProcessTermination: "none",
+    };
+    const heartbeatError = () =>
+      Object.assign(
+        new Error(
+          "[CONVEX M(localSandbox:heartbeatDesktop)] [Request ID: 0123456789abcdef] Server Error: private-token-canary",
+        ),
+        UNAUTHORIZED,
+      );
+    const settlementCaptures = () =>
+      jest
+        .mocked(captureQueuedAuthenticatedEvent)
+        .mock.calls.map(([capture]) => capture)
+        .filter(({ event }) => event === SETTLEMENT_EVENT);
+
+    // One exact heartbeat auth stop; returns the offered report, if any.
+    async function heartbeatAuthStop({
+      requestProvider = "token_recovery",
+      stopFrontend = "owner_present_convex_loading",
+    }: { requestProvider?: string; stopFrontend?: string } = {}) {
+      let provider = "ready";
+      let frontend = "owner_present_convex_authenticated";
+      const onTerminated = jest.fn();
+      const observeHeartbeatAuthSettlement = jest.fn();
+      const config = buildConfig({
+        onTerminated,
+        observeHeartbeatAuthSettlement,
+        readNativeAuthFrontendState: () => frontend,
+        readNativeAuthProviderState: () => provider,
+      });
+      const bridge = new DesktopSandboxBridge(config);
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      provider = requestProvider;
+      frontend = "owner_present_convex_loading";
+      const rejectCallback = await invokePendingCallback("heartbeat", config);
+      frontend = stopFrontend;
+      await rejectCallback(heartbeatError());
+      return { bridge, config, onTerminated, observeHeartbeatAuthSettlement };
+    }
+
+    let original: typeof mockInvokeHandler;
+    beforeEach(() => {
+      jest.useFakeTimers();
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+      original = mockInvokeHandler;
+      mockInvokeHandler = async (cmd, args) => {
+        if (cmd === "plugin:app|version") return "0.0.81";
+        if (cmd === "get_desktop_os_info")
+          return {
+            platform: "linux",
+            arch: "x64",
+            release: "6.8.0",
+            hostname: "qa-host",
+            lifecycle: LIFECYCLE,
+          };
+        return original(cmd, args);
+      };
+    });
+    afterEach(() => {
+      mockInvokeHandler = original;
+      jest.mocked(getPermittedAnalyticsUserId).mockReturnValue("user-456");
+      jest.useRealTimers();
+      jest.mocked(console.warn).mockRestore();
+    });
+
+    it.each(["token_recovery", "authkit_loading_and_token_recovery"])(
+      "offers once after the unchanged stop and reports one settlement with existing correlation only (%s)",
+      async (requestProvider) => {
+        const { bridge, config, onTerminated, observeHeartbeatAuthSettlement } =
+          await heartbeatAuthStop({ requestProvider });
+        try {
+          expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+          expect(authStopCapture("heartbeat")).toMatchObject({
+            reason: "heartbeat_unauthenticated",
+            convex_function: "localSandbox:heartbeatDesktop",
+            convex_request_id: "0123456789abcdef",
+            native_auth_request_provider_state: requestProvider,
+            native_auth_frontend_state: "owner_present_convex_loading",
+          });
+          // Offered only after the existing stop completed.
+          expect(observeHeartbeatAuthSettlement).toHaveBeenCalledTimes(1);
+          expect(
+            observeHeartbeatAuthSettlement.mock.invocationCallOrder[0],
+          ).toBeGreaterThan(onTerminated.mock.invocationCallOrder[0]);
+          expect(settlementCaptures()).toEqual([]);
+
+          const report = observeHeartbeatAuthSettlement.mock.calls[0][0];
+          await jest.advanceTimersByTimeAsync(4_000);
+          report("authenticated");
+          report("unauthenticated");
+          expect(settlementCaptures()).toEqual([
+            {
+              event: SETTLEMENT_EVENT,
+              dedupeKey: "conn-123",
+              properties: {
+                connectionId: "conn-123",
+                version: 1,
+                outcome: "authenticated",
+                latency: "1s_5s",
+                convex_request_id: "0123456789abcdef",
+                native_launch_id: LIFECYCLE.launchId,
+                native_page_generation: 3,
+              },
+            },
+          ]);
+          expect(JSON.stringify(settlementCaptures())).not.toContain("canary");
+          // The stop itself is unchanged: no restart, heartbeat or second stop.
+          const heartbeats = config.heartbeatDesktop.mock.calls.length;
+          await jest.advanceTimersByTimeAsync(
+            LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS * 4,
+          );
+          expect(config.heartbeatDesktop).toHaveBeenCalledTimes(heartbeats);
+          expect(onTerminated).toHaveBeenCalledTimes(1);
+          expect(bridge.getConnectionId()).toBeNull();
+        } finally {
+          await bridge.stop();
+        }
+      },
+    );
+
+    it("omits latency when the owner's window closed unsettled", async () => {
+      const { bridge, observeHeartbeatAuthSettlement } =
+        await heartbeatAuthStop();
+      try {
+        observeHeartbeatAuthSettlement.mock.calls[0][0]("unsettled");
+        expect(settlementCaptures()).toEqual([
+          expect.objectContaining({
+            properties: expect.not.objectContaining({
+              latency: expect.anything(),
+            }),
+          }),
+        ]);
+        expect(settlementCaptures()[0].properties).toMatchObject({
+          outcome: "unsettled",
+        });
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("reports nothing once the analytics owner changed after the stop", async () => {
+      const { bridge, observeHeartbeatAuthSettlement } =
+        await heartbeatAuthStop();
+      try {
+        jest.mocked(getPermittedAnalyticsUserId).mockReturnValue("user-789");
+        observeHeartbeatAuthSettlement.mock.calls[0][0]("authenticated");
+        expect(settlementCaptures()).toEqual([]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it.each([
+      ["invoked outside token recovery", { requestProvider: "ready" }],
+      [
+        "invoked during AuthKit loading only",
+        { requestProvider: "authkit_loading" },
+      ],
+      [
+        "already authenticated at the stop",
+        { stopFrontend: "owner_present_convex_authenticated" },
+      ],
+      [
+        "already unauthenticated at the stop",
+        { stopFrontend: "owner_present_convex_unauthenticated" },
+      ],
+      ["signed out at the stop", { stopFrontend: "owner_absent" }],
+    ])(
+      "does not offer when %s, leaving the stop unchanged",
+      async (_label, options) => {
+        const { bridge, onTerminated, observeHeartbeatAuthSettlement } =
+          await heartbeatAuthStop(options);
+        try {
+          expect(onTerminated).toHaveBeenCalledTimes(1);
+          expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+          expect(authStopCapture("heartbeat")).toMatchObject({
+            reason: "heartbeat_unauthenticated",
+          });
+          expect(observeHeartbeatAuthSettlement).not.toHaveBeenCalled();
+        } finally {
+          await bridge.stop();
+        }
+      },
+    );
+
+    it("does not offer without a permitted analytics owner", async () => {
+      jest.mocked(getPermittedAnalyticsUserId).mockReturnValue(null);
+      const { bridge, onTerminated, observeHeartbeatAuthSettlement } =
+        await heartbeatAuthStop();
+      try {
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(observeHeartbeatAuthSettlement).not.toHaveBeenCalled();
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("does not offer for the heartbeat's follow-up token callback or a token refresh stop", async () => {
+      const observeHeartbeatAuthSettlement = jest.fn();
+      const onTerminated = jest.fn();
+      const config = buildConfig({
+        onTerminated,
+        observeHeartbeatAuthSettlement,
+        readNativeAuthFrontendState: () => "owner_present_convex_loading",
+        readNativeAuthProviderState: () => "token_recovery",
+      });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        config.heartbeatDesktop.mockResolvedValueOnce({ success: false });
+        (
+          config.refreshCentrifugoTokenDesktop as jest.Mock
+        ).mockRejectedValueOnce(UNAUTHORIZED);
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        expect(authStopCapture("heartbeat")).toMatchObject({
+          convex_function: "localSandbox:refreshCentrifugoTokenDesktop",
+        });
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+
+        await bridge.start();
+        const rejectToken = await invokePendingCallback(
+          "token refresh",
+          config,
+        );
+        await rejectToken(UNAUTHORIZED);
+        expect(authStopCapture("token refresh")).toBeDefined();
+        expect(observeHeartbeatAuthSettlement).not.toHaveBeenCalled();
+      } finally {
+        await bridge.stop();
+      }
+    });
+  });
+
   describe("provider provenance", () => {
     const PROVIDER_STATES = [
       "owner_absent",

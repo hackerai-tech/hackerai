@@ -13,6 +13,7 @@ import {
   publishConvexAuthProviderState,
   type ConvexAuthProviderState,
 } from "@/lib/auth/convex-auth-diagnostics";
+import { LOCAL_SANDBOX_PRESENCE_GRACE_MS } from "@/lib/centrifugo/presence";
 
 const mockResolvedPreferences = new Map<string, string>();
 type ConvexAuthState = { isLoading: boolean; isAuthenticated: boolean };
@@ -45,9 +46,14 @@ jest.mock("@/app/services/desktop-sandbox-bridge", () => ({
 }));
 
 const mockCaptureAuthenticatedEvent = jest.fn();
+const mockPermittedAnalyticsUser = jest.fn<() => string | null>();
+const mockSubscribeAuthenticatedAnalytics = jest.fn<
+  (listener: () => void) => () => void
+>(() => jest.fn());
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: mockCaptureAuthenticatedEvent,
-  subscribeAuthenticatedAnalytics: jest.fn(() => jest.fn()),
+  getPermittedAnalyticsUserId: mockPermittedAnalyticsUser,
+  subscribeAuthenticatedAnalytics: mockSubscribeAuthenticatedAnalytics,
 }));
 
 jest.mock("sonner", () => ({
@@ -641,6 +647,266 @@ describe("useSandboxPreference", () => {
         expect(toast.error).not.toHaveBeenCalled();
       } finally {
         await signOut(view);
+      }
+    });
+  });
+
+  describe("heartbeat auth settlement observation", () => {
+    type Outcome = "authenticated" | "unauthenticated" | "unsettled";
+    type ObserverConfig = BridgeConfig & {
+      observeHeartbeatAuthSettlement?: (
+        report: (outcome: Outcome) => void,
+      ) => void;
+    };
+    type Props = { authenticated: boolean; ownerId?: string };
+    const OWNER_A: Props = { authenticated: true, ownerId: "user-a" };
+    let configs: ObserverConfig[];
+    let convexAuth: ConvexAuthState;
+    const mountConsumer = () =>
+      renderHook(
+        ({ authenticated, ownerId }: Props) =>
+          useSandboxPreference(authenticated, ownerId),
+        { initialProps: OWNER_A },
+      );
+    type View = ReturnType<typeof mountConsumer>;
+    const commit = (
+      view: View,
+      isLoading: boolean,
+      isAuthenticated: boolean,
+      props: Props = OWNER_A,
+    ) => {
+      convexAuth = { isLoading, isAuthenticated };
+      act(() => view.rerender(props));
+    };
+
+    beforeEach(() => {
+      configs = [];
+      convexAuth = signedInConvexAuth();
+      mockPermittedAnalyticsUser.mockReturnValue("user-a");
+      mockConvexAuth = () => convexAuth;
+      (DesktopSandboxBridge as jest.Mock).mockImplementation(
+        (config: ObserverConfig) => {
+          configs.push(config);
+          return {
+            start: jest.fn().mockResolvedValue("connection"),
+            stop: jest.fn().mockResolvedValue(undefined),
+            getConnectionId: () => null,
+            getEnvironmentId: () => "native-environment",
+          };
+        },
+      );
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+      // Signed out resets the page-lifetime bridge state for the next case.
+      renderHook(() => useSandboxPreference(false)).unmount();
+    });
+
+    // A connected bridge whose heartbeat stops while token recovery holds
+    // Convex in loading: the existing terminal callback, then the offer.
+    async function stopDuringRecovery({
+      fakeTimers = false,
+      analyticsOwner = "user-a",
+    }: { fakeTimers?: boolean; analyticsOwner?: string } = {}) {
+      const view = mountConsumer();
+      await waitFor(() =>
+        expect(view.result.current.desktopBridgeStatus).toBe("connected"),
+      );
+      commit(view, true, false);
+      if (fakeTimers) jest.useFakeTimers();
+      mockPermittedAnalyticsUser.mockReturnValue(analyticsOwner);
+      const report = jest.fn<(outcome: Outcome) => void>();
+      act(() => {
+        configs[0].onTerminated?.("unauthenticated");
+        configs[0].observeHeartbeatAuthSettlement?.(report);
+      });
+      return { view, report };
+    }
+
+    // The existing terminal path is unchanged: failed, no restart or retry.
+    const expectExistingStop = (view: View) => {
+      expect(view.result.current.desktopBridgeStatus).toBe("failed");
+      expect(configs).toHaveLength(1);
+    };
+
+    it.each<[string, boolean, Outcome]>([
+      ["authenticated", true, "authenticated"],
+      ["unauthenticated", false, "unauthenticated"],
+    ])(
+      "reports the first committed %s result for the same owner, once",
+      async (_label, isAuthenticated, outcome) => {
+        const { view, report } = await stopDuringRecovery();
+        try {
+          expect(report).not.toHaveBeenCalled();
+          commit(view, false, isAuthenticated);
+          expect(report.mock.calls).toEqual([[outcome]]);
+          commit(view, true, false);
+          commit(view, false, !isAuthenticated);
+          expect(report).toHaveBeenCalledTimes(1);
+          expectExistingStop(view);
+        } finally {
+          view.unmount();
+        }
+      },
+    );
+
+    it("reports unsettled only when the presence grace window closes", async () => {
+      const { view, report } = await stopDuringRecovery({ fakeTimers: true });
+      try {
+        act(() =>
+          jest.advanceTimersByTime(LOCAL_SANDBOX_PRESENCE_GRACE_MS - 1),
+        );
+        expect(report).not.toHaveBeenCalled();
+        act(() => jest.advanceTimersByTime(1));
+        expect(report.mock.calls).toEqual([["unsettled"]]);
+        // Released: a later commit is not associated with the stop.
+        commit(view, false, true);
+        expect(report).toHaveBeenCalledTimes(1);
+        expectExistingStop(view);
+      } finally {
+        view.unmount();
+      }
+    });
+
+    it.each<[string, (view: View) => void]>([
+      [
+        "the account changes while signed in",
+        (view) =>
+          commit(view, false, true, { authenticated: true, ownerId: "user-b" }),
+      ],
+      [
+        "the owner signs out",
+        (view) => commit(view, false, false, { authenticated: false }),
+      ],
+      [
+        "Retry replaces the bridge",
+        (view) => act(() => view.result.current.retryDesktopBridge()),
+      ],
+    ])("never associates a later result after %s", async (_label, change) => {
+      const { view, report } = await stopDuringRecovery({ fakeTimers: true });
+      try {
+        change(view);
+        // Even the original owner's settlement, inside the window.
+        commit(view, false, true);
+        act(() => jest.advanceTimersByTime(LOCAL_SANDBOX_PRESENCE_GRACE_MS));
+        expect(report).not.toHaveBeenCalled();
+      } finally {
+        view.unmount();
+      }
+    });
+
+    it("reports nothing at expiry after the consumer unmounted", async () => {
+      const { view, report } = await stopDuringRecovery({ fakeTimers: true });
+      view.unmount();
+      act(() => jest.advanceTimersByTime(LOCAL_SANDBOX_PRESENCE_GRACE_MS));
+      expect(report).not.toHaveBeenCalled();
+    });
+
+    it("does not carry an observation across a consumer remount", async () => {
+      const { view, report } = await stopDuringRecovery();
+      view.unmount();
+      convexAuth = signedInConvexAuth();
+      const replacement = mountConsumer();
+      try {
+        await waitFor(() =>
+          expect(replacement.result.current.desktopBridgeStatus).toBe("failed"),
+        );
+        expect(report).not.toHaveBeenCalled();
+        expectExistingStop(replacement);
+      } finally {
+        replacement.unmount();
+      }
+    });
+
+    it("declines when analytics still identifies the previous owner", async () => {
+      const { view, report } = await stopDuringRecovery({
+        analyticsOwner: "previous-owner",
+      });
+      try {
+        commit(view, false, true);
+        expect(report).not.toHaveBeenCalled();
+      } finally {
+        view.unmount();
+      }
+    });
+
+    it.each([true, false])(
+      "preserves only the same consent period (withdrawn: %s)",
+      async (withdrawn) => {
+        const { view, report } = await stopDuringRecovery();
+        try {
+          const [notifyAnalytics] =
+            mockSubscribeAuthenticatedAnalytics.mock.calls.at(-1)!;
+          act(() => {
+            if (withdrawn) {
+              mockPermittedAnalyticsUser.mockReturnValue(null);
+              notifyAnalytics();
+              mockPermittedAnalyticsUser.mockReturnValue("user-a");
+            }
+            notifyAnalytics();
+          });
+          commit(view, false, true);
+          expect(report.mock.calls).toEqual(
+            withdrawn ? [] : [["authenticated"]],
+          );
+        } finally {
+          view.unmount();
+        }
+      },
+    );
+
+    it("drops a late commit when the host has not run the expiry timer", async () => {
+      const { view, report } = await stopDuringRecovery({ fakeTimers: true });
+      const clock = jest
+        .spyOn(performance, "now")
+        .mockReturnValue(performance.now() + LOCAL_SANDBOX_PRESENCE_GRACE_MS);
+      try {
+        commit(view, false, true);
+        expect(report).not.toHaveBeenCalled();
+      } finally {
+        clock.mockRestore();
+        view.unmount();
+      }
+    });
+
+    it("does not observe a stop after Convex already settled", async () => {
+      const view = mountConsumer();
+      try {
+        await waitFor(() =>
+          expect(view.result.current.desktopBridgeStatus).toBe("connected"),
+        );
+        const report = jest.fn();
+        act(() => {
+          configs[0].onTerminated?.("unauthenticated");
+          configs[0].observeHeartbeatAuthSettlement?.(report);
+        });
+        commit(view, true, false);
+        commit(view, false, true);
+        expect(report).not.toHaveBeenCalled();
+        expectExistingStop(view);
+      } finally {
+        view.unmount();
+      }
+    });
+
+    it("ignores a duplicate offer and a superseded bridge's offer", async () => {
+      const { view, report } = await stopDuringRecovery();
+      try {
+        const duplicate = jest.fn();
+        act(() => configs[0].observeHeartbeatAuthSettlement?.(duplicate));
+        commit(view, false, true);
+        expect(report.mock.calls).toEqual([["authenticated"]]);
+        expect(duplicate).not.toHaveBeenCalled();
+
+        act(() => view.result.current.retryDesktopBridge());
+        await waitFor(() => expect(configs).toHaveLength(2));
+        commit(view, true, false);
+        const superseded = jest.fn();
+        act(() => configs[0].observeHeartbeatAuthSettlement?.(superseded));
+        commit(view, false, true);
+        expect(superseded).not.toHaveBeenCalled();
+      } finally {
+        view.unmount();
       }
     });
   });
