@@ -2502,6 +2502,7 @@ export default defineSchema({
     sandbox_preference: v.optional(v.string()),
     agent_permission_mode: v.optional(v.string()),
     selected_model: v.optional(v.string()),
+    /** Legacy: set only on rows from the HAC-275 experiment. */
     variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
     returned_at: v.optional(v.number()),
     claimed_at: v.optional(v.number()),
