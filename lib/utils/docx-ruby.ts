@@ -9,14 +9,19 @@ const text = (xml: string) => [...xml.matchAll(TEXT)].map((m) => m[1]).join("");
 /** Mammoth drops phonetic guides (w:ruby) with their base text; inline each as "base(reading)". */
 export async function inlineDocxRuby(zip: JSZip): Promise<boolean> {
   let changed = false;
-  // Only the parts mammoth and withDocxNotes already expand: main body and notes.
-  for (const part of zip.file(
-    /^word\/(?:document\d*|footnotes|endnotes)\.xml$/,
-  )) {
-    const xml = await part.async("string");
+  // Only the parts mammoth and withDocxNotes already expand: the main part
+  // named by the package relationship (as mammoth resolves it) and the notes.
+  const rels = (await zip.file("_rels/.rels")?.async("string")) ?? "";
+  const main =
+    /<Relationship\b(?=[^>]*\bType=["'][^"']*\/officeDocument["'])[^>]*\bTarget=["']\/?([^"']+)["']/.exec(
+      rels,
+    )?.[1] ?? "word/document.xml";
+  for (const name of [main, "word/footnotes.xml", "word/endnotes.xml"]) {
+    const part = zip.file(name);
+    const xml = (await part?.async("string")) ?? "";
     if (!xml.includes("<w:ruby")) continue;
     zip.file(
-      part.name,
+      name,
       xml.replace(RUBY, (_, inner: string) => {
         const { rt, rubyBase = "" } = Object.fromEntries(
           [...inner.matchAll(PART)].map((m) => [m[1], text(m[2])]),

@@ -89,6 +89,22 @@ it("keeps phonetic-guide base text with its reading in parentheses", async () =>
   expect(text).toContain("Footnotes:\n1. 北京(Běijīng)");
 });
 
+it("keeps phonetic-guide text in a main part the package relationship renames", async () => {
+  const w = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`;
+  const zip = new JSZip();
+  zip.file(
+    "_rels/.rels",
+    `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/word/content.xml" Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"/></Relationships>`,
+  );
+  zip.file(
+    "word/content.xml",
+    `<?xml version="1.0"?><w:document ${w}><w:body><w:p><w:r><w:ruby><w:rt><w:r><w:t>かんじ</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby></w:r></w:p></w:body></w:document>`,
+  );
+  await expect(
+    extractDocxPreview(await zip.generateAsync({ type: "arraybuffer" })),
+  ).resolves.toContain("漢字(かんじ)");
+});
+
 it("rejects malformed documents", async () => {
   await expect(extractDocxPreview(new ArrayBuffer(10))).rejects.toThrow();
 });
