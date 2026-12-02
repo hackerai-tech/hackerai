@@ -7,6 +7,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useConvex } from "convex/react";
+import { toast } from "sonner";
 import { setMockQueryResult } from "@/__mocks__/convex-react";
 import { DataControlsTab } from "../DataControlsTab";
 
@@ -66,6 +67,28 @@ describe("destructive data controls", () => {
       screen.getByRole("button", { name: "Confirm deletion" }),
     ).toBeEnabled();
     expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the recovery hold with the sandbox deletion dialog still open", async () => {
+    const user = userEvent.setup();
+    const error = "Please contact HackerAI Support for help with recovery.";
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({ code: "workspace_recovery_hold", error }),
+    });
+
+    render(<DataControlsTab />);
+    await user.click(
+      screen.getByRole("button", { name: "Delete terminal sandbox" }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Delete", exact: true }),
+    );
+
+    expect(toast.error).toHaveBeenCalledWith(error);
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(screen.getByRole("alertdialog")).toBeVisible();
   });
 
   it("keeps sandbox deletion open, disables repeat clicks, then closes on confirmation", async () => {

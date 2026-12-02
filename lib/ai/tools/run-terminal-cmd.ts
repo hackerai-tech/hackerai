@@ -111,7 +111,7 @@ const INTERACTIVE_QUIET_WINDOW_MS = 500;
 // A local sandbox stays unavailable for the run; cloud managers report a
 // cooldown or a disabled reason instead and never suggest deleting the workspace.
 const LOCAL_SANDBOX_UNAVAILABLE_ERROR =
-  "Sandbox is unavailable after repeated health check failures. Do NOT retry any terminal or sandbox commands. Inform the user that the sandbox could not be reached and suggest they wait a moment and try again, or delete the sandbox in Settings > Data Controls. If the issue persists, contact HackerAI support.";
+  "Sandbox is unavailable after repeated health check failures. Do NOT retry any terminal or sandbox commands. Inform the user that the sandbox could not be reached and suggest they wait a moment and try a new run. If the issue persists, contact HackerAI support.";
 const READINESS_RECONNECT_FAILED =
   "The sandbox did not respond to its readiness check or to a reconnect. ";
 const getTerminalProcessStatus = (

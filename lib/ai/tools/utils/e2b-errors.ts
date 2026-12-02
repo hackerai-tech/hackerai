@@ -219,7 +219,7 @@ export function getUserFacingE2BErrorMessage(error: unknown): string | null {
     return "Sandbox API rate limit exceeded. Please wait a moment and try again.";
   }
   if (error instanceof NotEnoughSpaceError) {
-    return "Sandbox disk space is full. Try removing unnecessary files or deleting the sandbox in Settings > Data Controls.";
+    return "Sandbox disk space is full. Free space by removing unnecessary files, such as large downloads, build outputs or caches, then try again. If you cannot free enough space, contact HackerAI support.";
   }
   if (error instanceof TemplateError) {
     return "Sandbox template is incompatible. Please contact HackerAI support.";

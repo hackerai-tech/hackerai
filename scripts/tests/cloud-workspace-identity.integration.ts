@@ -89,6 +89,7 @@ jest.mock("../../lib/cloud-network/service", () => ({
   ensureCloudNetwork: jest.fn(async () => {}),
 }));
 jest.mock("../../lib/posthog/server", () => ({
+  getPostHogBooleanFlagDecisionForUser: jest.fn(),
   phLogger: { event: jest.fn() },
 }));
 jest.mock("../../lib/db/actions", () => ({
@@ -107,6 +108,7 @@ jest.mock("../../lib/db/subagents", () => ({
 import { getActiveTriggerRunsForUser } from "../../lib/db/actions";
 import { listActiveSubagentsForUser } from "../../lib/db/subagents";
 import { Sandbox, Template } from "@e2b/code-interpreter";
+import { getPostHogBooleanFlagDecisionForUser } from "../../lib/posthog/server";
 import {
   ensureCloudSandboxConnection,
   terminateCloudSandboxesForUser,
@@ -122,6 +124,7 @@ import {
   cloudWorkspaceStateKey,
   cloudWorkspaceRegionKey,
   assertCloudWorkspaceAvailable,
+  assertNoCloudResumeFailureHold,
 } from "../../lib/ai/tools/utils/cloud-workspace-guard";
 import { workspaceBinding } from "../../lib/ai/tools/utils/cloud-workspace-identity";
 import {
@@ -1156,60 +1159,162 @@ function failedWorkspace(overrides: Record<string, unknown> = {}) {
   return { binding, evidence };
 }
 
-it("creates a fresh workspace after successful cleanup deleted the workspace that failed to resume", async () => {
+const recoveryHold = {
+  name: "CloudWorkspaceUnavailableError",
+  cleanupClaimFailureReason: "resume_failure_hold",
+};
+
+it.each(["valid", "malformed"])(
+  "holds an ordinary reset without claiming cleanup when %s failure evidence exists",
+  async (kind) => {
+    const { binding } = failedWorkspace();
+    if (kind === "malformed")
+      mockCommand("SET", resumeFailureKey, "{unparseable");
+    const evidence = mockCommand("GET", resumeFailureKey);
+    await expect(assertNoCloudResumeFailureHold(owner)).rejects.toMatchObject(
+      recoveryHold,
+    );
+    await expect(terminateCloudSandboxesForUser(owner)).rejects.toMatchObject(
+      recoveryHold,
+    );
+    expect(Sandbox.list).not.toHaveBeenCalled();
+    expect(Sandbox.kill).not.toHaveBeenCalled();
+    expect(await state()).toEqual(binding);
+    expect(mockCommand("GET", resumeFailureKey)).toBe(evidence);
+    expect(mockCommand("GET", cloudWorkspaceRegionKey(owner))).toBe(
+      "us-east-1",
+    );
+    expect(inventory.map((entry) => entry.files)).toEqual([
+      `retained-${deletedSource}`,
+    ]);
+  },
+);
+
+it("holds an ordinary reset when failure evidence is recorded after the preflight", async () => {
+  const { binding, evidence } = failedWorkspace();
+  mockCommand("DEL", resumeFailureKey);
+  await expect(assertNoCloudResumeFailureHold(owner)).resolves.toBeUndefined();
+  // Recorded after the workspace snapshot, immediately before the atomic claim.
+  mockBeforeEval = () => {
+    mockCommand("SET", resumeFailureKey, evidence);
+  };
+  await expect(terminateCloudSandboxesForUser(owner)).rejects.toMatchObject(
+    recoveryHold,
+  );
+  expect(Sandbox.kill).not.toHaveBeenCalled();
+  expect(await state()).toEqual(binding);
+  expect(mockDecode(mockCommand("GET", resumeFailureKey))).toEqual(evidence);
+});
+
+it.each(["before", "during", "after"] as const)(
+  "only records an in-flight resume failure that settles %s reset ownership",
+  async (when) => {
+    const { binding } = failedWorkspace();
+    mockCommand("DEL", resumeFailureKey);
+    process.env.CLOUD_DISK_RECOVERY_TARGETS = "configured";
+    jest.mocked(getPostHogBooleanFlagDecisionForUser).mockResolvedValue(true);
+    const connectStarted = Promise.withResolvers<void>();
+    const connecting = Promise.withResolvers<Sandbox>();
+    jest.mocked(Sandbox.connect).mockImplementationOnce(() => {
+      connectStarted.resolve();
+      return connecting.promise;
+    });
+    const acquisition = acquire().catch((error: unknown) => error);
+    await connectStarted.promise;
+
+    const settleResume = async () => {
+      connecting.reject(
+        Object.assign(new Error("Paused workspace could not resume"), {
+          statusCode: 422,
+        }),
+      );
+      await expect(acquisition).resolves.toMatchObject({
+        name: "E2BAcquisitionError",
+      });
+    };
+
+    if (when === "before") {
+      await settleResume();
+      await expect(terminateCloudSandboxesForUser(owner)).rejects.toMatchObject(
+        recoveryHold,
+      );
+      expect(Sandbox.kill).not.toHaveBeenCalled();
+      expect(await state()).toEqual(binding);
+      expect(inventory).toHaveLength(1);
+      return;
+    }
+
+    if (when === "during") {
+      const kill = jest.mocked(Sandbox.kill).getMockImplementation()!;
+      jest.mocked(Sandbox.kill).mockImplementationOnce(async (...args) => {
+        await settleResume();
+        return kill(...args);
+      });
+    }
+    await expect(terminateCloudSandboxesForUser(owner)).resolves.toMatchObject({
+      killed: 1,
+    });
+    if (when === "after") await settleResume();
+    expect(await state()).toBeNull();
+    expect(mockCommand("GET", resumeFailureKey)).toBeNull();
+  },
+);
+
+it("resets an ordinary workspace and allows a fresh one when no failure evidence exists", async () => {
   failedWorkspace();
+  mockCommand("DEL", resumeFailureKey);
   await expect(terminateCloudSandboxesForUser(owner)).resolves.toMatchObject({
     killed: 1,
   });
   expect(inventory).toEqual([]);
-  await resolveCloudWorkspaceRegion({
-    userId: owner,
-    preferredRegion: "us-east-1",
-  });
-  // The deleted source must not be re-adopted from its old failure evidence.
-  expect(await state()).toMatchObject({
-    phase: "provisioning",
-    step: "reserved",
-  });
+  expect(await state()).toBeNull();
   const { sandbox } = await acquire();
   expect(sandbox.sandboxId).not.toBe(deletedSource);
-  expect(await state()).toMatchObject({
-    phase: "e2b",
-    destinationId: sandbox.sandboxId,
-    origin: "created",
-  });
   expect(Sandbox.create).toHaveBeenCalledTimes(1);
-  expect(mockCommand("EXISTS", resumeFailureKey)).toBe(0);
 });
 
-it("keeps failure evidence after failed provider cleanup and retires it when a retry succeeds", async () => {
+it("lets exact abuse containment clean up a held workspace and retire its evidence", async () => {
+  const { binding } = failedWorkspace();
+  const fence = await claimCloudWorkspaceCleanup(owner, false, {
+    token: "abuse:case-a",
+    sandboxId: binding.destinationId,
+    region: binding.region,
+  });
+  await fence.finish(true);
+  expect(mockCommand("EXISTS", resumeFailureKey)).toBe(0);
+  expect(await state()).toBeNull();
+});
+
+it("keeps failure evidence after failed account-deletion cleanup and retires it when a retry succeeds", async () => {
   const { binding, evidence } = failedWorkspace();
   jest
     .mocked(Sandbox.kill)
     .mockRejectedValueOnce(new Error("provider unavailable"));
-  await expect(terminateCloudSandboxesForUser(owner)).rejects.toThrow(
-    "provider unavailable",
-  );
-  expect(await state()).toEqual(binding);
+  await expect(
+    terminateCloudSandboxesForUser(owner, { permanent: true }),
+  ).rejects.toThrow("provider unavailable");
+  expect(await state()).toMatchObject({ phase: "deleted", migration: binding });
   expect(mockDecode(mockCommand("GET", resumeFailureKey))).toEqual(evidence);
   expect(inventory.map((entry) => entry.files)).toEqual([
     `retained-${deletedSource}`,
   ]);
 
-  await terminateCloudSandboxesForUser(owner);
+  await terminateCloudSandboxesForUser(owner, { permanent: true });
   expect(mockCommand("EXISTS", resumeFailureKey)).toBe(0);
-  expect((await acquire()).sandbox.sandboxId).not.toBe(deletedSource);
-  expect(Sandbox.create).toHaveBeenCalledTimes(1);
+  expect(inventory).toEqual([]);
+  expect(await state()).toMatchObject({ phase: "deleted" });
 });
 
-it("preserves failure evidence when another cleanup owner replaces the fence", async () => {
+it("preserves failure evidence when another cleanup owner replaces the account-deletion fence", async () => {
   const { evidence } = failedWorkspace();
   const foreign = { version: 1, phase: "cleanup", token: "another-owner" };
   jest.mocked(Sandbox.kill).mockImplementationOnce((async () => {
     mockCommand("SET", cloudWorkspaceStateKey(owner), foreign);
     return true;
   }) as never);
-  await expect(terminateCloudSandboxesForUser(owner)).rejects.toThrow();
+  await expect(
+    terminateCloudSandboxesForUser(owner, { permanent: true }),
+  ).rejects.toThrow();
   expect(mockDecode(mockCommand("GET", cloudWorkspaceStateKey(owner)))).toEqual(
     foreign,
   );
@@ -1226,7 +1331,7 @@ it.each([
   "unbound",
   "recorded_during_cleanup",
 ])(
-  "preserves %s failure evidence after successful cleanup without creating a replacement",
+  "preserves %s failure evidence after successful account-deletion cleanup",
   async (kind) => {
     failedWorkspace(
       kind === "another_workspace"
@@ -1263,14 +1368,12 @@ it.each([
       }) as never);
     }
     const before = mockCommand("GET", resumeFailureKey);
-    await terminateCloudSandboxesForUser(owner);
+    await terminateCloudSandboxesForUser(owner, { permanent: true });
     const after = mockCommand("GET", resumeFailureKey);
     if (kind === "recorded_during_cleanup") {
       expect(after).not.toBe(before);
       expect(mockDecode(after).attempts).toHaveLength(2);
     } else expect(after).toBe(before);
-    await acquire().catch(() => undefined);
-    expect(Sandbox.create).not.toHaveBeenCalled();
   },
 );
 

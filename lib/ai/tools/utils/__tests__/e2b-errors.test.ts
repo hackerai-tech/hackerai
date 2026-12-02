@@ -12,6 +12,7 @@ import {
   SandboxError,
   NotFoundError,
   TimeoutError,
+  NotEnoughSpaceError,
 } from "../e2b-errors";
 
 it.each([
@@ -252,4 +253,14 @@ describe("unavailable sandbox messages", () => {
       /will be created automatically/i,
     );
   });
+});
+
+it("keeps disk-full advice non-destructive", () => {
+  const message = getUserFacingE2BErrorMessage(
+    new NotEnoughSpaceError("private provider body"),
+  );
+  // Deleting a sandbox can permanently remove a workspace held for recovery.
+  expect(message).toMatch(/removing unnecessary files/i);
+  expect(message).toMatch(/contact HackerAI support/i);
+  expect(message).not.toMatch(/delet|Data Controls/i);
 });
