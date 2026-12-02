@@ -476,6 +476,31 @@ describe("POST rejection diagnostics", () => {
     });
   });
 
+  it("logs the Cloud resume failure step without exposing provider details", async () => {
+    jest
+      .mocked(accessCloudWorkspaceFiles)
+      .mockImplementationOnce(
+        async (_userId, _region, _input, progress = {}) => {
+          progress.step = "connect";
+          throw new Error(`https://${MARKER}.e2b.dev/home/user/${MARKER}`);
+        },
+      );
+
+    await expectRejection(
+      POST(sensitive({ action: "resume", sandboxId: `sbx-${MARKER}` })),
+      503,
+      "workspace_unavailable",
+      {
+        reason: "unexpected_error",
+        stage: "workspace",
+        action: "resume",
+        error_name: "other",
+        reader: "cloud",
+        failed_step: "connect",
+      },
+    );
+  });
+
   describe("local reader dispatch failures", () => {
     const environment = "desktop-environment:machine";
     const unexpected = {
