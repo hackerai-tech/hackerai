@@ -6,6 +6,7 @@ import {
   parseCloudNetworkSuboperation,
   type CloudNetworkSuboperation,
 } from "@/lib/cloud-network/service";
+import { sampleManagedEgressTraffic } from "@/lib/cloud-network/egress-traffic-sample";
 import { checkpointCloudErrorContext } from "./persistence-failure";
 import {
   parseCloudAcquisitionStage,
@@ -276,6 +277,12 @@ export async function ensureCloudSandboxConnection(options: {
     // Binds this exact client object to the workspace verified above.
     bindVerifiedTerminalWorkspace(result.sandbox, acquisition);
     options.setSandbox(result.sandbox);
+    // Pool-proxy pilot sizing only; never awaited and never throws.
+    sampleManagedEgressTraffic(
+      result.sandbox,
+      options.userId,
+      workspaceCluster,
+    );
     recordOutcome("success");
     return { ...result, provider: "e2b" };
   } catch (error) {

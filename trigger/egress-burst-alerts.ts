@@ -17,7 +17,10 @@ import {
   TELEMETRY_RETENTION_S,
   type TelemetryMinute,
 } from "@/lib/cloud-network/egress-telemetry";
-import { proxiedEgressClusters } from "@/lib/cloud-network/managed-egress";
+import {
+  isOwnedProxyCluster,
+  proxiedEgressClusters,
+} from "@/lib/cloud-network/managed-egress";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import type { egressAbuseReviewTask } from "./egress-abuse-review";
 
@@ -102,7 +105,8 @@ function resolveConfig() {
   const redis = createRedisClient();
   let regions;
   try {
-    regions = proxiedEgressClusters();
+    // Only HackerAI's own proxy hosts run a telemetry collector.
+    regions = proxiedEgressClusters().filter(isOwnedProxyCluster);
   } catch {
     regions = null;
   }

@@ -391,22 +391,27 @@ it("does not warn below the threshold or aggregate across minutes", async () => 
   expect(volumeWarnings()).toHaveLength(0);
 });
 
-it("watches only managed-egress regions, never reading US telemetry", async () => {
-  process.env.E2B_EGRESS_ABUSE_REVIEW_ENABLED = "true";
-  // US uses E2B's direct egress: its collector is gone, so a missing US
-  // heartbeat is not a failure, and leftover US records are never evaluated.
-  await ok(runEgressBurstAlerts(at()));
-  await upload("us", MINUTE, [count(first, 9)], { droppedBatches: 1 });
-  await upload("us", MINUTE - 5, [count(first, 9)]);
-  await ok(runEgressBurstAlerts(at()));
-  expect(volumeWarnings()).toHaveLength(0);
-  expect(tasks.trigger).not.toHaveBeenCalled();
-  const readKeys = redis.mget.mock.calls.flat() as string[];
-  expect(readKeys).toContain(telemetryMinuteKey("eu", MINUTE));
-  expect(
-    readKeys.filter((key) => key.startsWith("egress-telemetry:v1:us:")),
-  ).toEqual([]);
-});
+it.each(["eu", "eu,us"])(
+  "watches only HackerAI-owned proxy regions, never reading US telemetry (proxied clusters %p)",
+  async (clusters) => {
+    process.env.E2B_MANAGED_EGRESS_CLUSTERS = clusters;
+    process.env.E2B_EGRESS_ABUSE_REVIEW_ENABLED = "true";
+    // US uses E2B's direct egress or the third-party static IP pool: neither
+    // has a HackerAI collector, so a missing US heartbeat is not a failure, and
+    // leftover US records are never evaluated.
+    await ok(runEgressBurstAlerts(at()));
+    await upload("us", MINUTE, [count(first, 9)], { droppedBatches: 1 });
+    await upload("us", MINUTE - 5, [count(first, 9)]);
+    await ok(runEgressBurstAlerts(at()));
+    expect(volumeWarnings()).toHaveLength(0);
+    expect(tasks.trigger).not.toHaveBeenCalled();
+    const readKeys = redis.mget.mock.calls.flat() as string[];
+    expect(readKeys).toContain(telemetryMinuteKey("eu", MINUTE));
+    expect(
+      readKeys.filter((key) => key.startsWith("egress-telemetry:v1:us:")),
+    ).toEqual([]);
+  },
+);
 
 it("fails on a missing collector heartbeat rather than reading it as zero", async () => {
   // EU has uploaded nothing in the evaluated minutes; an older minute does not count.
@@ -556,7 +561,7 @@ it.each<[string, Record<string, string | undefined>]>([
   ["no explicit threshold", { E2B_EGRESS_BURST_THRESHOLD: undefined }],
   ["a zero threshold", { E2B_EGRESS_BURST_THRESHOLD: "0" }],
   ["a fractional threshold", { E2B_EGRESS_BURST_THRESHOLD: "2.5" }],
-  ["an unknown proxied cluster", { E2B_MANAGED_EGRESS_CLUSTERS: "eu,us" }],
+  ["an unknown proxied cluster", { E2B_MANAGED_EGRESS_CLUSTERS: "eu,ap" }],
 ])("fails with a configuration error on %s", async (_label, overrides) => {
   for (const [name, value] of Object.entries(overrides))
     if (value === undefined) delete process.env[name];

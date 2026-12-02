@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { E2BCluster } from "@/lib/ai/tools/utils/e2b-cluster";
 import { e2bNetwork, type NetworkPolicy } from "./policy";
@@ -16,14 +17,42 @@ import {
 
 /**
  * E2B clusters HackerAI can tunnel through a managed proxy. Every other cluster
- * always uses E2B's direct egress. US workspaces previously used a managed
- * proxy, so a proxy found on a direct-egress workspace is a retired HackerAI
- * identity and is cleared in place rather than rejected.
+ * always uses E2B's direct egress. Only HackerAI writes proxies to its
+ * workspaces, so a proxy found on a direct-egress workspace is a retired
+ * HackerAI identity and is cleared in place rather than rejected.
  */
 export const MANAGED_EGRESS_CLUSTERS = [
   "eu",
+  "us",
 ] as const satisfies readonly E2BCluster[];
 export type ManagedEgressCluster = (typeof MANAGED_EGRESS_CLUSTERS)[number];
+
+/**
+ * Clusters whose proxy is HackerAI's own host: one shared address, with
+ * per-workspace attribution, a telemetry collector and a health monitor. A
+ * foreign proxy on these workspaces is rejected, never replaced.
+ */
+export const OWNED_PROXY_CLUSTERS = [
+  "eu",
+] as const satisfies readonly ManagedEgressCluster[];
+export type OwnedProxyCluster = (typeof OWNED_PROXY_CLUSTERS)[number];
+export const isOwnedProxyCluster = (
+  cluster: E2BCluster,
+): cluster is OwnedProxyCluster =>
+  (OWNED_PROXY_CLUSTERS as readonly E2BCluster[]).includes(cluster);
+
+/**
+ * Clusters served by a pool of third-party static IPs that share one login,
+ * each account pinned to one address. The provider cannot verify attributed
+ * credentials and has no HackerAI collector, so these clusters have neither.
+ * Every pool address, the retired US proxy and a disenrolled account's former
+ * address are HackerAI identities: a mismatching proxy is rewritten in place
+ * (to this account's address, or cleared for direct egress), never rejected.
+ */
+const POOL_CLUSTERS = ["us"] as const satisfies readonly ManagedEgressCluster[];
+type PoolCluster = (typeof POOL_CLUSTERS)[number];
+export const isPoolCluster = (cluster: E2BCluster): cluster is PoolCluster =>
+  (POOL_CLUSTERS as readonly E2BCluster[]).includes(cluster);
 
 /**
  * The managed clusters whose proxy is in use, from the comma-separated
@@ -76,10 +105,22 @@ export type ManagedEgress = {
 };
 type ProxyReadback = { address: string; username?: string } | undefined;
 
-/** Each managed cluster tunnels only through its own region's proxy. */
-const PROXY_ENV: Record<ManagedEgressCluster, string> = {
+/** Each owned-proxy cluster tunnels only through its own region's proxy. */
+const PROXY_ENV: Record<OwnedProxyCluster, string> = {
   eu: "E2B_MANAGED_EGRESS_EU_PROXY",
 };
+/**
+ * A pool cluster's addresses and shared login, and the optional exact
+ * account-to-address pins. A new variable name, so a leftover value of the
+ * retired E2B_MANAGED_EGRESS_US_PROXY is never read.
+ */
+const POOL_ENV: Record<PoolCluster, { pool: string; assignments: string }> = {
+  us: {
+    pool: "E2B_MANAGED_EGRESS_US_POOL",
+    assignments: "E2B_MANAGED_EGRESS_US_ASSIGNMENTS",
+  },
+};
+const MAX_POOL_ADDRESSES = 256;
 
 /** Deliberately generic: never describe which value was missing or invalid. */
 export class ManagedEgressUnavailableError extends Error {
@@ -137,6 +178,48 @@ const proxySchema = z
     password: socksCredential,
   })
   .strict();
+const poolSchema = z
+  .object({
+    addresses: z
+      .array(z.string().refine(isProxyAddress))
+      .min(1)
+      .max(MAX_POOL_ADDRESSES)
+      .refine((list) => new Set(list).size === list.length),
+    username: socksCredential,
+    password: socksCredential,
+  })
+  .strict();
+
+/**
+ * The pool address for one account: its exact pin when listed, otherwise a
+ * stable hash of the account over the pool's address order. A pin outside the
+ * pool, a duplicate or malformed pin, or an invalid pool throws.
+ */
+function poolProxyFor(
+  cluster: PoolCluster,
+  userId: string,
+  env: NodeJS.ProcessEnv,
+): EgressProxy {
+  const { addresses, username, password } = poolSchema.parse(
+    JSON.parse(env[POOL_ENV[cluster].pool] ?? ""),
+  );
+  const pins = new Map<string, string>();
+  for (const entry of (env[POOL_ENV[cluster].assignments] ?? "").split(",")) {
+    if (!entry.trim()) continue;
+    const match = /^\s*([^=\s]+)=([^=\s]+)\s*$/.exec(entry);
+    if (!match || pins.has(match[1]) || !addresses.includes(match[2]))
+      throw new Error("Invalid pool assignment");
+    pins.set(match[1], match[2]);
+  }
+  const index =
+    createHash("sha256").update(userId, "utf8").digest().readUInt32BE(0) %
+    addresses.length;
+  return {
+    address: pins.get(userId) ?? addresses[index],
+    username,
+    password,
+  };
+}
 
 /**
  * E2B_MANAGED_EGRESS_ENABLED=true enrolls every account. Unset, empty or
@@ -186,7 +269,9 @@ export function resolveManagedEgress(
     const proxies = Object.fromEntries(
       clusters.map((cluster) => [
         cluster,
-        proxySchema.parse(JSON.parse(env[PROXY_ENV[cluster]] ?? "")),
+        isPoolCluster(cluster)
+          ? poolProxyFor(cluster, userId, env)
+          : proxySchema.parse(JSON.parse(env[PROXY_ENV[cluster]] ?? "")),
       ]),
     ) as ManagedEgressConfig["proxies"];
     const attribution = parseEgressAttribution(userId, env);
@@ -225,11 +310,15 @@ export function managedEgressForCluster(
   return {
     proxy,
     destinations: config.destinations,
-    attribution: attribution && {
-      region: cluster,
-      key: attribution.keys[cluster],
-      enrolled: attribution.enrolled,
-    },
+    // Only HackerAI's own proxy hosts can verify attributed credentials.
+    attribution:
+      attribution && isOwnedProxyCluster(cluster)
+        ? {
+            region: cluster,
+            key: attribution.keys[cluster],
+            enrolled: attribution.enrolled,
+          }
+        : null,
   };
 }
 
@@ -277,8 +366,9 @@ export function desiredE2BNetwork(
  * Returns false when the desired proxy is absent so the writer can set it, and
  * for any proxy on a cluster that is not proxied so the writer clears it: only
  * HackerAI's managed egress writes proxies to these workspaces, so it is a
- * retired or paused HackerAI identity. On a proxied cluster any other present
- * proxy is foreign and is rejected, never replaced or cleared.
+ * retired or paused HackerAI identity. A pool cluster's mismatching proxy is
+ * also a HackerAI identity and is rewritten. On an owned-proxy cluster any
+ * other present proxy is foreign and is rejected, never replaced or cleared.
  */
 export function hasDesiredEgressProxy(
   actual: ProxyReadback,
@@ -288,10 +378,11 @@ export function hasDesiredEgressProxy(
   if (!actual) return !egress;
   if (!isManagedEgressCluster(cluster)) return false;
   if (
-    !egress ||
-    actual.address !== egress.proxy.address ||
-    actual.username !== egress.proxy.username
+    egress &&
+    actual.address === egress.proxy.address &&
+    actual.username === egress.proxy.username
   )
-    throw new Error("Externally managed network configuration");
-  return true;
+    return true;
+  if (isPoolCluster(cluster)) return false;
+  throw new Error("Externally managed network configuration");
 }

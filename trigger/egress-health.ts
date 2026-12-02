@@ -14,7 +14,7 @@ import {
   isManagedEgressCluster,
   managedEgressForCluster,
   resolveManagedEgress,
-  type ManagedEgressCluster,
+  type OwnedProxyCluster,
 } from "@/lib/cloud-network/managed-egress";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 
@@ -64,7 +64,7 @@ const probeCommand = (b: ProbeBudgets) =>
   ].join(" ");
 
 const MONITORS: Record<
-  ManagedEgressCluster,
+  OwnedProxyCluster,
   { triggerRegion: TriggerRunRegion; expectedIpEnv: string }
 > = {
   eu: {
@@ -89,7 +89,7 @@ const FAILURE_MESSAGES: Record<FailureReason, string> = {
 /** Messages are fixed text: never provider errors, output or configuration. */
 export class EgressHealthError extends Error {
   constructor(
-    readonly region: ManagedEgressCluster,
+    readonly region: OwnedProxyCluster,
     readonly reasons: FailureReason[],
   ) {
     super(
@@ -121,7 +121,7 @@ export function parseTraceIp(body: string, maxBytes: number): string | null {
  * "true" is a configuration error, as with the managed egress toggle. A region
  * whose proxy is paused has nothing to probe.
  */
-function monitorEnabled(region: ManagedEgressCluster) {
+function monitorEnabled(region: OwnedProxyCluster) {
   const value = process.env.E2B_EGRESS_MONITOR_ENABLED;
   if (!value || value === "false") return false;
   try {
@@ -133,10 +133,7 @@ function monitorEnabled(region: ManagedEgressCluster) {
 }
 
 /** Validates everything before any provider call; failures are generic. */
-function resolveProbeSetup(
-  region: ManagedEgressCluster,
-  budgets: ProbeBudgets,
-) {
+function resolveProbeSetup(region: OwnedProxyCluster, budgets: ProbeBudgets) {
   try {
     const monitor = MONITORS[region];
     if (!budgetsAreConsistent(budgets)) throw new Error();
@@ -262,11 +259,11 @@ async function probeEgress(
 // duplicate runs in one window from counting twice; the streak is consecutive
 // when the previous window is also marked. The TTL outlives the next check.
 const STREAK_TTL_S = (3 * INTERVAL_MS) / 1000;
-const unavailableKey = (region: ManagedEgressCluster, window: number) =>
+const unavailableKey = (region: OwnedProxyCluster, window: number) =>
   `egress-health:${region}:unavailable:${window}`;
 
 export type EgressHealthResult = {
-  region: ManagedEgressCluster;
+  region: OwnedProxyCluster;
   status: "disabled" | "healthy" | "unavailable";
 };
 
@@ -276,7 +273,7 @@ export type EgressHealthResult = {
  * returns without reading other configuration or calling any service.
  */
 export async function runEgressHealthCheck(
-  region: ManagedEgressCluster,
+  region: OwnedProxyCluster,
   scheduledAt: Date,
   budgets: ProbeBudgets = PROBE_BUDGETS,
 ): Promise<EgressHealthResult> {
@@ -334,10 +331,7 @@ export async function runEgressHealthCheck(
   return { region, status: status === "healthy" ? "healthy" : "unavailable" };
 }
 
-const monitorTask = <TId extends string>(
-  id: TId,
-  region: ManagedEgressCluster,
-) =>
+const monitorTask = <TId extends string>(id: TId, region: OwnedProxyCluster) =>
   schedules.task({
     id,
     // Production only, on the five-minute boundary with no window offset.
