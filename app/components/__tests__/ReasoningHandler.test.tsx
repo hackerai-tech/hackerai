@@ -329,6 +329,36 @@ describe("ReasoningHandler", () => {
     );
   });
 
+  it("keeps a long final paragraph visible when a short line follows it", async () => {
+    const message = {
+      id: "assistant-long-paragraph-short-line",
+      role: "assistant",
+      parts: [
+        {
+          type: "reasoning",
+          state: "streaming",
+          text: `${"x".repeat(13_000)}\nDone.`,
+        },
+      ],
+    } as unknown as UIMessage;
+
+    render(
+      <ReasoningHandler
+        message={message}
+        partIndex={0}
+        status="streaming"
+        isLastMessage
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("long-reasoning-preview")).toBeVisible();
+    });
+    expect(screen.getByTestId("long-reasoning-preview-body").textContent).toBe(
+      `${"x".repeat(5_994)}\nDone.`,
+    );
+  });
+
   it("bounds long reasoning while it is streaming", async () => {
     const message = {
       id: "assistant-long-stream",
