@@ -68,6 +68,14 @@ jest.mock("../lib/utils", () => ({
   validateServiceKey: jest.fn(),
 }));
 
+// 1x1 PNG that passes the structural PNG checks (chunk CRCs, IDAT inflate).
+const VALID_PNG_BYTES = Uint8Array.from(
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=",
+    "base64",
+  ),
+);
+
 describe("file upload rate limit config", () => {
   it("uses a generous Pro default for cloud uploads", async () => {
     const { getFileUploadRateLimitConfig } = await import("../fileActions");
@@ -389,6 +397,58 @@ describe("fileActions saveFile upload policy", () => {
     });
 
     expect(global.fetch).toHaveBeenCalledWith("https://s3.example/download");
+    expect(ctx.runMutation).not.toHaveBeenCalled();
+  });
+
+  const fetchReturningBytes = (bytes: Uint8Array) =>
+    jest.fn(async () => ({
+      ok: true,
+      blob: async () => ({
+        arrayBuffer: async () => bytes.slice().buffer,
+      }),
+    })) as any;
+
+  it("accepts a valid PNG uploaded with a .jpg name and image/jpeg type", async () => {
+    const { saveFile } = await import("../fileActions");
+    const ctx = makeCtx();
+    global.fetch = fetchReturningBytes(VALID_PNG_BYTES);
+
+    await expect(
+      saveFile.handler(ctx, {
+        s3Key: "users/user123/photo.jpg",
+        name: "photo.jpg",
+        mediaType: "image/jpeg",
+        size: 1024,
+        mode: "ask",
+      }),
+    ).resolves.toMatchObject({ fileId: "file_123" });
+
+    expect(ctx.runMutation).toHaveBeenCalledWith(
+      "internal.fileStorage.saveFileToDb",
+      expect.objectContaining({ s3Key: "users/user123/photo.jpg" }),
+    );
+  });
+
+  it("rejects a corrupt PNG uploaded as image/jpeg", async () => {
+    const { saveFile } = await import("../fileActions");
+    const ctx = makeCtx();
+    const corruptPng = VALID_PNG_BYTES.slice();
+    // Flip a byte in the IDAT payload so its CRC no longer matches.
+    corruptPng[corruptPng.length - 20] ^= 0xff;
+    global.fetch = fetchReturningBytes(corruptPng);
+
+    await expect(
+      saveFile.handler(ctx, {
+        s3Key: "users/user123/photo.jpg",
+        name: "photo.jpg",
+        mediaType: "image/jpeg",
+        size: 1024,
+        mode: "ask",
+      }),
+    ).rejects.toMatchObject({
+      data: expect.objectContaining({ code: "INVALID_IMAGE_BYTES" }),
+    });
+
     expect(ctx.runMutation).not.toHaveBeenCalled();
   });
 
