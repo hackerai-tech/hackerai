@@ -150,6 +150,21 @@ export function nextScheduledTime(
 }
 
 /**
+ * The run after a due tick. Intervals stay on the cadence of the slot that
+ * came due and skip slots already missed, so dispatch latency cannot build up
+ * into drift; clock schedules are anchored to wall time already.
+ */
+export function nextRunAfterTick(
+  timing: ScheduleTiming,
+  dueAt: number,
+  now: number,
+): number | null {
+  if (timing.type !== "interval") return nextScheduledTime(timing, now);
+  const step = timing.minutes * 60000;
+  return dueAt + (Math.floor(Math.max(0, now - dueAt) / step) + 1) * step;
+}
+
+/**
  * Locale formatting with the day period joined to its time by a no-break
  * space, so a wrapping cadence line never leaves "AM" or "PM" on its own.
  * The words around the time still wrap normally.

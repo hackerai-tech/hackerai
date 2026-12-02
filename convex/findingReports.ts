@@ -16,6 +16,7 @@ import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { reportStatus, reportTiming } from "./findingReportValidators";
 import {
   MAX_SCHEDULES,
+  nextRunAfterTick,
   nextScheduledTime,
   sameScheduleTiming,
   validateSchedule,
@@ -463,7 +464,7 @@ export const generate = mutation({
       // A timing whose next run cannot be found pauses; throwing here would
       // roll back the tick and leave the schedule due forever.
       try {
-        next = nextScheduledTime(row.timing, now);
+        next = nextRunAfterTick(row.timing, tick.dueAt, now);
       } catch {
         next = null;
       }
