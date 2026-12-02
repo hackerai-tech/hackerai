@@ -2027,7 +2027,23 @@ export const getSandboxUploadUserMessage = (
     return "Desktop could not confirm an earlier command stopped. Quit and reopen HackerAI Desktop, then try the attachment again.";
   }
 
-  const reason = result.failureDetails?.[0]?.reason;
+  const primaryFailure = result.failureDetails?.[0];
+  // Only a few E2B URL failures can probe disk space. Another file in the
+  // same batch can confirm disk exhaustion even when the first write could not.
+  const reason =
+    primaryFailure?.reason === "attachment_write_failed" &&
+    primaryFailure.kind === "url" &&
+    primaryFailure.phase === "transfer" &&
+    primaryFailure.sandboxProvider === "e2b" &&
+    result.failureDetails?.some(
+      (failure) =>
+        failure.reason === "attachment_disk_full" &&
+        failure.kind === "url" &&
+        failure.phase === "transfer" &&
+        failure.sandboxProvider === "e2b",
+    )
+      ? "attachment_disk_full"
+      : primaryFailure?.reason;
   switch (reason) {
     case "local_command_no_response":
       return "The selected computer stopped responding while preparing the attachment. Reconnect it in Remote Control, then try again.";

@@ -2545,6 +2545,52 @@ describe("attachment write fallback observability", () => {
     },
   );
 
+  it("shows confirmed E2B disk exhaustion when the first URL has a generic write failure", async () => {
+    const sandbox = makeSandbox(
+      true,
+      false,
+      JSON.stringify({ ...JSON.parse(probeOutput), available_bytes: 0 }),
+    );
+    const run = sandbox.commands.run;
+    const runCommand = run.getMockImplementation()!;
+    let finishFirstDownload!: () => void;
+    const otherFilesProbed = new Promise<void>((resolve) => {
+      finishFirstDownload = resolve;
+    });
+    let probes = 0;
+    run.mockImplementation(async (command) => {
+      if (command.startsWith("curl") && command.includes(file.localPath))
+        await otherFilesProbed;
+      if (
+        command.startsWith("timeout --kill-after=1s 3s python3") &&
+        ++probes === 3
+      )
+        finishFirstDownload();
+      return runCommand(command);
+    });
+
+    const files = [
+      file,
+      ...[1, 2, 3].map((id) => ({
+        ...file,
+        localPath: `/home/user/upload/file-${id}.pdf`,
+      })),
+    ];
+    const result = await uploadSandboxFiles(files, async () => sandbox, {
+      logContext: context,
+    });
+
+    expect(result.failureDetails?.map(({ reason }) => reason)).toEqual([
+      "attachment_write_failed",
+      "attachment_disk_full",
+      "attachment_disk_full",
+      "attachment_disk_full",
+    ]);
+    expect(getSandboxUploadUserMessage(result)).toContain(
+      "Free some disk space",
+    );
+  });
+
   it("can recover onto a fallback filesystem with available space", async () => {
     const sandbox = makeSandbox(
       false,
