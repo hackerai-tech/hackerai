@@ -67,6 +67,28 @@ it("appends footnote and endnote text, skipping separator notes", async () => {
   expect(text).not.toContain("Continued on next page");
 });
 
+it("keeps phonetic-guide base text with its reading in parentheses", async () => {
+  const w = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`;
+  const run = (text: string) =>
+    `<w:r><w:rPr><w:sz w:val="12"/></w:rPr><w:t>${text}</w:t></w:r>`;
+  const ruby = (reading: string, ...base: string[]) =>
+    `<w:r><w:ruby><w:rubyPr><w:rubyAlign w:val="distributeSpace"/></w:rubyPr><w:rt>${reading}</w:rt><w:rubyBase>${base.map(run).join("")}</w:rubyBase></w:ruby></w:r>`;
+  const zip = new JSZip();
+  zip.file(
+    "word/document.xml",
+    `<?xml version="1.0"?><w:document ${w}><w:body><w:p><w:r><w:t xml:space="preserve">Before </w:t></w:r>${ruby(run("かんじ"), "漢", "字")}<w:r><w:t xml:space="preserve"> and </w:t></w:r>${ruby("", "R&amp;D")}<w:r><w:t xml:space="preserve"> after</w:t></w:r></w:p></w:body></w:document>`,
+  );
+  zip.file(
+    "word/footnotes.xml",
+    `<?xml version="1.0"?><w:footnotes ${w}><w:footnote w:id="1"><w:p>${ruby(run("Běijīng"), "北京")}</w:p></w:footnote></w:footnotes>`,
+  );
+  const text = await extractDocxPreview(
+    await zip.generateAsync({ type: "arraybuffer" }),
+  );
+  expect(text).toContain("Before 漢字(かんじ) and R&D after");
+  expect(text).toContain("Footnotes:\n1. 北京(Běijīng)");
+});
+
 it("rejects malformed documents", async () => {
   await expect(extractDocxPreview(new ArrayBuffer(10))).rejects.toThrow();
 });
