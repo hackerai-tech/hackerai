@@ -71,6 +71,13 @@ const MODEL_CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
   "moonshotai/kimi-k3": 1_048_576,
   "x-ai/grok-4.5": 500_000,
   "x-ai/grok-4.6": 500_000,
+  "amazon/ergo-1.0": 1_048_568,
+};
+
+// App-side recovery models outside OpenRouter's `models` list. The route must
+// also fit them: Max Ergo recovers on Grok 4.6, so it compacts at Grok's point.
+const APP_RECOVERY_MODEL_IDS: Readonly<Record<string, readonly string[]>> = {
+  "amazon/ergo-1.0": ["x-ai/grok-4.6"],
 };
 
 /** Smallest verified capacity across a route, or undefined if any is unknown. */
@@ -78,7 +85,13 @@ function getVerifiedRouteCapacity(
   modelId: string,
   fallbackModelIds: readonly string[],
 ): number | undefined {
-  const capacities = [modelId, ...fallbackModelIds].map((id) =>
+  const capacities = [
+    modelId,
+    ...fallbackModelIds,
+    ...(Object.hasOwn(APP_RECOVERY_MODEL_IDS, modelId)
+      ? APP_RECOVERY_MODEL_IDS[modelId]
+      : []),
+  ].map((id) =>
     Object.hasOwn(MODEL_CONTEXT_WINDOWS, id)
       ? MODEL_CONTEXT_WINDOWS[id]
       : undefined,

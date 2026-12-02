@@ -1,3 +1,9 @@
+import {
+  evaluateMaxErgo,
+  MaxModelTelemetry,
+  isMaxErgoModel,
+  messagesNeedMaxVisionModel,
+} from "@/lib/experiments/max-ergo";
 import { clearFinishedAgentRun } from "@/lib/api/agent-run-cleanup";
 import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-messages";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
@@ -2087,6 +2093,7 @@ export const agentLongTask = task({
       },
     });
     let taskOutcomeSurvey: Awaited<ReturnType<typeof selectTaskOutcomeSurvey>>;
+    let maxModelTelemetry: MaxModelTelemetry | undefined;
     let activeRuntimeBudget: ActiveRuntimeBudget | undefined;
     let runtimeSettlementWatchdog: RuntimeSettlementWatchdog | undefined;
     // Keep the reporter available to cleanup if the stream never finalizes.
@@ -2368,18 +2375,49 @@ export const agentLongTask = task({
         );
       }
 
-      const contextTaskOutcomeSurvey = await selectContextTaskOutcomeSurvey({
+      // Max text may use Ergo; media and recovery stay on Grok 4.6.
+      const maxErgoAssignment = await evaluateMaxErgo({
         posthog,
         userId,
-        chatId,
-        messageId: assistantMessageId,
-        triggerRunId: ctx.run.id,
-        mode,
         subscription,
+        mode,
         selectedModelOverride,
-        variant: agentModelContextVariant,
-        release: ctx.deployment?.version ?? "unknown",
+        selectedModel,
+        hasProviderMedia:
+          messagesNeedMaxVisionModel(messagesForProcessing) ||
+          messagesNeedMaxVisionModel(processedMessages),
+        limitRescue: Boolean(limitRescue),
       });
+      if (maxErgoAssignment) {
+        selectedModel = maxErgoAssignment.modelKey;
+        maxModelTelemetry = new MaxModelTelemetry(
+          posthog,
+          userId,
+          maxErgoAssignment,
+          {
+            requestId: assistantMessageId,
+            chatId,
+            subscription,
+            release: ctx.deployment?.version,
+            environment: ctx.environment.type.toLowerCase(),
+          },
+        );
+      }
+      // An assigned request reports feedback under the model experiment.
+      const contextTaskOutcomeSurvey = maxErgoAssignment
+        ? undefined
+        : await selectContextTaskOutcomeSurvey({
+            posthog,
+            userId,
+            chatId,
+            messageId: assistantMessageId,
+            triggerRunId: ctx.run.id,
+            mode,
+            subscription,
+            selectedModelOverride,
+            variant: agentModelContextVariant,
+            release: ctx.deployment?.version ?? "unknown",
+          });
 
       // Keep the entitled Max baseline stable while shared security steps run.
       const maxBaselineModel =
@@ -2427,6 +2465,7 @@ export const agentLongTask = task({
         contextTaskOutcomeSurvey ??
         (await selectTaskOutcomeSurvey({
           assignment: abliteratedExperiment,
+          modelExperimentAssignment: maxErgoAssignment,
           selectedModelOverride,
           release: ctx.deployment?.version,
           posthog,
@@ -3740,7 +3779,7 @@ export const agentLongTask = task({
               selectedModel: retrySelectionModel,
               selectedModelOverride,
             });
-            const fallbackModel =
+            let fallbackModel =
               !(mode === "agent" && selectedModelOverride === "hackerai-max") &&
               abliteratedExperiment &&
               isInferenceCyberModel(abliteratedExperiment.modelKey)
@@ -4013,6 +4052,7 @@ export const agentLongTask = task({
                   });
                 }
                 runReporting.captureCost(captureUsageCost, {
+                  maxModelTelemetry,
                   cacheHistoryTelemetry: state.cacheHistoryTelemetry,
                   usageMeasurement:
                     usageTracker.measurementProperties(selectedModel),
@@ -4420,9 +4460,20 @@ export const agentLongTask = task({
                       activeAbliteratedExperiment.generationStepLimit,
                   },
                 }),
+              maxModelTelemetry,
               onProviderRequestStart: (configuredModel, hasImageInputs) => {
                 recordFlashRoutingExposure(configuredModel);
                 requestHasImages ||= Boolean(hasImageInputs);
+                if (maxModelTelemetry?.hasAssignedExposure)
+                  taskOutcomeSurvey?.expose?.();
+                // Once images move an Ergo run to Grok, Grok's own recovery
+                // applies; retrying the same Grok route would be redundant.
+                if (hasImageInputs && isMaxErgoModel(maxBaselineModel))
+                  fallbackModel = getRetryFallbackModel(
+                    GROK_4_6_BEDROCK_MODEL_KEY,
+                    mode,
+                    selectedModelOverride,
+                  );
               },
               trackedProvider,
               currentSystemPrompt,
@@ -4838,6 +4889,7 @@ export const agentLongTask = task({
                   ? "error"
                   : "success";
               runReporting.captureTerminal(captureAgentCompletionAnalytics, {
+                maxModelTelemetry,
                 responseMessageId: retryMessageId,
                 cacheHistoryTelemetry: state.cacheHistoryTelemetry,
                 usageMeasurement:
@@ -6321,6 +6373,7 @@ export const agentLongTask = task({
                       runReporting.captureTerminal(
                         captureAgentCompletionAnalytics,
                         {
+                          maxModelTelemetry,
                           responseMessageId: assistantMessageId,
                           cacheHistoryTelemetry: state.cacheHistoryTelemetry,
                           usageMeasurement:
@@ -6950,6 +7003,16 @@ export const agentLongTask = task({
             : undefined,
         triggerDurationMs: reportingUsage?.compute?.total?.durationMs,
         observedAccumulatedCostDollars: observedUsageTracker?.providerCost,
+      });
+      // Finish any exposure-time feedback reservation, then record a terminal
+      // outcome for runs that ended before normal completion reporting.
+      await taskOutcomeSurvey?.flush?.().catch(() => undefined);
+      maxModelTelemetry?.recordTerminal({
+        outcome: userStopSignal.signal.aborted ? "aborted" : "error",
+        naturalCompletion: false,
+        finishReason: terminalAgentState?.streamFinishReason,
+        responseModel: terminalAgentState?.responseModel,
+        usage: usageMeasurement,
       });
       // Flush fallback records and quota-check exposure before the worker exits.
       await posthog?.shutdown().catch(() => undefined);

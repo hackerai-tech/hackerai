@@ -10,6 +10,11 @@ import {
 } from "@/lib/experiments/paid-deepseek-1017";
 import { randomUUID } from "node:crypto";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import {
+  ERGO_1_CANONICAL_SLUG,
+  ERGO_1_SLUG,
+  MAX_ERGO_MODEL_KEY,
+} from "@/lib/experiments/max-ergo-keys";
 import { limitPaidBucket } from "./paid-bucket";
 import { ChatSDKError } from "@/lib/errors";
 import type {
@@ -78,6 +83,14 @@ const GROK_4_6_LONG_CONTEXT_PRICING: ModelPricing = {
   cacheWrite: 4.0,
 };
 const GROK_4_6_LONG_CONTEXT_PROMPT_TOKENS = 200_000;
+// Amazon Bedrock US rate, the higher of Ergo's Bedrock endpoints, as a
+// ceiling. Provider-reported actual costs remain authoritative.
+const ERGO_1_PRICING: ModelPricing = {
+  input: 1.1,
+  output: 3.3,
+  cacheRead: 0.033,
+  cacheWrite: 1.1,
+};
 const DEEPSEEK_V4_FLASH_PRICING: ModelPricing = {
   input: 0.09,
   output: 0.18,
@@ -155,6 +168,9 @@ const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
   // tokens handled by getModelPricing when the input size is available.
   "model-grok-4.6": GROK_4_6_BASE_PRICING,
   [GROK_4_6_BEDROCK_MODEL_KEY]: GROK_4_6_BASE_PRICING,
+  [MAX_ERGO_MODEL_KEY]: ERGO_1_PRICING,
+  [ERGO_1_SLUG]: ERGO_1_PRICING,
+  [ERGO_1_CANONICAL_SLUG]: ERGO_1_PRICING,
   "model-grok-4.5": GROK_4_6_BASE_PRICING,
   "model-grok-4.5-pro": GROK_4_6_BASE_PRICING,
   "fallback-agent-model": GROK_4_6_BASE_PRICING,

@@ -2,6 +2,9 @@ import {
   INFERENCE_MAX_IMAGES_PER_REQUEST,
   isInferenceCyberModel,
 } from "@/lib/ai/inference";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
+import type { MaxModelTelemetry } from "@/lib/experiments/max-ergo";
 import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-messages";
 import { getSandboxBrowserGuidance } from "@/lib/ai/browser-guidance";
 import { createBrowserHandoffNoteProjector } from "@/lib/ai/browser-handoff/context";
@@ -380,9 +383,11 @@ export const resolveAgentModelForImageToolResults = (
   if (mode !== "agent" || !hasImageToolResults || auxiliaryVisionEnabled) {
     return modelName;
   }
-  // Grok Max handles images natively. Preserve the legacy GLM promotion for
+  // Grok Max handles images natively. The text-only Ergo arm switches to
+  // Grok for the rest of the run. Preserve the legacy GLM promotion for
   // restored runs and keep explicitly selected recovery models unchanged.
   if (selectedModelOverride === "hackerai-max") {
+    if (modelName === MAX_ERGO_MODEL_KEY) return GROK_4_6_BEDROCK_MODEL_KEY;
     return modelName === "model-glm-5.3" ? DEEPSEEK_1017_MODEL_KEY : modelName;
   }
   // Native Standard and Pro vision need no promotion. The dedicated Standard
@@ -953,6 +958,8 @@ export type AgentStreamContext = {
   usageRefundTracker: UsageRefundTracker;
   onBudgetAbort?: (details: BudgetAbortDetails & { model: string }) => void;
   onModelStreamStart?: () => void;
+  /** Max Ergo experiment recorder; counts real adapter starts and steps. */
+  maxModelTelemetry?: MaxModelTelemetry;
   /** Called at the provider adapter for Max, or before the prepared step otherwise. */
   onProviderRequestStart?: (
     configuredModel: string,
@@ -1245,11 +1252,14 @@ export async function createAgentStream(
                   // Below recovery middleware: each real adapter call counts,
                   // including rejected requests and compacted same-step retries.
                   ctx.usageTracker.recordModelCall?.();
-                  ctx.onProviderRequestStart?.(
-                    entry.requested,
+                  const hasImageInputs =
                     streamHasImageViewResults ||
-                      uiMessagesContainImageAttachment(state.finalMessages),
+                    uiMessagesContainImageAttachment(state.finalMessages);
+                  ctx.maxModelTelemetry?.providerStarted(
+                    entry.requested,
+                    hasImageInputs,
                   );
+                  ctx.onProviderRequestStart?.(entry.requested, hasImageInputs);
                 }
               },
             })
@@ -3287,6 +3297,14 @@ export async function createAgentStream(
       text,
       finishReason,
     }) => {
+      ctx.maxModelTelemetry?.providerCompleted({
+        responseModel: response?.modelId,
+        finishReason,
+        toolCalls: toolCalls?.length ?? 0,
+        hasImageToolResults: toolResultsContainImageViewResult(
+          toolResults ?? [],
+        ),
+      });
       reportMemoryActivity({ operation: "step_finalize" });
       lastCompletedResponseMessages = response?.messages ?? [];
       if (ctx.subscription === "free") {

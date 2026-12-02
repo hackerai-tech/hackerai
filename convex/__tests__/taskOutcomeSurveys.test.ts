@@ -835,3 +835,44 @@ describe("Max experiment reservations", () => {
     ).toBeNull();
   });
 });
+
+describe("Max Ergo experiment reservations", () => {
+  const ergo = {
+    ...args,
+    subscription_tier: "ultra",
+    survey_kind: "current_experiment",
+    experiment_key: "max_ergo_text_v1",
+    experiment_variant: "test",
+    experiment_request_id: args.request_id,
+    feedback_phase: "max_ergo_text_feedback_v1",
+    selected_model_override: "hackerai-max",
+    assigned_model: "model-ergo-1.0-bedrock",
+    baseline_model: "model-grok-4.6-bedrock",
+  };
+  it.each([
+    {},
+    // Test-arm media requests start on Grok and remain in the cohort.
+    { assigned_model: "model-grok-4.6-bedrock" },
+    {
+      experiment_variant: "control",
+      assigned_model: "model-grok-4.6-bedrock",
+    },
+  ])("accepts the assigned arm %p", async (patch) => {
+    const { ctx } = setup();
+    expect(
+      await invoke(reserveExperiment, ctx, { ...ergo, ...patch }),
+    ).toMatchObject({ experiment_key: "max_ergo_text_v1" });
+  });
+  it.each([
+    { experiment_variant: "control" },
+    { selected_model_override: "hackerai-pro" },
+    { mode: "ask" },
+    { baseline_model: "model-glm-5.3" },
+    { feedback_phase: "max_grok_46_quality_feedback_v1" },
+  ])("rejects forged cohort context %p", async (patch) => {
+    const { ctx } = setup();
+    expect(
+      await invoke(reserveExperiment, ctx, { ...ergo, ...patch }),
+    ).toBeNull();
+  });
+});

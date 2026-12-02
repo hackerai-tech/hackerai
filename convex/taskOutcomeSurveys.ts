@@ -1,5 +1,10 @@
 import { v, ConvexError } from "convex/values";
 import { MAX_GROK_46_KEY } from "../lib/experiments/max-grok-46";
+import {
+  MAX_ERGO_KEY,
+  MAX_ERGO_MODEL_KEY,
+} from "../lib/experiments/max-ergo-keys";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "../lib/ai/grok-bedrock";
 import { DEEPSEEK_1017_MODEL_KEY } from "../lib/experiments/paid-deepseek-1017";
 import { paginationOptsValidator } from "convex/server";
 import { type MutationCtx, mutation, query } from "./lib/serviceFunctions";
@@ -219,6 +224,15 @@ export const reserveExperiment = mutation({
             (args.experiment_variant === "test"
               ? "model-grok-4.6"
               : args.baseline_model))) ||
+      (args.experiment_key === MAX_ERGO_KEY &&
+        (args.mode !== "agent" ||
+          args.selected_model_override !== "hackerai-max" ||
+          args.baseline_model !== GROK_4_6_BEDROCK_MODEL_KEY ||
+          ![MAX_ERGO_MODEL_KEY, GROK_4_6_BEDROCK_MODEL_KEY].includes(
+            args.assigned_model,
+          ) ||
+          (args.experiment_variant === "control" &&
+            args.assigned_model !== GROK_4_6_BEDROCK_MODEL_KEY))) ||
       (args.experiment_key === ABLITERATED_MAX_EXPERIMENT_KEY &&
         !["hackerai-pro", "hackerai-max"].includes(
           args.selected_model_override,

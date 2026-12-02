@@ -9,6 +9,7 @@ import {
   getVerifiedModelInputCapacity,
 } from "@/lib/ai/agent-context-budget";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import type { ToolResultCycle } from "@/lib/chat/tool-loop-observer";
 import type { SubscriptionTier } from "@/types";
 import { OUTPUT_LIMIT_FINISH_REASON } from "@/lib/chat/stop-conditions";
@@ -186,8 +187,8 @@ const DEEPSEEK_PRO_RECOVERY_CHAIN = ["model-glm-5.3", "model-kimi-k3"] as const;
 
 /**
  * First recovery for a durable Max Agent run: Grok 4.6 on Amazon Bedrock
- * before DeepSeek 1017, since Bedrock can answer requests xAI refuses. The
- * inline chat handler has only one retry, so it keeps the DeepSeek fallback.
+ * before DeepSeek 1017. It serves legacy xAI-direct Grok runs, since Bedrock
+ * can answer requests xAI refuses, and the text-only Ergo experiment arm.
  */
 export const getMaxAgentFirstRecoveryModel = ({
   mode,
@@ -200,7 +201,7 @@ export const getMaxAgentFirstRecoveryModel = ({
 }): typeof GROK_4_6_BEDROCK_MODEL_KEY | undefined =>
   mode === "agent" &&
   selectedModelOverride === "hackerai-max" &&
-  baselineModel === "model-grok-4.6"
+  (baselineModel === "model-grok-4.6" || baselineModel === MAX_ERGO_MODEL_KEY)
     ? GROK_4_6_BEDROCK_MODEL_KEY
     : undefined;
 

@@ -1,3 +1,10 @@
+import {
+  evaluateMaxErgo,
+  isMaxErgoModel,
+  MaxModelTelemetry,
+  messagesNeedMaxVisionModel,
+} from "@/lib/experiments/max-ergo";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { setupChatStreamResumption } from "@/lib/api/chat-stream-resumption";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import {
@@ -606,6 +613,29 @@ export const createChatHandler = () => {
       }
 
       const assistantMessageId = uuidv4();
+      // Max text may use Ergo; media and recovery stay on Grok 4.6.
+      const maxErgoAssignment = await evaluateMaxErgo({
+        posthog: (posthog ??= PostHogClient()),
+        userId,
+        subscription,
+        mode,
+        selectedModelOverride,
+        selectedModel,
+        hasProviderMedia:
+          messagesNeedMaxVisionModel(truncatedMessages) ||
+          messagesNeedMaxVisionModel(processedMessages),
+        limitRescue: Boolean(limitRescue),
+      });
+      if (maxErgoAssignment) selectedModel = maxErgoAssignment.modelKey;
+      const maxModelTelemetry = maxErgoAssignment
+        ? new MaxModelTelemetry(posthog, userId, maxErgoAssignment, {
+            requestId: assistantMessageId,
+            chatId,
+            subscription,
+            release: process.env.VERCEL_GIT_COMMIT_SHA,
+            environment: process.env.VERCEL_ENV ?? "development",
+          })
+        : undefined;
       // Keep the entitled Max baseline stable while shared security steps run.
       const maxBaselineModel =
         selectedModelOverride === "hackerai-max" ? selectedModel : undefined;
@@ -649,6 +679,7 @@ export const createChatHandler = () => {
 
       const taskOutcomeSurvey = await selectTaskOutcomeSurvey({
         assignment: abliteratedExperiment,
+        modelExperimentAssignment: maxErgoAssignment,
         selectedModelOverride,
         posthog,
         userId,
@@ -1590,6 +1621,7 @@ export const createChatHandler = () => {
                       });
                     }
                     captureUsageCost({
+                      maxModelTelemetry,
                       cacheHistoryTelemetry: state.cacheHistoryTelemetry,
                       usageMeasurement:
                         usageTracker.measurementProperties(selectedModel),
@@ -1818,15 +1850,21 @@ export const createChatHandler = () => {
                       activeAbliteratedExperiment.generationStepLimit,
                   },
                 }),
+              maxModelTelemetry,
               onProviderRequestStart: (configuredModel, hasImageInputs) => {
                 recordFlashRoutingExposure(configuredModel);
                 requestHasImages ||= Boolean(hasImageInputs);
+                if (maxModelTelemetry?.hasAssignedExposure)
+                  taskOutcomeSurvey?.expose?.();
                 if (
                   selectedModelOverride === "hackerai-max" &&
                   requestHasImages
                 ) {
+                  // Images move an Ergo run to Grok, so Grok's recovery applies.
                   fallbackModel = getRetryFallbackModel(
-                    maxBaselineModel ?? selectedModel,
+                    isMaxErgoModel(maxBaselineModel)
+                      ? GROK_4_6_BEDROCK_MODEL_KEY
+                      : (maxBaselineModel ?? selectedModel),
                     mode,
                     selectedModelOverride,
                     { hasImageInputs: true },
@@ -2700,6 +2738,7 @@ export const createChatHandler = () => {
                                     ? "error"
                                     : "success";
                                 captureAgentCompletionAnalytics({
+                                  maxModelTelemetry,
                                   responseMessageId: retryMessageId,
                                   cacheHistoryTelemetry:
                                     state.cacheHistoryTelemetry,
@@ -3121,6 +3160,7 @@ export const createChatHandler = () => {
                         ? "error"
                         : "success";
                     captureAgentCompletionAnalytics({
+                      maxModelTelemetry,
                       responseMessageId: assistantMessageId,
                       cacheHistoryTelemetry: state.cacheHistoryTelemetry,
                       usageMeasurement:

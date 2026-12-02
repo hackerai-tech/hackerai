@@ -1,5 +1,11 @@
 import { selectTaskOutcomeSurvey } from "../select-task-outcome";
 import { PAID_TASK_OUTCOME_FLAG } from "../task-outcome";
+import {
+  MAX_ERGO_FEEDBACK_PHASE,
+  MAX_ERGO_KEY,
+  MAX_ERGO_MODEL_KEY,
+} from "@/lib/experiments/max-ergo-keys";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 
 const mutation = jest.fn();
 jest.mock("@/lib/db/convex-client", () => ({
@@ -29,6 +35,47 @@ describe("paid survey selection", () => {
   afterAll(() => {
     if (oldKey === undefined) delete process.env.CONVEX_SERVICE_ROLE_KEY;
     else process.env.CONVEX_SERVICE_ROLE_KEY = oldKey;
+  });
+
+  it("reserves Max Ergo feedback only after the assigned model starts", async () => {
+    const posthog = { getFeatureFlagResult: jest.fn(), capture: jest.fn() };
+    const selected = await selectTaskOutcomeSurvey({
+      ...base,
+      subscription: "ultra",
+      selectedModelOverride: "hackerai-max",
+      posthog,
+      modelExperimentAssignment: {
+        key: MAX_ERGO_KEY,
+        variant: "test",
+        modelKey: MAX_ERGO_MODEL_KEY,
+        baselineModel: GROK_4_6_BEDROCK_MODEL_KEY,
+        hasProviderMedia: false,
+      },
+    });
+    // Assignment alone (e.g. a shared security-only run) never enrolls.
+    expect(mutation).not.toHaveBeenCalled();
+
+    selected?.expose?.();
+    selected?.expose?.();
+    await selected?.linkMessage("final-message");
+    await selected?.flush?.();
+
+    // Every exposed request is offered feedback without the sampling flag.
+    expect(posthog.getFeatureFlagResult).not.toHaveBeenCalled();
+    const reservations = mutation.mock.calls.filter(
+      ([, context]) => context.survey_kind === "current_experiment",
+    );
+    expect(reservations).toHaveLength(1);
+    expect(reservations[0][1]).toMatchObject({
+      experiment_key: MAX_ERGO_KEY,
+      experiment_variant: "test",
+      feedback_phase: MAX_ERGO_FEEDBACK_PHASE,
+      assigned_model: MAX_ERGO_MODEL_KEY,
+      baseline_model: GROK_4_6_BEDROCK_MODEL_KEY,
+    });
+    expect(mutation.mock.calls.at(-1)?.[1]).toMatchObject({
+      message_id: "final-message",
+    });
   });
 
   it("evaluates only the paid flag and reserves without model attribution", async () => {
