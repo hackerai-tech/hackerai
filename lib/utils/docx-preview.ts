@@ -1,4 +1,5 @@
 import { withDocxNotes } from "./docx-notes";
+import { inlineDocxRuby } from "./docx-ruby";
 
 /** Extract document text only: no document HTML, scripts, or external resources. */
 export async function extractDocxPreview(buffer: ArrayBuffer): Promise<string> {
@@ -37,6 +38,9 @@ export async function extractDocxPreview(buffer: ArrayBuffer): Promise<string> {
     });
   }
   const { extractRawText } = await import("mammoth");
-  const result = await extractRawText({ arrayBuffer: buffer });
+  const source = (await inlineDocxRuby(zip))
+    ? await zip.generateAsync({ type: "arraybuffer" })
+    : buffer;
+  const result = await extractRawText({ arrayBuffer: source });
   return withDocxNotes(result.value, zip);
 }

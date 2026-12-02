@@ -187,3 +187,18 @@ it("includes footnote text in a saved .docx attachment", async () => {
   expect(content).toContain("Findings");
   expect(content).toContain("Footnotes:\n1. Source: internal audit");
 });
+
+it("keeps phonetic-guide base text in a saved .docx attachment", async () => {
+  const w = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`;
+  const zip = new JSZip();
+  zip.file(
+    "word/document.xml",
+    `<w:document ${w}><w:body><w:p><w:r><w:t xml:space="preserve">Before </w:t></w:r><w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>かんじ</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby></w:r><w:r><w:t xml:space="preserve"> after</w:t></w:r></w:p></w:body></w:document>`,
+  );
+  const content = await saveAskFile(
+    await zip.generateAsync({ type: "uint8array" }),
+    "glossary.docx",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  );
+  expect(content).toContain("Before 漢字(かんじ) after");
+});

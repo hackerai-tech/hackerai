@@ -50,6 +50,7 @@ import {
   validateImageBytes,
 } from "../lib/utils/image-validation";
 import { withDocxNotes } from "../lib/utils/docx-notes";
+import { inlineDocxRuby } from "../lib/utils/docx-ruby";
 import {
   FILE_TOKEN_PERCENT,
   MAX_TOKENS_PAID,
@@ -639,11 +640,12 @@ const processDocxFile = async (
       completeText = extracted.getBody();
     } else {
       // Use mammoth for .docx files
-      const result = await mammoth.extractRawText({ buffer });
-      completeText = await withDocxNotes(
-        result.value,
-        await JSZip.loadAsync(buffer),
-      );
+      const zip = await JSZip.loadAsync(buffer);
+      const source = (await inlineDocxRuby(zip))
+        ? await zip.generateAsync({ type: "nodebuffer" })
+        : buffer;
+      const result = await mammoth.extractRawText({ buffer: source });
+      completeText = await withDocxNotes(result.value, zip);
     }
 
     const tokens = safeCountTokens(completeText);
