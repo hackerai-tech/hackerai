@@ -245,8 +245,19 @@ export const FileContentViewer = ({
     }
   }, [file, fileName, fileId, resolveFileUrl]);
 
+  // A drag that starts inside the dialog (e.g. selecting preview text) and
+  // ends past its edge fires `click` on the backdrop; only close when the
+  // press also started on the backdrop.
+  const pressStartedOnBackdropRef = useRef(false);
+
+  const handleBackdropPointerDown = (e: React.PointerEvent) => {
+    pressStartedOnBackdropRef.current = e.target === e.currentTarget;
+  };
+
   const handleBackdropClick = (e: React.MouseEvent) => {
-    if (e.target === e.currentTarget) onClose();
+    const pressStartedOnBackdrop = pressStartedOnBackdropRef.current;
+    pressStartedOnBackdropRef.current = false;
+    if (pressStartedOnBackdrop && e.target === e.currentTarget) onClose();
   };
 
   if (!isOpen) return null;
@@ -256,6 +267,7 @@ export const FileContentViewer = ({
   return (
     <div
       className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4"
+      onPointerDown={handleBackdropPointerDown}
       onClick={handleBackdropClick}
       role="presentation"
     >
