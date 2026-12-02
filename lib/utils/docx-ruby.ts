@@ -10,12 +10,13 @@ const text = (xml: string) => [...xml.matchAll(TEXT)].map((m) => m[1]).join("");
 export async function inlineDocxRuby(zip: JSZip): Promise<boolean> {
   let changed = false;
   // Only the parts mammoth and withDocxNotes already expand: the main part
-  // named by the package relationship (as mammoth resolves it) and the notes.
+  // mammoth resolves (first related part that exists, else word/document.xml) and the notes.
   const rels = (await zip.file("_rels/.rels")?.async("string")) ?? "";
   const main =
-    /<Relationship\b(?=[^>]*\bType=["'][^"']*\/officeDocument["'])[^>]*\bTarget=["']\/?([^"']+)["']/.exec(
-      rels,
-    )?.[1] ?? "word/document.xml";
+    [...rels.matchAll(/<Relationship\b[^>]*>/g)]
+      .filter(([el]) => /\bType\s*=\s*["'][^"']*\/officeDocument["']/.test(el))
+      .map(([el]) => /\bTarget\s*=\s*["']\/?([^"']+)["']/.exec(el)?.[1])
+      .find((target) => target && zip.file(target)) ?? "word/document.xml";
   for (const name of [main, "word/footnotes.xml", "word/endnotes.xml"]) {
     const part = zip.file(name);
     const xml = (await part?.async("string")) ?? "";
