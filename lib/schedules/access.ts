@@ -13,19 +13,23 @@ export async function canUseSchedules(
 const AGENT_CHECK_TIMEOUT_MS = 2_000;
 
 /**
- * For Agent runs: a slow or failed check counts as unavailable, so a flag
- * outage hides the schedule tool instead of delaying or failing the run.
+ * For Agent runs: a slow or failed check counts as unavailable, so a flag or
+ * entitlement outage hides the schedule tool instead of delaying or failing
+ * the run. The tier may be a pending lookup of the user's current plan.
  */
 export async function canAgentUseSchedules(
   userId: string,
-  subscription: SubscriptionTier | undefined,
+  subscription:
+    SubscriptionTier | undefined | Promise<SubscriptionTier | undefined>,
 ): Promise<boolean> {
-  if (!subscription) return false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return (
       (await Promise.race([
-        canUseSchedules(userId, subscription),
+        (async () => {
+          const tier = await subscription;
+          return tier ? canUseSchedules(userId, tier) : false;
+        })(),
         new Promise<false>((resolve) => {
           timer = setTimeout(() => resolve(false), AGENT_CHECK_TIMEOUT_MS);
         }),

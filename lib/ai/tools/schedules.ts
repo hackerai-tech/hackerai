@@ -3,6 +3,7 @@ import { ConvexError } from "convex/values";
 import { z } from "zod";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
+import { getCurrentAgentEntitlementContext } from "@/lib/db/actions";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { phLogger } from "@/lib/posthog/server";
 import { canAgentUseSchedules } from "@/lib/schedules/access";
@@ -194,11 +195,16 @@ export const createManageSchedules = (
       let outcome: ScheduleEvent["outcome"] = "failed";
       let cadence: ScheduleEvent["cadence"];
       try {
-        // Re-checked on every call so a stale assignment can't change
-        // schedules. Pausing stays available, as on the schedules page.
+        // Re-checked on every call against the current plan, not the tier
+        // the run started with, so a stale assignment or a downgrade during
+        // a long run can't change schedules. Pausing stays available, as on
+        // the schedules page.
         const enabled = await canAgentUseSchedules(
           context.userID,
-          context.subscription,
+          getCurrentAgentEntitlementContext({
+            userId: context.userID,
+            organizationId,
+          }).then(({ subscription }) => subscription),
         );
         if (!enabled && action !== "pause") {
           outcome = "rejected";
@@ -265,8 +271,13 @@ export const createManageSchedules = (
             ...(organizationId && { organizationId }),
           });
         }
-        const saved = (await list()).find((row) => row.id === id);
         outcome = "success";
+        // The change is committed; failing to read it back must not report
+        // it as failed and invite a duplicate create.
+        const saved = await list().then(
+          (rows) => rows.find((row) => row.id === id),
+          () => undefined,
+        );
         return {
           success: true as const,
           action,

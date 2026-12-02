@@ -92,6 +92,9 @@ export const ScheduleToolHandler = memo(function ScheduleToolHandler({
         icon={icon}
         action="Read schedules"
         target={`${count} ${count === 1 ? "schedule" : "schedules"}`}
+        isClickable
+        onClick={() => router.push("/schedules")}
+        accessibleLabel="Read schedules. Open Schedules"
       />
     );
   }

@@ -5,8 +5,13 @@ const enabled = jest.fn<any>();
 const query = jest.fn<any>();
 const mutation = jest.fn<any>();
 const logEvent = jest.fn<any>();
+const currentPlan = jest.fn<any>();
 jest.mock("@/lib/schedules/access", () => ({
   canAgentUseSchedules: (...args: unknown[]) => enabled(...args),
+}));
+jest.mock("@/lib/db/actions", () => ({
+  getCurrentAgentEntitlementContext: (...args: unknown[]) =>
+    currentPlan(...args),
 }));
 jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: () => ({ query, mutation }),
@@ -48,9 +53,37 @@ async function run(input: Record<string, unknown>, organizationId?: string) {
 describe("manage_schedules", () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    enabled.mockResolvedValue(true);
+    // Access follows the tier the tool passes, as the real check does.
+    enabled.mockImplementation(
+      async (_userId: string, tier: unknown) => (await tier) !== "free",
+    );
+    currentPlan.mockResolvedValue({ subscription: "pro" });
     query.mockResolvedValue([row()]);
     mutation.mockResolvedValue("schedule-1");
+  });
+
+  it("checks the current plan, not the tier the run started with", async () => {
+    // The run's context still says pro after the user downgraded mid-run.
+    currentPlan.mockResolvedValue({ subscription: "free" });
+    await expect(
+      run({ action: "resume", schedule_id: "schedule-1" }, "org-1"),
+    ).resolves.toMatchObject({ success: false, error: "unavailable" });
+    expect(currentPlan).toHaveBeenCalledWith({
+      userId: "user-1",
+      organizationId: "org-1",
+    });
+    expect(mutation).not.toHaveBeenCalled();
+  });
+
+  it("reports a committed save as saved when reading it back fails", async () => {
+    // A failure here would invite the model to create a duplicate.
+    query
+      .mockResolvedValueOnce([row()])
+      .mockRejectedValueOnce(new Error("network"));
+    await expect(
+      run({ action: "update", schedule_id: "schedule-1", name: "Renamed" }),
+    ).resolves.toMatchObject({ success: true, action: "update" });
+    expect(mutation).toHaveBeenCalledTimes(1);
   });
 
   it("changes nothing for an account without Schedules, but still lets it pause", async () => {
