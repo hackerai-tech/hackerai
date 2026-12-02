@@ -13,7 +13,11 @@ import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import type { ToolResultCycle } from "@/lib/chat/tool-loop-observer";
 import type { SubscriptionTier } from "@/types";
 import { OUTPUT_LIMIT_FINISH_REASON } from "@/lib/chat/stop-conditions";
-import { isProviderRequestRejectionError } from "@/lib/utils/error-utils";
+import {
+  extractErrorDetails,
+  getProviderErrorCategory,
+  isProviderRequestRejectionError,
+} from "@/lib/utils/error-utils";
 import {
   isStaticToolUIPart,
   type UIMessage,
@@ -437,10 +441,19 @@ export const prepareProviderPromptRejectionContinuation = (
 };
 
 /**
+ * Ergo has its own limited Bedrock capacity. A rate limit on an Ergo step is
+ * not a reason to stop the run, because its Grok fallback has separate capacity.
+ */
+const isMaxErgoCapacityError = (failedModel: string, error: unknown) =>
+  failedModel === MAX_ERGO_MODEL_KEY &&
+  getProviderErrorCategory(extractErrorDetails(error)) === "rate_limited";
+
+/**
  * Continue once on the run's fallback model after a provider refused the next
  * request before generating anything, such as Amazon Bedrock rejecting a tool
- * schema after earlier steps completed. The same model would be refused again,
- * so a fallback equal to the refused step's model declines.
+ * schema after earlier steps completed, or rate-limiting an Ergo step. The
+ * same model would be refused again, so a fallback equal to the refused step's
+ * model declines.
  */
 export const prepareProviderRequestRejectionContinuation = ({
   error,
@@ -465,7 +478,8 @@ export const prepareProviderRequestRejectionContinuation = ({
   !alreadyRetried &&
   !competingRecovery &&
   retryModel !== failedModel &&
-  isProviderRequestRejectionError(error)
+  (isProviderRequestRejectionError(error) ||
+    isMaxErgoCapacityError(failedModel, error))
     ? prepareProviderPromptRejectionContinuation(messages)
     : undefined;
 
