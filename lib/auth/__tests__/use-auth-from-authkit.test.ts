@@ -635,12 +635,20 @@ describe("useAuthFromAuthKit", () => {
         .replace(/\//g, "_");
     const jwt = (claims: Record<string, unknown>) =>
       `${base64url({ alg: "RS256", typ: "JWT" })}.${base64url(claims)}.sig`;
-    const claims = { sub: "user-123", sid: "session-1", org_id: "org-456" };
+    const now = Date.parse("2026-12-02T05:00:00.000Z");
+    const exp = now / 1000 + 3600;
+    const claims = {
+      sub: "user-123",
+      sid: "session-1",
+      org_id: "org-456",
+      exp,
+    };
     const ownToken = jwt(claims);
     let auth: { userId: string; sessionId: string; organizationId?: string };
     let cachedToken: string | undefined;
 
     beforeEach(() => {
+      jest.setSystemTime(now);
       delete mockDeps.matchesToken;
       auth = {
         userId: "user-123",
@@ -685,7 +693,7 @@ describe("useAuthFromAuthKit", () => {
       ["another organization", { ...claims, org_id: "org-999" }, "org-456"],
       [
         "no organization while the session is scoped",
-        { sub: "user-123", sid: "session-1" },
+        { sub: "user-123", sid: "session-1", exp },
         "org-456",
       ],
       [
@@ -701,6 +709,7 @@ describe("useAuthFromAuthKit", () => {
           sub: "user-123",
           sid: "session-1",
           ...(organizationId ? { org_id: organizationId } : {}),
+          exp,
         });
         mockGetAccessToken.mockResolvedValue(jwt(wrongClaims));
         mockRefresh.mockResolvedValue(sessionToken);
@@ -718,6 +727,7 @@ describe("useAuthFromAuthKit", () => {
         sub: "user-999",
         sid: "session-9",
         org_id: "org-999",
+        exp,
       });
       mockGetAccessToken.mockResolvedValue(otherAccount);
       mockRefresh.mockResolvedValue(otherAccount);
@@ -812,6 +822,79 @@ describe("useAuthFromAuthKit", () => {
       view.rerender();
       expect(await force()).toBe(ownToken);
       expect(mockRefresh).not.toHaveBeenCalled();
+      view.unmount();
+    });
+
+    it.each([
+      ["keeps a still-valid cached token", 500, true],
+      ["refuses an expired cached token", 1_000, false],
+    ])(
+      "%s after session reconciliation",
+      async (_label, elapsedMs, expectToken) => {
+        const expiring = jwt({ ...claims, exp: now / 1000 + 1 });
+        cachedToken = expiring;
+        mockGetAccessToken.mockResolvedValue(undefined);
+        const reconciliation = deferred<{ error: string }>();
+        mockRefreshAuth.mockImplementation((options) =>
+          options ? Promise.resolve(undefined) : reconciliation.promise,
+        );
+        const view = renderHook(() => useAuthFromAuthKit(mockDeps));
+        const tokenRequest = view.result.current.fetchAccessToken();
+
+        await act(async () => {});
+        expect(mockRefreshAuth).toHaveBeenCalledWith();
+
+        jest.setSystemTime(now + elapsedMs);
+        await act(async () => {
+          reconciliation.resolve({ error: "Temporary session check failure" });
+          expect(await tokenRequest).toBe(expectToken ? expiring : null);
+        });
+      },
+    );
+
+    it("refuses this session's expired cached token in forced-refresh fallbacks until recovery obtains an unexpired one", async () => {
+      const expiring = jwt({ ...claims, exp: now / 1000 + 60 });
+      cachedToken = expiring;
+      mockGetAccessToken.mockImplementation(async () => cachedToken);
+      mockRefresh
+        .mockRejectedValueOnce(new Error("Refresh failed"))
+        .mockImplementation(async () => {
+          cachedToken = ownToken;
+          return ownToken;
+        });
+      const view = renderHook(() => useAuthFromAuthKit(mockDeps));
+      const force = () =>
+        view.result.current.fetchAccessToken({ forceRefreshToken: true });
+
+      // Admit the token while it is valid, then move to its expiration time.
+      expect(await view.result.current.fetchAccessToken()).toBe(expiring);
+      jest.setSystemTime(now + 60_000);
+
+      await act(async () => {
+        expect(await force()).toBeNull();
+      });
+      expect(tokenDecision()).toMatchObject({
+        outcome: "exception_fallback",
+        result: "null",
+      });
+      await act(async () => {
+        expect(await force()).toBeNull();
+      });
+      expect(tokenDecision()).toMatchObject({
+        outcome: "cooldown_fallback",
+        result: "null",
+      });
+      expect(mockRefresh).toHaveBeenCalledTimes(1);
+      expect(view.result.current.isLoading).toBe(true);
+
+      // Recovery also refuses the SDK's expired token, then bypasses its
+      // cache and completes with this session's unexpired token.
+      await act(async () => jest.advanceTimersByTimeAsync(10_000));
+      expect(view.result.current.isLoading).toBe(true);
+      await act(async () => jest.advanceTimersByTimeAsync(10_000));
+      expect(mockRefresh).toHaveBeenCalledTimes(2);
+      expect(view.result.current.isLoading).toBe(false);
+      expect(await view.result.current.fetchAccessToken()).toBe(ownToken);
       view.unmount();
     });
   });

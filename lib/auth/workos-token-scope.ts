@@ -7,7 +7,11 @@ export type WorkOSSessionScope = {
   organizationId?: string | null;
 };
 
-/** Match a cached token to the current UI scope before Convex verifies its signature. */
+/**
+ * Admit a token to Convex only if it is unexpired and was issued for the
+ * current UI scope. Convex verifies its signature; an expired token for this
+ * session is not a usable fallback.
+ */
 export function tokenMatchesWorkOSSession(
   token: string,
   scope: WorkOSSessionScope,
@@ -15,6 +19,9 @@ export function tokenMatchesWorkOSSession(
   try {
     const claims = decodeJwt(token);
     return (
+      typeof claims.exp === "number" &&
+      Number.isFinite(claims.exp) &&
+      claims.exp > Date.now() / 1000 &&
       claims.sub === scope.userId &&
       (!scope.sessionId || claims.sid === scope.sessionId) &&
       (claims.org_id ?? null) === (scope.organizationId ?? null)
