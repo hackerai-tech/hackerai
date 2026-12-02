@@ -89,6 +89,7 @@ jest.mock("../../lib/cloud-network/service", () => ({
   ensureCloudNetwork: jest.fn(async () => {}),
 }));
 jest.mock("../../lib/posthog/server", () => ({
+  getPostHogBooleanFlagDecisionForUser: jest.fn(),
   phLogger: { event: jest.fn() },
 }));
 jest.mock("../../lib/db/actions", () => ({
@@ -107,6 +108,7 @@ jest.mock("../../lib/db/subagents", () => ({
 import { getActiveTriggerRunsForUser } from "../../lib/db/actions";
 import { listActiveSubagentsForUser } from "../../lib/db/subagents";
 import { Sandbox, Template } from "@e2b/code-interpreter";
+import { getPostHogBooleanFlagDecisionForUser } from "../../lib/posthog/server";
 import {
   ensureCloudSandboxConnection,
   terminateCloudSandboxesForUser,
@@ -1203,6 +1205,60 @@ it("holds an ordinary reset when failure evidence is recorded after the prefligh
   expect(await state()).toEqual(binding);
   expect(mockDecode(mockCommand("GET", resumeFailureKey))).toEqual(evidence);
 });
+
+it.each(["before", "during", "after"] as const)(
+  "only records an in-flight resume failure that settles %s reset ownership",
+  async (when) => {
+    const { binding } = failedWorkspace();
+    mockCommand("DEL", resumeFailureKey);
+    process.env.CLOUD_DISK_RECOVERY_TARGETS = "configured";
+    jest.mocked(getPostHogBooleanFlagDecisionForUser).mockResolvedValue(true);
+    const connectStarted = Promise.withResolvers<void>();
+    const connecting = Promise.withResolvers<Sandbox>();
+    jest.mocked(Sandbox.connect).mockImplementationOnce(() => {
+      connectStarted.resolve();
+      return connecting.promise;
+    });
+    const acquisition = acquire().catch((error: unknown) => error);
+    await connectStarted.promise;
+
+    const settleResume = async () => {
+      connecting.reject(
+        Object.assign(new Error("Paused workspace could not resume"), {
+          statusCode: 422,
+        }),
+      );
+      await expect(acquisition).resolves.toMatchObject({
+        name: "E2BAcquisitionError",
+      });
+    };
+
+    if (when === "before") {
+      await settleResume();
+      await expect(terminateCloudSandboxesForUser(owner)).rejects.toMatchObject(
+        recoveryHold,
+      );
+      expect(Sandbox.kill).not.toHaveBeenCalled();
+      expect(await state()).toEqual(binding);
+      expect(inventory).toHaveLength(1);
+      return;
+    }
+
+    if (when === "during") {
+      const kill = jest.mocked(Sandbox.kill).getMockImplementation()!;
+      jest.mocked(Sandbox.kill).mockImplementationOnce(async (...args) => {
+        await settleResume();
+        return kill(...args);
+      });
+    }
+    await expect(terminateCloudSandboxesForUser(owner)).resolves.toMatchObject({
+      killed: 1,
+    });
+    if (when === "after") await settleResume();
+    expect(await state()).toBeNull();
+    expect(mockCommand("GET", resumeFailureKey)).toBeNull();
+  },
+);
 
 it("resets an ordinary workspace and allows a fresh one when no failure evidence exists", async () => {
   failedWorkspace();
