@@ -3,6 +3,7 @@
  */
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
 import JSZip from "jszip";
+import { EventEmitter } from "node:events";
 
 jest.mock("../lib/serviceFunctions", () => ({
   action: jest.fn((config: any) => config),
@@ -81,13 +82,8 @@ const utf16be = (text: string) => {
 const utf8WithBom = (text: string) =>
   new Uint8Array([0xef, 0xbb, 0xbf, ...Buffer.from(text, "utf8")]);
 
-const saveAskFile = async (
-  bytes: Uint8Array,
-  name: string,
-  mediaType: string,
-) => {
-  const { saveFile } = await import("../fileActions");
-  const ctx = {
+const makeCtx = () =>
+  ({
     auth: {
       getUserIdentity: jest.fn(async () => ({
         subject: "user123",
@@ -97,7 +93,15 @@ const saveAskFile = async (
     scheduler: { runAfter: jest.fn(async () => undefined) },
     runQuery: jest.fn(async () => ({ user_id: "user123" })),
     runMutation: jest.fn(async () => "file_123"),
-  } as any;
+  }) as any;
+
+const saveAskFile = async (
+  bytes: Uint8Array,
+  name: string,
+  mediaType: string,
+  ctx = makeCtx(),
+) => {
+  const { saveFile } = await import("../fileActions");
   global.fetch = jest.fn(async () => ({
     ok: true,
     blob: async () => new Blob([bytes as Uint8Array<ArrayBuffer>]),
@@ -188,17 +192,72 @@ it("includes footnote text in a saved .docx attachment", async () => {
   expect(content).toContain("Footnotes:\n1. Source: internal audit");
 });
 
-it("keeps phonetic-guide base text in a saved .docx attachment", async () => {
+function makeRubyDocx() {
   const w = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`;
   const zip = new JSZip();
   zip.file(
     "word/document.xml",
     `<w:document ${w}><w:body><w:p><w:r><w:t xml:space="preserve">Before </w:t></w:r><w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>かんじ</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby></w:r><w:r><w:t xml:space="preserve"> after</w:t></w:r></w:p></w:body></w:document>`,
   );
+  return zip;
+}
+
+const DOCX_MEDIA_TYPE =
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+it("keeps phonetic-guide base text in a saved .docx attachment", async () => {
   const content = await saveAskFile(
-    await zip.generateAsync({ type: "uint8array" }),
+    await makeRubyDocx().generateAsync({ type: "uint8array" }),
     "glossary.docx",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    DOCX_MEDIA_TYPE,
   );
   expect(content).toContain("Before 漢字(かんじ) after");
+});
+
+it("stops an Ask DOCX over the aggregate expanded-byte budget before rewriting it", async () => {
+  const ctx = makeCtx();
+  const fixture = makeRubyDocx();
+  fixture.file("docProps/custom.xml", "<Properties/>");
+  const bytes = await fixture.generateAsync({ type: "uint8array" });
+  const zip = await JSZip.loadAsync(bytes);
+  const member = zip.file("docProps/custom.xml") as JSZip.JSZipObject & {
+    internalStream(type: "uint8array"): JSZip.JSZipStreamHelper<Uint8Array>;
+  };
+  const emitter = new EventEmitter();
+  const pause = jest.fn();
+  const stream = Object.assign(emitter, {
+    pause,
+    resume() {
+      // Simulate 20 MiB of expansion in addition to the real main part.
+      const chunk = new Uint8Array(1024 * 1024);
+      for (let index = 0; index < 20; index++) emitter.emit("data", chunk);
+      if (!pause.mock.calls.length) emitter.emit("end");
+    },
+  }) as unknown as JSZip.JSZipStreamHelper<Uint8Array>;
+  const load = jest.spyOn(JSZip, "loadAsync").mockResolvedValueOnce(zip);
+  const read = jest.spyOn(member, "internalStream").mockReturnValueOnce(stream);
+  const rewrite = jest.spyOn(zip, "generateAsync");
+
+  try {
+    await expect(
+      saveAskFile(bytes, "glossary.docx", DOCX_MEDIA_TYPE, ctx),
+    ).rejects.toMatchObject({
+      data: {
+        code: "FILE_SIZE_EXCEEDED",
+        message: expect.stringContaining("Document is too large to process"),
+      },
+    });
+    expect(pause).toHaveBeenCalledTimes(1);
+    expect(rewrite).not.toHaveBeenCalled();
+    expect(ctx.runMutation).not.toHaveBeenCalled();
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      "internal.s3Cleanup.deleteS3ObjectAction",
+      { s3Key: "users/user123/glossary.docx" },
+    );
+  } finally {
+    load.mockRestore();
+    read.mockRestore();
+    rewrite.mockRestore();
+  }
 });

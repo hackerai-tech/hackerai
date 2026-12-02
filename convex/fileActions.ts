@@ -49,6 +49,10 @@ import {
   normalizeImageMediaType,
   validateImageBytes,
 } from "../lib/utils/image-validation";
+import {
+  assertDocxArchiveFits,
+  DocxArchiveLimitError,
+} from "../lib/utils/docx-archive";
 import { withDocxNotes } from "../lib/utils/docx-notes";
 import { inlineDocxRuby } from "../lib/utils/docx-ruby";
 import {
@@ -641,6 +645,7 @@ const processDocxFile = async (
     } else {
       // Use mammoth for .docx files
       const zip = await JSZip.loadAsync(buffer);
+      await assertDocxArchiveFits(zip, "process");
       const source = (await inlineDocxRuby(zip))
         ? await zip.generateAsync({ type: "nodebuffer" })
         : buffer;
@@ -657,6 +662,13 @@ const processDocxFile = async (
       },
     ];
   } catch (error) {
+    if (error instanceof DocxArchiveLimitError) {
+      // Reject the upload through the existing ConvexError cleanup path.
+      throw new ConvexError({
+        code: "FILE_SIZE_EXCEEDED",
+        message: `Failed to upload ${fileName ?? "document"}: ${error.message}`,
+      });
+    }
     // Throw clean, user-friendly error message
     const errorMsg = error instanceof Error ? error.message : "Unknown error";
     throw new Error(errorMsg);
