@@ -67,6 +67,81 @@ it("appends footnote and endnote text, skipping separator notes", async () => {
   expect(text).not.toContain("Continued on next page");
 });
 
+it("keeps phonetic-guide base text with its reading in parentheses", async () => {
+  const w = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`;
+  const run = (text: string) =>
+    `<w:r><w:rPr><w:sz w:val="12"/></w:rPr><w:t>${text}</w:t></w:r>`;
+  const ruby = (reading: string, ...base: string[]) =>
+    `<w:r><w:ruby><w:rubyPr><w:rubyAlign w:val="distributeSpace"/></w:rubyPr><w:rt>${reading}</w:rt><w:rubyBase>${base.map(run).join("")}</w:rubyBase></w:ruby></w:r>`;
+  const zip = new JSZip();
+  zip.file(
+    "word/document.xml",
+    `<?xml version="1.0"?><w:document ${w}><w:body><w:p><w:r><w:t xml:space="preserve">Before </w:t></w:r>${ruby(run("かんじ"), "漢", "字")}<w:r><w:t xml:space="preserve"> and </w:t></w:r>${ruby("", "R&amp;D")}<w:r><w:t xml:space="preserve"> after</w:t></w:r></w:p></w:body></w:document>`,
+  );
+  zip.file(
+    "word/footnotes.xml",
+    `<?xml version="1.0"?><w:footnotes ${w}><w:footnote w:id="1"><w:p>${ruby(run("Běijīng"), "北京")}</w:p></w:footnote></w:footnotes>`,
+  );
+  const text = await extractDocxPreview(
+    await zip.generateAsync({ type: "arraybuffer" }),
+  );
+  expect(text).toContain("Before 漢字(かんじ) and R&D after");
+  expect(text).toContain("Footnotes:\n1. 北京(Běijīng)");
+});
+
+it("keeps phonetic-guide text in a main part the package relationship renames", async () => {
+  const w = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`;
+  const zip = new JSZip();
+  zip.file(
+    "_rels/.rels",
+    `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target = "/word/content.xml" Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"/></Relationships>`,
+  );
+  zip.file(
+    "word/content.xml",
+    `<?xml version="1.0"?><w:document ${w}><w:body><w:p><w:r><w:ruby><w:rt><w:r><w:t>かんじ</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby></w:r></w:p></w:body></w:document>`,
+  );
+  await expect(
+    extractDocxPreview(await zip.generateAsync({ type: "arraybuffer" })),
+  ).resolves.toContain("漢字(かんじ)");
+});
+
+it("falls back to word/document.xml for phonetic guides when the related main part is missing", async () => {
+  const w = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`;
+  const zip = new JSZip();
+  zip.file(
+    "_rels/.rels",
+    `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="/word/missing.xml"/></Relationships>`,
+  );
+  zip.file(
+    "word/document.xml",
+    `<?xml version="1.0"?><w:document ${w}><w:body><w:p><w:r><w:ruby><w:rt><w:r><w:t>かんじ</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby></w:r></w:p></w:body></w:document>`,
+  );
+  await expect(
+    extractDocxPreview(await zip.generateAsync({ type: "arraybuffer" })),
+  ).resolves.toContain("漢字(かんじ)");
+});
+
+it("finds the phonetic-guide main part by its exact, possibly prefixed relationship", async () => {
+  const w = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`;
+  const doc = (body: string) =>
+    `<?xml version="1.0"?><w:document ${w}><w:body><w:p>${body}</w:p></w:body></w:document>`;
+  const zip = new JSZip();
+  zip.file(
+    "_rels/.rels",
+    `<?xml version="1.0"?><rel:Relationships xmlns:rel="http://schemas.openxmlformats.org/package/2006/relationships"><rel:Relationship Id="rId9" Type="urn:example/officeDocument" Target="/word/decoy.xml"/><rel:Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="/word/content.xml"/></rel:Relationships>`,
+  );
+  zip.file("word/decoy.xml", doc("<w:r><w:t>decoy</w:t></w:r>"));
+  zip.file(
+    "word/content.xml",
+    doc(
+      "<w:r><w:ruby><w:rt><w:r><w:t>かんじ</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby></w:r>",
+    ),
+  );
+  await expect(
+    extractDocxPreview(await zip.generateAsync({ type: "arraybuffer" })),
+  ).resolves.toContain("漢字(かんじ)");
+});
+
 it("rejects malformed documents", async () => {
   await expect(extractDocxPreview(new ArrayBuffer(10))).rejects.toThrow();
 });

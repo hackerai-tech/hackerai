@@ -90,6 +90,7 @@ import type * as lib_utils from "../lib/utils.js";
 import type * as localSandbox from "../localSandbox.js";
 import type * as messages from "../messages.js";
 import type * as modelHistory from "../modelHistory.js";
+import type * as newPayerRisk from "../newPayerRisk.js";
 import type * as nextActions from "../nextActions.js";
 import type * as noteMigrations from "../noteMigrations.js";
 import type * as notes from "../notes.js";
@@ -212,6 +213,7 @@ declare const fullApi: ApiFromModules<{
   localSandbox: typeof localSandbox;
   messages: typeof messages;
   modelHistory: typeof modelHistory;
+  newPayerRisk: typeof newPayerRisk;
   nextActions: typeof nextActions;
   noteMigrations: typeof noteMigrations;
   notes: typeof notes;

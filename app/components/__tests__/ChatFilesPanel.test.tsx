@@ -1,26 +1,11 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ChatFilesPanel, CapturedFilePreview } from "../ChatFilesPanel";
 import { collectChatFiles } from "@/lib/workspace-preview/chat-files";
-import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import { WORKSPACE_DOWNLOAD_LIMIT } from "@/lib/sandbox/workspace-files";
 import {
   DESKTOP_BINARY_SAVE_LIMIT,
   DESKTOP_SAVE_LIMIT_MESSAGE,
 } from "@/lib/utils/file-save-limits";
-const tracked = (event: string) =>
-  (captureQueuedAuthenticatedEvent as jest.Mock).mock.calls
-    .filter(([call]) => call.event === event)
-    .map(([call]) => call.properties);
-const savedDownload = (outcome: string, surface: string, reason?: string) => ({
-  outcome,
-  ...(reason && { reason }),
-  source: "chat",
-  file_kind: "saved_attachment",
-  entry_point: "other",
-  telemetry_version: 1,
-  surface,
-  duration_ms: expect.any(Number),
-});
 const getUrl = jest.fn();
 const mockSaveBinary = jest.fn();
 const mockSaveText = jest.fn();
@@ -30,9 +15,6 @@ jest.mock("../ComputerCodeBlock", () => ({
   ComputerCodeBlock: ({ children }: { children: string }) => (
     <pre>{children}</pre>
   ),
-}));
-jest.mock("@/lib/analytics/client", () => ({
-  captureQueuedAuthenticatedEvent: jest.fn(() => true),
 }));
 jest.mock("sonner", () => ({
   toast: { success: jest.fn(), error: jest.fn() },
@@ -99,7 +81,6 @@ afterEach(() => {
   mockTauri = false;
   mockSaveBinary.mockReset();
   mockSaveText.mockReset();
-  (captureQueuedAuthenticatedEvent as jest.Mock).mockClear();
   delete (window as { showSaveFilePicker?: unknown }).showSaveFilePicker;
 });
 const messages = ["cloud", "desktop"].map((environment, index) => ({
@@ -205,11 +186,6 @@ it("saves exact stored binary bytes on Desktop after reopening with every worksp
   expect(mockSaveText).not.toHaveBeenCalled();
   expect(getUrl).toHaveBeenCalledWith({ fileId: "file-pdf" });
   expect(fetchedUrls()).toEqual(["https://signed/report"]);
-  expect(tracked("workspace_file_download")).toEqual([
-    savedDownload("success", "desktop"),
-  ]);
-  // A PDF has no in-app preview; an unsupported format is not a failed read.
-  expect(tracked("workspace_file_preview")).toEqual([]);
 });
 
 it("resolves a fresh signed URL on each click instead of retrying an expired one", async () => {
@@ -233,9 +209,6 @@ it("resolves a fresh signed URL on each click instead of retrying an expired one
       "Saved file is unavailable.",
     ),
   );
-  expect(tracked("workspace_file_download")).toEqual([
-    savedDownload("failed", "web", "transfer_failed"),
-  ]);
   fireEvent.click(button);
   await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
   expect(Array.from(write.mock.calls[0][0])).toEqual(Array.from(pdfBytes));
@@ -247,10 +220,6 @@ it("resolves a fresh signed URL on each click instead of retrying an expired one
   await waitFor(() =>
     expect(screen.queryByRole("status")).not.toBeInTheDocument(),
   );
-  expect(tracked("workspace_file_download")).toEqual([
-    savedDownload("failed", "web", "transfer_failed"),
-    savedDownload("success", "web"),
-  ]);
 });
 
 it("opens the browser picker before any network work and skips it entirely when canceled", async () => {
@@ -262,13 +231,10 @@ it("opens the browser picker before any network work and skips it entirely when 
   global.fetch = signedOnlyFetch({
     "https://signed/report": bytesResponse(pdfBytes),
   }) as unknown as typeof fetch;
-  fireEvent.click(await openPersistedReport());
-  await waitFor(() =>
-    expect(tracked("workspace_file_download")).toEqual([
-      savedDownload("canceled", "web"),
-    ]),
-  );
-  expect(picker).toHaveBeenCalledTimes(1);
+  const button = await openPersistedReport();
+  fireEvent.click(button);
+  await waitFor(() => expect(picker).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(button).toBeEnabled());
   expect(getUrl).not.toHaveBeenCalled();
   expect(global.fetch).not.toHaveBeenCalled();
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
@@ -281,7 +247,7 @@ it("opens the browser picker before any network work and skips it entirely when 
         createWritable: async () => ({ write, close: jest.fn() }),
       }) as never,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Download saved file" }));
+  fireEvent.click(button);
   await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
   expect(picker.mock.invocationCallOrder[1]).toBeLessThan(
     getUrl.mock.invocationCallOrder[0],
@@ -290,25 +256,23 @@ it("opens the browser picker before any network work and skips it entirely when 
 });
 
 it.each([
-  ["canceled", () => mockSaveBinary.mockResolvedValue(null), null, undefined],
+  ["canceled", () => mockSaveBinary.mockResolvedValue(null), null],
   [
     "failed",
     () => mockSaveBinary.mockRejectedValue("disk full"),
     "The file could not be saved. Try again.",
-    "write_failed",
   ],
   [
-    "failed",
+    "unsupported",
     () =>
       mockSaveBinary.mockRejectedValue(
         "command save_binary_file_with_dialog not found",
       ),
     "Update HackerAI Desktop to save this file, then try again.",
-    "unsupported_native",
   ],
 ] as const)(
-  "reports a %s native save without claiming success",
-  async (outcome, arrange, message, reason) => {
+  "handles a %s native save without claiming success",
+  async (_outcome, arrange, message) => {
     mockTauri = true;
     arrange();
     getUrl.mockResolvedValue("https://signed/report");
@@ -317,12 +281,8 @@ it.each([
     }) as unknown as typeof fetch;
     const button = await openPersistedReport();
     fireEvent.click(button);
-    await waitFor(() =>
-      expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledTimes(1),
-    );
-    expect(tracked("workspace_file_download")).toEqual([
-      { ...savedDownload(outcome, "desktop"), ...(reason && { reason }) },
-    ]);
+    await waitFor(() => expect(mockSaveBinary).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(button).toBeEnabled());
     if (message) expect(screen.getByRole("status")).toHaveTextContent(message);
     else expect(screen.queryByRole("status")).not.toBeInTheDocument();
     expect(button).toBeEnabled();
@@ -335,25 +295,17 @@ it.each([
     true,
     { ok: true, length: DESKTOP_BINARY_SAVE_LIMIT + 1 },
     DESKTOP_SAVE_LIMIT_MESSAGE,
-    "too_large",
   ],
   [
     "a browser-oversized",
     false,
     { ok: true, length: WORKSPACE_DOWNLOAD_LIMIT + 1 },
     "File exceeds the size limit for this action.",
-    "too_large",
   ],
-  [
-    "a rejected",
-    true,
-    { ok: false, length: 10 },
-    "Saved file is unavailable.",
-    "transfer_failed",
-  ],
+  ["a rejected", true, { ok: false, length: 10 }, "Saved file is unavailable."],
 ] as const)(
   "cancels %s saved-file body and keeps the user-facing reason",
-  async (_case, native, { ok, length }, message, reason) => {
+  async (_case, native, { ok, length }, message) => {
     mockTauri = native;
     // Cleanup failure must not replace the reason shown to the user.
     const cancel = jest.fn(async () => {
@@ -375,9 +327,6 @@ it.each([
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(getReader).not.toHaveBeenCalled();
     expect(mockSaveBinary).not.toHaveBeenCalled();
-    expect(tracked("workspace_file_download")).toEqual([
-      savedDownload("failed", native ? "desktop" : "web", reason),
-    ]);
   },
 );
 
@@ -398,9 +347,6 @@ it("rejects a saved file whose stored size exceeds Desktop Save before any trans
   expect(getUrl).not.toHaveBeenCalled();
   expect(global.fetch).not.toHaveBeenCalled();
   expect(mockSaveBinary).not.toHaveBeenCalled();
-  expect(tracked("workspace_file_download")).toEqual([
-    savedDownload("failed", "desktop", "too_large"),
-  ]);
 });
 
 it("still reads a saved file whose declared size equals the Desktop limit", async () => {
@@ -436,7 +382,7 @@ it("keeps text captures as text and names excerpts as excerpts on Desktop", asyn
   expect(getUrl).not.toHaveBeenCalled();
 });
 
-it("reports a saved preview once, only after it settles in a visible Files tab", async () => {
+it("previews a saved text file from a fresh signed URL", async () => {
   const text = Uint8Array.from("saved notes", (c) => c.charCodeAt(0));
   getUrl.mockResolvedValue("https://signed/notes");
   global.fetch = signedOnlyFetch({
@@ -449,69 +395,7 @@ it("reports a saved preview once, only after it settles in a visible Files tab",
       fileDetails: [{ fileId: "notes", name: "notes.txt" }],
     },
   ]);
-  const { rerender } = render(
-    <CapturedFilePreview file={saved} onClose={() => {}} visible={false} />,
-  );
-  expect(await screen.findByText("saved notes")).toBeInTheDocument();
-  // Loaded in a background tab: not yet a preview the user saw.
-  expect(tracked("workspace_file_preview")).toEqual([]);
-  rerender(<CapturedFilePreview file={saved} onClose={() => {}} visible />);
-  rerender(
-    <CapturedFilePreview file={saved} onClose={() => {}} visible={false} />,
-  );
-  rerender(<CapturedFilePreview file={saved} onClose={() => {}} visible />);
-  expect(tracked("workspace_file_preview")).toEqual([
-    {
-      outcome: "success",
-      file_kind: "saved_attachment",
-      entry_point: "computer_files",
-      telemetry_version: 1,
-      surface: "web",
-      duration_ms: expect.any(Number),
-    },
-  ]);
-});
-
-it("separates captured results, unavailable stored files and untracked viewers", async () => {
-  const [captured] = collectChatFiles(messages);
-  const { unmount } = render(
-    <CapturedFilePreview file={captured} onClose={() => {}} visible />,
-  );
-  expect(await screen.findByText("cloud saved content")).toBeVisible();
-  // Captured text has no load to time.
-  expect(tracked("workspace_file_preview")).toEqual([
-    {
-      outcome: "success",
-      file_kind: "captured_result",
-      entry_point: "computer_files",
-      telemetry_version: 1,
-      surface: "web",
-    },
-  ]);
-  unmount();
-
-  getUrl.mockResolvedValue(null);
-  const [gone] = collectChatFiles([
-    {
-      id: "m",
-      role: "assistant",
-      fileDetails: [{ fileId: "stored", name: "gone.txt" }],
-    },
-  ]);
-  const view = render(
-    <CapturedFilePreview file={gone} onClose={() => {}} visible />,
-  );
-  await waitFor(() =>
-    expect(tracked("workspace_file_preview")).toHaveLength(2),
-  );
-  expect(tracked("workspace_file_preview")[1]).toMatchObject({
-    outcome: "unavailable",
-    file_kind: "saved_attachment",
-  });
-  view.unmount();
-
-  // Activity and standalone viewers omit `visible` and report no previews.
-  render(<CapturedFilePreview file={captured} onClose={() => {}} />);
-  expect(await screen.findByText("cloud saved content")).toBeVisible();
-  expect(tracked("workspace_file_preview")).toHaveLength(2);
+  render(<CapturedFilePreview file={saved} onClose={() => {}} />);
+  expect(await screen.findByText("saved notes")).toBeVisible();
+  expect(getUrl).toHaveBeenCalledWith({ fileId: "notes" });
 });

@@ -19,13 +19,6 @@ import {
   Search,
 } from "lucide-react";
 import {
-  elapsedMs,
-  saveFailureReason,
-  telemetryNow,
-  trackWorkspaceFiles,
-  type WorkspaceDownloadFailureReason,
-} from "@/lib/analytics/workspace-files";
-import {
   binarySaveLimit,
   DESKTOP_SAVE_LIMIT_MESSAGE,
   FileTooLargeError,
@@ -303,36 +296,14 @@ export function LiveWorkspaceFilesPanel({
     download: boolean,
     selectedPath?: string,
   ) => {
-    const started = telemetryNow();
-    const entryPoint = onOpenFile ? "computer_files" : "other";
     const native = isTauriEnvironment();
     const saveLimit = binarySaveLimit(native);
     const tooLarge = native
       ? DESKTOP_SAVE_LIMIT_MESSAGE
       : errors.file_too_large;
-    const trackPreview = (outcome: "success" | "failed" | "unavailable") =>
-      trackWorkspaceFiles("workspace_file_preview", {
-        outcome,
-        file_kind: "live_workspace",
-        entry_point: entryPoint,
-        duration_ms: elapsedMs(started),
-      });
-    const trackDownload = (
-      outcome: "success" | "initiated" | "canceled" | "failed",
-      reason?: WorkspaceDownloadFailureReason,
-    ) =>
-      trackWorkspaceFiles("workspace_file_download", {
-        outcome,
-        source: "workspace",
-        file_kind: "live_workspace",
-        entry_point: entryPoint,
-        reason,
-        duration_ms: elapsedMs(started),
-      });
     // A listed size over the limit is explained before any transfer starts.
     if (download && native && entry.size > saveLimit) {
       setError(tooLarge);
-      trackDownload("failed", "too_large");
       return;
     }
     fileRequest.current?.abort();
@@ -340,10 +311,6 @@ export function LiveWorkspaceFilesPanel({
     fileRequest.current = controller;
     setFileBusy(true);
     setError(null);
-    // Binary content has no preview; that format limit is not a failed read.
-    let unsupported = false;
-    // Set once every byte is loaded: later failures are save failures.
-    let saving = false;
     try {
       const filePath =
         selectedPath ?? (path ? `${path}/${entry.name}` : entry.name);
@@ -356,8 +323,6 @@ export function LiveWorkspaceFilesPanel({
       if (!data.data && data.data !== "") {
         setStatus(data);
         setListing(null);
-        if (download) trackDownload("failed", "unavailable");
-        else trackPreview("unavailable");
         return;
       }
       const chunks: Uint8Array[] = [];
@@ -401,13 +366,11 @@ export function LiveWorkspaceFilesPanel({
         position += chunk.length;
       }
       if (download) {
-        saving = true;
         if (native) {
-          const saved = await downloadFile({
+          await downloadFile({
             filename: entry.name,
             content: bytes,
           });
-          trackDownload(saved.outcome, saveFailureReason(saved));
         } else {
           const url = URL.createObjectURL(new Blob([bytes]));
           const link = document.createElement("a");
@@ -417,7 +380,6 @@ export function LiveWorkspaceFilesPanel({
           link.click();
           link.remove();
           setTimeout(() => URL.revokeObjectURL(url), 30_000);
-          trackDownload("initiated");
         }
       } else {
         const type =
@@ -437,13 +399,11 @@ export function LiveWorkspaceFilesPanel({
               ignoreBOM: true,
             }).decode(bytes);
           } catch {
-            unsupported = true;
             throw new Error(
               "This binary file has no preview. Download it to open it.",
             );
           }
           if (text.includes("\0")) {
-            unsupported = true;
             throw new Error(
               "This binary file has no preview. Download it to open it.",
             );
@@ -468,13 +428,10 @@ export function LiveWorkspaceFilesPanel({
             loadedAt: Date.now(),
           });
         } else setPreview(nextPreview);
-        trackPreview("success");
       }
     } catch (cause) {
       if (controller.signal.aborted) return;
       if (isRelayDisconnected(cause)) {
-        if (download) trackDownload("failed", "unavailable");
-        else trackPreview("unavailable");
         showRelayDisconnected(cause);
         return;
       }
@@ -490,16 +447,6 @@ export function LiveWorkspaceFilesPanel({
             ? cause.message
             : "Unable to read file.",
       );
-      if (download)
-        trackDownload(
-          "failed",
-          tooLargeDownload
-            ? "too_large"
-            : saving
-              ? "write_failed"
-              : "transfer_failed",
-        );
-      else if (!unsupported) trackPreview("failed");
     } finally {
       if (!controller.signal.aborted) setFileBusy(false);
     }

@@ -1,4 +1,3 @@
-import type { MaxModelTelemetry } from "@/lib/experiments/max-ergo";
 import {
   AGENT_MODEL_CONTEXT_FLAG,
   type AgentModelContextVariant,
@@ -1492,7 +1491,6 @@ export function resolveAgentAbortSource({
 }
 
 type AgentCompletionAnalyticsArgs = {
-  maxModelTelemetry?: MaxModelTelemetry;
   agentModelContextVariant?: AgentModelContextVariant;
   agentModelContextFlag?: AgentModelContextFlag;
   cacheHistoryTelemetry?: import("@/lib/analytics/cache-history").CacheHistoryTelemetry;
@@ -1571,7 +1569,6 @@ type AgentCompletionAnalyticsArgs = {
 };
 
 export function captureAgentRun({
-  maxModelExperimentProperties,
   agentModelContextFlag = AGENT_MODEL_CONTEXT_FLAG,
   agentModelContextVariant,
   cacheHistoryTelemetry,
@@ -1642,9 +1639,7 @@ export function captureAgentRun({
   | "abliteratedProviderSummary"
   | "hasResponseContent"
 > &
-  Partial<Pick<AgentCompletionAnalyticsArgs, "abliteratedProviderSummary">> & {
-    maxModelExperimentProperties?: Record<string, string>;
-  }) {
+  Partial<Pick<AgentCompletionAnalyticsArgs, "abliteratedProviderSummary">>) {
   if (mode !== "agent") return;
   const performanceDiagnostics = buildAgentPerformanceDiagnostics({
     triggerUsageDurationMs,
@@ -1957,7 +1952,6 @@ export function captureAgentRun({
       ...resumeAnalyticsProperties(resumeFromFinishReason, resumeTrigger),
       ...modelRecoveryAnalyticsProperties(modelRecoveryHistory, outcome),
       ...getExperimentAnalyticsProperties(experiment),
-      ...maxModelExperimentProperties,
     },
   });
 }
@@ -1973,20 +1967,6 @@ export function captureAgentCompletionAnalytics(
     args.hasResponseContent &&
     !args.stepLimitTelemetry?.stepLimitReached &&
     args.finishReason === "stop";
-  args.maxModelTelemetry?.recordTerminal({
-    outcome,
-    naturalCompletion,
-    responseMessageId: args.responseMessageId,
-    responseModel: args.responseModel,
-    finishReason: args.finishReason,
-    abortSource: args.abortSource,
-    firstChunkMs: args.requestToFirstModelChunkMs,
-    recoveryAttempts: args.providerRecoveryAttempts,
-    recoverySucceeded: args.providerRecoverySucceeded,
-    handledToolFailures: args.handledToolFailureCount,
-    stepLimitReached: args.stepLimitTelemetry?.stepLimitReached,
-    usage: args.usageMeasurement,
-  });
   const isFreeAskExperiment =
     args.experiment?.key === FREE_ASK_DEEPSEEK_1017_KEY;
   if (
@@ -2142,7 +2122,6 @@ export function captureAgentCompletionAnalytics(
     }
   }
   captureAgentRun({
-    maxModelExperimentProperties: args.maxModelTelemetry?.analyticsProperties(),
     agentModelContextVariant: args.agentModelContextVariant,
     agentModelContextFlag: args.agentModelContextFlag,
     cacheHistoryTelemetry: args.cacheHistoryTelemetry,
@@ -2242,10 +2221,7 @@ export function captureUsageCost({
   usageSettlementId,
   usageLog,
   subagent,
-  maxModelTelemetry,
 }: {
-  /** Tags Max experiment spend for per-arm billed-value comparisons. */
-  maxModelTelemetry?: MaxModelTelemetry;
   cacheHistoryTelemetry?: import("@/lib/analytics/cache-history").CacheHistoryTelemetry;
   usageMeasurement?: ReturnType<
     import("@/lib/usage-tracker").UsageTracker["measurementProperties"]
@@ -2306,7 +2282,6 @@ export function captureUsageCost({
     event: "hackerai-usage_cost",
     ...(eventUuid && { uuid: eventUuid }),
     properties: {
-      ...maxModelTelemetry?.analyticsProperties(),
       cost_accounting_status: "recorded",
       ...cacheHistoryProperties(cacheHistoryTelemetry),
       ...usageMeasurement,

@@ -1,7 +1,15 @@
+/** @jest-environment node */
+
 const mockStopAll = jest.fn();
 const mockConfirmProcessTermination = jest.fn().mockResolvedValue(true);
 const mockSpawn = jest.fn();
 const mockCommandIdentity = jest.fn();
+
+jest.mock("convex/browser", () => ({
+  ConvexHttpClient: jest.fn().mockImplementation(() => ({
+    mutation: jest.fn().mockResolvedValue(null),
+  })),
+}));
 
 jest.mock("../command-identity", () => ({
   commandIdentityFromEnvironment: () => mockCommandIdentity(),
@@ -36,6 +44,7 @@ jest.mock("../private-artifact-hardening", () => ({
 
 import { preparePrivateArtifactStorage } from "../private-artifact-hardening";
 import { LocalSandboxClient } from "../index";
+import { ConvexHttpClient } from "convex/browser";
 import { EventEmitter } from "events";
 
 const config = {
@@ -325,11 +334,12 @@ describe("LocalSandboxClient cleanup", () => {
       centrifugoToken: "relay-token",
       centrifugoWsUrl: "wss://relay.example.test/connection/websocket",
     });
-    (
-      client as unknown as {
-        convexHttp: { mutation: jest.Mock };
-      }
-    ).convexHttp.mutation = mutation;
+    const clients = client as unknown as {
+      convexHttp: { mutation: jest.Mock };
+      readinessHttp: { mutation: jest.Mock };
+    };
+    clients.convexHttp.mutation = mutation;
+    clients.readinessHttp.mutation = mutation;
     (
       client as unknown as {
         setupCentrifugo: () => Promise<void>;
@@ -366,14 +376,191 @@ describe("LocalSandboxClient cleanup", () => {
     );
 
     markRelayReady();
-    await start;
-    expect(mutation).toHaveBeenNthCalledWith(2, "localSandbox:ready", {
-      token: config.token,
-      connectionId: "connection-1",
+    try {
+      await start;
+      expect(mutation).toHaveBeenNthCalledWith(2, "localSandbox:ready", {
+        token: config.token,
+        connectionId: "connection-1",
+      });
+      expect(logSpy.mock.calls.flat().join("\n")).toContain(
+        "Local sandbox is ready",
+      );
+    } finally {
+      await client.cleanup();
+      logSpy.mockRestore();
+    }
+  });
+
+  describe("relay heartbeat", () => {
+    // Mirrors the server presence sweep: a registered connection missing from
+    // the relay is retired once its last heartbeat is older than this.
+    const PRESENCE_STALE_MS = 120_000;
+
+    type FakeSubscription = EventEmitter & {
+      state: string;
+      unsubscribe: jest.Mock;
+    };
+
+    async function startConnectedClient(
+      onReady: () => Promise<null> = () => Promise.resolve(null),
+    ) {
+      const client = new LocalSandboxClient(config);
+      const subscription = Object.assign(new EventEmitter(), {
+        state: "subscribed",
+        unsubscribe: jest.fn(),
+      }) as FakeSubscription;
+      const readyAt: number[] = [];
+      const mutation = jest.fn(async (name: string) => {
+        if (name === "localSandbox:connect") {
+          return {
+            success: true,
+            userId: "user-1",
+            connectionId: "connection-1",
+            centrifugoToken: "relay-token",
+            centrifugoWsUrl: "wss://relay.example.test/connection/websocket",
+          };
+        }
+        if (name === "localSandbox:ready") {
+          readyAt.push(Date.now());
+          return onReady();
+        }
+        return null;
+      });
+      const internals = client as unknown as {
+        convexHttp: { mutation: typeof mutation };
+        readinessHttp: { mutation: typeof mutation };
+        setupCentrifugo: () => Promise<void>;
+        subscription?: FakeSubscription;
+      };
+      internals.convexHttp.mutation = mutation;
+      internals.readinessHttp.mutation = mutation;
+      internals.setupCentrifugo = async () => {
+        internals.subscription = subscription;
+      };
+      await client.start();
+      return { client, subscription, readyAt, mutation };
+    }
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      jest.spyOn(console, "log").mockImplementation(() => {});
+      jest.spyOn(console, "info").mockImplementation(() => {});
+      jest.spyOn(console, "warn").mockImplementation(() => {});
     });
-    expect(logSpy.mock.calls.flat().join("\n")).toContain(
-      "Local sandbox is ready",
-    );
-    logSpy.mockRestore();
+
+    afterEach(() => {
+      jest.useRealTimers();
+      jest.restoreAllMocks();
+    });
+
+    it("keeps a long-lived connection inside the sweep grace window across a brief relay drop, then stops on cleanup", async () => {
+      const { client, subscription, readyAt } = await startConnectedClient();
+      expect(readyAt).toHaveLength(1);
+
+      // Healthy for five minutes, then the WebSocket drops.
+      await jest.advanceTimersByTimeAsync(5 * 60_000);
+      subscription.state = "subscribing";
+      const droppedAt = Date.now();
+      expect(droppedAt - readyAt.at(-1)!).toBeLessThan(PRESENCE_STALE_MS);
+
+      // While disconnected, no heartbeat masks a relay that never returns.
+      const sentBeforeDrop = readyAt.length;
+      await jest.advanceTimersByTimeAsync(PRESENCE_STALE_MS);
+      expect(readyAt).toHaveLength(sentBeforeDrop);
+
+      // Resubscribing marks the connection fresh immediately.
+      subscription.state = "subscribed";
+      subscription.emit("subscribed", {});
+      await jest.advanceTimersByTimeAsync(0);
+      expect(readyAt).toHaveLength(sentBeforeDrop + 1);
+      expect(readyAt.at(-1)).toBe(Date.now());
+
+      await client.cleanup();
+      expect(jest.getTimerCount()).toBe(0);
+      const sentAtCleanup = readyAt.length;
+      await jest.advanceTimersByTimeAsync(10 * 60_000);
+      expect(readyAt).toHaveLength(sentAtCleanup);
+    });
+
+    it("never overlaps heartbeats and keeps beating after a transient failure", async () => {
+      let readyCalls = 0;
+      let releaseSlow!: () => void;
+      const { client, subscription, readyAt } = await startConnectedClient(
+        () => {
+          readyCalls += 1;
+          if (readyCalls === 2) {
+            return new Promise<null>((resolve) => {
+              releaseSlow = () => resolve(null);
+            });
+          }
+          if (readyCalls === 3) {
+            return Promise.reject(new Error("network unavailable"));
+          }
+          return Promise.resolve(null);
+        },
+      );
+
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(readyAt).toHaveLength(2);
+
+      // A slow heartbeat blocks the next tick and a resubscribe request.
+      subscription.emit("subscribed", {});
+      await jest.advanceTimersByTimeAsync(90_000);
+      expect(readyAt).toHaveLength(2);
+
+      // Once it settles, the pending request runs exactly once (and fails).
+      releaseSlow();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(readyAt).toHaveLength(3);
+
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(readyAt).toHaveLength(4);
+
+      await client.cleanup();
+    });
+
+    it("aborts a stalled readiness request and sends the queued reconnect heartbeat", async () => {
+      // Node's native AbortSignal timer does not use Jest's fake clock.
+      jest.spyOn(AbortSignal, "timeout").mockImplementation((delay) => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(), delay);
+        return controller.signal;
+      });
+      const network = jest.spyOn(globalThis, "fetch").mockImplementation(
+        async (_input, init) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () =>
+              reject(init.signal?.reason),
+            );
+          }),
+      );
+      let calls = 0;
+      const { client, subscription, readyAt } = await startConnectedClient(
+        async () => {
+          if (++calls !== 2) return null;
+          const options = jest.mocked(ConvexHttpClient).mock.calls.at(-1)?.[1];
+          const transport = options?.fetch ?? globalThis.fetch;
+          await transport(`${config.convexUrl}/api/mutation`, {
+            method: "POST",
+          });
+          return null;
+        },
+      );
+
+      try {
+        await jest.advanceTimersByTimeAsync(30_000);
+        const signal = network.mock.calls[0]?.[1]?.signal;
+        expect(readyAt).toHaveLength(2);
+        subscription.emit("subscribed", {});
+        await jest.advanceTimersByTimeAsync(9_999);
+        expect(readyAt).toHaveLength(2);
+
+        await jest.advanceTimersByTimeAsync(1);
+        expect(signal?.aborted).toBe(true);
+        expect(readyAt).toHaveLength(3);
+      } finally {
+        await client.cleanup();
+      }
+    });
   });
 });

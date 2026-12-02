@@ -41,8 +41,6 @@ const fixtureImports = {
     "export function ChatFilesPanel() { throw new Error('Saved chat files are unavailable in workspace QA'); }",
   "./AllFilesDialog":
     "export function AllFilesDialog() { throw new Error('Saved chat files are unavailable in workspace QA'); }",
-  "@/lib/analytics/workspace-files":
-    "export const telemetryNow = () => performance.now(); export const elapsedMs = (start) => performance.now() - start; export function trackWorkspaceFiles() {}",
 };
 
 const html = `<!doctype html>

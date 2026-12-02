@@ -85,7 +85,8 @@ export function useAuthFromAuthKit(
   const matchesToken = deps.matchesToken ?? tokenMatchesWorkOSSession;
   // AuthKit's token store (seeded from a one-shot cookie), its cached token
   // and the profile-wide shared tab token are not bound to this committed
-  // session. Only a token issued for it may reach Convex from any path.
+  // session. Only an unexpired token issued for it may reach Convex from any
+  // path, including the cached cooldown and exception fallbacks.
   const isUsableToken = useCallback(
     (token: string | null | undefined): token is string =>
       !!token &&
@@ -379,8 +380,7 @@ export function useAuthFromAuthKit(
           return null;
         }
         if (token && !isUsableToken(token)) {
-          // A token for another account, session or organization. Ask the
-          // current session cookie once for this session's token.
+          // Ask the current session cookie for a usable token once.
           if (!refreshed) {
             token = await refreshOnce();
             if (authContextRef.current !== authContext) {
@@ -389,22 +389,21 @@ export function useAuthFromAuthKit(
             }
           }
           if (token && !isUsableToken(token)) {
-            // The server session differs from AuthKit's committed one. Never
-            // return the token; recovery holds Convex in loading while its
-            // session check reconciles AuthKit with the server session.
+            // Keep Convex loading while AuthKit recovers a usable token
+            // for the committed session.
             startRecovery();
             settle("null", false);
             return null;
           }
         }
         if (!token) {
-          const cachedToken = usableCachedToken();
           const recoveryFailed = await reconcileMissingToken();
           if (authContextRef.current !== authContext) {
             settle("context_superseded", false);
             return null;
           }
           if (recoveryFailed) {
+            const cachedToken = usableCachedToken();
             startRecovery();
             settle("cached_fallback", !!cachedToken);
             return cachedToken;

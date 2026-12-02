@@ -11,7 +11,6 @@ import {
 } from "@/lib/suspensions";
 import { getChatById } from "@/lib/db/actions";
 import { ChatSDKError, ERROR_SURFACES, ERROR_TYPES } from "@/lib/errors";
-import { phLogger } from "@/lib/posthog/server";
 import { getExecutionRegionForVercelRequest } from "@/lib/api/trigger-region";
 import { CloudWorkspaceUnavailableError } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import { getAttachmentDownloadFailureContext } from "@/lib/ai/tools/utils/attachment-download-diagnostics";
@@ -233,8 +232,8 @@ function describeSchemaFailure(
 function describeFailure(
   error: unknown,
   stage: Stage,
-  // Only for a list request; adds fixed labels to an unexpected failure.
-  listAccess?: WorkspaceAccess,
+  // List and Cloud resume pass fixed access labels for unexpected failures.
+  access?: WorkspaceAccess,
 ): Rejection {
   if (error instanceof AuthorizationRejection)
     return { reason: error.reason, stage };
@@ -279,13 +278,13 @@ function describeFailure(
       error instanceof Error && ERROR_NAMES.has(error.name)
         ? error.name
         : "other",
-    ...(stage === "workspace" && listAccess
+    ...(stage === "workspace" && access
       ? {
-          reader: listAccess.reader,
-          ...(listAccess.step && ACCESS_STEPS.has(listAccess.step)
-            ? { failed_step: listAccess.step }
+          reader: access.reader,
+          ...(access.step && ACCESS_STEPS.has(access.step)
+            ? { failed_step: access.step }
             : {}),
-          ...(listAccess.reader === "local" && listAccess.step === "run_reader"
+          ...(access.reader === "local" && access.step === "run_reader"
             ? describeLocalReaderDispatch(error)
             : {}),
         }
@@ -342,8 +341,6 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const started = Date.now();
-  let userId: string | undefined;
   let action: string | undefined;
   const progress: { stage: Stage } = { stage: "request" };
   let access: WorkspaceAccess | undefined;
@@ -377,7 +374,7 @@ export async function POST(req: NextRequest) {
     const input = parsed.data;
     action = input.action;
     const auth = await authorize(req, input.chatId, progress);
-    userId = auth.userId;
+    const userId = auth.userId;
     const preference = input.environment ?? auth.chat.sandbox_type ?? "e2b";
     const local = preference !== "e2b" && preference !== "cloud";
     if (!local && auth.subscription === "free")
@@ -436,21 +433,8 @@ export async function POST(req: NextRequest) {
           access,
         );
     access = undefined;
-    phLogger.event("workspace_files_operation", {
-      userId,
-      action,
-      outcome: "success",
-      duration_ms: Date.now() - started,
-    });
     return json(result);
   } catch (error) {
-    if (userId)
-      phLogger.event("workspace_files_operation", {
-        userId,
-        action,
-        outcome: "error",
-        duration_ms: Date.now() - started,
-      });
     // Only a local reader reached after authorization can return a connection
     // for the client to recheck. The relay rejected it before publication.
     const disconnected =
@@ -458,12 +442,12 @@ export async function POST(req: NextRequest) {
         ? relayDisconnectedResponse(error)
         : undefined;
     const response = disconnected ?? failure(error);
+    const workspaceDiagnostics =
+      action === "list" || (action === "resume" && access?.reader === "cloud")
+        ? access
+        : undefined;
     logRejection(response.status, action, () =>
-      describeFailure(
-        error,
-        progress.stage,
-        action === "list" ? access : undefined,
-      ),
+      describeFailure(error, progress.stage, workspaceDiagnostics),
     );
     return response;
   }

@@ -13,13 +13,8 @@ import {
   WorkspaceFilesShortcut,
 } from "../ComputerPanelToggle";
 import { useGlobalState } from "../../contexts/GlobalState";
-import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 
 jest.mock("../../contexts/GlobalState", () => ({ useGlobalState: jest.fn() }));
-jest.mock("@/lib/analytics/client", () => ({
-  captureQueuedAuthenticatedEvent: jest.fn(() => true),
-}));
-jest.mock("@/app/hooks/useTauri", () => ({ isTauriEnvironment: () => false }));
 const mockConvex = { query: jest.fn() };
 jest.mock("convex/react", () => ({
   useConvex: () => mockConvex,
@@ -32,10 +27,6 @@ const response = (status: number, enabled = false) => ({
   status,
   json: async () => ({ enabled }),
 });
-const tracked = (event: string) =>
-  (captureQueuedAuthenticatedEvent as jest.Mock).mock.calls
-    .filter(([call]) => call.event === event)
-    .map(([call]) => call.properties);
 function swrWrapper() {
   const cache = new Map();
   return function IsolatedSWR({ children }: { children: ReactNode }) {
@@ -113,7 +104,6 @@ beforeEach(() => {
   openSidebar.mockClear();
   closeSidebar.mockClear();
   setSidebarOpen.mockClear();
-  (captureQueuedAuthenticatedEvent as jest.Mock).mockClear();
   mockConvex.query.mockReset().mockResolvedValue({ page: [], isDone: true });
   mockPanel(false);
 });
@@ -155,7 +145,7 @@ it.each([200, 403])(
   },
 );
 
-it("opens Files from the header every time, never closing the open panel, and reports exposure once per chat", async () => {
+it("opens Files from the header every time, never closing the open panel", async () => {
   fetchMock.mockResolvedValue(response(200, true));
   const { rerender } = render(<WorkspaceFilesShortcut chatId="chat" />, {
     wrapper: swrWrapper(),
@@ -165,9 +155,6 @@ it("opens Files from the header every time, never closing the open panel, and re
   });
   const files = screen.getByRole("button", { name: "Open files" });
   expect(files).toHaveTextContent("Files");
-  expect(tracked("workspace_files_header_exposed")).toEqual([
-    { telemetry_version: 1, surface: "web" },
-  ]);
 
   const filesSelection = {
     kind: "workspace-files",
@@ -184,27 +171,6 @@ it("opens Files from the header every time, never closing the open panel, and re
   expect(openSidebar).toHaveBeenLastCalledWith(filesSelection);
   expect(closeSidebar).not.toHaveBeenCalled();
   expect(setSidebarOpen).not.toHaveBeenCalled();
-  expect(tracked("workspace_files_header_clicked")).toEqual([
-    { telemetry_version: 1, surface: "web" },
-    { telemetry_version: 1, surface: "web" },
-  ]);
-
-  // Re-renders do not repeat exposure; another chat in the same header does.
-  expect(tracked("workspace_files_header_exposed")).toHaveLength(1);
-  rerender(<WorkspaceFilesShortcut chatId="other" />);
-  await act(async () => {
-    await jest.advanceTimersByTimeAsync(0);
-  });
-  expect(tracked("workspace_files_header_exposed")).toHaveLength(2);
-
-  rerender(<WorkspaceFilesShortcut chatId="chat" />);
-  await act(async () => {
-    await jest.advanceTimersByTimeAsync(0);
-  });
-  expect(
-    screen.getByRole("button", { name: "Open files" }),
-  ).toBeInTheDocument();
-  expect(tracked("workspace_files_header_exposed")).toHaveLength(2);
 });
 
 it.each([
@@ -212,7 +178,7 @@ it.each([
   [403, "pro"],
   [403, "free"],
 ])(
-  "keeps the header shortcut hidden and unreported for a disabled or unauthorized chat (%s, %s)",
+  "keeps the header shortcut hidden for a disabled or unauthorized chat (%s, %s)",
   async (status, subscription) => {
     fetchMock.mockResolvedValue(response(status));
     mockPanel(false, { subscription });
@@ -228,7 +194,6 @@ it.each([
     expect(
       screen.queryByRole("button", { name: "Open files" }),
     ).not.toBeInTheDocument();
-    expect(captureQueuedAuthenticatedEvent).not.toHaveBeenCalled();
   },
 );
 
@@ -253,7 +218,6 @@ it("hides Files for a Free text-only chat until the chat produces a file", async
   // The entire conversation is loaded, so no separate lookup is needed.
   expect(mockConvex.query).not.toHaveBeenCalled();
   expect(filesButton()).not.toBeInTheDocument();
-  expect(tracked("workspace_files_header_exposed")).toEqual([]);
 
   rerender(<WorkspaceFilesShortcut chatId="chat" messages={withWrittenFile} />);
   expect(mockConvex.query).not.toHaveBeenCalled();
@@ -263,7 +227,6 @@ it("hides Files for a Free text-only chat until the chat produces a file", async
     chatId: "chat",
     toolCallId: "workspace-files:chat",
   });
-  expect(tracked("workspace_files_header_exposed")).toHaveLength(1);
 });
 
 it("shows Files when a reopened Free chat has a saved file outside the loaded messages", async () => {

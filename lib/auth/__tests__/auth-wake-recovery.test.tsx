@@ -338,8 +338,9 @@ describe("auth recovery through ConvexProviderWithAuth", () => {
         .replace(/\//g, "_");
     const jwt = (claims: object) =>
       `${base64url({ alg: "RS256", typ: "JWT" })}.${base64url(claims)}.sig`;
-    const previousAccount = jwt({ sub: "user-0", sid: "session-0" });
-    const currentAccount = jwt({ sub: "user-1", sid: "session-1" });
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const previousAccount = jwt({ sub: "user-0", sid: "session-0", exp });
+    const currentAccount = jwt({ sub: "user-1", sid: "session-1", exp });
     // AuthKit's store still holds the previous sign-in's token; its
     // session check then loads the current session's token.
     token = previousAccount;

@@ -5,7 +5,6 @@ import { getConvexClient } from "@/lib/db/convex-client";
 import { GET, POST } from "../route";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { getChatById, getProjectById } from "@/lib/db/actions";
-import { phLogger } from "@/lib/posthog/server";
 import { accessCloudWorkspaceFiles } from "@/lib/sandbox/cloud-workspace-files";
 import {
   assertUserCanAccessChatHistory,
@@ -35,9 +34,6 @@ jest.mock("@/lib/db/actions", () => ({
   getProjectById: jest.fn(),
 }));
 jest.mock("@/lib/db/convex-client", () => ({ getConvexClient: jest.fn() }));
-jest.mock("@/lib/posthog/server", () => ({
-  phLogger: { event: jest.fn() },
-}));
 jest.mock("@/lib/sandbox/cloud-workspace-files", () => ({
   accessCloudWorkspaceFiles: jest.fn(),
 }));
@@ -50,11 +46,15 @@ jest.mock("server-only", () => ({}), { virtual: true });
 
 jest.mock("next/server", () => ({
   NextResponse: {
-    json: (body: unknown, init?: ResponseInit) => ({
-      status: init?.status ?? 200,
-      headers: new Headers(init?.headers),
-      json: async () => body,
-    }),
+    // Serializes eagerly, like the real response, so encoding failures throw.
+    json: (body: unknown, init?: ResponseInit) => {
+      const text = JSON.stringify(body);
+      return {
+        status: init?.status ?? 200,
+        headers: new Headers(init?.headers),
+        json: async () => JSON.parse(text),
+      };
+    },
   },
 }));
 const makeRequest = (
@@ -476,6 +476,60 @@ describe("POST rejection diagnostics", () => {
     });
   });
 
+  it("logs the Cloud resume failure step without exposing provider details", async () => {
+    jest
+      .mocked(accessCloudWorkspaceFiles)
+      .mockImplementationOnce(
+        async (_userId, _region, _input, progress = {}) => {
+          progress.step = "connect";
+          throw new Error(`https://${MARKER}.e2b.dev/home/user/${MARKER}`);
+        },
+      );
+
+    await expectRejection(
+      POST(sensitive({ action: "resume", sandboxId: `sbx-${MARKER}` })),
+      503,
+      "workspace_unavailable",
+      {
+        reason: "unexpected_error",
+        stage: "workspace",
+        action: "resume",
+        error_name: "other",
+        reader: "cloud",
+        failed_step: "connect",
+      },
+    );
+  });
+
+  it("keeps Local resume warnings scoped to the existing fields", async () => {
+    jest
+      .mocked(accessLocalWorkspaceFiles)
+      .mockImplementationOnce(
+        async (_userId, _preference, _input, _root, progress = {}) => {
+          progress.step = "run_reader";
+          throw new Error(MARKER);
+        },
+      );
+
+    await expectRejection(
+      POST(
+        sensitive({
+          action: "resume",
+          environment: "desktop-environment:machine",
+          sandboxId: `sbx-${MARKER}`,
+        }),
+      ),
+      503,
+      "workspace_unavailable",
+      {
+        reason: "unexpected_error",
+        stage: "workspace",
+        action: "resume",
+        error_name: "other",
+      },
+    );
+  });
+
   describe("local reader dispatch failures", () => {
     const environment = "desktop-environment:machine";
     const unexpected = {
@@ -679,16 +733,14 @@ describe("POST rejection diagnostics", () => {
       .mocked(accessCloudWorkspaceFiles)
       .mockImplementationOnce(async (_userId, _region, _input, progress) => {
         if (progress) progress.step = "decode";
-        return { state: "missing" };
+        // Serializing the response fails after the access completed.
+        return { state: "missing", size: BigInt(1) } as never;
       });
-    jest.mocked(phLogger.event).mockImplementationOnce(() => {
-      throw new Error(MARKER);
-    });
     await expectRejection(POST(sensitive()), 503, "workspace_unavailable", {
       reason: "unexpected_error",
       stage: "workspace",
       action: "list",
-      error_name: "other",
+      error_name: "TypeError",
     });
   });
 

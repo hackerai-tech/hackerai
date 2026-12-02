@@ -34,7 +34,6 @@ import {
 type Row = Doc<"agent_local_auto_continues">;
 type Ctx = QueryCtx | MutationCtx;
 
-const variantValidator = v.union(v.literal("control"), v.literal("test"));
 const cancelReasonValidator = v.union(
   v.literal("user_stop"),
   v.literal("user_message"),
@@ -223,7 +222,6 @@ const decisionValidator = v.object({
   reason: v.optional(localAutoContinueReasonValidator),
   stopReason: v.optional(v.string()),
   stoppedAt: v.number(),
-  variant: v.optional(variantValidator),
 });
 
 const decision = (row: Row, patch: Partial<Row> = {}) => {
@@ -235,7 +233,6 @@ const decision = (row: Row, patch: Partial<Row> = {}) => {
     ...(next.reason ? { reason: next.reason } : {}),
     ...(next.stop_reason ? { stopReason: next.stop_reason } : {}),
     stoppedAt: next.stopped_at,
-    ...(next.variant ? { variant: next.variant } : {}),
   };
 };
 
@@ -473,7 +470,7 @@ export const observeReturn = mutation({
  * The eligible moment: the stopped run's own Desktop session is back. Exactly
  * one caller moves the row out of `awaiting_return`; everyone else gets
  * `claimed: false`. `exposed` is true only for that caller, and only when the
- * stop was still eligible, so exposure is counted once per stop in both arms.
+ * stop was still eligible, so exposure is counted once per stop.
  */
 export const claimReturn = mutation({
   args: {
@@ -481,8 +478,8 @@ export const claimReturn = mutation({
     userId: v.string(),
     stoppedRunId: v.string(),
     connectionId: v.string(),
-    /** Absent when the flag was unavailable: behaves as control, unexposed. */
-    variant: v.optional(variantValidator),
+    /** Deprecated and ignored. Web deployed before this cleanup still sends it. */
+    variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
   },
   returns: v.union(
     v.object({ claimed: v.literal(false), pending: v.boolean() }),
@@ -568,12 +565,6 @@ export const claimReturn = mutation({
       return settle("cancelled", "user_message", false);
     if (await requiresManualResume(ctx, args.userId))
       return settle("manual", "user_opt_out", false, { returned_at: now });
-    const returned = {
-      returned_at: now,
-      ...(args.variant ? { variant: args.variant } : {}),
-    };
-    if (args.variant !== "test")
-      return settle("manual", "control", args.variant !== undefined, returned);
     const recentStarts = (await recentRowsForChat(ctx, row.chat_id, now))
       .filter(
         (other) =>
@@ -586,9 +577,9 @@ export const claimReturn = mutation({
       )
       .map((other) => other.claimed_at!);
     if (!localAutoContinueCapAllows(recentStarts, now))
-      return settle("suppressed", "cap", true, returned);
+      return settle("suppressed", "cap", true, { returned_at: now });
     return settle("starting", undefined, true, {
-      ...returned,
+      returned_at: now,
       claimed_at: now,
     });
   },
