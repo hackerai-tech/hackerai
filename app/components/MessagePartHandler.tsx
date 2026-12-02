@@ -29,6 +29,7 @@ import {
   FindingHuntToolHandler,
   type FindingHuntToolName,
 } from "./tools/FindingHuntToolHandler";
+import { ScheduleToolHandler } from "./tools/ScheduleToolHandler";
 import { ToolValidationErrorHandler } from "./tools/ToolErrorHandler";
 import { FindingCard } from "./findings/FindingCard";
 import { ProxyToolHandler } from "./tools/ProxyToolHandler";
@@ -521,6 +522,9 @@ export const MessagePartHandler = memo(function MessagePartHandler({
           toolName={part.type.slice("tool-".length) as FindingHuntToolName}
         />
       );
+
+    case "tool-manage_schedules":
+      return <ScheduleToolHandler part={part} status={status} />;
 
     case AGENT_STEER_PART_TYPE:
       // A follow-up the Agent read mid-run, shown where it read it.

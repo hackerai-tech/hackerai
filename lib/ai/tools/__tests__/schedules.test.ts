@@ -1,0 +1,225 @@
+/** @jest-environment node */
+import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+
+const enabled = jest.fn<any>();
+const query = jest.fn<any>();
+const mutation = jest.fn<any>();
+const logEvent = jest.fn<any>();
+const currentPlan = jest.fn<any>();
+jest.mock("@/lib/schedules/access", () => ({
+  canAgentUseSchedules: (...args: unknown[]) => enabled(...args),
+}));
+jest.mock("@/lib/db/actions", () => ({
+  getCurrentAgentEntitlementContext: (...args: unknown[]) =>
+    currentPlan(...args),
+}));
+jest.mock("@/lib/db/convex-client", () => ({
+  getConvexClient: () => ({ query, mutation }),
+}));
+jest.mock("@/lib/posthog/server", () => ({
+  phLogger: { event: (...args: unknown[]) => logEvent(...args) },
+}));
+
+// Import after the mocks are registered; @jest/globals mocks are not hoisted
+// above static imports.
+const load = () => import("../schedules");
+
+const context = { userID: "user-1", subscription: "pro" } as any;
+const options = { toolCallId: "t", messages: [] } as any;
+const weekly = {
+  type: "weekly",
+  time: "09:00",
+  weekdays: [1],
+  timezone: "America/Chicago",
+};
+const row = (overrides: Record<string, unknown> = {}) => ({
+  id: "schedule-1",
+  name: "Monday digest",
+  timing: weekly,
+  nextAt: Date.parse("2026-12-07T15:00:00Z"),
+  state: "active",
+  runs: [],
+  ...overrides,
+});
+
+async function run(input: Record<string, unknown>, organizationId?: string) {
+  const { createManageSchedules } = await load();
+  return (createManageSchedules(context, organizationId) as any).execute(
+    input,
+    options,
+  );
+}
+
+describe("manage_schedules", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    // Access follows the tier the tool passes, as the real check does.
+    enabled.mockImplementation(
+      async (_userId: string, tier: unknown) => (await tier) !== "free",
+    );
+    currentPlan.mockResolvedValue({ subscription: "pro" });
+    query.mockResolvedValue([row()]);
+    mutation.mockResolvedValue("schedule-1");
+  });
+
+  it("checks the current plan, not the tier the run started with", async () => {
+    // The run's context still says pro after the user downgraded mid-run.
+    currentPlan.mockResolvedValue({ subscription: "free" });
+    await expect(
+      run({ action: "resume", schedule_id: "schedule-1" }, "org-1"),
+    ).resolves.toMatchObject({ success: false, error: "unavailable" });
+    expect(currentPlan).toHaveBeenCalledWith({
+      userId: "user-1",
+      organizationId: "org-1",
+    });
+    expect(mutation).not.toHaveBeenCalled();
+  });
+
+  it("reports a committed save as saved when reading it back fails", async () => {
+    // A failure here would invite the model to create a duplicate.
+    query
+      .mockResolvedValueOnce([row()])
+      .mockRejectedValueOnce(new Error("network"));
+    await expect(
+      run({ action: "update", schedule_id: "schedule-1", name: "Renamed" }),
+    ).resolves.toMatchObject({
+      success: true,
+      action: "update",
+      schedule_id: "schedule-1",
+    });
+    expect(mutation).toHaveBeenCalledTimes(1);
+  });
+
+  it("propagates cancellation during the read-back", async () => {
+    const { createManageSchedules } = await load();
+    const controller = new AbortController();
+    const cancelled = new Error("aborted");
+    query.mockResolvedValueOnce([row()]).mockImplementationOnce(async () => {
+      controller.abort();
+      throw cancelled;
+    });
+    await expect(
+      (createManageSchedules(context) as any).execute(
+        { action: "pause", schedule_id: "schedule-1" },
+        { ...options, abortSignal: controller.signal },
+      ),
+    ).rejects.toBe(cancelled);
+  });
+
+  it("changes nothing for an account without Schedules, but still lets it pause", async () => {
+    enabled.mockResolvedValue(false);
+    await expect(
+      run({ action: "create", name: "Daily", cadence: "interval" }),
+    ).resolves.toMatchObject({ success: false, error: "unavailable" });
+    expect(query).not.toHaveBeenCalled();
+    expect(mutation).not.toHaveBeenCalled();
+
+    await expect(
+      run({ action: "pause", schedule_id: "schedule-1" }),
+    ).resolves.toMatchObject({ success: true, action: "pause" });
+    expect(mutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        userId: "user-1",
+        id: "schedule-1",
+        state: "paused",
+      }),
+    );
+  });
+
+  it("keeps the stored timing when an update only renames", async () => {
+    // Saving with a missing timing would fail validation, and saving the
+    // input's empty fields would replace the user's cadence.
+    await expect(
+      run({ action: "update", schedule_id: "schedule-1", name: "Renamed" }),
+    ).resolves.toMatchObject({ success: true, action: "update" });
+    expect(mutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        id: "schedule-1",
+        name: "Renamed",
+        timing: weekly,
+      }),
+    );
+  });
+
+  it("rejects a schedule id the user doesn't own without calling Convex mutations", async () => {
+    await expect(
+      run({ action: "resume", schedule_id: "someone-elses" }),
+    ).resolves.toMatchObject({ success: false, error: "not_found" });
+    expect(mutation).not.toHaveBeenCalled();
+  });
+
+  it("refuses ambiguous times instead of guessing a zone", async () => {
+    await expect(
+      run({
+        action: "create",
+        name: "Once",
+        cadence: "once",
+        run_at: "2026-12-03T09:00:00",
+      }),
+    ).resolves.toMatchObject({ success: false, error: "invalid" });
+    await expect(
+      run({
+        action: "create",
+        name: "Weekly",
+        cadence: "weekly",
+        time: "09:00",
+        weekdays: [1],
+      }),
+    ).resolves.toMatchObject({ success: false, error: "invalid" });
+    expect(mutation).not.toHaveBeenCalled();
+  });
+
+  it("creates under the request's organization and returns the saved schedule", async () => {
+    mutation.mockResolvedValue("schedule-2");
+    query.mockResolvedValue([
+      row({
+        id: "schedule-2",
+        name: "Every 30m",
+        timing: { type: "interval", minutes: 30 },
+      }),
+      row(),
+    ]);
+    const result = await run(
+      {
+        action: "create",
+        name: "Every 30m",
+        cadence: "interval",
+        interval_minutes: 30,
+      },
+      "org-1",
+    );
+    expect(mutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        name: "Every 30m",
+        timing: { type: "interval", minutes: 30 },
+        organizationId: "org-1",
+      }),
+    );
+    expect(mutation.mock.calls[0][1]).not.toHaveProperty("id");
+    expect(result).toMatchObject({
+      success: true,
+      schedule: { schedule_id: "schedule-2", name: "Every 30m" },
+    });
+  });
+
+  it("records content-free analytics attributed to the Agent", async () => {
+    await run({
+      action: "create",
+      name: "Private target name",
+      cadence: "interval",
+      interval_minutes: 60,
+    });
+    const [, properties] = logEvent.mock.calls[0] as [string, object];
+    expect(properties).toMatchObject({
+      operation: "save",
+      outcome: "success",
+      source: "agent",
+      created: true,
+      cadence: "interval",
+    });
+    expect(JSON.stringify(properties)).not.toContain("Private target name");
+  });
+});
