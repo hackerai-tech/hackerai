@@ -21,9 +21,11 @@ jest.mock("convex/react", () => ({
   useMutation: () => mockWithdraw,
 }));
 const mockCaptureQueued = jest.fn();
+let mockAnalyticsUserId: string | null = "user-1";
 jest.mock("@/lib/analytics/client", () => ({
   captureQueuedAuthenticatedEvent: (...args: unknown[]) =>
     mockCaptureQueued(...args),
+  getPermittedAnalyticsUserId: () => mockAnalyticsUserId,
 }));
 // The server queue hook is only a module-level flag store here.
 jest.mock("convex/values", () => ({ ConvexError: class extends Error {} }));
@@ -68,6 +70,7 @@ describe("useUnreadSteerRequeue", () => {
   beforeEach(() => {
     mockWithdraw.mockReset();
     mockCaptureQueued.mockReset();
+    mockAnalyticsUserId = "user-1";
   });
 
   const requeuedEvents = () =>
@@ -125,6 +128,20 @@ describe("useUnreadSteerRequeue", () => {
         expect.objectContaining({ follow_up_id: held.id, held: true }),
       ),
     );
+  });
+
+  it("does not report a requeue under an account that signed in mid-withdrawal", async () => {
+    const late = steer("Also check X");
+    mockPending = [late];
+    mockWithdraw.mockImplementation(async () => {
+      mockAnalyticsUserId = "user-2";
+      return { outcome: "withdrawn", text: "Also check X" };
+    });
+    render();
+    await waitFor(() => expect(mockWithdraw).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(isQueuedHere(late.id)).toBe(true);
+    expect(mockCaptureQueued).not.toHaveBeenCalled();
   });
 
   it("holds a steer from an earlier visit to the chat in this page session", async () => {

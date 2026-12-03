@@ -1,7 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
-import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
+import {
+  captureQueuedAuthenticatedEvent,
+  getPermittedAnalyticsUserId,
+} from "@/lib/analytics/client";
 import { markQueuedHere } from "./useServerMessageQueue";
 
 const MAX_WITHDRAW_RETRIES = 5;
@@ -94,6 +97,8 @@ export function useUnreadSteerRequeue({
     );
     if (!unread.length) return;
     for (const steer of unread) withdrawing.current.add(steer.id);
+    // Report under the account that started the batch, never a later one.
+    const analyticsUserId = getPermittedAnalyticsUserId();
     void (async () => {
       setInFlight((count) => count + 1);
       const withdrawn: PendingAgentSteer[] = [];
@@ -123,6 +128,11 @@ export function useUnreadSteerRequeue({
           !stoppedRuns.has(steer.runId) &&
           steer.sentAt >= visitStartedAt;
         if (sendsAgain) markQueuedHere(steer.id);
+        if (
+          !analyticsUserId ||
+          getPermittedAnalyticsUserId() !== analyticsUserId
+        )
+          continue;
         // Only one withdrawal can succeed per steer, so this is its single
         // "returned to the queue" outcome, joined by ID to its submission.
         captureQueuedAuthenticatedEvent({
