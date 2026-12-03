@@ -6,6 +6,7 @@ import {
   uploadSandboxFileToConvex,
   type GeneratedFileUploadPhase,
   type GeneratedFileTransferAttemptFailure,
+  type GeneratedFileSizeRefresh,
   type NativeStatFailureReason,
 } from "./utils/sandbox-file-uploader";
 import {
@@ -65,8 +66,17 @@ export const createGetTerminalFiles = (context: ToolContext) => {
           userId: context.userID,
           chat_id: context.chatId,
           trigger_run_id: context.triggerRunId ?? null,
-          transfer_attempt_diagnostic_version: 2,
+          transfer_attempt_diagnostic_version: 3,
           ...failure,
+        });
+      };
+      const recordSizeRefresh = (refresh: GeneratedFileSizeRefresh) => {
+        // Joins a signature rejection to whether the file was still changing.
+        phLogger.event("agent_file_transfer_size_refresh", {
+          userId: context.userID,
+          chat_id: context.chatId,
+          trigger_run_id: context.triggerRunId ?? null,
+          ...refresh,
         });
       };
       type FailurePhase =
@@ -201,6 +211,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
               },
               onNativeStatFailure: observeNativeStatFailure,
               onTransferAttemptFailure: recordTransferAttemptFailure,
+              onSizeRefresh: recordSizeRefresh,
             });
           } catch (error) {
             const nativeMetadataRelayRejected =
@@ -250,6 +261,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
               },
               onNativeStatFailure: observeNativeStatFailure,
               onTransferAttemptFailure: recordTransferAttemptFailure,
+              onSizeRefresh: recordSizeRefresh,
             });
           }
         };

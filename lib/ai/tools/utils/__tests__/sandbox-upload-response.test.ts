@@ -150,13 +150,14 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
   );
 
   it.each([
-    ["content-length:12345", "match"],
-    ["content-length:12346", "mismatch"],
-    ["content-length:12345\ncontent-length:12346", undefined],
-    ["", undefined],
+    ["content-length:12345", "match", undefined],
+    ["content-length:12346", "mismatch", "larger"],
+    ["content-length:9999", "mismatch", "smaller"],
+    ["content-length:12345\ncontent-length:12346", undefined, undefined],
+    ["", undefined, undefined],
   ] as const)(
     "reports only the bounded canonical length comparison for %j",
-    async (canonicalHeader, expected) => {
+    async (canonicalHeader, expected, direction) => {
       status = 403;
       body = `<Error><Code>SignatureDoesNotMatch</Code><CanonicalRequest>PUT
 /PRIVATE-KEY
@@ -172,12 +173,11 @@ content-length:99999
       expect(result.code).toBe(22);
       expect(result.stdout).toBe("");
       expect(result.stderr).not.toMatch(
-        /PRIVATE|CanonicalRequest|12345|12346|99999/,
+        /PRIVATE|CanonicalRequest|12345|12346|9999/,
       );
-      expect(
-        getUploadFailureDiagnostics(endpoint, result.stderr)
-          .upload_canonical_length_check,
-      ).toBe(expected);
+      const diagnostics = getUploadFailureDiagnostics(endpoint, result.stderr);
+      expect(diagnostics.upload_canonical_length_check).toBe(expected);
+      expect(diagnostics.upload_canonical_length_direction).toBe(direction);
     },
   );
 

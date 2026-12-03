@@ -421,7 +421,7 @@ describe("generated artifact delivery over HTTP", () => {
         userId: "test-user",
         chat_id: "chat-fixture",
         trigger_run_id: null,
-        transfer_attempt_diagnostic_version: 2,
+        transfer_attempt_diagnostic_version: 3,
         transfer_attempt_kind: "native",
         sandbox_type: "desktop",
         transfer_exit_code: null,
