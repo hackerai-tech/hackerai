@@ -1771,7 +1771,8 @@ export const createFile = (
                   content = content.split(find).join(replace);
                   totalReplacements += count;
                 } else {
-                  content = content.replace(find, replace);
+                  // A replacer function keeps `$$`, `$&`, etc. literal.
+                  content = content.replace(find, () => replace);
                   totalReplacements += 1;
                 }
               }

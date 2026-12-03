@@ -716,6 +716,42 @@ describe("file tool large text safety", () => {
     );
   });
 
+  test("writes $ replacement patterns literally in a single edit", async () => {
+    const commandRun = jest.fn(async () => ({
+      stdout: JSON.stringify({
+        kind: "file",
+        path: "C:\\repo\\run.sh",
+        sizeBytes: 6,
+      }),
+      stderr: "",
+      exitCode: 0,
+    }));
+    const write = jest.fn(async () => undefined);
+    const sandbox = {
+      commands: { run: commandRun },
+      files: {
+        read: jest.fn(async () => "run X\n"),
+        write,
+        remove: jest.fn(async () => undefined),
+        list: jest.fn(),
+      },
+    };
+    const tool = createFile(makeContext(sandbox));
+
+    await runTool(tool, {
+      action: "edit",
+      path: "C:\\repo\\run.sh",
+      brief: "Edit with dollar signs",
+      edits: [{ find: "X", replace: "echo $$ $& $' $`" }],
+    });
+
+    expect(write).toHaveBeenCalledWith(
+      "C:\\repo\\run.sh",
+      "run echo $$ $& $' $`\n",
+      { user: "user" },
+    );
+  });
+
   test("oversized append on Windows does not use POSIX cat/rm commands", async () => {
     const commandRun = jest
       .fn<Promise<FakeCommandResult>, [string, any?]>()
