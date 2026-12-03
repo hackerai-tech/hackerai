@@ -1,3 +1,4 @@
+mod authorization_client;
 mod authorization_connector_diagnostics;
 mod authorization_response_diagnostics;
 mod authorization_send_diagnostics;
@@ -1103,6 +1104,7 @@ async fn redeem_authorized_message<R: tauri::Runtime>(
         authorization_id,
         message,
         window,
+        authorization_client::Operation::Standard,
         None::<
             fn(
                 authorization_send_diagnostics::SendFailureReceipt,
@@ -1134,6 +1136,7 @@ async fn redeem_authorized_message_observed<R: tauri::Runtime, F, G, H, I, J>(
     authorization_id: &str,
     mut message: serde_json::Value,
     window: &tauri::WebviewWindow<R>,
+    operation: authorization_client::Operation,
     send_failure_observer: Option<F>,
     response_rejection_observer: Option<G>,
     connector_phase_observer: Option<H>,
@@ -1177,12 +1180,10 @@ where
     let endpoint = desktop_authorization_endpoint(&loaded_url)?;
     let origin_class = authorization_origin_class(&loaded_url);
 
-    // Without a connector observer the builder is unchanged and unlayered.
+    // Without a connector observer the diagnostics leave the builder unlayered.
     let (client_builder, connector_phase) =
         authorization_connector_diagnostics::observe_connector_with_tcp_progress(
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(8))
-                .redirect(reqwest::redirect::Policy::none()),
+            authorization_client::builder(operation),
             connector_phase_observer,
             include_connector_tcp_progress,
         );
@@ -1862,6 +1863,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         &authorization_id,
         message,
         &window,
+        authorization_client::Operation::StreamCommand,
         send_failure_observer,
         response_rejection_observer,
         connector_phase_observer,
