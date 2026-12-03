@@ -1317,7 +1317,10 @@ describe("createAgentStream repeated compaction", () => {
                 },
               }
             : {}),
-          usageTracker: {},
+          usageTracker: {
+            setAuthoritativeModelCostForStep: jest.fn(),
+            computeCostDollars: () => 0,
+          },
           summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
         }) as any,
         state,
@@ -1328,6 +1331,15 @@ describe("createAgentStream repeated compaction", () => {
         messages: stream.messages,
       });
       expect(prepared.toolChoice).toEqual(expected);
+      // A text-only report skips stopWhen; the run must still read as a
+      // step-limit stop so it does not continue and is attributed correctly.
+      await stream.onStepFinish({
+        response: { modelId: "test-model" },
+        text: "Done: report.",
+        content: [],
+        finishReason: "stop",
+      });
+      expect(state.stoppedDueToStepLimit).toBe(expected === "none");
     },
   );
 

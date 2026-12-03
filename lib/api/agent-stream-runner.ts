@@ -2287,6 +2287,7 @@ export async function createAgentStream(
   };
   let preparedRuntimeCheckpoint = false;
   let preparedLimitWrapUp = false;
+  let preparedFinalReport = false;
   return streamText({
     // Step results outlive prompt compaction. Do not retain another serialized
     // copy of every provider request; response messages still drive persistence.
@@ -2387,6 +2388,7 @@ export async function createAgentStream(
     prepareStep: async ({ steps, messages, stepNumber }) => {
       contextBudgetDecision = CONTEXT_BUDGET_DECISION_NOT_EVALUATED;
       contextBudgetStepIndex = undefined;
+      preparedFinalReport = false;
       reportMemoryActivity({ operation: "prepare_step" });
       await ctx.waitForBrowserHandoff?.(abortSignal);
       // Keep admission outside preparation recovery: an exhausted shared ledger
@@ -2482,6 +2484,7 @@ export async function createAgentStream(
         generationStepIndex + 1 >= configuredMaxSteps
           ? ("none" as const)
           : undefined);
+      preparedFinalReport = toolChoice === "none";
       const enforceParentGateTool = (
         activeTools: Array<keyof typeof ctx.tools> | undefined,
       ): Array<keyof typeof ctx.tools> | undefined => {
@@ -3301,6 +3304,18 @@ export async function createAgentStream(
     }) => {
       reportMemoryActivity({ operation: "step_finalize" });
       lastCompletedResponseMessages = response?.messages ?? [];
+      if (preparedFinalReport) {
+        // A text-only final report ends the loop without reaching stopWhen, so
+        // attribute the step-limit stop here.
+        preparedFinalReport = false;
+        state.stoppedDueToStepLimit = true;
+        reportGuardrail({
+          reason: "step_limit",
+          action: "halt",
+          tool_names: [],
+          repeat_count: 1,
+        });
+      }
       if (ctx.subscription === "free") {
         ctx.abliteratedTelemetry?.recordToolStep(
           toolCalls ?? [],
