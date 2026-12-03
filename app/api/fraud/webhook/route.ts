@@ -10,7 +10,12 @@ import {
   logStripeWebhookSignatureVerificationFailed,
 } from "@/lib/billing/stripe-webhook-logging";
 import { refundChargeForEFW } from "@/lib/billing/fraud-refund";
-import { DELETED_CUSTOMER_DISPUTE_REVIEW } from "@/lib/billing/fraud-webhook-review";
+import {
+  DELETED_CUSTOMER_DISPUTE_REVIEW,
+  DELETED_CUSTOMER_EFW_REVIEW,
+  isDeletedCustomerReview,
+  type DeletedCustomerReview,
+} from "@/lib/billing/fraud-webhook-review";
 import {
   isTerminalPaymentMethodDetachError,
   isTerminalStripeResourceError,
@@ -258,19 +263,19 @@ async function suspendCustomerUsers({
   sourceReason?: string;
   chargeId?: string | null;
   sourceCreatedUnix: number;
-}): Promise<
-  "cleanup" | "resolved" | "mixed" | typeof DELETED_CUSTOMER_DISPUTE_REVIEW
-> {
+}): Promise<"cleanup" | "resolved" | "mixed" | DeletedCustomerReview> {
   const { userIds, orgId, reason } =
     await resolveUserIdsFromCustomer(customerId);
   if (reason === "lookup_failed") {
     throw new Error("Cannot verify fraud suspension users");
   }
   if (userIds.length === 0) {
-    // Stripe deletion is permanent. Route these disputes to durable review,
+    // Stripe deletion is permanent. Route these sources to durable review,
     // since another delivery cannot restore the Stripe customer mapping.
-    if (reason === "customer_deleted" && category !== "early_fraud_warning") {
-      return DELETED_CUSTOMER_DISPUTE_REVIEW;
+    if (reason === "customer_deleted") {
+      return category === "early_fraud_warning"
+        ? DELETED_CUSTOMER_EFW_REVIEW
+        : DELETED_CUSTOMER_DISPUTE_REVIEW;
     }
     // Other missing mappings can be repaired between deliveries.
     throw new Error("Cannot identify fraud suspension users");
@@ -336,7 +341,7 @@ async function blockFraudulentUser(
     chargeId,
     sourceCreatedUnix,
   });
-  if (disposition === DELETED_CUSTOMER_DISPUTE_REVIEW) {
+  if (isDeletedCustomerReview(disposition)) {
     return { customerId, reason: disposition };
   }
   if (disposition === "mixed") {
