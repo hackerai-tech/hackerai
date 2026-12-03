@@ -1,3 +1,4 @@
+import { paginationOptsValidator } from "convex/server";
 import { getDocumentSize, v } from "convex/values";
 import { query } from "./lib/serviceFunctions";
 import { validateServiceKey } from "./lib/utils";
@@ -158,5 +159,98 @@ export const reviewMessages = query({
       if (text) messages.push({ role: message.role, text });
     }
     return { messages, truncated };
+  },
+});
+
+const FRAUD_REVIEW_CATEGORIES = [
+  "support_confirmed_fraud",
+  "dispute_fraudulent",
+  "early_fraud_warning",
+] as const;
+
+type FraudReviewCategory = (typeof FRAUD_REVIEW_CATEGORIES)[number];
+const isFraudReviewCategory = (
+  category: string,
+): category is FraudReviewCategory =>
+  FRAUD_REVIEW_CATEGORIES.some((member) => member === category);
+
+const MAX_FRAUD_COHORT_PAGE = 200;
+
+/**
+ * One page of fraud-marked suspensions, newest first, for an operator
+ * selecting accounts to study. Pages read at most `numItems` suspensions of
+ * any category, so a page can hold fewer rows than requested; follow
+ * `continueCursor` until `isDone`. Pass the same `before` on every page to
+ * fix the snapshot. Returns account binding, category, status and the
+ * Stripe and source references an operator verifies; never reasons, notes or
+ * messages.
+ */
+export const fraudReviewCohort = query({
+  args: {
+    serviceKey: v.string(),
+    paginationOpts: paginationOptsValidator,
+    before: v.optional(v.number()),
+  },
+  returns: v.object({
+    page: v.array(
+      v.object({
+        userId: v.string(),
+        category: v.union(
+          v.literal("support_confirmed_fraud"),
+          v.literal("dispute_fraudulent"),
+          v.literal("early_fraud_warning"),
+        ),
+        status: v.union(v.literal("active"), v.literal("resolved")),
+        source: v.union(v.literal("stripe"), v.literal("support")),
+        sourceId: v.string(),
+        sourceCreatedAt: v.union(v.number(), v.null()),
+        stripeCustomerId: v.union(v.string(), v.null()),
+        stripeChargeId: v.union(v.string(), v.null()),
+        createdAt: v.number(),
+      }),
+    ),
+    isDone: v.boolean(),
+    continueCursor: v.string(),
+  }),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const { numItems, cursor } = args.paginationOpts;
+    if (
+      !Number.isInteger(numItems) ||
+      numItems < 1 ||
+      numItems > MAX_FRAUD_COHORT_PAGE
+    )
+      throw new Error(
+        `numItems must be an integer from 1 to ${MAX_FRAUD_COHORT_PAGE}`,
+      );
+    const before = args.before;
+    const result = await ctx.db
+      .query("user_suspensions")
+      .withIndex("by_creation_time", (q) =>
+        before === undefined ? q : q.lt("_creationTime", before),
+      )
+      .order("desc")
+      .paginate({ cursor, numItems });
+
+    const page = [];
+    for (const row of result.page) {
+      if (!isFraudReviewCategory(row.category)) continue;
+      page.push({
+        userId: row.user_id,
+        category: row.category,
+        status: row.status,
+        source: row.source,
+        sourceId: row.source_id,
+        sourceCreatedAt: row.source_created_at ?? null,
+        stripeCustomerId: row.stripe_customer_id ?? null,
+        stripeChargeId: row.stripe_charge_id ?? null,
+        createdAt: row.created_at,
+      });
+    }
+    return {
+      page,
+      isDone: result.isDone,
+      continueCursor: result.continueCursor,
+    };
   },
 });

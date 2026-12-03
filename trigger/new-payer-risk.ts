@@ -6,7 +6,6 @@ import { api } from "@/convex/_generated/api";
 import { getConvexClient, setConvexUrl } from "@/lib/db/convex-client";
 import { phLogger } from "@/lib/posthog/server";
 import { ABUSE_REVIEW_MODEL_KEY, myProvider } from "@/lib/ai/providers";
-import { AMAZON_BEDROCK_ONLY_ROUTING } from "@/lib/ai/grok-bedrock";
 import {
   isResearchContentFilterRefusal,
   ResearchContentFilterError,
@@ -17,6 +16,8 @@ import {
   scoreNewPayer,
 } from "@/lib/abuse/new-payer-risk";
 import {
+  NEW_PAYER_REVIEW_MAX_OUTPUT_TOKENS,
+  NEW_PAYER_REVIEW_PROVIDER_OPTIONS,
   NEW_PAYER_REVIEW_VERSION,
   newPayerReviewSchema,
   reviewNewPayer,
@@ -41,25 +42,13 @@ export const newPayerRiskPayloadSchema = z.object({
 
 export type NewPayerRiskPayload = z.infer<typeof newPayerRiskPayloadSchema>;
 
-// Zero data retention, pinned to Amazon Bedrock (Ergo's full-precision
-// first-party host) with no fallback provider and no fallback model. Bedrock
-// does not accept temperature.
-const ERGO_PROVIDER_OPTIONS = {
-  openrouter: {
-    reasoning: { enabled: true, effort: "medium" },
-    usage: { include: true },
-    provider: { zdr: true, ...AMAZON_BEDROCK_ONLY_ROUTING },
-  },
-} as const;
-
 const classifyNewPayer: ClassifyNewPayer = async (prompt) => {
   const result = await generateText({
     model: myProvider.languageModel(ABUSE_REVIEW_MODEL_KEY),
     output: Output.object({ schema: newPayerReviewSchema }),
-    providerOptions: ERGO_PROVIDER_OPTIONS,
+    providerOptions: NEW_PAYER_REVIEW_PROVIDER_OPTIONS,
     experimental_telemetry: { isEnabled: false },
-    // Bedrock recommends at least 8,192 tokens, including reasoning.
-    maxOutputTokens: 8_192,
+    maxOutputTokens: NEW_PAYER_REVIEW_MAX_OUTPUT_TOKENS,
     maxRetries: 1,
     prompt,
   });

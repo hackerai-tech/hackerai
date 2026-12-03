@@ -49,11 +49,28 @@ function createCtx(tables: Record<string, Row[]>) {
             unique: async () => rows()[0] ?? null,
             first: async () => rows()[0] ?? null,
             take: async (count: number) => rows().slice(0, count),
-            order: () => ({
-              async *[Symbol.asyncIterator]() {
-                yield* rows();
-              },
-            }),
+            order: (direction: "asc" | "desc") => {
+              const ordered = () =>
+                direction === "desc" ? rows().reverse() : rows();
+              return {
+                async *[Symbol.asyncIterator]() {
+                  yield* ordered();
+                },
+                paginate: async (opts: {
+                  cursor: string | null;
+                  numItems: number;
+                }) => {
+                  const all = ordered();
+                  const start = opts.cursor ? Number(opts.cursor) : 0;
+                  const end = start + opts.numItems;
+                  return {
+                    page: all.slice(start, end),
+                    isDone: end >= all.length,
+                    continueCursor: String(end),
+                  };
+                },
+              };
+            },
           };
         },
       }),
@@ -188,5 +205,143 @@ describe("usageSummary", () => {
       usage_logs: [],
     });
     expect(stale.usedBeforePaying).toBe(false);
+  });
+});
+
+describe("fraudReviewCohort", () => {
+  type CohortArgs = {
+    serviceKey: string;
+    paginationOpts: { cursor: string | null; numItems: number };
+    before?: number;
+  };
+  type CohortPage = {
+    page: Array<Record<string, unknown>>;
+    isDone: boolean;
+    continueCursor: string;
+  };
+  async function fraudReviewCohort(rows: Row[], args: Partial<CohortArgs>) {
+    const { fraudReviewCohort: fn } =
+      (await import("../newPayerRisk")) as unknown as {
+        fraudReviewCohort: {
+          handler: (ctx: unknown, args: CohortArgs) => Promise<CohortPage>;
+        };
+      };
+    return fn.handler(createCtx({ user_suspensions: rows }), {
+      serviceKey: "key",
+      paginationOpts: { cursor: null, numItems: 50 },
+      ...args,
+    });
+  }
+
+  const suspension = (
+    id: string,
+    at: number,
+    category: string,
+    extra: Partial<Row> = {},
+  ): Row => ({
+    _id: id,
+    _creationTime: at,
+    user_id: `user_${id}`,
+    status: "active",
+    category,
+    source: "stripe",
+    source_id: `src_${id}`,
+    source_reason: "private support note",
+    resolved_reason: "private resolution note",
+    workos_organization_id: "org_synthetic",
+    stripe_customer_id: `cus_${id}`,
+    stripe_charge_id: `ch_${id}`,
+    created_at: at,
+    updated_at: at,
+    ...extra,
+  });
+
+  const rows = [
+    suspension("dispute", 5, "dispute_fraudulent", { status: "resolved" }),
+    suspension("support", 4, "support_confirmed_fraud", {
+      source: "support",
+      stripe_charge_id: undefined,
+    }),
+    suspension("warning", 3, "early_fraud_warning", { source_created_at: 2 }),
+    suspension("billing", 2, "dispute_billing_hold"),
+    suspension("security", 1, "security_abuse"),
+  ];
+
+  it("returns fraud-marked suspensions newest first, warnings kept separate, without private notes", async () => {
+    const result = await fraudReviewCohort(rows, {});
+    expect(result.isDone).toBe(true);
+    expect(result.page).toEqual([
+      {
+        userId: "user_dispute",
+        category: "dispute_fraudulent",
+        status: "resolved",
+        source: "stripe",
+        sourceId: "src_dispute",
+        sourceCreatedAt: null,
+        stripeCustomerId: "cus_dispute",
+        stripeChargeId: "ch_dispute",
+        createdAt: 5,
+      },
+      expect.objectContaining({
+        userId: "user_support",
+        source: "support",
+        stripeChargeId: null,
+      }),
+      expect.objectContaining({
+        userId: "user_warning",
+        category: "early_fraud_warning",
+        sourceCreatedAt: 2,
+      }),
+    ]);
+    expect(JSON.stringify(result)).not.toMatch(/private|org_synthetic/);
+  });
+
+  it("pages within a fixed snapshot", async () => {
+    const first = await fraudReviewCohort(rows, {
+      before: 5,
+      paginationOpts: { cursor: null, numItems: 2 },
+    });
+    // The newer dispute is outside the snapshot.
+    expect(first.page.map((row) => row.userId)).toEqual([
+      "user_support",
+      "user_warning",
+    ]);
+    expect(first.isDone).toBe(false);
+    const second = await fraudReviewCohort(rows, {
+      before: 5,
+      paginationOpts: { cursor: first.continueCursor, numItems: 2 },
+    });
+    // Excluded categories still use page slots, so this page is empty.
+    expect(second).toMatchObject({ page: [], isDone: true });
+  });
+
+  it("rejects an unauthenticated caller or an unbounded page before reading", async () => {
+    const ctx = createCtx({ user_suspensions: rows });
+    const read = jest.spyOn(ctx.db, "query");
+    const { fraudReviewCohort: fn } =
+      (await import("../newPayerRisk")) as unknown as {
+        fraudReviewCohort: {
+          handler: (ctx: unknown, args: CohortArgs) => Promise<CohortPage>;
+        };
+      };
+    const { validateServiceKey } = await import("../lib/utils");
+    jest.mocked(validateServiceKey).mockImplementationOnce(() => {
+      throw new Error("Invalid service key");
+    });
+    await expect(
+      fn.handler(ctx, {
+        serviceKey: "wrong",
+        paginationOpts: { cursor: null, numItems: 10 },
+      }),
+    ).rejects.toThrow("Invalid service key");
+    for (const numItems of [0, 201, 1.5]) {
+      await expect(
+        fn.handler(ctx, {
+          serviceKey: "key",
+          paginationOpts: { cursor: null, numItems },
+        }),
+      ).rejects.toThrow("numItems must be an integer from 1 to 200");
+    }
+    expect(read).not.toHaveBeenCalled();
   });
 });

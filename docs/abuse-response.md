@@ -410,6 +410,56 @@ warnings before using either for enforcement. To roll back, unset the variable;
 runs already scheduled still score and review, so cancel queued
 `new-payer-risk-score` runs in Trigger to stop them.
 
+### Fraud review cohort and manual explanations
+
+`newPayerRisk.fraudReviewCohort` lets a service-authenticated operator page
+through `user_suspensions`, newest first, at most 200 suspensions per page.
+Pass the same optional `before` creation time on every page to fix the
+snapshot, and follow `continueCursor` until `isDone`; a page can hold fewer
+rows than requested because other categories are skipped. Rows carry only the
+user ID, category, status, source, source ID and time, and the Stripe customer
+and charge IDs. Keep support-confirmed fraud, fraud-coded disputes, and
+early fraud warnings distinct when reporting. Verify each payment anchor
+and the account binding before selecting a case.
+
+The manual-only `new-payer-review-explain` Trigger task explains one account.
+An operator supplies `userId`, `paidAt` in milliseconds and
+`reportPublicKey`. The task uses the worker's configured Convex deployment.
+It reads the same bounded message window as the automatic review and can
+include all 120 messages returned by Convex. It applies the same credential
+redaction and abuse policy and makes one Bedrock-only Ergo request with
+zero-data-retention requested and SDK retries disabled.
+
+The model also returns a broad activity label and up to six findings, each a
+user request, user self-report or assistant narration, with a cited message.
+A finding is kept only when it cites an in-range message from the role its
+basis names. Its two sentences are sanitized to remove code, quotes, hosts,
+URLs, addresses, paths, command flags, identifiers and credentials, then
+shortened to 280 characters. An `abuse` or `suspicious` verdict requires a
+sanitized reason and a kept finding that cites one of the same user messages
+as the verdict. Otherwise the verdict is `insufficient_evidence`. Execution
+is always `unverified`; use independent telemetry to verify actions.
+
+The task returns `status` (`sealed`, `no_messages`, `redaction_failed`,
+`content_filter` or `unavailable`), coarse `coverage` (`none`, `complete` or
+`partial`), a model charge when OpenRouter reports it, and, when sealed,
+`report`. The report JSON holds the verdict, reason, categories, confidence,
+activity, findings, `execution` and exact coverage counts. Only the operator's
+private key opens it.
+
+Sealed report contract (`sealed-report-v1`):
+
+- `reportPublicKey` is a base64 DER SPKI 2048-bit RSA public key, for example
+  `openssl rsa -in key.pem -pubout -outform DER | base64`. Keep the private key
+  outside the task.
+- `report` is `{ version, wrappedKey, iv, tag, ciphertext }`; each value
+  after `version` is standard base64.
+- Decrypt `wrappedKey` with RSA-OAEP using SHA-256 for both the hash and MGF1,
+  with no label, to get a 32-byte key.
+- Decrypt `ciphertext` with AES-256-GCM using that key, the 12-byte `iv`, the
+  16-byte `tag` and the additional authenticated data `sealed-report-v1`
+  (UTF-8). The plaintext is UTF-8 JSON. Reject the report if any step fails.
+
 ## Resolution and evidence lifecycle
 
 Resolve with a recorded reason. An exonerated case can restore its verified original workspace selection without killing the sandbox; the exact case fence is rolled back and process-stop status remains separate. A changed or unfamiliar workspace stays restricted until investigated. Resolution releases only the case-owned security
