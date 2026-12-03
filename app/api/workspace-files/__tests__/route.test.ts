@@ -19,6 +19,7 @@ import {
   LocalCommandRelayUnsubscribedError,
 } from "@/lib/ai/tools/utils/local-sandbox-errors";
 import type { ReceiverCleanupReason } from "@/lib/centrifugo/receiver-diagnostics";
+import { SandboxError, TimeoutError } from "@/lib/ai/tools/utils/e2b-errors";
 
 jest.mock("@/lib/sandbox/local-workspace-files", () => ({
   accessLocalWorkspaceFiles: jest.fn(),
@@ -41,6 +42,8 @@ jest.mock("@/lib/suspensions", () => ({
   assertUserCanMakeCostIncurringRequest: jest.fn(),
   assertUserCanAccessChatHistory: jest.fn(),
 }));
+// The SDK's template builder imports an ESM parser unused by error handling.
+jest.mock("dockerfile-ast", () => ({}), { virtual: true });
 // Lets the history-guard tests below load the real shared guard.
 jest.mock("server-only", () => ({}), { virtual: true });
 
@@ -497,8 +500,96 @@ describe("POST rejection diagnostics", () => {
         error_name: "other",
         reader: "cloud",
         failed_step: "connect",
+        connect_error_kind: "other_error",
+        connect_reported_status: "none",
       },
     );
+  });
+
+  describe("Cloud resume connect failures", () => {
+    const failCloudAt = (step: string, error: unknown) =>
+      jest
+        .mocked(accessCloudWorkspaceFiles)
+        .mockImplementation(async (_userId, _region, _input, progress = {}) => {
+          (progress as { step?: string }).step = step;
+          throw error;
+        });
+    const resume = () =>
+      sensitive({ action: "resume", sandboxId: `sbx-${MARKER}` });
+    const unexpected = {
+      reason: "unexpected_error",
+      stage: "workspace",
+      action: "resume",
+      reader: "cloud",
+    };
+    // Shapes as E2B's connect and Node fetch produce them; text stays private.
+    const conflict = () =>
+      Object.assign(
+        new SandboxError(`409: Sandbox sbx-${MARKER} is in pausing state`),
+        { statusCode: 409 },
+      );
+    const fetchFailed = () =>
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error(`read ECONNRESET ${MARKER}.e2b.app`), {
+          code: "ECONNRESET",
+        }),
+      });
+
+    it.each([
+      [
+        "an SDK conflict",
+        conflict,
+        {
+          error_name: "other",
+          connect_error_kind: "sandbox_error",
+          connect_reported_status: 409,
+          connect_conflict_message_signal: "pausing",
+        },
+      ],
+      [
+        "an SDK request timeout",
+        () => new TimeoutError(`Request to ${MARKER}.e2b.app timed out`),
+        {
+          error_name: "TimeoutError",
+          connect_error_kind: "timeout",
+          connect_reported_status: "none",
+        },
+      ],
+      [
+        "a Node fetch transport failure",
+        fetchFailed,
+        {
+          error_name: "TypeError",
+          connect_error_kind: "other_error",
+          connect_reported_status: "none",
+          connect_type_error_signal: "fetch_failed",
+          connect_transport_code: "ECONNRESET",
+        },
+      ],
+    ])("adds closed context for %s", async (_label, error, fields) => {
+      failCloudAt("connect", error());
+      await expectRejection(POST(resume()), 503, "workspace_unavailable", {
+        ...unexpected,
+        failed_step: "connect",
+        ...fields,
+      });
+    });
+
+    it("keeps list connect and resume fence failures to the existing fields", async () => {
+      failCloudAt("connect", conflict());
+      await expectRejection(POST(sensitive()), 503, "workspace_unavailable", {
+        ...unexpected,
+        action: "list",
+        error_name: "other",
+        failed_step: "connect",
+      });
+      failCloudAt("fence", fetchFailed());
+      await expectRejection(POST(resume()), 503, "workspace_unavailable", {
+        ...unexpected,
+        error_name: "TypeError",
+        failed_step: "fence",
+      });
+    });
   });
 
   it("keeps Local resume warnings scoped to the existing fields", async () => {

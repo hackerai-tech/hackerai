@@ -19,6 +19,8 @@ import {
   isLocalCommandRelayUnsubscribedError,
 } from "@/lib/ai/tools/utils/local-sandbox-errors";
 import type { ReceiverCleanupReason } from "@/lib/centrifugo/receiver-diagnostics";
+import { getE2BConnectConflictMessageSignal } from "@/lib/ai/tools/utils/e2b-errors";
+import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
 import { accessCloudWorkspaceFiles } from "@/lib/sandbox/cloud-workspace-files";
 import {
   WORKSPACE_ACCESS_STEPS,
@@ -185,6 +187,32 @@ function describeLocalReaderDispatch(error: unknown): Diagnostics {
   }
 }
 
+/** Closed SDK/transport labels for an unexpected Cloud resume connect
+ * rejection. The status is the error's reported statusCode, not an observed
+ * response; the conflict signal exists only for an SDK 409. */
+function describeCloudConnect(error: unknown): Diagnostics {
+  try {
+    const context = checkpointCloudErrorContext(error);
+    const conflict = getE2BConnectConflictMessageSignal(error);
+    return {
+      connect_error_kind: context.cloud_error_kind,
+      connect_reported_status: context.cloud_http_status,
+      ...(context.cloud_type_error_signal === undefined
+        ? {}
+        : {
+            connect_type_error_signal: context.cloud_type_error_signal,
+            ...(context.cloud_transport_code === undefined
+              ? {}
+              : { connect_transport_code: context.cloud_transport_code }),
+          }),
+      ...(conflict ? { connect_conflict_message_signal: conflict } : {}),
+    };
+  } catch {
+    // Optional detail must not drop the existing rejection fields.
+    return {};
+  }
+}
+
 function logRejection(
   status: number,
   action: string | undefined,
@@ -234,6 +262,7 @@ function describeFailure(
   stage: Stage,
   // List and Cloud resume pass fixed access labels for unexpected failures.
   access?: WorkspaceAccess,
+  action?: string,
 ): Rejection {
   if (error instanceof AuthorizationRejection)
     return { reason: error.reason, stage };
@@ -286,6 +315,11 @@ function describeFailure(
             : {}),
           ...(access.reader === "local" && access.step === "run_reader"
             ? describeLocalReaderDispatch(error)
+            : {}),
+          ...(access.reader === "cloud" &&
+          access.step === "connect" &&
+          action === "resume"
+            ? describeCloudConnect(error)
             : {}),
         }
       : {}),
@@ -447,7 +481,7 @@ export async function POST(req: NextRequest) {
         ? access
         : undefined;
     logRejection(response.status, action, () =>
-      describeFailure(error, progress.stage, workspaceDiagnostics),
+      describeFailure(error, progress.stage, workspaceDiagnostics, action),
     );
     return response;
   }
