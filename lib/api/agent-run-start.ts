@@ -232,6 +232,20 @@ const confirmStartedRunAssociation = async ({
     },
   ).catch((): AgentRunAssociationReadBack => ({ result: "scope_failed" }));
 
+/**
+ * Whether the chat already holds a run this start failed to attach. Starts that
+ * share a dedupe key get the same run and approval Session from Trigger, so
+ * another start may have attached it while this one failed.
+ */
+const readFailedStartRunHolder = (
+  chatId: string,
+  runId: string,
+): Promise<"attached" | "unattached" | "unknown"> =>
+  withAgentConvexScope("startCleanupOwnerRead", async (convex) => {
+    const chat = await getChatById({ id: chatId }, convex);
+    return chat?.active_trigger_run_id === runId ? "attached" : "unattached";
+  }).catch(() => "unknown" as const);
+
 /** The chat's run owner, read before dispatch for an ordinary start. */
 export type AgentRunPreviousOwner = {
   runId: string | null;
@@ -428,6 +442,43 @@ export const finalizeStartedAgentRun = async ({
         "The Agent run started, but its link to this chat could not be confirmed. Reload the chat to reconnect to it before sending again.",
         { agent_run_association: AGENT_RUN_ASSOCIATION_UNCONFIRMED },
       );
+    }
+    // Before its own association, this start cannot tell whether it is the
+    // run's only user. Clean up only once the chat is read and does not hold
+    // the run. An association rejection never leaves this run attached.
+    if (failureStage !== "associate_run") {
+      const holder = await readFailedStartRunHolder(chatId, runId);
+      if (holder !== "unattached") {
+        try {
+          console.warn(
+            JSON.stringify({
+              level: "warn",
+              event: "agent_run_handoff_cleanup_skipped",
+              service: "hackerai-web",
+              timestamp: new Date().toISOString(),
+              failure_stage: failureStage,
+              run_holder: holder,
+              chat_id: /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(
+                chatId,
+              )
+                ? chatId
+                : undefined,
+              trigger_run_id: /^run_[a-z0-9]{20,64}$/.test(runId)
+                ? runId
+                : undefined,
+            }),
+          );
+        } catch {
+          // Optional diagnostics must not change the cleanup decision.
+        }
+        // The run, its Session and the goal stay with whichever start owns
+        // them; a reload reconnects to the run.
+        throw new ChatSDKError(
+          "offline:api",
+          "The Agent run started, but this request could not finish connecting to it. Reload the chat to reconnect before sending again.",
+          { agent_run_association: AGENT_RUN_ASSOCIATION_UNCONFIRMED },
+        );
+      }
     }
     // A started run must never be returned when its chat association fails.
     // Close both resources because Session close and run cancellation are

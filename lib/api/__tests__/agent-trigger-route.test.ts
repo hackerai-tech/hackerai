@@ -1599,6 +1599,77 @@ describe("Agent trigger route lifecycle", () => {
     }
   });
 
+  describe("a token failure on a run another start may share", () => {
+    const { getChatById } = require("@/lib/db/actions");
+    const failTokens = () =>
+      mockCreatePublicToken
+        .mockReset()
+        .mockRejectedValueOnce(new Error("claims request failed"));
+    const finalizeWithSession = () =>
+      finalize({
+        chatId: "chat-1",
+        runId: "run-1",
+        approvalSessionId: "session-1",
+      });
+
+    it.each([
+      [
+        "the chat already holds the run",
+        () =>
+          getChatById.mockResolvedValueOnce({
+            id: "chat-1",
+            user_id: "user-1",
+            active_trigger_run_id: "run-1",
+            active_agent_approval_session_id: "session-1",
+          }),
+      ],
+      [
+        "the chat cannot be read",
+        () => getChatById.mockRejectedValueOnce(new Error("read failed")),
+      ],
+    ])("keeps the run and Session when %s", async (_case, readChat) => {
+      failTokens();
+      readChat();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await expect(finalizeWithSession()).rejects.toMatchObject({
+          metadata: { agent_run_association: "unconfirmed" },
+        });
+      } finally {
+        warn.mockRestore();
+      }
+      expect(mockCancelAgentTriggerRun).not.toHaveBeenCalled();
+      expect(mockCloseAgentApprovalSession).not.toHaveBeenCalled();
+      expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+    });
+
+    it("cleans up a run the chat does not hold", async () => {
+      failTokens();
+      getChatById.mockResolvedValueOnce({
+        id: "chat-1",
+        user_id: "user-1",
+        active_trigger_run_id: "run-other",
+      });
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await expect(finalizeWithSession()).rejects.toThrow(
+          "claims request failed",
+        );
+      } finally {
+        warn.mockRestore();
+      }
+      expect(mockCancelAgentTriggerRun).toHaveBeenCalledWith("run-1");
+      expect(mockCloseAgentApprovalSession).toHaveBeenCalledWith(
+        "session-1",
+        "agent-run-association-failed",
+      );
+      expect(mockSetActiveTriggerRun).toHaveBeenCalledWith(
+        expect.objectContaining({ triggerRunId: null, expectedRunId: "run-1" }),
+        expect.anything(),
+      );
+    });
+  });
+
   it.each(["updated", "stale"])(
     "records the actual conditional cleanup acknowledgement: %s",
     async (clearResult) => {

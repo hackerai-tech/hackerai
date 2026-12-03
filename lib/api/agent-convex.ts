@@ -21,6 +21,8 @@ export const AGENT_CONVEX_DEADLINES_MS = {
   startPreviousOwnerRead: 4_000,
   startAssociation: 6_000,
   startAssociationReadBack: 4_000,
+  // Only before association, so never in the same start as the read-back.
+  startCleanupOwnerRead: 4_000,
   startCleanup: 4_000,
 } as const;
 
