@@ -106,9 +106,16 @@ export const newPayerExplainSchema = newPayerReviewSchema.extend({
 });
 
 export type NewPayerExplainAnswer = z.infer<typeof newPayerExplainSchema>;
+export type NewPayerExplainFailure =
+  "content_filter" | "output_limit" | "invalid_output" | "provider_error";
+
+type NewPayerExplanationCompletion = {
+  providerReportedUsd?: number;
+} & ({ answer: unknown } | { failure: NewPayerExplainFailure });
+
 export type ClassifyNewPayerExplanation = (
   prompt: string,
-) => Promise<{ answer: unknown; providerReportedUsd?: number }>;
+) => Promise<NewPayerExplanationCompletion>;
 
 export type NewPayerExplanationReport = NewPayerReview & {
   version: typeof NEW_PAYER_EXPLAIN_VERSION;
@@ -147,6 +154,7 @@ export type NewPayerExplainOutput = {
   status: NewPayerExplainStatus;
   coverage: "none" | "complete" | "partial";
   providerReportedUsd?: number;
+  failure?: NewPayerExplainFailure;
   report?: SealedReport;
 };
 
@@ -300,12 +308,14 @@ export async function explainNewPayer(args: {
   const output = (
     status: NewPayerExplainStatus,
     report?: SealedReport,
+    failure?: NewPayerExplainFailure,
   ): NewPayerExplainOutput => ({
     version: NEW_PAYER_EXPLAIN_VERSION,
     status,
     coverage:
       framed.messagesIncluded === 0 ? "none" : partial ? "partial" : "complete",
     ...(providerReportedUsd !== undefined ? { providerReportedUsd } : {}),
+    ...(failure ? { failure } : {}),
     ...(report ? { report } : {}),
   });
   if (framed.messagesIncluded === 0) return output("no_messages");
@@ -327,7 +337,16 @@ export async function explainNewPayer(args: {
     ) {
       providerReportedUsd = result.providerReportedUsd;
     }
-    answer = newPayerExplainSchema.parse(result.answer);
+    if ("failure" in result)
+      return output(
+        result.failure === "content_filter" ? "content_filter" : "unavailable",
+        undefined,
+        result.failure,
+      );
+    const parsed = newPayerExplainSchema.safeParse(result.answer);
+    if (!parsed.success)
+      return output("unavailable", undefined, "invalid_output");
+    answer = parsed.data;
   } catch (error) {
     return output(
       args.isContentFilterRefusal(error) ? "content_filter" : "unavailable",

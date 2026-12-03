@@ -447,6 +447,11 @@ The task returns `status` (`sealed`, `no_messages`, `redaction_failed`,
 activity, findings, `execution` and exact coverage counts. Only the operator's
 private key opens it.
 
+The manual call allows up to 16,384 combined reasoning and output tokens.
+Unusable model completions can carry a fixed failure code for content filtering,
+the output limit, invalid structure or a provider error. A billed provider
+step can still supply the model charge when the response cannot be parsed.
+
 Sealed report contract (`sealed-report-v1`):
 
 - `reportPublicKey` is a base64 DER SPKI 2048-bit RSA public key, for example
