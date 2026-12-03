@@ -86,7 +86,7 @@ mod tests {
             operation: Operation,
             connector_delay: Duration,
             response_delay: Duration,
-        ) -> (Result<reqwest::Response, reqwest::Error>, usize) {
+        ) -> (Result<serde_json::Value, reqwest::Error>, usize) {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let url = format!(
                 "http://{}/api/desktop/authorized-operation",
@@ -116,7 +116,7 @@ mod tests {
                     });
                 }
             });
-            let result = builder(operation)
+            let response = builder(operation)
                 .no_proxy()
                 .connector_layer(Delay(connector_delay))
                 .build()
@@ -124,6 +124,12 @@ mod tests {
                 .post(url)
                 .send()
                 .await;
+            // Consume the response while this case is still in flight. Other
+            // cases can take longer than this request's body deadline.
+            let result = match response {
+                Ok(response) => response.json().await,
+                Err(error) => Err(error),
+            };
             server.abort();
             (result, received.load(Ordering::Relaxed))
         }
@@ -153,11 +159,7 @@ mod tests {
         assert!(standard.unwrap_err().is_timeout());
         assert_eq!(standard_posts, 1);
         assert_eq!(
-            stream
-                .expect("stream authorization should receive headers after ten seconds")
-                .json::<serde_json::Value>()
-                .await
-                .unwrap(),
+            stream.expect("stream authorization should receive approval after ten seconds"),
             serde_json::json!({"approved": true})
         );
         assert_eq!(stream_posts, 1);
