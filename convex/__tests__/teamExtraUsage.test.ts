@@ -37,6 +37,7 @@ const mockInvoicesFinalize = jest.fn();
 const mockInvoicesPay = jest.fn();
 const mockInvoicesVoid = jest.fn();
 const mockInvoicesDelete = jest.fn();
+const mockCheckoutSessionsCreate = jest.fn();
 jest.mock("stripe", () => {
   const Stripe = jest.fn().mockImplementation(() => ({
     customers: {
@@ -44,6 +45,9 @@ jest.mock("stripe", () => {
     },
     subscriptions: {
       list: mockSubscriptionsList,
+    },
+    checkout: {
+      sessions: { create: mockCheckoutSessionsCreate },
     },
     invoices: {
       create: mockInvoicesCreate,
@@ -876,6 +880,44 @@ describe("team auto-reload operation claims", () => {
       paymentAllowed: false,
       paymentBlockedReason: "reload_amount_insufficient",
     });
+  });
+});
+
+describe("createTeamPurchaseSession", () => {
+  it("refuses Checkout for a fraud-blocked team customer", async () => {
+    jest.clearAllMocks();
+    mockGetOrganization.mockResolvedValue({
+      stripeCustomerId: "cus_team",
+    } as never);
+    mockCustomerRetrieve.mockResolvedValue({
+      deleted: false,
+      metadata: {
+        blocked: "true",
+        blocked_reason: "early_fraud_warning:card_never_received",
+      },
+    } as never);
+    const { createTeamPurchaseSession } =
+      await import("../teamExtraUsageActions");
+    const { getSuspensionMessage } =
+      await import("../../lib/suspensionMessage");
+
+    // A member who joined after the fraud event has no user suspension.
+    const result = await (createTeamPurchaseSession as any).handler(
+      { runQuery: jest.fn().mockResolvedValue(null as never) },
+      {
+        serviceKey: SERVICE_KEY,
+        organizationId: ORG_ID,
+        userId: USER_ID,
+        amountDollars: 50,
+        baseUrl: "https://hackerai.test",
+      },
+    );
+
+    expect(result).toEqual({
+      url: null,
+      error: getSuspensionMessage("early_fraud_warning:card_never_received"),
+    });
+    expect(mockCheckoutSessionsCreate).not.toHaveBeenCalled();
   });
 });
 
