@@ -1278,6 +1278,82 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
+  it.each([
+    ["the wrap-up's last step", true, false, 9, undefined],
+    ["the last step", true, false, 10, "none"],
+    ["a run without the wrap-up", false, false, 10, undefined],
+    [
+      "a parent waiting on subagents",
+      true,
+      true,
+      10,
+      { type: "tool", toolName: "wait_for_agents" },
+    ],
+  ] as const)(
+    "requires a text report only on the last step: %s (stepNumber %i)",
+    async (_label, withWrapUp, subagentActive, stepNumber, expected) => {
+      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      });
+      // 490 steps done before this stream; step index 499 is the 500th step.
+      state.agentStepCount = 489;
+      const onAgentGuardrail = jest.fn();
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          tools: { wait_for_agents: {} },
+          onAgentGuardrail,
+          ...(withWrapUp
+            ? { limitWrapUp: createAgentLimitWrapUp({ onExposed: jest.fn() }) }
+            : {}),
+          ...(subagentActive
+            ? {
+                subagentCompletionGate: {
+                  getState: jest.fn(async () => ({
+                    activeCount: 1,
+                    unconsumedSubagentIds: [],
+                  })),
+                  markInjected: jest.fn(async () => undefined),
+                  markConsumed: jest.fn(async () => undefined),
+                },
+              }
+            : {}),
+          usageTracker: {
+            setAuthoritativeModelCostForStep: jest.fn(),
+            computeCostDollars: () => 0,
+          },
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        }) as any,
+        state,
+      )) as any;
+      const prepared = await stream.prepareStep({
+        steps: [],
+        stepNumber,
+        messages: stream.messages,
+      });
+      expect(prepared.toolChoice).toEqual(expected);
+      // A text-only report skips stopWhen; the run must still read as a
+      // step-limit stop so it does not continue and is attributed correctly.
+      state.agentStepCount = 499;
+      await stream.onStepFinish({
+        response: { modelId: "test-model" },
+        text: "Done: report.",
+        content: [],
+        finishReason: "stop",
+      });
+      expect(state.stoppedDueToStepLimit).toBe(expected === "none");
+      const halts = onAgentGuardrail.mock.calls.filter(
+        ([event]) => event.reason === "step_limit",
+      );
+      expect(halts).toEqual(
+        expected === "none"
+          ? [[expect.objectContaining({ step_count: 500, action: "halt" })]]
+          : [],
+      );
+    },
+  );
+
   it("wraps up after an exposed runtime checkpoint and then suppresses it", async () => {
     const onRuntimeExposed = jest.fn();
     const onWrapUpExposed = jest.fn();

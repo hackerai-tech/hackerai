@@ -2287,6 +2287,7 @@ export async function createAgentStream(
   };
   let preparedRuntimeCheckpoint = false;
   let preparedLimitWrapUp = false;
+  let preparedFinalReport = false;
   return streamText({
     // Step results outlive prompt compaction. Do not retain another serialized
     // copy of every provider request; response messages still drive persistence.
@@ -2387,6 +2388,7 @@ export async function createAgentStream(
     prepareStep: async ({ steps, messages, stepNumber }) => {
       contextBudgetDecision = CONTEXT_BUDGET_DECISION_NOT_EVALUATED;
       contextBudgetStepIndex = undefined;
+      preparedFinalReport = false;
       reportMemoryActivity({ operation: "prepare_step" });
       await ctx.waitForBrowserHandoff?.(abortSignal);
       // Keep admission outside preparation recovery: an exhausted shared ledger
@@ -2473,6 +2475,16 @@ export async function createAgentStream(
         (lastStep && (lastStep as { toolResults?: unknown[] }).toolResults) ||
         [];
       const parentGate = await resolveParentGate(toolResults);
+      // The wrap-up note alone left most step-limit runs ending on a tool call
+      // (HAC-265). On the last allowed step, require text so the run ends with
+      // the report. A blocked parent gate keeps its extra steps and its choice.
+      const toolChoice =
+        parentGate.toolChoice ??
+        (limitWrapUpNotice !== undefined &&
+        generationStepIndex + 1 >= configuredMaxSteps
+          ? ("none" as const)
+          : undefined);
+      preparedFinalReport = toolChoice === "none";
       const enforceParentGateTool = (
         activeTools: Array<keyof typeof ctx.tools> | undefined,
       ): Array<keyof typeof ctx.tools> | undefined => {
@@ -2755,9 +2767,7 @@ export async function createAgentStream(
                 providerOptions,
                 messages: preparedMessages,
                 system: requestSystemPrompt(continuationModelInfo.modelName),
-                ...(parentGate.toolChoice
-                  ? { toolChoice: parentGate.toolChoice }
-                  : {}),
+                ...(toolChoice ? { toolChoice } : {}),
               };
             }
           } else if (
@@ -2946,9 +2956,7 @@ export async function createAgentStream(
                   providerOptions,
                   messages: preparedMessages,
                   system: requestSystemPrompt(continuationModelInfo.modelName),
-                  ...(parentGate.toolChoice
-                    ? { toolChoice: parentGate.toolChoice }
-                    : {}),
+                  ...(toolChoice ? { toolChoice } : {}),
                 };
               }
             }
@@ -3056,9 +3064,7 @@ export async function createAgentStream(
           providerOptions,
           messages: preparedMessages,
           system: requestSystemPrompt(effectiveModelInfo.modelName),
-          ...(parentGate.toolChoice
-            ? { toolChoice: parentGate.toolChoice }
-            : {}),
+          ...(toolChoice ? { toolChoice } : {}),
         };
       } catch (error) {
         // Do not persist a request assembled through the recovery path as an exact replay.
@@ -3102,9 +3108,7 @@ export async function createAgentStream(
           ),
           providerOptions,
           messages: fallbackMessages,
-          ...(parentGate.toolChoice
-            ? { toolChoice: parentGate.toolChoice }
-            : {}),
+          ...(toolChoice ? { toolChoice } : {}),
           system: buildSystemPrompt(
             ctx.currentSystemPrompt + runtimeSection,
             fallbackModelInfo.requestedSlug,
@@ -3300,6 +3304,13 @@ export async function createAgentStream(
     }) => {
       reportMemoryActivity({ operation: "step_finalize" });
       lastCompletedResponseMessages = response?.messages ?? [];
+      // A text-only final report ends the loop without reaching stopWhen, so
+      // attribute the step-limit stop here.
+      const finishedFinalReport = preparedFinalReport;
+      if (finishedFinalReport) {
+        preparedFinalReport = false;
+        state.stoppedDueToStepLimit = true;
+      }
       if (ctx.subscription === "free") {
         ctx.abliteratedTelemetry?.recordToolStep(
           toolCalls ?? [],
@@ -3364,6 +3375,15 @@ export async function createAgentStream(
       }
       ctx.onModelStreamFinish?.();
       state.agentStepCount += 1;
+      // Report after the increment so the halt carries the completed count.
+      if (finishedFinalReport) {
+        reportGuardrail({
+          reason: "step_limit",
+          action: "halt",
+          tool_names: [],
+          repeat_count: 1,
+        });
+      }
       state.lastStepHasText = Boolean(text?.trim());
       // Ledger reporting only: a served model in this step's provider fallback
       // chain is a confirmed fallback; any other served ID is normal routing.
