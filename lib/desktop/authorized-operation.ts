@@ -3,6 +3,7 @@ import { createRedisClient } from "@/lib/rate-limit/redis";
 import {
   createAuthorizationDiagnostic,
   readAuthorizationDiagnostic,
+  recordDesktopAuthorizationLookupUnavailable,
   type AuthorizationDiagnostic,
 } from "@/lib/desktop/authorization-diagnostics";
 
@@ -72,10 +73,17 @@ export async function redeemDesktopOperation(
 ): Promise<AuthorizedDesktopOperation | null> {
   if (!/^[a-f0-9]{64}$/.test(id)) return null;
   const redis = createRedisClient();
-  if (!redis) return null;
+  if (!redis) {
+    recordDesktopAuthorizationLookupUnavailable("no_redis_client");
+    return null;
+  }
   const operation = await redis.getdel<Record<string, unknown>>(
     `${KEY_PREFIX}${id}`,
   );
+  if (operation === null || operation === undefined) {
+    recordDesktopAuthorizationLookupUnavailable("empty_lookup");
+    return null;
+  }
   if (
     !operation ||
     typeof operation.userId !== "string" ||
@@ -83,6 +91,7 @@ export async function redeemDesktopOperation(
     typeof operation.digest !== "string" ||
     !/^[a-f0-9]{64}$/.test(operation.digest)
   ) {
+    recordDesktopAuthorizationLookupUnavailable("invalid_record");
     return null;
   }
   const diagnostic = readAuthorizationDiagnostic(operation);
