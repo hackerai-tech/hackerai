@@ -1298,10 +1298,12 @@ describe("createAgentStream repeated compaction", () => {
       });
       // 490 steps done before this stream; step index 499 is the 500th step.
       state.agentStepCount = 489;
+      const onAgentGuardrail = jest.fn();
       const stream = (await createAgentStream(
         "test-model",
         createTestStreamContext({
           tools: { wait_for_agents: {} },
+          onAgentGuardrail,
           ...(withWrapUp
             ? { limitWrapUp: createAgentLimitWrapUp({ onExposed: jest.fn() }) }
             : {}),
@@ -1333,6 +1335,7 @@ describe("createAgentStream repeated compaction", () => {
       expect(prepared.toolChoice).toEqual(expected);
       // A text-only report skips stopWhen; the run must still read as a
       // step-limit stop so it does not continue and is attributed correctly.
+      state.agentStepCount = 499;
       await stream.onStepFinish({
         response: { modelId: "test-model" },
         text: "Done: report.",
@@ -1340,6 +1343,14 @@ describe("createAgentStream repeated compaction", () => {
         finishReason: "stop",
       });
       expect(state.stoppedDueToStepLimit).toBe(expected === "none");
+      const halts = onAgentGuardrail.mock.calls.filter(
+        ([event]) => event.reason === "step_limit",
+      );
+      expect(halts).toEqual(
+        expected === "none"
+          ? [[expect.objectContaining({ step_count: 500, action: "halt" })]]
+          : [],
+      );
     },
   );
 

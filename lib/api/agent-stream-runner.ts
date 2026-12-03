@@ -3304,17 +3304,12 @@ export async function createAgentStream(
     }) => {
       reportMemoryActivity({ operation: "step_finalize" });
       lastCompletedResponseMessages = response?.messages ?? [];
-      if (preparedFinalReport) {
-        // A text-only final report ends the loop without reaching stopWhen, so
-        // attribute the step-limit stop here.
+      // A text-only final report ends the loop without reaching stopWhen, so
+      // attribute the step-limit stop here.
+      const finishedFinalReport = preparedFinalReport;
+      if (finishedFinalReport) {
         preparedFinalReport = false;
         state.stoppedDueToStepLimit = true;
-        reportGuardrail({
-          reason: "step_limit",
-          action: "halt",
-          tool_names: [],
-          repeat_count: 1,
-        });
       }
       if (ctx.subscription === "free") {
         ctx.abliteratedTelemetry?.recordToolStep(
@@ -3380,6 +3375,15 @@ export async function createAgentStream(
       }
       ctx.onModelStreamFinish?.();
       state.agentStepCount += 1;
+      // Report after the increment so the halt carries the completed count.
+      if (finishedFinalReport) {
+        reportGuardrail({
+          reason: "step_limit",
+          action: "halt",
+          tool_names: [],
+          repeat_count: 1,
+        });
+      }
       state.lastStepHasText = Boolean(text?.trim());
       // Ledger reporting only: a served model in this step's provider fallback
       // chain is a confirmed fallback; any other served ID is normal routing.
