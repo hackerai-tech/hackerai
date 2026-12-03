@@ -102,7 +102,16 @@ report_storage_rejection() {
     case "$canonical_length" in
       ''|*[!0-9]*) ;;
       "$signed_length") printf '${CANONICAL_LENGTH_MARKER}match\\n' >&2 ;;
-      *) printf '${CANONICAL_LENGTH_MARKER}mismatch\\n' >&2 ;;
+      *)
+        # Only the direction leaves the host: storage saw more or fewer bytes.
+        if [ "$canonical_length" -gt "$signed_length" ] 2>/dev/null; then
+          printf '${CANONICAL_LENGTH_MARKER}larger\\n' >&2
+        elif [ "$canonical_length" -lt "$signed_length" ] 2>/dev/null; then
+          printf '${CANONICAL_LENGTH_MARKER}smaller\\n' >&2
+        else
+          printf '${CANONICAL_LENGTH_MARKER}mismatch\\n' >&2
+        fi
+        ;;
     esac
   fi
 }
@@ -132,6 +141,9 @@ export function getUploadFailureDiagnostics(
     upload_reported_storage_code: StorageErrorCode | null;
     upload_storage_diagnostic_present: boolean;
     upload_canonical_length_check?: "match" | "mismatch";
+    /** Only with a mismatch: whether storage received more or fewer bytes
+     * than were signed (HAC-147). */
+    upload_canonical_length_direction?: "larger" | "smaller";
     upload_signature_age_ms: number | null;
     upload_signature_ttl_ms: number | null;
     upload_signature_remaining_ms: number | null;
@@ -154,7 +166,7 @@ export function getUploadFailureDiagnostics(
           : "";
     const status = text.match(
       new RegExp(
-        `^(?:Failed to upload file: )?curl: \\(22\\) The requested URL returned error: ([45]\\d{2})(?:\\r?\\n${STORAGE_ERROR_MARKER}(${STORAGE_ERROR_CODES.join("|")}|Unknown))?(?:\\r?\\n${CANONICAL_LENGTH_MARKER}(match|mismatch))?(?:\\r?\\n)?$`,
+        `^(?:Failed to upload file: )?curl: \\(22\\) The requested URL returned error: ([45]\\d{2})(?:\\r?\\n${STORAGE_ERROR_MARKER}(${STORAGE_ERROR_CODES.join("|")}|Unknown))?(?:\\r?\\n${CANONICAL_LENGTH_MARKER}(match|mismatch|larger|smaller))?(?:\\r?\\n)?$`,
       ),
     );
     if (status) {
@@ -164,8 +176,13 @@ export function getUploadFailureDiagnostics(
         fields.upload_reported_storage_code = status[2] as StorageErrorCode;
       if (status[1] === "403" && status[2] === "SignatureDoesNotMatch") {
         const lengthCheck = status[3];
-        if (lengthCheck === "match" || lengthCheck === "mismatch")
-          fields.upload_canonical_length_check = lengthCheck;
+        if (lengthCheck === "match") {
+          fields.upload_canonical_length_check = "match";
+        } else if (lengthCheck !== undefined) {
+          fields.upload_canonical_length_check = "mismatch";
+          if (lengthCheck === "larger" || lengthCheck === "smaller")
+            fields.upload_canonical_length_direction = lengthCheck;
+        }
       }
     }
   } catch {

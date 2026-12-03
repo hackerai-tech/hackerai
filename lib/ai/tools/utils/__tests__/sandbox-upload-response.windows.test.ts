@@ -89,6 +89,10 @@ windowsDescribe("native Windows curl through Git Bash", () => {
         expect(diagnostics.upload_canonical_length_check).toBe(
           code === "SignatureDoesNotMatch" ? "mismatch" : undefined,
         );
+        // One byte fewer was signed than curl sent.
+        expect(diagnostics.upload_canonical_length_direction).toBe(
+          code === "SignatureDoesNotMatch" ? "larger" : undefined,
+        );
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
         await rm(directory, { recursive: true, force: true });

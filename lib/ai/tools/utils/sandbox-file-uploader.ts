@@ -59,6 +59,16 @@ export type GeneratedFileTransferAttemptFailure = ReturnType<
   sandbox_type: "cloud" | "desktop" | "remote-connection";
 };
 
+/** The fresh stat taken after every transfer attempt reported a signature
+ * rejection (HAC-147). Separates a file still changing from one whose stat and
+ * upload disagree while it stays the same size. */
+export type GeneratedFileSizeRefresh = {
+  sandbox_type: GeneratedFileTransferAttemptFailure["sandbox_type"];
+  size_refresh_result: "grew" | "shrank" | "unchanged" | "stat_failed";
+  /** Only after a changed size: whether the re-signed upload succeeded. */
+  size_refresh_retry?: "succeeded" | "failed";
+};
+
 /**
  * Mint a fresh, user-scoped download URL for a previously uploaded sandbox
  * file. Presigned S3 URLs are intentionally not persisted in tool output
@@ -624,6 +634,7 @@ export async function uploadSandboxFileToConvex(args: {
   onTransferAttemptFailure?: (
     failure: GeneratedFileTransferAttemptFailure,
   ) => void | Promise<void>;
+  onSizeRefresh?: (refresh: GeneratedFileSizeRefresh) => void | Promise<void>;
 }): Promise<UploadedFileInfo> {
   const recordPhase = (phase: GeneratedFileUploadPhase) => {
     try {
@@ -675,7 +686,24 @@ export async function uploadSandboxFileToConvex(args: {
   let uploadUrl: string;
   let s3Key: string;
   let storageLocation: S3StorageLocation;
+  const reportSizeRefresh = (
+    refresh: Omit<GeneratedFileSizeRefresh, "sandbox_type">,
+  ) => {
+    try {
+      if (args.onSizeRefresh) {
+        const sandbox_type = getSandboxLogFields(args.sandbox).sandbox_type;
+        void Promise.resolve(
+          args.onSizeRefresh({ sandbox_type, ...refresh }),
+        ).catch(() => {
+          // An async observer must not create an unhandled rejection either.
+        });
+      }
+    } catch {
+      // Optional diagnostics must not affect the upload or its original error.
+    }
+  };
   let refreshedSize = false;
+  let changedSizeRefresh: "grew" | "shrank" | undefined;
   while (true) {
     try {
       recordPhase("upload_url");
@@ -692,6 +720,12 @@ export async function uploadSandboxFileToConvex(args: {
       s3Key = generatedUrl.s3Key;
       storageLocation = generatedUrl.storageLocation;
     } catch (error) {
+      if (changedSizeRefresh) {
+        reportSizeRefresh({
+          size_refresh_result: changedSizeRefresh,
+          size_refresh_retry: "failed",
+        });
+      }
       logger.error(
         "sandbox_generated_file_upload_url_failed",
         error instanceof Error ? error : undefined,
@@ -728,8 +762,21 @@ export async function uploadSandboxFileToConvex(args: {
           },
         });
       }
+      if (changedSizeRefresh) {
+        reportSizeRefresh({
+          size_refresh_result: changedSizeRefresh,
+          size_refresh_retry: "succeeded",
+        });
+      }
       break;
     } catch (error) {
+      if (changedSizeRefresh) {
+        reportSizeRefresh({
+          size_refresh_result: changedSizeRefresh,
+          size_refresh_retry: "failed",
+        });
+        changedSizeRefresh = undefined;
+      }
       // Content-Length is signed before the sandbox reads the file. A growing
       // report can invalidate that signature. Re-sign only a confirmed rejection
       // with a changed size; a TLS/reset failure has an unknown upload outcome.
@@ -745,6 +792,11 @@ export async function uploadSandboxFileToConvex(args: {
         const latestSize = await getSandboxFileSize(sandbox, fullPath).catch(
           () => null,
         );
+        if (latestSize === null) {
+          reportSizeRefresh({ size_refresh_result: "stat_failed" });
+        } else if (latestSize === fileSize) {
+          reportSizeRefresh({ size_refresh_result: "unchanged" });
+        }
         if (latestSize !== null && latestSize !== fileSize) {
           recordPhase("file_metadata");
           if (latestSize > MAX_GENERATED_FILE_SIZE_BYTES) {
@@ -759,7 +811,14 @@ export async function uploadSandboxFileToConvex(args: {
               ...getSandboxLogFields(sandbox),
             });
           }
-          assertSandboxFileSizeAllowed(name, latestSize);
+          const direction = latestSize > fileSize ? "grew" : "shrank";
+          try {
+            assertSandboxFileSizeAllowed(name, latestSize);
+          } catch (sizeError) {
+            reportSizeRefresh({ size_refresh_result: direction });
+            throw sizeError;
+          }
+          changedSizeRefresh = direction;
           fileSize = latestSize;
           refreshedSize = true;
           continue;
