@@ -102,7 +102,10 @@ type SupportFraudActionResult = SupportConfirmedFraudSuspensionPlan & {
 /**
  * Run this internal action from the production Convex dashboard. Pass
  * execute=false first to verify the resolved Stripe and WorkOS identifiers,
- * then rerun the same arguments with execute=true to create the suspension.
+ * then rerun the same arguments with execute=true to create the suspension and
+ * report the charge as fraudulent. Stripe then adds its card, the customer's
+ * other attached cards and email to Radar's default block lists. Both writes
+ * are safe to repeat if the action fails partway.
  */
 export const suspendSupportConfirmedFraud = internalAction({
   args: {
@@ -141,6 +144,9 @@ export const suspendSupportConfirmedFraud = internalAction({
           return id;
         },
       });
+    await getStripe().charges.update(plan.stripeChargeId, {
+      fraud_details: { user_report: "fraudulent" },
+    });
 
     return { ...plan, applied: true, suspensionId };
   },

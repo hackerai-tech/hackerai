@@ -34,11 +34,12 @@ jest.mock("convex/values", () => ({
 }));
 
 const retrieveCharge = jest.fn();
+const updateCharge = jest.fn();
 const retrieveCustomer = jest.fn();
 jest.mock("stripe", () => ({
   __esModule: true,
   default: jest.fn().mockImplementation(() => ({
-    charges: { retrieve: retrieveCharge },
+    charges: { retrieve: retrieveCharge, update: updateCharge },
     customers: { retrieve: retrieveCustomer },
   })),
 }));
@@ -138,6 +139,7 @@ describe("support fraud internal action", () => {
       }),
     );
     expect(ctx.runMutation).not.toHaveBeenCalled();
+    expect(updateCharge).not.toHaveBeenCalled();
     expect(listOrganizationMemberships).toHaveBeenCalledWith({
       organizationId: "org_123",
       statuses: ["active"],
@@ -165,6 +167,10 @@ describe("support fraud internal action", () => {
       stripeChargeId: "ch_123",
       workosOrganizationId: "org_123",
     });
+    // The report is what adds the card to Radar's block lists.
+    expect(updateCharge).toHaveBeenCalledWith("ch_123", {
+      fraud_details: { user_report: "fraudulent" },
+    });
   });
 
   it("refuses a mismatched Stripe customer before writing", async () => {
@@ -182,6 +188,7 @@ describe("support fraud internal action", () => {
       "does not belong to customer cus_123",
     );
     expect(ctx.runMutation).not.toHaveBeenCalled();
+    expect(updateCharge).not.toHaveBeenCalled();
   });
 
   it("refuses a user outside the customer organization before writing", async () => {
