@@ -727,6 +727,38 @@ describe("POST /api/fraud/webhook", () => {
     );
   });
 
+  it("reports the charge before detaching the customer's other cards", async () => {
+    mockListPaymentMethods.mockResolvedValue({
+      data: [{ id: "pm_other_card" }],
+      has_more: false,
+    } as never);
+
+    const { POST } = await import("../route");
+    expect((await POST(makeRequest())).status).toBe(200);
+
+    // Stripe only blocks cards still attached when the charge is reported.
+    expect(mockDetachPaymentMethod).toHaveBeenCalledWith("pm_other_card");
+    expect(mockUpdateCharge.mock.invocationCallOrder[0]).toBeLessThan(
+      mockDetachPaymentMethod.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("stops before detaching cards when the fraud report fails", async () => {
+    mockUpdateCharge.mockRejectedValue(transientStripeError as never);
+    mockListPaymentMethods.mockResolvedValue({
+      data: [{ id: "pm_other_card" }],
+      has_more: false,
+    } as never);
+
+    const { POST } = await import("../route");
+    expect((await POST(makeRequest())).status).toBe(500);
+    expect(mockDetachPaymentMethod).not.toHaveBeenCalled();
+    expect(mockConvexMutation).not.toHaveBeenCalledWith(
+      "extraUsage.markWebhookHandled",
+      expect.any(Object),
+    );
+  });
+
   it("fetches every cleanup page before mutating Stripe state", async () => {
     mockListSubscriptions
       .mockResolvedValueOnce({

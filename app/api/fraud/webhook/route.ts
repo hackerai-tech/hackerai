@@ -225,17 +225,26 @@ async function markCustomerBlocked(
   }
 }
 
-/** Report a charge as fraudulent — feeds Stripe Radar's ML models. */
+/**
+ * Report a charge as fraudulent. Stripe adds the charge's card, the customer's
+ * other attached cards and its email to Radar's default block lists, which
+ * stops the same card from paying again on another account. Report before
+ * detaching cards. A failure stops cleanup with the cards still attached, and
+ * the claim ledger sends the event to manual review like other cleanup steps.
+ */
 async function reportChargeFraudulent(chargeId: string): Promise<void> {
   try {
     await stripe.charges.update(chargeId, {
       fraud_details: { user_report: "fraudulent" },
     });
   } catch (err) {
-    console.warn(
-      `[Fraud Webhook] Failed to report charge ${chargeId} as fraudulent:`,
-      err,
-    );
+    if (isTerminalStripeResourceError(err)) {
+      console.log(
+        `[Fraud Webhook] Fraud report skipped for charge ${chargeId}: resource_missing`,
+      );
+      return;
+    }
+    throw err;
   }
 }
 
@@ -309,9 +318,10 @@ async function suspendCustomerUsers({
  *
  * - Suspend cost-incurring app usage
  * - Cancel all subscriptions (stops billing)
+ * - Report charge as fraudulent (Radar blocks its cards and email) — skipped
+ *   when no charge
  * - Detach all payment methods (prevents future charges)
  * - Mark customer as blocked (metadata flag)
- * - Report charge as fraudulent (feeds Radar ML) — skipped when no charge
  *
  * The Stripe customer and WorkOS account are preserved for:
  * - Dispute evidence (up to 120 days later)
@@ -358,11 +368,11 @@ async function blockFraudulentUser(
   }
   await expireOpenCheckoutSessions(customerId);
   await cancelAllSubscriptions(customerId);
-  await detachAllPaymentMethods(customerId);
-  await markCustomerBlocked(customerId, metadataReason);
   if (chargeId) {
     await reportChargeFraudulent(chargeId);
   }
+  await detachAllPaymentMethods(customerId);
+  await markCustomerBlocked(customerId, metadataReason);
 
   console.log(
     `[Fraud Webhook] Processed fraud block for customer ${customerId} (${metadataReason})`,
