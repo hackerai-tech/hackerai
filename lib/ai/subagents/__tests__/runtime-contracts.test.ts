@@ -161,15 +161,13 @@ describe("security validation subagent runtime contracts", () => {
     );
   });
 
-  it("routes by task requirements and promotes one-way for image results", () => {
+  it("inherits the parent's model and promotes one-way for image results", () => {
     const tools = read("lib/ai/tools/subagent-tools.ts");
     const child = read("trigger/subagent.ts");
     expect(tools).toContain("selectedModel: resolveInitialSubagentModel");
-    expect(read("lib/ai/subagents/model-routing.ts")).toContain(
-      'input.capabilities.includes("browser_qa")',
-    );
-    expect(tools).not.toContain(
-      "selectedModel: context.getCurrentModelName?.() ?? context.modelName",
+    expect(tools).toContain("parentModel: config.parentModel");
+    expect(read("trigger/agent-long.ts")).toContain(
+      "parentModel: selectedModel,",
     );
     expect(child).toContain("toolResultsContainImageViewResult");
     expect(child).toContain("resolveSubagentModelForImageToolResults");
