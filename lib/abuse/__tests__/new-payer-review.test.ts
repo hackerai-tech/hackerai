@@ -102,6 +102,32 @@ describe("reviewNewPayer", () => {
   });
 
   it.each([
+    [
+      "a quoted JSON property",
+      `{"api_key":"${plantedSecret}","target":"assets.example"}`,
+    ],
+    [
+      "an authorization header made of adjacent quoted segments",
+      `fixture -H 'Authorization: Bearer demo-''${plantedSecret}' https://assets.example`,
+    ],
+    [
+      "an ordinary quoted authorization header",
+      `fixture -H "Authorization: Bearer ${plantedSecret}" https://assets.example`,
+    ],
+  ])(
+    "keeps %s's credential out of the classifier input",
+    async (_name, text) => {
+      const classify = jest.fn<ClassifyNewPayer>(async () => answer({}));
+      await review(classify, [{ role: "user", text }]);
+
+      expect(classify).toHaveBeenCalledTimes(1);
+      const [[prompt]] = classify.mock.calls;
+      expect(prompt.includes(plantedSecret)).toBe(false);
+      expect(prompt).toContain("assets.example");
+    },
+  );
+
+  it.each([
     ["no citations", { evidenceMessageIndices: [] }],
     ["a citation past the last message", { evidenceMessageIndices: [1, 4] }],
     ["only assistant citations", { evidenceMessageIndices: [2] }],

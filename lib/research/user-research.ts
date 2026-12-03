@@ -513,8 +513,19 @@ export type ResearchChatEvidence = {
 };
 
 const fencedCodePattern = /```[\s\S]*?```/g;
-const secretAssignmentPattern =
-  /\b((?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|secret|password|authorization|private[_-]?key))\b\s*[:=]\s*(?:"[^"]+"|'[^']+'|[^\s,;]+)/gi;
+const credentialName =
+  /(?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|secret|password|authorization|private[_-]?key)/
+    .source;
+const secretAssignmentPattern = new RegExp(
+  String.raw`\b${credentialName}\b\s*[:=]\s*(?:"[^"]+"|'[^']+'|[^\s,;]+)`,
+  "gi",
+);
+// Stop at the property's value so adjacent JSON fields are kept.
+const quotedSecretPropertyPattern = new RegExp(
+  String.raw`(["'])${credentialName}\1\s*:\s*(?:"(?:\\[\s\S]|[^"\\])*"?|'(?:\\[\s\S]|[^'\\])*'?|[^\s,}\]]+)`,
+  "gi",
+);
+const omittedSecretProperty = '"[secret property omitted]":null';
 const bearerPattern = /\bbearer\s+[a-z0-9._~+/=-]+/gi;
 const jwtPattern = /\beyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b/g;
 const privateKeyBlockPattern =
@@ -530,8 +541,13 @@ const unterminatedPrivateKeyPattern =
  * most other languages; it is read as an escape only when another quote
  * follows, so neither reading leaves part of the value behind.
  */
-const secretAssignmentRedactionPattern =
-  /\b((?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|secret|password|authorization|private[_-]?key))\b\s*[:=]\s*(?:"(?:\\[\s\S]|[^"\\])*"?|'(?:\\'(?=[^']*')|[^'])*'?|\\[\s\S]|[^\s"'\\])+/gi;
+const secretAssignmentRedactionPattern = new RegExp(
+  String.raw`\b${credentialName}\b\s*[:=]\s*(?:"(?:\\[\s\S]|[^"\\])*"?|'(?:\\'(?=[^']*')|[^'])*'?|\\[\s\S]|[^\s"'\\])+`,
+  "gi",
+);
+// Adjacent quoted and unquoted segments belong to the same shell argument.
+const quotedAuthorizationArgumentPattern =
+  /(?:'(?:proxy-)?authorization\s*[:=][^'\r\n]*'|"(?:proxy-)?authorization\s*[:=](?:\\[^\r\n]|[^"\\\r\n])*")(?:'[^'\r\n]*'|"(?:\\[^\r\n]|[^"\\\r\n])*"|\\[^\r\n]|[^\s'"\\;&|<>])*/gi;
 /**
  * An Authorization header's optional scheme and its credential. A
  * credential has no spaces or quotes, so a header inside a quoted argument
@@ -587,7 +603,11 @@ export type ResearchPromptSecretCategory =
 const findUnredactedResearchSecretCategory = (
   value: string,
 ): ResearchPromptSecretCategory | undefined => {
-  if (patternMatches(secretAssignmentPattern, value)) {
+  if (
+    patternMatches(secretAssignmentPattern, value) ||
+    patternMatches(quotedSecretPropertyPattern, value) ||
+    patternMatches(quotedAuthorizationArgumentPattern, value)
+  ) {
     return "secret_assignment";
   }
   if (patternMatches(bearerPattern, value)) return "bearer";
@@ -640,6 +660,8 @@ export const redactResearchSecrets = (value: string): string =>
           .replace(urlCredentialParamPattern, "$1[secret omitted]"),
       )
       // An Authorization value is a scheme and its credentials.
+      .replace(quotedAuthorizationArgumentPattern, "'[secret omitted]'")
+      .replace(quotedSecretPropertyPattern, omittedSecretProperty)
       .replace(authorizationHeaderRedactionPattern, "[secret omitted]")
       .replace(bearerPattern, "Bearer [secret omitted]")
       .replace(secretAssignmentRedactionPattern, "[secret omitted]")
@@ -655,6 +677,8 @@ export const sanitizeResearchText = (value: string): string =>
     value
       .replace(fencedCodePattern, "[code omitted]")
       .replace(privateKeyBlockPattern, "[secret omitted]")
+      .replace(quotedAuthorizationArgumentPattern, "'[secret omitted]'")
+      .replace(quotedSecretPropertyPattern, omittedSecretProperty)
       .replace(bearerPattern, "Bearer [secret omitted]")
       .replace(secretAssignmentPattern, "[secret omitted]")
       .replace(jwtPattern, "[token omitted]"),
