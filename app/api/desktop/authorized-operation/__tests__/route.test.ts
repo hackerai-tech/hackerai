@@ -9,6 +9,7 @@ const KEY_PREFIX = "desktop:authorized-operation:";
 const START_MS = 1_800_000_000_000;
 const SAMPLED_COMMAND_ID = "0f4d1c2e-8b7a-4c3d-9e1f-2a3b4c5d6e7f";
 const UNSAMPLED_COMMAND_ID = "9f4d1c2e-8b7a-4c3d-9e1f-2a3b4c5d6e7f";
+const NEVER_ISSUED_ID = "d".repeat(64);
 
 const mockEntries = new Map<string, unknown>();
 const mockRedis = {
@@ -16,25 +17,31 @@ const mockRedis = {
   getdelCount: 0,
   lookupMs: 0,
   fail: false,
+  unconfigured: false,
 };
-const mockClock = { nowMs: START_MS };
+// The process monotonic clock never rewinds, so each test starts beyond any
+// lookup-unavailable window opened by an earlier test in this module.
+const mockClock = { nowMs: START_MS, monotonicBaseMs: 0 };
 
 jest.mock("@/lib/rate-limit/redis", () => ({
-  createRedisClient: () => ({
-    // Upstash stores JSON, so issued records cannot carry getters or references.
-    set: async (key: string, value: unknown, options: unknown) => {
-      mockRedis.setOptions.push(options);
-      mockEntries.set(key, JSON.parse(JSON.stringify(value)));
-    },
-    getdel: async (key: string) => {
-      mockRedis.getdelCount += 1;
-      if (mockRedis.fail) throw new Error("redis unavailable");
-      mockClock.nowMs += mockRedis.lookupMs;
-      const value = mockEntries.get(key) ?? null;
-      mockEntries.delete(key);
-      return value;
-    },
-  }),
+  createRedisClient: () =>
+    mockRedis.unconfigured
+      ? null
+      : {
+          // Upstash stores JSON, so issued records cannot carry getters or references.
+          set: async (key: string, value: unknown, options: unknown) => {
+            mockRedis.setOptions.push(options);
+            mockEntries.set(key, JSON.parse(JSON.stringify(value)));
+          },
+          getdel: async (key: string) => {
+            mockRedis.getdelCount += 1;
+            if (mockRedis.fail) throw new Error("redis unavailable");
+            mockClock.nowMs += mockRedis.lookupMs;
+            const value = mockEntries.get(key) ?? null;
+            mockEntries.delete(key);
+            return value;
+          },
+        },
 }));
 
 let info: jest.SpyInstance;
@@ -46,12 +53,30 @@ function request(id: string, payload: Record<string, unknown>): Request {
   });
 }
 
-function decisionLines(): string[] {
+function loggedLines(): string[] {
   return info.mock.calls.map(([line]) => line as string);
 }
 
+function eventsNamed(event: string): unknown[] {
+  return loggedLines()
+    .map((line) => JSON.parse(line) as { event?: unknown })
+    .filter((logged) => logged.event === event);
+}
+
 function decisionEvents(): unknown[] {
-  return decisionLines().map((line) => JSON.parse(line));
+  return eventsNamed("desktop_authorization_decision");
+}
+
+function lookupEvents(): unknown[] {
+  return eventsNamed("desktop_authorization_lookup_unavailable");
+}
+
+function lookupEvent(reason: string) {
+  return {
+    event: "desktop_authorization_lookup_unavailable",
+    desktop_authorization_lookup_unavailable_diagnostic_version: 1,
+    reason,
+  };
 }
 
 function decisionEvent(fields: Record<string, unknown>) {
@@ -72,11 +97,15 @@ beforeEach(() => {
   mockRedis.getdelCount = 0;
   mockRedis.lookupMs = 0;
   mockRedis.fail = false;
+  mockRedis.unconfigured = false;
   mockClock.nowMs = START_MS;
+  mockClock.monotonicBaseMs += 3_600_000;
   jest.spyOn(Date, "now").mockImplementation(() => mockClock.nowMs);
   jest
     .spyOn(performance, "now")
-    .mockImplementation(() => mockClock.nowMs - START_MS);
+    .mockImplementation(
+      () => mockClock.monotonicBaseMs + mockClock.nowMs - START_MS,
+    );
   info = jest.spyOn(console, "info").mockImplementation(() => {});
 });
 
@@ -155,7 +184,7 @@ it("redeems one exact server-issued command and rejects substitution or replay",
       sample_reason: "sampled",
     }),
   ]);
-  const logged = decisionLines().join("\n");
+  const logged = loggedLines().join("\n");
   for (const secret of [
     tamperedId,
     validId,
@@ -340,5 +369,93 @@ it("rejects browser-origin, malformed, and unavailable requests without decision
   const unavailable = await post({ id, digest });
   expect(unavailable.status).toBe(503);
   expect(await unavailable.json()).toEqual({ error: "Operation unavailable" });
-  expect(decisionEvents()).toEqual([]);
+  expect(info).not.toHaveBeenCalled();
+});
+
+describe("unavailable lookup diagnostics", () => {
+  const command = { type: "command", commandId: UNSAMPLED_COMMAND_ID };
+
+  async function expectUnavailable(id: string) {
+    const response = await POST(request(id, command));
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: "Operation unavailable" });
+  }
+
+  function storeInvalid(id: string) {
+    mockEntries.set(`${KEY_PREFIX}${id}`, {
+      userId: "user-1",
+      connectionId: "desktop-1",
+      digest: "not-a-digest",
+    });
+  }
+
+  // Exact event equality also proves no id, key, digest or record is logged.
+  it("reports each reason once per process minute without content", async () => {
+    const approvedId = await authorizeDesktopOperation(
+      "user-1",
+      "desktop-1",
+      command,
+    );
+    const mismatchId = await authorizeDesktopOperation(
+      "user-1",
+      "desktop-1",
+      command,
+    );
+    expect((await POST(request(approvedId, command))).status).toBe(200);
+    expect(
+      (await POST(request(mismatchId, { ...command, command: "other" })))
+        .status,
+    ).toBe(403);
+    expect(lookupEvents()).toEqual([]);
+
+    // A consumed grant and a never-issued id share one reason and one window.
+    await expectUnavailable(approvedId);
+    await expectUnavailable(NEVER_ISSUED_ID);
+    mockEntries.set(`${KEY_PREFIX}${"e".repeat(64)}`, 0);
+    await expectUnavailable("e".repeat(64));
+    mockRedis.unconfigured = true;
+    const lookupsBefore = mockRedis.getdelCount;
+    await expectUnavailable(NEVER_ISSUED_ID);
+    expect(mockRedis.getdelCount).toBe(lookupsBefore);
+    expect(lookupEvents()).toEqual([
+      lookupEvent("empty_lookup"),
+      lookupEvent("invalid_record"),
+      lookupEvent("no_redis_client"),
+    ]);
+
+    mockClock.nowMs += 59_999;
+    await expectUnavailable(NEVER_ISSUED_ID);
+    mockRedis.unconfigured = false;
+    await expectUnavailable(NEVER_ISSUED_ID);
+    storeInvalid("f".repeat(64));
+    await expectUnavailable("f".repeat(64));
+    expect(lookupEvents()).toHaveLength(3);
+
+    mockClock.nowMs += 1;
+    await expectUnavailable(NEVER_ISSUED_ID);
+    storeInvalid("f".repeat(64));
+    await expectUnavailable("f".repeat(64));
+    mockRedis.unconfigured = true;
+    await expectUnavailable(NEVER_ISSUED_ID);
+    expect(lookupEvents()).toEqual([
+      lookupEvent("empty_lookup"),
+      lookupEvent("invalid_record"),
+      lookupEvent("no_redis_client"),
+      lookupEvent("empty_lookup"),
+      lookupEvent("invalid_record"),
+      lookupEvent("no_redis_client"),
+    ]);
+  });
+
+  it("keeps the 404 when the log sink throws", async () => {
+    info.mockImplementation(() => {
+      throw new Error("sink unavailable");
+    });
+    await expectUnavailable(NEVER_ISSUED_ID);
+    storeInvalid("e".repeat(64));
+    await expectUnavailable("e".repeat(64));
+    mockRedis.unconfigured = true;
+    await expectUnavailable(NEVER_ISSUED_ID);
+    expect(info).toHaveBeenCalledTimes(3);
+  });
 });
