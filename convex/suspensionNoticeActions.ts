@@ -18,7 +18,13 @@ function getWorkOS(): WorkOS {
     const clientId = process.env.WORKOS_CLIENT_ID;
     if (!apiKey || !clientId)
       throw new Error("WORKOS_API_KEY and WORKOS_CLIENT_ID not configured");
-    workosInstance = new WorkOS(apiKey, { clientId });
+    // The notice queue owns retries. One bounded attempt keeps the lookup
+    // plus the 15-second send well inside the 120-second claim lease.
+    workosInstance = new WorkOS(apiKey, {
+      clientId,
+      timeout: 20_000,
+      maxRetries: 0,
+    });
   }
   return workosInstance;
 }
