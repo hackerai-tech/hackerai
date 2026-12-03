@@ -1278,6 +1278,59 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
+  it.each([
+    ["the wrap-up's last step", true, false, 9, undefined],
+    ["the last step", true, false, 10, "none"],
+    ["a run without the wrap-up", false, false, 10, undefined],
+    [
+      "a parent waiting on subagents",
+      true,
+      true,
+      10,
+      { type: "tool", toolName: "wait_for_agents" },
+    ],
+  ] as const)(
+    "requires a text report only on the last step: %s (stepNumber %i)",
+    async (_label, withWrapUp, subagentActive, stepNumber, expected) => {
+      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      });
+      // 490 steps done before this stream; step index 499 is the 500th step.
+      state.agentStepCount = 489;
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          tools: { wait_for_agents: {} },
+          ...(withWrapUp
+            ? { limitWrapUp: createAgentLimitWrapUp({ onExposed: jest.fn() }) }
+            : {}),
+          ...(subagentActive
+            ? {
+                subagentCompletionGate: {
+                  getState: jest.fn(async () => ({
+                    activeCount: 1,
+                    unconsumedSubagentIds: [],
+                  })),
+                  markInjected: jest.fn(async () => undefined),
+                  markConsumed: jest.fn(async () => undefined),
+                },
+              }
+            : {}),
+          usageTracker: {},
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        }) as any,
+        state,
+      )) as any;
+      const prepared = await stream.prepareStep({
+        steps: [],
+        stepNumber,
+        messages: stream.messages,
+      });
+      expect(prepared.toolChoice).toEqual(expected);
+    },
+  );
+
   it("wraps up after an exposed runtime checkpoint and then suppresses it", async () => {
     const onRuntimeExposed = jest.fn();
     const onWrapUpExposed = jest.fn();

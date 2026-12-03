@@ -2473,6 +2473,15 @@ export async function createAgentStream(
         (lastStep && (lastStep as { toolResults?: unknown[] }).toolResults) ||
         [];
       const parentGate = await resolveParentGate(toolResults);
+      // The wrap-up note alone left most step-limit runs ending on a tool call
+      // (HAC-265). On the last allowed step, require text so the run ends with
+      // the report. A blocked parent gate keeps its extra steps and its choice.
+      const toolChoice =
+        parentGate.toolChoice ??
+        (limitWrapUpNotice !== undefined &&
+        generationStepIndex + 1 >= configuredMaxSteps
+          ? ("none" as const)
+          : undefined);
       const enforceParentGateTool = (
         activeTools: Array<keyof typeof ctx.tools> | undefined,
       ): Array<keyof typeof ctx.tools> | undefined => {
@@ -2755,9 +2764,7 @@ export async function createAgentStream(
                 providerOptions,
                 messages: preparedMessages,
                 system: requestSystemPrompt(continuationModelInfo.modelName),
-                ...(parentGate.toolChoice
-                  ? { toolChoice: parentGate.toolChoice }
-                  : {}),
+                ...(toolChoice ? { toolChoice } : {}),
               };
             }
           } else if (
@@ -2946,9 +2953,7 @@ export async function createAgentStream(
                   providerOptions,
                   messages: preparedMessages,
                   system: requestSystemPrompt(continuationModelInfo.modelName),
-                  ...(parentGate.toolChoice
-                    ? { toolChoice: parentGate.toolChoice }
-                    : {}),
+                  ...(toolChoice ? { toolChoice } : {}),
                 };
               }
             }
@@ -3056,9 +3061,7 @@ export async function createAgentStream(
           providerOptions,
           messages: preparedMessages,
           system: requestSystemPrompt(effectiveModelInfo.modelName),
-          ...(parentGate.toolChoice
-            ? { toolChoice: parentGate.toolChoice }
-            : {}),
+          ...(toolChoice ? { toolChoice } : {}),
         };
       } catch (error) {
         // Do not persist a request assembled through the recovery path as an exact replay.
@@ -3102,9 +3105,7 @@ export async function createAgentStream(
           ),
           providerOptions,
           messages: fallbackMessages,
-          ...(parentGate.toolChoice
-            ? { toolChoice: parentGate.toolChoice }
-            : {}),
+          ...(toolChoice ? { toolChoice } : {}),
           system: buildSystemPrompt(
             ctx.currentSystemPrompt + runtimeSection,
             fallbackModelInfo.requestedSlug,
