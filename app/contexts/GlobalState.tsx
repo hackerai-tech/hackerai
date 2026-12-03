@@ -40,12 +40,15 @@ import {
 import { isTauriEnvironment } from "@/app/hooks/useTauri";
 import { useFollowUpBehavior } from "@/app/hooks/useFollowUpBehavior";
 import { useServerMessageQueue } from "@/app/hooks/useServerMessageQueue";
-import { resolveSubscriptionTier } from "@/lib/auth/entitlements";
+import {
+  parseEntitlements,
+  resolveSubscriptionTier,
+} from "@/lib/auth/entitlements";
 import { clearSharedToken, setSharedToken } from "@/lib/auth/shared-token";
 import { chatSidebarStorage } from "@/lib/utils/sidebar-storage";
 import { useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
-import type { SubscriptionTier } from "@/types";
+import { isSubscriptionTier, type SubscriptionTier } from "@/types";
 import { v4 as uuidv4 } from "uuid";
 import { toast } from "sonner";
 import {
@@ -575,11 +578,16 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     typeof window !== "undefined" &&
     new URL(window.location.href).searchParams.get("refresh") ===
       "entitlements";
+  // A Free token can be stale when WorkOS has not synced a paid Stripe
+  // subscription. Desktop always rechecks (its OAuth transfer can also leave
+  // the token stale); web rechecks organization members, the only accounts
+  // billing can upgrade. The server bounds the billing lookups behind it.
   const automaticEntitlementRefreshNeeded =
     Boolean(user) &&
     !authLoading &&
     (subscriptionFromEntitlements === null ||
-      (subscriptionFromEntitlements === "free" && isTauriEnvironment())) &&
+      (subscriptionFromEntitlements === "free" &&
+        (isTauriEnvironment() || Boolean(organizationId)))) &&
     !entitlementRefreshRequested;
   const automaticEntitlementRefreshPending =
     automaticEntitlementRefreshNeeded &&
@@ -856,15 +864,29 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       return;
     }
 
-    if (subscriptionFromEntitlements) {
+    // Once /api/entitlements resolved this user, a Free token is not newer
+    // evidence: the server already weighed it against billing truth. A paid
+    // token still applies immediately.
+    if (
+      subscriptionFromEntitlements &&
+      !(
+        subscriptionFromEntitlements === "free" &&
+        entitlementApiResolvedUserId === user.id
+      )
+    ) {
       setSubscriptionWithNormalize(subscriptionFromEntitlements);
     }
-  }, [user, subscriptionFromEntitlements, setSubscriptionWithNormalize]);
+  }, [
+    user,
+    subscriptionFromEntitlements,
+    entitlementApiResolvedUserId,
+    setSubscriptionWithNormalize,
+  ]);
 
   // AuthKit can omit entitlements on unscoped sessions, including web preview
   // sessions. Resolve those through the authoritative API before exposing mode
-  // access. Desktop sessions also recheck token-free state because their
-  // separate OAuth transfer flow may leave paid entitlements stale.
+  // access. A token-free state is rechecked once per user as described at
+  // automaticEntitlementRefreshNeeded; failures retry a bounded number of times.
   useEffect(() => {
     let cancelled = false;
     let requestSettled = false;
@@ -908,17 +930,25 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
 
         const data = await response.json();
         if (cancelled) return;
-        const tier = resolveSubscriptionTier(
-          Array.isArray(data.entitlements) ? data.entitlements : [],
+        const refreshedTokenTier = resolveSubscriptionTier(
+          parseEntitlements(data.entitlements),
         );
+        // `subscription` is the tier server authorization applies, including
+        // a billing-backed recovery the refreshed token does not carry.
+        const tier = isSubscriptionTier(data.subscription)
+          ? data.subscription
+          : refreshedTokenTier;
         setSubscriptionWithNormalize(tier);
         setEntitlementApiResolvedUserId(user.id);
         entitlementRefreshFailureRef.current = null;
         setEntitlementRefreshFailure(null);
-        // The API response is authoritative for the UI. Refresh AuthKit and the
-        // shared access token in the background so a slow token refresh cannot
-        // keep the free Ask/Agent selector hidden.
-        void refreshAuthTokenAfterEntitlementRefresh();
+        // The API response is authoritative for the UI. When the refreshed
+        // session carries different claims, sync AuthKit and the shared access
+        // token in the background so a slow token refresh cannot keep the
+        // Ask/Agent selector hidden. Unchanged claims need no extra refresh.
+        if (refreshedTokenTier !== subscriptionFromEntitlements) {
+          void refreshAuthTokenAfterEntitlementRefresh();
+        }
       } catch {
         // Keep access unresolved when AuthKit omitted entitlements. A token-free
         // desktop session can still safely fall back to its token-derived tier.
@@ -977,6 +1007,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     entitlementRefreshRetryNonce,
     refreshAuthTokenAfterEntitlementRefresh,
     setSubscriptionWithNormalize,
+    subscriptionFromEntitlements,
   ]);
 
   // Refresh entitlements only when explicitly requested via URL param

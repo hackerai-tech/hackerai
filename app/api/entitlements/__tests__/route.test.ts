@@ -6,6 +6,10 @@ const mockLoadSealedSession = jest.fn();
 const mockListOrganizationMemberships = jest.fn();
 const mockAutoPagination = jest.fn();
 const mockResponseCookieSet = jest.fn();
+const mockGetOrganization = jest.fn();
+const mockStripeSubscriptionsList = jest.fn();
+const mockAuthkit = jest.fn();
+const mockRedisRecords = new Map<string, unknown>();
 
 jest.mock("next/server", () => ({
   NextResponse: {
@@ -25,8 +29,47 @@ jest.mock("@/app/api/workos", () => ({
       loadSealedSession: mockLoadSealedSession,
       listOrganizationMemberships: mockListOrganizationMemberships,
     },
+    organizations: { getOrganization: mockGetOrganization },
   },
 }));
+
+jest.mock("@/app/api/stripe", () => ({
+  stripe: { subscriptions: { list: mockStripeSubscriptionsList } },
+}));
+
+jest.mock("@/lib/rate-limit/redis", () => ({
+  createRedisClient: () => ({
+    get: async (key: string) => mockRedisRecords.get(key) ?? null,
+    set: async (key: string, value: unknown) => {
+      mockRedisRecords.set(key, value);
+      return "OK";
+    },
+  }),
+}));
+
+jest.mock("@workos-inc/authkit-nextjs", () => ({
+  authkit: (...args: unknown[]) => mockAuthkit(...args),
+}));
+
+const proPlusSubscription = (overrides: Record<string, unknown> = {}) => ({
+  id: "sub_active",
+  status: "active",
+  cancel_at_period_end: true,
+  customer: "cus_active",
+  metadata: { workOSOrganizationId: "org_active" },
+  items: {
+    data: [
+      {
+        price: {
+          id: "price_pro_plus",
+          lookup_key: "pro-plus-monthly-plan",
+          product: "prod_pro_plus",
+        },
+      },
+    ],
+  },
+  ...overrides,
+});
 
 function makeRequest(sessionCookie = "sealed-session") {
   return {
@@ -53,13 +96,157 @@ describe("GET /api/entitlements", () => {
       organizationId: "org_active",
     } as never);
     mockRefresh.mockResolvedValue({
+      authenticated: true,
+      user: { id: "user_123" },
+      organizationId: "org_active",
       sealedSession: "refreshed-session",
       entitlements: ["pro-plan"],
     } as never);
-    mockListOrganizationMemberships.mockResolvedValue({
-      autoPagination: mockAutoPagination,
-    } as never);
+    // Unscoped listings select the session organization; scoped listings
+    // verify one exact membership for billing recovery.
+    mockListOrganizationMemberships.mockImplementation((async (input: {
+      userId: string;
+      organizationId?: string;
+    }) =>
+      input.organizationId
+        ? {
+            data: [
+              {
+                userId: input.userId,
+                organizationId: input.organizationId,
+                status: "active",
+              },
+            ],
+          }
+        : { autoPagination: mockAutoPagination }) as never);
     mockAutoPagination.mockResolvedValue([] as never);
+    mockGetOrganization.mockResolvedValue({
+      stripeCustomerId: "cus_active",
+    } as never);
+    mockStripeSubscriptionsList.mockResolvedValue({
+      has_more: false,
+      data: [proPlusSubscription()],
+    } as never);
+    mockRedisRecords.clear();
+  });
+
+  it("recovers Pro+ from billing for a stale Free token and authorizes APIs with the same tier", async () => {
+    mockRefresh.mockResolvedValueOnce({
+      authenticated: true,
+      user: { id: "user_123" },
+      organizationId: "org_active",
+      sealedSession: "refreshed-session",
+      entitlements: [],
+    } as never);
+
+    const { GET } = await import("../route");
+    const response = await GET(makeRequest());
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      entitlements: [],
+      subscription: "pro-plus",
+    });
+    expect(mockStripeSubscriptionsList).toHaveBeenCalledWith({
+      customer: "cus_active",
+      status: "all",
+      limit: 100,
+    });
+    expect(mockResponseCookieSet).toHaveBeenCalledWith(
+      "wos-session",
+      "refreshed-session",
+      expect.any(Object),
+    );
+
+    // The next API request carries the same still-Free token.
+    mockAuthkit.mockResolvedValueOnce({
+      session: {
+        user: { id: "user_123", emailVerified: true },
+        entitlements: [],
+        organizationId: "org_active",
+      },
+    });
+    const { getUserIDAndPro } = await import("@/lib/auth/get-user-id");
+    await expect(getUserIDAndPro({} as never)).resolves.toMatchObject({
+      userId: "user_123",
+      subscription: "pro-plus",
+      organizationId: "org_active",
+      freeUsageQuotaSubject: undefined,
+    });
+    // Server authorization reused the recovered record instead of Stripe.
+    expect(mockStripeSubscriptionsList).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [
+      "the organization has no linked Stripe customer",
+      () =>
+        mockGetOrganization.mockResolvedValue({
+          stripeCustomerId: null,
+        } as never),
+    ],
+    [
+      "the subscription belongs to another Stripe customer",
+      () =>
+        mockStripeSubscriptionsList.mockResolvedValue({
+          has_more: false,
+          data: [proPlusSubscription({ customer: "cus_other" })],
+        } as never),
+    ],
+    [
+      "the subscription was canceled",
+      () =>
+        mockStripeSubscriptionsList.mockResolvedValue({
+          has_more: false,
+          data: [proPlusSubscription({ status: "canceled" })],
+        } as never),
+    ],
+    [
+      "the user is no longer a member",
+      () =>
+        mockListOrganizationMemberships.mockResolvedValue({
+          data: [],
+        } as never),
+    ],
+    [
+      "Stripe is unavailable",
+      () =>
+        mockStripeSubscriptionsList.mockRejectedValue(
+          new Error("Stripe unavailable") as never,
+        ),
+    ],
+  ])("keeps a Free token free in UI and APIs when %s", async (_, arrange) => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    arrange();
+    mockRefresh.mockResolvedValueOnce({
+      authenticated: true,
+      user: { id: "user_123" },
+      organizationId: "org_active",
+      sealedSession: "refreshed-session",
+      entitlements: [],
+    } as never);
+
+    const { GET } = await import("../route");
+    const response = await GET(makeRequest());
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      entitlements: [],
+      subscription: "free",
+    });
+
+    mockAuthkit.mockResolvedValueOnce({
+      session: {
+        user: { id: "user_123", emailVerified: true },
+        entitlements: [],
+        organizationId: "org_active",
+      },
+    });
+    const { getUserIDAndPro } = await import("@/lib/auth/get-user-id");
+    await expect(getUserIDAndPro({} as never)).resolves.toMatchObject({
+      subscription: "free",
+    });
+    warn.mockRestore();
   });
 
   it("refreshes entitlements for the active organization from the session", async () => {

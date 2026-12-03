@@ -1,0 +1,296 @@
+import type { BillingEntitlementClients } from "@/lib/auth/billing-backed-entitlements";
+import {
+  ENTITLEMENT_API_RECHECK_MS,
+  resolveAuthorizedSubscription,
+  type EntitlementRecoveryStore,
+} from "@/lib/auth/entitlement-recovery";
+
+const ORG = "org_1";
+const CUSTOMER = "cus_1";
+
+function createStore() {
+  const records = new Map<string, { value: unknown; ex: number }>();
+  return {
+    records,
+    get: jest.fn(async (key: string): Promise<unknown> => {
+      return records.get(key)?.value ?? null;
+    }),
+    set: jest.fn(async (key: string, value: unknown, opts: { ex: number }) => {
+      records.set(key, { value, ex: opts.ex });
+      return "OK";
+    }),
+  } satisfies EntitlementRecoveryStore & { records: unknown };
+}
+
+function createClients({
+  status = "active",
+  list,
+}: {
+  status?: string;
+  list?: () => Promise<never>;
+} = {}) {
+  return {
+    workos: {
+      userManagement: {
+        listOrganizationMemberships: jest.fn(
+          async (input: { userId: string; organizationId: string }) => ({
+            data:
+              input.organizationId === ORG
+                ? [{ ...input, status: "active" }]
+                : [],
+          }),
+        ),
+      },
+      organizations: {
+        getOrganization: jest.fn(async () => ({
+          stripeCustomerId: CUSTOMER,
+        })),
+      },
+    },
+    stripe: {
+      subscriptions: {
+        list: jest.fn(
+          list ??
+            (async () => ({
+              has_more: false,
+              data: [
+                {
+                  id: "sub_1",
+                  status,
+                  customer: CUSTOMER,
+                  items: {
+                    data: [{ price: { lookup_key: "pro-plus-monthly-plan" } }],
+                  },
+                },
+              ],
+            })),
+        ),
+      },
+    },
+  } satisfies BillingEntitlementClients;
+}
+
+function setup({
+  clients = createClients(),
+  withStore = true,
+  lookupTimeoutMs = 1_000,
+}: {
+  clients?: ReturnType<typeof createClients>;
+  withStore?: boolean;
+  lookupTimeoutMs?: number;
+} = {}) {
+  let now = 1_000_000;
+  const store = createStore();
+  return {
+    store,
+    clients,
+    advance: (ms: number) => {
+      now += ms;
+    },
+    deps: {
+      store: withStore ? store : null,
+      clients,
+      now: () => now,
+      lookupTimeoutMs,
+    },
+  };
+}
+
+const freeToken = (userId: string, organizationId = ORG) => ({
+  userId,
+  organizationId,
+  tokenSubscription: "free" as const,
+});
+
+describe("resolveAuthorizedSubscription", () => {
+  it("uses a paid token as issued without billing or store access", async () => {
+    const { deps, store, clients } = setup();
+
+    await expect(
+      resolveAuthorizedSubscription(
+        { ...freeToken("user_paid"), tokenSubscription: "pro" },
+        deps,
+      ),
+    ).resolves.toBe("pro");
+    expect(store.get).not.toHaveBeenCalled();
+    expect(clients.stripe.subscriptions.list).not.toHaveBeenCalled();
+  });
+
+  it("keeps an unscoped Free token free without billing or store access", async () => {
+    const { deps, store } = setup();
+
+    await expect(
+      resolveAuthorizedSubscription(
+        { userId: "user_unscoped", tokenSubscription: "free" },
+        deps,
+      ),
+    ).resolves.toBe("free");
+    expect(store.get).not.toHaveBeenCalled();
+  });
+
+  it("recovers Pro+ once and serves later authorization from the shared record", async () => {
+    const { deps, store, clients } = setup();
+
+    await expect(
+      resolveAuthorizedSubscription(
+        {
+          ...freeToken("user_recovered"),
+          maxRecordAgeMs: ENTITLEMENT_API_RECHECK_MS,
+        },
+        deps,
+      ),
+    ).resolves.toBe("pro-plus");
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_recovered"), deps),
+    ).resolves.toBe("pro-plus");
+
+    expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(1);
+    expect([...store.records.values()]).toEqual([
+      {
+        value: expect.objectContaining({
+          tier: "pro-plus",
+          outcome: "verified",
+        }),
+        ex: 600,
+      },
+    ]);
+  });
+
+  it("does not apply one organization's recovered tier to another organization", async () => {
+    const { deps, clients } = setup();
+
+    await resolveAuthorizedSubscription(freeToken("user_two_orgs"), deps);
+    await expect(
+      resolveAuthorizedSubscription(
+        freeToken("user_two_orgs", "org_other"),
+        deps,
+      ),
+    ).resolves.toBe("free");
+    expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks billing for the entitlement API only after the minimum interval", async () => {
+    const { deps, clients, advance } = setup();
+    const apiCheck = {
+      ...freeToken("user_api"),
+      maxRecordAgeMs: ENTITLEMENT_API_RECHECK_MS,
+    };
+
+    await resolveAuthorizedSubscription(apiCheck, deps);
+    advance(ENTITLEMENT_API_RECHECK_MS - 1);
+    await resolveAuthorizedSubscription(apiCheck, deps);
+    expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(1);
+
+    // The subscription ended; the next permitted recheck downgrades.
+    clients.stripe.subscriptions.list.mockResolvedValueOnce({
+      has_more: false,
+      data: [],
+    } as never);
+    advance(1);
+    await expect(resolveAuthorizedSubscription(apiCheck, deps)).resolves.toBe(
+      "free",
+    );
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_api"), deps),
+    ).resolves.toBe("free");
+    expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(2);
+  });
+
+  it("shares one billing lookup across concurrent requests", async () => {
+    const { deps, clients } = setup();
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        resolveAuthorizedSubscription(freeToken("user_concurrent"), deps),
+      ),
+    );
+
+    expect(results).toEqual(Array(5).fill("pro-plus"));
+    expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails closed on a canceled subscription", async () => {
+    const { deps } = setup({ clients: createClients({ status: "canceled" }) });
+
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_canceled"), deps),
+    ).resolves.toBe("free");
+  });
+
+  it("fails closed on a provider failure and waits before looking up again", async () => {
+    const { deps, store, clients } = setup({
+      clients: createClients({
+        list: async () => {
+          throw new Error("Stripe unavailable");
+        },
+      }),
+    });
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_outage"), deps),
+    ).resolves.toBe("free");
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_outage"), deps),
+    ).resolves.toBe("free");
+
+    expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(1);
+    expect([...store.records.values()]).toEqual([
+      {
+        value: expect.objectContaining({
+          tier: "free",
+          outcome: "lookup_failed",
+        }),
+        ex: 60,
+      },
+    ]);
+    warn.mockRestore();
+  });
+
+  it("fails closed when billing does not answer before the deadline", async () => {
+    const { deps } = setup({
+      clients: createClients({ list: () => new Promise<never>(() => {}) }),
+      lookupTimeoutMs: 5,
+    });
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_stalled"), deps),
+    ).resolves.toBe("free");
+    warn.mockRestore();
+  });
+
+  it("does not look up billing without a working shared store", async () => {
+    const missing = setup({ withStore: false });
+    const failing = setup();
+    failing.store.get.mockRejectedValueOnce(new Error("Redis down"));
+
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_no_store"), missing.deps),
+    ).resolves.toBe("free");
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_store_down"), failing.deps),
+    ).resolves.toBe("free");
+
+    expect(missing.clients.stripe.subscriptions.list).not.toHaveBeenCalled();
+    expect(failing.clients.stripe.subscriptions.list).not.toHaveBeenCalled();
+  });
+
+  it("does not trust a malformed shared record", async () => {
+    const { deps, store, clients } = setup();
+    store.get.mockResolvedValueOnce({
+      tier: "enterprise",
+      checkedAt: 1_000_000,
+      outcome: "verified",
+    });
+    clients.stripe.subscriptions.list.mockResolvedValueOnce({
+      has_more: false,
+      data: [],
+    } as never);
+
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_malformed"), deps),
+    ).resolves.toBe("free");
+    expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(1);
+  });
+});

@@ -457,6 +457,130 @@ describe("GlobalStateProvider agent defaults", () => {
     expect(screen.getByTestId("subscription")).toHaveTextContent("free");
   });
 
+  const respondToEntitlements = (body: unknown) => {
+    const calls = { count: 0 };
+    global.fetch = jest.fn((input) => {
+      if (String(input) === "/api/entitlements") {
+        calls.count += 1;
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve(body),
+        });
+      }
+      return Promise.resolve({ ok: false });
+    }) as unknown as typeof fetch;
+    return calls;
+  };
+
+  it("shows the server-recovered Pro+ tier for a stale Free web token without refetching", async () => {
+    const refreshAuth = jest.fn().mockResolvedValue(undefined);
+    mockAuthUser([], { refreshAuth });
+    const entitlementRequests = respondToEntitlements({
+      entitlements: [],
+      subscription: "pro-plus",
+    });
+
+    const { rerender } = render(
+      <GlobalStateProvider>
+        <GlobalStateProbe />
+      </GlobalStateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+      expect(screen.getByTestId("paid-agent-only")).toHaveTextContent("true");
+      expect(screen.getByTestId("chat-mode")).toHaveTextContent("agent");
+    });
+
+    // AuthKit later republishes the same stale Free claims with a new user
+    // object, as it does after any session refresh.
+    mockAuthUser([], { refreshAuth });
+    rerender(
+      <GlobalStateProvider>
+        <GlobalStateProbe />
+      </GlobalStateProvider>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+    expect(entitlementRequests.count).toBe(1);
+    // The refreshed token carried the same claims, so no extra token refresh.
+    expect(refreshAuth).not.toHaveBeenCalled();
+  });
+
+  it("recovers a stale Free Desktop token to the server-resolved Pro+ tier", async () => {
+    window.__TAURI_INTERNALS__ = {};
+    mockAuthUser([], { organizationId: undefined });
+    respondToEntitlements({ entitlements: [], subscription: "pro-plus" });
+
+    render(
+      <GlobalStateProvider>
+        <GlobalStateProbe />
+      </GlobalStateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+      expect(screen.getByTestId("paid-agent-only")).toHaveTextContent("true");
+      expect(screen.getByTestId("free-desktop-agent-only")).toHaveTextContent(
+        "false",
+      );
+    });
+  });
+
+  it("settles a Free web token without an organization without asking the server", async () => {
+    mockAuthUser([], { organizationId: undefined });
+    const entitlementRequests = respondToEntitlements({
+      entitlements: [],
+      subscription: "pro-plus",
+    });
+
+    render(
+      <GlobalStateProvider>
+        <GlobalStateProbe />
+      </GlobalStateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
+        "true",
+      );
+    });
+    expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+    expect(entitlementRequests.count).toBe(0);
+  });
+
+  it("stops rechecking a Free web token after bounded failed attempts", async () => {
+    jest.useFakeTimers();
+    mockAuthUser([]);
+    let entitlementAttempts = 0;
+    global.fetch = jest.fn((input) => {
+      if (String(input) === "/api/entitlements") entitlementAttempts += 1;
+      return Promise.resolve({ ok: false, status: 500 });
+    }) as unknown as typeof fetch;
+
+    render(
+      <GlobalStateProvider>
+        <GlobalStateProbe />
+      </GlobalStateProvider>,
+    );
+
+    // Separate act scopes let each scheduled retry render before the next.
+    for (let elapsed = 0; elapsed < 60_000; elapsed += 5_000) {
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(5_000);
+      });
+    }
+
+    expect(entitlementAttempts).toBe(3);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+    expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
+      "true",
+    );
+  });
+
   it("resolves paid desktop users to Agent-only before token refresh finishes", async () => {
     window.__TAURI_INTERNALS__ = {};
     const refreshAuth = jest.fn(() => new Promise<void>(() => {}));

@@ -1,4 +1,11 @@
-import { describe, it, expect, jest, beforeEach } from "@jest/globals";
+import {
+  describe,
+  it,
+  expect,
+  jest,
+  beforeEach,
+  afterEach,
+} from "@jest/globals";
 
 // Mock s3Utils module
 jest.mock("../s3Utils");
@@ -19,6 +26,12 @@ jest.mock("../lib/utils", () => ({
 const mockCheckFileUploadRateLimit = jest.fn<any>();
 jest.mock("../fileActions", () => ({
   checkFileUploadRateLimit: mockCheckFileUploadRateLimit,
+}));
+
+// The shared billing-entitlement recovery record lives in Upstash Redis.
+const mockRedisGet = jest.fn<(key: string) => Promise<unknown>>();
+jest.mock("@upstash/redis", () => ({
+  Redis: jest.fn(() => ({ get: (key: string) => mockRedisGet(key) })),
 }));
 
 // Mock internal API
@@ -266,6 +279,126 @@ describe("s3Actions", () => {
       expect(mockCtx.runQuery).not.toHaveBeenCalled();
       expect(mockCheckFileUploadRateLimit).not.toHaveBeenCalled();
       expect(mockGenerateS3UploadUrl).not.toHaveBeenCalled();
+    });
+
+    describe("stale Free token with a verified billing recovery", () => {
+      const recordKey = "auth:billing-entitlement:v1:user-a:org-a";
+      const uploadArgs = {
+        fileName: "test.pdf",
+        contentType: "application/pdf",
+        size: 1024,
+      };
+      const createCtx = (claims: Record<string, unknown> = {}): any => ({
+        auth: {
+          getUserIdentity: jest.fn<any>().mockResolvedValue({
+            subject: "user-a",
+            org_id: "org-a",
+            entitlements: [],
+            ...claims,
+          }),
+        },
+        runQuery: jest.fn<any>().mockResolvedValue({
+          usedBytes: 0,
+          maxBytes: 10 * 1024 * 1024 * 1024,
+          availableBytes: 10 * 1024 * 1024 * 1024,
+        }),
+        runMutation: jest.fn<any>().mockResolvedValue("file_123"),
+      });
+      const storeRecord = (record: Record<string, unknown>) =>
+        mockRedisGet.mockImplementation(async (key) =>
+          key === recordKey
+            ? {
+                tier: "pro-plus",
+                checkedAt: Date.now() - 1_000,
+                outcome: "verified",
+                ...record,
+              }
+            : null,
+        );
+
+      beforeEach(async () => {
+        process.env.UPSTASH_REDIS_REST_URL = "https://redis.example";
+        process.env.UPSTASH_REDIS_REST_TOKEN = "synthetic-token";
+        const { generateS3UploadUrl } = await import("../s3Utils");
+        (
+          generateS3UploadUrl as jest.MockedFunction<typeof generateS3UploadUrl>
+        ).mockResolvedValue({
+          uploadUrl: "https://s3.amazonaws.com/test-upload-url",
+          s3Key: "users/user-a/123-uuid-test.pdf",
+          storageLocation: { region: "us-east-1", bucket: "test-bucket" },
+        });
+      });
+
+      afterEach(() => {
+        delete process.env.UPSTASH_REDIS_REST_URL;
+        delete process.env.UPSTASH_REDIS_REST_TOKEN;
+        mockRedisGet.mockReset();
+      });
+
+      it("issues the upload URL at the recovered Pro+ rate limit", async () => {
+        storeRecord({});
+        const { generateS3UploadUrlAction } = await import("../s3Actions");
+        const ctx = createCtx();
+
+        await expect(
+          generateS3UploadUrlAction.handler(ctx, uploadArgs),
+        ).resolves.toMatchObject({ s3Key: "users/user-a/123-uuid-test.pdf" });
+        expect(mockRedisGet).toHaveBeenCalledWith(recordKey);
+        expect(mockCheckFileUploadRateLimit).toHaveBeenCalledWith(
+          "user-a",
+          true,
+          { entitlements: ["pro-plus-plan"] },
+        );
+      });
+
+      it.each([
+        [
+          "a failed billing lookup",
+          () => storeRecord({ outcome: "lookup_failed" }),
+        ],
+        ["a verified Free result", () => storeRecord({ tier: "free" })],
+        ["no record", () => mockRedisGet.mockResolvedValue(null)],
+        [
+          "a Redis read failure",
+          () => mockRedisGet.mockRejectedValue(new Error("Redis down")),
+        ],
+        [
+          "unconfigured Redis",
+          () => {
+            storeRecord({});
+            delete process.env.UPSTASH_REDIS_REST_URL;
+          },
+        ],
+      ])("keeps uploads paid-only after %s", async (_, arrange) => {
+        arrange();
+        const { generateS3UploadUrl } = await import("../s3Utils");
+        const { generateS3UploadUrlAction } = await import("../s3Actions");
+        const ctx = createCtx();
+
+        await expect(
+          generateS3UploadUrlAction.handler(ctx, uploadArgs),
+        ).rejects.toMatchObject({
+          data: expect.objectContaining({ code: "PAID_PLAN_REQUIRED" }),
+        });
+        expect(ctx.runQuery).not.toHaveBeenCalled();
+        expect(mockCheckFileUploadRateLimit).not.toHaveBeenCalled();
+        expect(generateS3UploadUrl).not.toHaveBeenCalled();
+      });
+
+      it("does not apply another organization's record to the signed session", async () => {
+        storeRecord({});
+        const { generateS3UploadUrlAction } = await import("../s3Actions");
+        const ctx = createCtx({ org_id: "org-b" });
+
+        await expect(
+          generateS3UploadUrlAction.handler(ctx, uploadArgs),
+        ).rejects.toMatchObject({
+          data: expect.objectContaining({ code: "PAID_PLAN_REQUIRED" }),
+        });
+        expect(mockRedisGet).toHaveBeenCalledWith(
+          "auth:billing-entitlement:v1:user-a:org-b",
+        );
+      });
     });
 
     it("should reject missing size before generating an upload URL", async () => {

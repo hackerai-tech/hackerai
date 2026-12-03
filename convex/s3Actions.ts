@@ -17,6 +17,7 @@ import {
 import { checkFileUploadRateLimit } from "./fileActions";
 import { validateUploadPolicy } from "../lib/utils/upload-policy";
 import { hasPaidEntitlement } from "../lib/auth/entitlements";
+import { resolveSignedIdentityEntitlements } from "../lib/auth/entitlement-recovery-record";
 
 type StorageUsage = {
   usedBytes: number;
@@ -85,24 +86,6 @@ type ServiceFileUrlInfo = {
 };
 
 const MAX_SERVICE_FILE_URL_BATCH_SIZE = 50;
-
-const getIdentityEntitlements = (identity: unknown) => {
-  if (
-    !identity ||
-    typeof identity !== "object" ||
-    !("entitlements" in identity)
-  ) {
-    return [];
-  }
-
-  const entitlements = identity.entitlements;
-  return Array.isArray(entitlements)
-    ? entitlements.filter(
-        (entitlement: unknown): entitlement is string =>
-          typeof entitlement === "string",
-      )
-    : [];
-};
 
 /**
  * Generate presigned S3 upload URL for authenticated users
@@ -180,7 +163,9 @@ export const generateS3UploadUrlAction = action({
     }
 
     const userId = identity.subject;
-    const entitlements = getIdentityEntitlements(identity);
+    // A stale Free token can be supplemented by the verified billing record
+    // the web app wrote for this signed user and organization.
+    const entitlements = await resolveSignedIdentityEntitlements(identity);
 
     if (!hasPaidEntitlement(entitlements)) {
       throw new ConvexError({

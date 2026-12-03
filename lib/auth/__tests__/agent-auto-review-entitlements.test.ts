@@ -15,6 +15,7 @@ const createClients = ({
   subscriptions?: Array<{
     id?: string;
     status: string;
+    customer?: string;
     items: {
       data: Array<{
         price?: { id?: string; lookup_key?: string | null; product?: string };
@@ -183,6 +184,37 @@ describe("getCurrentAgentEntitlementContext", () => {
           clients,
         ),
       ).resolves.toEqual({ subscription, organizationId: "org_1" });
+    },
+  );
+
+  it.each([
+    [
+      "a membership naming another organization",
+      { memberships: [{ organizationId: "org_2" }] },
+    ],
+    [
+      "a subscription for another customer",
+      {
+        subscriptions: [
+          {
+            status: "active",
+            customer: "cus_other",
+            items: { data: [{ price: { lookup_key: "ultra-monthly-plan" } }] },
+          },
+        ],
+      },
+    ],
+  ])(
+    "does not approve from %s even though the query was scoped",
+    async (_case, overrides) => {
+      const clients = createClients(overrides);
+
+      await expect(
+        resolveCurrentAgentEntitlementContext(
+          { userId: "user_1", organizationId: "org_1" },
+          clients,
+        ),
+      ).resolves.toMatchObject({ subscription: "free" });
     },
   );
 

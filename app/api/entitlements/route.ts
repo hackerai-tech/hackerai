@@ -8,6 +8,10 @@ import {
   parseEntitlements,
   resolveSubscriptionTier,
 } from "@/lib/auth/entitlements";
+import {
+  ENTITLEMENT_API_RECHECK_MS,
+  resolveAuthorizedSubscription,
+} from "@/lib/auth/entitlement-recovery";
 import { workos } from "@/app/api/workos";
 
 export async function GET(req: NextRequest) {
@@ -66,9 +70,19 @@ export async function GET(req: NextRequest) {
     const { sealedSession, entitlements } = refreshResult as any;
 
     const allEntitlements = parseEntitlements(entitlements);
-    const subscription = resolveSubscriptionTier(allEntitlements);
+    const tokenSubscription = resolveSubscriptionTier(allEntitlements);
+    // `entitlements` stays the refreshed token's claims; `subscription` is the
+    // tier server authorization applies, including a billing-backed recovery
+    // of a stale Free token in the refreshed session's organization.
+    const subscription = refreshResult.authenticated
+      ? await resolveAuthorizedSubscription({
+          userId: refreshResult.user.id,
+          organizationId: refreshResult.organizationId,
+          tokenSubscription,
+          maxRecordAgeMs: ENTITLEMENT_API_RECHECK_MS,
+        })
+      : tokenSubscription;
 
-    // Create response with entitlements and normalized subscription tier
     const response = json({
       entitlements: allEntitlements,
       subscription,

@@ -65,10 +65,8 @@ import {
   MAX_GENERATED_FILE_SIZE_BYTES,
   S3_USER_FILES_PREFIX,
 } from "../lib/constants/s3";
-import {
-  hasPaidEntitlement,
-  parseEntitlements,
-} from "../lib/auth/entitlements";
+import { hasPaidEntitlement } from "../lib/auth/entitlements";
+import { resolveSignedIdentityEntitlements } from "../lib/auth/entitlement-recovery-record";
 
 const FILE_UPLOAD_WINDOW = "5 h";
 
@@ -732,7 +730,9 @@ export const saveFile = action({
       }
       assertExpectedUploadScope(user, args.expectedUploadScope);
       actingUserId = user.subject;
-      entitlements = parseEntitlements(user.entitlements);
+      // Same signed-identity resolution as upload URL generation, including
+      // the verified billing record for a stale Free token.
+      entitlements = await resolveSignedIdentityEntitlements(user);
 
       // Security: Only backend (service key) flows can directly set skipTokenValidation
       // Client can use mode="agent" to skip validation
