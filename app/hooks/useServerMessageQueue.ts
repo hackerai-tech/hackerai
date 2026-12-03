@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery } from "convex/react";
+import { useConvexAuth, useMutation, useQuery } from "convex/react";
 import { ConvexError } from "convex/values";
 import { v4 as uuidv4 } from "uuid";
 import { toast } from "sonner";
@@ -69,6 +69,10 @@ const errorMessage = (error: unknown) =>
 const SETTINGS_RETRY_BASE_MS = 1_000;
 const SETTINGS_RETRY_MAX_MS = 30_000;
 
+const isUnauthorized = (error: unknown) =>
+  error instanceof ConvexError &&
+  (error.data as { code?: unknown })?.code === "UNAUTHORIZED";
+
 export function useServerMessageQueue({
   userId,
   chatId,
@@ -96,51 +100,123 @@ export function useServerMessageQueue({
   // Messages already waiting follow a settings change, so a server send never
   // uses a permission mode or sandbox the user has since switched away from.
   // Mounting sends nothing: another device's choice stays until this one
-  // queues, steers or changes a setting. A failed write is retried until it
-  // lands or a newer choice replaces it. A retry never grants full access: a
-  // late one could replace a stricter choice saved on another device since.
-  // It holds unattended sends instead, so queued messages wait for the
-  // browser, which sends them with its current settings.
+  // queues, steers or changes a setting. Writes wait for Convex to confirm the
+  // session. A retry or a full-access write delayed by auth recovery could
+  // replace a stricter choice saved on another device since. It holds sends
+  // instead, so queued messages wait for the browser, which sends them with
+  // its current settings.
+  const convexAuth = useConvexAuth();
+  const authReady =
+    convexAuth.isAuthenticated &&
+    !convexAuth.isLoading &&
+    !convexAuth.isRefreshing;
   const settingsKey = settings ? JSON.stringify(settings) : "";
   const requestedSettingsKey = useRef<string | null>(settingsKey);
   const heldSettingsKey = useRef<string | null>(null);
+  const deferredFullAccessKey = useRef<string | null>(null);
   const settingsRequest = useRef(0);
   const settingsFailures = useRef(0);
+  const settingsRetryTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const [settingsRetry, setSettingsRetry] = useState(0);
+  // Counts the times Convex settled authentication for this account. A write
+  // the server refused as unauthenticated waits for the next one (Convex
+  // re-fetches a rejected token) or a new choice, instead of retrying.
+  const authSettlements = useRef(0);
+  const unauthorizedAt = useRef<{ key: string; settlement: number } | null>(
+    null,
+  );
+  const settingsOwner = useRef(userId);
+  useEffect(() => {
+    if (!userId || userId === settingsOwner.current) return;
+    const previous = settingsOwner.current;
+    settingsOwner.current = userId;
+    if (previous === undefined) return;
+    // Another account: its settings are a mount, and nothing pending for the
+    // previous account is written or retried.
+    requestedSettingsKey.current = settingsKey;
+    heldSettingsKey.current = null;
+    deferredFullAccessKey.current = null;
+    unauthorizedAt.current = null;
+    settingsFailures.current = 0;
+    settingsRequest.current++;
+    clearTimeout(settingsRetryTimer.current);
+    // Only an account change resets; settingsKey is read as of that change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId]);
+  useEffect(() => {
+    if (authReady) authSettlements.current++;
+  }, [authReady]);
+  useEffect(
+    () => () => {
+      settingsRequest.current++;
+      clearTimeout(settingsRetryTimer.current);
+    },
+    [],
+  );
   useEffect(() => {
     if (!enabled || !userId || !settings) return;
-    if (requestedSettingsKey.current === settingsKey) return;
+    if (requestedSettingsKey.current === settingsKey) {
+      deferredFullAccessKey.current = null;
+      return;
+    }
+    if (!authReady) {
+      deferredFullAccessKey.current =
+        settings.agentPermissionMode === "full_access" ? settingsKey : null;
+      return;
+    }
+    const refused = unauthorizedAt.current;
+    if (
+      refused?.key === settingsKey &&
+      refused.settlement === authSettlements.current
+    )
+      return;
+    unauthorizedAt.current = null;
+    clearTimeout(settingsRetryTimer.current);
     requestedSettingsKey.current = settingsKey;
     // A hold covers only retries of the choice that failed; choosing these
     // settings again later is a new choice.
-    const held = heldSettingsKey.current === settingsKey;
+    const held =
+      heldSettingsKey.current === settingsKey ||
+      deferredFullAccessKey.current === settingsKey;
     heldSettingsKey.current = null;
+    deferredFullAccessKey.current = null;
     const sent = held
       ? { ...settings, agentPermissionMode: "ask_approval" as const }
       : settings;
     // Only the latest request's outcome counts: an older one may share these
     // settings yet fail after a newer request for them was sent.
     const request = ++settingsRequest.current;
+    const settlement = authSettlements.current;
     applySettings({ settings: sent }).then(
       () => {
         if (settingsRequest.current === request) settingsFailures.current = 0;
       },
       (error: unknown) => {
-        console.warn("Could not update queued message settings", error);
         if (settingsRequest.current !== request) return;
+        console.warn("Could not update queued message settings", error);
         if (held || sent.agentPermissionMode === "full_access")
           heldSettingsKey.current = settingsKey;
         requestedSettingsKey.current = null;
+        if (isUnauthorized(error)) {
+          unauthorizedAt.current = { key: settingsKey, settlement };
+          // Auth may have settled again while this request was in flight.
+          if (authSettlements.current !== settlement)
+            setSettingsRetry((count) => count + 1);
+          return;
+        }
         const delay = Math.min(
           SETTINGS_RETRY_MAX_MS,
           SETTINGS_RETRY_BASE_MS * 2 ** settingsFailures.current++,
         );
-        setTimeout(() => setSettingsRetry((count) => count + 1), delay);
+        settingsRetryTimer.current = setTimeout(
+          () => setSettingsRetry((count) => count + 1),
+          delay,
+        );
       },
     );
     // settingsKey captures every field of settings.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [applySettings, enabled, settingsKey, settingsRetry, userId]);
+  }, [applySettings, authReady, enabled, settingsKey, settingsRetry, userId]);
 
   // Local state per account and chat, so async work keeps its original key.
   const key = JSON.stringify([userId ?? null, chatId]);

@@ -13,6 +13,12 @@ const mockEnqueue = jest.fn<Promise<null>, [Record<string, unknown>]>();
 const mockUpdate = jest.fn<Promise<null>, [Record<string, unknown>]>();
 const mockRemove = jest.fn<Promise<null>, [Record<string, unknown>]>();
 const mockApplySettings = jest.fn<Promise<null>, [Record<string, unknown>]>();
+const settledAuth = {
+  isLoading: false,
+  isAuthenticated: true,
+  isRefreshing: false,
+};
+let mockAuth = settledAuth;
 
 jest.mock("@/convex/_generated/api", () => ({
   api: {
@@ -26,6 +32,7 @@ jest.mock("@/convex/_generated/api", () => ({
   },
 }));
 jest.mock("convex/react", () => ({
+  useConvexAuth: () => mockAuth,
   useQuery: (_query: string, args: unknown) =>
     args === "skip" ? undefined : mockRows,
   useMutation: (name: string) =>
@@ -63,6 +70,7 @@ const render = () =>
 describe("useServerMessageQueue", () => {
   beforeEach(() => {
     mockRows = [];
+    mockAuth = settledAuth;
     mockEnqueue.mockReset().mockResolvedValue(null);
     mockUpdate.mockReset().mockResolvedValue(null);
     mockRemove.mockReset().mockResolvedValue(null);
@@ -532,5 +540,213 @@ describe("useServerMessageQueue", () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+  describe("settings writes and Convex auth", () => {
+    type Mode = "ask_approval" | "full_access";
+    type Props = {
+      userId: string;
+      settings: { agentPermissionMode: Mode; sandboxPreference?: string };
+    };
+    const ask = { agentPermissionMode: "ask_approval" as Mode };
+    const full = { agentPermissionMode: "full_access" as Mode };
+    const unauthorized = () =>
+      new ConvexError({
+        code: "UNAUTHORIZED",
+        message: "Unauthorized: User not authenticated",
+      });
+    const renderSettings = (initialProps: Props) =>
+      renderHook(
+        ({ userId, settings }: Props) =>
+          useServerMessageQueue({
+            userId,
+            chatId: "chat-1",
+            enabled: true,
+            settings,
+          }),
+        { initialProps },
+      );
+    const sentSettings = () =>
+      mockApplySettings.mock.calls.map(([args]) => args.settings);
+    const advance = (ms: number) =>
+      act(async () => {
+        await jest.advanceTimersByTimeAsync(ms);
+      });
+
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it("stops retrying a write the server rejects as unauthenticated", async () => {
+      // The client still reports a settled session; only the server lacks
+      // an identity, so retrying cannot succeed and only adds failed writes.
+      mockApplySettings.mockRejectedValue(unauthorized());
+      const { rerender } = renderSettings({ userId: "user-1", settings: full });
+      rerender({ userId: "user-1", settings: ask });
+      await advance(10 * 60_000);
+      expect(sentSettings()).toEqual([ask]);
+      expect(jest.getTimerCount()).toBe(0);
+      // A new choice is still sent once.
+      const desktop = { ...ask, sandboxPreference: "desktop" };
+      rerender({ userId: "user-1", settings: desktop });
+      await advance(10 * 60_000);
+      expect(sentSettings()).toEqual([ask, desktop]);
+    });
+
+    it.each([
+      ["a plain error", () => new Error("Unauthorized")],
+      [
+        "another Convex code",
+        () => new ConvexError({ code: "CHAT_UNAUTHORIZED", message: "No" }),
+      ],
+    ])("keeps backing off after %s", async (_label, makeError) => {
+      mockApplySettings
+        .mockRejectedValueOnce(makeError())
+        .mockRejectedValueOnce(makeError())
+        .mockResolvedValue(null);
+      const { rerender } = renderSettings({ userId: "user-1", settings: full });
+      rerender({ userId: "user-1", settings: ask });
+      await advance(999);
+      expect(sentSettings()).toEqual([ask]);
+      await advance(1);
+      expect(sentSettings()).toEqual([ask, ask]);
+      await advance(1_999);
+      expect(sentSettings()).toEqual([ask, ask]);
+      await advance(1);
+      expect(sentSettings()).toEqual([ask, ask, ask]);
+    });
+
+    it("retries after the same account's auth settles again, without granting full access", async () => {
+      mockApplySettings.mockRejectedValueOnce(unauthorized());
+      const desktop = { ...full, sandboxPreference: "desktop" };
+      const { rerender } = renderSettings({
+        userId: "user-1",
+        settings: { ...full, sandboxPreference: "e2b" },
+      });
+      rerender({ userId: "user-1", settings: desktop });
+      await advance(60_000);
+      expect(sentSettings()).toEqual([desktop]);
+      // Convex re-fetches a rejected token; nothing is written meanwhile.
+      mockAuth = { ...settledAuth, isRefreshing: true };
+      rerender({ userId: "user-1", settings: desktop });
+      await advance(60_000);
+      expect(sentSettings()).toEqual([desktop]);
+      mockAuth = settledAuth;
+      rerender({ userId: "user-1", settings: desktop });
+      await advance(60_000);
+      // A late full-access write could undo a stricter choice made elsewhere.
+      expect(sentSettings()).toEqual([
+        desktop,
+        { ...desktop, agentPermissionMode: "ask_approval" },
+      ]);
+    });
+
+    it("retries when auth settled again while the rejected write was in flight", async () => {
+      let reject!: (error: Error) => void;
+      mockApplySettings.mockImplementationOnce(
+        () => new Promise((_, fail) => (reject = fail)),
+      );
+      const { rerender } = renderSettings({ userId: "user-1", settings: full });
+      rerender({ userId: "user-1", settings: ask });
+      mockAuth = { ...settledAuth, isLoading: true };
+      rerender({ userId: "user-1", settings: ask });
+      mockAuth = settledAuth;
+      rerender({ userId: "user-1", settings: ask });
+      await act(async () => reject(unauthorized()));
+      await advance(60_000);
+      expect(sentSettings()).toEqual([ask, ask]);
+    });
+
+    it("waits for settled auth, then sends only the latest choice", async () => {
+      mockAuth = {
+        isLoading: true,
+        isAuthenticated: false,
+        isRefreshing: false,
+      };
+      const { rerender } = renderSettings({ userId: "user-1", settings: full });
+      const desktop = { ...ask, sandboxPreference: "desktop" };
+      rerender({ userId: "user-1", settings: ask });
+      rerender({ userId: "user-1", settings: desktop });
+      await advance(60_000);
+      expect(mockApplySettings).not.toHaveBeenCalled();
+      mockAuth = settledAuth;
+      rerender({ userId: "user-1", settings: desktop });
+      await advance(60_000);
+      expect(sentSettings()).toEqual([desktop]);
+    });
+
+    it("holds a full-access choice deferred by auth recovery even if an older write fails", async () => {
+      let reject!: (error: Error) => void;
+      mockApplySettings.mockImplementationOnce(
+        () => new Promise((_, fail) => (reject = fail)),
+      );
+      const { rerender } = renderSettings({ userId: "user-1", settings: ask });
+      const e2b = { ...full, sandboxPreference: "e2b" };
+      rerender({ userId: "user-1", settings: e2b });
+      mockAuth = { ...settledAuth, isLoading: true };
+      const desktop = { ...full, sandboxPreference: "desktop" };
+      rerender({ userId: "user-1", settings: desktop });
+      await act(async () => reject(unauthorized()));
+      expect(sentSettings()).toEqual([e2b]);
+
+      mockAuth = settledAuth;
+      rerender({ userId: "user-1", settings: desktop });
+      expect(sentSettings()).toEqual([
+        e2b,
+        { ...desktop, agentPermissionMode: "ask_approval" },
+      ]);
+    });
+
+    it("lets a fresh choice grant full access after abandoning a deferred choice", async () => {
+      const { rerender } = renderSettings({ userId: "user-1", settings: ask });
+      mockAuth = { ...settledAuth, isLoading: true };
+      rerender({ userId: "user-1", settings: full });
+      rerender({ userId: "user-1", settings: ask });
+      mockAuth = settledAuth;
+      rerender({ userId: "user-1", settings: ask });
+      rerender({ userId: "user-1", settings: full });
+      expect(sentSettings()).toEqual([full]);
+    });
+
+    it("does not schedule settings retries after unmount", async () => {
+      let reject!: (error: Error) => void;
+      mockApplySettings.mockImplementationOnce(
+        () => new Promise((_, fail) => (reject = fail)),
+      );
+      const { rerender, unmount } = renderSettings({
+        userId: "user-1",
+        settings: full,
+      });
+      rerender({ userId: "user-1", settings: ask });
+      unmount();
+
+      await act(async () => reject(new Error("offline")));
+      await advance(0);
+      expect(jest.getTimerCount()).toBe(0);
+      expect(sentSettings()).toEqual([ask]);
+    });
+
+    it("drops a previous account's pending write and its retry on account change", async () => {
+      mockApplySettings.mockRejectedValueOnce(new Error("offline"));
+      const { rerender } = renderSettings({ userId: "user-1", settings: full });
+      rerender({ userId: "user-1", settings: ask });
+      expect(sentSettings()).toEqual([ask]);
+      // Another account's settings arrive with it: a mount, not a choice.
+      rerender({ userId: "user-2", settings: full });
+      await advance(10 * 60_000);
+      expect(sentSettings()).toEqual([ask]);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("ignores a previous account's rejection that arrives after the switch", async () => {
+      let reject!: (error: Error) => void;
+      mockApplySettings.mockImplementationOnce(
+        () => new Promise((_, fail) => (reject = fail)),
+      );
+      const { rerender } = renderSettings({ userId: "user-1", settings: full });
+      rerender({ userId: "user-1", settings: ask });
+      rerender({ userId: "user-2", settings: ask });
+      await act(async () => reject(new Error("offline")));
+      await advance(10 * 60_000);
+      expect(sentSettings()).toEqual([ask]);
+    });
   });
 });
