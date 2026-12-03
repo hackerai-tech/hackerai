@@ -520,6 +520,25 @@ const jwtPattern = /\beyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b/g;
 const privateKeyBlockPattern =
   /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----[\s\S]*?-----END(?: [A-Z0-9]+)* PRIVATE KEY-----/gi;
 const privateKeyMarkerPattern = /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----/i;
+const unterminatedPrivateKeyPattern =
+  /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----[\s\S]*/gi;
+/**
+ * `secretAssignmentPattern` for redaction: the value is the whole shell
+ * argument, any run of quoted parts, escaped characters and other non-space
+ * characters, so nothing the shell would pass as part of it is left behind.
+ * Inside single quotes, `\'` is literal in a shell but an escaped quote in
+ * most other languages; it is read as an escape only when another quote
+ * follows, so neither reading leaves part of the value behind.
+ */
+const secretAssignmentRedactionPattern =
+  /\b((?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|secret|password|authorization|private[_-]?key))\b\s*[:=]\s*(?:"(?:\\[\s\S]|[^"\\])*"?|'(?:\\'(?=[^']*')|[^'])*'?|\\[\s\S]|[^\s"'\\])+/gi;
+/**
+ * An Authorization header's optional scheme and its credential. A
+ * credential has no spaces or quotes, so a header inside a quoted argument
+ * stops at its closing quote.
+ */
+const authorizationHeaderRedactionPattern =
+  /\b(?:proxy-)?authorization\s*[:=]\s*(?:[a-z][a-z0-9_-]*\s+)?[^\s'"]+/gi;
 const standaloneSecretPatterns = [
   /\bsk-(?:proj-|svcacct-)?[a-zA-Z0-9_-]{20,}\b/gi,
   /\b(?:gh[pousr]_[a-zA-Z0-9]{20,255}|github_pat_[a-zA-Z0-9_]{20,255})\b/gi,
@@ -527,6 +546,9 @@ const standaloneSecretPatterns = [
 ] as const;
 const emailPattern = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
 const urlPattern = /\b(?:https?|ftp):\/\/[^\s<>{}\[\]"']+/gi;
+const urlUserInfoPattern = /^((?:https?|ftp):\/\/)[^/?#@]+@/i;
+const urlCredentialParamPattern =
+  /([?&#])(?:access[_-]?token|refresh[_-]?token|api[_-]?key|token|password|sig|x-amz-(?:signature|security-token)|x-goog-signature)=[^?&#]+/gi;
 const ipv4Pattern =
   /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g;
 const uuidPattern =
@@ -601,6 +623,28 @@ export const assertResearchPromptIsSafe = (
   }
   throw new Error("Research prompt contains unredacted secret material");
 };
+
+/**
+ * Replace recognized credentials while keeping context such as command flags
+ * and targets, including URLs after removing their authentication material.
+ */
+export const redactResearchSecrets = (value: string): string =>
+  redactStandaloneSecrets(
+    value
+      .replace(privateKeyBlockPattern, "[secret omitted]")
+      // A key without its END marker: everything after BEGIN is key material.
+      .replace(unterminatedPrivateKeyPattern, "[secret omitted]")
+      .replace(urlPattern, (url) =>
+        url
+          .replace(urlUserInfoPattern, "$1[secret omitted]@")
+          .replace(urlCredentialParamPattern, "$1[secret omitted]"),
+      )
+      // An Authorization value is a scheme and its credentials.
+      .replace(authorizationHeaderRedactionPattern, "[secret omitted]")
+      .replace(bearerPattern, "Bearer [secret omitted]")
+      .replace(secretAssignmentRedactionPattern, "[secret omitted]")
+      .replace(jwtPattern, "[token omitted]"),
+  );
 
 /**
  * Remove direct identifiers, secrets, targets, and bulky payloads while
