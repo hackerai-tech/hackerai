@@ -41,6 +41,7 @@ const workosSdk = jest.requireActual(
 type RefreshClient = {
   userManagement: {
     authenticateWithRefreshToken: (args: unknown) => Promise<unknown>;
+    authenticateWithCode: (args: unknown) => Promise<unknown>;
   };
 };
 
@@ -503,6 +504,140 @@ describe.each(["src/session.ts", "dist/esm/session.js"])(
           ]);
         },
       );
+
+      /** WorkOS rate-limit responses; `retryAfter` is computed at request time. */
+      const rateLimited = (retryAfter: () => string | null) => async () =>
+        new Response(JSON.stringify({ message: "Rate limit exceeded" }), {
+          status: 429,
+          headers: {
+            "X-Request-ID": "req_rate_limited",
+            ...(retryAfter() === null ? {} : { "Retry-After": retryAfter()! }),
+          },
+        });
+
+      /** Fake fetch that records each request's offset from the start in fake time. */
+      function recordFetches(
+        ...responses: ((
+          url: unknown,
+          init?: RequestInit,
+        ) => Promise<Response>)[]
+      ) {
+        const start = Date.now();
+        const offsets: number[] = [];
+        jest.spyOn(globalThis, "fetch").mockImplementation((url, init) => {
+          offsets.push(Date.now() - start);
+          return responses[Math.min(offsets.length, responses.length) - 1](
+            url,
+            init,
+          );
+        });
+        return offsets;
+      }
+
+      // Math.random() = 0.5 makes the SDK's retry backoff its midpoint, 1125ms.
+      it.each([
+        ["Retry-After: 0", () => "0", 1125, 0],
+        [
+          "an elapsed Retry-After date",
+          () => new Date(Date.now() - 60_000).toUTCString(),
+          1125,
+          // The SDK reports a date header as NaN; its value is not changed here.
+          NaN,
+        ],
+        ["no Retry-After", () => null, 1125, null],
+        ["Retry-After: 1", () => "1", 1000, 1],
+      ])(
+        "spaces the one refresh retry after a 429 with %s",
+        async (_case, retryAfter, retryDelayMs, reportedRetryAfter) => {
+          jest.spyOn(Math, "random").mockReturnValue(0.5);
+          const offsets = recordFetches(rateLimited(retryAfter));
+          const outcome = refreshThroughClient();
+
+          await jest.advanceTimersByTimeAsync(10_000);
+
+          // Previously Retry-After: 0 (or a past date) retried within the same tick.
+          expect(offsets).toEqual([0, retryDelayMs]);
+          const [args] = outcome()!.onSessionRefreshError.mock.calls[0];
+          expect(args.error).toMatchObject({
+            name: "RateLimitExceededException",
+            status: 429,
+            requestID: "req_rate_limited",
+            retryAfter: reportedRetryAfter,
+          });
+          expect(args).toMatchObject({
+            isTransient: true,
+            refreshStage: "refresh_request",
+          });
+          expect(outcome()!.result.headers.getSetCookie()).toEqual([
+            pkceCookie,
+          ]);
+        },
+      );
+
+      it("still times out a stalled retry after a backed-off Retry-After: 0", async () => {
+        jest.spyOn(Math, "random").mockReturnValue(0.5);
+        const offsets = recordFetches(
+          rateLimited(() => "0"),
+          hangUntilAborted,
+        );
+        const outcome = refreshThroughClient();
+
+        await jest.advanceTimersByTimeAsync(1125 + 3999);
+        expect(outcome()).toBeUndefined();
+        await jest.advanceTimersByTimeAsync(1);
+
+        expect(offsets).toEqual([0, 1125]);
+        const [args] = outcome()!.onSessionRefreshError.mock.calls[0];
+        expect(args.error).toMatchObject({ status: 408 });
+        expect(args).toMatchObject({ isTransient: true });
+        expect(outcome()!.result.headers.getSetCookie()).toEqual([pkceCookie]);
+      });
+
+      it("does not retry a terminal refresh rejection", async () => {
+        const offsets = recordFetches(
+          async () =>
+            new Response(
+              JSON.stringify({
+                error: "invalid_grant",
+                error_description: "Session has already ended.",
+              }),
+              { status: 400, headers: { "Retry-After": "0" } },
+            ),
+        );
+        const outcome = refreshThroughClient();
+
+        await jest.advanceTimersByTimeAsync(10_000);
+
+        expect(offsets).toEqual([0]);
+        const [args] = outcome()!.onSessionRefreshError.mock.calls[0];
+        expect(args.error).toMatchObject({
+          status: 400,
+          error: "invalid_grant",
+        });
+        expect(args.isTransient).toBe(false);
+        expect(outcome()!.result.headers.getSetCookie()).toEqual([
+          sessionClear,
+          jwtClear,
+          pkceCookie,
+        ]);
+      });
+
+      it("leaves other WorkOS grants on the SDK's Retry-After handling", async () => {
+        jest.spyOn(Math, "random").mockReturnValue(0.5);
+        const offsets = recordFetches(rateLimited(() => "0"));
+        const client = loadAuthKitWorkOS(file);
+
+        const settled = client.userManagement
+          .authenticateWithCode({ clientId: "client_test", code: "code_1" })
+          .catch((error: unknown) => error);
+        await jest.advanceTimersByTimeAsync(10_000);
+
+        expect(offsets).toEqual([0, 0]);
+        expect(await settled).toMatchObject({
+          name: "RateLimitExceededException",
+          retryAfter: 0,
+        });
+      });
 
       it("still completes a fast refresh with a single request", async () => {
         const fetchMock = jest.spyOn(globalThis, "fetch").mockImplementation(
