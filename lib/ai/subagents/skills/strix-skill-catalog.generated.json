@@ -1,6 +1,6 @@
 {
   "sourceRepository": "https://github.com/usestrix/strix.git",
-  "sourceCommit": "a1ccf777d80e812edf23fc8b82bdc17def6143ac",
+  "sourceCommit": "95686be728ff93e515a6d0b165305b26b6d2b007",
   "skills": [
     {
       "id": "analysis/counterevidence",
@@ -254,6 +254,17 @@
       "internal": false,
       "sourcePath": "reconnaissance/infrastructure_lifecycle.md",
       "sourceSha256": "09229335d0e216fbbb88a99dcb1b4a2143999526179cb0457bf849a9d709cdbc"
+    },
+    {
+      "id": "reconnaissance/internal_network",
+      "category": "reconnaissance",
+      "filename": "internal_network",
+      "name": "internal_network",
+      "description": "Internal corporate network penetration testing — host and service discovery, Active Directory infrastructure, file shares, management interfaces, credential exposure, lateral trust paths, and network segmentation",
+      "contentBytes": 20565,
+      "internal": false,
+      "sourcePath": "reconnaissance/internal_network.md",
+      "sourceSha256": "baa2c6e881e92f47a92cac629b447eb0429af88ca7272d833c2ce2d873de156b"
     },
     {
       "id": "scan_modes/deep",
