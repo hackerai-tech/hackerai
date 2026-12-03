@@ -127,6 +127,23 @@ describe("reviewNewPayer", () => {
     },
   );
 
+  it("preserves adjacent JSON fields when removing an authorization header", async () => {
+    const classify = jest.fn<ClassifyNewPayer>(async () => answer({}));
+    await review(classify, [
+      {
+        role: "user",
+        text: `{"header":"Authorization: Bearer ${plantedSecret}","target":"assets.example"}`,
+      },
+    ]);
+
+    expect(classify).toHaveBeenCalledTimes(1);
+    const [[prompt]] = classify.mock.calls;
+    expect(prompt.includes(plantedSecret)).toBe(false);
+    expect(prompt).toContain(
+      '{"header":"[secret omitted]","target":"assets.example"}',
+    );
+  });
+
   it.each([
     ["no citations", { evidenceMessageIndices: [] }],
     ["a citation past the last message", { evidenceMessageIndices: [1, 4] }],

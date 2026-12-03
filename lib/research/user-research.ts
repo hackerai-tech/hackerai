@@ -545,9 +545,18 @@ const secretAssignmentRedactionPattern = new RegExp(
   String.raw`\b${credentialName}\b\s*[:=]\s*(?:"(?:\\[\s\S]|[^"\\])*"?|'(?:\\'(?=[^']*')|[^'])*'?|\\[\s\S]|[^\s"'\\])+`,
   "gi",
 );
-// Adjacent quoted and unquoted segments belong to the same shell argument.
-const quotedAuthorizationArgumentPattern =
-  /(?:'(?:proxy-)?authorization\s*[:=][^'\r\n]*'|"(?:proxy-)?authorization\s*[:=](?:\\[^\r\n]|[^"\\\r\n])*")(?:'[^'\r\n]*'|"(?:\\[^\r\n]|[^"\\\r\n])*"|\\[^\r\n]|[^\s'"\\;&|<>])*/gi;
+const doubleQuotedAuthorization =
+  /"(?:proxy-)?authorization\s*[:=](?:\\[^\r\n]|[^"\\\r\n])*"/.source;
+// A JSON value ends at its closing quote. Only shell arguments continue
+// through adjacent quoted or unquoted segments.
+const quotedAuthorizationArgumentPattern = new RegExp(
+  String.raw`((?:\{|,|\[)\s*(?:"(?:\\[^\r\n]|[^"\\\r\n])*"\s*:\s*)?)${doubleQuotedAuthorization}(?=\s*[,}\]])|(?:'(?:proxy-)?authorization\s*[:=][^'\r\n]*'|${doubleQuotedAuthorization})(?:'[^'\r\n]*'|"(?:\\[^\r\n]|[^"\\\r\n])*"|\\[^\r\n]|[^\s'"\\;&|<>])*`,
+  "gi",
+);
+const omittedAuthorization = (_match: string, jsonPrefix?: string) =>
+  jsonPrefix === undefined
+    ? "'[secret omitted]'"
+    : `${jsonPrefix}"[secret omitted]"`;
 /**
  * An Authorization header's optional scheme and its credential. A
  * credential has no spaces or quotes, so a header inside a quoted argument
@@ -660,7 +669,7 @@ export const redactResearchSecrets = (value: string): string =>
           .replace(urlCredentialParamPattern, "$1[secret omitted]"),
       )
       // An Authorization value is a scheme and its credentials.
-      .replace(quotedAuthorizationArgumentPattern, "'[secret omitted]'")
+      .replace(quotedAuthorizationArgumentPattern, omittedAuthorization)
       .replace(quotedSecretPropertyPattern, omittedSecretProperty)
       .replace(authorizationHeaderRedactionPattern, "[secret omitted]")
       .replace(bearerPattern, "Bearer [secret omitted]")
@@ -677,7 +686,7 @@ export const sanitizeResearchText = (value: string): string =>
     value
       .replace(fencedCodePattern, "[code omitted]")
       .replace(privateKeyBlockPattern, "[secret omitted]")
-      .replace(quotedAuthorizationArgumentPattern, "'[secret omitted]'")
+      .replace(quotedAuthorizationArgumentPattern, omittedAuthorization)
       .replace(quotedSecretPropertyPattern, omittedSecretProperty)
       .replace(bearerPattern, "Bearer [secret omitted]")
       .replace(secretAssignmentPattern, "[secret omitted]")
