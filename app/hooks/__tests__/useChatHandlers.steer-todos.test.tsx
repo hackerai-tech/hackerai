@@ -1192,6 +1192,12 @@ describe("useChatHandlers steer todo handoff", () => {
           selectedModel: "hackerai-standard",
         },
       });
+      // The submission carries the steer's ID so its read can be joined.
+      const [{ id: steerId }] = mockCreateAgentSteer.mock.calls[0];
+      expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+        "chat_user_submission",
+        expect.objectContaining({ steered: true, follow_up_id: steerId }),
+      );
       expect(mockQueueMessage).not.toHaveBeenCalled();
       expect(mockStop).not.toHaveBeenCalled();
       expect(fetch).not.toHaveBeenCalled();
@@ -1226,6 +1232,14 @@ describe("useChatHandlers steer todo handoff", () => {
       const { result } = renderSummarySteer(false);
       expect(await submit(result)).toBe(true);
       expect(mockQueueMessage).toHaveBeenCalledWith("Use the staging host", []);
+      expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+        "chat_user_submission",
+        expect.objectContaining({
+          queued: true,
+          follow_up_id: "queued-1",
+          steer_fell_back: true,
+        }),
+      );
       expect(mockStop).not.toHaveBeenCalled();
     });
 
@@ -1238,6 +1252,16 @@ describe("useChatHandlers steer todo handoff", () => {
       // A steer that is never read returns to its original queue position.
       expect(mockCreateAgentSteer).toHaveBeenCalledWith(
         expect.objectContaining({ text: "Change direction", sentAt: 1 }),
+      );
+      // The steer gets its own ID; the event links it to the queued row.
+      const [{ id: steerId }] = mockCreateAgentSteer.mock.calls[0];
+      expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+        "agent_follow_up",
+        expect.objectContaining({
+          action: "queued_row_steered",
+          follow_up_id: steerId,
+          queued_follow_up_id: "queued-1",
+        }),
       );
       expect(mockRemoveQueuedMessage).toHaveBeenCalledWith("queued-1");
       expect(mockStop).not.toHaveBeenCalled();
@@ -2585,6 +2609,7 @@ describe("useChatHandlers steer todo handoff", () => {
         mode: "agent",
         subscription_tier: "pro",
         queued: true,
+        follow_up_id: "queued-1",
       },
     );
     expect(globalThis.fetch).not.toHaveBeenCalled();
