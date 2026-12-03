@@ -743,7 +743,7 @@ describe("POST /api/fraud/webhook", () => {
     );
   });
 
-  it("keeps a failed fraud report retryable before detaching cards", async () => {
+  it("stops before detaching cards when the fraud report fails", async () => {
     mockUpdateCharge.mockRejectedValue(transientStripeError as never);
     mockListPaymentMethods.mockResolvedValue({
       data: [{ id: "pm_other_card" }],

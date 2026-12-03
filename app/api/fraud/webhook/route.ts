@@ -229,7 +229,8 @@ async function markCustomerBlocked(
  * Report a charge as fraudulent. Stripe adds the charge's card, the customer's
  * other attached cards and its email to Radar's default block lists, which
  * stops the same card from paying again on another account. Report before
- * detaching cards, and keep transient failures retryable.
+ * detaching cards. A failure stops cleanup with the cards still attached, and
+ * the claim ledger sends the event to manual review like other cleanup steps.
  */
 async function reportChargeFraudulent(chargeId: string): Promise<void> {
   try {

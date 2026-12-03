@@ -166,11 +166,22 @@ describe("support fraud internal action", () => {
       stripeCustomerId: "cus_123",
       stripeChargeId: "ch_123",
       workosOrganizationId: "org_123",
+      preserveResolved: true,
     });
     // The report is what adds the card to Radar's block lists.
     expect(updateCharge).toHaveBeenCalledWith("ch_123", {
       fraud_details: { user_report: "fraudulent" },
     });
+  });
+
+  it("keeps a support resolution when the same case is rerun", async () => {
+    const ctx = makeCtx();
+    ctx.runMutation.mockResolvedValueOnce(null);
+
+    await expect(callAction(ctx, true)).rejects.toThrow(
+      "Support case intercom_456 was already resolved",
+    );
+    expect(updateCharge).not.toHaveBeenCalled();
   });
 
   it("refuses a mismatched Stripe customer before writing", async () => {
