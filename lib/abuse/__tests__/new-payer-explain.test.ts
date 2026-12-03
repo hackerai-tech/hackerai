@@ -278,6 +278,29 @@ describe("explainNewPayer", () => {
       "unavailable",
     );
   });
+
+  it.each([
+    ["output_limit", "unavailable"],
+    ["content_filter", "content_filter"],
+  ] as const)(
+    "keeps the model charge on a %s completion",
+    async (failure, status) => {
+      const output = await explainNewPayer({
+        messages: conversation,
+        readLimitReached: false,
+        publicKey,
+        classify: async () => ({ failure, providerReportedUsd: 0.03 }),
+        isContentFilterRefusal: isRefusal,
+      });
+      expect(output).toEqual({
+        version: "new-payer-review-explain-v1",
+        status,
+        coverage: "complete",
+        providerReportedUsd: 0.03,
+        failure,
+      });
+    },
+  );
 });
 
 describe("newPayerReviewExplainPayloadSchema", () => {
