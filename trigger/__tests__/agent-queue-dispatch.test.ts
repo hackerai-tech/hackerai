@@ -158,7 +158,11 @@ describe("server dispatch of queued follow-ups", () => {
     );
     expect(mockCapture).toHaveBeenCalledWith(
       "queue_dispatch_started",
-      expect.objectContaining({ runId: "run-next", chatId: "chat" }),
+      expect.objectContaining({
+        runId: "run-next",
+        chatId: "chat",
+        followUpId: "queued-1",
+      }),
     );
   });
 

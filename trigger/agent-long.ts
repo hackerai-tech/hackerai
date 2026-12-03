@@ -4383,6 +4383,7 @@ export const agentLongTask = task({
                   subscription,
                   steerCount: steers.length,
                   dedupeKey: steers.map((steer) => steer.id).join(","),
+                  followUpIds: steers.map((steer) => steer.id),
                 }),
             });
             // Shared runner context — immutable deps + platform hook.

@@ -3,8 +3,9 @@ import PostHogClient from "@/app/posthog";
 
 /**
  * Server-side follow-up milestones for mid-run steering and the server queue
- * (HAC-270). The browser sends `queued_row_steered` and `queued_sent_now`
- * under the same event name.
+ * (HAC-270). The browser sends `queued_row_steered`, `queued_sent_now` and
+ * `steer_requeued` under the same event name. Each carries the follow-up's
+ * random ID, as does the browser's `chat_user_submission` (HAC-282).
  */
 export type AgentFollowUpAction =
   /** A running Agent read steers before a model step. */
@@ -38,6 +39,13 @@ type FollowUpContext = {
   failurePhase?: "start" | "attach";
   /** Distinguishes events that share a run, such as several steer reads. */
   dedupeKey?: string;
+  /**
+   * The follow-up's random ID: the steer or queued row ID, which the browser
+   * also reports on submission. Joins a submission to its read or dispatch.
+   */
+  followUpId?: string;
+  /** For steer_read: each steer the run read in this batch. */
+  followUpIds?: string[];
 };
 
 /** Counts, enums and IDs only; never message text. Never throws. */
@@ -75,6 +83,8 @@ export async function captureAgentFollowUp(
             : undefined,
         from_steer: context.fromSteer,
         failure_phase: context.failurePhase,
+        follow_up_id: context.followUpId,
+        follow_up_ids: context.followUpIds,
         $geoip_disable: true,
         $process_person_profile: false,
       },

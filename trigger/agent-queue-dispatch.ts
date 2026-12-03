@@ -96,6 +96,7 @@ export const agentQueueDispatch = task({
       subscription: run.subscription,
       fromSteer,
       dedupeKey: queuedId,
+      followUpId: queuedId,
     };
     const skip = async (skipReason: QueueDispatchSkipReason) => {
       await captureAgentFollowUp("queue_dispatch_skipped", {
@@ -338,6 +339,7 @@ export async function scheduleQueuedMessageDispatch(
       subscription: payload.subscription,
       fromSteer: claimed.fromSteer,
       dedupeKey: claimed.id,
+      followUpId: claimed.id,
     });
     await tasks.trigger<typeof agentQueueDispatch>(
       QUEUE_DISPATCH_TASK_ID,

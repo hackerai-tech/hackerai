@@ -20,6 +20,11 @@ jest.mock("convex/react", () => ({
     args === "skip" ? undefined : mockPending,
   useMutation: () => mockWithdraw,
 }));
+const mockCaptureQueued = jest.fn();
+jest.mock("@/lib/analytics/client", () => ({
+  captureQueuedAuthenticatedEvent: (...args: unknown[]) =>
+    mockCaptureQueued(...args),
+}));
 // The server queue hook is only a module-level flag store here.
 jest.mock("convex/values", () => ({ ConvexError: class extends Error {} }));
 
@@ -62,7 +67,11 @@ const render = (options: { runActive?: boolean; chatId?: string } = {}) =>
 describe("useUnreadSteerRequeue", () => {
   beforeEach(() => {
     mockWithdraw.mockReset();
+    mockCaptureQueued.mockReset();
   });
+
+  const requeuedEvents = () =>
+    mockCaptureQueued.mock.calls.map(([{ properties }]) => properties);
 
   it("returns only unread steers, once, and only after the run ends", async () => {
     const read = steer("Already read");
@@ -84,6 +93,14 @@ describe("useUnreadSteerRequeue", () => {
     // This tab sent it during this visit: the queue may send it again.
     expect(isQueuedHere(late.id)).toBe(true);
     expect(isQueuedHere(read.id)).toBe(false);
+    // Only the steer the run never read reports returning to the queue.
+    expect(requeuedEvents()).toEqual([
+      expect.objectContaining({
+        action: "steer_requeued",
+        follow_up_id: late.id,
+        held: false,
+      }),
+    ]);
 
     // A stale snapshot listing the same steers must not withdraw them again.
     await act(async () => rerender({ runActive: false, chatId: "chat-1" }));
@@ -103,6 +120,11 @@ describe("useUnreadSteerRequeue", () => {
     await settle();
     for (const held of [old, elsewhere, stopped])
       expect(isQueuedHere(held.id)).toBe(false);
+    expect(requeuedEvents()).toEqual(
+      [old, elsewhere, stopped].map((held) =>
+        expect.objectContaining({ follow_up_id: held.id, held: true }),
+      ),
+    );
   });
 
   it("holds a steer from an earlier visit to the chat in this page session", async () => {

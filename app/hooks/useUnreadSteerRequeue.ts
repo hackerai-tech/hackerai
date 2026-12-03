@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
+import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import { markQueuedHere } from "./useServerMessageQueue";
 
 const MAX_WITHDRAW_RETRIES = 5;
@@ -116,13 +117,25 @@ export function useUnreadSteerRequeue({
       // the user moved to another chat, nobody is here to see it: hold it.
       const visitStartedAt =
         visit.current.chatId === chatId ? visit.current.startedAt : Infinity;
-      for (const steer of withdrawn)
-        if (
+      for (const steer of withdrawn) {
+        const sendsAgain =
           steersSentHere.has(steer.id) &&
           !stoppedRuns.has(steer.runId) &&
-          steer.sentAt >= visitStartedAt
-        )
-          markQueuedHere(steer.id);
+          steer.sentAt >= visitStartedAt;
+        if (sendsAgain) markQueuedHere(steer.id);
+        // Only one withdrawal can succeed per steer, so this is its single
+        // "returned to the queue" outcome, joined by ID to its submission.
+        captureQueuedAuthenticatedEvent({
+          event: "agent_follow_up",
+          properties: {
+            telemetry_version: 1,
+            action: "steer_requeued",
+            follow_up_id: steer.id,
+            held: !sendsAgain,
+          },
+          dedupeKey: `steer_requeued:${steer.id}`,
+        });
+      }
       if (!failed) {
         retryAttempts.current = 0;
         setGaveUp(false);

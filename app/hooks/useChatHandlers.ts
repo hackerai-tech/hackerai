@@ -712,16 +712,16 @@ export const useChatHandlers = ({
 
   const createAgentSteer = useMutation(api.agentSteers.create);
   /**
-   * Send text into the running Agent's next step. False means it could not
-   * steer (no Trigger run yet or any more, too long, or the store refused it)
-   * and the caller should queue it instead.
+   * Send text into the running Agent's next step. Returns the steer's ID, or
+   * undefined when it could not steer (no Trigger run yet or any more, too
+   * long, or the store refused it) and the caller should queue it instead.
    */
   const steerActiveRun = async (
     text: string,
     sentAt = Date.now(),
     /** A queued message leaving the queue with this steer. */
     queuedId?: string,
-  ): Promise<boolean> => {
+  ): Promise<string | undefined> => {
     const trimmed = text.trim();
     if (
       !agentSteeringEnabled ||
@@ -730,31 +730,30 @@ export const useChatHandlers = ({
       !trimmed ||
       trimmed.length > AGENT_STEER_MAX_TEXT_LENGTH
     )
-      return false;
+      return undefined;
     const id = uuidv4();
     // Before the write: the run can end and recovery start while it is pending.
     rememberSteerSentHere(id);
     try {
-      return (
-        (await createAgentSteer({
-          chatId,
-          id,
-          text: trimmed,
-          sentAt,
-          ...(queuedId ? { queuedId } : {}),
-          // Kept with the steer in case it returns to the queue unread.
-          settings: {
-            agentPermissionMode: agentPermissionModeRef.current,
-            sandboxPreference: sandboxPreferenceRef.current,
-            ...(requestSelectedModelRef.current
-              ? { selectedModel: requestSelectedModelRef.current }
-              : {}),
-          },
-        })) === "pending"
-      );
+      const outcome = await createAgentSteer({
+        chatId,
+        id,
+        text: trimmed,
+        sentAt,
+        ...(queuedId ? { queuedId } : {}),
+        // Kept with the steer in case it returns to the queue unread.
+        settings: {
+          agentPermissionMode: agentPermissionModeRef.current,
+          sandboxPreference: sandboxPreferenceRef.current,
+          ...(requestSelectedModelRef.current
+            ? { selectedModel: requestSelectedModelRef.current }
+            : {}),
+        },
+      });
+      return outcome === "pending" ? id : undefined;
     } catch (error) {
       console.warn("Could not steer the Agent run; queueing instead", error);
-      return false;
+      return undefined;
     }
   };
 
@@ -1288,13 +1287,14 @@ export const useChatHandlers = ({
           followUpBehavior = "queue";
           steerFellBackToQueue = true;
         } else {
-          const steered = await steerActiveRun(input);
-          if (steered) {
+          const steerId = await steerActiveRun(input);
+          if (steerId) {
             captureAuthenticatedEvent("chat_user_submission", {
               definition_version: 1,
               mode: currentChatMode,
               subscription_tier: subscription,
               steered: true,
+              follow_up_id: steerId,
             });
             clearSubmittedDraft();
             return true;
@@ -1329,6 +1329,8 @@ export const useChatHandlers = ({
           mode: currentChatMode,
           subscription_tier: subscription,
           queued: true,
+          follow_up_id: queuedId,
+          ...(steerFellBackToQueue ? { steer_fell_back: true } : {}),
         });
         clearSubmittedDraft();
 
@@ -2127,11 +2129,19 @@ export const useChatHandlers = ({
       isSendingNowRef.current = true;
       try {
         // Keep its queue position if the run never reads it.
-        if (await steerActiveRun(message.text, message.timestamp, messageId)) {
+        const steerId = await steerActiveRun(
+          message.text,
+          message.timestamp,
+          messageId,
+        );
+        if (steerId) {
           captureAuthenticatedEvent("agent_follow_up", {
             telemetry_version: 1,
             action: "queued_row_steered",
             from_steer: !!message.fromSteer,
+            // The steer gets a new ID; keep the queued row's for the join.
+            follow_up_id: steerId,
+            queued_follow_up_id: messageId,
           });
           // An edit made while the steer was pending stays queued.
           const latest = messageQueueRef.current.find(
@@ -2170,6 +2180,7 @@ export const useChatHandlers = ({
       captureAuthenticatedEvent("agent_follow_up", {
         telemetry_version: 1,
         action: "queued_sent_now",
+        follow_up_id: messageId,
         held: !!message.held,
         from_steer: !!message.fromSteer,
         run_active: hasActiveRunToReplace(),
