@@ -1,9 +1,9 @@
 {
   "sourceRepository": "https://github.com/usestrix/strix.git",
-  "sourceCommit": "a1ccf777d80e812edf23fc8b82bdc17def6143ac",
+  "sourceCommit": "95686be728ff93e515a6d0b165305b26b6d2b007",
   "license": "Apache-2.0",
-  "markdownFileCount": 65,
-  "selectableSkillCount": 54,
+  "markdownFileCount": 66,
+  "selectableSkillCount": 55,
   "internalSkillCount": 10,
   "files": {
     "README.md": "bb2a2ea889d71e709bb24e50c299f247db63e27a40733c86fc4ad8bd0be762dc",
@@ -30,6 +30,7 @@
     "protocols/oauth.md": "ede8b207c545d352cb70891f808b4ffabe82863347415429962255e98cd1f5cb",
     "reconnaissance/asset_discovery.md": "ed48059db9d39330d5ca665d5c46baf689f8c7aa038d42a09afa2c369010567c",
     "reconnaissance/infrastructure_lifecycle.md": "09229335d0e216fbbb88a99dcb1b4a2143999526179cb0457bf849a9d709cdbc",
+    "reconnaissance/internal_network.md": "baa2c6e881e92f47a92cac629b447eb0429af88ca7272d833c2ce2d873de156b",
     "scan_modes/deep.md": "ac018f9b2db062e790382666b05f03756996ad5cdc2d950ac44d9766434d7ce7",
     "scan_modes/diff.md": "77161a9f265e706e488aa7a6160c3a55553c06a14a90cd8f9cd36c4ac6e74d83",
     "scan_modes/quick.md": "b5cba380721bd09ff206e86250bfed0176afac0ecad30b565cfd860b8d657d8b",
