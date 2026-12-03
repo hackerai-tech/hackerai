@@ -8,10 +8,6 @@ import { phLogger } from "@/lib/posthog/server";
 import { ABUSE_REVIEW_MODEL_KEY, myProvider } from "@/lib/ai/providers";
 import { AMAZON_BEDROCK_ONLY_ROUTING } from "@/lib/ai/grok-bedrock";
 import {
-  USER_RESEARCH_MODEL_KEY,
-  USER_RESEARCH_PROVIDER_OPTIONS,
-} from "@/lib/research/user-research";
-import {
   isResearchContentFilterRefusal,
   ResearchContentFilterError,
 } from "@/lib/research/structured-output-diagnostics";
@@ -45,39 +41,25 @@ export const newPayerRiskPayloadSchema = z.object({
 
 export type NewPayerRiskPayload = z.infer<typeof newPayerRiskPayloadSchema>;
 
-// Zero data retention on both routes. Ergo is pinned to Amazon Bedrock, its
-// full-precision first-party host, which does not accept temperature.
-const REVIEW_ROUTES = {
-  ergo: {
-    modelKey: ABUSE_REVIEW_MODEL_KEY,
-    providerOptions: {
-      openrouter: {
-        ...USER_RESEARCH_PROVIDER_OPTIONS.openrouter,
-        provider: {
-          ...USER_RESEARCH_PROVIDER_OPTIONS.openrouter.provider,
-          ...AMAZON_BEDROCK_ONLY_ROUTING,
-        },
-      },
-    },
-    temperature: undefined,
-  },
-  grok: {
-    modelKey: USER_RESEARCH_MODEL_KEY,
-    providerOptions: USER_RESEARCH_PROVIDER_OPTIONS,
-    temperature: 0,
+// Zero data retention, pinned to Amazon Bedrock (Ergo's full-precision
+// first-party host) with no fallback provider and no fallback model. Bedrock
+// does not accept temperature.
+const ERGO_PROVIDER_OPTIONS = {
+  openrouter: {
+    reasoning: { enabled: true, effort: "medium" },
+    usage: { include: true },
+    provider: { zdr: true, ...AMAZON_BEDROCK_ONLY_ROUTING },
   },
 } as const;
 
-const classifyNewPayer: ClassifyNewPayer = async (route, prompt) => {
-  const { modelKey, providerOptions, temperature } = REVIEW_ROUTES[route];
+const classifyNewPayer: ClassifyNewPayer = async (prompt) => {
   const result = await generateText({
-    model: myProvider.languageModel(modelKey),
+    model: myProvider.languageModel(ABUSE_REVIEW_MODEL_KEY),
     output: Output.object({ schema: newPayerReviewSchema }),
-    providerOptions,
+    providerOptions: ERGO_PROVIDER_OPTIONS,
     experimental_telemetry: { isEnabled: false },
-    temperature,
-    // Reasoning tokens count toward this limit.
-    maxOutputTokens: 4_000,
+    // Bedrock recommends at least 8,192 tokens, including reasoning.
+    maxOutputTokens: 8_192,
     maxRetries: 1,
     prompt,
   });
@@ -89,8 +71,8 @@ const classifyNewPayer: ClassifyNewPayer = async (route, prompt) => {
 /**
  * Shadow risk score for a new paying account, run 24 hours after its first
  * payment. Accounts at the review threshold also get an AI review of their
- * redacted messages. Points and review labels go to PostHog for comparison
- * with later Stripe outcomes; nothing acts on the account.
+ * messages with credentials removed. Points and review labels go to PostHog
+ * for comparison with later Stripe outcomes; nothing acts on the account.
  */
 export const newPayerRiskScoreTask = schemaTask({
   id: "new-payer-risk-score",

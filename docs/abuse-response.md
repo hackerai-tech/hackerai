@@ -381,13 +381,27 @@ when it stops there.
 Accounts at or above `NEW_PAYER_REVIEW_THRESHOLD` also get the review in
 `lib/abuse/new-payer-review.ts`. It reads the visible text of the account's
 messages from the week before paying through the day after, leaving out hidden
-messages, tool output and chats being deleted. The text is redacted with the
-user research rules (identifiers, code and command arguments removed) and sent
-with zero data retention to Amazon Ergo 1.0 on Amazon Bedrock, falling back to
-Grok 4.6 if Ergo fails or refuses. The model may only pick a verdict, abuse
-categories and a confidence.
-The `new_payer_ai_reviewed` PostHog event stores those labels, the review status
-and message counts; message text and model prose are never stored.
+messages, tool output and chats being deleted. The backend reads at most 120
+messages of up to 4,000 characters each. The prompt keeps targets, code and
+command arguments so Ergo can assess authorization. It replaces recognized
+credentials and skips the model call with `redaction_failed` if the final
+credential check fails. Numbered messages are included oldest first. If the
+next message would exceed the 60,000-character conversation budget, the event
+marks the excerpt truncated.
+
+The task requests zero-data-retention routing and pins Amazon Ergo 1.0 to
+Amazon Bedrock. It uses medium reasoning with a combined reasoning and output
+limit of 8,192 tokens. The model returns a verdict,
+abuse categories, a confidence and the numbers of the messages that support an
+`abuse` verdict. An `abuse` label is kept only with a category and in-range
+message numbers that include a user message; assistant output alone does not
+count. Otherwise the task records `insufficient_evidence` with low confidence.
+The task uses the message numbers in memory to check the label. An Ergo
+refusal or failure after SDK retries ends the review with `content_filter`
+or `unavailable`.
+The `new_payer_ai_reviewed` PostHog event stores the labels, the review status,
+the `ergo` route and message counts; message text, cited message numbers and
+model prose are never stored.
 
 Change `NEW_PAYER_RISK_VERSION` with any weight or signal change, and
 `NEW_PAYER_REVIEW_VERSION` with any prompt or label change, so recorded results

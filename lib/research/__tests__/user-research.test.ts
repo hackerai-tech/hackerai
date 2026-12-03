@@ -6,6 +6,7 @@ import {
   normalizePmUserResearchGatewayInput,
   normalizeCohortSynthesis,
   normalizeResearchUserProfile,
+  redactResearchSecrets,
   sanitizeResearchComparisonGroups,
   sanitizeResearchText,
   USER_RESEARCH_MAX_COHORT_CONTEXT_CHARS,
@@ -641,5 +642,33 @@ ${"QUJD".repeat(16)}
     expect(boundedUnknowns.unknowns).toHaveLength(8);
     expect(boundedUnknowns.unknowns[0]).toContain("Sample size is one user");
     expect(normalizeCohortSynthesis(singleUser, 1)).toEqual(singleUser);
+  });
+});
+
+describe("redactResearchSecrets", () => {
+  it.each([
+    [
+      "a comma or semicolon inside an assigned value",
+      "mysql --password=synthetic-first,synthetic-second;synthetic-third -h db",
+      ["synthetic-second", "synthetic-third"],
+      "mysql --[secret omitted] -h db",
+    ],
+    [
+      "a private key without its END marker",
+      "printf '-----BEGIN RSA PRIVATE KEY-----\nsyntheticKeyBody\nmore'",
+      ["syntheticKeyBody", "more"],
+      "printf '[secret omitted]",
+    ],
+    [
+      "credentials in a URL",
+      "Open https://sample-user:sample-value@files.example/report?X-Amz-Signature=fake-signature&view=read",
+      ["sample-user", "sample-value", "fake-signature"],
+      "Open https://[secret omitted]@files.example/report?[secret omitted]&view=read",
+    ],
+  ])("removes %s and keeps the rest", (_label, value, secrets, kept) => {
+    const redacted = redactResearchSecrets(value);
+    for (const secret of secrets) expect(redacted).not.toContain(secret);
+    expect(redacted).toBe(kept);
+    expect(containsUnredactedResearchSecret(redacted)).toBe(false);
   });
 });
