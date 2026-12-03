@@ -216,7 +216,7 @@ export function serializeGoalEvidence(part: unknown): string {
   return serialized.length <= 4000
     ? serialized
     : "[TRUNCATED: use a smaller verification result] " +
-        serialized.slice(-3900);
+        serialized.slice(-3900).replace(/^[\uDC00-\uDFFF]/, "");
 }
 
 export function validGoalRequest(value: unknown): boolean {

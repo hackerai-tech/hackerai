@@ -2,6 +2,7 @@ import {
   isGoalEvidencePart,
   mergeGoalEvidence,
   resolveGoalOutcome,
+  serializeGoalEvidence,
   validGoalStart,
   validGoalRequest,
   verificationGatePassed,
@@ -179,6 +180,17 @@ describe("goal completion and limits", () => {
       ).toBe(false);
     },
   );
+  it("keeps truncated judge evidence well-formed when the cut splits an emoji", () => {
+    // The tail keeps the final 3,900 chars; put the emoji's low surrogate at
+    // the first kept index so a naive slice would start with a lone surrogate.
+    const tail = "b".repeat(3897);
+    const part = { output: `${"a".repeat(200)}\u{1F600}${tail}` };
+    expect(JSON.stringify(part).length).toBeGreaterThan(4000);
+
+    expect(serializeGoalEvidence(part)).toBe(
+      `[TRUNCATED: use a smaller verification result] ${tail}"}`,
+    );
+  });
 });
 
 describe("goal commands and contract validation", () => {
