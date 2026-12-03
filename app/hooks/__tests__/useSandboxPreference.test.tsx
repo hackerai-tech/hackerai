@@ -16,7 +16,11 @@ import {
 import { LOCAL_SANDBOX_PRESENCE_GRACE_MS } from "@/lib/centrifugo/presence";
 
 const mockResolvedPreferences = new Map<string, string>();
-type ConvexAuthState = { isLoading: boolean; isAuthenticated: boolean };
+type ConvexAuthState = {
+  isLoading: boolean;
+  isAuthenticated: boolean;
+  isRefreshing?: boolean;
+};
 const signedInConvexAuth = (): ConvexAuthState => ({
   isLoading: false,
   isAuthenticated: true,
@@ -648,6 +652,217 @@ describe("useSandboxPreference", () => {
       } finally {
         await signOut(view);
       }
+    });
+  });
+
+  describe("heartbeat auth hold during token recovery", () => {
+    type HeartbeatGate = (
+      signal: AbortSignal,
+      previouslyDeferred: boolean,
+    ) => boolean | Promise<void>;
+    type GateConfig = BridgeConfig & { heartbeatAuthGate?: HeartbeatGate };
+    type Props = { authenticated: boolean; ownerId?: string };
+    const OWNER_A: Props = { authenticated: true, ownerId: "user-a" };
+    let configs: GateConfig[];
+    let convexAuth: ConvexAuthState;
+    let clearProviderState: (() => void) | undefined;
+    const setProviderState = (state: ConvexAuthProviderState) => {
+      clearProviderState?.();
+      clearProviderState = publishConvexAuthProviderState(state);
+    };
+    const mountConsumer = () =>
+      renderHook(
+        ({ authenticated, ownerId }: Props) =>
+          useSandboxPreference(authenticated, ownerId),
+        { initialProps: OWNER_A },
+      );
+    type View = ReturnType<typeof mountConsumer>;
+    const commit = (
+      view: View,
+      isLoading: boolean,
+      isAuthenticated: boolean,
+      props: Props = OWNER_A,
+      isRefreshing = false,
+    ) => {
+      convexAuth = { isLoading, isAuthenticated, isRefreshing };
+      act(() => view.rerender(props));
+    };
+    const flush = () => act(async () => {});
+
+    // Mirrors the bridge's heartbeat contract, which its own suite covers
+    // (including the one-interval deadline): ask the gate, await each wake,
+    // then send on true or stop unsent on false. Resolves with the committed
+    // frontend state the heartbeat was sent under, or "stopped".
+    const heartbeatThroughGate = async (
+      config: GateConfig,
+      signal = new AbortController().signal,
+    ) => {
+      const gate: HeartbeatGate = config.heartbeatAuthGate ?? (() => true);
+      for (let held = false; ; held = true) {
+        const answer = gate(signal, held);
+        if (answer === true) return config.readNativeAuthFrontendState?.();
+        if (answer === false) return "stopped";
+        await answer;
+      }
+    };
+    // Settled outcome of a heartbeat, or "held" while it is still waiting.
+    const track = (heartbeat: Promise<unknown>) => {
+      let outcome: unknown = "held";
+      void heartbeat.then((value) => {
+        outcome = value;
+      });
+      return () => outcome;
+    };
+
+    beforeEach(() => {
+      configs = [];
+      convexAuth = signedInConvexAuth();
+      mockConvexAuth = () => convexAuth;
+      setProviderState("ready");
+      (DesktopSandboxBridge as jest.Mock).mockImplementation(
+        (config: GateConfig) => {
+          configs.push(config);
+          let connectionId: string | null = null;
+          return {
+            start: jest.fn(async () => {
+              connectionId = "connection";
+              return connectionId;
+            }),
+            stop: jest.fn(async () => {
+              connectionId = null;
+            }),
+            getConnectionId: () => connectionId,
+            getEnvironmentId: () => "native-environment",
+          };
+        },
+      );
+    });
+    afterEach(() => {
+      clearProviderState?.();
+      clearProviderState = undefined;
+      renderHook(() => useSandboxPreference(false)).unmount();
+    });
+
+    async function connectedConsumer() {
+      const view = mountConsumer();
+      await waitFor(() =>
+        expect(view.result.current.desktopBridgeStatus).toBe("connected"),
+      );
+      return view;
+    }
+    // The committed owner's Convex session enters our token recovery.
+    function enterRecovery(
+      view: View,
+      provider: ConvexAuthProviderState = "token_recovery",
+    ) {
+      setProviderState(provider);
+      commit(view, true, false);
+    }
+
+    it.each<ConvexAuthProviderState>([
+      "token_recovery",
+      "authkit_loading_and_token_recovery",
+    ])(
+      "holds a heartbeat during %s until Convex acknowledges the same owner, even after the provider is ready",
+      async (provider) => {
+        const view = await connectedConsumer();
+        enterRecovery(view, provider);
+        const outcome = track(heartbeatThroughGate(configs[0]));
+        await flush();
+        expect(outcome()).toBe("held");
+
+        // Recovery finished, but Convex still awaits the token acknowledgement.
+        setProviderState("ready");
+        commit(view, true, false);
+        await flush();
+        expect(outcome()).toBe("held");
+
+        // Convex can retain isAuthenticated during a background refresh.
+        commit(view, false, true, OWNER_A, true);
+        await flush();
+        expect(outcome()).toBe("held");
+
+        commit(view, false, true);
+        await flush();
+        expect(outcome()).toBe("owner_present_convex_authenticated");
+        expect(DesktopSandboxBridge).toHaveBeenCalledTimes(1);
+        expect(view.result.current.desktopBridgeStatus).toBe("connected");
+      },
+    );
+
+    it.each<[string, ConvexAuthProviderState, boolean, boolean]>([
+      ["authenticated", "ready", false, true],
+      ["loading outside our recovery", "authkit_loading", true, false],
+      // The server decides; its rejection keeps the existing terminal path.
+      ["terminally unauthenticated", "ready", false, false],
+    ])(
+      "sends without holding when %s",
+      async (_label, provider, isLoading, isAuthenticated) => {
+        const view = await connectedConsumer();
+        setProviderState(provider);
+        commit(view, isLoading, isAuthenticated);
+        const outcome = track(heartbeatThroughGate(configs[0]));
+        await flush();
+        expect(outcome()).toBe(
+          isLoading
+            ? "owner_present_convex_loading"
+            : isAuthenticated
+              ? "owner_present_convex_authenticated"
+              : "owner_present_convex_unauthenticated",
+        );
+      },
+    );
+
+    it.each<[string, (view: View) => Promise<void> | void]>([
+      ["Convex settles unauthenticated", (view) => commit(view, false, false)],
+      [
+        "the account is replaced while signed in",
+        (view) =>
+          commit(view, false, true, { authenticated: true, ownerId: "user-b" }),
+      ],
+      [
+        "the owner signs out",
+        async (view) => {
+          await act(async () => view.rerender({ authenticated: false }));
+        },
+      ],
+    ])("stops a held heartbeat unsent when %s", async (_label, change) => {
+      const view = await connectedConsumer();
+      enterRecovery(view);
+      const outcome = track(heartbeatThroughGate(configs[0]));
+      await flush();
+      expect(outcome()).toBe("held");
+      await change(view);
+      await flush();
+      expect(outcome()).toBe("stopped");
+    });
+
+    it("does not resume a held heartbeat for a replaced bridge generation", async () => {
+      const view = await connectedConsumer();
+      enterRecovery(view);
+      const staleGate = configs[0].heartbeatAuthGate!;
+      const signal = new AbortController().signal;
+      expect(staleGate(signal, false)).toBeInstanceOf(Promise);
+      // Sign-out and a fresh sign-in of the same owner start a new bridge.
+      await act(async () => view.rerender({ authenticated: false }));
+      setProviderState("ready");
+      commit(view, false, true);
+      await waitFor(() => expect(configs).toHaveLength(2));
+      // Same owner, authenticated again, but the older generation's hold.
+      expect(staleGate(signal, true)).toBe(false);
+      await expect(heartbeatThroughGate(configs[1])).resolves.toBe(
+        "owner_present_convex_authenticated",
+      );
+    });
+
+    it("detaches a held wait when the bridge aborts it", async () => {
+      const view = await connectedConsumer();
+      enterRecovery(view);
+      const controller = new AbortController();
+      const wait = configs[0].heartbeatAuthGate!(controller.signal, false);
+      expect(wait).toBeInstanceOf(Promise);
+      controller.abort();
+      await expect(wait).resolves.toBeUndefined();
     });
   });
 
