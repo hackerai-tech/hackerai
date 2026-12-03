@@ -3371,6 +3371,7 @@ export const agentLongTask = task({
                           sandboxPreference,
                           permissionMode: agentPermissionMode,
                           subscription,
+                          parentModel: selectedModel,
                           freeQuotaSubject,
                           triggerRegion,
                           approvalSessionId,

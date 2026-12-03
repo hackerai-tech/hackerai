@@ -13,26 +13,33 @@ import {
 } from "../model-routing";
 
 describe("subagent model routing", () => {
-  it("uses DeepSeek for free and paid text work", () => {
-    expect(resolveSubagentTextModel("free")).toBe(SUBAGENT_FREE_TEXT_MODEL);
-    expect(resolveSubagentTextModel("pro")).toBe(SUBAGENT_PAID_TEXT_MODEL);
-    expect(
-      resolveSubagentModelForImageToolResults(SUBAGENT_FREE_TEXT_MODEL, false),
-    ).toBe(SUBAGENT_FREE_TEXT_MODEL);
+  it("runs children on the parent's selected model", () => {
+    for (const parentModel of [
+      "model-grok-4.6",
+      "model-kimi-k3",
+      "agent-model-free",
+    ]) {
+      expect(
+        resolveInitialSubagentModel({ parentModel, subscription: "pro" }),
+      ).toBe(parentModel);
+    }
   });
 
-  it("executes paid text work on V4.1 with matching cached-token pricing", () => {
-    const model = resolveInitialSubagentModel({
-      capabilities: ["code_read"],
-      complexity: "low",
-      expectedDurationMinutes: 3,
-      outputKind: "answer",
-      subscription: "pro",
-    });
+  it("falls back to the subscription route without a parent model", () => {
+    expect(resolveInitialSubagentModel({ subscription: "free" })).toBe(
+      SUBAGENT_FREE_TEXT_MODEL,
+    );
+    expect(resolveInitialSubagentModel({ subscription: "pro" })).toBe(
+      SUBAGENT_PAID_TEXT_MODEL,
+    );
+    expect(resolveSubagentTextModel("pro")).toBe(SUBAGENT_PAID_TEXT_MODEL);
+  });
+
+  it("executes the paid fallback on V4.1 with matching cached-token pricing", () => {
+    const model = resolveSubagentTextModel("pro");
     expect(myProvider.languageModel(model).modelId).toBe(
       "deepseek/deepseek-v4.1-flash-1017",
     );
-    expect(supportsMultimodalToolResults(model)).toBe(true);
     expect(
       calculateRawModelUsageCostDollars({
         inputTokens: 1_000_000,
@@ -41,8 +48,6 @@ describe("subagent model routing", () => {
         modelName: model,
       }),
     ).toBeCloseTo(1.353);
-    expect(resolveSubagentModelForImageToolResults(model, true)).toBe(model);
-    expect(resolveSubagentModelForImageToolResults(model, false)).toBe(model);
   });
 
   it("prioritizes browser QA and longer complex children", () => {
@@ -74,38 +79,23 @@ describe("subagent model routing", () => {
     ).toBe(0);
   });
 
-  it("selects the richer route for browser QA and long high-complexity work", () => {
+  it("promotes a text-only model to vision when an image tool result appears", () => {
     expect(
-      resolveInitialSubagentModel({
-        capabilities: ["browser_qa"],
-        complexity: "medium",
-        expectedDurationMinutes: 5,
-        outputKind: "qa_report",
-      }),
-    ).toBe(SUBAGENT_VISION_MODEL);
-    expect(
-      resolveInitialSubagentModel({
-        capabilities: ["code_read"],
-        complexity: "high",
-        expectedDurationMinutes: 10,
-        outputKind: "answer",
-      }),
-    ).toBe(SUBAGENT_VISION_MODEL);
-    expect(
-      resolveInitialSubagentModel({
-        capabilities: ["web_research"],
-        complexity: "low",
-        expectedDurationMinutes: 3,
-        outputKind: "research_notes",
-        subscription: "free",
-      }),
+      resolveSubagentModelForImageToolResults(SUBAGENT_FREE_TEXT_MODEL, false),
     ).toBe(SUBAGENT_FREE_TEXT_MODEL);
-  });
-
-  it("promotes to DeepSeek V4 Flash Vision when an image tool result appears", () => {
     expect(
       resolveSubagentModelForImageToolResults(SUBAGENT_FREE_TEXT_MODEL, true),
     ).toBe(SUBAGENT_VISION_MODEL);
+    expect(resolveSubagentModelForImageToolResults("model-glm-5.3", true)).toBe(
+      SUBAGENT_VISION_MODEL,
+    );
+  });
+
+  it("keeps a selected multimodal model for image tool results", () => {
+    for (const model of [SUBAGENT_PAID_TEXT_MODEL, "model-grok-4.6"]) {
+      expect(supportsMultimodalToolResults(model)).toBe(true);
+      expect(resolveSubagentModelForImageToolResults(model, true)).toBe(model);
+    }
   });
 
   it("keeps the vision route sticky for later text-only steps", () => {
