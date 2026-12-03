@@ -21,7 +21,10 @@ import {
 import { validateMonthlyCapDollars } from "./lib/extraUsageValidation";
 import { consumeBundleReservation } from "./lib/extraUsageBundleCap";
 import { redactSensitiveErrorMessage } from "../lib/utils/error-redaction";
-import { DELETED_CUSTOMER_DISPUTE_REVIEW } from "../lib/billing/fraud-webhook-review";
+import {
+  DELETED_CUSTOMER_DISPUTE_REVIEW,
+  isDeletedCustomerReview,
+} from "../lib/billing/fraud-webhook-review";
 
 type ExtraUsagePurchaseStatus = "created" | "paid_seen" | "credited" | "failed";
 type ExtraUsagePurchaseRoute =
@@ -486,11 +489,11 @@ export const markFraudWebhookReviewRequired = mutation({
     )
       throw new Error("Fraud webhook claim no longer owns review");
     if (
-      args.reason === DELETED_CUSTOMER_DISPUTE_REVIEW &&
+      isDeletedCustomerReview(args.reason) &&
       (existing.status !== "pending" || !existing.source_id)
     ) {
       throw new Error(
-        "Deleted-customer dispute review requires a pre-cleanup fraud claim",
+        "Deleted-customer review requires a pre-cleanup fraud claim",
       );
     }
     await ctx.db.patch(existing._id, {
