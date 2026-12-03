@@ -6,6 +6,7 @@ import {
   assertNoLiveAbuseOperation,
   releaseLocalAccess,
 } from "./lib/abuseResponse";
+import { queueSuspensionNotice } from "./lib/suspensionNotices";
 
 const suspensionCategoryValidator = v.union(
   v.literal("early_fraud_warning"),
@@ -121,16 +122,21 @@ export const upsertActive = mutation({
       resolved_reason: undefined,
     };
 
+    let suspensionId;
     if (existing) {
       await ctx.db.patch(existing._id, fields);
-      return existing._id;
+      suspensionId = existing._id;
+    } else {
+      suspensionId = await ctx.db.insert("user_suspensions", {
+        ...fields,
+        user_id: args.userId,
+        created_at: now,
+      });
     }
-
-    return await ctx.db.insert("user_suspensions", {
-      ...fields,
-      user_id: args.userId,
-      created_at: now,
-    });
+    // Only a newly active ban is emailed; an existing active row is a retry.
+    if (existing?.status !== "active")
+      await queueSuspensionNotice(ctx, suspensionId);
+    return suspensionId;
   },
 });
 

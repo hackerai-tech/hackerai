@@ -1653,6 +1653,20 @@ export default defineSchema({
     source_created_at: v.optional(v.number()),
     resolved_at: v.optional(v.number()),
     resolved_reason: v.optional(v.string()),
+    // Ban notice email, at most one per suspension row. See suspensionNotices.ts.
+    notice_status: v.optional(
+      v.union(
+        v.literal("pending"),
+        v.literal("sending"),
+        v.literal("sent"),
+        v.literal("failed"),
+        v.literal("uncertain"),
+        v.literal("canceled"),
+      ),
+    ),
+    notice_attempts: v.optional(v.number()),
+    notice_error: v.optional(v.string()),
+    notice_updated_at: v.optional(v.number()),
   })
     .index("by_user_id", ["user_id"])
     .index("by_user_and_status", ["user_id", "status"])

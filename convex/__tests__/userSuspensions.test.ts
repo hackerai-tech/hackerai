@@ -50,6 +50,7 @@ type SuspensionRow = {
   source_created_at?: number;
   resolved_at?: number;
   resolved_reason?: string;
+  notice_status?: string;
 };
 
 type TokenRow = {
@@ -149,7 +150,11 @@ function makeMockCtx(
 
   const ctx: any = {
     __withIndex: withIndex,
+    scheduler: { runAfter: jest.fn() },
     db: {
+      get: jest.fn(
+        async (id: string) => rows.find((r) => r._id === id) ?? null,
+      ),
       query: jest.fn((table: string) => ({
         withIndex: indexed(table),
       })),
@@ -217,6 +222,51 @@ describe("userSuspensions", () => {
       created_at: 10_000,
       updated_at: 10_000,
       source_created_at: 1_000,
+    });
+  });
+
+  describe("ban notice email", () => {
+    const original = { ...process.env };
+    beforeEach(() => {
+      process.env.CLOUDFLARE_ACCOUNT_ID = "acct";
+      process.env.CLOUDFLARE_EMAIL_API_TOKEN = "token";
+    });
+    afterEach(() => {
+      process.env = { ...original };
+    });
+
+    it("queues one email when a fraud ban starts, not on webhook retries", async () => {
+      const { ctx, rows } = makeMockCtx();
+      const { upsertActive } = await import("../userSuspensions");
+
+      await (upsertActive as any).handler(ctx, baseArgs);
+      await (upsertActive as any).handler(ctx, baseArgs);
+
+      expect(rows[0].notice_status).toBe("pending");
+      expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+      expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+        0,
+        expect.anything(),
+        {
+          suspensionId: rows[0]._id,
+        },
+      );
+    });
+
+    it("does not email billing holds or when sending is not configured", async () => {
+      const { upsertActive } = await import("../userSuspensions");
+      const hold = makeMockCtx();
+      await (upsertActive as any).handler(hold.ctx, {
+        ...baseArgs,
+        category: "early_fraud_warning",
+      });
+      expect(hold.ctx.scheduler.runAfter).not.toHaveBeenCalled();
+
+      delete process.env.CLOUDFLARE_EMAIL_API_TOKEN;
+      const unconfigured = makeMockCtx();
+      await (upsertActive as any).handler(unconfigured.ctx, baseArgs);
+      expect(unconfigured.rows[0].notice_status).toBeUndefined();
+      expect(unconfigured.ctx.scheduler.runAfter).not.toHaveBeenCalled();
     });
   });
 
