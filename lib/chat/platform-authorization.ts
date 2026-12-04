@@ -39,8 +39,10 @@ const removePlatformAuthorizationTags = (text: string): string => {
     const start = match.index;
     const end = start + match[0].length;
     if (!match[1] && /\/\s*>$/.test(match[0])) {
-      // A self-closing tag stands alone and never opens a block.
-      ranges.push([start, end]);
+      // A self-closing tag stands alone and never opens a block. Inside an
+      // open block it is skipped: the block's range covers it, and a range
+      // of its own would overlap and bring the block content back.
+      if (pendingOpenings.length === 0) ranges.push([start, end]);
     } else if (!match[1]) {
       pendingOpenings.push([start, end]);
     } else if (pendingOpenings.length > 0) {
@@ -90,7 +92,9 @@ const neutralizePlatformAuthorizationTags = (text: string): string =>
  * MAX_PLATFORM_AUTHORIZATION_STRIP_PASSES linear passes. Text still changing
  * after that is deeply nested on purpose: its remaining tags are neutralized
  * in one more linear pass instead, so block content may stay as text but no
- * reserved tag survives and the cost stays linear.
+ * reserved tag survives and the cost stays linear. A stable result is
+ * neutralized too, so a reserved tag start with no `>` after it (which the
+ * removal pass cannot match) does not survive either.
  */
 const stripPlatformAuthorizationFromText = (text: string): string => {
   let current = text;
@@ -100,7 +104,7 @@ const stripPlatformAuthorizationFromText = (text: string): string => {
     pass += 1
   ) {
     const next = removePlatformAuthorizationTags(current);
-    if (next === current) return current;
+    if (next === current) return neutralizePlatformAuthorizationTags(current);
     current = next;
   }
   return neutralizePlatformAuthorizationTags(current);
