@@ -28,7 +28,7 @@ import {
   resolveToolErrorMessage,
 } from "./utils/sandbox-fallback";
 import {
-  classifyHostFileWrite,
+  classifyHostPath,
   describeHostCommandRisks,
 } from "./utils/host-command-guard";
 import {
@@ -1401,32 +1401,65 @@ export const createFile = (
             };
           }
           let approvedSandboxIdentity: AgentApprovalSandboxIdentity | undefined;
-          // On a user's machine, changes to credential, startup or /etc paths
-          // need a person's approval in every permission mode.
+          // On a user's machine, reading credential files and changing
+          // credential, startup or /etc paths need a person's approval in
+          // every permission mode.
           const changesFile =
             action === "write" || action === "append" || action === "edit";
+          const readsFile = action === "read" || action === "view";
+          const hostAccess = changesFile
+            ? ("write" as const)
+            : readsFile
+              ? ("read" as const)
+              : undefined;
           // Without a working directory a relative sensitive file name (such
           // as authorized_keys) counts as risky on its own.
-          let hostFileRisks = changesFile ? classifyHostFileWrite(path) : [];
+          let hostFileRisks = hostAccess
+            ? classifyHostPath(path, { access: hostAccess })
+            : [];
           let hostCommandGuard: string | undefined;
           if (
-            changesFile &&
+            hostAccess &&
             sandboxManager?.getEffectivePreference?.() !== "e2b"
           ) {
             const { sandbox } = await getSandboxForFileTool();
             if (isCentrifugoSandbox(sandbox)) {
               // Resolve a relative path where the connected machine would.
-              hostFileRisks = classifyHostFileWrite(
-                path,
-                sandbox.getWorkingDirectory?.(),
-              );
+              hostFileRisks = classifyHostPath(path, {
+                access: hostAccess,
+                workingDirectory: sandbox.getWorkingDirectory?.(),
+              });
               if (hostFileRisks.length > 0) {
                 hostCommandGuard = describeHostCommandRisks(
                   hostFileRisks,
-                  "file change",
+                  hostAccess === "read" ? "file read" : "file change",
                 );
               }
             }
+          }
+          if (readsFile && hostCommandGuard) {
+            const requestApproval =
+              context.requestHostCommandApproval ?? context.requestToolApproval;
+            if (!requestApproval) {
+              return {
+                error: `${hostCommandGuard} Approval is unavailable in this run, so the file was not read.`,
+                approvalDenied: true,
+                executionOutcome: "not_executed" as const,
+              };
+            }
+            const approval = await requestApproval({
+              toolCallId,
+              toolName,
+              operation: "file_read",
+              target: path,
+              brief,
+              hostCommandGuard,
+            });
+            if (!approval.approved) {
+              return { error: approval.reason, approvalDenied: true };
+            }
+            // Read from the machine the user approved, never a successor.
+            approvedSandboxIdentity = approval.sandboxIdentity;
           }
           if (action === "write" || action === "append" || action === "edit") {
             const requestApproval = hostCommandGuard
@@ -1498,7 +1531,7 @@ export const createFile = (
           ) {
             return {
               error:
-                "The sandbox changed to a connected machine after this file change was checked. The file was not changed. Retry it so it can be reviewed.",
+                "The sandbox changed to a connected machine after this file was checked. The file was not read or changed. Retry it so it can be reviewed.",
               executionOutcome: "not_executed" as const,
             };
           }

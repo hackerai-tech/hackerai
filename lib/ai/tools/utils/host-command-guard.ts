@@ -505,8 +505,8 @@ const resolveHostPath = (
 
 /**
  * Classifies a file the Agent would read or change on a user's machine with
- * the same secret, persistence and /etc rules a terminal command is checked
- * for. A relative path is resolved against the working directory when known;
+ * the secret and persistence rules a terminal command is checked for, plus
+ * the /etc rule for writes only. A relative path is resolved against the working directory when known;
  * otherwise a sensitive file name (such as authorized_keys or hosts) is
  * treated as risky on its own.
  */
@@ -536,7 +536,9 @@ export const classifyHostPath = (
       label: `${verb} a startup, login or scheduler location`,
     });
   }
-  if (SYSTEM_CONFIG_PATHS.test(target)) {
+  // Reading /etc is ordinary (os-release, hosts); its secrets (shadow,
+  // sudoers) are covered by SECRET_RULES above. Only writes count here.
+  if (access === "write" && SYSTEM_CONFIG_PATHS.test(target)) {
     risks.push({
       category: "system_config",
       label: `${verb} system configuration in /etc`,

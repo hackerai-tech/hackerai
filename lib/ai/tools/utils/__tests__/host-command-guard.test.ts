@@ -383,6 +383,22 @@ describe("classifyHostCommand", () => {
     },
   );
 
+  test.each([
+    ["/etc/os-release", "read", []],
+    ["/etc/hosts", "read", []],
+    ["/etc/shadow", "read", ["secret_access"]],
+    ["/etc/sudoers", "read", ["secret_access"]],
+    ["/etc/hosts", "write", ["system_config"]],
+    ["/etc/os-release", "write", ["system_config"]],
+  ] as const)(
+    "applies the /etc rule to writes only: %s (%s)",
+    (path, access, categories) => {
+      expect(
+        classifyHostPath(path, { access }).map((risk) => risk.category),
+      ).toEqual(categories);
+    },
+  );
+
   test("labels reads as reads", () => {
     const risks = classifyHostPath("~/.aws/credentials", { access: "read" });
     expect(risks.map((risk) => risk.label)).toEqual([

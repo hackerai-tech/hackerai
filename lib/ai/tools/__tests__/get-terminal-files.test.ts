@@ -1412,12 +1412,12 @@ describe("get_terminal_files host read guard", () => {
     const context = desktopContext({ requestHostCommandApproval });
 
     await runTool(createGetTerminalFiles(context), {
-      files: ["/etc/hosts"],
+      files: ["/etc/shadow"],
     });
 
     expect(requestHostCommandApproval).toHaveBeenCalledTimes(1);
     expect(mockUploadSandboxFileToConvex).toHaveBeenCalledWith(
-      expect.objectContaining({ fullPath: "/etc/hosts" }),
+      expect.objectContaining({ fullPath: "/etc/shadow" }),
     );
   });
 

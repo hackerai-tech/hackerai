@@ -288,6 +288,111 @@ describe("host file guard", () => {
     },
   );
 
+  test.each(["read", "view"] as const)(
+    "asks before a %s of a secret on a local machine and does not read it when denied",
+    async (action) => {
+      const requestHostCommandApproval = deny();
+      const { sandbox, context } = localContext({
+        requestHostCommandApproval,
+      });
+
+      const result = await runTool(createFile(context), {
+        action,
+        path: "C:\\Users\\me\\.ssh\\id_ed25519",
+        brief: "inspect key",
+      });
+
+      expect(requestHostCommandApproval).toHaveBeenCalledWith(
+        expect.objectContaining({
+          operation: "file_read",
+          target: "C:\\Users\\me\\.ssh\\id_ed25519",
+          hostCommandGuard: expect.stringMatching(
+            /^Safety check: this file read involves reading SSH/,
+          ),
+        }),
+      );
+      expect(result).toEqual({
+        error: "The user denied approval for this operation.",
+        approvalDenied: true,
+      });
+      expect(sandbox.files.readText).not.toHaveBeenCalled();
+      expect(sandbox.files.stat).not.toHaveBeenCalled();
+    },
+  );
+
+  test("reads an approved secret from the machine the user approved", async () => {
+    const requestHostCommandApproval = jest.fn(async () => ({
+      approved: true as const,
+      approvalId: "approval-1",
+      sandboxIdentity: "connection:desktop-a" as const,
+    }));
+    const { sandbox, context } = localContext({ requestHostCommandApproval });
+
+    await runTool(createFile(context), {
+      action: "read",
+      path: "C:\\Users\\me\\.aws\\credentials",
+      brief: "inspect",
+    });
+
+    expect(requestHostCommandApproval).toHaveBeenCalledTimes(1);
+    expect(sandbox.files.readText).toHaveBeenCalledWith(
+      "C:\\Users\\me\\.aws\\credentials",
+      expect.anything(),
+    );
+  });
+
+  test("refuses a flagged local read when no approval channel exists", async () => {
+    const { sandbox, context } = localContext();
+
+    const result = await runTool(createFile(context), {
+      action: "read",
+      path: "/home/me/.aws/credentials",
+      brief: "inspect",
+    });
+
+    expect(result).toMatchObject({
+      approvalDenied: true,
+      executionOutcome: "not_executed",
+      error: expect.stringContaining("so the file was not read"),
+    });
+    expect(sandbox.files.readText).not.toHaveBeenCalled();
+  });
+
+  test.each(["C:\\repo\\app.ts", "/etc/os-release", "/etc/hosts"])(
+    "reads %s on a local machine without a prompt",
+    async (path) => {
+      const requestHostCommandApproval = deny();
+      const { sandbox, context } = localContext({
+        requestHostCommandApproval,
+      });
+
+      await runTool(createFile(context), { action: "read", path, brief: "x" });
+
+      expect(requestHostCommandApproval).not.toHaveBeenCalled();
+      expect(sandbox.files.readText).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  test("leaves cloud file reads unchanged", async () => {
+    const commandRun = jest.fn(async () => ({
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+    }));
+    const sandbox = makeSandbox(commandRun as never);
+    const requestHostCommandApproval = deny();
+    const context = makeContext(sandbox, { requestHostCommandApproval });
+
+    await runTool(createFile(context), {
+      action: "read",
+      path: "/home/user/.ssh/id_rsa",
+      brief: "x",
+    });
+
+    expect(requestHostCommandApproval).not.toHaveBeenCalled();
+    expect(commandRun).toHaveBeenCalled();
+  });
+
   test("leaves cloud file writes unchanged", async () => {
     const sandbox = makeSandbox(jest.fn());
     const requestHostCommandApproval = deny();
