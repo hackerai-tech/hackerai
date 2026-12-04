@@ -1,13 +1,15 @@
 import "@testing-library/jest-dom";
 import type { ComponentType, ReactNode } from "react";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoizedMarkdown } from "../MemoizedMarkdown";
+import { revealFileInDir } from "@/app/hooks/useTauri";
 import { rehypeMarkdownDirection } from "@/lib/chat/markdown-direction";
 
 type MockLink = ComponentType<{ href?: string; children?: ReactNode }>;
 
 const mockComponentMaps: { a: MockLink }[] = [];
 const mockRehypePluginLists: unknown[][] = [];
+const mockIsTauri = jest.fn(() => false);
 
 jest.mock("streamdown", () => ({
   defaultRemarkPlugins: {},
@@ -35,7 +37,7 @@ jest.mock("streamdown", () => ({
 }));
 
 jest.mock("@/app/hooks/useTauri", () => ({
-  isTauriEnvironment: () => false,
+  isTauriEnvironment: () => mockIsTauri(),
   revealFileInDir: jest.fn(),
 }));
 
@@ -43,6 +45,7 @@ describe("MemoizedMarkdown", () => {
   beforeEach(() => {
     mockComponentMaps.length = 0;
     mockRehypePluginLists.length = 0;
+    mockIsTauri.mockReturnValue(false);
   });
 
   it("keeps Streamdown component identities stable across content updates", () => {
@@ -133,5 +136,26 @@ describe("MemoizedMarkdown", () => {
     expect(
       screen.getByText("/tmp/out/scan.txt").closest("[dir]"),
     ).toHaveAttribute("dir", "auto");
+  });
+
+  // Desktop reveals the decoded path. An escape that is not UTF-8 (`%FF`) or a
+  // stray `%` must not throw while the message renders.
+  it("reveals decoded local paths on Desktop, tolerating malformed escapes", () => {
+    mockIsTauri.mockReturnValue(true);
+    render(<MemoizedMarkdown content="links" />);
+    const MarkdownLink = mockComponentMaps[0].a;
+
+    for (const [href, path] of [
+      ["/tmp/my%20notes.md", "/tmp/my notes.md"],
+      ["/tmp/50%_off%20sale.txt", "/tmp/50%_off sale.txt"],
+      ["/tmp/scan%FF.log", "/tmp/scan%FF.log"],
+    ]) {
+      const { unmount } = render(
+        <MarkdownLink href={href}>{href}</MarkdownLink>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: href }));
+      expect(revealFileInDir).toHaveBeenLastCalledWith(path);
+      unmount();
+    }
   });
 });
