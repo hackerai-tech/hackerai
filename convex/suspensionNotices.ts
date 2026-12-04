@@ -3,6 +3,7 @@ import { internalMutation } from "./lib/serviceFunctions";
 import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import { getActiveChatAccessBlockingSuspension } from "./lib/chatAccessSuspensions";
+import { queueRestorationNotice } from "./lib/suspensionNotices";
 import { isSuspensionNoticeCategory } from "../lib/suspension-notice-mail";
 
 const MAX_ATTEMPTS = 4;
@@ -172,6 +173,8 @@ export const finish = internalMutation({
         internal.suspensionNoticeActions.deliver,
         { suspensionId, kind },
       );
+    if (kind === "suspension" && (status === "sent" || status === "uncertain"))
+      await queueRestorationNotice(ctx, suspensionId);
     return null;
   },
 });
@@ -229,11 +232,13 @@ export const expireClaim = internalMutation({
     const row = await ctx.db.get(suspensionId);
     if (!row) return null;
     const state = noticeState(row, kind);
-    if (state.status === "sending" && state.attempts === attempt)
-      await ctx.db.patch(
-        suspensionId,
-        noticePatch(kind, { status: "uncertain", error: "lease_expired" }),
-      );
+    if (state.status !== "sending" || state.attempts !== attempt) return null;
+    await ctx.db.patch(
+      suspensionId,
+      noticePatch(kind, { status: "uncertain", error: "lease_expired" }),
+    );
+    // A ban lifted while its email was in flight still gets a restored email.
+    if (kind === "suspension") await queueRestorationNotice(ctx, suspensionId);
     return null;
   },
 });

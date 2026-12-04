@@ -172,6 +172,33 @@ describe("suspension notices", () => {
     });
   });
 
+  it("emails a restored notice when the ban is lifted while its email sends", async () => {
+    process.env.CLOUDFLARE_ACCOUNT_ID = "account";
+    process.env.CLOUDFLARE_EMAIL_API_TOKEN = "token";
+    try {
+      for (const settle of ["finish", "expireClaim"] as const) {
+        const { row, ctx } = fixture();
+        const claim = await run("claim", ctx, { suspensionId: "suspension" });
+        // Support lifts the ban before the send settles.
+        row.status = "resolved";
+        await run(settle, ctx, {
+          suspensionId: "suspension",
+          attempt: claim.attempt,
+          status: "sent",
+        });
+        expect(row.restore_notice_status).toBe("pending");
+        expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+          0,
+          expect.anything(),
+          { suspensionId: "suspension", kind: "restoration" },
+        );
+      }
+    } finally {
+      delete process.env.CLOUDFLARE_ACCOUNT_ID;
+      delete process.env.CLOUDFLARE_EMAIL_API_TOKEN;
+    }
+  });
+
   it("gives up after the last retryable attempt", async () => {
     const { row, ctx } = fixture();
     for (let attempt = 1; attempt <= 4; attempt++) {
