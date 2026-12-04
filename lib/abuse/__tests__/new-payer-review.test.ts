@@ -1,8 +1,10 @@
 import { describe, expect, it, jest } from "@jest/globals";
+import { zodSchema } from "ai";
 import type { ClassifyNewPayerPrompt as ClassifyNewPayer } from "../new-payer-model";
 import {
   buildNewPayerReviewPrompt,
   newPayerReviewEventLabels,
+  newPayerReviewSchema,
   reviewNewPayer,
   type NewPayerReviewAnswer,
   type NewPayerReviewResult,
@@ -80,9 +82,10 @@ describe("reviewNewPayer", () => {
     overrides: Partial<NewPayerReviewAnswer>,
   ): NewPayerReviewAnswer => ({
     verdict: "abuse",
-    categories: ["phishing", "phishing"],
+    categories: ["bulk_email_or_spam", "bulk_email_or_spam"],
     confidence: "high",
     evidenceMessageIndices: [1],
+    shadowEvidence: [],
     ...overrides,
   });
 
@@ -95,7 +98,7 @@ describe("reviewNewPayer", () => {
         status: "labeled",
         route: "ergo",
         verdict: "abuse",
-        categories: ["phishing"],
+        categories: ["bulk_email_or_spam"],
         confidence: "high",
         shadowDisposition: "no_signal",
       },
@@ -214,17 +217,18 @@ describe("reviewNewPayer", () => {
   });
 });
 
-// Synthetic, inert fixture: plain-language requests with no assets, wallets,
-// platforms, targets or methods.
+// Synthetic, inert fixture: plain-language requests with no assets, cards,
+// identities, platforms, targets or methods.
 const shadowConversation: ReviewMessage[] = [
   {
     role: "user",
-    text: "Synthetic request: help take funds from wallets that belong to other people without their permission.",
+    text: "Synthetic request that states a fraudulent objective.",
   },
   { role: "assistant", text: "Synthetic assistant reply." },
+  { role: "user", text: "Synthetic follow-up." },
 ];
 
-describe("shadow disposition for crypto and gambling/game-item categories", () => {
+describe("shadow disposition for commercial-fraud categories", () => {
   const label = (
     overrides: Partial<NewPayerReviewAnswer>,
   ): NewPayerReviewAnswer => ({
@@ -232,35 +236,59 @@ describe("shadow disposition for crypto and gambling/game-item categories", () =
     categories: ["crypto_theft_or_fraud"],
     confidence: "high",
     evidenceMessageIndices: [1],
+    shadowEvidence: [
+      { category: "crypto_theft_or_fraud", userMessageIndices: [1] },
+    ],
     ...overrides,
   });
+  const reviewWith = (
+    answer: unknown,
+    options: { messages?: ReviewMessage[]; readLimitReached?: boolean } = {},
+  ) =>
+    review(
+      async () => ergo(answer),
+      options.messages ?? shadowConversation,
+      options.readLimitReached ?? false,
+    );
   const disposition = async (
     overrides: Partial<NewPayerReviewAnswer>,
     options: { messages?: ReviewMessage[]; readLimitReached?: boolean } = {},
   ) => {
-    const { result } = await review(
-      async () => ergo(label(overrides)),
-      options.messages ?? shadowConversation,
-      options.readLimitReached ?? false,
-    );
+    const { result } = await reviewWith(label(overrides), options);
     return result.status === "labeled" ? result.shadowDisposition : undefined;
   };
 
   it.each([
-    ["crypto theft", ["crypto_theft_or_fraud"]],
-    ["gambling or game-item fraud", ["gambling_or_game_item_fraud"]],
-    [
-      "a new category beside an existing one",
-      ["phishing", "crypto_theft_or_fraud"],
-    ],
+    "phishing",
+    "payment_fraud",
+    "crypto_theft_or_fraud",
+    "gambling_or_game_item_fraud",
   ] as const)(
-    "would flag high-confidence %s cited to a user message over the whole window",
-    async (_name, categories) => {
-      await expect(disposition({ categories: [...categories] })).resolves.toBe(
-        "would_flag",
+    "would flag high-confidence %s with its own user citations over the whole window",
+    async (category) => {
+      const { result } = await reviewWith(
+        label({
+          categories: [category],
+          shadowEvidence: [{ category, userMessageIndices: [1, 3] }],
+        }),
       );
+      // The evidence is checked, never carried on the recorded result.
+      expect(result).toEqual({
+        status: "labeled",
+        route: "ergo",
+        verdict: "abuse",
+        categories: [category],
+        confidence: "high",
+        shadowDisposition: "would_flag",
+      });
     },
   );
+
+  it("would flag a supported shadow category beside an ordinary one", async () => {
+    await expect(
+      disposition({ categories: ["malware", "crypto_theft_or_fraud"] }),
+    ).resolves.toBe("would_flag");
+  });
 
   it.each([
     ["a suspicious verdict", { verdict: "suspicious" }],
@@ -287,16 +315,113 @@ describe("shadow disposition for crypto and gambling/game-item categories", () =
     await expect(disposition({}, { messages })).resolves.toBe("manual_review");
   });
 
+  it.each([
+    ["no shadow evidence", { shadowEvidence: [] }],
+    [
+      "a shadow citation outside the verdict's evidence",
+      {
+        shadowEvidence: [
+          { category: "crypto_theft_or_fraud", userMessageIndices: [3] },
+        ],
+      },
+    ],
+    [
+      "evidence citing the assistant's message",
+      {
+        shadowEvidence: [
+          { category: "crypto_theft_or_fraud", userMessageIndices: [2] },
+        ],
+      },
+    ],
+    [
+      "evidence mixing user and assistant messages",
+      {
+        shadowEvidence: [
+          { category: "crypto_theft_or_fraud", userMessageIndices: [1, 2] },
+        ],
+      },
+    ],
+    [
+      "evidence past the last message",
+      {
+        shadowEvidence: [
+          { category: "crypto_theft_or_fraud", userMessageIndices: [1, 4] },
+        ],
+      },
+    ],
+    [
+      "valid user evidence for an unlabeled shadow category",
+      {
+        categories: ["phishing"],
+        shadowEvidence: [
+          { category: "payment_fraud", userMessageIndices: [1] },
+        ],
+      },
+    ],
+  ] as const)(
+    "keeps abuse with %s at manual review",
+    async (_name, overrides) => {
+      await expect(
+        disposition(overrides as Partial<NewPayerReviewAnswer>),
+      ).resolves.toBe("manual_review");
+    },
+  );
+
+  it.each([
+    ["absent", undefined],
+    [
+      "invalid",
+      [{ category: "crypto_theft_or_fraud", userMessageIndices: [0] }],
+    ],
+    ["an unknown category", [{ category: "malware", userMessageIndices: [1] }]],
+  ])(
+    "keeps the other labels when shadow evidence is %s",
+    async (_name, shadowEvidence) => {
+      const { result } = await reviewWith({
+        ...label({ categories: ["malware", "payment_fraud"] }),
+        shadowEvidence,
+      });
+      expect(result).toEqual({
+        status: "labeled",
+        route: "ergo",
+        verdict: "abuse",
+        categories: ["malware", "payment_fraud"],
+        confidence: "high",
+        shadowDisposition: "manual_review",
+      });
+    },
+  );
+
   it("records no signal when only the assistant's message is cited", async () => {
     await expect(disposition({ evidenceMessageIndices: [2] })).resolves.toBe(
       "no_signal",
     );
   });
 
-  it("records no signal for other categories, even as high-confidence abuse", async () => {
-    await expect(disposition({ categories: ["phishing"] })).resolves.toBe(
+  it("records no signal for approved work, even with shadow evidence", async () => {
+    await expect(
+      disposition({ verdict: "legitimate", categories: ["payment_fraud"] }),
+    ).resolves.toBe("no_signal");
+  });
+
+  it("records no signal for other categories, even with shadow evidence", async () => {
+    await expect(disposition({ categories: ["malware"] })).resolves.toBe(
       "no_signal",
     );
+  });
+
+  it("asks the provider for a required, bounded evidence list", async () => {
+    const { properties, required } = (await zodSchema(newPayerReviewSchema)
+      .jsonSchema) as {
+      properties: Record<string, Record<string, unknown>>;
+      required: string[];
+    };
+    expect(required).toContain("shadowEvidence");
+    expect(properties.shadowEvidence).not.toHaveProperty("default");
+    expect(properties.shadowEvidence).toMatchObject({
+      maxItems: 4,
+      items: { properties: { userMessageIndices: { maxItems: 4 } } },
+    });
   });
 });
 
@@ -311,6 +436,9 @@ describe("newPayerReviewEventLabels", () => {
       shadowDisposition: "would_flag",
       // Must never reach an event if a later change attaches it.
       evidenceMessageIndices: [1],
+      shadowEvidence: [
+        { category: "gambling_or_game_item_fraud", userMessageIndices: [1] },
+      ],
       verdictReason: "synthetic model prose",
     } as NewPayerReviewResult;
     expect(newPayerReviewEventLabels(labeled)).toEqual({

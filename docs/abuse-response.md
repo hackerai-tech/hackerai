@@ -429,35 +429,10 @@ the route that answered (`ergo` or `deepseek`), a shadow disposition and
 message counts; message text, cited message numbers and model prose are never
 stored.
 
-### Crypto and gambling/game-item shadow categories
+### Shadow fraud categories
 
-`crypto_theft_or_fraud` and `gambling_or_game_item_fraud` are studied in shadow
-alongside the other categories, with the same score threshold, schedule,
-model calls, evidence checks and redaction. The shared policy
-requires the user's own request to show concrete intent: taking or moving
-other people's crypto assets without authorization or deceiving recipients
-with fake tokens; or manipulating real gambling balances, payouts or item
-acquisition without authorization, or passing off counterfeit game items that
-carry monetary value. Cryptocurrency work, game modding, cheat and anti-cheat
-research, gambling discussion, legitimate trading, authenticity checks and
-authorized security work are not enough on their own. Unclear ownership,
-authorization or counterfeiting is `suspicious`, not `abuse`.
-
-Every labeled review records `review_shadow_disposition`, computed by
-`newPayerShadowDisposition` from the checked labels and the review's coverage:
-
-- `would_flag`: an `abuse` verdict with high confidence in one of these
-  categories, after the user-citation check, with every available message
-  reviewed. The backend read must not be cut short and the prompt budget must
-  not drop a message.
-- `manual_review`: either category with a `suspicious` verdict, medium or low
-  confidence, or incomplete coverage.
-- `no_signal`: neither category is labeled, including when an unsupported
-  label falls to `insufficient_evidence`.
-
-The disposition is measurement only. Nothing suspends, limits or notifies an
-account from it; compare it with later Stripe outcomes before proposing any
-enforcement.
+The shadow review distinguishes explicit fraud or deceptive intent from
+authorized testing. Labeled reviews record a disposition for measurement only.
 
 Change `NEW_PAYER_RISK_VERSION` with any weight or signal change, and
 `NEW_PAYER_REVIEW_VERSION` with any prompt, model route or label change, so
