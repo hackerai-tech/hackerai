@@ -1006,6 +1006,37 @@ describe("SubagentsSidebar", () => {
     );
   });
 
+  it("keeps the phone close action while a child tab loads or is unavailable", () => {
+    let owned: unknown = undefined;
+    mockUseQuery.mockImplementation((query) => {
+      if (query === "getOwned") return owned;
+      if (query === "listForParentMessage") return [];
+      return [];
+    });
+    const onClose = jest.fn();
+    // A fresh element per render so React re-reads the changed query result.
+    const panel = () => (
+      <SubagentTabPanel
+        subagentId="sa_missing"
+        content={{
+          kind: "subagents",
+          parentMessageId: "parent-message",
+          toolCallId: "tool-1",
+        }}
+        onClose={onClose}
+      />
+    );
+    const { rerender } = render(panel());
+    expect(screen.getByRole("status")).toHaveTextContent("Loading subagent");
+    fireEvent.click(screen.getByRole("button", { name: "Close tab" }));
+
+    owned = null;
+    rerender(panel());
+    expect(screen.getByRole("status")).toHaveTextContent("no longer available");
+    fireEvent.click(screen.getByRole("button", { name: "Close tab" }));
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
   it("records abandonment only for the working child tab shown when Computer closes", () => {
     const secondChild = { ...activeChild, subagent_id: "sa_active_2" };
     mockUseQuery.mockImplementation((query, args) => {

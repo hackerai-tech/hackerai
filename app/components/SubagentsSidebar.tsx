@@ -1239,13 +1239,25 @@ export const SubagentTabPanel = ({
     [content.parentMessageId, content.toolCallId, selected?.parent_message_id],
   );
 
+  const closeButton = onClose && (
+    <button
+      type="button"
+      onClick={onClose}
+      className="min-h-11 shrink-0 rounded-md border border-border px-3 text-xs text-muted-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      Close tab
+    </button>
+  );
   if (!selected) {
     return (
-      <p role="status" className="p-4 text-sm text-muted-foreground">
-        {owned === undefined || runs === undefined
-          ? "Loading subagent…"
-          : "This subagent is no longer available."}
-      </p>
+      <div className="flex items-start gap-2 p-1">
+        <p role="status" className="flex-1 p-3 text-sm text-muted-foreground">
+          {owned === undefined || runs === undefined
+            ? "Loading subagent…"
+            : "This subagent is no longer available."}
+        </p>
+        {closeButton}
+      </div>
     );
   }
   return (
@@ -1261,15 +1273,7 @@ export const SubagentTabPanel = ({
             </p>
           )}
         </div>
-        {onClose && (
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-h-11 shrink-0 rounded-md border border-border px-3 text-xs text-muted-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            Close tab
-          </button>
-        )}
+        {closeButton}
       </div>
       <RunStatus key={selected.subagent_id} child={selected} />
       <Transcript child={selected} sidebarContent={transcriptContent} />
