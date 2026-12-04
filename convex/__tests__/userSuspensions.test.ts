@@ -253,6 +253,29 @@ describe("userSuspensions", () => {
       );
     });
 
+    it("queues one email when support restricts an account for security abuse", async () => {
+      const { ctx, rows } = makeMockCtx();
+      const { upsertActive } = await import("../userSuspensions");
+      const args = {
+        ...baseArgs,
+        stripeCustomerId: undefined,
+        category: "security_abuse",
+        source: "support",
+        sourceId: "abuse_case_123",
+      };
+
+      await (upsertActive as any).handler(ctx, args);
+      await (upsertActive as any).handler(ctx, args);
+
+      expect(rows[0].notice_status).toBe("pending");
+      expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+      expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+        0,
+        expect.anything(),
+        { suspensionId: rows[0]._id },
+      );
+    });
+
     it("does not email billing holds or when sending is not configured", async () => {
       const { upsertActive } = await import("../userSuspensions");
       const hold = makeMockCtx();

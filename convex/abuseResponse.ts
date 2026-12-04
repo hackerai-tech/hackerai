@@ -26,6 +26,7 @@ import {
   summarizeResponse,
   type AbuseResponseScope,
 } from "./lib/abuseResponse";
+import { queueSuspensionNotice } from "./lib/suspensionNotices";
 
 // Late or completed reports: restrict the verified account, revoke local
 // access, and request cancellation of currently active owned work. This path
@@ -410,6 +411,9 @@ export const apply = mutation({
       revision: row.revision + 1,
       updatedAt: now,
     });
+    // Last write, and only for a restriction this response created: an
+    // adopted row was already active, and a resumed response never reaches here.
+    if (!planned.existing) await queueSuspensionNotice(ctx, suspensionId);
     return {
       outcome: "applied" as const,
       operationToken: args.operationToken,

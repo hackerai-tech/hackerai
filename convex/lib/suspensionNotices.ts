@@ -7,9 +7,9 @@ import {
 } from "../../lib/suspension-notice-mail";
 
 /**
- * Queue the ban email for a suspension that just became active. A row that
- * already has a notice keeps it, so webhook retries and reactivations of the
- * same source never send a second email.
+ * Queue the ban email in the transaction that activated the row. A row with
+ * a notice keeps it, so retries and reactivations of the same source do not
+ * enqueue a second email.
  */
 export async function queueSuspensionNotice(
   ctx: MutationCtx,
