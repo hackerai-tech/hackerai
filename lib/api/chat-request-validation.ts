@@ -2,7 +2,10 @@ import type { UIMessage } from "ai";
 import { ChatSDKError } from "@/lib/errors";
 import { AGENT_API_ENDPOINT } from "@/lib/api/agent-endpoints";
 
-const CHAT_MESSAGE_ROLES = new Set(["user", "assistant", "system"]);
+// Clients may send only user and assistant messages. System messages are
+// built by the server (system prompt, trusted replay prefix); a client-sent
+// system message would reach the model with system authority.
+const CHAT_MESSAGE_ROLES = new Set(["user", "assistant"]);
 
 const getValueKind = (value: unknown): string =>
   value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
@@ -130,7 +133,11 @@ export const requireChatMessagesArray = (messages: unknown): UIMessage[] => {
       typeof message.role !== "string" ||
       !CHAT_MESSAGE_ROLES.has(message.role)
     ) {
-      throw invalidMessagesError(`${field}.role`, message.role, "invalid_role");
+      throw invalidMessagesError(
+        `${field}.role`,
+        message.role,
+        message.role === "system" ? "system_role_not_allowed" : "invalid_role",
+      );
     }
 
     if (!Array.isArray(message.parts)) {

@@ -321,6 +321,20 @@ const parseAgentTriggerRequestBody = async (
       }),
     };
   }
+  // System messages are built by the server; a client-sent one would reach
+  // the model with system authority.
+  if (
+    body.messages.some(
+      (message) => (message as { role?: unknown }).role === "system",
+    )
+  ) {
+    return {
+      ok: false,
+      response: new NextResponse("System messages are not accepted", {
+        status: 400,
+      }),
+    };
+  }
   if (
     body.agentRunRequestId !== undefined &&
     (typeof body.agentRunRequestId !== "string" ||
