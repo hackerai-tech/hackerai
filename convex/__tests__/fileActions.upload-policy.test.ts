@@ -68,6 +68,20 @@ jest.mock("../lib/utils", () => ({
   validateServiceKey: jest.fn(),
 }));
 
+// Upstash Redis holds both the billing recovery record and upload limits.
+const mockRedisGet = jest.fn<(key: string) => Promise<unknown>>();
+jest.mock("@upstash/redis", () => ({
+  Redis: jest.fn(() => ({ get: (key: string) => mockRedisGet(key) })),
+}));
+const mockGetRemaining = jest.fn<(key: string) => Promise<unknown>>();
+jest.mock("@upstash/ratelimit", () => {
+  class Ratelimit {
+    static slidingWindow = jest.fn(() => "sliding-window");
+    getRemaining = (key: string) => mockGetRemaining(key);
+  }
+  return { default: { Ratelimit }, Ratelimit };
+});
+
 // 1x1 PNG that passes the structural PNG checks (chunk CRCs, IDAT inflate).
 const VALID_PNG_BYTES = Uint8Array.from(
   Buffer.from(
@@ -525,6 +539,88 @@ describe("fileActions saveFile upload policy", () => {
         content: undefined,
       }),
     );
+  });
+
+  describe("stale Free token with a verified billing recovery", () => {
+    const recordKey = "auth:billing-entitlement:v1:user123:org-a";
+    const agentUpload = {
+      s3Key: "users/user123/notes.txt",
+      name: "notes.txt",
+      mediaType: "text/plain",
+      size: 1024,
+      mode: "agent" as const,
+    };
+    const freeOrgCtx = () => {
+      const ctx = makeCtx();
+      ctx.auth.getUserIdentity.mockResolvedValue({
+        subject: "user123",
+        org_id: "org-a",
+        entitlements: [],
+      });
+      return ctx;
+    };
+    const storeRecord = (record: Record<string, unknown>) =>
+      mockRedisGet.mockImplementation(async (key) =>
+        key === recordKey
+          ? {
+              tier: "pro-plus",
+              checkedAt: Date.now() - 1_000,
+              outcome: "verified",
+              ...record,
+            }
+          : null,
+      );
+
+    beforeEach(() => {
+      process.env.UPSTASH_REDIS_REST_URL = "https://redis.example";
+      process.env.UPSTASH_REDIS_REST_TOKEN = "synthetic-token";
+      mockRedisGet.mockReset();
+      mockGetRemaining.mockResolvedValue({
+        remaining: 10,
+        limit: 800,
+        reset: Date.now() + 60_000,
+      });
+    });
+
+    it("finalizes the upload against the recovered Pro+ upload limit", async () => {
+      storeRecord({});
+      const { saveFile } = await import("../fileActions");
+      const ctx = freeOrgCtx();
+
+      await expect(saveFile.handler(ctx, agentUpload)).resolves.toMatchObject({
+        fileId: "file_123",
+      });
+      expect(mockRedisGet).toHaveBeenCalledWith(recordKey);
+      expect(mockGetRemaining).toHaveBeenCalledWith(
+        "user123:pro-plus:s3_upload",
+      );
+    });
+
+    it.each([
+      [
+        "a failed billing lookup",
+        () => storeRecord({ outcome: "lookup_failed" }),
+      ],
+      ["no record", () => mockRedisGet.mockResolvedValue(null)],
+      [
+        "an expired record",
+        () => storeRecord({ checkedAt: Date.now() - 11 * 60_000 }),
+      ],
+      [
+        "a Redis read failure",
+        () => mockRedisGet.mockRejectedValue(new Error("Redis down")),
+      ],
+    ])("keeps finalization paid-only after %s", async (_, arrange) => {
+      arrange();
+      const { saveFile } = await import("../fileActions");
+      const ctx = freeOrgCtx();
+
+      await expect(saveFile.handler(ctx, agentUpload)).rejects.toMatchObject({
+        data: expect.objectContaining({ code: "PAID_PLAN_REQUIRED" }),
+      });
+      expect(ctx.runQuery).not.toHaveBeenCalled();
+      expect(ctx.runMutation).not.toHaveBeenCalled();
+    });
   });
 
   it("rejects Agent files above the sandbox staging cap", async () => {

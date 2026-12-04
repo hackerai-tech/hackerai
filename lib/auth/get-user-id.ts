@@ -11,6 +11,7 @@ import {
   resolveSubscriptionTier,
 } from "@/lib/auth/entitlements";
 import { isEndedSessionRefreshError } from "@/lib/auth/expected-auth-errors";
+import { resolveAuthorizedSubscription } from "@/lib/auth/entitlement-recovery";
 import {
   analyticsAccountCohort,
   type AnalyticsAccountCohort,
@@ -104,7 +105,16 @@ export const getUserIDAndPro = async (
 
     reportPhase("entitlements");
     const entitlements = parseEntitlements(session.entitlements);
-    const subscription = resolveSubscriptionTier(entitlements);
+    const tokenSubscription = resolveSubscriptionTier(entitlements);
+    const organizationId = (session as any).organizationId as
+      string | undefined;
+    // Match the tier /api/entitlements shows when the token's Stripe sync is
+    // stale. Only Free organization members can reach the shared record.
+    const subscription = await resolveAuthorizedSubscription({
+      userId: session.user.id,
+      organizationId,
+      tokenSubscription,
+    });
 
     return {
       userId: session.user.id,
@@ -113,7 +123,7 @@ export const getUserIDAndPro = async (
       analyticsAccountCohort: analyticsAccountCohort(
         getSessionUserEmail(session),
       ),
-      organizationId: (session as any).organizationId as string | undefined,
+      organizationId,
       freeQuotaSubject: createFreeQuotaSubject(getSessionUserEmail(session)),
       freeUsageQuotaSubject:
         subscription === "free"
