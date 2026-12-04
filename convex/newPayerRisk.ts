@@ -90,10 +90,10 @@ const MAX_REVIEW_CHAT_LOOKUPS = 500;
 
 /**
  * Visible text of a new payer's messages from the week before their first
- * payment through the day after, oldest first, for the shadow AI review of
- * accounts the risk score selects. Hidden messages, tool, reasoning and file
- * parts, and chats being deleted are left out. The caller redacts the text
- * before any model sees it and stores only the review's labels.
+ * payment through the day after, oldest first, for the AI review of
+ * accounts the risk score selects. Copied and hidden messages, tool, reasoning
+ * and file parts, and chats being deleted are left out. The caller redacts
+ * the text before any model sees it and stores only the review's labels.
  */
 export const reviewMessages = query({
   args: {
@@ -134,7 +134,10 @@ export const reviewMessages = query({
         break;
       }
       bytesRead += getDocumentSize(message);
+      // Forks and branches assign copies to the new chat owner while keeping
+      // the original text and role. Exclude those copies from review evidence.
       if (
+        message.source_message_id !== undefined ||
         message.is_hidden === true ||
         (message.role !== "user" && message.role !== "assistant")
       ) {
