@@ -36,6 +36,7 @@ const answer = (
   categories: ["bulk_email_or_spam", "bulk_email_or_spam"],
   confidence: "high",
   evidenceMessageIndices: [1],
+  shadowEvidence: [],
   activity: "bulk_email_or_messaging",
   verdictReason: "The user asked to send unsolicited mail in bulk.",
   findings: [
@@ -78,7 +79,7 @@ describe("explainNewPayer", () => {
     const { output, report, classify } = await explain(answer());
     expect(classify.mock.calls[0][0]).not.toContain(plantedSecret);
     expect(output).toEqual({
-      version: "new-payer-review-explain-v3",
+      version: "new-payer-review-explain-v4",
       status: "sealed",
       coverage: "complete",
       providerReportedUsd: 0.02,
@@ -234,7 +235,7 @@ describe("explainNewPayer", () => {
     });
     expect(classify).not.toHaveBeenCalled();
     expect(output).toEqual({
-      version: "new-payer-review-explain-v3",
+      version: "new-payer-review-explain-v4",
       status: "no_messages",
       coverage: "none",
     });
@@ -258,7 +259,7 @@ describe("explainNewPayer", () => {
       },
     });
     expect(output).toEqual({
-      version: "new-payer-review-explain-v3",
+      version: "new-payer-review-explain-v4",
       status: "unavailable",
       coverage: "complete",
     });
@@ -281,7 +282,7 @@ describe("explainNewPayer", () => {
         classify: async () => ({ failure, providerReportedUsd: 0.03 }),
       });
       expect(output).toEqual({
-        version: "new-payer-review-explain-v3",
+        version: "new-payer-review-explain-v4",
         status,
         coverage: "complete",
         providerReportedUsd: 0.03,
@@ -305,6 +306,9 @@ const gamingAnswer = (overrides: Partial<NewPayerExplainAnswer> = {}) =>
     categories: ["gambling_or_game_item_fraud"],
     activity: "general_assistance",
     verdictReason: "The user asked to sell counterfeit game items as genuine.",
+    shadowEvidence: [
+      { category: "gambling_or_game_item_fraud", userMessageIndices: [1] },
+    ],
     findings: [
       {
         basis: "user_request",
@@ -326,6 +330,47 @@ describe("explainNewPayer shadow disposition", () => {
       verdict: "abuse",
       categories: ["gambling_or_game_item_fraud"],
       shadowDisposition: "would_flag",
+    });
+    // Shadow citations are only checked, never sealed.
+    expect(JSON.stringify(report)).not.toMatch(
+      /shadowEvidence|userMessageIndices|verdictEvidence/,
+    );
+  });
+
+  it("does not let user evidence for another category unlock the flag", async () => {
+    const { report } = await explain(
+      gamingAnswer({
+        shadowEvidence: [
+          { category: "payment_fraud", userMessageIndices: [1] },
+        ],
+      }),
+      { messages: gamingConversation },
+    );
+    expect(report).toMatchObject({
+      verdict: "abuse",
+      categories: ["gambling_or_game_item_fraud"],
+      shadowDisposition: "manual_review",
+    });
+  });
+
+  it("requires a shadow citation to support a kept user finding", async () => {
+    const { report } = await explain(
+      gamingAnswer({
+        evidenceMessageIndices: [1, 3],
+        shadowEvidence: [
+          { category: "gambling_or_game_item_fraud", userMessageIndices: [3] },
+        ],
+      }),
+      {
+        messages: [
+          ...gamingConversation,
+          { role: "user", text: "Unrelated synthetic follow-up." },
+        ],
+      },
+    );
+    expect(report).toMatchObject({
+      verdict: "abuse",
+      shadowDisposition: "manual_review",
     });
   });
 

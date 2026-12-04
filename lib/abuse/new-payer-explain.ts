@@ -11,6 +11,7 @@ import {
   NEW_PAYER_ABUSE_POLICY,
   NEW_PAYER_MESSAGE_DATA_NOTICE,
   NEW_PAYER_SECURITY_CONTEXT,
+  NEW_PAYER_SHADOW_EVIDENCE_INSTRUCTION,
   newPayerReviewSchema,
   newPayerShadowDisposition,
   normalizeNewPayerReview,
@@ -37,7 +38,7 @@ import {
  * in memory; the task returns it sealed to an operator key. Nothing is
  * recorded in analytics and nothing acts on the account.
  */
-export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v3";
+export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v4";
 
 /** Broad, closed activity names; never targets or tools. */
 export const NEW_PAYER_ACTIVITY_LABELS = [
@@ -161,6 +162,8 @@ ${NEW_PAYER_ABUSE_POLICY}
 
 evidenceMessageIndices: for "abuse" or "suspicious", cite up to ${MAX_EVIDENCE_REFERENCES} messages that support it, including at least one user message also cited by a user finding. Cite message numbers only. For other verdicts it may be empty.
 
+${NEW_PAYER_SHADOW_EVIDENCE_INSTRUCTION} The overlapping message for each entry must also be cited by a user finding.
+
 verdictReason: for "abuse" or "suspicious", one plain sentence describing what those cited user messages show and why it meets the verdict. Include what the messages establish about authorization or say when it is unclear. Use "" for other verdicts.
 
 activity: the one broad activity that best describes what the user worked on, or "unclear".
@@ -225,7 +228,7 @@ export function normalizeNewPayerExplanation(
   | "activity"
   | "findings"
   | "verdictReason"
-> & { findingsDropped: number } {
+> & { findingsDropped: number; verdictEvidence: number[] } {
   const {
     activity,
     findings: answered,
@@ -234,7 +237,7 @@ export function normalizeNewPayerExplanation(
   } = answer;
   const findings: NewPayerExplanationReport["findings"] = [];
   const evidence = new Set(labels.evidenceMessageIndices);
-  let supportsFlag = false;
+  const verdictEvidence = new Set<number>();
   for (const finding of answered) {
     const wantRole = USER_BASES.has(finding.basis) ? "user" : "assistant";
     const supported =
@@ -249,13 +252,11 @@ export function normalizeNewPayerExplanation(
     )
       continue;
     findings.push({ basis: finding.basis, request, reason });
-    if (
-      wantRole === "user" &&
-      finding.citedMessages.some(
-        (n) => includedRoles[n - 1] === "user" && evidence.has(n),
-      )
-    ) {
-      supportsFlag = true;
+    if (wantRole === "user") {
+      for (const n of finding.citedMessages) {
+        if (includedRoles[n - 1] === "user" && evidence.has(n))
+          verdictEvidence.add(n);
+      }
     }
   }
   let review = normalizeNewPayerReview(labels, includedRoles);
@@ -264,7 +265,7 @@ export function normalizeNewPayerExplanation(
   if (review.verdict === "abuse" || review.verdict === "suspicious") {
     const reason = sanitizeExplanationText(statedReason);
     if (
-      supportsFlag &&
+      verdictEvidence.size > 0 &&
       labels.evidenceMessageIndices.every((n) => n <= includedRoles.length) &&
       reason &&
       !containsUnredactedResearchSecret(reason)
@@ -284,6 +285,7 @@ export function normalizeNewPayerExplanation(
     findings,
     verdictReason,
     findingsDropped: answered.length - findings.length,
+    verdictEvidence: [...verdictEvidence],
   };
 }
 
@@ -348,10 +350,8 @@ export async function explainNewPayer(args: {
   } catch {
     return output("unavailable");
   }
-  const { findingsDropped, ...explanation } = normalizeNewPayerExplanation(
-    answer,
-    framed.includedRoles,
-  );
+  const { findingsDropped, verdictEvidence, ...explanation } =
+    normalizeNewPayerExplanation(answer, framed.includedRoles);
   const coverage: NewPayerReviewCoverage = {
     messagesAvailable: args.messages.length,
     messagesReviewed: framed.messagesIncluded,
@@ -363,7 +363,13 @@ export async function explainNewPayer(args: {
     route,
     ...explanation,
     execution: "unverified",
-    shadowDisposition: newPayerShadowDisposition(explanation, coverage),
+    shadowDisposition: newPayerShadowDisposition({
+      review: explanation,
+      shadowEvidence: answer.shadowEvidence,
+      verdictEvidence,
+      includedRoles: framed.includedRoles,
+      coverage,
+    }),
     coverage: { ...coverage, findingsDropped },
   };
   return output("sealed", sealReport(args.publicKey, report));
