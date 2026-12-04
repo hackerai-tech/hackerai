@@ -3320,6 +3320,114 @@ it.each<[string, boolean, Parameters<typeof captureBrowserFrame>[6]]>([
   },
 );
 
+/** The status helper's exit2 missing-socket packet beside the first plain OPEN still running. */
+const preSocketOpenPacket = (override: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    diagnostic_reason: "socket_stat",
+    diagnostic_error: "missing",
+    wrapper_receipt_version: 1,
+    wrapper_action: "open",
+    wrapper_phase: "started",
+    wrapper_exit: "none",
+    wrapper_session_matches: true,
+    wrapper_age: "lt10s",
+    open_receipt_version: 1,
+    open_receipt_status: "recorded",
+    open_phase: "started",
+    open_exit: "none",
+    open_session_matches: true,
+    open_age: "lt10s",
+    w1: 3,
+    k1: 3,
+    l1: [1, 0, 0],
+    h1: 0,
+    close_receipt: [1, "not_observed"],
+    open_idle: [1, "15m"],
+    cp1: 0,
+    op1: 1,
+    cv: [1, 0],
+    private: "PRIVATE",
+    ...override,
+  });
+
+it.each([true, false])(
+  "projects the GET's own pre-socket OPEN proof (fresh: %s) as one versioned field",
+  async (requireFresh) => {
+    const context = await observeStatusExit(
+      2,
+      preSocketOpenPacket(),
+      requireFresh,
+    );
+    const { capture_open_pre_socket_v1: projected, ...existing } = context;
+    expect(projected).toBe("still_started");
+    // Every existing field is unchanged beside the one new field.
+    expect(existing).toEqual(
+      await observeStatusExit(
+        2,
+        preSocketOpenPacket({ op1: undefined }),
+        requireFresh,
+      ),
+    );
+    expect(existing).toMatchObject({
+      capture_command_exit_code: 2,
+      capture_precondition_reason: "socket_stat",
+      capture_precondition_error: "missing",
+      capture_wrapper_action: "open",
+      capture_wrapper_phase: "started",
+      capture_wrapper_process_visibility: "same_incarnation_visible",
+      capture_open_phase: "started",
+      capture_close_receipt_status: "not_observed",
+      capture_close_proof_failure_v1: "proof_absent",
+    });
+    expect(JSON.stringify(context)).not.toContain("PRIVATE");
+  },
+);
+
+it.each<[string, Record<string, unknown>, number?]>([
+  ["an older helper", { op1: undefined }],
+  ["another code", { op1: 2 }],
+  ["a string code", { op1: "1" }],
+  ["a boolean code", { op1: true }],
+  ["a close proof that names a later selection", { cp1: 5 }],
+  ["an unmeasured close proof", { cp1: undefined }],
+  ["another wrapper incarnation", { w1: 2 }],
+  ["a zombie wrapper", { w1: 4 }],
+  ["another session's wrapper", { wrapper_session_matches: false }],
+  ["another latest command", { wrapper_action: "other" }],
+  [
+    "a completed OPEN",
+    {
+      wrapper_phase: "completed",
+      wrapper_exit: 0,
+      open_phase: "completed",
+      open_exit: 0,
+    },
+  ],
+  ["another session's sticky OPEN", { open_session_matches: false }],
+  ["an unrecorded sticky OPEN", { open_receipt_status: "not_observed" }],
+  ["an unreadable status socket", { diagnostic_error: "permission" }],
+  ["a deadline exit", { deadline: [1, "awaiting_response"] }, 3],
+])(
+  "omits the pre-socket OPEN proof for %s",
+  async (_case, override, exitCode = 2) => {
+    const context = await observeStatusExit(
+      exitCode,
+      preSocketOpenPacket(override),
+    );
+    expect(context.capture_command_exit_code).toBe(exitCode);
+    expect(context).not.toHaveProperty("capture_open_pre_socket_v1");
+  },
+);
+
+it("never projects the pre-socket OPEN proof for a lookup without the closed opt-in", async () => {
+  const context = await observeStatusExit(2, preSocketOpenPacket(), false, {});
+  expect(context).toMatchObject({
+    capture_precondition_reason: "socket_stat",
+    capture_open_phase: "started",
+  });
+  expect(context).not.toHaveProperty("capture_open_pre_socket_v1");
+});
+
 it("never projects a close-proof code from the GET's fresh screenshot", async () => {
   const sandbox = fixture();
   const run = sandbox.commands.run.getMockImplementation()!;

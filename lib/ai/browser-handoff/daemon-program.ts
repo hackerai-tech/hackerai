@@ -490,6 +490,11 @@ function wrapperReceipt() {
         ['unset', 'disabled', 'lt_15m', '15m', 'gt_15m', 'unparsed'].includes(open.idle_env)) {
       result.open_idle = [1, open.idle_env];
     }
+    // The selected session's latest wrapper and its sticky record show the same plain
+    // OPEN STARTED, with that exact wrapper incarnation visible.
+    const stillOpening = receipt.action === 'open' && receipt.phase === 'started' &&
+      receipt.session_key === sessionKey && result.w1 === 3 && open?.session_key === sessionKey &&
+      open.phase === 'started' && open.at === receipt.at && open.o1 === 0;
     // Only a matching successful OPEN makes this the selected daemon's sidecar.
     // Compact tuple: v1, PID-file status, process visibility (finite codes only).
     if (open?.session_key === sessionKey && open.phase === 'completed' && open.exit === 0) {
@@ -527,9 +532,7 @@ function wrapperReceipt() {
           }
         }
       }
-    } else if (queueSnapshot && receipt.action === 'open' && receipt.phase === 'started' &&
-        receipt.session_key === sessionKey && result.w1 === 3 && open?.session_key === sessionKey &&
-        open.phase === 'started' && open.at === receipt.at && open.o1 === 0) {
+    } else if (queueSnapshot && stillOpening) {
       // The selected plain OPEN observed STARTED before and after the sample, never a
       // cause or navigation. q1 is dropped first at the cap, so the fields scoping it remain.
       const queue = listenerQueue();
@@ -552,6 +555,13 @@ function wrapperReceipt() {
         if (Number.isSafeInteger(screenshotWriteAt) && receipt.at !== screenshotWriteAt)
           result.ot1 = receipt.at < screenshotWriteAt ? 1 : 2;
       }
+    } else if (statusSocketMissing && closeProofFailure === 0 && stillOpening &&
+        openStillStarted(receipt, sessionKey)) {
+      // op1: an opted-in status whose selected socket had no entry and no close proof,
+      // beside that same plain OPEN still STARTED with its exact incarnation visible on
+      // one reread of both receipts. An OPEN in progress, not daemon startup, a socket
+      // it will create or a cause; never the values.
+      result.op1 = 1;
     }
     return result;
   } catch { return {}; }
@@ -805,6 +815,7 @@ function finish(code, value) {
     if (cli) value = { ...value, cv: cli };
     // Drop optional codes newest first at the parser cap. The unchecked CLI
     // fallback [1, 0] yields to cp1 (exit2) or e1 (exit3) when that swap alone fits.
+    if (value?.op1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.op1;
     for (const key of ['cp1', 'e1']) {
       if (value?.[key] === undefined || Buffer.byteLength(JSON.stringify(value)) <= 544) continue;
       const { cv, ...rest } = value;

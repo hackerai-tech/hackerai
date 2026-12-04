@@ -1082,6 +1082,11 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // that refused it. Proves neither that a close ran nor its absence, and is no cause.
   // Absent is unmeasured (older helper, budget or an unclassified error).
   capture_close_proof_failure_v1?: (typeof BROWSER_CLOSE_PROOF_FAILURES)[number];
+  // Same recognizeClosed status exit2 with no close proof only: the helper reread
+  // the selected session's latest wrapper and sticky OPEN records once and both still
+  // showed that same plain OPEN STARTED with its exact incarnation visible. Not daemon
+  // startup, a socket it will create or a cause. Route decision only, never logged.
+  capture_open_pre_socket_v1?: "still_started";
   // Stream-status SDK rejection without an exit only: start means no process
   // handle was returned; wait means one was, with its acknowledgement latency.
   capture_sdk_command_diagnostic_version?: 1;
@@ -1539,6 +1544,7 @@ export async function captureBrowserFrame(
         | "capture_close_age"
         | "capture_close_open_order"
         | "capture_close_proof_failure_v1"
+        | "capture_open_pre_socket_v1"
       > = {};
       try {
         if (error instanceof CommandExitError) {
@@ -1851,6 +1857,22 @@ export async function captureBrowserFrame(
               )
                 precondition.capture_close_proof_failure_v1 =
                   BROWSER_CLOSE_PROOF_FAILURES[closeProof];
+              // The helper matches the two records and the plain declaration; neither
+              // is exported, so only the code beside the same started OPEN counts.
+              if (
+                precondition.capture_close_proof_failure_v1 ===
+                  "proof_absent" &&
+                precondition.capture_wrapper_action === "open" &&
+                precondition.capture_wrapper_phase === "started" &&
+                precondition.capture_wrapper_session_matches === true &&
+                precondition.capture_wrapper_process_visibility ===
+                  "same_incarnation_visible" &&
+                precondition.capture_open_receipt_status === "recorded" &&
+                precondition.capture_open_phase === "started" &&
+                precondition.capture_open_session_matches === true &&
+                parsed?.op1 === 1
+              )
+                precondition.capture_open_pre_socket_v1 = "still_started";
               const daemonVersion = parsed?.dv;
               if (
                 precondition.capture_open_receipt_status === "recorded" &&

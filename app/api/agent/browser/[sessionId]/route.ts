@@ -121,25 +121,43 @@ function recordPreviewPending(
 
 function hasSetupOnlyCaptureEvidence(context?: BrowserCaptureFailureContext) {
   // Older or incomplete packets cannot distinguish setup from a lost browser.
-  return (
+  if (!(
     context?.capture_stage === "stream_status" &&
     context.capture_error_kind === "command_exit" &&
     context.capture_command_exit_code === 2 &&
     context.capture_precondition_reason === "socket_stat" &&
     context.capture_precondition_error === "missing" &&
     context.capture_wrapper_receipt_version === 1 &&
-    context.capture_wrapper_action === "version" &&
-    context.capture_wrapper_phase === "completed" &&
-    context.capture_wrapper_exit_code === 0 &&
     context.capture_wrapper_session_matches === true &&
     context.capture_wrapper_history_version === 1 &&
     context.capture_wrapper_history_scope === "handoff_root" &&
     context.capture_wrapper_other_cli_completed === false &&
     context.capture_wrapper_option_prefix_completed === false &&
     context.capture_open_receipt_version === 1 &&
-    context.capture_open_receipt_status === "not_observed" &&
     context.capture_close_receipt_version === 1 &&
     context.capture_close_receipt_status === "not_observed"
+  ))
+    return false;
+  // Only the version check has run.
+  if (context.capture_wrapper_action === "version")
+    return (
+      context.capture_wrapper_phase === "completed" &&
+      context.capture_wrapper_exit_code === 0 &&
+      context.capture_open_receipt_status === "not_observed"
+    );
+  // The first plain OPEN is still running before its socket exists: no close
+  // proof, and the helper's reread matched the same recent live invocation.
+  return (
+    context.capture_wrapper_action === "open" &&
+    context.capture_wrapper_phase === "started" &&
+    context.capture_wrapper_age === "lt10s" &&
+    context.capture_wrapper_process_visibility === "same_incarnation_visible" &&
+    context.capture_open_receipt_status === "recorded" &&
+    context.capture_open_phase === "started" &&
+    context.capture_open_session_matches === true &&
+    context.capture_open_age === "lt10s" &&
+    context.capture_close_proof_failure_v1 === "proof_absent" &&
+    context.capture_open_pre_socket_v1 === "still_started"
   );
 }
 
@@ -173,6 +191,8 @@ const unavailableGet = (
       capture_active_other_command_v1: activeOtherCommand,
       capture_close_proof_failure_v1: closeProofFailure,
       capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
+      // A route decision input, not part of the unavailable event.
+      capture_open_pre_socket_v1: _preSocketOpen,
       ...captureFields
     } = captureContext ?? {};
     const fields = {
