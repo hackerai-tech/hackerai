@@ -46,6 +46,7 @@ import {
 } from "./WorkspaceFilesPanel";
 import WorkspaceFilePreview from "./WorkspaceFilePreview";
 import {
+  type ResolvedSubagent,
   SubagentListPanel,
   SubagentTabIcon,
   SubagentTabPanel,
@@ -110,6 +111,10 @@ export function ComputerWorkspace({
     null,
   );
   const [subagentTabs, setSubagentTabs] = useState<SubagentTab[]>([]);
+  // The child tab opened with the list; its persisted parent decides the list.
+  const [subagentListOwner, setSubagentListOwner] = useState<string | null>(
+    null,
+  );
   const [activity, setActivity] = useState<SidebarContent | null>(null);
   const [expanded, setExpanded] = useState(false);
   const overlay = useComputerSidebarOverlay();
@@ -176,7 +181,10 @@ export function ComputerWorkspace({
     }
     setActive(id);
   };
-  const openSubagentTab = (subagentId: string, content: SidebarSubagents) => {
+  const openSubagentTab = (
+    subagentId: string,
+    content: SidebarSubagents,
+  ): string => {
     const existing = subagentTabs.find(
       (tab) =>
         tab.subagentId === subagentId ||
@@ -184,13 +192,14 @@ export function ComputerWorkspace({
     );
     if (existing) {
       setActive(subagentTabId(existing.key));
-      return;
+      return existing.key;
     }
     setSubagentTabs((current) => [
       ...current,
       { key: subagentId, subagentId, content },
     ]);
     setActive(subagentTabId(subagentId));
+    return subagentId;
   };
   const openSubagents = (content: SidebarSubagents) => {
     const list: SidebarSubagents = {
@@ -199,15 +208,45 @@ export function ComputerWorkspace({
       toolCallId: content.toolCallId,
     };
     setSubagentList(list);
-    if (content.selectedSubagentId)
-      openSubagentTab(content.selectedSubagentId, list);
-    else setActive("subagents");
+    if (content.selectedSubagentId) {
+      setSubagentListOwner(openSubagentTab(content.selectedSubagentId, list));
+    } else {
+      setSubagentListOwner(null);
+      setActive("subagents");
+    }
   };
-  const resolveSubagentTab = useCallback((key: string, subagentId: string) => {
-    setSubagentTabs((current) =>
-      current.map((tab) => (tab.key === key ? { ...tab, subagentId } : tab)),
+  const resolveSubagentTab = (key: string, child: ResolvedSubagent) => {
+    const { subagentId, parentMessageId } = child;
+    const duplicate = subagentTabs.find(
+      (tab) => tab.key !== key && tab.subagentId === subagentId,
     );
-  }, []);
+    // One tab per child: keep the selected tab when a handle resolves to an open child.
+    const dropped = duplicate
+      ? active === subagentTabId(key)
+        ? duplicate.key
+        : key
+      : null;
+    const kept = dropped === key && duplicate ? duplicate.key : key;
+    if (
+      dropped ||
+      subagentTabs.some(
+        (tab) => tab.key === key && tab.subagentId !== subagentId,
+      )
+    )
+      setSubagentTabs((current) =>
+        current
+          .filter((tab) => tab.key !== dropped)
+          .map((tab) => (tab.key === kept ? { ...tab, subagentId } : tab)),
+      );
+    if (dropped && subagentListOwner === dropped) setSubagentListOwner(kept);
+    // A child opened from a later turn lists the siblings from its own turn.
+    if (
+      (subagentListOwner === key || subagentListOwner === kept) &&
+      subagentList &&
+      subagentList.parentMessageId !== parentMessageId
+    )
+      setSubagentList({ ...subagentList, parentMessageId });
+  };
   const subagentIds = useMemo(
     () => subagentTabs.map((tab) => tab.subagentId),
     [subagentTabs],
@@ -720,9 +759,9 @@ export function ComputerWorkspace({
                 <SubagentTabPanel
                   subagentId={tab.subagentId}
                   content={tab.content}
-                  onResolve={(subagentId) =>
-                    resolveSubagentTab(tab.key, subagentId)
-                  }
+                  visible={open}
+                  onResolve={(child) => resolveSubagentTab(tab.key, child)}
+                  onClose={phone ? () => closeTab(id) : undefined}
                 />
               </div>
             );

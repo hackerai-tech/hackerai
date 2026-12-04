@@ -995,12 +995,41 @@ describe("SubagentsSidebar", () => {
       screen.getByRole("heading", { name: "Active candidate" }),
     ).toBeVisible();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeVisible();
-    expect(onResolve).toHaveBeenCalledWith(fullId);
+    expect(onResolve).toHaveBeenCalledWith({
+      subagentId: fullId,
+      parentMessageId: "parent-message",
+    });
     unmount();
     expect(captureAuthenticatedEvent).toHaveBeenCalledWith(
       "subagent_abandoned",
       expect.objectContaining({ subagent_id: fullId }),
     );
+  });
+
+  it("records abandonment once when Computer hides a working child tab", () => {
+    const content = {
+      kind: "subagents" as const,
+      parentMessageId: "parent-message",
+      toolCallId: "tool-1",
+    };
+    const abandonments = () =>
+      (captureAuthenticatedEvent as jest.Mock).mock.calls.filter(
+        ([event]) => event === "subagent_abandoned",
+      ).length;
+    const { rerender, unmount } = render(
+      <SubagentTabPanel subagentId="sa_active" content={content} />,
+    );
+
+    rerender(
+      <SubagentTabPanel
+        subagentId="sa_active"
+        content={content}
+        visible={false}
+      />,
+    );
+    expect(abandonments()).toBe(1);
+    unmount();
+    expect(abandonments()).toBe(1);
   });
 
   it("labels Computer tabs from live child state and counts only working children", () => {

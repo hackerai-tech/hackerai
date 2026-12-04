@@ -44,26 +44,58 @@ jest.mock("../../hooks/useTauri", () => ({
 }));
 jest.mock("@/lib/utils/file-download", () => ({ downloadFile: jest.fn() }));
 let mockActiveSubagents = 0;
+let mockResolveHandles = true;
+// Persisted parent per full id; other children belong to the opening turn.
+const mockChildParents: Record<string, string> = {};
 // Subagent panels own their Convex data; these tests cover how Computer hosts them.
 jest.mock("../SubagentsSidebar", () => {
   const { useEffect } = jest.requireActual("react");
   return {
-    SubagentListPanel: ({ onOpen }: { onOpen: (id: string) => void }) => (
-      <button onClick={() => onOpen("sa_idor_full_identifier")}>
-        Open IDOR
-      </button>
+    SubagentListPanel: ({
+      content,
+      onOpen,
+    }: {
+      content: { parentMessageId: string };
+      onOpen: (id: string) => void;
+    }) => (
+      <>
+        <p>List for {content.parentMessageId}</p>
+        <button onClick={() => onOpen("sa_idor_full_identifier")}>
+          Open IDOR
+        </button>
+      </>
     ),
     SubagentTabPanel: ({
       subagentId,
+      content,
       onResolve,
+      onClose,
     }: {
       subagentId: string;
-      onResolve: (id: string) => void;
+      content: { parentMessageId: string };
+      onResolve: (child: {
+        subagentId: string;
+        parentMessageId: string;
+      }) => void;
+      onClose?: () => void;
     }) => {
       useEffect(() => {
-        if (subagentId === "sa_idor_ful") onResolve("sa_idor_full_identifier");
+        const resolved =
+          subagentId === "sa_idor_ful" && mockResolveHandles
+            ? "sa_idor_full_identifier"
+            : subagentId;
+        onResolve({
+          subagentId: resolved,
+          parentMessageId:
+            mockChildParents[resolved] ?? content.parentMessageId,
+        });
       });
-      return <p>Transcript {subagentId}</p>;
+      return (
+        <>
+          <p>Transcript {subagentId}</p>
+          {onClose && <button onClick={onClose}>Close tab</button>}
+        </>
+      );
     },
     SubagentTabIcon: () => null,
     useSubagentTabSummaries: (_parent: string | undefined, ids: string[]) => ({
@@ -122,6 +154,8 @@ const props = {
 
 beforeEach(() => {
   mockActiveSubagents = 0;
+  mockResolveHandles = true;
+  for (const id of Object.keys(mockChildParents)) delete mockChildParents[id];
   mockOverlay = false;
   mockPhone = false;
   mockNative = false;
@@ -690,14 +724,27 @@ it("hosts subagents as tabs beside Activity without canceling a run when its tab
   expect(global.fetch).not.toHaveBeenCalled();
 });
 
-it("reuses a tab opened by a short handle once it resolves to the full id", () => {
+it("keeps one tab when a short-handle tab resolves to a child opened by full id", () => {
+  mockResolveHandles = false;
   const view = {
     ...props,
     selection: { ...subagents, selectedSubagentId: "sa_idor_ful" },
     openRequest: 2,
   };
   const { rerender } = render(<ComputerWorkspace {...view} />);
-  expect(screen.getByText("Transcript sa_idor_full_identifier")).toBeVisible();
+  rerender(
+    <ComputerWorkspace
+      {...view}
+      selection={{
+        ...subagents,
+        selectedSubagentId: "sa_idor_full_identifier",
+      }}
+      openRequest={3}
+    />,
+  );
+  expect(screen.getAllByRole("tab", { name: "Validate IDOR" })).toHaveLength(2);
+
+  mockResolveHandles = true;
   rerender(
     <ComputerWorkspace
       {...view}
@@ -709,20 +756,38 @@ it("reuses a tab opened by a short handle once it resolves to the full id", () =
     />,
   );
   expect(screen.getAllByRole("tab", { name: "Validate IDOR" })).toHaveLength(1);
+  expect(screen.getByRole("tab", { name: "Validate IDOR" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(screen.getByText("Transcript sa_idor_full_identifier")).toBeVisible();
 });
 
-it("shows an opened subagent on phones with a way back to the Subagents list", () => {
-  mockPhone = true;
+it("lists the siblings from an earlier turn when a later turn opens its child", () => {
+  mockChildParents.sa_idor_full_identifier = "earlier";
   render(
     <ComputerWorkspace
       {...props}
       selection={{
         ...subagents,
+        parentMessageId: "later",
         selectedSubagentId: "sa_idor_full_identifier",
       }}
       openRequest={2}
     />,
   );
+  fireEvent.click(screen.getByRole("tab", { name: "Subagents" }));
+  expect(screen.getByText("List for earlier")).toBeVisible();
+});
+
+it("shows an opened subagent on phones with ways back to the list and to close it", () => {
+  mockPhone = true;
+  const view = {
+    ...props,
+    selection: { ...subagents, selectedSubagentId: "sa_idor_full_identifier" },
+    openRequest: 2,
+  };
+  const { rerender } = render(<ComputerWorkspace {...view} />);
   expect(
     screen.getByRole("heading", { name: "Validate IDOR" }),
   ).toBeInTheDocument();
@@ -734,4 +799,14 @@ it("shows an opened subagent on phones with a way back to the Subagents list", (
   expect(
     screen.queryByRole("tab", { name: "Validate IDOR" }),
   ).not.toBeInTheDocument();
+
+  // Reopen it, then close the tab from the panel without canceling the run.
+  rerender(<ComputerWorkspace {...view} openRequest={3} />);
+  fireEvent.click(screen.getByRole("button", { name: "Close tab" }));
+  expect(screen.queryByText(/Transcript/)).not.toBeInTheDocument();
+  expect(screen.getByRole("tab", { name: "Subagents" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(global.fetch).not.toHaveBeenCalled();
 });

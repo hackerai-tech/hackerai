@@ -1,6 +1,13 @@
 "use client";
 
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useMutation, useQueries, useQuery } from "convex/react";
 import { ConvexError } from "convex/values";
 import {
@@ -859,35 +866,57 @@ const matchRun = (
   return handleMatches.length === 1 ? handleMatches[0] : null;
 };
 
-/** Records first opens and abandonment of the child shown in a detail view. */
-const useSubagentDetailTelemetry = (selected: ChildSummary | null) => {
+/**
+ * Records first opens and abandonment of the child shown in a detail view.
+ * A view ends when it unmounts or, for a host that stays mounted, when it is
+ * hidden; each view records abandonment at most once.
+ */
+const useSubagentDetailTelemetry = (
+  selected: ChildSummary | null,
+  visible = true,
+) => {
   const openedChildren = useRef(new Set<string>());
   const selectedForCleanup = useRef<ChildSummary | null>(null);
   const selectedOpenedAt = useRef<{ id: string; at: number } | null>(null);
+  const viewEnded = useRef(false);
+  const wasVisible = useRef(visible);
 
   useEffect(() => {
     selectedForCleanup.current = selected;
   }, [selected]);
 
+  const recordAbandonment = useRef(() => {
+    const child = selectedForCleanup.current;
+    if (viewEnded.current || !child || !isActive(child.status)) return;
+    viewEnded.current = true;
+    const openedAt = selectedOpenedAt.current;
+    captureAuthenticatedEvent("subagent_abandoned", {
+      subagent_id: child.subagent_id,
+      parent_trigger_run_id: child.parent_trigger_run_id,
+      profile: child.profile,
+      status: child.status,
+      open_duration_ms:
+        Date.now() -
+        (openedAt?.id === child.subagent_id ? openedAt.at : child.created_at),
+    });
+  });
+
   useEffect(() => {
-    return () => {
-      const child = selectedForCleanup.current;
-      if (child && isActive(child.status)) {
-        const openedAt = selectedOpenedAt.current;
-        captureAuthenticatedEvent("subagent_abandoned", {
-          subagent_id: child.subagent_id,
-          parent_trigger_run_id: child.parent_trigger_run_id,
-          profile: child.profile,
-          status: child.status,
-          open_duration_ms:
-            Date.now() -
-            (openedAt?.id === child.subagent_id
-              ? openedAt.at
-              : child.created_at),
-        });
-      }
-    };
+    const record = recordAbandonment.current;
+    return () => record();
   }, []);
+
+  useEffect(() => {
+    if (wasVisible.current === visible) return;
+    wasVisible.current = visible;
+    if (!visible) {
+      recordAbandonment.current();
+      return;
+    }
+    // Showing the hidden host again starts a new view of the same child.
+    viewEnded.current = false;
+    if (selectedOpenedAt.current) selectedOpenedAt.current.at = Date.now();
+  }, [visible]);
 
   useEffect(() => {
     if (!selected) return;
@@ -1155,15 +1184,26 @@ export const SubagentListPanel = ({
 };
 
 /** One subagent's status and transcript, shown in its own Computer tab. */
+export type ResolvedSubagent = {
+  subagentId: string;
+  parentMessageId: string;
+};
+
 export const SubagentTabPanel = ({
   subagentId,
   content,
+  visible = true,
   onResolve,
+  onClose,
 }: {
   subagentId: string;
   content: SidebarSubagents;
-  /** Reports the full id when the tab was opened with a short handle. */
-  onResolve?: (subagentId: string) => void;
+  /** False while Computer is closed; ends the current view for telemetry. */
+  visible?: boolean;
+  /** Reports the persisted id and parent, e.g. after opening a short handle. */
+  onResolve?: (child: ResolvedSubagent) => void;
+  /** Phones hide child tabs from the strip, so the panel offers the close action. */
+  onClose?: () => void;
 }) => {
   const owned = useQuery(api.subagents.getOwned, { subagentId }) as
     ChildSummary | null | undefined;
@@ -1171,11 +1211,19 @@ export const SubagentTabPanel = ({
     parentMessageId: owned?.parent_message_id ?? content.parentMessageId,
   }) as ChildSummary[] | undefined;
   const selected = matchRun(runs, subagentId) ?? owned ?? null;
-  useSubagentDetailTelemetry(selected);
+  useSubagentDetailTelemetry(selected, visible);
   const resolvedId = selected?.subagent_id;
+  const resolvedParentId = selected?.parent_message_id;
+  const reportResolved = useEffectEvent((child: ResolvedSubagent) =>
+    onResolve?.(child),
+  );
   useEffect(() => {
-    if (resolvedId && resolvedId !== subagentId) onResolve?.(resolvedId);
-  }, [onResolve, resolvedId, subagentId]);
+    if (resolvedId && resolvedParentId)
+      reportResolved({
+        subagentId: resolvedId,
+        parentMessageId: resolvedParentId,
+      });
+  }, [resolvedId, resolvedParentId]);
   const transcriptContent = useMemo<SidebarSubagents>(
     () => ({
       kind: "subagents",
@@ -1196,14 +1244,25 @@ export const SubagentTabPanel = ({
   }
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden px-1">
-      <div className="min-w-0 px-1 pt-1">
-        <h2 className="truncate text-lg font-semibold">
-          {childTitle(selected)}
-        </h2>
-        {childSubtitle(selected) && (
-          <p className="truncate text-xs text-muted-foreground">
-            {childSubtitle(selected)}
-          </p>
+      <div className="flex items-start gap-2 px-1 pt-1">
+        <div className="min-w-0 flex-1">
+          <h2 className="truncate text-lg font-semibold">
+            {childTitle(selected)}
+          </h2>
+          {childSubtitle(selected) && (
+            <p className="truncate text-xs text-muted-foreground">
+              {childSubtitle(selected)}
+            </p>
+          )}
+        </div>
+        {onClose && (
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-11 shrink-0 rounded-md border border-border px-3 text-xs text-muted-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Close tab
+          </button>
         )}
       </div>
       <RunStatus key={selected.subagent_id} child={selected} />
