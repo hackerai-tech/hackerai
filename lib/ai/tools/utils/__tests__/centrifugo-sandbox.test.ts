@@ -7802,6 +7802,7 @@ describe("CentrifugoSandbox", () => {
       platform: string,
       relayed: (command: string) => boolean,
       operationChannels = false,
+      triggerRunId = "run-probe-test",
     ) {
       const sandbox = new CentrifugoSandbox(
         "user-1",
@@ -7818,7 +7819,7 @@ describe("CentrifugoSandbox", () => {
         },
         defaultConfig,
         undefined,
-        "run-probe-test",
+        triggerRunId,
       );
       (sandbox as any).httpClient = "curl";
       (sandbox as any).httpClientProbePositive = true;
@@ -7845,12 +7846,15 @@ describe("CentrifugoSandbox", () => {
         });
       return { sandbox, commands };
     }
-    async function sendTerminal(frame: Record<string, unknown>) {
+    async function sendTerminal(
+      frame: Record<string, unknown>,
+      commandId = FIXED_UUID,
+    ) {
       await jest.advanceTimersByTimeAsync(0);
       const reply = mockSubscriptions.at(-1)!;
       reply.emit("subscribed");
       await jest.advanceTimersByTimeAsync(0);
-      reply.emit("publication", { data: { commandId: FIXED_UUID, ...frame } });
+      reply.emit("publication", { data: { commandId, ...frame } });
       return reply;
     }
     const errorFrame = (message: string) => ({ type: "error", message });
@@ -7872,46 +7876,153 @@ describe("CentrifugoSandbox", () => {
     const pathTimeout = errorFrame("Command timed out after 30000ms");
     const convertDestination = `/usr/bin/cygpath -w -- '${DEST}'`;
 
+    const RECEIPT_RUN_ID = "run_cmabc123def456ghi789jkl0";
+    const RECEIPT_COMMAND_ID = "11111111-1111-4111-8111-111111111111";
+    const timeoutReceipts = () =>
+      info.mock.calls.filter(
+        ([name]) =>
+          name === "windows_attachment_download_native_timeout_receipt",
+      );
+    async function failDownloadWith(
+      isDesktop: boolean,
+      acknowledged: boolean,
+      message: string,
+      runId: string,
+      client: "curl" | "powershell" = "curl",
+    ) {
+      crypto.randomUUID = jest.fn(() => RECEIPT_COMMAND_ID) as any;
+      const preparedDownload = "powershell -File synthetic-transfer.ps1";
+      const isDownload = (command: string) =>
+        client === "powershell"
+          ? command === preparedDownload
+          : command.includes("curl -fsSL");
+      const { sandbox, commands } = sandboxFor(
+        isDesktop,
+        "win32",
+        isDownload,
+        true,
+        runId,
+      );
+      const cleanup = jest.fn().mockResolvedValue(undefined);
+      if (client === "powershell") {
+        (sandbox as any).httpClient = client;
+        jest
+          .spyOn(sandbox as any, "preparePowerShellCommand")
+          .mockResolvedValue({ command: preparedDownload, cleanup });
+      }
+      const pending = sandbox.files
+        .downloadFromUrl(URL, DEST)
+        .catch((error: unknown) => error);
+      const reply = await sendTerminal(
+        { type: "operation_ready" },
+        RECEIPT_COMMAND_ID,
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      reply.emit("publication", {
+        data: {
+          ...errorFrame(message),
+          commandId: RECEIPT_COMMAND_ID,
+          ...(acknowledged && { sequence: 0, outputProtocol: "ack-v1" }),
+        },
+      });
+      const failure = await pending;
+      const context = getAttachmentDownloadFailureContext(failure);
+      expect(context).toMatchObject({
+        attachment_download_attempt: 1,
+        attachment_download_exit_code: -1,
+        attachment_download_terminal_type: "error",
+      });
+      expect(commands.filter(isDownload)).toHaveLength(1);
+      return { failure, context, cleanup };
+    }
+
     it.each([
-      [true, true, "Command timed out after 120000ms", true],
-      [true, false, "Command timed out after 120000ms", undefined],
-      [false, true, "Command timed out after 120000ms", undefined],
-      [true, true, "Command timed out after 120000ms (unverified)", undefined],
+      [true, true, "Command timed out after 120000ms", RECEIPT_RUN_ID, true],
+      [true, false, "Command timed out after 120000ms", RECEIPT_RUN_ID, false],
+      [false, true, "Command timed out after 120000ms", RECEIPT_RUN_ID, false],
+      [
+        true,
+        true,
+        "Command timed out after 120000ms (unverified)",
+        RECEIPT_RUN_ID,
+        false,
+      ],
+      [true, true, "Command timed out after 120000ms", "run-probe-test", true],
     ] as const)(
-      "only attributes the download's acknowledged native timeout (Desktop=%s, acknowledged=%s, %s)",
-      async (isDesktop, acknowledged, message, expected) => {
-        const { sandbox, commands } = sandboxFor(
+      "only attributes the download's acknowledged native timeout (Desktop=%s, acknowledged=%s, %s, run=%s)",
+      async (isDesktop, acknowledged, message, runId, acknowledgedTimeout) => {
+        const { failure, context } = await failDownloadWith(
           isDesktop,
-          "win32",
-          (command) => command.includes("curl -fsSL"),
-          true,
+          acknowledged,
+          message,
+          runId,
         );
-        const pending = sandbox.files
-          .downloadFromUrl(URL, DEST)
-          .catch((error: unknown) => error);
-        const reply = await sendTerminal({ type: "operation_ready" });
-        await jest.advanceTimersByTimeAsync(0);
-        reply.emit("publication", {
-          data: {
-            ...errorFrame(message),
-            commandId: FIXED_UUID,
-            ...(acknowledged && { sequence: 0, outputProtocol: "ack-v1" }),
-          },
-        });
-        const context = getAttachmentDownloadFailureContext(await pending);
-        expect(context).toMatchObject({
-          attachment_download_attempt: 1,
-          attachment_download_exit_code: -1,
-          attachment_download_terminal_type: "error",
-        });
         expect(
           context?.attachment_download_desktop_native_timeout_acknowledged,
-        ).toBe(expected);
-        expect(
-          commands.filter((command) => command.includes("curl -fsSL")),
-        ).toHaveLength(1);
+        ).toBe(acknowledgedTimeout || undefined);
+        // Only a validated run joins the exact final command, by digest only.
+        expect(timeoutReceipts()).toEqual(
+          acknowledgedTimeout && runId === RECEIPT_RUN_ID
+            ? [
+                [
+                  "windows_attachment_download_native_timeout_receipt",
+                  {
+                    diagnostic_version: 1,
+                    trigger_run_id: RECEIPT_RUN_ID,
+                    command_sha256:
+                      "bd7662a5eeb41614e720d477abfcb2272e19a8a70a93b7e3bc8560d44ad326e9",
+                    http_client: "curl",
+                  },
+                ],
+              ]
+            : [],
+        );
+        const surfaced = JSON.stringify([context, (failure as Error).message]);
+        expect(surfaced).not.toContain(RECEIPT_COMMAND_ID);
+        expect(surfaced).not.toContain("bd7662a5eeb4");
       },
     );
+
+    it("identifies the final PowerShell download and still cleans up its script", async () => {
+      const { cleanup } = await failDownloadWith(
+        true,
+        true,
+        "Command timed out after 120000ms",
+        RECEIPT_RUN_ID,
+        "powershell",
+      );
+      expect(timeoutReceipts()).toEqual([
+        [
+          "windows_attachment_download_native_timeout_receipt",
+          {
+            diagnostic_version: 1,
+            trigger_run_id: RECEIPT_RUN_ID,
+            command_sha256:
+              "bd7662a5eeb41614e720d477abfcb2272e19a8a70a93b7e3bc8560d44ad326e9",
+            http_client: "powershell",
+          },
+        ],
+      ]);
+      expect(cleanup).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the acknowledged timeout failure when its receipt log throws", async () => {
+      info.mockImplementation((name: string) => {
+        if (name === "windows_attachment_download_native_timeout_receipt")
+          throw new Error("logger unavailable");
+      });
+      const { failure, context } = await failDownloadWith(
+        true,
+        true,
+        "Command timed out after 120000ms",
+        RECEIPT_RUN_ID,
+      );
+      expect(timeoutReceipts()).toHaveLength(1);
+      expect((failure as Error).message).not.toContain("logger unavailable");
+      expect(context).toMatchObject({
+        attachment_download_desktop_native_timeout_acknowledged: true,
+      });
+    });
 
     it.each([
       ["recovers after one conversion retry", pathTimeout, "exit", true],
