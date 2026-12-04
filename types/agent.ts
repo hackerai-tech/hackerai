@@ -644,6 +644,12 @@ export type AgentToolApprovalRequest = {
   prefixRule?: string[];
   /** Exact in-memory action context for the separate Auto review call. */
   autoReviewContext?: AgentAutoReviewActionContext;
+  /**
+   * Set when the host command guard flagged this action on a user's machine.
+   * The reason is shown to the user; saved grants and Auto review are skipped
+   * so only a person can approve it.
+   */
+  hostCommandGuard?: string;
 };
 
 export type AgentToolApprovalPendingRequest = {
@@ -765,6 +771,11 @@ export interface ToolContext {
   onReaderUsage?: ReaderUsageReporter;
   /** Optional approval gate for mutating or command-executing agent tools. */
   requestToolApproval?: AgentToolApprovalRequester;
+  /**
+   * Human approval for host commands the guard flags. Present in every
+   * permission mode when the run has an approval session.
+   */
+  requestHostCommandApproval?: AgentToolApprovalRequester;
   /** Collect bounded read-only evidence for the separate automatic reviewer. */
   autoReviewEvidenceEnabled?: boolean;
   /** Aggregates active wall time for cost attribution in Trigger-hosted Agent runs. */

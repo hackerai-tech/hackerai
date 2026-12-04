@@ -28,6 +28,10 @@ import {
   resolveToolErrorMessage,
 } from "./utils/sandbox-fallback";
 import {
+  classifyHostFileWrite,
+  describeHostCommandRisks,
+} from "./utils/host-command-guard";
+import {
   createFileEditToolSchema,
   createFileToolSchema,
   createFileWriteToolSchema,
@@ -1397,14 +1401,44 @@ export const createFile = (
             };
           }
           let approvedSandboxIdentity: AgentApprovalSandboxIdentity | undefined;
+          // On a user's machine, changes to credential, startup or /etc paths
+          // need a person's approval in every permission mode.
+          const hostFileRisks =
+            action === "write" || action === "append" || action === "edit"
+              ? classifyHostFileWrite(path)
+              : [];
+          let hostCommandGuard: string | undefined;
+          if (
+            hostFileRisks.length > 0 &&
+            sandboxManager?.getEffectivePreference?.() !== "e2b"
+          ) {
+            const { sandbox } = await getSandboxForFileTool();
+            if (isCentrifugoSandbox(sandbox)) {
+              hostCommandGuard = describeHostCommandRisks(
+                hostFileRisks,
+                "file change",
+              );
+            }
+          }
           if (action === "write" || action === "append" || action === "edit") {
+            const requestApproval = hostCommandGuard
+              ? (context.requestHostCommandApproval ??
+                context.requestToolApproval)
+              : context.requestToolApproval;
+            if (hostCommandGuard && !requestApproval) {
+              return {
+                error: `${hostCommandGuard} Approval is unavailable in this run, so the file was not changed.`,
+                approvalDenied: true,
+                executionOutcome: "not_executed" as const,
+              };
+            }
             const serializedEdits = edits ? JSON.stringify(edits) : undefined;
             const exactContent =
               action === "edit" ? serializedEdits : (text ?? undefined);
             const autoReviewContentComplete =
               exactContent !== undefined &&
               exactContent.length <= MAX_AUTO_REVIEW_FILE_CHANGE_CHARS;
-            const approval = await context.requestToolApproval?.({
+            const approval = await requestApproval?.({
               toolCallId,
               toolName,
               operation:
@@ -1433,6 +1467,7 @@ export const createFile = (
                     : {}),
                 complete: autoReviewContentComplete,
               },
+              ...(hostCommandGuard ? { hostCommandGuard } : {}),
             });
             if (approval && !approval.approved) {
               return {
@@ -1448,6 +1483,17 @@ export const createFile = (
           const { sandbox } = await getSandboxForFileTool(
             approvedSandboxIdentity,
           );
+          if (
+            hostFileRisks.length > 0 &&
+            !hostCommandGuard &&
+            isCentrifugoSandbox(sandbox)
+          ) {
+            return {
+              error:
+                "The sandbox changed to a connected machine after this file change was checked. The file was not changed. Retry it so it can be reviewed.",
+              executionOutcome: "not_executed" as const,
+            };
+          }
 
           source = {
             environment: getSandboxLogFields(sandbox).sandbox_type,

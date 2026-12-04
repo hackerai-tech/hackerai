@@ -179,7 +179,15 @@ const buildPendingApprovalRequest = ({
     ...(source.agentName ? { sourceAgentName: source.agentName } : {}),
     operation: request.operation,
     target: request.target,
-    ...(request.justification ? { justification: request.justification } : {}),
+    ...(request.hostCommandGuard
+      ? {
+          justification: request.justification
+            ? `${request.hostCommandGuard}\n\nAgent's stated purpose: ${request.justification}`
+            : request.hostCommandGuard,
+        }
+      : request.justification
+        ? { justification: request.justification }
+        : {}),
     ...(request.prefixRule ? { prefixRule: request.prefixRule } : {}),
     ...(autoReviewSummary ? { autoReview: autoReviewSummary } : {}),
     createdAt: Date.now(),
@@ -472,25 +480,28 @@ export const buildAgentToolApprovalRequester = ({
     };
     try {
       const sandboxIdentity = await resolveSandboxIdentity();
-      const existingGrant =
-        approvedTargetGrants.find(
-          (scopedGrant) =>
-            scopedGrant.sandboxIdentity === sandboxIdentity &&
-            scopedGrant.workingDirectory === workingDirectory &&
-            matchesApprovalTargetGrant(request, scopedGrant.grant),
-        )?.grant ??
-        initialTargetGrants
-          .map((grant) =>
-            restoreSandboxScopedAgentApprovalTargetGrant(
-              grant,
-              sandboxIdentity,
-              workingDirectory,
-            ),
-          )
-          .find(
-            (grant): grant is AgentApprovalTargetGrant =>
-              grant !== null && matchesApprovalTargetGrant(request, grant),
-          );
+      // A grant reflects an earlier choice; flagged host commands need a fresh
+      // decision from the user each time.
+      const existingGrant = request.hostCommandGuard
+        ? undefined
+        : (approvedTargetGrants.find(
+            (scopedGrant) =>
+              scopedGrant.sandboxIdentity === sandboxIdentity &&
+              scopedGrant.workingDirectory === workingDirectory &&
+              matchesApprovalTargetGrant(request, scopedGrant.grant),
+          )?.grant ??
+          initialTargetGrants
+            .map((grant) =>
+              restoreSandboxScopedAgentApprovalTargetGrant(
+                grant,
+                sandboxIdentity,
+                workingDirectory,
+              ),
+            )
+            .find(
+              (grant): grant is AgentApprovalTargetGrant =>
+                grant !== null && matchesApprovalTargetGrant(request, grant),
+            ));
       if (existingGrant) {
         metadata
           .set("approvalStatus", "auto_approved")
@@ -514,6 +525,7 @@ export const buildAgentToolApprovalRequester = ({
       const autoReviewRolloutPhase = autoReviewAssignment?.phase;
       if (
         autoReviewRolloutPhase &&
+        !request.hostCommandGuard &&
         shouldAutoReviewAgentToolAction({
           permissionMode: agentPermissionMode,
           rolloutPhase: autoReviewRolloutPhase,
@@ -1106,5 +1118,32 @@ export const buildAgentToolApprovalRequester = ({
       );
     }
     return decision;
+  };
+};
+
+/**
+ * Builds the run's tool approval requester and the requester for host commands
+ * the guard flags. With Ask for approval or Approve for me they are the same
+ * requester. With Full access only flagged host commands use the second one,
+ * so other tools keep running without approval. It needs the run's approval
+ * session; without one, flagged host commands are refused.
+ */
+export const buildAgentApprovalRequesters = (
+  options: Parameters<typeof buildAgentToolApprovalRequester>[0],
+): {
+  requestToolApproval: AgentToolApprovalRequester | undefined;
+  requestHostCommandApproval: AgentToolApprovalRequester | undefined;
+} => {
+  const requestToolApproval = buildAgentToolApprovalRequester(options);
+  return {
+    requestToolApproval,
+    requestHostCommandApproval:
+      requestToolApproval ??
+      (options.approvalSessionId
+        ? buildAgentToolApprovalRequester({
+            ...options,
+            agentPermissionMode: "ask_approval",
+          })
+        : undefined),
   };
 };

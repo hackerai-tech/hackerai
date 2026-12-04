@@ -107,6 +107,9 @@ export type CreateToolsRuntimePolicy = {
   browserAgentId?: string;
   onBrowserOwnershipLost?: () => void;
   onReaderUsage?: ReaderUsageReporter;
+  /** Human approval for host commands the guard flags, in every permission
+   * mode. Without it, flagged commands on a user's machine are refused. */
+  requestHostCommandApproval?: AgentToolApprovalRequester;
   /** Parent Agent runs only: stop after an abandoned handoff was committed.
    * Omitting it keeps an uncontrolled handoff holding the run. */
   onBrowserHandoffAbandoned?: () => void;
@@ -354,6 +357,7 @@ export const createTools = (
     onToolFailure,
     onReaderUsage: runtimePolicy.onReaderUsage,
     requestToolApproval,
+    requestHostCommandApproval: runtimePolicy.requestHostCommandApproval,
     autoReviewEvidenceEnabled,
     measureAgentActiveTime,
     onSandboxResourceMetrics,

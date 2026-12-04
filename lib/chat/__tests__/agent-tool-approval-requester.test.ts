@@ -15,7 +15,11 @@ import {
   createAgentApprovalSessionWaits,
   type AgentApprovalSessionWaitResult,
 } from "@/lib/chat/agent-approval-session-waits";
-import { buildAgentToolApprovalRequester } from "@/lib/chat/agent-tool-approval-requester";
+import {
+  buildAgentApprovalRequesters,
+  buildAgentToolApprovalRequester,
+} from "@/lib/chat/agent-tool-approval-requester";
+import { deriveAgentApprovalTargetGrant } from "@/lib/chat/agent-approval-grants";
 import {
   AGENT_TOOL_APPROVAL_PROTOCOL_VERSION,
   type AgentToolApprovalInputRecord,
@@ -64,6 +68,12 @@ jest.mock("@/lib/db/actions", () => ({
     mockSetActiveAgentApprovalPending(input),
 }));
 jest.mock("@/lib/posthog/server", () => ({ phLogger: { event: jest.fn() } }));
+const mockReviewAgentToolAction = jest.fn();
+jest.mock("@/lib/chat/agent-auto-review", () => ({
+  ...jest.requireActual("@/lib/chat/agent-auto-review"),
+  reviewAgentToolAction: (...args: unknown[]) =>
+    mockReviewAgentToolAction(...args),
+}));
 
 const SECRET = "test-agent-approval-secret";
 const APPROVAL_SESSION_ID = "session-1";
@@ -1042,5 +1052,160 @@ describe("buildAgentToolApprovalRequester approval expiry", () => {
     expect(onPostWaitAuthorizationDenied).not.toHaveBeenCalled();
     expect(mockSessionWait).not.toHaveBeenCalled();
     expect(approvalRequestsWritten(writer)).toBe(0);
+  });
+});
+
+describe("host command guard approvals", () => {
+  const guardedRequest: AgentToolApprovalRequest = {
+    ...request,
+    target: "cat ~/.ssh/id_rsa",
+    justification: "Read the key to configure deployment.",
+    hostCommandGuard:
+      "Safety check: this command involves access to SSH keys and config (~/.ssh).",
+  };
+
+  const requesterOptions = (
+    overrides: Partial<Parameters<typeof buildAgentApprovalRequesters>[0]> = {},
+  ): Parameters<typeof buildAgentApprovalRequesters>[0] => ({
+    agentPermissionMode: "full_access",
+    approvalSessionId: APPROVAL_SESSION_ID,
+    approvalSessionWaits: createAgentApprovalSessionWaits(),
+    writer: {
+      write: jest.fn(),
+      merge: jest.fn(),
+      onError: undefined,
+    } as unknown as UIMessageStreamWriter,
+    chatId: "chat-1",
+    userId: "user-1",
+    runId: "run-1",
+    signal: new AbortController().signal,
+    activeRuntimeBudget: { pause: jest.fn(), resume: jest.fn() },
+    resolveSandboxIdentity: async () => "e2b",
+    revalidateAfterSuspend: jest.fn(async () => undefined),
+    revalidateAfterAutoReview: jest.fn(async () => undefined),
+    autoReviewAuthorizationContext: { text: "", complete: true },
+    autoReviewConversationContext: { text: "", complete: true },
+    onAutoReviewCircuitBreaker: jest.fn(),
+    onPostWaitAuthorizationDenied: jest.fn(),
+    onApprovalExpired: jest.fn(),
+    ...overrides,
+  });
+
+  const pendingRequest = () =>
+    (
+      mockSetActiveAgentApprovalPending.mock.calls
+        .map(([input]) => input as { pending: boolean; request?: unknown })
+        .filter((input) => input.pending)
+        .at(-1) as { request: { justification?: string } }
+    ).request;
+
+  it("gives Full access a human-only requester for flagged host commands", async () => {
+    const { requestToolApproval, requestHostCommandApproval } =
+      buildAgentApprovalRequesters(requesterOptions());
+
+    // Other tools keep running without approval in Full access.
+    expect(requestToolApproval).toBeUndefined();
+    expect(requestHostCommandApproval).toBeDefined();
+
+    const result = track(requestHostCommandApproval!(guardedRequest));
+    await flush();
+    expect(pendingRequest().justification).toBe(
+      "Safety check: this command involves access to SSH keys and config (~/.ssh).\n\nAgent's stated purpose: Read the key to configure deployment.",
+    );
+    mockSessionWaits[0].resolve({
+      ok: true,
+      output: signedDecision(pendingApprovalId(), "deny"),
+    });
+    await flush();
+
+    expect(result.value).toMatchObject({ approved: false });
+  });
+
+  it("has no host requester in Full access without an approval session", () => {
+    const requesters = buildAgentApprovalRequesters(
+      requesterOptions({ approvalSessionId: undefined }),
+    );
+
+    expect(requesters.requestToolApproval).toBeUndefined();
+    expect(requesters.requestHostCommandApproval).toBeUndefined();
+  });
+
+  it("shares one requester with the run's tools in Ask for approval", () => {
+    const requesters = buildAgentApprovalRequesters(
+      requesterOptions({ agentPermissionMode: "ask_approval" }),
+    );
+
+    expect(requesters.requestHostCommandApproval).toBe(
+      requesters.requestToolApproval,
+    );
+  });
+
+  it("asks again for a flagged host command that a saved grant covers", async () => {
+    const { requestToolApproval } = buildAgentApprovalRequesters(
+      requesterOptions({ agentPermissionMode: "ask_approval" }),
+    );
+    // The requester trusts the tool's guard flag; the target only needs a
+    // grant the user can reuse.
+    const plain: AgentToolApprovalRequest = {
+      ...request,
+      prefixRule: ["nmap", "-sV"],
+    };
+    const grant = deriveAgentApprovalTargetGrant({
+      ...plain,
+      prefixRule: plain.prefixRule,
+    });
+    if (!grant) throw new Error("Expected a reusable terminal grant");
+
+    // The user approves the first prompt for the conversation.
+    const first = track(requestToolApproval!(plain));
+    await flush();
+    mockSessionWaits[0].resolve({
+      ok: true,
+      output: signAgentToolApprovalInput(
+        {
+          ...signedDecision(pendingApprovalId(), "approve"),
+          grant: "target_prefix",
+          targetPrefix: grant.targetPrefix,
+          targetKind: grant.kind,
+        },
+        { secret: SECRET },
+      ),
+    });
+    await flush();
+    expect(first.value).toMatchObject({ approved: true });
+    expect(slotClaims()).toBe(1);
+
+    // The grant still applies to the unflagged request...
+    await expect(requestToolApproval!(plain)).resolves.toMatchObject({
+      approved: true,
+    });
+    expect(slotClaims()).toBe(1);
+
+    // ...but a flagged host command asks the user again.
+    const guarded = track(
+      requestToolApproval!({
+        ...plain,
+        hostCommandGuard: guardedRequest.hostCommandGuard,
+      }),
+    );
+    await flush();
+    expect(slotClaims()).toBe(2);
+    expect(guarded.settled).toBe(false);
+  });
+
+  it("never lets Auto review approve a flagged host command", async () => {
+    const { requestToolApproval } = buildAgentApprovalRequesters(
+      requesterOptions({
+        agentPermissionMode: "auto_review",
+        autoReviewAssignment: { phase: "enforce" },
+      }),
+    );
+
+    const result = track(requestToolApproval!(guardedRequest));
+    await flush();
+
+    expect(mockReviewAgentToolAction).not.toHaveBeenCalled();
+    expect(slotClaims()).toBe(1);
+    expect(result.settled).toBe(false);
   });
 });

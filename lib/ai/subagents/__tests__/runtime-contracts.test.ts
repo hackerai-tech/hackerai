@@ -42,7 +42,8 @@ describe("security validation subagent runtime contracts", () => {
     expect(source).toContain(
       "resolveSubagentAllowedToolNamesForPermissionMode",
     );
-    expect(source).toContain("buildAgentToolApprovalRequester");
+    expect(source).toContain("buildAgentApprovalRequesters");
+    expect(source).toContain("requestHostCommandApproval");
     expect(source).toContain("requestToolApproval");
     expect(source).toContain("sourceAgentId");
     expect(source).toContain("activeRuntimeBudget");

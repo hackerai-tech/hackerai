@@ -437,7 +437,7 @@ import {
 import { createAgentApprovalSessionWaits } from "@/lib/chat/agent-approval-session-waits";
 import {
   AgentAutoReviewEntitlementRevalidationUnavailableError,
-  buildAgentToolApprovalRequester,
+  buildAgentApprovalRequesters,
 } from "@/lib/chat/agent-tool-approval-requester";
 
 /** Turn-start background inventory budget; a slower sandbox resume skips it. */
@@ -3221,7 +3221,7 @@ export const agentLongTask = task({
               const { sandbox } = await approvalSandboxManager.getSandbox();
               return getAgentApprovalSandboxIdentity(sandbox);
             };
-            const requestToolApproval = buildAgentToolApprovalRequester({
+            const approvalRequesters = buildAgentApprovalRequesters({
               agentPermissionMode,
               approvalSessionId,
               approvalSessionWaits,
@@ -3275,6 +3275,8 @@ export const agentLongTask = task({
               onApprovalExpired: () => stopSignal.abort("approval_timeout"),
               onApprovalWait: runTimingTracker.recordApprovalWait,
             });
+            const { requestToolApproval, requestHostCommandApproval } =
+              approvalRequesters;
             const {
               cloudNetworkPrompt,
               tools: baseTools,
@@ -3336,6 +3338,7 @@ export const agentLongTask = task({
                   scheduleTools: { organizationId },
                 }),
                 signal: userStopSignal.signal,
+                requestHostCommandApproval,
                 onReaderUsage: (usage) => usageTracker.recordReaderUsage(usage),
                 keepE2BLeaseAliveForRun: true,
                 renewFileViewPreviewUrls: true,

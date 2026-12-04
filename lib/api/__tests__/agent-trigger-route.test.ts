@@ -429,10 +429,8 @@ describe("web request correlation at Agent dispatch", () => {
         sandboxPreference: "desktop",
       });
       expect(response.status).toBe(200);
-      const payload =
-        mode === "full_access"
-          ? mockTriggerTask.mock.calls[0][1]
-          : sessions.start.mock.calls[0][0].triggerConfig.basePayload;
+      // Desktop runs start an approval session in every mode.
+      const payload = sessions.start.mock.calls[0][0].triggerConfig.basePayload;
       expect(payload.freeQuotaSubject).toBe("new-shared-mailbox-quota");
     },
   );
@@ -587,6 +585,61 @@ describe("web request correlation at Agent dispatch", () => {
       });
     });
 
+    it.each(["desktop", "desktop-environment:computer-1"])(
+      "starts a %s full_access run through an approval session for the host command guard",
+      async (sandboxPreference) => {
+        const response = await start("/api/agent", "full_access", requestId, {
+          sandboxPreference,
+        });
+
+        expect(response.status).toBe(200);
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(sessions.start).toHaveBeenCalledTimes(1);
+        const envelope = sessions.start.mock.calls[0][0];
+        expect(envelope).toMatchObject({
+          type: "agent-long-approval.v2",
+          metadata: {
+            agentPermissionMode: "full_access",
+            approvalSessionId: envelope.externalId,
+          },
+          triggerConfig: {
+            basePayload: {
+              agentPermissionMode: "full_access",
+              sandboxPreference,
+              approvalSessionId: envelope.externalId,
+              approvalProtocolVersion: 2,
+            },
+          },
+        });
+        expect(await response.json()).toMatchObject({
+          runId: "run-approval",
+          approvalSessionId: envelope.externalId,
+        });
+        expect(mockReplaceActiveTriggerRun).toHaveBeenCalledWith(
+          expect.objectContaining({
+            triggerRunId: "run-approval",
+            approvalSessionId: envelope.externalId,
+          }),
+          expect.anything(),
+        );
+      },
+    );
+
+    it.each([["e2b"], [undefined]])(
+      "starts a full_access run with sandbox preference %s without an approval session",
+      async (sandboxPreference) => {
+        const response = await start("/api/agent", "full_access", requestId, {
+          ...(sandboxPreference ? { sandboxPreference } : {}),
+        });
+
+        expect(response.status).toBe(200);
+        expect(sessions.start).not.toHaveBeenCalled();
+        expect(
+          mockTriggerTask.mock.calls[0][1].approvalSessionId,
+        ).toBeUndefined();
+      },
+    );
+
     it("keeps prepared Desktop messages in ask_approval session payloads", async () => {
       const {
         hasLocalDesktopSourcePaths,
@@ -699,9 +752,13 @@ describe("web request correlation at Agent dispatch", () => {
         expect.objectContaining({ sandboxType: sandboxPreference }),
         expect.anything(),
       );
+      // Full access on Desktop dispatches through an approval session.
+      const dispatchOrder =
+        mockTriggerTask.mock.invocationCallOrder[0] ??
+        sessions.start.mock.invocationCallOrder[0];
       expect(
         mockHandleInitialChatAndUserMessage.mock.invocationCallOrder[0],
-      ).toBeLessThan(mockTriggerTask.mock.invocationCallOrder[0]);
+      ).toBeLessThan(dispatchOrder);
     },
   );
 
@@ -800,6 +857,7 @@ describe("web request correlation at Agent dispatch", () => {
       );
       expect(refused.status).toBe(409);
       expect(mockTriggerTask).not.toHaveBeenCalled();
+      expect(sessions.start).not.toHaveBeenCalled();
 
       mockGoalQuery.mockResolvedValue(claim);
       const started = await start(
@@ -810,7 +868,9 @@ describe("web request correlation at Agent dispatch", () => {
       );
       expect(started.status).toBe(200);
       // The manual Resume's resume context, labeled as the server's.
-      expect(mockTriggerTask.mock.calls[0][1]).toMatchObject({
+      expect(
+        sessions.start.mock.calls[0][0].triggerConfig.basePayload,
+      ).toMatchObject({
         resumeFromFinishReason: "local-connection-lost",
         resumeTrigger: "automatic",
         localAutoContinueOfRunId: "run_stopped",
@@ -838,6 +898,7 @@ describe("web request correlation at Agent dispatch", () => {
         });
         expect(response.status).toBe(409);
         expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(sessions.start).not.toHaveBeenCalled();
       },
     );
 
@@ -2639,6 +2700,26 @@ describe("Agent trigger route lifecycle", () => {
     expect(autoReviewRun.mode).toBe("auto_review");
   });
 
+  it("opens an approval session for Full access only on a user's machine", () => {
+    // The host command guard asks before flagged commands run on Desktop or
+    // Remote Control; the isolated cloud sandbox keeps Full access as is.
+    expect(
+      buildAgentPermissionRunSnapshot("full_access", "desktop")
+        .requiresApprovalSession,
+    ).toBe(true);
+    expect(
+      buildAgentPermissionRunSnapshot("full_access", "remote-connection-id")
+        .requiresApprovalSession,
+    ).toBe(true);
+    expect(
+      buildAgentPermissionRunSnapshot("full_access", "e2b")
+        .requiresApprovalSession,
+    ).toBe(false);
+    expect(
+      buildAgentPermissionRunSnapshot("full_access").requiresApprovalSession,
+    ).toBe(false);
+  });
+
   it("caps approval trigger tags while preserving ordered run identifiers", () => {
     const triggerTags = [
       "user_user-1",
@@ -3258,12 +3339,13 @@ describe("goal reconciliation failures at Agent start", () => {
 
   it("does not attribute a later dispatch failure to completed reconciliation", async () => {
     mockGoalQuery.mockResolvedValueOnce({ state: "paused" });
-    mockTriggerTask.mockRejectedValueOnce(new Error("queue unavailable"));
+    // Full access on Desktop dispatches through an approval session.
+    sessions.start.mockRejectedValueOnce(new Error("queue unavailable"));
     expect((await start("/api/agent")).status).toBe(500);
     expect(mockGoalQuery).toHaveBeenCalledTimes(1);
-    expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+    expect(sessions.start).toHaveBeenCalledTimes(1);
     const diagnostic = JSON.parse(error.mock.calls[0][0] as string);
-    expect(diagnostic.stage).toBe("tasks.trigger");
+    expect(diagnostic.stage).toBe("sessions.start");
     for (const key of Object.keys(diagnostic))
       expect(key).not.toMatch(/^goal_reconciliation_/);
   });

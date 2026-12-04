@@ -250,10 +250,18 @@ type AgentTriggerRequestBody = {
   localAutoContinue?: { stoppedRunId: string };
 };
 
-export const buildAgentPermissionRunSnapshot = (mode: AgentPermissionMode) => ({
+export const buildAgentPermissionRunSnapshot = (
+  mode: AgentPermissionMode,
+  sandboxPreference?: SandboxPreference,
+) => ({
   mode,
   triggerTag: `permission_${mode}`,
-  requiresApprovalSession: mode === "ask_approval" || mode === "auto_review",
+  // Full access on a user's machine still needs a session: the host command
+  // guard asks before flagged commands run there. The cloud sandbox does not.
+  requiresApprovalSession:
+    mode === "ask_approval" ||
+    mode === "auto_review" ||
+    (!!sandboxPreference && sandboxPreference !== "e2b"),
 });
 
 export const AGENT_APPROVAL_TRIGGER_TAG_LIMIT = 5;
@@ -922,8 +930,10 @@ export const createAgentTriggerPost = ({
       }
       // Snapshot permission behavior once for this run. UI changes made while
       // it is active apply to the next run and cannot mutate a resumed run.
-      const permissionSnapshot =
-        buildAgentPermissionRunSnapshot(agentPermissionMode);
+      const permissionSnapshot = buildAgentPermissionRunSnapshot(
+        agentPermissionMode,
+        sandboxPreference,
+      );
       const triggerTags = [`user_${userId}`, `chat_${chatId}`];
       if (subscription !== "free") triggerTags.push(`sub_${subscription}`);
       triggerTags.push(permissionSnapshot.triggerTag);

@@ -175,7 +175,7 @@ import {
 import { createAgentApprovalSessionWaits } from "@/lib/chat/agent-approval-session-waits";
 import {
   AgentAutoReviewEntitlementRevalidationUnavailableError,
-  buildAgentToolApprovalRequester,
+  buildAgentApprovalRequesters,
 } from "@/lib/chat/agent-tool-approval-requester";
 import {
   AgentApprovalAuthorizationError,
@@ -1164,7 +1164,7 @@ export const subagentTask = task({
                 modelName: selectedModel,
               });
             };
-            const requestToolApproval = buildAgentToolApprovalRequester({
+            const approvalRequesters = buildAgentApprovalRequesters({
               agentPermissionMode: permissionMode,
               approvalSessionId,
               approvalSessionWaits,
@@ -1261,6 +1261,8 @@ export const subagentTask = task({
               onPostWaitAuthorizationDenied: () => activeAbort.abort(),
               onApprovalExpired: () => activeAbort.abort(),
             });
+            const { requestToolApproval, requestHostCommandApproval } =
+              approvalRequesters;
             const allowedToolNames =
               resolveSubagentAllowedToolNamesForPermissionMode(
                 row.profile,
@@ -1311,6 +1313,7 @@ export const subagentTask = task({
                 ],
                 browserAgentId: row.subagent_id,
                 signal: activeAbort.signal,
+                requestHostCommandApproval,
                 additionalTools: () => ({
                   search_skills: createSearchSkillsTool(),
                   load_skill: createLoadSkillTool(),

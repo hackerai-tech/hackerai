@@ -996,7 +996,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       /tags:\s*getAgentApprovalTriggerTags\(triggerTags\)/,
     );
     expect(routeSrc).toMatch(
-      /const permissionSnapshot\s*=\s*buildAgentPermissionRunSnapshot\(agentPermissionMode\)/,
+      /const permissionSnapshot\s*=\s*buildAgentPermissionRunSnapshot\(\s*agentPermissionMode,\s*sandboxPreference,?\s*\)/,
     );
     expect(routeSrc).toMatch(
       /triggerTags\.push\(permissionSnapshot\.triggerTag\)/,

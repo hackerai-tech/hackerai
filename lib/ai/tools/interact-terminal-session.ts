@@ -33,6 +33,12 @@ import {
   resolveToolErrorMessage,
 } from "./utils/sandbox-fallback";
 import { createTerminalRecordStore } from "./utils/terminal-execution-record";
+import { isCentrifugoSandbox } from "./utils/sandbox-types";
+import {
+  applyTerminalInput,
+  classifyHostCommand,
+  describeHostCommandRisks,
+} from "./utils/host-command-guard";
 import { terminalExecutionProvenance } from "./utils/terminal-execution-provenance";
 
 // ─── Interactive PTY constants ──────────────────────────────────────────
@@ -49,6 +55,9 @@ const SEND_IMMEDIATE_OUTPUT_WINDOW_MS = 500;
 // `timeout` remains the hard ceiling for processes that never settle.
 const WAIT_QUIET_WINDOW_MS = 500;
 const MAX_AUTO_REVIEW_TERMINAL_OUTPUT_CHARS = 6_000;
+/** Unsubmitted shell line per session on a user's machine. Survives tool
+ * rebuilds because sessions outlive a single tool instance. */
+const pendingHostLines = new WeakMap<PtySession, string>();
 
 export const createInteractTerminalSession = (context: ToolContext) => {
   const { writer, chatId, ptySessionManager } = context;
@@ -246,6 +255,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         inputToSend,
         translatedInput,
         reviewState,
+        hostCommandGuard,
       }: {
         target: string;
         session: PtySession;
@@ -253,8 +263,23 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         inputToSend?: string;
         translatedInput?: string;
         reviewState: ReturnType<typeof captureTerminalReviewState>;
+        hostCommandGuard?: string;
       }): Promise<{ denied: ActionResult } | { autoReviewed: boolean }> => {
-        const approval = await context.requestToolApproval?.({
+        const requestApproval = hostCommandGuard
+          ? (context.requestHostCommandApproval ?? context.requestToolApproval)
+          : context.requestToolApproval;
+        if (hostCommandGuard && !requestApproval) {
+          return {
+            denied: {
+              result: {
+                output: "",
+                error: `${hostCommandGuard} Approval is unavailable in this run, so the input was not sent.`,
+                approvalDenied: true,
+              },
+            },
+          };
+        }
+        const approval = await requestApproval?.({
           toolCallId,
           toolName: "interact_terminal_session",
           operation: "terminal_interact",
@@ -274,6 +299,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             recentOutput: reviewState.recentOutput,
             outputComplete: reviewState.outputComplete,
           },
+          ...(hostCommandGuard ? { hostCommandGuard } : {}),
         });
         if (!approval || approval.approved) {
           return {
@@ -355,8 +381,8 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           return refusedSendError();
         if (priorExit) return exitedSendError(sessionId, priorExit, false);
 
-        const sandboxMismatch = await verifySessionSandboxIdentity(session);
-        if (sandboxMismatch) return sandboxMismatch;
+        const sessionSandbox = await getMatchingSessionSandbox(session);
+        if ("error" in sessionSandbox) return sessionSandbox.error;
 
         // Translate and size-check before approval so the exact bounded action
         // reaching the reviewer is the action that can subsequently execute.
@@ -367,14 +393,31 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           );
         }
 
+        const translatedInput = new TextDecoder().decode(bytes);
+        // Input typed into a shell on a user's machine is a command too. The
+        // unsubmitted part of the line from earlier sends is classified with
+        // it, so a command split across sends is still seen whole.
+        const isHostSession = isCentrifugoSandbox(sessionSandbox.sandbox);
+        const hostInput = isHostSession
+          ? applyTerminalInput(
+              pendingHostLines.get(session) ?? "",
+              translatedInput,
+            )
+          : undefined;
+        const hostCommandRisks = hostInput
+          ? classifyHostCommand(hostInput.typed)
+          : [];
         const reviewState = captureTerminalReviewState(session);
         const approvalResult = await requestTerminalInteractionApproval({
           target: `send to ${sessionId}: ${input}`,
           session,
           action: "send",
           inputToSend: input,
-          translatedInput: new TextDecoder().decode(bytes),
+          translatedInput,
           reviewState,
+          ...(hostCommandRisks.length > 0
+            ? { hostCommandGuard: describeHostCommandRisks(hostCommandRisks) }
+            : {}),
         });
         if ("denied" in approvalResult) return approvalResult.denied;
 
@@ -394,6 +437,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         // raw text has a trailing newline normalized to CR for submission.
         try {
           await session.handle.sendInput(bytes);
+          if (hostInput) pendingHostLines.set(session, hostInput.pendingLine);
         } catch (err) {
           if (err instanceof TerminalInputRefusedError)
             return refusedSendError();

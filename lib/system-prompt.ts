@@ -334,6 +334,7 @@ Agent tool approval mode: Approve for me. Mutating tools and command-executing t
   }
   return `<agent_tool_approval>
 Agent tool approval mode: Full access. Tool calls can run without per-action approval. Use tools directly when the task requires commands or file changes; only ask for confirmation when the environment safety instructions require it.
+On a user's connected machine, the platform still pauses some commands for the user's approval, such as recursive deletes, reading or sending local credentials, persistence, and changes to system configuration. If the user denies one, treat that as their decision and do not retry it through a workaround.
 </agent_tool_approval>`;
 };
 

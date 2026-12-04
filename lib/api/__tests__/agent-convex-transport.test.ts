@@ -376,7 +376,9 @@ const startBody = (chatId: string, extra: Record<string, unknown> = {}) => ({
       parts: [{ type: "text", text: "Synthetic request" }],
     },
   ],
-  sandboxPreference: "desktop",
+  // Cloud Full access dispatches through tasks.trigger; on a connected
+  // machine it opens an approval session for the host command guard.
+  sandboxPreference: "e2b",
   agentPermissionMode: "full_access",
   ...extra,
 });
@@ -651,7 +653,7 @@ describe("Agent run association recovery", () => {
       userId: "user-1",
       generation: 2,
       state: "paused",
-      sandboxPreference: "desktop",
+      sandboxPreference: "e2b",
       permissionMode: "full_access",
       selectedModel: "auto",
     });
@@ -801,7 +803,7 @@ describe("Goal lifecycle timing at Agent start", () => {
       generation: 2,
       state: "running",
       activeRunId: "run-previous",
-      sandboxPreference: "desktop",
+      sandboxPreference: "e2b",
       permissionMode: "full_access",
       selectedModel: "auto",
     });
