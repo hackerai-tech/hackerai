@@ -64,6 +64,7 @@ import {
 } from "@/lib/chat/local-connection-stop";
 import { IncompleteFileWriteError } from "./incomplete-file-write";
 import { EventEmitter } from "events";
+import { createHash } from "node:crypto";
 import { Centrifuge, errorCodes, type Subscription } from "centrifuge";
 
 import { generateCentrifugoToken } from "@/lib/centrifugo/jwt";
@@ -3999,6 +4000,34 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             );
             // Only the final attempt's own receipt.
             const commandReceipt = this.commandReceipts.get(result);
+            const runId = this.triggerRunId;
+            if (
+              commandReceipt?.desktopNativeCommandTimedOut &&
+              this.isWindows() &&
+              typeof runId === "string" &&
+              /^run_[a-z0-9]{20,40}$/.test(runId) &&
+              /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(
+                commandReceipt.commandId,
+              )
+            ) {
+              try {
+                // Join this exact command to native ACKs by digest only.
+                // Keep it out of the attachment error and its metadata.
+                phLogger.info(
+                  "windows_attachment_download_native_timeout_receipt",
+                  {
+                    diagnostic_version: 1,
+                    trigger_run_id: runId,
+                    command_sha256: createHash("sha256")
+                      .update(commandReceipt.commandId)
+                      .digest("hex"),
+                    http_client: httpClient,
+                  },
+                );
+              } catch {
+                // Correlation logging must not change the download failure.
+              }
+            }
             if (this.isDesktopStopUnconfirmedResult(result))
               markDesktopStopUnconfirmed(downloadError);
             throw recordAttachmentDownloadFailure(downloadError, {
