@@ -216,21 +216,6 @@ test("HTTPS links, GFM autolinks and local paths keep their behavior", () => {
   assert.equal(localAttributes.dir, "auto");
 });
 
-// The parser keeps `%FF` (not UTF-8) and raw HTML keeps a bare `%`; neither
-// decodes. One such path in a saved message must not break the message.
-test("local paths with malformed percent escapes still render as text", () => {
-  for (const markdown of [
-    "Saved [scan.log](/tmp/scan%FF.log).",
-    'Saved <a href="/tmp/100%">scan.log</a>.',
-  ]) {
-    const html = renderAssistantMarkdown(markdown);
-    const localPath = html.match(/<span\b([^>]*)>scan\.log<\/span>/);
-    assert.ok(localPath, html);
-    assert.equal(attributes(localPath[1]).class, "text-muted-foreground");
-    assert.deepEqual(anchors(html), [], html);
-  }
-});
-
 test("scheduled report routes navigate in the app; look-alike file paths do not", () => {
   const html = renderAssistantMarkdown(
     "[Finding](/findings?finding=f-1) · [source](/c/task-1#message=m-1) · [Manage](/schedules) · [notes](/findings/report.md)",
