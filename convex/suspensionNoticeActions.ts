@@ -5,10 +5,8 @@ import { v } from "convex/values";
 
 import { internal } from "./_generated/api";
 import { internalAction } from "./lib/serviceFunctions";
-import {
-  sendSuspensionNotice,
-  type SuspensionNoticeOutcome,
-} from "../lib/suspension-notice-mail";
+import { deliverSuspensionNotice } from "../lib/suspension-notice-delivery";
+import type { SuspensionNoticeOutcome } from "../lib/suspension-notice-mail";
 
 let workosInstance: WorkOS | null = null;
 
@@ -18,8 +16,7 @@ function getWorkOS(): WorkOS {
     const clientId = process.env.WORKOS_CLIENT_ID;
     if (!apiKey || !clientId)
       throw new Error("WORKOS_API_KEY and WORKOS_CLIENT_ID not configured");
-    // The notice queue owns retries. One bounded attempt keeps the lookup
-    // plus the 15-second send well inside the 120-second claim lease.
+    // The notice queue owns retries. Keep the lookup bounded to one attempt.
     workosInstance = new WorkOS(apiKey, {
       clientId,
       timeout: 20_000,
@@ -29,7 +26,7 @@ function getWorkOS(): WorkOS {
   return workosInstance;
 }
 
-/** Email the account address about a fraud ban. Queued by upsertActive. */
+/** Email the account address about an account ban. Queued by queueSuspensionNotice. */
 export const deliver = internalAction({
   args: { suspensionId: v.id("user_suspensions") },
   returns: v.null(),
@@ -40,14 +37,24 @@ export const deliver = internalAction({
     if (!claim) return null;
 
     let email: string | undefined;
+    let lookupError = "workos_lookup_failed";
     try {
-      email = (await getWorkOS().userManagement.getUser(claim.userId)).email;
+      const user = await getWorkOS().userManagement.getUser(claim.userId);
+      if (user.id === claim.userId) {
+        if (claim.reason.startsWith("security_abuse:") && !user.emailVerified)
+          lookupError = "account_email_unverified";
+        else email = user.email;
+      }
     } catch {
       email = undefined;
     }
     const outcome: SuspensionNoticeOutcome = email
-      ? await sendSuspensionNotice(email, claim.reason)
-      : { status: "retry", error: "workos_lookup_failed" };
+      ? await deliverSuspensionNotice(email, claim.reason, suspensionId)
+      : {
+          status:
+            lookupError === "account_email_unverified" ? "failed" : "retry",
+          error: lookupError,
+        };
 
     await ctx.runMutation(internal.suspensionNotices.finish, {
       suspensionId,

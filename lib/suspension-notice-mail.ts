@@ -1,13 +1,14 @@
 import { getSuspensionMessage } from "./suspensionMessage";
 
 /**
- * Fraud bans that block chat access get an email to the account address.
- * Security-abuse suspensions are excluded: the abuse response workflow
- * contains the account and preserves evidence before any contact.
+ * Account bans that block chat access get an email to the account address.
+ * An abuse case's restriction is queued in the same transaction as the case's
+ * evidence hold and containment writes, so no email precedes them.
  */
 export const SUSPENSION_NOTICE_CATEGORIES = [
   "dispute_fraudulent",
   "support_confirmed_fraud",
+  "security_abuse",
 ] as const;
 
 export function isSuspensionNoticeCategory(category: string): boolean {
@@ -30,7 +31,10 @@ export type SuspensionNoticeOutcome = {
 };
 
 /** `reason` is `<category>:<source_id>`, as the in-app suspension message uses. */
-export function buildSuspensionNotice(reason: string) {
+export function buildSuspensionNotice(
+  reason: string,
+  { repliesMonitored = false } = {},
+) {
   return {
     subject: "Your HackerAI account has been suspended",
     text: [
@@ -38,7 +42,8 @@ export function buildSuspensionNotice(reason: string) {
       "",
       getSuspensionMessage(reason),
       "",
-      "This message was sent to the email address on your HackerAI account. Replies to this address are not monitored.",
+      "This message was sent to the email address on your HackerAI account." +
+        (repliesMonitored ? "" : " Replies to this address are not monitored."),
       "",
       "HackerAI",
       "",

@@ -56,6 +56,23 @@ describe("sendSuspensionNotice", () => {
     expect(body.text).not.toContain("dp_secret");
   });
 
+  it("sends the security-abuse reason without the abuse case reference", async () => {
+    const fetchImpl = reply(200, {
+      success: true,
+      result: { queued: ["user@example.com"] },
+    });
+
+    await sendSuspensionNotice(
+      "user@example.com",
+      "security_abuse:abuse-late:AB-123e4567-e89b-42d3-a456-426614174000",
+      fetchImpl,
+    );
+
+    const body = JSON.parse(String(fetchImpl.mock.calls[0][1]?.body));
+    expect(body.text).toContain("security misuse");
+    expect(body.text).not.toContain("AB-123e4567");
+  });
+
   it("does not retry a recipient the Cloudflare plan cannot reach", async () => {
     const outcome = await sendSuspensionNotice(
       "user@example.com",

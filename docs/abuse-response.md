@@ -181,7 +181,14 @@ Goal continuations through the shared suspension gates. It cancels the selected
 root and recorded children and closes that root's approval session. It does not
 change billing holds or restrictions from other sources. A second case cannot
 start competing containment for the same account; use the existing case and add
-cross-references as necessary.
+cross-references as necessary. A newly applied restriction queues the account
+suspension email with the in-app reason. Escalating an already active case to
+containment leaves its prior notice in place.
+
+Suspension notices use the account email from WorkOS. Security-abuse notices
+require a verified address. If Cloudflare definitively refuses the recipient
+because of the sending plan, the notice uses the configured Proton SMTP token.
+A bounce, suppression, or ambiguous Cloudflare outcome does not switch providers.
 
 For cloud runs the server verifies the stored selected workspace and provider
 ownership, claims its existing cleanup fence, and terminates that exact sandbox.
@@ -294,7 +301,9 @@ corepack pnpm exec tsx scripts/abuse-response.ts <import|plan|apply|status|retry
    - disconnects connected local/Desktop sessions (100 per transaction, the
      remainder on retry). Any Desktop session left connected is refused a
      token refresh or heartbeat and is disconnected at its next attempt;
-   - sets the evidence hold and moves the case to `needs_followup`.
+   - sets the evidence hold and moves the case to `needs_followup`;
+   - queues the account suspension email only when it created the restriction.
+     An adopted restriction or a resumed response sends no new email.
 
    Other restrictions are untouched. If the case revision, status or
    restriction changed after planning, apply fails with `ABUSE_PLAN_CHANGED`. Plan
