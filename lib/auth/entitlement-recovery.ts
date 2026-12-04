@@ -52,8 +52,13 @@ export type EntitlementRecoveryStore = {
  * stored, atomically in Redis. A timed-out write cannot be cancelled and may
  * still land after a later lookup on this or another server instance recorded
  * its result; ordering by lookup time keeps that newer record. Returns 1 when
- * written, otherwise the stored record.
- * KEYS[1] record key; ARGV[1] record JSON, ARGV[2] its checkedAt, ARGV[3] TTL.
+ * written, 0 when the absolute expiry already passed, or the newer stored
+ * record when one won the race.
+ * The absolute expiry is derived from the record's original check time. A
+ * timed-out command that reaches Redis after that instant therefore cannot
+ * recreate stale access with a fresh TTL.
+ * KEYS[1] record key; ARGV[1] record JSON, ARGV[2] its checkedAt,
+ * ARGV[3] absolute expiry in milliseconds.
  */
 export const WRITE_IF_NEWER_SCRIPT = `local current = redis.call('GET', KEYS[1])
 if current then
@@ -62,8 +67,8 @@ if current then
     return current
   end
 end
-redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[3]))
-return 1`;
+redis.call('SET', KEYS[1], ARGV[1], 'PXAT', tonumber(ARGV[3]))
+return redis.call('EXISTS', KEYS[1])`;
 
 export type EntitlementRecoveryDeps = {
   store: EntitlementRecoveryStore | null;
@@ -168,6 +173,16 @@ export type AuthorizedSubscription = {
 
 const FAILURE_RECHECK_MS = LOOKUP_FAILURE_TTL_SECONDS * 1000;
 const MIN_RECHECK_MS = 1_000;
+const MAX_RECORD_CLOCK_SKEW_MS = 60_000;
+
+function recordLifetimeMs(record: RecoveryRecord): number {
+  if (record.outcome === "lookup_failed") return FAILURE_RECHECK_MS;
+  return (
+    (record.tier === "free"
+      ? VERIFIED_FREE_TTL_SECONDS
+      : RECOVERED_TTL_SECONDS) * 1000
+  );
+}
 
 async function lookupAndRecord(
   key: string,
@@ -206,12 +221,13 @@ async function lookupAndRecord(
         ? VERIFIED_FREE_TTL_SECONDS
         : RECOVERED_TTL_SECONDS;
   let written: unknown;
+  const expiresAt = record.checkedAt + ttl * 1000;
   try {
     written = await withTimeout(
       store.eval(
         WRITE_IF_NEWER_SCRIPT,
         [key],
-        [JSON.stringify(record), String(record.checkedAt), String(ttl)],
+        [JSON.stringify(record), String(record.checkedAt), String(expiresAt)],
       ),
       deps.storeTimeoutMs ?? STORE_TIMEOUT_MS,
       "Billing entitlement record write",
@@ -299,10 +315,15 @@ async function resolveAuthorization(
   } catch {
     return { tier: tokenSubscription, recheckAfterMs: FAILURE_RECHECK_MS };
   }
+  const recordAgeMs = record ? deps.now() - record.checkedAt : null;
+  const acceptedAgeMs = record
+    ? Math.min(maxRecordAgeMs ?? Infinity, recordLifetimeMs(record))
+    : 0;
   if (
     record &&
-    (maxRecordAgeMs === undefined ||
-      deps.now() - record.checkedAt < maxRecordAgeMs)
+    recordAgeMs !== null &&
+    recordAgeMs >= -MAX_RECORD_CLOCK_SKEW_MS &&
+    recordAgeMs < acceptedAgeMs
   ) {
     return answerFromRecord(record, deps.now());
   }

@@ -15,7 +15,8 @@ const CUSTOMER = "cus_1";
 function writeIfNewer(
   records: Map<string, { value: unknown; ex: number }>,
   [key]: string[],
-  [json, checkedAt, ttl]: string[],
+  [json, checkedAt, expiresAt]: string[],
+  now: number,
 ): unknown {
   const current = records.get(key)?.value as
     { checkedAt?: unknown } | undefined;
@@ -25,11 +26,15 @@ function writeIfNewer(
   ) {
     return current;
   }
-  records.set(key, { value: JSON.parse(json), ex: Number(ttl) });
+  if (Number(expiresAt) <= now) return 0;
+  records.set(key, {
+    value: JSON.parse(json),
+    ex: (Number(expiresAt) - Number(checkedAt)) / 1000,
+  });
   return 1;
 }
 
-function createStore() {
+function createStore(now: () => number) {
   const records = new Map<string, { value: unknown; ex: number }>();
   return {
     records,
@@ -41,7 +46,7 @@ function createStore() {
         _script: string,
         keys: string[],
         args: string[],
-      ): Promise<unknown> => writeIfNewer(records, keys, args),
+      ): Promise<unknown> => writeIfNewer(records, keys, args, now()),
     ),
   } satisfies EntitlementRecoveryStore & { records: unknown };
 }
@@ -106,7 +111,7 @@ function setup({
   storeTimeoutMs?: number;
 } = {}) {
   let now = 1_000_000;
-  const store = createStore();
+  const store = createStore(() => now);
   return {
     store,
     clients,
@@ -181,6 +186,27 @@ describe("resolveAuthorizedSubscription", () => {
         ex: 600,
       },
     ]);
+  });
+
+  it("does not authorize from a recovered record past its lifetime", async () => {
+    const { deps, store, clients } = setup();
+    store.records.set("auth:billing-entitlement:v1:user_stale_server:org_1", {
+      value: {
+        tier: "pro-plus",
+        checkedAt: deps.now() - 600_000,
+        outcome: "verified",
+      },
+      ex: 600,
+    });
+    clients.stripe.subscriptions.list.mockResolvedValueOnce({
+      has_more: false,
+      data: [],
+    } as never);
+
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_stale_server"), deps),
+    ).resolves.toBe("free");
+    expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(1);
   });
 
   it("does not apply one organization's recovered tier to another organization", async () => {
@@ -514,7 +540,7 @@ describe("resolveAuthorizedSubscription", () => {
         (_script, keys, args) =>
           new Promise((resolve) => {
             deliverStaleWrite = () =>
-              resolve(writeIfNewer(store.records, keys, args));
+              resolve(writeIfNewer(store.records, keys, args, deps.now()));
           }),
       );
 
@@ -559,7 +585,7 @@ describe("resolveAuthorizedSubscription", () => {
           },
           ex: 600,
         });
-        return writeIfNewer(store.records, keys, args);
+        return writeIfNewer(store.records, keys, args, deps.now());
       });
 
       await expect(
@@ -574,8 +600,51 @@ describe("resolveAuthorizedSubscription", () => {
       expect(store.eval).toHaveBeenCalledWith(
         WRITE_IF_NEWER_SCRIPT,
         [key],
-        [expect.any(String), String(deps.now()), "600"],
+        [expect.any(String), String(deps.now()), String(deps.now() + 600_000)],
       );
+    });
+
+    it("does not recreate an expired paid record when its timed-out write arrives late", async () => {
+      const { deps, store, clients, advance } = setup({ storeTimeoutMs: 5 });
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      let deliverOldPaidWrite: () => void = () => {};
+      store.eval.mockImplementationOnce(
+        (_script, keys, args) =>
+          new Promise((resolve) => {
+            deliverOldPaidWrite = () =>
+              resolve(writeIfNewer(store.records, keys, args, deps.now()));
+          }),
+      );
+
+      await expect(
+        resolveAuthorizedSubscriptionWithin(
+          apiCheck("user_expired_race"),
+          deps,
+        ),
+      ).resolves.toEqual({ tier: "free", recheckAfterMs: 60_000 });
+
+      // A newer lookup verifies Free and remains authoritative for its full
+      // lifetime while the abandoned paid write is still in flight.
+      clients.stripe.subscriptions.list.mockResolvedValueOnce({
+        has_more: false,
+        data: [],
+      } as never);
+      advance(1_000);
+      await expect(
+        resolveAuthorizedSubscriptionWithin(
+          apiCheck("user_expired_race"),
+          deps,
+        ),
+      ).resolves.toEqual({ tier: "free" });
+
+      // Redis expires the newer record. The older paid command arrives only
+      // afterwards, with its original absolute expiry already in the past.
+      advance(600_000);
+      store.records.clear();
+      deliverOldPaidWrite();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(store.records.size).toBe(0);
+      warn.mockRestore();
     });
 
     it("bounds a stalled record read without looking billing up", async () => {
