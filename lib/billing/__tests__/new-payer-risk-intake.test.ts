@@ -200,14 +200,23 @@ describe("queueNewPayerRiskScore", () => {
     const CHARGE_MS = CHARGE_SECONDS * 1000;
     /** A live, first paid start; `earlierPaid` adds a prior payment. */
     function livePaidStart(
-      options: { livemode?: boolean; earlierPaid?: boolean } = {},
+      options: {
+        livemode?: boolean;
+        earlierPaid?: boolean;
+        chargeCustomer?: string;
+      } = {},
     ) {
       mockRetrieveInvoice.mockResolvedValue({
         ...paidInvoice(2_000),
+        id: "in_1",
+        customer: "cus_1",
         livemode: options.livemode ?? true,
       });
       mockRetrieveIntent.mockResolvedValue({
         latest_charge: {
+          id: "ch_1",
+          customer: options.chargeCustomer ?? "cus_1",
+          livemode: options.livemode ?? true,
           status: "succeeded",
           created: CHARGE_SECONDS,
           amount: 2_000,
@@ -215,10 +224,13 @@ describe("queueNewPayerRiskScore", () => {
       });
       mockListCharges.mockImplementation(() => ({
         autoPagingToArray: async () => [],
-        data: options.earlierPaid ? [{ paid: true }] : [{ paid: false }],
+        data: [
+          { id: "ch_1", paid: true },
+          { id: "ch_earlier", paid: options.earlierPaid ?? false },
+        ],
         has_more: false,
       }));
-      mockGetUser.mockResolvedValue({ createdAt: null });
+      mockGetUser.mockResolvedValue({ id: "user_1", createdAt: null });
     }
     const queue = () =>
       queueNewPayerRiskScore({
@@ -271,7 +283,7 @@ describe("queueNewPayerRiskScore", () => {
       // Every earlier charge of the customer is checked, not just one day.
       expect(mockListCharges).toHaveBeenCalledWith({
         customer: "cus_1",
-        created: { lt: CHARGE_SECONDS },
+        created: { lte: CHARGE_SECONDS },
         limit: 100,
       });
     });
@@ -306,6 +318,10 @@ describe("queueNewPayerRiskScore", () => {
     it.each([
       ["a test-mode invoice on Production", { livemode: false }],
       ["a customer who paid before", { earlierPaid: true }],
+      [
+        "a charge owned by a different customer",
+        { chargeCustomer: "cus_other" },
+      ],
     ])("does not enroll %s", async (_name, options) => {
       process.env.VERCEL_ENV = "production";
       process.env.NEW_PAYER_ENFORCEMENT_PRODUCTION_ENROLLMENT = "true";

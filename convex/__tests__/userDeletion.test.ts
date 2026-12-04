@@ -698,6 +698,10 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
       { _id: "suspension-user", user_id: userId, updated_at: 1 },
       { _id: "suspension-other", user_id: otherUserId, updated_at: 1 },
     ],
+    new_payer_enforcements: [
+      { _id: "enforcement-user", user_id: userId },
+      { _id: "enforcement-other", user_id: otherUserId },
+    ],
     revenue_events: [
       {
         _id: "revenue-user-entity",
@@ -1119,6 +1123,12 @@ describe("userDeletion", () => {
     expect(row(tables, "user_suspensions", "suspension-user")).toMatchObject({
       user_id: DELETED_USER_ID,
     });
+    expect(
+      row(tables, "new_payer_enforcements", "enforcement-user"),
+    ).toBeUndefined();
+    expect(
+      row(tables, "new_payer_enforcements", "enforcement-other"),
+    ).toBeDefined();
     expect(row(tables, "revenue_events", "revenue-user-entity")).toMatchObject({
       entity_id: DELETED_USER_ID,
     });

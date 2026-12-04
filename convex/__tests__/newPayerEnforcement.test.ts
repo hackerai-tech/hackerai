@@ -345,9 +345,47 @@ describe("new payer enforcement decisions", () => {
       restriction: "resolved",
     });
   });
+
+  it("leaves a confirmed account unblocked if the notice queue is unconfigured", async () => {
+    const ctx = await enrolled();
+    await reserve(ctx);
+    delete process.env.CLOUDFLARE_EMAIL_API_TOKEN;
+    await expect(decide(ctx)).resolves.toEqual({
+      decision: "held",
+      heldReason: "notice_unavailable",
+    });
+    expect(ourSuspensions(ctx)).toEqual([]);
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+  });
+
+  it("does not recreate an enrollment after account cleanup", async () => {
+    const ctx = database() as any;
+    await ctx.db.insert("user_deletion_fences", {
+      user_id: USER,
+      started_at: NOW,
+    });
+    await expect(register(ctx)).resolves.toEqual({ status: "ineligible" });
+    expect(ctx.tables.new_payer_enforcements ?? []).toEqual([]);
+  });
 });
 
 describe("new payer enforcement report", () => {
+  it("counts a suspension on the day it was applied, even if reserved earlier", async () => {
+    const ctx = await enrolled();
+    await reserve(ctx);
+    const cutoff = NOW + 60_000;
+    clock.mockReturnValue(cutoff);
+    await decide(ctx);
+
+    await expect(dailyReport(ctx, NOW, cutoff)).resolves.toMatchObject({
+      decisions: [],
+    });
+    await expect(
+      dailyReport(ctx, cutoff, cutoff + 60_000),
+    ).resolves.toMatchObject({
+      decisions: [{ decision: "applied", qualifiedAt: NOW, decidedAt: cutoff }],
+    });
+  });
   it("returns decisions with live restriction and email receipts only", async () => {
     const ctx = await enrolled();
     await reserve(ctx);

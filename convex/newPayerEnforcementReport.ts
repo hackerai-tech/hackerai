@@ -24,9 +24,8 @@ const noticeStatus = v.union(
 );
 
 /**
- * Automatic new-payer decisions whose confirmation was reserved in
- * `[from, to)`, oldest first: qualified (reserved, no decision yet), held or
- * applied, with the live restriction and ban-email receipts. Identifiers,
+ * Decisions made in `[from, to)` and still-open confirmations reserved in
+ * that window, with the live restriction and ban-email receipts. Identifiers,
  * closed labels, times and model-charge availability only; never customer or
  * model text. Callable only with the dedicated report key.
  */
@@ -84,12 +83,25 @@ export const daily = query({
       throw new Error(
         "Report window must be a half-open range of at most 26 hours",
       );
-    const rows = await ctx.db
+    const completed = await ctx.db
       .query("new_payer_enforcements")
-      .withIndex("by_qualified_at", (q) =>
-        q.gte("qualified_at", from).lt("qualified_at", to),
+      .withIndex("by_decided_at", (q) =>
+        q.gte("decided_at", from).lt("decided_at", to),
       )
       .take(MAX_REPORT_ROWS + 1);
+    const remaining = MAX_REPORT_ROWS + 1 - completed.length;
+    const pending = remaining
+      ? await ctx.db
+          .query("new_payer_enforcements")
+          .withIndex("by_state_qualified_at", (q) =>
+            q
+              .eq("state", "qualified")
+              .gte("qualified_at", from)
+              .lt("qualified_at", to),
+          )
+          .take(remaining)
+      : [];
+    const rows = [...completed, ...pending];
 
     const decisions = [];
     for (const row of rows.slice(0, MAX_REPORT_ROWS)) {

@@ -465,7 +465,8 @@ Convex deployment, can reserve one confirmation, and only for a strict
 checks and model routes in memory. If both agree, `newPayerEnforcement.recordDecision`
 applies a support `security_abuse` restriction (source
 `new-payer-review:<invoice>`) and queues the existing ban email in one
-transaction. Anything else, including an interrupted run, records a held
+transaction. The notice queue must be configured before the restriction
+can be applied. Anything else, including an interrupted run, records a held
 decision and restricts nothing.
 
 - Web (Vercel): `NEW_PAYER_ENFORCEMENT_PRODUCTION_ENROLLMENT=true` is read only
@@ -480,8 +481,8 @@ To stop new restrictions, unset the kill switch; to stop enrollment, unset the
 web flag. Lift a restriction with `userSuspensions.resolveBySource`; the
 recorded decision is not repeated.
 
-`newPayerEnforcementReport.daily` returns qualified, held and applied
-decisions for a half-open window of at most 26 hours, with the restriction,
+`newPayerEnforcementReport.daily` returns decisions made in a half-open window
+of at most 26 hours and confirmations still open from that window, with the restriction,
 ban-email and restore-email receipts, closed scope and description, times,
 model-charge availability and identifiers only. It accepts only
 `CONVEX_NEW_PAYER_REPORT_KEY`, which must differ from every other service key.

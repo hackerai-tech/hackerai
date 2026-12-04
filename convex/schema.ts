@@ -1738,7 +1738,8 @@ export default defineSchema({
   })
     .index("by_invoice", ["stripe_invoice_id"])
     .index("by_user", ["user_id"])
-    .index("by_qualified_at", ["qualified_at"]),
+    .index("by_decided_at", ["decided_at"])
+    .index("by_state_qualified_at", ["state", "qualified_at"]),
 
   notes: defineTable({
     user_id: v.string(),

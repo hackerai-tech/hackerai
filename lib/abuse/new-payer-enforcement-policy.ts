@@ -49,6 +49,7 @@ export const NEW_PAYER_ENFORCEMENT_HOLDS = [
   "already_restricted",
   "previously_resolved",
   "account_unavailable",
+  "notice_unavailable",
 ] as const;
 export type NewPayerEnforcementHold =
   (typeof NEW_PAYER_ENFORCEMENT_HOLDS)[number];

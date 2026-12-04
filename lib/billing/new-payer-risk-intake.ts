@@ -94,7 +94,15 @@ export async function queueNewPayerRiskScore(args: {
   // score and review scheduled exactly as before, without enrollment.
   const target = newPayerEnforcementEnrollmentTarget();
   let enforcement: NewPayerRiskPayload["enforcement"];
-  if (target) {
+  if (
+    target &&
+    invoice.id === args.invoiceId &&
+    stripeCustomerId(invoice.customer) === args.customerId &&
+    stripeCustomerId(charge.customer) === args.customerId &&
+    invoice.livemode === charge.livemode &&
+    charge.amount > 0 &&
+    user.id === args.userId
+  ) {
     try {
       enforcement = await enrollForEnforcement({
         target,
@@ -103,13 +111,11 @@ export async function queueNewPayerRiskScore(args: {
         userId: args.userId,
         invoiceId: args.invoiceId,
         paidAt,
+        chargeId: charge.id,
         chargeCreated: charge.created,
       });
-    } catch (error) {
-      console.warn("[New payer] Enforcement enrollment failed:", {
-        invoiceId: args.invoiceId,
-        error: error instanceof Error ? error.message : String(error),
-      });
+    } catch {
+      console.warn("[New payer] Enforcement enrollment failed");
     }
   }
 
@@ -150,21 +156,26 @@ export async function queueNewPayerRiskScore(args: {
     // Only this scheduled run may act on the enrollment. Without the binding,
     // which fails closed, the run stays shadow-only.
     try {
-      await getConvexClient().mutation(api.newPayerEnforcement.bindRun, {
-        serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
-        userId: args.userId,
-        stripeInvoiceId: args.invoiceId,
-        paidAt,
-        runId: handle.id,
-      });
-    } catch (error) {
-      console.warn("[New payer] Enforcement run not bound:", {
-        invoiceId: args.invoiceId,
-        error: error instanceof Error ? error.message : String(error),
-      });
+      const { bound } = await getConvexClient().mutation(
+        api.newPayerEnforcement.bindRun,
+        {
+          serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+          userId: args.userId,
+          stripeInvoiceId: args.invoiceId,
+          paidAt,
+          runId: handle.id,
+        },
+      );
+      if (!bound) console.warn("[New payer] Enforcement run not bound");
+    } catch {
+      console.warn("[New payer] Enforcement run not bound");
     }
   }
   return "queued";
+}
+
+function stripeCustomerId(customer: string | { id: string } | null) {
+  return typeof customer === "string" ? customer : customer?.id;
 }
 
 /**
@@ -180,17 +191,21 @@ async function enrollForEnforcement(args: {
   userId: string;
   invoiceId: string;
   paidAt: number;
+  chargeId: string;
   chargeCreated: number;
 }): Promise<NewPayerRiskPayload["enforcement"]> {
   if (args.livemode !== targetLivemode(args.target)) return undefined;
   const earlier = await stripe.charges.list({
     customer: args.customerId,
-    created: { lt: args.chargeCreated },
+    created: { lte: args.chargeCreated },
     limit: 100,
   });
   // A paying customer before, or more history than one page shows, is not
   // a first payment.
-  if (earlier.has_more || earlier.data.some((charge) => charge.paid))
+  if (
+    earlier.has_more ||
+    earlier.data.some((charge) => charge.paid && charge.id !== args.chargeId)
+  )
     return undefined;
   const { status } = await getConvexClient().mutation(
     api.newPayerEnforcement.register,

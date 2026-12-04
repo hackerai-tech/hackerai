@@ -4,6 +4,7 @@ import type { Doc } from "./_generated/dataModel";
 import { validateServiceKey } from "./lib/utils";
 import { queueSuspensionNotice } from "./lib/suspensionNotices";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
+import { suspensionNoticeConfigured } from "../lib/suspension-notice-mail";
 import {
   newPayerConfirmationHoldValidator,
   newPayerEnforcementCategoryValidator,
@@ -119,7 +120,8 @@ export const register = mutation({
       !isNewPayerIdentifier("customer", args.stripeCustomerId) ||
       configuredTarget() !== args.target ||
       targetLivemode(args.target) !== args.livemode ||
-      !isFreshPaidStart(args.paidAt, now)
+      !isFreshPaidStart(args.paidAt, now) ||
+      (await isUserDeletionFenced(ctx.db, args.userId))
     )
       return { status: "ineligible" as const };
     const existing =
@@ -330,9 +332,9 @@ export const recordDecision = mutation({
           .eq("category", "security_abuse"),
       )
       .first();
-    // The account is already restricted and was already told; never stack a
-    // second security restriction or email.
+    // The account is already restricted. Preserve the existing notice's state.
     if (previous || activeSecurity) return hold("already_restricted");
+    if (!suspensionNoticeConfigured()) return hold("notice_unavailable");
 
     const suspensionId = await ctx.db.insert("user_suspensions", {
       user_id: row.user_id,
