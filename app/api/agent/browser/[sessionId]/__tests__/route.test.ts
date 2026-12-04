@@ -276,6 +276,7 @@ it("waits for an active Agent browser after setup and still serves a later frame
       diagnostic_version: 1,
       reason: "setup_only",
       request_id: previewRequestId,
+      setup_condition: "version_only",
     }),
   );
   expect(phLogger.event).not.toHaveBeenCalled();
@@ -369,7 +370,12 @@ it("waits for an active Agent browser while its first OPEN is still starting", a
   expect(phLogger.info).toHaveBeenCalledTimes(1);
   expect(phLogger.info).toHaveBeenCalledWith(
     "agent_browser_preview_open_pending",
-    expect.objectContaining({ reason: "setup_only" }),
+    expect.objectContaining({
+      diagnostic_version: 1,
+      reason: "setup_only",
+      request_id: previewRequestId,
+      setup_condition: "open_pre_socket",
+    }),
   );
 
   const opened = await preview(false);
@@ -508,6 +514,10 @@ it("defers only a negotiated refresh on the active Agent browser", async () => {
       request_id: previewRequestId,
     }),
   );
+  // The setup discriminator belongs only to the open-pending event.
+  expect(jest.mocked(phLogger.info).mock.calls[0][1]).not.toHaveProperty(
+    "setup_condition",
+  );
   expect(mockMutation).not.toHaveBeenCalled();
 });
 
@@ -539,6 +549,9 @@ it("identifies a negotiated OPEN deferral without changing WAIT responses", asyn
       reason: "open",
       request_id: previewRequestId,
     }),
+  );
+  expect(jest.mocked(phLogger.info).mock.calls[0][1]).not.toHaveProperty(
+    "setup_condition",
   );
 });
 
