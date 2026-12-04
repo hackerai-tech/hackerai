@@ -780,6 +780,9 @@ interface DesktopBridgeConfig {
    * session owner may have changed (or `signal` aborts), after which it is
    * asked again with `previouslyDeferred` true. A held heartbeat waits at
    * most one heartbeat interval from its first deferral. Must not throw.
+   * Also asked once with `previouslyDeferred` false after a narrow heartbeat
+   * auth rejection (see `rejectedHeartbeatRecovery`); only a promise there
+   * defers that rejection's stop.
    */
   heartbeatAuthGate?: (
     signal: AbortSignal,
@@ -796,6 +799,11 @@ interface DesktopBridgeConfig {
     report: (outcome: HeartbeatAuthSettlementOutcome) => void,
   ) => void;
 }
+
+type HeartbeatAuthGate = NonNullable<DesktopBridgeConfig["heartbeatAuthGate"]>;
+type HeartbeatAuthHoldEnd = "deadline" | "auth_ended";
+/** Whether, and why, this heartbeat invocation followed an auth hold. */
+type HeartbeatAuthHoldOrigin = "none" | "pre_send" | "post_rejection";
 
 type NativeAuthStateReaders = Pick<
   DesktopBridgeConfig,
@@ -958,61 +966,25 @@ export class DesktopSandboxBridge {
     // or held for auth.
     this.heartbeatInFlightGeneration = generation;
     try {
-      let held = false;
       const gate = this.config.heartbeatAuthGate;
-      if (gate) {
-        const hold = new AbortController();
-        this.heartbeatAuthHold = hold;
-        try {
-          let deadline: number | undefined;
-          for (;;) {
-            // Wall time keeps advancing while the computer sleeps, so a late
-            // wake past the deadline never sends.
-            if (deadline !== undefined && !(Date.now() < deadline)) {
-              this.stopHeldHeartbeat("deadline");
-              return;
-            }
-            let answer: boolean | Promise<void>;
-            try {
-              answer = gate(hold.signal, held);
-            } catch {
-              // A gate fault can never create a hold, only end one.
-              answer = !held;
-            }
-            if (answer === true) break;
-            if (answer === false) {
-              this.stopHeldHeartbeat("auth_ended");
-              return;
-            }
-            held = true;
-            deadline ??= Date.now() + LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS;
-            const result = await waitForHeartbeatAuth(
-              answer,
-              hold.signal,
-              deadline,
-            );
-            if (
-              result === "aborted" ||
-              hold.signal.aborted ||
-              this.isStoppingOrStopped ||
-              this.connectionId !== connectionId ||
-              this.startupGeneration !== generation
-            )
-              return;
-            if (result !== "wake") {
-              this.stopHeldHeartbeat(result);
-              return;
-            }
-          }
-        } finally {
-          // Detach any pending auth waiter and deadline timer.
-          hold.abort();
-          if (this.heartbeatAuthHold === hold) this.heartbeatAuthHold = null;
-        }
+      if (!gate) {
+        await this.invokeHeartbeat(connectionId, generation, "none");
+        return;
       }
-      // No await between the gate's final answer and this invocation, so a
-      // stale continuation cannot heartbeat under a newer auth state.
-      await this.invokeHeartbeat(connectionId, generation, held);
+      await this.holdHeartbeatForAuth(
+        gate,
+        new AbortController(),
+        connectionId,
+        generation,
+        undefined,
+        (held) =>
+          this.invokeHeartbeat(
+            connectionId,
+            generation,
+            held ? "pre_send" : "none",
+          ),
+        (holdEnd) => this.stopHeldHeartbeat(holdEnd),
+      );
     } finally {
       if (this.heartbeatInFlightGeneration === generation) {
         this.heartbeatInFlightGeneration = null;
@@ -1020,8 +992,83 @@ export class DesktopSandboxBridge {
     }
   }
 
+  /**
+   * Asks the gate (or awaits `initialWake`, an answer it already gave) until
+   * it permits this connection's heartbeat, holding at most one heartbeat
+   * interval from the first deferral. `send` runs synchronously with the
+   * gate's permitting answer, with no await between them, so a stale
+   * continuation cannot heartbeat under a newer auth state. Stop/restart end
+   * the hold silently; a deadline or ended auth calls `stopUnsent` instead.
+   */
+  private async holdHeartbeatForAuth(
+    gate: HeartbeatAuthGate,
+    hold: AbortController,
+    connectionId: string,
+    generation: number,
+    initialWake: Promise<void> | undefined,
+    send: (held: boolean) => Promise<void>,
+    stopUnsent: (holdEnd: HeartbeatAuthHoldEnd) => void,
+  ): Promise<void> {
+    this.heartbeatAuthHold = hold;
+    let wake = initialWake;
+    let held = false;
+    try {
+      let deadline: number | undefined;
+      for (;;) {
+        // Wall time keeps advancing while the computer sleeps, so a late
+        // wake past the deadline never sends.
+        if (deadline !== undefined && !(Date.now() < deadline)) {
+          stopUnsent("deadline");
+          return;
+        }
+        let answer: boolean | Promise<void>;
+        if (wake) {
+          answer = wake;
+          wake = undefined;
+        } else {
+          try {
+            answer = gate(hold.signal, held);
+          } catch {
+            // A gate fault can never create a hold, only end one.
+            answer = !held;
+          }
+        }
+        if (answer === true) break;
+        if (answer === false) {
+          stopUnsent("auth_ended");
+          return;
+        }
+        held = true;
+        deadline ??= Date.now() + LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS;
+        const result = await waitForHeartbeatAuth(
+          answer,
+          hold.signal,
+          deadline,
+        );
+        if (
+          result === "aborted" ||
+          hold.signal.aborted ||
+          this.isStoppingOrStopped ||
+          this.connectionId !== connectionId ||
+          this.startupGeneration !== generation
+        )
+          return;
+        if (result !== "wake") {
+          stopUnsent(result);
+          return;
+        }
+      }
+    } finally {
+      // Detach any pending auth waiter and deadline timer.
+      hold.abort();
+      if (this.heartbeatAuthHold === hold) this.heartbeatAuthHold = null;
+    }
+    // Reached synchronously from the gate's permitting answer.
+    await send(held);
+  }
+
   /** A held heartbeat is never sent: it stops as an auth failure would. */
-  private stopHeldHeartbeat(holdEnd: "deadline" | "auth_ended"): void {
+  private stopHeldHeartbeat(holdEnd: HeartbeatAuthHoldEnd): void {
     this.logRelayState("disconnected", {
       source: "heartbeat_auth_hold",
       reason: "heartbeat_auth_hold_exhausted",
@@ -1030,10 +1077,66 @@ export class DesktopSandboxBridge {
     this.terminateClient("unauthenticated");
   }
 
+  /**
+   * The one recovery for a heartbeat auth rejection that raced our token
+   * recovery: invoked directly while Convex was committed authenticated with
+   * the provider ready, not after any auth hold, and caught while our token
+   * recovery holds Convex in loading. The SDK can clear auth for a missing
+   * token in that window, so this rejection alone does not prove the session
+   * ended; the backend rejects it before any read or write. Only the existing
+   * gate's initial wait for this owner and generation defers the stop: any
+   * other answer, a missing gate or a gate fault keeps it terminal now.
+   * Synchronous, so a declined recovery stops exactly as before.
+   */
+  private rejectedHeartbeatRecovery(
+    invocation: NativeAuthInvocation,
+    diagnostics: Record<string, string | number>,
+  ):
+    | { gate: HeartbeatAuthGate; hold: AbortController; wake: Promise<void> }
+    | undefined {
+    const gate = this.config.heartbeatAuthGate;
+    if (
+      !gate ||
+      invocation.convexFunction !== "localSandbox:heartbeatDesktop" ||
+      invocation.frontendState !== "owner_present_convex_authenticated" ||
+      invocation.providerState !== "ready" ||
+      diagnostics.native_auth_frontend_state !==
+        "owner_present_convex_loading" ||
+      diagnostics.native_auth_provider_state !== "token_recovery"
+    )
+      return undefined;
+    const hold = new AbortController();
+    let answer: boolean | Promise<void>;
+    try {
+      answer = gate(hold.signal, false);
+    } catch {
+      answer = true;
+    }
+    if (typeof answer === "boolean") {
+      hold.abort();
+      return undefined;
+    }
+    return { gate, hold, wake: answer };
+  }
+
+  /** A deferred rejection that never recovered stops as it would have. */
+  private stopRejectedHeartbeat(
+    diagnostics: Record<string, string | number>,
+    holdEnd: HeartbeatAuthHoldEnd,
+  ): void {
+    this.logRelayState("disconnected", {
+      reason: "heartbeat_unauthenticated",
+      ...diagnostics,
+      source: "heartbeat_auth_retry",
+      holdEnd,
+    });
+    this.terminateClient("unauthenticated");
+  }
+
   private async invokeHeartbeat(
     connectionId: string,
     generation: number,
-    afterAuthHold: boolean,
+    holdOrigin: HeartbeatAuthHoldOrigin,
   ): Promise<void> {
     let invocation = this.nativeAuthInvocation("localSandbox:heartbeatDesktop");
     try {
@@ -1070,9 +1173,12 @@ export class DesktopSandboxBridge {
         this.terminateClient(reason);
         return;
       }
-      if (afterAuthHold) {
+      if (holdOrigin !== "none") {
         this.logRelayState("connected", {
-          source: "heartbeat_auth_hold",
+          source:
+            holdOrigin === "post_rejection"
+              ? "heartbeat_auth_retry"
+              : "heartbeat_auth_hold",
         });
       }
       if (this.consecutiveHeartbeatFailures > 0) {
@@ -1095,9 +1201,30 @@ export class DesktopSandboxBridge {
           invocation,
           this.config,
         );
+        // One reissue per tick: never after a pre-send hold or a reissue.
+        const recovery =
+          holdOrigin === "none"
+            ? this.rejectedHeartbeatRecovery(invocation, diagnostics)
+            : undefined;
+        if (recovery) {
+          await this.holdHeartbeatForAuth(
+            recovery.gate,
+            recovery.hold,
+            connectionId,
+            generation,
+            recovery.wake,
+            () =>
+              this.invokeHeartbeat(connectionId, generation, "post_rejection"),
+            (holdEnd) => this.stopRejectedHeartbeat(diagnostics, holdEnd),
+          );
+          return;
+        }
         this.logRelayState("disconnected", {
           reason: "heartbeat_unauthenticated",
           ...diagnostics,
+          ...(holdOrigin === "post_rejection" && {
+            source: "heartbeat_auth_retry",
+          }),
         });
         const settlement = this.heartbeatAuthSettlementReport(
           connectionId,
