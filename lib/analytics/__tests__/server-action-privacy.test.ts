@@ -247,6 +247,17 @@ describe("sanitizeServerActionClientContextEvent", () => {
     });
   });
 
+  it("exports the AuthKit token caller only as a locally handled event", () => {
+    const authKit = { ...local, caller: "convex_auth_token" };
+    expect(sanitize(authKit)?.properties).toEqual({
+      distinct_id: OWNER,
+      ...authKit,
+    });
+    expect(
+      sanitize({ ...authKit, recovery_decision: "reload_requested" }),
+    ).toBeNull();
+  });
+
   it("omits malformed optional transport and envelope values", () => {
     const sanitized = sanitizeServerActionClientContextEvent(
       {

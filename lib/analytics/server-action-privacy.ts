@@ -5,7 +5,7 @@ export const SERVER_ACTION_CLIENT_DIAGNOSTIC_VERSION = 1;
 export const SERVER_ACTION_ATTEMPT_COUNT_LIMIT = 10_000;
 
 export type ServerActionLocalCaller =
-  "analytics_consent" | "billing_renewal_recovery";
+  "analytics_consent" | "billing_renewal_recovery" | "convex_auth_token";
 export type ServerActionGlobalCaller =
   "global_error" | "global_unhandled_rejection";
 export type ServerActionGlobalDecision =
@@ -19,6 +19,7 @@ export type ServerActionUnavailableMatch = {
 const LOCAL_CALLERS = new Set([
   "analytics_consent",
   "billing_renewal_recovery",
+  "convex_auth_token",
 ]);
 const GLOBAL_CALLERS = new Set(["global_error", "global_unhandled_rejection"]);
 const GLOBAL_DECISIONS = new Set(["reload_requested", "cooldown_skipped"]);
