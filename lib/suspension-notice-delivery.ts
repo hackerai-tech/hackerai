@@ -30,7 +30,8 @@ export async function deliverSuspensionNotice(
       from: { name: "HackerAI Abuse", address: PROTON_ABUSE_ADDRESS },
       to: email,
       messageId: `<suspension-${messageHash}@hackerai.co>`,
-      ...buildSuspensionNotice(reason, { repliesMonitored: true }),
+      // Replies to the abuse sender reach the abuse team.
+      ...buildSuspensionNotice(reason, { repliesReachTeam: true }),
     });
     if (result.accepted?.includes(email)) return { status: "sent" };
     if (result.rejected?.includes(email))

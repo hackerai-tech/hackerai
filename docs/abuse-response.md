@@ -191,6 +191,15 @@ uncertain), a new restriction's notice is canceled with `account_already_notifie
 While that other notice is still sending, the new one waits for the send lease
 and checks again, so a failed send still leaves the account owed a notice.
 
+Notices come from `HackerAI <noreply@notify.hackerai.co>` as plain text plus a
+simple HTML version. Replies go to the team inbox set in the Convex variable
+`SUSPENSION_NOTICE_REPLY_TO`; without it the email has no Reply-To and does not
+invite replies. Lifting a ban queues a separate "account restored" email
+(`restore_notice_*` fields on the lifted row) when the account was emailed
+about a ban and no chat-blocking ban remains. One restored email covers every
+ban email before it, and it is canceled if the account is banned again before
+it sends.
+
 Suspension notices use the account email from WorkOS. Security-abuse notices
 require a verified address. If Cloudflare definitively refuses the recipient
 because of the sending plan, the notice uses the configured Proton SMTP token.

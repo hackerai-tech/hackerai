@@ -21,7 +21,10 @@ const indexedQuery = (rows: any[]) => () => ({
     const matches = rows.filter((row) =>
       Object.entries(filters).every(([field, value]) => row[field] === value),
     );
-    return { collect: async () => matches };
+    return {
+      collect: async () => matches,
+      order: () => ({ first: async () => matches[0] ?? null }),
+    };
   },
   async *[Symbol.asyncIterator]() {
     yield* rows;
@@ -127,6 +130,46 @@ describe("suspension notices", () => {
         run("claim", ctx, { suspensionId: "suspension" }),
       ).resolves.toMatchObject({ attempt: 1 });
     }
+  });
+
+  it("cancels a restored email if the account is banned again first", async () => {
+    const restoring = {
+      status: "resolved",
+      notice_status: "sent",
+      restore_notice_status: "pending",
+      restore_notice_attempts: 0,
+    };
+    const ready = fixture(restoring);
+    await expect(
+      run("claim", ready.ctx, {
+        suspensionId: "suspension",
+        kind: "restoration",
+      }),
+    ).resolves.toMatchObject({ attempt: 1 });
+    // The ban notice receipt is untouched.
+    expect(ready.row).toMatchObject({
+      notice_status: "sent",
+      restore_notice_status: "sending",
+    });
+
+    const rebanned = fixture(restoring, [
+      {
+        _id: "new-ban",
+        user_id: "user_1",
+        status: "active",
+        category: "dispute_fraudulent",
+      },
+    ]);
+    await expect(
+      run("claim", rebanned.ctx, {
+        suspensionId: "suspension",
+        kind: "restoration",
+      }),
+    ).resolves.toBeNull();
+    expect(rebanned.row).toMatchObject({
+      restore_notice_status: "canceled",
+      restore_notice_error: "account_suspended",
+    });
   });
 
   it("gives up after the last retryable attempt", async () => {

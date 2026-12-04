@@ -1667,6 +1667,21 @@ export default defineSchema({
     notice_attempts: v.optional(v.number()),
     notice_error: v.optional(v.string()),
     notice_updated_at: v.optional(v.number()),
+    // "Account restored" email, queued when lifting this ban leaves the account
+    // with no chat-blocking ban. Same states as the ban notice.
+    restore_notice_status: v.optional(
+      v.union(
+        v.literal("pending"),
+        v.literal("sending"),
+        v.literal("sent"),
+        v.literal("failed"),
+        v.literal("uncertain"),
+        v.literal("canceled"),
+      ),
+    ),
+    restore_notice_attempts: v.optional(v.number()),
+    restore_notice_error: v.optional(v.string()),
+    restore_notice_updated_at: v.optional(v.number()),
   })
     .index("by_user_id", ["user_id"])
     .index("by_user_and_status", ["user_id", "status"])

@@ -11,7 +11,11 @@ import {
   jest,
 } from "@jest/globals";
 
-import { sendSuspensionNotice } from "../suspension-notice-mail";
+import {
+  buildRestorationNotice,
+  buildSuspensionNotice,
+  sendSuspensionNotice,
+} from "../suspension-notice-mail";
 
 const original = { ...process.env };
 
@@ -24,6 +28,7 @@ describe("sendSuspensionNotice", () => {
   beforeEach(() => {
     process.env.CLOUDFLARE_ACCOUNT_ID = "acct";
     process.env.CLOUDFLARE_EMAIL_API_TOKEN = "token";
+    process.env.SUSPENSION_NOTICE_REPLY_TO = "team@example.test";
   });
   afterEach(() => {
     process.env = { ...original };
@@ -49,7 +54,16 @@ describe("sendSuspensionNotice", () => {
     );
     const body = JSON.parse(String(init?.body));
     expect(body.to).toBe("user@example.com");
-    expect(body.from).toBe("noreply@notify.hackerai.co");
+    // Shape verified against the live API: inboxes show "HackerAI", and
+    // replies reach the configured team inbox instead of the unmonitored sender.
+    expect(body.from).toEqual({
+      address: "noreply@notify.hackerai.co",
+      name: "HackerAI",
+    });
+    expect(body.reply_to).toBe("team@example.test");
+    expect(body.text).toContain("You can also reply to this email.");
+    expect(body.html).toContain("fraudulent payment dispute");
+    expect(body.html).not.toContain("dp_secret");
     expect(body.text).toContain("fraudulent payment dispute");
     expect(body.text).toContain("https://help.hackerai.co/");
     // Internal identifiers stay out of the customer's inbox.
@@ -126,5 +140,41 @@ describe("sendSuspensionNotice", () => {
       ),
     ).resolves.toEqual({ status: "failed", error: "not_configured" });
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
+
+describe("notice content", () => {
+  it("offers support on a ban and the app on a restore, in both renderings", () => {
+    const ban = buildSuspensionNotice("security_abuse:abuse:AB-1");
+    expect(ban.subject).toBe("Your HackerAI account has been suspended");
+    expect(ban.text).toContain("Contact support: https://help.hackerai.co/");
+    expect(ban.html).toContain('href="https://help.hackerai.co/"');
+
+    const restored = buildRestorationNotice();
+    expect(restored.subject).toBe("Your HackerAI account has been restored");
+    expect(restored.text).toContain("Open HackerAI: https://hackerai.co/");
+    expect(restored.html).toContain('href="https://hackerai.co/"');
+  });
+
+  it("does not invite replies when no team inbox is configured", async () => {
+    process.env.CLOUDFLARE_ACCOUNT_ID = "acct";
+    process.env.CLOUDFLARE_EMAIL_API_TOKEN = "token";
+    delete process.env.SUSPENSION_NOTICE_REPLY_TO;
+    const fetchImpl = jest.fn<typeof fetch>(
+      async () =>
+        new Response(
+          JSON.stringify({ success: true, result: { queued: ["u@x.test"] } }),
+        ),
+    );
+    await sendSuspensionNotice(
+      "u@x.test",
+      "dispute_fraudulent:dp_1",
+      fetchImpl,
+    );
+    const body = JSON.parse(String(fetchImpl.mock.calls[0][1]?.body));
+    expect(body).not.toHaveProperty("reply_to");
+    expect(body.text).not.toContain("reply to this email");
+    expect(buildRestorationNotice().text).not.toContain("reply to this email");
+    process.env = { ...original };
   });
 });
