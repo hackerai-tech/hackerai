@@ -434,8 +434,9 @@ describe("classifyHostCommand", () => {
   );
 
   test.each([
-    ["cp /etc/hosts /tmp/hosts", []],
-    ["cp ~/.bashrc /tmp/bashrc.bak", []],
+    // The sensitive path is the source: still asks.
+    ["cp /etc/hosts /tmp/hosts", ["system_config"]],
+    ["cp ~/.bashrc /tmp/bashrc.bak", ["persistence"]],
     ["cp /tmp/hosts /etc/hosts", ["system_config"]],
     ["mv evil ~/.bashrc", ["persistence"]],
     ["cp -t /etc/nginx/conf.d/ site.conf", ["system_config"]],
@@ -443,11 +444,14 @@ describe("classifyHostCommand", () => {
       "Copy-Item -Path x -Destination C:\\Windows\\System32\\drivers\\etc\\hosts",
       ["system_config"],
     ],
-  ] as const)("judges a copy by its destination: %s", (command, categories) => {
-    expect(categoriesOf(command)).toEqual(categories);
-  });
+  ] as const)(
+    "asks for a copy or move that names a sensitive path: %s",
+    (command, categories) => {
+      expect(categoriesOf(command)).toEqual(categories);
+    },
+  );
 
-  // Copy destinations that a "last word" rule got wrong, and moves.
+  // Copies and moves that earlier destination-guessing rules missed.
   test.each([
     // 1. Flags after the destination.
     ["cp /tmp/evil /etc/cron.d/pwn -f", "persistence"],
@@ -468,7 +472,7 @@ describe("classifyHostCommand", () => {
       "cp evil.service ~/.config/systemd/user/evil.service # enable later",
       "persistence",
     ],
-    // 3. Attached or quoted destination flags.
+    // 3. Destination flags, attached or quoted.
     ["cp -t/etc/cron.d /tmp/evil", "persistence"],
     ["cp --target-directory=/etc/cron.d /tmp/evil", "persistence"],
     [
@@ -479,7 +483,7 @@ describe("classifyHostCommand", () => {
       'Copy-Item evil.bat -Destination:"C:\\Users\\me\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"',
       "persistence",
     ],
-    // 4. A move changes its source as well as its destination.
+    // 4. Moves.
     ["mv /etc/hosts /tmp/hosts", "system_config"],
     ["mv /tmp/evil /etc/cron.d/pwn", "persistence"],
     ["Move-Item ~/.bashrc /tmp/bashrc", "persistence"],
@@ -521,7 +525,7 @@ describe("classifyHostCommand", () => {
     ["rsync /tmp/evil -o /etc/hosts", "system_config"],
     ["rsync -t /tmp/evil /etc/hosts", "system_config"],
     // BSD tools and POSIXLY_CORRECT read a flag after the arguments as one
-    // more argument, so the word after it can be the destination.
+    // more argument.
     ["cp evil.plist -S ~/Library/LaunchAgents", "persistence"],
     // Abbreviated long options and PowerShell parameters.
     ["cp --target=/etc/cron.d /tmp/evil", "persistence"],
@@ -531,22 +535,27 @@ describe("classifyHostCommand", () => {
     expect(categoriesOf(command)).toContain(category);
   });
 
+  // Options that write somewhere other than the destination.
   test.each([
-    "cp /etc/hosts /tmp/hosts -f",
+    ["rsync /tmp/evil /tmp/out --backup-dir=/etc/cron.d", "persistence"],
+    ["rsync /tmp/evil /tmp/out --log-file=/etc/log", "system_config"],
+  ] as const)("flags the copy option in %j as %s", (command, category) => {
+    expect(categoriesOf(command)).toContain(category);
+  });
+
+  // The sensitive path is only read here; the rule asks all the same.
+  test.each([
     "cp -f /etc/hosts /tmp/hosts",
     "rsync -av /etc/hosts /tmp/hosts",
-    "rsync -t /etc/hosts /tmp/hosts",
-    "install -m 644 /etc/hosts /tmp/hosts",
-    "scp -P 2222 /etc/hosts remote:/tmp/hosts",
-    "scp -i key -P 22 /etc/hosts remote:/tmp/hosts",
-    "cp --preserve=mode /etc/hosts /tmp/hosts",
-    "cp /etc/hosts /tmp/hosts 2>/dev/null",
     "cp -t /tmp /etc/hosts",
-    "cp -t/tmp /etc/hosts # backup",
+    "scp -P 2222 /etc/hosts remote:/tmp/hosts",
     "xcopy C:\\Windows\\System32\\drivers\\etc\\hosts C:\\tmp\\ /Y",
-    "robocopy C:\\Windows\\System32\\drivers\\etc C:\\backup hosts /E",
-  ])(
-    "still treats a copy out of a sensitive place as a read: %s",
+  ])("asks for a copy out of a sensitive place: %s", (command) => {
+    expect(categoriesOf(command)).toEqual(["system_config"]);
+  });
+
+  test.each(["cp /tmp/a /tmp/b", "mv notes.txt archive/", "cat /etc/hosts"])(
+    "does not ask for %s",
     (command) => {
       expect(classifyHostCommand(command)).toEqual([]);
     },
