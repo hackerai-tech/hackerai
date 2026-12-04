@@ -62,6 +62,7 @@ import {
 } from "@/types";
 import { ChatSDKError } from "@/lib/errors";
 import {
+  isClientChatMessageRole,
   requireOptionalIdentifier,
   requireRetiredTemporaryFieldAbsent,
 } from "@/lib/api/chat-request-validation";
@@ -319,6 +320,23 @@ const parseAgentTriggerRequestBody = async (
       response: new NextResponse("Each message must include a parts array", {
         status: 400,
       }),
+    };
+  }
+  // Clients may send only user and assistant messages, as in
+  // requireChatMessagesArray. System and tool messages are built by the
+  // server; a client-sent one would reach the model with that authority.
+  if (
+    body.messages.some(
+      (message) =>
+        !isClientChatMessageRole((message as { role?: unknown }).role),
+    )
+  ) {
+    return {
+      ok: false,
+      response: new NextResponse(
+        "Each message role must be user or assistant",
+        { status: 400 },
+      ),
     };
   }
   if (
