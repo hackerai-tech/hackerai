@@ -7,8 +7,10 @@
  * reassemble. Callers apply this to the assembled note text as well as to each
  * field. Nothing is removed, so neutralizing cannot form a new tag.
  */
+// One whitespace run on each side of the optional slash: two adjacent
+// `\s*` around an optional `/` backtrack quadratically on a long space run.
 const RESERVED_TAG_START =
-  /<(\s*\/?\s*(?:notes|user_notes|system-reminder)\b)([^<>]*)(>?)/gi;
+  /<(\s*(?:\/\s*)?(?:notes|user_notes|system-reminder)\b)([^<>]*)(>?)/gi;
 
 export const neutralizePromptWrapperTags = (text: string): string =>
   text.replace(
