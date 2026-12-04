@@ -107,7 +107,10 @@ export const DiffView: React.FC<DiffViewProps> = ({
       txt: "plaintext",
       text: "plaintext",
     };
-    return languageMap[lang.toLowerCase()] || lang.toLowerCase();
+    const normalized = lang.toLowerCase();
+    return Object.hasOwn(languageMap, normalized)
+      ? languageMap[normalized]
+      : normalized;
   };
 
   return (

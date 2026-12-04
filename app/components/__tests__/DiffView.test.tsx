@@ -8,6 +8,7 @@ import {
 } from "@/lib/analytics/client";
 
 const mockModels: Array<{ disposed: boolean; disposals: number }> = [];
+const mockEditorLanguages: unknown[] = [];
 const mockCapture = jest.fn();
 const mockUuid = jest.fn();
 let mockInitiallyComputed = false;
@@ -54,6 +55,7 @@ jest.mock("@monaco-editor/react", () => {
   const React = require("react");
   return {
     DiffEditor: (props: any) => {
+      mockEditorLanguages.push(props.language);
       const mountProps = React.useRef(props);
       React.useEffect(() => {
         const props = mountProps.current;
@@ -129,6 +131,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   mockModels.length = 0;
+  mockEditorLanguages.length = 0;
   mockEditors.length = 0;
   mockInitiallyComputed = false;
   mockDisposalObservationFailure = false;
@@ -524,4 +527,19 @@ it("enqueues the first disposal on parent unmount", async () => {
     "first_modified_editor_disposed",
   ]);
   expect(mockModels.every((m) => m.disposed && m.disposals === 1)).toBe(true);
+});
+
+it.each([
+  ["constructor", "constructor"],
+  ["__proto__", "__proto__"],
+  ["SH", "shell"],
+])("passes Monaco a language id for %s", (language, expected) => {
+  render(
+    <DiffView
+      originalContent="alpha=1"
+      modifiedContent="alpha=2"
+      language={language}
+    />,
+  );
+  expect(mockEditorLanguages.at(-1)).toBe(expected);
 });

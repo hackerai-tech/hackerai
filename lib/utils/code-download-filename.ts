@@ -77,7 +77,9 @@ export function getCodeDownloadFilename(
 ): string {
   const normalizedLanguage = language?.trim().toLowerCase();
   const extension = normalizedLanguage
-    ? LANGUAGE_EXTENSION_MAP[normalizedLanguage] || normalizedLanguage
+    ? Object.hasOwn(LANGUAGE_EXTENSION_MAP, normalizedLanguage)
+      ? LANGUAGE_EXTENSION_MAP[normalizedLanguage]
+      : normalizedLanguage
     : fallbackExtension;
 
   return `code.${extension}`;

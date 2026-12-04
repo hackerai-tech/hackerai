@@ -95,7 +95,9 @@ const LANGUAGE_MAP: Record<string, string> = {
 
 export function getLanguageFromPath(filePath: string): string {
   const extension = filePath.split(".").pop()?.toLowerCase() || "";
-  return LANGUAGE_MAP[extension] || "text";
+  return Object.hasOwn(LANGUAGE_MAP, extension)
+    ? LANGUAGE_MAP[extension]
+    : "text";
 }
 
 // ---------------------------------------------------------------------------
