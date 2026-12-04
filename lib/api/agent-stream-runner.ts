@@ -230,6 +230,7 @@ import {
 } from "@/lib/chat/post-summarization-continuation";
 import {
   PLATFORM_AUTHORIZATION_ANNOTATION,
+  PLATFORM_AUTHORIZATION_SANITIZER_VERSION,
   preparePlatformAuthorizationForModel,
 } from "@/lib/chat/platform-authorization";
 import { createPromptSerializationTools } from "@/lib/ai/tools/prompt-serialization";
@@ -2114,6 +2115,9 @@ export async function createAgentStream(
       );
       historyIdentity = historyDigest({
         version: 1,
+        // A snapshot sanitized by an older platform authorization sanitizer
+        // must not be replayed as a trusted prefix; a new version rebuilds it.
+        sanitizer: PLATFORM_AUTHORIZATION_SANITIZER_VERSION,
         model: historyRoute,
         mode: ctx.mode,
         subscription: ctx.subscription,

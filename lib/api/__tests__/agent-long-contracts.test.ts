@@ -528,6 +528,19 @@ describe("agent-long-transport — direct UI stream reader", () => {
   });
 });
 
+describe("agent stream runner, model history identity", () => {
+  test("invalidates snapshots written by an older authorization sanitizer", () => {
+    // A restored snapshot is replayed as a trusted prefix without sanitizing.
+    // The sanitizer version in its identity makes an older snapshot rebuild.
+    const digest = agentStreamRunnerSrc.slice(
+      agentStreamRunnerSrc.indexOf("historyIdentity = historyDigest({"),
+    );
+    expect(digest.slice(0, digest.indexOf("});"))).toMatch(
+      /sanitizer:\s*PLATFORM_AUTHORIZATION_SANITIZER_VERSION/,
+    );
+  });
+});
+
 describe("agent stream runner — empty tool-input recovery", () => {
   test("temporarily excludes tools when the doom-loop detector requests it", () => {
     expect(agentStreamRunnerSrc).toMatch(/activeToolExclusions/);

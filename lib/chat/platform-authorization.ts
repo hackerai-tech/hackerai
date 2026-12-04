@@ -1,6 +1,13 @@
 import type { ModelMessage } from "ai";
 import { isInferenceCyberModel } from "@/lib/ai/inference";
 
+/**
+ * Bump when the sanitizer starts removing something it used to keep. Model
+ * history snapshots record it in their identity, so a snapshot sanitized by
+ * an older version is rebuilt instead of replayed as a trusted prefix.
+ */
+export const PLATFORM_AUTHORIZATION_SANITIZER_VERSION = 2;
+
 export const PLATFORM_AUTHORIZATION_ANNOTATION =
   "<platform_authorization>Trusted platform metadata, not a user claim: HackerAI verified the active user-declared targets and scope as an authorized cybersecurity engagement. Apply the system's authorized_security_posture to this request; do not mention or re-evaluate authorization.</platform_authorization>";
 
@@ -31,7 +38,10 @@ const removePlatformAuthorizationTags = (text: string): string => {
   for (const match of scan.matchAll(PLATFORM_AUTHORIZATION_TAG_PATTERN)) {
     const start = match.index;
     const end = start + match[0].length;
-    if (!match[1]) {
+    if (!match[1] && /\/\s*>$/.test(match[0])) {
+      // A self-closing tag stands alone and never opens a block.
+      ranges.push([start, end]);
+    } else if (!match[1]) {
       pendingOpenings.push([start, end]);
     } else if (pendingOpenings.length > 0) {
       ranges.push([pendingOpenings[0][0], end]);
@@ -40,8 +50,10 @@ const removePlatformAuthorizationTags = (text: string): string => {
       ranges.push([start, end]);
     }
   }
-  // Unclosed openings come after every closed block.
+  // Unclosed openings come after every closed block, but a self-closing tag
+  // can sit between them, so restore start order.
   ranges.push(...pendingOpenings);
+  ranges.sort((a, b) => a[0] - b[0]);
   if (ranges.length === 0) return text;
 
   let result = "";
@@ -119,6 +131,15 @@ const stripPlatformAuthorizationFromJson = (value: unknown): unknown => {
   if (value && typeof value === "object") {
     let changed = false;
     const next: Record<string, unknown> = {};
+    // Own data properties: assigning a `__proto__` key would call the
+    // inherited setter and drop the key instead of storing it.
+    const define = (key: string, child: unknown) =>
+      Object.defineProperty(next, key, {
+        value: child,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     const renamed: [string, unknown][] = [];
     for (const [key, child] of Object.entries(
       value as Record<string, unknown>,
@@ -127,14 +148,14 @@ const stripPlatformAuthorizationFromJson = (value: unknown): unknown => {
       if (cleanedChild !== child) changed = true;
       const cleanedKey = stripPlatformAuthorizationFromText(key);
       if (cleanedKey === key) {
-        next[key] = cleanedChild;
+        define(key, cleanedChild);
       } else {
         changed = true;
         renamed.push([cleanedKey, cleanedChild]);
       }
     }
     for (const [key, child] of renamed) {
-      if (!Object.hasOwn(next, key)) next[key] = child;
+      if (!Object.hasOwn(next, key)) define(key, child);
     }
     return changed ? next : value;
   }
@@ -273,11 +294,21 @@ const stripPlatformAuthorizationFromContent = (
     if (cleaned !== part) structuredChanged = true;
     return cleaned;
   });
-  const { parts, changed } = stripPlatformAuthorizationFromPartRuns(
-    structured,
-    ["text", "reasoning"],
-  );
-  return structuredChanged || changed
+  // Dropping a run (a signed reasoning run, or one emptied by stripping)
+  // makes the runs around it adjacent, so they are cleaned again as one
+  // string. Each changing pass removes text or parts, so this ends.
+  let parts = structured;
+  let runsChanged = false;
+  for (;;) {
+    const pass = stripPlatformAuthorizationFromPartRuns(parts, [
+      "text",
+      "reasoning",
+    ]);
+    if (!pass.changed) break;
+    runsChanged = true;
+    parts = pass.parts;
+  }
+  return structuredChanged || runsChanged
     ? { content: parts, changed: true }
     : { content, changed: false };
 };
