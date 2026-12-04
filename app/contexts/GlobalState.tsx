@@ -1571,6 +1571,26 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       // while the owning operation is still running.
       const active = explicitEntitlementOperationRef.current;
       if (active && active.scopes.includes(scope)) return;
+      if (retry) {
+        // The scope may have been given a later deadline while the retry was
+        // paused (for example the automatic check's Retry-After while the
+        // token was Free). Wait for it without spending an attempt.
+        const deadline = pendingEntitlementDeadline(
+          entitlementDeadlinesRef.current,
+          scope,
+        );
+        if (deadline) {
+          const rearmed: ExplicitEntitlementRetry = {
+            ...retry,
+            delayMs: deadline.at - Date.now(),
+            phase: "waiting",
+          };
+          setExplicitEntitlementRetry((current) =>
+            current === retry ? rearmed : current,
+          );
+          return;
+        }
+      }
       // The exact retry instance this operation runs; only it is released or
       // replaced when the operation settles, never a newer same-scope retry.
       const running: ExplicitEntitlementRetry | null = retry

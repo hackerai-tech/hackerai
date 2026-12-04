@@ -2227,6 +2227,49 @@ describe("GlobalStateProvider agent defaults", () => {
     expect(calls.count).toBe(5);
   });
 
+  it("rearms a paused checkout retry to a later automatic Retry-After without spending an attempt", async () => {
+    jest.useFakeTimers();
+    mockAuthUser(["pro-plan"]);
+    window.history.pushState({}, "", "/?refresh=entitlements");
+    const calls = sequenceEntitlements(
+      failWith(503, "5"),
+      // The automatic check, while the token is Free, gets a longer wait.
+      failWith(429, "30"),
+      failWith(503),
+      failWith(503),
+    );
+
+    const { rerender } = render(renderProvider());
+    await advance(0);
+    expect(calls.count).toBe(1);
+
+    await advance(1_000);
+    mockAuthUser([]);
+    rerender(renderProvider());
+    await advance(4_000);
+    expect(calls.count).toBe(2);
+
+    // Paid again with the checkout retry due: it waits for the 30 s deadline.
+    await advance(1_000);
+    mockAuthUser(["pro-plan"]);
+    rerender(renderProvider());
+    await advance(0);
+    expect(calls.count).toBe(2);
+    await advance(28_000);
+    expect(calls.count).toBe(2);
+    await advance(1_000);
+    expect(calls.count).toBe(3);
+
+    // Waiting spent no attempt: both retries remain.
+    await advance(1_000);
+    expect(calls.count).toBe(4);
+    for (let elapsed = 0; elapsed < 600_000; elapsed += 30_000) {
+      await advance(30_000);
+    }
+    expect(calls.count).toBe(4);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro");
+  });
+
   it("keeps chat access resolved through a background checkout retry's AuthKit handoff", async () => {
     jest.useFakeTimers();
     const refreshAuth = jest.fn(() => new Promise<void>(() => {}));
