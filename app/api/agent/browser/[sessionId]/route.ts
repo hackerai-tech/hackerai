@@ -528,6 +528,8 @@ export const GET = withServiceQueryRecovery(async function GET(
           observeStatusProgress: true,
           ...(deferDuringWait && { deferDuringWait: true }),
           ...(deferDuringOpen && { deferDuringOpen: true }),
+          // Display-only: input always installs a separate POST take frame first.
+          ...(passiveAgentRefresh && { freshScreenshotOnly: true }),
         },
       );
     } catch (error) {

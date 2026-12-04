@@ -18,6 +18,7 @@ import {
   BrowserPreviewUnavailable,
   browserSandboxIdentityFailureContext,
 } from "@/lib/ai/browser-handoff/server";
+import sharp from "sharp";
 
 jest.mock("server-only", () => ({}));
 jest.mock("next/server", () => ({
@@ -601,6 +602,190 @@ it.each([
   },
 );
 
+/** A real encoder's JPEG, sized differently from the bridge's 800x600. */
+const generatedJpeg = (width: number, height: number) =>
+  sharp({ create: { width, height, channels: 3, background: "#336699" } })
+    .jpeg({ quality: 65 })
+    .toBuffer();
+
+describe("passive fresh Agent GET screenshot", () => {
+  const bridgeFrame = JSON.stringify({
+    data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64"),
+    width: 800,
+    height: 600,
+    capturedAt: 0,
+  });
+  // The production failure: the bridge reaches its deadline before a valid frame.
+  const stalledBridge = async () => ({ exitCode: 3, stdout: "", stderr: "" });
+  const workingBridge = async () => ({ exitCode: 0, stdout: bridgeFrame });
+
+  async function passiveGet({
+    initial = { state: "agent", runActive: true },
+    fresh = true,
+    bytes = () => generatedJpeg(37, 23),
+    names = ["default\n", "default\n"],
+    bridge = stalledBridge,
+    status = async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ data: { port: 1 } }),
+    }),
+  }: {
+    initial?: Record<string, unknown>;
+    fresh?: boolean;
+    bytes?: () => unknown;
+    names?: string[];
+    bridge?: () => Promise<unknown>;
+    status?: () => Promise<unknown>;
+  } = {}) {
+    jest.mocked(getConvexClient).mockImplementation(
+      () =>
+        ({
+          query: async () =>
+            sessionRow({ controlledSessionName: "default", ...initial }),
+        }) as never,
+    );
+    const run = jest.fn(
+      async (command: string, options?: { background?: boolean }) => {
+        if (options?.background) return { pid: 1, wait: status };
+        if (command.includes('"action":"screenshot"'))
+          return { exitCode: 0, stdout: "" };
+        return bridge();
+      },
+    );
+    let nameReads = 0;
+    const read = jest.fn(
+      async (_path: string, options?: { format?: string }) =>
+        options?.format === "bytes" ? bytes() : names[nameReads++],
+    );
+    const remove = jest.fn(async () => undefined);
+    jest.mocked(Sandbox.getInfo).mockResolvedValue({
+      state: "running",
+      metadata: VALID,
+    } as never);
+    jest.mocked(Sandbox.connect).mockResolvedValue({
+      files: { read, getInfo: async () => ({ size: 6 }), remove },
+      commands: { run },
+    } as never);
+    const response = await get(
+      fresh ? freshRequest() : getRequest(),
+      routeContext(),
+    );
+    const commands = run.mock.calls.map(([command]) => command);
+    return {
+      response,
+      remove,
+      nameReads: () => nameReads,
+      screenshots: commands.filter((command) =>
+        command.includes('"action":"screenshot"'),
+      ).length,
+      bridges: commands.filter((command) => !command.includes('"action":'))
+        .length,
+    };
+  }
+
+  it("serves the fresh screenshot at its own size when the frame bridge stalls", async () => {
+    const screenshot = await generatedJpeg(37, 23);
+    const before = Date.now();
+    const { response, remove, nameReads, screenshots, bridges } =
+      await passiveGet({ bytes: () => screenshot });
+
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toEqual({
+      state: "agent",
+      frame: {
+        image: `data:image/jpeg;base64,${screenshot.toString("base64")}`,
+        width: 37,
+        height: 23,
+        capturedAt: expect.any(Number),
+        browserSessionName: "default",
+      },
+      now: expect.any(Number),
+    });
+    expect(body.frame.capturedAt).toBeGreaterThanOrEqual(before);
+    expect(body.frame.capturedAt).toBeLessThanOrEqual(body.now);
+    // Initial and final selection reads, one screenshot, no bridge, one cleanup.
+    expect(nameReads()).toBe(2);
+    expect(screenshots).toBe(1);
+    expect(bridges).toBe(0);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(phLogger.info).not.toHaveBeenCalled();
+  });
+
+  it("fails closed on a malformed screenshot with the existing event", async () => {
+    const { response, remove, bridges } = await passiveGet({
+      bytes: () => Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+    });
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ state: "disconnected" });
+    expect(bridges).toBe(0);
+    expect(remove).toHaveBeenCalledTimes(1);
+    const { event, fields } = loggedEvent();
+    expect(event).toBe("agent_browser_preview_get_unavailable");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      fresh_requested: true,
+      capture_stage: "fresh_validation",
+      capture_error_kind: "preview_unavailable",
+    });
+    expect(JSON.stringify(fields)).not.toMatch(/\/dev\/shm/);
+  });
+
+  it("returns stale when the selection changed during the screenshot", async () => {
+    const { response, remove, nameReads, screenshots } = await passiveGet({
+      names: ["default\n", "other\n"],
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ state: "stale" });
+    expect(nameReads()).toBe(2);
+    expect(screenshots).toBe(1);
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes no screenshot when the status lookup fails", async () => {
+    const { response, screenshots, bridges } = await passiveGet({
+      status: async () => {
+        throw new TimeoutError("PRIVATE deadline");
+      },
+    });
+
+    expect(response.status).toBe(503);
+    expect(screenshots).toBe(0);
+    expect(bridges).toBe(0);
+    expect(loggedEvent().fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_stage: "stream_status",
+    });
+  });
+
+  it.each<[string, Parameters<typeof passiveGet>[0], number]>([
+    ["a nonfresh Agent GET", { fresh: false }, 0],
+    ["an inactive run", { initial: { state: "agent", runActive: false } }, 1],
+    ["a human-controlled session", { initial: { state: "human" } }, 1],
+    ["a recovery session", { initial: { state: "recovery" } }, 1],
+  ])(
+    "keeps the bridge frame and its size for %s",
+    async (_case, input, screenshotCount) => {
+      const strict = await passiveGet({ ...input, bridge: workingBridge });
+      expect(strict.response.status).toBe(200);
+      expect(await strict.response.json()).toMatchObject({
+        frame: { width: 800, height: 600 },
+      });
+      expect(strict.bridges).toBe(1);
+      expect(strict.screenshots).toBe(screenshotCount);
+
+      // The same stalled bridge still fails this request as before.
+      jest.mocked(phLogger.info).mockClear();
+      const stalled = await passiveGet(input);
+      expect(stalled.response.status).not.toBe(200);
+      expect(stalled.bridges).toBe(1);
+      expect(stalled.screenshots).toBe(0);
+    },
+  );
+});
+
 describe("passive fresh FileNotFound close confirmation", () => {
   const fileNotFound = () => new FileNotFoundError("PRIVATE preview.jpg");
   const closedRow = (overrides = {}) =>
@@ -731,7 +916,8 @@ describe("passive fresh FileNotFound close confirmation", () => {
       },
     };
   };
-  const capturedJpeg = () => Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  // A passive Agent GET returns the screenshot itself, so it must be a real JPEG.
+  const capturedJpeg = () => generatedJpeg(37, 23);
 
   it("returns 410 when the post-capture verification read loses its file to confirmed closure", async () => {
     const { activeName, activeNameReads } = missingAfterCapture();
