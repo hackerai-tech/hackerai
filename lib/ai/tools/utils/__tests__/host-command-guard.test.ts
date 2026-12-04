@@ -488,6 +488,23 @@ describe("classifyHostCommand", () => {
   });
 
   test.each([
+    // Subshells: the verb follows a parenthesis.
+    ["(cp /tmp/evil /etc/hosts)", "system_config"],
+    ["(cp /tmp/evil ~/.bashrc)", "persistence"],
+    ["$(cp /tmp/evil /etc/cron.d/pwn)", "persistence"],
+    // Flags whose value comes after the destination.
+    ["install /tmp/evil /etc/cron.d/pwn -m 644", "persistence"],
+    ["cp /tmp/evil /etc/hosts -S .bak", "system_config"],
+    ["rsync /tmp/evil /etc/cron.d/pwn -e ssh", "persistence"],
+    [
+      "Copy-Item evil.ps1 ~/.bashrc -ErrorAction SilentlyContinue",
+      "persistence",
+    ],
+  ] as const)("flags the copy %j as %s", (command, category) => {
+    expect(categoriesOf(command)).toContain(category);
+  });
+
+  test.each([
     "cp /etc/hosts /tmp/hosts -f",
     "cp /etc/hosts /tmp/hosts 2>/dev/null",
     "cp -t /tmp /etc/hosts",

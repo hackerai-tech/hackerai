@@ -409,10 +409,28 @@ const COPY_VERB_NAME =
 const WINDOWS_SWITCH_VERB = /^(?:copy|xcopy|robocopy)$/i;
 const WINDOWS_SWITCH = /^\/[A-Za-z?]+(?::\S*)?$/;
 const REDIRECTION = /^(?:\d*|&)>>?(?:&\d*)?|^\d*</;
+// Flags whose value is the next word (`install -m 644`, `rsync -e ssh`).
+const VALUE_FLAGS = new Set([
+  "-m",
+  "-M",
+  "-o",
+  "-O",
+  "-g",
+  "-S",
+  "-e",
+  "--mode",
+  "--owner",
+  "--group",
+  "--suffix",
+  "--rsh",
+]);
+const POWERSHELL_VALUE_FLAG =
+  /^-(?:ErrorAction|Filter|Include|Exclude|Credential)$/i;
 
 /**
  * Splits a command segment into words, keeping quoted text together without
- * its quotes, and stops at a `#` comment outside quotes.
+ * its quotes, and stops at a `#` comment outside quotes. Parentheses outside
+ * quotes separate words, so `(cp a b)` and `$(cp a b)` expose the verb.
  */
 const shellWords = (segment: string): string[] => {
   const words: string[] = [];
@@ -426,7 +444,7 @@ const shellWords = (segment: string): string[] => {
     } else if (char === '"' || char === "'") {
       quote = char;
       inWord = true;
-    } else if (/\s/.test(char)) {
+    } else if (/\s/.test(char) || char === "(" || char === ")") {
       if (inWord) words.push(word);
       word = "";
       inWord = false;
@@ -445,7 +463,8 @@ const shellWords = (segment: string): string[] => {
  * The destination of a copy: an explicit target flag (`-t dir`, `-tdir`,
  * `--target-directory=dir`, `-Destination dir` or `-Destination:dir`,
  * quoted or not), else the last positional argument (the second one for
- * robocopy). Redirections, comments and other flags are ignored.
+ * robocopy). Redirections, comments and other flags are ignored, with the
+ * value of a flag that takes one. Empty when no destination was found.
  */
 const copyDestination = (segment: string): string => {
   const words = shellWords(segment);
@@ -467,6 +486,10 @@ const copyDestination = (segment: string): string => {
       /^(?:-t(?!-)|--target-directory=|-Destination:)(.+)$/i,
     );
     if (attached) return attached[1];
+    if (VALUE_FLAGS.has(word) || POWERSHELL_VALUE_FLAG.test(word)) {
+      index += 1;
+      continue;
+    }
     if (word.startsWith("-")) continue;
     if (WINDOWS_SWITCH_VERB.test(verb) && WINDOWS_SWITCH.test(word)) continue;
     positional.push(word);
@@ -480,7 +503,10 @@ const writesTo = (variant: string, path: RegExp): boolean =>
   segmentsOf(variant).some((segment) => {
     if (!path.test(segment)) return false;
     if (COPY_VERB.test(segment)) {
-      return path.test(` ${copyDestination(segment)}`);
+      const destination = copyDestination(segment);
+      // No destination found: fail closed and treat the copy as a write.
+      if (!destination) return WRITE_VERB.test(segment);
+      return path.test(` ${destination}`);
     }
     return WRITE_VERB.test(segment);
   });
