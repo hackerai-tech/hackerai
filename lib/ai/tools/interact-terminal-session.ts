@@ -61,6 +61,21 @@ const pendingHostLines = new WeakMap<
   PtySession,
   { line: string; incomplete: boolean }
 >();
+const hostSendTails = new WeakMap<PtySession, Promise<void>>();
+
+// The line used for review must include each earlier send's delivery outcome.
+function inHostSendOrder<T>(session: PtySession, send: () => Promise<T>) {
+  const result = (hostSendTails.get(session) ?? Promise.resolve()).then(send);
+  const tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  hostSendTails.set(session, tail);
+  void tail.then(() => {
+    if (hostSendTails.get(session) === tail) hostSendTails.delete(session);
+  });
+  return result;
+}
 
 export const createInteractTerminalSession = (context: ToolContext) => {
   const { writer, chatId, ptySessionManager } = context;
@@ -359,21 +374,25 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         return "error" in result ? result.error : null;
       };
 
-      // ─── Handler: send ─────────────────────────────────────────────────────
-      const handleSend = async (): Promise<ActionResult> => {
-        if (input === undefined || input.length === 0) {
-          return errorResult(
-            'action=send requires `input`. To submit just Enter (e.g. to terminate a Python multi-line block or accept a default prompt), pass input="Enter" or input="\\n".',
-          );
-        }
-        const lookup = getSessionOrError("send", sessionId);
-        if ("error" in lookup) return lookup.error;
-        const { session } = lookup;
-        if (session.kind === "command") {
-          return errorResult(
-            `Session ${sessionId} belongs to a non-interactive command and does not accept input. Use action=wait, view, or kill.`,
-          );
-        }
+      const sendInputToSession = async (
+        session: PtySession,
+        input: string,
+      ): Promise<ActionResult | undefined> => {
+        const getHostSendError = () => {
+          if (session.sandboxIdentity === "e2b") return;
+          if (abortSignal?.aborted) {
+            return errorResult(
+              "Input was not sent because the action was canceled.",
+            );
+          }
+          if (ptySessionManager.get(ptyScopeId, sessionId) !== session) {
+            return errorResult(
+              `Session ${sessionId} is no longer active. Input was not sent.`,
+            );
+          }
+        };
+        const queuedSendError = getHostSendError();
+        if (queuedSendError) return queuedSendError;
 
         // Fast-fail if the PTY already exited — otherwise sendInput on E2B
         // rejects with an opaque `[not_found] process with pid N not found`
@@ -435,6 +454,8 @@ export const createInteractTerminalSession = (context: ToolContext) => {
 
         const postApprovalSandbox = await getMatchingSessionSandbox(session);
         if ("error" in postApprovalSandbox) return postApprovalSandbox.error;
+        const postApprovalSendError = getHostSendError();
+        if (postApprovalSendError) return postApprovalSendError;
 
         if (
           approvalResult.autoReviewed &&
@@ -489,6 +510,32 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           );
         }
         session.lastActivityAt = Date.now();
+      };
+
+      // ─── Handler: send ─────────────────────────────────────────────────────
+      const handleSend = async (): Promise<ActionResult> => {
+        if (input === undefined || input.length === 0) {
+          return errorResult(
+            'action=send requires `input`. To submit just Enter (e.g. to terminate a Python multi-line block or accept a default prompt), pass input="Enter" or input="\\n".',
+          );
+        }
+        const lookup = getSessionOrError("send", sessionId);
+        if ("error" in lookup) return lookup.error;
+        const { session } = lookup;
+        if (session.kind === "command") {
+          return errorResult(
+            `Session ${sessionId} belongs to a non-interactive command and does not accept input. Use action=wait, view, or kill.`,
+          );
+        }
+
+        const sendError =
+          session.sandboxIdentity === "e2b"
+            ? await sendInputToSession(session, input)
+            : await inHostSendOrder(session, () =>
+                sendInputToSession(session, input),
+              );
+        if (sendError) return sendError;
+
         // Capture the immediate response chunk — prompts that echo a reply
         // ("Hello, X!") show up here. Use action=wait for processes that
         // take longer to respond.

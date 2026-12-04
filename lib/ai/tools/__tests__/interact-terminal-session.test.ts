@@ -25,6 +25,7 @@ jest.mock("@e2b/code-interpreter", () => ({
   Sandbox: class {},
 }));
 
+import { setImmediate } from "node:timers/promises";
 import { convertToModelMessages, type UIMessage } from "ai";
 import { createInteractTerminalSession } from "../interact-terminal-session";
 import { createRunTerminalCmd } from "../run-terminal-cmd";
@@ -196,6 +197,7 @@ function makeContext(opts: {
 async function runTool(
   tool: ReturnType<typeof createInteractTerminalSession>,
   input: Record<string, unknown>,
+  abortSignal?: AbortSignal,
 ) {
   const execute = (
     tool as unknown as {
@@ -204,7 +206,7 @@ async function runTool(
   ).execute;
   return execute(input, {
     toolCallId: "call-1",
-    abortSignal: undefined,
+    abortSignal,
     messages: [],
   });
 }
@@ -534,6 +536,64 @@ describe("interact_terminal_session — PTY action dispatch", () => {
       });
       return { context, handle, sessionId: session.sessionId };
     };
+
+    test.each(["unconfirmed", "canceled"] as const)(
+      "holds the next send while the previous delivery is pending (%s)",
+      async (outcome) => {
+        const requestHostCommandApproval = jest.fn(async () => ({
+          approved: false as const,
+          reason: "Denied by the user.",
+        }));
+        const { context, handle, sessionId } = await setup(
+          requestHostCommandApproval,
+        );
+        const started = Promise.withResolvers<void>();
+        const delivery = Promise.withResolvers<void>();
+        const sendInput = jest.mocked(handle.sendInput);
+        sendInput.mockImplementationOnce(() => {
+          started.resolve();
+          return delivery.promise;
+        });
+        const first = runTool(createInteractTerminalSession(context), {
+          action: "send",
+          session: sessionId,
+          input: "echo hello",
+        });
+        await started.promise;
+
+        // A rebuilt tool still writes to the same live session.
+        const controller = new AbortController();
+        const second = runTool(
+          createInteractTerminalSession(context),
+          { action: "send", session: sessionId, input: "Enter" },
+          controller.signal,
+        );
+        // Let the second call reach the pending send before resolving it.
+        await setImmediate();
+        if (outcome === "canceled") {
+          controller.abort();
+          delivery.resolve();
+        } else {
+          delivery.reject(new Error("Delivery unconfirmed"));
+        }
+
+        const [, result] = await Promise.all([first, second]);
+        if (outcome === "canceled") {
+          expect(result).toMatchObject({
+            result: { error: expect.stringContaining("canceled") },
+          });
+          expect(requestHostCommandApproval).not.toHaveBeenCalled();
+        } else {
+          expect(result).toMatchObject({ result: { approvalDenied: true } });
+          expect(requestHostCommandApproval).toHaveBeenCalledWith(
+            expect.objectContaining({
+              hostCommandGuard: expect.stringContaining("reviewed in full"),
+            }),
+          );
+        }
+        expect(sendInput).toHaveBeenCalledTimes(1);
+      },
+    );
 
     test("asks before sending flagged input to a shell on a local machine", async () => {
       const requestHostCommandApproval = jest.fn(async () => ({
