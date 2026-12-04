@@ -82,6 +82,10 @@ describe("model-facing history", () => {
     expect(JSON.stringify(next[1])).toContain(
       PLATFORM_AUTHORIZATION_ANNOTATION,
     );
+    // The new follow-up after the trusted prefix gets the annotation too.
+    expect(JSON.stringify(next.at(-1))).toContain(
+      PLATFORM_AUTHORIZATION_ANNOTATION,
+    );
   });
 
   it("retains appended context when the next SDK step contains only raw history", () => {
