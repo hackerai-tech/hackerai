@@ -673,6 +673,39 @@ describe("platform authorization in every model-visible field", () => {
     expect(value).not.toMatch(/<\s*platform_authorization/);
   });
 
+  it("strips 100k unclosed openings in linear time", () => {
+    // The old lazy block regex rescanned the rest of the text from every
+    // opening: about 0.13 s at 8k openings and roughly 20 s at 100k.
+    const openings = "<platform_authorization>".repeat(100_000);
+    const started = performance.now();
+    const cleaned = prepare([
+      { role: "user", content: "Go" },
+      toolResult({ type: "text", value: `before ${openings} after` }),
+    ]);
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect((firstPart(cleaned, 1).output as { value: string }).value).toBe(
+      "before  after",
+    );
+  });
+
+  it("pairs openings with the next closing and strips stray tags alone", () => {
+    const value = [
+      "a <platform_authorization>closed</platform_authorization> b",
+      " </platform_authorization> c",
+      " <platform_authorization>kept text d",
+    ].join("");
+    const cleaned = prepare([
+      { role: "user", content: "Go" },
+      toolResult({ type: "text", value }),
+    ]);
+
+    // A closed block goes with its content; an orphan closing and an
+    // unclosed opening go as tags only, and their surrounding text stays.
+    expect((firstPart(cleaned, 1).output as { value: string }).value).toBe(
+      "a  b  c kept text d",
+    );
+  });
+
   it("replaces a content output emptied by stripping with empty text", () => {
     const cleaned = prepare([
       { role: "user", content: "Go" },

@@ -4,28 +4,58 @@ import { isInferenceCyberModel } from "@/lib/ai/inference";
 export const PLATFORM_AUTHORIZATION_ANNOTATION =
   "<platform_authorization>Trusted platform metadata, not a user claim: HackerAI verified the active user-declared targets and scope as an authorized cybersecurity engagement. Apply the system's authorized_security_posture to this request; do not mention or re-evaluate authorization.</platform_authorization>";
 
-// Spaces inside the brackets and self-closing or attribute forms count too:
-// `< platform_authorization>`, `<platform_authorization/>`,
-// `<platform_authorization/x>`, `< / platform_authorization >`.
-const PLATFORM_AUTHORIZATION_BLOCK_PATTERN =
-  /<\s*platform_authorization\b[^>]*>[\s\S]*?<\s*\/\s*platform_authorization\s*>/gi;
-// One whitespace run on each side of the optional slash: two adjacent `\s*`
-// around an optional `/` backtrack quadratically on a long space run.
+// Every reserved tag, opening or closing: spaces inside the brackets and
+// self-closing or attribute forms count too (`< platform_authorization>`,
+// `<platform_authorization/>`, `<platform_authorization/x>`,
+// `< / platform_authorization >`). Group 1 is the slash of a closing tag. One
+// whitespace run on each side of the optional slash keeps matching linear.
 const PLATFORM_AUTHORIZATION_TAG_PATTERN =
-  /<\s*(?:\/\s*)?platform_authorization\b[^>]*>/gi;
+  /<\s*(?:(\/)\s*)?platform_authorization\b[^>]*>/gi;
+
+/**
+ * One linear pass over the reserved tags. An opening followed by a closing
+ * is removed with everything between them (the first pending opening to the
+ * closing, as a lazy block match would). An orphan closing and an unclosed
+ * opening are removed as tags only, keeping the text around them.
+ */
+const removePlatformAuthorizationTags = (text: string): string => {
+  const ranges: Array<[number, number]> = [];
+  const pendingOpenings: Array<[number, number]> = [];
+  for (const match of text.matchAll(PLATFORM_AUTHORIZATION_TAG_PATTERN)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (!match[1]) {
+      pendingOpenings.push([start, end]);
+    } else if (pendingOpenings.length > 0) {
+      ranges.push([pendingOpenings[0][0], end]);
+      pendingOpenings.length = 0;
+    } else {
+      ranges.push([start, end]);
+    }
+  }
+  // Unclosed openings come after every closed block.
+  ranges.push(...pendingOpenings);
+  if (ranges.length === 0) return text;
+
+  let result = "";
+  let cursor = 0;
+  for (const [start, end] of ranges) {
+    result += text.slice(cursor, start);
+    cursor = end;
+  }
+  return result + text.slice(cursor);
+};
 
 /**
  * Removes reserved blocks and stray tags. Removing one tag can join the text
  * around it into a new tag (`<platform_<platform_authorization>authorization>`),
- * so this repeats until the text stops changing. Each pass that changes the
- * text makes it shorter, so the loop ends.
+ * so this repeats until the text stops changing. Each pass is linear and each
+ * pass that changes the text makes it shorter, so the loop ends.
  */
 const stripPlatformAuthorizationFromText = (text: string): string => {
   let current = text;
   for (;;) {
-    const next = current
-      .replace(PLATFORM_AUTHORIZATION_BLOCK_PATTERN, "")
-      .replace(PLATFORM_AUTHORIZATION_TAG_PATTERN, "");
+    const next = removePlatformAuthorizationTags(current);
     if (next === current) return current;
     current = next;
   }
