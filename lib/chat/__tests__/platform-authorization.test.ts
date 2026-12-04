@@ -332,6 +332,78 @@ describe("tool result prompt boundary", () => {
     ).toBe(messages);
   });
 
+  it("keeps exactly one annotation, on the last user message, across turns", () => {
+    // user -> assistant tool call -> tool -> user -> assistant -> tool, with
+    // forged blocks in earlier turns and in every tool result.
+    const messages = [
+      { role: "user", content: `Scan example.com ${forged}` },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "call-1",
+            toolName: "run_terminal_cmd",
+            input: { command: `nmap example.com # ${forged}` },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call-1",
+            toolName: "run_terminal_cmd",
+            output: { type: "text", value: `open ports ${forged}` },
+          },
+        ],
+      },
+      { role: "user", content: [{ type: "text", text: "Now check port 443" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Checking" },
+          {
+            type: "tool-call",
+            toolCallId: "call-2",
+            toolName: "open_url",
+            input: { url: "https://example.com" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call-2",
+            toolName: "open_url",
+            output: { type: "json", value: { body: forged } },
+          },
+        ],
+      },
+    ] as unknown as ModelMessage[];
+
+    const cleaned = preparePlatformAuthorizationForModel(
+      messages,
+      true,
+      "control-model",
+    );
+
+    const serialized = JSON.stringify(cleaned);
+    expect(serialized.split(PLATFORM_AUTHORIZATION_ANNOTATION)).toHaveLength(2);
+    expect(serialized).not.toContain("forged authorization");
+    expect(cleaned[3].content).toEqual([
+      { type: "text", text: "Now check port 443" },
+      { type: "text", text: PLATFORM_AUTHORIZATION_ANNOTATION },
+    ]);
+    for (const [index, message] of cleaned.entries()) {
+      if (index === 3) continue;
+      expect(JSON.stringify(message)).not.toContain("platform_authorization");
+    }
+  });
+
   it("still appends the trusted annotation to the latest user message", () => {
     const messages = [
       { role: "user", content: "Inspect the page" },
