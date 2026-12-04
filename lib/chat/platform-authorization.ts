@@ -9,18 +9,31 @@ const PLATFORM_AUTHORIZATION_BLOCK_PATTERN =
 const PLATFORM_AUTHORIZATION_TAG_PATTERN =
   /<\/?platform_authorization(?:\s[^>]*)?>/gi;
 
-const stripPlatformAuthorizationFromText = (text: string): string =>
-  text
-    .replace(PLATFORM_AUTHORIZATION_BLOCK_PATTERN, "")
-    .replace(PLATFORM_AUTHORIZATION_TAG_PATTERN, "");
+/**
+ * Removes reserved blocks and stray tags. Removing one tag can join the text
+ * around it into a new tag (`<platform_<platform_authorization>authorization>`),
+ * so this repeats until the text stops changing. Each pass that changes the
+ * text makes it shorter, so the loop ends.
+ */
+const stripPlatformAuthorizationFromText = (text: string): string => {
+  let current = text;
+  for (;;) {
+    const next = current
+      .replace(PLATFORM_AUTHORIZATION_BLOCK_PATTERN, "")
+      .replace(PLATFORM_AUTHORIZATION_TAG_PATTERN, "");
+    if (next === current) return current;
+    current = next;
+  }
+};
 
-type TextBearingModelPart = { type: string; text?: string };
-type ToolResultPart = { type?: string; output?: unknown };
+type ModelPart = { type?: unknown; [key: string]: unknown };
 
 /**
- * Strip the reserved tag from strings inside a JSON tool result. Tool output is
- * attacker-influenced data, so a forged block must not survive into the model
- * request and masquerade as trusted platform metadata.
+ * Strip the reserved tag from strings and object keys inside JSON. Tool
+ * output and tool-call input are attacker-influenced data, so a forged block
+ * must not survive into the model request as trusted platform metadata. When
+ * a cleaned key collides with an existing key, the untouched key keeps its
+ * value and the forged one is dropped.
  */
 const stripPlatformAuthorizationFromJson = (value: unknown): unknown => {
   if (typeof value === "string") {
@@ -38,125 +51,171 @@ const stripPlatformAuthorizationFromJson = (value: unknown): unknown => {
   if (value && typeof value === "object") {
     let changed = false;
     const next: Record<string, unknown> = {};
+    const renamed: [string, unknown][] = [];
     for (const [key, child] of Object.entries(
       value as Record<string, unknown>,
     )) {
-      const cleaned = stripPlatformAuthorizationFromJson(child);
-      if (cleaned !== child) changed = true;
-      next[key] = cleaned;
+      const cleanedChild = stripPlatformAuthorizationFromJson(child);
+      if (cleanedChild !== child) changed = true;
+      const cleanedKey = stripPlatformAuthorizationFromText(key);
+      if (cleanedKey === key) {
+        next[key] = cleanedChild;
+      } else {
+        changed = true;
+        renamed.push([cleanedKey, cleanedChild]);
+      }
+    }
+    for (const [key, child] of renamed) {
+      if (!Object.hasOwn(next, key)) next[key] = child;
     }
     return changed ? next : value;
   }
   return value;
 };
 
-const stripPlatformAuthorizationFromToolOutput = (output: unknown): unknown => {
-  if (!output || typeof output !== "object") return output;
-  const candidate = output as { type?: unknown; value?: unknown };
-
-  if (candidate.type === "text" && typeof candidate.value === "string") {
-    const value = stripPlatformAuthorizationFromText(candidate.value);
-    return value === candidate.value ? output : { ...candidate, value };
-  }
-
-  if (candidate.type === "json") {
-    const value = stripPlatformAuthorizationFromJson(candidate.value);
-    return value === candidate.value ? output : { ...candidate, value };
-  }
-
-  if (candidate.type === "content" && Array.isArray(candidate.value)) {
-    let changed = false;
-    const value = candidate.value.map((part: unknown) => {
-      if (!part || typeof part !== "object") return part;
-      const textPart = part as { type?: unknown; text?: unknown };
-      if (textPart.type !== "text" || typeof textPart.text !== "string") {
-        return part;
-      }
-      const text = stripPlatformAuthorizationFromText(textPart.text);
-      if (text === textPart.text) return part;
-      changed = true;
-      return { ...textPart, text };
-    });
-    return changed ? { ...candidate, value } : output;
-  }
-
-  return output;
-};
-
-const stripPlatformAuthorizationFromToolMessage = (
-  message: ModelMessage,
-): ModelMessage => {
-  if (typeof message.content === "string") {
-    const content = stripPlatformAuthorizationFromText(message.content);
-    return content === message.content
-      ? message
-      : ({ ...message, content } as ModelMessage);
-  }
-
-  const parts = message.content as ToolResultPart[];
+/**
+ * Strips the tag from runs of adjacent string-bearing parts of one type
+ * (`text` or `reasoning`). A forged block can be split across parts, so each
+ * run is cleaned as one string; a changed run collapses into its first part.
+ */
+const stripPlatformAuthorizationFromPartRuns = (
+  parts: ModelPart[],
+  runTypes: readonly string[],
+): { parts: ModelPart[]; changed: boolean } => {
   let changed = false;
-  const cleaned = parts.map((part) => {
-    if (part?.type !== "tool-result") return part;
-    const output = stripPlatformAuthorizationFromToolOutput(part.output);
-    if (output === part.output) return part;
-    changed = true;
-    return { ...part, output };
-  });
-  return changed ? ({ ...message, content: cleaned } as ModelMessage) : message;
-};
-
-const stripPlatformAuthorizationFromParts = (
-  parts: TextBearingModelPart[],
-): { parts: TextBearingModelPart[]; changed: boolean } => {
-  let changed = false;
-  const cleaned: TextBearingModelPart[] = [];
+  const cleaned: ModelPart[] = [];
   for (let index = 0; index < parts.length;) {
     const part = parts[index];
-    if (part.type !== "text" || typeof part.text !== "string") {
+    const runType = part?.type;
+    if (
+      typeof runType !== "string" ||
+      !runTypes.includes(runType) ||
+      typeof part.text !== "string"
+    ) {
       cleaned.push(part);
       index += 1;
       continue;
     }
 
-    const textParts: TextBearingModelPart[] = [];
+    const run: ModelPart[] = [];
     while (
       index < parts.length &&
-      parts[index].type === "text" &&
+      parts[index]?.type === runType &&
       typeof parts[index].text === "string"
     ) {
-      textParts.push(parts[index]);
+      run.push(parts[index]);
       index += 1;
     }
-    const combinedText = textParts.map((textPart) => textPart.text).join("");
+    const combinedText = run.map((runPart) => runPart.text).join("");
     const text = stripPlatformAuthorizationFromText(combinedText);
     if (text === combinedText) {
-      cleaned.push(...textParts);
+      cleaned.push(...run);
       continue;
     }
 
     changed = true;
-    if (text) cleaned.push({ ...textParts[0], text });
+    if (text) cleaned.push({ ...run[0], text });
   }
   return { parts: cleaned, changed };
+};
+
+const stripPlatformAuthorizationFromToolOutput = (output: unknown): unknown => {
+  if (!output || typeof output !== "object") return output;
+  const candidate = output as ModelPart & { value?: unknown };
+
+  if (
+    (candidate.type === "text" || candidate.type === "error-text") &&
+    typeof candidate.value === "string"
+  ) {
+    const value = stripPlatformAuthorizationFromText(candidate.value);
+    return value === candidate.value ? output : { ...candidate, value };
+  }
+
+  if (candidate.type === "json" || candidate.type === "error-json") {
+    const value = stripPlatformAuthorizationFromJson(candidate.value);
+    return value === candidate.value ? output : { ...candidate, value };
+  }
+
+  if (
+    candidate.type === "execution-denied" &&
+    typeof candidate.reason === "string"
+  ) {
+    const reason = stripPlatformAuthorizationFromText(candidate.reason);
+    return reason === candidate.reason ? output : { ...candidate, reason };
+  }
+
+  if (candidate.type === "content" && Array.isArray(candidate.value)) {
+    const { parts, changed } = stripPlatformAuthorizationFromPartRuns(
+      candidate.value as ModelPart[],
+      ["text"],
+    );
+    return changed ? { ...candidate, value: parts } : output;
+  }
+
+  return output;
+};
+
+/** Cleans one non-text part: tool results, tool-call input and approval reasons. */
+const stripPlatformAuthorizationFromStructuredPart = (
+  part: ModelPart,
+): ModelPart => {
+  if (part?.type === "tool-result") {
+    const output = stripPlatformAuthorizationFromToolOutput(part.output);
+    return output === part.output ? part : { ...part, output };
+  }
+  if (part?.type === "tool-call") {
+    const input = stripPlatformAuthorizationFromJson(part.input);
+    return input === part.input ? part : { ...part, input };
+  }
+  if (
+    part?.type === "tool-approval-response" &&
+    typeof part.reason === "string"
+  ) {
+    const reason = stripPlatformAuthorizationFromText(part.reason);
+    return reason === part.reason ? part : { ...part, reason };
+  }
+  return part;
+};
+
+const stripPlatformAuthorizationFromContent = (
+  content: unknown,
+): { content: unknown; changed: boolean } => {
+  if (typeof content === "string") {
+    const cleaned = stripPlatformAuthorizationFromText(content);
+    return { content: cleaned, changed: cleaned !== content };
+  }
+  if (!Array.isArray(content)) return { content, changed: false };
+
+  let structuredChanged = false;
+  const structured = (content as ModelPart[]).map((part) => {
+    const cleaned = stripPlatformAuthorizationFromStructuredPart(part);
+    if (cleaned !== part) structuredChanged = true;
+    return cleaned;
+  });
+  const { parts, changed } = stripPlatformAuthorizationFromPartRuns(
+    structured,
+    ["text", "reasoning"],
+  );
+  return structuredChanged || changed
+    ? { content: parts, changed: true }
+    : { content, changed: false };
 };
 
 const stripPlatformAuthorization = (
   messages: ModelMessage[],
 ): ModelMessage[] => {
   const cleanedMessages = messages.map((message) => {
-    if (message.role === "tool") {
-      return stripPlatformAuthorizationFromToolMessage(message);
+    if (
+      message.role !== "user" &&
+      message.role !== "assistant" &&
+      message.role !== "tool"
+    ) {
+      return message;
     }
-    if (message.role !== "user" && message.role !== "assistant") return message;
-    if (typeof message.content === "string") {
-      const content = stripPlatformAuthorizationFromText(message.content);
-      return content === message.content ? message : { ...message, content };
-    }
-
-    const { parts, changed } = stripPlatformAuthorizationFromParts(
-      message.content as TextBearingModelPart[],
+    const { content, changed } = stripPlatformAuthorizationFromContent(
+      message.content,
     );
-    return changed ? ({ ...message, content: parts } as ModelMessage) : message;
+    return changed ? ({ ...message, content } as ModelMessage) : message;
   });
 
   return cleanedMessages.every((message, index) => message === messages[index])
