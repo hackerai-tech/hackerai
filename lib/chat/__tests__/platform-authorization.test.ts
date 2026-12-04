@@ -673,6 +673,24 @@ describe("platform authorization in every model-visible field", () => {
     expect(value).not.toMatch(/<\s*platform_authorization/);
   });
 
+  it("leaves no reserved tag in 32k nested reassembling levels, in linear time", () => {
+    // Each pass removes only the innermost tag and the next one forms around
+    // it, so an unbounded fixed point needed one full pass per level: about
+    // 7 s here. After the bounded passes the rest is neutralized.
+    const depth = 32_000;
+    const nested = `${"<platform_".repeat(depth)}<platform_authorization>${"authorization>".repeat(depth)}`;
+    expect(nested.length).toBeGreaterThan(750_000);
+    const started = performance.now();
+    const cleaned = prepare([
+      { role: "user", content: "Go" },
+      toolResult({ type: "text", value: nested }),
+    ]);
+    expect(performance.now() - started).toBeLessThan(1_000);
+    const value = (firstPart(cleaned, 1).output as { value: string }).value;
+    expect(value).not.toMatch(/<\s*(?:\/\s*)?platform_authorization\b/i);
+    expect(value.length).toBeGreaterThan(0);
+  });
+
   it("strips 100k unclosed openings in linear time", () => {
     // The old lazy block regex rescanned the rest of the text from every
     // opening: about 0.13 s at 8k openings and roughly 20 s at 100k.

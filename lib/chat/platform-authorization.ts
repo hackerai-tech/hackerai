@@ -46,19 +46,45 @@ const removePlatformAuthorizationTags = (text: string): string => {
   return result + text.slice(cursor);
 };
 
+/** Linear passes before nested tags fall back to neutralization. */
+export const MAX_PLATFORM_AUTHORIZATION_STRIP_PASSES = 8;
+
+// The start of any reserved tag, with the rest of the tag up to its `>`.
+const PLATFORM_AUTHORIZATION_TAG_START =
+  /<(\s*(?:\/\s*)?platform_authorization\b)([^<>]*)(>?)/gi;
+
+/**
+ * Turns every remaining reserved tag into inert text (`<` and `>` become `‹`
+ * and `›`). Nothing is removed, so this cannot form a new tag.
+ */
+const neutralizePlatformAuthorizationTags = (text: string): string =>
+  text.replace(
+    PLATFORM_AUTHORIZATION_TAG_START,
+    (_tag, name: string, rest: string, close: string) =>
+      `‹${name}${rest}${close ? "›" : ""}`,
+  );
+
 /**
  * Removes reserved blocks and stray tags. Removing one tag can join the text
  * around it into a new tag (`<platform_<platform_authorization>authorization>`),
- * so this repeats until the text stops changing. Each pass is linear and each
- * pass that changes the text makes it shorter, so the loop ends.
+ * so this repeats until the text stops changing, for at most
+ * MAX_PLATFORM_AUTHORIZATION_STRIP_PASSES linear passes. Text still changing
+ * after that is deeply nested on purpose: its remaining tags are neutralized
+ * in one more linear pass instead, so block content may stay as text but no
+ * reserved tag survives and the cost stays linear.
  */
 const stripPlatformAuthorizationFromText = (text: string): string => {
   let current = text;
-  for (;;) {
+  for (
+    let pass = 0;
+    pass < MAX_PLATFORM_AUTHORIZATION_STRIP_PASSES;
+    pass += 1
+  ) {
     const next = removePlatformAuthorizationTags(current);
     if (next === current) return current;
     current = next;
   }
+  return neutralizePlatformAuthorizationTags(current);
 };
 
 type ModelPart = { type?: unknown; [key: string]: unknown };
