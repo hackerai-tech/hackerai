@@ -763,25 +763,350 @@ describe("GlobalStateProvider agent defaults", () => {
     expect(entitlementRequests.count).toBe(1);
   });
 
-  it("does not move a selected organization into a different server-named organization", async () => {
+  // Each /api/entitlements call takes the next reply; the last one repeats.
+  const sequenceEntitlements = (...replies: Array<() => Promise<unknown>>) => {
+    const calls = { count: 0 };
+    global.fetch = jest.fn((input) => {
+      if (String(input) !== "/api/entitlements") {
+        return Promise.resolve({ ok: false });
+      }
+      const reply = replies[Math.min(calls.count, replies.length - 1)];
+      calls.count += 1;
+      return reply();
+    }) as unknown as typeof fetch;
+    return calls;
+  };
+  const answer = (body: unknown) => () =>
+    Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve(body),
+    });
+  const deferredAnswer = () => {
+    let settle: (value: unknown) => void = () => {};
+    const promise = new Promise<unknown>((resolve) => {
+      settle = resolve;
+    });
+    return {
+      reply: () => promise,
+      resolve: (body: unknown) =>
+        settle({ ok: true, status: 200, json: () => Promise.resolve(body) }),
+    };
+  };
+  const renderProvider = () => (
+    <GlobalStateProvider>
+      <GlobalStateProbe />
+    </GlobalStateProvider>
+  );
+
+  it("rejects an answer for a different organization without applying its tier or resolving the scope", async () => {
+    jest.useFakeTimers();
     const refreshAuth = jest.fn().mockResolvedValue(undefined);
     mockAuthUser([], { refreshAuth });
-    respondToEntitlements({
-      entitlements: ["pro-plan"],
-      subscription: "pro",
-      organizationId: "org_unexpected",
-    });
-
-    render(
-      <GlobalStateProvider>
-        <GlobalStateProbe />
-      </GlobalStateProvider>,
+    const calls = sequenceEntitlements(
+      answer({
+        entitlements: [],
+        subscription: "ultra",
+        organizationId: "org_unexpected",
+      }),
+      answer({
+        entitlements: [],
+        subscription: "pro-plus",
+        organizationId: "org_ultra",
+      }),
     );
 
-    await waitFor(() => {
-      expect(refreshAuth).toHaveBeenCalledTimes(1);
+    render(renderProvider());
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
     });
-    expect(refreshAuth).toHaveBeenCalledWith({ organizationId: "org_ultra" });
+
+    expect(calls.count).toBe(1);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+    expect(refreshAuth).not.toHaveBeenCalled();
+
+    // The selected scope stayed unresolved, so the bounded retry asks again
+    // and a matching answer applies.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(1_000);
+    });
+    expect(calls.count).toBe(2);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+  });
+
+  it("rechecks a provisional Free answer in the background after the server's delay", async () => {
+    jest.useFakeTimers();
+    mockAuthUser([]);
+    const recheck = deferredAnswer();
+    const calls = sequenceEntitlements(
+      answer({
+        entitlements: [],
+        subscription: "free",
+        organizationId: "org_ultra",
+        recheckAfterMs: 60_000,
+      }),
+      recheck.reply,
+    );
+
+    render(renderProvider());
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(calls.count).toBe(1);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+    expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
+      "true",
+    );
+
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(59_000);
+    });
+    expect(calls.count).toBe(1);
+
+    // Free access stays available while the recheck runs.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(1_000);
+    });
+    expect(calls.count).toBe(2);
+    expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent("false");
+    expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
+      "true",
+    );
+
+    await act(async () => {
+      recheck.resolve({
+        entitlements: [],
+        subscription: "pro-plus",
+        organizationId: "org_ultra",
+      });
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+  });
+
+  it("bounds provisional rechecks and never rechecks verified Free", async () => {
+    jest.useFakeTimers();
+    mockAuthUser([]);
+    const provisional = sequenceEntitlements(
+      answer({
+        entitlements: [],
+        subscription: "free",
+        organizationId: "org_ultra",
+        recheckAfterMs: 60_000,
+      }),
+    );
+
+    const { unmount } = render(renderProvider());
+    for (let elapsed = 0; elapsed < 600_000; elapsed += 30_000) {
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(30_000);
+      });
+    }
+    // The first answer plus two rechecks.
+    expect(provisional.count).toBe(3);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+    expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
+      "true",
+    );
+    unmount();
+
+    const verified = sequenceEntitlements(
+      answer({
+        entitlements: [],
+        subscription: "free",
+        organizationId: "org_ultra",
+      }),
+    );
+    render(renderProvider());
+    for (let elapsed = 0; elapsed < 600_000; elapsed += 30_000) {
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(30_000);
+      });
+    }
+    expect(verified.count).toBe(1);
+  });
+
+  it("rechecks a scope when a paid token superseded its API answer and Free returns", async () => {
+    const refreshAuth = jest.fn().mockResolvedValue(undefined);
+    mockAuthUser([], { refreshAuth });
+    const afterCancellation = deferredAnswer();
+    const calls = sequenceEntitlements(
+      answer({ entitlements: [], subscription: "pro-plus" }),
+      afterCancellation.reply,
+    );
+
+    const { rerender } = render(renderProvider());
+    await waitFor(() => {
+      expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+    });
+
+    mockAuthUser(["ultra-plan"], { refreshAuth });
+    rerender(renderProvider());
+    await waitFor(() => {
+      expect(screen.getByTestId("subscription")).toHaveTextContent("ultra");
+    });
+
+    // The same organization's token is Free again (for example after a
+    // cancellation): the superseded answer no longer stands.
+    mockAuthUser([], { refreshAuth });
+    rerender(renderProvider());
+    await waitFor(() => {
+      expect(calls.count).toBe(2);
+      expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+    });
+
+    await act(async () => {
+      afterCancellation.resolve({ entitlements: [], subscription: "free" });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent(
+        "false",
+      );
+    });
+    expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+  });
+
+  it("keeps an unchanged stale Free token's recovered tier", async () => {
+    mockAuthUser([]);
+    const calls = sequenceEntitlements(
+      answer({ entitlements: [], subscription: "pro-plus" }),
+    );
+
+    const { rerender } = render(renderProvider());
+    await waitFor(() => {
+      expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+    });
+    mockAuthUser([]);
+    rerender(renderProvider());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+    expect(calls.count).toBe(1);
+  });
+
+  it("discards a late checkout refresh after the user selects another organization", async () => {
+    const refreshAuth = jest.fn().mockResolvedValue(undefined);
+    mockAuthUser([], { refreshAuth, organizationId: undefined });
+    window.history.pushState({}, "", "/?refresh=entitlements");
+    const stale = deferredAnswer();
+    const current = deferredAnswer();
+    const calls = sequenceEntitlements(stale.reply, current.reply);
+
+    const { rerender } = render(renderProvider());
+    await waitFor(() => {
+      expect(calls.count).toBe(1);
+    });
+
+    mockAuthUser([], { refreshAuth, organizationId: "org_b" });
+    rerender(renderProvider());
+    await waitFor(() => {
+      expect(calls.count).toBe(2);
+    });
+
+    // The unscoped request answers for organization A after B was selected:
+    // no AuthKit switch to A, no tier, no loading or URL change.
+    await act(async () => {
+      stale.resolve({
+        entitlements: [],
+        subscription: "pro-plus",
+        organizationId: "org_a",
+      });
+    });
+    expect(refreshAuth).not.toHaveBeenCalled();
+    expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+    expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent("true");
+    expect(window.location.search).toBe("?refresh=entitlements");
+
+    await act(async () => {
+      current.resolve({
+        entitlements: ["pro-plan"],
+        subscription: "pro",
+        organizationId: "org_b",
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("subscription")).toHaveTextContent("pro");
+      expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent(
+        "false",
+      );
+      expect(window.location.search).toBe("");
+    });
+    expect(refreshAuth).toHaveBeenCalledTimes(1);
+    expect(refreshAuth).toHaveBeenCalledWith({ organizationId: "org_b" });
+  });
+
+  it("discards a late shared token after the user selects another organization", async () => {
+    const refreshAuth = jest.fn().mockResolvedValue(undefined);
+    let resolveToken: (token: string) => void = () => {};
+    const refreshAccessToken = jest.fn(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveToken = resolve;
+        }),
+    );
+    jest.mocked(useAccessToken).mockReturnValue({
+      getAccessToken: jest.fn().mockResolvedValue("unscoped-token"),
+      accessToken: "unscoped-token",
+      refresh: refreshAccessToken,
+    } as unknown as ReturnType<typeof useAccessToken>);
+    mockAuthUser([], { refreshAuth, organizationId: undefined });
+    sequenceEntitlements(
+      answer({
+        entitlements: [],
+        subscription: "pro-plus",
+        organizationId: "org_only",
+      }),
+      answer({
+        entitlements: [],
+        subscription: "free",
+        organizationId: "org_b",
+      }),
+    );
+
+    const { rerender } = render(renderProvider());
+    await waitFor(() => {
+      expect(refreshAccessToken).toHaveBeenCalledTimes(1);
+    });
+
+    mockAuthUser([], { refreshAuth, organizationId: "org_b" });
+    rerender(renderProvider());
+    await act(async () => {
+      resolveToken("org-only-token");
+    });
+
+    expect(window.localStorage.getItem(SHARED_TOKEN_KEY)).toBeNull();
+  });
+
+  it("keeps resolved chat access during its own background AuthKit handoff only", async () => {
+    const refreshAuth = jest.fn(() => new Promise<void>(() => {}));
+    mockAuthUser([], { refreshAuth, organizationId: undefined });
+    respondToEntitlements({
+      entitlements: [],
+      subscription: "pro-plus",
+      organizationId: "org_only",
+    });
+
+    const { rerender } = render(renderProvider());
+    await waitFor(() => {
+      expect(refreshAuth).toHaveBeenCalledWith({ organizationId: "org_only" });
+    });
+
+    // AuthKit reports loading while the handoff it was asked for runs.
+    mockAuthUser([], { refreshAuth, organizationId: undefined, loading: true });
+    rerender(renderProvider());
+    expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
+      "true",
+    );
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+
+    // A user-selected organization change keeps the loading guard.
+    mockAuthUser([], { refreshAuth, organizationId: "org_b", loading: true });
+    rerender(renderProvider());
+    expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
+      "false",
+    );
   });
 
   it("settles an unscoped multi-membership session as Free until an organization is selected", async () => {

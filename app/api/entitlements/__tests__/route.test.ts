@@ -178,6 +178,8 @@ describe("GET /api/entitlements", () => {
     expect(mockStripeSubscriptionsList).toHaveBeenCalledTimes(1);
   });
 
+  // Verified Free is final; an unverifiable lookup is provisional Free that
+  // the client may recheck once the 60-second failure record expires.
   it.each([
     [
       "the organization has no linked Stripe customer",
@@ -185,6 +187,7 @@ describe("GET /api/entitlements", () => {
         mockGetOrganization.mockResolvedValue({
           stripeCustomerId: null,
         } as never),
+      {},
     ],
     [
       "the subscription belongs to another Stripe customer",
@@ -193,6 +196,7 @@ describe("GET /api/entitlements", () => {
           has_more: false,
           data: [proPlusSubscription({ customer: "cus_other" })],
         } as never),
+      {},
     ],
     [
       "the subscription was canceled",
@@ -201,6 +205,7 @@ describe("GET /api/entitlements", () => {
           has_more: false,
           data: [proPlusSubscription({ status: "canceled" })],
         } as never),
+      {},
     ],
     [
       "the user is no longer a member",
@@ -208,6 +213,7 @@ describe("GET /api/entitlements", () => {
         mockListOrganizationMemberships.mockResolvedValue({
           data: [],
         } as never),
+      {},
     ],
     [
       "Stripe is unavailable",
@@ -215,41 +221,46 @@ describe("GET /api/entitlements", () => {
         mockStripeSubscriptionsList.mockRejectedValue(
           new Error("Stripe unavailable") as never,
         ),
+      { recheckAfterMs: 60_000 },
     ],
-  ])("keeps a Free token free in UI and APIs when %s", async (_, arrange) => {
-    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
-    arrange();
-    mockRefresh.mockResolvedValueOnce({
-      authenticated: true,
-      user: { id: "user_123" },
-      organizationId: "org_active",
-      sealedSession: "refreshed-session",
-      entitlements: [],
-    } as never);
-
-    const { GET } = await import("../route");
-    const response = await GET(makeRequest());
-
-    expect(response.status).toBe(200);
-    await expect(response.json()).resolves.toEqual({
-      entitlements: [],
-      subscription: "free",
-      organizationId: "org_active",
-    });
-
-    mockAuthkit.mockResolvedValueOnce({
-      session: {
-        user: { id: "user_123", emailVerified: true },
-        entitlements: [],
+  ])(
+    "keeps a Free token free in UI and APIs when %s",
+    async (_, arrange, recheck) => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      arrange();
+      mockRefresh.mockResolvedValueOnce({
+        authenticated: true,
+        user: { id: "user_123" },
         organizationId: "org_active",
-      },
-    });
-    const { getUserIDAndPro } = await import("@/lib/auth/get-user-id");
-    await expect(getUserIDAndPro({} as never)).resolves.toMatchObject({
-      subscription: "free",
-    });
-    warn.mockRestore();
-  });
+        sealedSession: "refreshed-session",
+        entitlements: [],
+      } as never);
+
+      const { GET } = await import("../route");
+      const response = await GET(makeRequest());
+
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({
+        entitlements: [],
+        subscription: "free",
+        organizationId: "org_active",
+        ...recheck,
+      });
+
+      mockAuthkit.mockResolvedValueOnce({
+        session: {
+          user: { id: "user_123", emailVerified: true },
+          entitlements: [],
+          organizationId: "org_active",
+        },
+      });
+      const { getUserIDAndPro } = await import("@/lib/auth/get-user-id");
+      await expect(getUserIDAndPro({} as never)).resolves.toMatchObject({
+        subscription: "free",
+      });
+      warn.mockRestore();
+    },
+  );
 
   it("refreshes entitlements for the active organization from the session", async () => {
     const { GET } = await import("../route");
@@ -386,6 +397,89 @@ describe("GET /api/entitlements", () => {
       subscription: "free",
     });
     expect(body).not.toHaveProperty("organizationId");
+  });
+
+  it.each([
+    ["rate_limit_exceeded", 429, { "Retry-After": "2" }, 2],
+    ["server_error", 503, {}, undefined],
+  ])(
+    "answers a retryable WorkOS refresh failure (%s) with HTTP %i instead of Free",
+    async (reason, status, headers, retryAfter) => {
+      mockRefresh.mockResolvedValueOnce({
+        authenticated: false,
+        reason,
+        retryable: true,
+        ...(retryAfter !== undefined ? { retryAfter } : {}),
+      } as never);
+      const { NextResponse } = await import("next/server");
+
+      const { GET } = await import("../route");
+      const response = await GET(makeRequest());
+
+      expect(response.status).toBe(status);
+      expect(NextResponse.json).toHaveBeenLastCalledWith(
+        expect.objectContaining({ subscription: "free" }),
+        expect.objectContaining({
+          status,
+          headers: expect.objectContaining(headers),
+        }),
+      );
+      expect(mockResponseCookieSet).not.toHaveBeenCalled();
+      expect(mockStripeSubscriptionsList).not.toHaveBeenCalled();
+    },
+  );
+
+  it("returns the refreshed cookie with a provisional answer when billing outlasts the client deadline", async () => {
+    jest.useFakeTimers();
+    try {
+      mockRefresh.mockResolvedValue({
+        authenticated: true,
+        user: { id: "user_123" },
+        organizationId: "org_active",
+        sealedSession: "refreshed-session",
+        entitlements: [],
+      } as never);
+      // Billing answers after 4 s: inside its own lookup timeout, but after
+      // the route must reply to a client that aborts at 5 s.
+      mockStripeSubscriptionsList.mockImplementation(
+        () =>
+          new Promise((resolve) =>
+            setTimeout(
+              () => resolve({ has_more: false, data: [proPlusSubscription()] }),
+              4_000,
+            ),
+          ) as never,
+      );
+
+      const { GET } = await import("../route");
+      const pending = GET(makeRequest());
+      await jest.advanceTimersByTimeAsync(3_500);
+      const response = await pending;
+
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({
+        entitlements: [],
+        subscription: "free",
+        organizationId: "org_active",
+        recheckAfterMs: 5_000,
+      });
+      expect(mockResponseCookieSet).toHaveBeenCalledWith(
+        "wos-session",
+        "refreshed-session",
+        expect.any(Object),
+      );
+
+      // The lookup finished after the reply and recorded its result, so the
+      // client's recheck is answered from the record.
+      await jest.advanceTimersByTimeAsync(1_000);
+      const recheck = await GET(makeRequest());
+      await expect(recheck.json()).resolves.toMatchObject({
+        subscription: "pro-plus",
+      });
+      expect(mockStripeSubscriptionsList).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("does not fall back to an unscoped refresh when membership lookup is rate limited", async () => {

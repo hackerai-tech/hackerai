@@ -2,6 +2,7 @@ import type { BillingEntitlementClients } from "@/lib/auth/billing-backed-entitl
 import {
   ENTITLEMENT_API_RECHECK_MS,
   resolveAuthorizedSubscription,
+  resolveAuthorizedSubscriptionWithin,
   type EntitlementRecoveryStore,
 } from "@/lib/auth/entitlement-recovery";
 
@@ -295,6 +296,113 @@ describe("resolveAuthorizedSubscription", () => {
     expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(1);
     expect(store.records.size).toBe(0);
     warn.mockRestore();
+  });
+
+  describe("for the entitlement API", () => {
+    const apiCheck = (userId: string, responseBudgetMs = 1_000) => ({
+      ...freeToken(userId),
+      maxRecordAgeMs: ENTITLEMENT_API_RECHECK_MS,
+      responseBudgetMs,
+    });
+
+    it("marks verified Free final but unverifiable Free provisional until its failure record expires", async () => {
+      const verified = setup({
+        clients: createClients({ status: "canceled" }),
+      });
+      await expect(
+        resolveAuthorizedSubscriptionWithin(
+          apiCheck("user_verified_free"),
+          verified.deps,
+        ),
+      ).resolves.toEqual({ tier: "free" });
+
+      const { deps, clients, advance } = setup({
+        clients: createClients({
+          list: async () => {
+            throw new Error("Stripe unavailable");
+          },
+        }),
+      });
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      await expect(
+        resolveAuthorizedSubscriptionWithin(apiCheck("user_outage"), deps),
+      ).resolves.toEqual({ tier: "free", recheckAfterMs: 60_000 });
+
+      // Inside the failure record's lifetime: no lookup, recheck at expiry.
+      advance(45_000);
+      await expect(
+        resolveAuthorizedSubscriptionWithin(apiCheck("user_outage"), deps),
+      ).resolves.toEqual({ tier: "free", recheckAfterMs: 15_000 });
+      expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(1);
+
+      // After it expires the recheck looks billing up again and recovers.
+      clients.stripe.subscriptions.list.mockResolvedValueOnce({
+        has_more: false,
+        data: [
+          {
+            id: "sub_1",
+            status: "active",
+            customer: CUSTOMER,
+            items: {
+              data: [{ price: { lookup_key: "pro-plus-monthly-plan" } }],
+            },
+          },
+        ],
+      } as never);
+      advance(15_000);
+      await expect(
+        resolveAuthorizedSubscriptionWithin(apiCheck("user_outage"), deps),
+      ).resolves.toEqual({ tier: "pro-plus" });
+      warn.mockRestore();
+    });
+
+    it("marks a shared-store read failure provisional", async () => {
+      const { deps, store, clients } = setup();
+      store.get.mockRejectedValueOnce(new Error("Redis down"));
+
+      await expect(
+        resolveAuthorizedSubscriptionWithin(apiCheck("user_redis"), deps),
+      ).resolves.toEqual({ tier: "free", recheckAfterMs: 60_000 });
+      expect(clients.stripe.subscriptions.list).not.toHaveBeenCalled();
+    });
+
+    it("answers within its budget and records the slower lookup for the recheck", async () => {
+      let finishBilling: () => void = () => {};
+      const { deps } = setup({
+        clients: createClients({
+          list: () =>
+            new Promise<never>((resolve) => {
+              finishBilling = () =>
+                resolve({
+                  has_more: false,
+                  data: [
+                    {
+                      id: "sub_1",
+                      status: "active",
+                      customer: CUSTOMER,
+                      items: {
+                        data: [
+                          { price: { lookup_key: "pro-plus-monthly-plan" } },
+                        ],
+                      },
+                    },
+                  ],
+                } as never);
+            }),
+        }),
+        lookupTimeoutMs: 1_000,
+      });
+
+      await expect(
+        resolveAuthorizedSubscriptionWithin(apiCheck("user_slow", 5), deps),
+      ).resolves.toEqual({ tier: "free", recheckAfterMs: 1_000 });
+
+      finishBilling();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await expect(
+        resolveAuthorizedSubscriptionWithin(apiCheck("user_slow"), deps),
+      ).resolves.toEqual({ tier: "pro-plus" });
+    });
   });
 
   it("does not trust a malformed shared record", async () => {

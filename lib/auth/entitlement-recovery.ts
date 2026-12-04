@@ -112,7 +112,7 @@ const defaultDeps = (): EntitlementRecoveryDeps => ({
 });
 
 // One billing lookup per user and organization per server instance at a time.
-const inflightLookups = new Map<string, Promise<SubscriptionTier>>();
+const inflightLookups = new Map<string, Promise<AuthorizedSubscription>>();
 
 async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -131,13 +131,27 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   }
 }
 
+/**
+ * The tier to authorize. `recheckAfterMs` marks a provisional Free answer:
+ * billing could not be verified (store, provider or deadline failure), so the
+ * caller keeps Free access and may ask again after that delay. Verified Free
+ * and token-derived tiers carry no recheck.
+ */
+export type AuthorizedSubscription = {
+  tier: SubscriptionTier;
+  recheckAfterMs?: number;
+};
+
+const FAILURE_RECHECK_MS = LOOKUP_FAILURE_TTL_SECONDS * 1000;
+const MIN_RECHECK_MS = 1_000;
+
 async function lookupAndRecord(
   key: string,
   userId: string,
   organizationId: string,
   store: EntitlementRecoveryStore,
   deps: EntitlementRecoveryDeps,
-): Promise<SubscriptionTier> {
+): Promise<AuthorizedSubscription> {
   let record: RecoveryRecord;
   try {
     const resolved = await withTimeout(
@@ -176,51 +190,58 @@ async function lookupAndRecord(
       event: "auth.billing_entitlement_recovery_record_write_failed",
       error_name: error instanceof Error ? error.name : typeof error,
     });
-    return "free";
+    return { tier: "free", recheckAfterMs: FAILURE_RECHECK_MS };
   }
-  return record.tier;
+  return record.outcome === "lookup_failed"
+    ? { tier: "free", recheckAfterMs: FAILURE_RECHECK_MS }
+    : { tier: record.tier };
 }
 
-/**
- * Resolve the tier both the UI and server authorization act on. A paid token
- * is used as issued. A Free token with an organization uses the shared
- * billing-backed record, looking it up only when it is missing or older than
- * `maxRecordAgeMs`. Without a shared store, or when it fails, the token tier
- * stands so a store outage cannot fan out to WorkOS and Stripe.
- */
-export async function resolveAuthorizedSubscription(
+type AuthorizationInput = {
+  userId: string;
+  organizationId?: string;
+  tokenSubscription: SubscriptionTier;
+  maxRecordAgeMs?: number;
+};
+
+async function resolveAuthorization(
   {
     userId,
     organizationId,
     tokenSubscription,
     maxRecordAgeMs,
-  }: {
-    userId: string;
-    organizationId?: string;
-    tokenSubscription: SubscriptionTier;
-    maxRecordAgeMs?: number;
-  },
-  deps: EntitlementRecoveryDeps = defaultDeps(),
-): Promise<SubscriptionTier> {
+  }: AuthorizationInput,
+  deps: EntitlementRecoveryDeps,
+): Promise<AuthorizedSubscription> {
   if (tokenSubscription !== "free" || !organizationId) {
-    return tokenSubscription;
+    return { tier: tokenSubscription };
   }
   const { store } = deps;
-  if (!store) return tokenSubscription;
+  // Without a configured store recovery cannot work, so there is nothing to
+  // recheck.
+  if (!store) return { tier: tokenSubscription };
 
   const key = recoveryRecordKey(userId, organizationId);
   let record: RecoveryRecord | null;
   try {
     record = parseRecoveryRecord(await store.get(key));
   } catch {
-    return tokenSubscription;
+    return { tier: tokenSubscription, recheckAfterMs: FAILURE_RECHECK_MS };
   }
   if (
     record &&
     (maxRecordAgeMs === undefined ||
       deps.now() - record.checkedAt < maxRecordAgeMs)
   ) {
-    return record.tier;
+    if (record.outcome === "verified") return { tier: record.tier };
+    // A recent failure blocks lookups until its record expires.
+    return {
+      tier: "free",
+      recheckAfterMs: Math.max(
+        MIN_RECHECK_MS,
+        FAILURE_RECHECK_MS - (deps.now() - record.checkedAt),
+      ),
+    };
   }
 
   const inflight = inflightLookups.get(key);
@@ -234,4 +255,55 @@ export async function resolveAuthorizedSubscription(
   })();
   inflightLookups.set(key, lookup);
   return lookup;
+}
+
+/**
+ * Resolve the tier both the UI and server authorization act on. A paid token
+ * is used as issued. A Free token with an organization uses the shared
+ * billing-backed record, looking it up only when it is missing or older than
+ * `maxRecordAgeMs`. Without a shared store, or when it fails, the token tier
+ * stands so a store outage cannot fan out to WorkOS and Stripe.
+ */
+export async function resolveAuthorizedSubscription(
+  input: AuthorizationInput,
+  deps: EntitlementRecoveryDeps = defaultDeps(),
+): Promise<SubscriptionTier> {
+  return (await resolveAuthorization(input, deps)).tier;
+}
+
+/**
+ * The same resolution for `/api/entitlements`, answered within
+ * `responseBudgetMs` so the route can still return its refreshed session to a
+ * client with an end-to-end deadline. When the budget expires first the token
+ * tier stands provisionally; the lookup continues and records its result for
+ * the recheck (bounded by the lookup timeout).
+ */
+export async function resolveAuthorizedSubscriptionWithin(
+  input: AuthorizationInput & { responseBudgetMs: number },
+  deps: EntitlementRecoveryDeps = defaultDeps(),
+): Promise<AuthorizedSubscription> {
+  const work = resolveAuthorization(input, deps).catch(
+    (): AuthorizedSubscription => ({
+      tier: input.tokenSubscription,
+      recheckAfterMs: FAILURE_RECHECK_MS,
+    }),
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<AuthorizedSubscription>((resolve) => {
+        timer = setTimeout(
+          () =>
+            resolve({
+              tier: input.tokenSubscription,
+              recheckAfterMs: Math.max(MIN_RECHECK_MS, deps.lookupTimeoutMs),
+            }),
+          Math.max(0, input.responseBudgetMs),
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
