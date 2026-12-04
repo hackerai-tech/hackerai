@@ -1767,4 +1767,148 @@ describe("GlobalStateProvider agent defaults", () => {
     expect(calls.count).toBe(3);
     expect(screen.getByTestId("subscription")).toHaveTextContent("ultra");
   });
+
+  const advance = async (ms: number) => {
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(ms);
+    });
+  };
+
+  it("keeps an organization's Retry-After when another organization gets a shorter one", async () => {
+    jest.useFakeTimers();
+    mockAuthUser([]);
+    const calls = sequenceEntitlements(
+      failWith(429, "30"),
+      failWith(429, "2"),
+      answer({
+        entitlements: [],
+        subscription: "free",
+        organizationId: "org_other",
+      }),
+      answer({
+        entitlements: [],
+        subscription: "pro-plus",
+        organizationId: "org_ultra",
+      }),
+    );
+
+    const { rerender } = render(renderProvider());
+    await advance(0);
+    expect(calls.count).toBe(1);
+
+    // Organization B is told to wait 2 s and then answers.
+    mockAuthUser([], { organizationId: "org_other" });
+    rerender(renderProvider());
+    await advance(0);
+    expect(calls.count).toBe(2);
+    await advance(2_000);
+    expect(calls.count).toBe(3);
+    await advance(1_000);
+
+    // Back in organization A, its own 30 s wait still holds.
+    mockAuthUser([]);
+    rerender(renderProvider());
+    await advance(26_000);
+    expect(calls.count).toBe(3);
+    await advance(1_000);
+    expect(calls.count).toBe(4);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+  });
+
+  it("restores an organization's provisional answer on return and rechecks it at its own deadline", async () => {
+    jest.useFakeTimers();
+    mockAuthUser([]);
+    const calls = sequenceEntitlements(
+      answer({
+        entitlements: [],
+        subscription: "free",
+        organizationId: "org_ultra",
+        recheckAfterMs: 60_000,
+      }),
+      answer({
+        entitlements: [],
+        subscription: "free",
+        organizationId: "org_other",
+      }),
+      answer({
+        entitlements: [],
+        subscription: "pro-plus",
+        organizationId: "org_ultra",
+      }),
+    );
+
+    const { rerender } = render(renderProvider());
+    await advance(0);
+    expect(calls.count).toBe(1);
+
+    mockAuthUser([], { organizationId: "org_other" });
+    rerender(renderProvider());
+    await advance(1_000);
+    expect(calls.count).toBe(2);
+
+    // Returning keeps Free access without asking before the deadline.
+    mockAuthUser([]);
+    rerender(renderProvider());
+    await advance(0);
+    expect(calls.count).toBe(2);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+    expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
+      "true",
+    );
+    expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent("false");
+
+    await advance(58_000);
+    expect(calls.count).toBe(2);
+    await advance(1_000);
+    expect(calls.count).toBe(3);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+  });
+
+  it("retries a paid token's failed checkout refresh after Retry-After while keeping its tier", async () => {
+    jest.useFakeTimers();
+    const refreshAuth = jest.fn().mockResolvedValue(undefined);
+    mockAuthUser(["pro-plan"], { refreshAuth });
+    window.history.pushState({}, "", "/?refresh=entitlements");
+    const calls = sequenceEntitlements(
+      failWith(503, "5"),
+      answer({
+        entitlements: ["ultra-plan"],
+        subscription: "ultra",
+        organizationId: "org_ultra",
+      }),
+    );
+
+    render(renderProvider());
+    await advance(0);
+    expect(calls.count).toBe(1);
+    expect(window.location.search).toBe("");
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro");
+    expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent("false");
+    expect(refreshAuth).not.toHaveBeenCalled();
+
+    await advance(4_000);
+    expect(calls.count).toBe(1);
+
+    // The retry runs in the background and syncs AuthKit to the new tier.
+    await advance(1_000);
+    expect(calls.count).toBe(2);
+    expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent("false");
+    expect(refreshAuth).toHaveBeenCalledWith({ organizationId: "org_ultra" });
+  });
+
+  it("bounds a paid token's checkout refresh retries", async () => {
+    jest.useFakeTimers();
+    mockAuthUser(["pro-plan"]);
+    window.history.pushState({}, "", "/?refresh=entitlements");
+    const calls = sequenceEntitlements(failWith(503));
+
+    render(renderProvider());
+    for (let elapsed = 0; elapsed < 600_000; elapsed += 30_000) {
+      await advance(30_000);
+    }
+
+    // The checkout refresh plus two retries.
+    expect(calls.count).toBe(3);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro");
+  });
 });

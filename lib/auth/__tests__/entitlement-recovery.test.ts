@@ -3,11 +3,31 @@ import {
   ENTITLEMENT_API_RECHECK_MS,
   resolveAuthorizedSubscription,
   resolveAuthorizedSubscriptionWithin,
+  WRITE_IF_NEWER_SCRIPT,
   type EntitlementRecoveryStore,
 } from "@/lib/auth/entitlement-recovery";
 
 const ORG = "org_1";
 const CUSTOMER = "cus_1";
+
+// Applies WRITE_IF_NEWER_SCRIPT's ordering to an in-memory record map, with
+// Upstash's JSON deserialization of the stored value.
+function writeIfNewer(
+  records: Map<string, { value: unknown; ex: number }>,
+  [key]: string[],
+  [json, checkedAt, ttl]: string[],
+): unknown {
+  const current = records.get(key)?.value as
+    { checkedAt?: unknown } | undefined;
+  if (
+    typeof current?.checkedAt === "number" &&
+    current.checkedAt >= Number(checkedAt)
+  ) {
+    return current;
+  }
+  records.set(key, { value: JSON.parse(json), ex: Number(ttl) });
+  return 1;
+}
 
 function createStore() {
   const records = new Map<string, { value: unknown; ex: number }>();
@@ -16,10 +36,13 @@ function createStore() {
     get: jest.fn(async (key: string): Promise<unknown> => {
       return records.get(key)?.value ?? null;
     }),
-    set: jest.fn(async (key: string, value: unknown, opts: { ex: number }) => {
-      records.set(key, { value, ex: opts.ex });
-      return "OK";
-    }),
+    eval: jest.fn(
+      async (
+        _script: string,
+        keys: string[],
+        args: string[],
+      ): Promise<unknown> => writeIfNewer(records, keys, args),
+    ),
   } satisfies EntitlementRecoveryStore & { records: unknown };
 }
 
@@ -282,7 +305,7 @@ describe("resolveAuthorizedSubscription", () => {
 
   it("stays free when the recovered tier cannot be recorded for server authorization", async () => {
     const { deps, store, clients } = setup();
-    store.set.mockRejectedValueOnce(new Error("Redis write failed"));
+    store.eval.mockRejectedValueOnce(new Error("Redis write failed"));
     const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
 
     await expect(
@@ -462,7 +485,7 @@ describe("resolveAuthorizedSubscription", () => {
 
     it("bounds a stalled record write and lets the next request look up again", async () => {
       const { deps, store, clients } = setup({ storeTimeoutMs: 5 });
-      store.set.mockImplementationOnce(() => new Promise<never>(() => {}));
+      store.eval.mockImplementationOnce(() => new Promise<never>(() => {}));
       const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
 
       await expect(
@@ -476,6 +499,83 @@ describe("resolveAuthorizedSubscription", () => {
       ).resolves.toEqual({ tier: "pro-plus" });
       expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(2);
       warn.mockRestore();
+    });
+
+    it("keeps a newer record when a timed-out older write lands late", async () => {
+      const { deps, store, clients, advance } = setup({ storeTimeoutMs: 5 });
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      // The first lookup fails; its failure-record write stalls past the
+      // local timeout but is still delivered to Redis later.
+      clients.stripe.subscriptions.list.mockRejectedValueOnce(
+        new Error("Stripe unavailable") as never,
+      );
+      let deliverStaleWrite: () => void = () => {};
+      store.eval.mockImplementationOnce(
+        (_script, keys, args) =>
+          new Promise((resolve) => {
+            deliverStaleWrite = () =>
+              resolve(writeIfNewer(store.records, keys, args));
+          }),
+      );
+
+      await expect(
+        resolveAuthorizedSubscriptionWithin(apiCheck("user_race"), deps),
+      ).resolves.toEqual({ tier: "free", recheckAfterMs: 60_000 });
+
+      // A later lookup verifies Pro+ and records it.
+      advance(1_000);
+      await expect(
+        resolveAuthorizedSubscriptionWithin(apiCheck("user_race"), deps),
+      ).resolves.toEqual({ tier: "pro-plus" });
+
+      deliverStaleWrite();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect([...store.records.values()]).toEqual([
+        {
+          value: expect.objectContaining({
+            tier: "pro-plus",
+            outcome: "verified",
+          }),
+          ex: 600,
+        },
+      ]);
+      await expect(
+        resolveAuthorizedSubscriptionWithin(apiCheck("user_race"), deps),
+      ).resolves.toEqual({ tier: "pro-plus" });
+      expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(2);
+      warn.mockRestore();
+    });
+
+    it("answers from a newer record another instance wrote during its lookup", async () => {
+      const { deps, store } = setup();
+      const key = "auth:billing-entitlement:v1:user_other_instance:org_1";
+      store.eval.mockImplementationOnce(async (_script, keys, args) => {
+        // Another server instance finished a later lookup first.
+        store.records.set(key, {
+          value: {
+            tier: "ultra",
+            checkedAt: deps.now() + 1,
+            outcome: "verified",
+          },
+          ex: 600,
+        });
+        return writeIfNewer(store.records, keys, args);
+      });
+
+      await expect(
+        resolveAuthorizedSubscriptionWithin(
+          apiCheck("user_other_instance"),
+          deps,
+        ),
+      ).resolves.toEqual({ tier: "ultra" });
+      expect(store.records.get(key)?.value).toEqual(
+        expect.objectContaining({ tier: "ultra" }),
+      );
+      expect(store.eval).toHaveBeenCalledWith(
+        WRITE_IF_NEWER_SCRIPT,
+        [key],
+        [expect.any(String), String(deps.now()), "600"],
+      );
     });
 
     it("bounds a stalled record read without looking billing up", async () => {

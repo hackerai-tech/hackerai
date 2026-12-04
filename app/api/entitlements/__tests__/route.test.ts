@@ -42,9 +42,22 @@ jest.mock("@/app/api/stripe", () => ({
 jest.mock("@/lib/rate-limit/redis", () => ({
   createRedisClient: () => ({
     get: async (key: string) => mockRedisRecords.get(key) ?? null,
-    set: async (key: string, value: unknown) => {
-      mockRedisRecords.set(key, value);
-      return "OK";
+    // Mirrors WRITE_IF_NEWER_SCRIPT, with Upstash's JSON deserialization.
+    eval: async (
+      _script: string,
+      [key]: string[],
+      [json, checkedAt]: string[],
+    ) => {
+      const current = mockRedisRecords.get(key) as
+        { checkedAt?: unknown } | undefined;
+      if (
+        typeof current?.checkedAt === "number" &&
+        current.checkedAt >= Number(checkedAt)
+      ) {
+        return current;
+      }
+      mockRedisRecords.set(key, JSON.parse(json));
+      return 1;
     },
   }),
 }));

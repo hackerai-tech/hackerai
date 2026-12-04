@@ -150,9 +150,21 @@ describe("records shared between Next.js and Convex", () => {
     const records = new Map<string, unknown>();
     const store = {
       get: async (key: string) => records.get(key) ?? null,
-      set: async (key: string, value: unknown) => {
-        records.set(key, value);
-        return "OK";
+      // Mirrors WRITE_IF_NEWER_SCRIPT, with Upstash's JSON deserialization.
+      eval: async (
+        _script: string,
+        [key]: string[],
+        [json, checkedAt]: string[],
+      ) => {
+        const current = records.get(key) as { checkedAt?: unknown } | undefined;
+        if (
+          typeof current?.checkedAt === "number" &&
+          current.checkedAt >= Number(checkedAt)
+        ) {
+          return current;
+        }
+        records.set(key, JSON.parse(json));
+        return 1;
       },
     };
     const clients = {

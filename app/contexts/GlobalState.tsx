@@ -178,6 +178,49 @@ type EntitlementRecheck = {
   due: boolean;
 };
 
+/**
+ * The earliest time a scope may ask /api/entitlements again: after a
+ * transient failure (Retry-After), or after a provisional answer
+ * (recheckAfterMs). `provisionalRechecks` marks the latter and carries the
+ * recheck count, so returning to the scope before the deadline restores its
+ * provisional Free answer instead of asking early.
+ */
+type EntitlementDeadline = { at: number; provisionalRechecks?: number };
+
+/** Record a scope's deadline; each scope keeps its own. */
+function recordEntitlementDeadline(
+  deadlines: Map<string, EntitlementDeadline>,
+  scope: string,
+  at: number,
+  provisionalRechecks?: number,
+) {
+  const now = Date.now();
+  for (const [key, deadline] of deadlines) {
+    if (deadline.at <= now) deadlines.delete(key);
+  }
+  deadlines.set(scope, {
+    at,
+    provisionalRechecks:
+      provisionalRechecks ?? deadlines.get(scope)?.provisionalRechecks,
+  });
+}
+
+function pendingEntitlementDeadline(
+  deadlines: Map<string, EntitlementDeadline>,
+  scope: string,
+): EntitlementDeadline | undefined {
+  const deadline = deadlines.get(scope);
+  return deadline && Date.now() < deadline.at ? deadline : undefined;
+}
+
+/** A paid-token checkout refresh to retry after a transient failure. */
+type ExplicitEntitlementRetry = {
+  scope: string;
+  count: number;
+  delayMs: number;
+  phase: "waiting" | "due" | "running";
+};
+
 interface GlobalStateType {
   // File upload state
   uploadedFiles: UploadedFileState[];
@@ -436,14 +479,20 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   useLayoutEffect(() => {
     entitlementApiResolutionRef.current = entitlementApiResolution;
   }, [entitlementApiResolution]);
-  // The earliest time a scope may ask /api/entitlements again after a
-  // transient failure, so no retry precedes the server's Retry-After.
-  const entitlementRetryNotBeforeRef = useRef<{
-    scope: string;
-    at: number;
-  } | null>(null);
+  // Per scope, the earliest time it may ask /api/entitlements again, so no
+  // retry or recheck precedes the server's Retry-After or recheckAfterMs and
+  // activity in one organization cannot shorten another's wait.
+  const entitlementDeadlinesRef = useRef(
+    new Map<string, EntitlementDeadline>(),
+  );
   const [entitlementRecheck, setEntitlementRecheck] =
     useState<EntitlementRecheck | null>(null);
+  const entitlementRecheckRef = useRef(entitlementRecheck);
+  useLayoutEffect(() => {
+    entitlementRecheckRef.current = entitlementRecheck;
+  }, [entitlementRecheck]);
+  const [explicitEntitlementRetry, setExplicitEntitlementRetry] =
+    useState<ExplicitEntitlementRetry | null>(null);
   // A same-user background AuthKit handoff started here. AuthKit reports
   // `loading` while it runs; that must not hide already-resolved access.
   const [entitlementAuthHandoff, setEntitlementAuthHandoff] = useState<{
@@ -456,6 +505,14 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     if (!Array.isArray(entitlements)) return null;
     return resolveSubscriptionTier(entitlements);
   }, [entitlements]);
+  // A paid token is not rechecked automatically; a failed checkout refresh
+  // for it schedules its own retry.
+  const paidEntitlementTokenRef = useRef(false);
+  useLayoutEffect(() => {
+    paidEntitlementTokenRef.current =
+      subscriptionFromEntitlements !== null &&
+      subscriptionFromEntitlements !== "free";
+  }, [subscriptionFromEntitlements]);
   const entitlementHandoffActive =
     entitlementAuthHandoff !== null &&
     user?.id === entitlementAuthHandoff.userId &&
@@ -1067,6 +1124,8 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       setEntitlementRefreshFailure(null);
       setEntitlementApiResolution(null);
       setEntitlementRecheck(null);
+      setExplicitEntitlementRetry(null);
+      entitlementDeadlinesRef.current.clear();
       return;
     }
 
@@ -1123,28 +1182,63 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       setEntitlementApiResolution(resolution);
       entitlementRefreshFailureRef.current = null;
       setEntitlementRefreshFailure(null);
-      if (entitlementRetryNotBeforeRef.current?.scope === requestScope) {
-        entitlementRetryNotBeforeRef.current = null;
-      }
+      const scopes = new Set([requestScope, resolution.resolvedScope]);
+      const deadlines = entitlementDeadlinesRef.current;
       const { recheckAfterMs } = answer;
-      setEntitlementRecheck((previous) => {
-        if (
-          recheckAfterMs === undefined ||
-          recheckAfterMs > ENTITLEMENT_RECHECK_DELAY_BOUNDS_MS[1]
-        ) {
-          return null;
-        }
+      let recheck: EntitlementRecheck | null = null;
+      if (
+        recheckAfterMs !== undefined &&
+        recheckAfterMs <= ENTITLEMENT_RECHECK_DELAY_BOUNDS_MS[1]
+      ) {
         // A recheck continues the recovery it belongs to, including one that
         // moved an unscoped session into its adopted organization.
+        const previous = entitlementRecheckRef.current;
         const count =
           previous &&
           entitlementResolutionCovers(previous.resolution, requestScope)
             ? previous.count + 1
             : 1;
-        return count > MAX_PROVISIONAL_ENTITLEMENT_RECHECKS
-          ? null
-          : { resolution, count, delayMs: recheckAfterMs, due: false };
-      });
+        if (count <= MAX_PROVISIONAL_ENTITLEMENT_RECHECKS) {
+          recheck = { resolution, count, delayMs: recheckAfterMs, due: false };
+        }
+        const at = Date.now() + recheckAfterMs;
+        for (const scope of scopes) {
+          recordEntitlementDeadline(deadlines, scope, at, count);
+        }
+      } else {
+        for (const scope of scopes) deadlines.delete(scope);
+      }
+      entitlementRecheckRef.current = recheck;
+      setEntitlementRecheck(recheck);
+    },
+    [setSubscriptionWithNormalize],
+  );
+
+  /**
+   * Restore a scope's provisional Free answer when the user returns to it
+   * before the answer's recheck deadline, keeping Free access without asking
+   * the server early. Its recheck continues at the original deadline.
+   */
+  const restoreProvisionalEntitlement = useCallback(
+    (scope: string, deadline: EntitlementDeadline) => {
+      const resolution: EntitlementApiResolution = {
+        requestScope: scope,
+        resolvedScope: scope,
+      };
+      const count = deadline.provisionalRechecks ?? 0;
+      const recheck: EntitlementRecheck | null =
+        count >= 1 && count <= MAX_PROVISIONAL_ENTITLEMENT_RECHECKS
+          ? {
+              resolution,
+              count,
+              delayMs: Math.max(0, deadline.at - Date.now()),
+              due: false,
+            }
+          : null;
+      setSubscriptionWithNormalize("free");
+      setEntitlementApiResolution(resolution);
+      entitlementRecheckRef.current = recheck;
+      setEntitlementRecheck(recheck);
     },
     [setSubscriptionWithNormalize],
   );
@@ -1203,12 +1297,25 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         return;
       }
 
-      // The server asked this scope to wait (Retry-After); ask once it allows.
-      const notBefore = entitlementRetryNotBeforeRef.current;
-      if (notBefore?.scope === scope && Date.now() < notBefore.at) {
+      // The server asked this scope to wait (Retry-After or recheckAfterMs).
+      // A return before a provisional answer's deadline restores that answer;
+      // otherwise ask once the server allows.
+      const deadline = pendingEntitlementDeadline(
+        entitlementDeadlinesRef.current,
+        scope,
+      );
+      if (deadline) {
+        if (
+          !entitlementApiResolved &&
+          deadline.provisionalRechecks !== undefined
+        ) {
+          restoreProvisionalEntitlement(scope, deadline);
+          setIsCheckingProPlan(false);
+          return;
+        }
         retryTimeoutId = setTimeout(
           () => setEntitlementRefreshRetryNonce((nonce) => nonce + 1),
-          notBefore.at - Date.now(),
+          deadline.at - Date.now(),
         );
         return;
       }
@@ -1321,10 +1428,11 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           entitlementRefreshFailureRef.current = nextFailure;
           setEntitlementRefreshFailure(nextFailure);
           if (retryAfterMs !== undefined) {
-            entitlementRetryNotBeforeRef.current = {
+            recordEntitlementDeadline(
+              entitlementDeadlinesRef.current,
               scope,
-              at: Date.now() + retryAfterMs,
-            };
+              Date.now() + retryAfterMs,
+            );
           }
           const retryDelay =
             ENTITLEMENT_REFRESH_RETRY_DELAYS_MS[failureCount - 1];
@@ -1381,6 +1489,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     entitlementRefreshRetryNonce,
     organizationId,
     commitEntitlementAnswer,
+    restoreProvisionalEntitlement,
     handOffEntitlementSession,
     setSubscriptionWithNormalize,
     subscriptionFromEntitlements,
@@ -1390,6 +1499,20 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   // operation owns the scope it started in (plus an organization it adopts);
   // after the user selects another scope it commits nothing, leaving loading
   // state and URL cleanup to the operation for the new scope.
+  // Mark a paid-token checkout refresh retry due once its delay passes.
+  useEffect(() => {
+    if (explicitEntitlementRetry?.phase !== "waiting") return;
+    const pending = explicitEntitlementRetry;
+    const timer = setTimeout(
+      () =>
+        setExplicitEntitlementRetry((current) =>
+          current === pending ? { ...current, phase: "due" } : current,
+        ),
+      pending.delayMs,
+    );
+    return () => clearTimeout(timer);
+  }, [explicitEntitlementRetry]);
+
   useEffect(() => {
     const refreshFromUrl = async () => {
       if (!user) {
@@ -1400,16 +1523,29 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
 
       if (typeof window === "undefined") return;
 
-      const shouldRefresh =
+      const scope = entitlementScopeKey(user.id, organizationId);
+      const fromUrl =
         new URL(window.location.href).searchParams.get("refresh") ===
         "entitlements";
-      if (!shouldRefresh) return;
+      // A due retry repeats a failed checkout refresh in the background,
+      // keeping the current tier and access meanwhile.
+      const retry =
+        !fromUrl &&
+        explicitEntitlementRetry?.phase === "due" &&
+        explicitEntitlementRetry.scope === scope
+          ? explicitEntitlementRetry
+          : null;
+      if (!fromUrl && !retry) return;
 
-      const scope = entitlementScopeKey(user.id, organizationId);
       // AuthKit republishes the user, and adoption changes the organization,
       // while the owning operation is still running.
       const active = explicitEntitlementOperationRef.current;
       if (active && active.scopes.includes(scope)) return;
+      if (retry) {
+        setExplicitEntitlementRetry((current) =>
+          current === retry ? { ...current, phase: "running" } : current,
+        );
+      }
       const operation = { scopes: [scope] };
       explicitEntitlementOperationRef.current = operation;
       const isCurrent = () => {
@@ -1422,33 +1558,51 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       };
 
       // A transient failure (rate limit, 5xx, network or timeout) says nothing
-      // about the tier: keep the one already resolved and ask again later,
-      // never earlier than the server allows. An unresolved scope is retried
-      // by the automatic check under the same not-before time.
+      // about the tier: keep the current one and ask again later, never
+      // earlier than the server allows and a bounded number of times. A
+      // resolved scope is rechecked, a paid token retries this refresh, and an
+      // unresolved Free scope is retried by the automatic check, all under the
+      // scope's own deadline.
+      let deferred = false;
       const deferAfterTransientFailure = (retryAfterMs: number | undefined) => {
+        deferred = true;
         const delayMs = Math.max(
           ENTITLEMENT_RECHECK_DELAY_BOUNDS_MS[0],
           retryAfterMs ?? 0,
         );
-        entitlementRetryNotBeforeRef.current = {
+        recordEntitlementDeadline(
+          entitlementDeadlinesRef.current,
           scope,
-          at: Date.now() + delayMs,
-        };
+          Date.now() + delayMs,
+        );
+        const withinBounds = delayMs <= ENTITLEMENT_RECHECK_DELAY_BOUNDS_MS[1];
         const resolution = entitlementApiResolutionRef.current;
-        if (!entitlementResolutionCovers(resolution, scope)) return;
-        setEntitlementRecheck((previous) => {
-          if (delayMs > ENTITLEMENT_RECHECK_DELAY_BOUNDS_MS[1]) return null;
+        if (resolution && entitlementResolutionCovers(resolution, scope)) {
+          const previous = entitlementRecheckRef.current;
           const count =
             previous && previous.resolution === resolution
               ? previous.count + 1
               : 1;
-          return count > MAX_PROVISIONAL_ENTITLEMENT_RECHECKS
-            ? null
-            : { resolution: resolution!, count, delayMs, due: false };
-        });
+          const recheck =
+            withinBounds && count <= MAX_PROVISIONAL_ENTITLEMENT_RECHECKS
+              ? { resolution, count, delayMs, due: false }
+              : null;
+          entitlementRecheckRef.current = recheck;
+          setEntitlementRecheck(recheck);
+          return;
+        }
+        if (!paidEntitlementTokenRef.current) return;
+        const count = retry ? retry.count + 1 : 1;
+        setExplicitEntitlementRetry(
+          withinBounds && count <= MAX_PROVISIONAL_ENTITLEMENT_RECHECKS
+            ? { scope, count, delayMs, phase: "waiting" }
+            : null,
+        );
       };
 
-      setIsCheckingProPlan(true);
+      // A new checkout refresh supersedes a pending retry.
+      if (fromUrl) setExplicitEntitlementRetry(null);
+      if (fromUrl) setIsCheckingProPlan(true);
       try {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 10000);
@@ -1511,12 +1665,22 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         if (isCurrent()) deferAfterTransientFailure(undefined);
       } finally {
         if (isCurrent()) {
-          setIsCheckingProPlan(false);
-          // Remove the refresh param to avoid repeated refreshes, keeping any
-          // navigation that happened meanwhile.
-          const url = new URL(window.location.href);
-          url.searchParams.delete("refresh");
-          window.history.replaceState({}, "", url.toString());
+          // A settled retry (answered or definitively failed) ends.
+          if (retry && !deferred) {
+            setExplicitEntitlementRetry((current) =>
+              current?.scope === scope && current.phase === "running"
+                ? null
+                : current,
+            );
+          }
+          if (fromUrl) {
+            setIsCheckingProPlan(false);
+            // Remove the refresh param to avoid repeated refreshes, keeping
+            // any navigation that happened meanwhile.
+            const url = new URL(window.location.href);
+            url.searchParams.delete("refresh");
+            window.history.replaceState({}, "", url.toString());
+          }
         }
         if (explicitEntitlementOperationRef.current === operation) {
           explicitEntitlementOperationRef.current = null;
@@ -1528,6 +1692,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   }, [
     user,
     organizationId,
+    explicitEntitlementRetry,
     commitEntitlementAnswer,
     handOffEntitlementSession,
     setSubscriptionWithNormalize,

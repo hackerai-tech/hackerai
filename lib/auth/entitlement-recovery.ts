@@ -44,12 +44,26 @@ export const ENTITLEMENT_API_RECHECK_MS = 60_000;
 
 export type EntitlementRecoveryStore = {
   get(key: string): Promise<unknown>;
-  set(
-    key: string,
-    value: RecoveryRecord,
-    opts: { ex: number },
-  ): Promise<unknown>;
+  eval(script: string, keys: string[], args: string[]): Promise<unknown>;
 };
+
+/**
+ * Write a recovery record only when it is newer (by `checkedAt`) than the one
+ * stored, atomically in Redis. A timed-out write cannot be cancelled and may
+ * still land after a later lookup on this or another server instance recorded
+ * its result; ordering by lookup time keeps that newer record. Returns 1 when
+ * written, otherwise the stored record.
+ * KEYS[1] record key; ARGV[1] record JSON, ARGV[2] its checkedAt, ARGV[3] TTL.
+ */
+export const WRITE_IF_NEWER_SCRIPT = `local current = redis.call('GET', KEYS[1])
+if current then
+  local ok, record = pcall(cjson.decode, current)
+  if ok and type(record) == 'table' and type(record.checkedAt) == 'number' and record.checkedAt >= tonumber(ARGV[2]) then
+    return current
+  end
+end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[3]))
+return 1`;
 
 export type EntitlementRecoveryDeps = {
   store: EntitlementRecoveryStore | null;
@@ -191,9 +205,14 @@ async function lookupAndRecord(
       : record.tier === "free"
         ? VERIFIED_FREE_TTL_SECONDS
         : RECOVERED_TTL_SECONDS;
+  let written: unknown;
   try {
-    await withTimeout(
-      store.set(key, record, { ex: ttl }),
+    written = await withTimeout(
+      store.eval(
+        WRITE_IF_NEWER_SCRIPT,
+        [key],
+        [JSON.stringify(record), String(record.checkedAt), String(ttl)],
+      ),
       deps.storeTimeoutMs ?? STORE_TIMEOUT_MS,
       "Billing entitlement record write",
     );
@@ -206,9 +225,41 @@ async function lookupAndRecord(
     });
     return { tier: "free", recheckAfterMs: FAILURE_RECHECK_MS };
   }
-  return record.outcome === "lookup_failed"
-    ? { tier: "free", recheckAfterMs: FAILURE_RECHECK_MS }
-    : { tier: record.tier };
+  if (written !== 1) {
+    // A newer lookup already recorded its result; answer with what the
+    // shared record holds, as every other reader does.
+    const current = parseRecoveryRecord(
+      typeof written === "string" ? safeJsonParse(written) : written,
+    );
+    return current
+      ? answerFromRecord(current, deps.now())
+      : { tier: "free", recheckAfterMs: FAILURE_RECHECK_MS };
+  }
+  return answerFromRecord(record, deps.now());
+}
+
+function safeJsonParse(value: string): unknown {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
+/** The answer a recorded lookup gives: its tier, or provisional Free. */
+function answerFromRecord(
+  record: RecoveryRecord,
+  now: number,
+): AuthorizedSubscription {
+  if (record.outcome === "verified") return { tier: record.tier };
+  // A recent failure blocks lookups until its record expires.
+  return {
+    tier: "free",
+    recheckAfterMs: Math.max(
+      MIN_RECHECK_MS,
+      FAILURE_RECHECK_MS - (now - record.checkedAt),
+    ),
+  };
 }
 
 type AuthorizationInput = {
@@ -253,15 +304,7 @@ async function resolveAuthorization(
     (maxRecordAgeMs === undefined ||
       deps.now() - record.checkedAt < maxRecordAgeMs)
   ) {
-    if (record.outcome === "verified") return { tier: record.tier };
-    // A recent failure blocks lookups until its record expires.
-    return {
-      tier: "free",
-      recheckAfterMs: Math.max(
-        MIN_RECHECK_MS,
-        FAILURE_RECHECK_MS - (deps.now() - record.checkedAt),
-      ),
-    };
+    return answerFromRecord(record, deps.now());
   }
 
   const inflight = inflightLookups.get(key);
