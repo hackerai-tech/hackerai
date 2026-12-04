@@ -32,6 +32,7 @@ import {
   newPayerEnforcementCategoryValidator,
   newPayerEnforcementHoldValidator,
   newPayerEnforcementRequestLabelValidator,
+  newPayerRequestDetailValidator,
   newPayerEnforcementTargetValidator,
   newPayerModelCostStatusValidator,
 } from "./lib/newPayerEnforcementValidators";
@@ -1732,6 +1733,7 @@ export default defineSchema({
     held_reason: v.optional(newPayerEnforcementHoldValidator),
     category: v.optional(newPayerEnforcementCategoryValidator),
     request_label: v.optional(newPayerEnforcementRequestLabelValidator),
+    request_details: v.optional(v.array(newPayerRequestDetailValidator)),
     model_cost_status: v.optional(newPayerModelCostStatusValidator),
     model_cost_usd: v.optional(v.number()),
     suspension_id: v.optional(v.id("user_suspensions")),

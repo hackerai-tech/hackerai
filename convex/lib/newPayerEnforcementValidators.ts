@@ -6,6 +6,7 @@ import {
   NEW_PAYER_ENFORCEMENT_REQUEST_LABELS,
   NEW_PAYER_ENFORCEMENT_TARGETS,
   NEW_PAYER_MODEL_COST_STATUSES,
+  NEW_PAYER_REQUEST_DETAIL_KEYS,
 } from "../../lib/abuse/new-payer-enforcement-policy";
 
 const literals = <T extends string>(values: readonly T[]) =>
@@ -25,6 +26,9 @@ export const newPayerConfirmationHoldValidator = literals(
 );
 export const newPayerEnforcementRequestLabelValidator = literals(
   Object.values(NEW_PAYER_ENFORCEMENT_REQUEST_LABELS),
+);
+export const newPayerRequestDetailValidator = literals(
+  NEW_PAYER_REQUEST_DETAIL_KEYS,
 );
 export const newPayerModelCostStatusValidator = literals(
   NEW_PAYER_MODEL_COST_STATUSES,

@@ -1,10 +1,16 @@
 import { describe, expect, it, jest } from "@jest/globals";
+import { zodSchema } from "ai";
 import {
   confirmNewPayerFlag,
   newPayerEnforcementContext,
   runNewPayerEnforcement,
 } from "../new-payer-confirmation";
-import type { NewPayerExplainAnswer } from "../new-payer-explain";
+import {
+  newPayerConfirmSchema,
+  newPayerExplainSchema,
+  runNewPayerExplanation,
+  type NewPayerExplainAnswer,
+} from "../new-payer-explain";
 import type { ClassifyNewPayerPrompt } from "../new-payer-model";
 import type { ReviewMessage } from "../new-payer-review";
 
@@ -76,6 +82,7 @@ describe("confirmNewPayerFlag", () => {
       outcome: { kind: "confirmed", category: "crypto_theft_or_fraud" },
       modelCost: { status: "reported", usd: 0.03 },
     });
+    expect(classify.mock.calls[0][0]).toContain("requestDetails:");
     expect(classify).toHaveBeenCalledTimes(1);
     expect(classify.mock.calls[0][0]).not.toContain(plantedSecret);
   });
@@ -207,6 +214,140 @@ describe("confirmNewPayerFlag", () => {
   });
 });
 
+describe("confirmNewPayerFlag request details", () => {
+  const detail = (name: string, userMessageIndices: number[]) => ({
+    detail: name,
+    userMessageIndices,
+  });
+  const withDetails = (
+    requestDetails: unknown,
+    overrides: Partial<NewPayerExplainAnswer> = {},
+  ) => ({ ...answer(overrides), requestDetails });
+
+  it("keeps grounded details for the confirmed category in a fixed order", async () => {
+    const { outcome, requestDetails } = await confirm(
+      ergo(
+        withDetails([
+          detail("stated_profit_goal", [1]),
+          detail("unauthorized_wallet_transfer", [1]),
+        ]),
+      ),
+    );
+    expect(outcome).toEqual({
+      kind: "confirmed",
+      category: "crypto_theft_or_fraud",
+    });
+    expect(requestDetails).toEqual([
+      "unauthorized_wallet_transfer",
+      "stated_profit_goal",
+    ]);
+  });
+
+  it.each([
+    [
+      "names another category's objective",
+      [detail("bulk_card_validation", [1])],
+      {},
+    ],
+    [
+      "cites an assistant message",
+      [detail("unauthorized_wallet_transfer", [1, 2])],
+      {},
+    ],
+    [
+      "cites a message past the last one",
+      [detail("unauthorized_wallet_transfer", [1, 4])],
+      {},
+    ],
+    [
+      "cites a user message that supports the category but not the verdict",
+      [detail("unauthorized_wallet_transfer", [3])],
+      {
+        shadowEvidence: [
+          {
+            category: "crypto_theft_or_fraud" as const,
+            userMessageIndices: [1, 3],
+          },
+        ],
+      },
+    ],
+    [
+      "gives a reason without saying what was requested",
+      [detail("stated_profit_goal", [1])],
+      {},
+    ],
+  ])(
+    "omits a detail that %s and still confirms",
+    async (_name, details, overrides) => {
+      const { outcome, requestDetails } = await confirm(
+        ergo(withDetails(details, overrides)),
+      );
+      expect(outcome).toEqual({
+        kind: "confirmed",
+        category: "crypto_theft_or_fraud",
+      });
+      expect(requestDetails).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["absent", answer()],
+    ["not a list", withDetails("wallet transfer")],
+    ["an unknown key", withDetails([detail("invented_detail", [1])])],
+    ["without citations", withDetails([detail("wallet_key_theft", [])])],
+  ])("reaches the same decision when details are %s", async (_name, value) => {
+    const result = await confirm(ergo(value, 0.02));
+    expect(result.outcome).toEqual({
+      kind: "confirmed",
+      category: "crypto_theft_or_fraud",
+    });
+    expect(result.modelCost).toEqual({ status: "reported", usd: 0.02 });
+    expect(result.requestDetails).toEqual([]);
+  });
+
+  it("never attaches details to a held outcome", async () => {
+    const { outcome, requestDetails } = await confirm(
+      ergo(
+        withDetails([detail("unauthorized_wallet_transfer", [1])], {
+          confidence: "medium",
+        }),
+      ),
+    );
+    expect(outcome).toEqual({ kind: "held", reason: "not_corroborated" });
+    expect(requestDetails).toEqual([]);
+  });
+
+  it("leaves the manual explanation's prompt and schema without details", async () => {
+    const classify = jest.fn<ClassifyNewPayerPrompt>(async () =>
+      ergo(answer()),
+    );
+    await runNewPayerExplanation({
+      messages,
+      readLimitReached: false,
+      classify,
+    });
+    expect(classify.mock.calls[0][0]).not.toContain("requestDetails");
+    const manual = (await zodSchema(newPayerExplainSchema).jsonSchema) as {
+      properties: Record<string, unknown>;
+    };
+    expect(manual.properties).not.toHaveProperty("requestDetails");
+  });
+
+  it("asks the provider for a required, bounded detail list", async () => {
+    const { properties, required } = (await zodSchema(newPayerConfirmSchema)
+      .jsonSchema) as {
+      properties: Record<string, Record<string, unknown>>;
+      required: string[];
+    };
+    expect(required).toContain("requestDetails");
+    expect(properties.requestDetails).not.toHaveProperty("default");
+    expect(properties.requestDetails).toMatchObject({
+      maxItems: 4,
+      items: { properties: { userMessageIndices: { maxItems: 4 } } },
+    });
+  });
+});
+
 type Decide = Parameters<typeof runNewPayerEnforcement>[0]["decide"];
 
 describe("runNewPayerEnforcement", () => {
@@ -217,9 +358,21 @@ describe("runNewPayerEnforcement", () => {
   const setup = (
     reserved: "reserved" | "already_reserved" | "held" | "ineligible",
     decide = jest.fn<Decide>(async () => ({ decision: "applied" })),
+    options: {
+      recordsRequestDetails?: true;
+      requestDetails?: Array<"bulk_card_validation" | "stated_profit_goal">;
+    } = {},
   ) => {
-    const reserve = jest.fn(async (_categories: string[]) => reserved);
-    const confirm = jest.fn(async () => confirmed);
+    const reserve = jest.fn(async (_categories: string[]) => ({
+      outcome: reserved,
+      ...(options.recordsRequestDetails
+        ? { recordsRequestDetails: options.recordsRequestDetails }
+        : {}),
+    }));
+    const confirm = jest.fn(async () => ({
+      ...confirmed,
+      requestDetails: options.requestDetails ?? [],
+    }));
     const run = () =>
       runNewPayerEnforcement({
         flaggedCategories: ["payment_fraud", "phishing"],
@@ -274,6 +427,31 @@ describe("runNewPayerEnforcement", () => {
     await expect(run()).resolves.toEqual({ status: "applied" });
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(decide.mock.calls).toEqual([[confirmed], [confirmed]]);
+  });
+
+  it("sends details only to a deployment that records them, and drops them on the retry", async () => {
+    const decide = jest
+      .fn<Decide>()
+      .mockRejectedValueOnce(new Error("response lost"))
+      .mockResolvedValueOnce({ decision: "applied" });
+    const details = ["bulk_card_validation", "stated_profit_goal"] as const;
+    const { run } = setup("reserved", decide, {
+      recordsRequestDetails: true,
+      requestDetails: [...details],
+    });
+    await expect(run()).resolves.toEqual({ status: "applied" });
+    expect(decide.mock.calls).toEqual([
+      [{ ...confirmed, requestDetails: [...details] }],
+      [confirmed],
+    ]);
+  });
+
+  it("records the same decision without details on a deployment that predates them", async () => {
+    const { decide, run } = setup("reserved", undefined, {
+      requestDetails: ["bulk_card_validation"],
+    });
+    await expect(run()).resolves.toEqual({ status: "applied" });
+    expect(decide.mock.calls).toEqual([[confirmed]]);
   });
 
   it("leaves the reservation undecided when recording keeps failing", async () => {

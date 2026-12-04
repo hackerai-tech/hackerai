@@ -15,7 +15,7 @@ import {
   reviewNewPayer,
 } from "@/lib/abuse/new-payer-review";
 import {
-  classifyNewPayerExplanation,
+  classifyNewPayerConfirmation,
   classifyNewPayerReview,
 } from "@/lib/abuse/new-payer-model";
 import { NEW_PAYER_ENFORCEMENT_TARGETS } from "@/lib/abuse/new-payer-enforcement-policy";
@@ -173,26 +173,26 @@ export const newPayerRiskScoreTask = schemaTask({
           enforcement = (
             await runNewPayerEnforcement({
               flaggedCategories,
-              reserve: async (categories) =>
-                (
-                  await convex.mutation(
-                    api.newPayerEnforcement.reserveConfirmation,
-                    { serviceKey, ...identity, categories },
-                  )
-                ).outcome,
+              reserve: (categories) =>
+                convex.mutation(api.newPayerEnforcement.reserveConfirmation, {
+                  serviceKey,
+                  ...identity,
+                  categories,
+                }),
               confirm: () =>
                 confirmNewPayerFlag({
                   messages: excerpt.messages,
                   readLimitReached: excerpt.truncated,
                   flaggedCategories,
-                  classify: classifyNewPayerExplanation,
+                  classify: classifyNewPayerConfirmation,
                 }),
-              decide: ({ outcome, modelCost }) =>
+              decide: ({ outcome, modelCost, requestDetails }) =>
                 convex.mutation(api.newPayerEnforcement.recordDecision, {
                   serviceKey,
                   ...identity,
                   outcome,
                   modelCost,
+                  ...(requestDetails ? { requestDetails } : {}),
                 }),
             })
           ).status;
