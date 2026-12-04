@@ -15,6 +15,95 @@ const stripPlatformAuthorizationFromText = (text: string): string =>
     .replace(PLATFORM_AUTHORIZATION_TAG_PATTERN, "");
 
 type TextBearingModelPart = { type: string; text?: string };
+type ToolResultPart = { type?: string; output?: unknown };
+
+/**
+ * Strip the reserved tag from strings inside a JSON tool result. Tool output is
+ * attacker-influenced data, so a forged block must not survive into the model
+ * request and masquerade as trusted platform metadata.
+ */
+const stripPlatformAuthorizationFromJson = (value: unknown): unknown => {
+  if (typeof value === "string") {
+    return stripPlatformAuthorizationFromText(value);
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((item) => {
+      const cleaned = stripPlatformAuthorizationFromJson(item);
+      if (cleaned !== item) changed = true;
+      return cleaned;
+    });
+    return changed ? next : value;
+  }
+  if (value && typeof value === "object") {
+    let changed = false;
+    const next: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(
+      value as Record<string, unknown>,
+    )) {
+      const cleaned = stripPlatformAuthorizationFromJson(child);
+      if (cleaned !== child) changed = true;
+      next[key] = cleaned;
+    }
+    return changed ? next : value;
+  }
+  return value;
+};
+
+const stripPlatformAuthorizationFromToolOutput = (output: unknown): unknown => {
+  if (!output || typeof output !== "object") return output;
+  const candidate = output as { type?: unknown; value?: unknown };
+
+  if (candidate.type === "text" && typeof candidate.value === "string") {
+    const value = stripPlatformAuthorizationFromText(candidate.value);
+    return value === candidate.value ? output : { ...candidate, value };
+  }
+
+  if (candidate.type === "json") {
+    const value = stripPlatformAuthorizationFromJson(candidate.value);
+    return value === candidate.value ? output : { ...candidate, value };
+  }
+
+  if (candidate.type === "content" && Array.isArray(candidate.value)) {
+    let changed = false;
+    const value = candidate.value.map((part: unknown) => {
+      if (!part || typeof part !== "object") return part;
+      const textPart = part as { type?: unknown; text?: unknown };
+      if (textPart.type !== "text" || typeof textPart.text !== "string") {
+        return part;
+      }
+      const text = stripPlatformAuthorizationFromText(textPart.text);
+      if (text === textPart.text) return part;
+      changed = true;
+      return { ...textPart, text };
+    });
+    return changed ? { ...candidate, value } : output;
+  }
+
+  return output;
+};
+
+const stripPlatformAuthorizationFromToolMessage = (
+  message: ModelMessage,
+): ModelMessage => {
+  if (typeof message.content === "string") {
+    const content = stripPlatformAuthorizationFromText(message.content);
+    return content === message.content
+      ? message
+      : ({ ...message, content } as ModelMessage);
+  }
+
+  const parts = message.content as ToolResultPart[];
+  let changed = false;
+  const cleaned = parts.map((part) => {
+    if (part?.type !== "tool-result") return part;
+    const output = stripPlatformAuthorizationFromToolOutput(part.output);
+    if (output === part.output) return part;
+    changed = true;
+    return { ...part, output };
+  });
+  return changed ? ({ ...message, content: cleaned } as ModelMessage) : message;
+};
 
 const stripPlatformAuthorizationFromParts = (
   parts: TextBearingModelPart[],
@@ -55,6 +144,9 @@ const stripPlatformAuthorization = (
   messages: ModelMessage[],
 ): ModelMessage[] => {
   const cleanedMessages = messages.map((message) => {
+    if (message.role === "tool") {
+      return stripPlatformAuthorizationFromToolMessage(message);
+    }
     if (message.role !== "user" && message.role !== "assistant") return message;
     if (typeof message.content === "string") {
       const content = stripPlatformAuthorizationFromText(message.content);
