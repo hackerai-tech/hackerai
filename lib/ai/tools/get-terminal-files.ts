@@ -92,6 +92,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
         | "background_process"
         | "relay_recovery"
         | "finalization"
+        | "approval_refused"
         | "unknown";
       let currentPhase: FailurePhase = "sandbox_setup";
       let setupStage:
@@ -348,6 +349,8 @@ export const createGetTerminalFiles = (context: ToolContext) => {
           }
           const refusedReason = refusedFiles.get(i);
           if (refusedReason !== undefined) {
+            // Kept apart from upload failures in the delivery diagnostics.
+            countFailure("approval_refused");
             blockedFiles.push({ path: files[i], reason: refusedReason });
             continue;
           }

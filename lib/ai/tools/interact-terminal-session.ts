@@ -59,7 +59,7 @@ const MAX_AUTO_REVIEW_TERMINAL_OUTPUT_CHARS = 6_000;
  * rebuilds because sessions outlive a single tool instance. */
 const pendingHostLines = new WeakMap<
   PtySession,
-  { line: string; truncated: boolean }
+  { line: string; incomplete: boolean }
 >();
 
 export const createInteractTerminalSession = (context: ToolContext) => {
@@ -408,13 +408,15 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         const hostCommandRisks = hostInput
           ? classifyHostCommand(hostInput.typed)
           : [];
-        // A pending line over the cap was kept only in part, so the command
-        // this input completes cannot be checked in full.
-        if (hostInput && pending?.truncated) {
+        // A pending line kept only in part (over the cap, or after a send
+        // whose delivery was not confirmed) cannot be checked in full, so
+        // submitting it asks first. Editing it or discarding it (a lone
+        // Ctrl-C) does not.
+        if (hostInput && pending?.incomplete && hostInput.pendingSubmitted) {
           hostCommandRisks.push({
             category: "obfuscated_execution",
             label:
-              "a terminal line too long to review in full before it is submitted",
+              "a terminal line that could not be reviewed in full before it is submitted",
           });
         }
         const reviewState = captureTerminalReviewState(session);
@@ -450,9 +452,22 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           if (hostInput)
             pendingHostLines.set(session, {
               line: hostInput.pendingLine,
-              truncated: hostInput.pendingTruncated,
+              // Once incomplete, a line stays so until it is submitted or
+              // discarded: shortening it does not bring back what was lost.
+              incomplete:
+                hostInput.pendingTruncated ||
+                (!!pending?.incomplete &&
+                  !hostInput.pendingSubmitted &&
+                  !hostInput.pendingDiscarded),
             });
         } catch (err) {
+          // The bytes may have reached the shell even though the send
+          // failed, so the pending line is unknown from here on.
+          if (hostInput)
+            pendingHostLines.set(session, {
+              line: hostInput.pendingLine,
+              incomplete: true,
+            });
           if (err instanceof TerminalInputRefusedError)
             return refusedSendError();
           // sendInput may have raced with a natural exit between the

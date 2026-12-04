@@ -217,23 +217,23 @@ describe("classifyHostCommand", () => {
 
   test("applies line edits and keeps only the unsubmitted line pending", () => {
     // Backspace removes the decoy character before the shell sees the line.
-    expect(applyTerminalInput("", "rmx\x7f -rf ~\r")).toEqual({
+    expect(applyTerminalInput("", "rmx\x7f -rf ~\r")).toMatchObject({
       typed: "rm -rf ~\n",
       pendingLine: "",
       pendingTruncated: false,
     });
-    expect(applyTerminalInput("cat ~/.a", "ws/credentials")).toEqual({
+    expect(applyTerminalInput("cat ~/.a", "ws/credentials")).toMatchObject({
       typed: "cat ~/.aws/credentials",
       pendingLine: "cat ~/.aws/credentials",
       pendingTruncated: false,
     });
     // Ctrl-C and Ctrl-U discard the pending line.
-    expect(applyTerminalInput("rm -rf ", "\x03ls")).toEqual({
+    expect(applyTerminalInput("rm -rf ", "\x03ls")).toMatchObject({
       typed: "ls",
       pendingLine: "ls",
       pendingTruncated: false,
     });
-    expect(applyTerminalInput("rm -rf ", "\x15ls\r")).toEqual({
+    expect(applyTerminalInput("rm -rf ", "\x15ls\r")).toMatchObject({
       typed: "ls\n",
       pendingLine: "",
       pendingTruncated: false,
@@ -417,6 +417,74 @@ describe("classifyHostCommand", () => {
     expect(describeHostCommandRisks(risks, "file read")).toContain(
       "HackerAI asks before reading files like this",
     );
+  });
+
+  test.each([
+    [" reboot", "destructive"],
+    ["\tshutdown -h now", "destructive"],
+    ["ls\nreboot", "destructive"],
+    ["  useradd -m backdoor", "persistence"],
+    ["echo ok\n adduser backdoor", "persistence"],
+    ["  /sbin/poweroff", "destructive"],
+  ] as const)(
+    "flags %j after leading whitespace or a new line as %s",
+    (command, category) => {
+      expect(categoriesOf(command)).toContain(category);
+    },
+  );
+
+  test.each([
+    ["cp /etc/hosts /tmp/hosts", []],
+    ["cp ~/.bashrc /tmp/bashrc.bak", []],
+    ["cp /tmp/hosts /etc/hosts", ["system_config"]],
+    ["mv evil ~/.bashrc", ["persistence"]],
+    ["cp -t /etc/nginx/conf.d/ site.conf", ["system_config"]],
+    [
+      "Copy-Item -Path x -Destination C:\\Windows\\System32\\drivers\\etc\\hosts",
+      ["system_config"],
+    ],
+  ] as const)("judges a copy by its destination: %s", (command, categories) => {
+    expect(categoriesOf(command)).toEqual(categories);
+  });
+
+  test("applies persistence paths to writes only", () => {
+    expect(classifyHostPath("/home/me/.bashrc", { access: "read" })).toEqual(
+      [],
+    );
+    expect(
+      classifyHostPath("/home/me/.bashrc", { access: "write" }).map(
+        (risk) => risk.category,
+      ),
+    ).toEqual(["persistence"]);
+  });
+
+  test("reports whether the earlier pending line was submitted or discarded", () => {
+    expect(applyTerminalInput("rm -r", "f ~\n")).toMatchObject({
+      pendingSubmitted: true,
+      pendingDiscarded: false,
+    });
+    expect(applyTerminalInput("rm -r", "\x03")).toMatchObject({
+      pendingSubmitted: false,
+      pendingDiscarded: true,
+      pendingLine: "",
+    });
+    // Discarded first, then a new line is submitted.
+    expect(applyTerminalInput("rm -r", "\x15ls\n")).toMatchObject({
+      pendingSubmitted: false,
+      pendingDiscarded: true,
+    });
+    expect(applyTerminalInput("rm -r", "\x7f\x7f")).toMatchObject({
+      pendingSubmitted: false,
+      pendingDiscarded: false,
+      pendingLine: "rm ",
+    });
+  });
+
+  test("applies Ctrl-W in linear time on a long line", () => {
+    const line = `${"a ".repeat(4_000)}${" ".repeat(4_000)}`;
+    const started = performance.now();
+    applyTerminalInput(line, "\x17".repeat(200));
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   test("describes every matched risk in one user-facing reason", () => {

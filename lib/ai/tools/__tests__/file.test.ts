@@ -406,7 +406,14 @@ describe("host file guard", () => {
 
   test("leaves cloud file reads unchanged", async () => {
     const commandRun = jest.fn(async () => ({
-      stdout: "",
+      stdout: JSON.stringify({
+        path: "/home/user/.ssh/id_rsa",
+        sizeBytes: 26,
+        totalLines: 1,
+        content: "-----BEGIN TEST KEY-----\n",
+        startLine: 1,
+        truncated: false,
+      }),
       stderr: "",
       exitCode: 0,
     }));
@@ -414,14 +421,15 @@ describe("host file guard", () => {
     const requestHostCommandApproval = deny();
     const context = makeContext(sandbox, { requestHostCommandApproval });
 
-    await runTool(createFile(context), {
+    const result = (await runTool(createFile(context), {
       action: "read",
       path: "/home/user/.ssh/id_rsa",
       brief: "x",
-    });
+    })) as { content?: string; error?: string };
 
     expect(requestHostCommandApproval).not.toHaveBeenCalled();
-    expect(commandRun).toHaveBeenCalled();
+    expect(result.error).toBeUndefined();
+    expect(result.content).toContain("-----BEGIN TEST KEY-----");
   });
 
   test("leaves cloud file writes unchanged", async () => {
@@ -429,13 +437,36 @@ describe("host file guard", () => {
     const requestHostCommandApproval = deny();
     const context = makeContext(sandbox, { requestHostCommandApproval });
 
-    await runTool(createFileWrite(context), {
+    const result = await runTool(createFileWrite(context), {
       action: "write",
       path: "/home/user/.bashrc",
       text: "export PATH=$PATH:/opt/tools",
     });
 
     expect(requestHostCommandApproval).not.toHaveBeenCalled();
+    expect(result).not.toHaveProperty("error");
+    expect(sandbox.files.write).toHaveBeenCalledWith(
+      "/home/user/.bashrc",
+      "export PATH=$PATH:/opt/tools",
+      expect.anything(),
+    );
+  });
+
+  test("redirects a raster read before asking to read a sensitive directory", async () => {
+    const requestHostCommandApproval = deny();
+    const { sandbox, context } = localContext({ requestHostCommandApproval });
+
+    const result = await runTool(createFile(context), {
+      action: "read",
+      path: "/home/me/.ssh/screenshot.png",
+      brief: "x",
+    });
+
+    expect(result).toEqual({
+      error: expect.stringContaining("Use the view action instead"),
+    });
+    expect(requestHostCommandApproval).not.toHaveBeenCalled();
+    expect(sandbox.files.readText).not.toHaveBeenCalled();
   });
 });
 

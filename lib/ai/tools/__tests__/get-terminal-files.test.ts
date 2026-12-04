@@ -1369,18 +1369,25 @@ describe("get_terminal_files host read guard", () => {
         ),
       }),
     );
-    // Only the unflagged file is read.
+    // The unflagged file is still delivered, and it is the only upload.
     expect(
       mockUploadSandboxFileToConvex.mock.calls.map(([args]) => args.fullPath),
-    ).not.toContain("~/.ssh/id_rsa");
+    ).toEqual(["report.pdf"]);
     expect(result).toMatchObject({
       approvalDenied: true,
+      files: [{ path: "report.pdf" }],
       failedFiles: [
         {
           path: "~/.ssh/id_rsa",
           reason: "The user denied approval for this operation.",
         },
       ],
+    });
+    // Diagnostics count the refusal apart from upload failures.
+    const [, fields] = jest.mocked(phLogger.event).mock.calls.at(-1)!;
+    expect(fields).toMatchObject({
+      failed_file_count: 1,
+      failure_phase_counts: { approval_refused: 1 },
     });
   });
 

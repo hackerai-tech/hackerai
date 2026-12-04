@@ -655,7 +655,104 @@ describe("interact_terminal_session — PTY action dispatch", () => {
       expect(requestHostCommandApproval).toHaveBeenCalledWith(
         expect.objectContaining({
           hostCommandGuard: expect.stringContaining(
-            "a terminal line too long to review in full",
+            "a terminal line that could not be reviewed in full",
+          ),
+        }),
+      );
+    });
+
+    const fillPastCap = async (
+      tool: ReturnType<typeof createInteractTerminalSession>,
+      sessionId: string,
+    ) => {
+      for (const chunk of ["x".repeat(5_000), "y".repeat(5_000)]) {
+        await runTool(tool, {
+          action: "send",
+          session: sessionId,
+          input: chunk,
+        });
+      }
+    };
+    const denyAll = () =>
+      jest.fn(async () => ({
+        approved: false as const,
+        approvalId: "approval-1",
+        reason: "The user denied approval for this operation.",
+      }));
+
+    test("lets a lone Ctrl-C discard a truncated line without a prompt", async () => {
+      const requestHostCommandApproval = denyAll();
+      const { context, handle, sessionId } = await setup(
+        requestHostCommandApproval,
+      );
+      const tool = createInteractTerminalSession(context);
+      await fillPastCap(tool, sessionId);
+      const before = handle.sendInputCalls.length;
+
+      await runTool(tool, {
+        action: "send",
+        session: sessionId,
+        input: "\x03",
+      });
+      expect(requestHostCommandApproval).not.toHaveBeenCalled();
+      expect(handle.sendInputCalls.length).toBe(before + 1);
+
+      // The discarded line no longer counts: the next command runs freely.
+      await runTool(tool, {
+        action: "send",
+        session: sessionId,
+        input: "ls\n",
+      });
+      expect(requestHostCommandApproval).not.toHaveBeenCalled();
+    });
+
+    test("keeps a truncated line incomplete after it is shortened below the cap", async () => {
+      const requestHostCommandApproval = denyAll();
+      const { context, sessionId } = await setup(requestHostCommandApproval);
+      const tool = createInteractTerminalSession(context);
+      await fillPastCap(tool, sessionId);
+
+      // Backspaces bring the kept text under the cap without submitting it.
+      await runTool(tool, {
+        action: "send",
+        session: sessionId,
+        input: "\x7f".repeat(4_000),
+      });
+      expect(requestHostCommandApproval).not.toHaveBeenCalled();
+
+      await runTool(tool, { action: "send", session: sessionId, input: "\n" });
+      expect(requestHostCommandApproval).toHaveBeenCalledWith(
+        expect.objectContaining({
+          hostCommandGuard: expect.stringContaining(
+            "a terminal line that could not be reviewed in full",
+          ),
+        }),
+      );
+    });
+
+    test("asks before submitting a line after a send whose delivery was not confirmed", async () => {
+      const requestHostCommandApproval = denyAll();
+      const { context, handle, sessionId } = await setup(
+        requestHostCommandApproval,
+      );
+      const tool = createInteractTerminalSession(context);
+      (handle.sendInput as unknown as jest.Mock).mockRejectedValueOnce(
+        new Error("connection lost after dispatch"),
+      );
+
+      // The shell may or may not have received this text.
+      await runTool(tool, {
+        action: "send",
+        session: sessionId,
+        input: "cat notes",
+      });
+      expect(requestHostCommandApproval).not.toHaveBeenCalled();
+
+      await runTool(tool, { action: "send", session: sessionId, input: "\n" });
+      expect(requestHostCommandApproval).toHaveBeenCalledWith(
+        expect.objectContaining({
+          hostCommandGuard: expect.stringContaining(
+            "a terminal line that could not be reviewed in full",
           ),
         }),
       );

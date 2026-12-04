@@ -528,6 +528,22 @@ describe("agent-long-transport — direct UI stream reader", () => {
   });
 });
 
+describe("agent-long free-run lock after an approval decision", () => {
+  test("wraps both approval requesters so a denial retakes the lock", () => {
+    const agentLongSrc = fs.readFileSync(
+      path.resolve(__dirname, "../../../trigger/agent-long.ts"),
+      "utf8",
+    );
+    expect(agentLongSrc).toMatch(/reacquireFreeRunLockAfterDecision\(/);
+    expect(agentLongSrc).toMatch(
+      /const requestToolApproval = keepFreeRunLock\(\s*approvalRequesters\.requestToolApproval/,
+    );
+    expect(agentLongSrc).toMatch(
+      /const requestHostCommandApproval = keepFreeRunLock\(\s*approvalRequesters\.requestHostCommandApproval/,
+    );
+  });
+});
+
 describe("agent stream runner — empty tool-input recovery", () => {
   test("temporarily excludes tools when the doom-loop detector requests it", () => {
     expect(agentStreamRunnerSrc).toMatch(/activeToolExclusions/);

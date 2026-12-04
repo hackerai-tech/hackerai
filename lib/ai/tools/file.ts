@@ -1406,6 +1406,11 @@ export const createFile = (
           // every permission mode.
           const changesFile =
             action === "write" || action === "append" || action === "edit";
+          // A raster image cannot be read as text, whatever its directory:
+          // redirect before asking for approval to read it.
+          if (action === "read" && isRasterImagePath(path)) {
+            return { error: RASTER_READ_REDIRECT_MESSAGE };
+          }
           const readsFile = action === "read" || action === "view";
           const hostAccess = changesFile
             ? ("write" as const)
@@ -1539,7 +1544,7 @@ export const createFile = (
             if (unapproved.length > 0) {
               return {
                 error:
-                  "The connected machine was not the one checked for this file. The file was not read or changed. Retry it so it can be reviewed.",
+                  "This file on the connected machine needs approval, but the run's sandbox selection did not point to that machine, so nothing asked for it. The file was not read or changed. Select the connected machine as the sandbox, then retry.",
                 executionOutcome: "not_executed" as const,
               };
             }
@@ -1675,10 +1680,6 @@ export const createFile = (
             }
 
             case "read": {
-              if (isRasterImagePath(path)) {
-                return { error: RASTER_READ_REDIRECT_MESSAGE };
-              }
-
               const filename = path.split("/").pop() || path;
               const readPayload = await readSandboxTextFileWithFallback(
                 sandbox,

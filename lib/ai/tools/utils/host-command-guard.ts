@@ -111,7 +111,7 @@ const NETWORK_SEND =
 
 /** Environment dumps and secret-looking variables sent along with a request. */
 const ENV_SECRETS =
-  /\b(?:env|printenv)\s*(?=$|[|;&>)`])|\bprintenv\s+\w+|(?:^|[;&|(]\s*)set\s*(?=$|[|;&>)])|\b(?:Get-ChildItem|gci|dir|ls)\s+env:|\$(?:env:)?\{?\w*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIALS?)\w*\}?/i;
+  /\b(?:env|printenv)\s*(?=$|[|;&>)`])|\bprintenv\s+\w+|(?:^\s*|[;&|(\n]\s*)set\s*(?=$|[|;&>)])|\b(?:Get-ChildItem|gci|dir|ls)\s+env:|\$(?:env:)?\{?\w*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIALS?)\w*\}?/i;
 
 const DESTRUCTIVE_RULES: Rule[] = [
   {
@@ -160,7 +160,9 @@ const DESTRUCTIVE_RULES: Rule[] = [
     label: "stopping the machine or all processes",
     pattern: new RegExp(
       [
-        String.raw`(?:^|[;&|(]\s*|\b(?:sudo|doas)\s+)(?:shutdown|reboot|halt|poweroff)\b`,
+        // Command position: the start (after any spaces), a new line, a
+        // separator, or sudo/doas. `" reboot"` and `"ls\nreboot"` count too.
+        String.raw`(?:^\s*|[;&|(\n]\s*|\b(?:sudo|doas)\s+)(?:shutdown|reboot|halt|poweroff)\b`,
         String.raw`\b(?:Stop-Computer|Restart-Computer)\b`,
         String.raw`\bkill\s+(?:-\S+\s+)*-1\b`,
         String.raw`:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:`,
@@ -202,7 +204,7 @@ const PERSISTENCE_COMMAND_RULES: Rule[] = [
       [
         String.raw`\bnet1?(?:\.exe)?\s+(?:user|localgroup)\b[^;|&\n]*\s\/add\b`,
         String.raw`\b(?:New-LocalUser|Add-LocalGroupMember)\b`,
-        String.raw`(?:^|[;&|(]\s*|\b(?:sudo|doas)\s+)(?:useradd|adduser)\b`,
+        String.raw`(?:^\s*|[;&|(\n]\s*|\b(?:sudo|doas)\s+)(?:useradd|adduser)\b`,
         String.raw`\busermod\b[^;|&\n]*\s-[a-zA-Z]*G[a-zA-Z]*\s+\S*\b(?:sudo|wheel|admin)\b`,
       ].join("|"),
       "i",
@@ -298,7 +300,7 @@ const normalizePathsIn = (text: string): string =>
 /** `/sbin/shutdown` and `/usr/sbin/useradd` in command position become bare. */
 const stripCommandPathPrefixes = (text: string): string =>
   text.replace(
-    /(^|[;&|(\n]\s*|\b(?:sudo|doas|exec|nohup|command|env|time|xargs)\s+(?:-\S+\s+)*)(?:[~\w.$-]*\/)+(?=[\w.+-]+(?:\s|$|[;&|)]))/g,
+    /(^\s*|[;&|(\n]\s*|\b(?:sudo|doas|exec|nohup|command|env|time|xargs)\s+(?:-\S+\s+)*)(?:[~\w.$-]*\/)+(?=[\w.+-]+(?:\s|$|[;&|)]))/g,
     "$1",
   );
 
@@ -395,11 +397,44 @@ const runsFile = (variant: string, file: string): boolean => {
   ).test(variant);
 };
 
+// Commands that copy or move sources to a destination. Only the destination
+// is written: `cp /etc/hosts /tmp/hosts` reads /etc, `cp x /etc/hosts` writes.
+const COPY_VERB =
+  /(?:^|[\s(])(?:cp|mv|install|ln|rsync|scp|copy|xcopy|robocopy|move|Copy-Item|Move-Item)(?=\s|$)/i;
+
+/** The destination of a copy or move: an explicit target flag, else the last
+ * argument. */
+const copyDestination = (segment: string): string => {
+  const flagged = segment.match(
+    /\s(?:-t|--target-directory|-Destination)(?:\s+|=)(\S+)/i,
+  );
+  if (flagged) return flagged[1];
+  // String scan, not a regex anchored at `$`, so a long token stays linear.
+  // A quoted last argument can contain spaces (`"...\Start Menu\..."`).
+  const trimmed = segment.trimEnd();
+  const quote = trimmed.at(-1);
+  if (quote === '"' || quote === "'") {
+    const open = trimmed.lastIndexOf(quote, trimmed.length - 2);
+    if (open !== -1) return trimmed.slice(open);
+  }
+  return trimmed.slice(
+    Math.max(
+      trimmed.lastIndexOf(" "),
+      trimmed.lastIndexOf("\t"),
+      trimmed.lastIndexOf("\n"),
+    ) + 1,
+  );
+};
+
 const writesTo = (variant: string, path: RegExp): boolean =>
   redirectTargets(variant).some((target) => path.test(` ${target}`)) ||
-  segmentsOf(variant).some(
-    (segment) => path.test(segment) && WRITE_VERB.test(segment),
-  );
+  segmentsOf(variant).some((segment) => {
+    if (!path.test(segment)) return false;
+    if (COPY_VERB.test(segment)) {
+      return path.test(` ${copyDestination(segment)}`);
+    }
+    return WRITE_VERB.test(segment);
+  });
 
 const anyVariant = (
   variants: string[],
@@ -530,7 +565,9 @@ export const classifyHostPath = (
     category: "secret_access" as const,
     label: `${access === "read" ? "reading" : "a change to"} ${rule.label}`,
   }));
-  if (PERSISTENCE_PATHS.test(target)) {
+  // Reading a startup or login file (`cat ~/.bashrc`) is ordinary; only a
+  // change can add persistence.
+  if (access === "write" && PERSISTENCE_PATHS.test(target)) {
     risks.push({
       category: "persistence",
       label: `${verb} a startup, login or scheduler location`,
@@ -579,9 +616,20 @@ export const MAX_PENDING_TERMINAL_LINE_CHARS = 8 * 1024;
 export const applyTerminalInput = (
   pendingLine: string,
   input: string,
-): { typed: string; pendingLine: string; pendingTruncated: boolean } => {
+): {
+  typed: string;
+  pendingLine: string;
+  pendingTruncated: boolean;
+  /** This input submitted the line that was pending before it. */
+  pendingSubmitted: boolean;
+  /** This input discarded that line (Ctrl-C or Ctrl-U) before submitting. */
+  pendingDiscarded: boolean;
+} => {
   const lines: string[] = [];
   let line = pendingLine;
+  let pendingSubmitted = false;
+  let pendingDiscarded = false;
+  const pendingOpen = () => !pendingSubmitted && !pendingDiscarded;
   // CRLF is one Enter. Treated as two, the CR would consume a `\`
   // continuation and the LF would then submit the half line.
   const normalized = input.replace(/\r\n/g, "\n");
@@ -592,14 +640,21 @@ export const applyTerminalInput = (
         line = line.slice(0, -1);
         continue;
       }
+      if (pendingOpen()) pendingSubmitted = true;
       lines.push(line);
       line = "";
     } else if (char === "\x7f" || char === "\b") {
       line = line.slice(0, -1);
     } else if (char === "\x17") {
-      // Ctrl-W deletes the word before the cursor.
-      line = line.replace(/\s+$/, "").replace(/\S+$/, "");
+      // Ctrl-W deletes the word before the cursor. String scans, not
+      // end-anchored regexes, so a long line stays linear.
+      const trimmed = line.trimEnd();
+      line = trimmed.slice(
+        0,
+        Math.max(trimmed.lastIndexOf(" "), trimmed.lastIndexOf("\t")) + 1,
+      );
     } else if (char === "\x15" || char === "\x03") {
+      if (pendingOpen()) pendingDiscarded = true;
       line = "";
     } else {
       line += char;
@@ -615,6 +670,8 @@ export const applyTerminalInput = (
       ? `${line.slice(0, half - 1)} ${line.slice(-half)}`
       : line,
     pendingTruncated,
+    pendingSubmitted,
+    pendingDiscarded,
   };
 };
 
