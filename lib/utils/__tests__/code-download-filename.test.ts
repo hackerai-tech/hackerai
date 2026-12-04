@@ -18,4 +18,11 @@ describe("getCodeDownloadFilename", () => {
     expect(getCodeDownloadFilename("unknownlang")).toBe("code.unknownlang");
     expect(getCodeDownloadFilename()).toBe("code.txt");
   });
+
+  it.each(["constructor", "__proto__"])(
+    "treats the inherited object key %s as an unknown language",
+    (language) => {
+      expect(getCodeDownloadFilename(language)).toBe(`code.${language}`);
+    },
+  );
 });
