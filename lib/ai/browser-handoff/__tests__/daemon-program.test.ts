@@ -30,6 +30,7 @@ function expectPacketBudgets(text: string) {
     ph1: _preconnectHeld,
     e1: _activeEval,
     cp1: _closeProof,
+    op1: _preSocketOpen,
     ...previousContext
   } = JSON.parse(text);
   expect(
@@ -136,6 +137,10 @@ function daemon(
     stderrKind?: "fifo" | "tty" | "file";
     stderrOpenError?: string;
     stderrWriteError?: string;
+    // Receipt contents from each file's second read on; an undefined value is missing.
+    reread?: { receipt?: unknown; openReceipt?: unknown };
+    // The started wrapper's stat entry is gone after its first read.
+    wrapperExitsAfterFirstCheck?: boolean;
   } = {},
 ) {
   const socketPath = path.join(
@@ -177,9 +182,13 @@ function daemon(
   // The pre-connect overrides apply only until the helper's one connection.
   const preconnect = () =>
     connect.mock.calls.length === 0 ? options.owned?.beforeConnect : undefined;
+  const receiptReads = { receipt: 0, openReceipt: 0 };
+  let wrapperChecks = 0;
   const fileReceipt = (open: boolean, close = false) => {
     if (close) return options.closeReceipt;
     const key = open ? "openReceipt" : "receipt";
+    if (options.reread && key in options.reread && receiptReads[key] > 0)
+      return options.reread[key];
     const before = preconnect();
     if (before) {
       const after = before.afterWalk;
@@ -282,7 +291,7 @@ function daemon(
   const readFile = (fd: number, bytes: Buffer) => {
     if (fd === 13 && options.versionReadError)
       throw new Error("PRIVATE version read");
-    return bytes.write(
+    const size = bytes.write(
       fd === 13
         ? options.versionFile!
         : fd === 12
@@ -296,6 +305,9 @@ function daemon(
               : JSON.stringify(fileReceipt(fd === 8, fd === 9)),
       "utf8",
     );
+    if (fd === 7) receiptReads.receipt++;
+    if (fd === 8) receiptReads.openReceipt++;
+    return size;
   };
   const closeReceipt = jest.fn();
   const openReceipt = jest.fn((file: string) => {
@@ -324,7 +336,11 @@ function daemon(
     if (file.startsWith("/proc/")) {
       if (file !== "/proc/271828/stat")
         throw new Error("Unexpected process path");
-      if (options.wrapperStatError || (walked && owned.walkDrift === "wrapper"))
+      if (
+        options.wrapperStatError ||
+        (walked && owned.walkDrift === "wrapper") ||
+        (options.wrapperExitsAfterFirstCheck && wrapperChecks++ > 0)
+      )
         throw Object.assign(new Error("PRIVATE process"), {
           code: options.wrapperStatError ?? "ENOENT",
         });
@@ -3517,6 +3533,230 @@ it.each<[string, NonNullable<OwnedState["afterWalk"]>]>([
     expect(d.openDescriptors).toHaveBeenCalledTimes(1);
   },
 );
+
+// The Browser Preview GET's cached status lookup, beside the first plain OPEN still
+// running before its socket exists: version-only history, no close receipt or proof.
+const preSocketRequest = {
+  action: "stream_status",
+  owned_port: true,
+  recognize_closed: true,
+  observe_progress: true,
+};
+const preSocketWrapper = {
+  ...openingWrapper,
+  close_receipt_support: 1,
+  history: [1, false, false],
+  lr: [1, 0, 0],
+  idle_env_version: 1,
+  idle_env: "15m",
+};
+const preSocketRecord = {
+  ...openingRecord,
+  close_receipt_support: 1,
+  idle_env_version: 1,
+  idle_env: "15m",
+};
+const preSocketDaemon = (options: DaemonOptions = {}) =>
+  daemon({
+    ...missingSocket,
+    request: preSocketRequest,
+    receipt: preSocketWrapper,
+    openReceipt: preSocketRecord,
+    wrapperStat: procStat(),
+    cliReceipt: [1, 1, 999999999],
+    ...options,
+  });
+const preSocketPacket = (d: ReturnType<typeof daemon>) => {
+  expect(d.exit.mock.calls).toEqual([[2]]);
+  expect(d.connect).not.toHaveBeenCalled();
+  return d.output.mock.calls[0][0] as string;
+};
+
+it("proves the same plain OPEN still running beside an opted-in missing status socket", () => {
+  const d = preSocketDaemon();
+  const text = preSocketPacket(d);
+  const { op1, ...existing } = JSON.parse(text);
+  expect(op1).toBe(1);
+  // Otherwise the same packet as an older helper beside a replaced reread.
+  expect(existing).toEqual(
+    JSON.parse(
+      preSocketPacket(
+        preSocketDaemon({
+          reread: { receipt: { ...preSocketWrapper, at: opening.at + 1 } },
+        }),
+      ),
+    ),
+  );
+  expect(existing).toMatchObject({
+    diagnostic_reason: "socket_stat",
+    diagnostic_error: "missing",
+    wrapper_action: "open",
+    wrapper_phase: "started",
+    wrapper_age: "lt10s",
+    w1: 3,
+    open_receipt_status: "recorded",
+    open_phase: "started",
+    open_age: "lt10s",
+    close_receipt: [1, "not_observed"],
+    h1: 0,
+    cp1: 0,
+    cv: [1, 1, 999999999],
+  });
+  expectPacketBudgets(text);
+  expect(text).not.toMatch(
+    /PRIVATE|271828|123456|\/proc|\/dev\/shm|default|session_key/,
+  );
+  // Both receipts and the exact incarnation are checked once more, never the socket.
+  for (const file of [
+    "/proc/271828/stat",
+    directory + "/wrapper-receipt.json",
+    directory + "/open-receipt.json",
+  ])
+    expect(
+      d.openReceipt.mock.calls.filter(([name]) => name === file),
+    ).toHaveLength(2);
+  expect(d.openReceipt.mock.calls.flat()).not.toContain("/proc/net/unix");
+});
+
+it.each<[string, DaemonOptions]>([
+  // Scope and opt-in.
+  [
+    "the lookup never opted in",
+    { request: { action: "stream_status", owned_port: true } },
+  ],
+  [
+    "the status is a fresh lookup without the opt-in",
+    { request: { action: "stream_status" } },
+  ],
+  [
+    "the request is a screenshot",
+    {
+      request: {
+        action: "screenshot",
+        path: "/dev/shm/preview.jpg",
+        format: "jpeg",
+        quality: 65,
+        recognize_closed: true,
+      },
+    },
+  ],
+  ["the socket is unreadable, not missing", { missingCode: "EACCES" }],
+  // Latest wrapper.
+  [
+    "the latest wrapper is another session's",
+    { receipt: { ...preSocketWrapper, session_key: "f".repeat(64) } },
+  ],
+  [
+    "the latest wrapper is another command",
+    { receipt: { ...preSocketWrapper, action: "other", k1: 6 } },
+  ],
+  [
+    "the latest wrapper is a version check",
+    { receipt: { ...preSocketWrapper, action: "version", k1: 5 } },
+  ],
+  [
+    "the latest wrapper is a close",
+    { receipt: { ...preSocketWrapper, action: "close", k1: 4 } },
+  ],
+  [
+    "the OPEN completed",
+    {
+      receipt: { ...preSocketWrapper, phase: "completed", exit: 0 },
+      openReceipt: { ...preSocketRecord, phase: "completed", exit: 0 },
+    },
+  ],
+  [
+    "the latest wrapper has no identity",
+    { receipt: { ...preSocketWrapper, process: undefined } },
+  ],
+  [
+    "the sticky OPEN is unsupported",
+    { receipt: { ...preSocketWrapper, open_receipt_support: undefined } },
+  ],
+  // Sticky OPEN record.
+  [
+    "the sticky OPEN is another session's",
+    { openReceipt: { ...preSocketRecord, session_key: "f".repeat(64) } },
+  ],
+  [
+    "the sticky OPEN is an earlier invocation",
+    { openReceipt: { ...preSocketRecord, at: opening.at - 1 } },
+  ],
+  ["the OPEN declared help", { openReceipt: { ...preSocketRecord, o1: 1 } }],
+  ["the OPEN declared version", { openReceipt: { ...preSocketRecord, o1: 2 } }],
+  [
+    "the OPEN declared help and version",
+    { openReceipt: { ...preSocketRecord, o1: 3 } },
+  ],
+  [
+    "the plain declaration is unrecorded",
+    { openReceipt: { ...preSocketRecord, o1: undefined } },
+  ],
+  ["the sticky OPEN is missing", { openReceipt: undefined }],
+  // The wrapper process.
+  ["the wrapper is gone", { wrapperStatError: "ENOENT" }],
+  [
+    "the wrapper PID was reused",
+    { wrapperStat: procStat({ ticks: "123457" }) },
+  ],
+  ["the wrapper is a zombie", { wrapperStat: procStat({ state: "Z" }) }],
+  ["procfs is unavailable", { procfsType: 0x01021994 }],
+  // The reread.
+  [
+    "the wrapper exits before the reread",
+    { wrapperExitsAfterFirstCheck: true },
+  ],
+  [
+    "a later OPEN replaces both records",
+    {
+      reread: {
+        receipt: { ...preSocketWrapper, at: opening.at + 1 },
+        openReceipt: { ...preSocketRecord, at: opening.at + 1 },
+      },
+    },
+  ],
+  [
+    "the OPEN completes before the reread",
+    {
+      reread: {
+        receipt: { ...preSocketWrapper, phase: "completed", exit: 0 },
+        openReceipt: { ...preSocketRecord, phase: "completed", exit: 0 },
+      },
+    },
+  ],
+  [
+    "a close replaces the wrapper before the reread",
+    { reread: { receipt: { ...preSocketWrapper, action: "close", k1: 4 } } },
+  ],
+  [
+    "another incarnation replaces the wrapper",
+    {
+      reread: {
+        receipt: { ...preSocketWrapper, process: [1, 271828, "123457"] },
+      },
+    },
+  ],
+  [
+    "the sticky OPEN disappears before the reread",
+    { reread: { openReceipt: undefined } },
+  ],
+])("omits the pre-socket OPEN proof when %s", (_case, options) => {
+  const d = preSocketDaemon(options);
+  expect(d.exit.mock.calls).toEqual([[2]]);
+  const text = d.output.mock.calls[0][0] as string;
+  expect(JSON.parse(text)).not.toHaveProperty("op1");
+  expect(text).not.toMatch(/PRIVATE|271828|123456|default|session_key/);
+});
+
+it("drops the pre-socket OPEN proof before the close-proof code or any other field at the 544 cap", () => {
+  const complete = preSocketPacket(preSocketDaemon());
+  const { op1: _proof, ...existing } = JSON.parse(complete);
+  const justOver = preSocketPacket(
+    preSocketDaemon({ chargedBytes: 545 - Buffer.byteLength(complete) }),
+  );
+  expect(JSON.parse(justOver)).toEqual(existing);
+  expect(existing).toMatchObject({ cp1: 0, w1: 3, cv: [1, 1, 999999999] });
+});
 
 it("never samples beside a still-running OPEN outside the connected deadline", () => {
   const d = openingDaemon();

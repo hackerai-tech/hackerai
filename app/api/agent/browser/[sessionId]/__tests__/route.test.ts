@@ -231,6 +231,7 @@ it.each([false, true])(
 const mockSetupOnlyCapture = (
   overrides: Partial<BrowserCaptureFailureContext> = {},
   error = new Error("Status command exited"),
+  onCapture?: () => void,
 ) => {
   mockFailure = "";
   mockCapture.mockImplementationOnce(async (...args: unknown[]) => {
@@ -256,6 +257,7 @@ const mockSetupOnlyCapture = (
       capture_close_receipt_status: "not_observed",
       ...overrides,
     });
+    onCapture?.();
     throw error;
   });
 };
@@ -332,6 +334,148 @@ it("retains closure or a changed selection during a setup-only check", async () 
     .mocked(getActiveBrowserSessionName)
     .mockResolvedValueOnce("default")
     .mockResolvedValueOnce("another-browser");
+  expect((await preview(false)).status).toBe(409);
+  expect(phLogger.info).not.toHaveBeenCalled();
+});
+
+// The first plain OPEN, still running and verified by the helper's reread, before its
+// socket exists: no close receipt or proof, and only a version check returned before it.
+const preSocketOpen: Partial<BrowserCaptureFailureContext> = {
+  capture_wrapper_action: "open",
+  capture_wrapper_phase: "started",
+  capture_wrapper_exit_code: "none",
+  capture_wrapper_age: "lt10s",
+  capture_wrapper_process_version: 1,
+  capture_wrapper_process_visibility: "same_incarnation_visible",
+  capture_open_receipt_status: "recorded",
+  capture_open_phase: "started",
+  capture_open_exit_code: "none",
+  capture_open_session_matches: true,
+  capture_open_age: "lt10s",
+  capture_close_proof_failure_v1: "proof_absent",
+  capture_open_pre_socket_v1: "still_started",
+};
+
+it("waits for an active Agent browser while its first OPEN is still starting", async () => {
+  mockState = "agent";
+  mockSetupOnlyCapture(preSocketOpen);
+
+  const waiting = await preview(false);
+  expect(waiting.status).toBe(202);
+  expect(await waiting.json()).toEqual({ state: "loading" });
+  // One final selected-session check after the capture; no retry.
+  expect(getActiveBrowserSessionName).toHaveBeenCalledTimes(2);
+  expect(mockCapture).toHaveBeenCalledTimes(1);
+  expect(phLogger.info).toHaveBeenCalledTimes(1);
+  expect(phLogger.info).toHaveBeenCalledWith(
+    "agent_browser_preview_open_pending",
+    expect.objectContaining({ reason: "setup_only" }),
+  );
+
+  const opened = await preview(false);
+  expect(opened.status).toBe(200);
+  expect(await opened.json()).toMatchObject({ frame: { image: "fresh" } });
+});
+
+it.each<[string, Partial<BrowserCaptureFailureContext>]>([
+  ["no helper proof", { capture_open_pre_socket_v1: undefined }],
+  ["a stale wrapper", { capture_wrapper_age: "lt60s" }],
+  ["a stale OPEN record", { capture_open_age: "lt60s" }],
+  ["an unknown wrapper age", { capture_wrapper_age: "unknown" }],
+  ["a stopped wrapper", { capture_wrapper_process_visibility: "not_found" }],
+  [
+    "another wrapper incarnation",
+    { capture_wrapper_process_visibility: "incarnation_changed" },
+  ],
+  [
+    "a zombie wrapper",
+    { capture_wrapper_process_visibility: "same_incarnation_zombie" },
+  ],
+  ["unmeasured visibility", { capture_wrapper_process_visibility: undefined }],
+  ["a foreign wrapper", { capture_wrapper_session_matches: false }],
+  ["a foreign OPEN record", { capture_open_session_matches: false }],
+  ["another latest command", { capture_wrapper_action: "other" }],
+  ["a running close", { capture_wrapper_action: "close" }],
+  [
+    "a completed OPEN",
+    {
+      capture_wrapper_phase: "completed",
+      capture_wrapper_exit_code: 0,
+      capture_open_phase: "completed",
+      capture_open_exit_code: 0,
+    },
+  ],
+  ["an unrecorded OPEN", { capture_open_receipt_status: "not_observed" }],
+  ["a recorded close", { capture_close_receipt_status: "recorded" }],
+  [
+    "an unavailable close receipt",
+    { capture_close_receipt_status: "unavailable" },
+  ],
+  [
+    "a close proof for a later selection",
+    { capture_close_proof_failure_v1: "selection_superseded" },
+  ],
+  ["an unmeasured close proof", { capture_close_proof_failure_v1: undefined }],
+  [
+    "an earlier returned command",
+    { capture_wrapper_other_cli_completed: true },
+  ],
+  [
+    "an earlier option-prefixed command",
+    { capture_wrapper_option_prefix_completed: true },
+  ],
+  ["unmeasured history", { capture_wrapper_history_version: undefined }],
+  ["a deadline exit", { capture_command_exit_code: 3 }],
+  ["an unreadable socket", { capture_precondition_error: "permission" }],
+])(
+  "retains unavailable beside a starting OPEN with %s",
+  async (_case, overrides) => {
+    mockState = "agent";
+    mockSetupOnlyCapture({ ...preSocketOpen, ...overrides });
+
+    expect((await preview(false)).status).toBe(503);
+    const [, fields] = jest
+      .mocked(phLogger.info)
+      .mock.calls.find(
+        ([name]) => name === "agent_browser_preview_get_unavailable",
+      )!;
+    // The route-only proof never reaches the unavailable event.
+    expect(fields).not.toHaveProperty("capture_open_pre_socket_v1");
+    expect(phLogger.info).not.toHaveBeenCalledWith(
+      "agent_browser_preview_open_pending",
+      expect.anything(),
+    );
+  },
+);
+
+it.each([
+  { state: "agent", runActive: true, fresh: true },
+  { state: "agent", runActive: false, fresh: false },
+  { state: "human", runActive: true, fresh: false },
+  { state: "recovery", runActive: true, fresh: false },
+])(
+  "retains unavailable beside a starting OPEN for capture scope %o",
+  async (scope) => {
+    mockState = scope.state;
+    mockRunActive = scope.runActive;
+    mockSetupOnlyCapture(preSocketOpen);
+
+    expect((await preview(scope.fresh)).status).toBe(503);
+    expect(phLogger.info).not.toHaveBeenCalledWith(
+      "agent_browser_preview_open_pending",
+      expect.anything(),
+    );
+  },
+);
+
+it("retains closure or a changed selection beside a starting OPEN", async () => {
+  mockState = "agent";
+  mockSetupOnlyCapture(preSocketOpen, new BrowserPreviewUnavailable("closed"));
+  expect((await preview(false)).status).toBe(410);
+
+  mockSetupOnlyCapture(preSocketOpen, undefined, () => {
+    mockFailure = "identity";
+  });
   expect((await preview(false)).status).toBe(409);
   expect(phLogger.info).not.toHaveBeenCalled();
 });
