@@ -241,39 +241,44 @@ describe("GET /api/entitlements", () => {
   ])(
     "keeps a Free token free in UI and APIs when %s",
     async (_, arrange, recheck) => {
+      jest.useFakeTimers();
       const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
-      arrange();
-      mockRefresh.mockResolvedValueOnce({
-        authenticated: true,
-        user: { id: "user_123" },
-        organizationId: "org_active",
-        sealedSession: "refreshed-session",
-        entitlements: [],
-      } as never);
-
-      const { GET } = await import("../route");
-      const response = await GET(makeRequest());
-
-      expect(response.status).toBe(200);
-      await expect(response.json()).resolves.toEqual({
-        entitlements: [],
-        subscription: "free",
-        organizationId: "org_active",
-        ...recheck,
-      });
-
-      mockAuthkit.mockResolvedValueOnce({
-        session: {
-          user: { id: "user_123", emailVerified: true },
-          entitlements: [],
+      try {
+        arrange();
+        mockRefresh.mockResolvedValueOnce({
+          authenticated: true,
+          user: { id: "user_123" },
           organizationId: "org_active",
-        },
-      });
-      const { getUserIDAndPro } = await import("@/lib/auth/get-user-id");
-      await expect(getUserIDAndPro({} as never)).resolves.toMatchObject({
-        subscription: "free",
-      });
-      warn.mockRestore();
+          sealedSession: "refreshed-session",
+          entitlements: [],
+        } as never);
+
+        const { GET } = await import("../route");
+        const response = await GET(makeRequest());
+
+        expect(response.status).toBe(200);
+        await expect(response.json()).resolves.toEqual({
+          entitlements: [],
+          subscription: "free",
+          organizationId: "org_active",
+          ...recheck,
+        });
+
+        mockAuthkit.mockResolvedValueOnce({
+          session: {
+            user: { id: "user_123", emailVerified: true },
+            entitlements: [],
+            organizationId: "org_active",
+          },
+        });
+        const { getUserIDAndPro } = await import("@/lib/auth/get-user-id");
+        await expect(getUserIDAndPro({} as never)).resolves.toMatchObject({
+          subscription: "free",
+        });
+      } finally {
+        jest.useRealTimers();
+        warn.mockRestore();
+      }
     },
   );
 
