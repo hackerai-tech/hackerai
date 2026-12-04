@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import { useAuth, useAccessToken } from "@workos-inc/authkit-nextjs/components";
+import { beginServerActionDiagnostic } from "@/lib/analytics/server-action-diagnostics";
 import { CrossTabMutex } from "@/lib/auth/cross-tab-mutex";
 import {
   clearExpiredSharedToken,
@@ -33,6 +34,33 @@ const refreshMutex = new CrossTabMutex({
 });
 
 const REFRESH_COOLDOWN_MS = 10_000;
+
+/**
+ * Diagnostics only: classify each actual AuthKit token call with the shared
+ * Server Action observer. The settlement handlers attach to the call's own
+ * promise before the caller awaits it, so a recognized missing-action
+ * rejection is recorded before any fallback handles it, and the caller still
+ * receives the identical promise, value and rejection.
+ */
+function observeAuthKitTokenCall<T>(
+  call: () => Promise<T>,
+  isCurrent: () => boolean,
+): Promise<T> {
+  if (!isCurrent()) return call();
+  const settleDiagnostic = beginServerActionDiagnostic("convex_auth_token");
+  const settle = (error?: unknown) => {
+    if (isCurrent()) settleDiagnostic(error);
+  };
+  let pending: Promise<T>;
+  try {
+    pending = call();
+  } catch (error) {
+    settle(error);
+    throw error;
+  }
+  void Promise.resolve(pending).then(() => settle(), settle);
+  return pending;
+}
 
 export function useSharedTokenCleanup(enabled: boolean): void {
   useEffect(() => {
@@ -230,14 +258,19 @@ export function useAuthFromAuthKit(
         "recovery",
         authContextRef.current === recovery?.context,
       );
+      const requestContext = tokenDecisions.context;
       try {
         // AuthKit checks JWT expiry and deduplicates concurrent wake refreshes.
         // The SDK can keep returning an unexpired token after a failed refresh.
         // If reconciling the session left it in place, bypass that cache on the
         // next bounded retry.
-        const fetched = refreshMismatchedToken
-          ? await refresh()
-          : await getAccessToken();
+        const fetched = await observeAuthKitTokenCall(
+          refreshMismatchedToken ? refresh : getAccessToken,
+          () =>
+            !cancelled &&
+            authContextRef.current === recovery?.context &&
+            tokenDecisions.context === requestContext,
+        );
         if (cancelled || authContextRef.current !== recovery?.context) {
           settle("context_superseded");
           return;
@@ -323,12 +356,18 @@ export function useAuthFromAuthKit(
       // A cached token is a fallback only for this committed session.
       const usableCachedToken = () =>
         isUsableToken(accessTokenRef.current) ? accessTokenRef.current : null;
+      const requestContext = tokenDecisions.context;
+      const isCurrentRequest = () =>
+        authContextRef.current === authContext &&
+        tokenDecisions.context === requestContext;
+      const getObservedAccessToken = () =>
+        observeAuthKitTokenCall(getAccessToken, isCurrentRequest);
       try {
         let token: string | null | undefined;
         let refreshed = false;
         const refreshOnce = () => {
           refreshed = true;
-          return refresh();
+          return observeAuthKitTokenCall(refresh, isCurrentRequest);
         };
         if (forceRefreshToken) {
           // Cooldown: skip refresh if we recently hit an error (e.g., rate limit)
@@ -358,7 +397,7 @@ export function useAuthFromAuthKit(
               return (
                 token ??
                 (await getFreshSharedTokenWithFallback(
-                  getAccessToken,
+                  getObservedAccessToken,
                   isUsableToken,
                 ))
               );
@@ -373,7 +412,7 @@ export function useAuthFromAuthKit(
             token = await refreshOnce();
           }
         } else {
-          token = await getAccessToken();
+          token = await getObservedAccessToken();
         }
         if (authContextRef.current !== authContext) {
           settle("context_superseded", false);
