@@ -163,8 +163,11 @@ describe("requeuePlanRefused", () => {
     expect(ctx.scheduler.runAfter.mock.calls[0][2]).toEqual({
       suspensionId: "refused",
     });
-    // The requeued notice gets the full retry budget again.
+    // A new attempt number, so the refused attempt's lease timer cannot
+    // expire the resend.
     const claim = await run("claim", ctx, { suspensionId: "refused" });
-    expect(claim).toMatchObject({ attempt: 1 });
+    expect(claim).toMatchObject({ attempt: 2 });
+    await run("expireClaim", ctx, { suspensionId: "refused", attempt: 1 });
+    expect(rows[0].notice_status).toBe("sending");
   });
 });

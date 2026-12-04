@@ -107,9 +107,10 @@ export const requeuePlanRefused = internalMutation({
         continue;
       matched++;
       if (dryRun) continue;
+      // Keep the attempt count: resetting it could let a stale lease timer
+      // from the refused attempt match the new claim.
       await ctx.db.patch(row._id, {
         notice_status: "pending",
-        notice_attempts: 0,
         notice_error: undefined,
         notice_updated_at: Date.now(),
       });
