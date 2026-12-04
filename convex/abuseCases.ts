@@ -478,6 +478,8 @@ export const resolve = mutation({
     // an earlier late-report case's local-access block in place.
     const owner = response?.userId ?? row.containment?.userId;
     if (owner) await releaseLocalAccess(ctx, owner);
+    // After every lift, so the account's last ban decides the restored email.
+    for (const liftedId of lifted) await queueRestorationNotice(ctx, liftedId);
     await event(ctx, row, args.actor, "resolved", args.decision);
     await ctx.db.patch(row._id, {
       status: "resolved",

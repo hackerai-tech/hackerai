@@ -53,7 +53,10 @@ export async function queueRestorationNotice(
   if (
     !row ||
     row.status !== "resolved" ||
-    row.restore_notice_status ||
+    // A canceled or failed receipt sent nothing, so a later lift may retry.
+    (row.restore_notice_status &&
+      row.restore_notice_status !== "canceled" &&
+      row.restore_notice_status !== "failed") ||
     !isSuspensionNoticeCategory(row.category) ||
     (await getActiveChatAccessBlockingSuspension(ctx, row.user_id))
   )
@@ -84,7 +87,9 @@ export async function queueRestorationNotice(
   if (lastRestoreEmail >= lastBanEmail) return;
   await ctx.db.patch(suspensionId, {
     restore_notice_status: "pending",
-    restore_notice_attempts: 0,
+    // Keep counting: a stale lease timer must not match the new attempt.
+    restore_notice_attempts: row.restore_notice_attempts ?? 0,
+    restore_notice_error: undefined,
     restore_notice_updated_at: Date.now(),
   });
   await ctx.scheduler.runAfter(0, internal.suspensionNoticeActions.deliver, {

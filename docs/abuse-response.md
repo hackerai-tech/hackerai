@@ -194,7 +194,8 @@ and checks again, so a failed send still leaves the account owed a notice.
 Notices come from `HackerAI <noreply@notify.hackerai.co>` as plain text plus a
 simple HTML version. Replies go to the team inbox set in the Convex variable
 `SUSPENSION_NOTICE_REPLY_TO`; without it the email has no Reply-To and does not
-invite replies. Lifting a ban queues a separate "account restored" email
+invite replies. A security-abuse notice that falls back to Proton (below) comes
+from the abuse mailbox instead, and replies go there. Lifting a ban queues a separate "account restored" email
 (`restore_notice_*` fields on the lifted row) when the account was emailed
 about a ban and no chat-blocking ban remains. One restored email covers every
 ban email before it, and it is canceled if the account is banned again before
