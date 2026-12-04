@@ -424,6 +424,12 @@ const ChatInputContent = ({
         ? {
             ...storedApprovalRequest,
             ...activeToolApprovalRequest,
+            // The server record holds the reason the approval was asked,
+            // including a host safety check. The tool part only has the
+            // model's own justification, which it may omit.
+            ...(storedApprovalRequest.justification
+              ? { justification: storedApprovalRequest.justification }
+              : {}),
             ...(storedApprovalRequest.autoReview
               ? { autoReview: storedApprovalRequest.autoReview }
               : {}),
