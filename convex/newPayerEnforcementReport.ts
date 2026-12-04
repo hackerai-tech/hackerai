@@ -1,0 +1,153 @@
+import { v } from "convex/values";
+import { query } from "./lib/serviceFunctions";
+import {
+  newPayerEnforcementCategoryValidator,
+  newPayerEnforcementHoldValidator,
+  newPayerEnforcementRequestLabelValidator,
+  newPayerEnforcementTargetValidator,
+} from "./lib/newPayerEnforcementValidators";
+import { validateNewPayerReportKey } from "./lib/newPayerReportAuth";
+import { newPayerEnforcementSourceId } from "../lib/abuse/new-payer-enforcement-policy";
+
+/** A Chicago calendar day is at most 25 hours; one hour of slack. */
+export const MAX_REPORT_WINDOW_MS = 26 * 60 * 60 * 1000;
+export const MAX_REPORT_ROWS = 200;
+
+const noticeStatus = v.union(
+  v.literal("not_queued"),
+  v.literal("pending"),
+  v.literal("sending"),
+  v.literal("sent"),
+  v.literal("failed"),
+  v.literal("uncertain"),
+  v.literal("canceled"),
+);
+
+/**
+ * Automatic new-payer decisions whose confirmation was reserved in
+ * `[from, to)`, oldest first: qualified (reserved, no decision yet), held or
+ * applied, with the live restriction and ban-email receipts. Identifiers,
+ * closed labels, times and model-charge availability only; never customer or
+ * model text. Callable only with the dedicated report key.
+ */
+export const daily = query({
+  args: { serviceKey: v.string(), from: v.number(), to: v.number() },
+  returns: v.object({
+    from: v.number(),
+    to: v.number(),
+    truncated: v.boolean(),
+    decisions: v.array(
+      v.object({
+        reference: v.string(),
+        userId: v.string(),
+        stripeInvoiceId: v.string(),
+        target: newPayerEnforcementTargetValidator,
+        decision: v.union(
+          v.literal("qualified"),
+          v.literal("held"),
+          v.literal("applied"),
+        ),
+        heldReason: v.union(newPayerEnforcementHoldValidator, v.null()),
+        scope: v.array(newPayerEnforcementCategoryValidator),
+        description: v.union(
+          newPayerEnforcementRequestLabelValidator,
+          v.null(),
+        ),
+        qualifiedAt: v.number(),
+        decidedAt: v.union(v.number(), v.null()),
+        restriction: v.union(
+          v.literal("none"),
+          v.literal("active"),
+          v.literal("resolved"),
+          v.literal("missing"),
+        ),
+        notice: v.union(v.literal("none"), noticeStatus),
+        restoreNotice: v.union(v.literal("none"), noticeStatus),
+        modelCost: v.union(
+          v.object({ status: v.literal("not_called") }),
+          v.object({ status: v.literal("unknown") }),
+          v.object({ status: v.literal("reported"), usd: v.number() }),
+        ),
+      }),
+    ),
+  }),
+  handler: async (ctx, args) => {
+    validateNewPayerReportKey(args.serviceKey);
+    const { from, to } = args;
+    if (
+      !Number.isSafeInteger(from) ||
+      !Number.isSafeInteger(to) ||
+      from < 0 ||
+      to <= from ||
+      to - from > MAX_REPORT_WINDOW_MS
+    )
+      throw new Error(
+        "Report window must be a half-open range of at most 26 hours",
+      );
+    const rows = await ctx.db
+      .query("new_payer_enforcements")
+      .withIndex("by_qualified_at", (q) =>
+        q.gte("qualified_at", from).lt("qualified_at", to),
+      )
+      .take(MAX_REPORT_ROWS + 1);
+
+    const decisions = [];
+    for (const row of rows.slice(0, MAX_REPORT_ROWS)) {
+      if (
+        row.qualified_at === undefined ||
+        (row.state !== "qualified" &&
+          row.state !== "held" &&
+          row.state !== "applied")
+      )
+        continue;
+      const reference = newPayerEnforcementSourceId(row.stripe_invoice_id);
+      const suspension = row.suspension_id
+        ? await ctx.db.get(row.suspension_id)
+        : null;
+      // Only the restriction this receipt created, on this account.
+      const bound =
+        suspension &&
+        suspension.user_id === row.user_id &&
+        suspension.source_id === reference
+          ? suspension
+          : null;
+      decisions.push({
+        reference,
+        userId: row.user_id,
+        stripeInvoiceId: row.stripe_invoice_id,
+        target: row.target,
+        decision: row.state,
+        heldReason: row.state === "held" ? (row.held_reason ?? null) : null,
+        scope:
+          row.state === "applied" && row.category
+            ? [row.category]
+            : (row.nominated_categories ?? []),
+        description: row.request_label ?? null,
+        qualifiedAt: row.qualified_at,
+        decidedAt: row.decided_at ?? null,
+        restriction: !row.suspension_id
+          ? ("none" as const)
+          : bound
+            ? bound.status
+            : ("missing" as const),
+        notice: bound
+          ? (bound.notice_status ?? ("not_queued" as const))
+          : ("none" as const),
+        restoreNotice: bound?.restore_notice_status ?? ("none" as const),
+        modelCost:
+          row.model_cost_status === "reported" &&
+          row.model_cost_usd !== undefined
+            ? { status: "reported" as const, usd: row.model_cost_usd }
+            : row.model_cost_status === "not_called"
+              ? { status: "not_called" as const }
+              : { status: "unknown" as const },
+      });
+    }
+    return {
+      from,
+      to,
+      truncated: rows.length > MAX_REPORT_ROWS,
+      decisions,
+    };
+  },
+});

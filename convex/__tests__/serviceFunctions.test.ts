@@ -155,6 +155,54 @@ describe("service registration boundary", () => {
     ]);
   });
 
+  it("limits the new-payer report key to its one query, and that query to it", async () => {
+    const reportSecret = "synthetic-report-credential";
+    process.env.CONVEX_NEW_PAYER_REPORT_KEY = reportSecret;
+    const handler = jest.fn(async () => null);
+    const registered = (query as any)({
+      args: { serviceKey: v.string() },
+      returns: v.null(),
+      handler,
+    });
+    const reportName = "newPayerEnforcementReport:daily";
+    const proof = (name: string, key: string) =>
+      signServiceArgs({ deployment, name, type: "query" }, { serviceKey: key });
+
+    await expect(
+      registered.handler(
+        context(reportName, "query"),
+        await proof(reportName, reportSecret),
+      ),
+    ).resolves.toBeNull();
+    expect(handler.mock.calls[0][1]).toEqual({ serviceKey: reportSecret });
+    for (const [name, key] of [
+      // The report key cannot sign any other function.
+      ["newPayerRisk:usageSummary", reportSecret],
+      // Neither broader key can sign the report.
+      [reportName, secret],
+      [reportName, researchSecret],
+    ])
+      await expect(
+        registered.handler(context(name, "query"), await proof(name, key)),
+      ).rejects.toThrow(unauthorized);
+    // No raw-key legacy window for the report.
+    process.env.CONVEX_SERVICE_AUTH_LEGACY_UNTIL = String(Date.now() + 60_000);
+    await expect(
+      registered.handler(context(reportName, "query"), {
+        serviceKey: reportSecret,
+      }),
+    ).rejects.toThrow(unauthorized);
+    // A report key equal to the general key authorizes nothing.
+    process.env.CONVEX_NEW_PAYER_REPORT_KEY = secret;
+    await expect(
+      registered.handler(
+        context(reportName, "query"),
+        await proof(reportName, secret),
+      ),
+    ).rejects.toThrow(unauthorized);
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
   it("signs internal child calls again for their own destination and arguments", async () => {
     const runMutation = jest.fn(async () => null);
     const ctx = serviceContext({ runMutation } as any);

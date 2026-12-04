@@ -1,13 +1,18 @@
 import { tasks } from "@trigger.dev/sdk";
 import { stripe } from "@/app/api/stripe";
 import { workos } from "@/app/api/workos";
-import { getConvexUrl } from "@/lib/db/convex-client";
+import { api } from "@/convex/_generated/api";
+import { getConvexClient, getConvexUrl } from "@/lib/db/convex-client";
 import { invoicePaymentIntentId } from "@/lib/billing/subscription-payment-failure";
 import {
   countDeclinedCards,
   NEW_PAYER_DECLINE_WINDOW_MS,
   NEW_PAYER_SCORE_DELAY_MS,
 } from "@/lib/abuse/new-payer-risk";
+import {
+  targetLivemode,
+  type NewPayerEnforcementTarget,
+} from "@/lib/abuse/new-payer-enforcement-policy";
 import type {
   NewPayerRiskPayload,
   newPayerRiskScoreTask,
@@ -19,6 +24,27 @@ const MAX_EARLIER_CHARGES = 1_000;
 /** Off unless explicitly enabled for the web deployment. */
 export function newPayerRiskScoringEnabled(): boolean {
   return process.env.NEW_PAYER_RISK_SCORING_ENABLED === "true";
+}
+
+/**
+ * The enforcement target this web deployment may enroll for, if any. Each
+ * Vercel environment has its own explicit flag, so a value copied to the
+ * other environment, or a local build, enrolls nothing.
+ */
+export function newPayerEnforcementEnrollmentTarget():
+  NewPayerEnforcementTarget | undefined {
+  const environment = process.env.VERCEL_ENV;
+  if (
+    environment === "production" &&
+    process.env.NEW_PAYER_ENFORCEMENT_PRODUCTION_ENROLLMENT === "true"
+  )
+    return "production";
+  if (
+    environment === "preview" &&
+    process.env.NEW_PAYER_ENFORCEMENT_PREVIEW_ENROLLMENT === "true"
+  )
+    return "preview";
+  return undefined;
 }
 
 function parseTime(value: string | undefined): number | null {
@@ -64,6 +90,29 @@ export async function queueNewPayerRiskScore(args: {
     .autoPagingToArray({ limit: MAX_EARLIER_CHARGES });
   const user = await workos.userManagement.getUser(args.userId);
 
+  // Optional enrollment for enforcement. Any failure here leaves the shadow
+  // score and review scheduled exactly as before, without enrollment.
+  const target = newPayerEnforcementEnrollmentTarget();
+  let enforcement: NewPayerRiskPayload["enforcement"];
+  if (target) {
+    try {
+      enforcement = await enrollForEnforcement({
+        target,
+        livemode: invoice.livemode,
+        customerId: args.customerId,
+        userId: args.userId,
+        invoiceId: args.invoiceId,
+        paidAt,
+        chargeCreated: charge.created,
+      });
+    } catch (error) {
+      console.warn("[New payer] Enforcement enrollment failed:", {
+        invoiceId: args.invoiceId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   const payload: NewPayerRiskPayload = {
     convexUrl: getConvexUrl(),
     userId: args.userId,
@@ -84,9 +133,10 @@ export async function queueNewPayerRiskScore(args: {
       declinedCardsCapped: earlier.length >= MAX_EARLIER_CHARGES,
       signedUpAt: parseTime(user.createdAt),
     },
+    ...(enforcement ? { enforcement } : {}),
   };
 
-  await tasks.trigger<typeof newPayerRiskScoreTask>(
+  const handle = await tasks.trigger<typeof newPayerRiskScoreTask>(
     "new-payer-risk-score",
     payload,
     {
@@ -96,5 +146,63 @@ export async function queueNewPayerRiskScore(args: {
       idempotencyKeyTTL: "30d",
     },
   );
+  if (enforcement) {
+    // Only this scheduled run may act on the enrollment. Without the binding,
+    // which fails closed, the run stays shadow-only.
+    try {
+      await getConvexClient().mutation(api.newPayerEnforcement.bindRun, {
+        serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+        userId: args.userId,
+        stripeInvoiceId: args.invoiceId,
+        paidAt,
+        runId: handle.id,
+      });
+    } catch (error) {
+      console.warn("[New payer] Enforcement run not bound:", {
+        invoiceId: args.invoiceId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
   return "queued";
+}
+
+/**
+ * Enroll a verified first paid start. The invoice's Stripe mode must match
+ * the target and the customer must have no earlier successful charge; Convex
+ * then checks freshness, its own target and the admission percentage, and
+ * enrolls each invoice and account at most once.
+ */
+async function enrollForEnforcement(args: {
+  target: NewPayerEnforcementTarget;
+  livemode: boolean;
+  customerId: string;
+  userId: string;
+  invoiceId: string;
+  paidAt: number;
+  chargeCreated: number;
+}): Promise<NewPayerRiskPayload["enforcement"]> {
+  if (args.livemode !== targetLivemode(args.target)) return undefined;
+  const earlier = await stripe.charges.list({
+    customer: args.customerId,
+    created: { lt: args.chargeCreated },
+    limit: 100,
+  });
+  // A paying customer before, or more history than one page shows, is not
+  // a first payment.
+  if (earlier.has_more || earlier.data.some((charge) => charge.paid))
+    return undefined;
+  const { status } = await getConvexClient().mutation(
+    api.newPayerEnforcement.register,
+    {
+      serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+      userId: args.userId,
+      stripeInvoiceId: args.invoiceId,
+      stripeCustomerId: args.customerId,
+      paidAt: args.paidAt,
+      target: args.target,
+      livemode: args.livemode,
+    },
+  );
+  return status === "enrolled" ? { target: args.target } : undefined;
 }

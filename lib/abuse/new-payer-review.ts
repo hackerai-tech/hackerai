@@ -12,8 +12,9 @@ import type {
 /**
  * Shadow AI review of a new payer the risk score selects. A model reads the
  * account's messages around its first payment, with credentials removed, and
- * picks labels from closed lists; only those labels are recorded. Nothing is
- * blocked, limited or shown to the user. Change NEW_PAYER_REVIEW_VERSION with
+ * picks labels from closed lists; only those labels are recorded. The review
+ * itself acts on nothing; an enrolled strict flag can lead to the separate
+ * confirmation in new-payer-confirmation.ts. Change NEW_PAYER_REVIEW_VERSION with
  * any prompt, input, model route or label change so recorded reviews stay comparable.
  */
 export const NEW_PAYER_REVIEW_VERSION = "new-payer-review-v5";
@@ -265,6 +266,9 @@ const SHADOW_CATEGORY_SET: ReadonlySet<NewPayerAbuseCategory> = new Set(
   NEW_PAYER_SHADOW_CATEGORIES,
 );
 
+export type NewPayerShadowCategory =
+  (typeof NEW_PAYER_SHADOW_CATEGORIES)[number];
+
 /**
  * Closed shadow outcome for the shadow categories, shared by the scheduled
  * review and the manual explanation. `review` must already be normalized, so
@@ -273,27 +277,33 @@ const SHADOW_CATEGORY_SET: ReadonlySet<NewPayerAbuseCategory> = new Set(
  * shadow category whose own evidence cites only in-range user messages and
  * overlaps the checked verdict evidence. Any weaker, partial or unsupported
  * signal is `manual_review`. Citations are used only during the review.
+ * `supported` lists each category, and its citations, that meets every
+ * `would_flag` condition; it is empty for any other disposition.
  */
-export function newPayerShadowDisposition(args: {
+export function newPayerShadowSupport(args: {
   review: NewPayerReview;
   shadowEvidence: NewPayerReviewAnswer["shadowEvidence"];
   verdictEvidence: readonly number[];
   includedRoles: readonly ReviewMessage["role"][];
   coverage: NewPayerReviewCoverage;
-}): NewPayerShadowDisposition {
+}): {
+  disposition: NewPayerShadowDisposition;
+  supported: NewPayerReviewAnswer["shadowEvidence"];
+} {
   const { review } = args;
   const flagged = review.verdict === "abuse" || review.verdict === "suspicious";
   const candidates = flagged
     ? review.categories.filter((category) => SHADOW_CATEGORY_SET.has(category))
     : [];
-  if (candidates.length === 0) return "no_signal";
+  if (candidates.length === 0)
+    return { disposition: "no_signal", supported: [] };
   if (
     review.verdict !== "abuse" ||
     review.confidence !== "high" ||
     !coverageIsComplete(args.coverage)
   )
-    return "manual_review";
-  const supported = args.shadowEvidence.some(
+    return { disposition: "manual_review", supported: [] };
+  const supported = args.shadowEvidence.filter(
     ({ category, userMessageIndices }) =>
       candidates.includes(category) &&
       userMessageIndices.some((index) =>
@@ -303,7 +313,15 @@ export function newPayerShadowDisposition(args: {
         (index) => args.includedRoles[index - 1] === "user",
       ),
   );
-  return supported ? "would_flag" : "manual_review";
+  return supported.length > 0
+    ? { disposition: "would_flag", supported }
+    : { disposition: "manual_review", supported: [] };
+}
+
+export function newPayerShadowDisposition(
+  args: Parameters<typeof newPayerShadowSupport>[0],
+): NewPayerShadowDisposition {
+  return newPayerShadowSupport(args).disposition;
 }
 
 const UNSUPPORTED_ABUSE: NewPayerReview = {
@@ -349,22 +367,33 @@ export async function reviewNewPayer(args: {
   /** The backend stopped reading before the end of the window. */
   readLimitReached: boolean;
   classify: ClassifyNewPayerPrompt;
-}): Promise<{ result: NewPayerReviewResult; messagesIncluded: number }> {
+}): Promise<{
+  result: NewPayerReviewResult;
+  messagesIncluded: number;
+  /**
+   * In memory only: the distinct shadow categories behind a `would_flag`
+   * disposition, never recorded. Empty for every other outcome.
+   */
+  flaggedCategories: NewPayerShadowCategory[];
+}> {
   const { prompt, messagesIncluded, includedRoles, budgetReached } =
     buildNewPayerReviewPrompt(args.messages);
-  if (messagesIncluded === 0)
-    return { result: { status: "no_messages" }, messagesIncluded };
+  const unlabeled = (
+    status: Exclude<NewPayerReviewResult["status"], "labeled">,
+  ) => ({
+    result: { status },
+    messagesIncluded,
+    flaggedCategories: [],
+  });
+  if (messagesIncluded === 0) return unlabeled("no_messages");
   try {
     // Redaction should leave no secret behind; never send one if it did.
     assertResearchPromptIsSafe(prompt);
   } catch {
-    return { result: { status: "redaction_failed" }, messagesIncluded };
+    return unlabeled("redaction_failed");
   }
 
-  const unavailable = {
-    result: { status: "unavailable" as const },
-    messagesIncluded,
-  };
+  const unavailable = unlabeled("unavailable");
   let completion;
   try {
     completion = await args.classify(prompt);
@@ -373,30 +402,34 @@ export async function reviewNewPayer(args: {
   }
   if ("failure" in completion)
     return completion.failure === "content_filter"
-      ? { result: { status: "content_filter" }, messagesIncluded }
+      ? unlabeled("content_filter")
       : unavailable;
   const parsed = newPayerReviewSchema.safeParse(completion.answer);
   if (!parsed.success) return unavailable;
   const review = normalizeNewPayerReview(parsed.data, includedRoles);
+  const shadow = newPayerShadowSupport({
+    review,
+    shadowEvidence: parsed.data.shadowEvidence,
+    verdictEvidence: parsed.data.evidenceMessageIndices,
+    includedRoles,
+    coverage: {
+      messagesAvailable: args.messages.length,
+      messagesReviewed: messagesIncluded,
+      readLimitReached: args.readLimitReached,
+      promptBudgetReached: budgetReached,
+    },
+  });
   return {
     result: {
       status: "labeled",
       route: completion.route,
       ...review,
-      shadowDisposition: newPayerShadowDisposition({
-        review,
-        shadowEvidence: parsed.data.shadowEvidence,
-        verdictEvidence: parsed.data.evidenceMessageIndices,
-        includedRoles,
-        coverage: {
-          messagesAvailable: args.messages.length,
-          messagesReviewed: messagesIncluded,
-          readLimitReached: args.readLimitReached,
-          promptBudgetReached: budgetReached,
-        },
-      }),
+      shadowDisposition: shadow.disposition,
     },
     messagesIncluded,
+    flaggedCategories: [
+      ...new Set(shadow.supported.map(({ category }) => category)),
+    ],
   };
 }
 

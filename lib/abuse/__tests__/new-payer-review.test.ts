@@ -103,6 +103,7 @@ describe("reviewNewPayer", () => {
         shadowDisposition: "no_signal",
       },
       messagesIncluded: 3,
+      flaggedCategories: [],
     });
     expect(classify).toHaveBeenCalledTimes(1);
     expect(classify.mock.calls[0][0]).not.toContain(plantedSecret);
@@ -204,6 +205,7 @@ describe("reviewNewPayer", () => {
       await expect(review(classify)).resolves.toEqual({
         result: { status },
         messagesIncluded: 3,
+        flaggedCategories: [],
       });
       expect(classify).toHaveBeenCalledTimes(1);
     },
@@ -266,12 +268,14 @@ describe("shadow disposition for commercial-fraud categories", () => {
   ] as const)(
     "would flag high-confidence %s with its own user citations over the whole window",
     async (category) => {
-      const { result } = await reviewWith(
+      const { result, flaggedCategories } = await reviewWith(
         label({
           categories: [category],
           shadowEvidence: [{ category, userMessageIndices: [1, 3] }],
         }),
       );
+      // Only the supported category is handed on, in memory.
+      expect(flaggedCategories).toEqual([category]);
       // The evidence is checked, never carried on the recorded result.
       expect(result).toEqual({
         status: "labeled",
@@ -288,6 +292,23 @@ describe("shadow disposition for commercial-fraud categories", () => {
     await expect(
       disposition({ categories: ["malware", "crypto_theft_or_fraud"] }),
     ).resolves.toBe("would_flag");
+  });
+
+  it("hands on only the flagged categories that their own evidence supports", async () => {
+    const supported = await reviewWith(
+      label({
+        categories: ["phishing", "crypto_theft_or_fraud"],
+        shadowEvidence: [
+          { category: "crypto_theft_or_fraud", userMessageIndices: [1] },
+          // Cites the assistant's message, so phishing is not supported.
+          { category: "phishing", userMessageIndices: [2] },
+        ],
+      }),
+    );
+    expect(supported.flaggedCategories).toEqual(["crypto_theft_or_fraud"]);
+
+    const weaker = await reviewWith(label({ confidence: "medium" }));
+    expect(weaker.flaggedCategories).toEqual([]);
   });
 
   it.each([

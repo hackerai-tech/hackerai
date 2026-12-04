@@ -389,8 +389,9 @@ Limits:
 
 New paying accounts can receive a shadow risk score 24 hours after their first
 payment, and the riskiest receive an AI review, so payment fraud can be studied
-without reviewing every account. Both are measurement only: they block, limit
-or notify nobody.
+without reviewing every account. The score and review are measurement only;
+the separately configured automatic suspension below is the only path from
+them to an account restriction.
 
 Set `NEW_PAYER_RISK_SCORING_ENABLED=true` on the web deployment to turn both on;
 it is off by default. When a single-user subscription starts with a paid
@@ -442,7 +443,8 @@ stored.
 ### Shadow fraud categories
 
 The shadow review distinguishes explicit fraud or deceptive intent from
-authorized testing. Labeled reviews record a disposition for measurement only.
+authorized testing. Labeled reviews record a disposition; for an enrolled
+account, `would_flag` starts the automatic suspension check below.
 
 Change `NEW_PAYER_RISK_VERSION` with any weight or signal change, and
 `NEW_PAYER_REVIEW_VERSION` with any prompt, model route or label change, so
@@ -450,6 +452,42 @@ recorded results stay comparable. Compare scores and labels with later disputes 
 warnings before using either for enforcement. To roll back, unset the variable;
 runs already scheduled still score and review, so cancel queued
 `new-payer-risk-score` runs in Trigger to stop them.
+
+### Automatic suspension of enrolled new payers
+
+Off unless scoring and every setting below are explicit. The Stripe webhook enrolls a
+single-account first paid start in `new_payer_enforcements` (one row per
+invoice and account, within a day of the charge, Stripe mode matching the
+target) and binds the one scheduled `new-payer-risk-score` run to it. Only that
+run, outside test and replay runs, on the matching Trigger environment and
+Convex deployment, can reserve one confirmation, and only for a strict
+`would_flag` review. The confirmation reuses the manual explanation's framing,
+checks and model routes in memory. If both agree, `newPayerEnforcement.recordDecision`
+applies a support `security_abuse` restriction (source
+`new-payer-review:<invoice>`) and queues the existing ban email in one
+transaction. Anything else, including an interrupted run, records a held
+decision and restricts nothing.
+
+- Web (Vercel): `NEW_PAYER_ENFORCEMENT_PRODUCTION_ENROLLMENT=true` is read only
+  when `VERCEL_ENV=production`; `NEW_PAYER_ENFORCEMENT_PREVIEW_ENROLLMENT=true`
+  only when `VERCEL_ENV=preview`.
+- Convex: `NEW_PAYER_ENFORCEMENT_TARGET` (`production` or `preview`),
+  `NEW_PAYER_ENFORCEMENT_ADMISSION_PERCENT` (integer 0-100, default 0, stable
+  per account) and the kill switch `NEW_PAYER_ENFORCEMENT_APPLY_ENABLED=true`,
+  re-checked on every reservation and decision.
+
+To stop new restrictions, unset the kill switch; to stop enrollment, unset the
+web flag. Lift a restriction with `userSuspensions.resolveBySource`; the
+recorded decision is not repeated.
+
+`newPayerEnforcementReport.daily` returns qualified, held and applied
+decisions for a half-open window of at most 26 hours, with the restriction,
+ban-email and restore-email receipts, closed scope and description, times,
+model-charge availability and identifiers only. It accepts only
+`CONVEX_NEW_PAYER_REPORT_KEY`, which must differ from every other service key.
+Read it with
+`pnpm exec tsx scripts/new-payer-enforcement-report.ts --expect-convex-url <url> --from <ISO> --to <ISO>`
+using `NEXT_PUBLIC_CONVEX_URL` and the report key from the environment.
 
 ### Fraud review cohort and manual explanations
 

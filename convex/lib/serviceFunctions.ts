@@ -9,6 +9,10 @@ import {
 import { ConvexError } from "convex/values";
 import { redactSensitiveErrorMessage } from "../../lib/utils/error-redaction";
 import { convexLogger } from "./logger";
+import {
+  NEW_PAYER_REPORT_FUNCTION,
+  newPayerReportKey,
+} from "./newPayerReportAuth";
 export type {
   QueryCtx,
   MutationCtx,
@@ -87,9 +91,13 @@ function wrapBuilder<T>(builder: T): T {
         if (!deployment || metadata.componentPath)
           throw new Error("Invalid service deployment identity");
         // Narrow workers get their own key, valid only for their module.
-        const secret = metadata.name.startsWith("userResearch:")
-          ? process.env.CONVEX_USER_RESEARCH_SERVICE_KEY
-          : process.env.CONVEX_SERVICE_ROLE_KEY;
+        // The new-payer report key signs exactly one read-only query.
+        const reportOnly = metadata.name === NEW_PAYER_REPORT_FUNCTION;
+        const secret = reportOnly
+          ? newPayerReportKey()
+          : metadata.name.startsWith("userResearch:")
+            ? process.env.CONVEX_USER_RESEARCH_SERVICE_KEY
+            : process.env.CONVEX_SERVICE_ROLE_KEY;
         const scope: ServiceScope = {
           deployment,
           name: metadata.name,
@@ -102,6 +110,7 @@ function wrapBuilder<T>(builder: T): T {
           process.env.CONVEX_SERVICE_AUTH_LEGACY_UNTIL,
         );
         const legacyAllowed =
+          !reportOnly &&
           secret &&
           args.serviceKey === secret &&
           Number.isFinite(legacyUntil) &&
@@ -135,6 +144,7 @@ function wrapBuilder<T>(builder: T): T {
             for (const secret of [
               process.env.CONVEX_SERVICE_ROLE_KEY,
               process.env.CONVEX_USER_RESEARCH_SERVICE_KEY,
+              process.env.CONVEX_NEW_PAYER_REPORT_KEY,
             ]) {
               if (secret) clean = clean.split(secret).join("[Redacted]");
             }
