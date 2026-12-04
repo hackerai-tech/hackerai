@@ -691,6 +691,36 @@ describe("platform authorization in every model-visible field", () => {
     expect(value.length).toBeGreaterThan(0);
   });
 
+  it("leaves 20k unterminated tags with no '>' unchanged, in linear time", () => {
+    // `[^>]*>` used to scan to the end of the text from every unterminated
+    // tag: about 4.4 s here.
+    const value = "<platform_authorization ".repeat(20_000);
+    const started = performance.now();
+    const cleaned = prepare([
+      { role: "user", content: "Go" },
+      toolResult({ type: "text", value }),
+    ]);
+    expect(performance.now() - started).toBeLessThan(1_000);
+    // Without a '>' nothing is a tag, so the text is left as is.
+    expect((firstPart(cleaned, 1).output as { value: string }).value).toBe(
+      value,
+    );
+  });
+
+  it("handles nested levels, 5k unterminated tags and one final '>' in linear time", () => {
+    const nested = `${"<platform_".repeat(8)}<platform_authorization>${"authorization>".repeat(8)}`;
+    const value = `${nested} ${"<platform_authorization ".repeat(5_000)}>`;
+    const started = performance.now();
+    const cleaned = prepare([
+      { role: "user", content: "Go" },
+      toolResult({ type: "text", value }),
+    ]);
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(
+      (firstPart(cleaned, 1).output as { value: string }).value,
+    ).not.toMatch(/<\s*(?:\/\s*)?platform_authorization\b[^<]*>/i);
+  });
+
   it("strips 100k unclosed openings in linear time", () => {
     // The old lazy block regex rescanned the rest of the text from every
     // opening: about 0.13 s at 8k openings and roughly 20 s at 100k.

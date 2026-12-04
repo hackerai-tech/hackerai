@@ -19,9 +19,16 @@ const PLATFORM_AUTHORIZATION_TAG_PATTERN =
  * opening are removed as tags only, keeping the text around them.
  */
 const removePlatformAuthorizationTags = (text: string): string => {
+  // A tag needs a closing `>`. Without this bound, `[^>]*>` scans to the end
+  // of the text from every unterminated `<platform_authorization`, which is
+  // quadratic. Past the last `>` no tag can match, so that tail is not
+  // scanned and is kept as is.
+  const lastClose = text.lastIndexOf(">");
+  if (lastClose === -1) return text;
+  const scan = text.slice(0, lastClose + 1);
   const ranges: Array<[number, number]> = [];
   const pendingOpenings: Array<[number, number]> = [];
-  for (const match of text.matchAll(PLATFORM_AUTHORIZATION_TAG_PATTERN)) {
+  for (const match of scan.matchAll(PLATFORM_AUTHORIZATION_TAG_PATTERN)) {
     const start = match.index;
     const end = start + match[0].length;
     if (!match[1]) {
