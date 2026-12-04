@@ -1524,16 +1524,25 @@ export const createFile = (
           const { sandbox } = await getSandboxForFileTool(
             approvedSandboxIdentity,
           );
-          if (
-            hostFileRisks.length > 0 &&
-            !hostCommandGuard &&
-            isCentrifugoSandbox(sandbox)
-          ) {
-            return {
-              error:
-                "The sandbox changed to a connected machine after this file was checked. The file was not read or changed. Retry it so it can be reviewed.",
-              executionOutcome: "not_executed" as const,
-            };
+          // Check again against the machine actually acquired, with its own
+          // working directory: the earlier check may have run with no
+          // directory, or against another sandbox. Anything the user did not
+          // approve is refused.
+          if (hostAccess && isCentrifugoSandbox(sandbox)) {
+            const approvedLabels = hostCommandGuard
+              ? new Set(hostFileRisks.map((risk) => risk.label))
+              : new Set<string>();
+            const unapproved = classifyHostPath(path, {
+              access: hostAccess,
+              workingDirectory: sandbox.getWorkingDirectory?.(),
+            }).filter((risk) => !approvedLabels.has(risk.label));
+            if (unapproved.length > 0) {
+              return {
+                error:
+                  "The connected machine was not the one checked for this file. The file was not read or changed. Retry it so it can be reviewed.",
+                executionOutcome: "not_executed" as const,
+              };
+            }
           }
 
           source = {

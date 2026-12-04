@@ -322,6 +322,16 @@ describe("classifyHostCommand", () => {
     expect(classifyHostCommand(command)).toEqual([]);
   });
 
+  test("joins a line continuation sent with CRLF line endings", () => {
+    const first = applyTerminalInput("", "r\\\r\n");
+    expect(first).toMatchObject({ typed: "r", pendingLine: "r" });
+    const second = applyTerminalInput(first.pendingLine, "m -rf ~\r\n");
+    expect(second.typed).toBe("rm -rf ~\n");
+    expect(
+      classifyHostCommand(second.typed).map((risk) => risk.label),
+    ).toContain("recursive delete");
+  });
+
   test("joins a line continuation typed across two sends", () => {
     const first = applyTerminalInput("", "r\\\n");
     expect(first.pendingLine).toBe("r");

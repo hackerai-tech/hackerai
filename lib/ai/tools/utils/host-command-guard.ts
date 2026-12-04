@@ -582,7 +582,10 @@ export const applyTerminalInput = (
 ): { typed: string; pendingLine: string; pendingTruncated: boolean } => {
   const lines: string[] = [];
   let line = pendingLine;
-  for (const char of input) {
+  // CRLF is one Enter. Treated as two, the CR would consume a `\`
+  // continuation and the LF would then submit the half line.
+  const normalized = input.replace(/\r\n/g, "\n");
+  for (const char of normalized) {
     if (char === "\r" || char === "\n") {
       if (line.endsWith("\\")) {
         // Line continuation: the shell joins this line with the next.

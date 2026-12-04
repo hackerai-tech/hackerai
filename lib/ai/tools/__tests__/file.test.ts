@@ -373,6 +373,37 @@ describe("host file guard", () => {
     },
   );
 
+  test.each([
+    ["write", { text: "[default]\naws_access_key_id = x\n" }],
+    ["read", {}],
+  ] as const)(
+    "refuses a %s that the acquired machine's working directory makes sensitive",
+    async (action, input) => {
+      // The preference said cloud, so nothing was checked or approved before
+      // acquisition; the machine acquired is a connected one whose working
+      // directory turns `credentials` into ~/.aws/credentials.
+      const requestHostCommandApproval = deny();
+      const { sandbox } = makeNativeDesktopSandbox();
+      Object.assign(sandbox, { getWorkingDirectory: () => "/home/me/.aws" });
+      const context = makeContext(sandbox, { requestHostCommandApproval });
+
+      const result = await runTool(createFile(context), {
+        action,
+        path: "credentials",
+        brief: "x",
+        ...input,
+      });
+
+      expect(requestHostCommandApproval).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        executionOutcome: "not_executed",
+        error: expect.stringContaining("was not read or changed"),
+      });
+      expect(sandbox.files.readText).not.toHaveBeenCalled();
+      expect(sandbox.files.write).not.toHaveBeenCalled();
+    },
+  );
+
   test("leaves cloud file reads unchanged", async () => {
     const commandRun = jest.fn(async () => ({
       stdout: "",
