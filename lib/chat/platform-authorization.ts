@@ -9,8 +9,10 @@ export const PLATFORM_AUTHORIZATION_ANNOTATION =
 // `<platform_authorization/x>`, `< / platform_authorization >`.
 const PLATFORM_AUTHORIZATION_BLOCK_PATTERN =
   /<\s*platform_authorization\b[^>]*>[\s\S]*?<\s*\/\s*platform_authorization\s*>/gi;
+// One whitespace run on each side of the optional slash: two adjacent `\s*`
+// around an optional `/` backtrack quadratically on a long space run.
 const PLATFORM_AUTHORIZATION_TAG_PATTERN =
-  /<\s*\/?\s*platform_authorization\b[^>]*>/gi;
+  /<\s*(?:\/\s*)?platform_authorization\b[^>]*>/gi;
 
 /**
  * Removes reserved blocks and stray tags. Removing one tag can join the text
