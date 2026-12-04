@@ -80,6 +80,8 @@ const unavailable = (error: unknown) => {
 
 type PreviewDeferralReason = "wait" | "open";
 type NegotiatedPreviewDeferrals = "neither" | PreviewDeferralReason | "both";
+/** Which qualifying setup-only capture shape held; closed for telemetry. */
+type SetupOnlyCondition = "version_only" | "open_pre_socket";
 
 // The OTLP logger caps records at 80 attributes, seven of them supplied by the logger.
 const MAX_BROWSER_PREVIEW_LOG_FIELDS = 72;
@@ -89,6 +91,7 @@ const BROWSER_PREVIEW_REQUEST_ID =
 function recordPreviewPending(
   request: NextRequest,
   reason: PreviewDeferralReason | "setup_only",
+  setupCondition?: SetupOnlyCondition,
 ) {
   try {
     const requestId = request.headers.get("x-vercel-id");
@@ -102,6 +105,7 @@ function recordPreviewPending(
         diagnostic_version: 1,
         reason,
         request_id: requestId,
+        ...(setupCondition && { setup_condition: setupCondition }),
         ...(build && /^[a-f0-9]{40}$/i.test(build)
           ? { web_build_commit: build.toLowerCase() }
           : {}),
@@ -119,7 +123,9 @@ function recordPreviewPending(
   }
 }
 
-function hasSetupOnlyCaptureEvidence(context?: BrowserCaptureFailureContext) {
+function setupOnlyCaptureCondition(
+  context?: BrowserCaptureFailureContext,
+): SetupOnlyCondition | undefined {
   // Older or incomplete packets cannot distinguish setup from a lost browser.
   if (!(
     context?.capture_stage === "stream_status" &&
@@ -137,18 +143,17 @@ function hasSetupOnlyCaptureEvidence(context?: BrowserCaptureFailureContext) {
     context.capture_close_receipt_version === 1 &&
     context.capture_close_receipt_status === "not_observed"
   ))
-    return false;
+    return undefined;
   // Only the version check has run.
   if (context.capture_wrapper_action === "version")
-    return (
-      context.capture_wrapper_phase === "completed" &&
+    return context.capture_wrapper_phase === "completed" &&
       context.capture_wrapper_exit_code === 0 &&
       context.capture_open_receipt_status === "not_observed"
-    );
+      ? "version_only"
+      : undefined;
   // The first plain OPEN is still running before its socket exists: no close
   // proof, and the helper's reread matched the same recent live invocation.
-  return (
-    context.capture_wrapper_action === "open" &&
+  return context.capture_wrapper_action === "open" &&
     context.capture_wrapper_phase === "started" &&
     context.capture_wrapper_age === "lt10s" &&
     context.capture_wrapper_process_visibility === "same_incarnation_visible" &&
@@ -158,7 +163,8 @@ function hasSetupOnlyCaptureEvidence(context?: BrowserCaptureFailureContext) {
     context.capture_open_age === "lt10s" &&
     context.capture_close_proof_failure_v1 === "proof_absent" &&
     context.capture_open_pre_socket_v1 === "still_started"
-  );
+    ? "open_pre_socket"
+    : undefined;
 }
 
 type PreviewGetStage =
@@ -532,7 +538,7 @@ export const GET = withServiceQueryRecovery(async function GET(
     stage = "capture_frame";
     let frame: Awaited<ReturnType<typeof captureBrowserFrame>> | undefined;
     let deferralReason: PreviewDeferralReason | undefined;
-    let setupOnly = false;
+    let setupCondition: SetupOnlyCondition | undefined;
     try {
       frame = await captureBrowserFrame(
         sandbox,
@@ -566,11 +572,11 @@ export const GET = withServiceQueryRecovery(async function GET(
           resolved.session.state !== "agent" ||
           resolved.session.runActive !== true ||
           (error instanceof BrowserPreviewUnavailable &&
-            error.state === "closed") ||
-          !hasSetupOnlyCaptureEvidence(captureContext)
+            error.state === "closed")
         )
           throw error;
-        setupOnly = true;
+        setupCondition = setupOnlyCaptureCondition(captureContext);
+        if (!setupCondition) throw error;
       }
     }
     stage = "verify_active_session";
@@ -579,8 +585,8 @@ export const GET = withServiceQueryRecovery(async function GET(
       browserSessionName
     )
       return json({ state: "stale" }, 409);
-    if (setupOnly) {
-      recordPreviewPending(request, "setup_only");
+    if (setupCondition) {
+      recordPreviewPending(request, "setup_only", setupCondition);
       return json({ state: "loading" }, 202);
     }
     if (frame === undefined) {
