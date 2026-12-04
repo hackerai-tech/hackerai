@@ -47,6 +47,8 @@ let mockActiveSubagents = 0;
 let mockResolveHandles = true;
 // Persisted parent per full id; other children belong to the opening turn.
 const mockChildParents: Record<string, string> = {};
+// Handles are scoped to a turn: "turn:handle" -> full child id.
+const mockTurnHandles: Record<string, string> = {};
 // Subagent panels own their Convex data; these tests cover how Computer hosts them.
 jest.mock("../SubagentsSidebar", () => {
   const { useEffect } = jest.requireActual("react");
@@ -80,9 +82,10 @@ jest.mock("../SubagentsSidebar", () => {
       onClose?: () => void;
     }) => {
       const resolved =
-        subagentId === "sa_idor_ful" && mockResolveHandles
+        mockTurnHandles[`${content.parentMessageId}:${subagentId}`] ??
+        (subagentId === "sa_idor_ful" && mockResolveHandles
           ? "sa_idor_full_identifier"
-          : subagentId;
+          : subagentId);
       const parent = mockChildParents[resolved] ?? content.parentMessageId;
       // Like the real panel, report only when the resolved child changes.
       useEffect(() => {
@@ -155,6 +158,7 @@ beforeEach(() => {
   mockActiveSubagents = 0;
   mockResolveHandles = true;
   for (const id of Object.keys(mockChildParents)) delete mockChildParents[id];
+  for (const key of Object.keys(mockTurnHandles)) delete mockTurnHandles[key];
   mockOverlay = false;
   mockPhone = false;
   mockNative = false;
@@ -813,31 +817,71 @@ it("lists the siblings from an earlier turn when a later turn opens its child, e
 
 it("opens a later turn's short handle in its own tab instead of an earlier child with that handle", () => {
   mockResolveHandles = false;
-  const view = {
+  const open = (parentMessageId: string, selectedSubagentId: string) => ({
     ...props,
-    selection: {
-      ...subagents,
-      parentMessageId: "earlier",
-      selectedSubagentId: "sa_idor_full_identifier",
-    },
-    openRequest: 2,
-  };
-  const { rerender } = render(<ComputerWorkspace {...view} />);
-  rerender(
+    selection: { ...subagents, parentMessageId, selectedSubagentId },
+  });
+  const { rerender } = render(
     <ComputerWorkspace
-      {...view}
-      selection={{
-        ...subagents,
-        parentMessageId: "later",
-        selectedSubagentId: "sa_idor_ful",
-      }}
-      openRequest={3}
+      {...open("earlier", "sa_idor_full_identifier")}
+      openRequest={2}
     />,
+  );
+  rerender(
+    <ComputerWorkspace {...open("later", "sa_idor_ful")} openRequest={3} />,
   );
   const childTabs = screen.getAllByRole("tab", { name: "Validate IDOR" });
   expect(childTabs).toHaveLength(2);
   expect(childTabs[1]).toHaveAttribute("aria-selected", "true");
   expect(screen.getByText("Transcript sa_idor_ful")).toBeVisible();
+});
+
+it("keeps one turn's unresolved handle tab separate from the same handle in a later turn", () => {
+  mockResolveHandles = false;
+  const open = (parentMessageId: string) => ({
+    ...props,
+    selection: {
+      ...subagents,
+      parentMessageId,
+      selectedSubagentId: "sa_idor_ful",
+    },
+  });
+  const { rerender } = render(
+    <ComputerWorkspace {...open("earlier")} openRequest={2} />,
+  );
+  rerender(<ComputerWorkspace {...open("later")} openRequest={3} />);
+  const childTabs = screen.getAllByRole("tab", { name: "Validate IDOR" });
+  expect(childTabs).toHaveLength(2);
+  expect(childTabs[0]).toHaveAttribute("aria-selected", "false");
+  expect(childTabs[1]).toHaveAttribute("aria-selected", "true");
+});
+
+it("gives a later turn's handle its own tab after an earlier turn's handle resolved", () => {
+  mockTurnHandles["earlier:sa_idor_ful"] = "sa_idor_full_identifier";
+  mockTurnHandles["later:sa_idor_ful"] = "sa_idor_full_other";
+  mockChildParents.sa_idor_full_identifier = "earlier";
+  mockChildParents.sa_idor_full_other = "later";
+  const open = (parentMessageId: string) => ({
+    ...props,
+    selection: {
+      ...subagents,
+      parentMessageId,
+      selectedSubagentId: "sa_idor_ful",
+    },
+  });
+  const { rerender } = render(
+    <ComputerWorkspace {...open("earlier")} openRequest={2} />,
+  );
+  rerender(<ComputerWorkspace {...open("later")} openRequest={3} />);
+  const childTabs = screen.getAllByRole("tab", { name: "Validate IDOR" });
+  expect(childTabs).toHaveLength(2);
+  expect(
+    childTabs.filter((tab) => tab.getAttribute("aria-selected") === "true"),
+  ).toEqual([childTabs[1]]);
+  expect(
+    screen.getByText("Transcript sa_idor_full_identifier"),
+  ).toBeInTheDocument();
+  expect(screen.getByText("Transcript sa_idor_full_other")).toBeVisible();
 });
 
 it("shows an opened subagent on phones with ways back to the list and to close it", () => {

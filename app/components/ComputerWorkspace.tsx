@@ -83,6 +83,8 @@ type SubagentTab = {
   parentMessageId?: string;
 };
 const subagentTabId = (key: string) => `subagent:${key}`;
+// Handles repeat across turns; only a full ID identifies one child everywhere.
+const isSubagentHandle = (id: string) => toSubagentHandle(id) === id;
 
 /** Tabs belong to one chat. Captured contents always resolve from its current messages. */
 export function ComputerWorkspace({
@@ -187,21 +189,26 @@ export function ComputerWorkspace({
     subagentId: string,
     content: SidebarSubagents,
   ): SubagentTab => {
-    // Handles are unique only within one turn, so a handle reuses a tab from the same turn.
-    const existing = subagentTabs.find(
-      (tab) =>
-        tab.subagentId === subagentId ||
-        (toSubagentHandle(tab.subagentId) === subagentId &&
+    // Handles are unique only within one turn: a handle reuses a tab from its own turn,
+    // and its tab key includes that turn. A full ID identifies the child in any turn.
+    const isHandle = isSubagentHandle(subagentId);
+    const existing = subagentTabs.find((tab) =>
+      isHandle
+        ? toSubagentHandle(tab.subagentId) === subagentId &&
           (tab.parentMessageId ?? tab.content.parentMessageId) ===
-            content.parentMessageId),
+            content.parentMessageId
+        : tab.subagentId === subagentId,
     );
     if (existing) {
       setActive(subagentTabId(existing.key));
       return existing;
     }
-    const tab = { key: subagentId, subagentId, content };
+    const key = isHandle
+      ? `${content.parentMessageId}:${subagentId}`
+      : subagentId;
+    const tab = { key, subagentId, content };
     setSubagentTabs((current) => [...current, tab]);
-    setActive(subagentTabId(subagentId));
+    setActive(subagentTabId(key));
     return tab;
   };
   const openSubagents = (content: SidebarSubagents) => {
@@ -228,10 +235,12 @@ export function ComputerWorkspace({
   const resolveSubagentTab = (key: string, child: ResolvedSubagent) => {
     const { subagentId, parentMessageId } = child;
     const tab = subagentTabs.find((candidate) => candidate.key === key);
-    const duplicate = subagentTabs.find(
-      (candidate) =>
-        candidate.key !== key && candidate.subagentId === subagentId,
-    );
+    const duplicate = isSubagentHandle(subagentId)
+      ? undefined
+      : subagentTabs.find(
+          (candidate) =>
+            candidate.key !== key && candidate.subagentId === subagentId,
+        );
     // One tab per child: keep the selected tab when a handle resolves to an open child.
     const dropped = duplicate
       ? active === subagentTabId(key)
