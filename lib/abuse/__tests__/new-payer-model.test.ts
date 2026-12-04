@@ -120,7 +120,11 @@ const calls = () =>
   });
 
 const review = () =>
-  reviewNewPayer({ messages: conversation, classify: classifyNewPayerReview });
+  reviewNewPayer({
+    messages: conversation,
+    readLimitReached: false,
+    classify: classifyNewPayerReview,
+  });
 
 const operator = generateKeyPairSync("rsa", {
   modulusLength: 2048,

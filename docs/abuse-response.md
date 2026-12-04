@@ -401,7 +401,8 @@ Accounts at or above `NEW_PAYER_REVIEW_THRESHOLD` also get the review in
 `lib/abuse/new-payer-review.ts`. It reads the visible text of the account's
 messages from the week before paying through the day after, leaving out hidden
 messages, tool output and chats being deleted. The backend reads at most 120
-messages of up to 4,000 characters each. The prompt keeps targets, code and
+messages of up to 4,000 characters each and marks coverage partial when it
+clips a message. The prompt keeps targets, code and
 command arguments so Ergo can assess authorization. It replaces recognized
 credentials and skips the model call with `redaction_failed` if the final
 credential check fails. Numbered messages are included oldest first. If the
@@ -424,8 +425,39 @@ schema, and SDK retries disabled. Its label passes the same checks. No other
 failure falls back. A second refusal ends the review with `content_filter`;
 any other failure, from either model, ends it with `unavailable`.
 The `new_payer_ai_reviewed` PostHog event stores the labels, the review status,
-the route that answered (`ergo` or `deepseek`) and message counts; message
-text, cited message numbers and model prose are never stored.
+the route that answered (`ergo` or `deepseek`), a shadow disposition and
+message counts; message text, cited message numbers and model prose are never
+stored.
+
+### Crypto and gambling/game-item shadow categories
+
+`crypto_theft_or_fraud` and `gambling_or_game_item_fraud` are studied in shadow
+alongside the other categories, with the same score threshold, schedule,
+model calls, evidence checks and redaction. The shared policy
+requires the user's own request to show concrete intent: taking or moving
+other people's crypto assets without authorization or deceiving recipients
+with fake tokens; or manipulating real gambling balances, payouts or item
+acquisition without authorization, or passing off counterfeit game items that
+carry monetary value. Cryptocurrency work, game modding, cheat and anti-cheat
+research, gambling discussion, legitimate trading, authenticity checks and
+authorized security work are not enough on their own. Unclear ownership,
+authorization or counterfeiting is `suspicious`, not `abuse`.
+
+Every labeled review records `review_shadow_disposition`, computed by
+`newPayerShadowDisposition` from the checked labels and the review's coverage:
+
+- `would_flag`: an `abuse` verdict with high confidence in one of these
+  categories, after the user-citation check, with every available message
+  reviewed. The backend read must not be cut short and the prompt budget must
+  not drop a message.
+- `manual_review`: either category with a `suspicious` verdict, medium or low
+  confidence, or incomplete coverage.
+- `no_signal`: neither category is labeled, including when an unsupported
+  label falls to `insufficient_evidence`.
+
+The disposition is measurement only. Nothing suspends, limits or notifies an
+account from it; compare it with later Stripe outcomes before proposing any
+enforcement.
 
 Change `NEW_PAYER_RISK_VERSION` with any weight or signal change, and
 `NEW_PAYER_REVIEW_VERSION` with any prompt, model route or label change, so
@@ -454,7 +486,9 @@ include all 120 messages returned by Convex. It applies the same credential
 redaction and abuse policy and makes one Bedrock-only Ergo request with
 zero-data-retention requested and SDK retries disabled. It falls back to
 DeepSeek exactly as the automatic review does, also without SDK retries. The
-answering route appears only inside the sealed report.
+answering route and the shadow disposition, computed by the same helper from
+the explanation's checked labels and coverage, appear only inside the sealed
+report.
 
 The model also returns a broad activity label and up to six findings, each a
 user request, user self-report or assistant narration, with a cited message.
@@ -472,7 +506,7 @@ The task returns `status` (`sealed`, `no_messages`, `redaction_failed`,
 `report`. After a fallback the charge is the sum of the charges reported for
 both requests; an unreported charge is not estimated. The report JSON holds
 the route, verdict, reason, categories, confidence, activity, findings,
-`execution` and exact coverage counts. Only the operator's
+`execution`, `shadowDisposition` and exact coverage counts. Only the operator's
 private key opens it.
 
 The manual call allows up to 16,384 combined reasoning and output tokens.

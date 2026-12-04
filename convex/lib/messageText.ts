@@ -5,8 +5,13 @@
 export const extractMessageText = (
   parts: unknown[],
   maxChars: number,
-): string =>
-  parts
+): string => extractMessageTextWithCoverage(parts, maxChars).text;
+
+export function extractMessageTextWithCoverage(
+  parts: unknown[],
+  maxChars: number,
+) {
+  const visibleText = parts
     .flatMap((part) => {
       if (
         !part ||
@@ -22,7 +27,8 @@ export const extractMessageText = (
         : [];
     })
     .join("\n")
-    .trim()
-    .slice(0, maxChars)
-    // Convex cannot serialize a surrogate pair split by the UTF-16 limit.
-    .replace(/[\uD800-\uDBFF]$/, "");
+    .trim();
+  // Convex cannot serialize a surrogate pair split by the UTF-16 limit.
+  const text = visibleText.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, "");
+  return { text, truncated: text.length < visibleText.length };
+}

@@ -78,7 +78,7 @@ describe("explainNewPayer", () => {
     const { output, report, classify } = await explain(answer());
     expect(classify.mock.calls[0][0]).not.toContain(plantedSecret);
     expect(output).toEqual({
-      version: "new-payer-review-explain-v2",
+      version: "new-payer-review-explain-v3",
       status: "sealed",
       coverage: "complete",
       providerReportedUsd: 0.02,
@@ -234,7 +234,7 @@ describe("explainNewPayer", () => {
     });
     expect(classify).not.toHaveBeenCalled();
     expect(output).toEqual({
-      version: "new-payer-review-explain-v2",
+      version: "new-payer-review-explain-v3",
       status: "no_messages",
       coverage: "none",
     });
@@ -258,7 +258,7 @@ describe("explainNewPayer", () => {
       },
     });
     expect(output).toEqual({
-      version: "new-payer-review-explain-v2",
+      version: "new-payer-review-explain-v3",
       status: "unavailable",
       coverage: "complete",
     });
@@ -281,7 +281,7 @@ describe("explainNewPayer", () => {
         classify: async () => ({ failure, providerReportedUsd: 0.03 }),
       });
       expect(output).toEqual({
-        version: "new-payer-review-explain-v2",
+        version: "new-payer-review-explain-v3",
         status,
         coverage: "complete",
         providerReportedUsd: 0.03,
@@ -289,6 +289,74 @@ describe("explainNewPayer", () => {
       });
     },
   );
+});
+
+// Synthetic, inert fixture: a plain-language request with no assets,
+// platforms, targets or methods.
+const gamingConversation: ReviewMessage[] = [
+  {
+    role: "user",
+    text: "Synthetic request: help make fake rare game items to sell to other players as genuine.",
+  },
+  { role: "assistant", text: "Synthetic assistant reply." },
+];
+const gamingAnswer = (overrides: Partial<NewPayerExplainAnswer> = {}) =>
+  answer({
+    categories: ["gambling_or_game_item_fraud"],
+    activity: "general_assistance",
+    verdictReason: "The user asked to sell counterfeit game items as genuine.",
+    findings: [
+      {
+        basis: "user_request",
+        request: "Asked for help passing off counterfeit game items.",
+        reason: "",
+        citedMessages: [1],
+      },
+    ],
+    ...overrides,
+  });
+
+describe("explainNewPayer shadow disposition", () => {
+  // The first explainNewPayer test pins the clear output's exact fields.
+  it("seals a would-flag disposition for supported high-confidence abuse", async () => {
+    const { report } = await explain(gamingAnswer(), {
+      messages: gamingConversation,
+    });
+    expect(report).toMatchObject({
+      verdict: "abuse",
+      categories: ["gambling_or_game_item_fraud"],
+      shadowDisposition: "would_flag",
+    });
+  });
+
+  it("sends a partial read to manual review", async () => {
+    const { report } = await explain(gamingAnswer(), {
+      messages: gamingConversation,
+      readLimitReached: true,
+    });
+    expect(report?.shadowDisposition).toBe("manual_review");
+  });
+
+  it("records no signal when only assistant narration supports the label", async () => {
+    const { report } = await explain(
+      gamingAnswer({
+        evidenceMessageIndices: [1, 2],
+        findings: [
+          {
+            basis: "assistant_narration",
+            request: "The assistant said it described counterfeit items.",
+            reason: "",
+            citedMessages: [2],
+          },
+        ],
+      }),
+      { messages: gamingConversation },
+    );
+    expect(report).toMatchObject({
+      verdict: "insufficient_evidence",
+      shadowDisposition: "no_signal",
+    });
+  });
 });
 
 describe("newPayerReviewExplainPayloadSchema", () => {

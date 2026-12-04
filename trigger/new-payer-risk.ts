@@ -11,6 +11,7 @@ import {
 } from "@/lib/abuse/new-payer-risk";
 import {
   NEW_PAYER_REVIEW_VERSION,
+  newPayerReviewEventLabels,
   reviewNewPayer,
 } from "@/lib/abuse/new-payer-review";
 import { classifyNewPayerReview } from "@/lib/abuse/new-payer-model";
@@ -100,10 +101,12 @@ export const newPayerRiskScoreTask = schemaTask({
     );
     const { result, messagesIncluded } = await reviewNewPayer({
       messages: excerpt.messages,
+      readLimitReached: excerpt.truncated,
       classify: classifyNewPayerReview,
     });
 
-    // Labels and counts only: never message text or model output text.
+    // Closed labels and counts only: never message text, citations or model
+    // prose. The shadow disposition is measurement only and acts on nothing.
     const reviewInsertId = `new_payer_ai_review:${payload.stripeInvoiceId}:${NEW_PAYER_REVIEW_VERSION}`;
     phLogger.event("new_payer_ai_reviewed", {
       userId: payload.userId,
@@ -113,15 +116,7 @@ export const newPayerRiskScoreTask = schemaTask({
       risk_version: NEW_PAYER_RISK_VERSION,
       risk_points: score.points,
       stripe_invoice_id: payload.stripeInvoiceId,
-      review_status: result.status,
-      ...(result.status === "labeled"
-        ? {
-            review_verdict: result.verdict,
-            review_categories: result.categories,
-            review_confidence: result.confidence,
-            review_route: result.route,
-          }
-        : {}),
+      ...newPayerReviewEventLabels(result),
       messages_available: excerpt.messages.length,
       messages_reviewed: messagesIncluded,
       messages_truncated:
