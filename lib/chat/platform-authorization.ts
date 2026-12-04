@@ -24,6 +24,38 @@ const neutralizeToolText = (text: string): string =>
 type ToolOutput = ToolResultPart["output"];
 type ToolJson = Extract<ToolOutput, { type: "json" }>["value"];
 
+const neutralizeToolJsonKeys = (keys: string[]): Map<string, string> => {
+  const renames = new Map<string, string>();
+  for (const key of keys) {
+    const cleanedKey = neutralizeToolText(key);
+    if (cleanedKey !== key) renames.set(key, cleanedKey);
+  }
+  if (renames.size === 0) return renames;
+
+  // Keep existing keys and reserve every direct replacement before any suffix
+  // is allocated. Sort the renamed keys so collisions resolve consistently.
+  const assignedKeys = new Set(keys);
+  const reservedKeys = new Set([...keys, ...renames.values()]);
+  const sortedRenames = [...renames].sort(([left], [right]) => {
+    if (left === right) return 0;
+    return left < right ? -1 : 1;
+  });
+  for (const [key, cleanedKey] of sortedRenames) {
+    let nextKey = cleanedKey;
+    if (assignedKeys.has(nextKey)) {
+      let suffix = 2;
+      do {
+        nextKey = `${cleanedKey} (${suffix})`;
+        suffix++;
+      } while (reservedKeys.has(nextKey));
+    }
+    assignedKeys.add(nextKey);
+    reservedKeys.add(nextKey);
+    renames.set(key, nextKey);
+  }
+  return renames;
+};
+
 const neutralizeToolJson = (value: ToolJson): ToolJson => {
   if (typeof value === "string") return neutralizeToolText(value);
   if (Array.isArray(value)) {
@@ -32,20 +64,13 @@ const neutralizeToolJson = (value: ToolJson): ToolJson => {
   }
   if (value === null || typeof value !== "object") return value;
 
-  let changed = false;
-  const entries = new Map<string, ToolJson | undefined>();
-  for (const [key, child] of Object.entries(value)) {
-    const nextKey = neutralizeToolText(key);
+  const renames = neutralizeToolJsonKeys(Object.keys(value));
+  let changed = renames.size > 0;
+  const entries = Object.entries(value).map(([key, child]) => {
     const nextChild = child === undefined ? child : neutralizeToolJson(child);
-    changed ||= nextKey !== key || nextChild !== child;
-    // A neutralized key must not overwrite an existing result field.
-    if (
-      nextKey === key ||
-      (!Object.hasOwn(value, nextKey) && !entries.has(nextKey))
-    ) {
-      entries.set(nextKey, nextChild);
-    }
-  }
+    changed ||= nextChild !== child;
+    return [renames.get(key) ?? key, nextChild] as const;
+  });
   return changed ? Object.fromEntries(entries) : value;
 };
 
