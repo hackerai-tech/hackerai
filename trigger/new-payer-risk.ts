@@ -14,7 +14,16 @@ import {
   newPayerReviewEventLabels,
   reviewNewPayer,
 } from "@/lib/abuse/new-payer-review";
-import { classifyNewPayerReview } from "@/lib/abuse/new-payer-model";
+import {
+  classifyNewPayerExplanation,
+  classifyNewPayerReview,
+} from "@/lib/abuse/new-payer-model";
+import { NEW_PAYER_ENFORCEMENT_TARGETS } from "@/lib/abuse/new-payer-enforcement-policy";
+import {
+  confirmNewPayerFlag,
+  newPayerEnforcementContext,
+  runNewPayerEnforcement,
+} from "@/lib/abuse/new-payer-confirmation";
 
 export const newPayerRiskPayloadSchema = z.object({
   convexUrl: z.string().min(1),
@@ -30,22 +39,33 @@ export const newPayerRiskPayloadSchema = z.object({
     declinedCardsCapped: z.boolean().default(false),
     signedUpAt: z.number().int().positive().nullable(),
   }),
+  /**
+   * Set only by the Stripe webhook after Convex enrolled this paid start.
+   * Payloads without it, including every one queued before it existed, can
+   * never lead to enforcement.
+   */
+  enforcement: z
+    .object({ target: z.enum(NEW_PAYER_ENFORCEMENT_TARGETS) })
+    .strict()
+    .optional(),
 });
 
 export type NewPayerRiskPayload = z.infer<typeof newPayerRiskPayloadSchema>;
 
 /**
- * Shadow risk score for a new paying account, run 24 hours after its first
- * payment. Accounts at the review threshold also get an AI review of their
- * messages with credentials removed. Points and review labels go to PostHog
- * for comparison with later Stripe outcomes; nothing acts on the account.
+ * Risk score for a new paying account, run 24 hours after its first payment.
+ * Accounts at the review threshold also get an AI review of their messages
+ * with credentials removed. Points and review labels go to PostHog for
+ * comparison with later Stripe outcomes. Only an enrolled paid start whose
+ * review is a strict flag goes on to the confirmation and decision in
+ * `lib/abuse/new-payer-confirmation.ts`; every other run acts on nothing.
  */
 export const newPayerRiskScoreTask = schemaTask({
   id: "new-payer-risk-score",
   schema: newPayerRiskPayloadSchema,
   maxDuration: 5 * 60,
   retry: { maxAttempts: 3 },
-  run: async (payload) => {
+  run: async (payload, { ctx }) => {
     const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
     if (!serviceKey) throw new Error("CONVEX_SERVICE_ROLE_KEY is not set");
     setConvexUrl(payload.convexUrl);
@@ -99,14 +119,15 @@ export const newPayerRiskScoreTask = schemaTask({
         paidAt: payload.payment.paidAt,
       },
     );
-    const { result, messagesIncluded } = await reviewNewPayer({
-      messages: excerpt.messages,
-      readLimitReached: excerpt.truncated,
-      classify: classifyNewPayerReview,
-    });
+    const { result, messagesIncluded, flaggedCategories } =
+      await reviewNewPayer({
+        messages: excerpt.messages,
+        readLimitReached: excerpt.truncated,
+        classify: classifyNewPayerReview,
+      });
 
     // Closed labels and counts only: never message text, citations or model
-    // prose. The shadow disposition is measurement only and acts on nothing.
+    // prose. Recording the disposition acts on nothing by itself.
     const reviewInsertId = `new_payer_ai_review:${payload.stripeInvoiceId}:${NEW_PAYER_REVIEW_VERSION}`;
     phLogger.event("new_payer_ai_reviewed", {
       userId: payload.userId,
@@ -125,10 +146,70 @@ export const newPayerRiskScoreTask = schemaTask({
     await phLogger.flush();
 
     logger.info("New payer reviewed", { status: result.status });
+
+    let enforcement: string | undefined;
+    if (
+      result.status === "labeled" &&
+      result.shadowDisposition === "would_flag" &&
+      flaggedCategories.length > 0
+    ) {
+      const context = newPayerEnforcementContext({
+        enforcement: payload.enforcement,
+        payloadConvexUrl: payload.convexUrl,
+        workerConvexUrl: process.env.NEXT_PUBLIC_CONVEX_URL,
+        run: ctx.run,
+        environmentType: ctx.environment.type,
+      });
+      if (!context.allowed) enforcement = context.reason;
+      else {
+        const identity = {
+          userId: payload.userId,
+          stripeInvoiceId: payload.stripeInvoiceId,
+          paidAt: payload.payment.paidAt,
+          runId: context.runId,
+        };
+        const convex = getConvexClient();
+        try {
+          enforcement = (
+            await runNewPayerEnforcement({
+              flaggedCategories,
+              reserve: async (categories) =>
+                (
+                  await convex.mutation(
+                    api.newPayerEnforcement.reserveConfirmation,
+                    { serviceKey, ...identity, categories },
+                  )
+                ).outcome,
+              confirm: () =>
+                confirmNewPayerFlag({
+                  messages: excerpt.messages,
+                  readLimitReached: excerpt.truncated,
+                  flaggedCategories,
+                  classify: classifyNewPayerExplanation,
+                }),
+              decide: ({ outcome, modelCost }) =>
+                convex.mutation(api.newPayerEnforcement.recordDecision, {
+                  serviceKey,
+                  ...identity,
+                  outcome,
+                  modelCost,
+                }),
+            })
+          ).status;
+        } catch {
+          // Never retry the task: that would repeat the paid review. A
+          // reservation without a decision stays reportable as qualified.
+          enforcement = "error";
+        }
+      }
+      // Closed statuses only; never categories, citations or model text.
+      logger.info("New payer enforcement", { status: enforcement });
+    }
     return {
       version: NEW_PAYER_RISK_VERSION,
       ...score,
       reviewStatus: result.status,
+      ...(enforcement ? { enforcement } : {}),
     };
   },
 });

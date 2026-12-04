@@ -1,0 +1,481 @@
+/** @jest-environment node */
+jest.mock("../lib/serviceFunctions", () => ({
+  mutation: (config: unknown) => config,
+  query: (config: unknown) => config,
+}));
+jest.mock("../lib/utils", () => ({
+  validateServiceKey: (key: string) => {
+    if (key !== "test-service") throw new Error("Unauthorized");
+  },
+}));
+import * as enforcement from "../newPayerEnforcement";
+import * as report from "../newPayerEnforcementReport";
+import * as suspensions from "../userSuspensions";
+import { database } from "../../__mocks__/abuse-database";
+
+// Synthetic identifiers only; no customer, model or provider data.
+const NOW = Date.parse("2026-12-01T18:00:00Z");
+const PAID_AT = NOW - 60 * 60 * 1000;
+const USER = "user_subject";
+const OTHER = "user_other";
+const INVOICE = "in_synthetic1";
+const RUN = "run_bound1";
+const SOURCE = `new-payer-review:${INVOICE}`;
+const service = { serviceKey: "test-service" };
+const identity = {
+  ...service,
+  userId: USER,
+  stripeInvoiceId: INVOICE,
+  paidAt: PAID_AT,
+};
+const run = (fn: unknown, ctx: any, args: any) =>
+  (fn as any).handler(ctx, args);
+const confirmed = {
+  outcome: { kind: "confirmed", category: "payment_fraud" },
+  modelCost: { status: "reported", usd: 0.02 },
+};
+
+const originalEnv = { ...process.env };
+let clock: jest.SpyInstance;
+beforeEach(() => {
+  process.env.NEW_PAYER_ENFORCEMENT_TARGET = "production";
+  process.env.NEW_PAYER_ENFORCEMENT_ADMISSION_PERCENT = "100";
+  process.env.NEW_PAYER_ENFORCEMENT_APPLY_ENABLED = "true";
+  process.env.CLOUDFLARE_ACCOUNT_ID = "acct";
+  process.env.CLOUDFLARE_EMAIL_API_TOKEN = "token";
+  process.env.CONVEX_SERVICE_ROLE_KEY = "test-service";
+  process.env.CONVEX_NEW_PAYER_REPORT_KEY = "report-key";
+  clock = jest.spyOn(Date, "now").mockReturnValue(NOW);
+});
+afterEach(() => {
+  clock.mockRestore();
+  process.env = { ...originalEnv };
+});
+
+const register = (ctx: any, overrides: Record<string, unknown> = {}) =>
+  run(enforcement.register, ctx, {
+    ...identity,
+    stripeCustomerId: "cus_synthetic1",
+    target: "production",
+    livemode: true,
+    ...overrides,
+  });
+const reserve = (ctx: any, overrides: Record<string, unknown> = {}) =>
+  run(enforcement.reserveConfirmation, ctx, {
+    ...identity,
+    runId: RUN,
+    categories: ["payment_fraud"],
+    ...overrides,
+  });
+const decide = (ctx: any, overrides: Record<string, unknown> = {}) =>
+  run(enforcement.recordDecision, ctx, {
+    ...identity,
+    runId: RUN,
+    ...confirmed,
+    ...overrides,
+  });
+const dailyReport = (ctx: any, from = NOW - 60_000, to = NOW + 60_000) =>
+  run(report.daily, ctx, { serviceKey: "report-key", from, to });
+
+/** An enrolled paid start bound to its scheduled run. */
+async function enrolled() {
+  const ctx = database() as any;
+  await expect(register(ctx)).resolves.toEqual({ status: "enrolled" });
+  await expect(
+    run(enforcement.bindRun, ctx, { ...identity, runId: RUN }),
+  ).resolves.toEqual({ bound: true });
+  return ctx;
+}
+const enrollment = (ctx: any) => ctx.tables.new_payer_enforcements[0];
+const ourSuspensions = (ctx: any) =>
+  (ctx.tables.user_suspensions ?? []).filter(
+    (row: any) => row.source_id === SOURCE,
+  );
+
+describe("new payer enforcement registration", () => {
+  it("admits nobody unless an admission percentage is configured", async () => {
+    delete process.env.NEW_PAYER_ENFORCEMENT_ADMISSION_PERCENT;
+    const ctx = database() as any;
+    await expect(register(ctx)).resolves.toEqual({ status: "not_admitted" });
+    // A later replay, even at 100%, cannot turn it into a fresh enrollment.
+    process.env.NEW_PAYER_ENFORCEMENT_ADMISSION_PERCENT = "100";
+    await expect(register(ctx)).resolves.toEqual({ status: "existing" });
+    await expect(
+      run(enforcement.bindRun, ctx, { ...identity, runId: RUN }),
+    ).resolves.toEqual({ bound: false });
+    expect(enrollment(ctx).state).toBe("not_admitted");
+  });
+
+  it.each([
+    ["a deployment for another target", { target: "preview", livemode: false }],
+    ["a test-mode invoice for Production", { livemode: false }],
+    ["a charge older than a day", { paidAt: NOW - 25 * 60 * 60 * 1000 }],
+    ["a malformed account", { userId: "subject" }],
+    ["a manual test invoice", { stripeInvoiceId: `${INVOICE}:test` }],
+  ])("never enrolls %s", async (_name, overrides) => {
+    const ctx = database() as any;
+    await expect(register(ctx, overrides)).resolves.toEqual({
+      status: "ineligible",
+    });
+    expect(ctx.tables.new_payer_enforcements ?? []).toEqual([]);
+  });
+
+  it("fails closed when the deployment has no target", async () => {
+    delete process.env.NEW_PAYER_ENFORCEMENT_TARGET;
+    await expect(register(database())).resolves.toEqual({
+      status: "ineligible",
+    });
+  });
+
+  it("enrolls an account's first paid start only", async () => {
+    const ctx = await enrolled();
+    await expect(
+      register(ctx, { stripeInvoiceId: "in_synthetic2" }),
+    ).resolves.toEqual({ status: "existing" });
+    expect(ctx.tables.new_payer_enforcements).toHaveLength(1);
+  });
+
+  it("binds exactly one scheduled run", async () => {
+    const ctx = await enrolled();
+    await expect(
+      run(enforcement.bindRun, ctx, { ...identity, runId: "run_other" }),
+    ).resolves.toEqual({ bound: false });
+    await expect(
+      run(enforcement.bindRun, ctx, { ...identity, runId: RUN }),
+    ).resolves.toEqual({ bound: true });
+    expect(enrollment(ctx).trigger_run_id).toBe(RUN);
+  });
+});
+
+describe("new payer enforcement decisions", () => {
+  it("suspends exactly the enrolled account once and queues one ban email", async () => {
+    const ctx = await enrolled();
+    await ctx.db.insert("user_suspensions", {
+      user_id: USER,
+      source_id: "billing",
+      source: "stripe",
+      category: "dispute_billing_hold",
+      status: "active",
+    });
+    await expect(reserve(ctx)).resolves.toEqual({ outcome: "reserved" });
+    await expect(decide(ctx)).resolves.toEqual({ decision: "applied" });
+    // A lost response is retried; the recorded decision comes back unchanged.
+    await expect(decide(ctx)).resolves.toEqual({ decision: "applied" });
+
+    const [suspension] = ourSuspensions(ctx);
+    expect(ourSuspensions(ctx)).toHaveLength(1);
+    expect(suspension).toMatchObject({
+      user_id: USER,
+      status: "active",
+      category: "security_abuse",
+      source: "support",
+      source_reason: "new_payer_review",
+      notice_status: "pending",
+    });
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+    // The unrelated billing hold is untouched.
+    expect(
+      ctx.tables.user_suspensions.find(
+        (row: any) => row.source_id === "billing",
+      ),
+    ).toMatchObject({ status: "active", category: "dispute_billing_hold" });
+    expect(enrollment(ctx)).toMatchObject({
+      state: "applied",
+      category: "payment_fraud",
+      request_label: "payment_card_misuse_or_verification_fraud",
+      model_cost_status: "reported",
+      model_cost_usd: 0.02,
+      suspension_id: suspension._id,
+    });
+    await expect(reserve(ctx)).resolves.toEqual({ outcome: "ineligible" });
+  });
+
+  it("tells a retried run it already reserved, without writing", async () => {
+    const ctx = await enrolled();
+    await reserve(ctx);
+    const before = { ...enrollment(ctx) };
+    await expect(reserve(ctx)).resolves.toEqual({
+      outcome: "already_reserved",
+    });
+    expect(enrollment(ctx)).toEqual(before);
+  });
+
+  it.each([
+    ["a test run or replay with another run ID", { runId: "run_replay" }],
+    ["another account", { userId: OTHER }],
+    ["another payment time", { paidAt: PAID_AT + 1 }],
+    ["a fabricated invoice", { stripeInvoiceId: "in_fabricated" }],
+  ])("ignores %s at every step", async (_name, overrides) => {
+    const ctx = await enrolled();
+    await expect(reserve(ctx, overrides)).resolves.toEqual({
+      outcome: "ineligible",
+    });
+    await reserve(ctx);
+    await expect(decide(ctx, overrides)).resolves.toEqual({
+      decision: "ineligible",
+    });
+    expect(ctx.tables.user_suspensions ?? []).toEqual([]);
+    expect(enrollment(ctx).state).toBe("qualified");
+  });
+
+  it("cannot act for an enrollment whose run was never bound", async () => {
+    const ctx = database() as any;
+    await register(ctx);
+    await expect(reserve(ctx)).resolves.toEqual({ outcome: "ineligible" });
+  });
+
+  it("holds before any confirmation when enforcement is switched off", async () => {
+    delete process.env.NEW_PAYER_ENFORCEMENT_APPLY_ENABLED;
+    const ctx = await enrolled();
+    await expect(reserve(ctx)).resolves.toEqual({ outcome: "held" });
+    expect(enrollment(ctx)).toMatchObject({
+      state: "held",
+      held_reason: "enforcement_disabled",
+      model_cost_status: "not_called",
+    });
+  });
+
+  it("re-checks the kill switch when applying", async () => {
+    const ctx = await enrolled();
+    await reserve(ctx);
+    process.env.NEW_PAYER_ENFORCEMENT_APPLY_ENABLED = "false";
+    await expect(decide(ctx)).resolves.toEqual({
+      decision: "held",
+      heldReason: "enforcement_disabled",
+    });
+    expect(ctx.tables.user_suspensions ?? []).toEqual([]);
+  });
+
+  it("holds a category the scheduled review did not flag", async () => {
+    const ctx = await enrolled();
+    await reserve(ctx);
+    await expect(
+      decide(ctx, { outcome: { kind: "confirmed", category: "phishing" } }),
+    ).resolves.toEqual({ decision: "held", heldReason: "not_corroborated" });
+    expect(ctx.tables.user_suspensions ?? []).toEqual([]);
+  });
+
+  it("records an unclear confirmation with an unknown charge and no restriction", async () => {
+    const ctx = await enrolled();
+    await reserve(ctx);
+    await expect(
+      decide(ctx, {
+        outcome: { kind: "held", reason: "confirmation_unavailable" },
+        modelCost: { status: "unknown" },
+      }),
+    ).resolves.toEqual({
+      decision: "held",
+      heldReason: "confirmation_unavailable",
+    });
+    expect(enrollment(ctx)).toMatchObject({ model_cost_status: "unknown" });
+    expect(enrollment(ctx).model_cost_usd).toBeUndefined();
+    // A later confirmed call cannot override the recorded hold.
+    await expect(decide(ctx)).resolves.toEqual({
+      decision: "held",
+      heldReason: "confirmation_unavailable",
+    });
+    expect(ctx.tables.user_suspensions ?? []).toEqual([]);
+  });
+
+  it("never stacks a second security restriction or email", async () => {
+    const ctx = await enrolled();
+    await ctx.db.insert("user_suspensions", {
+      user_id: USER,
+      source_id: "abuse:existing",
+      source: "support",
+      category: "security_abuse",
+      status: "active",
+      notice_status: "sent",
+    });
+    await reserve(ctx);
+    await expect(decide(ctx)).resolves.toEqual({
+      decision: "held",
+      heldReason: "already_restricted",
+    });
+    expect(ourSuspensions(ctx)).toEqual([]);
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+  });
+
+  it("keeps support's earlier resolution of this source", async () => {
+    const ctx = await enrolled();
+    await ctx.db.insert("user_suspensions", {
+      user_id: USER,
+      source_id: SOURCE,
+      source: "support",
+      category: "security_abuse",
+      status: "resolved",
+    });
+    await reserve(ctx);
+    await expect(decide(ctx)).resolves.toEqual({
+      decision: "held",
+      heldReason: "previously_resolved",
+    });
+    expect(ourSuspensions(ctx)).toMatchObject([{ status: "resolved" }]);
+  });
+
+  it("holds an account being deleted", async () => {
+    const ctx = await enrolled();
+    await ctx.db.insert("user_deletion_fences", {
+      user_id: USER,
+      started_at: NOW,
+    });
+    await reserve(ctx);
+    await expect(decide(ctx)).resolves.toEqual({
+      decision: "held",
+      heldReason: "account_unavailable",
+    });
+    expect(ctx.tables.user_suspensions ?? []).toEqual([]);
+  });
+
+  it("leaves a support lift in place when the run retries", async () => {
+    const ctx = await enrolled();
+    await reserve(ctx);
+    await decide(ctx);
+    await run(suspensions.resolveBySource, ctx, {
+      ...service,
+      userId: USER,
+      sourceId: SOURCE,
+      resolvedReason: "support_review",
+    });
+    await expect(decide(ctx)).resolves.toEqual({ decision: "applied" });
+    expect(ourSuspensions(ctx)).toMatchObject([{ status: "resolved" }]);
+    const { decisions } = await dailyReport(ctx);
+    expect(decisions[0]).toMatchObject({
+      decision: "applied",
+      restriction: "resolved",
+    });
+  });
+
+  it("leaves a confirmed account unblocked if the notice queue is unconfigured", async () => {
+    const ctx = await enrolled();
+    await reserve(ctx);
+    delete process.env.CLOUDFLARE_EMAIL_API_TOKEN;
+    await expect(decide(ctx)).resolves.toEqual({
+      decision: "held",
+      heldReason: "notice_unavailable",
+    });
+    expect(ourSuspensions(ctx)).toEqual([]);
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+  });
+
+  it("does not recreate an enrollment after account cleanup", async () => {
+    const ctx = database() as any;
+    await ctx.db.insert("user_deletion_fences", {
+      user_id: USER,
+      started_at: NOW,
+    });
+    await expect(register(ctx)).resolves.toEqual({ status: "ineligible" });
+    expect(ctx.tables.new_payer_enforcements ?? []).toEqual([]);
+  });
+});
+
+describe("new payer enforcement report", () => {
+  it("counts a suspension on the day it was applied, even if reserved earlier", async () => {
+    const ctx = await enrolled();
+    await reserve(ctx);
+    const cutoff = NOW + 60_000;
+    clock.mockReturnValue(cutoff);
+    await decide(ctx);
+
+    await expect(dailyReport(ctx, NOW, cutoff)).resolves.toMatchObject({
+      decisions: [],
+    });
+    await expect(
+      dailyReport(ctx, cutoff, cutoff + 60_000),
+    ).resolves.toMatchObject({
+      decisions: [{ decision: "applied", qualifiedAt: NOW, decidedAt: cutoff }],
+    });
+  });
+  it("returns decisions with live restriction and email receipts only", async () => {
+    const ctx = await enrolled();
+    await reserve(ctx);
+    await decide(ctx);
+    await expect(dailyReport(ctx)).resolves.toEqual({
+      from: NOW - 60_000,
+      to: NOW + 60_000,
+      truncated: false,
+      decisions: [
+        {
+          reference: SOURCE,
+          userId: USER,
+          stripeInvoiceId: INVOICE,
+          target: "production",
+          decision: "applied",
+          heldReason: null,
+          scope: ["payment_fraud"],
+          description: "payment_card_misuse_or_verification_fraud",
+          qualifiedAt: NOW,
+          decidedAt: NOW,
+          restriction: "active",
+          notice: "pending",
+          restoreNotice: "none",
+          modelCost: { status: "reported", usd: 0.02 },
+        },
+      ],
+    });
+    // Outside the half-open window.
+    await expect(
+      dailyReport(ctx, NOW + 1, NOW + 60_000),
+    ).resolves.toMatchObject({ decisions: [] });
+  });
+
+  it("reports a reservation without a decision as qualified", async () => {
+    const ctx = await enrolled();
+    await reserve(ctx);
+    const { decisions } = await dailyReport(ctx);
+    expect(decisions).toMatchObject([
+      {
+        decision: "qualified",
+        scope: ["payment_fraud"],
+        restriction: "none",
+        notice: "none",
+        modelCost: { status: "unknown" },
+      },
+    ]);
+  });
+
+  it("marks a bounded page as truncated", async () => {
+    const ctx = database() as any;
+    for (let index = 0; index <= report.MAX_REPORT_ROWS; index++)
+      await ctx.db.insert("new_payer_enforcements", {
+        user_id: `user_${index}`,
+        stripe_invoice_id: `in_${index}`,
+        stripe_customer_id: "cus_synthetic1",
+        paid_at: PAID_AT,
+        target: "production",
+        state: "qualified",
+        enrolled_at: NOW,
+        qualified_at: NOW,
+      });
+    const result = await dailyReport(ctx);
+    expect(result.truncated).toBe(true);
+    expect(result.decisions).toHaveLength(report.MAX_REPORT_ROWS);
+  });
+
+  it.each([
+    ["more than 26 hours", NOW, NOW + 26 * 60 * 60 * 1000 + 1],
+    ["an empty range", NOW, NOW],
+    ["a reversed range", NOW, NOW - 1],
+  ])("rejects %s", async (_name, from, to) => {
+    await expect(dailyReport(database(), from, to)).rejects.toThrow(
+      "Report window",
+    );
+  });
+
+  it.each([
+    ["the general service key", "test-service", "report-key"],
+    ["a report key equal to the service key", "test-service", "test-service"],
+    ["an unset report key", "report-key", undefined],
+  ])("rejects %s", async (_name, presented, configured) => {
+    if (configured === undefined)
+      delete process.env.CONVEX_NEW_PAYER_REPORT_KEY;
+    else process.env.CONVEX_NEW_PAYER_REPORT_KEY = configured;
+    await expect(
+      run(report.daily, database(), {
+        serviceKey: presented,
+        from: NOW,
+        to: NOW + 1,
+      }),
+    ).rejects.toThrow("Unauthorized");
+  });
+});

@@ -29,6 +29,13 @@ import {
 } from "./influencerValidators";
 import { v } from "convex/values";
 import {
+  newPayerEnforcementCategoryValidator,
+  newPayerEnforcementHoldValidator,
+  newPayerEnforcementRequestLabelValidator,
+  newPayerEnforcementTargetValidator,
+  newPayerModelCostStatusValidator,
+} from "./lib/newPayerEnforcementValidators";
+import {
   abuseCaseFields,
   abuseEventFields,
   abuseResponseFields,
@@ -1698,6 +1705,41 @@ export default defineSchema({
     ])
     .index("by_user_and_source", ["user_id", "source_id"])
     .index("by_customer_and_status", ["stripe_customer_id", "status"]),
+
+  // One row per verified first paid start registered by the Stripe webhook
+  // while automatic new-payer enforcement is configured; also its receipt.
+  // Closed values and identifiers only. See convex/newPayerEnforcement.ts.
+  new_payer_enforcements: defineTable({
+    user_id: v.string(),
+    stripe_invoice_id: v.string(),
+    stripe_customer_id: v.string(),
+    paid_at: v.number(),
+    target: newPayerEnforcementTargetValidator,
+    state: v.union(
+      v.literal("not_admitted"),
+      v.literal("enrolled"),
+      v.literal("qualified"),
+      v.literal("held"),
+      v.literal("applied"),
+    ),
+    enrolled_at: v.number(),
+    trigger_run_id: v.optional(v.string()),
+    nominated_categories: v.optional(
+      v.array(newPayerEnforcementCategoryValidator),
+    ),
+    qualified_at: v.optional(v.number()),
+    decided_at: v.optional(v.number()),
+    held_reason: v.optional(newPayerEnforcementHoldValidator),
+    category: v.optional(newPayerEnforcementCategoryValidator),
+    request_label: v.optional(newPayerEnforcementRequestLabelValidator),
+    model_cost_status: v.optional(newPayerModelCostStatusValidator),
+    model_cost_usd: v.optional(v.number()),
+    suspension_id: v.optional(v.id("user_suspensions")),
+  })
+    .index("by_invoice", ["stripe_invoice_id"])
+    .index("by_user", ["user_id"])
+    .index("by_decided_at", ["decided_at"])
+    .index("by_state_qualified_at", ["state", "qualified_at"]),
 
   notes: defineTable({
     user_id: v.string(),

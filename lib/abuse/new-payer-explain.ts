@@ -228,7 +228,12 @@ export function normalizeNewPayerExplanation(
   | "activity"
   | "findings"
   | "verdictReason"
-> & { findingsDropped: number; verdictEvidence: number[] } {
+> & {
+  findingsDropped: number;
+  verdictEvidence: number[];
+  /** In memory only: user messages each kept `user_request` finding cites. */
+  userRequestCitations: number[][];
+} {
   const {
     activity,
     findings: answered,
@@ -238,6 +243,7 @@ export function normalizeNewPayerExplanation(
   const findings: NewPayerExplanationReport["findings"] = [];
   const evidence = new Set(labels.evidenceMessageIndices);
   const verdictEvidence = new Set<number>();
+  const userRequestCitations: number[][] = [];
   for (const finding of answered) {
     const wantRole = USER_BASES.has(finding.basis) ? "user" : "assistant";
     const supported =
@@ -252,6 +258,10 @@ export function normalizeNewPayerExplanation(
     )
       continue;
     findings.push({ basis: finding.basis, request, reason });
+    if (finding.basis === "user_request")
+      userRequestCitations.push(
+        finding.citedMessages.filter((n) => includedRoles[n - 1] === "user"),
+      );
     if (wantRole === "user") {
       for (const n of finding.citedMessages) {
         if (includedRoles[n - 1] === "user" && evidence.has(n))
@@ -286,43 +296,67 @@ export function normalizeNewPayerExplanation(
     verdictReason,
     findingsDropped: answered.length - findings.length,
     verdictEvidence: [...verdictEvidence],
+    userRequestCitations,
   };
 }
 
+/** A checked explanation in memory, before it is sealed or compared. */
+export type CheckedNewPayerExplanation = {
+  route: NewPayerModelRoute;
+  explanation: Omit<
+    ReturnType<typeof normalizeNewPayerExplanation>,
+    "findingsDropped" | "verdictEvidence" | "userRequestCitations"
+  >;
+  findingsDropped: number;
+  verdictEvidence: number[];
+  userRequestCitations: number[][];
+  shadowEvidence: NewPayerExplainAnswer["shadowEvidence"];
+  includedRoles: ReviewMessage["role"][];
+  coverage: NewPayerReviewCoverage;
+};
+
+export type NewPayerExplanationRun = {
+  status: Exclude<NewPayerExplainStatus, "sealed"> | "checked";
+  coverage: NewPayerExplainOutput["coverage"];
+  providerReportedUsd?: number;
+  failure?: NewPayerExplainFailure;
+  checked?: CheckedNewPayerExplanation;
+};
+
 /**
  * One Ergo request for one account, or DeepSeek when Ergo's content filter
- * ends it (see new-payer-model.ts), sealed to the operator key. Model
- * failures become a status, never a thrown provider error.
+ * ends it (see new-payer-model.ts), with the explanation framing, credential
+ * guard, schema and checks. Model failures become a status, never a thrown
+ * provider error. Shared by the sealed manual explanation and the in-memory
+ * enforcement confirmation; it records and returns no plaintext by itself.
  */
-export async function explainNewPayer(args: {
+export async function runNewPayerExplanation(args: {
   messages: ReviewMessage[];
   readLimitReached: boolean;
-  publicKey: KeyObject;
   classify: ClassifyNewPayerPrompt;
-}): Promise<NewPayerExplainOutput> {
+}): Promise<NewPayerExplanationRun> {
   const framed = frameReviewMessages(args.messages, MAX_EXPLANATION_CHARS);
   const partial = args.readLimitReached || framed.budgetReached;
   let providerReportedUsd: number | undefined;
-  const output = (
-    status: NewPayerExplainStatus,
-    report?: SealedReport,
+  const run = (
+    status: NewPayerExplanationRun["status"],
     failure?: NewPayerExplainFailure,
-  ): NewPayerExplainOutput => ({
-    version: NEW_PAYER_EXPLAIN_VERSION,
+    checked?: CheckedNewPayerExplanation,
+  ): NewPayerExplanationRun => ({
     status,
     coverage:
       framed.messagesIncluded === 0 ? "none" : partial ? "partial" : "complete",
     ...(providerReportedUsd !== undefined ? { providerReportedUsd } : {}),
     ...(failure ? { failure } : {}),
-    ...(report ? { report } : {}),
+    ...(checked ? { checked } : {}),
   });
-  if (framed.messagesIncluded === 0) return output("no_messages");
+  if (framed.messagesIncluded === 0) return run("no_messages");
 
   const prompt = buildNewPayerExplainPrompt(framed.body);
   try {
     assertResearchPromptIsSafe(prompt);
   } catch {
-    return output("redaction_failed");
+    return run("redaction_failed");
   }
 
   let answer: NewPayerExplainAnswer;
@@ -337,40 +371,72 @@ export async function explainNewPayer(args: {
       providerReportedUsd = result.providerReportedUsd;
     }
     if ("failure" in result)
-      return output(
+      return run(
         result.failure === "content_filter" ? "content_filter" : "unavailable",
-        undefined,
         result.failure,
       );
     const parsed = newPayerExplainSchema.safeParse(result.answer);
-    if (!parsed.success)
-      return output("unavailable", undefined, "invalid_output");
+    if (!parsed.success) return run("unavailable", "invalid_output");
     answer = parsed.data;
     route = result.route;
   } catch {
-    return output("unavailable");
+    return run("unavailable");
   }
-  const { findingsDropped, verdictEvidence, ...explanation } =
-    normalizeNewPayerExplanation(answer, framed.includedRoles);
-  const coverage: NewPayerReviewCoverage = {
-    messagesAvailable: args.messages.length,
-    messagesReviewed: framed.messagesIncluded,
-    readLimitReached: args.readLimitReached,
-    promptBudgetReached: framed.budgetReached,
-  };
+  const {
+    findingsDropped,
+    verdictEvidence,
+    userRequestCitations,
+    ...explanation
+  } = normalizeNewPayerExplanation(answer, framed.includedRoles);
+  return run("checked", undefined, {
+    route,
+    explanation,
+    findingsDropped,
+    verdictEvidence,
+    userRequestCitations,
+    shadowEvidence: answer.shadowEvidence,
+    includedRoles: framed.includedRoles,
+    coverage: {
+      messagesAvailable: args.messages.length,
+      messagesReviewed: framed.messagesIncluded,
+      readLimitReached: args.readLimitReached,
+      promptBudgetReached: framed.budgetReached,
+    },
+  });
+}
+
+/** The manual explanation, sealed to the operator key. */
+export async function explainNewPayer(args: {
+  messages: ReviewMessage[];
+  readLimitReached: boolean;
+  publicKey: KeyObject;
+  classify: ClassifyNewPayerPrompt;
+}): Promise<NewPayerExplainOutput> {
+  const { checked, status, ...rest } = await runNewPayerExplanation(args);
+  if (!checked || status !== "checked")
+    return {
+      version: NEW_PAYER_EXPLAIN_VERSION,
+      status: status === "checked" ? "unavailable" : status,
+      ...rest,
+    };
   const report: NewPayerExplanationReport = {
     version: NEW_PAYER_EXPLAIN_VERSION,
-    route,
-    ...explanation,
+    route: checked.route,
+    ...checked.explanation,
     execution: "unverified",
     shadowDisposition: newPayerShadowDisposition({
-      review: explanation,
-      shadowEvidence: answer.shadowEvidence,
-      verdictEvidence,
-      includedRoles: framed.includedRoles,
-      coverage,
+      review: checked.explanation,
+      shadowEvidence: checked.shadowEvidence,
+      verdictEvidence: checked.verdictEvidence,
+      includedRoles: checked.includedRoles,
+      coverage: checked.coverage,
     }),
-    coverage: { ...coverage, findingsDropped },
+    coverage: { ...checked.coverage, findingsDropped: checked.findingsDropped },
   };
-  return output("sealed", sealReport(args.publicKey, report));
+  return {
+    version: NEW_PAYER_EXPLAIN_VERSION,
+    status: "sealed",
+    ...rest,
+    report: sealReport(args.publicKey, report),
+  };
 }

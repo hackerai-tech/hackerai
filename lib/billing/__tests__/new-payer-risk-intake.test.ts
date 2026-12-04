@@ -1,10 +1,19 @@
-import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from "@jest/globals";
 
 const mockRetrieveInvoice = jest.fn<(...args: unknown[]) => Promise<unknown>>();
 const mockRetrieveIntent = jest.fn<(...args: unknown[]) => Promise<unknown>>();
 const mockListCharges = jest.fn<(...args: unknown[]) => unknown>();
 const mockGetUser = jest.fn<(...args: unknown[]) => Promise<unknown>>();
 const mockTrigger = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+const mockMutation = jest.fn<(...args: unknown[]) => Promise<unknown>>();
 
 jest.mock("@/app/api/stripe", () => ({
   stripe: {
@@ -19,6 +28,15 @@ jest.mock("@/app/api/workos", () => ({
 jest.mock("@trigger.dev/sdk", () => ({ tasks: { trigger: mockTrigger } }));
 jest.mock("@/lib/db/convex-client", () => ({
   getConvexUrl: () => "https://convex.example",
+  getConvexClient: () => ({ mutation: mockMutation }),
+}));
+jest.mock("@/convex/_generated/api", () => ({
+  api: {
+    newPayerEnforcement: {
+      register: "newPayerEnforcement.register",
+      bindRun: "newPayerEnforcement.bindRun",
+    },
+  },
 }));
 
 // Imported after the mocks above; static imports are not hoisted below them.
@@ -43,9 +61,18 @@ const paidInvoice = (amountPaid: number) => ({
   },
 });
 
+const originalEnv = { ...process.env };
+
 describe("queueNewPayerRiskScore", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    process.env = { ...originalEnv };
+    delete process.env.NEW_PAYER_ENFORCEMENT_PRODUCTION_ENROLLMENT;
+    delete process.env.NEW_PAYER_ENFORCEMENT_PREVIEW_ENROLLMENT;
+    mockTrigger.mockResolvedValue({ id: "run_scheduled1" });
+  });
+  afterAll(() => {
+    process.env = originalEnv;
   });
 
   it("schedules one score a day after the charge with that payment's facts", async () => {
@@ -166,5 +193,184 @@ describe("queueNewPayerRiskScore", () => {
     ).resolves.toBe("no_charge");
     expect(mockRetrieveIntent).not.toHaveBeenCalled();
     expect(mockTrigger).not.toHaveBeenCalled();
+  });
+
+  describe("enforcement enrollment", () => {
+    afterEach(() => jest.restoreAllMocks());
+    const CHARGE_MS = CHARGE_SECONDS * 1000;
+    /** A live, first paid start; `earlierPaid` adds a prior payment. */
+    function livePaidStart(
+      options: {
+        livemode?: boolean;
+        earlierPaid?: boolean;
+        chargeCustomer?: string;
+      } = {},
+    ) {
+      mockRetrieveInvoice.mockResolvedValue({
+        ...paidInvoice(2_000),
+        id: "in_1",
+        customer: "cus_1",
+        livemode: options.livemode ?? true,
+      });
+      mockRetrieveIntent.mockResolvedValue({
+        latest_charge: {
+          id: "ch_1",
+          customer: options.chargeCustomer ?? "cus_1",
+          livemode: options.livemode ?? true,
+          status: "succeeded",
+          created: CHARGE_SECONDS,
+          amount: 2_000,
+        },
+      });
+      mockListCharges.mockImplementation(() => ({
+        autoPagingToArray: async () => [],
+        data: [
+          { id: "ch_1", paid: true },
+          { id: "ch_earlier", paid: options.earlierPaid ?? false },
+        ],
+        has_more: false,
+      }));
+      mockGetUser.mockResolvedValue({ id: "user_1", createdAt: null });
+    }
+    const queue = () =>
+      queueNewPayerRiskScore({
+        invoiceId: "in_1",
+        customerId: "cus_1",
+        userId: "user_1",
+      });
+    const payload = () =>
+      mockTrigger.mock.calls[0][1] as Record<string, unknown>;
+    const enrollmentCalls = () =>
+      mockMutation.mock.calls.map(([reference]) => reference);
+
+    it("enrolls a live first paid start and binds its scheduled run", async () => {
+      process.env.VERCEL_ENV = "production";
+      process.env.NEW_PAYER_ENFORCEMENT_PRODUCTION_ENROLLMENT = "true";
+      process.env.CONVEX_SERVICE_ROLE_KEY = "synthetic-service-key";
+      livePaidStart();
+      mockMutation.mockImplementation(async (reference) =>
+        reference === "newPayerEnforcement.register"
+          ? { status: "enrolled" }
+          : { bound: true },
+      );
+
+      await expect(queue()).resolves.toBe("queued");
+      expect(mockMutation.mock.calls).toEqual([
+        [
+          "newPayerEnforcement.register",
+          {
+            serviceKey: "synthetic-service-key",
+            userId: "user_1",
+            stripeInvoiceId: "in_1",
+            stripeCustomerId: "cus_1",
+            paidAt: CHARGE_MS,
+            target: "production",
+            livemode: true,
+          },
+        ],
+        [
+          "newPayerEnforcement.bindRun",
+          {
+            serviceKey: "synthetic-service-key",
+            userId: "user_1",
+            stripeInvoiceId: "in_1",
+            paidAt: CHARGE_MS,
+            runId: "run_scheduled1",
+          },
+        ],
+      ]);
+      expect(payload().enforcement).toEqual({ target: "production" });
+      // Every earlier charge of the customer is checked, not just one day.
+      expect(mockListCharges).toHaveBeenCalledWith({
+        customer: "cus_1",
+        created: { lte: CHARGE_SECONDS },
+        limit: 100,
+      });
+    });
+
+    it.each([
+      ["no flag", "production", {}],
+      [
+        "the Production flag on a Preview deployment",
+        "preview",
+        { NEW_PAYER_ENFORCEMENT_PRODUCTION_ENROLLMENT: "true" },
+      ],
+      [
+        "the Preview flag on Production",
+        "production",
+        { NEW_PAYER_ENFORCEMENT_PREVIEW_ENROLLMENT: "true" },
+      ],
+      [
+        "a flag on a local build",
+        undefined,
+        { NEW_PAYER_ENFORCEMENT_PRODUCTION_ENROLLMENT: "true" },
+      ],
+    ])("does not enroll with %s", async (_name, environment, flags) => {
+      if (environment) process.env.VERCEL_ENV = environment;
+      else delete process.env.VERCEL_ENV;
+      Object.assign(process.env, flags);
+      livePaidStart();
+      await expect(queue()).resolves.toBe("queued");
+      expect(mockMutation).not.toHaveBeenCalled();
+      expect(payload()).not.toHaveProperty("enforcement");
+    });
+
+    it.each([
+      ["a test-mode invoice on Production", { livemode: false }],
+      ["a customer who paid before", { earlierPaid: true }],
+      [
+        "a charge owned by a different customer",
+        { chargeCustomer: "cus_other" },
+      ],
+    ])("does not enroll %s", async (_name, options) => {
+      process.env.VERCEL_ENV = "production";
+      process.env.NEW_PAYER_ENFORCEMENT_PRODUCTION_ENROLLMENT = "true";
+      livePaidStart(options);
+      await expect(queue()).resolves.toBe("queued");
+      expect(mockMutation).not.toHaveBeenCalled();
+      expect(payload()).not.toHaveProperty("enforcement");
+    });
+
+    it.each([
+      ["is not admitted", async () => ({ status: "not_admitted" })],
+      ["was already registered", async () => ({ status: "existing" })],
+      [
+        "fails",
+        async () => {
+          throw new Error("unavailable");
+        },
+      ],
+    ])(
+      "still schedules the shadow score when registration %s",
+      async (_name, register) => {
+        process.env.VERCEL_ENV = "production";
+        process.env.NEW_PAYER_ENFORCEMENT_PRODUCTION_ENROLLMENT = "true";
+        jest.spyOn(console, "warn").mockImplementation(() => {});
+        livePaidStart();
+        mockMutation.mockImplementation(register);
+        await expect(queue()).resolves.toBe("queued");
+        expect(mockTrigger).toHaveBeenCalledTimes(1);
+        expect(payload()).not.toHaveProperty("enforcement");
+        expect(enrollmentCalls()).toEqual(["newPayerEnforcement.register"]);
+      },
+    );
+
+    it("keeps the scheduled score when the run cannot be bound", async () => {
+      process.env.VERCEL_ENV = "preview";
+      process.env.NEW_PAYER_ENFORCEMENT_PREVIEW_ENROLLMENT = "true";
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+      livePaidStart({ livemode: false });
+      mockMutation.mockImplementation(async (reference) => {
+        if (reference === "newPayerEnforcement.register")
+          return { status: "enrolled" };
+        throw new Error("unavailable");
+      });
+      await expect(queue()).resolves.toBe("queued");
+      expect(payload().enforcement).toEqual({ target: "preview" });
+      expect(enrollmentCalls()).toEqual([
+        "newPayerEnforcement.register",
+        "newPayerEnforcement.bindRun",
+      ]);
+    });
   });
 });

@@ -1,0 +1,36 @@
+import { v } from "convex/values";
+import {
+  NEW_PAYER_CONFIRMATION_HOLDS,
+  NEW_PAYER_ENFORCEMENT_CATEGORIES,
+  NEW_PAYER_ENFORCEMENT_HOLDS,
+  NEW_PAYER_ENFORCEMENT_REQUEST_LABELS,
+  NEW_PAYER_ENFORCEMENT_TARGETS,
+  NEW_PAYER_MODEL_COST_STATUSES,
+} from "../../lib/abuse/new-payer-enforcement-policy";
+
+const literals = <T extends string>(values: readonly T[]) =>
+  v.union(...values.map((value) => v.literal(value)));
+
+export const newPayerEnforcementTargetValidator = literals(
+  NEW_PAYER_ENFORCEMENT_TARGETS,
+);
+export const newPayerEnforcementCategoryValidator = literals(
+  NEW_PAYER_ENFORCEMENT_CATEGORIES,
+);
+export const newPayerEnforcementHoldValidator = literals(
+  NEW_PAYER_ENFORCEMENT_HOLDS,
+);
+export const newPayerConfirmationHoldValidator = literals(
+  NEW_PAYER_CONFIRMATION_HOLDS,
+);
+export const newPayerEnforcementRequestLabelValidator = literals(
+  Object.values(NEW_PAYER_ENFORCEMENT_REQUEST_LABELS),
+);
+export const newPayerModelCostStatusValidator = literals(
+  NEW_PAYER_MODEL_COST_STATUSES,
+);
+export const newPayerModelCostValidator = v.union(
+  v.object({ status: v.literal("not_called") }),
+  v.object({ status: v.literal("unknown") }),
+  v.object({ status: v.literal("reported"), usd: v.number() }),
+);

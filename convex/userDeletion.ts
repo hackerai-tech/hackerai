@@ -48,6 +48,7 @@ export const USER_DELETION_TABLE_POLICY = {
     "subagent_events",
     "subagent_work_items",
     "subagent_runs",
+    "new_payer_enforcements",
   ],
   anonymize: [
     "usage_logs",
@@ -513,6 +514,11 @@ async function cleanupUserDataForUser(
   >(ctx, budget, "user_customization", "by_user_id", (q) =>
     q.eq("user_id", userId),
   );
+  const newPayerEnforcementBatch = await collectByIndexBatch<
+    Doc<"new_payer_enforcements">
+  >(ctx, budget, "new_payer_enforcements", "by_user", (q) =>
+    q.eq("user_id", userId),
+  );
   const localSandboxTokensBatch = await collectByIndexBatch<
     Doc<"local_sandbox_tokens">
   >(ctx, budget, "local_sandbox_tokens", "by_user_id", (q) =>
@@ -638,6 +644,7 @@ async function cleanupUserDataForUser(
     subagentEventsBatch,
     subagentWorkItemsBatch,
     subagentRunsBatch,
+    newPayerEnforcementBatch,
   ];
   stats.hasMore ||= deletionBatches.some((batch) => batch.hasMore);
 
@@ -726,6 +733,13 @@ async function cleanupUserDataForUser(
   await deleteDocs(ctx, stats, "subagent_events", subagentEvents, mode);
   await deleteDocs(ctx, stats, "subagent_work_items", subagentWorkItems, mode);
   await deleteDocs(ctx, stats, "subagent_runs", subagentRuns, mode);
+  await deleteDocs(
+    ctx,
+    stats,
+    "new_payer_enforcements",
+    newPayerEnforcementBatch.docs,
+    mode,
+  );
   await deleteDocs(
     ctx,
     stats,
