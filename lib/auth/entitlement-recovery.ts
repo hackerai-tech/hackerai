@@ -184,12 +184,26 @@ function recordLifetimeMs(record: RecoveryRecord): number {
   );
 }
 
+function recordIsAccepted(
+  record: RecoveryRecord,
+  now: number,
+  maxRecordAgeMs?: number,
+): boolean {
+  const ageMs = now - record.checkedAt;
+  const acceptedAgeMs = Math.min(
+    maxRecordAgeMs ?? Infinity,
+    recordLifetimeMs(record),
+  );
+  return ageMs >= -MAX_RECORD_CLOCK_SKEW_MS && ageMs < acceptedAgeMs;
+}
+
 async function lookupAndRecord(
   key: string,
   userId: string,
   organizationId: string,
   store: EntitlementRecoveryStore,
   deps: EntitlementRecoveryDeps,
+  maxRecordAgeMs?: number,
 ): Promise<AuthorizedSubscription> {
   let record: RecoveryRecord;
   try {
@@ -247,7 +261,7 @@ async function lookupAndRecord(
     const current = parseRecoveryRecord(
       typeof written === "string" ? safeJsonParse(written) : written,
     );
-    return current
+    return current && recordIsAccepted(current, deps.now(), maxRecordAgeMs)
       ? answerFromRecord(current, deps.now())
       : { tier: "free", recheckAfterMs: FAILURE_RECHECK_MS };
   }
@@ -315,16 +329,7 @@ async function resolveAuthorization(
   } catch {
     return { tier: tokenSubscription, recheckAfterMs: FAILURE_RECHECK_MS };
   }
-  const recordAgeMs = record ? deps.now() - record.checkedAt : null;
-  const acceptedAgeMs = record
-    ? Math.min(maxRecordAgeMs ?? Infinity, recordLifetimeMs(record))
-    : 0;
-  if (
-    record &&
-    recordAgeMs !== null &&
-    recordAgeMs >= -MAX_RECORD_CLOCK_SKEW_MS &&
-    recordAgeMs < acceptedAgeMs
-  ) {
+  if (record && recordIsAccepted(record, deps.now(), maxRecordAgeMs)) {
     return answerFromRecord(record, deps.now());
   }
 
@@ -332,7 +337,14 @@ async function resolveAuthorization(
   if (inflight) return inflight;
   const lookup = (async () => {
     try {
-      return await lookupAndRecord(key, userId, organizationId, store, deps);
+      return await lookupAndRecord(
+        key,
+        userId,
+        organizationId,
+        store,
+        deps,
+        maxRecordAgeMs,
+      );
     } finally {
       inflightLookups.delete(key);
     }

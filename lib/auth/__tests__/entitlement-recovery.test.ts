@@ -604,6 +604,31 @@ describe("resolveAuthorizedSubscription", () => {
       );
     });
 
+    it("rejects a write-race record outside the read-side clock-skew bound", async () => {
+      const { deps, store, clients } = setup();
+      const key = "auth:billing-entitlement:v1:user_future_race:org_1";
+      store.records.set(key, {
+        value: {
+          tier: "pro-plus",
+          checkedAt: deps.now() + 60_001,
+          outcome: "verified",
+        },
+        ex: 600,
+      });
+      clients.stripe.subscriptions.list.mockResolvedValueOnce({
+        has_more: false,
+        data: [],
+      } as never);
+
+      await expect(
+        resolveAuthorizedSubscriptionWithin(apiCheck("user_future_race"), deps),
+      ).resolves.toEqual({ tier: "free", recheckAfterMs: 60_000 });
+      expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(1);
+      expect(store.records.get(key)?.value).toEqual(
+        expect.objectContaining({ tier: "pro-plus" }),
+      );
+    });
+
     it("does not recreate an expired paid record when its timed-out write arrives late", async () => {
       const { deps, store, clients, advance } = setup({ storeTimeoutMs: 5 });
       const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
