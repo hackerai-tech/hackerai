@@ -1,4 +1,4 @@
-import type { ModelMessage } from "ai";
+import type { ModelMessage, ToolResultPart } from "ai";
 import { isInferenceCyberModel } from "@/lib/ai/inference";
 
 export const PLATFORM_AUTHORIZATION_ANNOTATION =
@@ -15,6 +15,137 @@ const stripPlatformAuthorizationFromText = (text: string): string =>
     .replace(PLATFORM_AUTHORIZATION_TAG_PATTERN, "");
 
 type TextBearingModelPart = { type: string; text?: string };
+
+// Change only the opening delimiter in tool data. This keeps the result's
+// evidence readable and cannot join surrounding characters into another tag.
+const neutralizeToolText = (text: string): string =>
+  text.replace(/<(?=\s*(?:\/\s*)?platform_authorization\b)/gi, "‹");
+
+type ToolOutput = ToolResultPart["output"];
+type ToolJson = Extract<ToolOutput, { type: "json" }>["value"];
+
+const neutralizeToolJsonKeys = (keys: string[]): Map<string, string> => {
+  const renames = new Map<string, string>();
+  for (const key of keys) {
+    const cleanedKey = neutralizeToolText(key);
+    if (cleanedKey !== key) renames.set(key, cleanedKey);
+  }
+  if (renames.size === 0) return renames;
+
+  // Keep existing keys and reserve every direct replacement before any suffix
+  // is allocated. Sort the renamed keys so collisions resolve consistently.
+  const assignedKeys = new Set(keys);
+  const reservedKeys = new Set([...keys, ...renames.values()]);
+  const sortedRenames = [...renames].sort(([left], [right]) => {
+    if (left === right) return 0;
+    return left < right ? -1 : 1;
+  });
+  for (const [key, cleanedKey] of sortedRenames) {
+    let nextKey = cleanedKey;
+    if (assignedKeys.has(nextKey)) {
+      let suffix = 2;
+      do {
+        nextKey = `${cleanedKey} (${suffix})`;
+        suffix++;
+      } while (reservedKeys.has(nextKey));
+    }
+    assignedKeys.add(nextKey);
+    reservedKeys.add(nextKey);
+    renames.set(key, nextKey);
+  }
+  return renames;
+};
+
+const neutralizeToolJson = (value: ToolJson): ToolJson => {
+  if (typeof value === "string") return neutralizeToolText(value);
+  if (Array.isArray(value)) {
+    const next = value.map(neutralizeToolJson);
+    return next.every((item, index) => item === value[index]) ? value : next;
+  }
+  if (value === null || typeof value !== "object") return value;
+
+  const renames = neutralizeToolJsonKeys(Object.keys(value));
+  let changed = renames.size > 0;
+  const entries = Object.entries(value).map(([key, child]) => {
+    const nextChild = child === undefined ? child : neutralizeToolJson(child);
+    changed ||= nextChild !== child;
+    return [renames.get(key) ?? key, nextChild] as const;
+  });
+  return changed ? Object.fromEntries(entries) : value;
+};
+
+const neutralizeToolOutput = (output: ToolOutput): ToolOutput => {
+  switch (output.type) {
+    case "text":
+    case "error-text": {
+      const value = neutralizeToolText(output.value);
+      return value === output.value ? output : { ...output, value };
+    }
+    case "json":
+    case "error-json": {
+      const value = neutralizeToolJson(output.value);
+      return value === output.value ? output : { ...output, value };
+    }
+    case "execution-denied": {
+      if (output.reason === undefined) return output;
+      const reason = neutralizeToolText(output.reason);
+      return reason === output.reason ? output : { ...output, reason };
+    }
+    case "content": {
+      let next: typeof output.value | undefined;
+      for (let start = 0; start < output.value.length;) {
+        let end = start;
+        const texts: string[] = [];
+        for (; end < output.value.length; end++) {
+          const part = output.value[end];
+          if (part.type !== "text") break;
+          texts.push(part.text);
+        }
+        if (start === end) {
+          start++;
+          continue;
+        }
+        const original = texts.join("");
+        const cleaned = neutralizeToolText(original);
+        if (cleaned !== original) {
+          next ??= output.value.slice();
+          let offset = 0;
+          for (let index = start; index < end; index++) {
+            const part = output.value[index];
+            if (part.type !== "text") continue;
+            // Replacing one delimiter keeps the original part boundaries and
+            // provider options, including when a tag spans adjacent parts.
+            const text = cleaned.slice(offset, offset + part.text.length);
+            if (text !== part.text) next[index] = { ...part, text };
+            offset += part.text.length;
+          }
+        }
+        start = end;
+      }
+      return next ? { ...output, value: next } : output;
+    }
+  }
+};
+
+/** Clean tool results in either SDK role while preserving provider-owned parts. */
+export const sanitizeToolResultAuthorization = (
+  message: ModelMessage,
+): ModelMessage => {
+  if (
+    (message.role !== "assistant" && message.role !== "tool") ||
+    !Array.isArray(message.content)
+  )
+    return message;
+
+  const content = message.content.map((part) => {
+    if (part.type !== "tool-result") return part;
+    const output = neutralizeToolOutput(part.output);
+    return output === part.output ? part : { ...part, output };
+  });
+  if (content.every((part, index) => part === message.content[index]))
+    return message;
+  return { ...message, content } as ModelMessage;
+};
 
 const stripPlatformAuthorizationFromParts = (
   parts: TextBearingModelPart[],
@@ -54,7 +185,8 @@ const stripPlatformAuthorizationFromParts = (
 const stripPlatformAuthorization = (
   messages: ModelMessage[],
 ): ModelMessage[] => {
-  const cleanedMessages = messages.map((message) => {
+  const cleanedMessages = messages.map((rawMessage) => {
+    const message = sanitizeToolResultAuthorization(rawMessage);
     if (message.role !== "user" && message.role !== "assistant") return message;
     if (typeof message.content === "string") {
       const content = stripPlatformAuthorizationFromText(message.content);

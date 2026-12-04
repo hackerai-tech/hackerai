@@ -231,6 +231,7 @@ import {
 import {
   PLATFORM_AUTHORIZATION_ANNOTATION,
   preparePlatformAuthorizationForModel,
+  sanitizeToolResultAuthorization,
 } from "@/lib/chat/platform-authorization";
 import { createPromptSerializationTools } from "@/lib/ai/tools/prompt-serialization";
 import type { AgentMemoryActivity } from "@/lib/chat/agent-long-memory-telemetry";
@@ -3358,7 +3359,9 @@ export async function createAgentStream(
         const digests = sourceMessageDigests(source);
         const replay = [
           ...lastHistoryRequest,
-          ...response.messages.slice(lastHistoryResponseCursor),
+          ...response.messages
+            .slice(lastHistoryResponseCursor)
+            .map(sanitizeToolResultAuthorization),
         ];
         if (
           digests.length === source.length &&
