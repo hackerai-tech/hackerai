@@ -32,6 +32,22 @@ function isLocalFilePath(href: string | undefined): boolean {
   return href.startsWith("/") || href.startsWith("~/");
 }
 
+/**
+ * Decode a local path href without throwing during render: quote a stray `%`
+ * and retry, then fall back to the raw href (e.g. `%FF` is not UTF-8).
+ */
+function decodeLocalPath(href: string): string {
+  try {
+    return decodeURIComponent(href);
+  } catch {
+    try {
+      return decodeURIComponent(href.replace(/%(?![0-9a-f]{2})/gi, "%25"));
+    } catch {
+      return href;
+    }
+  }
+}
+
 interface MemoizedMarkdownProps {
   content: string;
   isAnimating?: boolean;
@@ -61,7 +77,7 @@ const MarkdownLink: NonNullable<Components["a"]> = ({ children, href }) => {
   }
   // Local file paths: clickable in Tauri, plain text on web
   if (isLocalFilePath(href)) {
-    const decodedPath = decodeURIComponent(href!);
+    const decodedPath = decodeLocalPath(href!);
     if (isTauriEnvironment()) {
       return (
         <Tooltip>
