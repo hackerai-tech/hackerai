@@ -6,7 +6,11 @@ import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import { internalAction } from "./lib/serviceFunctions";
 import { deliverSuspensionNotice } from "../lib/suspension-notice-delivery";
-import type { SuspensionNoticeOutcome } from "../lib/suspension-notice-mail";
+import {
+  buildRestorationNotice,
+  sendNotice,
+  type SuspensionNoticeOutcome,
+} from "../lib/suspension-notice-mail";
 
 let workosInstance: WorkOS | null = null;
 
@@ -26,13 +30,22 @@ function getWorkOS(): WorkOS {
   return workosInstance;
 }
 
-/** Email the account address about an account ban. Queued by queueSuspensionNotice. */
+/**
+ * Email the account address about a ban, or about the account being restored.
+ * Queued by queueSuspensionNotice and queueRestorationNotice.
+ */
 export const deliver = internalAction({
-  args: { suspensionId: v.id("user_suspensions") },
+  args: {
+    suspensionId: v.id("user_suspensions"),
+    kind: v.optional(
+      v.union(v.literal("suspension"), v.literal("restoration")),
+    ),
+  },
   returns: v.null(),
-  handler: async (ctx, { suspensionId }) => {
+  handler: async (ctx, { suspensionId, kind = "suspension" }) => {
     const claim = await ctx.runMutation(internal.suspensionNotices.claim, {
       suspensionId,
+      kind,
     });
     if (!claim) return null;
 
@@ -48,23 +61,27 @@ export const deliver = internalAction({
     } catch {
       email = undefined;
     }
-    const outcome: SuspensionNoticeOutcome = email
-      ? await deliverSuspensionNotice(email, claim.reason, suspensionId)
-      : {
+    const outcome: SuspensionNoticeOutcome = !email
+      ? {
           status:
             lookupError === "account_email_unverified" ? "failed" : "retry",
           error: lookupError,
-        };
+        }
+      : kind === "restoration"
+        ? await sendNotice(email, buildRestorationNotice())
+        : await deliverSuspensionNotice(email, claim.reason, suspensionId);
 
     await ctx.runMutation(internal.suspensionNotices.finish, {
       suspensionId,
       attempt: claim.attempt,
       status: outcome.status,
       error: outcome.error,
+      kind,
     });
     console.log(
       JSON.stringify({
         event: "suspension_notice_attempt",
+        kind,
         suspension_id: suspensionId,
         attempt: claim.attempt,
         outcome: outcome.status,

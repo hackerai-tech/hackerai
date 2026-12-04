@@ -21,7 +21,10 @@ const indexedQuery = (rows: any[]) => () => ({
     const matches = rows.filter((row) =>
       Object.entries(filters).every(([field, value]) => row[field] === value),
     );
-    return { collect: async () => matches };
+    return {
+      collect: async () => matches,
+      order: () => ({ first: async () => matches[0] ?? null }),
+    };
   },
   async *[Symbol.asyncIterator]() {
     yield* rows;
@@ -126,6 +129,73 @@ describe("suspension notices", () => {
       await expect(
         run("claim", ctx, { suspensionId: "suspension" }),
       ).resolves.toMatchObject({ attempt: 1 });
+    }
+  });
+
+  it("cancels a restored email if the account is banned again first", async () => {
+    const restoring = {
+      status: "resolved",
+      notice_status: "sent",
+      restore_notice_status: "pending",
+      restore_notice_attempts: 0,
+    };
+    const ready = fixture(restoring);
+    await expect(
+      run("claim", ready.ctx, {
+        suspensionId: "suspension",
+        kind: "restoration",
+      }),
+    ).resolves.toMatchObject({ attempt: 1 });
+    // The ban notice receipt is untouched.
+    expect(ready.row).toMatchObject({
+      notice_status: "sent",
+      restore_notice_status: "sending",
+    });
+
+    const rebanned = fixture(restoring, [
+      {
+        _id: "new-ban",
+        user_id: "user_1",
+        status: "active",
+        category: "dispute_fraudulent",
+      },
+    ]);
+    await expect(
+      run("claim", rebanned.ctx, {
+        suspensionId: "suspension",
+        kind: "restoration",
+      }),
+    ).resolves.toBeNull();
+    expect(rebanned.row).toMatchObject({
+      restore_notice_status: "canceled",
+      restore_notice_error: "account_suspended",
+    });
+  });
+
+  it("emails a restored notice when the ban is lifted while its email sends", async () => {
+    process.env.CLOUDFLARE_ACCOUNT_ID = "account";
+    process.env.CLOUDFLARE_EMAIL_API_TOKEN = "token";
+    try {
+      for (const settle of ["finish", "expireClaim"] as const) {
+        const { row, ctx } = fixture();
+        const claim = await run("claim", ctx, { suspensionId: "suspension" });
+        // Support lifts the ban before the send settles.
+        row.status = "resolved";
+        await run(settle, ctx, {
+          suspensionId: "suspension",
+          attempt: claim.attempt,
+          status: "sent",
+        });
+        expect(row.restore_notice_status).toBe("pending");
+        expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+          0,
+          expect.anything(),
+          { suspensionId: "suspension", kind: "restoration" },
+        );
+      }
+    } finally {
+      delete process.env.CLOUDFLARE_ACCOUNT_ID;
+      delete process.env.CLOUDFLARE_EMAIL_API_TOKEN;
     }
   });
 

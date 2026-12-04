@@ -18,8 +18,11 @@ import {
   boundedAbuseCiphertext as boundedCiphertext,
   releaseLocalAccess,
 } from "./lib/abuseResponse";
-import { queueSuspensionNotice } from "./lib/suspensionNotices";
-import type { Doc } from "./_generated/dataModel";
+import {
+  queueRestorationNotice,
+  queueSuspensionNotice,
+} from "./lib/suspensionNotices";
+import type { Doc, Id } from "./_generated/dataModel";
 import { MAX_SUBAGENTS_PER_PARENT_RUN } from "../lib/ai/subagents/contracts";
 
 const operatorArgs = { serviceKey: v.string(), actor: v.string() };
@@ -429,6 +432,7 @@ export const resolve = mutation({
       .unique();
     if (response && (response.operationExpiresAt ?? 0) > Date.now())
       throw new Error("Late-report response is still in progress");
+    const lifted: Id<"user_suspensions">[] = [];
     if (row.containment) {
       const suspension = await ctx.db
         .query("user_suspensions")
@@ -441,13 +445,15 @@ export const resolve = mutation({
       if (
         suspension?.category === "security_abuse" &&
         suspension.source === "support"
-      )
+      ) {
         await ctx.db.patch(suspension._id, {
           status: "resolved",
           resolved_at: Date.now(),
           resolved_reason: "case_review_completed",
           updated_at: Date.now(),
         });
+        lifted.push(suspension._id);
+      }
     }
     if (response) {
       // Release only the exact restriction this case recorded or adopted.
@@ -458,18 +464,22 @@ export const resolve = mutation({
         late.category === "security_abuse" &&
         late.source === "support" &&
         late.status === "active"
-      )
+      ) {
         await ctx.db.patch(late._id, {
           status: "resolved",
           resolved_at: Date.now(),
           resolved_reason: "case_review_completed",
           updated_at: Date.now(),
         });
+        lifted.push(late._id);
+      }
     }
     // A containment-only case can hold the last security restriction that kept
     // an earlier late-report case's local-access block in place.
     const owner = response?.userId ?? row.containment?.userId;
     if (owner) await releaseLocalAccess(ctx, owner);
+    // After every lift, so the account's last ban decides the restored email.
+    for (const liftedId of lifted) await queueRestorationNotice(ctx, liftedId);
     await event(ctx, row, args.actor, "resolved", args.decision);
     await ctx.db.patch(row._id, {
       status: "resolved",

@@ -144,6 +144,7 @@ function makeMockCtx(
       })),
       first: async () => filteredRows()[0] ?? null,
       take: async (count: number) => filteredRows().slice(0, count),
+      collect: async () => filteredRows(),
     };
     return result;
   };
@@ -274,6 +275,65 @@ describe("userSuspensions", () => {
         expect.anything(),
         { suspensionId: rows[0]._id },
       );
+    });
+
+    it("emails once that the account is restored when its last emailed ban is lifted", async () => {
+      const { upsertActive, resolveBySource } =
+        await import("../userSuspensions");
+      const { ctx, rows } = makeMockCtx();
+      const first = {
+        ...baseArgs,
+        category: "support_confirmed_fraud",
+        source: "support",
+        sourceId: "support_case:1",
+      };
+      const second = { ...first, sourceId: "support_case:2" };
+      await (upsertActive as any).handler(ctx, first);
+      await (upsertActive as any).handler(ctx, second);
+      // Only the first ban's email went out; the second was a duplicate.
+      Object.assign(rows[0], {
+        notice_status: "sent",
+        notice_updated_at: 9_000,
+      });
+      ctx.scheduler.runAfter.mockClear();
+      const resolve = (sourceId: string) =>
+        (resolveBySource as any).handler(ctx, {
+          serviceKey: SERVICE_KEY,
+          userId: baseArgs.userId,
+          sourceId,
+        });
+
+      // Still banned by the second case: not restored yet.
+      await resolve(first.sourceId);
+      expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+
+      await resolve(second.sourceId);
+      await resolve(second.sourceId); // a support retry
+      expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+      expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+        0,
+        expect.anything(),
+        {
+          suspensionId: rows[1]._id,
+          kind: "restoration",
+        },
+      );
+      expect((rows[1] as any).restore_notice_status).toBe("pending");
+    });
+
+    it("sends no restored email to an account that was never emailed about the ban", async () => {
+      const { upsertActive, resolveBySource } =
+        await import("../userSuspensions");
+      const { ctx, rows } = makeMockCtx();
+      await (upsertActive as any).handler(ctx, baseArgs);
+      rows[0].notice_status = "failed";
+      ctx.scheduler.runAfter.mockClear();
+      await (resolveBySource as any).handler(ctx, {
+        serviceKey: SERVICE_KEY,
+        userId: baseArgs.userId,
+        sourceId: baseArgs.sourceId,
+      });
+      expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
     });
 
     it("does not email billing holds or when sending is not configured", async () => {

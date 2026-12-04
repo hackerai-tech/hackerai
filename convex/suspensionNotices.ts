@@ -1,77 +1,133 @@
 import { v } from "convex/values";
 import { internalMutation } from "./lib/serviceFunctions";
 import { internal } from "./_generated/api";
+import type { Doc } from "./_generated/dataModel";
+import { getActiveChatAccessBlockingSuspension } from "./lib/chatAccessSuspensions";
+import { queueRestorationNotice } from "./lib/suspensionNotices";
 import { isSuspensionNoticeCategory } from "../lib/suspension-notice-mail";
 
 const MAX_ATTEMPTS = 4;
 // Longer than the send timeout plus the WorkOS lookup.
 const SEND_LEASE_MS = 120_000;
 
+const kindArg = v.optional(
+  v.union(v.literal("suspension"), v.literal("restoration")),
+);
+type Kind = "suspension" | "restoration";
+type NoticeStatus = NonNullable<Doc<"user_suspensions">["notice_status"]>;
+
+/** The ban notice and the restored notice keep separate receipts per row. */
+function noticeState(row: Doc<"user_suspensions">, kind: Kind) {
+  return kind === "restoration"
+    ? {
+        status: row.restore_notice_status,
+        attempts: row.restore_notice_attempts,
+      }
+    : { status: row.notice_status, attempts: row.notice_attempts };
+}
+
+function noticePatch(
+  kind: Kind,
+  update: { status: NoticeStatus; attempts?: number; error?: string },
+) {
+  const now = Date.now();
+  return kind === "restoration"
+    ? {
+        restore_notice_status: update.status,
+        ...(update.attempts === undefined
+          ? {}
+          : { restore_notice_attempts: update.attempts }),
+        restore_notice_error: update.error,
+        restore_notice_updated_at: now,
+      }
+    : {
+        notice_status: update.status,
+        ...(update.attempts === undefined
+          ? {}
+          : { notice_attempts: update.attempts }),
+        notice_error: update.error,
+        notice_updated_at: now,
+      };
+}
+
 export const claim = internalMutation({
-  args: { suspensionId: v.id("user_suspensions") },
+  args: { suspensionId: v.id("user_suspensions"), kind: kindArg },
   returns: v.union(
     v.null(),
     v.object({ userId: v.string(), reason: v.string(), attempt: v.number() }),
   ),
-  handler: async (ctx, { suspensionId }) => {
+  handler: async (ctx, { suspensionId, kind = "suspension" }) => {
     const row = await ctx.db.get(suspensionId);
-    if (!row || row.notice_status !== "pending") return null;
-    const now = Date.now();
-    // Support may lift the ban while a retry waits.
-    if (row.status !== "active" || !isSuspensionNoticeCategory(row.category)) {
-      await ctx.db.patch(suspensionId, {
-        notice_status: "canceled",
-        notice_updated_at: now,
-      });
-      return null;
-    }
-    // One email per account and reason: several fraud disputes on one
-    // account each create a ban row. A pending sibling does not count, so a
-    // sibling later canceled by a lifted ban never leaves the account unnotified.
-    const siblings = (
-      await ctx.db
-        .query("user_suspensions")
-        .withIndex("by_user_status_category_source_created", (q) =>
-          q
-            .eq("user_id", row.user_id)
-            .eq("status", "active")
-            .eq("category", row.category),
-        )
-        .collect()
-    ).filter((other) => other._id !== row._id);
-    if (
-      siblings.some(
-        (other) =>
-          other.notice_status === "sent" || other.notice_status === "uncertain",
-      )
-    ) {
-      await ctx.db.patch(suspensionId, {
-        notice_status: "canceled",
-        notice_error: "account_already_notified",
-        notice_updated_at: now,
-      });
-      return null;
-    }
-    // The sibling's send may still fail. Check again once its lease is over.
-    if (siblings.some((other) => other.notice_status === "sending")) {
-      await ctx.scheduler.runAfter(
-        SEND_LEASE_MS,
-        internal.suspensionNoticeActions.deliver,
-        { suspensionId },
+    if (!row || noticeState(row, kind).status !== "pending") return null;
+    const cancel = (error?: string) =>
+      ctx.db.patch(
+        suspensionId,
+        noticePatch(kind, { status: "canceled", error }),
       );
-      return null;
+
+    if (kind === "restoration") {
+      // A new ban while the email waited means the account is not restored.
+      if (
+        row.status !== "resolved" ||
+        (await getActiveChatAccessBlockingSuspension(ctx, row.user_id))
+      ) {
+        await cancel("account_suspended");
+        return null;
+      }
+    } else {
+      // Support may lift the ban while a retry waits.
+      if (
+        row.status !== "active" ||
+        !isSuspensionNoticeCategory(row.category)
+      ) {
+        await cancel();
+        return null;
+      }
+      // One email per account and reason: several fraud disputes on one
+      // account each create a ban row. A pending sibling does not count, so a
+      // sibling later canceled by a lifted ban never leaves the account unnotified.
+      const siblings = (
+        await ctx.db
+          .query("user_suspensions")
+          .withIndex("by_user_status_category_source_created", (q) =>
+            q
+              .eq("user_id", row.user_id)
+              .eq("status", "active")
+              .eq("category", row.category),
+          )
+          .collect()
+      ).filter((other) => other._id !== row._id);
+      if (
+        siblings.some(
+          (other) =>
+            other.notice_status === "sent" ||
+            other.notice_status === "uncertain",
+        )
+      ) {
+        await cancel("account_already_notified");
+        return null;
+      }
+      // The sibling's send may still fail. Check again once its lease is over.
+      if (siblings.some((other) => other.notice_status === "sending")) {
+        await ctx.scheduler.runAfter(
+          SEND_LEASE_MS,
+          internal.suspensionNoticeActions.deliver,
+          { suspensionId },
+        );
+        return null;
+      }
     }
-    const attempt = (row.notice_attempts ?? 0) + 1;
-    await ctx.db.patch(suspensionId, {
-      notice_status: "sending",
-      notice_attempts: attempt,
-      notice_updated_at: now,
-    });
+
+    const attempt = (noticeState(row, kind).attempts ?? 0) + 1;
+    await ctx.db.patch(
+      suspensionId,
+      noticePatch(kind, { status: "sending", attempts: attempt }),
+    );
     // An interrupted action may already have sent the email. Never resend it.
     await ctx.scheduler.runAfter(
       SEND_LEASE_MS,
       internal.suspensionNotices.expireClaim,
-      { suspensionId, attempt },
+      { suspensionId, attempt, kind },
     );
     return {
       userId: row.user_id,
@@ -92,28 +148,33 @@ export const finish = internalMutation({
       v.literal("uncertain"),
     ),
     error: v.optional(v.string()),
+    kind: kindArg,
   },
   returns: v.null(),
-  handler: async (ctx, { suspensionId, attempt, status, error }) => {
+  handler: async (
+    ctx,
+    { suspensionId, attempt, status, error, kind = "suspension" },
+  ) => {
     const row = await ctx.db.get(suspensionId);
-    if (
-      !row ||
-      row.notice_status !== "sending" ||
-      row.notice_attempts !== attempt
-    )
-      return null;
+    if (!row) return null;
+    const state = noticeState(row, kind);
+    if (state.status !== "sending" || state.attempts !== attempt) return null;
     const retry = status === "retry" && attempt < MAX_ATTEMPTS;
-    await ctx.db.patch(suspensionId, {
-      notice_status: retry ? "pending" : status === "retry" ? "failed" : status,
-      notice_error: error,
-      notice_updated_at: Date.now(),
-    });
+    await ctx.db.patch(
+      suspensionId,
+      noticePatch(kind, {
+        status: retry ? "pending" : status === "retry" ? "failed" : status,
+        error,
+      }),
+    );
     if (retry)
       await ctx.scheduler.runAfter(
         60_000 * 4 ** (attempt - 1),
         internal.suspensionNoticeActions.deliver,
-        { suspensionId },
+        { suspensionId, kind },
       );
+    if (kind === "suspension" && (status === "sent" || status === "uncertain"))
+      await queueRestorationNotice(ctx, suspensionId);
     return null;
   },
 });
@@ -161,16 +222,23 @@ export const requeuePlanRefused = internalMutation({
 });
 
 export const expireClaim = internalMutation({
-  args: { suspensionId: v.id("user_suspensions"), attempt: v.number() },
+  args: {
+    suspensionId: v.id("user_suspensions"),
+    attempt: v.number(),
+    kind: kindArg,
+  },
   returns: v.null(),
-  handler: async (ctx, { suspensionId, attempt }) => {
+  handler: async (ctx, { suspensionId, attempt, kind = "suspension" }) => {
     const row = await ctx.db.get(suspensionId);
-    if (row?.notice_status === "sending" && row.notice_attempts === attempt)
-      await ctx.db.patch(suspensionId, {
-        notice_status: "uncertain",
-        notice_error: "lease_expired",
-        notice_updated_at: Date.now(),
-      });
+    if (!row) return null;
+    const state = noticeState(row, kind);
+    if (state.status !== "sending" || state.attempts !== attempt) return null;
+    await ctx.db.patch(
+      suspensionId,
+      noticePatch(kind, { status: "uncertain", error: "lease_expired" }),
+    );
+    // A ban lifted while its email was in flight still gets a restored email.
+    if (kind === "suspension") await queueRestorationNotice(ctx, suspensionId);
     return null;
   },
 });

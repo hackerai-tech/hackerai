@@ -6,7 +6,10 @@ import {
   assertNoLiveAbuseOperation,
   releaseLocalAccess,
 } from "./lib/abuseResponse";
-import { queueSuspensionNotice } from "./lib/suspensionNotices";
+import {
+  queueRestorationNotice,
+  queueSuspensionNotice,
+} from "./lib/suspensionNotices";
 
 const suspensionCategoryValidator = v.union(
   v.literal("early_fraud_warning"),
@@ -228,6 +231,7 @@ export const resolveBySource = mutation({
     // remains; resolving the last one lifts that block.
     if (suspension.category === "security_abuse")
       await releaseLocalAccess(ctx, args.userId);
+    await queueRestorationNotice(ctx, suspension._id);
 
     return { resolved: true };
   },

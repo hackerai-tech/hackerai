@@ -175,6 +175,7 @@ test("a Proton DNS failure schedules a retry and the next attempt can send", asy
   });
   expect(scheduler.runAfter).toHaveBeenCalledWith(60_000, expect.anything(), {
     suspensionId: row._id,
+    kind: "suspension",
   });
   await attempt();
   expect(row).toMatchObject({ notice_status: "sent", notice_attempts: 2 });

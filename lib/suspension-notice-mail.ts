@@ -1,4 +1,4 @@
-import { getSuspensionMessage } from "./suspensionMessage";
+import { mapBlockedReasonToLabel } from "./suspensionMessage";
 
 /**
  * Account bans that block chat access get an email to the account address.
@@ -22,33 +22,142 @@ export function suspensionNoticeConfigured(): boolean {
   );
 }
 
-// Plain addresses match the format verified against the live API.
-export const SUSPENSION_NOTICE_FROM = "noreply@notify.hackerai.co";
+export const SUSPENSION_NOTICE_FROM = {
+  address: "noreply@notify.hackerai.co",
+  name: "HackerAI",
+};
+/**
+ * Replies go to the team inbox named by `SUSPENSION_NOTICE_REPLY_TO`, kept in
+ * deployment config rather than source. Unset, the email has no Reply-To and
+ * does not invite replies.
+ */
+export function noticeReplyTo(): string | undefined {
+  const address = process.env.SUSPENSION_NOTICE_REPLY_TO?.trim();
+  return address && /^[^\s@]+@[^\s@]+$/.test(address) ? address : undefined;
+}
+
+const SUPPORT_URL = "https://help.hackerai.co/";
+const APP_URL = "https://hackerai.co/";
+const ICON_URL = "https://hackerai.co/icon-192x192.png";
+
+export type NoticeMessage = { subject: string; text: string; html: string };
 
 export type SuspensionNoticeOutcome = {
   status: "sent" | "retry" | "failed" | "uncertain";
   error?: string;
 };
 
-/** `reason` is `<category>:<source_id>`, as the in-app suspension message uses. */
+const escapeHtml = (value: string) =>
+  value.replace(
+    /[&<>"']/g,
+    (char) =>
+      ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      })[char]!,
+  );
+
+type Layout = {
+  subject: string;
+  heading: string;
+  paragraphs: string[];
+  action: { label: string; url: string };
+};
+
+/** One plain-text and one HTML rendering of the same notice. */
+function render({ subject, heading, paragraphs, action }: Layout) {
+  const footer = "This email was sent to the address on your HackerAI account.";
+  const text = [
+    "Hello,",
+    "",
+    ...paragraphs.flatMap((paragraph) => [paragraph, ""]),
+    `${action.label}: ${action.url}`,
+    "",
+    "HackerAI",
+    "",
+    footer,
+    "",
+  ].join("\n");
+
+  // Table layout with inline styles: the subset every major mail client renders.
+  const body = paragraphs
+    .map(
+      (paragraph) =>
+        `<p style="margin:0 0 16px;font-size:15px;line-height:24px;color:#3f3f46;">${escapeHtml(paragraph)}</p>`,
+    )
+    .join("");
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>${escapeHtml(subject)}</title>
+</head>
+<body style="margin:0;padding:0;background:#f4f4f5;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f5;">
+<tr><td align="center" style="padding:32px 16px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#ffffff;border:1px solid #e4e4e7;border-radius:12px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+<tr><td style="padding:28px 32px 0;">
+<table role="presentation" cellpadding="0" cellspacing="0"><tr>
+<td style="vertical-align:middle;"><img src="${ICON_URL}" width="32" height="32" alt="" style="display:block;border:0;border-radius:8px;"></td>
+<td style="vertical-align:middle;padding-left:10px;font-size:16px;font-weight:600;color:#09090b;">HackerAI</td>
+</tr></table>
+</td></tr>
+<tr><td style="padding:24px 32px 8px;">
+<h1 style="margin:0 0 16px;font-size:20px;line-height:28px;font-weight:600;color:#09090b;">${escapeHtml(heading)}</h1>
+${body}
+<table role="presentation" cellpadding="0" cellspacing="0" style="margin:8px 0 24px;"><tr>
+<td style="border-radius:8px;background:#09090b;"><a href="${action.url}" style="display:inline-block;padding:12px 20px;font-size:14px;font-weight:600;color:#ffffff;text-decoration:none;border-radius:8px;">${escapeHtml(action.label)}</a></td>
+</tr></table>
+</td></tr>
+</table>
+<p style="max-width:520px;margin:16px auto 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;color:#71717a;text-align:center;">${escapeHtml(footer)}</p>
+</td></tr>
+</table>
+</body>
+</html>
+`;
+  return { subject, text, html };
+}
+
+/**
+ * `reason` is `<category>:<source_id>`, as the in-app suspension message uses.
+ * Only the category's public label is shown, never the source ID.
+ */
 export function buildSuspensionNotice(
   reason: string,
-  { repliesMonitored = false } = {},
-) {
-  return {
+  { repliesReachTeam = Boolean(noticeReplyTo()) } = {},
+): NoticeMessage {
+  return render({
     subject: "Your HackerAI account has been suspended",
-    text: [
-      "Hello,",
-      "",
-      getSuspensionMessage(reason),
-      "",
-      "This message was sent to the email address on your HackerAI account." +
-        (repliesMonitored ? "" : " Replies to this address are not monitored."),
-      "",
-      "HackerAI",
-      "",
-    ].join("\n"),
-  };
+    heading: "Your account has been suspended",
+    paragraphs: [
+      `Your HackerAI account has been suspended due to ${mapBlockedReasonToLabel(reason)}.`,
+      "If you believe this is a mistake, contact our support team." +
+        (repliesReachTeam ? " You can also reply to this email." : ""),
+    ],
+    action: { label: "Contact support", url: SUPPORT_URL },
+  });
+}
+
+export function buildRestorationNotice({
+  repliesReachTeam = Boolean(noticeReplyTo()),
+} = {}): NoticeMessage {
+  return render({
+    subject: "Your HackerAI account has been restored",
+    heading: "Your account has been restored",
+    paragraphs: [
+      "Your HackerAI account has been restored, and you can use HackerAI again.",
+      repliesReachTeam
+        ? "Thanks for your patience. If you have any questions, reply to this email."
+        : `Thanks for your patience. If you have any questions, contact support at ${SUPPORT_URL}`,
+    ],
+    action: { label: "Open HackerAI", url: APP_URL },
+  });
 }
 
 /**
@@ -56,9 +165,9 @@ export function buildSuspensionNotice(
  * key, so a request that may have reached Cloudflare without a response is
  * reported as uncertain and never resent.
  */
-export async function sendSuspensionNotice(
+export async function sendNotice(
   to: string,
-  reason: string,
+  message: NoticeMessage,
   fetchImpl: typeof fetch = fetch,
 ): Promise<SuspensionNoticeOutcome> {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -80,8 +189,9 @@ export async function sendSuspensionNotice(
         },
         body: JSON.stringify({
           from: SUSPENSION_NOTICE_FROM,
+          ...(noticeReplyTo() ? { reply_to: noticeReplyTo() } : {}),
           to,
-          ...buildSuspensionNotice(reason),
+          ...message,
         }),
         signal: AbortSignal.timeout(15_000),
       },
@@ -119,4 +229,12 @@ export async function sendSuspensionNotice(
   if (result?.suppressed_recipients?.length)
     return { status: "failed", error: "suppressed" };
   return { status: "uncertain", error: "no_recipient_result" };
+}
+
+export function sendSuspensionNotice(
+  to: string,
+  reason: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<SuspensionNoticeOutcome> {
+  return sendNotice(to, buildSuspensionNotice(reason), fetchImpl);
 }
