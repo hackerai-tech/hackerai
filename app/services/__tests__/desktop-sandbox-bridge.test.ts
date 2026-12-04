@@ -3668,6 +3668,31 @@ describe("heartbeat auth hold", () => {
       }
     });
 
+    it("keeps the original timeout when a clock rollback wakes a pending hold", async () => {
+      const { bridge, config, onTerminated, commit } =
+        await rejectedDuringRecovery();
+      try {
+        const elapsed = 10_000;
+        await jest.advanceTimersByTimeAsync(elapsed);
+        jest.setSystemTime(Date.now() - 60 * 60 * 1_000);
+        commit(LOADING, "token_recovery");
+        await flushAsync();
+
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - elapsed - 1,
+        );
+        expect(onTerminated).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        expect(heartbeatStops()).toEqual([
+          expect.objectContaining({ holdEnd: "deadline" }),
+        ]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
     it("does not reissue when the authenticated commit wakes it after the deadline", async () => {
       const { bridge, config, onTerminated, commit } =
         await rejectedDuringRecovery();

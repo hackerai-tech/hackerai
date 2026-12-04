@@ -592,17 +592,11 @@ const HEARTBEAT_AUTH_RECOVERY_PROVIDER_STATES =
     "authkit_loading_and_token_recovery",
   ]);
 
-/**
- * Settles when the heartbeat auth gate wakes, `signal` aborts or the absolute
- * wall-clock deadline passes. Abort clears the timer synchronously; never
- * rejects.
- */
+/** Settles on a gate wake, ended auth, or abort; never rejects. */
 async function waitForHeartbeatAuth(
   wake: Promise<void>,
   signal: AbortSignal,
-  deadline: number,
-): Promise<"wake" | "deadline" | "auth_ended" | "aborted"> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+): Promise<"wake" | "auth_ended" | "aborted"> {
   let onAbort: (() => void) | undefined;
   try {
     return await Promise.race([
@@ -610,21 +604,13 @@ async function waitForHeartbeatAuth(
         () => "wake" as const,
         () => "auth_ended" as const,
       ),
-      new Promise<"deadline" | "aborted">((resolve) => {
-        onAbort = () => {
-          clearTimeout(timer);
-          resolve("aborted");
-        };
+      new Promise<"aborted">((resolve) => {
+        onAbort = () => resolve("aborted");
         if (signal.aborted) return resolve("aborted");
         signal.addEventListener("abort", onAbort, { once: true });
-        timer = setTimeout(
-          () => resolve("deadline"),
-          Math.max(0, deadline - Date.now()),
-        );
       }),
     ]);
   } finally {
-    clearTimeout(timer);
     if (onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
@@ -1012,6 +998,11 @@ export class DesktopSandboxBridge {
     this.heartbeatAuthHold = hold;
     let wake = initialWake;
     let held = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timerExpired = false;
+    hold.signal.addEventListener("abort", () => clearTimeout(timer), {
+      once: true,
+    });
     try {
       let deadline: number | undefined;
       for (;;) {
@@ -1039,21 +1030,29 @@ export class DesktopSandboxBridge {
           return;
         }
         held = true;
-        deadline ??= Date.now() + LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS;
-        const result = await waitForHeartbeatAuth(
-          answer,
-          hold.signal,
-          deadline,
-        );
+        if (deadline === undefined) {
+          deadline = Date.now() + LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS;
+          // Keep the original timer across wakes, even if the wall clock
+          // moves backward.
+          timer = setTimeout(() => {
+            timerExpired = true;
+            hold.abort();
+          }, LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+        }
+        const result = await waitForHeartbeatAuth(answer, hold.signal);
         if (
-          result === "aborted" ||
-          hold.signal.aborted ||
+          this.heartbeatAuthHold !== hold ||
           this.isStoppingOrStopped ||
           this.connectionId !== connectionId ||
           this.startupGeneration !== generation
         )
           return;
-        if (result !== "wake") {
+        if (timerExpired) {
+          stopUnsent("deadline");
+          return;
+        }
+        if (result === "aborted" || hold.signal.aborted) return;
+        if (result === "auth_ended") {
           stopUnsent(result);
           return;
         }
