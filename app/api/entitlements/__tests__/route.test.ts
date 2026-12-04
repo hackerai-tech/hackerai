@@ -146,6 +146,7 @@ describe("GET /api/entitlements", () => {
     await expect(response.json()).resolves.toEqual({
       entitlements: [],
       subscription: "pro-plus",
+      organizationId: "org_active",
     });
     expect(mockStripeSubscriptionsList).toHaveBeenCalledWith({
       customer: "cus_active",
@@ -233,6 +234,7 @@ describe("GET /api/entitlements", () => {
     await expect(response.json()).resolves.toEqual({
       entitlements: [],
       subscription: "free",
+      organizationId: "org_active",
     });
 
     mockAuthkit.mockResolvedValueOnce({
@@ -267,6 +269,7 @@ describe("GET /api/entitlements", () => {
     expect(body).toEqual({
       entitlements: ["pro-plan"],
       subscription: "pro",
+      organizationId: "org_active",
     });
     expect(mockResponseCookieSet).toHaveBeenCalledWith(
       "wos-session",
@@ -279,7 +282,7 @@ describe("GET /api/entitlements", () => {
     );
   });
 
-  it("recovers entitlements from the only active membership when the session has no organization", async () => {
+  it("recovers a stale Free unscoped session through its only active membership and names that organization", async () => {
     mockAuthenticate.mockResolvedValueOnce({
       authenticated: true,
       user: { id: "user_123" },
@@ -287,6 +290,21 @@ describe("GET /api/entitlements", () => {
     mockAutoPagination.mockResolvedValueOnce([
       { organizationId: "org_only" },
     ] as never);
+    mockRefresh.mockResolvedValueOnce({
+      authenticated: true,
+      user: { id: "user_123" },
+      organizationId: "org_only",
+      sealedSession: "refreshed-session",
+      entitlements: [],
+    } as never);
+    mockStripeSubscriptionsList.mockResolvedValue({
+      has_more: false,
+      data: [
+        proPlusSubscription({
+          metadata: { workOSOrganizationId: "org_only" },
+        }),
+      ],
+    } as never);
 
     const { GET } = await import("../route");
     const response = await GET(makeRequest());
@@ -301,10 +319,27 @@ describe("GET /api/entitlements", () => {
     expect(mockRefresh).toHaveBeenCalledWith({
       organizationId: "org_only",
     });
+    // The client moves its token into this organization so authorization
+    // that reads the per-organization recovery record agrees with the UI.
     expect(body).toEqual({
-      entitlements: ["pro-plan"],
-      subscription: "pro",
+      entitlements: [],
+      subscription: "pro-plus",
+      organizationId: "org_only",
     });
+
+    mockAuthkit.mockResolvedValueOnce({
+      session: {
+        user: { id: "user_123", emailVerified: true },
+        entitlements: [],
+        organizationId: "org_only",
+      },
+    });
+    const { getUserIDAndPro } = await import("@/lib/auth/get-user-id");
+    await expect(getUserIDAndPro({} as never)).resolves.toMatchObject({
+      subscription: "pro-plus",
+      organizationId: "org_only",
+    });
+    expect(mockStripeSubscriptionsList).toHaveBeenCalledTimes(1);
   });
 
   it("requires organization selection instead of choosing an arbitrary membership", async () => {
@@ -350,6 +385,7 @@ describe("GET /api/entitlements", () => {
       entitlements: [],
       subscription: "free",
     });
+    expect(body).not.toHaveProperty("organizationId");
   });
 
   it("does not fall back to an unscoped refresh when membership lookup is rate limited", async () => {

@@ -74,18 +74,27 @@ export async function GET(req: NextRequest) {
     // `entitlements` stays the refreshed token's claims; `subscription` is the
     // tier server authorization applies, including a billing-backed recovery
     // of a stale Free token in the refreshed session's organization.
+    const resolvedOrganizationId = refreshResult.authenticated
+      ? refreshResult.organizationId
+      : undefined;
     const subscription = refreshResult.authenticated
       ? await resolveAuthorizedSubscription({
           userId: refreshResult.user.id,
-          organizationId: refreshResult.organizationId,
+          organizationId: resolvedOrganizationId,
           tokenSubscription,
           maxRecordAgeMs: ENTITLEMENT_API_RECHECK_MS,
         })
       : tokenSubscription;
 
+    // Name the organization the refreshed session resolved, so a client whose
+    // session was unscoped can move its access token into that organization;
+    // server authorization reads recovered tiers per organization.
     const response = json({
       entitlements: allEntitlements,
       subscription,
+      ...(resolvedOrganizationId
+        ? { organizationId: resolvedOrganizationId }
+        : {}),
     });
 
     // Set the updated refresh session data in a cookie

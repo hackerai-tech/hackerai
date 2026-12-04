@@ -75,6 +75,42 @@ import {
 const ENTITLEMENT_REFRESH_TIMEOUT_MS = 5_000;
 const ENTITLEMENT_REFRESH_RETRY_DELAYS_MS = [1_000, 3_000] as const;
 
+const entitlementScopeKey = (userId: string, organizationId?: string | null) =>
+  JSON.stringify([userId, organizationId ?? null]);
+
+/**
+ * The scope a /api/entitlements answer was requested in, and the scope the
+ * server resolved it for. They differ when an unscoped session was resolved
+ * through its only active organization.
+ */
+type EntitlementApiResolution = {
+  requestScope: string;
+  resolvedScope: string;
+};
+
+const entitlementResolutionCovers = (
+  resolution: EntitlementApiResolution | null,
+  scope: string | null,
+) =>
+  scope !== null &&
+  resolution !== null &&
+  (resolution.requestScope === scope || resolution.resolvedScope === scope);
+
+/**
+ * The organization an unscoped session should move into after the server
+ * resolved its only active membership. A selected organization stays
+ * authoritative, so a differing server answer is never adopted.
+ */
+function adoptableEntitlementOrganization(
+  value: unknown,
+  selectedOrganizationId: string | undefined,
+): string | undefined {
+  if (selectedOrganizationId) return undefined;
+  return typeof value === "string" && /^org_[0-9A-Za-z]+$/.test(value)
+    ? value
+    : undefined;
+}
+
 interface GlobalStateType {
   // File upload state
   uploadedFiles: UploadedFileState[];
@@ -318,38 +354,47 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   // /api/entitlements is keyed by this scope so an organization switch cannot
   // keep another organization's tier or spend its request/retry budget.
   const entitlementScope = user
-    ? JSON.stringify([user.id, organizationId ?? null])
+    ? entitlementScopeKey(user.id, organizationId)
     : null;
-  const [entitlementApiResolvedScope, setEntitlementApiResolvedScope] =
-    useState<string | null>(null);
+  const [entitlementApiResolution, setEntitlementApiResolution] =
+    useState<EntitlementApiResolution | null>(null);
   const [entitlementRefreshRetryNonce, setEntitlementRefreshRetryNonce] =
     useState(0);
   const subscriptionFromEntitlements = useMemo<SubscriptionTier | null>(() => {
     if (!Array.isArray(entitlements)) return null;
     return resolveSubscriptionTier(entitlements);
   }, [entitlements]);
-  const refreshAuthTokenAfterEntitlementRefresh = useCallback(async () => {
-    clearSharedToken();
+  // `targetOrganizationId` moves an unscoped session into the organization the
+  // server resolved, so the shared token used by Convex carries that scope.
+  const refreshAuthTokenAfterEntitlementRefresh = useCallback(
+    async (targetOrganizationId: string | undefined = organizationId) => {
+      clearSharedToken();
 
-    try {
-      if (refreshAuth) {
-        await refreshAuth(organizationId ? { organizationId } : undefined);
+      try {
+        if (refreshAuth) {
+          await refreshAuth(
+            targetOrganizationId
+              ? { organizationId: targetOrganizationId }
+              : undefined,
+          );
+        }
+      } catch {
+        // Keep going: the access-token refresh below may still pick up the
+        // sealed session written by /api/entitlements.
       }
-    } catch {
-      // Keep going: the access-token refresh below may still pick up the
-      // sealed session written by /api/entitlements.
-    }
 
-    try {
-      const token = await refreshAccessToken();
-      if (token) {
-        setSharedToken(token);
+      try {
+        const token = await refreshAccessToken();
+        if (token) {
+          setSharedToken(token);
+        }
+      } catch {
+        // Non-fatal. The UI still reflects /api/entitlements, and AuthKit will
+        // retry token refresh through its normal path.
       }
-    } catch {
-      // Non-fatal. The UI still reflects /api/entitlements, and AuthKit will
-      // retry token refresh through its normal path.
-    }
-  }, [organizationId, refreshAccessToken, refreshAuth]);
+    },
+    [organizationId, refreshAccessToken, refreshAuth],
+  );
 
   // Persist chat mode preference to localStorage on change
   useEffect(() => {
@@ -603,9 +648,10 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     subscriptionFromEntitlements === "free" &&
     !organizationId &&
     !isTauriEnvironment();
-  const entitlementApiResolved =
-    entitlementScope !== null &&
-    entitlementApiResolvedScope === entitlementScope;
+  const entitlementApiResolved = entitlementResolutionCovers(
+    entitlementApiResolution,
+    entitlementScope,
+  );
   const automaticEntitlementRefreshPending =
     automaticEntitlementRefreshNeeded &&
     subscriptionFromEntitlements === null &&
@@ -877,26 +923,34 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       entitlementRefreshScopeRef.current = null;
       entitlementRefreshFailureRef.current = null;
       setEntitlementRefreshFailure(null);
-      setEntitlementApiResolvedScope(null);
+      setEntitlementApiResolution(null);
       return;
     }
 
     // A paid token applies immediately. Once /api/entitlements resolved this
     // user and organization, a Free or missing token is not newer evidence: the
     // server already weighed it against billing truth. Otherwise drop any tier
-    // the API resolved for another scope, such as the previous organization.
+    // the API resolved for another scope, such as the previous organization,
+    // and forget that resolution so returning to it asks the server again.
+    const resolved = entitlementResolutionCovers(
+      entitlementApiResolution,
+      entitlementScope,
+    );
+    if (!resolved && entitlementApiResolution !== null) {
+      setEntitlementApiResolution(null);
+    }
     if (
       subscriptionFromEntitlements !== null &&
       subscriptionFromEntitlements !== "free"
     ) {
       setSubscriptionWithNormalize(subscriptionFromEntitlements);
-    } else if (entitlementApiResolvedScope !== entitlementScope) {
+    } else if (!resolved) {
       setSubscriptionWithNormalize(subscriptionFromEntitlements ?? "free");
     }
   }, [
     user,
     subscriptionFromEntitlements,
-    entitlementApiResolvedScope,
+    entitlementApiResolution,
     entitlementScope,
     setSubscriptionWithNormalize,
   ]);
@@ -920,10 +974,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         return;
       }
 
-      if (
-        !automaticEntitlementRefreshNeeded ||
-        entitlementApiResolvedScope === scope
-      ) {
+      if (!automaticEntitlementRefreshNeeded || entitlementApiResolved) {
         setIsCheckingProPlan(false);
         return;
       }
@@ -950,8 +1001,14 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           // settles on the Free token; selecting an organization opens a new
           // scope with its own request.
           if (cancelled) return;
+          if (entitlementRefreshScopeRef.current === scope) {
+            entitlementRefreshScopeRef.current = null;
+          }
           setSubscriptionWithNormalize("free");
-          setEntitlementApiResolvedScope(scope);
+          setEntitlementApiResolution({
+            requestScope: scope,
+            resolvedScope: scope,
+          });
           entitlementRefreshFailureRef.current = null;
           setEntitlementRefreshFailure(null);
           return;
@@ -970,16 +1027,37 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         const tier = isSubscriptionTier(data.subscription)
           ? data.subscription
           : refreshedTokenTier;
+        const adoptedOrganizationId = adoptableEntitlementOrganization(
+          data.organizationId,
+          organizationId,
+        );
+        // The resolution record now prevents repeats in this scope. Release
+        // the in-flight marker so a later return to this scope can ask again.
+        if (entitlementRefreshScopeRef.current === scope) {
+          entitlementRefreshScopeRef.current = null;
+        }
         setSubscriptionWithNormalize(tier);
-        setEntitlementApiResolvedScope(scope);
+        setEntitlementApiResolution({
+          requestScope: scope,
+          resolvedScope: adoptedOrganizationId
+            ? entitlementScopeKey(user.id, adoptedOrganizationId)
+            : scope,
+        });
         entitlementRefreshFailureRef.current = null;
         setEntitlementRefreshFailure(null);
         // The API response is authoritative for the UI. When the refreshed
-        // session carries different claims, sync AuthKit and the shared access
+        // session carries different claims, or the server resolved an unscoped
+        // session into its organization, sync AuthKit and the shared access
         // token in the background so a slow token refresh cannot keep the
-        // Ask/Agent selector hidden. Unchanged claims need no extra refresh.
-        if (refreshedTokenTier !== subscriptionFromEntitlements) {
-          void refreshAuthTokenAfterEntitlementRefresh();
+        // Ask/Agent selector hidden. Convex reads recovered tiers only for the
+        // token's organization. Otherwise no extra refresh is needed.
+        if (
+          adoptedOrganizationId ||
+          refreshedTokenTier !== subscriptionFromEntitlements
+        ) {
+          void refreshAuthTokenAfterEntitlementRefresh(
+            adoptedOrganizationId ?? organizationId,
+          );
         }
       } catch {
         // Keep access unresolved when AuthKit omitted entitlements. A token-free
@@ -1034,8 +1112,11 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     entitlementRefreshRequested,
     automaticEntitlementRefreshNeeded,
     backgroundEntitlementRecovery,
-    entitlementApiResolvedScope,
+    // The boolean, not the record: forgetting another scope's resolution must
+    // not abort and repeat this scope's request.
+    entitlementApiResolved,
     entitlementRefreshRetryNonce,
+    organizationId,
     refreshAuthTokenAfterEntitlementRefresh,
     setSubscriptionWithNormalize,
     subscriptionFromEntitlements,
@@ -1070,7 +1151,13 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
 
         if (response.ok) {
           const data = await response.json();
-          await refreshAuthTokenAfterEntitlementRefresh();
+          const adoptedOrganizationId = adoptableEntitlementOrganization(
+            data.organizationId,
+            organizationId,
+          );
+          await refreshAuthTokenAfterEntitlementRefresh(
+            adoptedOrganizationId ?? organizationId,
+          );
           const tier = data.subscription as SubscriptionTier | undefined;
           setSubscription(
             tier === "ultra" ||
@@ -1080,7 +1167,13 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
               ? tier
               : "free",
           );
-          setEntitlementApiResolvedScope(entitlementScope);
+          setEntitlementApiResolution({
+            requestScope: entitlementScopeKey(user.id, organizationId),
+            resolvedScope: entitlementScopeKey(
+              user.id,
+              adoptedOrganizationId ?? organizationId,
+            ),
+          });
         } else {
           // Multiple active memberships without a selected session org are
           // ambiguous. Keep the last trustworthy tier instead of displaying a
@@ -1109,7 +1202,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     refreshFromUrl();
   }, [
     user,
-    entitlementScope,
+    organizationId,
     refreshAuthTokenAfterEntitlementRefresh,
     setSubscriptionWithNormalize,
   ]);

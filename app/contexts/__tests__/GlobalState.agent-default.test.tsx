@@ -653,6 +653,137 @@ describe("GlobalStateProvider agent defaults", () => {
     expect(entitlementRequests).toBe(2);
   });
 
+  it("rechecks an organization when returning to it after another organization's paid token", async () => {
+    const refreshAuth = jest.fn().mockResolvedValue(undefined);
+    mockAuthUser([], { refreshAuth });
+    let resolveReturn: (body: unknown) => void = () => {};
+    let entitlementRequests = 0;
+    global.fetch = jest.fn((input) => {
+      if (String(input) !== "/api/entitlements") {
+        return Promise.resolve({ ok: false });
+      }
+      entitlementRequests += 1;
+      if (entitlementRequests === 1) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({ entitlements: [], subscription: "pro-plus" }),
+        });
+      }
+      return new Promise<unknown>((resolve) => {
+        resolveReturn = (body) =>
+          resolve({ ok: true, json: () => Promise.resolve(body) });
+      });
+    }) as unknown as typeof fetch;
+
+    const renderProvider = () => (
+      <GlobalStateProvider>
+        <GlobalStateProbe />
+      </GlobalStateProvider>
+    );
+    const { rerender } = render(renderProvider());
+
+    await waitFor(() => {
+      expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+    });
+
+    mockAuthUser(["ultra-plan"], { refreshAuth, organizationId: "org_other" });
+    rerender(renderProvider());
+    await waitFor(() => {
+      expect(screen.getByTestId("subscription")).toHaveTextContent("ultra");
+    });
+
+    // Back in the first organization with its Free token: the earlier
+    // resolution is forgotten, so Ultra is dropped and the server is asked.
+    mockAuthUser([], { refreshAuth });
+    rerender(renderProvider());
+    await waitFor(() => {
+      expect(entitlementRequests).toBe(2);
+      expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+      expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent("true");
+    });
+
+    await act(async () => {
+      resolveReturn({ entitlements: [], subscription: "free" });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent(
+        "false",
+      );
+    });
+    expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+    expect(entitlementRequests).toBe(2);
+  });
+
+  it("moves an unscoped session's shared token into the organization the server recovered", async () => {
+    const refreshAuth = jest.fn().mockResolvedValue(undefined);
+    const refreshAccessToken = jest.fn().mockResolvedValue("org-scoped-token");
+    jest.mocked(useAccessToken).mockReturnValue({
+      getAccessToken: jest.fn().mockResolvedValue("unscoped-token"),
+      accessToken: "unscoped-token",
+      refresh: refreshAccessToken,
+    } as ReturnType<typeof useAccessToken>);
+    mockAuthUser([], { refreshAuth, organizationId: undefined });
+    // The refreshed token is still stale Free: only the organization changed.
+    const entitlementRequests = respondToEntitlements({
+      entitlements: [],
+      subscription: "pro-plus",
+      organizationId: "org_only",
+    });
+
+    const renderProvider = () => (
+      <GlobalStateProvider>
+        <GlobalStateProbe />
+      </GlobalStateProvider>
+    );
+    const { rerender } = render(renderProvider());
+
+    await waitFor(() => {
+      expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+      expect(refreshAccessToken).toHaveBeenCalledTimes(1);
+    });
+    expect(refreshAuth).toHaveBeenCalledWith({ organizationId: "org_only" });
+    expect(JSON.parse(window.localStorage.getItem(SHARED_TOKEN_KEY)!)).toEqual(
+      expect.objectContaining({ token: "org-scoped-token" }),
+    );
+
+    // AuthKit now reports the recovered organization with the same stale
+    // Free claims; the server already resolved that scope.
+    mockAuthUser([], { refreshAuth, organizationId: "org_only" });
+    rerender(renderProvider());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+    expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent("false");
+    expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
+      "true",
+    );
+    expect(entitlementRequests.count).toBe(1);
+  });
+
+  it("does not move a selected organization into a different server-named organization", async () => {
+    const refreshAuth = jest.fn().mockResolvedValue(undefined);
+    mockAuthUser([], { refreshAuth });
+    respondToEntitlements({
+      entitlements: ["pro-plan"],
+      subscription: "pro",
+      organizationId: "org_unexpected",
+    });
+
+    render(
+      <GlobalStateProvider>
+        <GlobalStateProbe />
+      </GlobalStateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(refreshAuth).toHaveBeenCalledTimes(1);
+    });
+    expect(refreshAuth).toHaveBeenCalledWith({ organizationId: "org_ultra" });
+  });
+
   it("settles an unscoped multi-membership session as Free until an organization is selected", async () => {
     jest.useFakeTimers();
     mockAuthUser([], { organizationId: undefined });
