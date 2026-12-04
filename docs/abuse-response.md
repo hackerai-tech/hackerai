@@ -189,6 +189,10 @@ Suspension notices use the account email from WorkOS. Security-abuse notices
 require a verified address. If Cloudflare definitively refuses the recipient
 because of the sending plan, the notice uses the configured Proton SMTP token.
 A bounce, suppression, or ambiguous Cloudflare outcome does not switch providers.
+A plan refusal is recorded as `http_403:10208` and is the only failure that is
+safe to resend. After a plan change, run `suspensionNotices:requeuePlanRefused`
+with `{"dryRun": true}` to count those notices for active bans, then with
+`{"dryRun": false}` to resend them.
 
 For cloud runs the server verifies the stored selected workspace and provider
 ownership, claims its existing cleanup fence, and terminates that exact sandbox.
