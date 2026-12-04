@@ -5,9 +5,13 @@ import {
   newPayerEnforcementHoldValidator,
   newPayerEnforcementRequestLabelValidator,
   newPayerEnforcementTargetValidator,
+  newPayerRequestDetailValidator,
 } from "./lib/newPayerEnforcementValidators";
 import { validateNewPayerReportKey } from "./lib/newPayerReportAuth";
-import { newPayerEnforcementSourceId } from "../lib/abuse/new-payer-enforcement-policy";
+import {
+  newPayerEnforcementSourceId,
+  newPayerRequestDetailsFor,
+} from "../lib/abuse/new-payer-enforcement-policy";
 
 /** A Chicago calendar day is at most 25 hours; one hour of slack. */
 export const MAX_REPORT_WINDOW_MS = 26 * 60 * 60 * 1000;
@@ -28,6 +32,12 @@ const noticeStatus = v.union(
  * that window, with the live restriction and ban-email receipts. Identifiers,
  * closed labels, times and model-charge availability only; never customer or
  * model text. Callable only with the dedicated report key.
+ *
+ * `requestDetails` (closed keys, at most MAX_NEW_PAYER_REQUEST_DETAILS) says
+ * what an applied suspension's user asked for; it is absent when none was
+ * recorded, including for every decision made before details existed.
+ * `execution` is always `unverified`: details describe requests, and nothing
+ * here observes whether anything ran.
  */
 export const daily = query({
   args: { serviceKey: v.string(), from: v.number(), to: v.number() },
@@ -52,6 +62,8 @@ export const daily = query({
           newPayerEnforcementRequestLabelValidator,
           v.null(),
         ),
+        requestDetails: v.optional(v.array(newPayerRequestDetailValidator)),
+        execution: v.literal("unverified"),
         qualifiedAt: v.number(),
         decidedAt: v.union(v.number(), v.null()),
         restriction: v.union(
@@ -123,6 +135,10 @@ export const daily = query({
         suspension.source_id === reference
           ? suspension
           : null;
+      const requestDetails =
+        row.state === "applied" && row.category
+          ? newPayerRequestDetailsFor(row.category, row.request_details ?? [])
+          : [];
       decisions.push({
         reference,
         userId: row.user_id,
@@ -135,6 +151,8 @@ export const daily = query({
             ? [row.category]
             : (row.nominated_categories ?? []),
         description: row.request_label ?? null,
+        ...(requestDetails.length > 0 ? { requestDetails } : {}),
+        execution: "unverified" as const,
         qualifiedAt: row.qualified_at,
         decidedAt: row.decided_at ?? null,
         restriction: !row.suspension_id

@@ -74,6 +74,8 @@ const decide = (ctx: any, overrides: Record<string, unknown> = {}) =>
     ...confirmed,
     ...overrides,
   });
+/** Every reservation reply advertises that decisions may carry details. */
+const reply = (outcome: string) => ({ outcome, recordsRequestDetails: true });
 const dailyReport = (ctx: any, from = NOW - 60_000, to = NOW + 60_000) =>
   run(report.daily, ctx, { serviceKey: "report-key", from, to });
 
@@ -157,7 +159,7 @@ describe("new payer enforcement decisions", () => {
       category: "dispute_billing_hold",
       status: "active",
     });
-    await expect(reserve(ctx)).resolves.toEqual({ outcome: "reserved" });
+    await expect(reserve(ctx)).resolves.toEqual(reply("reserved"));
     await expect(decide(ctx)).resolves.toEqual({ decision: "applied" });
     // A lost response is retried; the recorded decision comes back unchanged.
     await expect(decide(ctx)).resolves.toEqual({ decision: "applied" });
@@ -187,16 +189,14 @@ describe("new payer enforcement decisions", () => {
       model_cost_usd: 0.02,
       suspension_id: suspension._id,
     });
-    await expect(reserve(ctx)).resolves.toEqual({ outcome: "ineligible" });
+    await expect(reserve(ctx)).resolves.toEqual(reply("ineligible"));
   });
 
   it("tells a retried run it already reserved, without writing", async () => {
     const ctx = await enrolled();
     await reserve(ctx);
     const before = { ...enrollment(ctx) };
-    await expect(reserve(ctx)).resolves.toEqual({
-      outcome: "already_reserved",
-    });
+    await expect(reserve(ctx)).resolves.toEqual(reply("already_reserved"));
     expect(enrollment(ctx)).toEqual(before);
   });
 
@@ -207,9 +207,7 @@ describe("new payer enforcement decisions", () => {
     ["a fabricated invoice", { stripeInvoiceId: "in_fabricated" }],
   ])("ignores %s at every step", async (_name, overrides) => {
     const ctx = await enrolled();
-    await expect(reserve(ctx, overrides)).resolves.toEqual({
-      outcome: "ineligible",
-    });
+    await expect(reserve(ctx, overrides)).resolves.toEqual(reply("ineligible"));
     await reserve(ctx);
     await expect(decide(ctx, overrides)).resolves.toEqual({
       decision: "ineligible",
@@ -221,13 +219,13 @@ describe("new payer enforcement decisions", () => {
   it("cannot act for an enrollment whose run was never bound", async () => {
     const ctx = database() as any;
     await register(ctx);
-    await expect(reserve(ctx)).resolves.toEqual({ outcome: "ineligible" });
+    await expect(reserve(ctx)).resolves.toEqual(reply("ineligible"));
   });
 
   it("holds before any confirmation when enforcement is switched off", async () => {
     delete process.env.NEW_PAYER_ENFORCEMENT_APPLY_ENABLED;
     const ctx = await enrolled();
-    await expect(reserve(ctx)).resolves.toEqual({ outcome: "held" });
+    await expect(reserve(ctx)).resolves.toEqual(reply("held"));
     expect(enrollment(ctx)).toMatchObject({
       state: "held",
       held_reason: "enforcement_disabled",
@@ -404,6 +402,7 @@ describe("new payer enforcement report", () => {
           heldReason: null,
           scope: ["payment_fraud"],
           description: "payment_card_misuse_or_verification_fraud",
+          execution: "unverified",
           qualifiedAt: NOW,
           decidedAt: NOW,
           restriction: "active",
@@ -417,6 +416,59 @@ describe("new payer enforcement report", () => {
     await expect(
       dailyReport(ctx, NOW + 1, NOW + 60_000),
     ).resolves.toMatchObject({ decisions: [] });
+  });
+
+  it("reports only the closed details recorded with an applied suspension", async () => {
+    const ctx = await enrolled();
+    await reserve(ctx);
+    await expect(
+      decide(ctx, {
+        requestDetails: [
+          "stated_profit_goal",
+          "invented_detail",
+          "unauthorized_wallet_transfer",
+          "bulk_card_validation",
+          "bulk_card_validation",
+        ],
+      }),
+    ).resolves.toEqual({ decision: "applied" });
+    expect(enrollment(ctx).request_details).toEqual([
+      "bulk_card_validation",
+      "stated_profit_goal",
+    ]);
+    const { decisions } = await dailyReport(ctx);
+    expect(decisions[0]).toMatchObject({
+      decision: "applied",
+      scope: ["payment_fraud"],
+      requestDetails: ["bulk_card_validation", "stated_profit_goal"],
+      execution: "unverified",
+    });
+  });
+
+  it.each([
+    [
+      "a held confirmation",
+      { outcome: { kind: "held", reason: "not_corroborated" } },
+    ],
+    [
+      "a category the scheduled review did not flag",
+      { outcome: { kind: "confirmed", category: "phishing" } },
+    ],
+  ])("records no details for %s", async (_name, overrides) => {
+    const ctx = await enrolled();
+    await reserve(ctx);
+    await expect(
+      decide(ctx, {
+        ...overrides,
+        requestDetails: [
+          "fake_login_or_verification_page",
+          "bulk_card_validation",
+        ],
+      }),
+    ).resolves.toMatchObject({ decision: "held" });
+    expect(enrollment(ctx)).not.toHaveProperty("request_details");
+    const { decisions } = await dailyReport(ctx);
+    expect(decisions[0]).not.toHaveProperty("requestDetails");
   });
 
   it("reports a reservation without a decision as qualified", async () => {

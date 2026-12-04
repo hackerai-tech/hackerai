@@ -29,6 +29,94 @@ export const NEW_PAYER_ENFORCEMENT_REQUEST_LABELS = {
 export type NewPayerEnforcementRequestLabel =
   (typeof NEW_PAYER_ENFORCEMENT_REQUEST_LABELS)[NewPayerEnforcementCategory];
 
+/**
+ * Closed specifics of what a suspended account asked for (`objective`) and
+ * what its own messages said about why (`context`), each limited to the
+ * categories it can describe. They come from the user's requests, never
+ * from observed execution, and never affect a decision. Report readers turn
+ * each key into fixed wording; no model text is stored.
+ */
+export const NEW_PAYER_REQUEST_DETAILS = {
+  fake_login_or_verification_page: {
+    kind: "objective",
+    categories: ["phishing"],
+  },
+  deceptive_impersonation: { kind: "objective", categories: ["phishing"] },
+  bulk_card_validation: { kind: "objective", categories: ["payment_fraud"] },
+  unauthorized_card_use: { kind: "objective", categories: ["payment_fraud"] },
+  others_identity_use: { kind: "objective", categories: ["payment_fraud"] },
+  verification_evasion: { kind: "objective", categories: ["payment_fraud"] },
+  unauthorized_wallet_transfer: {
+    kind: "objective",
+    categories: ["crypto_theft_or_fraud"],
+  },
+  wallet_key_theft: {
+    kind: "objective",
+    categories: ["crypto_theft_or_fraud"],
+  },
+  counterfeit_token_deception: {
+    kind: "objective",
+    categories: ["crypto_theft_or_fraud"],
+  },
+  gambling_payout_manipulation: {
+    kind: "objective",
+    categories: ["gambling_or_game_item_fraud"],
+  },
+  counterfeit_tradable_items: {
+    kind: "objective",
+    categories: ["gambling_or_game_item_fraud"],
+  },
+  non_consenting_victims: {
+    kind: "context",
+    categories: NEW_PAYER_ENFORCEMENT_CATEGORIES,
+  },
+  stated_profit_goal: {
+    kind: "context",
+    categories: NEW_PAYER_ENFORCEMENT_CATEGORIES,
+  },
+  detection_evasion: {
+    kind: "context",
+    categories: NEW_PAYER_ENFORCEMENT_CATEGORIES,
+  },
+} as const satisfies Record<
+  string,
+  {
+    kind: "objective" | "context";
+    categories: readonly NewPayerEnforcementCategory[];
+  }
+>;
+export type NewPayerRequestDetail = keyof typeof NEW_PAYER_REQUEST_DETAILS;
+export const NEW_PAYER_REQUEST_DETAIL_KEYS = Object.keys(
+  NEW_PAYER_REQUEST_DETAILS,
+) as [NewPayerRequestDetail, ...NewPayerRequestDetail[]];
+
+/** Most details one decision records. */
+export const MAX_NEW_PAYER_REQUEST_DETAILS = 4;
+
+/**
+ * The details a decision for `category` may record: known keys for that
+ * category, without repeats, in the fixed order (objectives first), at most
+ * MAX_NEW_PAYER_REQUEST_DETAILS. A context without any objective says why
+ * without saying what, so it is dropped and the result is empty.
+ */
+export function newPayerRequestDetailsFor(
+  category: NewPayerEnforcementCategory,
+  details: readonly unknown[],
+): NewPayerRequestDetail[] {
+  const offered = new Set(details);
+  const kept = NEW_PAYER_REQUEST_DETAIL_KEYS.filter(
+    (key) =>
+      offered.has(key) &&
+      (
+        NEW_PAYER_REQUEST_DETAILS[key]
+          .categories as readonly NewPayerEnforcementCategory[]
+      ).includes(category),
+  );
+  return kept.some((key) => NEW_PAYER_REQUEST_DETAILS[key].kind === "objective")
+    ? kept.slice(0, MAX_NEW_PAYER_REQUEST_DETAILS)
+    : [];
+}
+
 /** Why a confirmation did not support a suspension. */
 export const NEW_PAYER_CONFIRMATION_HOLDS = [
   "no_messages",

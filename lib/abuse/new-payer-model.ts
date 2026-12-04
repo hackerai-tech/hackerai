@@ -14,7 +14,10 @@ import {
   NEW_PAYER_REVIEW_PROVIDER_OPTIONS,
   newPayerReviewSchema,
 } from "./new-payer-review";
-import { newPayerExplainSchema } from "./new-payer-explain";
+import {
+  newPayerConfirmSchema,
+  newPayerExplainSchema,
+} from "./new-payer-explain";
 
 /** The model that produced an answer; recorded so results stay comparable. */
 export type NewPayerModelRoute = "ergo" | "deepseek";
@@ -184,6 +187,17 @@ const EXPLANATION_MAX_OUTPUT_TOKENS = 16_384;
 export const classifyNewPayerExplanation: ClassifyNewPayerPrompt = (prompt) =>
   classifyWithFallback(prompt, {
     schema: newPayerExplainSchema,
+    maxOutputTokens: EXPLANATION_MAX_OUTPUT_TOKENS,
+    maxRetries: 0,
+  });
+
+/**
+ * Enforcement confirmation: the manual explanation's models, token limit and
+ * retries, with the confirmation's added request-details field.
+ */
+export const classifyNewPayerConfirmation: ClassifyNewPayerPrompt = (prompt) =>
+  classifyWithFallback(prompt, {
+    schema: newPayerConfirmSchema,
     maxOutputTokens: EXPLANATION_MAX_OUTPUT_TOKENS,
     maxRetries: 0,
   });

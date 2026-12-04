@@ -18,6 +18,7 @@ import {
   isFreshPaidStart,
   isNewPayerIdentifier,
   newPayerAdmissionBucket,
+  newPayerRequestDetailsFor,
   newPayerEnforcementSourceId,
   parseAdmissionPercent,
   parseNewPayerEnforcementTarget,
@@ -203,7 +204,10 @@ const costFields = (cost: NewPayerModelCost) =>
  * Reserve the single confirmation for a scheduled review's strict flag. A
  * retry of a run that already reserved gets `already_reserved` and must not
  * repeat the paid confirmation. With enforcement turned off the account is
- * held here, before any confirmation is paid for.
+ * held here, before any confirmation is paid for. `recordsRequestDetails`
+ * tells the worker this deployment accepts `recordDecision.requestDetails`;
+ * a worker sends them only after seeing it, so a deployment that predates
+ * the argument never rejects a decision.
  */
 export const reserveConfirmation = mutation({
   args: {
@@ -217,15 +221,18 @@ export const reserveConfirmation = mutation({
       v.literal("held"),
       v.literal("ineligible"),
     ),
+    recordsRequestDetails: v.literal(true),
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    const reply = (
+      outcome: "reserved" | "already_reserved" | "held" | "ineligible",
+    ) => ({ outcome, recordsRequestDetails: true as const });
     const categories = nominated(args.categories);
     const row = await enrollmentFor(ctx, args);
-    if (!row || !categories) return { outcome: "ineligible" as const };
-    if (row.state === "qualified")
-      return { outcome: "already_reserved" as const };
-    if (row.state !== "enrolled") return { outcome: "ineligible" as const };
+    if (!row || !categories) return reply("ineligible");
+    if (row.state === "qualified") return reply("already_reserved");
+    if (row.state !== "enrolled") return reply("ineligible");
     const now = Date.now();
     if (!applyEnabled()) {
       await ctx.db.patch(row._id, {
@@ -236,14 +243,14 @@ export const reserveConfirmation = mutation({
         held_reason: "enforcement_disabled",
         model_cost_status: "not_called",
       });
-      return { outcome: "held" as const };
+      return reply("held");
     }
     await ctx.db.patch(row._id, {
       state: "qualified",
       nominated_categories: categories,
       qualified_at: now,
     });
-    return { outcome: "reserved" as const };
+    return reply("reserved");
   },
 });
 
@@ -268,7 +275,10 @@ function receipt(row: Doc<"new_payer_enforcements">) {
  * re-checks the enrollment, its run and the kill switch, then either holds
  * the account or applies a support `security_abuse` restriction to exactly
  * the enrolled account and queues the existing ban notice. A repeated call
- * returns the recorded decision and changes nothing.
+ * returns the recorded decision and changes nothing. Optional
+ * `requestDetails` are recorded only with an applied suspension, filtered
+ * to closed keys for the confirmed category; they never change the
+ * decision, and unknown keys are dropped rather than rejected.
  */
 export const recordDecision = mutation({
   args: {
@@ -284,6 +294,7 @@ export const recordDecision = mutation({
       }),
     ),
     modelCost: newPayerModelCostValidator,
+    requestDetails: v.optional(v.array(v.string())),
   },
   returns: decisionResult,
   handler: async (ctx, args) => {
@@ -336,6 +347,10 @@ export const recordDecision = mutation({
     if (previous || activeSecurity) return hold("already_restricted");
     if (!suspensionNoticeConfigured()) return hold("notice_unavailable");
 
+    const requestDetails = newPayerRequestDetailsFor(
+      outcome.category,
+      args.requestDetails ?? [],
+    );
     const suspensionId = await ctx.db.insert("user_suspensions", {
       user_id: row.user_id,
       status: "active",
@@ -352,6 +367,7 @@ export const recordDecision = mutation({
       decided_at: now,
       category: outcome.category,
       request_label: NEW_PAYER_ENFORCEMENT_REQUEST_LABELS[outcome.category],
+      ...(requestDetails.length > 0 ? { request_details: requestDetails } : {}),
       suspension_id: suspensionId,
       ...cost,
     });

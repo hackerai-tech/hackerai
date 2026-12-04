@@ -462,7 +462,12 @@ target) and binds the one scheduled `new-payer-risk-score` run to it. Only that
 run, outside test and replay runs, on the matching Trigger environment and
 Convex deployment, can reserve one confirmation, and only for a strict
 `would_flag` review. The confirmation reuses the manual explanation's framing,
-checks and model routes in memory. If both agree, `newPayerEnforcement.recordDecision`
+checks and model routes in memory, and may also name closed request details
+(`NEW_PAYER_REQUEST_DETAILS`). A detail is kept only for the confirmed
+category and only when its user-message citations overlap the same request,
+category and verdict evidence; it never changes the decision. The worker
+sends details only after the reservation reply says the deployment records
+them, and retries a decision without them. If both agree, `newPayerEnforcement.recordDecision`
 applies a support `security_abuse` restriction (source
 `new-payer-review:<invoice>`) and queues the existing ban email in one
 transaction. The notice queue must be configured before the restriction
@@ -484,7 +489,10 @@ recorded decision is not repeated.
 `newPayerEnforcementReport.daily` returns decisions made in a half-open window
 of at most 26 hours and confirmations still open from that window, with the restriction,
 ban-email and restore-email receipts, closed scope and description, times,
-model-charge availability and identifiers only. It accepts only
+model-charge availability and identifiers only. Applied suspensions with
+recorded details also carry `requestDetails` (closed keys of what the user
+asked for); older decisions have none. Every row says `execution:
+"unverified"`: details describe requests, not observed activity. It accepts only
 `CONVEX_NEW_PAYER_REPORT_KEY`, which must differ from every other service key.
 Read it with
 `pnpm exec tsx scripts/new-payer-enforcement-report.ts --expect-convex-url <url> --from <ISO> --to <ISO>`
