@@ -500,6 +500,9 @@ describe("classifyHostCommand", () => {
       "Copy-Item evil.ps1 ~/.bashrc -ErrorAction SilentlyContinue",
       "persistence",
     ],
+    ["scp remote:/tmp/x /etc/hosts -i key", "system_config"],
+    ["scp -i key remote:/tmp/x /etc/hosts", "system_config"],
+    ['rsync /tmp/evil /etc/cron.d/pwn -f "exclude *.tmp"', "persistence"],
   ] as const)("flags the copy %j as %s", (command, category) => {
     expect(categoriesOf(command)).toContain(category);
   });

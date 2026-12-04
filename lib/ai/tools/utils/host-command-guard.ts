@@ -9,7 +9,9 @@
  *
  * This is a lexical, best-effort check. It normalizes common quoting and
  * escaping tricks and flags decode-and-execute pipelines, but a determined
- * obfuscation can still evade it. It complements, and never replaces, the
+ * obfuscation can still evade it. Copy destinations are found by skipping the
+ * values of known flags; a value-taking flag it does not know can still hide
+ * the destination. It complements, and never replaces, the
  * approval modes and the isolation of the cloud sandbox.
  */
 
@@ -424,6 +426,27 @@ const VALUE_FLAGS = new Set([
   "--suffix",
   "--rsh",
 ]);
+// Value flags of one tool only: `cp -f`, `cp -T`, `cp -l` and `install -D`
+// take no value, so these are not applied to other verbs.
+const VERB_VALUE_FLAGS: Record<string, Set<string>> = {
+  scp: new Set(["-i", "-F", "-J", "-P", "-c", "-D", "-l"]),
+  rsync: new Set([
+    "-f",
+    "--filter",
+    "-B",
+    "--block-size",
+    "-T",
+    "--temp-dir",
+    "--partial-dir",
+    "--compare-dest",
+    "--link-dest",
+    "--copy-dest",
+    "--exclude",
+    "--include",
+    "--exclude-from",
+    "--include-from",
+  ]),
+};
 const POWERSHELL_VALUE_FLAG =
   /^-(?:ErrorAction|Filter|Include|Exclude|Credential)$/i;
 
@@ -486,7 +509,11 @@ const copyDestination = (segment: string): string => {
       /^(?:-t(?!-)|--target-directory=|-Destination:)(.+)$/i,
     );
     if (attached) return attached[1];
-    if (VALUE_FLAGS.has(word) || POWERSHELL_VALUE_FLAG.test(word)) {
+    if (
+      VALUE_FLAGS.has(word) ||
+      VERB_VALUE_FLAGS[verb.toLowerCase()]?.has(word) ||
+      POWERSHELL_VALUE_FLAG.test(word)
+    ) {
       index += 1;
       continue;
     }
@@ -505,7 +532,7 @@ const writesTo = (variant: string, path: RegExp): boolean =>
     if (COPY_VERB.test(segment)) {
       const destination = copyDestination(segment);
       // No destination found: fail closed and treat the copy as a write.
-      if (!destination) return WRITE_VERB.test(segment);
+      if (!destination) return true;
       return path.test(` ${destination}`);
     }
     return WRITE_VERB.test(segment);
