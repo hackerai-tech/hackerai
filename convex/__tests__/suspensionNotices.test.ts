@@ -7,7 +7,31 @@ import * as notices from "../suspensionNotices";
 const run = (name: keyof typeof notices, ctx: any, args: any) =>
   (notices[name] as any).handler(ctx, args);
 
-function fixture(overrides: Record<string, unknown> = {}) {
+// Mimics the by_user_and_status index over an in-memory table.
+const indexedQuery = (rows: any[]) => () => ({
+  withIndex: (_index: string, range: (q: any) => unknown) => {
+    const filters: Record<string, unknown> = {};
+    const q = {
+      eq: (field: string, value: unknown) => {
+        filters[field] = value;
+        return q;
+      },
+    };
+    range(q);
+    const matches = rows.filter((row) =>
+      Object.entries(filters).every(([field, value]) => row[field] === value),
+    );
+    return { collect: async () => matches };
+  },
+  async *[Symbol.asyncIterator]() {
+    yield* rows;
+  },
+});
+
+function fixture(
+  overrides: Record<string, unknown> = {},
+  siblings: any[] = [],
+) {
   const row: any = {
     _id: "suspension",
     user_id: "user_1",
@@ -22,6 +46,7 @@ function fixture(overrides: Record<string, unknown> = {}) {
     db: {
       get: async () => row,
       patch: async (_id: string, patch: any) => Object.assign(row, patch),
+      query: indexedQuery([row, ...siblings]),
     },
     scheduler: { runAfter: jest.fn() },
   };
@@ -35,6 +60,73 @@ describe("suspension notices", () => {
       run("claim", ctx, { suspensionId: "suspension" }),
     ).resolves.toBeNull();
     expect(row.notice_status).toBe("canceled");
+  });
+
+  it("emails an account once when several disputes ban it", async () => {
+    const notified = {
+      _id: "earlier",
+      user_id: "user_1",
+      status: "active",
+      category: "dispute_fraudulent",
+      notice_status: "sent",
+    };
+    const { row, ctx } = fixture({}, [notified]);
+    await expect(
+      run("claim", ctx, { suspensionId: "suspension" }),
+    ).resolves.toBeNull();
+    expect(row).toMatchObject({
+      notice_status: "canceled",
+      notice_error: "account_already_notified",
+    });
+  });
+
+  it("waits for a sibling that is still sending, then sends if it failed", async () => {
+    const sibling = {
+      _id: "earlier",
+      user_id: "user_1",
+      status: "active",
+      category: "dispute_fraudulent",
+      notice_status: "sending",
+    };
+    const { row, ctx } = fixture({}, [sibling]);
+    await expect(
+      run("claim", ctx, { suspensionId: "suspension" }),
+    ).resolves.toBeNull();
+    expect(row.notice_status).toBe("pending");
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+      120_000,
+      expect.anything(),
+      { suspensionId: "suspension" },
+    );
+    // Throttled on its last attempt: this ban still owes the account an email.
+    sibling.notice_status = "failed";
+    await expect(
+      run("claim", ctx, { suspensionId: "suspension" }),
+    ).resolves.toMatchObject({ attempt: 1 });
+  });
+
+  it("still emails a different reason, another account or after a failed notice", async () => {
+    for (const sibling of [
+      { category: "security_abuse", notice_status: "sent" },
+      { user_id: "user_2", notice_status: "sent" },
+      { notice_status: "failed" },
+      // A queued sibling may yet be canceled by a lifted ban.
+      { notice_status: "pending" },
+      { status: "resolved", notice_status: "sent" },
+    ]) {
+      const { ctx } = fixture({}, [
+        {
+          _id: "other",
+          user_id: "user_1",
+          status: "active",
+          category: "dispute_fraudulent",
+          ...sibling,
+        },
+      ]);
+      await expect(
+        run("claim", ctx, { suspensionId: "suspension" }),
+      ).resolves.toMatchObject({ attempt: 1 });
+    }
   });
 
   it("gives up after the last retryable attempt", async () => {
@@ -122,11 +214,7 @@ describe("requeuePlanRefused", () => {
     ];
     const ctx: any = {
       db: {
-        query: () => ({
-          async *[Symbol.asyncIterator]() {
-            yield* rows;
-          },
-        }),
+        query: indexedQuery(rows),
         get: async (id: string) => rows.find((row) => row._id === id),
         patch: async (id: string, patch: any) =>
           Object.assign(
@@ -170,4 +258,47 @@ describe("requeuePlanRefused", () => {
     await run("expireClaim", ctx, { suspensionId: "refused", attempt: 1 });
     expect(rows[0].notice_status).toBe("sending");
   });
+});
+
+it("sends one resend when two refused bans belong to one account", async () => {
+  const refused = (id: string) => ({
+    _id: id,
+    user_id: "user_1",
+    status: "active",
+    category: "dispute_fraudulent",
+    notice_status: "failed",
+    notice_error: "http_403:10208",
+    notice_attempts: 1,
+  });
+  const rows: any[] = [refused("first"), refused("second")];
+  const ctx: any = {
+    db: {
+      query: indexedQuery(rows),
+      get: async (id: string) => rows.find((row) => row._id === id),
+      patch: async (id: string, patch: any) =>
+        Object.assign(
+          rows.find((row) => row._id === id),
+          patch,
+        ),
+    },
+    scheduler: { runAfter: jest.fn() },
+  };
+  await run("requeuePlanRefused", ctx, { dryRun: false });
+  await expect(
+    run("claim", ctx, { suspensionId: "first" }),
+  ).resolves.toMatchObject({ attempt: 2 });
+  // The second waits for the first send, then sees it delivered.
+  await expect(
+    run("claim", ctx, { suspensionId: "second" }),
+  ).resolves.toBeNull();
+  expect(rows[1].notice_status).toBe("pending");
+  await run("finish", ctx, {
+    suspensionId: "first",
+    attempt: 2,
+    status: "sent",
+  });
+  await expect(
+    run("claim", ctx, { suspensionId: "second" }),
+  ).resolves.toBeNull();
+  expect(rows.map((row) => row.notice_status)).toEqual(["sent", "canceled"]);
 });

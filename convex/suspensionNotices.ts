@@ -25,6 +25,42 @@ export const claim = internalMutation({
       });
       return null;
     }
+    // One email per account and reason: several fraud disputes on one
+    // account each create a ban row. A pending sibling does not count, so a
+    // sibling later canceled by a lifted ban never leaves the account unnotified.
+    const siblings = (
+      await ctx.db
+        .query("user_suspensions")
+        .withIndex("by_user_status_category_source_created", (q) =>
+          q
+            .eq("user_id", row.user_id)
+            .eq("status", "active")
+            .eq("category", row.category),
+        )
+        .collect()
+    ).filter((other) => other._id !== row._id);
+    if (
+      siblings.some(
+        (other) =>
+          other.notice_status === "sent" || other.notice_status === "uncertain",
+      )
+    ) {
+      await ctx.db.patch(suspensionId, {
+        notice_status: "canceled",
+        notice_error: "account_already_notified",
+        notice_updated_at: now,
+      });
+      return null;
+    }
+    // The sibling's send may still fail. Check again once its lease is over.
+    if (siblings.some((other) => other.notice_status === "sending")) {
+      await ctx.scheduler.runAfter(
+        SEND_LEASE_MS,
+        internal.suspensionNoticeActions.deliver,
+        { suspensionId },
+      );
+      return null;
+    }
     const attempt = (row.notice_attempts ?? 0) + 1;
     await ctx.db.patch(suspensionId, {
       notice_status: "sending",
