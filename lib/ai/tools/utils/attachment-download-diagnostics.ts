@@ -94,6 +94,8 @@ type DownloadInput = {
   cloudCurlProgressStdout?: string;
   /** The selected result's own relay terminal. Read only for exit -1. */
   terminal?: AttachmentCommandTerminal;
+  /** This result's native timeout terminal had its Desktop ACK published. */
+  desktopNativeCommandTimedOut?: true;
 };
 
 const contexts = new WeakMap<object, AttachmentDownloadFailureContext>();
@@ -417,6 +419,10 @@ function downloadTerminalContext(input: DownloadInput) {
     ...(terminal.runnerSpawnError && {
       attachment_download_runner_spawn_error: terminal.runnerSpawnError,
     }),
+    ...(terminal.type === "error" &&
+      ownDataValue(input, "desktopNativeCommandTimedOut") === true && {
+        attachment_download_desktop_native_timeout_acknowledged: true as const,
+      }),
   };
 }
 
