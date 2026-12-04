@@ -20,6 +20,7 @@ import {
 } from "@/lib/ai/tools/utils/local-sandbox-errors";
 import type { ReceiverCleanupReason } from "@/lib/centrifugo/receiver-diagnostics";
 import { SandboxError, TimeoutError } from "@/lib/ai/tools/utils/e2b-errors";
+import { CloudWorkspaceUnavailableError } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 
 jest.mock("@/lib/sandbox/local-workspace-files", () => ({
   accessLocalWorkspaceFiles: jest.fn(),
@@ -504,6 +505,100 @@ describe("POST rejection diagnostics", () => {
         connect_reported_status: "none",
       },
     );
+  });
+
+  describe("Cloud recovery refusals", () => {
+    const refuse = (
+      access:
+        typeof accessCloudWorkspaceFiles | typeof accessLocalWorkspaceFiles,
+      fields: Record<string, unknown>,
+      error = new CloudWorkspaceUnavailableError(),
+    ) =>
+      jest.mocked(access).mockImplementationOnce(async (...args: unknown[]) => {
+        Object.assign(args.at(-1) as object, fields);
+        throw error;
+      });
+    const existing = (action: string, recovery_reason = "unknown") => ({
+      reason: "recovery_required",
+      stage: "workspace",
+      action,
+      recovery_reason,
+    });
+
+    it.each([
+      ["list", {}],
+      ["resume", { sandboxId: `sbx-${MARKER}` }],
+    ] as const)(
+      "adds the step and validated phase when Cloud %s is refused before the fence",
+      async (action, values) => {
+        refuse(accessCloudWorkspaceFiles, {
+          step: "lookup",
+          recoveryWorkspacePhase: "cleanup",
+        });
+        await expectRejection(
+          POST(sensitive({ action, ...values })),
+          409,
+          "recovery_required",
+          {
+            ...existing(action),
+            failed_step: "lookup",
+            recovery_workspace_phase: "cleanup",
+          },
+        );
+      },
+    );
+
+    it("adds only the step for guard and fence refusals, keeping their reason", async () => {
+      refuse(
+        accessCloudWorkspaceFiles,
+        { step: "lookup" },
+        new CloudWorkspaceUnavailableError("state_unavailable"),
+      );
+      await expectRejection(POST(sensitive()), 409, "recovery_required", {
+        ...existing("list", "state_unavailable"),
+        failed_step: "lookup",
+      });
+      refuse(accessCloudWorkspaceFiles, {
+        step: "fence",
+        recoveryWorkspacePhase: "cleanup",
+      });
+      await expectRejection(POST(sensitive()), 409, "recovery_required", {
+        ...existing("list"),
+        failed_step: "fence",
+      });
+    });
+
+    it.each(["e2b", MARKER])(
+      "leaves out a phase outside the refusal vocabulary (%s)",
+      async (phase) => {
+        refuse(accessCloudWorkspaceFiles, {
+          step: "lookup",
+          recoveryWorkspacePhase: phase,
+        });
+        await expectRejection(POST(sensitive()), 409, "recovery_required", {
+          ...existing("list"),
+          failed_step: "lookup",
+        });
+      },
+    );
+
+    it("keeps other actions and Local readers to the existing fields", async () => {
+      const known = { step: "lookup", recoveryWorkspacePhase: "cleanup" };
+      refuse(accessCloudWorkspaceFiles, known);
+      await expectRejection(
+        POST(sensitive({ action: "preview", sandboxId: "sbx", path: "a" })),
+        409,
+        "recovery_required",
+        existing("preview"),
+      );
+      refuse(accessLocalWorkspaceFiles, known);
+      await expectRejection(
+        POST(sensitive({ environment: "desktop-environment:machine" })),
+        409,
+        "recovery_required",
+        existing("list"),
+      );
+    });
   });
 
   describe("Cloud resume connect failures", () => {

@@ -41,8 +41,10 @@ export async function accessCloudWorkspaceFiles(
 ) {
   progress.step = "lookup";
   const state = await readCloudWorkspaceState(userId);
-  if (state && state.phase !== "e2b")
+  if (state && state.phase !== "e2b") {
+    progress.recoveryWorkspacePhase = state.phase;
     throw new CloudWorkspaceUnavailableError();
+  }
   const cluster = getE2BClusterRouting(state?.region ?? region).createCluster;
   const options = { ...cluster.connectionOptions, requestTimeoutMs: 10_000 };
   let sandboxId = input.sandboxId ?? state?.destinationId;

@@ -23,6 +23,7 @@ import { getE2BConnectConflictMessageSignal } from "@/lib/ai/tools/utils/e2b-err
 import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
 import { accessCloudWorkspaceFiles } from "@/lib/sandbox/cloud-workspace-files";
 import {
+  RECOVERY_WORKSPACE_PHASES,
   WORKSPACE_ACCESS_STEPS,
   workspaceRequest,
   WorkspaceFileError,
@@ -299,6 +300,20 @@ function describeFailure(
       stage,
       recovery_reason:
         CloudWorkspaceUnavailableError.getCleanupClaimFailureReason(error),
+      // Cloud list/resume only: the access step, and the validated persisted
+      // phase when the adapter refused before the availability fence.
+      ...(stage === "workspace" && access?.reader === "cloud"
+        ? {
+            ...(access.step && ACCESS_STEPS.has(access.step)
+              ? { failed_step: access.step }
+              : {}),
+            ...(access.step === "lookup" &&
+            access.recoveryWorkspacePhase &&
+            RECOVERY_WORKSPACE_PHASES.includes(access.recoveryWorkspacePhase)
+              ? { recovery_workspace_phase: access.recoveryWorkspacePhase }
+              : {}),
+          }
+        : {}),
     };
   return {
     reason: "unexpected_error",

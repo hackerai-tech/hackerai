@@ -112,8 +112,17 @@ export const WORKSPACE_ACCESS_STEPS = [
   "run_reader",
   "decode",
 ] as const;
+/** Validated persisted Cloud phase that refused access before the availability
+ * fence. Set only on that refusal; a phase label, never the record. */
+export const RECOVERY_WORKSPACE_PHASES = [
+  "recovery",
+  "provisioning",
+  "cleanup",
+  "deleted",
+] as const;
 export type WorkspaceAccessProgress = {
   step?: (typeof WORKSPACE_ACCESS_STEPS)[number];
+  recoveryWorkspacePhase?: (typeof RECOVERY_WORKSPACE_PHASES)[number];
 };
 
 export class WorkspaceFileError extends Error {
