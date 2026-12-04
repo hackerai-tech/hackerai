@@ -1403,21 +1403,29 @@ export const createFile = (
           let approvedSandboxIdentity: AgentApprovalSandboxIdentity | undefined;
           // On a user's machine, changes to credential, startup or /etc paths
           // need a person's approval in every permission mode.
-          const hostFileRisks =
-            action === "write" || action === "append" || action === "edit"
-              ? classifyHostFileWrite(path)
-              : [];
+          const changesFile =
+            action === "write" || action === "append" || action === "edit";
+          // Without a working directory a relative sensitive file name (such
+          // as authorized_keys) counts as risky on its own.
+          let hostFileRisks = changesFile ? classifyHostFileWrite(path) : [];
           let hostCommandGuard: string | undefined;
           if (
-            hostFileRisks.length > 0 &&
+            changesFile &&
             sandboxManager?.getEffectivePreference?.() !== "e2b"
           ) {
             const { sandbox } = await getSandboxForFileTool();
             if (isCentrifugoSandbox(sandbox)) {
-              hostCommandGuard = describeHostCommandRisks(
-                hostFileRisks,
-                "file change",
+              // Resolve a relative path where the connected machine would.
+              hostFileRisks = classifyHostFileWrite(
+                path,
+                sandbox.getWorkingDirectory?.(),
               );
+              if (hostFileRisks.length > 0) {
+                hostCommandGuard = describeHostCommandRisks(
+                  hostFileRisks,
+                  "file change",
+                );
+              }
             }
           }
           if (action === "write" || action === "append" || action === "edit") {

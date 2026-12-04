@@ -10,6 +10,7 @@ import {
   goalServiceKey,
   assertGoalExecutionAllowed,
 } from "@/lib/goals/server";
+import { agentRunNeedsApprovalSession } from "@/lib/chat/agent-approval-session-policy";
 import type { AgentLongPayload } from "./agent-long";
 
 /** A short dispatcher, not another model loop. The normal worker owns all billing and cleanup. */
@@ -66,7 +67,9 @@ export const agentGoalDispatch = task({
         `sub_${payload.subscription}`,
         `permission_${permission}`,
       ];
-      if (permission === "ask_approval" || permission === "auto_review") {
+      // Same rule as the Agent route: Full access on Desktop or Remote
+      // Control also needs a session so the host command guard can ask.
+      if (agentRunNeedsApprovalSession(permission, payload.sandboxPreference)) {
         const sessionId = `goal:${goal._id}:${goal.generation}`;
         nextPayload.approvalSessionId = sessionId;
         phase = "approval_session_start";

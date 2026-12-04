@@ -258,6 +258,36 @@ describe("host file guard", () => {
     expect(sandbox.files.write).not.toHaveBeenCalled();
   });
 
+  test.each([
+    // Resolved against the connected machine's working directory.
+    ["/home/me", ".ssh/authorized_keys", true],
+    ["/home/me/project", "../.bashrc", true],
+    ["/home/me/project", "./src/../../.aws/config", true],
+    ["/home/me/project", "authorized_keys", false],
+    // Unknown working directory: a sensitive file name counts on its own.
+    [undefined, "authorized_keys", true],
+    [undefined, "notes.txt", false],
+  ] as const)(
+    "with working directory %s, a change to %s asks first: %s",
+    async (workingDirectory, path, asks) => {
+      const requestHostCommandApproval = deny();
+      const { sandbox, context } = localContext({
+        requestHostCommandApproval,
+      });
+      Object.assign(sandbox, {
+        getWorkingDirectory: () => workingDirectory,
+      });
+
+      await runTool(createFileWrite(context), {
+        action: "write",
+        path,
+        text: "x",
+      });
+
+      expect(requestHostCommandApproval).toHaveBeenCalledTimes(asks ? 1 : 0);
+    },
+  );
+
   test("leaves cloud file writes unchanged", async () => {
     const sandbox = makeSandbox(jest.fn());
     const requestHostCommandApproval = deny();

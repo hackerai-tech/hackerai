@@ -57,7 +57,10 @@ const WAIT_QUIET_WINDOW_MS = 500;
 const MAX_AUTO_REVIEW_TERMINAL_OUTPUT_CHARS = 6_000;
 /** Unsubmitted shell line per session on a user's machine. Survives tool
  * rebuilds because sessions outlive a single tool instance. */
-const pendingHostLines = new WeakMap<PtySession, string>();
+const pendingHostLines = new WeakMap<
+  PtySession,
+  { line: string; truncated: boolean }
+>();
 
 export const createInteractTerminalSession = (context: ToolContext) => {
   const { writer, chatId, ptySessionManager } = context;
@@ -398,15 +401,22 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         // unsubmitted part of the line from earlier sends is classified with
         // it, so a command split across sends is still seen whole.
         const isHostSession = isCentrifugoSandbox(sessionSandbox.sandbox);
+        const pending = pendingHostLines.get(session);
         const hostInput = isHostSession
-          ? applyTerminalInput(
-              pendingHostLines.get(session) ?? "",
-              translatedInput,
-            )
+          ? applyTerminalInput(pending?.line ?? "", translatedInput)
           : undefined;
         const hostCommandRisks = hostInput
           ? classifyHostCommand(hostInput.typed)
           : [];
+        // A pending line over the cap was kept only in part, so the command
+        // this input completes cannot be checked in full.
+        if (hostInput && pending?.truncated) {
+          hostCommandRisks.push({
+            category: "obfuscated_execution",
+            label:
+              "a terminal line too long to review in full before it is submitted",
+          });
+        }
         const reviewState = captureTerminalReviewState(session);
         const approvalResult = await requestTerminalInteractionApproval({
           target: `send to ${sessionId}: ${input}`,
@@ -437,7 +447,11 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         // raw text has a trailing newline normalized to CR for submission.
         try {
           await session.handle.sendInput(bytes);
-          if (hostInput) pendingHostLines.set(session, hostInput.pendingLine);
+          if (hostInput)
+            pendingHostLines.set(session, {
+              line: hostInput.pendingLine,
+              truncated: hostInput.pendingTruncated,
+            });
         } catch (err) {
           if (err instanceof TerminalInputRefusedError)
             return refusedSendError();

@@ -358,6 +358,7 @@ export const deriveAgentApprovalTargetGrant = (
   if (
     request.operation === "file_write" ||
     request.operation === "file_append" ||
+    request.operation === "file_read" ||
     request.operation === "file_edit"
   ) {
     // Reusable file grants cannot be bound to a canonical filesystem object

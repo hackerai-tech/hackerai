@@ -65,6 +65,7 @@ import {
   requireOptionalIdentifier,
   requireRetiredTemporaryFieldAbsent,
 } from "@/lib/api/chat-request-validation";
+import { agentRunNeedsApprovalSession } from "@/lib/chat/agent-approval-session-policy";
 import { readAnalyticsRequestContext } from "@/lib/analytics/request-context";
 import { resolveProjectExecutionContext } from "@/lib/chat/project-context";
 import { isDesktopPreference } from "@/lib/sandbox/environment";
@@ -256,12 +257,10 @@ export const buildAgentPermissionRunSnapshot = (
 ) => ({
   mode,
   triggerTag: `permission_${mode}`,
-  // Full access on a user's machine still needs a session: the host command
-  // guard asks before flagged commands run there. The cloud sandbox does not.
-  requiresApprovalSession:
-    mode === "ask_approval" ||
-    mode === "auto_review" ||
-    (!!sandboxPreference && sandboxPreference !== "e2b"),
+  requiresApprovalSession: agentRunNeedsApprovalSession(
+    mode,
+    sandboxPreference,
+  ),
 });
 
 export const AGENT_APPROVAL_TRIGGER_TAG_LIMIT = 5;

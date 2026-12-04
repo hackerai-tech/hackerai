@@ -257,27 +257,143 @@ const HIDDEN_SOURCE =
 const INTERPRETER_EXEC =
   /\|\s*(?:sudo\s+)?(?:(?:ba|z|da|k|fi|c|tc)?sh|python[\d.]*|perl|ruby|node|php|iex|Invoke-Expression|powershell|pwsh)\b|\b(?:eval|iex|Invoke-Expression)\b|\b(?:(?:ba|z|da|k)?sh|python[\d.]*|perl|ruby|node)\s+(?:-\S+\s+)*["']?(?:\$\(|`|<\()|(?:\bsource|^\.|[;&|]\s*\.)\s+<\(/i;
 
-const ENCODED_POWERSHELL =
-  /\b(?:powershell|pwsh)(?:\.exe)?\b[^;|&\n]*\s-(?:e|ec|en|enc|enco|encodedcommand)\s+[A-Za-z0-9+/=]{16,}/i;
+// PowerShell accepts any prefix of -EncodedCommand (and -ec), with - or /,
+// and the value after a space or a colon.
+const ENCODED_COMMAND_FLAGS = [
+  "ec",
+  ...Array.from({ length: "encodedcommand".length }, (_, index) =>
+    "encodedcommand".slice(0, index + 1),
+  ),
+];
+const ENCODED_POWERSHELL = new RegExp(
+  String.raw`\b(?:powershell|pwsh)(?:\.exe)?\b[^;|&\n]*\s[-\/](?:${ENCODED_COMMAND_FLAGS.join("|")})(?:\s+|:)["']?[A-Za-z0-9+/=]{16,}`,
+  "i",
+);
 
-/**
- * Inputs to match: the raw command, with quotes removed, and with shell
- * escapes removed. `r''m -rf`, `"rm" -rf` and `\rm -rf` all become `rm -rf`.
- * Matching any variant counts; the raw form keeps Windows paths intact.
- */
-const commandVariants = (command: string): string[] => {
-  const unquoted = command.replace(/['"]/g, "");
-  const unescaped = unquoted.replace(/\\(?=\S)/g, "");
-  return [...new Set([command, unquoted, unescaped])];
+/** Collapses `.` and `..` path segments: `/tmp/../etc` becomes `/etc`. */
+const collapseDotSegments = (path: string): string => {
+  const absolute = path.startsWith("/");
+  const out: string[] = [];
+  for (const segment of path.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
+      else if (!absolute) out.push("..");
+      continue;
+    }
+    out.push(segment);
+  }
+  const joined = out.join("/");
+  return absolute ? `/${joined}` : joined || ".";
 };
 
-const segmentsOf = (variant: string): string[] =>
-  variant.split(/\|\||&&|[;|&\n]/);
+/** Normalizes every path-like token (including `of=` values), not URLs. */
+const normalizePathsIn = (text: string): string =>
+  text.replace(
+    /(^|[\s=(<>])([^\s'"=;|&<>()]*\/[^\s'"=;|&<>()]*)/g,
+    (_match, before: string, token: string) =>
+      before + (token.includes("://") ? token : collapseDotSegments(token)),
+  );
 
+/** `/sbin/shutdown` and `/usr/sbin/useradd` in command position become bare. */
+const stripCommandPathPrefixes = (text: string): string =>
+  text.replace(
+    /(^|[;&|(\n]\s*|\b(?:sudo|doas|exec|nohup|command|env|time|xargs)\s+(?:-\S+\s+)*)(?:[~\w.$-]*\/)+(?=[\w.+-]+(?:\s|$|[;&|)]))/g,
+    "$1",
+  );
+
+/**
+ * Inputs to match. Every variant is checked and any match counts:
+ * - the raw command, which keeps Windows paths intact;
+ * - POSIX line continuations (`\` + newline) joined;
+ * - quotes removed and shell escapes removed: `r''m`, `"rm"` and `\rm`
+ *   become `rm`;
+ * - PowerShell backtick escapes removed: `po`wershell` becomes `powershell`;
+ * - `.` and `..` path segments collapsed, with `\` read as `/`;
+ * - path prefixes removed from command names.
+ */
+const commandVariants = (command: string): string[] => {
+  const joined = command.replace(/\\\r?\n/g, "");
+  const unquoted = joined.replace(/['"]/g, "");
+  const unescaped = unquoted.replace(/\\(?=\S)/g, "");
+  const unticked = unquoted.replace(/`/g, "");
+  const resolved = normalizePathsIn(unescaped);
+  const slashed = normalizePathsIn(unquoted.replace(/\\/g, "/"));
+  return [
+    ...new Set([
+      command,
+      joined,
+      unquoted,
+      unescaped,
+      unticked,
+      resolved,
+      slashed,
+      stripCommandPathPrefixes(resolved),
+      stripCommandPathPrefixes(slashed),
+    ]),
+  ];
+};
+
+// `&>` is a redirect, not a background separator.
+const segmentsOf = (variant: string): string[] =>
+  variant.split(/\|\||&&|[;|\n]|&(?!>)/);
+
+// `>`, `>>`, `N>`, `&>` and `&>>`; not `2>&1` or `>&2`.
 const redirectTargets = (variant: string): string[] =>
-  [...variant.matchAll(/(?<![<>&\d])\d?>>?(?!&)\s*([^\s;|&]+)/g)].map(
+  [...variant.matchAll(/(?<![<>])(?:&|\d)?>>?\|?(?!&)\s*([^\s;|&]+)/g)].map(
     (match) => match[1],
   );
+
+const escapeRegExp = (text: string): string =>
+  text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const basenameOf = (path: string): string =>
+  path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+
+/** Files a download or decode step writes, for download-then-run checks. */
+const downloadedFiles = (variant: string): string[] => {
+  const files: string[] = [];
+  for (const segment of segmentsOf(variant)) {
+    if (!HIDDEN_SOURCE.test(segment)) continue;
+    for (const match of segment.matchAll(
+      /\s(?:-o|--output|-O|--output-document|-OutFile)(?:\s+|=)(\S+)/gi,
+    )) {
+      if (!/^https?:/i.test(match[1])) files.push(match[1]);
+    }
+    // curl -O and wget without -O keep the URL's file name.
+    if (
+      /\b(?:curl\b[^\n]*\s(?:-[a-zA-Z]*O\b|--remote-name\b)|wget\b)/.test(
+        segment,
+      )
+    ) {
+      for (const url of segment.matchAll(/https?:\/\/[^\s'"]+/gi)) {
+        const path = url[0]
+          .replace(/^https?:\/\/[^/]*/i, "")
+          .replace(/[?#].*$/, "");
+        const name = basenameOf(path);
+        if (name) files.push(name);
+      }
+    }
+  }
+  // A redirect from a download or decode pipeline writes a file too.
+  for (const segment of variant.split(/\|\||&&|[;\n]/)) {
+    if (HIDDEN_SOURCE.test(segment)) files.push(...redirectTargets(segment));
+  }
+  return files;
+};
+
+const runsFile = (variant: string, file: string): boolean => {
+  const name = escapeRegExp(basenameOf(file));
+  if (!name) return false;
+  return new RegExp(
+    [
+      String.raw`\b(?:(?:ba|z|da|k|fi)?sh|python[\d.]*|perl|ruby|node|php|powershell|pwsh|source)\b(?:\s+-\S+)*\s+\S*?${name}(?=\s|$|[;&|)])`,
+      String.raw`(?:^|[;&|(\n]\s*)\.\s+\S*?${name}(?=\s|$|[;&|)])`,
+      String.raw`(?:^|[;&|(\n]\s*)(?:\.?[\\/]|[^\s;&|]*[\\/])${name}(?=\s|$|[;&|)])`,
+    ].join("|"),
+    "i",
+  ).test(variant);
+};
 
 const writesTo = (variant: string, path: RegExp): boolean =>
   redirectTargets(variant).some((target) => path.test(` ${target}`)) ||
@@ -342,6 +458,10 @@ export const classifyHostCommand = (command: string): HostCommandRisk[] => {
     anyVariant(
       variants,
       (v) => HIDDEN_SOURCE.test(v) && INTERPRETER_EXEC.test(v),
+    ) ||
+    // Download or decode to a file, then run that file.
+    anyVariant(variants, (v) =>
+      downloadedFiles(v).some((file) => runsFile(v, file)),
     )
   ) {
     add(
@@ -353,53 +473,127 @@ export const classifyHostCommand = (command: string): HostCommandRisk[] => {
   return risks;
 };
 
+const isRelativePath = (path: string): boolean =>
+  !/^(?:[\\/~$%]|[A-Za-z]:)/.test(path);
+
+/** Files that are sensitive wherever they sit, checked when the directory of
+ * a relative path is unknown. */
+const SENSITIVE_FILE_NAMES =
+  /(?:^|\/)(?:authorized_keys2?|known_hosts|hosts|sudoers|shadow|gshadow|passwd|crontab|resolv\.conf)$/i;
+
 /**
- * Classifies a file the Agent's file tool would create, append to or edit on
- * a user's machine. Covers the same secret, persistence and /etc locations a
- * terminal command is checked for. Symlinks are not resolved.
+ * Resolves a file path for classification: `\` read as `/`, a relative path
+ * joined to the working directory when it is known, then `.` and `..`
+ * segments collapsed. Symlinks are not resolved.
  */
-export const classifyHostFileWrite = (path: string): HostCommandRisk[] => {
+const resolveHostPath = (
+  path: string,
+  workingDirectory: string | undefined,
+): { path: string; unresolvedRelative: boolean } => {
+  const relative = isRelativePath(path);
+  const joined =
+    relative && workingDirectory ? `${workingDirectory}/${path}` : path;
+  const slashed = joined.replace(/\\/g, "/");
+  // Keep a Windows drive or `~` prefix as the first segment.
+  return {
+    path: /^[A-Za-z]:\//.test(slashed)
+      ? `${slashed.slice(0, 2)}${collapseDotSegments(slashed.slice(2))}`
+      : collapseDotSegments(slashed),
+    unresolvedRelative: relative && !workingDirectory,
+  };
+};
+
+/**
+ * Classifies a file the Agent would read or change on a user's machine with
+ * the same secret, persistence and /etc rules a terminal command is checked
+ * for. A relative path is resolved against the working directory when known;
+ * otherwise a sensitive file name (such as authorized_keys or hosts) is
+ * treated as risky on its own.
+ */
+export const classifyHostPath = (
+  rawPath: string,
+  {
+    access,
+    workingDirectory,
+  }: { access: "read" | "write"; workingDirectory?: string },
+): HostCommandRisk[] => {
+  const { path, unresolvedRelative } = resolveHostPath(
+    rawPath,
+    workingDirectory,
+  );
   // A leading space lets the patterns' start-of-token checks match.
   const target = ` ${path}`;
+  const verb = access === "read" ? "reading" : "writing to";
   const risks: HostCommandRisk[] = SECRET_RULES.filter((rule) =>
     rule.pattern.test(target),
   ).map((rule) => ({
     category: "secret_access" as const,
-    label: `a change to ${rule.label}`,
+    label: `${access === "read" ? "reading" : "a change to"} ${rule.label}`,
   }));
   if (PERSISTENCE_PATHS.test(target)) {
     risks.push({
       category: "persistence",
-      label: "writing to a startup, login or scheduler location",
+      label: `${verb} a startup, login or scheduler location`,
     });
   }
   if (SYSTEM_CONFIG_PATHS.test(target)) {
     risks.push({
       category: "system_config",
-      label: "writing to system configuration in /etc",
+      label: `${verb} system configuration in /etc`,
+    });
+  }
+  if (
+    risks.length === 0 &&
+    unresolvedRelative &&
+    SENSITIVE_FILE_NAMES.test(path)
+  ) {
+    risks.push({
+      category: "secret_access",
+      label: `${verb} a sensitive file whose directory is unknown`,
     });
   }
   return risks;
 };
 
+/** File tool writes, appends and edits. */
+export const classifyHostFileWrite = (
+  path: string,
+  workingDirectory?: string,
+): HostCommandRisk[] =>
+  classifyHostPath(path, { access: "write", workingDirectory });
+
+/** Unsubmitted line kept per interactive session. */
+export const MAX_PENDING_TERMINAL_LINE_CHARS = 8 * 1024;
+
 /**
  * Applies typed terminal input to the shell line that is not submitted yet.
  * Returns the text to classify (every line this input submits plus the line
- * left pending) and the new pending line. Backspace, Ctrl-U and Ctrl-C edit
- * the line as a shell would; cursor movement and history are not emulated.
+ * left pending) and the new pending line. Backspace, Ctrl-U, Ctrl-W and
+ * Ctrl-C edit the line as a shell would, and `\` before Enter continues the
+ * line; cursor movement and history are not emulated. A pending line over
+ * the cap keeps its head and tail and is reported as truncated, so the caller
+ * can ask before sending more to it.
  */
 export const applyTerminalInput = (
   pendingLine: string,
   input: string,
-): { typed: string; pendingLine: string } => {
+): { typed: string; pendingLine: string; pendingTruncated: boolean } => {
   const lines: string[] = [];
   let line = pendingLine;
   for (const char of input) {
     if (char === "\r" || char === "\n") {
+      if (line.endsWith("\\")) {
+        // Line continuation: the shell joins this line with the next.
+        line = line.slice(0, -1);
+        continue;
+      }
       lines.push(line);
       line = "";
     } else if (char === "\x7f" || char === "\b") {
       line = line.slice(0, -1);
+    } else if (char === "\x17") {
+      // Ctrl-W deletes the word before the cursor.
+      line = line.replace(/\s+$/, "").replace(/\S+$/, "");
     } else if (char === "\x15" || char === "\x03") {
       line = "";
     } else {
@@ -407,16 +601,31 @@ export const applyTerminalInput = (
     }
   }
   lines.push(line);
-  return { typed: lines.join("\n"), pendingLine: line };
+  const pendingTruncated = line.length > MAX_PENDING_TERMINAL_LINE_CHARS;
+  const half = MAX_PENDING_TERMINAL_LINE_CHARS / 2;
+  return {
+    typed: lines.join("\n"),
+    // The space keeps the head and tail from joining into a new token.
+    pendingLine: pendingTruncated
+      ? `${line.slice(0, half - 1)} ${line.slice(-half)}`
+      : line,
+    pendingTruncated,
+  };
 };
+
+const SUBJECT_ACTIONS = {
+  command: "running commands",
+  "file change": "making file changes",
+  "file read": "reading files",
+} as const;
 
 /** User-facing reason shown in the approval prompt and in denial results. */
 export const describeHostCommandRisks = (
   risks: HostCommandRisk[],
-  subject: "command" | "file change" = "command",
+  subject: keyof typeof SUBJECT_ACTIONS = "command",
 ): string =>
   `Safety check: this ${subject} involves ${risks
     .map((risk) => risk.label)
     .join(
       "; ",
-    )}. HackerAI asks before ${subject === "command" ? "running commands" : "making file changes"} like this on a connected machine, even with Full access.`;
+    )}. HackerAI asks before ${SUBJECT_ACTIONS[subject]} like this on a connected machine, even with Full access.`;

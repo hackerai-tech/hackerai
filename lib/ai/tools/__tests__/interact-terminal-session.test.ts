@@ -597,6 +597,70 @@ describe("interact_terminal_session — PTY action dispatch", () => {
       expect(handle.sendInputCalls.length).toBe(before);
     });
 
+    test("joins a line continuation sent across two sends", async () => {
+      const requestHostCommandApproval = jest.fn(async () => ({
+        approved: false as const,
+        approvalId: "approval-1",
+        reason: "The user denied approval for this operation.",
+      }));
+      const { context, handle, sessionId } = await setup(
+        requestHostCommandApproval,
+      );
+      const tool = createInteractTerminalSession(context);
+
+      await runTool(tool, {
+        action: "send",
+        session: sessionId,
+        input: "r\\\n",
+      });
+      expect(requestHostCommandApproval).not.toHaveBeenCalled();
+      const before = handle.sendInputCalls.length;
+
+      const result = (await runTool(tool, {
+        action: "send",
+        session: sessionId,
+        input: "m -rf ~\n",
+      })) as { result: { approvalDenied?: boolean } };
+
+      expect(requestHostCommandApproval).toHaveBeenCalledWith(
+        expect.objectContaining({
+          hostCommandGuard: expect.stringContaining("recursive delete"),
+        }),
+      );
+      expect(result.result.approvalDenied).toBe(true);
+      expect(handle.sendInputCalls.length).toBe(before);
+    });
+
+    test("asks before completing a pending line too long to review in full", async () => {
+      const requestHostCommandApproval = jest.fn(async () => ({
+        approved: false as const,
+        approvalId: "approval-1",
+        reason: "The user denied approval for this operation.",
+      }));
+      const { context, sessionId } = await setup(requestHostCommandApproval);
+      const tool = createInteractTerminalSession(context);
+
+      // Two sends within the per-send limit push the line past the cap.
+      for (const chunk of ["x".repeat(5_000), "y".repeat(5_000)]) {
+        await runTool(tool, {
+          action: "send",
+          session: sessionId,
+          input: chunk,
+        });
+      }
+      expect(requestHostCommandApproval).not.toHaveBeenCalled();
+
+      await runTool(tool, { action: "send", session: sessionId, input: "\n" });
+
+      expect(requestHostCommandApproval).toHaveBeenCalledWith(
+        expect.objectContaining({
+          hostCommandGuard: expect.stringContaining(
+            "a terminal line too long to review in full",
+          ),
+        }),
+      );
+    });
+
     test("sends benign input to a local shell without a prompt", async () => {
       const requestHostCommandApproval = jest.fn();
       const { context, handle, sessionId } = await setup(
