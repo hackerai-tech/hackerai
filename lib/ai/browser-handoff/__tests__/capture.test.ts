@@ -18,6 +18,7 @@ import { runInNewContext } from "node:vm";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import sharp from "sharp";
 import { RELAY_RENEW_FAILURE_CODES } from "../relay-program";
 import {
   BROWSER_BRIDGE_PROGRAM,
@@ -1760,6 +1761,258 @@ it("keeps the strict screenshot failure for the closed literal on a nonzero exit
   expect(outcome).toBeInstanceOf(CommandExitError);
   expect(sandbox.files.getInfo).not.toHaveBeenCalled();
   expect(sandbox.files.remove).toHaveBeenCalledTimes(1);
+});
+
+describe("passive fresh screenshot-only capture", () => {
+  /** A real encoder's JPEG, sized differently from the bridge's 800x600. */
+  const jpeg = (
+    width: number,
+    height: number,
+    edit?: (image: sharp.Sharp) => sharp.Sharp,
+  ) => {
+    const image = sharp({
+      create: { width, height, channels: 3, background: "#336699" },
+    });
+    return (edit ? edit(image) : image).jpeg({ quality: 65 }).toBuffer();
+  };
+  /** The same JPEG with its frame header segment repeated before the scan. */
+  const twoFrameHeaders = async () => {
+    const bytes = await jpeg(37, 23);
+    const start = bytes.indexOf(Buffer.from([0xff, 0xc0]));
+    const end = start + 2 + bytes.readUInt16BE(start + 2);
+    const header = bytes.subarray(start, end);
+    return Buffer.concat([bytes.subarray(0, end), header, bytes.subarray(end)]);
+  };
+
+  /**
+   * A live status port, a frame bridge that hits its deadline before any valid
+   * frame (the production failure) and a fresh screenshot file of `screenshot`.
+   */
+  function stalledBridgeFixture(screenshot: Buffer) {
+    const sandbox = fixture();
+    const run = sandbox.commands.run.getMockImplementation()!;
+    sandbox.commands.run.mockImplementation(
+      sdkRun(async (command: string) => {
+        if (command.includes('"action":')) return run(command);
+        throw new CommandExitError({ exitCode: 3, stderr: "", stdout: "" });
+      }),
+    );
+    sandbox.files.getInfo.mockResolvedValue({ size: screenshot.length });
+    sandbox.files.read.mockResolvedValue(screenshot);
+    return sandbox;
+  }
+  const bridgeCalls = (run: jest.Mock) =>
+    run.mock.calls.filter(([command]) => !command.includes('"action":')).length;
+
+  it.each([
+    [37, 23],
+    [3840, 2160],
+  ])(
+    "returns the fresh %sx%s screenshot and its own size without waiting on the frame bridge",
+    async (width, height) => {
+      const screenshot = await jpeg(width, height);
+      const sandbox = stalledBridgeFixture(screenshot);
+      const observe = jest.fn();
+      const before = Date.now();
+      const result = await captureBrowserFrame(
+        sandbox as unknown as Sandbox,
+        location,
+        "default",
+        true,
+        undefined,
+        observe,
+        { recognizeClosed: true, freshScreenshotOnly: true },
+      );
+      expect(result).toEqual({
+        image: `data:image/jpeg;base64,${screenshot.toString("base64")}`,
+        width,
+        height,
+        capturedAt: expect.any(Number),
+        browserSessionName: "default",
+      });
+      expect(result.capturedAt).toBeGreaterThanOrEqual(before);
+      expect(result.capturedAt).toBeLessThanOrEqual(Date.now());
+      const requests = daemonRequests(sandbox.commands.run);
+      expect(requests).toEqual([
+        { action: "stream_status", recognize_closed: true },
+        {
+          action: "screenshot",
+          path: expect.stringMatching(/\/preview-[a-f0-9]{32}\.jpg$/),
+          format: "jpeg",
+          quality: 65,
+          recognize_closed: true,
+        },
+      ]);
+      expect(bridgeCalls(sandbox.commands.run)).toBe(0);
+      expect(sandbox.files.remove.mock.calls).toEqual([
+        [requests[1].path, expect.objectContaining({ user: "root" })],
+      ]);
+      expect(observe).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each<[string, () => Promise<Buffer>]>([
+    ["no frame header", async () => fresh],
+    ["a truncated image", async () => (await jpeg(37, 23)).subarray(0, -2)],
+    ["two frame headers", twoFrameHeaders],
+    [
+      "EXIF orientation",
+      () => jpeg(37, 23, (image) => image.withMetadata({ orientation: 6 })),
+    ],
+  ])(
+    "fails closed on %s and still removes the screenshot",
+    async (_case, screenshot) => {
+      const sandbox = stalledBridgeFixture(await screenshot());
+      const observe = jest.fn();
+      const outcome = await captureBrowserFrame(
+        sandbox as unknown as Sandbox,
+        location,
+        "default",
+        true,
+        undefined,
+        observe,
+        { recognizeClosed: true, freshScreenshotOnly: true },
+      ).catch((error: unknown) => error);
+      expect(outcome).toBeInstanceOf(BrowserPreviewUnavailable);
+      expect((outcome as BrowserPreviewUnavailable).state).toBe("disconnected");
+      expect(observe.mock.calls).toEqual([
+        [
+          {
+            capture_stage: "fresh_validation",
+            capture_error_kind: "preview_unavailable",
+            capture_command_exit_code: "none",
+          },
+        ],
+      ]);
+      expect(bridgeCalls(sandbox.commands.run)).toBe(0);
+      expect(sandbox.files.read).toHaveBeenCalledTimes(1);
+      expect(sandbox.files.remove).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each<[string, boolean, number | undefined]>([
+    ["a nonfresh view", false, undefined],
+    ["a caller-supplied port", true, 1234],
+  ])(
+    "ignores the opt-in for %s and keeps the bridge frame and its size",
+    async (_case, requireFresh, streamPort) => {
+      const sandbox = fixture();
+      sandbox.files.read.mockResolvedValue(await jpeg(37, 23));
+      const result = await captureBrowserFrame(
+        sandbox as unknown as Sandbox,
+        location,
+        "default",
+        requireFresh,
+        streamPort,
+        undefined,
+        { freshScreenshotOnly: true },
+      );
+      expect(bridgeCalls(sandbox.commands.run)).toBe(1);
+      expect(result).toMatchObject({ width: 800, height: 600 });
+    },
+  );
+
+  it("keeps the bridge size for a strict fresh capture without the opt-in", async () => {
+    const screenshot = await jpeg(37, 23);
+    const sandbox = fixture();
+    sandbox.files.getInfo.mockResolvedValue({ size: screenshot.length });
+    sandbox.files.read.mockResolvedValue(screenshot);
+    const result = await captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      true,
+      undefined,
+      undefined,
+      { recognizeClosed: true },
+    );
+    expect(bridgeCalls(sandbox.commands.run)).toBe(1);
+    expect(result).toMatchObject({
+      image: `data:image/jpeg;base64,${screenshot.toString("base64")}`,
+      width: 800,
+      height: 600,
+    });
+  });
+
+  it("rejects a status failure before any screenshot or bridge", async () => {
+    const sandbox = stalledBridgeFixture(await jpeg(37, 23));
+    const error = new CommandExitError({ exitCode: 2, stderr: "", stdout: "" });
+    const run = sandbox.commands.run.getMockImplementation()!;
+    sandbox.commands.run.mockImplementation(
+      sdkRun(async (command: string) => {
+        if (command.includes('"action":"stream_status"')) throw error;
+        return run(command);
+      }),
+    );
+    const observe = jest.fn();
+    await expect(
+      captureBrowserFrame(
+        sandbox as unknown as Sandbox,
+        location,
+        "default",
+        true,
+        undefined,
+        observe,
+        { recognizeClosed: true, freshScreenshotOnly: true },
+      ),
+    ).rejects.toBe(error);
+    expect(daemonRequests(sandbox.commands.run)).toEqual([
+      { action: "stream_status", recognize_closed: true },
+    ]);
+    expect(bridgeCalls(sandbox.commands.run)).toBe(0);
+    expect(sandbox.files.remove).not.toHaveBeenCalled();
+    expect(observe.mock.calls[0][0]).toMatchObject({
+      capture_stage: "stream_status",
+      capture_command_exit_code: 2,
+    });
+  });
+
+  it.each<[string, string, (outcome: unknown) => void, number]>([
+    [
+      "a verified close",
+      BROWSER_DAEMON_SESSION_CLOSED,
+      (outcome) =>
+        expect((outcome as BrowserPreviewUnavailable).state).toBe("closed"),
+      1,
+    ],
+    [
+      "a WAIT that started after status",
+      BROWSER_DAEMON_WAIT_DEFERRED,
+      (outcome) =>
+        expect(outcome).toBeInstanceOf(BrowserPreviewRefreshDeferred),
+      0,
+    ],
+  ])(
+    "keeps the screenshot's existing outcome for %s",
+    async (_case, stdout, check, removals) => {
+      const sandbox = stalledBridgeFixture(await jpeg(37, 23));
+      const run = sandbox.commands.run.getMockImplementation()!;
+      sandbox.commands.run.mockImplementation(
+        sdkRun(async (command: string) =>
+          command.includes('"action":"screenshot"')
+            ? { exitCode: 0, stdout }
+            : run(command),
+        ),
+      );
+      const outcome = await captureBrowserFrame(
+        sandbox as unknown as Sandbox,
+        location,
+        "default",
+        true,
+        undefined,
+        jest.fn(),
+        {
+          deferDuringWait: true,
+          recognizeClosed: true,
+          freshScreenshotOnly: true,
+        },
+      ).catch((error: unknown) => error);
+      check(outcome);
+      expect(bridgeCalls(sandbox.commands.run)).toBe(0);
+      expect(sandbox.files.read).not.toHaveBeenCalled();
+      expect(sandbox.files.remove).toHaveBeenCalledTimes(removals);
+    },
+  );
 });
 
 it("keeps cached-frame age unknown for ordinary viewing", async () => {

@@ -352,6 +352,7 @@ it("defers only a negotiated refresh on the active Agent browser", async () => {
     deferDuringWait: true,
     recognizeClosed: true,
     observeStatusProgress: true,
+    freshScreenshotOnly: true,
   });
   expect(getActiveBrowserSessionName).toHaveBeenCalledTimes(2);
   expect(phLogger.info).toHaveBeenCalledTimes(1);
@@ -384,6 +385,7 @@ it("identifies a negotiated OPEN deferral without changing WAIT responses", asyn
     deferDuringOpen: true,
     recognizeClosed: true,
     observeStatusProgress: true,
+    freshScreenshotOnly: true,
   });
   expect(phLogger.info).toHaveBeenCalledTimes(1);
   expect(phLogger.info).toHaveBeenCalledWith(
@@ -523,19 +525,21 @@ it.each([
   },
 );
 
+// Only a fresh GET on the active Agent browser skips the frame bridge; it
+// is display-only, and its deferrals still need their own valid negotiation.
 it.each([
-  ["agent", false, true, "deferWait=1"],
-  ["agent", true, false, "deferWait=1"],
-  ["agent", true, true, ""],
-  ["agent", true, true, "deferWait=1&deferWait=1"],
-  ["human", true, true, "deferWait=1"],
-  ["waiting", true, true, "deferWait=1"],
-  ["agent", false, true, "deferOpen=1"],
-  ["agent", true, false, "deferOpen=1"],
-  ["human", true, true, "deferOpen=1"],
+  ["agent", false, true, "deferWait=1", false],
+  ["agent", true, false, "deferWait=1", false],
+  ["agent", true, true, "", true],
+  ["agent", true, true, "deferWait=1&deferWait=1", true],
+  ["human", true, true, "deferWait=1", false],
+  ["waiting", true, true, "deferWait=1", false],
+  ["agent", false, true, "deferOpen=1", false],
+  ["agent", true, false, "deferOpen=1", false],
+  ["human", true, true, "deferOpen=1", false],
 ] as const)(
-  "keeps the existing capture path for %s, active=%s, fresh=%s, query=%s",
-  async (state, runActive, fresh, query) => {
+  "keeps undeferred capture for %s, active=%s, fresh=%s, query=%s (screenshot only: %s)",
+  async (state, runActive, fresh, query, screenshotOnly) => {
     mockFailure = "";
     mockState = state;
     mockRunActive = runActive;
@@ -544,6 +548,7 @@ it.each([
     expect(mockCapture.mock.calls[0].at(-1)).toEqual({
       recognizeClosed: true,
       observeStatusProgress: true,
+      ...(screenshotOnly && { freshScreenshotOnly: true }),
     });
     expect(await response.json()).toMatchObject({ frame: { image: "fresh" } });
   },
