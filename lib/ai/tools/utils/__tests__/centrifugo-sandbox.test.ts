@@ -7851,6 +7851,7 @@ describe("CentrifugoSandbox", () => {
       reply.emit("subscribed");
       await jest.advanceTimersByTimeAsync(0);
       reply.emit("publication", { data: { commandId: FIXED_UUID, ...frame } });
+      return reply;
     }
     const errorFrame = (message: string) => ({ type: "error", message });
     let warn: jest.SpyInstance;
@@ -7870,6 +7871,47 @@ describe("CentrifugoSandbox", () => {
 
     const pathTimeout = errorFrame("Command timed out after 30000ms");
     const convertDestination = `/usr/bin/cygpath -w -- '${DEST}'`;
+
+    it.each([
+      [true, true, "Command timed out after 120000ms", true],
+      [true, false, "Command timed out after 120000ms", undefined],
+      [false, true, "Command timed out after 120000ms", undefined],
+      [true, true, "Command timed out after 120000ms (unverified)", undefined],
+    ] as const)(
+      "only attributes the download's acknowledged native timeout (Desktop=%s, acknowledged=%s, %s)",
+      async (isDesktop, acknowledged, message, expected) => {
+        const { sandbox, commands } = sandboxFor(
+          isDesktop,
+          "win32",
+          (command) => command.includes("curl -fsSL"),
+          true,
+        );
+        const pending = sandbox.files
+          .downloadFromUrl(URL, DEST)
+          .catch((error: unknown) => error);
+        const reply = await sendTerminal({ type: "operation_ready" });
+        await jest.advanceTimersByTimeAsync(0);
+        reply.emit("publication", {
+          data: {
+            ...errorFrame(message),
+            commandId: FIXED_UUID,
+            ...(acknowledged && { sequence: 0, outputProtocol: "ack-v1" }),
+          },
+        });
+        const context = getAttachmentDownloadFailureContext(await pending);
+        expect(context).toMatchObject({
+          attachment_download_attempt: 1,
+          attachment_download_exit_code: -1,
+          attachment_download_terminal_type: "error",
+        });
+        expect(
+          context?.attachment_download_desktop_native_timeout_acknowledged,
+        ).toBe(expected);
+        expect(
+          commands.filter((command) => command.includes("curl -fsSL")),
+        ).toHaveLength(1);
+      },
+    );
 
     it.each([
       ["recovers after one conversion retry", pathTimeout, "exit", true],

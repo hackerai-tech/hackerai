@@ -3998,6 +3998,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 `  diagnostics: ${diagnosticOutput}`,
             );
             // Only the final attempt's own receipt.
+            const commandReceipt = this.commandReceipts.get(result);
             if (this.isDesktopStopUnconfirmedResult(result))
               markDesktopStopUnconfirmed(downloadError);
             throw recordAttachmentDownloadFailure(downloadError, {
@@ -4015,8 +4016,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               directoryProbe,
               clientSelection,
               ...(curlProgress && { curlProgressStdout: result.stdout }),
-              // Only this relay's returned result has a receipt.
-              terminal: this.commandReceipts.get(result)?.terminal,
+              terminal: commandReceipt?.terminal,
+              desktopNativeCommandTimedOut:
+                commandReceipt?.desktopNativeCommandTimedOut,
             });
           }
         } finally {
