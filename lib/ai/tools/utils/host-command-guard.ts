@@ -456,10 +456,11 @@ export const classifyHostCommand = (command: string): HostCommandRisk[] => {
     add("remote_access", "opening a remote shell to another host");
   }
   if (anyVariant(variants, (v) => writesTo(v, PERSISTENCE_PATHS))) {
-    add("persistence", "writing to a startup, login or scheduler location");
+    // Noun phrases: the path may be read (a copy out) as well as written.
+    add("persistence", "a startup, login or scheduler location");
   }
   if (anyVariant(variants, (v) => writesTo(v, SYSTEM_CONFIG_PATHS))) {
-    add("system_config", "writing to system configuration in /etc");
+    add("system_config", "system configuration in /etc");
   }
 
   if (

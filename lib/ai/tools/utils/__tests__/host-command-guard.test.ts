@@ -561,6 +561,19 @@ describe("classifyHostCommand", () => {
     },
   );
 
+  test("names the place without claiming a write", () => {
+    expect(
+      describeHostCommandRisks(classifyHostCommand("cp /etc/hosts /tmp/hosts")),
+    ).toContain(
+      "Safety check: this command involves system configuration in /etc.",
+    );
+    expect(
+      classifyHostCommand("cp ~/.bashrc /tmp/bashrc.bak").map(
+        (risk) => risk.label,
+      ),
+    ).toEqual(["a startup, login or scheduler location"]);
+  });
+
   test("applies persistence paths to writes only", () => {
     expect(classifyHostPath("/home/me/.bashrc", { access: "read" })).toEqual(
       [],
