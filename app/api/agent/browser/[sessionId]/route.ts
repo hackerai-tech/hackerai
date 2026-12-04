@@ -167,6 +167,29 @@ function setupOnlyCaptureCondition(
     : undefined;
 }
 
+/**
+ * A status exit2 beside a missing selected socket whose helper refused its own
+ * close proof as mismatched, while the guest recorded a just-completed,
+ * successful CLOSE of the selected session. A guest record never proves
+ * closure; it only admits the existing owner-scoped reread.
+ */
+function hasRecentSelectedCloseReceipt(context?: BrowserCaptureFailureContext) {
+  return (
+    context?.capture_stage === "stream_status" &&
+    context.capture_error_kind === "command_exit" &&
+    context.capture_command_exit_code === 2 &&
+    context.capture_precondition_reason === "socket_stat" &&
+    context.capture_precondition_error === "missing" &&
+    context.capture_close_proof_failure_v1 === "proof_mismatch" &&
+    context.capture_close_receipt_version === 1 &&
+    context.capture_close_receipt_status === "recorded" &&
+    context.capture_close_scope === "selected_session" &&
+    context.capture_close_phase === "completed" &&
+    context.capture_close_exit_code === 0 &&
+    context.capture_close_age === "lt10s"
+  );
+}
+
 type PreviewGetStage =
   | "resolve_session"
   | "connect_sandbox"
@@ -618,16 +641,22 @@ export const GET = withServiceQueryRecovery(async function GET(
       captureContext.capture_fresh_read_diagnostic_version === 1 &&
       captureContext.capture_fresh_read_phase === "sdk_read" &&
       captureContext.capture_fresh_read_error_kind === "file_not_found";
+    const missingSocketAfterSelectedClose =
+      stage === "capture_frame" &&
+      request.nextUrl.searchParams.get("fresh") === "1" &&
+      hasRecentSelectedCloseReceipt(captureContext);
     if (
-      (missingActiveSession || missingFreshFrame) &&
+      (missingActiveSession ||
+        missingFreshFrame ||
+        missingSocketAfterSelectedClose) &&
       session.state === "agent" &&
       session.runActive === true &&
       serviceKey &&
       request.signal &&
       !request.signal.aborted
     ) {
-      // Owner cleanup can remove the selection or frame before the close is visible.
-      // Only the existing ownership-scoped query can confirm that close.
+      // Owner cleanup can remove the selection, frame or socket before the close
+      // is visible. Only the existing ownership-scoped query can confirm that close.
       const signal = AbortSignal.any([
         request.signal,
         AbortSignal.timeout(1_500),

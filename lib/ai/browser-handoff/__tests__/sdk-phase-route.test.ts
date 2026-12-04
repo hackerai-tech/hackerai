@@ -1104,6 +1104,279 @@ describe("passive fresh FileNotFound close confirmation", () => {
   });
 });
 
+describe("passive fresh selected-CLOSE proof mismatch confirmation", () => {
+  // The mocked SDK class; the real one takes a CommandResult.
+  const Exit = CommandExitError as unknown as new (message: string) => Error;
+  const closedRow = (overrides = {}) =>
+    sessionRow({ state: "closed", runActive: false, ...overrides });
+  /**
+   * The status helper's exit2 missing-socket packet: its local close proof was
+   * refused as mismatched beside the guest's record of a just-completed,
+   * successful CLOSE of the selected session. The latest OPEN was another
+   * session's, which the route neither requires nor reads.
+   */
+  const packet = (override: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      diagnostic_reason: "socket_stat",
+      diagnostic_error: "missing",
+      cp1: 2,
+      open_receipt_version: 1,
+      open_receipt_status: "recorded",
+      open_phase: "completed",
+      open_exit: 0,
+      open_session_matches: false,
+      open_age: "lt60s",
+      close_receipt: closeReceipt(),
+      ...override,
+    });
+  const closeReceipt = (
+    phase = "completed",
+    exit: number | string = 0,
+    scope = "selected_session",
+    age = "lt10s",
+  ) => [1, "recorded", phase, exit, scope, age, "unavailable"];
+
+  async function statusExitGet({
+    initial = { state: "agent", runActive: true },
+    exitCode = 2,
+    stdout = packet(),
+    reread = async (_signal?: AbortSignal) => closedRow() as unknown,
+    fresh = true,
+    controller = new AbortController(),
+    beforeExit = () => undefined,
+  }: {
+    initial?: Record<string, unknown>;
+    exitCode?: number;
+    stdout?: string;
+    reread?: (signal?: AbortSignal) => Promise<unknown>;
+    fresh?: boolean;
+    controller?: AbortController;
+    beforeExit?: () => void;
+  } = {}) {
+    const confirm = jest.fn(
+      (
+        _reference: unknown,
+        _args: Record<string, unknown>,
+        signal?: AbortSignal,
+      ) => reread(signal),
+    );
+    jest.mocked(getConvexClient).mockImplementation(
+      (signal?: AbortSignal) =>
+        ({
+          query: async (reference: unknown, args: Record<string, unknown>) =>
+            args.allowEnded
+              ? confirm(reference, args, signal)
+              : sessionRow(initial),
+        }) as never,
+    );
+    const exit = Object.assign(new Exit("PRIVATE exit"), {
+      result: { exitCode, stdout, stderr: "PRIVATE" },
+    });
+    const run = jest.fn(
+      async (_command: string, options?: { background?: boolean }) =>
+        options?.background
+          ? {
+              pid: 1,
+              wait: async () => {
+                beforeExit();
+                throw exit;
+              },
+              kill: jest.fn(),
+              disconnect: jest.fn(),
+            }
+          : { exitCode: 0, stdout: "" },
+    );
+    jest.mocked(Sandbox.getInfo).mockResolvedValue({
+      state: "running",
+      metadata: VALID,
+    } as never);
+    jest.mocked(Sandbox.connect).mockResolvedValue({
+      files: { read: async () => "default\n" },
+      commands: { run },
+    } as never);
+    const request = fresh
+      ? freshRequest(controller.signal)
+      : getRequest(controller.signal);
+    const response = await get(request, routeContext());
+    return { response, confirm, run };
+  }
+  const expectExistingUnavailable = async (
+    response: Awaited<ReturnType<typeof statusExitGet>>["response"],
+  ) => {
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ state: "disconnected" });
+    const { event, fields } = loggedEvent();
+    expect(event).toBe("agent_browser_preview_get_unavailable");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_stage: "stream_status",
+      capture_error_kind: "command_exit",
+      capture_command_exit_code: 2,
+    });
+    expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|\/dev\/shm/);
+    return fields;
+  };
+
+  it.each([
+    ["beside another session's OPEN", packet()],
+    [
+      "without an OPEN receipt",
+      packet({
+        open_receipt_version: undefined,
+        open_receipt_status: undefined,
+      }),
+    ],
+  ])(
+    "returns 410 only after the same authorized browser reads closed %s",
+    async (_case, stdout) => {
+      const { response, confirm, run } = await statusExitGet({ stdout });
+
+      expect(response.status).toBe(410);
+      expect(await response.json()).toEqual({ state: "closed" });
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(confirm).toHaveBeenCalledWith(
+        "getForBackend",
+        {
+          serviceKey: "test-only-service-key",
+          userId: "owner",
+          sessionId: SESSION_ID,
+          allowEnded: true,
+        },
+        expect.any(AbortSignal),
+      );
+      // The single status lookup; no screenshot, bridge or provider retry.
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(phLogger.info).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["a missing or superseded row", async () => null],
+    [
+      "a closed row whose run is still active",
+      async () => closedRow({ runActive: true }),
+    ],
+    [
+      "an inactive row still open",
+      async () => sessionRow({ state: "agent", runActive: false }),
+    ],
+    ["another run", async () => closedRow({ runId: `run_${"b".repeat(26)}` })],
+    ["another owner", async () => closedRow({ userId: "different-owner" })],
+    [
+      "an unavailable lookup",
+      async () => {
+        throw new Error("PRIVATE database failure");
+      },
+    ],
+  ] as const)(
+    "retains the 503 and its diagnostic after %s",
+    async (_case, reread) => {
+      const { response, confirm } = await statusExitGet({ reread });
+
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(await expectExistingUnavailable(response)).toMatchObject({
+        handoff_state: "agent",
+        run_active: true,
+        capture_close_receipt_status: "recorded",
+        capture_close_proof_failure_v1: "proof_mismatch",
+      });
+    },
+  );
+
+  it("keeps the original 503 when the request aborts during confirmation", async () => {
+    const controller = new AbortController();
+    const { response, confirm } = await statusExitGet({
+      controller,
+      reread: async () => {
+        controller.abort();
+        // Even a successful lookup can settle after the request ends.
+        return closedRow();
+      },
+    });
+
+    await expectExistingUnavailable(response);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm.mock.calls[0][2]?.aborted).toBe(true);
+  });
+
+  it("does not reread after the request has already aborted", async () => {
+    const controller = new AbortController();
+    const { response, confirm } = await statusExitGet({
+      controller,
+      beforeExit: () => controller.abort(),
+    });
+
+    await expectExistingUnavailable(response);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Parameters<typeof statusExitGet>[0]]>([
+    ["proof absent", { stdout: packet({ cp1: 0 }) }],
+    ["a superseded selection", { stdout: packet({ cp1: 5 }) }],
+    ["an older helper", { stdout: packet({ cp1: undefined }) }],
+    [
+      "another session's CLOSE",
+      {
+        stdout: packet({
+          close_receipt: closeReceipt(undefined, undefined, "other_session"),
+        }),
+      },
+    ],
+    [
+      "a CLOSE of all sessions",
+      {
+        stdout: packet({
+          close_receipt: closeReceipt(undefined, undefined, "all_sessions"),
+        }),
+      },
+    ],
+    [
+      "an older CLOSE",
+      {
+        stdout: packet({
+          close_receipt: closeReceipt(undefined, undefined, undefined, "lt60s"),
+        }),
+      },
+    ],
+    [
+      "a CLOSE still started",
+      { stdout: packet({ close_receipt: closeReceipt("started", "none") }) },
+    ],
+    [
+      "a failed CLOSE",
+      { stdout: packet({ close_receipt: closeReceipt(undefined, 1) }) },
+    ],
+    [
+      "no recorded CLOSE",
+      { stdout: packet({ close_receipt: [1, "not_observed"] }) },
+    ],
+    ["a nonfresh request", { fresh: false }],
+    ["a recovery session", { initial: { state: "recovery", runActive: true } }],
+    ["an inactive run", { initial: { state: "agent", runActive: false } }],
+  ])("leaves %s on the original 503 without a reread", async (_case, input) => {
+    const { response, confirm } = await statusExitGet(input);
+
+    expect(confirm).not.toHaveBeenCalled();
+    await expectExistingUnavailable(response);
+  });
+
+  it.each<[string, Parameters<typeof statusExitGet>[0]]>([
+    ["a deadline exit", { exitCode: 3 }],
+    [
+      "an unreadable socket",
+      { stdout: packet({ diagnostic_error: "permission" }) },
+    ],
+  ])("leaves %s on the original 503 without a reread", async (_case, input) => {
+    const { response, confirm } = await statusExitGet(input);
+
+    expect(confirm).not.toHaveBeenCalled();
+    expect(response.status).toBe(503);
+    expect(loggedEvent().fields).not.toHaveProperty(
+      "capture_close_proof_failure_v1",
+    );
+  });
+});
+
 describe("GET status wait progress", () => {
   const frames = (letters: string) =>
     [...letters].map((letter) => `hp1:${letter}\n`).join("");
