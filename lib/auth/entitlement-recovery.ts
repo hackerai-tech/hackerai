@@ -34,6 +34,10 @@ const VERIFIED_FREE_TTL_SECONDS = 10 * 60;
 // Provider failures fail closed, then wait before another lookup.
 const LOOKUP_FAILURE_TTL_SECONDS = 60;
 const LOOKUP_TIMEOUT_MS = 5_000;
+// The Redis client sets no per-command deadline. A stalled record read or
+// write fails closed after this, so it cannot hold the in-flight lookup (and
+// every request joining it) open.
+const STORE_TIMEOUT_MS = 2_000;
 
 /** `/api/entitlements` rechecks billing when its shared record is older. */
 export const ENTITLEMENT_API_RECHECK_MS = 60_000;
@@ -52,6 +56,8 @@ export type EntitlementRecoveryDeps = {
   clients: BillingEntitlementClients;
   now: () => number;
   lookupTimeoutMs: number;
+  /** Deadline for one record read or write; defaults to STORE_TIMEOUT_MS. */
+  storeTimeoutMs?: number;
 };
 
 const billingClients: BillingEntitlementClients = {
@@ -114,14 +120,18 @@ const defaultDeps = (): EntitlementRecoveryDeps => ({
 // One billing lookup per user and organization per server instance at a time.
 const inflightLookups = new Map<string, Promise<AuthorizedSubscription>>();
 
-async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  operation = "Billing entitlement lookup",
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
         timer = setTimeout(
-          () => reject(new Error("Billing entitlement lookup timed out")),
+          () => reject(new Error(`${operation} timed out`)),
           ms,
         );
       }),
@@ -182,7 +192,11 @@ async function lookupAndRecord(
         ? VERIFIED_FREE_TTL_SECONDS
         : RECOVERED_TTL_SECONDS;
   try {
-    await store.set(key, record, { ex: ttl });
+    await withTimeout(
+      store.set(key, record, { ex: ttl }),
+      deps.storeTimeoutMs ?? STORE_TIMEOUT_MS,
+      "Billing entitlement record write",
+    );
   } catch (error) {
     // Server authorization and Convex read only the shared record. Returning a
     // tier it does not hold would let the UI grant access they then refuse.
@@ -224,7 +238,13 @@ async function resolveAuthorization(
   const key = recoveryRecordKey(userId, organizationId);
   let record: RecoveryRecord | null;
   try {
-    record = parseRecoveryRecord(await store.get(key));
+    record = parseRecoveryRecord(
+      await withTimeout(
+        store.get(key),
+        deps.storeTimeoutMs ?? STORE_TIMEOUT_MS,
+        "Billing entitlement record read",
+      ),
+    );
   } catch {
     return { tier: tokenSubscription, recheckAfterMs: FAILURE_RECHECK_MS };
   }
@@ -276,10 +296,20 @@ export async function resolveAuthorizedSubscription(
  * `responseBudgetMs` so the route can still return its refreshed session to a
  * client with an end-to-end deadline. When the budget expires first the token
  * tier stands provisionally; the lookup continues and records its result for
- * the recheck (bounded by the lookup timeout).
+ * the recheck (bounded by the lookup and store timeouts). `keepAlive` receives
+ * the work before the budget starts, so a platform hook such as Next's
+ * `after` keeps that lookup (and its in-flight deduplication) running after
+ * the response is sent.
  */
 export async function resolveAuthorizedSubscriptionWithin(
-  input: AuthorizationInput & { responseBudgetMs: number },
+  {
+    responseBudgetMs,
+    keepAlive,
+    ...input
+  }: AuthorizationInput & {
+    responseBudgetMs: number;
+    keepAlive?: (work: Promise<unknown>) => void;
+  },
   deps: EntitlementRecoveryDeps = defaultDeps(),
 ): Promise<AuthorizedSubscription> {
   const work = resolveAuthorization(input, deps).catch(
@@ -288,6 +318,7 @@ export async function resolveAuthorizedSubscriptionWithin(
       recheckAfterMs: FAILURE_RECHECK_MS,
     }),
   );
+  keepAlive?.(work);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -297,9 +328,14 @@ export async function resolveAuthorizedSubscriptionWithin(
           () =>
             resolve({
               tier: input.tokenSubscription,
-              recheckAfterMs: Math.max(MIN_RECHECK_MS, deps.lookupTimeoutMs),
+              // By then the lookup and its record write have settled.
+              recheckAfterMs: Math.max(
+                MIN_RECHECK_MS,
+                deps.lookupTimeoutMs +
+                  (deps.storeTimeoutMs ?? STORE_TIMEOUT_MS),
+              ),
             }),
-          Math.max(0, input.responseBudgetMs),
+          Math.max(0, responseBudgetMs),
         );
       }),
     ]);

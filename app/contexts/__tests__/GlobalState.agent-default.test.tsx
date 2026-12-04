@@ -194,7 +194,8 @@ describe("GlobalStateProvider agent defaults", () => {
       if (String(input) === "/api/entitlements") {
         return Promise.resolve({
           ok: true,
-          json: () => Promise.resolve({ entitlements: [] }),
+          json: () =>
+            Promise.resolve({ entitlements: [], organizationId: "org_ultra" }),
         });
       }
 
@@ -291,7 +292,8 @@ describe("GlobalStateProvider agent defaults", () => {
       if (String(input) === "/api/entitlements") {
         return Promise.resolve({
           ok: true,
-          json: () => Promise.resolve({ entitlements: [] }),
+          json: () =>
+            Promise.resolve({ entitlements: [], organizationId: "org_ultra" }),
         });
       }
       return Promise.resolve({ ok: false });
@@ -322,7 +324,11 @@ describe("GlobalStateProvider agent defaults", () => {
         return Promise.resolve({
           ok: true,
           json: () =>
-            Promise.resolve({ entitlements: [], subscription: "free" }),
+            Promise.resolve({
+              entitlements: [],
+              subscription: "free",
+              organizationId: "org_ultra",
+            }),
         });
       }
 
@@ -360,6 +366,7 @@ describe("GlobalStateProvider agent defaults", () => {
             Promise.resolve({
               entitlements: ["pro-plan"],
               subscription: "pro",
+              organizationId: "org_ultra",
             }),
         });
       }
@@ -424,7 +431,11 @@ describe("GlobalStateProvider agent defaults", () => {
         return Promise.resolve({
           ok: true,
           json: () =>
-            Promise.resolve({ entitlements: [], subscription: "free" }),
+            Promise.resolve({
+              entitlements: [],
+              subscription: "free",
+              organizationId: "org_ultra",
+            }),
         });
       }
 
@@ -478,6 +489,7 @@ describe("GlobalStateProvider agent defaults", () => {
     const entitlementRequests = respondToEntitlements({
       entitlements: [],
       subscription: "pro-plus",
+      organizationId: "org_ultra",
     });
 
     const { rerender } = render(
@@ -603,7 +615,11 @@ describe("GlobalStateProvider agent defaults", () => {
         return Promise.resolve({
           ok: true,
           json: () =>
-            Promise.resolve({ entitlements: [], subscription: "pro-plus" }),
+            Promise.resolve({
+              entitlements: [],
+              subscription: "pro-plus",
+              organizationId: "org_ultra",
+            }),
         });
       }
       return new Promise<unknown>((resolve) => {
@@ -637,7 +653,11 @@ describe("GlobalStateProvider agent defaults", () => {
     });
 
     await act(async () => {
-      resolveOtherOrganization({ entitlements: [], subscription: "free" });
+      resolveOtherOrganization({
+        entitlements: [],
+        subscription: "free",
+        organizationId: "org_other",
+      });
     });
 
     await waitFor(() => {
@@ -667,7 +687,11 @@ describe("GlobalStateProvider agent defaults", () => {
         return Promise.resolve({
           ok: true,
           json: () =>
-            Promise.resolve({ entitlements: [], subscription: "pro-plus" }),
+            Promise.resolve({
+              entitlements: [],
+              subscription: "pro-plus",
+              organizationId: "org_ultra",
+            }),
         });
       }
       return new Promise<unknown>((resolve) => {
@@ -704,7 +728,11 @@ describe("GlobalStateProvider agent defaults", () => {
     });
 
     await act(async () => {
-      resolveReturn({ entitlements: [], subscription: "free" });
+      resolveReturn({
+        entitlements: [],
+        subscription: "free",
+        organizationId: "org_ultra",
+      });
     });
     await waitFor(() => {
       expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent(
@@ -931,7 +959,11 @@ describe("GlobalStateProvider agent defaults", () => {
     mockAuthUser([], { refreshAuth });
     const afterCancellation = deferredAnswer();
     const calls = sequenceEntitlements(
-      answer({ entitlements: [], subscription: "pro-plus" }),
+      answer({
+        entitlements: [],
+        subscription: "pro-plus",
+        organizationId: "org_ultra",
+      }),
       afterCancellation.reply,
     );
 
@@ -956,7 +988,11 @@ describe("GlobalStateProvider agent defaults", () => {
     });
 
     await act(async () => {
-      afterCancellation.resolve({ entitlements: [], subscription: "free" });
+      afterCancellation.resolve({
+        entitlements: [],
+        subscription: "free",
+        organizationId: "org_ultra",
+      });
     });
     await waitFor(() => {
       expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent(
@@ -969,7 +1005,11 @@ describe("GlobalStateProvider agent defaults", () => {
   it("keeps an unchanged stale Free token's recovered tier", async () => {
     mockAuthUser([]);
     const calls = sequenceEntitlements(
-      answer({ entitlements: [], subscription: "pro-plus" }),
+      answer({
+        entitlements: [],
+        subscription: "pro-plus",
+        organizationId: "org_ultra",
+      }),
     );
 
     const { rerender } = render(renderProvider());
@@ -1125,7 +1165,11 @@ describe("GlobalStateProvider agent defaults", () => {
       return Promise.resolve({
         ok: true,
         json: () =>
-          Promise.resolve({ entitlements: [], subscription: "pro-plus" }),
+          Promise.resolve({
+            entitlements: [],
+            subscription: "pro-plus",
+            organizationId: "org_selected",
+          }),
       });
     }) as unknown as typeof fetch;
 
@@ -1202,7 +1246,11 @@ describe("GlobalStateProvider agent defaults", () => {
       if (String(input) === "/api/entitlements") {
         return Promise.resolve({
           ok: true,
-          json: () => Promise.resolve({ entitlements: ["pro-plan"] }),
+          json: () =>
+            Promise.resolve({
+              entitlements: ["pro-plan"],
+              organizationId: "org_ultra",
+            }),
         });
       }
 
@@ -1430,6 +1478,7 @@ describe("GlobalStateProvider agent defaults", () => {
             Promise.resolve({
               entitlements: ["pro-plan"],
               subscription: "pro",
+              organizationId: "org_ultra",
             }),
         });
       }
@@ -1506,5 +1555,216 @@ describe("GlobalStateProvider agent defaults", () => {
     expect(screen.getByTestId("subscription")).toHaveTextContent("pro");
     expect(refreshAuth).not.toHaveBeenCalled();
     expect(refreshAccessToken).not.toHaveBeenCalled();
+  });
+
+  const failWith = (status: number, retryAfter?: string) => () =>
+    Promise.resolve({
+      ok: false,
+      status,
+      headers: {
+        get: (name: string) =>
+          name.toLowerCase() === "retry-after" ? (retryAfter ?? null) : null,
+      },
+    });
+
+  it("does not settle a selected organization from an answer that names no organization", async () => {
+    jest.useFakeTimers();
+    mockAuthUser([]);
+    const calls = sequenceEntitlements(
+      // A terminal refresh failure answers Free without the session's
+      // organization; it is not this organization's verified answer.
+      answer({ entitlements: [], subscription: "free" }),
+      answer({
+        entitlements: [],
+        subscription: "pro-plus",
+        organizationId: "org_ultra",
+      }),
+    );
+
+    render(renderProvider());
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(calls.count).toBe(1);
+
+    // A settled (verified Free) scope would never ask again; this one stayed
+    // unresolved, so the bounded retry asks and the named answer applies.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(1_000);
+    });
+    expect(calls.count).toBe(2);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+  });
+
+  it("carries a provisional recheck count into the organization an unscoped session adopts", async () => {
+    jest.useFakeTimers();
+    const refreshAuth = jest.fn().mockResolvedValue(undefined);
+    mockAuthUser([], { refreshAuth, organizationId: undefined });
+    const calls = sequenceEntitlements(
+      answer({
+        entitlements: [],
+        subscription: "free",
+        organizationId: "org_only",
+        recheckAfterMs: 60_000,
+      }),
+    );
+
+    const { rerender } = render(renderProvider());
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(calls.count).toBe(1);
+    expect(refreshAuth).toHaveBeenCalledWith({ organizationId: "org_only" });
+
+    // AuthKit moves into the adopted organization.
+    mockAuthUser([], { refreshAuth, organizationId: "org_only" });
+    rerender(renderProvider());
+    for (let elapsed = 0; elapsed < 600_000; elapsed += 30_000) {
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(30_000);
+      });
+    }
+
+    // The first answer plus two rechecks in total, not two more per scope.
+    expect(calls.count).toBe(3);
+    expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
+      "true",
+    );
+  });
+
+  it("discards an automatic answer that arrives after the user changed", async () => {
+    jest.useFakeTimers();
+    mockAuthUser([]);
+    const stale = deferredAnswer();
+    const calls = sequenceEntitlements(
+      stale.reply,
+      () => new Promise(() => {}),
+    );
+
+    const { rerender } = render(renderProvider());
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(calls.count).toBe(1);
+
+    mockAuthUser([], { user: { id: "user_other" } } as Partial<
+      ReturnType<typeof useAuth>
+    >);
+    rerender(renderProvider());
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(calls.count).toBe(2);
+
+    await act(async () => {
+      stale.resolve({
+        entitlements: [],
+        subscription: "ultra",
+        organizationId: "org_ultra",
+      });
+      await jest.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+    expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
+      "false",
+    );
+    expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent("true");
+  });
+
+  it("does not retry an automatic check before the server's Retry-After", async () => {
+    jest.useFakeTimers();
+    mockAuthUser([]);
+    const calls = sequenceEntitlements(
+      failWith(429, "30"),
+      answer({
+        entitlements: [],
+        subscription: "pro-plus",
+        organizationId: "org_ultra",
+      }),
+    );
+
+    render(renderProvider());
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(calls.count).toBe(1);
+
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(29_000);
+    });
+    expect(calls.count).toBe(1);
+
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(1_000);
+    });
+    expect(calls.count).toBe(2);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+  });
+
+  it("stops automatic retries when Retry-After exceeds the recheck bound", async () => {
+    jest.useFakeTimers();
+    mockAuthUser([]);
+    const calls = sequenceEntitlements(failWith(503, "3600"));
+
+    render(renderProvider());
+    for (let elapsed = 0; elapsed < 900_000; elapsed += 30_000) {
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(30_000);
+      });
+    }
+
+    expect(calls.count).toBe(1);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+    expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
+      "true",
+    );
+  });
+
+  it("keeps a resolved paid tier when a checkout refresh fails transiently and rechecks after Retry-After", async () => {
+    jest.useFakeTimers();
+    mockAuthUser([]);
+    const calls = sequenceEntitlements(
+      answer({
+        entitlements: [],
+        subscription: "pro-plus",
+        organizationId: "org_ultra",
+      }),
+      failWith(503, "5"),
+      answer({
+        entitlements: [],
+        subscription: "ultra",
+        organizationId: "org_ultra",
+      }),
+    );
+
+    const { rerender } = render(renderProvider());
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+
+    window.history.pushState({}, "", "/?refresh=entitlements");
+    mockAuthUser([]);
+    rerender(renderProvider());
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+
+    expect(calls.count).toBe(2);
+    expect(window.location.search).toBe("");
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+    expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent("false");
+
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(4_000);
+    });
+    expect(calls.count).toBe(2);
+
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(1_000);
+    });
+    expect(calls.count).toBe(3);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("ultra");
   });
 });

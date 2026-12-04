@@ -75,10 +75,12 @@ function setup({
   clients = createClients(),
   withStore = true,
   lookupTimeoutMs = 1_000,
+  storeTimeoutMs,
 }: {
   clients?: ReturnType<typeof createClients>;
   withStore?: boolean;
   lookupTimeoutMs?: number;
+  storeTimeoutMs?: number;
 } = {}) {
   let now = 1_000_000;
   const store = createStore();
@@ -93,6 +95,7 @@ function setup({
       clients,
       now: () => now,
       lookupTimeoutMs,
+      ...(storeTimeoutMs !== undefined ? { storeTimeoutMs } : {}),
     },
   };
 }
@@ -391,17 +394,98 @@ describe("resolveAuthorizedSubscription", () => {
             }),
         }),
         lookupTimeoutMs: 1_000,
+        storeTimeoutMs: 500,
       });
 
       await expect(
         resolveAuthorizedSubscriptionWithin(apiCheck("user_slow", 5), deps),
-      ).resolves.toEqual({ tier: "free", recheckAfterMs: 1_000 });
+        // Recheck once the lookup and its record write can have settled.
+      ).resolves.toEqual({ tier: "free", recheckAfterMs: 1_500 });
 
       finishBilling();
       await new Promise((resolve) => setTimeout(resolve, 0));
       await expect(
         resolveAuthorizedSubscriptionWithin(apiCheck("user_slow"), deps),
       ).resolves.toEqual({ tier: "pro-plus" });
+    });
+
+    it("hands the lookup to keepAlive before the budget and joins it from later requests", async () => {
+      let finishBilling: () => void = () => {};
+      const { deps, clients } = setup({
+        clients: createClients({
+          list: () =>
+            new Promise<never>((resolve) => {
+              finishBilling = () =>
+                resolve({
+                  has_more: false,
+                  data: [
+                    {
+                      id: "sub_1",
+                      status: "active",
+                      customer: CUSTOMER,
+                      items: {
+                        data: [
+                          { price: { lookup_key: "pro-plus-monthly-plan" } },
+                        ],
+                      },
+                    },
+                  ],
+                } as never);
+            }),
+        }),
+        lookupTimeoutMs: 1_000,
+      });
+      const keepAlive = jest.fn();
+
+      const first = resolveAuthorizedSubscriptionWithin(
+        { ...apiCheck("user_kept", 5), keepAlive },
+        deps,
+      );
+      // Registered synchronously, before the budget can expire.
+      expect(keepAlive).toHaveBeenCalledTimes(1);
+      const work = keepAlive.mock.calls[0][0] as Promise<unknown>;
+      await expect(first).resolves.toEqual({
+        tier: "free",
+        recheckAfterMs: 3_000,
+      });
+
+      // A request during the continuing lookup joins it.
+      const joining = resolveAuthorizedSubscriptionWithin(
+        apiCheck("user_kept"),
+        deps,
+      );
+      finishBilling();
+      await expect(joining).resolves.toEqual({ tier: "pro-plus" });
+      await expect(work).resolves.toEqual({ tier: "pro-plus" });
+      expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(1);
+    });
+
+    it("bounds a stalled record write and lets the next request look up again", async () => {
+      const { deps, store, clients } = setup({ storeTimeoutMs: 5 });
+      store.set.mockImplementationOnce(() => new Promise<never>(() => {}));
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+
+      await expect(
+        resolveAuthorizedSubscriptionWithin(apiCheck("user_write"), deps),
+      ).resolves.toEqual({ tier: "free", recheckAfterMs: 60_000 });
+      expect(store.records.size).toBe(0);
+
+      // The stalled write no longer holds the in-flight lookup open.
+      await expect(
+        resolveAuthorizedSubscriptionWithin(apiCheck("user_write"), deps),
+      ).resolves.toEqual({ tier: "pro-plus" });
+      expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(2);
+      warn.mockRestore();
+    });
+
+    it("bounds a stalled record read without looking billing up", async () => {
+      const { deps, store, clients } = setup({ storeTimeoutMs: 5 });
+      store.get.mockImplementationOnce(() => new Promise<never>(() => {}));
+
+      await expect(
+        resolveAuthorizedSubscriptionWithin(apiCheck("user_read"), deps),
+      ).resolves.toEqual({ tier: "free", recheckAfterMs: 60_000 });
+      expect(clients.stripe.subscriptions.list).not.toHaveBeenCalled();
     });
   });
 

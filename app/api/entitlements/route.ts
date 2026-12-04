@@ -1,4 +1,4 @@
-import { NextRequest } from "next/server";
+import { after, NextRequest } from "next/server";
 import {
   json,
   extractErrorMessage,
@@ -112,6 +112,9 @@ export async function GET(req: NextRequest) {
           tokenSubscription,
           maxRecordAgeMs: ENTITLEMENT_API_RECHECK_MS,
           responseBudgetMs: RESPONSE_BUDGET_MS - (Date.now() - startedAt),
+          // A lookup outlasting the budget must still record its result for
+          // the client's recheck; the platform may otherwise freeze it.
+          keepAlive: (work) => after(work),
         })
       : { tier: tokenSubscription };
 

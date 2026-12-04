@@ -98,9 +98,26 @@ const entitlementResolutionCovers = (
   (resolution.requestScope === scope || resolution.resolvedScope === scope);
 
 // A provisional Free answer (billing not verified) is rechecked at most this
-// many times per scope, after the delay the server names.
+// many times per scope, never before the delay the server names. A server
+// delay beyond the maximum is honored by not rechecking automatically.
 const MAX_PROVISIONAL_ENTITLEMENT_RECHECKS = 2;
-const ENTITLEMENT_RECHECK_DELAY_BOUNDS_MS = [1_000, 120_000] as const;
+const ENTITLEMENT_RECHECK_DELAY_BOUNDS_MS = [1_000, 600_000] as const;
+
+/**
+ * The minimum retry delay a retryable response names in `Retry-After`
+ * (seconds or an HTTP date), or undefined when absent or invalid.
+ */
+function readRetryAfterMs(response: Response): number | undefined {
+  const value = response.headers?.get?.("Retry-After")?.trim();
+  if (!value) return undefined;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
+
+// Transient /api/entitlements failures: the session may still be valid.
+const isTransientEntitlementStatus = (status: number) =>
+  status === 429 || status >= 500;
 
 /** A /api/entitlements answer this scope may apply. */
 type EntitlementAnswer = {
@@ -116,10 +133,11 @@ type EntitlementAnswer = {
 /**
  * Validate an answer against the selected organization. The server answers
  * for the session cookie's organization, which can diverge from the selected
- * one during a switch: an answer naming another organization is rejected
- * (null) so it neither applies that tier nor resolves this scope. An unscoped
- * session adopts the organization the server resolved from its only active
- * membership.
+ * one during a switch. With an organization selected, only an answer naming
+ * that organization applies: one naming another, or none (for example after a
+ * failed session refresh), is rejected (null) so it neither applies a tier
+ * nor resolves this scope. An unscoped session adopts the organization the
+ * server resolved from its only active membership.
  */
 function readEntitlementAnswer(
   data: Record<string, unknown>,
@@ -127,18 +145,16 @@ function readEntitlementAnswer(
 ): EntitlementAnswer | null {
   const named = data.organizationId;
   let adoptedOrganizationId: string | undefined;
-  if (named !== undefined && named !== null) {
+  if (selectedOrganizationId) {
+    if (named !== selectedOrganizationId) return null;
+  } else if (named !== undefined && named !== null) {
     if (typeof named !== "string" || !/^org_[0-9A-Za-z]+$/.test(named)) {
       return null;
     }
-    if (selectedOrganizationId) {
-      if (named !== selectedOrganizationId) return null;
-    } else {
-      adoptedOrganizationId = named;
-    }
+    adoptedOrganizationId = named;
   }
   const recheck = data.recheckAfterMs;
-  const [minRecheck, maxRecheck] = ENTITLEMENT_RECHECK_DELAY_BOUNDS_MS;
+  const [minRecheck] = ENTITLEMENT_RECHECK_DELAY_BOUNDS_MS;
   return {
     subscription: isSubscriptionTier(data.subscription)
       ? data.subscription
@@ -149,7 +165,7 @@ function readEntitlementAnswer(
     adoptedOrganizationId,
     recheckAfterMs:
       typeof recheck === "number" && Number.isFinite(recheck)
-        ? Math.min(maxRecheck, Math.max(minRecheck, recheck))
+        ? Math.max(minRecheck, recheck)
         : undefined,
   };
 }
@@ -415,6 +431,17 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   }, [entitlementScope]);
   const [entitlementApiResolution, setEntitlementApiResolution] =
     useState<EntitlementApiResolution | null>(null);
+  // Read by async failure handling, which must not act on a stale closure.
+  const entitlementApiResolutionRef = useRef(entitlementApiResolution);
+  useLayoutEffect(() => {
+    entitlementApiResolutionRef.current = entitlementApiResolution;
+  }, [entitlementApiResolution]);
+  // The earliest time a scope may ask /api/entitlements again after a
+  // transient failure, so no retry precedes the server's Retry-After.
+  const entitlementRetryNotBeforeRef = useRef<{
+    scope: string;
+    at: number;
+  } | null>(null);
   const [entitlementRecheck, setEntitlementRecheck] =
     useState<EntitlementRecheck | null>(null);
   // A same-user background AuthKit handoff started here. AuthKit reports
@@ -1096,11 +1123,22 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       setEntitlementApiResolution(resolution);
       entitlementRefreshFailureRef.current = null;
       setEntitlementRefreshFailure(null);
+      if (entitlementRetryNotBeforeRef.current?.scope === requestScope) {
+        entitlementRetryNotBeforeRef.current = null;
+      }
       const { recheckAfterMs } = answer;
       setEntitlementRecheck((previous) => {
-        if (recheckAfterMs === undefined) return null;
+        if (
+          recheckAfterMs === undefined ||
+          recheckAfterMs > ENTITLEMENT_RECHECK_DELAY_BOUNDS_MS[1]
+        ) {
+          return null;
+        }
+        // A recheck continues the recovery it belongs to, including one that
+        // moved an unscoped session into its adopted organization.
         const count =
-          previous?.resolution.requestScope === requestScope
+          previous &&
+          entitlementResolutionCovers(previous.resolution, requestScope)
             ? previous.count + 1
             : 1;
         return count > MAX_PROVISIONAL_ENTITLEMENT_RECHECKS
@@ -1164,7 +1202,24 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       if (entitlementRefreshScopeRef.current === scope) {
         return;
       }
+
+      // The server asked this scope to wait (Retry-After); ask once it allows.
+      const notBefore = entitlementRetryNotBeforeRef.current;
+      if (notBefore?.scope === scope && Date.now() < notBefore.at) {
+        retryTimeoutId = setTimeout(
+          () => setEntitlementRefreshRetryNonce((nonce) => nonce + 1),
+          notBefore.at - Date.now(),
+        );
+        return;
+      }
       entitlementRefreshScopeRef.current = scope;
+
+      // The response belongs to the user and organization that asked. React
+      // publishes a scope change (currentEntitlementScopeRef) before it cancels
+      // this run, so check both before committing anything.
+      const owns = () =>
+        !cancelled && currentEntitlementScopeRef.current === scope;
+      let retryAfterMs: number | undefined;
 
       // A recheck of an already-resolved scope keeps its access meanwhile.
       setIsCheckingProPlan(
@@ -1185,7 +1240,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           // selected organization. Retrying cannot change that, so this scope
           // settles on the Free token; selecting an organization opens a new
           // scope with its own request.
-          if (cancelled) return;
+          if (!owns()) return;
           if (entitlementRefreshScopeRef.current === scope) {
             entitlementRefreshScopeRef.current = null;
           }
@@ -1198,11 +1253,14 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           return;
         }
         if (!response.ok) {
+          if (isTransientEntitlementStatus(response.status)) {
+            retryAfterMs = readRetryAfterMs(response);
+          }
           throw new Error("Entitlement refresh failed");
         }
 
         const data = await response.json();
-        if (cancelled) return;
+        if (!owns()) return;
         const answer = readEntitlementAnswer(data, organizationId);
         if (!answer) {
           // Answered for another organization: leave this scope unresolved.
@@ -1240,24 +1298,41 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       } catch {
         // Keep access unresolved when AuthKit omitted entitlements. A token-free
         // desktop session can still safely fall back to its token-derived tier.
-        if (!cancelled) {
+        if (owns()) {
           if (entitlementRefreshScopeRef.current === scope) {
             entitlementRefreshScopeRef.current = null;
           }
+          // A server delay beyond the recheck bound ends this scope's
+          // automatic retries rather than waiting that long.
+          const serverDelayTooLong =
+            retryAfterMs !== undefined &&
+            retryAfterMs > ENTITLEMENT_RECHECK_DELAY_BOUNDS_MS[1];
           const previousFailureCount =
             entitlementRefreshFailureRef.current?.scope === scope
               ? entitlementRefreshFailureRef.current.count
               : 0;
-          const failureCount = previousFailureCount + 1;
+          const failureCount = serverDelayTooLong
+            ? Math.max(
+                previousFailureCount + 1,
+                ENTITLEMENT_REFRESH_RETRY_DELAYS_MS.length + 1,
+              )
+            : previousFailureCount + 1;
           const nextFailure = { scope, count: failureCount };
           entitlementRefreshFailureRef.current = nextFailure;
           setEntitlementRefreshFailure(nextFailure);
+          if (retryAfterMs !== undefined) {
+            entitlementRetryNotBeforeRef.current = {
+              scope,
+              at: Date.now() + retryAfterMs,
+            };
+          }
           const retryDelay =
             ENTITLEMENT_REFRESH_RETRY_DELAYS_MS[failureCount - 1];
           if (retryDelay !== undefined) {
+            // Never earlier than the server allows.
             retryTimeoutId = setTimeout(
               () => setEntitlementRefreshRetryNonce((nonce) => nonce + 1),
-              retryDelay,
+              Math.max(retryDelay, retryAfterMs ?? 0),
             );
           } else if (entitlementRecheckDue) {
             // The recheck could not be answered; keep the provisional tier.
@@ -1267,7 +1342,13 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       } finally {
         requestSettled = true;
         if (timeoutId !== null) clearTimeout(timeoutId);
-        if (!cancelled) setIsCheckingProPlan(false);
+        if (owns()) {
+          setIsCheckingProPlan(false);
+        } else if (!cancelled && entitlementRefreshScopeRef.current === scope) {
+          // The scope moved on before this run was cleaned up (which now sees
+          // a settled request); release its marker so a return can ask again.
+          entitlementRefreshScopeRef.current = null;
+        }
       }
     };
 
@@ -1340,6 +1421,33 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         );
       };
 
+      // A transient failure (rate limit, 5xx, network or timeout) says nothing
+      // about the tier: keep the one already resolved and ask again later,
+      // never earlier than the server allows. An unresolved scope is retried
+      // by the automatic check under the same not-before time.
+      const deferAfterTransientFailure = (retryAfterMs: number | undefined) => {
+        const delayMs = Math.max(
+          ENTITLEMENT_RECHECK_DELAY_BOUNDS_MS[0],
+          retryAfterMs ?? 0,
+        );
+        entitlementRetryNotBeforeRef.current = {
+          scope,
+          at: Date.now() + delayMs,
+        };
+        const resolution = entitlementApiResolutionRef.current;
+        if (!entitlementResolutionCovers(resolution, scope)) return;
+        setEntitlementRecheck((previous) => {
+          if (delayMs > ENTITLEMENT_RECHECK_DELAY_BOUNDS_MS[1]) return null;
+          const count =
+            previous && previous.resolution === resolution
+              ? previous.count + 1
+              : 1;
+          return count > MAX_PROVISIONAL_ENTITLEMENT_RECHECKS
+            ? null
+            : { resolution: resolution!, count, delayMs, due: false };
+        });
+      };
+
       setIsCheckingProPlan(true);
       try {
         const controller = new AbortController();
@@ -1385,6 +1493,11 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           // false downgrade while the user selects an organization.
           if (response.status === 409) return;
 
+          if (isTransientEntitlementStatus(response.status)) {
+            deferAfterTransientFailure(readRetryAfterMs(response));
+            return;
+          }
+
           if (response.status === 401) {
             if (typeof window !== "undefined") {
               const { clientLogout } = await import("@/lib/utils/logout");
@@ -1395,7 +1508,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           setSubscriptionWithNormalize("free");
         }
       } catch {
-        if (isCurrent()) setSubscriptionWithNormalize("free");
+        if (isCurrent()) deferAfterTransientFailure(undefined);
       } finally {
         if (isCurrent()) {
           setIsCheckingProPlan(false);

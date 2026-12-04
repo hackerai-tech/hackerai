@@ -10,8 +10,10 @@ const mockGetOrganization = jest.fn();
 const mockStripeSubscriptionsList = jest.fn();
 const mockAuthkit = jest.fn();
 const mockRedisRecords = new Map<string, unknown>();
+const mockAfter = jest.fn();
 
 jest.mock("next/server", () => ({
+  after: (...args: unknown[]) => mockAfter(...args),
   NextResponse: {
     json: jest.fn((body: unknown, init?: ResponseInit) => ({
       status: init?.status ?? 200,
@@ -461,16 +463,29 @@ describe("GET /api/entitlements", () => {
         entitlements: [],
         subscription: "free",
         organizationId: "org_active",
-        recheckAfterMs: 5_000,
+        // The lookup timeout plus the record-write timeout.
+        recheckAfterMs: 7_000,
       });
       expect(mockResponseCookieSet).toHaveBeenCalledWith(
         "wos-session",
         "refreshed-session",
         expect.any(Object),
       );
+      // The continuing lookup was handed to the platform to keep running.
+      expect(mockAfter).toHaveBeenCalledTimes(1);
+      expect(mockAfter.mock.calls[0][0]).toBeInstanceOf(Promise);
 
-      // The lookup finished after the reply and recorded its result, so the
-      // client's recheck is answered from the record.
+      // A request arriving while that lookup continues joins it instead of
+      // starting another provider lookup.
+      const joining = GET(makeRequest());
+      await jest.advanceTimersByTimeAsync(500);
+      await expect((await joining).json()).resolves.toMatchObject({
+        subscription: "pro-plus",
+      });
+      expect(mockStripeSubscriptionsList).toHaveBeenCalledTimes(1);
+
+      // The lookup recorded its result, so the client's recheck is answered
+      // from the record.
       await jest.advanceTimersByTimeAsync(1_000);
       const recheck = await GET(makeRequest());
       await expect(recheck.json()).resolves.toMatchObject({
