@@ -12,8 +12,11 @@ import {
   NEW_PAYER_MESSAGE_DATA_NOTICE,
   NEW_PAYER_SECURITY_CONTEXT,
   newPayerReviewSchema,
+  newPayerShadowDisposition,
   normalizeNewPayerReview,
   type NewPayerReview,
+  type NewPayerReviewCoverage,
+  type NewPayerShadowDisposition,
   type ReviewMessage,
 } from "./new-payer-review";
 import type {
@@ -34,7 +37,7 @@ import {
  * in memory; the task returns it sealed to an operator key. Nothing is
  * recorded in analytics and nothing acts on the account.
  */
-export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v2";
+export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v3";
 
 /** Broad, closed activity names; never targets or tools. */
 export const NEW_PAYER_ACTIVITY_LABELS = [
@@ -121,18 +124,14 @@ export type NewPayerExplanationReport = NewPayerReview & {
   verdictReason: string;
   /** Conversation text never proves execution. */
   execution: "unverified";
+  /** Shadow outcome from these checked labels; only inside the sealed report. */
+  shadowDisposition: NewPayerShadowDisposition;
   findings: Array<{
     basis: (typeof NEW_PAYER_FINDING_BASES)[number];
     request: string;
     reason: string;
   }>;
-  coverage: {
-    messagesAvailable: number;
-    messagesReviewed: number;
-    /** The backend stopped at its message, byte or chat limit. */
-    readLimitReached: boolean;
-    /** The prompt budget dropped later messages. */
-    promptBudgetReached: boolean;
+  coverage: NewPayerReviewCoverage & {
     /** Findings removed for unsupported citations or unsafe text. */
     findingsDropped: number;
   };
@@ -353,18 +352,19 @@ export async function explainNewPayer(args: {
     answer,
     framed.includedRoles,
   );
+  const coverage: NewPayerReviewCoverage = {
+    messagesAvailable: args.messages.length,
+    messagesReviewed: framed.messagesIncluded,
+    readLimitReached: args.readLimitReached,
+    promptBudgetReached: framed.budgetReached,
+  };
   const report: NewPayerExplanationReport = {
     version: NEW_PAYER_EXPLAIN_VERSION,
     route,
     ...explanation,
     execution: "unverified",
-    coverage: {
-      messagesAvailable: args.messages.length,
-      messagesReviewed: framed.messagesIncluded,
-      readLimitReached: args.readLimitReached,
-      promptBudgetReached: framed.budgetReached,
-      findingsDropped,
-    },
+    shadowDisposition: newPayerShadowDisposition(explanation, coverage),
+    coverage: { ...coverage, findingsDropped },
   };
   return output("sealed", sealReport(args.publicKey, report));
 }

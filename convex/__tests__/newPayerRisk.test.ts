@@ -158,6 +158,26 @@ describe("reviewMessages", () => {
     expect(result.messages).toHaveLength(120);
     expect(result.truncated).toBe(true);
   });
+
+  it("reports a clipped message and still includes later context", async () => {
+    const prefix = "a".repeat(3_999);
+    const result = await reviewMessages({
+      chats: [chat("chat_1")],
+      messages: [
+        message("long", PAID_AT, {
+          parts: [{ type: "text", text: `${prefix}😀more` }],
+        }),
+        message("later context", PAID_AT + 1),
+      ],
+    });
+    expect(result).toEqual({
+      messages: [
+        { role: "user", text: prefix },
+        { role: "user", text: "later context" },
+      ],
+      truncated: true,
+    });
+  });
   it("stops checking chats at the lookup cap instead of exceeding Convex read limits", async () => {
     const deletedChats = Array.from({ length: 501 }, (_, index) =>
       chat(`deleted_${index}`, { deletion_started_at: 1 }),

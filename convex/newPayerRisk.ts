@@ -2,7 +2,7 @@ import { paginationOptsValidator } from "convex/server";
 import { getDocumentSize, v } from "convex/values";
 import { query } from "./lib/serviceFunctions";
 import { validateServiceKey } from "./lib/utils";
-import { extractMessageText } from "./lib/messageText";
+import { extractMessageTextWithCoverage } from "./lib/messageText";
 import {
   NEW_PAYER_FREE_USE_WINDOW_MS,
   NEW_PAYER_SCORE_DELAY_MS,
@@ -155,7 +155,9 @@ export const reviewMessages = query({
         chatDeleting.set(message.chat_id, deleting);
       }
       if (deleting) continue;
-      const text = extractMessageText(message.parts, MAX_REVIEW_MESSAGE_CHARS);
+      const { text, truncated: messageTruncated } =
+        extractMessageTextWithCoverage(message.parts, MAX_REVIEW_MESSAGE_CHARS);
+      truncated ||= messageTruncated;
       if (text) messages.push({ role: message.role, text });
     }
     return { messages, truncated };

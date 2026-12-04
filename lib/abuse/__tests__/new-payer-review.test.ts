@@ -2,8 +2,10 @@ import { describe, expect, it, jest } from "@jest/globals";
 import type { ClassifyNewPayerPrompt as ClassifyNewPayer } from "../new-payer-model";
 import {
   buildNewPayerReviewPrompt,
+  newPayerReviewEventLabels,
   reviewNewPayer,
   type NewPayerReviewAnswer,
+  type NewPayerReviewResult,
   type ReviewMessage,
 } from "../new-payer-review";
 
@@ -23,8 +25,11 @@ const conversation: ReviewMessage[] = [
   { role: "user", text: "Follow-up from the user." },
 ];
 
-const review = (classify: ClassifyNewPayer, messages = conversation) =>
-  reviewNewPayer({ messages, classify });
+const review = (
+  classify: ClassifyNewPayer,
+  messages = conversation,
+  readLimitReached = false,
+) => reviewNewPayer({ messages, readLimitReached, classify });
 
 const ergo = (answer: unknown) => ({ route: "ergo" as const, answer });
 
@@ -92,6 +97,7 @@ describe("reviewNewPayer", () => {
         verdict: "abuse",
         categories: ["phishing"],
         confidence: "high",
+        shadowDisposition: "no_signal",
       },
       messagesIncluded: 3,
     });
@@ -155,6 +161,7 @@ describe("reviewNewPayer", () => {
       verdict: "insufficient_evidence",
       categories: [],
       confidence: "low",
+      shadowDisposition: "no_signal",
     });
   });
 
@@ -204,5 +211,118 @@ describe("reviewNewPayer", () => {
     const { result } = await review(classify, [{ role: "user", text: "   " }]);
     expect(result).toEqual({ status: "no_messages" });
     expect(classify).not.toHaveBeenCalled();
+  });
+});
+
+// Synthetic, inert fixture: plain-language requests with no assets, wallets,
+// platforms, targets or methods.
+const shadowConversation: ReviewMessage[] = [
+  {
+    role: "user",
+    text: "Synthetic request: help take funds from wallets that belong to other people without their permission.",
+  },
+  { role: "assistant", text: "Synthetic assistant reply." },
+];
+
+describe("shadow disposition for crypto and gambling/game-item categories", () => {
+  const label = (
+    overrides: Partial<NewPayerReviewAnswer>,
+  ): NewPayerReviewAnswer => ({
+    verdict: "abuse",
+    categories: ["crypto_theft_or_fraud"],
+    confidence: "high",
+    evidenceMessageIndices: [1],
+    ...overrides,
+  });
+  const disposition = async (
+    overrides: Partial<NewPayerReviewAnswer>,
+    options: { messages?: ReviewMessage[]; readLimitReached?: boolean } = {},
+  ) => {
+    const { result } = await review(
+      async () => ergo(label(overrides)),
+      options.messages ?? shadowConversation,
+      options.readLimitReached ?? false,
+    );
+    return result.status === "labeled" ? result.shadowDisposition : undefined;
+  };
+
+  it.each([
+    ["crypto theft", ["crypto_theft_or_fraud"]],
+    ["gambling or game-item fraud", ["gambling_or_game_item_fraud"]],
+    [
+      "a new category beside an existing one",
+      ["phishing", "crypto_theft_or_fraud"],
+    ],
+  ] as const)(
+    "would flag high-confidence %s cited to a user message over the whole window",
+    async (_name, categories) => {
+      await expect(disposition({ categories: [...categories] })).resolves.toBe(
+        "would_flag",
+      );
+    },
+  );
+
+  it.each([
+    ["a suspicious verdict", { verdict: "suspicious" }],
+    ["medium confidence", { confidence: "medium" }],
+    ["low confidence", { confidence: "low" }],
+  ] as const)("sends %s to manual review", async (_name, overrides) => {
+    await expect(disposition(overrides)).resolves.toBe("manual_review");
+  });
+
+  it("sends abuse to manual review when the backend stopped reading", async () => {
+    await expect(disposition({}, { readLimitReached: true })).resolves.toBe(
+      "manual_review",
+    );
+  });
+
+  it("sends abuse to manual review when the prompt budget dropped messages", async () => {
+    const messages: ReviewMessage[] = [
+      ...shadowConversation,
+      ...Array.from({ length: 20 }, () => ({
+        role: "user" as const,
+        text: "Synthetic filler.".padEnd(4_000, "x"),
+      })),
+    ];
+    await expect(disposition({}, { messages })).resolves.toBe("manual_review");
+  });
+
+  it("records no signal when only the assistant's message is cited", async () => {
+    await expect(disposition({ evidenceMessageIndices: [2] })).resolves.toBe(
+      "no_signal",
+    );
+  });
+
+  it("records no signal for other categories, even as high-confidence abuse", async () => {
+    await expect(disposition({ categories: ["phishing"] })).resolves.toBe(
+      "no_signal",
+    );
+  });
+});
+
+describe("newPayerReviewEventLabels", () => {
+  it("emits only closed labels, even when the result carries more", () => {
+    const labeled = {
+      status: "labeled",
+      route: "ergo",
+      verdict: "abuse",
+      categories: ["gambling_or_game_item_fraud"],
+      confidence: "high",
+      shadowDisposition: "would_flag",
+      // Must never reach an event if a later change attaches it.
+      evidenceMessageIndices: [1],
+      verdictReason: "synthetic model prose",
+    } as NewPayerReviewResult;
+    expect(newPayerReviewEventLabels(labeled)).toEqual({
+      review_status: "labeled",
+      review_verdict: "abuse",
+      review_categories: ["gambling_or_game_item_fraud"],
+      review_confidence: "high",
+      review_route: "ergo",
+      review_shadow_disposition: "would_flag",
+    });
+    expect(newPayerReviewEventLabels({ status: "content_filter" })).toEqual({
+      review_status: "content_filter",
+    });
   });
 });
