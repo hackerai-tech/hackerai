@@ -6,6 +6,7 @@ import {
   NOTES_RELEVANT_RECALL_FLAG,
   recordRelevantRecallResult,
 } from "./analytics";
+import { neutralizePromptWrapperTags } from "./neutralize";
 import {
   extractTaskTargets,
   fitTextToTokens,
@@ -169,12 +170,7 @@ export function selectRecallCandidates(
 
 /** Note text is data; keep it from closing or forging the reminder block. */
 const neutralize = (text: string) =>
-  text
-    .replace(/<\/?(?:notes|user_notes|system-reminder)\b[^>]*>/gi, (tag) =>
-      tag.replace(/</g, "‹").replace(/>/g, "›"),
-    )
-    .replace(/\s+/g, " ")
-    .trim();
+  neutralizePromptWrapperTags(text).replace(/\s+/g, " ").trim();
 
 const isoDate = (value: number) => new Date(value).toISOString().slice(0, 10);
 
