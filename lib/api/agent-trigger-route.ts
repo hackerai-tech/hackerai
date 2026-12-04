@@ -62,6 +62,7 @@ import {
 } from "@/types";
 import { ChatSDKError } from "@/lib/errors";
 import {
+  isClientChatMessageRole,
   requireOptionalIdentifier,
   requireRetiredTemporaryFieldAbsent,
 } from "@/lib/api/chat-request-validation";
@@ -321,18 +322,21 @@ const parseAgentTriggerRequestBody = async (
       }),
     };
   }
-  // System messages are built by the server; a client-sent one would reach
-  // the model with system authority.
+  // Clients may send only user and assistant messages, as in
+  // requireChatMessagesArray. System and tool messages are built by the
+  // server; a client-sent one would reach the model with that authority.
   if (
     body.messages.some(
-      (message) => (message as { role?: unknown }).role === "system",
+      (message) =>
+        !isClientChatMessageRole((message as { role?: unknown }).role),
     )
   ) {
     return {
       ok: false,
-      response: new NextResponse("System messages are not accepted", {
-        status: 400,
-      }),
+      response: new NextResponse(
+        "Each message role must be user or assistant",
+        { status: 400 },
+      ),
     };
   }
   if (
