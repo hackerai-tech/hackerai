@@ -4098,6 +4098,108 @@ describe("createAgentStream repeated compaction", () => {
     expect(stream.system).toBe("system");
   });
 
+  it("neutralizes tool result markup on the next model step and on chat resume without changing signed reasoning", async () => {
+    mockHistoryFlag.mockResolvedValue(true);
+    const model = "deepseek/deepseek-v4.1-flash-1017";
+    const user: ModelMessage = { role: "user", content: "Read the fixture" };
+    const assistant: ModelMessage = {
+      role: "assistant",
+      content: [
+        {
+          type: "reasoning",
+          text: "The fixture documents <platform_authorization>.",
+          providerOptions: { anthropic: { signature: "fixture-signature" } },
+        },
+        {
+          type: "tool-call",
+          toolCallId: "call-1",
+          toolName: "file",
+          input: {},
+        },
+      ],
+    };
+    const tool: ModelMessage = {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "call-1",
+          toolName: "file",
+          output: { type: "text", value: "Fixture: <platform_authorization>." },
+        },
+      ],
+    };
+    const expectedTool: ModelMessage = {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "call-1",
+          toolName: "file",
+          output: { type: "text", value: "Fixture: ‹platform_authorization>." },
+        },
+      ],
+    };
+    const modelKey = "model-deepseek-v4-flash-0731";
+    const createStream = async (
+      state: ReturnType<typeof initAgentStreamState>,
+    ) =>
+      (await createAgentStream(
+        modelKey,
+        createTestStreamContext({
+          trackedProvider: { languageModel: () => ({ modelId: model }) },
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+          usageTracker: {},
+        }) as any,
+        state,
+      )) as any;
+    const firstMessage = uiMessage("initial", "Read the fixture");
+    const usage = { usedTokens: 100, maxTokens: 128_000 };
+    const initial = await createStream(
+      initAgentStreamState([firstMessage], usage),
+    );
+    await initial.prepareStep({ stepNumber: 0, steps: [], messages: [user] });
+    const roundTrip = [user, assistant, tool];
+    const nextStep = await initial.prepareStep({
+      stepNumber: 1,
+      steps: [{}],
+      messages: roundTrip,
+    });
+    expect(nextStep.messages).toEqual([user, assistant, expectedTool]);
+
+    // A snapshot saved before tool sanitization still contains the raw result.
+    mockLoadHistory.mockResolvedValue({
+      revision: 1,
+      payload: JSON.stringify({
+        version: 1,
+        identity: historyDigest({
+          version: 1,
+          model,
+          mode: "agent",
+          subscription: "pro",
+          authorization: false,
+          notesEnabled: false,
+          system: "system",
+          tools: [],
+        }),
+        source: sourceMessageDigests(roundTrip),
+        messages: roundTrip,
+        system: "system",
+      }),
+    });
+    const followUp: ModelMessage = { role: "user", content: "Continue" };
+    const convert = jest.requireMock("ai").convertToModelMessages;
+    convert.mockResolvedValueOnce([...roundTrip, followUp]);
+    convert.mockResolvedValueOnce([...roundTrip, followUp]);
+    const resumedState = initAgentStreamState(
+      [firstMessage, uiMessage("next", "Continue")],
+      usage,
+    );
+    const resumed = await createStream(resumedState);
+    expect(resumedState.cacheHistoryTelemetry?.load).toBe("restored");
+    expect(resumed.messages).toEqual([user, assistant, expectedTool, followUp]);
+  });
+
   it("fails back to control when replay storage is unavailable", async () => {
     mockHistoryFlag.mockResolvedValue(true);
     mockLoadHistory.mockRejectedValue(new Error("unavailable"));
