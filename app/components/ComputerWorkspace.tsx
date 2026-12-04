@@ -79,6 +79,8 @@ type SubagentTab = {
   key: string;
   subagentId: string;
   content: SidebarSubagents;
+  /** The child's persisted turn, once its panel has resolved it. */
+  parentMessageId?: string;
 };
 const subagentTabId = (key: string) => `subagent:${key}`;
 
@@ -217,8 +219,10 @@ export function ComputerWorkspace({
   };
   const resolveSubagentTab = (key: string, child: ResolvedSubagent) => {
     const { subagentId, parentMessageId } = child;
+    const tab = subagentTabs.find((candidate) => candidate.key === key);
     const duplicate = subagentTabs.find(
-      (tab) => tab.key !== key && tab.subagentId === subagentId,
+      (candidate) =>
+        candidate.key !== key && candidate.subagentId === subagentId,
     );
     // One tab per child: keep the selected tab when a handle resolves to an open child.
     const dropped = duplicate
@@ -229,30 +233,37 @@ export function ComputerWorkspace({
     const kept = dropped === key && duplicate ? duplicate.key : key;
     if (
       dropped ||
-      subagentTabs.some(
-        (tab) => tab.key === key && tab.subagentId !== subagentId,
-      )
+      tab?.subagentId !== subagentId ||
+      tab?.parentMessageId !== parentMessageId
     )
       setSubagentTabs((current) =>
         current
-          .filter((tab) => tab.key !== dropped)
-          .map((tab) => (tab.key === kept ? { ...tab, subagentId } : tab)),
+          .filter((candidate) => candidate.key !== dropped)
+          .map((candidate) =>
+            candidate.key === kept
+              ? { ...candidate, subagentId, parentMessageId }
+              : candidate,
+          ),
       );
     if (dropped && subagentListOwner === dropped) setSubagentListOwner(kept);
-    // A child opened from a later turn lists the siblings from its own turn.
-    if (
-      (subagentListOwner === key || subagentListOwner === kept) &&
-      subagentList &&
-      subagentList.parentMessageId !== parentMessageId
-    )
-      setSubagentList({ ...subagentList, parentMessageId });
   };
+  // A child opened from another turn lists the siblings from its own turn.
+  const ownerParentMessageId = subagentTabs.find(
+    (tab) => tab.key === subagentListOwner,
+  )?.parentMessageId;
+  const subagentListContent = useMemo(
+    () =>
+      subagentList && ownerParentMessageId
+        ? { ...subagentList, parentMessageId: ownerParentMessageId }
+        : subagentList,
+    [ownerParentMessageId, subagentList],
+  );
   const subagentIds = useMemo(
     () => subagentTabs.map((tab) => tab.subagentId),
     [subagentTabs],
   );
   const subagentSummaries = useSubagentTabSummaries(
-    subagentList?.parentMessageId,
+    subagentListContent?.parentMessageId,
     subagentIds,
   );
   useEffect(
@@ -725,7 +736,7 @@ export function ComputerWorkspace({
               />
             </div>
           )}
-          {subagentList && (
+          {subagentListContent && (
             <div
               role="tabpanel"
               id={`${prefix}-panel-subagents`}
@@ -735,9 +746,9 @@ export function ComputerWorkspace({
               data-active={active === "subagents"}
             >
               <SubagentListPanel
-                content={subagentList}
+                content={subagentListContent}
                 onOpen={(subagentId) =>
-                  openSubagentTab(subagentId, subagentList)
+                  openSubagentTab(subagentId, subagentListContent)
                 }
               />
             </div>
@@ -759,7 +770,8 @@ export function ComputerWorkspace({
                 <SubagentTabPanel
                   subagentId={tab.subagentId}
                   content={tab.content}
-                  visible={open}
+                  computerOpen={open}
+                  shown={open && active === id}
                   onResolve={(child) => resolveSubagentTab(tab.key, child)}
                   onClose={phone ? () => closeTab(id) : undefined}
                 />

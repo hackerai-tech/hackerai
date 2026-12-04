@@ -1006,30 +1006,56 @@ describe("SubagentsSidebar", () => {
     );
   });
 
-  it("records abandonment once when Computer hides a working child tab", () => {
+  it("records abandonment only for the working child tab shown when Computer closes", () => {
+    const secondChild = { ...activeChild, subagent_id: "sa_active_2" };
+    mockUseQuery.mockImplementation((query, args) => {
+      if (query === "listForParentMessage") return [activeChild, secondChild];
+      if (query === "getOwned")
+        return (
+          [activeChild, secondChild].find(
+            (child) => child.subagent_id === args?.subagentId,
+          ) ?? null
+        );
+      return [];
+    });
     const content = {
       kind: "subagents" as const,
       parentMessageId: "parent-message",
       toolCallId: "tool-1",
     };
-    const abandonments = () =>
-      (captureAuthenticatedEvent as jest.Mock).mock.calls.filter(
-        ([event]) => event === "subagent_abandoned",
-      ).length;
-    const { rerender, unmount } = render(
-      <SubagentTabPanel subagentId="sa_active" content={content} />,
+    const abandoned = () =>
+      (captureAuthenticatedEvent as jest.Mock).mock.calls
+        .filter(([event]) => event === "subagent_abandoned")
+        .map(
+          ([, properties]) =>
+            (properties as { subagent_id: string }).subagent_id,
+        );
+    const Tabs = ({ open, active }: { open: boolean; active: string }) => (
+      <>
+        {["sa_active", "sa_active_2"].map((id) => (
+          <SubagentTabPanel
+            key={id}
+            subagentId={id}
+            content={content}
+            computerOpen={open}
+            shown={open && active === id}
+          />
+        ))}
+      </>
     );
+    const { rerender, unmount } = render(<Tabs open active="sa_active" />);
 
-    rerender(
-      <SubagentTabPanel
-        subagentId="sa_active"
-        content={content}
-        visible={false}
-      />,
-    );
-    expect(abandonments()).toBe(1);
+    // Switching tabs ends the first view without abandoning it.
+    rerender(<Tabs open active="sa_active_2" />);
+    expect(abandoned()).toEqual([]);
+
+    rerender(<Tabs open={false} active="sa_active_2" />);
+    expect(abandoned()).toEqual(["sa_active_2"]);
+
+    // Reopening starts a new view of the shown tab only.
+    rerender(<Tabs open active="sa_active_2" />);
     unmount();
-    expect(abandonments()).toBe(1);
+    expect(abandoned()).toEqual(["sa_active_2", "sa_active_2"]);
   });
 
   it("labels Computer tabs from live child state and counts only working children", () => {

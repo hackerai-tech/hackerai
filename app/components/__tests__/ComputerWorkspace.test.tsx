@@ -79,17 +79,16 @@ jest.mock("../SubagentsSidebar", () => {
       }) => void;
       onClose?: () => void;
     }) => {
+      const resolved =
+        subagentId === "sa_idor_ful" && mockResolveHandles
+          ? "sa_idor_full_identifier"
+          : subagentId;
+      const parent = mockChildParents[resolved] ?? content.parentMessageId;
+      // Like the real panel, report only when the resolved child changes.
       useEffect(() => {
-        const resolved =
-          subagentId === "sa_idor_ful" && mockResolveHandles
-            ? "sa_idor_full_identifier"
-            : subagentId;
-        onResolve({
-          subagentId: resolved,
-          parentMessageId:
-            mockChildParents[resolved] ?? content.parentMessageId,
-        });
-      });
+        onResolve({ subagentId: resolved, parentMessageId: parent });
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [resolved, parent]);
       return (
         <>
           <p>Transcript {subagentId}</p>
@@ -726,6 +725,7 @@ it("hosts subagents as tabs beside Activity without canceling a run when its tab
 
 it("keeps one tab when a short-handle tab resolves to a child opened by full id", () => {
   mockResolveHandles = false;
+  mockChildParents.sa_idor_full_identifier = "earlier";
   const view = {
     ...props,
     selection: { ...subagents, selectedSubagentId: "sa_idor_ful" },
@@ -743,6 +743,8 @@ it("keeps one tab when a short-handle tab resolves to a child opened by full id"
     />,
   );
   expect(screen.getAllByRole("tab", { name: "Validate IDOR" })).toHaveLength(2);
+  // The full-id tab owns the list; select the handle tab before it resolves.
+  fireEvent.click(screen.getAllByRole("tab", { name: "Validate IDOR" })[0]);
 
   mockResolveHandles = true;
   rerender(
@@ -761,6 +763,32 @@ it("keeps one tab when a short-handle tab resolves to a child opened by full id"
     "true",
   );
   expect(screen.getByText("Transcript sa_idor_full_identifier")).toBeVisible();
+  // The surviving tab inherits list ownership and its child's turn.
+  fireEvent.click(screen.getByRole("tab", { name: "Subagents" }));
+  expect(screen.getByText("List for earlier")).toBeVisible();
+});
+
+it("keeps the child's own turn when a later turn reopens its existing tab", () => {
+  mockChildParents.sa_idor_full_identifier = "earlier";
+  const view = {
+    ...props,
+    selection: {
+      ...subagents,
+      parentMessageId: "earlier",
+      selectedSubagentId: "sa_idor_full_identifier",
+    },
+    openRequest: 2,
+  };
+  const { rerender } = render(<ComputerWorkspace {...view} />);
+  rerender(
+    <ComputerWorkspace
+      {...view}
+      selection={{ ...view.selection, parentMessageId: "later" }}
+      openRequest={3}
+    />,
+  );
+  fireEvent.click(screen.getByRole("tab", { name: "Subagents" }));
+  expect(screen.getByText("List for earlier")).toBeVisible();
 });
 
 it("lists the siblings from an earlier turn when a later turn opens its child", () => {

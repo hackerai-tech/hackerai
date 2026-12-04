@@ -868,18 +868,20 @@ const matchRun = (
 
 /**
  * Records first opens and abandonment of the child shown in a detail view.
- * A view ends when it unmounts or, for a host that stays mounted, when it is
- * hidden; each view records abandonment at most once.
+ * A view lasts while the child is shown. Closing its host (unmounting, or
+ * closing Computer) during a view records abandonment once; switching to
+ * another view ends it silently, like returning to the list.
  */
 const useSubagentDetailTelemetry = (
   selected: ChildSummary | null,
-  visible = true,
+  shown = true,
+  hostOpen = true,
 ) => {
   const openedChildren = useRef(new Set<string>());
   const selectedForCleanup = useRef<ChildSummary | null>(null);
   const selectedOpenedAt = useRef<{ id: string; at: number } | null>(null);
-  const viewEnded = useRef(false);
-  const wasVisible = useRef(visible);
+  const viewEnded = useRef(!shown);
+  const wasShown = useRef(shown);
 
   useEffect(() => {
     selectedForCleanup.current = selected;
@@ -907,16 +909,17 @@ const useSubagentDetailTelemetry = (
   }, []);
 
   useEffect(() => {
-    if (wasVisible.current === visible) return;
-    wasVisible.current = visible;
-    if (!visible) {
-      recordAbandonment.current();
+    if (wasShown.current === shown) return;
+    wasShown.current = shown;
+    if (!shown) {
+      if (hostOpen) viewEnded.current = true;
+      else recordAbandonment.current();
       return;
     }
-    // Showing the hidden host again starts a new view of the same child.
+    // Showing the child again starts a new view.
     viewEnded.current = false;
     if (selectedOpenedAt.current) selectedOpenedAt.current.at = Date.now();
-  }, [visible]);
+  }, [hostOpen, shown]);
 
   useEffect(() => {
     if (!selected) return;
@@ -1192,14 +1195,17 @@ export type ResolvedSubagent = {
 export const SubagentTabPanel = ({
   subagentId,
   content,
-  visible = true,
+  shown = true,
+  computerOpen = true,
   onResolve,
   onClose,
 }: {
   subagentId: string;
   content: SidebarSubagents;
-  /** False while Computer is closed; ends the current view for telemetry. */
-  visible?: boolean;
+  /** Whether this tab is the one on screen; telemetry views follow it. */
+  shown?: boolean;
+  /** Closing Computer while this tab is shown abandons the current view. */
+  computerOpen?: boolean;
   /** Reports the persisted id and parent, e.g. after opening a short handle. */
   onResolve?: (child: ResolvedSubagent) => void;
   /** Phones hide child tabs from the strip, so the panel offers the close action. */
@@ -1211,7 +1217,7 @@ export const SubagentTabPanel = ({
     parentMessageId: owned?.parent_message_id ?? content.parentMessageId,
   }) as ChildSummary[] | undefined;
   const selected = matchRun(runs, subagentId) ?? owned ?? null;
-  useSubagentDetailTelemetry(selected, visible);
+  useSubagentDetailTelemetry(selected, shown, computerOpen);
   const resolvedId = selected?.subagent_id;
   const resolvedParentId = selected?.parent_message_id;
   const reportResolved = useEffectEvent((child: ResolvedSubagent) =>
