@@ -35,8 +35,8 @@ jest.mock("@/lib/rate-limit/redis", () => ({
           },
           getdel: async (key: string) => {
             mockRedis.getdelCount += 1;
-            if (mockRedis.fail) throw new Error("redis unavailable");
             mockClock.nowMs += mockRedis.lookupMs;
+            if (mockRedis.fail) throw new Error("redis unavailable");
             const value = mockEntries.get(key) ?? null;
             mockEntries.delete(key);
             return value;
@@ -69,6 +69,24 @@ function decisionEvents(): unknown[] {
 
 function lookupEvents(): unknown[] {
   return eventsNamed("desktop_authorization_lookup_unavailable");
+}
+
+function redemptionEvents(): unknown[] {
+  return eventsNamed("desktop_authorization_redemption_failed");
+}
+
+function redemptionEvent(
+  stage: string,
+  elapsedMs = 0,
+  timingStatus = "within_bounds",
+) {
+  return {
+    event: "desktop_authorization_redemption_failed",
+    desktop_authorization_redemption_failed_diagnostic_version: 1,
+    stage,
+    redemption_elapsed_ms: elapsedMs,
+    timing_status: timingStatus,
+  };
 }
 
 function lookupEvent(reason: string) {
@@ -369,7 +387,9 @@ it("rejects browser-origin, malformed, and unavailable requests without decision
   const unavailable = await post({ id, digest });
   expect(unavailable.status).toBe(503);
   expect(await unavailable.json()).toEqual({ error: "Operation unavailable" });
-  expect(info).not.toHaveBeenCalled();
+  expect(mockRedis.getdelCount).toBe(1);
+  expect(redemptionEvents()).toEqual([redemptionEvent("getdel")]);
+  expect(info).toHaveBeenCalledTimes(1);
 });
 
 describe("unavailable lookup diagnostics", () => {
@@ -457,5 +477,102 @@ describe("unavailable lookup diagnostics", () => {
     mockRedis.unconfigured = true;
     await expectUnavailable(NEVER_ISSUED_ID);
     expect(info).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("thrown redemption diagnostics", () => {
+  const command = { type: "command", commandId: UNSAMPLED_COMMAND_ID };
+
+  async function expectThrownUnavailable(id: string) {
+    const response = await POST(request(id, command));
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: "Operation unavailable" });
+  }
+
+  function failClientConstruction() {
+    jest
+      .spyOn(
+        jest.requireMock<typeof import("@/lib/rate-limit/redis")>(
+          "@/lib/rate-limit/redis",
+        ),
+        "createRedisClient",
+      )
+      .mockImplementationOnce(() => {
+        throw new Error("client construction failed");
+      });
+  }
+
+  // Exact event equality also proves no id, key, digest, record or error text is logged.
+  it("reports each stage once per process minute and keeps one GETDEL per request", async () => {
+    const approvedId = await authorizeDesktopOperation(
+      "user-1",
+      "desktop-1",
+      command,
+    );
+    expect((await POST(request(approvedId, command))).status).toBe(200);
+    expect(mockRedis.getdelCount).toBe(1);
+    expect(redemptionEvents()).toEqual([]);
+
+    mockRedis.fail = true;
+    mockRedis.lookupMs = 250;
+    await expectThrownUnavailable(NEVER_ISSUED_ID);
+    expect(mockRedis.getdelCount).toBe(2);
+    mockRedis.lookupMs = 0;
+    await expectThrownUnavailable(NEVER_ISSUED_ID);
+    expect(mockRedis.getdelCount).toBe(3);
+
+    failClientConstruction();
+    await expectThrownUnavailable(NEVER_ISSUED_ID);
+    expect(mockRedis.getdelCount).toBe(3);
+    expect(redemptionEvents()).toEqual([
+      redemptionEvent("getdel", 250),
+      redemptionEvent("redis_client"),
+    ]);
+
+    mockClock.nowMs += 59_999;
+    await expectThrownUnavailable(NEVER_ISSUED_ID);
+    failClientConstruction();
+    await expectThrownUnavailable(NEVER_ISSUED_ID);
+    expect(redemptionEvents()).toHaveLength(2);
+
+    // Thrown lookups have their own cap and never count as empty lookups.
+    mockRedis.fail = false;
+    expect((await POST(request(NEVER_ISSUED_ID, command))).status).toBe(404);
+
+    mockClock.nowMs += 1;
+    mockRedis.fail = true;
+    await expectThrownUnavailable(NEVER_ISSUED_ID);
+    failClientConstruction();
+    await expectThrownUnavailable(NEVER_ISSUED_ID);
+    expect(mockRedis.getdelCount).toBe(6);
+    expect(redemptionEvents()).toEqual([
+      redemptionEvent("getdel", 250),
+      redemptionEvent("redis_client"),
+      redemptionEvent("getdel"),
+      redemptionEvent("redis_client"),
+    ]);
+    expect(lookupEvents()).toEqual([lookupEvent("empty_lookup")]);
+    expect(loggedLines()).toHaveLength(5);
+  });
+
+  it("clamps an implausible GETDEL duration", async () => {
+    mockRedis.fail = true;
+    mockRedis.lookupMs = 600_001;
+    await expectThrownUnavailable(NEVER_ISSUED_ID);
+    expect(redemptionEvents()).toEqual([
+      redemptionEvent("getdel", 600_000, "clamped"),
+    ]);
+  });
+
+  it("keeps the 503 when the log sink throws", async () => {
+    info.mockImplementation(() => {
+      throw new Error("sink unavailable");
+    });
+    mockRedis.fail = true;
+    await expectThrownUnavailable(NEVER_ISSUED_ID);
+    failClientConstruction();
+    await expectThrownUnavailable(NEVER_ISSUED_ID);
+    expect(mockRedis.getdelCount).toBe(1);
+    expect(info).toHaveBeenCalledTimes(2);
   });
 });
