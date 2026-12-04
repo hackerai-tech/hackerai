@@ -159,6 +159,30 @@ describe("reviewMessages", () => {
     expect(result.truncated).toBe(true);
   });
 
+  it("keeps new turns in a fork while excluding copied user and assistant turns", async () => {
+    const result = await reviewMessages({
+      chats: [chat("chat_1", { branched_from_chat_id: "original_chat" })],
+      messages: [
+        message("copied question", PAID_AT, {
+          source_message_id: "original_1",
+        }),
+        message("copied reply", PAID_AT + 1, {
+          role: "assistant",
+          source_message_id: "original_2",
+        }),
+        message("new question", PAID_AT + 2),
+        message("new reply", PAID_AT + 3, { role: "assistant" }),
+      ],
+    });
+    expect(result).toEqual({
+      messages: [
+        { role: "user", text: "new question" },
+        { role: "assistant", text: "new reply" },
+      ],
+      truncated: false,
+    });
+  });
+
   it("reports a clipped message and still includes later context", async () => {
     const prefix = "a".repeat(3_999);
     const result = await reviewMessages({

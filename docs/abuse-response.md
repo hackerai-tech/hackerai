@@ -410,10 +410,10 @@ when it stops there.
 
 Accounts at or above `NEW_PAYER_REVIEW_THRESHOLD` also get the review in
 `lib/abuse/new-payer-review.ts`. It reads the visible text of the account's
-messages from the week before paying through the day after, leaving out hidden
-messages, tool output and chats being deleted. The backend reads at most 120
-messages of up to 4,000 characters each and marks coverage partial when it
-clips a message. The prompt keeps targets, code and
+messages from the week before paying through the day after, leaving out copied
+and hidden messages, tool output and chats being deleted. The backend reads at
+most 120 messages of up to 4,000 characters each and marks coverage partial
+when it clips a message. The prompt keeps targets, code and
 command arguments so Ergo can assess authorization. It replaces recognized
 credentials and skips the model call with `redaction_failed` if the final
 credential check fails. Numbered messages are included oldest first. If the
