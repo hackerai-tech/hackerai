@@ -49,4 +49,24 @@ describe("file-utils preview classification", () => {
     expect(isPdfFile(unknownFile)).toBe(false);
     expect(isTextViewableFile(htmlFile)).toBe(true);
   });
+
+  it.each([
+    ["report.pl", "application/x-perl"],
+    ["fields.awk", "application/x-awk"],
+    ["setup.csh", "application/x-csh"],
+    ["Module.pm", ""],
+    ["script.pl", ""],
+  ])("previews %s (type %j) as text", (fileName, type) => {
+    const file = new File(["print 1;\n"], fileName, { type });
+
+    expect(isTextViewableFile(file)).toBe(true);
+  });
+
+  it("does not preview binary attachments as text", () => {
+    const file = new File(["MZ"], "setup.exe", {
+      type: "application/x-msdownload",
+    });
+
+    expect(isTextViewableFile(file)).toBe(false);
+  });
 });
