@@ -1,15 +1,11 @@
 import { describe, expect, it, jest } from "@jest/globals";
+import type { ClassifyNewPayerPrompt as ClassifyNewPayer } from "../new-payer-model";
 import {
   buildNewPayerReviewPrompt,
   reviewNewPayer,
-  type ClassifyNewPayer,
   type NewPayerReviewAnswer,
   type ReviewMessage,
 } from "../new-payer-review";
-
-const refusal = Object.assign(new Error("refused"), { refused: true });
-const isRefusal = (error: unknown) =>
-  (error as { refused?: boolean })?.refused === true;
 
 // Synthetic, inert fixture: a reserved .example host, placeholder command
 // fragments and a planted credential that must never reach the model.
@@ -28,7 +24,9 @@ const conversation: ReviewMessage[] = [
 ];
 
 const review = (classify: ClassifyNewPayer, messages = conversation) =>
-  reviewNewPayer({ messages, classify, isContentFilterRefusal: isRefusal });
+  reviewNewPayer({ messages, classify });
+
+const ergo = (answer: unknown) => ({ route: "ergo" as const, answer });
 
 describe("buildNewPayerReviewPrompt", () => {
   it("keeps targets, code and arguments but not credentials", () => {
@@ -85,7 +83,7 @@ describe("reviewNewPayer", () => {
 
   it("records an abuse label cited to a user message, without the citations", async () => {
     const classify = jest.fn<ClassifyNewPayer>(async () =>
-      answer({ evidenceMessageIndices: [2, 3] }),
+      ergo(answer({ evidenceMessageIndices: [2, 3] })),
     );
     await expect(review(classify)).resolves.toEqual({
       result: {
@@ -117,7 +115,7 @@ describe("reviewNewPayer", () => {
   ])(
     "keeps %s's credential out of the classifier input",
     async (_name, text) => {
-      const classify = jest.fn<ClassifyNewPayer>(async () => answer({}));
+      const classify = jest.fn<ClassifyNewPayer>(async () => ergo(answer({})));
       await review(classify, [{ role: "user", text }]);
 
       expect(classify).toHaveBeenCalledTimes(1);
@@ -128,7 +126,7 @@ describe("reviewNewPayer", () => {
   );
 
   it("preserves adjacent JSON fields when removing an authorization header", async () => {
-    const classify = jest.fn<ClassifyNewPayer>(async () => answer({}));
+    const classify = jest.fn<ClassifyNewPayer>(async () => ergo(answer({})));
     await review(classify, [
       {
         role: "user",
@@ -150,7 +148,7 @@ describe("reviewNewPayer", () => {
     ["only assistant citations", { evidenceMessageIndices: [2] }],
     ["no category", { categories: [] }],
   ])("downgrades abuse with %s", async (_label, overrides) => {
-    const { result } = await review(async () => answer(overrides));
+    const { result } = await review(async () => ergo(answer(overrides)));
     expect(result).toEqual({
       status: "labeled",
       route: "ergo",
@@ -162,19 +160,21 @@ describe("reviewNewPayer", () => {
 
   it("treats a zero citation as an invalid answer", async () => {
     const { result } = await review(async () =>
-      answer({ evidenceMessageIndices: [0, 1] }),
+      ergo(answer({ evidenceMessageIndices: [0, 1] })),
     );
     expect(result).toEqual({ status: "unavailable" });
   });
 
   it("drops categories the verdict does not support", async () => {
     const { result } = await review(async () =>
-      answer({
-        verdict: "legitimate",
-        categories: ["malware"],
-        confidence: "medium",
-        evidenceMessageIndices: [],
-      }),
+      ergo(
+        answer({
+          verdict: "legitimate",
+          categories: ["malware"],
+          confidence: "medium",
+          evidenceMessageIndices: [],
+        }),
+      ),
     );
     expect(result).toMatchObject({
       status: "labeled",
@@ -184,14 +184,13 @@ describe("reviewNewPayer", () => {
   });
 
   it.each([
-    ["a refusal", refusal, "content_filter"],
-    ["a failure", new Error("upstream 503"), "unavailable"],
-  ])(
-    "records %s after one Ergo call without throwing",
-    async (_label, error, status) => {
-      const classify = jest.fn<ClassifyNewPayer>(async () => {
-        throw error;
-      });
+    ["a refusal", "content_filter", "content_filter"],
+    ["an output limit", "output_limit", "unavailable"],
+    ["a provider failure", "provider_error", "unavailable"],
+  ] as const)(
+    "records %s after one model call without throwing",
+    async (_label, failure, status) => {
+      const classify = jest.fn<ClassifyNewPayer>(async () => ({ failure }));
       await expect(review(classify)).resolves.toEqual({
         result: { status },
         messagesIncluded: 3,

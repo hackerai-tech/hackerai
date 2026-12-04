@@ -1,28 +1,19 @@
 import { logger, schemaTask } from "@trigger.dev/sdk";
-import { generateText, Output } from "ai";
 import { v5 as uuidv5 } from "uuid";
 import { z } from "zod";
 import { api } from "@/convex/_generated/api";
 import { getConvexClient, setConvexUrl } from "@/lib/db/convex-client";
 import { phLogger } from "@/lib/posthog/server";
-import { ABUSE_REVIEW_MODEL_KEY, myProvider } from "@/lib/ai/providers";
-import {
-  isResearchContentFilterRefusal,
-  ResearchContentFilterError,
-} from "@/lib/research/structured-output-diagnostics";
 import {
   NEW_PAYER_RISK_VERSION,
   NEW_PAYER_REVIEW_THRESHOLD,
   scoreNewPayer,
 } from "@/lib/abuse/new-payer-risk";
 import {
-  NEW_PAYER_REVIEW_MAX_OUTPUT_TOKENS,
-  NEW_PAYER_REVIEW_PROVIDER_OPTIONS,
   NEW_PAYER_REVIEW_VERSION,
-  newPayerReviewSchema,
   reviewNewPayer,
-  type ClassifyNewPayer,
 } from "@/lib/abuse/new-payer-review";
+import { classifyNewPayerReview } from "@/lib/abuse/new-payer-model";
 
 export const newPayerRiskPayloadSchema = z.object({
   convexUrl: z.string().min(1),
@@ -41,21 +32,6 @@ export const newPayerRiskPayloadSchema = z.object({
 });
 
 export type NewPayerRiskPayload = z.infer<typeof newPayerRiskPayloadSchema>;
-
-const classifyNewPayer: ClassifyNewPayer = async (prompt) => {
-  const result = await generateText({
-    model: myProvider.languageModel(ABUSE_REVIEW_MODEL_KEY),
-    output: Output.object({ schema: newPayerReviewSchema }),
-    providerOptions: NEW_PAYER_REVIEW_PROVIDER_OPTIONS,
-    experimental_telemetry: { isEnabled: false },
-    maxOutputTokens: NEW_PAYER_REVIEW_MAX_OUTPUT_TOKENS,
-    maxRetries: 1,
-    prompt,
-  });
-  if (result.finishReason === "content-filter")
-    throw new ResearchContentFilterError();
-  return result.output;
-};
 
 /**
  * Shadow risk score for a new paying account, run 24 hours after its first
@@ -124,8 +100,7 @@ export const newPayerRiskScoreTask = schemaTask({
     );
     const { result, messagesIncluded } = await reviewNewPayer({
       messages: excerpt.messages,
-      classify: classifyNewPayer,
-      isContentFilterRefusal: isResearchContentFilterRefusal,
+      classify: classifyNewPayerReview,
     });
 
     // Labels and counts only: never message text or model output text.
