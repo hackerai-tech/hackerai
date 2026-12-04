@@ -503,12 +503,43 @@ describe("classifyHostCommand", () => {
     ["scp remote:/tmp/x /etc/hosts -i key", "system_config"],
     ["scp -i key remote:/tmp/x /etc/hosts", "system_config"],
     ['rsync /tmp/evil /etc/cron.d/pwn -f "exclude *.tmp"', "persistence"],
+    // A value letter inside a combined short flag.
+    ["cp -rt /etc/cron.d /tmp/x", "persistence"],
+    ["scp remote:/tmp/x /etc/hosts -pi key", "system_config"],
+    ['rsync /tmp/x /etc/hosts -af "exclude *.tmp"', "system_config"],
+    ["cp /tmp/x /etc/hosts -fS .bak", "system_config"],
+    ["install /tmp/x /etc/hosts -Dm 644", "system_config"],
+    // An unknown flag after the arguments may own the last word.
+    ["rsync /tmp/x /etc/hosts --timeout 10", "system_config"],
+    [
+      "Copy-Item C:\\tmp\\x C:\\Windows\\System32\\drivers\\etc\\hosts -WarningAction SilentlyContinue",
+      "system_config",
+    ],
+    // `install -d` creates every argument.
+    ["install -d /etc/cron.d/sub /tmp/other", "persistence"],
+    // A flag that takes a value for one tool takes none for another.
+    ["rsync /tmp/evil -o /etc/hosts", "system_config"],
+    ["rsync -t /tmp/evil /etc/hosts", "system_config"],
+    // BSD tools and POSIXLY_CORRECT read a flag after the arguments as one
+    // more argument, so the word after it can be the destination.
+    ["cp evil.plist -S ~/Library/LaunchAgents", "persistence"],
+    // Abbreviated long options and PowerShell parameters.
+    ["cp --target=/etc/cron.d /tmp/evil", "persistence"],
+    ["install --dir /etc/cron.d/sub /tmp/other", "persistence"],
+    ["Copy-Item -Dest ~/.bashrc evil.ps1", "persistence"],
   ] as const)("flags the copy %j as %s", (command, category) => {
     expect(categoriesOf(command)).toContain(category);
   });
 
   test.each([
     "cp /etc/hosts /tmp/hosts -f",
+    "cp -f /etc/hosts /tmp/hosts",
+    "rsync -av /etc/hosts /tmp/hosts",
+    "rsync -t /etc/hosts /tmp/hosts",
+    "install -m 644 /etc/hosts /tmp/hosts",
+    "scp -P 2222 /etc/hosts remote:/tmp/hosts",
+    "scp -i key -P 22 /etc/hosts remote:/tmp/hosts",
+    "cp --preserve=mode /etc/hosts /tmp/hosts",
     "cp /etc/hosts /tmp/hosts 2>/dev/null",
     "cp -t /tmp /etc/hosts",
     "cp -t/tmp /etc/hosts # backup",

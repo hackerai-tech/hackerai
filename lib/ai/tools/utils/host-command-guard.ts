@@ -9,9 +9,11 @@
  *
  * This is a lexical, best-effort check. It normalizes common quoting and
  * escaping tricks and flags decode-and-execute pipelines, but a determined
- * obfuscation can still evade it. Copy destinations are found by skipping the
- * values of known flags; a value-taking flag it does not know can still hide
- * the destination. It complements, and never replaces, the
+ * obfuscation can still evade it. Copy destinations are read from each
+ * tool's known options; when an option leaves the destination uncertain the
+ * copy counts as a write, so some harmless copies ask for approval. Options
+ * that write somewhere other than the destination (rsync `--backup-dir`,
+ * `--log-file`) are not followed. It complements, and never replaces, the
  * approval modes and the isolation of the cloud sandbox.
  */
 
@@ -411,41 +413,38 @@ const COPY_VERB_NAME =
 const WINDOWS_SWITCH_VERB = /^(?:copy|xcopy|robocopy)$/i;
 const WINDOWS_SWITCH = /^\/[A-Za-z?]+(?::\S*)?$/;
 const REDIRECTION = /^(?:\d*|&)>>?(?:&\d*)?|^\d*</;
-// Flags whose value is the next word (`install -m 644`, `rsync -e ssh`).
-const VALUE_FLAGS = new Set([
-  "-m",
-  "-M",
-  "-o",
-  "-O",
-  "-g",
-  "-S",
-  "-e",
-  "--mode",
-  "--owner",
-  "--group",
-  "--suffix",
-  "--rsh",
-]);
-// Value flags of one tool only: `cp -f`, `cp -T`, `cp -l` and `install -D`
-// take no value, so these are not applied to other verbs.
-const VERB_VALUE_FLAGS: Record<string, Set<string>> = {
-  scp: new Set(["-i", "-F", "-J", "-P", "-c", "-D", "-l"]),
-  rsync: new Set([
-    "-f",
-    "--filter",
-    "-B",
-    "--block-size",
-    "-T",
-    "--temp-dir",
-    "--partial-dir",
-    "--compare-dest",
-    "--link-dest",
-    "--copy-dest",
-    "--exclude",
-    "--include",
-    "--exclude-from",
-    "--include-from",
-  ]),
+// Options that take a value, per getopt-style copy tool. They differ between
+// tools (`-o` and `-t` take a value for install or cp, none for rsync), so
+// there is no shared list. `target` marks the tools where `-t` and
+// `--target-directory` name the destination.
+type CopyOptions = { target: boolean; short: string; long: string[] };
+const COPY_OPTIONS: Record<string, CopyOptions> = {
+  cp: { target: true, short: "S", long: ["--suffix"] },
+  install: {
+    target: true,
+    short: "mogS",
+    long: ["--mode", "--owner", "--group", "--suffix"],
+  },
+  ln: { target: true, short: "S", long: ["--suffix"] },
+  scp: { target: false, short: "iFJPcDloS", long: [] },
+  rsync: {
+    target: false,
+    short: "efBTM",
+    long: [
+      "--rsh",
+      "--filter",
+      "--block-size",
+      "--temp-dir",
+      "--partial-dir",
+      "--compare-dest",
+      "--link-dest",
+      "--copy-dest",
+      "--exclude",
+      "--include",
+      "--exclude-from",
+      "--include-from",
+    ],
+  },
 };
 const POWERSHELL_VALUE_FLAG =
   /^-(?:ErrorAction|Filter|Include|Exclude|Credential)$/i;
@@ -486,14 +485,22 @@ const shellWords = (segment: string): string[] => {
  * The destination of a copy: an explicit target flag (`-t dir`, `-tdir`,
  * `--target-directory=dir`, `-Destination dir` or `-Destination:dir`,
  * quoted or not), else the last positional argument (the second one for
- * robocopy). Redirections, comments and other flags are ignored, with the
- * value of a flag that takes one. Empty when no destination was found.
+ * robocopy). Redirections and comments are ignored.
+ *
+ * Returns "" whenever the destination is not certain, and the caller then
+ * treats the copy as a write: no verb or argument, `install -d` (it creates
+ * every argument), a value-taking letter inside a combined short flag
+ * (`-rt`, `-pi`), or any flag after the first argument that is followed by a
+ * plain word. GNU tools read that word as the flag's value when the flag
+ * takes one; BSD tools and POSIXLY_CORRECT read it as one more argument.
+ * Long options and PowerShell parameters may be abbreviated.
  */
 const copyDestination = (segment: string): string => {
   const words = shellWords(segment);
   const verbIndex = words.findIndex((word) => COPY_VERB_NAME.test(word));
   if (verbIndex === -1) return "";
-  const verb = words[verbIndex];
+  const verb = words[verbIndex].toLowerCase();
+  const options = COPY_OPTIONS[verb];
   const positional: string[] = [];
   for (let index = verbIndex + 1; index < words.length; index += 1) {
     const word = words[index];
@@ -502,26 +509,72 @@ const copyDestination = (segment: string): string => {
       if (/^(?:\d*|&)>>?$|^\d*<$/.test(word)) index += 1;
       continue;
     }
-    if (word === "-t" || /^(?:--target-directory|-Destination)$/i.test(word)) {
-      return words[index + 1] ?? "";
-    }
-    const attached = word.match(
-      /^(?:-t(?!-)|--target-directory=|-Destination:)(.+)$/i,
-    );
-    if (attached) return attached[1];
-    if (
-      VALUE_FLAGS.has(word) ||
-      VERB_VALUE_FLAGS[verb.toLowerCase()]?.has(word) ||
-      POWERSHELL_VALUE_FLAG.test(word)
-    ) {
-      index += 1;
+    if (!word.startsWith("-") || word === "-") {
+      if (WINDOWS_SWITCH_VERB.test(verb) && WINDOWS_SWITCH.test(word)) continue;
+      positional.push(word);
       continue;
     }
-    if (word.startsWith("-")) continue;
-    if (WINDOWS_SWITCH_VERB.test(verb) && WINDOWS_SWITCH.test(word)) continue;
-    positional.push(word);
+    const next: string | undefined = words[index + 1];
+    if (!options) {
+      // PowerShell parameters: `-Name value` or `-Name:value`.
+      const colon = word.indexOf(":");
+      const name = colon === -1 ? word : word.slice(0, colon);
+      if (name.length >= 4 && "-destination".startsWith(name.toLowerCase())) {
+        return colon === -1 ? (next ?? "") : word.slice(colon + 1);
+      }
+      if (colon !== -1) continue;
+      if (POWERSHELL_VALUE_FLAG.test(word) && positional.length === 0) {
+        index += 1;
+        continue;
+      }
+    } else if (word.startsWith("--")) {
+      const equals = word.indexOf("=");
+      const name = equals === -1 ? word : word.slice(0, equals);
+      const abbreviates = (option: string) =>
+        name.length >= 3 && option.startsWith(name);
+      if (options.target && abbreviates("--target-directory")) {
+        return equals === -1 ? (next ?? "") : word.slice(equals + 1);
+      }
+      if (verb === "install" && abbreviates("--directory")) return "";
+      if (equals !== -1) continue;
+      if (options.long.includes(name) && positional.length === 0) {
+        index += 1;
+        continue;
+      }
+    } else {
+      // Short flags, possibly combined (`-rf`). A value letter takes the rest
+      // of the word as its value, or the next word when it comes last.
+      let valueHandled = false;
+      for (let at = 1; at < word.length; at += 1) {
+        const letter = word[at];
+        if (!/[A-Za-z]/.test(letter)) break;
+        if (verb === "install" && letter === "d") return "";
+        const isTarget = options.target && letter === "t";
+        if (!isTarget && !options.short.includes(letter)) continue;
+        if (at > 1) return "";
+        if (isTarget) return word.length > 2 ? word.slice(2) : (next ?? "");
+        if (word.length > 2) {
+          valueHandled = true;
+        } else if (positional.length === 0) {
+          index += 1;
+          valueHandled = true;
+        }
+        break;
+      }
+      if (valueHandled) continue;
+    }
+    // A flag after the first argument, followed by a plain word: that word
+    // is either the flag's value or one more argument, so do not guess.
+    if (
+      positional.length > 0 &&
+      next !== undefined &&
+      !next.startsWith("-") &&
+      !REDIRECTION.test(next)
+    ) {
+      return "";
+    }
   }
-  if (/^robocopy$/i.test(verb)) return positional[1] ?? "";
+  if (verb === "robocopy") return positional[1] ?? "";
   return positional[positional.length - 1] ?? "";
 };
 
