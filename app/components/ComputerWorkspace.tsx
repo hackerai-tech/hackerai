@@ -186,22 +186,23 @@ export function ComputerWorkspace({
   const openSubagentTab = (
     subagentId: string,
     content: SidebarSubagents,
-  ): string => {
+  ): SubagentTab => {
+    // Handles are unique only within one turn, so a handle reuses a tab from the same turn.
     const existing = subagentTabs.find(
       (tab) =>
         tab.subagentId === subagentId ||
-        toSubagentHandle(tab.subagentId) === subagentId,
+        (toSubagentHandle(tab.subagentId) === subagentId &&
+          (tab.parentMessageId ?? tab.content.parentMessageId) ===
+            content.parentMessageId),
     );
     if (existing) {
       setActive(subagentTabId(existing.key));
-      return existing.key;
+      return existing;
     }
-    setSubagentTabs((current) => [
-      ...current,
-      { key: subagentId, subagentId, content },
-    ]);
+    const tab = { key: subagentId, subagentId, content };
+    setSubagentTabs((current) => [...current, tab]);
     setActive(subagentTabId(subagentId));
-    return subagentId;
+    return tab;
   };
   const openSubagents = (content: SidebarSubagents) => {
     const list: SidebarSubagents = {
@@ -209,10 +210,17 @@ export function ComputerWorkspace({
       parentMessageId: content.parentMessageId,
       toolCallId: content.toolCallId,
     };
-    setSubagentList(list);
     if (content.selectedSubagentId) {
-      setSubagentListOwner(openSubagentTab(content.selectedSubagentId, list));
+      const tab = openSubagentTab(content.selectedSubagentId, list);
+      setSubagentListOwner(tab.key);
+      // A child opened from another turn lists the siblings from its own turn.
+      setSubagentList(
+        tab.parentMessageId
+          ? { ...list, parentMessageId: tab.parentMessageId }
+          : list,
+      );
     } else {
+      setSubagentList(list);
       setSubagentListOwner(null);
       setActive("subagents");
     }
@@ -245,25 +253,21 @@ export function ComputerWorkspace({
               : candidate,
           ),
       );
-    if (dropped && subagentListOwner === dropped) setSubagentListOwner(kept);
+    if (subagentListOwner !== key && subagentListOwner !== dropped) return;
+    if (dropped) setSubagentListOwner(kept);
+    // The list keeps the owner's turn even after the owner's tab closes.
+    setSubagentList((current) =>
+      current && current.parentMessageId !== parentMessageId
+        ? { ...current, parentMessageId }
+        : current,
+    );
   };
-  // A child opened from another turn lists the siblings from its own turn.
-  const ownerParentMessageId = subagentTabs.find(
-    (tab) => tab.key === subagentListOwner,
-  )?.parentMessageId;
-  const subagentListContent = useMemo(
-    () =>
-      subagentList && ownerParentMessageId
-        ? { ...subagentList, parentMessageId: ownerParentMessageId }
-        : subagentList,
-    [ownerParentMessageId, subagentList],
-  );
   const subagentIds = useMemo(
     () => subagentTabs.map((tab) => tab.subagentId),
     [subagentTabs],
   );
   const subagentSummaries = useSubagentTabSummaries(
-    subagentListContent?.parentMessageId,
+    subagentList?.parentMessageId,
     subagentIds,
   );
   useEffect(
@@ -736,7 +740,7 @@ export function ComputerWorkspace({
               />
             </div>
           )}
-          {subagentListContent && (
+          {subagentList && (
             <div
               role="tabpanel"
               id={`${prefix}-panel-subagents`}
@@ -746,9 +750,9 @@ export function ComputerWorkspace({
               data-active={active === "subagents"}
             >
               <SubagentListPanel
-                content={subagentListContent}
+                content={subagentList}
                 onOpen={(subagentId) =>
-                  openSubagentTab(subagentId, subagentListContent)
+                  openSubagentTab(subagentId, subagentList)
                 }
               />
             </div>
