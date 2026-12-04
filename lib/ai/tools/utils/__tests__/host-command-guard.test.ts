@@ -447,6 +447,60 @@ describe("classifyHostCommand", () => {
     expect(categoriesOf(command)).toEqual(categories);
   });
 
+  // Copy destinations that a "last word" rule got wrong, and moves.
+  test.each([
+    // 1. Flags after the destination.
+    ["cp /tmp/evil /etc/cron.d/pwn -f", "persistence"],
+    ["ln -s /tmp/evil ~/.bashrc -f", "persistence"],
+    [
+      'xcopy evil.bat "C:\\Users\\me\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\" /Y',
+      "persistence",
+    ],
+    [
+      'robocopy C:\\tmp "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" evil.bat /E',
+      "persistence",
+    ],
+    ["Copy-Item evil.ps1 $PROFILE -Force", "persistence"],
+    // 2. Redirections and comments at the end of the segment.
+    ["cp /tmp/x /etc/hosts 2>/dev/null", "system_config"],
+    ["cp /tmp/x /etc/hosts >/dev/null 2>&1", "system_config"],
+    [
+      "cp evil.service ~/.config/systemd/user/evil.service # enable later",
+      "persistence",
+    ],
+    // 3. Attached or quoted destination flags.
+    ["cp -t/etc/cron.d /tmp/evil", "persistence"],
+    ["cp --target-directory=/etc/cron.d /tmp/evil", "persistence"],
+    [
+      'Copy-Item -Path evil.bat -Destination "C:\\Users\\me\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"',
+      "persistence",
+    ],
+    [
+      'Copy-Item evil.bat -Destination:"C:\\Users\\me\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"',
+      "persistence",
+    ],
+    // 4. A move changes its source as well as its destination.
+    ["mv /etc/hosts /tmp/hosts", "system_config"],
+    ["mv /tmp/evil /etc/cron.d/pwn", "persistence"],
+    ["Move-Item ~/.bashrc /tmp/bashrc", "persistence"],
+  ] as const)("flags the copy or move %j as %s", (command, category) => {
+    expect(categoriesOf(command)).toContain(category);
+  });
+
+  test.each([
+    "cp /etc/hosts /tmp/hosts -f",
+    "cp /etc/hosts /tmp/hosts 2>/dev/null",
+    "cp -t /tmp /etc/hosts",
+    "cp -t/tmp /etc/hosts # backup",
+    "xcopy C:\\Windows\\System32\\drivers\\etc\\hosts C:\\tmp\\ /Y",
+    "robocopy C:\\Windows\\System32\\drivers\\etc C:\\backup hosts /E",
+  ])(
+    "still treats a copy out of a sensitive place as a read: %s",
+    (command) => {
+      expect(classifyHostCommand(command)).toEqual([]);
+    },
+  );
+
   test("applies persistence paths to writes only", () => {
     expect(classifyHostPath("/home/me/.bashrc", { access: "read" })).toEqual(
       [],

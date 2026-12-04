@@ -397,33 +397,82 @@ const runsFile = (variant: string, file: string): boolean => {
   ).test(variant);
 };
 
-// Commands that copy or move sources to a destination. Only the destination
-// is written: `cp /etc/hosts /tmp/hosts` reads /etc, `cp x /etc/hosts` writes.
+// Commands that copy sources to a destination. Only the destination is
+// written: `cp /etc/hosts /tmp/hosts` reads /etc, `cp x /etc/hosts` writes.
+// Moves are not here: `mv` changes its source too, so WRITE_VERB checks every
+// path of a move.
 const COPY_VERB =
-  /(?:^|[\s(])(?:cp|mv|install|ln|rsync|scp|copy|xcopy|robocopy|move|Copy-Item|Move-Item)(?=\s|$)/i;
+  /(?:^|[\s(])(?:cp|install|ln|rsync|scp|copy|xcopy|robocopy|Copy-Item)(?=\s|$)/i;
+const COPY_VERB_NAME =
+  /^(?:cp|install|ln|rsync|scp|copy|xcopy|robocopy|Copy-Item)$/i;
+// Only cmd.exe copy commands take `/X` switches; elsewhere `/...` is a path.
+const WINDOWS_SWITCH_VERB = /^(?:copy|xcopy|robocopy)$/i;
+const WINDOWS_SWITCH = /^\/[A-Za-z?]+(?::\S*)?$/;
+const REDIRECTION = /^(?:\d*|&)>>?(?:&\d*)?|^\d*</;
 
-/** The destination of a copy or move: an explicit target flag, else the last
- * argument. */
-const copyDestination = (segment: string): string => {
-  const flagged = segment.match(
-    /\s(?:-t|--target-directory|-Destination)(?:\s+|=)(\S+)/i,
-  );
-  if (flagged) return flagged[1];
-  // String scan, not a regex anchored at `$`, so a long token stays linear.
-  // A quoted last argument can contain spaces (`"...\Start Menu\..."`).
-  const trimmed = segment.trimEnd();
-  const quote = trimmed.at(-1);
-  if (quote === '"' || quote === "'") {
-    const open = trimmed.lastIndexOf(quote, trimmed.length - 2);
-    if (open !== -1) return trimmed.slice(open);
+/**
+ * Splits a command segment into words, keeping quoted text together without
+ * its quotes, and stops at a `#` comment outside quotes.
+ */
+const shellWords = (segment: string): string[] => {
+  const words: string[] = [];
+  let word = "";
+  let inWord = false;
+  let quote: string | undefined;
+  for (const char of segment) {
+    if (quote) {
+      if (char === quote) quote = undefined;
+      else word += char;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+      inWord = true;
+    } else if (/\s/.test(char)) {
+      if (inWord) words.push(word);
+      word = "";
+      inWord = false;
+    } else if (char === "#" && !inWord) {
+      break;
+    } else {
+      word += char;
+      inWord = true;
+    }
   }
-  return trimmed.slice(
-    Math.max(
-      trimmed.lastIndexOf(" "),
-      trimmed.lastIndexOf("\t"),
-      trimmed.lastIndexOf("\n"),
-    ) + 1,
-  );
+  if (inWord) words.push(word);
+  return words;
+};
+
+/**
+ * The destination of a copy: an explicit target flag (`-t dir`, `-tdir`,
+ * `--target-directory=dir`, `-Destination dir` or `-Destination:dir`,
+ * quoted or not), else the last positional argument (the second one for
+ * robocopy). Redirections, comments and other flags are ignored.
+ */
+const copyDestination = (segment: string): string => {
+  const words = shellWords(segment);
+  const verbIndex = words.findIndex((word) => COPY_VERB_NAME.test(word));
+  if (verbIndex === -1) return "";
+  const verb = words[verbIndex];
+  const positional: string[] = [];
+  for (let index = verbIndex + 1; index < words.length; index += 1) {
+    const word = words[index];
+    if (REDIRECTION.test(word)) {
+      // A bare operator (`>`, `2>`) takes the next word as its target.
+      if (/^(?:\d*|&)>>?$|^\d*<$/.test(word)) index += 1;
+      continue;
+    }
+    if (word === "-t" || /^(?:--target-directory|-Destination)$/i.test(word)) {
+      return words[index + 1] ?? "";
+    }
+    const attached = word.match(
+      /^(?:-t(?!-)|--target-directory=|-Destination:)(.+)$/i,
+    );
+    if (attached) return attached[1];
+    if (word.startsWith("-")) continue;
+    if (WINDOWS_SWITCH_VERB.test(verb) && WINDOWS_SWITCH.test(word)) continue;
+    positional.push(word);
+  }
+  if (/^robocopy$/i.test(verb)) return positional[1] ?? "";
+  return positional[positional.length - 1] ?? "";
 };
 
 const writesTo = (variant: string, path: RegExp): boolean =>
