@@ -4,10 +4,7 @@ import {
   DEEPSEEK_1017_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
-import {
-  getAgentContextBudget,
-  getVerifiedModelInputCapacity,
-} from "@/lib/ai/agent-context-budget";
+import { getAgentContextBudget } from "@/lib/ai/agent-context-budget";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import type { ToolResultCycle } from "@/lib/chat/tool-loop-observer";
@@ -490,7 +487,6 @@ export type GrokBedrockContextRecoveryReason =
   | "already_retried"
   | "competing_recovery"
   | "unsafe_checkpoint"
-  | "reported_oversize"
   | "size_unknown"
   | "oversize";
 
@@ -499,8 +495,10 @@ export type GrokBedrockContextRecoveryReason =
  * Agent step's prompt as over its window. DeepSeek 1017 has a larger window,
  * but the rejected prompt is replayed, not shrunk, so admission depends on
  * the actual continuation's size under DeepSeek's own compaction threshold.
- * A reported Grok count beyond DeepSeek's whole input capacity cannot fit
- * whatever the local estimate says, so it declines first.
+ * Grok's reported count is not a DeepSeek size: Bedrock counts an image as
+ * hundreds of thousands of prompt tokens, so a request of a few hundred
+ * kilobytes with one or two images can report millions. Only the
+ * continuation's own estimate decides admission.
  * Returns undefined when the error is not this rejection.
  */
 export const prepareGrokBedrockContextRecovery = async ({
@@ -557,9 +555,6 @@ export const prepareGrokBedrockContextRecovery = async ({
   if (competingRecovery) return decline("competing_recovery");
   const continuation = prepareProviderPromptRejectionContinuation(messages);
   if (!continuation) return decline("unsafe_checkpoint");
-  const inputCapacity = getVerifiedModelInputCapacity(DEEPSEEK_1017_SLUG);
-  if (inputCapacity === undefined || rejection.promptTokens > inputCapacity)
-    return decline("reported_oversize");
   let recoveryMessages: UIMessage[];
   let requiredContextTokens: number | undefined;
   try {
