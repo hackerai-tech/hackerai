@@ -3118,6 +3118,307 @@ describe("heartbeat backpressure", () => {
   );
 });
 
+describe("heartbeat auth hold", () => {
+  const UNAUTHORIZED = { data: { code: "UNAUTHORIZED" } };
+  type Answer = boolean | "hold";
+  // A gate that answers from `answers` (the last answer repeats). Each "hold"
+  // returns a wake the test resolves, as the owner's auth commit would.
+  function heartbeatGate(...answers: Answer[]) {
+    const wakes: Array<() => void> = [];
+    const asks: Array<{ signal: AbortSignal; previouslyDeferred: boolean }> =
+      [];
+    const gate = jest.fn((signal: AbortSignal, previouslyDeferred: boolean) => {
+      asks.push({ signal, previouslyDeferred });
+      const answer = answers.length > 1 ? answers.shift()! : answers[0];
+      if (answer !== "hold") return answer;
+      return new Promise<void>((resolve) => wakes.push(resolve));
+    });
+    const wakeLatest = () => wakes.at(-1)!();
+    return { gate, asks, wakeLatest };
+  }
+  const holdEvents = () =>
+    jest
+      .mocked(captureAuthenticatedEvent)
+      .mock.calls.filter(
+        ([, properties]) => properties?.source === "heartbeat_auth_hold",
+      )
+      .map(([event, properties]) => ({
+        event,
+        state: properties?.state,
+        holdEnd: properties?.holdEnd,
+      }));
+  const flushAsync = () => jest.advanceTimersByTimeAsync(0);
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it("sends every interval when the gate allows, without holding", async () => {
+    const { gate, asks } = heartbeatGate(true);
+    const config = buildConfig({ heartbeatAuthGate: gate });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(
+        3 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+      );
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(4);
+      expect(asks.every((ask) => !ask.previouslyDeferred)).toBe(true);
+      expect(holdEvents()).toEqual([]);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("resumes the held heartbeat on the same connection as soon as auth recovers, without a backlog", async () => {
+    const onTerminated = jest.fn();
+    // Startup heartbeat sends; the next one is held across a still-loading
+    // wake (provider ready, Convex awaiting the token acknowledgement).
+    const { gate, asks, wakeLatest } = heartbeatGate(
+      true,
+      "hold",
+      "hold",
+      true,
+    );
+    const config = buildConfig({ heartbeatAuthGate: gate, onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+
+      wakeLatest();
+      await flushAsync();
+      expect(asks.map((ask) => ask.previouslyDeferred)).toEqual([
+        false,
+        false,
+        true,
+      ]);
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+
+      // An interval tick while held neither sends nor asks again.
+      await jest.advanceTimersByTimeAsync(
+        LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - 1_000,
+      );
+      expect(gate).toHaveBeenCalledTimes(3);
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+
+      wakeLatest();
+      await flushAsync();
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+      expect(config.heartbeatDesktop).toHaveBeenLastCalledWith({
+        connectionId: "conn-123",
+      });
+      expect(bridge.getConnectionId()).toBe("conn-123");
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(holdEvents()).toEqual([
+        {
+          event: "desktop_bridge_relay_state_changed",
+          state: "connected",
+          holdEnd: undefined,
+        },
+      ]);
+
+      // The next tick is an ordinary heartbeat, not a drained backlog.
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(3);
+      expect(asks.at(-1)?.previouslyDeferred).toBe(false);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("stops unsent as unauthenticated one interval after the first deferral", async () => {
+    const onTerminated = jest.fn();
+    const { gate, asks } = heartbeatGate(true, "hold");
+    const config = buildConfig({ heartbeatAuthGate: gate, onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      expect(asks).toHaveLength(2);
+      await jest.advanceTimersByTimeAsync(
+        LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - 1,
+      );
+      expect(onTerminated).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(onTerminated).toHaveBeenCalledTimes(1);
+      expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+      expect(bridge.getConnectionId()).toBeNull();
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+      // The owner's pending waiter is detached.
+      expect(asks[1].signal.aborted).toBe(true);
+      expect(holdEvents()).toEqual([
+        {
+          event: "desktop_bridge_relay_state_changed",
+          state: "disconnected",
+          holdEnd: "deadline",
+        },
+      ]);
+      // No auth response is reported for a request that was never sent.
+      expect(
+        jest
+          .mocked(captureAuthenticatedEvent)
+          .mock.calls.some(
+            ([, properties]) =>
+              properties?.reason === "heartbeat_unauthenticated" ||
+              properties?.convex_request_id !== undefined,
+          ),
+      ).toBe(false);
+      await jest.advanceTimersByTimeAsync(
+        5 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+      );
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+      expect(onTerminated).toHaveBeenCalledTimes(1);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("does not send a recovered heartbeat whose wake arrives after the deadline", async () => {
+    const onTerminated = jest.fn();
+    const { gate, wakeLatest } = heartbeatGate(true, "hold", true);
+    const config = buildConfig({ heartbeatAuthGate: gate, onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      // A suspended webview: wall time passed, but the timer has not run.
+      jest.setSystemTime(Date.now() + LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      wakeLatest();
+      await flushAsync();
+      expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+      expect(gate).toHaveBeenCalledTimes(2);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it.each([false, true])(
+    "stops unsent when the held session's auth ends (waiter rejected: %s)",
+    async (rejectWaiter) => {
+      const onTerminated = jest.fn();
+      const { gate, wakeLatest } = heartbeatGate(true, "hold", false);
+      if (rejectWaiter) {
+        gate.mockReturnValueOnce(true).mockImplementationOnce(async () => {
+          throw new Error("Auth waiter failed");
+        });
+      }
+      const config = buildConfig({ heartbeatAuthGate: gate, onTerminated });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        if (!rejectWaiter) wakeLatest();
+        await flushAsync();
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+        expect(holdEvents()).toEqual([
+          expect.objectContaining({
+            state: "disconnected",
+            holdEnd: "auth_ended",
+          }),
+        ]);
+      } finally {
+        await bridge.stop();
+      }
+    },
+  );
+
+  it("keeps a real UNAUTHORIZED rejection after resuming terminal, without retrying", async () => {
+    const onTerminated = jest.fn();
+    const { gate, wakeLatest } = heartbeatGate(true, "hold", true);
+    const config = buildConfig({ heartbeatAuthGate: gate, onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      config.heartbeatDesktop.mockRejectedValueOnce(UNAUTHORIZED);
+      wakeLatest();
+      await flushAsync();
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+      expect(onTerminated).toHaveBeenCalledTimes(1);
+      expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+      expect(
+        jest
+          .mocked(captureAuthenticatedEvent)
+          .mock.calls.some(
+            ([, properties]) =>
+              properties?.reason === "heartbeat_unauthenticated",
+          ),
+      ).toBe(true);
+      await jest.advanceTimersByTimeAsync(
+        3 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+      );
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+      expect(gate).toHaveBeenCalledTimes(3);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("aborts the hold synchronously at stop, and a late wake cannot send", async () => {
+    const onTerminated = jest.fn();
+    const { gate, asks, wakeLatest } = heartbeatGate(true, "hold", true);
+    const config = buildConfig({ heartbeatAuthGate: gate, onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    await bridge.start();
+    await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+    const stopped = bridge.stop();
+    expect(asks[1].signal.aborted).toBe(true);
+    await stopped;
+    wakeLatest();
+    await jest.advanceTimersByTimeAsync(
+      2 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+    );
+    expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+    expect(gate).toHaveBeenCalledTimes(2);
+    expect(onTerminated).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("does not let a stale hold send, stop or block a restarted connection", async () => {
+    const onTerminated = jest.fn();
+    const { gate, asks, wakeLatest } = heartbeatGate(true, "hold", true);
+    const config = buildConfig({ heartbeatAuthGate: gate, onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      const staleWake = wakeLatest;
+      const staleSignal = asks[1].signal;
+      await bridge.stop();
+      config.connectDesktop.mockResolvedValueOnce({
+        connectionId: "conn-new",
+        centrifugoToken: createTestJwt("user-456"),
+        centrifugoWsUrl: "ws://localhost:8000/connection/websocket",
+      });
+      await bridge.start();
+      expect(staleSignal.aborted).toBe(true);
+      expect(config.heartbeatDesktop).toHaveBeenLastCalledWith({
+        connectionId: "conn-new",
+      });
+      staleWake();
+      // The full old deadline passes without stopping the replacement.
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-new");
+      expect(
+        config.heartbeatDesktop.mock.calls.map(([args]) => args.connectionId),
+      ).toEqual(["conn-123", "conn-new", "conn-new"]);
+    } finally {
+      await bridge.stop();
+    }
+  });
+});
+
 // ── targetConnectionId filtering ──────────────────────────────────────
 
 describe("targetConnectionId filtering", () => {

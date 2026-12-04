@@ -127,6 +127,7 @@ const bridgeTelemetry = new DesktopRelayTelemetry(captureAuthenticatedEvent);
 // Each commit's snapshot object is its owner token for cleanup.
 let nativeAuthFrontendSnapshot: {
   state: NativeAuthFrontendState;
+  isRefreshing: boolean;
   ownerId?: string;
   consumer: symbol;
 } | null = null;
@@ -149,6 +150,7 @@ const SETTLED_REGISTRATION_AUTH_STATES = new Set<NativeAuthFrontendState>([
 ]);
 // Woken on each committed auth/owner change and each generation change, then
 // removed; a wait never outlives the commit, cancellation or stop that ends it.
+// Registration and held heartbeats share these waiters.
 const registrationAuthWaiters = new Set<() => void>();
 
 function notifyRegistrationAuthWaiters(): void {
@@ -285,6 +287,56 @@ function createRegistrationAuthGate(
   };
 }
 
+// The same race for an established bridge: a periodic heartbeat sent while our
+// token recovery holds this owner's Convex session in loading can reach the
+// backend after the SDK clears auth. The bridge bounds the hold; only a later
+// committed authenticated result for the same owner and generation resumes it,
+// and an ended session or replaced owner stops it unsent. Every other state
+// sends as before, so the server still decides ordinary auth failures.
+function createHeartbeatAuthGate(
+  generation: number,
+  ownerId: string | undefined,
+) {
+  return (
+    signal: AbortSignal,
+    previouslyDeferred: boolean,
+  ): boolean | Promise<void> => {
+    const snapshot = nativeAuthFrontendSnapshot;
+    const sameOwner =
+      generation === bridgeGeneration &&
+      ownerId !== undefined &&
+      snapshot?.ownerId === ownerId;
+    if (previouslyDeferred) {
+      if (
+        !sameOwner ||
+        snapshot.state === "owner_present_convex_unauthenticated"
+      )
+        return false;
+      if (
+        snapshot.state === "owner_present_convex_authenticated" &&
+        !snapshot.isRefreshing
+      )
+        return true;
+    } else if (
+      !sameOwner ||
+      snapshot.state !== "owner_present_convex_loading" ||
+      !REGISTRATION_AUTH_WAIT_PROVIDER_STATES.has(readConvexAuthProviderState())
+    ) {
+      return true;
+    }
+    if (signal.aborted) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const wake = () => {
+        registrationAuthWaiters.delete(wake);
+        signal.removeEventListener("abort", wake);
+        resolve();
+      };
+      registrationAuthWaiters.add(wake);
+      signal.addEventListener("abort", wake, { once: true });
+    });
+  };
+}
+
 function clearBridgeRecovery(resetAttempt: boolean): void {
   if (bridgeRecoveryTimer) {
     clearTimeout(bridgeRecoveryTimer);
@@ -322,6 +374,7 @@ export function useSandboxPreference(
   const [authConsumer] = useState(() => Symbol());
 
   const convexAuth = useConvexAuth();
+  const { isRefreshing } = convexAuth;
   const nativeAuthFrontendState: NativeAuthFrontendState = !isAuthenticated
     ? "owner_absent"
     : convexAuth.isLoading
@@ -333,6 +386,7 @@ export function useSandboxPreference(
   useLayoutEffect(() => {
     const snapshot = {
       state: nativeAuthFrontendState,
+      isRefreshing,
       ownerId: committedOwnerId,
       consumer: authConsumer,
     };
@@ -344,7 +398,7 @@ export function useSandboxPreference(
         nativeAuthFrontendSnapshot = null;
       }
     };
-  }, [nativeAuthFrontendState, committedOwnerId, authConsumer]);
+  }, [nativeAuthFrontendState, isRefreshing, committedOwnerId, authConsumer]);
   useLayoutEffect(
     () => () => {
       if (heartbeatAuthSettlement?.consumer === authConsumer) {
@@ -612,6 +666,10 @@ export function useSandboxPreference(
                   readNativeAuthFrontendState,
                   readNativeAuthProviderState: readConvexAuthProviderState,
                   registrationAuthGate: createRegistrationAuthGate(
+                    generation,
+                    startOwnerId,
+                  ),
+                  heartbeatAuthGate: createHeartbeatAuthGate(
                     generation,
                     startOwnerId,
                   ),
