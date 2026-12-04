@@ -37,7 +37,12 @@ export async function deliverSuspensionNotice(
       return { status: "failed", error: "smtp_recipient_rejected" };
     return { status: "uncertain", error: "smtp_no_recipient_result" };
   } catch (error) {
-    const { responseCode } = error as { responseCode?: number };
+    const { code, responseCode } = error as {
+      code?: string;
+      responseCode?: number;
+    };
+    // Nodemailer reports EDNS before opening the SMTP connection.
+    if (code === "EDNS") return { status: "retry", error: "smtp_dns" };
     if (responseCode && responseCode >= 400 && responseCode < 600)
       return {
         status: responseCode < 500 ? "retry" : "failed",

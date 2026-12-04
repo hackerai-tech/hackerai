@@ -60,6 +60,7 @@ async function fixture() {
   });
   return {
     row: ctx.tables.user_suspensions[0],
+    scheduler: ctx.scheduler,
     attempt: () =>
       (deliver as any).handler(
         {
@@ -150,4 +151,31 @@ test("an interrupted Proton send is recorded as uncertain and cannot be repeated
   });
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(sendMail).toHaveBeenCalledTimes(1);
+});
+
+test("a Proton DNS failure schedules a retry and the next attempt can send", async () => {
+  jest
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async () =>
+      Response.json({ errors: [{ code: 10208 }] }, { status: 403 }),
+    );
+  sendMail.mockRejectedValueOnce(
+    Object.assign(new Error("DNS resolution failed"), {
+      code: "EDNS",
+      command: "CONN",
+    }),
+  );
+  const { row, scheduler, attempt } = await fixture();
+  await attempt();
+
+  expect(row).toMatchObject({
+    notice_status: "pending",
+    notice_error: "smtp_dns",
+    notice_attempts: 1,
+  });
+  expect(scheduler.runAfter).toHaveBeenCalledWith(60_000, expect.anything(), {
+    suspensionId: row._id,
+  });
+  await attempt();
+  expect(row).toMatchObject({ notice_status: "sent", notice_attempts: 2 });
 });
