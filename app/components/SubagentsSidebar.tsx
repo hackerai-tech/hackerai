@@ -888,9 +888,11 @@ const useSubagentDetailTelemetry = (
   }, [selected]);
 
   const recordAbandonment = useRef(() => {
-    const child = selectedForCleanup.current;
-    if (viewEnded.current || !child || !isActive(child.status)) return;
+    if (viewEnded.current) return;
+    // The view ends even when the child is still loading, so it cannot be recorded later.
     viewEnded.current = true;
+    const child = selectedForCleanup.current;
+    if (!child || !isActive(child.status)) return;
     const openedAt = selectedOpenedAt.current;
     captureAuthenticatedEvent("subagent_abandoned", {
       subagent_id: child.subagent_id,

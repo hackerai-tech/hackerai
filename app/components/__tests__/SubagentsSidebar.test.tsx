@@ -1089,6 +1089,37 @@ describe("SubagentsSidebar", () => {
     expect(abandoned()).toEqual(["sa_active_2", "sa_active_2"]);
   });
 
+  it("does not abandon a child that loads after Computer closed during its view", () => {
+    let owned: unknown = undefined;
+    mockUseQuery.mockImplementation((query) => {
+      if (query === "getOwned") return owned;
+      return query === "listForParentMessage" ? undefined : [];
+    });
+    const content = {
+      kind: "subagents" as const,
+      parentMessageId: "parent-message",
+      toolCallId: "tool-1",
+    };
+    const panel = (open: boolean) => (
+      <SubagentTabPanel
+        subagentId="sa_active"
+        content={content}
+        computerOpen={open}
+        shown={open}
+      />
+    );
+    const { rerender, unmount } = render(panel(true));
+    rerender(panel(false));
+
+    owned = activeChild;
+    rerender(panel(false));
+    unmount();
+    expect(captureAuthenticatedEvent).not.toHaveBeenCalledWith(
+      "subagent_abandoned",
+      expect.anything(),
+    );
+  });
+
   it("labels Computer tabs from live child state and counts only working children", () => {
     mockUseQuery.mockImplementation((query, args) => {
       if (query === "listForParentMessage") return [activeChild, doneChild];
