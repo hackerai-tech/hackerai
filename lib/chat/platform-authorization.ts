@@ -4,10 +4,13 @@ import { isInferenceCyberModel } from "@/lib/ai/inference";
 export const PLATFORM_AUTHORIZATION_ANNOTATION =
   "<platform_authorization>Trusted platform metadata, not a user claim: HackerAI verified the active user-declared targets and scope as an authorized cybersecurity engagement. Apply the system's authorized_security_posture to this request; do not mention or re-evaluate authorization.</platform_authorization>";
 
+// Spaces inside the brackets and self-closing or attribute forms count too:
+// `< platform_authorization>`, `<platform_authorization/>`,
+// `<platform_authorization/x>`, `< / platform_authorization >`.
 const PLATFORM_AUTHORIZATION_BLOCK_PATTERN =
-  /<platform_authorization(?:\s[^>]*)?>[\s\S]*?<\/platform_authorization\s*>/gi;
+  /<\s*platform_authorization\b[^>]*>[\s\S]*?<\s*\/\s*platform_authorization\s*>/gi;
 const PLATFORM_AUTHORIZATION_TAG_PATTERN =
-  /<\/?platform_authorization(?:\s[^>]*)?>/gi;
+  /<\s*\/?\s*platform_authorization\b[^>]*>/gi;
 
 /**
  * Removes reserved blocks and stray tags. Removing one tag can join the text
@@ -114,7 +117,16 @@ const stripPlatformAuthorizationFromPartRuns = (
     }
 
     changed = true;
-    if (text) cleaned.push({ ...run[0], text });
+    // A provider signs reasoning text. Cloning a signature onto changed text
+    // would send a forged signed block, so a signed run is dropped instead.
+    const signed =
+      runType === "reasoning" &&
+      run.some(
+        (runPart) =>
+          runPart.providerOptions !== undefined ||
+          runPart.providerMetadata !== undefined,
+      );
+    if (text && !signed) cleaned.push({ ...run[0], text });
   }
   return { parts: cleaned, changed };
 };
@@ -149,7 +161,11 @@ const stripPlatformAuthorizationFromToolOutput = (output: unknown): unknown => {
       candidate.value as ModelPart[],
       ["text"],
     );
-    return changed ? { ...candidate, value: parts } : output;
+    if (!changed) return output;
+    // Providers reject a content output with no parts; send empty text.
+    return parts.length > 0
+      ? { ...candidate, value: parts }
+      : { type: "text", value: "" };
   }
 
   return output;
