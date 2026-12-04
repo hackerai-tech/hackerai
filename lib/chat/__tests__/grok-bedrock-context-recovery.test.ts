@@ -471,11 +471,6 @@ it.each<
     "unsafe_checkpoint",
   ],
   [
-    "a reported prompt beyond DeepSeek's whole window",
-    { rejection: { promptTokens: 3_636_972, maxTokens: 524_288 } },
-    "reported_oversize",
-  ],
-  [
     "an unknown continuation size",
     { estimateRequiredContextTokens: async () => undefined },
     "size_unknown",
@@ -503,12 +498,21 @@ it.each<
   expect(decision).toEqual({ reason });
 });
 
-it("sizes nothing once a reported prompt cannot fit DeepSeek", async () => {
-  const { result, estimate } = recover({
-    rejection: { promptTokens: 1_016_577, maxTokens: 524_288 },
+it("sizes the continuation itself when Grok reports more than DeepSeek's whole window", async () => {
+  // Production shape: Bedrock reported 2,555,268 prompt tokens for a ~155 KB
+  // request whose only large inputs were one image and ~48K text characters.
+  const messages = assistant([{ type: "step-start" }, completedTool]);
+  const reported = { promptTokens: 2_555_268, maxTokens: 524_288 };
+  const fits = recover({ rejection: reported, messages });
+  expect((await fits.result)?.reason).toBe("eligible");
+  expect(fits.estimate).toHaveBeenCalledTimes(1);
+
+  const tooLarge = recover({
+    rejection: reported,
+    messages,
+    estimateRequiredContextTokens: async () => DEEPSEEK_THRESHOLD + 1,
   });
-  expect(await result).toEqual({ reason: "reported_oversize" });
-  expect(estimate).not.toHaveBeenCalled();
+  expect(await tooLarge.result).toEqual({ reason: "oversize" });
 });
 
 it("admits an empty checkpoint only when the leg produced no assistant work", async () => {
