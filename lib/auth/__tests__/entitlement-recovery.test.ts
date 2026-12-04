@@ -276,6 +276,27 @@ describe("resolveAuthorizedSubscription", () => {
     expect(failing.clients.stripe.subscriptions.list).not.toHaveBeenCalled();
   });
 
+  it("stays free when the recovered tier cannot be recorded for server authorization", async () => {
+    const { deps, store, clients } = setup();
+    store.set.mockRejectedValueOnce(new Error("Redis write failed"));
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(
+      resolveAuthorizedSubscription(
+        {
+          ...freeToken("user_unrecorded"),
+          maxRecordAgeMs: ENTITLEMENT_API_RECHECK_MS,
+        },
+        deps,
+      ),
+    ).resolves.toBe("free");
+    // Billing verified Pro+, but Convex reads only the shared record, which
+    // holds nothing: the API must agree with it rather than grant Pro+.
+    expect(clients.stripe.subscriptions.list).toHaveBeenCalledTimes(1);
+    expect(store.records.size).toBe(0);
+    warn.mockRestore();
+  });
+
   it("does not trust a malformed shared record", async () => {
     const { deps, store, clients } = setup();
     store.get.mockResolvedValueOnce({

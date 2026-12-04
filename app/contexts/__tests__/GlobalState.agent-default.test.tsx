@@ -530,26 +530,183 @@ describe("GlobalStateProvider agent defaults", () => {
     });
   });
 
-  it("settles a Free web token without an organization without asking the server", async () => {
+  it("keeps Free web access available while recovering an unscoped session in the background", async () => {
+    window.localStorage.setItem("selected_model", "hackerai-pro");
     mockAuthUser([], { organizationId: undefined });
-    const entitlementRequests = respondToEntitlements({
-      entitlements: [],
-      subscription: "pro-plus",
+    let resolveEntitlements: (body: unknown) => void = () => {};
+    const entitlementRequests = { count: 0 };
+    global.fetch = jest.fn((input) => {
+      if (String(input) !== "/api/entitlements") {
+        return Promise.resolve({ ok: false });
+      }
+      entitlementRequests.count += 1;
+      return new Promise<unknown>((resolve) => {
+        resolveEntitlements = (body) =>
+          resolve({ ok: true, json: () => Promise.resolve(body) });
+      });
+    }) as unknown as typeof fetch;
+
+    const { rerender } = render(
+      <GlobalStateProvider>
+        <GlobalStateProbe />
+      </GlobalStateProvider>,
+    );
+
+    // Ordinary Free use is not held behind the pending billing recheck.
+    await waitFor(() => {
+      expect(entitlementRequests.count).toBe(1);
+    });
+    expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
+      "true",
+    );
+    expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent("false");
+    expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+    // Do not erase a paying user's saved model before recovery finishes.
+    expect(screen.getByTestId("selected-model")).toHaveTextContent(
+      "hackerai-pro",
+    );
+
+    await act(async () => {
+      resolveEntitlements({ entitlements: [], subscription: "pro-plus" });
     });
 
-    render(
+    await waitFor(() => {
+      expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+      expect(screen.getByTestId("paid-agent-only")).toHaveTextContent("true");
+    });
+
+    mockAuthUser([], { organizationId: undefined });
+    rerender(
+      <GlobalStateProvider>
+        <GlobalStateProbe />
+      </GlobalStateProvider>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+    expect(entitlementRequests.count).toBe(1);
+  });
+
+  it("drops a recovered tier when the selected organization changes", async () => {
+    const refreshAuth = jest.fn().mockResolvedValue(undefined);
+    mockAuthUser([], { refreshAuth });
+    let resolveOtherOrganization: (body: unknown) => void = () => {};
+    let entitlementRequests = 0;
+    global.fetch = jest.fn((input) => {
+      if (String(input) !== "/api/entitlements") {
+        return Promise.resolve({ ok: false });
+      }
+      entitlementRequests += 1;
+      if (entitlementRequests === 1) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({ entitlements: [], subscription: "pro-plus" }),
+        });
+      }
+      return new Promise<unknown>((resolve) => {
+        resolveOtherOrganization = (body) =>
+          resolve({ ok: true, json: () => Promise.resolve(body) });
+      });
+    }) as unknown as typeof fetch;
+
+    const { rerender } = render(
       <GlobalStateProvider>
         <GlobalStateProbe />
       </GlobalStateProvider>,
     );
 
     await waitFor(() => {
+      expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
+    });
+
+    mockAuthUser([], { refreshAuth, organizationId: "org_other" });
+    rerender(
+      <GlobalStateProvider>
+        <GlobalStateProbe />
+      </GlobalStateProvider>,
+    );
+
+    // The previous organization's tier is gone before the new one answers.
+    await waitFor(() => {
+      expect(entitlementRequests).toBe(2);
+      expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+      expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent("true");
+    });
+
+    await act(async () => {
+      resolveOtherOrganization({ entitlements: [], subscription: "free" });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("checking-pro-plan")).toHaveTextContent(
+        "false",
+      );
       expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
         "true",
       );
     });
     expect(screen.getByTestId("subscription")).toHaveTextContent("free");
-    expect(entitlementRequests.count).toBe(0);
+    expect(screen.getByTestId("paid-agent-only")).toHaveTextContent("false");
+    expect(entitlementRequests).toBe(2);
+  });
+
+  it("settles an unscoped multi-membership session as Free until an organization is selected", async () => {
+    jest.useFakeTimers();
+    mockAuthUser([], { organizationId: undefined });
+    let entitlementAttempts = 0;
+    global.fetch = jest.fn((input) => {
+      if (String(input) !== "/api/entitlements") {
+        return Promise.resolve({ ok: false });
+      }
+      entitlementAttempts += 1;
+      // Several active memberships: the server refuses to pick one.
+      if (entitlementAttempts === 1) {
+        return Promise.resolve({ ok: false, status: 409 });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({ entitlements: [], subscription: "pro-plus" }),
+      });
+    }) as unknown as typeof fetch;
+
+    const { rerender } = render(
+      <GlobalStateProvider>
+        <GlobalStateProbe />
+      </GlobalStateProvider>,
+    );
+
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("subscription")).toHaveTextContent("free");
+    expect(screen.getByTestId("chat-mode-access-resolved")).toHaveTextContent(
+      "true",
+    );
+
+    // The 409 is definitive for this scope: no transient retries follow.
+    for (let elapsed = 0; elapsed < 30_000; elapsed += 5_000) {
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(5_000);
+      });
+    }
+    expect(entitlementAttempts).toBe(1);
+
+    mockAuthUser([], { organizationId: "org_selected" });
+    rerender(
+      <GlobalStateProvider>
+        <GlobalStateProbe />
+      </GlobalStateProvider>,
+    );
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+
+    expect(entitlementAttempts).toBe(2);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro-plus");
   });
 
   it("stops rechecking a Free web token after bounded failed attempts", async () => {

@@ -169,8 +169,14 @@ async function lookupAndRecord(
         : RECOVERED_TTL_SECONDS;
   try {
     await store.set(key, record, { ex: ttl });
-  } catch {
-    // The verified result still applies to this request.
+  } catch (error) {
+    // Server authorization and Convex read only the shared record. Returning a
+    // tier it does not hold would let the UI grant access they then refuse.
+    logger.warn("Billing entitlement recovery record write failed", {
+      event: "auth.billing_entitlement_recovery_record_write_failed",
+      error_name: error instanceof Error ? error.name : typeof error,
+    });
+    return "free";
   }
   return record.tier;
 }

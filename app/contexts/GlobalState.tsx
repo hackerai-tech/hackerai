@@ -314,7 +314,13 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     setSubscription(tier);
   }, []);
   const [isCheckingProPlan, setIsCheckingProPlan] = useState(false);
-  const [entitlementApiResolvedUserId, setEntitlementApiResolvedUserId] =
+  // Entitlements belong to a user in one organization. Everything learned from
+  // /api/entitlements is keyed by this scope so an organization switch cannot
+  // keep another organization's tier or spend its request/retry budget.
+  const entitlementScope = user
+    ? JSON.stringify([user.id, organizationId ?? null])
+    : null;
+  const [entitlementApiResolvedScope, setEntitlementApiResolvedScope] =
     useState<string | null>(null);
   const [entitlementRefreshRetryNonce, setEntitlementRefreshRetryNonce] =
     useState(0);
@@ -490,13 +496,13 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   // Advanced synchronously by chat navigation entry points, before the
   // destination route commits, so async work can tell a newer navigation won.
   const chatNavigationRevisionRef = useRef(0);
-  const entitlementRefreshUserRef = useRef<string | null>(null);
+  const entitlementRefreshScopeRef = useRef<string | null>(null);
   const entitlementRefreshFailureRef = useRef<{
-    userId: string;
+    scope: string;
     count: number;
   } | null>(null);
   const [entitlementRefreshFailure, setEntitlementRefreshFailure] = useState<{
-    userId: string;
+    scope: string;
     count: number;
   } | null>(null);
 
@@ -579,37 +585,48 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     new URL(window.location.href).searchParams.get("refresh") ===
       "entitlements";
   // A Free token can be stale when WorkOS has not synced a paid Stripe
-  // subscription. Desktop always rechecks (its OAuth transfer can also leave
-  // the token stale); web rechecks organization members, the only accounts
-  // billing can upgrade. The server bounds the billing lookups behind it.
+  // subscription, on Desktop and web alike. A session without a selected
+  // organization also rechecks: the server recovers a single active membership
+  // and refuses (409) to guess among several. Each scope asks once, with
+  // bounded retries; the server bounds the billing lookups behind it.
   const automaticEntitlementRefreshNeeded =
     Boolean(user) &&
     !authLoading &&
     (subscriptionFromEntitlements === null ||
-      (subscriptionFromEntitlements === "free" &&
-        (isTauriEnvironment() || Boolean(organizationId)))) &&
+      subscriptionFromEntitlements === "free") &&
     !entitlementRefreshRequested;
+  // An explicit Free web token without a selected organization is almost
+  // always a genuinely Free user. Its recheck runs in the background: Free
+  // access stays available meanwhile and a recovered paid tier upgrades in
+  // place. Organization-scoped and Desktop rechecks still hold access.
+  const backgroundEntitlementRecovery =
+    subscriptionFromEntitlements === "free" &&
+    !organizationId &&
+    !isTauriEnvironment();
+  const entitlementApiResolved =
+    entitlementScope !== null &&
+    entitlementApiResolvedScope === entitlementScope;
   const automaticEntitlementRefreshPending =
     automaticEntitlementRefreshNeeded &&
     subscriptionFromEntitlements === null &&
-    entitlementApiResolvedUserId !== user?.id &&
-    entitlementRefreshUserRef.current !== user?.id;
+    !entitlementApiResolved &&
+    entitlementRefreshScopeRef.current !== entitlementScope;
   const subscriptionResolved =
     Boolean(user) &&
     !authLoading &&
-    (subscriptionFromEntitlements !== null ||
-      entitlementApiResolvedUserId === user?.id) &&
+    (subscriptionFromEntitlements !== null || entitlementApiResolved) &&
     !entitlementRefreshRequested &&
     !automaticEntitlementRefreshPending;
   const tokenFreeAutomaticRefreshExhausted =
     subscriptionFromEntitlements === "free" &&
-    entitlementRefreshFailure?.userId === user?.id &&
-    (entitlementRefreshFailure?.count ?? 0) >
+    entitlementScope !== null &&
+    entitlementRefreshFailure?.scope === entitlementScope &&
+    entitlementRefreshFailure.count >
       ENTITLEMENT_REFRESH_RETRY_DELAYS_MS.length;
   const freeSubscriptionResolved =
     subscriptionResolved &&
     (!automaticEntitlementRefreshNeeded ||
-      entitlementApiResolvedUserId === user?.id ||
+      entitlementApiResolved ||
       tokenFreeAutomaticRefreshExhausted);
 
   // Paid Agent tier ids are resolved to providers server-side.
@@ -857,63 +874,66 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   useEffect(() => {
     if (!user) {
       setSubscription("free");
-      entitlementRefreshUserRef.current = null;
+      entitlementRefreshScopeRef.current = null;
       entitlementRefreshFailureRef.current = null;
       setEntitlementRefreshFailure(null);
-      setEntitlementApiResolvedUserId(null);
+      setEntitlementApiResolvedScope(null);
       return;
     }
 
-    // Once /api/entitlements resolved this user, a Free token is not newer
-    // evidence: the server already weighed it against billing truth. A paid
-    // token still applies immediately.
+    // A paid token applies immediately. Once /api/entitlements resolved this
+    // user and organization, a Free or missing token is not newer evidence: the
+    // server already weighed it against billing truth. Otherwise drop any tier
+    // the API resolved for another scope, such as the previous organization.
     if (
-      subscriptionFromEntitlements &&
-      !(
-        subscriptionFromEntitlements === "free" &&
-        entitlementApiResolvedUserId === user.id
-      )
+      subscriptionFromEntitlements !== null &&
+      subscriptionFromEntitlements !== "free"
     ) {
       setSubscriptionWithNormalize(subscriptionFromEntitlements);
+    } else if (entitlementApiResolvedScope !== entitlementScope) {
+      setSubscriptionWithNormalize(subscriptionFromEntitlements ?? "free");
     }
   }, [
     user,
     subscriptionFromEntitlements,
-    entitlementApiResolvedUserId,
+    entitlementApiResolvedScope,
+    entitlementScope,
     setSubscriptionWithNormalize,
   ]);
 
   // AuthKit can omit entitlements on unscoped sessions, including web preview
   // sessions. Resolve those through the authoritative API before exposing mode
-  // access. A token-free state is rechecked once per user as described at
-  // automaticEntitlementRefreshNeeded; failures retry a bounded number of times.
+  // access. A Free or token-free state is rechecked once per user and
+  // organization as described at automaticEntitlementRefreshNeeded; failures
+  // retry a bounded number of times.
   useEffect(() => {
     let cancelled = false;
     let requestSettled = false;
     let controller: AbortController | null = null;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
     let retryTimeoutId: ReturnType<typeof setTimeout> | null = null;
+    const scope = entitlementScope;
 
     const refreshEntitlements = async () => {
-      if (!user || typeof window === "undefined") {
+      if (!user || scope === null || typeof window === "undefined") {
         setIsCheckingProPlan(false);
         return;
       }
 
       if (
         !automaticEntitlementRefreshNeeded ||
-        entitlementApiResolvedUserId === user.id
+        entitlementApiResolvedScope === scope
       ) {
         setIsCheckingProPlan(false);
         return;
       }
 
-      if (entitlementRefreshUserRef.current === user.id) {
+      if (entitlementRefreshScopeRef.current === scope) {
         return;
       }
-      entitlementRefreshUserRef.current = user.id;
+      entitlementRefreshScopeRef.current = scope;
 
-      setIsCheckingProPlan(true);
+      setIsCheckingProPlan(!backgroundEntitlementRecovery);
       controller = new AbortController();
       timeoutId = setTimeout(
         () => controller?.abort(),
@@ -924,6 +944,18 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           credentials: "include",
           signal: controller.signal,
         });
+        if (response.status === 409) {
+          // organization_selection_required: several active memberships and no
+          // selected organization. Retrying cannot change that, so this scope
+          // settles on the Free token; selecting an organization opens a new
+          // scope with its own request.
+          if (cancelled) return;
+          setSubscriptionWithNormalize("free");
+          setEntitlementApiResolvedScope(scope);
+          entitlementRefreshFailureRef.current = null;
+          setEntitlementRefreshFailure(null);
+          return;
+        }
         if (!response.ok) {
           throw new Error("Entitlement refresh failed");
         }
@@ -939,7 +971,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           ? data.subscription
           : refreshedTokenTier;
         setSubscriptionWithNormalize(tier);
-        setEntitlementApiResolvedUserId(user.id);
+        setEntitlementApiResolvedScope(scope);
         entitlementRefreshFailureRef.current = null;
         setEntitlementRefreshFailure(null);
         // The API response is authoritative for the UI. When the refreshed
@@ -953,18 +985,15 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         // Keep access unresolved when AuthKit omitted entitlements. A token-free
         // desktop session can still safely fall back to its token-derived tier.
         if (!cancelled) {
-          if (entitlementRefreshUserRef.current === user.id) {
-            entitlementRefreshUserRef.current = null;
+          if (entitlementRefreshScopeRef.current === scope) {
+            entitlementRefreshScopeRef.current = null;
           }
           const previousFailureCount =
-            entitlementRefreshFailureRef.current?.userId === user.id
+            entitlementRefreshFailureRef.current?.scope === scope
               ? entitlementRefreshFailureRef.current.count
               : 0;
           const failureCount = previousFailureCount + 1;
-          const nextFailure = {
-            userId: user.id,
-            count: failureCount,
-          };
+          const nextFailure = { scope, count: failureCount };
           entitlementRefreshFailureRef.current = nextFailure;
           setEntitlementRefreshFailure(nextFailure);
           const retryDelay =
@@ -990,9 +1019,9 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       if (
         controller !== null &&
         !requestSettled &&
-        entitlementRefreshUserRef.current === user?.id
+        entitlementRefreshScopeRef.current === scope
       ) {
-        entitlementRefreshUserRef.current = null;
+        entitlementRefreshScopeRef.current = null;
       }
       controller?.abort();
       if (timeoutId !== null) clearTimeout(timeoutId);
@@ -1001,9 +1030,11 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   }, [
     user,
     authLoading,
+    entitlementScope,
     entitlementRefreshRequested,
     automaticEntitlementRefreshNeeded,
-    entitlementApiResolvedUserId,
+    backgroundEntitlementRecovery,
+    entitlementApiResolvedScope,
     entitlementRefreshRetryNonce,
     refreshAuthTokenAfterEntitlementRefresh,
     setSubscriptionWithNormalize,
@@ -1049,7 +1080,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
               ? tier
               : "free",
           );
-          setEntitlementApiResolvedUserId(user.id);
+          setEntitlementApiResolvedScope(entitlementScope);
         } else {
           // Multiple active memberships without a selected session org are
           // ambiguous. Keep the last trustworthy tier instead of displaying a
@@ -1078,6 +1109,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     refreshFromUrl();
   }, [
     user,
+    entitlementScope,
     refreshAuthTokenAfterEntitlementRefresh,
     setSubscriptionWithNormalize,
   ]);
