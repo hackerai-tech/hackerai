@@ -22,7 +22,10 @@ import {
   getSummarizationThresholdTokens,
   MAX_UNPRODUCTIVE_CONTEXT_COMPACTIONS_PER_STREAM,
 } from "@/lib/chat/summarization/constants";
-import { PLATFORM_AUTHORIZATION_ANNOTATION } from "@/lib/chat/platform-authorization";
+import {
+  PLATFORM_AUTHORIZATION_ANNOTATION,
+  PLATFORM_AUTHORIZATION_SANITIZER_VERSION,
+} from "@/lib/chat/platform-authorization";
 import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
 import { INFERENCE_MAX_IMAGES_PER_REQUEST } from "@/lib/ai/inference";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
@@ -1837,6 +1840,7 @@ describe("createAgentStream repeated compaction", () => {
     const retained = " a".repeat(MAX_TOKENS_PAID + 10_000);
     const identity = historyDigest({
       version: 1,
+      sanitizer: PLATFORM_AUTHORIZATION_SANITIZER_VERSION,
       model,
       mode: "agent",
       subscription: "pro",
@@ -4056,6 +4060,7 @@ describe("createAgentStream repeated compaction", () => {
     ];
     const identity = historyDigest({
       version: 1,
+      sanitizer: PLATFORM_AUTHORIZATION_SANITIZER_VERSION,
       model,
       mode: "agent",
       subscription: "pro",
