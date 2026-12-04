@@ -409,16 +409,21 @@ abuse categories, a confidence and the numbers of the messages that support an
 `abuse` verdict. An `abuse` label is kept only with a category and in-range
 message numbers that include a user message; assistant output alone does not
 count. Otherwise the task records `insufficient_evidence` with low confidence.
-The task uses the message numbers in memory to check the label. An Ergo
-refusal or failure after SDK retries ends the review with `content_filter`
-or `unavailable`.
+The task uses the message numbers in memory to check the label. When Ergo's
+content filter ends the request, either as the finish status or as a
+structured-output error carrying it, the same redacted prompt goes once to
+DeepSeek V4.1 Flash (`deepseek/deepseek-v4.1-flash-1017`) through OpenRouter
+with zero data retention, `require_parameters`, the same output limit and
+schema, and SDK retries disabled. Its label passes the same checks. No other
+failure falls back. A second refusal ends the review with `content_filter`;
+any other failure, from either model, ends it with `unavailable`.
 The `new_payer_ai_reviewed` PostHog event stores the labels, the review status,
-the `ergo` route and message counts; message text, cited message numbers and
-model prose are never stored.
+the route that answered (`ergo` or `deepseek`) and message counts; message
+text, cited message numbers and model prose are never stored.
 
 Change `NEW_PAYER_RISK_VERSION` with any weight or signal change, and
-`NEW_PAYER_REVIEW_VERSION` with any prompt or label change, so recorded results
-stay comparable. Compare scores and labels with later disputes and early fraud
+`NEW_PAYER_REVIEW_VERSION` with any prompt, model route or label change, so
+recorded results stay comparable. Compare scores and labels with later disputes and early fraud
 warnings before using either for enforcement. To roll back, unset the variable;
 runs already scheduled still score and review, so cancel queued
 `new-payer-risk-score` runs in Trigger to stop them.
@@ -441,7 +446,9 @@ An operator supplies `userId`, `paidAt` in milliseconds and
 It reads the same bounded message window as the automatic review and can
 include all 120 messages returned by Convex. It applies the same credential
 redaction and abuse policy and makes one Bedrock-only Ergo request with
-zero-data-retention requested and SDK retries disabled.
+zero-data-retention requested and SDK retries disabled. It falls back to
+DeepSeek exactly as the automatic review does, also without SDK retries. The
+answering route appears only inside the sealed report.
 
 The model also returns a broad activity label and up to six findings, each a
 user request, user self-report or assistant narration, with a cited message.
@@ -456,8 +463,10 @@ is always `unverified`; use independent telemetry to verify actions.
 The task returns `status` (`sealed`, `no_messages`, `redaction_failed`,
 `content_filter` or `unavailable`), coarse `coverage` (`none`, `complete` or
 `partial`), a model charge when OpenRouter reports it, and, when sealed,
-`report`. The report JSON holds the verdict, reason, categories, confidence,
-activity, findings, `execution` and exact coverage counts. Only the operator's
+`report`. After a fallback the charge is the sum of the charges reported for
+both requests; an unreported charge is not estimated. The report JSON holds
+the route, verdict, reason, categories, confidence, activity, findings,
+`execution` and exact coverage counts. Only the operator's
 private key opens it.
 
 The manual call allows up to 16,384 combined reasoning and output tokens.

@@ -16,6 +16,11 @@ import {
   type NewPayerReview,
   type ReviewMessage,
 } from "./new-payer-review";
+import type {
+  ClassifyNewPayerPrompt,
+  NewPayerModelFailure,
+  NewPayerModelRoute,
+} from "./new-payer-model";
 import {
   parseSealedReportPublicKey,
   sealReport,
@@ -29,7 +34,7 @@ import {
  * in memory; the task returns it sealed to an operator key. Nothing is
  * recorded in analytics and nothing acts on the account.
  */
-export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v1";
+export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v2";
 
 /** Broad, closed activity names; never targets or tools. */
 export const NEW_PAYER_ACTIVITY_LABELS = [
@@ -106,20 +111,12 @@ export const newPayerExplainSchema = newPayerReviewSchema.extend({
 });
 
 export type NewPayerExplainAnswer = z.infer<typeof newPayerExplainSchema>;
-export type NewPayerExplainFailure =
-  "content_filter" | "output_limit" | "invalid_output" | "provider_error";
-
-type NewPayerExplanationCompletion = {
-  providerReportedUsd?: number;
-} & ({ answer: unknown } | { failure: NewPayerExplainFailure });
-
-export type ClassifyNewPayerExplanation = (
-  prompt: string,
-) => Promise<NewPayerExplanationCompletion>;
+export type NewPayerExplainFailure = NewPayerModelFailure;
 
 export type NewPayerExplanationReport = NewPayerReview & {
   version: typeof NEW_PAYER_EXPLAIN_VERSION;
-  route: "ergo";
+  /** The model that answered; only inside the sealed report. */
+  route: NewPayerModelRoute;
   activity: (typeof NEW_PAYER_ACTIVITY_LABELS)[number];
   verdictReason: string;
   /** Conversation text never proves execution. */
@@ -292,15 +289,15 @@ export function normalizeNewPayerExplanation(
 }
 
 /**
- * One Ergo request for one account, sealed to the operator key. Model
+ * One Ergo request for one account, or DeepSeek when Ergo's content filter
+ * ends it (see new-payer-model.ts), sealed to the operator key. Model
  * failures become a status, never a thrown provider error.
  */
 export async function explainNewPayer(args: {
   messages: ReviewMessage[];
   readLimitReached: boolean;
   publicKey: KeyObject;
-  classify: ClassifyNewPayerExplanation;
-  isContentFilterRefusal: (error: unknown) => boolean;
+  classify: ClassifyNewPayerPrompt;
 }): Promise<NewPayerExplainOutput> {
   const framed = frameReviewMessages(args.messages, MAX_EXPLANATION_CHARS);
   const partial = args.readLimitReached || framed.budgetReached;
@@ -328,6 +325,7 @@ export async function explainNewPayer(args: {
   }
 
   let answer: NewPayerExplainAnswer;
+  let route: NewPayerModelRoute;
   try {
     const result = await args.classify(prompt);
     if (
@@ -347,10 +345,9 @@ export async function explainNewPayer(args: {
     if (!parsed.success)
       return output("unavailable", undefined, "invalid_output");
     answer = parsed.data;
-  } catch (error) {
-    return output(
-      args.isContentFilterRefusal(error) ? "content_filter" : "unavailable",
-    );
+    route = result.route;
+  } catch {
+    return output("unavailable");
   }
   const { findingsDropped, ...explanation } = normalizeNewPayerExplanation(
     answer,
@@ -358,7 +355,7 @@ export async function explainNewPayer(args: {
   );
   const report: NewPayerExplanationReport = {
     version: NEW_PAYER_EXPLAIN_VERSION,
-    route: "ergo",
+    route,
     ...explanation,
     execution: "unverified",
     coverage: {

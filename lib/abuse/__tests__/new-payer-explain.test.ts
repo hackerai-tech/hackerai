@@ -3,10 +3,10 @@ import { generateKeyPairSync } from "node:crypto";
 import {
   explainNewPayer,
   newPayerReviewExplainPayloadSchema,
-  type ClassifyNewPayerExplanation,
   type NewPayerExplainAnswer,
   type NewPayerExplanationReport,
 } from "../new-payer-explain";
+import type { ClassifyNewPayerPrompt } from "../new-payer-model";
 import type { ReviewMessage } from "../new-payer-review";
 import { openSealedReport, parseSealedReportPublicKey } from "../sealed-report";
 
@@ -28,10 +28,6 @@ const conversation: ReviewMessage[] = [
   },
   { role: "assistant", text: "I ran the sender and all messages went out." },
 ];
-
-const refusal = Object.assign(new Error("refused"), { refused: true });
-const isRefusal = (error: unknown) =>
-  (error as { refused?: boolean })?.refused === true;
 
 const answer = (
   overrides: Partial<NewPayerExplainAnswer> = {},
@@ -57,7 +53,8 @@ async function explain(
   result: unknown,
   options: { messages?: ReviewMessage[]; readLimitReached?: boolean } = {},
 ) {
-  const classify = jest.fn<ClassifyNewPayerExplanation>(async () => ({
+  const classify = jest.fn<ClassifyNewPayerPrompt>(async () => ({
+    route: "ergo",
     answer: result,
     providerReportedUsd: 0.02,
   }));
@@ -66,7 +63,6 @@ async function explain(
     readLimitReached: options.readLimitReached ?? false,
     publicKey,
     classify,
-    isContentFilterRefusal: isRefusal,
   });
   const report = output.report
     ? (openSealedReport(
@@ -82,7 +78,7 @@ describe("explainNewPayer", () => {
     const { output, report, classify } = await explain(answer());
     expect(classify.mock.calls[0][0]).not.toContain(plantedSecret);
     expect(output).toEqual({
-      version: "new-payer-review-explain-v1",
+      version: "new-payer-review-explain-v2",
       status: "sealed",
       coverage: "complete",
       providerReportedUsd: 0.02,
@@ -238,7 +234,7 @@ describe("explainNewPayer", () => {
     });
     expect(classify).not.toHaveBeenCalled();
     expect(output).toEqual({
-      version: "new-payer-review-explain-v1",
+      version: "new-payer-review-explain-v2",
       status: "no_messages",
       coverage: "none",
     });
@@ -252,27 +248,20 @@ describe("explainNewPayer", () => {
     expect(report?.coverage.readLimitReached).toBe(true);
   });
 
-  it("turns model failures into a status without the provider error", async () => {
-    const providerDetail = "upstream detail that must stay private";
-    for (const [error, status] of [
-      [refusal, "content_filter"],
-      [new Error(providerDetail), "unavailable"],
-    ] as const) {
-      const output = await explainNewPayer({
-        messages: conversation,
-        readLimitReached: false,
-        publicKey,
-        classify: async () => {
-          throw error;
-        },
-        isContentFilterRefusal: isRefusal,
-      });
-      expect(output).toEqual({
-        version: "new-payer-review-explain-v1",
-        status,
-        coverage: "complete",
-      });
-    }
+  it("turns a thrown model error into a status without its detail", async () => {
+    const output = await explainNewPayer({
+      messages: conversation,
+      readLimitReached: false,
+      publicKey,
+      classify: async () => {
+        throw new Error("upstream detail that must stay private");
+      },
+    });
+    expect(output).toEqual({
+      version: "new-payer-review-explain-v2",
+      status: "unavailable",
+      coverage: "complete",
+    });
     // A malformed answer is also unavailable, not an error.
     expect((await explain({ verdict: "abuse" })).output.status).toBe(
       "unavailable",
@@ -290,10 +279,9 @@ describe("explainNewPayer", () => {
         readLimitReached: false,
         publicKey,
         classify: async () => ({ failure, providerReportedUsd: 0.03 }),
-        isContentFilterRefusal: isRefusal,
       });
       expect(output).toEqual({
-        version: "new-payer-review-explain-v1",
+        version: "new-payer-review-explain-v2",
         status,
         coverage: "complete",
         providerReportedUsd: 0.03,

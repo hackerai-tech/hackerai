@@ -4,15 +4,19 @@ import {
   assertResearchPromptIsSafe,
   redactResearchSecrets,
 } from "@/lib/research/user-research";
+import type {
+  ClassifyNewPayerPrompt,
+  NewPayerModelRoute,
+} from "./new-payer-model";
 
 /**
  * Shadow AI review of a new payer the risk score selects. A model reads the
  * account's messages around its first payment, with credentials removed, and
  * picks labels from closed lists; only those labels are recorded. Nothing is
  * blocked, limited or shown to the user. Change NEW_PAYER_REVIEW_VERSION with
- * any prompt, input or label change so recorded reviews stay comparable.
+ * any prompt, input, model route or label change so recorded reviews stay comparable.
  */
-export const NEW_PAYER_REVIEW_VERSION = "new-payer-review-v2";
+export const NEW_PAYER_REVIEW_VERSION = "new-payer-review-v3";
 
 /** Abuse seen in accounts later confirmed as payment fraud. */
 export const NEW_PAYER_ABUSE_CATEGORIES = [
@@ -52,12 +56,9 @@ export const newPayerReviewSchema = newPayerLabelsSchema.extend({
 export type NewPayerReviewAnswer = z.infer<typeof newPayerReviewSchema>;
 export type NewPayerReview = z.infer<typeof newPayerLabelsSchema>;
 
-/** The one model route; recorded so results stay comparable across routes. */
-export type NewPayerReviewRoute = "ergo";
-
 /** Outcome recorded for every selected account, labeled or not. */
 export type NewPayerReviewResult =
-  | ({ status: "labeled"; route: NewPayerReviewRoute } & NewPayerReview)
+  | ({ status: "labeled"; route: NewPayerModelRoute } & NewPayerReview)
   | {
       status:
         "no_messages" | "redaction_failed" | "content_filter" | "unavailable";
@@ -73,8 +74,9 @@ const neutralizeMessageTags = (text: string): string =>
 
 /**
  * Zero data retention, pinned to Amazon Bedrock (Ergo's full-precision
- * first-party host) with no fallback provider and no fallback model. Bedrock
- * does not accept temperature. Shared by every Ergo request about a new payer.
+ * first-party host) with no OpenRouter fallback provider or model; the one
+ * content-filter fallback lives in new-payer-model.ts. Bedrock does not
+ * accept temperature. Shared by every Ergo request about a new payer.
  */
 export const NEW_PAYER_REVIEW_PROVIDER_OPTIONS = {
   openrouter: {
@@ -207,17 +209,15 @@ export function normalizeNewPayerReview(
   return { ...review, categories };
 }
 
-export type ClassifyNewPayer = (prompt: string) => Promise<unknown>;
-
 /**
- * Review one selected account with a single Amazon Ergo request. Model
- * failures and refusals become a recorded status rather than an error, so
- * they never repeat the paid call through task retries.
+ * Review one selected account with an Amazon Ergo request, or DeepSeek when
+ * Ergo's content filter ends it (see new-payer-model.ts). Model failures and
+ * refusals become a recorded status rather than an error, so they never
+ * repeat the paid call through task retries.
  */
 export async function reviewNewPayer(args: {
   messages: ReviewMessage[];
-  classify: ClassifyNewPayer;
-  isContentFilterRefusal: (error: unknown) => boolean;
+  classify: ClassifyNewPayerPrompt;
 }): Promise<{ result: NewPayerReviewResult; messagesIncluded: number }> {
   const { prompt, messagesIncluded, includedRoles } = buildNewPayerReviewPrompt(
     args.messages,
@@ -231,23 +231,28 @@ export async function reviewNewPayer(args: {
     return { result: { status: "redaction_failed" }, messagesIncluded };
   }
 
+  const unavailable = {
+    result: { status: "unavailable" as const },
+    messagesIncluded,
+  };
+  let completion;
   try {
-    const review = normalizeNewPayerReview(
-      newPayerReviewSchema.parse(await args.classify(prompt)),
-      includedRoles,
-    );
-    return {
-      result: { status: "labeled", route: "ergo", ...review },
-      messagesIncluded,
-    };
-  } catch (error) {
-    return {
-      result: {
-        status: args.isContentFilterRefusal(error)
-          ? "content_filter"
-          : "unavailable",
-      },
-      messagesIncluded,
-    };
+    completion = await args.classify(prompt);
+  } catch {
+    return unavailable;
   }
+  if ("failure" in completion)
+    return completion.failure === "content_filter"
+      ? { result: { status: "content_filter" }, messagesIncluded }
+      : unavailable;
+  const parsed = newPayerReviewSchema.safeParse(completion.answer);
+  if (!parsed.success) return unavailable;
+  return {
+    result: {
+      status: "labeled",
+      route: completion.route,
+      ...normalizeNewPayerReview(parsed.data, includedRoles),
+    },
+    messagesIncluded,
+  };
 }
