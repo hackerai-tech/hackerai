@@ -1,7 +1,7 @@
 "use client";
 
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery } from "convex/react";
+import { useMutation, useQueries, useQuery } from "convex/react";
 import { ConvexError } from "convex/values";
 import {
   ArrowLeft,
@@ -845,66 +845,29 @@ const Transcript = memo(function Transcript({
   );
 });
 
-export const SubagentsSidebar = ({
-  content,
-  closeSidebar,
-}: {
-  content: SidebarSubagents;
-  closeSidebar: () => void;
-}) => {
-  const [selectedId, setSelectedId] = useState<string | null>(
-    content.selectedSubagentId ?? null,
+/** Matches an exact child id first, then a unique model-facing short handle. */
+const matchRun = (
+  runs: ChildSummary[] | undefined,
+  id: string,
+): ChildSummary | null => {
+  if (!runs) return null;
+  const exact = runs.find((child) => child.subagent_id === id);
+  if (exact) return exact;
+  const handleMatches = runs.filter(
+    (child) => toSubagentHandle(child.subagent_id) === id,
   );
-  const [resolvedParentMessageId, setResolvedParentMessageId] = useState(
-    content.parentMessageId,
-  );
-  const selectedById = useQuery(
-    api.subagents.getOwned,
-    selectedId ? { subagentId: selectedId } : "skip",
-  ) as ChildSummary | null | undefined;
-  const persistedSelected = selectedId ? selectedById : null;
-  const effectiveParentMessageId =
-    persistedSelected?.parent_message_id ?? resolvedParentMessageId;
-  const selectedOriginResolved = !selectedId || selectedById !== undefined;
-  const runs = useQuery(api.subagents.listForParentMessage, {
-    parentMessageId: effectiveParentMessageId,
-  }) as ChildSummary[] | undefined;
-  const [canceling, setCanceling] = useState(false);
-  const [cancelError, setCancelError] = useState<string | null>(null);
+  return handleMatches.length === 1 ? handleMatches[0] : null;
+};
+
+/** Records first opens and abandonment of the child shown in a detail view. */
+const useSubagentDetailTelemetry = (selected: ChildSummary | null) => {
   const openedChildren = useRef(new Set<string>());
   const selectedForCleanup = useRef<ChildSummary | null>(null);
   const selectedOpenedAt = useRef<{ id: string; at: number } | null>(null);
 
   useEffect(() => {
-    if (selectedById?.parent_message_id) {
-      setResolvedParentMessageId(selectedById.parent_message_id);
-    }
-  }, [selectedById?.parent_message_id]);
-
-  const selectedFromRuns = useMemo(() => {
-    if (!runs || !selectedId) return null;
-    const exact = runs.find((child) => child.subagent_id === selectedId);
-    if (exact) return exact;
-    const handleMatches = runs.filter(
-      (child) => toSubagentHandle(child.subagent_id) === selectedId,
-    );
-    return handleMatches.length === 1 ? handleMatches[0] : null;
-  }, [runs, selectedId]);
-  const selected = selectedFromRuns ?? persistedSelected ?? null;
-  const active = runs?.filter((child) => isActive(child.status)) ?? [];
-  const done = runs?.filter((child) => !isActive(child.status)) ?? [];
-
-  useEffect(() => {
     selectedForCleanup.current = selected;
   }, [selected]);
-
-  useEffect(() => {
-    if (!selectedOriginResolved) return;
-    captureAuthenticatedEvent("subagent_sidebar_opened", {
-      parent_message_id: effectiveParentMessageId,
-      view: "list",
-    });
-  }, [effectiveParentMessageId, selectedOriginResolved]);
 
   useEffect(() => {
     return () => {
@@ -941,6 +904,356 @@ export const SubagentsSidebar = ({
       open_latency_ms: Date.now() - selected.created_at,
     });
   }, [selected]);
+};
+
+const useListOpenedTelemetry = (parentMessageId: string, resolved = true) => {
+  useEffect(() => {
+    if (!resolved) return;
+    captureAuthenticatedEvent("subagent_sidebar_opened", {
+      parent_message_id: parentMessageId,
+      view: "list",
+    });
+  }, [parentMessageId, resolved]);
+};
+
+const RunSections = ({
+  runs,
+  onOpen,
+}: {
+  runs: ChildSummary[] | undefined;
+  onOpen: (child: ChildSummary) => void;
+}) => {
+  if (runs === undefined) {
+    return (
+      <div className="flex h-32 items-center justify-center gap-2 text-sm text-muted-foreground">
+        <LoaderCircle
+          className="h-4 w-4 animate-spin motion-reduce:animate-none"
+          aria-hidden
+        />
+        Loading subagents…
+      </div>
+    );
+  }
+  const active = runs.filter((child) => isActive(child.status));
+  const done = runs.filter((child) => !isActive(child.status));
+  return (
+    <div className="space-y-9">
+      <section aria-labelledby="active-subagents-heading">
+        <h3
+          id="active-subagents-heading"
+          aria-label={`Active · ${active.length}`}
+          className="text-sm font-medium text-muted-foreground"
+        >
+          Active <span aria-hidden>·</span>{" "}
+          <span className="tabular-nums">{active.length}</span>
+        </h3>
+        <div className="mt-4 space-y-1">
+          {active.length > 0 ? (
+            active.map((child) => (
+              <ChildRow
+                key={child.subagent_id}
+                child={child}
+                onOpen={() => onOpen(child)}
+              />
+            ))
+          ) : (
+            <p className="px-1 text-sm text-muted-foreground">
+              No active subagents
+            </p>
+          )}
+        </div>
+      </section>
+      <section aria-labelledby="done-subagents-heading">
+        <h3
+          id="done-subagents-heading"
+          aria-label={`Done · ${done.length}`}
+          className="text-sm font-medium text-muted-foreground"
+        >
+          Done <span aria-hidden>·</span>{" "}
+          <span className="tabular-nums">{done.length}</span>
+        </h3>
+        <div className="mt-4 space-y-1">
+          {done.length > 0 ? (
+            done.map((child) => (
+              <ChildRow
+                key={child.subagent_id}
+                child={child}
+                onOpen={() => onOpen(child)}
+              />
+            ))
+          ) : (
+            <p className="px-1 text-sm text-muted-foreground">
+              Completed subagents will appear here
+            </p>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+};
+
+const RunStatus = ({ child }: { child: ChildSummary }) => {
+  const [canceling, setCanceling] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+
+  const cancel = async () => {
+    if (!isActive(child.status)) return;
+    setCanceling(true);
+    setCancelError(null);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 30_000);
+    try {
+      const response = await fetch(
+        `/api/subagents/${encodeURIComponent(child.subagent_id)}/cancel`,
+        { method: "POST", signal: controller.signal },
+      );
+      if (!response.ok) throw new Error("Cancel failed");
+    } catch {
+      setCancelError("Could not cancel this subagent. Try again.");
+    } finally {
+      window.clearTimeout(timeout);
+      setCanceling(false);
+    }
+  };
+
+  return (
+    <div className="border-b border-border/30 px-1 py-3">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2 text-sm">
+          <StatusIcon child={child} />
+          <span className="font-medium">{statusLabel(child)}</span>
+          <span className="text-muted-foreground">·</span>
+          <span className="tabular-nums text-muted-foreground">
+            <ElapsedTime key={child.subagent_id} child={child} />
+          </span>
+          {outcomeLabel(child) && (
+            <>
+              <span className="text-muted-foreground">·</span>
+              <span className="text-muted-foreground">
+                {outcomeLabel(child)}
+              </span>
+            </>
+          )}
+        </div>
+        {isActive(child.status) && (
+          <button
+            type="button"
+            onClick={cancel}
+            disabled={canceling}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs text-muted-foreground hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <Ban className="h-3.5 w-3.5" aria-hidden />
+            {canceling ? "Canceling…" : "Cancel"}
+          </button>
+        )}
+      </div>
+      {child.status === "canceled" ? (
+        <p className="mt-2 text-xs text-muted-foreground">
+          {cancellationDescription(child)}
+        </p>
+      ) : child.failure_reason ? (
+        <p className="mt-2 text-xs text-destructive">{child.failure_reason}</p>
+      ) : null}
+      {cancelError && (
+        <p className="mt-2 text-xs text-destructive">{cancelError}</p>
+      )}
+    </div>
+  );
+};
+
+export type SubagentTabSummary = {
+  title: string;
+  status?: SubagentStatus;
+};
+
+/** Live labels for Computer tabs: one subscription per open child tab. */
+export const useSubagentTabSummaries = (
+  listParentMessageId: string | undefined,
+  subagentIds: string[],
+): { activeCount: number; summaries: Map<string, SubagentTabSummary> } => {
+  const runs = useQuery(
+    api.subagents.listForParentMessage,
+    listParentMessageId ? { parentMessageId: listParentMessageId } : "skip",
+  ) as ChildSummary[] | undefined;
+  const requests = useMemo(
+    () =>
+      Object.fromEntries(
+        subagentIds.map((subagentId) => [
+          subagentId,
+          { query: api.subagents.getOwned, args: { subagentId } },
+        ]),
+      ),
+    [subagentIds],
+  );
+  const owned = useQueries(requests) as Record<
+    string,
+    ChildSummary | null | undefined | Error
+  >;
+  return useMemo(() => {
+    const summaries = new Map<string, SubagentTabSummary>();
+    for (const id of subagentIds) {
+      const persisted = owned[id];
+      const child =
+        matchRun(runs, id) ??
+        (persisted && !(persisted instanceof Error) ? persisted : null);
+      summaries.set(
+        id,
+        child
+          ? { title: childTitle(child), status: child.status }
+          : { title: "Subagent" },
+      );
+    }
+    return {
+      activeCount: runs?.filter((child) => isActive(child.status)).length ?? 0,
+      summaries,
+    };
+  }, [owned, runs, subagentIds]);
+};
+
+/** Compact status for a Computer tab; spins while the child is working. */
+export const SubagentTabIcon = ({ status }: { status?: SubagentStatus }) => {
+  const className = "h-[15px] w-[15px] shrink-0";
+  if (!status || SUBAGENT_ACTIVE_STATUSES.has(status)) {
+    return (
+      <LoaderCircle
+        className={`${className} animate-spin motion-reduce:animate-none`}
+        aria-hidden
+      />
+    );
+  }
+  if (status === "completed") {
+    return (
+      <CheckCircle2 className={`${className} text-emerald-500`} aria-hidden />
+    );
+  }
+  if (status === "canceled") return <Ban className={className} aria-hidden />;
+  return (
+    <CircleAlert className={`${className} text-destructive`} aria-hidden />
+  );
+};
+
+/** The Subagents tab in Computer: active and finished children of one turn. */
+export const SubagentListPanel = ({
+  content,
+  onOpen,
+}: {
+  content: SidebarSubagents;
+  onOpen: (subagentId: string) => void;
+}) => {
+  const runs = useQuery(api.subagents.listForParentMessage, {
+    parentMessageId: content.parentMessageId,
+  }) as ChildSummary[] | undefined;
+  useListOpenedTelemetry(content.parentMessageId);
+  return (
+    <div
+      className="h-full min-h-0 overflow-y-auto px-1 py-2"
+      aria-live="polite"
+    >
+      <RunSections runs={runs} onOpen={(child) => onOpen(child.subagent_id)} />
+    </div>
+  );
+};
+
+/** One subagent's status and transcript, shown in its own Computer tab. */
+export const SubagentTabPanel = ({
+  subagentId,
+  content,
+  onResolve,
+}: {
+  subagentId: string;
+  content: SidebarSubagents;
+  /** Reports the full id when the tab was opened with a short handle. */
+  onResolve?: (subagentId: string) => void;
+}) => {
+  const owned = useQuery(api.subagents.getOwned, { subagentId }) as
+    ChildSummary | null | undefined;
+  const runs = useQuery(api.subagents.listForParentMessage, {
+    parentMessageId: owned?.parent_message_id ?? content.parentMessageId,
+  }) as ChildSummary[] | undefined;
+  const selected = matchRun(runs, subagentId) ?? owned ?? null;
+  useSubagentDetailTelemetry(selected);
+  const resolvedId = selected?.subagent_id;
+  useEffect(() => {
+    if (resolvedId && resolvedId !== subagentId) onResolve?.(resolvedId);
+  }, [onResolve, resolvedId, subagentId]);
+  const transcriptContent = useMemo<SidebarSubagents>(
+    () => ({
+      kind: "subagents",
+      parentMessageId: selected?.parent_message_id ?? content.parentMessageId,
+      toolCallId: content.toolCallId,
+    }),
+    [content.parentMessageId, content.toolCallId, selected?.parent_message_id],
+  );
+
+  if (!selected) {
+    return (
+      <p role="status" className="p-4 text-sm text-muted-foreground">
+        {owned === undefined || runs === undefined
+          ? "Loading subagent…"
+          : "This subagent is no longer available."}
+      </p>
+    );
+  }
+  return (
+    <div className="flex h-full min-h-0 flex-col overflow-hidden px-1">
+      <div className="min-w-0 px-1 pt-1">
+        <h2 className="truncate text-lg font-semibold">
+          {childTitle(selected)}
+        </h2>
+        {childSubtitle(selected) && (
+          <p className="truncate text-xs text-muted-foreground">
+            {childSubtitle(selected)}
+          </p>
+        )}
+      </div>
+      <RunStatus key={selected.subagent_id} child={selected} />
+      <Transcript child={selected} sidebarContent={transcriptContent} />
+    </div>
+  );
+};
+
+/** Standalone panel used when Computer tabs are unavailable for the chat. */
+export const SubagentsSidebar = ({
+  content,
+  closeSidebar,
+}: {
+  content: SidebarSubagents;
+  closeSidebar: () => void;
+}) => {
+  const [selectedId, setSelectedId] = useState<string | null>(
+    content.selectedSubagentId ?? null,
+  );
+  const [resolvedParentMessageId, setResolvedParentMessageId] = useState(
+    content.parentMessageId,
+  );
+  const selectedById = useQuery(
+    api.subagents.getOwned,
+    selectedId ? { subagentId: selectedId } : "skip",
+  ) as ChildSummary | null | undefined;
+  const persistedSelected = selectedId ? selectedById : null;
+  const effectiveParentMessageId =
+    persistedSelected?.parent_message_id ?? resolvedParentMessageId;
+  const selectedOriginResolved = !selectedId || selectedById !== undefined;
+  const runs = useQuery(api.subagents.listForParentMessage, {
+    parentMessageId: effectiveParentMessageId,
+  }) as ChildSummary[] | undefined;
+
+  // Follow the persisted child's parent so later turns keep their list.
+  const ownedParentMessageId = selectedById?.parent_message_id;
+  const [seenParentMessageId, setSeenParentMessageId] = useState<string>();
+  if (ownedParentMessageId !== seenParentMessageId) {
+    setSeenParentMessageId(ownedParentMessageId);
+    if (ownedParentMessageId) setResolvedParentMessageId(ownedParentMessageId);
+  }
+
+  const selectedFromRuns = useMemo(
+    () => (selectedId ? matchRun(runs, selectedId) : null),
+    [runs, selectedId],
+  );
+  const selected = selectedFromRuns ?? persistedSelected ?? null;
+
+  useListOpenedTelemetry(effectiveParentMessageId, selectedOriginResolved);
+  useSubagentDetailTelemetry(selected);
 
   useEffect(() => {
     const handleEscape = (event: KeyboardEvent) => {
@@ -967,26 +1280,6 @@ export const SubagentsSidebar = ({
     document.addEventListener("keydown", handleEscape);
     return () => document.removeEventListener("keydown", handleEscape);
   }, [closeSidebar, selected, selectedId]);
-
-  const cancelSelected = async () => {
-    if (!selected || !isActive(selected.status)) return;
-    setCanceling(true);
-    setCancelError(null);
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 30_000);
-    try {
-      const response = await fetch(
-        `/api/subagents/${encodeURIComponent(selected.subagent_id)}/cancel`,
-        { method: "POST", signal: controller.signal },
-      );
-      if (!response.ok) throw new Error("Cancel failed");
-    } catch {
-      setCancelError("Could not cancel this subagent. Try again.");
-    } finally {
-      window.clearTimeout(timeout);
-      setCanceling(false);
-    }
-  };
 
   return (
     <aside
@@ -1044,121 +1337,14 @@ export const SubagentsSidebar = ({
                 className="mt-5 min-h-0 flex-1 overflow-y-auto"
                 aria-live="polite"
               >
-                {runs === undefined ? (
-                  <div className="flex h-32 items-center justify-center gap-2 text-sm text-muted-foreground">
-                    <LoaderCircle
-                      className="h-4 w-4 animate-spin motion-reduce:animate-none"
-                      aria-hidden
-                    />
-                    Loading subagents…
-                  </div>
-                ) : (
-                  <div className="space-y-9">
-                    <section aria-labelledby="active-subagents-heading">
-                      <h3
-                        id="active-subagents-heading"
-                        aria-label={`Active · ${active.length}`}
-                        className="text-sm font-medium text-muted-foreground"
-                      >
-                        Active <span aria-hidden>·</span>{" "}
-                        <span className="tabular-nums">{active.length}</span>
-                      </h3>
-                      <div className="mt-4 space-y-1">
-                        {active.length > 0 ? (
-                          active.map((child) => (
-                            <ChildRow
-                              key={child.subagent_id}
-                              child={child}
-                              onOpen={() => setSelectedId(child.subagent_id)}
-                            />
-                          ))
-                        ) : (
-                          <p className="px-1 text-sm text-muted-foreground">
-                            No active subagents
-                          </p>
-                        )}
-                      </div>
-                    </section>
-                    <section aria-labelledby="done-subagents-heading">
-                      <h3
-                        id="done-subagents-heading"
-                        aria-label={`Done · ${done.length}`}
-                        className="text-sm font-medium text-muted-foreground"
-                      >
-                        Done <span aria-hidden>·</span>{" "}
-                        <span className="tabular-nums">{done.length}</span>
-                      </h3>
-                      <div className="mt-4 space-y-1">
-                        {done.length > 0 ? (
-                          done.map((child) => (
-                            <ChildRow
-                              key={child.subagent_id}
-                              child={child}
-                              onOpen={() => setSelectedId(child.subagent_id)}
-                            />
-                          ))
-                        ) : (
-                          <p className="px-1 text-sm text-muted-foreground">
-                            Completed subagents will appear here
-                          </p>
-                        )}
-                      </div>
-                    </section>
-                  </div>
-                )}
+                <RunSections
+                  runs={runs}
+                  onOpen={(child) => setSelectedId(child.subagent_id)}
+                />
               </div>
             ) : (
               <div className="mt-2 flex min-h-0 flex-1 flex-col overflow-hidden">
-                <div className="border-b border-border/30 px-1 py-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex min-w-0 items-center gap-2 text-sm">
-                      <StatusIcon child={selected} />
-                      <span className="font-medium">
-                        {statusLabel(selected)}
-                      </span>
-                      <span className="text-muted-foreground">·</span>
-                      <span className="tabular-nums text-muted-foreground">
-                        <ElapsedTime
-                          key={selected.subagent_id}
-                          child={selected}
-                        />
-                      </span>
-                      {outcomeLabel(selected) && (
-                        <>
-                          <span className="text-muted-foreground">·</span>
-                          <span className="text-muted-foreground">
-                            {outcomeLabel(selected)}
-                          </span>
-                        </>
-                      )}
-                    </div>
-                    {isActive(selected.status) && (
-                      <button
-                        type="button"
-                        onClick={cancelSelected}
-                        disabled={canceling}
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs text-muted-foreground hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
-                      >
-                        <Ban className="h-3.5 w-3.5" aria-hidden />
-                        {canceling ? "Canceling…" : "Cancel"}
-                      </button>
-                    )}
-                  </div>
-                  {selected.status === "canceled" ? (
-                    <p className="mt-2 text-xs text-muted-foreground">
-                      {cancellationDescription(selected)}
-                    </p>
-                  ) : selected.failure_reason ? (
-                    <p className="mt-2 text-xs text-destructive">
-                      {selected.failure_reason}
-                    </p>
-                  ) : null}
-                  {cancelError && (
-                    <p className="mt-2 text-xs text-destructive">
-                      {cancelError}
-                    </p>
-                  )}
-                </div>
+                <RunStatus key={selected.subagent_id} child={selected} />
                 <Transcript child={selected} sidebarContent={content} />
               </div>
             )}
