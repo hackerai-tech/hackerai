@@ -185,9 +185,11 @@ cross-references as necessary. A newly applied restriction queues the account
 suspension email with the in-app reason. Escalating an already active case to
 containment leaves its prior notice in place.
 
-An account gets one notice per suspension reason: when another active
-restriction of the same category has already sent its notice, or is sending
-it, a new restriction's notice is canceled with `account_already_notified`.
+An account gets one notice per suspension reason. When another active
+restriction of the same category has already sent its notice (or its outcome is
+uncertain), a new restriction's notice is canceled with `account_already_notified`.
+While that other notice is still sending, the new one waits for the send lease
+and checks again, so a failed send still leaves the account owed a notice.
 
 Suspension notices use the account email from WorkOS. Security-abuse notices
 require a verified address. If Cloudflare definitively refuses the recipient

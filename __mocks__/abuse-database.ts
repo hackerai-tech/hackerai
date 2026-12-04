@@ -65,6 +65,9 @@ export function database() {
         async take(n: number) {
           return results().slice(0, n);
         },
+        async collect() {
+          return results();
+        },
         async paginate({
           cursor,
           numItems,

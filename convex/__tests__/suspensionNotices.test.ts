@@ -21,7 +21,7 @@ const indexedQuery = (rows: any[]) => () => ({
     const matches = rows.filter((row) =>
       Object.entries(filters).every(([field, value]) => row[field] === value),
     );
-    return { take: async (n: number) => matches.slice(0, n) };
+    return { collect: async () => matches };
   },
   async *[Symbol.asyncIterator]() {
     yield* rows;
@@ -78,6 +78,31 @@ describe("suspension notices", () => {
       notice_status: "canceled",
       notice_error: "account_already_notified",
     });
+  });
+
+  it("waits for a sibling that is still sending, then sends if it failed", async () => {
+    const sibling = {
+      _id: "earlier",
+      user_id: "user_1",
+      status: "active",
+      category: "dispute_fraudulent",
+      notice_status: "sending",
+    };
+    const { row, ctx } = fixture({}, [sibling]);
+    await expect(
+      run("claim", ctx, { suspensionId: "suspension" }),
+    ).resolves.toBeNull();
+    expect(row.notice_status).toBe("pending");
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+      120_000,
+      expect.anything(),
+      { suspensionId: "suspension" },
+    );
+    // Throttled on its last attempt: this ban still owes the account an email.
+    sibling.notice_status = "failed";
+    await expect(
+      run("claim", ctx, { suspensionId: "suspension" }),
+    ).resolves.toMatchObject({ attempt: 1 });
   });
 
   it("still emails a different reason, another account or after a failed notice", async () => {
@@ -262,8 +287,18 @@ it("sends one resend when two refused bans belong to one account", async () => {
   await expect(
     run("claim", ctx, { suspensionId: "first" }),
   ).resolves.toMatchObject({ attempt: 2 });
+  // The second waits for the first send, then sees it delivered.
   await expect(
     run("claim", ctx, { suspensionId: "second" }),
   ).resolves.toBeNull();
-  expect(rows.map((row) => row.notice_status)).toEqual(["sending", "canceled"]);
+  expect(rows[1].notice_status).toBe("pending");
+  await run("finish", ctx, {
+    suspensionId: "first",
+    attempt: 2,
+    status: "sent",
+  });
+  await expect(
+    run("claim", ctx, { suspensionId: "second" }),
+  ).resolves.toBeNull();
+  expect(rows.map((row) => row.notice_status)).toEqual(["sent", "canceled"]);
 });

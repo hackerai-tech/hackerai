@@ -28,20 +28,21 @@ export const claim = internalMutation({
     // One email per account and reason: several fraud disputes on one
     // account each create a ban row. A pending sibling does not count, so a
     // sibling later canceled by a lifted ban never leaves the account unnotified.
-    const siblings = await ctx.db
-      .query("user_suspensions")
-      .withIndex("by_user_and_status", (q) =>
-        q.eq("user_id", row.user_id).eq("status", "active"),
-      )
-      .take(100);
+    const siblings = (
+      await ctx.db
+        .query("user_suspensions")
+        .withIndex("by_user_status_category_source_created", (q) =>
+          q
+            .eq("user_id", row.user_id)
+            .eq("status", "active")
+            .eq("category", row.category),
+        )
+        .collect()
+    ).filter((other) => other._id !== row._id);
     if (
       siblings.some(
         (other) =>
-          other._id !== row._id &&
-          other.category === row.category &&
-          (other.notice_status === "sent" ||
-            other.notice_status === "sending" ||
-            other.notice_status === "uncertain"),
+          other.notice_status === "sent" || other.notice_status === "uncertain",
       )
     ) {
       await ctx.db.patch(suspensionId, {
@@ -49,6 +50,15 @@ export const claim = internalMutation({
         notice_error: "account_already_notified",
         notice_updated_at: now,
       });
+      return null;
+    }
+    // The sibling's send may still fail. Check again once its lease is over.
+    if (siblings.some((other) => other.notice_status === "sending")) {
+      await ctx.scheduler.runAfter(
+        SEND_LEASE_MS,
+        internal.suspensionNoticeActions.deliver,
+        { suspensionId },
+      );
       return null;
     }
     const attempt = (row.notice_attempts ?? 0) + 1;
