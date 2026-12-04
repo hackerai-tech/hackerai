@@ -81,3 +81,90 @@ describe("suspension notices", () => {
     expect(row.notice_status).toBe("uncertain");
   });
 });
+
+describe("requeuePlanRefused", () => {
+  function table() {
+    const rows: any[] = [
+      // Refused by the old plan while the ban is still active: resend.
+      {
+        _id: "refused",
+        status: "active",
+        category: "dispute_fraudulent",
+        notice_status: "failed",
+        notice_error: "http_403:10208",
+        notice_attempts: 1,
+      },
+      // Ban lifted since: the customer no longer needs a suspension email.
+      {
+        _id: "lifted",
+        status: "resolved",
+        category: "dispute_fraudulent",
+        notice_status: "failed",
+        notice_error: "http_403:10208",
+        notice_attempts: 1,
+      },
+      // A bounce may mean the address is bad; a plan upgrade does not fix it.
+      {
+        _id: "bounced",
+        status: "active",
+        category: "dispute_fraudulent",
+        notice_status: "failed",
+        notice_error: "permanent_bounce",
+        notice_attempts: 1,
+      },
+      {
+        _id: "sent",
+        status: "active",
+        category: "security_abuse",
+        notice_status: "sent",
+        notice_attempts: 1,
+      },
+    ];
+    const ctx: any = {
+      db: {
+        query: () => ({
+          async *[Symbol.asyncIterator]() {
+            yield* rows;
+          },
+        }),
+        get: async (id: string) => rows.find((row) => row._id === id),
+        patch: async (id: string, patch: any) =>
+          Object.assign(
+            rows.find((row) => row._id === id),
+            patch,
+          ),
+      },
+      scheduler: { runAfter: jest.fn() },
+    };
+    return { rows, ctx };
+  }
+
+  it("counts without changing anything on a dry run", async () => {
+    const { rows, ctx } = table();
+    await expect(
+      run("requeuePlanRefused", ctx, { dryRun: true }),
+    ).resolves.toEqual({ matched: 1, requeued: 0 });
+    expect(rows[0].notice_status).toBe("failed");
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+  });
+
+  it("resends only plan-refused notices for active bans", async () => {
+    const { rows, ctx } = table();
+    await expect(
+      run("requeuePlanRefused", ctx, { dryRun: false }),
+    ).resolves.toEqual({ matched: 1, requeued: 1 });
+    expect(rows.map((row) => row.notice_status)).toEqual([
+      "pending",
+      "failed",
+      "failed",
+      "sent",
+    ]);
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+    expect(ctx.scheduler.runAfter.mock.calls[0][2]).toEqual({
+      suspensionId: "refused",
+    });
+    // The requeued notice gets the full retry budget again.
+    const claim = await run("claim", ctx, { suspensionId: "refused" });
+    expect(claim).toMatchObject({ attempt: 1 });
+  });
+});

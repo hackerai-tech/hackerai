@@ -82,6 +82,47 @@ export const finish = internalMutation({
   },
 });
 
+// Cloudflare refuses unverified recipients on the Workers Free plan. That
+// refusal guarantees nothing was sent, so the notice can safely be resent.
+const PLAN_REFUSED = "http_403:10208";
+
+/**
+ * Operator recovery after a sending-plan upgrade: requeue notices that
+ * Cloudflare refused under the old plan, for bans that are still active.
+ * Run with `dryRun: true` first to see the count.
+ */
+export const requeuePlanRefused = internalMutation({
+  args: { dryRun: v.boolean() },
+  returns: v.object({ matched: v.number(), requeued: v.number() }),
+  handler: async (ctx, { dryRun }) => {
+    let matched = 0;
+    // No notice index: the table is small and this runs by hand.
+    for await (const row of ctx.db.query("user_suspensions")) {
+      if (
+        row.status !== "active" ||
+        row.notice_status !== "failed" ||
+        row.notice_error !== PLAN_REFUSED ||
+        !isSuspensionNoticeCategory(row.category)
+      )
+        continue;
+      matched++;
+      if (dryRun) continue;
+      await ctx.db.patch(row._id, {
+        notice_status: "pending",
+        notice_attempts: 0,
+        notice_error: undefined,
+        notice_updated_at: Date.now(),
+      });
+      await ctx.scheduler.runAfter(
+        0,
+        internal.suspensionNoticeActions.deliver,
+        { suspensionId: row._id },
+      );
+    }
+    return { matched, requeued: dryRun ? 0 : matched };
+  },
+});
+
 export const expireClaim = internalMutation({
   args: { suspensionId: v.id("user_suspensions"), attempt: v.number() },
   returns: v.null(),
