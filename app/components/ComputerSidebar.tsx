@@ -1756,8 +1756,10 @@ export const ComputerSidebar: React.FC<{
     sidebarOpen && sidebarContent?.origin?.kind === "subagent"
       ? sidebarContent.origin
       : null;
-  // The Goal editor and subagent views hide Computer without unmounting its tabs.
-  const hasNestedView = !!editorChatId || !!subagents || !!origin;
+  // Computer shows subagents as tabs; without Computer tabs they keep their own panel.
+  const standaloneSubagents = workspaceFilesAvailable ? null : subagents;
+  // The Goal editor and nested views hide Computer without unmounting its tabs.
+  const hasNestedView = !!editorChatId || !!standaloneSubagents || !!origin;
   // Opens aimed at a nested view are not Computer open requests; otherwise a later
   // background return to Computer would replay them and leave the selected tab.
   const [openRequests, setOpenRequests] = useState({
@@ -1816,10 +1818,10 @@ export const ComputerSidebar: React.FC<{
             editorChatId === chatId ? stopGoalRunBeforeControl : undefined
           }
         />
-      ) : subagents ? (
+      ) : standaloneSubagents ? (
         <SubagentsSidebar
-          key={subagents.toolCallId}
-          content={subagents}
+          key={standaloneSubagents.toolCallId}
+          content={standaloneSubagents}
           closeSidebar={closeSidebar}
         />
       ) : origin && sidebarContent ? (

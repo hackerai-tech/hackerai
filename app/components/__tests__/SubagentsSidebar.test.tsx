@@ -25,6 +25,14 @@ const mockSetMessageFeedback = jest.fn<any>();
 const mockUseSubagentRealtime = jest.fn<any>();
 jest.mock("convex/react", () => ({
   useQuery: (...args: unknown[]) => mockUseQuery(...args),
+  // Resolve each keyed request through the same query fixture.
+  useQueries: (requests: Record<string, { query: unknown; args: unknown }>) =>
+    Object.fromEntries(
+      Object.entries(requests).map(([key, { query, args }]) => [
+        key,
+        mockUseQuery(query, args),
+      ]),
+    ),
   useMutation: () => mockSetMessageFeedback,
 }));
 
@@ -75,7 +83,7 @@ jest.mock("../MessagePartHandler", () => ({
   ),
 }));
 
-const { SubagentsSidebar } =
+const { SubagentsSidebar, SubagentTabPanel, useSubagentTabSummaries } =
   require("../SubagentsSidebar") as typeof import("../SubagentsSidebar");
 
 const activeChild = {
@@ -959,6 +967,194 @@ describe("SubagentsSidebar", () => {
     expect(
       screen.getByRole("heading", { name: "Rejected candidate" }),
     ).toBeVisible();
+  });
+
+  it("resolves a Computer tab opened by short handle and records abandonment when it closes", () => {
+    const fullId = "sa_09041c08070448b5a5cee3c7c5454b66";
+    const child = { ...activeChild, subagent_id: fullId };
+    mockUseQuery.mockImplementation((query) => {
+      if (query === "getOwned") return null;
+      if (query === "listForParentMessage") return [child];
+      return [];
+    });
+    const onResolve = jest.fn();
+
+    const { unmount } = render(
+      <SubagentTabPanel
+        subagentId="sa_09041c08"
+        content={{
+          kind: "subagents",
+          parentMessageId: "parent-message",
+          toolCallId: "tool-1",
+        }}
+        onResolve={onResolve}
+      />,
+    );
+
+    expect(
+      screen.getByRole("heading", { name: "Active candidate" }),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeVisible();
+    expect(onResolve).toHaveBeenCalledWith({
+      subagentId: fullId,
+      parentMessageId: "parent-message",
+    });
+    unmount();
+    expect(captureAuthenticatedEvent).toHaveBeenCalledWith(
+      "subagent_abandoned",
+      expect.objectContaining({ subagent_id: fullId }),
+    );
+  });
+
+  it("keeps the phone close action while a child tab loads or is unavailable", () => {
+    let owned: unknown = undefined;
+    mockUseQuery.mockImplementation((query) => {
+      if (query === "getOwned") return owned;
+      if (query === "listForParentMessage") return [];
+      return [];
+    });
+    const onClose = jest.fn();
+    // A fresh element per render so React re-reads the changed query result.
+    const panel = () => (
+      <SubagentTabPanel
+        subagentId="sa_missing"
+        content={{
+          kind: "subagents",
+          parentMessageId: "parent-message",
+          toolCallId: "tool-1",
+        }}
+        onClose={onClose}
+      />
+    );
+    const { rerender } = render(panel());
+    expect(screen.getByRole("status")).toHaveTextContent("Loading subagent");
+    fireEvent.click(screen.getByRole("button", { name: "Close tab" }));
+
+    owned = null;
+    rerender(panel());
+    expect(screen.getByRole("status")).toHaveTextContent("no longer available");
+    fireEvent.click(screen.getByRole("button", { name: "Close tab" }));
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it("records abandonment only for the working child tab shown when Computer closes", () => {
+    const secondChild = { ...activeChild, subagent_id: "sa_active_2" };
+    mockUseQuery.mockImplementation((query, args) => {
+      if (query === "listForParentMessage") return [activeChild, secondChild];
+      if (query === "getOwned")
+        return (
+          [activeChild, secondChild].find(
+            (child) => child.subagent_id === args?.subagentId,
+          ) ?? null
+        );
+      return [];
+    });
+    const content = {
+      kind: "subagents" as const,
+      parentMessageId: "parent-message",
+      toolCallId: "tool-1",
+    };
+    const abandoned = () =>
+      (captureAuthenticatedEvent as jest.Mock).mock.calls
+        .filter(([event]) => event === "subagent_abandoned")
+        .map(
+          ([, properties]) =>
+            (properties as { subagent_id: string }).subagent_id,
+        );
+    const Tabs = ({ open, active }: { open: boolean; active: string }) => (
+      <>
+        {["sa_active", "sa_active_2"].map((id) => (
+          <SubagentTabPanel
+            key={id}
+            subagentId={id}
+            content={content}
+            computerOpen={open}
+            shown={open && active === id}
+          />
+        ))}
+      </>
+    );
+    const { rerender, unmount } = render(<Tabs open active="sa_active" />);
+
+    // Switching tabs ends the first view without abandoning it.
+    rerender(<Tabs open active="sa_active_2" />);
+    expect(abandoned()).toEqual([]);
+
+    rerender(<Tabs open={false} active="sa_active_2" />);
+    expect(abandoned()).toEqual(["sa_active_2"]);
+
+    // Reopening starts a new view of the shown tab only.
+    rerender(<Tabs open active="sa_active_2" />);
+    unmount();
+    expect(abandoned()).toEqual(["sa_active_2", "sa_active_2"]);
+  });
+
+  it("does not abandon a child that loads after Computer closed during its view", () => {
+    let owned: unknown = undefined;
+    mockUseQuery.mockImplementation((query) => {
+      if (query === "getOwned") return owned;
+      return query === "listForParentMessage" ? undefined : [];
+    });
+    const content = {
+      kind: "subagents" as const,
+      parentMessageId: "parent-message",
+      toolCallId: "tool-1",
+    };
+    const panel = (open: boolean) => (
+      <SubagentTabPanel
+        subagentId="sa_active"
+        content={content}
+        computerOpen={open}
+        shown={open}
+      />
+    );
+    const { rerender, unmount } = render(panel(true));
+    rerender(panel(false));
+
+    owned = activeChild;
+    rerender(panel(false));
+    unmount();
+    expect(captureAuthenticatedEvent).not.toHaveBeenCalledWith(
+      "subagent_abandoned",
+      expect.anything(),
+    );
+  });
+
+  it("labels Computer tabs from live child state and counts only working children", () => {
+    mockUseQuery.mockImplementation((query, args) => {
+      if (query === "listForParentMessage") return [activeChild, doneChild];
+      if (query === "getOwned")
+        return args?.subagentId === "sa_other_turn"
+          ? { ...doneChild, subagent_id: "sa_other_turn", title: "Older turn" }
+          : null;
+      return [];
+    });
+    const Probe = () => {
+      const { activeCount, summaries } = useSubagentTabSummaries(
+        "parent-message",
+        ["sa_done", "sa_other_turn", "sa_missing"],
+      );
+      return (
+        <pre data-testid="summaries">
+          {JSON.stringify({
+            activeCount,
+            summaries: Object.fromEntries(summaries),
+          })}
+        </pre>
+      );
+    };
+    render(<Probe />);
+
+    expect(
+      JSON.parse(screen.getByTestId("summaries").textContent ?? ""),
+    ).toEqual({
+      activeCount: 1,
+      summaries: {
+        sa_done: { title: "Rejected candidate", status: "completed" },
+        sa_other_turn: { title: "Older turn", status: "completed" },
+        sa_missing: { title: "Subagent" },
+      },
+    });
   });
 
   it("does not record abandonment when the resolved parent id changes", () => {

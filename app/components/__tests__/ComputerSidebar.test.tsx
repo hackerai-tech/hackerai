@@ -188,6 +188,29 @@ describe("ComputerSidebar with Computer tabs", () => {
     expect(mockWorkspace.unmounts).toBe(0);
   });
 
+  it("opens subagents inside Computer instead of replacing it", () => {
+    const { rerender } = render(
+      <ComputerSidebar chatId="chat" messages={[]} />,
+    );
+    const requestBefore = mockWorkspace.props?.openRequest;
+    const subagents: SidebarContent = {
+      kind: "subagents",
+      parentMessageId: "parent-message",
+      toolCallId: "spawn-1",
+      selectedSubagentId: "sa_child",
+    };
+
+    act(() => mockOpenSidebar(subagents));
+    rerender(<ComputerSidebar chatId="chat" messages={[]} />);
+
+    expect(mockWorkspace.props?.open).toBe(true);
+    expect(mockWorkspace.props?.selection).toBe(subagents);
+    expect(mockWorkspace.props?.openRequest).not.toBe(requestBefore);
+    // The standalone Subagents panel is a dynamic import; it must not mount.
+    expect(screen.queryByTestId("dynamic-component")).not.toBeInTheDocument();
+    expect(mockWorkspace.mounts).toBe(1);
+  });
+
   it("returns from a finished subagent without replaying opens as a Computer open request", () => {
     let childStatus = "running";
     mockUseQuery.mockImplementation((query) =>
