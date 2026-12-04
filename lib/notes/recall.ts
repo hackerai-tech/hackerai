@@ -263,7 +263,13 @@ export function serializeRecalledNotes(
       fitted.truncated || candidate.excerpt_truncated
         ? `${fitted.text.trimEnd()}…`
         : fitted.text;
-    entries.push({ ...entry, line: `${header}${preview}\n` });
+    // Neutralize the assembled line too: a reserved tag split across fields
+    // (including the category, which is not escaped on its own) cannot
+    // reassemble.
+    entries.push({
+      ...entry,
+      line: neutralizePromptWrapperTags(`${header}${preview}\n`),
+    });
   }
   // Exact final check: BPE counts are not strictly additive across lines.
   while (entries.length > 0) {
