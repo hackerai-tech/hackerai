@@ -2042,6 +2042,191 @@ describe("GlobalStateProvider agent defaults", () => {
     expect(calls.count).toBe(2);
   });
 
+  it("keeps a checkout retry when the paid token is briefly Free and then paid again", async () => {
+    jest.useFakeTimers();
+    mockAuthUser(["pro-plan"]);
+    window.history.pushState({}, "", "/?refresh=entitlements");
+    const calls = sequenceEntitlements(
+      failWith(503, "5"),
+      answer({
+        entitlements: ["ultra-plan"],
+        subscription: "ultra",
+        organizationId: "org_ultra",
+      }),
+    );
+
+    const { rerender } = render(renderProvider());
+    await advance(0);
+    expect(calls.count).toBe(1);
+
+    await advance(1_000);
+    mockAuthUser([]);
+    rerender(renderProvider());
+    await advance(1_000);
+    mockAuthUser(["pro-plan"]);
+    rerender(renderProvider());
+    await advance(0);
+    expect(calls.count).toBe(1);
+
+    // The retry keeps its deadline and runs once the token is paid again.
+    await advance(2_000);
+    expect(calls.count).toBe(1);
+    await advance(1_000);
+    expect(calls.count).toBe(2);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("ultra");
+  });
+
+  it("retries a failed checkout refresh for a paid scope the API already resolved", async () => {
+    jest.useFakeTimers();
+    const refreshAuth = jest.fn().mockResolvedValue(undefined);
+    mockAuthUser(["pro-plan"], { refreshAuth });
+    window.history.pushState({}, "", "/?refresh=entitlements");
+    const calls = sequenceEntitlements(
+      answer({
+        entitlements: ["ultra-plan"],
+        subscription: "ultra",
+        organizationId: "org_ultra",
+      }),
+      failWith(503, "5"),
+      answer({
+        entitlements: ["ultra-plan"],
+        subscription: "ultra",
+        organizationId: "org_ultra",
+      }),
+    );
+
+    const { rerender } = render(renderProvider());
+    await advance(0);
+    expect(calls.count).toBe(1);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("ultra");
+
+    // A second checkout refresh for the same, already-resolved scope fails.
+    window.history.pushState({}, "", "/?refresh=entitlements");
+    mockAuthUser(["pro-plan"], { refreshAuth });
+    rerender(renderProvider());
+    await advance(0);
+    expect(calls.count).toBe(2);
+    expect(window.location.search).toBe("");
+    expect(screen.getByTestId("subscription")).toHaveTextContent("ultra");
+
+    await advance(4_000);
+    expect(calls.count).toBe(2);
+    await advance(1_000);
+    expect(calls.count).toBe(3);
+  });
+
+  it("retries a checkout refresh answered for another organization", async () => {
+    jest.useFakeTimers();
+    const refreshAuth = jest.fn().mockResolvedValue(undefined);
+    mockAuthUser(["pro-plan"], { refreshAuth });
+    window.history.pushState({}, "", "/?refresh=entitlements");
+    const calls = sequenceEntitlements(
+      answer({
+        entitlements: ["ultra-plan"],
+        subscription: "ultra",
+        organizationId: "org_unexpected",
+      }),
+      answer({
+        entitlements: ["ultra-plan"],
+        subscription: "ultra",
+        organizationId: "org_ultra",
+      }),
+    );
+
+    render(renderProvider());
+    await advance(0);
+    expect(calls.count).toBe(1);
+    expect(window.location.search).toBe("");
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro");
+    expect(refreshAuth).not.toHaveBeenCalled();
+
+    await advance(1_000);
+    expect(calls.count).toBe(2);
+    expect(refreshAuth).toHaveBeenCalledWith({ organizationId: "org_ultra" });
+    expect(screen.getByTestId("subscription")).toHaveTextContent("ultra");
+  });
+
+  it("bounds checkout retries answered for another organization", async () => {
+    jest.useFakeTimers();
+    mockAuthUser(["pro-plan"]);
+    window.history.pushState({}, "", "/?refresh=entitlements");
+    const calls = sequenceEntitlements(
+      answer({
+        entitlements: ["ultra-plan"],
+        subscription: "ultra",
+        organizationId: "org_unexpected",
+      }),
+    );
+
+    render(renderProvider());
+    for (let elapsed = 0; elapsed < 600_000; elapsed += 30_000) {
+      await advance(30_000);
+    }
+
+    expect(calls.count).toBe(3);
+    expect(screen.getByTestId("subscription")).toHaveTextContent("pro");
+  });
+
+  it("does not let an older checkout retry release a newer retry for the same scope", async () => {
+    jest.useFakeTimers();
+    const refreshAuth = jest.fn().mockResolvedValue(undefined);
+    mockAuthUser(["pro-plan"], { refreshAuth });
+    window.history.pushState({}, "", "/?refresh=entitlements");
+    const olderRetry = deferredAnswer();
+    const newerRetry = deferredAnswer();
+    const calls = sequenceEntitlements(
+      failWith(503, "5"),
+      olderRetry.reply,
+      answer({
+        entitlements: ["pro-plan"],
+        subscription: "pro",
+        organizationId: "org_other",
+      }),
+      failWith(503, "5"),
+      newerRetry.reply,
+      () => new Promise(() => {}),
+    );
+
+    const { rerender } = render(renderProvider());
+    await advance(0);
+    await advance(5_000);
+    // The older retry is in flight.
+    expect(calls.count).toBe(2);
+
+    // A checkout refresh in another organization, then a new one back here
+    // whose own retry starts.
+    window.history.pushState({}, "", "/?refresh=entitlements");
+    mockAuthUser(["pro-plan"], { refreshAuth, organizationId: "org_other" });
+    rerender(renderProvider());
+    await advance(0);
+    expect(calls.count).toBe(3);
+    window.history.pushState({}, "", "/?refresh=entitlements");
+    mockAuthUser(["pro-plan"], { refreshAuth });
+    rerender(renderProvider());
+    await advance(0);
+    expect(calls.count).toBe(4);
+    await advance(5_000);
+    expect(calls.count).toBe(5);
+
+    // The older retry settles late; the newer one must still own the scope.
+    await act(async () => {
+      olderRetry.resolve({
+        entitlements: ["ultra-plan"],
+        subscription: "ultra",
+        organizationId: "org_ultra",
+      });
+      await jest.advanceTimersByTimeAsync(0);
+    });
+
+    // With the token Free, the automatic check must not run concurrently
+    // with the newer retry still in flight.
+    mockAuthUser([], { refreshAuth });
+    rerender(renderProvider());
+    await advance(0);
+    await advance(10_000);
+    expect(calls.count).toBe(5);
+  });
+
   it("keeps chat access resolved through a background checkout retry's AuthKit handoff", async () => {
     jest.useFakeTimers();
     const refreshAuth = jest.fn(() => new Promise<void>(() => {}));

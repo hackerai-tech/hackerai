@@ -856,9 +856,14 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     entitlementApiResolution,
     entitlementScope,
   );
+  // A checkout retry owns its scope while its request runs, and while the
+  // scope's token is paid (the only time it may run). While the token is Free
+  // a waiting retry pauses, keeping its count and deadline, and the automatic
+  // check (which never runs for a paid token) owns the scope instead.
   const explicitEntitlementRetryOwnsScope =
     explicitEntitlementRetry !== null &&
-    explicitEntitlementRetry.scope === entitlementScope;
+    explicitEntitlementRetry.scope === entitlementScope &&
+    (explicitEntitlementRetry.phase === "running" || paidEntitlementToken);
   // A provisional answer's recheck has come due for the current resolution.
   const entitlementRecheckDue =
     entitlementApiResolved &&
@@ -1523,21 +1528,6 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   // operation owns the scope it started in (plus an organization it adopts);
   // after the user selects another scope it commits nothing, leaving loading
   // state and URL cleanup to the operation for the new scope.
-  // A pending checkout refresh retry belongs to a paid token. Once this
-  // scope's token is no longer paid, the automatic check (which handles Free
-  // and missing tokens under the same deadline) takes the scope over. A retry
-  // already running finishes first.
-  useEffect(() => {
-    if (
-      explicitEntitlementRetry !== null &&
-      explicitEntitlementRetry.phase !== "running" &&
-      explicitEntitlementRetry.scope === entitlementScope &&
-      !paidEntitlementToken
-    ) {
-      setExplicitEntitlementRetry(null);
-    }
-  }, [explicitEntitlementRetry, entitlementScope, paidEntitlementToken]);
-
   // Mark a paid-token checkout refresh retry due once its delay passes.
   useEffect(() => {
     if (explicitEntitlementRetry?.phase !== "waiting") return;
@@ -1581,9 +1571,14 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       // while the owning operation is still running.
       const active = explicitEntitlementOperationRef.current;
       if (active && active.scopes.includes(scope)) return;
-      if (retry) {
+      // The exact retry instance this operation runs; only it is released or
+      // replaced when the operation settles, never a newer same-scope retry.
+      const running: ExplicitEntitlementRetry | null = retry
+        ? { ...retry, phase: "running" }
+        : null;
+      if (running) {
         setExplicitEntitlementRetry((current) =>
-          current === retry ? { ...current, phase: "running" } : current,
+          current === retry ? running : current,
         );
       }
       const operation = { scopes: [scope] };
@@ -1597,10 +1592,12 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         );
       };
 
-      // A transient failure (rate limit, 5xx, network or timeout) says nothing
-      // about the tier: keep the current one and ask again later, never
-      // earlier than the server allows and a bounded number of times. A
-      // resolved scope is rechecked, a paid token retries this refresh, and an
+      // A transient failure (rate limit, 5xx, network or timeout, or an answer
+      // for another organization) says nothing about the tier: keep the
+      // current one and ask again later, never earlier than the server allows
+      // and a bounded number of times. A paid token retries this refresh, since
+      // the automatic check never runs for it, even when the scope is already
+      // API-resolved. Otherwise a resolved scope is rechecked, and an
       // unresolved Free scope is retried by the automatic check, all under the
       // scope's own deadline.
       let rescheduled = false;
@@ -1620,6 +1617,25 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         );
         const withinBounds =
           effectiveDelayMs <= ENTITLEMENT_RECHECK_DELAY_BOUNDS_MS[1];
+        const tokenTier = entitlementTokenTierRef.current;
+        if (tokenTier !== null && tokenTier !== "free") {
+          const count = retry ? retry.count + 1 : 1;
+          if (withinBounds && count <= MAX_PROVISIONAL_ENTITLEMENT_RECHECKS) {
+            rescheduled = true;
+            const next: ExplicitEntitlementRetry = {
+              scope,
+              count,
+              delayMs: effectiveDelayMs,
+              phase: "waiting",
+            };
+            // Replace only this operation's own retry (or none), never a
+            // retry a newer operation scheduled.
+            setExplicitEntitlementRetry((current) =>
+              current === null || current === running ? next : current,
+            );
+          }
+          return;
+        }
         const resolution = entitlementApiResolutionRef.current;
         if (resolution && entitlementResolutionCovers(resolution, scope)) {
           const previous = entitlementRecheckRef.current;
@@ -1633,19 +1649,6 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
               : null;
           entitlementRecheckRef.current = recheck;
           setEntitlementRecheck(recheck);
-          return;
-        }
-        const tokenTier = entitlementTokenTierRef.current;
-        if (tokenTier === null || tokenTier === "free") return;
-        const count = retry ? retry.count + 1 : 1;
-        if (withinBounds && count <= MAX_PROVISIONAL_ENTITLEMENT_RECHECKS) {
-          rescheduled = true;
-          setExplicitEntitlementRetry({
-            scope,
-            count,
-            delayMs: effectiveDelayMs,
-            phase: "waiting",
-          });
         }
       };
 
@@ -1668,9 +1671,13 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           const data = await response.json();
           if (!isCurrent()) return;
           const answer = readEntitlementAnswer(data, organizationId);
-          // An answer for another organization is not this scope's answer:
-          // keep the current tier and leave the scope to a later check.
-          if (!answer) return;
+          // An answer for another organization (the session cookie can still
+          // name it during a switch) is not this scope's answer: keep the
+          // current tier and ask again, bounded like a transient failure.
+          if (!answer) {
+            deferAfterTransientFailure(undefined);
+            return;
+          }
           const { adoptedOrganizationId } = answer;
           if (adoptedOrganizationId) {
             operation.scopes.push(
@@ -1717,11 +1724,9 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       } finally {
         // A retry that settled without scheduling another releases the scope,
         // including after the user moved on, so the automatic check can run.
-        if (retry && !rescheduled) {
+        if (running && !rescheduled) {
           setExplicitEntitlementRetry((current) =>
-            current?.scope === scope && current.phase === "running"
-              ? null
-              : current,
+            current === running ? null : current,
           );
         }
         if (isCurrent()) {
