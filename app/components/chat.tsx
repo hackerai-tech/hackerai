@@ -584,8 +584,10 @@ export const Chat = ({ autoResume }: { autoResume: boolean }) => {
 
 const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   const convex = useConvex();
-  const { sendDisabledReason: connectionSendDisabledReason } =
-    useSelectedComputerConnection();
+  const {
+    sendDisabledReason: connectionSendDisabledReason,
+    agentSendDisabledReason: agentConnectionSendDisabledReason,
+  } = useSelectedComputerConnection();
   const params = useParams();
   const pathname = usePathname();
   // The URL owns the displayed chat. Back/Forward can restore the home-page
@@ -2824,6 +2826,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     },
     resetAutoContinueCount,
     sendDisabledReason: computerSendDisabledReason,
+    agentComputerSendDisabledReason: agentConnectionSendDisabledReason,
     pendingUserWait,
     computerTabsEnabled,
   });

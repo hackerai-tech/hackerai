@@ -113,6 +113,11 @@ interface UseChatHandlersProps {
   goalGeneration?: number;
   persistedTriggerRunId?: string;
   sendDisabledReason?: string;
+  /**
+   * Why the selected computer cannot run an Agent turn, even while the chat is
+   * in Ask, where `sendDisabledReason` leaves it out.
+   */
+  agentComputerSendDisabledReason?: string;
   pendingUserWait?: ActiveAgentUserWait | null;
   chatId: string;
   messages: ChatMessage[];
@@ -198,6 +203,7 @@ export const useChatHandlers = ({
   onStopCallback,
   resetAutoContinueCount,
   sendDisabledReason,
+  agentComputerSendDisabledReason,
   pendingUserWait,
   goalState,
   goalGeneration,
@@ -207,6 +213,9 @@ export const useChatHandlers = ({
   const isSubmittingReplyRef = useRef(false);
   const { setIsAutoResuming } = useDataStreamDispatch();
   const sendDisabledReasonRef = useCommittedRef(sendDisabledReason);
+  const agentComputerSendDisabledReasonRef = useCommittedRef(
+    agentComputerSendDisabledReason,
+  );
   const {
     getInput,
     getUploadedFiles,
@@ -1501,8 +1510,13 @@ export const useChatHandlers = ({
       });
       return false;
     }
-    if (sendDisabledReasonRef.current) {
-      toast.info(sendDisabledReasonRef.current);
+    // The request runs in Agent mode, so the computer must be ready for Agent
+    // even when the chat is in Ask; checked before the mode switch.
+    const disabledReason =
+      sendDisabledReasonRef.current ||
+      agentComputerSendDisabledReasonRef.current;
+    if (disabledReason) {
+      toast.info(disabledReason);
       return false;
     }
     // Refused before the mode switch, like the offline case below.

@@ -3458,13 +3458,18 @@ describe("useChatHandlers steer todo handoff", () => {
       busy: "Another request is starting in this task. Try again in a moment.",
       failed: "Nothing was sent. Try again.",
     };
-    const renderReminder = (goalState: string, withAdmissionSender = true) =>
+    const renderReminder = (
+      goalState: string,
+      withAdmissionSender = true,
+      agentComputerSendDisabledReason?: string,
+    ) =>
       renderHook(() =>
         useChatHandlers({
           chatId: "chat-1",
           messages,
           sendMessage: mockSendMessage,
           ...(withAdmissionSender && { sendGoalMessage: mockAdmittedSend }),
+          agentComputerSendDisabledReason,
           stop: mockStop,
           regenerate: jest.fn(),
           setMessages: mockSetMessages,
@@ -3732,6 +3737,22 @@ describe("useChatHandlers steer todo handoff", () => {
       expect(sentEvents()).toHaveLength(0);
       await waitFor(() => expect(button).toBeEnabled());
       error.mockRestore();
+    });
+
+    it("keeps an Ask task in Ask and sends nothing when its computer cannot run Agent", async () => {
+      const info = jest.spyOn(toast, "info").mockImplementation(() => "");
+      mockChatMode = "ask";
+      // Ask leaves the computer out of sendDisabledReason; Agent needs it.
+      const reason = "Reconnect your computer or choose another environment";
+      const { result } = renderReminder("needs_input", true, reason);
+
+      expect(await sendReminder(result)).toBe(false);
+
+      expect(info).toHaveBeenCalledWith(reason);
+      expect(mockSetChatMode).not.toHaveBeenCalled();
+      expect(mockAdmittedSend).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      info.mockRestore();
     });
 
     it("does not switch an offline task to Agent mode or send", async () => {
