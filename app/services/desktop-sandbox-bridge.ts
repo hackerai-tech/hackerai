@@ -496,6 +496,18 @@ type TargetedIncomingMessage =
   | PtyResizeMessage
   | PtyKillMessage;
 
+const HEARTBEAT_AUTH_OPERATION_REJECTED =
+  "Desktop authentication is recovering. Wait for reconnection before trying again.";
+
+function canReceiveDuringHeartbeatRecovery(type: unknown): boolean {
+  return (
+    type === "command_cancel" ||
+    type === "command_output_ack" ||
+    type === "command_output_resume" ||
+    type === "pty_kill"
+  );
+}
+
 function isTargetedIncomingMessage(
   message: unknown,
 ): message is TargetedIncomingMessage {
@@ -858,6 +870,8 @@ export class DesktopSandboxBridge {
   private registrationAuthWait: AbortController | null = null;
   /** The current heartbeat's pending auth hold, aborted at stop/restart. */
   private heartbeatAuthHold: AbortController | null = null;
+  /** A server auth rejection fences relay work until a successful heartbeat. */
+  private relayAwaitingAuthenticatedHeartbeat = false;
 
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   private heartbeatInFlightGeneration: number | null = null;
@@ -1217,6 +1231,9 @@ export class DesktopSandboxBridge {
         this.terminateClient(reason);
         return;
       }
+      // Success proves the live backend authenticated the owner of this
+      // connection. A frontend auth wake alone never reopens the relay.
+      this.relayAwaitingAuthenticatedHeartbeat = false;
       if (holdOrigin !== "none") {
         this.logRelayState("connected", {
           source:
@@ -1251,6 +1268,7 @@ export class DesktopSandboxBridge {
             ? this.rejectedHeartbeatRecovery(invocation, diagnostics)
             : undefined;
         if (recovery) {
+          this.relayAwaitingAuthenticatedHeartbeat = true;
           await this.holdHeartbeatForAuth(
             recovery.gate,
             recovery.hold,
@@ -1481,6 +1499,7 @@ export class DesktopSandboxBridge {
     this.registrationAuthWait?.abort();
     this.heartbeatAuthHold?.abort();
     this.heartbeatAuthHold = null;
+    this.relayAwaitingAuthenticatedHeartbeat = false;
     this.isStoppingOrStopped = false;
     this.commandOutputStopSource = "command_cleanup";
     this.nativeFileIpcAvailable = null;
@@ -1807,12 +1826,25 @@ export class DesktopSandboxBridge {
       });
     });
 
-    const handleIncoming = (message: unknown) => {
+    const handleIncoming = (
+      message: unknown,
+      receivedDuringAuthRecovery = false,
+    ) => {
       if (!isTargetedIncomingMessage(message)) {
         return;
       }
 
       if (message.targetConnectionId !== this.connectionId) {
+        return;
+      }
+      if (
+        (receivedDuringAuthRecovery ||
+          this.relayAwaitingAuthenticatedHeartbeat) &&
+        !canReceiveDuringHeartbeatRecovery(message.type)
+      ) {
+        void this.rejectUnauthenticatedRelayOperation(message).catch(() => {
+          console.error("[DesktopSandboxBridge] Auth recovery reply failed");
+        });
         return;
       }
       // Any targeted operation or session challenge comes from a run.
@@ -1978,12 +2010,28 @@ export class DesktopSandboxBridge {
         this.operationRouter !== operationRouter
       )
         return;
-      void operationRouter.dispatch(message, handleIncoming).catch((error) => {
-        console.error(
-          "[DesktopSandboxBridge] Operation subscription failed:",
-          error,
-        );
-      });
+      // An isolated route can become ready after the heartbeat succeeds.
+      // Carry the admission decision for its initial publication across that wait.
+      const receivedDuringAuthRecovery =
+        this.relayAwaitingAuthenticatedHeartbeat;
+      void operationRouter
+        .dispatch(
+          message,
+          (incoming) =>
+            handleIncoming(
+              incoming,
+              incoming === message && receivedDuringAuthRecovery,
+            ),
+          (control) =>
+            !this.relayAwaitingAuthenticatedHeartbeat ||
+            canReceiveDuringHeartbeatRecovery(control.type),
+        )
+        .catch((error) => {
+          console.error(
+            "[DesktopSandboxBridge] Operation subscription failed:",
+            error,
+          );
+        });
     });
 
     this.subscription.subscribe();
@@ -2024,9 +2072,54 @@ export class DesktopSandboxBridge {
     return payload.sub;
   }
 
+  private async rejectUnauthenticatedRelayOperation(
+    operation: TargetedIncomingMessage,
+  ): Promise<void> {
+    const message = HEARTBEAT_AUTH_OPERATION_REJECTED;
+    switch (operation.type) {
+      case "command":
+        await this.publishResult({
+          type: "error",
+          commandId: operation.commandId,
+          message,
+        });
+        return;
+      case "file_stat":
+      case "file_read":
+      case "file_write":
+      case "file_append":
+      case "file_remove":
+      case "file_list":
+        await this.publishResult({
+          type: "file_error",
+          requestId: operation.requestId,
+          message,
+        });
+        return;
+      case "pty_create":
+      case "pty_input":
+        await this.publishResult({
+          type: "pty_error",
+          sessionId: operation.sessionId,
+          message,
+        });
+        return;
+    }
+  }
+
+  private assertRelayOperationAllowed(type: string, generation: number): void {
+    if (this.isStoppingOrStopped || this.startupGeneration !== generation)
+      throw new Error("Desktop connection ended before the operation started.");
+    if (
+      this.relayAwaitingAuthenticatedHeartbeat &&
+      !canReceiveDuringHeartbeatRecovery(type)
+    )
+      throw new Error(HEARTBEAT_AUTH_OPERATION_REJECTED);
+  }
+
   /** Select the installed binary's command set; a native denial never downgrades it. */
   private async invokeAuthorizedDesktopOperation<T>(
-    message: { authorizationId?: string },
+    message: { type: string; authorizationId?: string },
     authorizedCommand: string,
     legacyCommand: string,
     legacyArgs: Record<string, unknown>,
@@ -2035,8 +2128,10 @@ export class DesktopSandboxBridge {
     authorizedOnlyArgs: Record<string, unknown> = {},
     trace: FileStatReceiverTrace = {},
   ): Promise<T> {
+    const generation = this.startupGeneration;
     trace.stage = "module_load";
     const { invoke } = await import("@tauri-apps/api/core");
+    this.assertRelayOperationAllowed(message.type, generation);
     trace.stage = "native_invoke";
     trace.nativeVersionLookup = this.nativeVersionLookup;
     trace.nativeVersionLate = this.nativeVersionLate;
@@ -2054,6 +2149,7 @@ export class DesktopSandboxBridge {
       });
     } catch (error) {
       if (!nativeCommandMissing(error, authorizedCommand)) throw error;
+      this.assertRelayOperationAllowed(message.type, generation);
       trace.adapter = "compatibility_native";
       return invoke<T>(legacyCommand, { ...legacyArgs, ...channelArgs });
     }
@@ -3501,7 +3597,8 @@ export class DesktopSandboxBridge {
   private async callLegacyLocalFileServer<T>(
     route: string,
     body: Record<string, unknown>,
-    trace: FileStatReceiverTrace = {},
+    trace: FileStatReceiverTrace,
+    assertAllowed: () => void,
   ): Promise<T> {
     trace.adapter = "legacy_loopback";
     trace.stage = "module_load";
@@ -3518,6 +3615,7 @@ export class DesktopSandboxBridge {
       );
     }
 
+    assertAllowed();
     trace.stage = "loopback_request";
     const response = await fetch(`http://127.0.0.1:${info.port}${route}`, {
       method: "POST",
@@ -3619,9 +3717,14 @@ export class DesktopSandboxBridge {
       | "file_list",
     legacyRoute: string,
     body: Record<string, unknown>,
-    message?: { authorizationId?: string },
+    message?: FileRequestMessage,
     trace: FileStatReceiverTrace = {},
   ): Promise<T> {
+    const generation = this.startupGeneration;
+    const assertAllowed = () => {
+      if (message) this.assertRelayOperationAllowed(message.type, generation);
+    };
+    assertAllowed();
     if (this.nativeFileIpcAvailable !== false) {
       // A module failure here precedes the authorized helper's own selection.
       trace.stage = "module_load";
@@ -3630,6 +3733,7 @@ export class DesktopSandboxBridge {
         ? "published_legacy_native"
         : "authorized_native";
       const { invoke } = await import("@tauri-apps/api/core");
+      assertAllowed();
       try {
         const request = { ...body, type: requestType };
         let payload: T;
@@ -3693,7 +3797,12 @@ export class DesktopSandboxBridge {
       );
     }
     try {
-      return await this.callLegacyLocalFileServer<T>(legacyRoute, body, trace);
+      return await this.callLegacyLocalFileServer<T>(
+        legacyRoute,
+        body,
+        trace,
+        assertAllowed,
+      );
     } catch (error) {
       if (isFileTransportError(error)) {
         throw this.fileTransportFailure(requestType, "legacy_http");

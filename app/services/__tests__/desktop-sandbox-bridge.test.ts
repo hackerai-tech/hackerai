@@ -3796,6 +3796,184 @@ describe("heartbeat auth hold", () => {
       }
     });
 
+    it("rejects new host work until Convex accepts the recovery heartbeat", async () => {
+      const { bridge, config, commit } = await rejectedDuringRecovery();
+      try {
+        const original = mockInvokeHandler;
+        const nativeWork = jest.fn();
+        mockInvokeHandler = async (cmd, args) => {
+          if (
+            cmd === "execute_stream_command" ||
+            cmd === "desktop_file_request"
+          ) {
+            nativeWork(cmd);
+          }
+          return original(cmd, args);
+        };
+        const deliver = (data: Record<string, unknown>) =>
+          getPublicationHandler()({
+            data: { ...data, targetConnectionId: "conn-123" },
+          });
+        const command = (commandId: string) =>
+          deliver({ type: "command", commandId, command: "printf QA" });
+
+        command("while-loading");
+        deliver({
+          type: "file_stat",
+          requestId: "while-loading-file",
+          path: ".",
+        });
+        await flushAsync();
+        expect(nativeWork).not.toHaveBeenCalled();
+        expect(mockSubscription.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "error",
+            commandId: "while-loading",
+          }),
+        );
+        expect(mockSubscription.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "file_error",
+            requestId: "while-loading-file",
+          }),
+        );
+
+        let accept!: (value: { success: boolean }) => void;
+        config.heartbeatDesktop.mockReturnValueOnce(
+          new Promise((resolve) => {
+            accept = resolve;
+          }),
+        );
+        commit(AUTHENTICATED);
+        await flushAsync();
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(3);
+        command("while-retry-pending");
+        deliver({ type: "command_cancel", commandId: "already-finished" });
+        await flushAsync();
+        expect(nativeWork).not.toHaveBeenCalled();
+        expect(mockSubscription.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "command_cancel_result",
+            commandId: "already-finished",
+            canceled: true,
+          }),
+        );
+
+        accept({ success: true });
+        await flushAsync();
+        expect(nativeWork).not.toHaveBeenCalled();
+        command("after-retry");
+        await flushAsync();
+        expect(nativeWork.mock.calls).toEqual([["execute_stream_command"]]);
+        expect(bridge.getConnectionId()).toBe("conn-123");
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("rejects a command received during recovery even if its reply subscription becomes ready later", async () => {
+      const { bridge, commit } = await rejectedDuringRecovery();
+      try {
+        const original = mockInvokeHandler;
+        const nativeWork = jest.fn();
+        mockInvokeHandler = async (cmd, args) => {
+          if (cmd === "execute_stream_command") nativeWork();
+          return original(cmd, args);
+        };
+        let ready!: () => void;
+        const operation = {
+          ...mockSubscription,
+          on: jest.fn(),
+          publish: jest.fn().mockResolvedValue(undefined),
+          ready: jest.fn().mockReturnValue(
+            new Promise<void>((resolve) => {
+              ready = resolve;
+            }),
+          ),
+        };
+        mockClient.newSubscription.mockReturnValueOnce(operation);
+        getPublicationHandler()({
+          data: {
+            type: "command",
+            commandId: "late-reply-channel",
+            command: "printf QA",
+            operationChannel: true,
+            targetConnectionId: "conn-123",
+          },
+        });
+        commit(AUTHENTICATED);
+        await flushAsync();
+        ready();
+        await flushAsync();
+        expect(nativeWork).not.toHaveBeenCalled();
+        expect(operation.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "error",
+            commandId: "late-reply-channel",
+          }),
+        );
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("never replays PTY input buffered while awaiting authenticated heartbeat", async () => {
+      const { bridge, commit } = await rejectedDuringRecovery();
+      try {
+        const original = mockInvokeHandler;
+        const nativeWork = jest.fn();
+        mockInvokeHandler = async (cmd, args) => {
+          if (cmd === "execute_pty_create" || cmd === "execute_pty_input") {
+            nativeWork(cmd);
+            return { pid: 123, session_id: "late-pty" };
+          }
+          return original(cmd, args);
+        };
+        let ready!: () => void;
+        const operation = {
+          ...mockSubscription,
+          on: jest.fn(),
+          publish: jest.fn().mockResolvedValue(undefined),
+          ready: jest.fn().mockReturnValue(
+            new Promise<void>((resolve) => {
+              ready = resolve;
+            }),
+          ),
+        };
+        mockClient.newSubscription.mockReturnValueOnce(operation);
+        getPublicationHandler()({
+          data: {
+            type: "pty_create",
+            sessionId: "late-pty",
+            command: "printf QA",
+            operationChannel: true,
+            targetConnectionId: "conn-123",
+          },
+        });
+        const [, deliverControl] = operation.on.mock.calls.find(
+          ([event]) => event === "publication",
+        )!;
+        deliverControl({
+          data: {
+            type: "pty_input",
+            sessionId: "late-pty",
+            data: "QA",
+            targetConnectionId: "conn-123",
+          },
+        });
+        commit(AUTHENTICATED);
+        await flushAsync();
+        ready();
+        await flushAsync();
+        expect(nativeWork).not.toHaveBeenCalled();
+        expect(operation.publish).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "pty_error", sessionId: "late-pty" }),
+        );
+      } finally {
+        await bridge.stop();
+      }
+    });
+
     it.each(["UNAUTHORIZED again", "success: false"])(
       "never reissues twice: a reissue answered %s stays terminal",
       async (outcome) => {
