@@ -32,6 +32,7 @@ function startSyntheticRun(options: { computeMs?: () => number } = {}) {
   let firedStage: string | undefined;
   let lifecycle: "runtime" | "cleanup" = "runtime";
   let waitPhase: SubagentGenerationWaitPhase | undefined;
+  let resultAccepted = false;
   const budget = createActiveRuntimeBudget({
     maxDurationMs: ACTIVE_BUDGET_MS,
     onExceeded: () => {
@@ -63,6 +64,7 @@ function startSyntheticRun(options: { computeMs?: () => number } = {}) {
         lifecyclePhase: lifecycle,
         runtimeStage,
         generationWaitPhase: waitPhase,
+        resultAccepted,
         activeBudgetFiredAtMs: firedAt,
         activeBudgetFiredStage: firedStage,
         activeElapsedMs: budget.getElapsedTimeMs(),
@@ -97,6 +99,10 @@ function startSyntheticRun(options: { computeMs?: () => number } = {}) {
     },
     setWaitPhase: (phase: SubagentGenerationWaitPhase | undefined) => {
       waitPhase = phase;
+    },
+    acceptResult: () => {
+      resultAccepted = true;
+      runtimeStage = "result_finalization";
     },
     enterCleanup: () => {
       lifecycle = "cleanup";
@@ -182,6 +188,44 @@ describe("createSubagentHardCapMarker", () => {
       provider_call_in_flight: false,
     });
   });
+
+  it.each([
+    "ui_stream",
+    "response",
+    "response_recovery",
+    "stream_drain",
+  ] as const)("reports a pending %s wait after accepting a result", (phase) => {
+    const run = startSyntheticRun();
+    run.enterRuntime();
+    run.setWaitPhase(phase);
+    run.acceptResult();
+
+    jest.advanceTimersByTime(MARKER_AT_MS);
+    expect(run.emit.mock.calls[0][0]).toMatchObject({
+      hard_cap_phase: "active_budget_fired",
+      active_budget_fired_stage: "result_finalization",
+      runtime_stage: "result_finalization",
+      generation_wait_phase: phase,
+    });
+  });
+
+  it.each([undefined, "structured_output"] as const)(
+    "omits the wait during finalization with an accepted result and label %s",
+    (phase) => {
+      const run = startSyntheticRun();
+      run.enterRuntime();
+      run.acceptResult();
+      run.setWaitPhase(phase);
+
+      jest.advanceTimersByTime(MARKER_AT_MS);
+      expect(run.emit.mock.calls[0][0]).toMatchObject({
+        runtime_stage: "result_finalization",
+      });
+      expect(run.emit.mock.calls[0][0]).not.toHaveProperty(
+        "generation_wait_phase",
+      );
+    },
+  );
 
   it("omits the generation wait outside a fired generation stage or when unrecognized", () => {
     const notFired = startSyntheticRun();

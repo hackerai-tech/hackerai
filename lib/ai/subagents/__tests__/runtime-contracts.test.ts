@@ -431,7 +431,7 @@ describe("security validation subagent runtime contracts", () => {
       /return \{ subagentId: row\.subagent_id, status: "completed" \};\s*\} catch \(error\) \{\s*generationWaitPhase = undefined;/,
     );
     expect(source).toMatch(
-      /readHardCapState = \(\) => \{[^}]*generationWaitPhase,/,
+      /readHardCapState = \(\) => \{[^}]*generationWaitPhase,\s*resultAccepted: resultValue !== undefined,/,
     );
   });
 

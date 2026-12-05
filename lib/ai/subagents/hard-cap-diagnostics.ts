@@ -30,8 +30,8 @@ const RUNTIME_STAGES = new Set([
 
 /**
  * Outer awaits of the generation loop in trigger/subagent.ts. Reported only
- * after the active budget fired during generation, to name the wait that did
- * not settle. Each label is assigned right before its await.
+ * after the active budget fired during an eligible outer wait. Each label is
+ * assigned right before its await.
  */
 export const SUBAGENT_GENERATION_WAIT_PHASES = [
   "result_recovery",
@@ -64,6 +64,7 @@ export type SubagentHardCapState =
       lifecyclePhase: "runtime" | "cleanup";
       runtimeStage: string;
       generationWaitPhase?: SubagentGenerationWaitPhase;
+      resultAccepted: boolean;
       cleanupStep?: string;
       activeBudgetFiredAtMs?: number;
       activeBudgetFiredStage?: string;
@@ -175,10 +176,19 @@ export function createSubagentHardCapMarker({
     const firedAtMs = state.activeBudgetFiredAtMs;
     const fired = firedAtMs !== undefined;
     const waitPhase = state.generationWaitPhase;
+    // Accepting a result changes failure attribution before the enclosing
+    // stream and response finish. Keep both observations for those waits.
+    const acceptedResultWait =
+      state.runtimeStage === "result_finalization" &&
+      state.resultAccepted &&
+      (waitPhase === "ui_stream" ||
+        waitPhase === "response" ||
+        waitPhase === "response_recovery" ||
+        waitPhase === "stream_drain");
     const reportWaitPhase =
       fired &&
       state.lifecyclePhase === "runtime" &&
-      state.runtimeStage === "generation" &&
+      (state.runtimeStage === "generation" || acceptedResultWait) &&
       typeof waitPhase === "string" &&
       GENERATION_WAIT_PHASES.has(waitPhase);
     return {

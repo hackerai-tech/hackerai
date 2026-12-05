@@ -681,6 +681,7 @@ export const subagentTask = task({
         lifecyclePhase: hardCapLifecyclePhase,
         runtimeStage,
         generationWaitPhase,
+        resultAccepted: resultValue !== undefined,
         cleanupStep: hardCapCleanupStep,
         activeBudgetFiredAtMs,
         activeBudgetFiredStage,
