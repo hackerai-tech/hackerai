@@ -1,5 +1,3 @@
-export const SCHEDULES_FLAG = "scheduled-agent-tasks";
-
 export type ScheduleTiming =
   | { type: "once"; at: number }
   | { type: "interval"; minutes: number }

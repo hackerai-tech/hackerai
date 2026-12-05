@@ -55,9 +55,7 @@ export const dispatchFindingReports = schedules.task({
           try {
             const { subscription } =
               await getCurrentAgentEntitlementContext(row);
-            access = (await canUseSchedules(row.userId, subscription))
-              ? "eligible"
-              : "ineligible";
+            access = canUseSchedules(subscription) ? "eligible" : "ineligible";
           } catch {
             access = "unavailable";
           }

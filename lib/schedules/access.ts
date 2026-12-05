@@ -1,40 +1,29 @@
-import { getPostHogFeatureFlagForUser } from "@/lib/posthog/server";
 import type { SubscriptionTier } from "@/types";
 
-import { SCHEDULES_FLAG } from "./recurrence";
-export async function canUseSchedules(
-  userId: string,
-  subscription: SubscriptionTier,
-) {
-  if (subscription === "free") return false;
-  return getPostHogFeatureFlagForUser(SCHEDULES_FLAG, userId);
+/** Schedules are available on every paid plan. */
+export function canUseSchedules(subscription: SubscriptionTier): boolean {
+  return subscription !== "free";
 }
 
-const AGENT_CHECK_TIMEOUT_MS = 2_000;
+const PLAN_LOOKUP_TIMEOUT_MS = 2_000;
 
 /**
- * For Agent runs: a slow or failed check counts as unavailable, so a flag or
- * entitlement outage hides the schedule tool instead of delaying or failing
- * the run. The tier may be a pending lookup of the user's current plan.
+ * For Agent tool calls, which check the user's current plan rather than the
+ * tier the run started with. A slow or failed lookup counts as unavailable,
+ * so an outage returns "unavailable" instead of delaying or failing the run.
  */
 export async function canAgentUseSchedules(
-  userId: string,
-  subscription:
-    SubscriptionTier | undefined | Promise<SubscriptionTier | undefined>,
+  currentPlan: Promise<SubscriptionTier | undefined>,
 ): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return (
-      (await Promise.race([
-        (async () => {
-          const tier = await subscription;
-          return tier ? canUseSchedules(userId, tier) : false;
-        })(),
-        new Promise<false>((resolve) => {
-          timer = setTimeout(() => resolve(false), AGENT_CHECK_TIMEOUT_MS);
-        }),
-      ])) === true
-    );
+    const tier = await Promise.race([
+      currentPlan,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), PLAN_LOOKUP_TIMEOUT_MS);
+      }),
+    ]);
+    return tier !== undefined && canUseSchedules(tier);
   } catch {
     return false;
   } finally {
