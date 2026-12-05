@@ -97,6 +97,7 @@ const findingClosureReasonArgValidator = v.union(
   v.literal("already_fixed"),
   v.literal("wont_fix"),
   v.literal("false_positive"),
+  v.literal("out_of_scope"),
 );
 
 type FindingReadCtx = Pick<QueryCtx, "db">;
