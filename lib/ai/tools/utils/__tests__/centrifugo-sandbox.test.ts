@@ -2928,7 +2928,11 @@ describe("CentrifugoSandbox", () => {
         return { promise, resolve };
       };
       // Canary paths/tokens must never reach the probe record.
-      const probeDesktop = (isolated: boolean, platform?: string) =>
+      const probeDesktop = (
+        isolated: boolean,
+        platform?: string,
+        triggerRunId?: string,
+      ) =>
         new CentrifugoSandbox(
           "user-1",
           {
@@ -2948,6 +2952,7 @@ describe("CentrifugoSandbox", () => {
           },
           defaultConfig,
           "/PRIVATE_PROJECT",
+          triggerRunId,
         );
       const stalledControl = (
         stall: (control: MockSubscription) => void,
@@ -3318,6 +3323,144 @@ describe("CentrifugoSandbox", () => {
         ]);
         expect(JSON.stringify(receiverLog.mock.calls)).not.toContain("PRIVATE");
         expect(jest.getTimerCount()).toBe(0);
+      });
+
+      describe("request digest in the Agent mirror", () => {
+        const runId = `run_${"c3".repeat(12)}`;
+        // Wire contract, computed outside this code:
+        // printf %s <requestId> | shasum -a 256
+        const requestId = "3f2c9a1e-7b4d-4c8a-9e21-5d6f0a1b2c3d";
+        const requestSha256 =
+          "94f6bbb9372e2d4efc05f5195d5e79fd69be2ec70d3b8a85f59138b395eb5f97";
+        const emitLog = jest.mocked(emitPostHogLog);
+        const mirrored = () =>
+          emitLog.mock.calls
+            .map(([options]) => options)
+            .filter(({ event }) => event === "desktop_file_capability_probe");
+
+        beforeEach(() => emitLog.mockClear());
+
+        // Publishes the isolated probe, optionally accepts its readiness, and
+        // lets the unchanged 3000ms deadline expire with no terminal reply.
+        const expireProbe = async ({
+          generatedId = requestId,
+          ready = false,
+          stall,
+        }: {
+          generatedId?: string;
+          ready?: boolean;
+          stall?: () => () => void;
+        }) => {
+          crypto.randomUUID = jest.fn(() => generatedId) as any;
+          const release = stall?.();
+          const sandbox = probeDesktop(true, undefined, runId);
+          const pending = sandbox.confirmNativeFileRelay().catch((e) => e);
+          await jest.advanceTimersByTimeAsync(0);
+          const reply = mockSubscriptions[0];
+          reply.emit("subscribed");
+          await jest.advanceTimersByTimeAsync(0);
+          if (ready)
+            reply.emit("publication", {
+              data: { type: "operation_ready", requestId: generatedId },
+            });
+          await jest.advanceTimersByTimeAsync(3000);
+          release?.();
+          // The existing 5s readiness timer is released after the probe.
+          await jest.advanceTimersByTimeAsync(5000);
+          const error = await pending;
+          expect(error).toBeInstanceOf(DesktopFileBridgeError);
+          expect(jest.getTimerCount()).toBe(0);
+          return { sandbox, error };
+        };
+        const timeoutAttributes = {
+          probe_mirror_version: 1,
+          trigger_run_id: runId,
+          outcome: "unavailable",
+          failure: "timeout",
+          sender_phase_version: 1,
+          sender_dispatch_entered: true,
+        };
+
+        it("mirrors only the digest once when a published request never becomes ready", async () => {
+          const { sandbox, error } = await expireProbe({});
+
+          // Published once; neither readiness nor a terminal reply arrived.
+          expect(fileStatPublishes()).toBe(1);
+          // The console receipt keeps its existing raw field.
+          expect(probeRecords()).toEqual([
+            expect.objectContaining({
+              failure: "timeout",
+              sender_phase: "operation_ready",
+              sender_file_request_id: requestId,
+            }),
+          ]);
+          expect(mirrored()).toEqual([
+            {
+              level: "warn",
+              event: "desktop_file_capability_probe",
+              body: "desktop_file_capability_probe",
+              attributes: {
+                ...timeoutAttributes,
+                sender_phase: "operation_ready",
+                sender_publication_started: true,
+                sender_file_request_sha256: requestSha256,
+              },
+            },
+          ]);
+          expect(JSON.stringify(emitLog.mock.calls)).not.toContain(requestId);
+          // The cached rejection neither re-probes nor mirrors again.
+          await expect(sandbox.confirmNativeFileRelay()).rejects.toBe(error);
+          expect(fileStatPublishes()).toBe(1);
+          expect(mirrored()).toHaveLength(1);
+        });
+
+        it.each([
+          {
+            name: "a deadline after readiness",
+            options: { ready: true },
+            phase: "response_wait",
+            published: true,
+          },
+          {
+            name: "a non-canonical generated ID",
+            options: { generatedId: requestId.toUpperCase() },
+            phase: "operation_ready",
+            published: true,
+          },
+          {
+            name: "a deadline before publication",
+            options: {
+              stall: () => {
+                const authorization = deferred<string>();
+                jest
+                  .mocked(authorizeDesktopOperation)
+                  .mockReturnValueOnce(authorization.promise);
+                return () => authorization.resolve("b".repeat(64));
+              },
+            },
+            phase: "publish",
+            published: false,
+          },
+        ])(
+          "omits the digest for $name",
+          async ({ options, phase, published }) => {
+            await expireProbe(options);
+
+            expect(fileStatPublishes()).toBe(published ? 1 : 0);
+            expect(mirrored()).toEqual([
+              expect.objectContaining({
+                attributes: {
+                  ...timeoutAttributes,
+                  sender_phase: phase,
+                  sender_publication_started: published,
+                },
+              }),
+            ]);
+            const exported = JSON.stringify(emitLog.mock.calls);
+            expect(exported).not.toContain(options.generatedId ?? requestId);
+            expect(exported).not.toContain(requestSha256);
+          },
+        );
       });
     });
   });
