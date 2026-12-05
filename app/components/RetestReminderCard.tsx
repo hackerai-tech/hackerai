@@ -93,7 +93,8 @@ export function RetestReminderCard({
         </p>
         <button
           type="button"
-          className="shrink-0 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+          // Mobile keeps a 44px touch target, like Send below.
+          className="inline-flex min-h-11 shrink-0 items-center text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline sm:min-h-0"
           aria-expanded={expanded}
           onClick={() => setExpanded((open) => !open)}
         >

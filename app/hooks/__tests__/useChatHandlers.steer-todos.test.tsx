@@ -3541,6 +3541,23 @@ describe("useChatHandlers steer todo handoff", () => {
       },
     );
 
+    it("does not switch an offline task to Agent mode or send", async () => {
+      const info = jest.spyOn(toast, "info").mockImplementation(() => "");
+      mockChatMode = "ask";
+      Object.defineProperty(navigator, "onLine", {
+        configurable: true,
+        value: false,
+      });
+      const { result } = renderGoalReply("needs_input");
+
+      expect(await sendReminder(result)).toBe(false);
+
+      expect(mockSetChatMode).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledWith("You're offline", expect.anything());
+      info.mockRestore();
+    });
+
     it("does not answer a paused Agent with the retest request", async () => {
       const info = jest.spyOn(toast, "info").mockImplementation(() => "");
       const { result } = renderHook(() =>

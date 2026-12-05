@@ -1469,6 +1469,13 @@ export const useChatHandlers = ({
       toast.info(sendDisabledReasonRef.current);
       return false;
     }
+    // Before the mode switch: an offline click must not change the composer.
+    if (!getOnlineStatusSnapshot()) {
+      toast.info("You're offline", {
+        description: "Reconnect before sending the retest request.",
+      });
+      return false;
+    }
     // Commit Agent mode first: the transport reads the mode from refs.
     if (chatModeRef.current !== "agent") flushSync(() => setChatMode("agent"));
     return handleSubmitRef.current(
