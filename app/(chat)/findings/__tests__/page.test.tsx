@@ -291,8 +291,12 @@ describe("FindingsPage", () => {
     await waitFor(() => expect(lastCountsArgs()).toEqual({ status: "active" }));
   });
 
-  it("marks the totals as a floor when the server stopped counting", () => {
+  it("marks every total and all five severities as a floor when the server stopped counting", async () => {
     mockCounts = findingCounts(1000, 0, { high: 1000 }, true);
+    const chips = () =>
+      within(
+        screen.getByRole("group", { name: "Active findings by severity" }),
+      );
 
     render(<Page />);
 
@@ -300,7 +304,100 @@ describe("FindingsPage", () => {
       screen.getByRole("heading", { name: "1000+ findings" }),
     ).toBeVisible();
     expect(screen.getByText("1000+ active · 0+ closed")).toBeVisible();
-    expect(screen.getByText("1000+ High")).toBeVisible();
+    // A severity with none in the counted window may still be in the list.
+    for (const chip of [
+      "0+ Critical",
+      "1000+ High",
+      "0+ Medium",
+      "0+ Low",
+      "0+ Info",
+    ])
+      expect(chips().getByText(chip)).toBeVisible();
+
+    fireEvent.click(screen.getByLabelText("Filter by status"));
+    fireEvent.click(screen.getByRole("option", { name: "Active" }));
+    await waitFor(() => expect(screen.getByText("1000+ active")).toBeVisible());
+    expect(screen.queryByText(/\d\+? closed/)).toBeNull();
+    expect(chips().getByText("0+ Critical")).toBeVisible();
+
+    mockCounts = findingCounts(0, 1000, {}, true);
+    fireEvent.click(screen.getByLabelText("Filter by status"));
+    fireEvent.click(screen.getByRole("option", { name: "Closed" }));
+    await waitFor(() => expect(screen.getByText("1000+ closed")).toBeVisible());
+    expect(screen.queryByText(/\d\+? active/)).toBeNull();
+    expect(
+      screen.queryByRole("group", { name: "Active findings by severity" }),
+    ).toBeNull();
+  });
+
+  it("shows only the selected status in the totals", async () => {
+    mockSearchParams.set("status", "active");
+    window.history.replaceState({}, "", "/findings?status=active");
+    mockCounts = findingCounts(180, 0, { high: 180 });
+
+    render(<Page />);
+
+    expect(screen.getByText("180 active")).toBeVisible();
+    expect(screen.queryByText(/\d closed/)).toBeNull();
+    expect(screen.getByText("180 High")).toBeVisible();
+
+    mockCounts = findingCounts(0, 32);
+    fireEvent.click(screen.getByLabelText("Filter by status"));
+    fireEvent.click(screen.getByRole("option", { name: "Closed" }));
+    await waitFor(() => expect(screen.getByText("32 closed")).toBeVisible());
+    expect(screen.queryByText(/\d active/)).toBeNull();
+    expect(
+      screen.queryByRole("group", { name: "Active findings by severity" }),
+    ).toBeNull();
+  });
+
+  it("does not report no results for an empty page while more pages or the totals hold matches", () => {
+    mockSearchParams.set("status", "active");
+    mockSearchParams.set("sort", "severity");
+    window.history.replaceState(
+      {},
+      "",
+      "/findings?status=active&sort=severity",
+    );
+    mockCounts = findingCounts(3, 0, { high: 3 });
+    const loadMore = jest.fn();
+    const answerList = (status: string) =>
+      mockUsePaginatedQuery.mockReturnValue({ results: [], status, loadMore });
+    const exportAll = () =>
+      screen.getByRole("button", {
+        name: "Export all matching findings as CSV",
+      });
+    answerList("CanLoadMore");
+
+    const { rerender } = render(<Page />);
+
+    expect(
+      screen.getByText(
+        "No findings in the results loaded so far. Load more to continue.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText("No matching findings")).toBeNull();
+    expect(screen.getByLabelText("Sort findings")).toHaveTextContent(
+      "Sort: Severity",
+    );
+    expect(exportAll()).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    expect(loadMore).toHaveBeenCalledWith(25);
+
+    // The list has ended but the totals still count matches.
+    answerList("Exhausted");
+    rerender(<Page />);
+    expect(screen.getByText("Updating findings…")).toBeVisible();
+    expect(screen.queryByText("No matching findings")).toBeNull();
+    expect(screen.getByLabelText("Sort findings")).toBeVisible();
+    expect(exportAll()).toBeEnabled();
+
+    // Nothing in the list or the totals: that is the empty state.
+    mockCounts = findingCounts();
+    rerender(<Page />);
+    expect(screen.getByText("No matching findings")).toBeVisible();
+    expect(screen.queryByLabelText("Sort findings")).toBeNull();
+    expect(exportAll()).toBeDisabled();
   });
 
   it("does not present loaded rows as totals while the totals are loading", () => {
@@ -708,6 +805,7 @@ describe("FindingsPage", () => {
   });
 
   it("guides first-time users into a persistent Agent security test", () => {
+    mockCounts = findingCounts();
     mockUsePaginatedQuery.mockReturnValue({
       results: [],
       status: "Exhausted",
@@ -732,6 +830,7 @@ describe("FindingsPage", () => {
   });
 
   it("shows a reset action when search results are empty", async () => {
+    mockCounts = findingCounts();
     mockUsePaginatedQuery.mockReturnValue({
       results: [],
       status: "Exhausted",

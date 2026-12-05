@@ -128,6 +128,7 @@ function createResult(
   filters: Array<[string, unknown]>,
   paginationFailure?: unknown,
   rankFirst = false,
+  pageExtras: Record<string, unknown> = {},
 ) {
   const filtered = () =>
     rows.filter((row) =>
@@ -186,6 +187,7 @@ function createResult(
           page,
           isDone: next >= all.length,
           continueCursor: next >= all.length ? "" : String(next),
+          ...pageExtras,
         };
       },
     ),
@@ -200,6 +202,8 @@ function createMockCtx(
   tables: Tables,
   subject = "user-1",
   paginationFailure?: unknown,
+  // Extra fields every paginate() result carries, such as a split request.
+  pageExtras: Record<string, unknown> = {},
 ) {
   let nextId = 1;
   const indexes: string[] = [];
@@ -222,6 +226,7 @@ function createMockCtx(
         filters,
         paginationFailure,
         index.includes("severity_rank"),
+        pageExtras,
       );
     }),
     withSearchIndex: jest.fn((_index: string, build: (q: any) => any) => {
@@ -243,7 +248,7 @@ function createMockCtx(
           .toLowerCase()
           .includes(search),
       );
-      return createResult(rows, filters, paginationFailure);
+      return createResult(rows, filters, paginationFailure, false, pageExtras);
     }),
   }));
   const insert = jest.fn(async (table: string, value: Record<string, any>) => {
@@ -2547,12 +2552,28 @@ describe("finding totals, severity sort and rank backfill", () => {
   it("stops at the row and byte bounds and reports the totals as truncated", async () => {
     const { getFindingCounts } = await import("../findings");
     const tables = seedTables();
-    tables.findings = Array.from({ length: 1_001 }, (_, index) =>
-      finding(`row-${index}`),
+    tables.findings = Array.from({ length: 1_000 }, (_, index) =>
+      finding(`row-${index}`, { created_at: index + 1 }),
+    );
+    // Exactly at the bound every row was counted: the totals are exact.
+    expect(
+      await (getFindingCounts as any).handler(createMockCtx(tables).ctx, {}),
+    ).toMatchObject({ active: 1_000, truncated: false });
+
+    // One more row, the newest. The count keeps the newest 1,000, the rows
+    // the list shows first, and leaves out the oldest.
+    tables.findings[0].severity = "low";
+    tables.findings.push(
+      finding("newest", { severity: "critical", created_at: 5_000 }),
     );
     expect(
       await (getFindingCounts as any).handler(createMockCtx(tables).ctx, {}),
-    ).toMatchObject({ active: 1_000, truncated: true });
+    ).toEqual({
+      active: 1_000,
+      closed: 0,
+      active_by_severity: { ...noSeverity, critical: 1, high: 999 },
+      truncated: true,
+    });
 
     tables.findings = Array.from({ length: 3 }, (_, index) =>
       finding(`large-${index}`, { evidence: "x".repeat(4_000_000) }),
@@ -2671,6 +2692,23 @@ describe("finding totals, severity sort and rank backfill", () => {
     ]);
   });
 
+  it("passes a page split request through for every list order", async () => {
+    const { listFindings } = await import("../findings");
+    const tables = seedTables();
+    tables.findings = [finding("only", { search_text: "Finding only needle" })];
+    const split = { pageStatus: "SplitRequired", splitCursor: "split-here" };
+    const { ctx } = createMockCtx(tables, "user-1", undefined, split);
+
+    for (const args of [{}, { sort: "severity" }, { search: "needle" }]) {
+      const result = await (listFindings as any).handler(ctx, {
+        paginationOpts: { cursor: null, numItems: 25 },
+        ...args,
+      });
+      expect(ids(result)).toEqual(["only"]);
+      expect(result).toMatchObject({ ...split, isDone: true });
+    }
+  });
+
   it("writes the rank with a new finding and when a correction changes its severity", async () => {
     const { createFindingForBackend, updateFindingForBackend } =
       await import("../findings");
@@ -2713,6 +2751,12 @@ describe("finding totals, severity sort and rank backfill", () => {
     const severities = ["info", "low", "medium", "high", "critical"];
     tables.findings = [
       finding("already-ranked", { created_at: 0 }),
+      // A rank that disagrees with the severity is repaired, not trusted.
+      finding("wrong-rank", {
+        severity: "low",
+        severity_rank: 4,
+        created_at: 0,
+      }),
       ...Array.from({ length: 21 }, (_, index) =>
         finding(`legacy-${index}`, {
           severity: severities[index % 5],
@@ -2729,6 +2773,7 @@ describe("finding totals, severity sort and rank backfill", () => {
     await run(null);
     // 20 rows read, one of them already ranked.
     expect(patch).toHaveBeenCalledTimes(19);
+    expect(tables.findings[1].severity_rank).toBe(1);
     expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
     expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
       0,
@@ -2737,11 +2782,12 @@ describe("finding totals, severity sort and rank backfill", () => {
     );
     await run("20");
     expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
-    expect(patch).toHaveBeenCalledTimes(21);
+    expect(patch).toHaveBeenCalledTimes(22);
     expect(
       tables.findings.map((row) => [row.severity, row.severity_rank]),
     ).toEqual([
       ["high", 3],
+      ["low", 1],
       ...Array.from({ length: 21 }, (_, index) => [
         severities[index % 5],
         index % 5,
@@ -2749,11 +2795,11 @@ describe("finding totals, severity sort and rank backfill", () => {
     ]);
     // The rank is the only field written: the report version is untouched.
     expect(
-      tables.findings.slice(1).every((row) => row.updated_at === 100),
+      tables.findings.slice(2).every((row) => row.updated_at === 100),
     ).toBe(true);
 
     await run(null);
     await run("20");
-    expect(patch).toHaveBeenCalledTimes(21);
+    expect(patch).toHaveBeenCalledTimes(22);
   });
 });

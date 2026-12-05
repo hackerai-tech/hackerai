@@ -541,6 +541,32 @@ function FindingsPageContent() {
   // number is then a floor.
   const formatCount = (value: number) =>
     counts?.truncated ? `${value}+` : String(value);
+  // A page can come back empty while later pages or the totals still hold
+  // matches: the server filters rows after reading them. That is not "no
+  // results".
+  const hasMoreFindings =
+    findingsQuery.status === "CanLoadMore" ||
+    findingsQuery.status === "LoadingMore";
+  const hasMatches =
+    findings.length > 0 || hasMoreFindings || totalFindingCount > 0;
+  const statusTotals = counts
+    ? [
+        ...(status !== "closed"
+          ? [`${formatCount(counts.active)} active`]
+          : []),
+        ...(status !== "active"
+          ? [`${formatCount(counts.closed)} closed`]
+          : []),
+      ].join(" · ")
+    : "";
+  // Past the count bound a severity with 0 may still have findings outside
+  // the counted window, so every severity is shown as a floor.
+  const severityChips =
+    !counts || status === "closed"
+      ? []
+      : counts.truncated
+        ? SEVERITIES
+        : SEVERITIES.filter((value) => counts.active_by_severity[value] > 0);
 
   const selectedIdSet = new Set(selectedIds);
   const loadedIds = findings.map((finding) => finding.finding_id);
@@ -782,7 +808,10 @@ function FindingsPageContent() {
               type="button"
               variant="outline"
               size="sm"
-              disabled={isExporting || findings.length === 0}
+              disabled={
+                isExporting ||
+                (findings.length === 0 && totalFindingCount === 0)
+              }
               onClick={() => void handleExport()}
               aria-label="Export all matching findings as CSV"
             >
@@ -1034,7 +1063,7 @@ function FindingsPageContent() {
                           : "Newest findings first"}
                     </p>
                   </div>
-                  {findings.length > 0 || isSelecting ? (
+                  {hasMatches || isSelecting ? (
                     <div className="flex items-center gap-2">
                       {search.trim() || deferredSearch ? null : (
                         <FilterSelect
@@ -1062,36 +1091,33 @@ function FindingsPageContent() {
                           Select loaded
                         </label>
                       ) : null}
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        aria-label={
-                          isSelecting ? "Cancel selection" : "Select findings"
-                        }
-                        onClick={() => setSelecting(!isSelecting)}
-                      >
-                        {isSelecting ? "Cancel" : "Select findings"}
-                      </Button>
+                      {findings.length > 0 || isSelecting ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          aria-label={
+                            isSelecting ? "Cancel selection" : "Select findings"
+                          }
+                          onClick={() => setSelecting(!isSelecting)}
+                        >
+                          {isSelecting ? "Cancel" : "Select findings"}
+                        </Button>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
 
                 {counts && totalFindingCount > 0 ? (
                   <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                    <span className="tabular-nums">
-                      {formatCount(counts.active)} active ·{" "}
-                      {formatCount(counts.closed)} closed
-                    </span>
-                    {counts.active > 0 && (
+                    <span className="tabular-nums">{statusTotals}</span>
+                    {severityChips.length > 0 && (
                       <div
                         role="group"
                         aria-label="Active findings by severity"
                         className="flex flex-wrap gap-x-3 gap-y-1 border-l border-border pl-3"
                       >
-                        {SEVERITIES.filter(
-                          (value) => counts.active_by_severity[value] > 0,
-                        ).map((value) => (
+                        {severityChips.map((value) => (
                           <span
                             key={value}
                             className="inline-flex items-center gap-1.5 tabular-nums text-foreground/90"
@@ -1137,6 +1163,17 @@ function FindingsPageContent() {
                   findingsQuery.status === "LoadingFirstPage" ? (
                   <div className="flex min-h-64 items-center justify-center rounded-xl border border-border text-sm text-muted-foreground">
                     Loading findings…
+                  </div>
+                ) : findings.length === 0 && hasMatches ? (
+                  <div
+                    role="status"
+                    className="flex min-h-64 items-center justify-center rounded-xl border border-border p-8 text-center text-sm text-muted-foreground"
+                  >
+                    {findingsQuery.status === "CanLoadMore"
+                      ? "No findings in the results loaded so far. Load more to continue."
+                      : findingsQuery.status === "LoadingMore"
+                        ? "Loading findings…"
+                        : "Updating findings…"}
                   </div>
                 ) : findings.length === 0 ? (
                   <div className="flex min-h-80 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border p-8 text-center">

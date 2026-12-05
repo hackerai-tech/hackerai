@@ -21,6 +21,7 @@ import { EVIDENCE_BASIS_FIELDS } from "../lib/findings/evidence-status";
 import { internalMutation, mutation, query } from "./lib/serviceFunctions";
 import type { QueryCtx } from "./lib/serviceFunctions";
 import { paginationOptsValidator } from "convex/server";
+import type { PaginationResult } from "convex/server";
 import { ConvexError, getConvexSize, v } from "convex/values";
 import { validateServiceKey } from "./lib/utils";
 import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
@@ -887,50 +888,32 @@ export const listFindings = query({
         );
     }
     const search = args.search?.trim().slice(0, MAX_SEARCH_LENGTH);
-    let page: Doc<"findings">[];
-    let isDone: boolean;
-    let continueCursor: string;
+    let result: PaginationResult<Doc<"findings">>;
 
     if (search) {
-      const result = await getFindingsBySearch(
+      result = await getFindingsBySearch(
         ctx,
         identity.subject,
         search,
         args,
       ).paginate(args.paginationOpts);
-
-      page = result.page;
-      isDone = result.isDone;
-      continueCursor = result.continueCursor;
     } else if (args.sort === "severity" && !args.severity) {
       // With a severity filter every row has one rank, so the newest-first
       // facet indexes below already give this order.
-      const result = await getFindingsBySeverityRank(
-        ctx,
-        identity.subject,
-        args,
-      )
+      result = await getFindingsBySeverityRank(ctx, identity.subject, args)
         .order("desc")
         .paginate({
           ...args.paginationOpts,
           maximumBytesRead: SEVERITY_SORT_MAX_BYTES,
         });
-      page = result.page;
-      isDone = result.isDone;
-      continueCursor = result.continueCursor;
     } else {
-      const findingsQuery = getFindingsByFacets(ctx, identity.subject, args);
-
-      const result = await findingsQuery
+      result = await getFindingsByFacets(ctx, identity.subject, args)
         .order("desc")
         .paginate(args.paginationOpts);
-      page = result.page;
-      isDone = result.isDone;
-      continueCursor = result.continueCursor;
     }
 
     const summaries = await Promise.all(
-      page.map(async (finding) => {
+      result.page.map(async (finding) => {
         const chat = await getChat(ctx, finding.chat_id);
         // Membership synchronization is batched. Never show a stale old-project
         // result while a move/detach is still catching up.
@@ -945,11 +928,9 @@ export const listFindings = query({
       }),
     );
 
-    return {
-      page: summaries.filter((row) => row !== null),
-      isDone,
-      continueCursor,
-    };
+    // Keep splitCursor and pageStatus with the cursors: usePaginatedQuery
+    // splits a page that outgrew its read budget only when it is told to.
+    return { ...result, page: summaries.filter((row) => row !== null) };
   },
 });
 
@@ -1005,9 +986,11 @@ export const getFindingCounts = query({
         return counts;
     }
     const search = args.search?.trim().slice(0, MAX_SEARCH_LENGTH);
+    // The default list order (best matches for a search, otherwise newest
+    // first), so a truncated count covers the findings that list shows first.
     const findings = search
       ? getFindingsBySearch(ctx, identity.subject, search, args)
-      : getFindingsByFacets(ctx, identity.subject, args);
+      : getFindingsByFacets(ctx, identity.subject, args).order("desc");
 
     let rows = 0;
     let bytes = 0;
