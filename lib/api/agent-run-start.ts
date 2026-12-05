@@ -246,6 +246,42 @@ const readFailedStartRunHolder = (
     return chat?.active_trigger_run_id === runId ? "attached" : "unattached";
   }).catch(() => "unknown" as const);
 
+const BOUNDED_TRIGGER_RUN_ID = /^run_[a-z0-9]{20,64}$/;
+
+/**
+ * Trigger answered this start's cancel of the run it replaces. Not proof that
+ * the run was active or ended, nor that this start was associated. Only
+ * SHA-256 digests of bounded run IDs are logged, to join the two runs.
+ */
+const logReplacementCancelResponse = (
+  previousRunId: string,
+  candidateRunId: string,
+) => {
+  try {
+    if (
+      !BOUNDED_TRIGGER_RUN_ID.test(previousRunId) ||
+      !BOUNDED_TRIGGER_RUN_ID.test(candidateRunId)
+    )
+      return;
+    const sha256 = (value: string) =>
+      createHash("sha256").update(value).digest("hex");
+    console.info(
+      JSON.stringify({
+        level: "info",
+        event: "agent_run_replacement_cancel_response",
+        service: "hackerai-web",
+        timestamp: new Date().toISOString(),
+        replacement_cancel_event_version: 1,
+        cancel_response: "fulfilled",
+        previous_trigger_run_id_sha256: sha256(previousRunId),
+        candidate_trigger_run_id_sha256: sha256(candidateRunId),
+      }),
+    );
+  } catch {
+    // Optional diagnostics must not change the replacement.
+  }
+};
+
 /** The chat's run owner, read before dispatch for an ordinary start. */
 export type AgentRunPreviousOwner = {
   runId: string | null;
@@ -322,7 +358,9 @@ export const finalizeStartedAgentRun = async ({
         // A failed close must remain discoverable by Stop or a later send.
         if (previousRunId && previousRunId !== runId) {
           failureStage = "cancel_previous_run";
-          await cancelAgentTriggerRun(previousRunId);
+          await cancelAgentTriggerRun(previousRunId, () =>
+            logReplacementCancelResponse(previousRunId, runId),
+          );
         }
         if (
           expectedApprovalSessionId &&
