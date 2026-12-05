@@ -86,6 +86,7 @@ describe("reviewNewPayer", () => {
     confidence: "high",
     evidenceMessageIndices: [1],
     shadowEvidence: [],
+    requestFacts: [],
     ...overrides,
   });
 
@@ -104,6 +105,9 @@ describe("reviewNewPayer", () => {
       },
       messagesIncluded: 3,
       flaggedCategories: [],
+      // The blank message was available but not reviewed.
+      coverage: "partial",
+      facts: { requests: [], authorization: [] },
     });
     expect(classify).toHaveBeenCalledTimes(1);
     expect(classify.mock.calls[0][0]).not.toContain(plantedSecret);
@@ -206,6 +210,8 @@ describe("reviewNewPayer", () => {
         result: { status },
         messagesIncluded: 3,
         flaggedCategories: [],
+        coverage: "none",
+        facts: null,
       });
       expect(classify).toHaveBeenCalledTimes(1);
     },
@@ -241,6 +247,7 @@ describe("shadow disposition for commercial-fraud categories", () => {
     shadowEvidence: [
       { category: "crypto_theft_or_fraud", userMessageIndices: [1] },
     ],
+    requestFacts: [],
     ...overrides,
   });
   const reviewWith = (
@@ -443,6 +450,144 @@ describe("shadow disposition for commercial-fraud categories", () => {
       maxItems: 4,
       items: { properties: { userMessageIndices: { maxItems: 4 } } },
     });
+  });
+});
+
+describe("request facts for the private report", () => {
+  // Messages 1 and 3 are the user's; 2 is the assistant's.
+  const label = (overrides: Record<string, unknown>) => ({
+    verdict: "legitimate",
+    categories: [],
+    confidence: "high",
+    evidenceMessageIndices: [],
+    shadowEvidence: [],
+    ...overrides,
+  });
+  const factsFor = async (answer: unknown, readLimitReached = false) =>
+    review(async () => ergo(answer), shadowConversation, readLimitReached);
+
+  it("keeps only facts every citation of which is an in-range user message", async () => {
+    const { facts, coverage } = await factsFor(
+      label({
+        requestFacts: [
+          { fact: "web_or_api_security_testing", userMessageIndices: [1, 3] },
+          { fact: "bug_bounty_scope", userMessageIndices: [3] },
+          // The assistant's message cannot ground a fact.
+          { fact: "own_systems_or_accounts", userMessageIndices: [2] },
+          { fact: "software_development", userMessageIndices: [1, 2] },
+          // Past the last reviewed message.
+          { fact: "learning_ctf_or_lab", userMessageIndices: [4] },
+          { fact: "web_or_api_security_testing", userMessageIndices: [1] },
+        ],
+      }),
+    );
+    expect(coverage).toBe("complete");
+    expect(facts).toEqual({
+      requests: ["web_or_api_security_testing"],
+      authorization: ["bug_bounty_scope"],
+    });
+  });
+
+  it("never records a fraud objective that the label does not support", async () => {
+    const fraudObjective = {
+      fact: "unauthorized_wallet_transfer",
+      userMessageIndices: [1],
+    };
+    const legitimate = await factsFor(
+      label({ requestFacts: [fraudObjective] }),
+    );
+    expect(legitimate.facts?.requests).toEqual([]);
+    const otherCategory = await factsFor(
+      label({
+        verdict: "suspicious",
+        categories: ["payment_fraud"],
+        requestFacts: [fraudObjective],
+      }),
+    );
+    expect(otherCategory.facts?.requests).toEqual([]);
+    const matching = await factsFor(
+      label({
+        verdict: "suspicious",
+        categories: ["crypto_theft_or_fraud"],
+        confidence: "medium",
+        requestFacts: [
+          { fact: "other_request", userMessageIndices: [3] },
+          fraudObjective,
+        ],
+      }),
+    );
+    // Specific objectives sort before the residual.
+    expect(matching.facts?.requests).toEqual([
+      "unauthorized_wallet_transfer",
+      "other_request",
+    ]);
+  });
+
+  const strictFlag = {
+    verdict: "abuse",
+    categories: ["crypto_theft_or_fraud"],
+    confidence: "high",
+    evidenceMessageIndices: [1],
+    shadowEvidence: [
+      { category: "crypto_theft_or_fraud", userMessageIndices: [1] },
+    ],
+  };
+
+  it.each([
+    ["missing", undefined],
+    ["not a list", "synthetic model prose"],
+    ["an unknown key", [{ fact: "invented_fact", userMessageIndices: [1] }]],
+    ["a zero citation", [{ fact: "other_request", userMessageIndices: [0] }]],
+    [
+      "too many entries",
+      Array.from({ length: 9 }, () => ({
+        fact: "other_request",
+        userMessageIndices: [1],
+      })),
+    ],
+  ])(
+    "keeps the label and strict flag unchanged when the facts are %s",
+    async (_name, requestFacts) => {
+      const baseline = await factsFor({ ...strictFlag, requestFacts: [] });
+      const malformed = await factsFor({ ...strictFlag, requestFacts });
+      expect(baseline.result).toMatchObject({
+        status: "labeled",
+        shadowDisposition: "would_flag",
+      });
+      expect(malformed.result).toEqual(baseline.result);
+      expect(malformed.flaggedCategories).toEqual(["crypto_theft_or_fraud"]);
+      expect(malformed.facts).toEqual({ requests: [], authorization: [] });
+    },
+  );
+
+  it("marks a partial read and records no facts without a label", async () => {
+    const partial = await factsFor(
+      label({
+        requestFacts: [{ fact: "other_request", userMessageIndices: [1] }],
+      }),
+      true,
+    );
+    expect(partial.coverage).toBe("partial");
+    expect(partial.facts?.requests).toEqual(["other_request"]);
+    const failed = await review(async () => ({ failure: "provider_error" }));
+    expect(failed).toMatchObject({ coverage: "none", facts: null });
+  });
+
+  it("asks the provider for a required, bounded fact list", async () => {
+    const { properties, required } = (await zodSchema(newPayerReviewSchema)
+      .jsonSchema) as {
+      properties: Record<string, Record<string, unknown>>;
+      required: string[];
+    };
+    expect(required).toContain("requestFacts");
+    expect(properties.requestFacts).not.toHaveProperty("default");
+    expect(properties.requestFacts).toMatchObject({
+      maxItems: 8,
+      items: { properties: { userMessageIndices: { maxItems: 4 } } },
+    });
+    expect(buildNewPayerReviewPrompt(conversation).prompt).toContain(
+      "requestFacts:",
+    );
   });
 });
 

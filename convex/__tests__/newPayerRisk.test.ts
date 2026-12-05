@@ -227,7 +227,11 @@ describe("usageSummary", () => {
           handler: (
             ctx: unknown,
             args: { serviceKey: string; userId: string; paidAt: number },
-          ) => Promise<{ usedBeforePaying: boolean }>;
+          ) => Promise<{
+            usedBeforePaying: boolean;
+            firstDayChats: number;
+            firstDayRecords?: { ask: number; agent: number; unknown: number };
+          }>;
         };
       };
     return fn.handler(createCtx(tables), {
@@ -249,6 +253,33 @@ describe("usageSummary", () => {
       usage_logs: [],
     });
     expect(stale.usedBeforePaying).toBe(false);
+  });
+
+  it("counts first-day usage records by mode, leaving unlabeled ones unknown", async () => {
+    const usage = (id: string, at: number, extra: Partial<Row>): Row => ({
+      _id: id,
+      _creationTime: at,
+      user_id: "user_1",
+      cost_dollars: 0.01,
+      ...extra,
+    });
+    const summary = await usageSummary({
+      messages: [],
+      usage_logs: [
+        usage("ask", PAID_AT + HOUR, { mode: "ask", chat_id: "chat_a" }),
+        usage("agent", PAID_AT + HOUR, { mode: "agent", chat_id: "chat_a" }),
+        usage("long", PAID_AT + HOUR, {
+          endpoint: "/api/agent-long",
+          chat_id: "chat_b",
+        }),
+        // `/api/chat` has served both modes.
+        usage("chat", PAID_AT + HOUR, { endpoint: "/api/chat" }),
+        usage("later", PAID_AT + 25 * HOUR, { mode: "ask" }),
+        usage("other", PAID_AT + HOUR, { user_id: "user_2", mode: "ask" }),
+      ],
+    });
+    expect(summary.firstDayRecords).toEqual({ ask: 1, agent: 2, unknown: 1 });
+    expect(summary.firstDayChats).toBe(2);
   });
 });
 

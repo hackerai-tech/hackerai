@@ -6,6 +6,7 @@ import {
   runNewPayerEnforcement,
 } from "../new-payer-confirmation";
 import {
+  buildNewPayerExplainPrompt,
   newPayerConfirmSchema,
   newPayerExplainSchema,
   runNewPayerExplanation,
@@ -331,6 +332,17 @@ describe("confirmNewPayerFlag request details", () => {
       properties: Record<string, unknown>;
     };
     expect(manual.properties).not.toHaveProperty("requestDetails");
+    // Neither inherits the scheduled review's report facts.
+    const confirm = (await zodSchema(newPayerConfirmSchema).jsonSchema) as {
+      properties: Record<string, unknown>;
+    };
+    for (const prompt of [
+      classify.mock.calls[0][0],
+      buildNewPayerExplainPrompt("", true),
+    ])
+      expect(prompt).not.toContain("requestFacts");
+    expect(manual.properties).not.toHaveProperty("requestFacts");
+    expect(confirm.properties).not.toHaveProperty("requestFacts");
   });
 
   it("asks the provider for a required, bounded detail list", async () => {

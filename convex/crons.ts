@@ -2,6 +2,7 @@ import { cronJobs } from "convex/server";
 import { internal } from "./_generated/api";
 import { internalAction } from "./lib/serviceFunctions";
 import { v } from "convex/values";
+import { NEW_PAYER_REVIEW_RETENTION_MS } from "./newPayerReviews";
 
 const FEEDBACK_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
 
@@ -116,6 +117,36 @@ export const runOldFeedbackPurge = internalAction({
   },
 });
 
+/**
+ * Delete new-payer review receipts past their retention. Same batching and
+ * follow-up scheduling as the purges above.
+ */
+export const runNewPayerReviewPurge = internalAction({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    const cutoff = Date.now() - NEW_PAYER_REVIEW_RETENTION_MS;
+    const limit = 100;
+    let lastDeletedCount = 0;
+    for (let i = 0; i < 10; i++) {
+      const { deletedCount } = await ctx.runMutation(
+        internal.newPayerReviews.purgeExpired,
+        { cutoffTimeMs: cutoff, limit },
+      );
+      lastDeletedCount = deletedCount;
+      if (deletedCount < limit) break;
+    }
+    if (lastDeletedCount === limit) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.crons.runNewPayerReviewPurge,
+        {},
+      );
+    }
+    return null;
+  },
+});
+
 const crons = cronJobs();
 crons.interval(
   "maintain temporary abuse email queue",
@@ -149,6 +180,13 @@ crons.interval(
   "purge feedback older than 180d",
   { hours: 24 },
   internal.crons.runOldFeedbackPurge,
+  {},
+);
+
+crons.interval(
+  "purge new payer review receipts older than 90d",
+  { hours: 24 },
+  internal.crons.runNewPayerReviewPurge,
   {},
 );
 

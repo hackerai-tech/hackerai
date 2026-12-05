@@ -498,6 +498,27 @@ Read it with
 `pnpm exec tsx scripts/new-payer-enforcement-report.ts --expect-convex-url <url> --from <ISO> --to <ISO>`
 using `NEXT_PUBLIC_CONVEX_URL` and the report key from the environment.
 
+#### Review receipts
+
+Every reviewed account also gets one private receipt in `new_payer_reviews`
+after any enforcement step, whatever its label, from explicitly non-test,
+non-replay Production or Preview runs whose configured Convex deployment is
+the payload's. Convex re-checks identifiers, the scheduled time window, the
+deletion fence and any enrollment's account, payment time and bound run, and
+writes at most one receipt per invoice. A failed write changes nothing else
+and never retries the task. Receipts hold the closed verdict, status,
+categories and coverage; closed request objectives and user-stated
+authorization (`lib/abuse/new-payer-review-facts.ts`) that the scheduled
+review cited to in-range user messages, never text or citations; and
+first-day `usage_logs` counts by Ask, Agent or unknown mode. A review that
+labeled nothing records `insufficient_evidence` without facts. None of this
+shows that a request ran, and none of it feeds scoring or enforcement.
+Receipts are deleted with the account and expire after 90 days.
+
+`newPayerEnforcementReport.daily` with `includeReviews: true` (the CLI's
+`--include-reviews`) adds `reviews` and its own `reviewsTruncated` for
+receipts recorded in the window; without it the result is unchanged.
+
 ### Fraud review cohort and manual explanations
 
 `newPayerRisk.fraudReviewCohort` lets a service-authenticated operator page

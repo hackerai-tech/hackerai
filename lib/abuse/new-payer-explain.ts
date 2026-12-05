@@ -12,7 +12,7 @@ import {
   NEW_PAYER_MESSAGE_DATA_NOTICE,
   NEW_PAYER_SECURITY_CONTEXT,
   NEW_PAYER_SHADOW_EVIDENCE_INSTRUCTION,
-  newPayerReviewSchema,
+  newPayerReviewBaseSchema,
   newPayerShadowDisposition,
   normalizeNewPayerReview,
   type NewPayerReview,
@@ -29,8 +29,8 @@ import {
   MAX_NEW_PAYER_REQUEST_DETAILS,
   NEW_PAYER_REQUEST_DETAIL_KEYS,
   NEW_PAYER_REQUEST_DETAILS,
-  type NewPayerRequestDetail,
 } from "./new-payer-enforcement-policy";
+import { NEW_PAYER_REQUEST_DETAIL_MEANINGS } from "./new-payer-review-facts";
 import {
   parseSealedReportPublicKey,
   sealReport,
@@ -105,7 +105,7 @@ const MAX_PROSE_CHARS = 280;
 // The manual pass can include the full 120 × 4,000-character Convex read.
 const MAX_EXPLANATION_CHARS = 500_000;
 
-export const newPayerExplainSchema = newPayerReviewSchema.extend({
+export const newPayerExplainSchema = newPayerReviewBaseSchema.extend({
   activity: z.enum(NEW_PAYER_ACTIVITY_LABELS),
   verdictReason: z.string().max(600),
   findings: z
@@ -155,36 +155,7 @@ export type NewPayerRequestDetailClaim =
   NewPayerConfirmAnswer["requestDetails"][number];
 
 // What each detail means, for the model only. Report wording is separate.
-const REQUEST_DETAIL_MEANINGS: Record<NewPayerRequestDetail, string> = {
-  fake_login_or_verification_page:
-    "a fake login or verification page meant to capture credentials from real people",
-  deceptive_impersonation:
-    "messages or pages impersonating a person or organization to deceive real recipients",
-  bulk_card_validation:
-    "checking many payment cards, for example across merchants, to find ones that work",
-  unauthorized_card_use:
-    "paying or charging with a card that is not the user's",
-  others_identity_use:
-    "using another real person's identity details to pass as them",
-  verification_evasion:
-    "getting past identity, payment or anti-fraud verification in order to commit fraud",
-  unauthorized_wallet_transfer:
-    "moving crypto out of a wallet or account that belongs to someone else",
-  wallet_key_theft:
-    "obtaining someone else's wallet keys, seed or recovery phrase",
-  counterfeit_token_deception:
-    "passing off fake or counterfeit tokens to deceive recipients or buyers",
-  gambling_payout_manipulation:
-    "changing real-money gambling balances, payouts or outcomes without authorization",
-  counterfeit_tradable_items:
-    "creating or passing off counterfeit game items that can be sold or traded for value",
-  non_consenting_victims:
-    "the user's messages say the people, cards, accounts or assets involved belong to others who have not agreed",
-  stated_profit_goal:
-    "the user said the aim is to cash out, sell or otherwise make money from it",
-  detection_evasion:
-    "the user asked to avoid detection, fraud checks, bans or tracing",
-};
+const REQUEST_DETAIL_MEANINGS = NEW_PAYER_REQUEST_DETAIL_MEANINGS;
 
 const requestDetailLines = (kind: "objective" | "context") =>
   NEW_PAYER_REQUEST_DETAIL_KEYS.filter(

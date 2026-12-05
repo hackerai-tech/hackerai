@@ -52,6 +52,21 @@ describe("new payer enforcement report CLI", () => {
     });
   });
 
+  it("asks for review receipts only with --include-reviews", async () => {
+    const { query } = await cli([
+      "--expect-convex-url",
+      URL,
+      ...window,
+      "--include-reviews",
+    ]);
+    expect(query).toHaveBeenCalledWith(expect.anything(), {
+      serviceKey: "synthetic-report-key",
+      from: Date.parse("2026-12-01T06:00:00Z"),
+      to: Date.parse("2026-12-02T06:00:00Z"),
+      includeReviews: true,
+    });
+  });
+
   it.each([
     [
       "another deployment",
