@@ -21,7 +21,7 @@ const privateHeaders = { "Cache-Control": "private, no-store" };
 async function context(req: NextRequest) {
   const { userId, subscription, organizationId } = await getUserIDAndPro(req);
   await assertUserCanAccessChatHistory(userId);
-  const enabled = await canUseSchedules(userId, subscription);
+  const enabled = canUseSchedules(subscription);
   return {
     enabled,
     organizationId,

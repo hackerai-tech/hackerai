@@ -196,11 +196,10 @@ export const createManageSchedules = (
       let cadence: ScheduleEvent["cadence"];
       try {
         // Re-checked on every call against the current plan, not the tier
-        // the run started with, so a stale assignment or a downgrade during
-        // a long run can't change schedules. Pausing stays available, as on
-        // the schedules page.
+        // the run started with, so a downgrade during a long run can't
+        // change schedules. Pausing stays available, as on the schedules
+        // page.
         const enabled = await canAgentUseSchedules(
-          context.userID,
           getCurrentAgentEntitlementContext({
             userId: context.userID,
             organizationId,
