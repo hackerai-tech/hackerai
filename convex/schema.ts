@@ -35,6 +35,12 @@ import {
   newPayerRequestDetailValidator,
   newPayerEnforcementTargetValidator,
   newPayerModelCostStatusValidator,
+  newPayerAbuseCategoryValidator,
+  newPayerReviewCoverageValidator,
+  newPayerReviewRequestValidator,
+  newPayerReviewStatusValidator,
+  newPayerReviewVerdictValidator,
+  newPayerStatedAuthorizationValidator,
 } from "./lib/newPayerEnforcementValidators";
 import {
   abuseCaseFields,
@@ -1743,6 +1749,38 @@ export default defineSchema({
     .index("by_user", ["user_id"])
     .index("by_decided_at", ["decided_at"])
     .index("by_state_qualified_at", ["state", "qualified_at"]),
+
+  // One private receipt per scheduled new-payer review, for the daily
+  // report. Closed labels, grounded closed facts and counts only; never
+  // message text, citations or model prose. Expired by `crons.ts`.
+  new_payer_reviews: defineTable({
+    user_id: v.string(),
+    stripe_invoice_id: v.string(),
+    paid_at: v.number(),
+    reviewed_at: v.number(),
+    trigger_run_id: v.string(),
+    version: v.string(),
+    status: newPayerReviewStatusValidator,
+    verdict: newPayerReviewVerdictValidator,
+    categories: v.array(newPayerAbuseCategoryValidator),
+    coverage: newPayerReviewCoverageValidator,
+    // Absent when nothing was labeled.
+    requests: v.optional(v.array(newPayerReviewRequestValidator)),
+    authorization: v.optional(v.array(newPayerStatedAuthorizationValidator)),
+    // Absent when the usage read predates these counts.
+    observed_usage: v.optional(
+      v.object({
+        ask_records: v.number(),
+        agent_records: v.number(),
+        unknown_records: v.number(),
+        distinct_chats: v.number(),
+        truncated: v.boolean(),
+      }),
+    ),
+  })
+    .index("by_invoice", ["stripe_invoice_id"])
+    .index("by_user", ["user_id"])
+    .index("by_reviewed_at", ["reviewed_at"]),
 
   notes: defineTable({
     user_id: v.string(),

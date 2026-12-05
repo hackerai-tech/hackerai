@@ -95,6 +95,7 @@ import type * as messages from "../messages.js";
 import type * as modelHistory from "../modelHistory.js";
 import type * as newPayerEnforcement from "../newPayerEnforcement.js";
 import type * as newPayerEnforcementReport from "../newPayerEnforcementReport.js";
+import type * as newPayerReviews from "../newPayerReviews.js";
 import type * as newPayerRisk from "../newPayerRisk.js";
 import type * as nextActions from "../nextActions.js";
 import type * as noteMigrations from "../noteMigrations.js";
@@ -225,6 +226,7 @@ declare const fullApi: ApiFromModules<{
   modelHistory: typeof modelHistory;
   newPayerEnforcement: typeof newPayerEnforcement;
   newPayerEnforcementReport: typeof newPayerEnforcementReport;
+  newPayerReviews: typeof newPayerReviews;
   newPayerRisk: typeof newPayerRisk;
   nextActions: typeof nextActions;
   noteMigrations: typeof noteMigrations;

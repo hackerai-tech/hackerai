@@ -18,7 +18,11 @@ const MAX_FIRST_DAY_ROWS = 2_000;
 /**
  * Usage counts for a new payer's risk score: whether the user sent or received
  * any message in the week before paying, and their AI cost and distinct chats
- * in the first day after. Returns counts only, never message content.
+ * in the first day after. `firstDayRecords` counts those server-written usage
+ * records by mode (`unknown` when a record names neither) for the private
+ * review report; it shows recorded platform use, not what any request did,
+ * and is optional so workers tolerate deployments that predate it. Returns
+ * counts only, never message content.
  */
 export const usageSummary = query({
   args: {
@@ -31,6 +35,9 @@ export const usageSummary = query({
     firstDayCostDollars: v.number(),
     firstDayChats: v.number(),
     truncated: v.boolean(),
+    firstDayRecords: v.optional(
+      v.object({ ask: v.number(), agent: v.number(), unknown: v.number() }),
+    ),
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
@@ -59,10 +66,19 @@ export const usageSummary = query({
 
     const rows = firstDay.slice(0, MAX_FIRST_DAY_ROWS);
     const chats = new Set<string>();
+    const records = { ask: 0, agent: 0, unknown: 0 };
     let cost = 0;
     for (const row of rows) {
       if (Number.isFinite(row.cost_dollars)) cost += row.cost_dollars;
       if (row.chat_id) chats.add(row.chat_id);
+      // `/api/chat` has served both modes, so only an explicit mode or an
+      // Agent-only endpoint classifies a record.
+      const mode =
+        row.mode ??
+        (row.endpoint === "/api/agent" || row.endpoint === "/api/agent-long"
+          ? "agent"
+          : "unknown");
+      records[mode]++;
     }
 
     return {
@@ -70,6 +86,7 @@ export const usageSummary = query({
       firstDayCostDollars: cost,
       firstDayChats: chats.size,
       truncated: firstDay.length > MAX_FIRST_DAY_ROWS,
+      firstDayRecords: records,
     };
   },
 });

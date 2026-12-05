@@ -1,11 +1,17 @@
 import { v } from "convex/values";
 import { query } from "./lib/serviceFunctions";
 import {
+  newPayerAbuseCategoryValidator,
   newPayerEnforcementCategoryValidator,
   newPayerEnforcementHoldValidator,
   newPayerEnforcementRequestLabelValidator,
   newPayerEnforcementTargetValidator,
   newPayerRequestDetailValidator,
+  newPayerReviewCoverageValidator,
+  newPayerReviewRequestValidator,
+  newPayerReviewStatusValidator,
+  newPayerReviewVerdictValidator,
+  newPayerStatedAuthorizationValidator,
 } from "./lib/newPayerEnforcementValidators";
 import { validateNewPayerReportKey } from "./lib/newPayerReportAuth";
 import {
@@ -16,6 +22,35 @@ import {
 /** A Chicago calendar day is at most 25 hours; one hour of slack. */
 export const MAX_REPORT_WINDOW_MS = 26 * 60 * 60 * 1000;
 export const MAX_REPORT_ROWS = 200;
+export const MAX_REPORT_REVIEWS = 500;
+
+const reviewRow = v.object({
+  userId: v.string(),
+  stripeInvoiceId: v.string(),
+  reviewedAt: v.number(),
+  paidAt: v.number(),
+  version: v.string(),
+  verdict: newPayerReviewVerdictValidator,
+  status: newPayerReviewStatusValidator,
+  categories: v.array(newPayerAbuseCategoryValidator),
+  coverage: newPayerReviewCoverageValidator,
+  requests: v.union(v.array(newPayerReviewRequestValidator), v.null()),
+  authorization: v.union(
+    v.array(newPayerStatedAuthorizationValidator),
+    v.null(),
+  ),
+  observedUsage: v.union(
+    v.object({
+      askRecords: v.number(),
+      agentRecords: v.number(),
+      unknownRecords: v.number(),
+      distinctChats: v.number(),
+      truncated: v.boolean(),
+    }),
+    v.null(),
+  ),
+  execution: v.literal("unverified"),
+});
 
 const noticeStatus = v.union(
   v.literal("not_queued"),
@@ -38,13 +73,29 @@ const noticeStatus = v.union(
  * recorded, including for every decision made before details existed.
  * `execution` is always `unverified`: details describe requests, and nothing
  * here observes whether anything ran.
+ *
+ * With `includeReviews: true`, `reviews` also lists every scheduled review
+ * receipt recorded in the window, whatever its label, with its own
+ * `reviewsTruncated`. A review that labeled nothing reports
+ * `insufficient_evidence` with its status, coverage `none` and null facts.
+ * `requests` and `authorization` are closed keys grounded in the user's own
+ * messages; `observedUsage` counts server-written usage records. Neither
+ * shows that a request was carried out, so `execution` stays `unverified`.
+ * Without the flag the result is unchanged.
  */
 export const daily = query({
-  args: { serviceKey: v.string(), from: v.number(), to: v.number() },
+  args: {
+    serviceKey: v.string(),
+    from: v.number(),
+    to: v.number(),
+    includeReviews: v.optional(v.boolean()),
+  },
   returns: v.object({
     from: v.number(),
     to: v.number(),
     truncated: v.boolean(),
+    reviews: v.optional(v.array(reviewRow)),
+    reviewsTruncated: v.optional(v.boolean()),
     decisions: v.array(
       v.object({
         reference: v.string(),
@@ -173,11 +224,52 @@ export const daily = query({
               : { status: "unknown" as const },
       });
     }
+    if (args.includeReviews !== true)
+      return {
+        from,
+        to,
+        truncated: rows.length > MAX_REPORT_ROWS,
+        decisions,
+      };
+    const receipts = await ctx.db
+      .query("new_payer_reviews")
+      .withIndex("by_reviewed_at", (q) =>
+        q.gte("reviewed_at", from).lt("reviewed_at", to),
+      )
+      .take(MAX_REPORT_REVIEWS + 1);
+    const reviews = receipts.slice(0, MAX_REPORT_REVIEWS).map((row) => {
+      const usage = row.observed_usage;
+      return {
+        userId: row.user_id,
+        stripeInvoiceId: row.stripe_invoice_id,
+        reviewedAt: row.reviewed_at,
+        paidAt: row.paid_at,
+        version: row.version,
+        verdict: row.verdict,
+        status: row.status,
+        categories: row.categories,
+        coverage: row.coverage,
+        requests: row.requests ?? null,
+        authorization: row.authorization ?? null,
+        observedUsage: usage
+          ? {
+              askRecords: usage.ask_records,
+              agentRecords: usage.agent_records,
+              unknownRecords: usage.unknown_records,
+              distinctChats: usage.distinct_chats,
+              truncated: usage.truncated,
+            }
+          : null,
+        execution: "unverified" as const,
+      };
+    });
     return {
       from,
       to,
       truncated: rows.length > MAX_REPORT_ROWS,
       decisions,
+      reviews,
+      reviewsTruncated: receipts.length > MAX_REPORT_REVIEWS,
     };
   },
 });

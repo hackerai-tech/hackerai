@@ -24,6 +24,7 @@ import {
   newPayerEnforcementContext,
   runNewPayerEnforcement,
 } from "@/lib/abuse/new-payer-confirmation";
+import { recordNewPayerReviewReceipt } from "@/lib/abuse/new-payer-review-receipt";
 
 export const newPayerRiskPayloadSchema = z.object({
   convexUrl: z.string().min(1),
@@ -59,6 +60,8 @@ export type NewPayerRiskPayload = z.infer<typeof newPayerRiskPayloadSchema>;
  * comparison with later Stripe outcomes. Only an enrolled paid start whose
  * review is a strict flag goes on to the confirmation and decision in
  * `lib/abuse/new-payer-confirmation.ts`; every other run acts on nothing.
+ * After any enforcement, every reviewed account also gets one private
+ * report receipt; its outcome never changes, retries or repeats anything.
  */
 export const newPayerRiskScoreTask = schemaTask({
   id: "new-payer-risk-score",
@@ -119,12 +122,12 @@ export const newPayerRiskScoreTask = schemaTask({
         paidAt: payload.payment.paidAt,
       },
     );
-    const { result, messagesIncluded, flaggedCategories } =
-      await reviewNewPayer({
-        messages: excerpt.messages,
-        readLimitReached: excerpt.truncated,
-        classify: classifyNewPayerReview,
-      });
+    const review = await reviewNewPayer({
+      messages: excerpt.messages,
+      readLimitReached: excerpt.truncated,
+      classify: classifyNewPayerReview,
+    });
+    const { result, messagesIncluded, flaggedCategories } = review;
 
     // Closed labels and counts only: never message text, citations or model
     // prose. Recording the disposition acts on nothing by itself.
@@ -205,11 +208,31 @@ export const newPayerRiskScoreTask = schemaTask({
       // Closed statuses only; never categories, citations or model text.
       logger.info("New payer enforcement", { status: enforcement });
     }
+
+    const receipt = await recordNewPayerReviewReceipt({
+      payloadConvexUrl: payload.convexUrl,
+      workerConvexUrl: process.env.NEXT_PUBLIC_CONVEX_URL,
+      run: ctx.run,
+      environmentType: ctx.environment.type,
+      userId: payload.userId,
+      stripeInvoiceId: payload.stripeInvoiceId,
+      paidAt: payload.payment.paidAt,
+      version: NEW_PAYER_REVIEW_VERSION,
+      review,
+      usage,
+      record: (args) =>
+        getConvexClient().mutation(api.newPayerReviews.record, {
+          serviceKey,
+          ...args,
+        }),
+    });
+    logger.info("New payer review receipt", { status: receipt });
     return {
       version: NEW_PAYER_RISK_VERSION,
       ...score,
       reviewStatus: result.status,
       ...(enforcement ? { enforcement } : {}),
+      reviewReceipt: receipt,
     };
   },
 });

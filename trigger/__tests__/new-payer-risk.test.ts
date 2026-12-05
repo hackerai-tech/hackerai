@@ -1,0 +1,192 @@
+/** @jest-environment node */
+jest.mock("@trigger.dev/sdk", () => ({
+  schemaTask: (config: unknown) => config,
+  logger: { info: jest.fn() },
+}));
+jest.mock("@/lib/posthog/server", () => ({
+  phLogger: { event: jest.fn(), flush: jest.fn(async () => undefined) },
+}));
+jest.mock("@/lib/abuse/new-payer-model", () => ({
+  classifyNewPayerReview: jest.fn(),
+  classifyNewPayerConfirmation: jest.fn(),
+}));
+const convex = { query: jest.fn(), mutation: jest.fn() };
+jest.mock("@/lib/db/convex-client", () => ({
+  getConvexClient: () => convex,
+  setConvexUrl: jest.fn(),
+}));
+import { getFunctionName } from "convex/server";
+import { logger } from "@trigger.dev/sdk";
+import { phLogger } from "@/lib/posthog/server";
+import {
+  classifyNewPayerConfirmation,
+  classifyNewPayerReview,
+} from "@/lib/abuse/new-payer-model";
+import { newPayerRiskScoreTask } from "../new-payer-risk";
+
+// Synthetic identifiers and inert text only.
+const CONVEX = "https://fixture.convex.cloud";
+const PAID_AT = Date.parse("2026-12-01T00:00:00Z");
+const MESSAGE = "Synthetic request stating a fraudulent objective.";
+const payload = {
+  convexUrl: CONVEX,
+  userId: "user_subject",
+  stripeCustomerId: "cus_synthetic1",
+  stripeInvoiceId: "in_synthetic1",
+  payment: {
+    paidAt: PAID_AT,
+    amountCents: 2_000,
+    // Enough points to select the account for review.
+    riskLevel: "elevated",
+    wallet: null,
+    declinedCardsBefore: 3,
+    declinedCardsCapped: false,
+    signedUpAt: PAID_AT - 60_000,
+  },
+  enforcement: { target: "production" as const },
+};
+const options = (isTest = false) => ({
+  ctx: {
+    run: { id: "run_scheduled1", isTest, isReplay: false },
+    environment: { type: "PRODUCTION" },
+  },
+});
+const task = newPayerRiskScoreTask as unknown as {
+  run: (payload: object, options: object) => Promise<Record<string, unknown>>;
+};
+
+// A strict flag with report facts: in-range user citations only.
+const flag = {
+  verdict: "abuse",
+  categories: ["payment_fraud"],
+  confidence: "high",
+  evidenceMessageIndices: [1],
+  shadowEvidence: [{ category: "payment_fraud", userMessageIndices: [1] }],
+  requestFacts: [
+    { fact: "bulk_card_validation", userMessageIndices: [1] },
+    { fact: "own_systems_or_accounts", userMessageIndices: [2] },
+  ],
+};
+
+const called = () =>
+  convex.mutation.mock.calls.map(([reference]) => getFunctionName(reference));
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  process.env.CONVEX_SERVICE_ROLE_KEY = "synthetic-service-key";
+  process.env.NEXT_PUBLIC_CONVEX_URL = CONVEX;
+  convex.query.mockImplementation(async (reference) =>
+    getFunctionName(reference) === "newPayerRisk:usageSummary"
+      ? {
+          usedBeforePaying: false,
+          firstDayCostDollars: 30,
+          firstDayChats: 2,
+          truncated: false,
+          firstDayRecords: { ask: 1, agent: 3, unknown: 0 },
+        }
+      : {
+          messages: [
+            { role: "user", text: MESSAGE },
+            { role: "assistant", text: "Synthetic assistant reply." },
+          ],
+          truncated: false,
+        },
+  );
+  convex.mutation.mockImplementation(async (reference) => {
+    switch (getFunctionName(reference)) {
+      case "newPayerEnforcement:reserveConfirmation":
+        return { outcome: "reserved", recordsRequestDetails: true };
+      case "newPayerEnforcement:recordDecision":
+        return { decision: "held", heldReason: "not_corroborated" };
+      default:
+        return { status: "recorded" };
+    }
+  });
+  jest
+    .mocked(classifyNewPayerReview)
+    .mockResolvedValue({ route: "ergo", answer: flag });
+  // An unusable confirmation holds; the decision path is what matters here.
+  jest
+    .mocked(classifyNewPayerConfirmation)
+    .mockResolvedValue({ failure: "provider_error" });
+});
+
+describe("new payer risk task review receipt", () => {
+  it("records the receipt after the decision without another model call", async () => {
+    const result = await task.run(payload, options());
+
+    expect(classifyNewPayerReview).toHaveBeenCalledTimes(1);
+    expect(classifyNewPayerConfirmation).toHaveBeenCalledTimes(1);
+    expect(called()).toEqual([
+      "newPayerEnforcement:reserveConfirmation",
+      "newPayerEnforcement:recordDecision",
+      "newPayerReviews:record",
+    ]);
+    // The enforcement path received exactly what it did before receipts.
+    expect(convex.mutation.mock.calls[0][1]).toMatchObject({
+      categories: ["payment_fraud"],
+    });
+    const receipt = convex.mutation.mock.calls[2][1];
+    expect(receipt).toEqual({
+      serviceKey: "synthetic-service-key",
+      userId: "user_subject",
+      stripeInvoiceId: "in_synthetic1",
+      paidAt: PAID_AT,
+      runId: "run_scheduled1",
+      version: "new-payer-review-v6",
+      status: "labeled",
+      verdict: "abuse",
+      categories: ["payment_fraud"],
+      coverage: "complete",
+      // The assistant-cited authorization is not grounded.
+      requests: ["bulk_card_validation"],
+      authorization: [],
+      observedUsage: {
+        askRecords: 1,
+        agentRecords: 3,
+        unknownRecords: 0,
+        distinctChats: 2,
+        truncated: false,
+      },
+    });
+    expect(result).toMatchObject({
+      enforcement: "held",
+      reviewReceipt: "recorded",
+    });
+    // Facts and message text reach no event, log or task output.
+    const emitted = JSON.stringify([
+      jest.mocked(phLogger.event).mock.calls,
+      jest.mocked(logger.info).mock.calls,
+      result,
+    ]);
+    for (const privateValue of [MESSAGE, "bulk_card_validation", "requests"])
+      expect(emitted).not.toContain(privateValue);
+  });
+
+  it("keeps the enforcement result when the receipt write fails", async () => {
+    convex.mutation.mockImplementation(async (reference) => {
+      switch (getFunctionName(reference)) {
+        case "newPayerEnforcement:reserveConfirmation":
+          return { outcome: "reserved", recordsRequestDetails: true };
+        case "newPayerEnforcement:recordDecision":
+          return { decision: "held", heldReason: "not_corroborated" };
+        default:
+          throw new Error("Could not find public function");
+      }
+    });
+    await expect(task.run(payload, options())).resolves.toMatchObject({
+      enforcement: "held",
+      reviewReceipt: "unavailable",
+    });
+    expect(classifyNewPayerReview).toHaveBeenCalledTimes(1);
+    expect(classifyNewPayerConfirmation).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes no receipt from a test run", async () => {
+    await expect(task.run(payload, options(true))).resolves.toMatchObject({
+      enforcement: "test_or_replay_run",
+      reviewReceipt: "test_or_replay_run",
+    });
+    expect(called()).toEqual([]);
+  });
+});

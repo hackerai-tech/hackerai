@@ -1,6 +1,7 @@
 /** @jest-environment node */
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: (config: unknown) => config,
+  internalMutation: (config: unknown) => config,
   query: (config: unknown) => config,
 }));
 jest.mock("../lib/utils", () => ({
@@ -10,6 +11,7 @@ jest.mock("../lib/utils", () => ({
 }));
 import * as enforcement from "../newPayerEnforcement";
 import * as report from "../newPayerEnforcementReport";
+import * as reviews from "../newPayerReviews";
 import * as suspensions from "../userSuspensions";
 import { database } from "../../__mocks__/abuse-database";
 
@@ -529,5 +531,232 @@ describe("new payer enforcement report", () => {
         to: NOW + 1,
       }),
     ).rejects.toThrow("Unauthorized");
+  });
+});
+
+describe("new payer review receipts", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  // A scheduled review runs a day after the charge.
+  const REVIEWED_AT = PAID_AT + DAY + 60_000;
+  const receipt = {
+    ...identity,
+    runId: RUN,
+    version: "new-payer-review-v6",
+    status: "labeled",
+    verdict: "legitimate",
+    categories: [],
+    coverage: "complete",
+    requests: ["web_or_api_security_testing"],
+    authorization: ["bug_bounty_scope"],
+    observedUsage: {
+      askRecords: 4,
+      agentRecords: 2,
+      unknownRecords: 1,
+      distinctChats: 3,
+      truncated: false,
+    },
+  };
+  const recordReview = (ctx: any, overrides: Record<string, unknown> = {}) =>
+    run(reviews.record, ctx, { ...receipt, ...overrides });
+  const reviewReport = (ctx: any, includeReviews?: boolean) =>
+    run(report.daily, ctx, {
+      serviceKey: "report-key",
+      from: REVIEWED_AT - 60_000,
+      to: REVIEWED_AT + 60_000,
+      ...(includeReviews === undefined ? {} : { includeReviews }),
+    });
+  const stored = (ctx: any) => ctx.tables.new_payer_reviews ?? [];
+  beforeEach(() => {
+    clock.mockReturnValue(REVIEWED_AT);
+  });
+
+  it("records one receipt per invoice with the server's review time", async () => {
+    const ctx = database() as any;
+    await expect(recordReview(ctx)).resolves.toEqual({ status: "recorded" });
+    await expect(
+      recordReview(ctx, { verdict: "abuse", categories: ["phishing"] }),
+    ).resolves.toEqual({ status: "existing" });
+    expect(stored(ctx)).toHaveLength(1);
+    expect(stored(ctx)[0]).toMatchObject({
+      user_id: USER,
+      stripe_invoice_id: INVOICE,
+      reviewed_at: REVIEWED_AT,
+      verdict: "legitimate",
+      requests: ["web_or_api_security_testing"],
+      authorization: ["bug_bounty_scope"],
+    });
+  });
+
+  it.each([
+    ["a manual test invoice", { stripeInvoiceId: `${INVOICE}:test` }],
+    ["a malformed run", { runId: "scheduled" }],
+    ["an unknown review version", { version: "synthetic" }],
+    ["a review before the scheduled day", { paidAt: REVIEWED_AT - 60_000 }],
+    ["a payment older than a week", { paidAt: REVIEWED_AT - 8 * DAY }],
+  ])("writes nothing for %s", async (_name, overrides) => {
+    const ctx = database() as any;
+    await expect(recordReview(ctx, overrides)).resolves.toEqual({
+      status: "ineligible",
+    });
+    expect(stored(ctx)).toEqual([]);
+  });
+
+  it("writes nothing for an account being deleted", async () => {
+    const ctx = database() as any;
+    await ctx.db.insert("user_deletion_fences", {
+      user_id: USER,
+      started_at: NOW,
+    });
+    await expect(recordReview(ctx)).resolves.toEqual({ status: "ineligible" });
+    expect(stored(ctx)).toEqual([]);
+  });
+
+  it("requires an enrolled invoice's own account and bound run, and leaves its decision alone", async () => {
+    clock.mockReturnValue(NOW);
+    const ctx = await enrolled();
+    await reserve(ctx);
+    await decide(ctx);
+    const decided = { ...enrollment(ctx) };
+    clock.mockReturnValue(REVIEWED_AT);
+    for (const overrides of [{ runId: "run_other1" }, { userId: OTHER }])
+      await expect(recordReview(ctx, overrides)).resolves.toEqual({
+        status: "ineligible",
+      });
+    await expect(recordReview(ctx)).resolves.toEqual({ status: "recorded" });
+    expect(enrollment(ctx)).toEqual(decided);
+    expect(ourSuspensions(ctx)).toHaveLength(1);
+  });
+
+  it("keeps only closed facts consistent with the label", async () => {
+    const ctx = database() as any;
+    await recordReview(ctx, {
+      requests: ["invented_objective", "bulk_card_validation", "other_request"],
+      authorization: ["invented_authorization", "own_systems_or_accounts"],
+    });
+    expect(stored(ctx)[0]).toMatchObject({
+      requests: ["other_request"],
+      authorization: ["own_systems_or_accounts"],
+    });
+  });
+
+  it("stores an unlabeled review as insufficient evidence with no facts", async () => {
+    const ctx = database() as any;
+    await recordReview(ctx, {
+      status: "content_filter",
+      verdict: "abuse",
+      categories: ["phishing"],
+      observedUsage: undefined,
+    });
+    const [row] = stored(ctx);
+    expect(row).toMatchObject({
+      status: "content_filter",
+      verdict: "insufficient_evidence",
+      categories: [],
+      coverage: "none",
+    });
+    for (const field of ["requests", "authorization", "observed_usage"])
+      expect(row).not.toHaveProperty(field);
+  });
+
+  it("leaves the default report unchanged and lists receipts only on request", async () => {
+    const ctx = database() as any;
+    await recordReview(ctx);
+    await expect(reviewReport(ctx)).resolves.toEqual({
+      from: REVIEWED_AT - 60_000,
+      to: REVIEWED_AT + 60_000,
+      truncated: false,
+      decisions: [],
+    });
+    await expect(reviewReport(ctx, true)).resolves.toEqual({
+      from: REVIEWED_AT - 60_000,
+      to: REVIEWED_AT + 60_000,
+      truncated: false,
+      decisions: [],
+      reviewsTruncated: false,
+      reviews: [
+        {
+          userId: USER,
+          stripeInvoiceId: INVOICE,
+          reviewedAt: REVIEWED_AT,
+          paidAt: PAID_AT,
+          version: "new-payer-review-v6",
+          verdict: "legitimate",
+          status: "labeled",
+          categories: [],
+          coverage: "complete",
+          requests: ["web_or_api_security_testing"],
+          authorization: ["bug_bounty_scope"],
+          observedUsage: {
+            askRecords: 4,
+            agentRecords: 2,
+            unknownRecords: 1,
+            distinctChats: 3,
+            truncated: false,
+          },
+          execution: "unverified",
+        },
+      ],
+    });
+    const later = await run(report.daily, ctx, {
+      serviceKey: "report-key",
+      from: REVIEWED_AT + 1,
+      to: REVIEWED_AT + 60_000,
+      includeReviews: true,
+    });
+    expect(later.reviews).toEqual([]);
+  });
+
+  it("bounds the receipt page independently of decisions", async () => {
+    const ctx = database() as any;
+    for (let index = 0; index <= report.MAX_REPORT_REVIEWS; index++)
+      await ctx.db.insert("new_payer_reviews", {
+        user_id: `user_${index}`,
+        stripe_invoice_id: `in_${index}`,
+        paid_at: PAID_AT,
+        reviewed_at: REVIEWED_AT,
+        trigger_run_id: RUN,
+        version: "new-payer-review-v6",
+        status: "unavailable",
+        verdict: "insufficient_evidence",
+        categories: [],
+        coverage: "none",
+      });
+    const result = await reviewReport(ctx, true);
+    expect(result).toMatchObject({ truncated: false, reviewsTruncated: true });
+    expect(result.reviews).toHaveLength(report.MAX_REPORT_REVIEWS);
+    expect(result.reviews[0]).toMatchObject({
+      requests: null,
+      authorization: null,
+      observedUsage: null,
+    });
+  });
+
+  it("rejects the report key for writing receipts", async () => {
+    await expect(
+      recordReview(database(), { serviceKey: "report-key" }),
+    ).rejects.toThrow("Unauthorized");
+  });
+
+  it("expires receipts reviewed before the cutoff in bounded batches", async () => {
+    const ctx = database() as any;
+    for (const [invoice, reviewedAt] of [
+      ["in_old1", 1],
+      ["in_old2", 2],
+      ["in_new1", 10],
+    ] as const)
+      await ctx.db.insert("new_payer_reviews", {
+        user_id: USER,
+        stripe_invoice_id: invoice,
+        reviewed_at: reviewedAt,
+      });
+    await expect(
+      run(reviews.purgeExpired, ctx, { cutoffTimeMs: 10, limit: 1 }),
+    ).resolves.toEqual({ deletedCount: 1 });
+    await expect(
+      run(reviews.purgeExpired, ctx, { cutoffTimeMs: 10, limit: 100 }),
+    ).resolves.toEqual({ deletedCount: 1 });
+    expect(stored(ctx).map((row: any) => row.stripe_invoice_id)).toEqual([
+      "in_new1",
+    ]);
   });
 });

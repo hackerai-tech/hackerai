@@ -4,8 +4,10 @@ import { createServiceConvexClient } from "../lib/db/service-client";
 
 const USAGE = `Usage: pnpm exec tsx scripts/new-payer-enforcement-report.ts \\
   --expect-convex-url <url> --from <ISO time with offset> --to <ISO time with offset>
+  [--include-reviews]
 
 Reads automatic new-payer decisions reserved in [from, to), at most 26 hours.
+--include-reviews also reads every scheduled review receipt in the window.
 Environment: NEXT_PUBLIC_CONVEX_URL, CONVEX_NEW_PAYER_REPORT_KEY.`;
 
 const MAX_WINDOW_MS = 26 * 60 * 60 * 1000;
@@ -25,7 +27,12 @@ class CliError extends Error {
 type ReportClient = {
   query: (
     reference: typeof api.newPayerEnforcementReport.daily,
-    args: { serviceKey: string; from: number; to: number },
+    args: {
+      serviceKey: string;
+      from: number;
+      to: number;
+      includeReviews?: boolean;
+    },
   ) => Promise<unknown>;
 };
 
@@ -50,6 +57,7 @@ export async function main(
           "expect-convex-url": { type: "string" },
           from: { type: "string" },
           to: { type: "string" },
+          "include-reviews": { type: "boolean" },
         },
       }));
     } catch {
@@ -82,7 +90,12 @@ export async function main(
     try {
       report = await createClient(convexUrl).query(
         api.newPayerEnforcementReport.daily,
-        { serviceKey: reportKey, from, to },
+        {
+          serviceKey: reportKey,
+          from,
+          to,
+          ...(values["include-reviews"] ? { includeReviews: true } : {}),
+        },
       );
     } catch {
       throw new CliError("report_unavailable");
