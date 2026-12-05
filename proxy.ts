@@ -7,6 +7,10 @@ import {
 } from "@/lib/auth/expected-auth-errors";
 import { getRefreshFailureDiagnostics } from "@/lib/auth/refresh-failure-diagnostics";
 import {
+  VERCEL_REQUEST_ID_PATTERN,
+  WEB_BUILD_COMMIT_PATTERN,
+} from "@/lib/auth/sign-in-diagnostic-context";
+import {
   REFERRAL_COOKIE_CREATED_AT_NAME,
   REFERRAL_COOKIE_NAME,
   getReferralRewardConfig,
@@ -53,9 +57,6 @@ const PUBLIC_AUTH_CONTEXT_PROVENANCE_PATHS = new Set([
   "/download",
   "/signup",
 ]);
-const VERCEL_REQUEST_ID_PATTERN =
-  /^(?:[a-z]{3}\d::){0,3}[a-z0-9]{3,16}-\d{13}-[a-f0-9]{8,64}$/;
-const WEB_BUILD_COMMIT_PATTERN = /^[a-f0-9]{40}$/i;
 const NEXT_ACTION_HEADER = "next-action";
 // Closed labels from the patched AuthKit refresh; anything else is "unavailable".
 const AUTH_REFRESH_STAGES = new Set<unknown>([
