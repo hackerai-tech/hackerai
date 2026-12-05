@@ -20,6 +20,16 @@
 //! was observed and the progress agrees with its phase; otherwise it stays the
 //! exact v1. The headers copy is always v1. Progress never claims a DNS
 //! failure, a TLS state or a written request.
+//!
+//! A client shared by several sends carries one layer without a record. Each
+//! observed send installs its own record only while that send is polled, and
+//! a connector call is counted by the send that made it. That send's pool
+//! checkout can still win after its own call started; hyper-util then finishes
+//! the call in the background for the pool. A shared send's single call
+//! therefore claims a phase only when it ended inside that send: one that
+//! outlived the send, or was polled or dropped outside it, omits the snapshot.
+//! A send that reused a pooled connection made no call and stays
+//! `not_started`.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -81,6 +91,11 @@ struct Attempts {
     first_started: Option<Instant>,
     /// When the first call resolved, and whether it returned a connection.
     first_settled: Option<(Instant, bool)>,
+    /// Shared sends only: the first call resolved or was dropped.
+    first_ended: bool,
+    /// Shared sends only: the first call was polled or dropped outside its
+    /// own send, so the send did not wait on it.
+    first_detached: bool,
 }
 
 #[derive(Default)]
@@ -88,6 +103,8 @@ struct TrackerState {
     attempts: Mutex<Attempts>,
     /// Set once any update could not be recorded; the snapshot is then omitted.
     lost: AtomicBool,
+    /// The record of one send on a shared client; see the module notes.
+    shared: bool,
     /// Lock-free marks of the first call's TCP progress, when opted in.
     #[cfg(windows)]
     tcp: tcp_progress::TcpMarks,
@@ -101,12 +118,54 @@ struct ConnectorPhaseTracker(Arc<TrackerState>);
 
 impl ConnectorPhaseTracker {
     /// A tracker whose first call's polls also observe TCP progress.
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     fn observing_tcp() -> Self {
         Self(Arc::new(TrackerState {
             tcp: tcp_progress::TcpMarks::requested(),
             ..TrackerState::default()
         }))
+    }
+
+    /// An opted-in send's record. `tcp_progress` is honored only on Windows,
+    /// where the callsite reader is registered before the first poll, for
+    /// the life of the process.
+    fn for_send(tcp_progress: bool, shared: bool) -> Self {
+        #[cfg(windows)]
+        let tcp = if tcp_progress {
+            tcp_progress::register();
+            tcp_progress::TcpMarks::requested()
+        } else {
+            tcp_progress::TcpMarks::default()
+        };
+        #[cfg(not(windows))]
+        let _ = tcp_progress;
+        Self(Arc::new(TrackerState {
+            shared,
+            #[cfg(windows)]
+            tcp,
+            ..TrackerState::default()
+        }))
+    }
+
+    /// Whether this tracker's send is the one being polled on this task.
+    fn is_current_send(&self) -> bool {
+        SEND.try_with(|current| Arc::ptr_eq(&current.0, &self.0))
+            .unwrap_or(false)
+    }
+
+    /// Shared sends only: records that the first call ended, and whether
+    /// that happened outside its own send.
+    fn end_first(&self) {
+        let detached = !self.is_current_send();
+        self.try_with_attempts(|attempts| {
+            attempts.first_ended = true;
+            attempts.first_detached |= detached;
+        });
+    }
+
+    /// Shared sends only: a poll of the first call outside its own send.
+    fn detach_first(&self) {
+        self.try_with_attempts(|attempts| attempts.first_detached = true);
     }
 
     fn try_with_attempts<T>(&self, f: impl FnOnce(&mut Attempts) -> T) -> Option<T> {
@@ -141,9 +200,14 @@ impl ConnectorPhaseTracker {
     }
 
     /// A copied value: a call that resolves later cannot change it. `None`
-    /// when any update was lost.
+    /// when any update was lost, or when a shared send's single call did not
+    /// end inside that send.
     fn snapshot(&self) -> Option<ConnectorPhaseSnapshot> {
+        let shared = self.0.shared;
         let snapshot = self.try_with_attempts(|attempts| {
+            if shared && attempts.count == 1 && (!attempts.first_ended || attempts.first_detached) {
+                return None;
+            }
             let (phase, elapsed_ms) = match (attempts.count, attempts.first_started) {
                 (1, Some(started)) => match attempts.first_settled {
                     None => (ConnectorPhase::Pending, Some(started.elapsed())),
@@ -159,17 +223,19 @@ impl ConnectorPhaseTracker {
                 (0, _) => (ConnectorPhase::NotStarted, None),
                 _ => (ConnectorPhase::Multiple, None),
             };
-            ConnectorPhaseSnapshot {
+            Some(ConnectorPhaseSnapshot {
                 version: 1,
                 phase,
                 attempts: attempts.count,
                 elapsed_ms: elapsed_ms.map(bounded_elapsed_ms),
                 #[cfg(windows)]
                 tcp_progress: None,
-            }
+            })
         });
         // Read after the attempt: a failed snapshot also marks the record lost.
-        snapshot.filter(|_| !self.0.lost.load(Ordering::SeqCst))
+        snapshot
+            .flatten()
+            .filter(|_| !self.0.lost.load(Ordering::SeqCst))
     }
 
     /// The send failure's snapshot: v2 with TCP progress only on Windows, when
@@ -193,8 +259,15 @@ impl ConnectorPhaseTracker {
     }
 }
 
+tokio::task_local! {
+    /// The record of the shared-client send being polled on this task.
+    static SEND: ConnectorPhaseTracker;
+}
+
+/// A client's own record, or `None` on a shared client: each call is then
+/// counted by the record of the send polling it, if that send observes.
 #[derive(Clone)]
-struct ConnectorPhaseLayer(ConnectorPhaseTracker);
+struct ConnectorPhaseLayer(Option<ConnectorPhaseTracker>);
 
 impl<S> Layer<S> for ConnectorPhaseLayer {
     type Service = ConnectorPhaseService<S>;
@@ -210,7 +283,7 @@ impl<S> Layer<S> for ConnectorPhaseLayer {
 #[derive(Clone)]
 struct ConnectorPhaseService<S> {
     inner: S,
-    tracker: ConnectorPhaseTracker,
+    tracker: Option<ConnectorPhaseTracker>,
 }
 
 impl<S, Request> Service<Request> for ConnectorPhaseService<S>
@@ -228,10 +301,15 @@ where
     }
 
     fn call(&mut self, request: Request) -> Self::Future {
-        let first = self.tracker.start();
+        // hyper-util makes a call only while polling the send that needs it.
+        let tracker = match &self.tracker {
+            Some(tracker) => Some(tracker.clone()),
+            None => SEND.try_with(ConnectorPhaseTracker::clone).ok(),
+        };
+        let first = tracker.filter(ConnectorPhaseTracker::start);
         ConnectorPhaseFuture {
             inner: self.inner.call(request),
-            first: first.then(|| self.tracker.clone()),
+            first,
         }
     }
 }
@@ -243,6 +321,15 @@ struct ConnectorPhaseFuture<F> {
     first: Option<ConnectorPhaseTracker>,
 }
 
+impl<F> Drop for ConnectorPhaseFuture<F> {
+    fn drop(&mut self) {
+        // An unresolved first call dropped, normally with its failed send.
+        if let Some(tracker) = self.first.take().filter(|tracker| tracker.0.shared) {
+            tracker.end_first();
+        }
+    }
+}
+
 impl<F, T, E> Future for ConnectorPhaseFuture<F>
 where
     F: Future<Output = Result<T, E>> + Unpin,
@@ -251,6 +338,13 @@ where
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
+        // Marked before the poll that may resolve it, so a snapshot never
+        // sees a background result without the mark.
+        if let Some(tracker) = &this.first {
+            if tracker.0.shared && !tracker.is_current_send() {
+                tracker.detach_first();
+            }
+        }
         let inner = Pin::new(&mut this.inner);
         // Only the first call's own polls are observed, and only when opted in.
         #[cfg(windows)]
@@ -265,6 +359,9 @@ where
         let output = std::task::ready!(polled);
         if let Some(tracker) = this.first.take() {
             tracker.settle_first(output.is_ok());
+            if tracker.0.shared {
+                tracker.end_first();
+            }
         }
         Poll::Ready(output)
     }
@@ -281,6 +378,11 @@ impl<H> ConnectorPhaseReport<H> {
     /// reports on its own and leaves the send-failure snapshot unchanged.
     pub fn probe(&self) -> ConnectorPhaseProbe {
         ConnectorPhaseProbe(self.tracker.clone())
+    }
+
+    /// The same tracker, for `within` this report's own send.
+    pub fn scope(&self) -> SendScope {
+        SendScope(self.tracker.clone())
     }
 }
 
@@ -336,21 +438,43 @@ where
     let Some(observer) = observer else {
         return (builder, None);
     };
-    #[cfg(windows)]
-    let tracker = if tcp_progress {
-        // Registered before the first poll, for the life of the process.
-        tcp_progress::register();
-        ConnectorPhaseTracker::observing_tcp()
-    } else {
-        ConnectorPhaseTracker::default()
-    };
-    #[cfg(not(windows))]
-    let tracker = {
-        let _ = tcp_progress;
-        ConnectorPhaseTracker::default()
-    };
-    let builder = builder.connector_layer(ConnectorPhaseLayer(tracker.clone()));
+    let tracker = ConnectorPhaseTracker::for_send(tcp_progress, false);
+    let builder = builder.connector_layer(ConnectorPhaseLayer(Some(tracker.clone())));
     (builder, Some(ConnectorPhaseReport { tracker, observer }))
+}
+
+/// For a client that several sends share: the pass-through layer always
+/// wraps its connector, and records nothing outside an observed send's scope.
+pub fn shared_connector_layer(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder.connector_layer(ConnectorPhaseLayer(None))
+}
+
+/// As `observe_connector_with_tcp_progress`, for one send on a client built
+/// with `shared_connector_layer`. Its calls are recorded only while that send
+/// runs inside `within` its own `scope`.
+pub fn observe_shared_send<H>(
+    observer: Option<H>,
+    tcp_progress: bool,
+) -> Option<ConnectorPhaseReport<H>>
+where
+    H: FnOnce(ConnectorPhaseSnapshot),
+{
+    observer.map(|observer| ConnectorPhaseReport {
+        tracker: ConnectorPhaseTracker::for_send(tcp_progress, true),
+        observer,
+    })
+}
+
+/// One observed send's record, installed while that send is polled.
+pub struct SendScope(ConnectorPhaseTracker);
+
+/// Runs `send` with its own record installed for every poll; without a scope
+/// the send runs unchanged. A client's own record ignores it.
+pub async fn within<F: Future>(scope: Option<SendScope>, send: F) -> F::Output {
+    match scope {
+        Some(SendScope(tracker)) => SEND.scope(tracker, send).await,
+        None => send.await,
+    }
 }
 
 /// Joins the snapshot to the send-failure observer, so it is taken only at the
@@ -666,7 +790,7 @@ mod tests {
     }
 
     fn layered(tracker: &ConnectorPhaseTracker) -> ConnectorPhaseService<Scripted> {
-        ConnectorPhaseLayer(tracker.clone()).layer(Scripted::new([]))
+        ConnectorPhaseLayer(Some(tracker.clone())).layer(Scripted::new([]))
     }
 
     fn connect(service: &mut ConnectorPhaseService<Scripted>) -> ConnectorPhaseFuture<Outcome> {
@@ -800,7 +924,7 @@ mod tests {
     #[test]
     fn authorization_connector_layer_passes_readiness_and_exact_output_through() {
         let tracker = ConnectorPhaseTracker::default();
-        let mut service = ConnectorPhaseLayer(tracker.clone())
+        let mut service = ConnectorPhaseLayer(Some(tracker.clone()))
             .layer(Scripted::new([Poll::Pending, Poll::Ready(Err("busy"))]));
         assert_eq!(ready(&mut service), Poll::Pending);
         assert_eq!(ready(&mut service), Poll::Ready(Err("busy")));
