@@ -131,6 +131,13 @@ const tick = (access = "eligible", row: Row = { next_at: DUE_AT }) => ({
   tick: { dueAt: row.next_at, revision: 0, access },
 });
 
+/** "Run now": no tick, and the caller's check of the reminder experiment. */
+const manual = (reminderAccess?: boolean) => ({
+  ...service,
+  id: "reminder",
+  ...(reminderAccess !== undefined && { reminderAccess }),
+});
+
 describe("retest reminders", () => {
   afterEach(() => jest.restoreAllMocks());
 
@@ -239,10 +246,105 @@ describe("retest reminders", () => {
       runs: [],
     });
     // A manual run says why rather than silently moving the reminder.
-    await expect(
-      generate.handler(ctx, { ...service, id: "reminder" }),
-    ).rejects.toThrow(ConvexError);
+    await expect(generate.handler(ctx, manual(true))).rejects.toThrow(
+      ConvexError,
+    );
     expect(tables.messages).toHaveLength(0);
+  });
+
+  it("posts the same tick only once", async () => {
+    for (const timing of [
+      { type: "once", at: DUE_AT },
+      { type: "weekly", time: "09:00", weekdays: [1], timezone: "UTC" },
+    ]) {
+      const { ctx, tables } = fixture({ timing });
+      jest.spyOn(Date, "now").mockReturnValue(DUE_AT);
+
+      expect(await generate.handler(ctx, tick())).toMatchObject({
+        posted: true,
+      });
+      // A retried or duplicated dispatch of that tick is fenced.
+      expect(await generate.handler(ctx, tick())).toBeNull();
+      expect(tables.messages).toHaveLength(1);
+    }
+  });
+
+  it("posts a manual run only when the caller verified the experiment", async () => {
+    for (const reminderAccess of [undefined, false]) {
+      const { ctx, tables, row } = fixture();
+      jest.spyOn(Date, "now").mockReturnValue(DUE_AT - 1_000);
+
+      expect(await generate.handler(ctx, manual(reminderAccess))).toEqual({
+        at: DUE_AT - 1_000,
+        posted: false,
+      });
+      // Nothing reached the chat and the schedule keeps its time.
+      expect(tables.messages).toHaveLength(0);
+      expect(tables.chats[0].last_run_finished_at).toBeUndefined();
+      expect(row).toMatchObject({ state: "active", next_at: DUE_AT });
+      expect(row.runs[0]).toMatchObject({ status: "skipped" });
+      expect(row.posted_at).toBeUndefined();
+    }
+
+    const { ctx, tables, row } = fixture();
+    jest.spyOn(Date, "now").mockReturnValue(DUE_AT - 1_000);
+    expect(await generate.handler(ctx, manual(true))).toEqual({
+      at: DUE_AT - 1_000,
+      posted: true,
+    });
+    expect(tables.messages).toHaveLength(1);
+    expect(row).toMatchObject({ state: "active", next_at: DUE_AT });
+  });
+
+  it("pauses a reminder whose finding is gone on a manual run too", async () => {
+    const { ctx, tables, row } = fixture({
+      timing: { type: "weekly", time: "09:00", weekdays: [1], timezone: "UTC" },
+    });
+    tables.findings = [];
+    jest.spyOn(Date, "now").mockReturnValue(DUE_AT - 1_000);
+
+    expect(await generate.handler(ctx, manual(true))).toMatchObject({
+      posted: false,
+    });
+    expect(row).toMatchObject({ state: "paused", next_at: null });
+    expect(row.runs[0]).toMatchObject({ status: "skipped" });
+  });
+
+  it("keeps a reminder weekly or one-time when it is edited", async () => {
+    const { ctx, tables, row } = fixture();
+    tables.finding_report_schedules.push({
+      _id: "report",
+      user_id: "owner",
+      name: "Digest",
+      timing: { type: "once", at: DUE_AT + WEEK_MS },
+      state: "active",
+      revision: 0,
+      next_at: DUE_AT + WEEK_MS,
+      runs: [],
+    });
+    jest.spyOn(Date, "now").mockReturnValue(DUE_AT - 1_000);
+    const interval = { type: "interval", minutes: 15 };
+
+    // The Schedules editor sends the id without a findingId.
+    await expect(
+      save.handler(ctx, {
+        ...service,
+        id: "reminder",
+        name: "Retest: IDOR",
+        timing: interval,
+      }),
+    ).rejects.toThrow("A retest reminder runs once or weekly.");
+    expect(row.timing).toEqual({ type: "once", at: DUE_AT });
+    expect(row.revision).toBe(0);
+
+    // Report schedules keep interval timing.
+    await save.handler(ctx, {
+      ...service,
+      id: "report",
+      name: "Digest",
+      timing: interval,
+    });
+    expect(tables.finding_report_schedules[1].timing).toEqual(interval);
   });
 
   it("skips and pauses a reminder whose finding is gone", async () => {

@@ -7,6 +7,7 @@ const start = jest.fn<any>();
 const complete = jest.fn<any>();
 const logError = jest.fn<any>();
 const logEvent = jest.fn<any>();
+const variant = jest.fn<any>();
 jest.mock("@/lib/findings/retest-policy", () => ({
   isFindingRetestsEnabled: (...args: unknown[]) => enabled(...args),
 }));
@@ -20,6 +21,7 @@ jest.mock("@/lib/posthog/server", () => ({
     error: (...args: unknown[]) => logError(...args),
     event: (...args: unknown[]) => logEvent(...args),
   },
+  getPostHogFeatureFlagVariantForUser: (...args: unknown[]) => variant(...args),
 }));
 // Evidence checks run the report tools' real verification; only report
 // persistence, unused here, is replaced.
@@ -109,6 +111,7 @@ describe("Agent finding retest tools", () => {
       reminder_posted_at: 1_000,
     });
     const now = jest.spyOn(Date, "now").mockReturnValue(1_000 + 5 * HOUR);
+    variant.mockResolvedValue("test");
     const { createCompleteFindingRetest } = await tools();
     try {
       const result = await createCompleteFindingRetest(context).execute!(
@@ -118,15 +121,42 @@ describe("Agent finding retest tools", () => {
       expect(logEvent).toHaveBeenCalledWith("finding_retest_completed", {
         userId: "user-1",
         outcome: "inconclusive",
+        retest_reminder_event_version: 1,
+        "$feature/finding_retest_reminders_v1": "test",
         reminder_posted_at: 1_000,
         hours_since_reminder: 5,
       });
+      // The arm is read silently, never assumed.
+      expect(variant).toHaveBeenCalledWith(
+        "finding_retest_reminders_v1",
+        "user-1",
+        { sendFeatureFlagEvents: false },
+      );
+
+      // With the flag since turned off, or unreadable, the retest still saves
+      // and the event keeps its link without claiming an arm.
+      for (const read of [
+        () => variant.mockResolvedValue(undefined),
+        () => variant.mockRejectedValue(new Error("down")),
+      ]) {
+        logEvent.mockClear();
+        read();
+        await createCompleteFindingRetest(context).execute!(input(), options);
+        expect(logEvent).toHaveBeenCalledWith("finding_retest_completed", {
+          userId: "user-1",
+          outcome: "inconclusive",
+          retest_reminder_event_version: 1,
+          reminder_posted_at: 1_000,
+          hours_since_reminder: 5,
+        });
+      }
       // The model sees the saved result, not the experiment bookkeeping.
       expect(result).not.toHaveProperty("reminder_posted_at");
       expect(result).toMatchObject({ success: true, retest_id: "r1" });
 
       // A retest no reminder preceded is reported as before.
       logEvent.mockClear();
+      variant.mockClear();
       complete.mockResolvedValue({
         success: true,
         retest_id: "r2",
@@ -137,6 +167,7 @@ describe("Agent finding retest tools", () => {
         userId: "user-1",
         outcome: "inconclusive",
       });
+      expect(variant).not.toHaveBeenCalled();
     } finally {
       now.mockRestore();
     }

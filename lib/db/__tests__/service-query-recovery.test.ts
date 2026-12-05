@@ -66,7 +66,7 @@ jest.mock("@/lib/findings/retest-policy", () => ({
 // The retest reminder experiment reads flags, not history.
 jest.mock("@/lib/schedules/access", () => ({
   ...jest.requireActual("@/lib/schedules/access"),
-  canUseRetestReminders: async () => false,
+  getRetestReminderArm: async () => null,
 }));
 // Report creation's model-based dedupe is unused by history reads.
 jest.mock("@/lib/findings/semantic-dedupe", () => ({

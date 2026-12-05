@@ -855,8 +855,9 @@ export function FindingDetail({
               value="retests"
               className="pt-6 focus-visible:outline-none"
             >
-              {retestState.reminders ? (
+              {retestState.reminder_arm ? (
                 <FindingRetestReminder
+                  arm={retestState.reminder_arm}
                   finding={finding}
                   chatTitle={retestState.chat_title}
                 />

@@ -12,7 +12,11 @@ jest.mock("@/lib/findings/retest-policy", () => ({
   isFindingRetestsEnabled: (...args: unknown[]) => retests(...args),
 }));
 
-const { canAgentUseSchedules, canUseRetestReminders } = require("../access");
+const {
+  canAgentUseSchedules,
+  canUseRetestReminders,
+  getRetestReminderArm,
+} = require("../access");
 
 describe("canAgentUseSchedules", () => {
   beforeEach(() => {
@@ -61,6 +65,24 @@ describe("canUseRetestReminders", () => {
       "user-1",
       { sendFeatureFlagEvents: false },
     );
+  });
+
+  it("counts the control arm as in the experiment without turning reminders on", async () => {
+    variant.mockResolvedValue("control");
+    await expect(getRetestReminderArm("user-1", "pro")).resolves.toBe(
+      "control",
+    );
+    await expect(canUseRetestReminders("user-1", "pro")).resolves.toBe(false);
+
+    // A flag that is off, or any other value, is not an arm.
+    variant.mockResolvedValue(undefined);
+    await expect(getRetestReminderArm("user-1", "pro")).resolves.toBeNull();
+    variant.mockResolvedValue("holdout-2");
+    await expect(getRetestReminderArm("user-1", "pro")).resolves.toBeNull();
+    // An arm without the two existing rollouts is not eligible either.
+    variant.mockResolvedValue("control");
+    retests.mockResolvedValue(false);
+    await expect(getRetestReminderArm("user-1", "pro")).resolves.toBeNull();
   });
 
   it("never evaluates the experiment for free users", async () => {

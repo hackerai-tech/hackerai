@@ -10,6 +10,18 @@ import type { ScheduleTiming } from "./recurrence";
 export const RETEST_REMINDERS_FLAG = "finding_retest_reminders_v1";
 /** The experiment arm that sees the reminder actions. */
 export const RETEST_REMINDERS_TEST_VARIANT = "test";
+/** The holdout arm: eligible, counted as exposed, sees no reminder actions. */
+export const RETEST_REMINDERS_CONTROL_VARIANT = "control";
+/** An eligible user's arm; ineligible users have none and emit nothing. */
+export type RetestReminderArm =
+  | typeof RETEST_REMINDERS_TEST_VARIANT
+  | typeof RETEST_REMINDERS_CONTROL_VARIANT;
+
+export const isRetestReminderArm = (
+  variant: unknown,
+): variant is RetestReminderArm =>
+  variant === RETEST_REMINDERS_TEST_VARIANT ||
+  variant === RETEST_REMINDERS_CONTROL_VARIANT;
 
 export const RETEST_REMINDER_PART_TYPE = "data-finding-retest-reminder";
 
@@ -110,7 +122,12 @@ export function retestScheduleName(title: string): string {
  * reminder to the retest it led to.
  */
 export const RETEST_REMINDER_EVENTS = {
-  /** Exposure: the reminder actions were rendered for this user. */
+  /**
+   * Exposure, both arms: an eligible user opened a finding's Retests tab,
+   * where the test arm gets the reminder actions and control does not.
+   */
+  exposed: "finding_retest_reminder_exposed",
+  /** Test arm only: the reminder actions were actually rendered. */
   shown: "finding_retest_reminder_shown",
   scheduleCreated: "finding_retest_schedule_created",
   posted: "finding_retest_reminder_posted",
@@ -126,11 +143,18 @@ export interface RetestReminderEvent {
   reminder_posted_at?: number;
 }
 
-export function retestReminderEventProperties(event: RetestReminderEvent = {}) {
+/**
+ * The arm is the user's evaluated variant, never assumed. It is null only
+ * for a retest attributed to a reminder after the user left the experiment.
+ */
+export function retestReminderEventProperties(
+  arm: RetestReminderArm | null,
+  event: RetestReminderEvent = {},
+) {
   // Explicit projection prevents accidental extra properties from crossing this boundary.
   return {
     retest_reminder_event_version: 1,
-    [`$feature/${RETEST_REMINDERS_FLAG}`]: RETEST_REMINDERS_TEST_VARIANT,
+    ...(arm && { [`$feature/${RETEST_REMINDERS_FLAG}`]: arm }),
     ...(event.cadence && { cadence: event.cadence }),
     ...(event.scheduled !== undefined && { scheduled: event.scheduled }),
     ...(event.trigger && { trigger: event.trigger }),

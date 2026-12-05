@@ -545,7 +545,13 @@ export const MessagePartHandler = memo(function MessagePartHandler({
       return isRetestReminderPart(part) ? (
         <RetestReminderCard
           request={part.data.request}
-          isLatest={isLastMessage === true}
+          findingId={part.data.findingId}
+          // A branched copy cannot retest: the finding belongs to the
+          // original task.
+          isLatest={
+            isLastMessage === true &&
+            !(message as { sourceMessageId?: string }).sourceMessageId
+          }
           ready={status === "ready"}
         />
       ) : null;

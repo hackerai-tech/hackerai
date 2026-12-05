@@ -37,14 +37,21 @@ const reminder = (overrides: Record<string, unknown> = {}) => ({
   findingId: "finding-1",
   ...overrides,
 });
-const view = () => (
-  <FindingRetestReminder finding={finding} chatTitle="Shop scan" />
+const view = (arm: "test" | "control" = "test") => (
+  <FindingRetestReminder arm={arm} finding={finding} chatTitle="Shop scan" />
 );
-const exposures = () =>
+const events = () =>
   mockCapture.mock.calls.map(([{ event, properties }]) => ({
     event,
     properties,
   }));
+const EXPOSED = {
+  event: "finding_retest_reminder_exposed",
+  properties: {
+    retest_reminder_event_version: 1,
+    "$feature/finding_retest_reminders_v1": "test",
+  },
+};
 
 describe("FindingRetestReminder", () => {
   beforeEach(() => {
@@ -55,14 +62,15 @@ describe("FindingRetestReminder", () => {
   });
   afterEach(() => jest.restoreAllMocks());
 
-  it("records exposure only once the actions are actually shown", () => {
-    // Still loading, then schedules unavailable: nothing shown, nothing sent.
+  it("records one exposure on the open tab, and the actions only once they render", () => {
+    // Still loading, then schedules unavailable: exposed to the tab, but
+    // no actions shown yet.
     mockData = undefined;
     const { rerender } = render(view());
     mockData = { visible: false, enabled: false, schedules: [] };
     rerender(view());
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
-    expect(mockCapture).not.toHaveBeenCalled();
+    expect(events()).toEqual([EXPOSED]);
 
     mockData = { visible: true, enabled: true, schedules: [] };
     rerender(view());
@@ -71,13 +79,30 @@ describe("FindingRetestReminder", () => {
     ).toBeVisible();
     expect(screen.getByRole("button", { name: "Retest weekly" })).toBeVisible();
     rerender(view());
-    expect(exposures()).toEqual([
+    expect(events()).toEqual([
+      EXPOSED,
       {
         event: "finding_retest_reminder_shown",
         properties: {
           retest_reminder_event_version: 1,
           "$feature/finding_retest_reminders_v1": "test",
           scheduled: false,
+        },
+      },
+    ]);
+  });
+
+  it("records the exposure of the control arm and shows it nothing", () => {
+    const { container, rerender } = render(view("control"));
+    rerender(view("control"));
+
+    expect(container).toBeEmptyDOMElement();
+    expect(events()).toEqual([
+      {
+        event: "finding_retest_reminder_exposed",
+        properties: {
+          retest_reminder_event_version: 1,
+          "$feature/finding_retest_reminders_v1": "control",
         },
       },
     ]);
@@ -134,7 +159,10 @@ describe("FindingRetestReminder", () => {
       "href",
       "/schedules",
     );
-    expect(exposures()[0].properties).toMatchObject({ scheduled: true });
+    expect(events()[1]).toMatchObject({
+      event: "finding_retest_reminder_shown",
+      properties: { scheduled: true },
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel reminder" }));
     await waitFor(() => expect(mockMutate).toHaveBeenCalled());

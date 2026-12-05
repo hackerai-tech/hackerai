@@ -1,5 +1,6 @@
 import { parseGoalCommand, goalResumeMessage } from "@/lib/goals/commands";
 import { useRef, RefObject, useEffect, useLayoutEffect, useState } from "react";
+import { flushSync } from "react-dom";
 
 import { useMutation } from "convex/react";
 import { getConvexSize, type Value } from "convex/values";
@@ -193,6 +194,7 @@ export const useChatHandlers = ({
     getInput,
     getUploadedFiles,
     chatMode,
+    setChatMode,
     clearInput,
     clearUploadedFiles,
     todos,
@@ -862,6 +864,11 @@ export const useChatHandlers = ({
     e: React.FormEvent,
     inputOverride?: string,
     structuredReply = false,
+    /**
+     * A standalone Agent turn, such as a prepared retest request: the text is
+     * never read as a goal command and never resumes a waiting goal.
+     */
+    standalone = false,
   ): Promise<boolean> => {
     e.preventDefault();
     // Completing a durable wait does not require this computer. Keep the
@@ -879,7 +886,7 @@ export const useChatHandlers = ({
     let goalCommand;
     let resumeMessage: string | undefined;
     let goalSettings: Record<string, unknown> = {};
-    if (!pendingUserWait && !structuredReply) {
+    if (!pendingUserWait && !structuredReply && !standalone) {
       try {
         goalCommand = parseGoalCommand(input);
       } catch (error) {
@@ -892,6 +899,7 @@ export const useChatHandlers = ({
     // A reply to a request for help continues that goal; an explicitly paused
     // goal remains paused. The saved state is checked again before admission.
     const resumeOnReply =
+      !standalone &&
       !pendingUserWait &&
       !goalCommand &&
       isExistingChat &&
@@ -1057,7 +1065,7 @@ export const useChatHandlers = ({
     if (uploadedFiles.some((file) => file.uploading || file.error)) {
       return false;
     }
-    const currentChatMode = chatModeRef.current;
+    const currentChatMode = standalone ? "agent" : chatModeRef.current;
     const hasUnavailableLocalFiles = uploadedFiles.some(
       (file) =>
         file.storage === "local-desktop" &&
@@ -1433,6 +1441,42 @@ export const useChatHandlers = ({
     });
     clearSubmittedDraft();
     return true;
+  };
+
+  const handleSubmitRef = useCommittedRef(handleSubmit);
+  /**
+   * One-click Send for a prepared retest request a schedule posted. It is its
+   * own Agent turn: it does not replace an unsent draft, answer a paused
+   * Agent, or resume a goal. Resolves false when nothing was sent.
+   */
+  const handleSendRetestReminder = async (
+    request: string,
+  ): Promise<boolean> => {
+    if (getInput().trim() || getUploadedFiles().length > 0) {
+      toast.info("Send or clear your draft first", {
+        description: "The retest request stays here until you send it.",
+      });
+      return false;
+    }
+    if (pendingUserWait) {
+      toast.info("Answer the Agent first", {
+        description:
+          "This task is waiting for your reply. Send the retest request after it.",
+      });
+      return false;
+    }
+    if (sendDisabledReasonRef.current) {
+      toast.info(sendDisabledReasonRef.current);
+      return false;
+    }
+    // Commit Agent mode first: the transport reads the mode from refs.
+    if (chatModeRef.current !== "agent") flushSync(() => setChatMode("agent"));
+    return handleSubmitRef.current(
+      { preventDefault: () => {} } as React.FormEvent,
+      request,
+      false,
+      true,
+    );
   };
 
   const handleStop = async (options?: {
@@ -2314,6 +2358,7 @@ export const useChatHandlers = ({
     /** Changes when Send Now releases the queue hold. */
     sendNowReleaseVersion,
     handleSubmit,
+    handleSendRetestReminder,
     handleStop,
     handleRegenerate,
     handleRetry,

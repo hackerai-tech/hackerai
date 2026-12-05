@@ -74,7 +74,7 @@ describe("retest reminder message", () => {
 
 describe("retest reminder telemetry", () => {
   it("projects only fixed fields, so user content cannot ride along", () => {
-    const properties = retestReminderEventProperties({
+    const properties = retestReminderEventProperties("test", {
       cadence: "weekly",
       scheduled: false,
       trigger: "scheduled",
@@ -95,8 +95,20 @@ describe("retest reminder telemetry", () => {
     });
   });
 
-  it("names the four experiment events and the send activation", () => {
+  it("reports the evaluated arm and never assumes the test variant", () => {
+    expect(retestReminderEventProperties("control")).toEqual({
+      retest_reminder_event_version: 1,
+      "$feature/finding_retest_reminders_v1": "control",
+    });
+    // A retest attributed after the user left the experiment has no arm.
+    expect(
+      retestReminderEventProperties(null, { reminder_posted_at: 9 }),
+    ).toEqual({ retest_reminder_event_version: 1, reminder_posted_at: 9 });
+  });
+
+  it("names the exposure, the experiment events and the send activation", () => {
     expect(RETEST_REMINDER_EVENTS).toEqual({
+      exposed: "finding_retest_reminder_exposed",
       shown: "finding_retest_reminder_shown",
       scheduleCreated: "finding_retest_schedule_created",
       posted: "finding_retest_reminder_posted",

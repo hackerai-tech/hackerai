@@ -2,7 +2,10 @@ import { tool } from "ai";
 import { z } from "zod";
 import type { AnySandbox, ToolContext } from "@/types";
 import { getSandboxInfoForInstance } from "@/lib/ai/tools/utils/sandbox-types";
-import { phLogger } from "@/lib/posthog/server";
+import {
+  getPostHogFeatureFlagVariantForUser,
+  phLogger,
+} from "@/lib/posthog/server";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import {
   AGENT_RETEST_LIMITS,
@@ -15,8 +18,38 @@ import {
   startAgentRetest,
   type AgentRetestEnvironment,
 } from "@/lib/findings/agent-retest-service";
-import { hoursSinceReminder } from "@/lib/schedules/retest-reminder";
+import {
+  RETEST_REMINDERS_FLAG,
+  hoursSinceReminder,
+  isRetestReminderArm,
+  retestReminderEventProperties,
+} from "@/lib/schedules/retest-reminder";
 import { prepareFindingEvidence } from "./findings";
+
+/**
+ * Reminder fields for a completed retest a posted reminder preceded, so the
+ * readout can join it to that reminder. The arm is read now, without an
+ * exposure event, and left out if the user is no longer in the experiment.
+ */
+async function reminderAttribution(userId: string, postedAt: number) {
+  let variant: unknown;
+  try {
+    variant = await getPostHogFeatureFlagVariantForUser(
+      RETEST_REMINDERS_FLAG,
+      userId,
+      { sendFeatureFlagEvents: false },
+    );
+  } catch {
+    // Attribution must not fail a saved retest.
+  }
+  return {
+    ...retestReminderEventProperties(
+      isRetestReminderArm(variant) ? variant : null,
+      { reminder_posted_at: postedAt },
+    ),
+    hours_since_reminder: hoursSinceReminder(postedAt, Date.now()),
+  };
+}
 
 // Schemas live here, not in the shared tool schemas module, so the Head Start
 // bundle never imports retest runtime code.
@@ -340,15 +373,11 @@ export const createCompleteFindingRetest = (
           phLogger.event("finding_retest_completed", {
             userId: context.userID,
             outcome: parsed.result.outcome,
-            // Set when a posted retest reminder preceded this retest, so the
-            // readout can count reminders that led to a completed retest.
-            ...(result.reminder_posted_at !== undefined && {
-              reminder_posted_at: result.reminder_posted_at,
-              hours_since_reminder: hoursSinceReminder(
+            ...(result.reminder_posted_at !== undefined &&
+              (await reminderAttribution(
+                context.userID,
                 result.reminder_posted_at,
-                Date.now(),
-              ),
-            }),
+              ))),
           });
         return {
           success: result.success,

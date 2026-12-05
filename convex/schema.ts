@@ -910,6 +910,9 @@ export default defineSchema({
     limitations: v.optional(v.array(v.string())),
     environment: v.optional(agentRetestEnvironmentValidator),
     result_key: v.optional(v.string()),
+    // When this finding's retest reminder was last posted before the retest
+    // started. Saved at start so attribution survives a deleted schedule.
+    reminder_posted_at: v.optional(v.number()),
   })
     .index("by_finding_and_started", ["finding_id", "started_at"])
     .index("by_finding_and_message", ["finding_id", "assistant_message_id"])

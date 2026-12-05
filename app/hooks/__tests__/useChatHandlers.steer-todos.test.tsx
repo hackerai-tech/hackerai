@@ -66,6 +66,7 @@ const mockStop = jest.fn();
 const mockSetMessages = jest.fn();
 const mockSetTodos = jest.fn();
 const mockClearInput = jest.fn();
+const mockSetChatMode = jest.fn();
 const mockClearUploadedFiles = jest.fn();
 const mockResetAutoContinueCount = jest.fn();
 let mockInput = "";
@@ -129,6 +130,7 @@ jest.mock("@/app/contexts/GlobalState", () => ({
     uploadedFiles: mockUploadedFiles,
     getUploadedFiles: () => mockUploadedFiles,
     chatMode: mockChatMode,
+    setChatMode: mockSetChatMode,
     clearInput: mockClearInput,
     clearUploadedFiles: mockClearUploadedFiles,
     todos: mockCurrentTodos,
@@ -3429,6 +3431,151 @@ describe("useChatHandlers steer todo handoff", () => {
       expect(mockClearInput).not.toHaveBeenCalled();
     },
   );
+  describe("a prepared retest reminder", () => {
+    const RETEST = "Retest this saved finding against the authorized target.";
+    const sendReminder = async (result: {
+      current: ReturnType<typeof useChatHandlers>;
+    }) => {
+      let sent: boolean | undefined;
+      await act(async () => {
+        sent = await result.current.handleSendRetestReminder(RETEST);
+      });
+      return sent;
+    };
+    beforeEach(() => {
+      mockMessageQueue = [];
+      // A goal read would succeed: the reminder must not make one.
+      jest.mocked(global.fetch).mockResolvedValue({
+        ok: true,
+        json: async () => ({ enabled: true, goal: savedBlockedGoal }),
+      } as Response);
+    });
+
+    it.each(["needs_input", "blocked"])(
+      "is sent as its own Agent turn and leaves a %s goal untouched",
+      async (goalState) => {
+        const { result } = renderGoalReply(goalState);
+
+        expect(await sendReminder(result)).toBe(true);
+
+        expect(mockSendMessage).toHaveBeenCalledTimes(1);
+        expect(mockSendMessage).toHaveBeenCalledWith(
+          expect.objectContaining({ text: RETEST }),
+          expect.objectContaining({
+            body: expect.not.objectContaining({ goal: expect.anything() }),
+          }),
+        );
+        expect(mockSendMessage).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({
+            body: expect.objectContaining({ mode: "agent" }),
+          }),
+        );
+        // The goal was neither read to resume nor paused, stopped or cleared.
+        expect(global.fetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it("is not read as a goal command", async () => {
+      const { result } = renderGoalReply("needs_input");
+      await act(async () => {
+        await result.current.handleSendRetestReminder("/goal resume");
+      });
+
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect(mockSendMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ text: "/goal resume" }),
+        expect.objectContaining({
+          body: expect.not.objectContaining({ goal: expect.anything() }),
+        }),
+      );
+    });
+
+    it("switches the task to Agent mode and sends in Agent mode from Ask", async () => {
+      mockChatMode = "ask";
+      const { result } = renderGoalReply("needs_input");
+
+      expect(await sendReminder(result)).toBe(true);
+
+      expect(mockSetChatMode).toHaveBeenCalledWith("agent");
+      expect(mockSendMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ text: RETEST }),
+        expect.objectContaining({
+          body: expect.objectContaining({ mode: "agent" }),
+        }),
+      );
+    });
+
+    it.each([
+      ["text", () => (mockInput = "My unsent draft")],
+      [
+        "an attachment",
+        () =>
+          (mockUploadedFiles = [
+            {
+              file: new File(["x"], "note.txt", { type: "text/plain" }),
+              fileId: "file-1",
+              uploaded: true,
+              url: "https://example.com/note.txt",
+            },
+          ]),
+      ],
+    ])(
+      "keeps an unsent draft with %s and sends nothing",
+      async (_kind, draft) => {
+        const info = jest.spyOn(toast, "info").mockImplementation(() => "");
+        draft();
+        const { result } = renderGoalReply("needs_input");
+
+        expect(await sendReminder(result)).toBe(false);
+
+        expect(mockSendMessage).not.toHaveBeenCalled();
+        expect(mockClearInput).not.toHaveBeenCalled();
+        expect(mockClearUploadedFiles).not.toHaveBeenCalled();
+        expect(mockSetChatMode).not.toHaveBeenCalled();
+        expect(info).toHaveBeenCalledWith(
+          "Send or clear your draft first",
+          expect.anything(),
+        );
+        info.mockRestore();
+      },
+    );
+
+    it("does not answer a paused Agent with the retest request", async () => {
+      const info = jest.spyOn(toast, "info").mockImplementation(() => "");
+      const { result } = renderHook(() =>
+        useChatHandlers({
+          chatId: "chat-1",
+          messages,
+          sendMessage: mockSendMessage,
+          stop: mockStop,
+          regenerate: jest.fn(),
+          setMessages: mockSetMessages,
+          isExistingChat: true,
+          status: "ready",
+          pendingUserWait: {
+            runId: "run-1",
+            toolCallId: "tool-1",
+            status: "waiting",
+            published: true,
+          },
+          isSendingNowRef: { current: false },
+          hasManuallyStoppedRef: { current: false },
+        }),
+      );
+
+      expect(await sendReminder(result)).toBe(false);
+
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledWith(
+        "Answer the Agent first",
+        expect.anything(),
+      );
+      info.mockRestore();
+    });
+  });
+
   it("does not resume a blocked Agent goal from Ask", async () => {
     mockChatMode = "ask";
     mockInput = "A separate question";

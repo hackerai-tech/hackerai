@@ -289,6 +289,8 @@ describe("Agent finding retest records", () => {
       { _id: "s3", user_id: "user-1", posted_at: 9 },
     ];
     await startRun();
+    // Saved at start: deleting the schedule mid-retest keeps the attribution.
+    tables.finding_report_schedules = [];
     expect(await completeRun()).toEqual({
       success: true,
       retest_id: runs()[0]._id,
@@ -304,7 +306,7 @@ describe("Agent finding retest records", () => {
         _id: "s1",
         user_id: "user-1",
         finding_id: "finding-1",
-        posted_at: runs()[0].started_at + 1,
+        posted_at: runs()[0].started_at,
       },
     ];
     expect(await completeRun()).toEqual({

@@ -18,7 +18,6 @@ import {
 import { useChat, type UseChatHelpers } from "@ai-sdk/react";
 import { DefaultChatTransport, type FileUIPart } from "ai";
 import dynamic from "next/dynamic";
-import { flushSync } from "react-dom";
 import {
   useRef,
   useEffect,
@@ -56,10 +55,7 @@ import type { ActiveAgentUserWait } from "@/lib/chat/agent-user-wait";
 import { userInputQuestionsSchema } from "@/lib/chat/user-input-questions";
 import { useGlobalState } from "../contexts/GlobalState";
 import { resolveFreeDesktopSandboxPreference } from "@/lib/activation/free-desktop-sandbox";
-import {
-  useComposerActions,
-  useComposerInput,
-} from "../contexts/ComposerState";
+import { useComposerInput } from "../contexts/ComposerState";
 import { RetestReminderSendContext } from "./RetestReminderCard";
 import { useChatRoutePresentation } from "../contexts/ChatRoutePresentationContext";
 import {
@@ -649,9 +645,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     subscription,
     activeProjectId,
     agentSteeringEnabled,
-    getUploadedFiles,
   } = useGlobalState();
-  const { getInput } = useComposerActions();
   const [hasOpenedComputerSidebar, setHasOpenedComputerSidebar] =
     useState(false);
   useEffect(() => {
@@ -2787,6 +2781,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   // Chat handlers
   const {
     handleSubmit,
+    handleSendRetestReminder,
     handleStop,
     handleRegenerate,
     handleRetry,
@@ -2834,28 +2829,12 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     computerTabsEnabled,
   });
 
-  // One-click Send for a prepared retest request a schedule posted.
-  const handleSubmitRef = useCommittedRef(handleSubmit);
+  // One-click Send for a prepared retest request a schedule posted. The
+  // context value stays stable so posted cards do not re-render with the chat.
+  const sendRetestReminderRef = useCommittedRef(handleSendRetestReminder);
   const sendRetestReminder = useCallback(
-    async (request: string) => {
-      // Sending would also submit and clear an unsent draft; keep it instead.
-      if (getInput().trim() || getUploadedFiles().length > 0) {
-        toast.info("Send or clear your draft first", {
-          description: "The retest request stays here until you send it.",
-        });
-        return false;
-      }
-      if (chatModeRef.current !== "agent") {
-        // Commit Agent mode before submitting; the handlers read it from refs.
-        flushSync(() => setChatMode("agent"));
-        chatModeRef.current = "agent";
-      }
-      return handleSubmitRef.current(
-        { preventDefault: () => {} } as React.FormEvent,
-        request,
-      );
-    },
-    [getInput, getUploadedFiles, chatModeRef, setChatMode, handleSubmitRef],
+    (request: string) => sendRetestReminderRef.current(request),
+    [sendRetestReminderRef],
   );
 
   const agentRunActive =

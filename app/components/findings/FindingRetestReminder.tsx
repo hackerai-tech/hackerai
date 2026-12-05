@@ -14,29 +14,38 @@ import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import { formatNextRun } from "@/lib/schedules/recurrence";
 import {
   RETEST_REMINDER_EVENTS,
+  RETEST_REMINDERS_TEST_VARIANT,
   retestReminderEventProperties,
   retestScheduleName,
   retestTiming,
   type RetestCadence,
+  type RetestReminderArm,
 } from "@/lib/schedules/retest-reminder";
 
 // Mobile keeps 44px touch targets; wider panels use the compact toolbar.
 const ACTION_CLASS = "h-11 flex-1 @min-[520px]:h-8 @min-[520px]:flex-none";
 
+type ReminderFinding = { finding_id: string; title: string };
+
 /**
- * "Retest later" in a finding's Retests tab. A reminder only posts a prepared
- * retest request into the finding's source task; it never runs the retest.
+ * The retest reminder experiment in a finding's Retests tab, mounted only
+ * while the tab is open. Both arms record one exposure per finding here, the
+ * point where their experience differs. Only the test arm gets "Retest
+ * later": a reminder that posts a prepared retest request into the finding's
+ * source task and never runs the retest itself.
  */
 export function FindingRetestReminder({
+  arm,
   finding,
   chatTitle,
 }: {
-  finding: { finding_id: string; title: string };
+  arm: RetestReminderArm;
+  finding: ReminderFinding;
   chatTitle: string;
 }) {
   const { data, mutate } = useFindingReports();
   const [pending, setPending] = useState(false);
-  const shown = data?.enabled === true;
+  const shown = arm === RETEST_REMINDERS_TEST_VARIANT && data?.enabled === true;
   const schedule = data?.schedules.find(
     (item) =>
       item.findingId === finding.finding_id &&
@@ -44,14 +53,26 @@ export function FindingRetestReminder({
       item.nextAt !== null,
   );
 
-  // Exposure: once per finding, only when the actions are actually rendered.
+  // Declared first so exposure is always recorded before the actions.
   const exposed = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (!shown || exposed.current === finding.finding_id) return;
+    if (exposed.current === finding.finding_id) return;
     exposed.current = finding.finding_id;
     captureQueuedAuthenticatedEvent({
+      event: RETEST_REMINDER_EVENTS.exposed,
+      properties: retestReminderEventProperties(arm),
+      dedupeKey: uuidv4(),
+    });
+  }, [arm, finding.finding_id]);
+
+  // Once per finding, only when the actions are actually rendered.
+  const rendered = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!shown || rendered.current === finding.finding_id) return;
+    rendered.current = finding.finding_id;
+    captureQueuedAuthenticatedEvent({
       event: RETEST_REMINDER_EVENTS.shown,
-      properties: retestReminderEventProperties({
+      properties: retestReminderEventProperties(RETEST_REMINDERS_TEST_VARIANT, {
         scheduled: schedule !== undefined,
       }),
       dedupeKey: uuidv4(),

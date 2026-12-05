@@ -9,6 +9,7 @@ import { phLogger } from "@/lib/posthog/server";
 import { canUseRetestReminders, canUseSchedules } from "@/lib/schedules/access";
 import {
   RETEST_REMINDER_EVENTS,
+  RETEST_REMINDERS_TEST_VARIANT,
   retestReminderEventProperties,
   type RetestReminderEvent,
 } from "@/lib/schedules/retest-reminder";
@@ -87,7 +88,11 @@ export async function GET(req: NextRequest) {
   }
 }
 
-/** Best effort; the POST handler flushes after the response. */
+/**
+ * Only reached after `canUseRetestReminders` passed, so the arm is the
+ * evaluated test variant. Best effort; the POST handler flushes after the
+ * response.
+ */
 function captureRetestReminder(
   userId: string,
   event: (typeof RETEST_REMINDER_EVENTS)["scheduleCreated" | "posted"],
@@ -95,7 +100,10 @@ function captureRetestReminder(
 ) {
   try {
     phLogger.event(event, {
-      ...retestReminderEventProperties(properties),
+      ...retestReminderEventProperties(
+        RETEST_REMINDERS_TEST_VARIANT,
+        properties,
+      ),
       userId,
     });
   } catch {
@@ -205,12 +213,26 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
     }
     if (!id) return failure("Choose a schedule.", 400);
     if (action === "run") {
+      // A reminder also needs its experiment arm, so the flag gates a manual
+      // run as it gates a due one. Report runs keep the check above.
+      const isReminder = (await db.query(api.findingReports.list, owner)).some(
+        (schedule) => schedule.id === id && schedule.findingId !== undefined,
+      );
+      const reminderAccess =
+        isReminder && (await canUseRetestReminders(userId, subscription));
       const result = await db.mutation(api.findingReports.generate, {
         ...owner,
         id,
+        ...(isReminder && { reminderAccess }),
       });
       if (result === null) return failure("This schedule is unavailable.", 409);
       if (typeof result === "number") return NextResponse.json({ at: result });
+      // The run was recorded as skipped and nothing was posted.
+      if (!reminderAccess)
+        return failure(
+          "Retest reminders are unavailable for this account.",
+          403,
+        );
       // A retest reminder: the prepared request went to the finding's chat.
       if (result.posted)
         captureRetestReminder(userId, RETEST_REMINDER_EVENTS.posted, {

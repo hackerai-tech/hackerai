@@ -116,18 +116,23 @@ function toView(
 }
 
 /**
- * When the finding's retest reminder was last posted before this retest
- * started, so a completed retest can be attributed to the reminder.
+ * When the finding's retest reminder was last posted before a retest that
+ * starts now, so the completed retest can be attributed to the reminder.
  */
-async function reminderPostedBefore(ctx: ReadCtx, run: Run) {
+async function reminderPostedBefore(
+  ctx: ReadCtx,
+  userId: string,
+  findingId: string,
+  startedAt: number,
+) {
   const schedules = await ctx.db
     .query("finding_report_schedules")
-    .withIndex("by_user_and_state", (q) => q.eq("user_id", run.user_id))
+    .withIndex("by_user_and_state", (q) => q.eq("user_id", userId))
     .take(MAX_SCHEDULES);
   const posted = schedules.flatMap((schedule) =>
-    schedule.finding_id === run.finding_id &&
+    schedule.finding_id === findingId &&
     schedule.posted_at !== undefined &&
-    schedule.posted_at <= run.started_at
+    schedule.posted_at <= startedAt
       ? [schedule.posted_at]
       : [],
   );
@@ -336,7 +341,17 @@ export const startForBackend = mutation({
         "The hourly retest limit was reached. Report results in chat only.",
       );
 
+    // Read now: the schedule may be deleted before the retest completes.
+    const reminderPostedAt = await reminderPostedBefore(
+      ctx,
+      args.userId,
+      finding.finding_id,
+      now,
+    );
     const id = await ctx.db.insert("finding_agent_retest_runs", {
+      ...(reminderPostedAt !== undefined && {
+        reminder_posted_at: reminderPostedAt,
+      }),
       user_id: args.userId,
       chat_id: chat.id,
       finding_id: finding.finding_id,
@@ -477,13 +492,12 @@ export const completeForBackend = mutation({
       ...(args.environment && { environment: args.environment }),
       result_key: key,
     });
-    const reminderPostedAt = await reminderPostedBefore(ctx, run);
     return {
       success: true as const,
       retest_id: run._id as string,
       duplicate: false,
-      ...(reminderPostedAt !== undefined && {
-        reminder_posted_at: reminderPostedAt,
+      ...(run.reminder_posted_at !== undefined && {
+        reminder_posted_at: run.reminder_posted_at,
       }),
     };
   },

@@ -1,13 +1,16 @@
 "use client";
 
-import { createContext, useContext, useState } from "react";
+import { createContext, useContext, useRef, useState } from "react";
+import { toast } from "sonner";
 import { v4 as uuidv4 } from "uuid";
 import { Button } from "@/components/ui/button";
 import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import {
   RETEST_REMINDER_EVENTS,
+  RETEST_REMINDERS_TEST_VARIANT,
   retestReminderEventProperties,
 } from "@/lib/schedules/retest-reminder";
+import { useFindingRetestState } from "./findings/FindingAgentRetests";
 
 /**
  * Sends a prepared retest request as the user's next message in this task, in
@@ -25,29 +28,60 @@ export const RetestReminderSendContext = createContext<
  */
 export function RetestReminderCard({
   request,
+  findingId,
   isLatest,
   ready,
 }: {
   request: string;
+  findingId: string;
   isLatest: boolean;
   ready: boolean;
 }) {
   const send = useContext(RetestReminderSendContext);
   const [expanded, setExpanded] = useState(false);
+  // State disables the button on the next render; the ref closes the gap
+  // before it, so a double click sends once.
+  const busy = useRef(false);
   const [sending, setSending] = useState(false);
+  // The experiment can be turned off after a card was posted. Only a user it
+  // is on for may send, so the read is skipped for cards that cannot send.
+  const sendable = send !== null && isLatest;
+  const retests = useFindingRetestState(sendable ? findingId : undefined);
+  const canSend =
+    sendable &&
+    retests?.enabled === true &&
+    retests.reminder_arm === RETEST_REMINDERS_TEST_VARIANT;
 
   const onSend = async () => {
-    if (!send) return;
+    if (!send || busy.current) return;
+    busy.current = true;
     setSending(true);
+    let sent = false;
     try {
-      if (await send(request))
+      sent = await send(request);
+      if (sent)
         captureQueuedAuthenticatedEvent({
           event: RETEST_REMINDER_EVENTS.sent,
-          properties: retestReminderEventProperties(),
+          properties: retestReminderEventProperties(
+            RETEST_REMINDERS_TEST_VARIANT,
+          ),
           dedupeKey: uuidv4(),
         });
+    } catch (error) {
+      // A deliberate stop is not a failure.
+      if (!(error instanceof Error && error.name === "AbortError"))
+        toast.error("Could not send the retest request", {
+          description:
+            error instanceof Error && error.message
+              ? error.message
+              : "Nothing was sent. Try again.",
+        });
     } finally {
-      setSending(false);
+      // A sent request stays sent: the card stops being the latest message.
+      if (!sent) {
+        busy.current = false;
+        setSending(false);
+      }
     }
   };
 
@@ -71,7 +105,7 @@ export function RetestReminderCard({
       >
         {request}
       </p>
-      {send && isLatest ? (
+      {canSend ? (
         <div className="flex flex-col gap-3 border-t border-border px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
           <p className="text-xs leading-5 text-muted-foreground">
             Runs in Agent mode on your usual plan usage, only after you send.

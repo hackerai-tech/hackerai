@@ -5,6 +5,7 @@ import { getCurrentAgentEntitlementContext } from "@/lib/db/actions";
 import { canUseRetestReminders, canUseSchedules } from "@/lib/schedules/access";
 import {
   RETEST_REMINDER_EVENTS,
+  RETEST_REMINDERS_TEST_VARIANT,
   retestReminderEventProperties,
 } from "@/lib/schedules/retest-reminder";
 import { phLogger } from "@/lib/posthog/server";
@@ -38,10 +39,11 @@ function captureScheduledRun(
   }
 }
 
+/** A reminder posts only after `canUseRetestReminders`: the test arm. */
 function captureReminderPosted(userId: string, postedAt: number) {
   try {
     phLogger.event(RETEST_REMINDER_EVENTS.posted, {
-      ...retestReminderEventProperties({
+      ...retestReminderEventProperties(RETEST_REMINDERS_TEST_VARIANT, {
         trigger: "scheduled",
         reminder_posted_at: postedAt,
       }),
@@ -73,8 +75,9 @@ export const dispatchFindingReports = schedules.task({
           try {
             const { subscription } =
               await getCurrentAgentEntitlementContext(row);
-            // A reminder also needs its experiment arm, so turning the
-            // flag off stops due reminders as well as hiding the actions.
+            // A reminder also needs its experiment arm. With the flag off a
+            // due reminder is not posted: its run is recorded as skipped and
+            // the occurrence is spent, like a skipped report.
             access = (await (
               row.findingId === undefined
                 ? canUseSchedules

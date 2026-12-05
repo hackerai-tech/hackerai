@@ -9,6 +9,8 @@ import { SCHEDULES_FLAG } from "./recurrence";
 import {
   RETEST_REMINDERS_FLAG,
   RETEST_REMINDERS_TEST_VARIANT,
+  isRetestReminderArm,
+  type RetestReminderArm,
 } from "./retest-reminder";
 export async function canUseSchedules(
   userId: string,
@@ -21,18 +23,18 @@ export async function canUseSchedules(
 const RETEST_REMINDERS_TIMEOUT_MS = 1_000;
 
 /**
- * The "Retest this finding later" experiment: paid users who can use
- * schedules and Agent retests, in the test arm. PostHog assigns the arm by
- * user, so it is stable. Fail closed: a slow or failed check hides the
- * actions and skips due reminders, which is also the rollback path. The arm
- * is read without an exposure event; the browser records exposure when the
- * actions are shown.
+ * The user's arm in the "Retest this finding later" experiment, or null when
+ * they are not in it. Eligible users are paid users who can use schedules and
+ * Agent retests; PostHog assigns the arm by user, so it is stable. Fail
+ * closed: a slow or failed check counts as not in the experiment. The arm is
+ * read without an exposure event; the browser records exposure when an
+ * eligible user opens a finding's Retests tab.
  */
-export async function canUseRetestReminders(
+export async function getRetestReminderArm(
   userId: string,
   subscription: SubscriptionTier,
-): Promise<boolean> {
-  if (subscription === "free") return false;
+): Promise<RetestReminderArm | null> {
+  if (subscription === "free") return null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -42,19 +44,32 @@ export async function canUseRetestReminders(
         getPostHogFeatureFlagVariantForUser(RETEST_REMINDERS_FLAG, userId, {
           sendFeatureFlagEvents: false,
         }),
-      ]).then(
-        ([schedules, retests, variant]) =>
-          schedules && retests && variant === RETEST_REMINDERS_TEST_VARIANT,
+      ]).then(([schedules, retests, variant]) =>
+        schedules && retests && isRetestReminderArm(variant) ? variant : null,
       ),
-      new Promise<false>((resolve) => {
-        timer = setTimeout(() => resolve(false), RETEST_REMINDERS_TIMEOUT_MS);
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), RETEST_REMINDERS_TIMEOUT_MS);
       }),
     ]);
   } catch {
-    return false;
+    return null;
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Whether reminders are on for this user: the test arm only. With the flag
+ * off nobody can save, run or send a reminder, which is the rollback path.
+ */
+export async function canUseRetestReminders(
+  userId: string,
+  subscription: SubscriptionTier,
+): Promise<boolean> {
+  return (
+    (await getRetestReminderArm(userId, subscription)) ===
+    RETEST_REMINDERS_TEST_VARIANT
+  );
 }
 
 const AGENT_CHECK_TIMEOUT_MS = 2_000;

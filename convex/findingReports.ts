@@ -175,6 +175,13 @@ export const save = mutation({
       : null;
     if (existing?.state === "archived")
       throw new ConvexError("This schedule is archived.");
+    // A reminder posts into a task, so it never repeats faster than weekly.
+    // The stored kind decides: an edit sends no findingId.
+    if (
+      (existing?.finding_id ?? args.findingId) !== undefined &&
+      timing.type === "interval"
+    )
+      throw new ConvexError("A retest reminder runs once or weekly.");
     const keepTiming = existing && sameScheduleTiming(existing.timing, timing);
     const next = nextScheduledTime(timing, now);
     if (!keepTiming && next === null)
@@ -424,18 +431,22 @@ async function postRetestReminder(
       last_run_finished_at: run.at,
     });
   }
-  // A reminder whose finding or task is gone has nothing left to post.
+  // A reminder whose finding or task is gone has nothing left to post, so
+  // it pauses however it ran. Otherwise a tick spends this occurrence, posted
+  // or not: a one-time reminder pauses and a weekly one moves to next week.
+  // A manual run leaves the schedule's time alone.
   const gone = run.status === "completed" && !source;
   let next = row.next_at;
-  if (run.dueAt !== undefined) {
+  if (gone) next = null;
+  else if (run.dueAt !== undefined) {
     try {
-      next = gone ? null : nextRunAfterTick(row.timing, run.dueAt, run.now);
+      next = nextRunAfterTick(row.timing, run.dueAt, run.now);
     } catch {
       next = null;
     }
   }
   await ctx.db.patch(row._id, {
-    ...(run.dueAt !== undefined
+    ...(gone || run.dueAt !== undefined
       ? { next_at: next, state: next === null ? "paused" : "active" }
       : {}),
     ...(source && { chat_id: source.chat.id, posted_at: run.at }),
@@ -496,6 +507,11 @@ export const generate = mutation({
         ),
       }),
     ),
+    /**
+     * For a manual run of a retest reminder: the caller checked that the
+     * reminder experiment is on for this user. Absent counts as off.
+     */
+    reminderAccess: v.optional(v.boolean()),
   },
   // A retest reminder also says whether it reached the chat.
   returns: v.union(
@@ -532,7 +548,10 @@ export const generate = mutation({
     }
     const at = Math.max(now, (row.runs[0]?.at ?? 0) + 1);
     const status =
-      blocked || tick?.access === "ineligible"
+      blocked ||
+      tick?.access === "ineligible" ||
+      // A reminder is never posted by hand while its experiment is off.
+      (row.finding_id !== undefined && !tick && args.reminderAccess !== true)
         ? "skipped"
         : tick?.access === "unavailable"
           ? "failed"

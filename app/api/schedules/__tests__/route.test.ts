@@ -22,6 +22,7 @@ jest.mock("@/lib/suspensions", () => ({
 jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: () => ({
     mutation: (...args: unknown[]) => mockMutation(...args),
+    query: (...args: unknown[]) => mockQuery(...args),
   }),
 }));
 jest.mock("@/lib/posthog/server", () => ({
@@ -38,6 +39,7 @@ import { getFunctionName } from "convex/server";
 import * as route from "../route";
 
 const mockMutation = jest.fn(),
+  mockQuery = jest.fn(),
   mockEvent = jest.fn(),
   mockReminders = jest.fn();
 
@@ -56,6 +58,11 @@ describe("POST /api/schedules retest reminders", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockReminders.mockResolvedValue(true);
+    // The owner's schedules: one reminder and one report.
+    mockQuery.mockResolvedValue([
+      { id: "schedule-1", findingId: "finding-1" },
+      { id: "schedule-2" },
+    ]);
   });
 
   it("refuses a reminder for a user outside the experiment", async () => {
@@ -121,10 +128,27 @@ describe("POST /api/schedules retest reminders", () => {
     expect(events("finding_retest_schedule_created")).toEqual([]);
   });
 
+  it("does not post or record a reminder run by hand while the experiment is off", async () => {
+    mockReminders.mockResolvedValue(false);
+    // Convex records the run as skipped and posts nothing.
+    mockMutation.mockResolvedValueOnce({ at: 123, posted: false });
+
+    const response = await post({ action: "run", id: "schedule-1" });
+
+    expect(response.status).toBe(403);
+    const [reference, args] = mockMutation.mock.calls[0];
+    expect(getFunctionName(reference)).toBe("findingReports:generate");
+    expect(args).toMatchObject({ id: "schedule-1", reminderAccess: false });
+    expect(events("finding_retest_reminder_posted")).toEqual([]);
+  });
+
   it("records a manually posted reminder and keeps report runs as they were", async () => {
     mockMutation.mockResolvedValueOnce({ at: 123, posted: true });
     const reminder = await post({ action: "run", id: "schedule-1" });
     expect(await reminder.json()).toEqual({ posted: true });
+    expect(mockMutation.mock.calls[0][1]).toMatchObject({
+      reminderAccess: true,
+    });
     expect(events("finding_retest_reminder_posted")).toEqual([
       [
         "finding_retest_reminder_posted",
@@ -140,8 +164,12 @@ describe("POST /api/schedules retest reminders", () => {
 
     mockEvent.mockClear();
     mockMutation.mockResolvedValueOnce(456);
+    mockReminders.mockClear();
     const report = await post({ action: "run", id: "schedule-2" });
     expect(await report.json()).toEqual({ at: 456 });
     expect(events("finding_retest_reminder_posted")).toEqual([]);
+    // A report run never reads the experiment or passes its gate.
+    expect(mockReminders).not.toHaveBeenCalled();
+    expect(mockMutation.mock.calls[1][1]).not.toHaveProperty("reminderAccess");
   });
 });

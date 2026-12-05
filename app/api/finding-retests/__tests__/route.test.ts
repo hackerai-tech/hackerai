@@ -37,7 +37,7 @@ jest.mock("@/lib/findings/agent-retest-service", () => ({
   getAgentRetestHistory: (...args: unknown[]) => mockHistory(...args),
 }));
 jest.mock("@/lib/schedules/access", () => ({
-  canUseRetestReminders: (...args: unknown[]) => mockReminders(...args),
+  getRetestReminderArm: (...args: unknown[]) => mockReminders(...args),
 }));
 import * as route from "../route";
 
@@ -57,7 +57,7 @@ describe("/api/finding-retests", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockEnabled.mockResolvedValue(true);
-    mockReminders.mockResolvedValue(false);
+    mockReminders.mockResolvedValue(null);
   });
 
   it("requires a signed-in user before reading anything", async () => {
@@ -111,14 +111,16 @@ describe("/api/finding-retests", () => {
       enabled: true,
       chat_title: "Scan",
       retests,
-      reminders: false,
     });
 
-    // The reminder actions follow the signed-in user's experiment arm.
-    mockReminders.mockResolvedValue(true);
-    expect(await (await route.GET(get("finding-1"))).json()).toMatchObject({
-      reminders: true,
-    });
+    // Users in the experiment get their arm, control included, so the
+    // browser can record exposure for both.
+    for (const arm of ["test", "control"]) {
+      mockReminders.mockResolvedValue(arm);
+      expect(await (await route.GET(get("finding-1"))).json()).toMatchObject({
+        reminder_arm: arm,
+      });
+    }
     expect(mockReminders).toHaveBeenLastCalledWith("owner", "pro");
   });
 

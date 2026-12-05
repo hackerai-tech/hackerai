@@ -5,7 +5,7 @@ import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { ChatSDKError } from "@/lib/errors";
 import { phLogger } from "@/lib/posthog/server";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
-import { canUseRetestReminders } from "@/lib/schedules/access";
+import { getRetestReminderArm } from "@/lib/schedules/access";
 import { getAgentRetestHistory } from "@/lib/findings/agent-retest-service";
 import type { FindingRetestState } from "@/types/finding";
 
@@ -36,12 +36,13 @@ export const GET = withServiceQueryRecovery(async (req: NextRequest) => {
     });
     if (!history.available)
       return json({ message: "Finding unavailable" }, 404);
+    // Assignment only; the browser records exposure on the Retests tab.
+    const arm = await getRetestReminderArm(userId, subscription);
     return json({
       enabled: true,
       chat_title: history.finding.chat_title,
       retests: history.retests,
-      // Assignment only; the browser records exposure when it shows them.
-      reminders: await canUseRetestReminders(userId, subscription),
+      ...(arm && { reminder_arm: arm }),
     } satisfies FindingRetestState);
   } catch (error) {
     if (error instanceof ChatSDKError) return error.toResponse();
