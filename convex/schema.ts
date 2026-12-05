@@ -688,6 +688,10 @@ export default defineSchema({
     cvss_score: v.number(),
     cvss_vector: v.string(),
     severity: findingSeverityValidator,
+    // Numeric copy of severity for the Severity sort. Absent on findings saved
+    // before it existed until backfillFindingSeverityRank has run; an absent
+    // rank sorts after every ranked finding.
+    severity_rank: v.optional(v.number()),
     // Optional only for findings created before lifecycle/category support.
     // Every new finding persists both fields, and reads derive safe defaults.
     category: v.optional(findingCategoryValidator),
@@ -853,6 +857,19 @@ export default defineSchema({
       "status",
       "category",
       "severity",
+      "created_at",
+    ])
+    // The Severity sort reads one of these two and filters the other facets,
+    // rather than adding a rank index per filter combination.
+    .index("by_user_severity_rank_created", [
+      "user_id",
+      "severity_rank",
+      "created_at",
+    ])
+    .index("by_user_project_severity_rank_created", [
+      "user_id",
+      "project_id",
+      "severity_rank",
       "created_at",
     ])
     .searchIndex("search_findings", {

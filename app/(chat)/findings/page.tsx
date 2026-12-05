@@ -9,7 +9,12 @@ import {
   useRef,
   useState,
 } from "react";
-import { useConvex, useConvexAuth, usePaginatedQuery } from "convex/react";
+import {
+  useConvex,
+  useConvexAuth,
+  usePaginatedQuery,
+  useQuery,
+} from "convex/react";
 import {
   ArrowLeft,
   ChevronRight,
@@ -113,6 +118,13 @@ const STATUS_OPTIONS: FilterOption<"all" | FindingStatus>[] = [
   { value: "closed", label: "Closed" },
 ];
 
+type FindingSort = "newest" | "severity";
+
+const SORT_OPTIONS: FilterOption<FindingSort>[] = [
+  { value: "newest", label: "Sort: Newest" },
+  { value: "severity", label: "Sort: Severity" },
+];
+
 const CATEGORY_OPTIONS: FilterOption<"all" | FindingCategory>[] = [
   { value: "all", label: "All categories" },
   ...FINDING_CATEGORIES.map((value) => ({
@@ -144,6 +156,9 @@ const getStatusFilter = (value: string | null): "all" | FindingStatus =>
 const getProjectFilter = (value: string | null): string | null =>
   value ? value : null;
 
+const getSortOrder = (value: string | null): FindingSort =>
+  value === "severity" ? "severity" : "newest";
+
 const escapeCsvCell = (value: string | number) => {
   const raw = String(value);
   const guarded = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
@@ -156,6 +171,7 @@ type FindingsUrlState = {
   severity: "all" | FindingSeverity;
   category: "all" | FindingCategory;
   status: "all" | FindingStatus;
+  sort: FindingSort;
   project: string | null;
   findingId: string | null;
 };
@@ -165,6 +181,7 @@ const readFindingsUrlState = (params: URLSearchParams): FindingsUrlState => ({
   severity: getSeverityFilter(params.get("severity")),
   category: getCategoryFilter(params.get("category")),
   status: getStatusFilter(params.get("status")),
+  sort: getSortOrder(params.get("sort")),
   project: getProjectFilter(params.get("project")),
   findingId: params.get("finding"),
 });
@@ -174,6 +191,7 @@ const getFindingsHref = ({
   severity,
   category,
   status,
+  sort,
   project,
   findingId,
 }: FindingsUrlState) => {
@@ -183,6 +201,7 @@ const getFindingsHref = ({
   if (severity !== "all") params.set("severity", severity);
   if (category !== "all") params.set("category", category);
   if (status !== "all") params.set("status", status);
+  if (sort !== "newest") params.set("sort", sort);
   if (findingId) params.set("finding", findingId);
   const query = params.toString();
   return query ? `/findings?${query}` : "/findings";
@@ -283,6 +302,9 @@ function FindingsPageContent() {
   const [status, setStatus] = useState<"all" | FindingStatus>(() =>
     getStatusFilter(searchParams.get("status")),
   );
+  const [sort, setSort] = useState<FindingSort>(() =>
+    getSortOrder(searchParams.get("sort")),
+  );
   const [project, setProject] = useState<string | null>(() =>
     getProjectFilter(searchParams.get("project")),
   );
@@ -330,6 +352,7 @@ function FindingsPageContent() {
     setSeverity(state.severity);
     setCategory(state.category);
     setStatus(state.status);
+    setSort(state.sort);
     setProject(state.project);
     setSelectedFindingId(state.findingId);
   }, []);
@@ -379,6 +402,7 @@ function FindingsPageContent() {
       severity,
       category,
       status,
+      sort,
       project,
       findingId: selectedFindingId,
       ...overrides,
@@ -394,11 +418,20 @@ function FindingsPageContent() {
         severity,
         category,
         status,
+        sort,
         project,
         findingId: selectedFindingId,
       }),
     );
-  }, [category, deferredSearch, project, selectedFindingId, severity, status]);
+  }, [
+    category,
+    deferredSearch,
+    project,
+    selectedFindingId,
+    severity,
+    sort,
+    status,
+  ]);
 
   useEffect(() => {
     if (!selectedFindingId) return;
@@ -437,14 +470,26 @@ function FindingsPageContent() {
     ...(projectIdFilter ? { projectId: projectIdFilter } : {}),
   };
 
+  const canQueryFindings =
+    isAuthenticated &&
+    !isProjectFilterInvalid &&
+    (project === null || Boolean(selectedProject));
   const findingsQuery = usePaginatedQuery(
     api.findings.listFindings,
-    isAuthenticated &&
-      !isProjectFilterInvalid &&
-      (project === null || Boolean(selectedProject))
-      ? queryFilters
+    canQueryFindings
+      ? {
+          ...queryFilters,
+          // Search results are ranked by relevance, whatever the sort.
+          ...(sort === "severity" && !deferredSearch ? { sort } : {}),
+        }
       : "skip",
     { initialNumItems: 25 },
+  );
+  // Totals come from the server for the same filters, so they cover findings
+  // that are not loaded yet.
+  const counts = useQuery(
+    api.findings.getFindingCounts,
+    canQueryFindings ? queryFilters : "skip",
   );
   const findings = (
     isProjectFilterInvalid || isProjectUnavailable || isResolvingProject
@@ -491,24 +536,37 @@ function FindingsPageContent() {
   const sheetFilterCount = [severity, status, category].filter(
     (value) => value !== "all",
   ).length;
-  const activeSeverityCounts = findings.reduce<Record<FindingSeverity, number>>(
-    (counts, finding) => {
-      if (finding.status === "active") counts[finding.severity] += 1;
-      return counts;
-    },
-    { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
-  );
-  const visibleFindingCount =
-    findingsQuery.status === "Exhausted"
-      ? String(findings.length)
-      : `${findings.length}+`;
-  const visibleStatusCounts = findings.reduce<Record<FindingStatus, number>>(
-    (counts, finding) => {
-      counts[finding.status] += 1;
-      return counts;
-    },
-    { active: 0, closed: 0 },
-  );
+  const totalFindingCount = counts ? counts.active + counts.closed : 0;
+  // The server stops counting at a bound on very large result sets; every
+  // number is then a floor.
+  const formatCount = (value: number) =>
+    counts?.truncated ? `${value}+` : String(value);
+  // A page can come back empty while later pages or the totals still hold
+  // matches: the server filters rows after reading them. That is not "no
+  // results".
+  const hasMoreFindings =
+    findingsQuery.status === "CanLoadMore" ||
+    findingsQuery.status === "LoadingMore";
+  const hasMatches =
+    findings.length > 0 || hasMoreFindings || totalFindingCount > 0;
+  const statusTotals = counts
+    ? [
+        ...(status !== "closed"
+          ? [`${formatCount(counts.active)} active`]
+          : []),
+        ...(status !== "active"
+          ? [`${formatCount(counts.closed)} closed`]
+          : []),
+      ].join(" · ")
+    : "";
+  // Past the count bound a severity with 0 may still have findings outside
+  // the counted window, so every severity is shown as a floor.
+  const severityChips =
+    !counts || status === "closed"
+      ? []
+      : counts.truncated
+        ? SEVERITIES
+        : SEVERITIES.filter((value) => counts.active_by_severity[value] > 0);
 
   const selectedIdSet = new Set(selectedIds);
   const loadedIds = findings.map((finding) => finding.finding_id);
@@ -615,6 +673,11 @@ function FindingsPageContent() {
     updateFindingsHistory(getHref({ category: nextCategory }));
   };
 
+  const changeSort = (nextSort: FindingSort) => {
+    setSort(nextSort);
+    updateFindingsHistory(getHref({ sort: nextSort }));
+  };
+
   const clearFilters = () => {
     setSearch("");
     setSeverity("all");
@@ -627,6 +690,7 @@ function FindingsPageContent() {
         severity: "all",
         category: "all",
         status: "all",
+        sort,
         project: null,
         findingId: selectedFindingId,
       }),
@@ -744,7 +808,10 @@ function FindingsPageContent() {
               type="button"
               variant="outline"
               size="sm"
-              disabled={isExporting || findings.length === 0}
+              disabled={
+                isExporting ||
+                (findings.length === 0 && totalFindingCount === 0)
+              }
               onClick={() => void handleExport()}
               aria-label="Export all matching findings as CSV"
             >
@@ -975,11 +1042,14 @@ function FindingsPageContent() {
                       id="findings-results-heading"
                       className="text-base font-semibold text-foreground"
                     >
-                      {findingsQuery.status === "LoadingFirstPage" ||
+                      {!counts ||
+                      findingsQuery.status === "LoadingFirstPage" ||
                       isProjectFilterInvalid
                         ? "Findings"
-                        : `${visibleFindingCount} ${
-                            findings.length === 1 ? "finding" : "findings"
+                        : `${formatCount(totalFindingCount)} ${
+                            totalFindingCount === 1 && !counts.truncated
+                              ? "finding"
+                              : "findings"
                           }`}
                     </h2>
                     <p
@@ -988,11 +1058,22 @@ function FindingsPageContent() {
                     >
                       {deferredSearch
                         ? `Best matches for “${deferredSearch}”`
-                        : "Newest findings first"}
+                        : sort === "severity"
+                          ? "Highest severity first"
+                          : "Newest findings first"}
                     </p>
                   </div>
-                  {findings.length > 0 || isSelecting ? (
+                  {hasMatches || isSelecting ? (
                     <div className="flex items-center gap-2">
+                      {search.trim() || deferredSearch ? null : (
+                        <FilterSelect
+                          label="Sort findings"
+                          value={sort}
+                          options={SORT_OPTIONS}
+                          onChange={changeSort}
+                          className="h-8 w-auto gap-2 text-xs"
+                        />
+                      )}
                       {isSelecting && findings.length > 0 ? (
                         <label className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
                           <input
@@ -1010,40 +1091,33 @@ function FindingsPageContent() {
                           Select loaded
                         </label>
                       ) : null}
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        aria-label={
-                          isSelecting ? "Cancel selection" : "Select findings"
-                        }
-                        onClick={() => setSelecting(!isSelecting)}
-                      >
-                        {isSelecting ? "Cancel" : "Select findings"}
-                      </Button>
+                      {findings.length > 0 || isSelecting ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          aria-label={
+                            isSelecting ? "Cancel selection" : "Select findings"
+                          }
+                          onClick={() => setSelecting(!isSelecting)}
+                        >
+                          {isSelecting ? "Cancel" : "Select findings"}
+                        </Button>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
 
-                {findings.length > 0 ? (
+                {counts && totalFindingCount > 0 ? (
                   <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                    <span className="@min-[36rem]:hidden">Loaded</span>
-                    <span className="hidden @min-[36rem]:inline">
-                      In loaded results
-                    </span>
-                    <span className="tabular-nums">
-                      {visibleStatusCounts.active} active ·{" "}
-                      {visibleStatusCounts.closed} closed
-                    </span>
-                    {visibleStatusCounts.active > 0 && (
+                    <span className="tabular-nums">{statusTotals}</span>
+                    {severityChips.length > 0 && (
                       <div
                         role="group"
                         aria-label="Active findings by severity"
                         className="flex flex-wrap gap-x-3 gap-y-1 border-l border-border pl-3"
                       >
-                        {SEVERITIES.filter(
-                          (value) => activeSeverityCounts[value] > 0,
-                        ).map((value) => (
+                        {severityChips.map((value) => (
                           <span
                             key={value}
                             className="inline-flex items-center gap-1.5 tabular-nums text-foreground/90"
@@ -1055,7 +1129,8 @@ function FindingsPageContent() {
                               )}
                               aria-hidden="true"
                             />
-                            {activeSeverityCounts[value]} {capitalize(value)}
+                            {formatCount(counts.active_by_severity[value])}{" "}
+                            {capitalize(value)}
                           </span>
                         ))}
                       </div>
@@ -1088,6 +1163,17 @@ function FindingsPageContent() {
                   findingsQuery.status === "LoadingFirstPage" ? (
                   <div className="flex min-h-64 items-center justify-center rounded-xl border border-border text-sm text-muted-foreground">
                     Loading findings…
+                  </div>
+                ) : findings.length === 0 && hasMatches ? (
+                  <div
+                    role="status"
+                    className="flex min-h-64 items-center justify-center rounded-xl border border-border p-8 text-center text-sm text-muted-foreground"
+                  >
+                    {findingsQuery.status === "CanLoadMore"
+                      ? "No findings in the results loaded so far. Load more to continue."
+                      : findingsQuery.status === "LoadingMore"
+                        ? "Loading findings…"
+                        : "Updating findings…"}
                   </div>
                 ) : findings.length === 0 ? (
                   <div className="flex min-h-80 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border p-8 text-center">
