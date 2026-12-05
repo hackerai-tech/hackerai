@@ -8021,17 +8021,39 @@ describe("CentrifugoSandbox", () => {
 
     const RECEIPT_RUN_ID = "run_cmabc123def456ghi789jkl0";
     const RECEIPT_COMMAND_ID = "11111111-1111-4111-8111-111111111111";
+    const RECEIPT_COMMAND_SHA256 =
+      "bd7662a5eeb41614e720d477abfcb2272e19a8a70a93b7e3bc8560d44ad326e9";
     const timeoutReceipts = () =>
       info.mock.calls.filter(
         ([name]) =>
           name === "windows_attachment_download_native_timeout_receipt",
       );
+    const terminalErrorReceipts = () =>
+      info.mock.calls.filter(
+        ([name]) =>
+          name === "desktop_attachment_download_terminal_error_receipt",
+      );
+    const terminalErrorReceipt = (
+      acknowledgedOutput: boolean,
+      terminalAckPublished = acknowledgedOutput,
+    ) => [
+      "desktop_attachment_download_terminal_error_receipt",
+      {
+        diagnostic_version: 1,
+        trigger_run_id: RECEIPT_RUN_ID,
+        command_sha256: RECEIPT_COMMAND_SHA256,
+        http_client: "curl",
+        acknowledged_output: acknowledgedOutput,
+        terminal_ack_published: terminalAckPublished,
+      },
+    ];
     async function failDownloadWith(
       isDesktop: boolean,
       acknowledged: boolean,
       message: string,
       runId: string,
       client: "curl" | "powershell" = "curl",
+      platform = "win32",
     ) {
       crypto.randomUUID = jest.fn(() => RECEIPT_COMMAND_ID) as any;
       const preparedDownload = "powershell -File synthetic-transfer.ps1";
@@ -8041,7 +8063,7 @@ describe("CentrifugoSandbox", () => {
           : command.includes("curl -fsSL");
       const { sandbox, commands } = sandboxFor(
         isDesktop,
-        "win32",
+        platform,
         isDownload,
         true,
         runId,
@@ -8076,6 +8098,10 @@ describe("CentrifugoSandbox", () => {
         attachment_download_terminal_type: "error",
       });
       expect(commands.filter(isDownload)).toHaveLength(1);
+      // Receipt correlation never reaches the attachment error or metadata.
+      const surfaced = JSON.stringify([context, (failure as Error).message]);
+      expect(surfaced).not.toContain(RECEIPT_COMMAND_ID);
+      expect(surfaced).not.toContain(RECEIPT_COMMAND_SHA256.slice(0, 12));
       return { failure, context, cleanup };
     }
 
@@ -8112,19 +8138,70 @@ describe("CentrifugoSandbox", () => {
                   {
                     diagnostic_version: 1,
                     trigger_run_id: RECEIPT_RUN_ID,
-                    command_sha256:
-                      "bd7662a5eeb41614e720d477abfcb2272e19a8a70a93b7e3bc8560d44ad326e9",
+                    command_sha256: RECEIPT_COMMAND_SHA256,
                     http_client: "curl",
                   },
                 ],
               ]
             : [],
         );
-        const surfaced = JSON.stringify([context, (failure as Error).message]);
-        expect(surfaced).not.toContain(RECEIPT_COMMAND_ID);
-        expect(surfaced).not.toContain("bd7662a5eeb4");
+        // Every other validated Desktop error gets the general receipt; the
+        // dedicated Windows timeout receipt is never duplicated.
+        expect(terminalErrorReceipts()).toEqual(
+          isDesktop && !acknowledgedTimeout && runId === RECEIPT_RUN_ID
+            ? [terminalErrorReceipt(acknowledged)]
+            : [],
+        );
+        expect((failure as Error).message).toContain(message);
       },
     );
+
+    it.each([
+      ["linux", "Command timed out after 120000ms", true],
+      ["darwin", "Desktop operation authorization unavailable", true],
+      ["darwin", "spawn /bin/bash EACCES", false],
+    ] as const)(
+      "joins the final POSIX Desktop receiver error by digest (%s, %s, acknowledged=%s)",
+      async (platform, message, acknowledged) => {
+        await failDownloadWith(
+          true,
+          acknowledged,
+          message,
+          RECEIPT_RUN_ID,
+          "curl",
+          platform,
+        );
+        expect(terminalErrorReceipts()).toEqual([
+          terminalErrorReceipt(acknowledged),
+        ]);
+        expect(timeoutReceipts()).toEqual([]);
+      },
+    );
+
+    it("does not join a final -1 result without a receiver receipt", async () => {
+      const { sandbox } = sandboxFor(
+        true,
+        "darwin",
+        () => false,
+        true,
+        RECEIPT_RUN_ID,
+      );
+      const relayFree = jest.mocked(sandbox.commands.run);
+      const fallback = relayFree.getMockImplementation()!;
+      relayFree.mockImplementation(async (command, opts) =>
+        command.includes("curl -fsSL")
+          ? { stdout: "", stderr: "Command failed", exitCode: -1 }
+          : fallback(command, opts),
+      );
+      const failure = await sandbox.files
+        .downloadFromUrl(URL, DEST)
+        .catch((error: unknown) => error);
+      expect(getAttachmentDownloadFailureContext(failure)).toMatchObject({
+        attachment_download_exit_code: -1,
+      });
+      expect(terminalErrorReceipts()).toEqual([]);
+      expect(timeoutReceipts()).toEqual([]);
+    });
 
     it("identifies the final PowerShell download and still cleans up its script", async () => {
       const { cleanup } = await failDownloadWith(
@@ -8140,8 +8217,7 @@ describe("CentrifugoSandbox", () => {
           {
             diagnostic_version: 1,
             trigger_run_id: RECEIPT_RUN_ID,
-            command_sha256:
-              "bd7662a5eeb41614e720d477abfcb2272e19a8a70a93b7e3bc8560d44ad326e9",
+            command_sha256: RECEIPT_COMMAND_SHA256,
             http_client: "powershell",
           },
         ],
@@ -8149,23 +8225,32 @@ describe("CentrifugoSandbox", () => {
       expect(cleanup).toHaveBeenCalledTimes(1);
     });
 
-    it("keeps the acknowledged timeout failure when its receipt log throws", async () => {
-      info.mockImplementation((name: string) => {
-        if (name === "windows_attachment_download_native_timeout_receipt")
-          throw new Error("logger unavailable");
-      });
-      const { failure, context } = await failDownloadWith(
-        true,
-        true,
-        "Command timed out after 120000ms",
-        RECEIPT_RUN_ID,
-      );
-      expect(timeoutReceipts()).toHaveLength(1);
-      expect((failure as Error).message).not.toContain("logger unavailable");
-      expect(context).toMatchObject({
-        attachment_download_desktop_native_timeout_acknowledged: true,
-      });
-    });
+    it.each([
+      ["win32", "windows_attachment_download_native_timeout_receipt"],
+      ["linux", "desktop_attachment_download_terminal_error_receipt"],
+    ] as const)(
+      "keeps the acknowledged %s failure when its receipt log throws",
+      async (platform, event) => {
+        info.mockImplementation((name: string) => {
+          if (name === event) throw new Error("logger unavailable");
+        });
+        const { failure, context } = await failDownloadWith(
+          true,
+          true,
+          "Command timed out after 120000ms",
+          RECEIPT_RUN_ID,
+          "curl",
+          platform,
+        );
+        expect(info.mock.calls.filter(([name]) => name === event)).toHaveLength(
+          1,
+        );
+        expect((failure as Error).message).not.toContain("logger unavailable");
+        expect(context).toMatchObject({
+          attachment_download_desktop_native_timeout_acknowledged: true,
+        });
+      },
+    );
 
     it.each([
       ["recovers after one conversion retry", pathTimeout, "exit", true],
