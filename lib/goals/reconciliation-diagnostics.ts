@@ -11,7 +11,12 @@ export const GOAL_RECONCILIATION_STEPS = [
 ] as const;
 export type GoalReconciliationStep = (typeof GOAL_RECONCILIATION_STEPS)[number];
 
+// Matches the existing typed rejection from agentGoals.control on deployed Convex.
+export const GOAL_CONTROL_GENERATION_CONFLICT =
+  "Goal changed. Reload before changing it.";
+
 export type GoalReconciliationFailureKind =
+  | "goal_generation_conflict"
   | "goal_chat_unavailable"
   | "chat_access_suspended"
   | "type_error"
@@ -43,7 +48,12 @@ export function classifyGoalReconciliationFailure(error: unknown): {
     let convexRequestId = "none";
     if (error && typeof error === "object") {
       const data = Object.getOwnPropertyDescriptor(error, "data")?.value;
-      if (data === "Goal chat unavailable")
+      if (
+        failureKind === "convex_error" &&
+        data === GOAL_CONTROL_GENERATION_CONFLICT
+      )
+        failureKind = "goal_generation_conflict";
+      else if (data === "Goal chat unavailable")
         failureKind = "goal_chat_unavailable";
       else if (
         data &&

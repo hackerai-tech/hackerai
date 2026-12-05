@@ -8,6 +8,7 @@ import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { goalServiceKey, reconcileGoal } from "@/lib/goals/server";
 import {
   classifyGoalReconciliationFailure,
+  GOAL_CONTROL_GENERATION_CONFLICT,
   type GoalReconciliationStep,
 } from "@/lib/goals/reconciliation-diagnostics";
 import { getChatById } from "@/lib/db/actions";
@@ -150,6 +151,14 @@ export async function POST(req: NextRequest) {
     if (e instanceof ChatSDKError) return e.toResponse();
     const { failureKind, convexRequestId } =
       classifyGoalReconciliationFailure(e);
+    if (
+      failureStage === "control_goal" &&
+      failureKind === "goal_generation_conflict"
+    )
+      return Response.json(
+        { message: GOAL_CONTROL_GENERATION_CONFLICT },
+        { status: 409 },
+      );
     try {
       phLogger.warn("agent_goal_control_unavailable", {
         diagnostic_version: 1,
