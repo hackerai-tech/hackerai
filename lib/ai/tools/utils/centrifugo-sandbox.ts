@@ -904,6 +904,19 @@ export class CentrifugoSandbox extends EventEmitter {
                 sender_phase: sender.phase,
                 sender_dispatch_entered: sender.dispatchEntered,
                 sender_publication_started: sender.publicationStarted,
+                // The sender did not see readiness. The request UUID digest
+                // lets operators join this to an exact receiver receipt.
+                ...(sender.phase === "operation_ready" &&
+                  sender.dispatchEntered &&
+                  sender.publicationStarted &&
+                  typeof sender.fileRequestId === "string" &&
+                  /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(
+                    sender.fileRequestId,
+                  ) && {
+                    sender_file_request_sha256: createHash("sha256")
+                      .update(sender.fileRequestId)
+                      .digest("hex"),
+                  }),
               }),
             },
           });
