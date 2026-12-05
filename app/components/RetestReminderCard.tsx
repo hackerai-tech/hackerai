@@ -101,11 +101,15 @@ export function RetestReminderCard({
           {expanded ? "Show less" : "Show full request"}
         </button>
       </div>
-      <p
-        className={`px-4 pt-2 pb-3 text-[13px] leading-5 whitespace-pre-wrap text-muted-foreground ${expanded ? "" : "line-clamp-3"}`}
-      >
-        {request}
-      </p>
+      {/* The padding stays off the clamped text: there it would show part of
+          the first hidden line. */}
+      <div className="px-4 pt-2 pb-3">
+        <p
+          className={`text-[13px] leading-5 whitespace-pre-wrap text-muted-foreground ${expanded ? "" : "line-clamp-3"}`}
+        >
+          {request}
+        </p>
+      </div>
       {canSend ? (
         <div className="flex flex-col gap-3 border-t border-border px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
           <p className="text-xs leading-5 text-muted-foreground">
