@@ -818,6 +818,108 @@ describe("createAgentStream repeated compaction", () => {
       }
     },
   );
+  it("restores a checkpoint whose live history kept a failed tool's raw error", async () => {
+    const convert = jest.mocked(require("ai").convertToModelMessages);
+    const previousConvert = convert.getMockImplementation();
+    convert.mockImplementation(jest.requireActual("ai").convertToModelMessages);
+    try {
+      mockGetProviderPromptPressure.mockReturnValue({
+        reason: "serialized_message_bytes",
+      });
+      mockCompactModelMessagesInRun.mockResolvedValue({
+        summaryMessage: uiMessage(
+          "summary",
+          "<context_summary>Verified checkpoint</context_summary>",
+        ),
+        summarizationUsage: {},
+      });
+      const user = uiMessage("user", "old evidence ".repeat(10000));
+      const state = initAgentStreamState([user], {
+        usedTokens: 100,
+        maxTokens: 200_000,
+      });
+      const context = createTestStreamContext({
+        selectedModelOverride: "hackerai-max",
+        agentModelContextEnabled: true,
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: true,
+          summarizationCount: 1,
+          recordSummarization: jest.fn(),
+          recordSummarizationUsage: jest.fn(),
+        },
+      });
+      const first = (await createAgentStream(
+        "test-model",
+        context as any,
+        state,
+      )) as any;
+      // The SDK's live history keeps the thrown error's own text.
+      await first.prepareStep({
+        steps: [],
+        messages: [
+          ...first.messages,
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "tool-call",
+                toolCallId: "probe-1",
+                toolName: "probe",
+                input: { target: "a" },
+              },
+            ],
+          },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: "probe-1",
+                toolName: "probe",
+                output: {
+                  type: "error-text",
+                  value: "connect ECONNREFUSED 10.0.0.1",
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const checkpointMessages = state.providerRecoveryContext!.messages;
+      mockGetProviderPromptPressure.mockReturnValue(null);
+      // The saved transcript of the same call keeps the masked stream error.
+      state.finalMessages = [
+        user,
+        {
+          id: "work",
+          role: "assistant",
+          parts: [
+            { type: "step-start" },
+            {
+              type: "tool-probe",
+              toolCallId: "probe-1",
+              state: "output-error",
+              input: { target: "a" },
+              errorText: "An error occurred.",
+            },
+          ] as UIMessage["parts"],
+        },
+        uiMessage("resume", "Continue safely"),
+      ];
+      const replacement = (await createAgentStream(
+        "test-model",
+        context as any,
+        state,
+      )) as any;
+      expect(replacement.messages.slice(0, checkpointMessages.length)).toEqual(
+        checkpointMessages,
+      );
+      expect(replacement.messages).toHaveLength(checkpointMessages.length + 1);
+    } finally {
+      convert.mockImplementation(previousConvert);
+    }
+  });
   it("retains a compacted prefix and only appends new evidence on provider replacement", async () => {
     mockGetProviderPromptPressure.mockReturnValue({
       reason: "serialized_message_bytes",
