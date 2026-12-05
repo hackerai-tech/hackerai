@@ -1427,6 +1427,27 @@ export const useChatHandlers = ({
         );
         return false;
       }
+    } else if (standalone) {
+      try {
+        // The dedicated sender resolves at durable admission, so a refused
+        // request is never reported, counted or cleared as sent.
+        await (sendGoalMessage ?? sendMessage)(
+          outgoingMessage,
+          outgoingOptions,
+        );
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") throw error;
+        throw new Error(
+          error instanceof GoalSubmissionUnconfirmedError
+            ? "The request may have been sent. Check this task before sending again."
+            : // That sender words its own fallbacks for goals; this is not one.
+              error instanceof Error &&
+                error.message &&
+                !/\bgoal\b/i.test(error.message)
+              ? error.message
+              : "Nothing was sent. Try again.",
+        );
+      }
     } else {
       void runChatAction("send message", () =>
         sendMessage(outgoingMessage, outgoingOptions),
@@ -1447,7 +1468,8 @@ export const useChatHandlers = ({
   /**
    * One-click Send for a prepared retest request a schedule posted. It is its
    * own Agent turn: it does not replace an unsent draft, answer a paused
-   * Agent, or resume a goal. Resolves false when nothing was sent.
+   * Agent, or resume a goal. Resolves true once the request is admitted and
+   * false when it was refused before sending; rejects when the send fails.
    */
   const handleSendRetestReminder = async (
     request: string,

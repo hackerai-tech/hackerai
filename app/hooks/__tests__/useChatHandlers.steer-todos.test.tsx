@@ -1,4 +1,11 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import type { ChatMessage, QueuedMessage, QueueBehavior, Todo } from "@/types";
 import { fetchAgentLongStream } from "@/lib/chat/agent-long-transport";
@@ -3540,6 +3547,114 @@ describe("useChatHandlers steer todo handoff", () => {
         info.mockRestore();
       },
     );
+
+    it("waits for admission, and a refused send is not counted or cleared as sent", async () => {
+      let admit!: () => void;
+      mockSendMessage.mockImplementationOnce(
+        () =>
+          new Promise<undefined>((resolve) => {
+            admit = () => resolve(undefined);
+          }),
+      );
+      const { result } = renderGoalReply("needs_input");
+      let settled: boolean | undefined;
+      let pending!: Promise<void>;
+      act(() => {
+        pending = result.current
+          .handleSendRetestReminder(RETEST)
+          .then((sent) => {
+            settled = sent;
+          });
+      });
+      await waitFor(() => expect(mockSendMessage).toHaveBeenCalledTimes(1));
+      // Not sent until the request is admitted.
+      expect(settled).toBeUndefined();
+      expect(mockCaptureAuthenticatedEvent).not.toHaveBeenCalled();
+      await act(async () => {
+        admit();
+        await pending;
+      });
+      expect(settled).toBe(true);
+      expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+        "chat_user_submission",
+        expect.objectContaining({ mode: "agent", queued: false }),
+      );
+
+      // A refusal rejects with its reason instead of resolving true.
+      mockCaptureAuthenticatedEvent.mockClear();
+      mockClearInput.mockClear();
+      mockSendMessage.mockRejectedValueOnce(new Error("Usage limit reached"));
+      await act(async () => {
+        await expect(
+          result.current.handleSendRetestReminder(RETEST),
+        ).rejects.toThrow("Usage limit reached");
+      });
+      expect(mockCaptureAuthenticatedEvent).not.toHaveBeenCalled();
+      expect(mockClearInput).not.toHaveBeenCalled();
+
+      // The admission sender's goal wording never reaches a retest send.
+      mockSendMessage.mockRejectedValueOnce(
+        new Error("Goal could not start. Your draft is saved; try again."),
+      );
+      await act(async () => {
+        await expect(
+          result.current.handleSendRetestReminder(RETEST),
+        ).rejects.toThrow("Nothing was sent. Try again.");
+      });
+    });
+
+    it("shows a refused send on the card, records no send and lets the user retry", async () => {
+      const { RetestReminderCard, RetestReminderSendContext } =
+        require("@/app/components/RetestReminderCard") as typeof import("@/app/components/RetestReminderCard");
+      const error = jest.spyOn(toast, "error").mockImplementation(() => "");
+      // The card reads the experiment arm before it offers Send.
+      jest.mocked(global.fetch).mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          enabled: true,
+          chat_title: "Shop scan",
+          retests: [],
+          reminder_arm: "test",
+        }),
+      } as Response);
+      mockSendMessage.mockRejectedValueOnce(new Error("Usage limit reached"));
+      const { result } = renderGoalReply("needs_input");
+      render(
+        <RetestReminderSendContext.Provider
+          value={(request) => result.current.handleSendRetestReminder(request)}
+        >
+          <RetestReminderCard
+            request={RETEST}
+            findingId="finding-1"
+            isLatest
+            ready
+          />
+        </RetestReminderSendContext.Provider>,
+      );
+      const sentEvents = () =>
+        mockCaptureCancellationEvent.mock.calls.filter(
+          ([call]: any) => call?.event === "finding_retest_reminder_sent",
+        );
+      const button = await screen.findByRole("button", {
+        name: "Send retest request",
+      });
+
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith(
+          "Could not send the retest request",
+          { description: "Usage limit reached" },
+        ),
+      );
+      await waitFor(() => expect(button).toBeEnabled());
+      expect(sentEvents()).toHaveLength(0);
+
+      // The same card can send once the request is accepted.
+      fireEvent.click(button);
+      await waitFor(() => expect(sentEvents()).toHaveLength(1));
+      expect(mockSendMessage).toHaveBeenCalledTimes(2);
+      error.mockRestore();
+    });
 
     it("does not switch an offline task to Agent mode or send", async () => {
       const info = jest.spyOn(toast, "info").mockImplementation(() => "");
