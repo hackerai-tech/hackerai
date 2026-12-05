@@ -1001,6 +1001,7 @@ type ObservedCurlFailure = Parameters<
  * process result. Only a confirmed E2B command exit is evidence, and only SDK
  * stderr is evidence of what curl printed. Its own SDK stdout carries only the
  * command's static progress marker, read by the diagnostic for exit 28 or 35.
+ * The confirmed-exit flag scopes cloud-only exit 60 wording to this caller.
  */
 const observedCloudCurlFailure = (
   sandbox: any,
@@ -1032,6 +1033,7 @@ const observedCloudCurlFailure = (
         ...(!result.stdoutUnreported && {
           cloudCurlProgressStdout: result.stdout,
         }),
+        cloudCurlExitObserved: true,
       };
     }
   } catch {

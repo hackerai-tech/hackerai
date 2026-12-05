@@ -962,6 +962,230 @@ it("adds curl35 fields without changing other context and retains them through b
   expect(Object.keys(original)).toEqual([]);
 });
 
+// Linux curl/OpenSSL exit60 wording; hosts here are privacy canaries.
+const curl60 = (reason: string) =>
+  `curl: (60) SSL certificate problem: ${reason}`;
+const curl60Expired = curl60("certificate has expired");
+const curl60HostMismatch =
+  "curl: (60) SSL: no alternative certificate subject name matches target host name 'private.example'";
+const curl60Footer = [
+  "More details here: https://curl.se/docs/sslcerts.html",
+  "",
+  "curl failed to verify the legitimacy of the server and therefore could not",
+  "establish a secure connection to it. To learn more about this situation and",
+  "how to fix it, please visit the web page mentioned above.",
+].join("\n");
+const curl60PrivacyCanary =
+  /private|secret|token|curl\.se|legitimacy|certificate problem|has expired|not yet valid|issuer cert|first cert|self[- ]signed|subject name|target host|clock/;
+// The generic E2B caller's own confirmed-exit opt-in.
+const cloudCurl60 = {
+  ...input,
+  platform: "unknown" as const,
+  exitCode: 60,
+  cloudCurlExitObserved: true as const,
+};
+const curl60Fields = (stderr: string, overrides: object = {}) =>
+  getAttachmentDownloadFailureContext(
+    recordAttachmentDownloadFailure(new Error("private original"), {
+      ...cloudCurl60,
+      stderr: `${stderr}\nhttps://private.example/secret?token=private`,
+      ...overrides,
+    }),
+  );
+
+it.each([
+  [curl60Expired, true, "certificate_expired"],
+  [`${curl60Expired}\r\n${curl60Footer}\r\n`, true, "certificate_expired"],
+  [curl60("certificate is not yet valid"), true, "certificate_not_yet_valid"],
+  [
+    curl60("certificate is not yet valid or the system clock is incorrect"),
+    true,
+    "certificate_not_yet_valid",
+  ],
+  [
+    curl60("unable to get local issuer certificate"),
+    true,
+    "issuer_unavailable",
+  ],
+  [curl60("unable to get issuer certificate"), true, "issuer_unavailable"],
+  [
+    curl60("unable to verify the first certificate"),
+    true,
+    "issuer_unavailable",
+  ],
+  // OpenSSL 3 hyphenates what 1.1.1 printed with a space.
+  [curl60("self-signed certificate"), true, "self_signed"],
+  [curl60("self signed certificate"), true, "self_signed"],
+  [
+    curl60("self-signed certificate in certificate chain"),
+    true,
+    "self_signed_in_chain",
+  ],
+  [
+    curl60("self signed certificate in certificate chain"),
+    true,
+    "self_signed_in_chain",
+  ],
+  [curl60HostMismatch, true, "hostname_mismatch"],
+  [
+    curl60HostMismatch.replace("target host name", "target hostname"),
+    true,
+    "hostname_mismatch",
+  ],
+  [`${curl60Expired}\n${curl60Expired}`, true, "certificate_expired"],
+  [`${curl60Expired}\n${curl60HostMismatch}`, true, "multiple"],
+  // Other or incomplete wording stays unclassified.
+  [curl60("certificate revoked"), true, "unclassified"],
+  ["curl: (60) SSL certificate verification failed", true, "unclassified"],
+  [curl60("private detail"), true, "unclassified"],
+  [`${curl60Expired} private suffix`, true, "unclassified"],
+  [curl60("Certificate has expired"), true, "unclassified"],
+  [curl60("certificate has expired "), true, "unclassified"],
+  [`${curl60HostMismatch} private`, true, "unclassified"],
+  [curl60HostMismatch.replace("'private.example'", "''"), true, "unclassified"],
+  [
+    curl60HostMismatch.replace("'private.example'", "'private'example'"),
+    true,
+    "unclassified",
+  ],
+  [curl60Expired.slice("curl: (60) ".length), false, "unclassified"],
+  [` ${curl60Expired}`, false, "unclassified"],
+  [`private prefix ${curl60Expired}`, false, "unclassified"],
+  [curl60Expired.replace("(60)", "(35)"), false, "unclassified"],
+  ["", false, "unclassified"],
+])(
+  "keeps only the closed public cloud curl60 wording family: %j",
+  (stderr, linePresent, hint) => {
+    const fields = curl60Fields(stderr);
+    expect(fields).toMatchObject({
+      attachment_download_platform: "unknown",
+      attachment_download_exit_code: 60,
+      attachment_download_reported_http_status: null,
+      attachment_download_curl60_version: 1,
+      attachment_download_curl60_line_present: linePresent,
+      attachment_download_curl60_hint: hint,
+    });
+    expect(JSON.stringify(fields)).not.toMatch(curl60PrivacyCanary);
+  },
+);
+
+const { cloudCurlExitObserved: _optIn, ...withoutOptIn } = cloudCurl60;
+const inheritedOptIn = Object.assign(
+  Object.create({ cloudCurlExitObserved: true }),
+  withoutOptIn,
+);
+const getterOptIn = Object.defineProperty(
+  { ...cloudCurl60 },
+  "cloudCurlExitObserved",
+  {
+    get: () => true,
+    enumerable: true,
+  },
+);
+
+it.each([
+  // A local Desktop or runner with an unrecognized OS has the same shape.
+  ["no confirmed-exit opt-in", { cloudCurlExitObserved: undefined }],
+  ["a non-true opt-in", { cloudCurlExitObserved: "true" }],
+  ["another curl exit", { exitCode: 35 }],
+  ["curl exit28", { exitCode: 28 }],
+  ["successful exit", { exitCode: 0 }],
+  ["a Windows platform", { platform: "windows" }],
+  ["a POSIX platform", { platform: "posix" }],
+  ["cmd", { shell: "cmd" }],
+  ["wget", { httpClient: "wget" }],
+] as const)("omits cloud curl60 fields for %s", (_, overrides) => {
+  const fields = curl60Fields(curl60Expired, overrides);
+  expect(fields).toBeDefined();
+  expect(Object.keys(fields!).some((key) => key.includes("curl60"))).toBe(
+    false,
+  );
+});
+
+it.each([
+  ["an inherited", inheritedOptIn],
+  ["a getter", getterOptIn],
+])("never reads %s cloud curl60 opt-in", (_, base) => {
+  const error = new Error("private original");
+  recordAttachmentDownloadFailure(
+    error,
+    Object.assign(base, { stderr: curl60Expired }),
+  );
+  const fields = getAttachmentDownloadFailureContext(error);
+  expect(fields).toMatchObject({ attachment_download_exit_code: 60 });
+  expect(Object.keys(fields!).some((key) => key.includes("curl60"))).toBe(
+    false,
+  );
+});
+
+it.each([
+  // A newline-terminated line before the cut remains complete.
+  [
+    `${"x".repeat(8000)}\r\n${curl60Expired}\r\n${"y".repeat(500)}`,
+    true,
+    "certificate_expired",
+  ],
+  // The budget can end exactly after the wording while the line continues.
+  [
+    `${"x".repeat(8192 - curl60Expired.length - 1)}\n${curl60Expired} private suffix`,
+    true,
+    "unclassified",
+  ],
+  // A public line cut by the existing budget is present but unclassified.
+  [`${"x".repeat(8150)}\n${curl60Expired}`, true, "unclassified"],
+  [`${"x".repeat(8192)}\n${curl60Expired}`, false, "unclassified"],
+])(
+  "classifies cloud curl60 wording only from lines completed before truncation (%#)",
+  (stderr, linePresent, hint) => {
+    expect(
+      getAttachmentDownloadFailureContext(
+        recordAttachmentDownloadFailure(new Error(), {
+          ...cloudCurl60,
+          stderr,
+        }),
+      ),
+    ).toMatchObject({
+      attachment_download_curl60_line_present: linePresent,
+      attachment_download_curl60_hint: hint,
+      attachment_download_stderr_truncated: true,
+    });
+  },
+);
+
+it("adds only the bounded curl60 group and retains it through boundary and copy propagation", () => {
+  const original = Object.freeze(new Error("private original"));
+  recordAttachmentDownloadFailure(original, {
+    ...cloudCurl60,
+    stderr: `${curl60HostMismatch}\n${curl60Footer}\n`,
+    cloudCurlProgressStdout: "hackerai_curl_progress_v1 private",
+  });
+  recordAttachmentDownloadRoute(original, "generic_command");
+  const copy = copyAttachmentDownloadFailureContext(
+    original,
+    new Error("private wrapper"),
+  );
+  const fields = getAttachmentDownloadFailureContext(copy)!;
+  expect(fields).toEqual({
+    attachment_download_diagnostic_version: 1,
+    attachment_download_platform: "unknown",
+    attachment_download_shell: "bash",
+    attachment_download_http_client: "curl",
+    attachment_download_exit_code: 60,
+    attachment_download_stderr_signal: "tls",
+    attachment_download_reported_http_status: null,
+    attachment_download_stderr_truncated: false,
+    attachment_download_curl60_version: 1,
+    attachment_download_curl60_line_present: true,
+    attachment_download_curl60_hint: "hostname_mismatch",
+    attachment_download_route_version: 1,
+    attachment_download_route: "generic_command",
+    attachment_download_boundary_present: false,
+  });
+  expect(JSON.stringify(fields)).not.toMatch(curl60PrivacyCanary);
+  expect(original.message).toBe("private original");
+  expect(Object.keys(original)).toEqual([]);
+});
+
 const notRecognized = (program: string) =>
   `'${program}' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n`;
 const powerShellParserError = [

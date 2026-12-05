@@ -92,6 +92,9 @@ type DownloadInput = {
    * command carried CURL_PROGRESS_WRITE_OUT. Read only for exit 28 or 35 on
    * the cloud's unknown-platform Bash shape. Never kept. */
   cloudCurlProgressStdout?: string;
+  /** Set only by the generic E2B caller for its confirmed command exit, so
+   * a local transport with an unrecognized OS never reads cloud-only wording. */
+  cloudCurlExitObserved?: true;
   /** The selected result's own relay terminal. Read only for exit -1. */
   terminal?: AttachmentCommandTerminal;
   /** This result's native timeout terminal had its Desktop ACK published. */
@@ -297,6 +300,68 @@ function curl35Context(stderr: string, truncated: boolean) {
   };
 }
 
+type Curl60Hint =
+  | "certificate_expired"
+  | "certificate_not_yet_valid"
+  | "issuer_unavailable"
+  | "self_signed"
+  | "self_signed_in_chain"
+  | "hostname_mismatch";
+
+// curl openssl.c `SSL certificate problem: %s` with OpenSSL's
+// X509_verify_cert_error_string text (1.1.1 spaces, 3.x+ hyphens).
+const CURL60_VERIFY_REASONS = new Map<string, Curl60Hint>([
+  ["certificate has expired", "certificate_expired"],
+  ["certificate is not yet valid", "certificate_not_yet_valid"],
+  [
+    "certificate is not yet valid or the system clock is incorrect",
+    "certificate_not_yet_valid",
+  ],
+  ["unable to get local issuer certificate", "issuer_unavailable"],
+  ["unable to get issuer certificate", "issuer_unavailable"],
+  ["unable to verify the first certificate", "issuer_unavailable"],
+  ["self-signed certificate", "self_signed"],
+  ["self signed certificate", "self_signed"],
+  ["self-signed certificate in certificate chain", "self_signed_in_chain"],
+  ["self signed certificate in certificate chain", "self_signed_in_chain"],
+]);
+const CURL60_VERIFY_PROBLEM =
+  /^curl: \(60\) SSL certificate problem: (.{1,80})$/;
+// curl openssl.c subjectAltName check prints "hostname" or "host name".
+const CURL60_HOSTNAME_MISMATCH =
+  /^curl: \(60\) SSL: no alternative certificate subject name matches target host ?name '[^'\r\n]{1,253}'$/;
+
+/** Complete public curl exit60 certificate-verification lines only, from the
+ * generic E2B caller's confirmed exit. A text observation, not the proven
+ * certificate, trust store or cause; hosts and other wording are never kept. */
+function curl60Context(stderr: string, truncated: boolean) {
+  const lines = stderr.split(/\r?\n/);
+  // A truncated final segment may continue past the scan budget.
+  const complete = truncated ? lines.slice(0, -1) : lines;
+  const hints = new Set<Curl60Hint>();
+  for (const line of complete) {
+    const reason = CURL60_VERIFY_PROBLEM.exec(line)?.[1];
+    const hint =
+      reason === undefined
+        ? CURL60_HOSTNAME_MISMATCH.test(line)
+          ? "hostname_mismatch"
+          : undefined
+        : CURL60_VERIFY_REASONS.get(reason);
+    if (hint) hints.add(hint);
+  }
+  const hint: Curl60Hint | "multiple" | "unclassified" =
+    hints.size > 1
+      ? "multiple"
+      : (hints.values().next().value ?? "unclassified");
+  return {
+    attachment_download_curl60_version: 1 as const,
+    attachment_download_curl60_line_present: lines.some((line) =>
+      /^curl: \(60\) /.test(line),
+    ),
+    attachment_download_curl60_hint: hint,
+  };
+}
+
 const SELECTED_CLIENT_ALIASES: Record<
   DownloadInput["httpClient"],
   readonly string[]
@@ -499,6 +564,14 @@ function summarize(input: DownloadInput) {
     (input.exitCode === 28 || input.exitCode === 35) &&
     typeof input.cloudCurlProgressStdout === "string"
       ? curlProgressContext(input.cloudCurlProgressStdout)
+      : {}),
+    // Only the generic E2B caller's own confirmed exit opts in.
+    ...(input.platform === "unknown" &&
+    input.shell === "bash" &&
+    input.httpClient === "curl" &&
+    input.exitCode === 60 &&
+    ownDataValue(input, "cloudCurlExitObserved") === true
+      ? curl60Context(stderr, input.stderr.length > 8192)
       : {}),
     ...(input.httpClient === "curl" && input.exitCode === 1
       ? curl1Context(stderr, input.stderr.length > 8192)
