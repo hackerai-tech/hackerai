@@ -258,6 +258,16 @@ describe("Agent run reporting", () => {
     });
   });
 
+  it("adds the task's project to the fallback run event", () => {
+    const { reporter, events } = setup();
+    reporter.setProjectId("project_1");
+    reporter.fail(new Error("stream failed"));
+    reporter.finalize({ canceled: false });
+    expect(
+      events().find((event) => event.event === "hackerai-agent_run").properties,
+    ).toMatchObject({ project_id: "project_1", outcome: "error" });
+  });
+
   it("uses cancellation when no exception reached the outer catch", () => {
     const { reporter, events } = setup();
     reporter.finalize({ canceled: true });
