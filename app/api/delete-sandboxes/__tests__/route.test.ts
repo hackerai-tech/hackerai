@@ -201,17 +201,20 @@ describe("POST /api/delete-sandboxes", () => {
     expect(errorSpy).not.toHaveBeenCalled();
   });
 
-  it("returns the same 409 when the atomic cleanup claim finds a hold recorded after preflight", async () => {
-    mockTerminateCloudSandboxesForUser.mockRejectedValueOnce(
-      new CloudWorkspaceUnavailableError("resume_failure_hold"),
-    );
+  it.each(["resume_failure_hold", "recovery_pending"] as const)(
+    "returns the recovery 409 when the cleanup claim refuses deletion (%s)",
+    async (reason) => {
+      mockTerminateCloudSandboxesForUser.mockRejectedValueOnce(
+        new CloudWorkspaceUnavailableError(reason),
+      );
 
-    const response = await POST({} as any);
+      const response = await POST({} as any);
 
-    expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual(recoveryHoldBody);
-    expect(errorSpy).not.toHaveBeenCalled();
-  });
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toEqual(recoveryHoldBody);
+      expect(errorSpy).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(["store_error", "claim_conflict"] as const)(
     "keeps other unavailable-workspace reasons (%s) as generic failures",

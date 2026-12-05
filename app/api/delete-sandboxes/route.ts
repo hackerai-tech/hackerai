@@ -82,9 +82,11 @@ export async function POST(req: NextRequest) {
     // completed without exposing internal sandbox topology.
     return new Response(null, { status: 204 });
   } catch (error) {
+    const cleanupFailure =
+      CloudWorkspaceUnavailableError.getCleanupClaimFailureReason(error);
     if (
-      CloudWorkspaceUnavailableError.getCleanupClaimFailureReason(error) ===
-      "resume_failure_hold"
+      cleanupFailure === "resume_failure_hold" ||
+      cleanupFailure === "recovery_pending"
     ) {
       return new Response(
         JSON.stringify({
