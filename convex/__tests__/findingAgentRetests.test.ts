@@ -281,6 +281,41 @@ describe("Agent finding retest records", () => {
     expect(tables.findings[0].status).toBeUndefined();
   });
 
+  it("attributes a completed retest to the reminder posted before it started", async () => {
+    tables.finding_report_schedules = [
+      { _id: "s1", user_id: "user-1", finding_id: "finding-1", posted_at: 5 },
+      // Another finding's reminder and a report schedule are not this one's.
+      { _id: "s2", user_id: "user-1", finding_id: "finding-x", posted_at: 9 },
+      { _id: "s3", user_id: "user-1", posted_at: 9 },
+    ];
+    await startRun();
+    // Saved at start: deleting the schedule mid-retest keeps the attribution.
+    tables.finding_report_schedules = [];
+    expect(await completeRun()).toEqual({
+      success: true,
+      retest_id: runs()[0]._id,
+      duplicate: false,
+      reminder_posted_at: 5,
+    });
+  });
+
+  it("does not attribute a retest that started before the reminder was posted", async () => {
+    await startRun();
+    tables.finding_report_schedules = [
+      {
+        _id: "s1",
+        user_id: "user-1",
+        finding_id: "finding-1",
+        posted_at: runs()[0].started_at,
+      },
+    ];
+    expect(await completeRun()).toEqual({
+      success: true,
+      retest_id: runs()[0]._id,
+      duplicate: false,
+    });
+  });
+
   it("rejects completion from another response or run", async () => {
     await startRun();
     expect(

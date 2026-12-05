@@ -214,6 +214,28 @@ describe("selected computer hydration", () => {
     act(() => jest.advanceTimersByTime(750));
     expect(result.current.selectedComputerUnavailable).toBe(false);
   });
+
+  it("keeps Ask sendable but reports a disconnected computer for Agent", () => {
+    // The native bridge failed: an Agent turn cannot run on this computer.
+    mockGlobalState.chatMode = "ask";
+    const { result, rerender } = renderHook(useSelectedComputerConnection);
+    expect(result.current.selectedComputerUnavailable).toBe(false);
+    expect(result.current.sendDisabledReason).toBeUndefined();
+    expect(result.current.agentSendDisabledReason).toBe(
+      "Reconnect your computer or choose another environment",
+    );
+
+    mockGlobalState.chatMode = "agent";
+    rerender();
+    expect(result.current.sendDisabledReason).toBe(
+      result.current.agentSendDisabledReason,
+    );
+
+    // Cloud needs no local computer in either mode.
+    mockGlobalState.sandboxPreference = "e2b";
+    rerender();
+    expect(result.current.agentSendDisabledReason).toBeUndefined();
+  });
 });
 
 it("waits for selected heartbeat loading without asking a healthy computer to reconnect", () => {

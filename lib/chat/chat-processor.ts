@@ -27,6 +27,7 @@ import { usesGlmFlashForStandardVision } from "@/lib/chat/auxiliary-vision-eligi
 import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { CONTEXT_USAGE_PART_TYPE } from "@/lib/chat/context-pressure";
 import { isAgentSteerPart } from "@/lib/chat/agent-steer";
+import { RETEST_REMINDER_PART_TYPE } from "@/lib/schedules/retest-reminder";
 /**
  * Get maximum steps allowed for a request.
  * Agent mode: 500 steps. Ask mode: 15 steps (free users only).
@@ -644,6 +645,7 @@ const UI_ONLY_PART_TYPES = new Set([
   CONTEXT_USAGE_PART_TYPE,
   "data-summarization",
   "data-shared-finding",
+  RETEST_REMINDER_PART_TYPE,
 ]);
 
 /**

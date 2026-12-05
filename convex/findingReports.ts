@@ -14,6 +14,7 @@ import {
 } from "./lib/suspensionGuards";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { reportStatus, reportTiming } from "./findingReportValidators";
+import { authorizeFinding } from "./findingAgentRetests";
 import {
   MAX_SCHEDULES,
   nextRunAfterTick,
@@ -29,9 +30,12 @@ import {
 import {
   formatReportMessage,
   newReportChatId,
+  SCHEDULE_REPORT_POST,
+  SCHEDULE_RETEST_POST,
   shouldPostReport,
   type ReportChatEntry,
 } from "../lib/schedules/report-chat";
+import { retestReminderMessage } from "../lib/schedules/retest-reminder";
 
 const ownerArgs = { serviceKey: v.string(), userId: v.string() };
 const idField = { id: v.id("finding_report_schedules") };
@@ -82,6 +86,7 @@ export const list = query({
       state: scheduleState,
       runs: v.array(historyEntry),
       chatId: v.optional(v.string()),
+      findingId: v.optional(v.string()),
     }),
   ),
   handler: async (ctx, args) => {
@@ -99,6 +104,7 @@ export const list = query({
         nextAt: row.next_at,
         state: row.state,
         ...(row.chat_id && { chatId: row.chat_id }),
+        ...(row.finding_id !== undefined && { findingId: row.finding_id }),
         runs: row.runs.map(({ at, entries, clipped, status }) => {
           const repeatCount = entries.filter((entry) => entry.repeated).length;
           return {
@@ -156,6 +162,8 @@ export const save = mutation({
     name: v.string(),
     timing: reportTiming,
     organizationId: v.optional(v.string()),
+    /** Creates a retest reminder for this finding instead of a report. */
+    findingId: v.optional(v.string()),
   },
   returns: idField.id,
   handler: async (ctx, args) => {
@@ -167,6 +175,13 @@ export const save = mutation({
       : null;
     if (existing?.state === "archived")
       throw new ConvexError("This schedule is archived.");
+    // A reminder posts into a task, so it never repeats faster than weekly.
+    // The stored kind decides: an edit sends no findingId.
+    if (
+      (existing?.finding_id ?? args.findingId) !== undefined &&
+      timing.type === "interval"
+    )
+      throw new ConvexError("A retest reminder runs once or weekly.");
     const keepTiming = existing && sameScheduleTiming(existing.timing, timing);
     const next = nextScheduledTime(timing, now);
     if (!keepTiming && next === null)
@@ -193,6 +208,24 @@ export const save = mutation({
       .query("finding_report_schedules")
       .withIndex("by_user_and_state", (q) => q.eq("user_id", args.userId))
       .take(MAX_SCHEDULES);
+    if (args.findingId !== undefined) {
+      if (!(await authorizeFinding(ctx, args.userId, args.findingId)))
+        throw new ConvexError("This finding is no longer available.");
+      // One reminder per finding: asking again replaces the earlier choice.
+      const current = rows.find(
+        (row) => row.finding_id === args.findingId && row.state !== "archived",
+      );
+      if (current) {
+        await ctx.db.patch(current._id, {
+          ...changes,
+          organization_id: args.organizationId,
+          state: "active",
+          next_at: next,
+          revision: current.revision + 1,
+        });
+        return current._id;
+      }
+    }
     if (rows.length === MAX_SCHEDULES) {
       throw new ConvexError(
         "Delete an archived schedule to make room for a new one.",
@@ -205,6 +238,7 @@ export const save = mutation({
       next_at: next,
       revision: 0,
       runs: [],
+      ...(args.findingId !== undefined && { finding_id: args.findingId }),
     });
   },
 });
@@ -258,6 +292,7 @@ export const due = query({
       organizationId: v.optional(v.string()),
       dueAt: v.number(),
       revision: v.number(),
+      findingId: v.optional(v.string()),
     }),
   ),
   handler: async (ctx, args) => {
@@ -278,6 +313,9 @@ export const due = query({
               organizationId: row.organization_id,
               dueAt: row.next_at,
               revision: row.revision,
+              ...(row.finding_id !== undefined && {
+                findingId: row.finding_id,
+              }),
             },
           ],
     );
@@ -346,7 +384,89 @@ async function postReportToChat(
   return chatId;
 }
 
-/** Reports posted to the signed-in user's chats, for in-app notifications. */
+/**
+ * A retest reminder's run. Posts the prepared retest request into the
+ * finding's source chat and marks that chat as having news. It starts no
+ * Agent work, so nothing reaches the target until the user sends the request.
+ */
+async function postRetestReminder(
+  ctx: MutationCtx,
+  row: Doc<"finding_report_schedules">,
+  run: {
+    at: number;
+    now: number;
+    /** The due time of a dispatcher tick; absent for a manual run. */
+    dueAt?: number;
+    status: "completed" | "skipped" | "failed";
+  },
+): Promise<{ at: number; posted: boolean } | null> {
+  const source =
+    run.status === "completed"
+      ? await authorizeFinding(ctx, row.user_id, row.finding_id!)
+      : null;
+  if (
+    source &&
+    (source.chat.active_stream_id !== undefined ||
+      source.chat.active_trigger_run_id !== undefined)
+  ) {
+    // A message posted into a running task would land inside its response.
+    if (run.dueAt === undefined)
+      throw new ConvexError("Wait for this task's current run to finish.");
+    await ctx.db.patch(row._id, { next_at: run.now + DUE_RETRY_DELAY_MS });
+    return null;
+  }
+  if (source) {
+    const message = retestReminderMessage(source.finding);
+    await ctx.db.insert("messages", {
+      id: crypto.randomUUID(),
+      chat_id: source.chat.id,
+      user_id: row.user_id,
+      role: "assistant",
+      parts: message.parts,
+      content: message.text,
+      update_time: run.at,
+    });
+    await ctx.db.patch(source.chat._id, {
+      update_time: run.at,
+      last_run_finished_at: run.at,
+    });
+  }
+  // A reminder whose finding or task is gone has nothing left to post, so
+  // it pauses however it ran. Otherwise a tick spends this occurrence, posted
+  // or not: a one-time reminder pauses and a weekly one moves to next week.
+  // A manual run leaves the schedule's time alone.
+  const gone = run.status === "completed" && !source;
+  let next = row.next_at;
+  if (gone) next = null;
+  else if (run.dueAt !== undefined) {
+    try {
+      next = nextRunAfterTick(row.timing, run.dueAt, run.now);
+    } catch {
+      next = null;
+    }
+  }
+  await ctx.db.patch(row._id, {
+    ...(gone || run.dueAt !== undefined
+      ? { next_at: next, state: next === null ? "paused" : "active" }
+      : {}),
+    ...(source && { chat_id: source.chat.id, posted_at: run.at }),
+    runs: [
+      {
+        at: run.at,
+        entries: [],
+        clipped: false,
+        status: gone ? "skipped" : run.status,
+      },
+      ...row.runs.slice(0, REPORT_HISTORY_LIMIT - 1),
+    ],
+  });
+  return { at: run.at, posted: source !== null };
+}
+
+/**
+ * Reports and retest reminders posted to the signed-in user's chats, for
+ * in-app notifications. The request ID prefix tells the two apart.
+ */
 export const reportPosts = query({
   args: {},
   returns: v.array(v.object({ chatId: v.string(), requestId: v.string() })),
@@ -364,7 +484,7 @@ export const reportPosts = query({
         ? [
             {
               chatId: row.chat_id,
-              requestId: `schedule-report:${row._id}:${row.posted_at}`,
+              requestId: `${row.finding_id === undefined ? SCHEDULE_REPORT_POST : SCHEDULE_RETEST_POST}:${row._id}:${row.posted_at}`,
             },
           ]
         : [],
@@ -387,8 +507,18 @@ export const generate = mutation({
         ),
       }),
     ),
+    /**
+     * For a manual run of a retest reminder: the caller checked that the
+     * reminder experiment is on for this user. Absent counts as off.
+     */
+    reminderAccess: v.optional(v.boolean()),
   },
-  returns: v.union(v.number(), v.null()),
+  // A retest reminder also says whether it reached the chat.
+  returns: v.union(
+    v.number(),
+    v.null(),
+    v.object({ at: v.number(), posted: v.boolean() }),
+  ),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
     const now = Date.now();
@@ -418,11 +548,21 @@ export const generate = mutation({
     }
     const at = Math.max(now, (row.runs[0]?.at ?? 0) + 1);
     const status =
-      blocked || tick?.access === "ineligible"
+      blocked ||
+      tick?.access === "ineligible" ||
+      // A reminder is never posted by hand while its experiment is off.
+      (row.finding_id !== undefined && !tick && args.reminderAccess !== true)
         ? "skipped"
         : tick?.access === "unavailable"
           ? "failed"
           : "completed";
+    if (row.finding_id !== undefined)
+      return postRetestReminder(ctx, row, {
+        at,
+        now,
+        dueAt: tick?.dueAt,
+        status,
+      });
     const findings =
       status !== "completed"
         ? []

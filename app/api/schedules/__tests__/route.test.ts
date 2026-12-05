@@ -1,0 +1,175 @@
+/** @jest-environment node */
+import type { NextRequest } from "next/server";
+
+jest.mock("next/server", () => ({
+  after: (flush: () => unknown) => flush(),
+  NextResponse: {
+    json: (body: unknown, init?: { status?: number }) => ({
+      status: init?.status ?? 200,
+      json: async () => body,
+    }),
+  },
+}));
+jest.mock("@/lib/auth/get-user-id", () => ({
+  getUserIDAndPro: jest.fn(async () => ({
+    userId: "owner",
+    subscription: "pro",
+  })),
+}));
+jest.mock("@/lib/suspensions", () => ({
+  assertUserCanAccessChatHistory: jest.fn(),
+}));
+jest.mock("@/lib/db/convex-client", () => ({
+  getConvexClient: () => ({
+    mutation: (...args: unknown[]) => mockMutation(...args),
+    query: (...args: unknown[]) => mockQuery(...args),
+  }),
+}));
+jest.mock("@/lib/posthog/server", () => ({
+  phLogger: {
+    event: (...args: unknown[]) => mockEvent(...args),
+    flush: jest.fn(),
+  },
+}));
+jest.mock("@/lib/schedules/access", () => ({
+  canUseSchedules: jest.fn(async () => true),
+  canUseRetestReminders: (...args: unknown[]) => mockReminders(...args),
+}));
+import { getFunctionName } from "convex/server";
+import * as route from "../route";
+
+const mockMutation = jest.fn(),
+  mockQuery = jest.fn(),
+  mockEvent = jest.fn(),
+  mockReminders = jest.fn();
+
+const post = (body: unknown) =>
+  route.POST({ json: async () => body } as unknown as NextRequest);
+const once = { type: "once", at: Date.now() + 7 * 24 * 60 * 60 * 1000 };
+const saveReminder = {
+  action: "save",
+  definition: { name: "Retest: IDOR on invoices", timing: once },
+  findingId: "finding-1",
+};
+const events = (name: string) =>
+  mockEvent.mock.calls.filter(([event]) => event === name);
+
+describe("POST /api/schedules retest reminders", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockReminders.mockResolvedValue(true);
+    // The owner's schedules: one reminder and one report.
+    mockQuery.mockResolvedValue([
+      { id: "schedule-1", findingId: "finding-1" },
+      { id: "schedule-2" },
+    ]);
+  });
+
+  it("refuses a reminder for a user outside the experiment", async () => {
+    mockReminders.mockResolvedValue(false);
+
+    const response = await post(saveReminder);
+
+    expect(response.status).toBe(403);
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(events("finding_retest_schedule_created")).toEqual([]);
+  });
+
+  it("creates the reminder for its finding and records a content-free event", async () => {
+    mockMutation.mockResolvedValue("schedule-1");
+
+    const response = await post(saveReminder);
+
+    expect(await response.json()).toEqual({ id: "schedule-1" });
+    const [reference, args] = mockMutation.mock.calls[0];
+    expect(getFunctionName(reference)).toBe("findingReports:save");
+    expect(args).toMatchObject({ userId: "owner", findingId: "finding-1" });
+    expect(events("finding_retest_schedule_created")).toEqual([
+      [
+        "finding_retest_schedule_created",
+        {
+          retest_reminder_event_version: 1,
+          "$feature/finding_retest_reminders_v1": "test",
+          cadence: "once",
+          userId: "owner",
+        },
+      ],
+    ]);
+    const sent = JSON.stringify(mockEvent.mock.calls);
+    expect(sent).not.toContain("IDOR on invoices");
+    expect(sent).not.toContain("finding-1");
+  });
+
+  it("only offers one-time and weekly reminders", async () => {
+    const response = await post({
+      ...saveReminder,
+      definition: {
+        name: "Retest: IDOR",
+        timing: { type: "interval", minutes: 15 },
+      },
+    });
+
+    expect(response.status).toBe(403);
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+
+  it("saves a report schedule without the experiment or a finding", async () => {
+    mockReminders.mockResolvedValue(false);
+    mockMutation.mockResolvedValue("schedule-2");
+
+    const response = await post({
+      action: "save",
+      definition: { name: "Weekly digest", timing: once },
+    });
+
+    expect(await response.json()).toEqual({ id: "schedule-2" });
+    expect(mockReminders).not.toHaveBeenCalled();
+    expect(mockMutation.mock.calls[0][1]).not.toHaveProperty("findingId");
+    expect(events("finding_retest_schedule_created")).toEqual([]);
+  });
+
+  it("does not post or record a reminder run by hand while the experiment is off", async () => {
+    mockReminders.mockResolvedValue(false);
+    // Convex records the run as skipped and posts nothing.
+    mockMutation.mockResolvedValueOnce({ at: 123, posted: false });
+
+    const response = await post({ action: "run", id: "schedule-1" });
+
+    expect(response.status).toBe(403);
+    const [reference, args] = mockMutation.mock.calls[0];
+    expect(getFunctionName(reference)).toBe("findingReports:generate");
+    expect(args).toMatchObject({ id: "schedule-1", reminderAccess: false });
+    expect(events("finding_retest_reminder_posted")).toEqual([]);
+  });
+
+  it("records a manually posted reminder and keeps report runs as they were", async () => {
+    mockMutation.mockResolvedValueOnce({ at: 123, posted: true });
+    const reminder = await post({ action: "run", id: "schedule-1" });
+    expect(await reminder.json()).toEqual({ posted: true });
+    expect(mockMutation.mock.calls[0][1]).toMatchObject({
+      reminderAccess: true,
+    });
+    expect(events("finding_retest_reminder_posted")).toEqual([
+      [
+        "finding_retest_reminder_posted",
+        {
+          retest_reminder_event_version: 1,
+          "$feature/finding_retest_reminders_v1": "test",
+          trigger: "manual",
+          reminder_posted_at: 123,
+          userId: "owner",
+        },
+      ],
+    ]);
+
+    mockEvent.mockClear();
+    mockMutation.mockResolvedValueOnce(456);
+    mockReminders.mockClear();
+    const report = await post({ action: "run", id: "schedule-2" });
+    expect(await report.json()).toEqual({ at: 456 });
+    expect(events("finding_retest_reminder_posted")).toEqual([]);
+    // A report run never reads the experiment or passes its gate.
+    expect(mockReminders).not.toHaveBeenCalled();
+    expect(mockMutation.mock.calls[1][1]).not.toHaveProperty("reminderAccess");
+  });
+});

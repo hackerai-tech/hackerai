@@ -108,6 +108,11 @@ export type FindingRetestState =
       enabled: true;
       chat_title: string;
       retests: FindingAgentRetestView[];
+      /**
+       * The user's arm in the retest reminder experiment; absent when they are
+       * not in it. Only "test" is offered "Retest in 7 days" and "Retest weekly".
+       */
+      reminder_arm?: "control" | "test";
     };
 
 /** One individually saved hunt candidate. Agent judgment, never a finding. */
