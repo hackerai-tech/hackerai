@@ -89,3 +89,37 @@ it("pretty-prints ordinary JSON in the Formatted view", () => {
     '{\n  "a": 0.1,\n  "b": [\n    1500,\n    0,\n    0\n  ],\n  "c": "9007199254740993"\n}',
   );
 });
+it.each([['{"role":"user","role":"admin"}'], ['{"a":1,"\\u0061":2}']])(
+  "shows JSON with a repeated key %s unformatted so no value is hidden",
+  (raw) => {
+    render(
+      <WorkspaceFilePreview
+        {...callbacks}
+        file={{ name: "dup.json", path: "dup.json", text: raw }}
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: "Formatted", exact: true }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(
+      screen.getByText((_, element) => element?.tagName === "PRE").textContent,
+    ).toBe(raw);
+  },
+);
+it("pretty-prints JSON whose sibling objects share key names", () => {
+  render(
+    <WorkspaceFilePreview
+      {...callbacks}
+      file={{
+        name: "siblings.json",
+        path: "siblings.json",
+        text: '[{"a":{"x":1},"b":{"x":2}},{"a":3}]',
+      }}
+    />,
+  );
+  expect(
+    screen.getByText((_, element) => element?.tagName === "PRE").textContent,
+  ).toBe(
+    '[\n  {\n    "a": {\n      "x": 1\n    },\n    "b": {\n      "x": 2\n    }\n  },\n  {\n    "a": 3\n  }\n]',
+  );
+});

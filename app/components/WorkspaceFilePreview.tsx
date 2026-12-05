@@ -32,13 +32,26 @@ function decimalKey(token: string): string | null {
   return `${sign}${significant}e${scale}`;
 }
 
-/** True when every number literal in valid JSON survives a parse/stringify round trip. */
-function jsonNumbersRoundTrip(json: string): boolean {
-  for (const [token] of json.matchAll(
-    /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+/**
+ * True when valid JSON survives a parse/stringify round trip: every number
+ * literal keeps its value and no object repeats a key (JSON.parse keeps only
+ * the last value for a repeated key).
+ */
+function jsonRoundTrips(json: string): boolean {
+  const openObjectKeys: Set<string>[] = [];
+  for (const [token, quoted, colon] of json.matchAll(
+    /("(?:[^"\\]|\\.)*")(\s*:)?|[{}]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
   )) {
-    if (token.startsWith('"')) continue;
-    if (decimalKey(token) !== decimalKey(String(Number(token)))) return false;
+    if (token === "{") openObjectKeys.push(new Set());
+    else if (token === "}") openObjectKeys.pop();
+    else if (colon) {
+      const keys = openObjectKeys.at(-1);
+      const key: string = JSON.parse(quoted);
+      if (!keys || keys.has(key)) return false;
+      keys.add(key);
+    } else if (quoted === undefined) {
+      if (decimalKey(token) !== decimalKey(String(Number(token)))) return false;
+    }
   }
   return true;
 }
@@ -95,7 +108,7 @@ export default function WorkspaceFilePreview({
       return file.text;
     try {
       const parsed: unknown = JSON.parse(file.text);
-      return jsonNumbersRoundTrip(file.text)
+      return jsonRoundTrips(file.text)
         ? JSON.stringify(parsed, null, 2)
         : file.text;
     } catch {
