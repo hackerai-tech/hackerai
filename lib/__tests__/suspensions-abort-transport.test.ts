@@ -270,3 +270,248 @@ describe("partial-save history read deadline", () => {
     );
   });
 });
+
+describe("read-only history preflight plain HTTP 503", () => {
+  type Reply = (init?: RequestInit) => Response | Promise<Response>;
+  const unavailable =
+    (headers?: Record<string, string>): Reply =>
+    () =>
+      new Response("Service Unavailable", { status: 503, headers });
+  const status =
+    (code: number, body = "synthetic upstream failure"): Reply =>
+    () =>
+      new Response(body, { status: code });
+  const clear: Reply = () => clearResponse();
+  const block: Reply = () =>
+    new Response(
+      JSON.stringify({
+        status: "success",
+        value: {
+          category: "dispute_billing_hold",
+          source: "stripe",
+          source_id: "synthetic-private-source",
+        },
+        logLines: [],
+      }),
+    );
+  const fetchFailed: Reply = () => {
+    throw new TypeError("fetch failed");
+  };
+  // Request sent, no headers: settles only when its signal aborts.
+  const silent: Reply = (init) =>
+    new Promise<Response>((_resolve, reject) =>
+      init?.signal?.addEventListener("abort", () =>
+        reject(init.signal?.reason),
+      ),
+    );
+  const historyTransport = (...replies: Reply[]) =>
+    jest.fn<typeof fetch>(async (_input, init) => {
+      const wire = JSON.parse(String(init?.body));
+      expect(wire.path).toBe("userSuspensions:getActiveChatAccessBlockByUser");
+      expect(wire.args[0].serviceKey).toMatch(/^hmac1\./);
+      const reply = replies.shift();
+      if (!reply) throw new Error("unexpected extra history read");
+      return reply(init);
+    });
+  // Workspace Files GET and partial-save POST preflight options.
+  const workspaceProbe = () => ({
+    retryNetworkFailure: true,
+    retryServiceUnavailable: true,
+    signal: new AbortController().signal,
+  });
+  const partialSave = (attemptTimeoutMs = 4_000) => ({
+    ...workspaceProbe(),
+    attemptTimeoutMs,
+  });
+  const logged = (spy: unknown, text: string) =>
+    (spy as jest.Mock).mock.calls.some(([line]) => String(line).includes(text));
+
+  it.each([
+    ["workspace probe", workspaceProbe()],
+    ["partial-save", partialSave()],
+  ])(
+    "%s retries one plain 503 and allows only the clear retry",
+    async (_name, options) => {
+      const transport = historyTransport(unavailable(), clear);
+      globalThis.fetch = transport;
+      const { assertUserCanAccessChatHistory } = await import("../suspensions");
+
+      await expect(
+        assertUserCanAccessChatHistory("synthetic-user", options),
+      ).resolves.toBeUndefined();
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(logged(console.warn, '"reason":"service_unavailable"')).toBe(true);
+      // The per-call service receipt for the 503 is unchanged.
+      expect(logged(console.warn, '"status_code":503')).toBe(true);
+      expect(logged(console.info, '"outcome":"read_succeeded"')).toBe(true);
+    },
+  );
+
+  it.each([
+    [
+      "503 then 503",
+      workspaceProbe(),
+      [unavailable(), unavailable()],
+      "service_unavailable",
+    ],
+    [
+      "503 then an active block",
+      workspaceProbe(),
+      [unavailable(), block],
+      "service_unavailable",
+    ],
+    [
+      "503 then fetch failed",
+      workspaceProbe(),
+      [unavailable(), fetchFailed],
+      "service_unavailable",
+    ],
+    [
+      "fetch failed then 503",
+      workspaceProbe(),
+      [fetchFailed, unavailable()],
+      "network_fetch_failed",
+    ],
+    [
+      "503 then timed out",
+      partialSave(300),
+      [unavailable(), silent],
+      "service_unavailable",
+    ],
+    [
+      "timed out then 503",
+      partialSave(300),
+      [silent, unavailable()],
+      "deadline_exceeded",
+    ],
+  ])(
+    "%s shares the single retry and fails closed",
+    async (_name, options, replies, retryReason) => {
+      const transport = historyTransport(...replies);
+      globalThis.fetch = transport;
+      const { assertUserCanAccessChatHistory } = await import("../suspensions");
+
+      const denied = replies[1] === block;
+      await expect(
+        assertUserCanAccessChatHistory("synthetic-user", options),
+      ).rejects.toMatchObject(denied ? { statusCode: 403 } : {});
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(logged(console.warn, `"reason":"${retryReason}"`)).toBe(true);
+      if (replies[1] === silent) {
+        expect(
+          logged(console.warn, '"retry_failure":"deadline_exceeded"'),
+        ).toBe(true);
+      }
+      expect(logged(console.warn, '"outcome":"exhausted"')).toBe(!denied);
+      expect(logged(console.info, '"access":"blocked"')).toBe(denied);
+    },
+  );
+
+  it.each([
+    [
+      "503 with Retry-After",
+      workspaceProbe(),
+      unavailable({ "Retry-After": "1" }),
+    ],
+    [
+      "560 function failure",
+      partialSave(),
+      status(
+        560,
+        JSON.stringify({
+          status: "error",
+          errorMessage: "synthetic function failure",
+          logLines: [],
+        }),
+      ),
+    ],
+    ["500", workspaceProbe(), status(500)],
+    ["502", partialSave(), status(502)],
+    ["429", workspaceProbe(), status(429)],
+    ["403", workspaceProbe(), status(403)],
+    [
+      "application decline",
+      partialSave(),
+      status(
+        200,
+        JSON.stringify({
+          status: "error",
+          errorMessage: "synthetic permission decline",
+          logLines: [],
+        }),
+      ),
+    ],
+    // Crash recovery and other callers keep the transport-only retry.
+    ["503 without the opt-in", { retryNetworkFailure: true }, unavailable()],
+  ])("does not retry %s", async (_name, options, reply) => {
+    const transport = historyTransport(reply);
+    globalThis.fetch = transport;
+    const { assertUserCanAccessChatHistory } = await import("../suspensions");
+
+    await expect(
+      assertUserCanAccessChatHistory("synthetic-user", options),
+    ).rejects.toBeInstanceOf(Error);
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(logged(console.warn, "history_access_gate_read_retry")).toBe(false);
+  });
+
+  it("does not retry a paced 503 whose body read fails", async () => {
+    const reply: Reply = () => {
+      const response = new Response("Service Unavailable", {
+        status: 503,
+        headers: { "Retry-After": "1" },
+      });
+      jest
+        .spyOn(response, "text")
+        .mockRejectedValue(new TypeError("fetch failed"));
+      return response;
+    };
+    const transport = historyTransport(reply, clear);
+    globalThis.fetch = transport;
+    const { assertUserCanAccessChatHistory } = await import("../suspensions");
+
+    await expect(
+      assertUserCanAccessChatHistory("synthetic-user", workspaceProbe()),
+    ).rejects.toThrow("fetch failed");
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(logged(console.warn, "history_access_gate_read_retry")).toBe(false);
+  });
+
+  it("cancels the retry after a marked 503 while backing off", async () => {
+    const controller = new AbortController();
+    const transport = historyTransport(unavailable(), clear);
+    globalThis.fetch = transport;
+    jest.mocked(console.warn).mockImplementation((line) => {
+      if (String(line).includes('"reason":"service_unavailable"')) {
+        queueMicrotask(() => controller.abort());
+      }
+    });
+    const { assertUserCanAccessChatHistory } = await import("../suspensions");
+
+    await expect(
+      assertUserCanAccessChatHistory("synthetic-user", {
+        ...workspaceProbe(),
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(logged(console.warn, '"outcome":"canceled"')).toBe(true);
+  });
+
+  it("leaves the cost gate's single read unchanged on a 503", async () => {
+    const transport = jest
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response("Service Unavailable", { status: 503 }));
+    globalThis.fetch = transport;
+    const { assertUserCanMakeCostIncurringRequest } =
+      await import("../suspensions");
+
+    await expect(
+      assertUserCanMakeCostIncurringRequest("synthetic-user", {
+        retryNetworkFailure: true,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toBeInstanceOf(Error);
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+});

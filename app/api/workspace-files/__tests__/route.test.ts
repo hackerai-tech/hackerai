@@ -980,21 +980,42 @@ describe("history guard transport failures", () => {
   });
   afterEach(() => jest.restoreAllMocks());
 
-  it("enables the probe only after one transient read is retried clear", async () => {
-    query.mockRejectedValueOnce(fetchFailed()).mockResolvedValueOnce(null);
-    const response = await probe();
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ enabled: true });
-    expect(query).toHaveBeenCalledTimes(2);
-    expect(query.mock.calls[1][1]).toEqual({
-      serviceKey: "test",
-      userId: "owner",
-    });
-    const retryOrder = query.mock.invocationCallOrder[1];
-    expect(
-      jest.mocked(getChatById).mock.invocationCallOrder[0],
-    ).toBeGreaterThan(retryOrder);
-  });
+  it.each(["fetch failure", "plain 503"])(
+    "enables the probe only after a %s is retried clear",
+    async (caseName) => {
+      if (caseName === "plain 503") {
+        jest.mocked(getConvexClient).mockImplementation((_signal, observe) => {
+          return {
+            query: (...args: unknown[]) => {
+              if (query.mock.calls.length === 0) {
+                observe?.({ status: 503, hasRetryAfter: false });
+              }
+              return query(...args);
+            },
+          } as unknown as ReturnType<typeof getConvexClient>;
+        });
+      }
+      query
+        .mockRejectedValueOnce(
+          caseName === "plain 503"
+            ? new Error("Service Unavailable")
+            : fetchFailed(),
+        )
+        .mockResolvedValueOnce(null);
+      const response = await probe();
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ enabled: true });
+      expect(query).toHaveBeenCalledTimes(2);
+      expect(query.mock.calls[1][1]).toEqual({
+        serviceKey: "test",
+        userId: "owner",
+      });
+      const retryOrder = query.mock.invocationCallOrder[1];
+      expect(
+        jest.mocked(getChatById).mock.invocationCallOrder[0],
+      ).toBeGreaterThan(retryOrder);
+    },
+  );
 
   it("keeps a block returned by the retry as a denial", async () => {
     query.mockRejectedValueOnce(fetchFailed()).mockResolvedValueOnce(block);

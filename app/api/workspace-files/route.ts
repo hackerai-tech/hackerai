@@ -377,10 +377,12 @@ export async function GET(req: NextRequest) {
   try {
     const chatId = req.nextUrl.searchParams.get("chatId");
     if (!chatId || chatId.length > 128) return json({ enabled: false }, 400);
-    // Read-only capability probe: it may retry one transport failure of the
-    // history read. POST keeps the single read before any sandbox access.
+    // Read-only capability probe: it may retry one transport failure or plain
+    // HTTP 503 of the history read. POST keeps the single read before any
+    // sandbox access.
     await authorize(req, chatId, undefined, {
       retryNetworkFailure: true,
+      retryServiceUnavailable: true,
       signal: req.signal,
     });
     return json({ enabled: true });
