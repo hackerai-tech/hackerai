@@ -41,7 +41,7 @@ where
     H: FnOnce(ConnectorPhaseSnapshot),
 {
     if cfg!(windows) && matches!(operation, Operation::StreamCommand) {
-        let client = SHARED.get(endpoint, Instant::now(), || {
+        let client = SHARED.get(endpoint, Instant::now, || {
             shared_builder(builder(operation)).build()
         })?;
         return Ok((
@@ -81,10 +81,10 @@ impl SharedClient {
     fn get(
         &self,
         endpoint: &str,
-        now: Instant,
+        clock: impl Fn() -> Instant,
         build: impl FnOnce() -> reqwest::Result<reqwest::Client>,
     ) -> reqwest::Result<reqwest::Client> {
-        let reusable = |slot: &&SharedSlot| {
+        let reusable = |slot: &SharedSlot, now: Instant| {
             slot.endpoint == endpoint
                 && now.saturating_duration_since(slot.built) < SHARED_CLIENT_LIFETIME
         };
@@ -93,7 +93,7 @@ impl SharedClient {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .filter(reusable)
+            .filter(|slot| reusable(slot, clock()))
         {
             return Ok(slot.client.clone());
         }
@@ -101,14 +101,15 @@ impl SharedClient {
         // outside the lock so it cannot stop other sends from using the cache.
         let client = build()?;
         let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = slot.as_ref().filter(reusable) {
+        let built = clock();
+        if let Some(slot) = slot.as_ref().filter(|slot| reusable(slot, built)) {
             return Ok(slot.client.clone());
         }
         // A replaced client's idle connections close once its in-flight
         // sends, which hold their own handle, finish.
         *slot = Some(SharedSlot {
             endpoint: endpoint.to_owned(),
-            built: now,
+            built,
             client: client.clone(),
         });
         Ok(client)
@@ -496,7 +497,7 @@ mod shared_tests {
 
     fn shared_client(server: &Server, stall: Stall) -> reqwest::Client {
         SharedClient::new()
-            .get(&server.url, Instant::now(), || {
+            .get(&server.url, Instant::now, || {
                 shared_builder(
                     builder(Operation::StreamCommand)
                         .no_proxy()
@@ -779,11 +780,46 @@ mod shared_tests {
             (production, start + Duration::from_secs(1)),
             (production, expiry),
         ] {
-            slot.get(endpoint, at, build).unwrap();
+            slot.get(endpoint, || at, build).unwrap();
             built.push(builds.load(Ordering::SeqCst));
         }
         // Reused within its lifetime; a different endpoint replaces the one
         // slot; an expired client is rebuilt.
         assert_eq!(built, [1, 1, 2, 3, 3, 4]);
+    }
+
+    #[test]
+    fn authorization_shared_client_rechecks_competing_slot_age_after_build() {
+        let endpoint = "http://localhost:3000/api/desktop/authorized-operation";
+        let start = Instant::now();
+        let competing_built = start + Duration::from_secs(1);
+        let expiry = competing_built + SHARED_CLIENT_LIFETIME;
+
+        for (finished, expected_built) in [
+            (expiry - Duration::from_millis(1), competing_built),
+            (expiry, expiry),
+        ] {
+            let cache = SharedClient::new();
+            let time = std::cell::Cell::new(start);
+            let build = || reqwest::Client::builder().no_proxy().build();
+            cache
+                .get(
+                    endpoint,
+                    || time.get(),
+                    || {
+                        // A competing caller fills the cache while this client builds.
+                        time.set(competing_built);
+                        cache.get(endpoint, || time.get(), build)?;
+                        time.set(finished);
+                        build()
+                    },
+                )
+                .unwrap();
+
+            assert_eq!(
+                cache.0.lock().unwrap().as_ref().unwrap().built,
+                expected_built
+            );
+        }
     }
 }
