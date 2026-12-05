@@ -1,36 +1,29 @@
 /** @jest-environment node */
-import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import { describe, expect, it, jest } from "@jest/globals";
+import { canAgentUseSchedules, canUseSchedules } from "../access";
 
-const flag = jest.fn<any>();
-jest.mock("@/lib/posthog/server", () => ({
-  getPostHogFeatureFlagForUser: (...args: unknown[]) => flag(...args),
-}));
-
-const { canAgentUseSchedules } = require("../access");
-
-describe("canAgentUseSchedules", () => {
-  beforeEach(() => {
-    jest.clearAllMocks();
-    flag.mockResolvedValue(true);
+describe("schedule access", () => {
+  it("is available on paid plans only", () => {
+    expect(canUseSchedules("pro")).toBe(true);
+    expect(canUseSchedules("free")).toBe(false);
   });
 
-  it("uses the resolved current plan", async () => {
-    await expect(
-      canAgentUseSchedules("user-1", Promise.resolve("pro")),
-    ).resolves.toBe(true);
-    await expect(
-      canAgentUseSchedules("user-1", Promise.resolve("free")),
-    ).resolves.toBe(false);
+  it("uses the resolved current plan for Agent calls", async () => {
+    await expect(canAgentUseSchedules(Promise.resolve("pro"))).resolves.toBe(
+      true,
+    );
+    await expect(canAgentUseSchedules(Promise.resolve("free"))).resolves.toBe(
+      false,
+    );
   });
 
-  it("fails closed when the plan lookup fails or the check hangs", async () => {
+  it("fails closed when the plan lookup fails or hangs", async () => {
     await expect(
-      canAgentUseSchedules("user-1", Promise.reject(new Error("down"))),
+      canAgentUseSchedules(Promise.reject(new Error("down"))),
     ).resolves.toBe(false);
     jest.useFakeTimers();
     try {
-      flag.mockReturnValue(new Promise(() => {}));
-      const pending = canAgentUseSchedules("user-1", "pro");
+      const pending = canAgentUseSchedules(new Promise(() => {}));
       await jest.advanceTimersByTimeAsync(2_000);
       await expect(pending).resolves.toBe(false);
     } finally {

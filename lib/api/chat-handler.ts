@@ -230,7 +230,7 @@ import {
 import { resolveProjectExecutionContext } from "@/lib/chat/project-context";
 import { isDesktopPreference } from "@/lib/sandbox/environment";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
-import { canAgentUseSchedules } from "@/lib/schedules/access";
+import { canUseSchedules } from "@/lib/schedules/access";
 import {
   createAgentStream,
   initAgentStreamState,
@@ -689,9 +689,8 @@ export const createChatHandler = () => {
       const findingHuntAssignment = isAgentMode(mode)
         ? isFindingHuntsEnabled(userId)
         : Promise.resolve(false);
-      const scheduleToolAssignment = isAgentMode(mode)
-        ? canAgentUseSchedules(userId, subscription)
-        : Promise.resolve(false);
+      const scheduleToolsEnabled =
+        isAgentMode(mode) && canUseSchedules(subscription);
       const notesEnabled =
         (subscription !== "free" || isAgentMode(mode)) &&
         (userCustomization?.include_notes ?? true);
@@ -1012,7 +1011,7 @@ export const createChatHandler = () => {
                 notesRelevantRecallEnabled:
                   notesEnabled && (await notesRecallAssignment),
                 findingHuntToolsEnabled: await findingHuntAssignment,
-                ...((await scheduleToolAssignment) && {
+                ...(scheduleToolsEnabled && {
                   scheduleTools: { organizationId },
                 }),
                 signal: userStopSignal.signal,
