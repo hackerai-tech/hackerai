@@ -399,3 +399,39 @@ it("previews a saved text file from a fresh signed URL", async () => {
   expect(await screen.findByText("saved notes")).toBeVisible();
   expect(getUrl).toHaveBeenCalledWith({ fileId: "notes" });
 });
+
+it.each([
+  // Latin-1 "Café": 0xE9 is not valid UTF-8.
+  [
+    "a Latin-1 text file",
+    "notes.txt",
+    Uint8Array.from([0x43, 0x61, 0x66, 0xe9]),
+  ],
+  // Valid UTF-8 that contains NUL is binary, not text.
+  [
+    "an extensionless binary file",
+    "payload",
+    Uint8Array.from("header\0body", (c) => c.charCodeAt(0)),
+  ],
+] as const)(
+  "explains that %s has no preview instead of showing decoder output",
+  async (_case, name, bytes) => {
+    getUrl.mockResolvedValue("https://signed/saved");
+    global.fetch = signedOnlyFetch({
+      "https://signed/saved": bytesResponse(bytes),
+    }) as unknown as typeof fetch;
+    const [saved] = collectChatFiles([
+      { id: "m", role: "assistant", fileDetails: [{ fileId: "saved", name }] },
+    ]);
+    render(<CapturedFilePreview file={saved} onClose={() => {}} />);
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(
+        /^This binary file has no preview\. Download it to open it\.$/,
+      ),
+    );
+    expect(screen.queryByText(/Caf|header/)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Download saved file" }),
+    ).toBeEnabled();
+  },
+);

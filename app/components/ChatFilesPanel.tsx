@@ -138,7 +138,18 @@ export function CapturedFilePreview({
           );
           setPreview({ name: filename, path: file.path, url: objectUrl });
         } else {
-          const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+          // Same as WorkspaceFilesPanel: invalid UTF-8 or NUL means binary,
+          // so explain the next step instead of showing decoder output.
+          const binary = new Error(
+            "This binary file has no preview. Download it to open it.",
+          );
+          let text: string;
+          try {
+            text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+          } catch {
+            throw binary;
+          }
+          if (text.includes("\0")) throw binary;
           setPreview({ name: filename, path: file.path, text });
         }
       } catch (cause) {
