@@ -287,6 +287,20 @@ function createRegistrationAuthGate(
   };
 }
 
+// The committed snapshot while it still belongs to this bridge generation's
+// session owner; null once the generation or owner has been replaced.
+function heartbeatAuthOwnerSnapshot(
+  generation: number,
+  ownerId: string | undefined,
+) {
+  const snapshot = nativeAuthFrontendSnapshot;
+  return generation === bridgeGeneration &&
+    ownerId !== undefined &&
+    snapshot?.ownerId === ownerId
+    ? snapshot
+    : null;
+}
+
 // The same race for an established bridge: a periodic heartbeat sent while our
 // token recovery holds this owner's Convex session in loading can reach the
 // backend after the SDK clears auth. The bridge bounds the hold; only a later
@@ -301,14 +315,10 @@ function createHeartbeatAuthGate(
     signal: AbortSignal,
     previouslyDeferred: boolean,
   ): boolean | Promise<void> => {
-    const snapshot = nativeAuthFrontendSnapshot;
-    const sameOwner =
-      generation === bridgeGeneration &&
-      ownerId !== undefined &&
-      snapshot?.ownerId === ownerId;
+    const snapshot = heartbeatAuthOwnerSnapshot(generation, ownerId);
     if (previouslyDeferred) {
       if (
-        !sameOwner ||
+        !snapshot ||
         snapshot.state === "owner_present_convex_unauthenticated"
       )
         return false;
@@ -318,7 +328,7 @@ function createHeartbeatAuthGate(
       )
         return true;
     } else if (
-      !sameOwner ||
+      !snapshot ||
       snapshot.state !== "owner_present_convex_loading" ||
       !REGISTRATION_AUTH_WAIT_PROVIDER_STATES.has(readConvexAuthProviderState())
     ) {
@@ -673,6 +683,9 @@ export function useSandboxPreference(
                     generation,
                     startOwnerId,
                   ),
+                  // Diagnostics only, under the heartbeat gate's own fence.
+                  readHeartbeatAuthHoldFrontendState: () =>
+                    heartbeatAuthOwnerSnapshot(generation, startOwnerId)?.state,
                   observeHeartbeatAuthSettlement: (report) =>
                     observeHeartbeatAuthSettlement(
                       generation,
