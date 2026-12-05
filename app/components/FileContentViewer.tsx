@@ -198,7 +198,18 @@ export const FileContentViewer = ({
     if (!isOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (
+        e.key === "Escape" &&
+        !e.defaultPrevented &&
+        !e.isComposing &&
+        e.keyCode !== 229
+      ) {
+        // React may remove this dialog before later window listeners run, so
+        // mark Escape handled to keep it from also stopping the response.
+        e.preventDefault();
+        onClose();
+        return;
+      }
       // The overlay does not take focus, so the browser's select all would
       // otherwise select the chat page behind it instead of the file text.
       const target = e.target;
