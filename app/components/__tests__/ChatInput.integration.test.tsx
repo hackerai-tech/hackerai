@@ -2438,6 +2438,20 @@ describe("ChatInput - Integration Tests", () => {
           await screen.findByTestId("agent-approval-prompt"),
         ).toHaveTextContent("Restore the hosts file.");
       });
+
+      it("shows the tool part's justification when the stored one is only whitespace", async () => {
+        render(
+          renderPrompt({
+            toolPart: true,
+            modelJustification: "Restore the hosts file.",
+            stored: storedRequest(" "),
+          }),
+        );
+
+        expect(
+          await screen.findByTestId("agent-approval-prompt"),
+        ).toHaveTextContent("Restore the hosts file.");
+      });
     });
 
     it("renders recovery controls while a stored approval reconnects", () => {
