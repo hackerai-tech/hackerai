@@ -19,6 +19,21 @@ export const isGoalWorkspaceSelectionRefusal = (
   (error as ChatSDKError).metadata
     ?.cloud_workspace_region_selection_required === true;
 
+/**
+ * What the admission-aware sender says when a start fails without a server
+ * reason. A caller that is not starting a goal passes its own wording.
+ */
+export type AdmissionWording = {
+  /** Another admission is still in flight for this chat. */
+  busy: string;
+  /** The request ended without being admitted and without a reason. */
+  failed: string;
+};
+export const GOAL_ADMISSION_WORDING: AdmissionWording = {
+  busy: "A goal is already starting.",
+  failed: "Goal could not start. Your draft is saved; try again.",
+};
+
 /** A saved/unknown turn is not proof that its durable Agent start failed. */
 export class GoalSubmissionUnconfirmedError extends Error {
   constructor(

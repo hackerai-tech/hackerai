@@ -11,6 +11,7 @@ import type { ChatMessage, QueuedMessage, QueueBehavior, Todo } from "@/types";
 import { fetchAgentLongStream } from "@/lib/chat/agent-long-transport";
 import { toast } from "sonner";
 import { AgentReplyConflictError } from "@/lib/chat/agent-user-wait";
+import { GoalSubmissionUnconfirmedError } from "@/lib/chat/goal-submission";
 import { ConvexError } from "convex/values";
 
 jest.mock("@/lib/utils/client-token-validation", () => ({
@@ -3449,7 +3450,69 @@ describe("useChatHandlers steer todo handoff", () => {
       });
       return sent;
     };
+    // The task's admission-aware sender; the plain sender must stay unused.
+    const mockAdmittedSend = jest.fn(
+      async (..._args: unknown[]): Promise<void> => undefined,
+    );
+    const RETEST_WORDING = {
+      busy: "Another request is starting in this task. Try again in a moment.",
+      failed: "Nothing was sent. Try again.",
+    };
+    const renderReminder = (goalState: string, withAdmissionSender = true) =>
+      renderHook(() =>
+        useChatHandlers({
+          chatId: "chat-1",
+          messages,
+          sendMessage: mockSendMessage,
+          ...(withAdmissionSender && { sendGoalMessage: mockAdmittedSend }),
+          stop: mockStop,
+          regenerate: jest.fn(),
+          setMessages: mockSetMessages,
+          isExistingChat: true,
+          status: "ready",
+          goalState,
+          goalGeneration: 4,
+          isSendingNowRef: { current: false },
+          hasManuallyStoppedRef: { current: false },
+        }),
+      );
+    const sentEvents = () =>
+      mockCaptureCancellationEvent.mock.calls.filter(
+        ([call]: any) => call?.event === "finding_retest_reminder_sent",
+      );
+    /** The real card wired to the hook; resolves its Send button. */
+    const renderCard = (result: {
+      current: ReturnType<typeof useChatHandlers>;
+    }) => {
+      const { RetestReminderCard, RetestReminderSendContext } =
+        require("@/app/components/RetestReminderCard") as typeof import("@/app/components/RetestReminderCard");
+      // The card reads the experiment arm before it offers Send.
+      jest.mocked(global.fetch).mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          enabled: true,
+          chat_title: "Shop scan",
+          retests: [],
+          reminder_arm: "test",
+        }),
+      } as Response);
+      render(
+        <RetestReminderSendContext.Provider
+          value={(request) => result.current.handleSendRetestReminder(request)}
+        >
+          <RetestReminderCard
+            request={RETEST}
+            findingId="finding-1"
+            isLatest
+            ready
+          />
+        </RetestReminderSendContext.Provider>,
+      );
+      return screen.findByRole("button", { name: "Send retest request" });
+    };
     beforeEach(() => {
+      mockAdmittedSend.mockReset();
+      mockAdmittedSend.mockResolvedValue(undefined);
       mockMessageQueue = [];
       // A goal read would succeed: the reminder must not make one.
       jest.mocked(global.fetch).mockResolvedValue({
@@ -3461,55 +3524,62 @@ describe("useChatHandlers steer todo handoff", () => {
     it.each(["needs_input", "blocked"])(
       "is sent as its own Agent turn and leaves a %s goal untouched",
       async (goalState) => {
-        const { result } = renderGoalReply(goalState);
+        const { result } = renderReminder(goalState);
 
         expect(await sendReminder(result)).toBe(true);
 
-        expect(mockSendMessage).toHaveBeenCalledTimes(1);
-        expect(mockSendMessage).toHaveBeenCalledWith(
+        expect(mockAdmittedSend).toHaveBeenCalledTimes(1);
+        expect(mockAdmittedSend).toHaveBeenCalledWith(
           expect.objectContaining({ text: RETEST }),
           expect.objectContaining({
             body: expect.not.objectContaining({ goal: expect.anything() }),
           }),
+          RETEST_WORDING,
         );
-        expect(mockSendMessage).toHaveBeenCalledWith(
+        expect(mockAdmittedSend).toHaveBeenCalledWith(
           expect.anything(),
           expect.objectContaining({
             body: expect.objectContaining({ mode: "agent" }),
           }),
+          RETEST_WORDING,
         );
         // The goal was neither read to resume nor paused, stopped or cleared.
         expect(global.fetch).not.toHaveBeenCalled();
+        // Only the admission-aware sender is used, with retest wording.
+        expect(mockSendMessage).not.toHaveBeenCalled();
+        expect(mockAdmittedSend.mock.calls[0][2]).toEqual(RETEST_WORDING);
       },
     );
 
     it("is not read as a goal command", async () => {
-      const { result } = renderGoalReply("needs_input");
+      const { result } = renderReminder("needs_input");
       await act(async () => {
         await result.current.handleSendRetestReminder("/goal resume");
       });
 
       expect(global.fetch).not.toHaveBeenCalled();
-      expect(mockSendMessage).toHaveBeenCalledWith(
+      expect(mockAdmittedSend).toHaveBeenCalledWith(
         expect.objectContaining({ text: "/goal resume" }),
         expect.objectContaining({
           body: expect.not.objectContaining({ goal: expect.anything() }),
         }),
+        RETEST_WORDING,
       );
     });
 
     it("switches the task to Agent mode and sends in Agent mode from Ask", async () => {
       mockChatMode = "ask";
-      const { result } = renderGoalReply("needs_input");
+      const { result } = renderReminder("needs_input");
 
       expect(await sendReminder(result)).toBe(true);
 
       expect(mockSetChatMode).toHaveBeenCalledWith("agent");
-      expect(mockSendMessage).toHaveBeenCalledWith(
+      expect(mockAdmittedSend).toHaveBeenCalledWith(
         expect.objectContaining({ text: RETEST }),
         expect.objectContaining({
           body: expect.objectContaining({ mode: "agent" }),
         }),
+        RETEST_WORDING,
       );
     });
 
@@ -3532,11 +3602,11 @@ describe("useChatHandlers steer todo handoff", () => {
       async (_kind, draft) => {
         const info = jest.spyOn(toast, "info").mockImplementation(() => "");
         draft();
-        const { result } = renderGoalReply("needs_input");
+        const { result } = renderReminder("needs_input");
 
         expect(await sendReminder(result)).toBe(false);
 
-        expect(mockSendMessage).not.toHaveBeenCalled();
+        expect(mockAdmittedSend).not.toHaveBeenCalled();
         expect(mockClearInput).not.toHaveBeenCalled();
         expect(mockClearUploadedFiles).not.toHaveBeenCalled();
         expect(mockSetChatMode).not.toHaveBeenCalled();
@@ -3550,13 +3620,13 @@ describe("useChatHandlers steer todo handoff", () => {
 
     it("waits for admission, and a refused send is not counted or cleared as sent", async () => {
       let admit!: () => void;
-      mockSendMessage.mockImplementationOnce(
+      mockAdmittedSend.mockImplementationOnce(
         () =>
           new Promise<undefined>((resolve) => {
             admit = () => resolve(undefined);
           }),
       );
-      const { result } = renderGoalReply("needs_input");
+      const { result } = renderReminder("needs_input");
       let settled: boolean | undefined;
       let pending!: Promise<void>;
       act(() => {
@@ -3566,7 +3636,7 @@ describe("useChatHandlers steer todo handoff", () => {
             settled = sent;
           });
       });
-      await waitFor(() => expect(mockSendMessage).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(mockAdmittedSend).toHaveBeenCalledTimes(1));
       // Not sent until the request is admitted.
       expect(settled).toBeUndefined();
       expect(mockCaptureAuthenticatedEvent).not.toHaveBeenCalled();
@@ -3583,7 +3653,7 @@ describe("useChatHandlers steer todo handoff", () => {
       // A refusal rejects with its reason instead of resolving true.
       mockCaptureAuthenticatedEvent.mockClear();
       mockClearInput.mockClear();
-      mockSendMessage.mockRejectedValueOnce(new Error("Usage limit reached"));
+      mockAdmittedSend.mockRejectedValueOnce(new Error("Usage limit reached"));
       await act(async () => {
         await expect(
           result.current.handleSendRetestReminder(RETEST),
@@ -3592,52 +3662,36 @@ describe("useChatHandlers steer todo handoff", () => {
       expect(mockCaptureAuthenticatedEvent).not.toHaveBeenCalled();
       expect(mockClearInput).not.toHaveBeenCalled();
 
-      // The admission sender's goal wording never reaches a retest send.
-      mockSendMessage.mockRejectedValueOnce(
-        new Error("Goal could not start. Your draft is saved; try again."),
+      // A server reason is passed on word for word, even one about goals:
+      // nothing is rewritten by matching the message text.
+      const reason = "Your plan has no goal runs left today.";
+      mockAdmittedSend.mockRejectedValueOnce(new Error(reason));
+      await act(async () => {
+        await expect(
+          result.current.handleSendRetestReminder(RETEST),
+        ).rejects.toThrow(new Error(reason));
+      });
+
+      // An outcome the sender could not confirm is mapped by its type.
+      mockAdmittedSend.mockRejectedValueOnce(
+        new GoalSubmissionUnconfirmedError(undefined, "chat-1"),
       );
       await act(async () => {
         await expect(
           result.current.handleSendRetestReminder(RETEST),
-        ).rejects.toThrow("Nothing was sent. Try again.");
+        ).rejects.toThrow(
+          new Error(
+            "The request may have been sent. Check this task before sending again.",
+          ),
+        );
       });
     });
 
     it("shows a refused send on the card, records no send and lets the user retry", async () => {
-      const { RetestReminderCard, RetestReminderSendContext } =
-        require("@/app/components/RetestReminderCard") as typeof import("@/app/components/RetestReminderCard");
       const error = jest.spyOn(toast, "error").mockImplementation(() => "");
-      // The card reads the experiment arm before it offers Send.
-      jest.mocked(global.fetch).mockResolvedValue({
-        ok: true,
-        json: async () => ({
-          enabled: true,
-          chat_title: "Shop scan",
-          retests: [],
-          reminder_arm: "test",
-        }),
-      } as Response);
-      mockSendMessage.mockRejectedValueOnce(new Error("Usage limit reached"));
-      const { result } = renderGoalReply("needs_input");
-      render(
-        <RetestReminderSendContext.Provider
-          value={(request) => result.current.handleSendRetestReminder(request)}
-        >
-          <RetestReminderCard
-            request={RETEST}
-            findingId="finding-1"
-            isLatest
-            ready
-          />
-        </RetestReminderSendContext.Provider>,
-      );
-      const sentEvents = () =>
-        mockCaptureCancellationEvent.mock.calls.filter(
-          ([call]: any) => call?.event === "finding_retest_reminder_sent",
-        );
-      const button = await screen.findByRole("button", {
-        name: "Send retest request",
-      });
+      mockAdmittedSend.mockRejectedValueOnce(new Error("Usage limit reached"));
+      const { result } = renderReminder("needs_input");
+      const button = await renderCard(result);
 
       fireEvent.click(button);
       await waitFor(() =>
@@ -3652,7 +3706,31 @@ describe("useChatHandlers steer todo handoff", () => {
       // The same card can send once the request is accepted.
       fireEvent.click(button);
       await waitFor(() => expect(sentEvents()).toHaveLength(1));
-      expect(mockSendMessage).toHaveBeenCalledTimes(2);
+      expect(mockAdmittedSend).toHaveBeenCalledTimes(2);
+      error.mockRestore();
+    });
+
+    it("refuses without the admission-aware sender and leaves the card retryable", async () => {
+      const error = jest.spyOn(toast, "error").mockImplementation(() => "");
+      mockChatMode = "ask";
+      const { result } = renderReminder("needs_input", false);
+      const button = await renderCard(result);
+
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith(
+          "Could not send the retest request",
+          {
+            description:
+              "This task cannot confirm a send right now. Nothing was sent.",
+          },
+        ),
+      );
+      // It fails closed: no fire-and-forget send, no mode switch, no event.
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(mockSetChatMode).not.toHaveBeenCalled();
+      expect(sentEvents()).toHaveLength(0);
+      await waitFor(() => expect(button).toBeEnabled());
       error.mockRestore();
     });
 
@@ -3663,12 +3741,12 @@ describe("useChatHandlers steer todo handoff", () => {
         configurable: true,
         value: false,
       });
-      const { result } = renderGoalReply("needs_input");
+      const { result } = renderReminder("needs_input");
 
       expect(await sendReminder(result)).toBe(false);
 
       expect(mockSetChatMode).not.toHaveBeenCalled();
-      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(mockAdmittedSend).not.toHaveBeenCalled();
       expect(info).toHaveBeenCalledWith("You're offline", expect.anything());
       info.mockRestore();
     });

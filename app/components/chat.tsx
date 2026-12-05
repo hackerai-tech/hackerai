@@ -75,9 +75,11 @@ import {
 import { getSafeErrorEventMessage } from "@/lib/utils/error-event";
 import { getBranchErrorMessage } from "@/lib/chat/branch-error";
 import {
+  GOAL_ADMISSION_WORDING,
   GoalSubmissionUnconfirmedError,
   isGoalAdmissionRefused,
   isGoalWorkspaceSelectionRefusal,
+  type AdmissionWording,
 } from "@/lib/chat/goal-submission";
 import {
   cancelAgentLongRealtimeStreams,
@@ -1671,11 +1673,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         metadata?: ChatMessage["metadata"];
       },
       options?: { body?: Record<string, unknown> },
+      wording: AdmissionWording = GOAL_ADMISSION_WORDING,
     ) => {
       const disabledReason = computerSendDisabledReasonRef.current;
       if (disabledReason) throw new Error(disabledReason);
-      if (goalAdmissionRef.current)
-        throw new Error("A goal is already starting.");
+      if (goalAdmissionRef.current) throw new Error(wording.busy);
       const id = uuidv4();
       let accepted = false;
       let resolveAdmission!: () => void;
@@ -1714,10 +1716,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         if (!accepted) {
           if (pending.aborted)
             throw new DOMException("Goal submission stopped", "AbortError");
-          throw (
-            pending.error ??
-            new Error("Goal could not start. Your draft is saved; try again.")
-          );
+          throw pending.error ?? new Error(wording.failed);
         }
       } catch (error) {
         // Stream setup can reject in the same turn as admission. Once the

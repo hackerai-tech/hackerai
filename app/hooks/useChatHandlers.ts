@@ -25,6 +25,7 @@ import { getPendingAgentLongRunStart } from "@/lib/chat/agent-long-transport";
 import {
   GoalSubmissionUnconfirmedError,
   isGoalWorkspaceSelectionRefusal,
+  type AdmissionWording,
 } from "@/lib/chat/goal-submission";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
 import {
@@ -84,6 +85,17 @@ import {
 type StopCompactor =
   typeof import("@/lib/chat/compaction/prune-tool-outputs").compactMessageForStorage;
 
+// A prepared retest request is not a goal, so the admission-aware sender
+// gets this wording for failures that carry no server reason.
+const RETEST_ADMISSION_WORDING: AdmissionWording = {
+  busy: "Another request is starting in this task. Try again in a moment.",
+  failed: "Nothing was sent. Try again.",
+};
+const RETEST_SEND_UNCONFIRMED =
+  "The request may have been sent. Check this task before sending again.";
+const RETEST_SEND_UNAVAILABLE =
+  "This task cannot confirm a send right now. Nothing was sent.";
+
 type StopSnapshot = {
   parts: ChatMessage["parts"];
   preparation?: "not_needed" | "measurement_failed";
@@ -108,7 +120,12 @@ interface UseChatHandlersProps {
     message?: any,
     options?: { body?: any },
   ) => void | Promise<void>;
-  sendGoalMessage?: (message: any, options?: { body?: any }) => Promise<void>;
+  /** Resolves at durable admission; rejects when the request is refused. */
+  sendGoalMessage?: (
+    message: any,
+    options?: { body?: any },
+    wording?: AdmissionWording,
+  ) => Promise<void>;
   sendQueuedMessage?: (
     id: string,
     body: Record<string, unknown>,
@@ -1428,25 +1445,22 @@ export const useChatHandlers = ({
         return false;
       }
     } else if (standalone) {
+      // Fail closed: the plain sender cannot tell a refused request from a
+      // sent one, so it is never used here.
+      if (!sendGoalMessage) throw new Error(RETEST_SEND_UNAVAILABLE);
       try {
-        // The dedicated sender resolves at durable admission, so a refused
-        // request is never reported, counted or cleared as sent.
-        await (sendGoalMessage ?? sendMessage)(
+        // Resolves at durable admission, so a refused request is never
+        // reported, counted or cleared as sent. A server reason is rethrown
+        // as it is; the sender's own fallbacks use the retest wording.
+        await sendGoalMessage(
           outgoingMessage,
           outgoingOptions,
+          RETEST_ADMISSION_WORDING,
         );
       } catch (error) {
-        if (error instanceof Error && error.name === "AbortError") throw error;
-        throw new Error(
-          error instanceof GoalSubmissionUnconfirmedError
-            ? "The request may have been sent. Check this task before sending again."
-            : // That sender words its own fallbacks for goals; this is not one.
-              error instanceof Error &&
-                error.message &&
-                !/\bgoal\b/i.test(error.message)
-              ? error.message
-              : "Nothing was sent. Try again.",
-        );
+        if (error instanceof GoalSubmissionUnconfirmedError)
+          throw new Error(RETEST_SEND_UNCONFIRMED);
+        throw error;
       }
     } else {
       void runChatAction("send message", () =>
@@ -1491,6 +1505,8 @@ export const useChatHandlers = ({
       toast.info(sendDisabledReasonRef.current);
       return false;
     }
+    // Refused before the mode switch, like the offline case below.
+    if (!sendGoalMessage) throw new Error(RETEST_SEND_UNAVAILABLE);
     // Before the mode switch: an offline click must not change the composer.
     if (!getOnlineStatusSnapshot()) {
       toast.info("You're offline", {
