@@ -327,12 +327,17 @@ describe("read-only history preflight plain HTTP 503", () => {
     (spy as jest.Mock).mock.calls.some(([line]) => String(line).includes(text));
 
   it.each([
-    ["workspace probe", workspaceProbe()],
-    ["partial-save", partialSave()],
+    ["workspace probe", workspaceProbe(), unavailable()],
+    ["partial-save", partialSave(), unavailable()],
+    [
+      "workspace probe with a JSON null body",
+      workspaceProbe(),
+      status(503, "null"),
+    ],
   ])(
     "%s retries one plain 503 and allows only the clear retry",
-    async (_name, options) => {
-      const transport = historyTransport(unavailable(), clear);
+    async (_name, options, firstReply) => {
+      const transport = historyTransport(firstReply, clear);
       globalThis.fetch = transport;
       const { assertUserCanAccessChatHistory } = await import("../suspensions");
 

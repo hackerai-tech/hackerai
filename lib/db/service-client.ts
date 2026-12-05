@@ -349,7 +349,7 @@ export function createServiceFetch(
         },
       );
     }
-    if (result.status === "error" || result.logLines?.length) {
+    if (result?.status === "error" || result?.logLines?.length) {
       const scrub = (value: unknown): unknown => {
         if (typeof value === "string") {
           return redactSensitiveErrorMessage(
