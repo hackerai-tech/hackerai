@@ -25,6 +25,8 @@ export function parseDelimitedPreview(text: string, delimiter: "," | "\t") {
   let quoted = false;
   let truncated = false;
   let rowStart = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  // Leading blank lines would otherwise become an empty header row.
+  while (text[rowStart] === "\r" || text[rowStart] === "\n") rowStart++;
   const endCell = () => {
     if (row.length < 30) row.push(cell);
     else truncated = true;

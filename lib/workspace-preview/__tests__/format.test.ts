@@ -19,6 +19,19 @@ it("preserves quoted delimiters, multiline values, escaped quotes and BOM in tab
     ["c", "d"],
   ]);
 });
+it("uses the first non-blank line as the table header", () => {
+  expect(
+    parseDelimitedPreview("﻿\r\n\r\nItem,Price\r\nBolt,3\r\n", ",").rows,
+  ).toEqual([
+    ["Item", "Price"],
+    ["Bolt", "3"],
+  ]);
+  expect(parseDelimitedPreview("\n\nA\tB\n\n1\t2\n", "\t").rows).toEqual([
+    ["A", "B"],
+    [""],
+    ["1", "2"],
+  ]);
+});
 it("bounds row, column and cell rendering while reporting truncation", () => {
   const result = parseDelimitedPreview(
     [
