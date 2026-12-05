@@ -581,6 +581,40 @@ describe("goal control failure diagnostics", () => {
     },
   );
 
+  it("returns a conflict for a stale control generation without running follow-up actions", async () => {
+    mockMutation.mockRejectedValueOnce(
+      Object.assign(
+        new ConvexError("Goal changed. Reload before changing it."),
+        { message: "[Request ID: ABCDEF0123456789] PRIVATE_GOAL" },
+      ),
+    );
+
+    const response = await POST(request({ ...pause, generation: 4 }));
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      message: "Goal changed. Reload before changing it.",
+    });
+    expect(mockMutation).toHaveBeenCalledTimes(1);
+    expect(close).not.toHaveBeenCalled();
+    expect(mockCancel).not.toHaveBeenCalled();
+    expect(capture).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("keeps an untyped generation error on the unavailable path", async () => {
+    mockMutation.mockRejectedValueOnce(
+      Object.assign(new Error("Goal changed. Reload before changing it."), {
+        data: "Goal changed. Reload before changing it.",
+      }),
+    );
+
+    const response = await POST(request({ ...pause, generation: 4 }));
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual(unavailable);
+  });
+
   it("cancels the run returned by a successful update before any later failure", async () => {
     capture.mockRejectedValueOnce(new Error("PRIVATE_CAPTURE"));
     expect((await POST(request(update))).status).toBe(503);
