@@ -660,7 +660,10 @@ describe("useSandboxPreference", () => {
       signal: AbortSignal,
       previouslyDeferred: boolean,
     ) => boolean | Promise<void>;
-    type GateConfig = BridgeConfig & { heartbeatAuthGate?: HeartbeatGate };
+    type GateConfig = BridgeConfig & {
+      heartbeatAuthGate?: HeartbeatGate;
+      readHeartbeatAuthHoldFrontendState?: () => unknown;
+    };
     type Props = { authenticated: boolean; ownerId?: string };
     const OWNER_A: Props = { authenticated: true, ownerId: "user-a" };
     let configs: GateConfig[];
@@ -863,6 +866,54 @@ describe("useSandboxPreference", () => {
       expect(wait).toBeInstanceOf(Promise);
       controller.abort();
       await expect(wait).resolves.toBeUndefined();
+    });
+
+    it("reads the held owner's committed state for the deadline snapshot without waking or ending the hold", async () => {
+      const view = await connectedConsumer();
+      enterRecovery(view);
+      const outcome = track(heartbeatThroughGate(configs[0]));
+      await flush();
+      expect(configs[0].readHeartbeatAuthHoldFrontendState?.()).toBe(
+        "owner_present_convex_loading",
+      );
+      await flush();
+      expect(outcome()).toBe("held");
+      expect(DesktopSandboxBridge).toHaveBeenCalledTimes(1);
+    });
+
+    it.each<[string, (view: View) => Promise<void> | void]>([
+      [
+        "the account is replaced while signed in",
+        (view) =>
+          commit(view, true, false, { authenticated: true, ownerId: "user-b" }),
+      ],
+      [
+        "the owner signs out",
+        async (view) => {
+          await act(async () => view.rerender({ authenticated: false }));
+        },
+      ],
+    ])("omits the deadline snapshot state when %s", async (_label, change) => {
+      const view = await connectedConsumer();
+      enterRecovery(view);
+      await change(view);
+      await flush();
+      expect(configs[0].readHeartbeatAuthHoldFrontendState?.()).toBe(undefined);
+    });
+
+    it("omits the deadline snapshot state for a replaced bridge generation of the same owner", async () => {
+      const view = await connectedConsumer();
+      enterRecovery(view);
+      const staleRead = configs[0].readHeartbeatAuthHoldFrontendState;
+      expect(staleRead?.()).toBe("owner_present_convex_loading");
+      await act(async () => view.rerender({ authenticated: false }));
+      setProviderState("ready");
+      commit(view, false, true);
+      await waitFor(() => expect(configs).toHaveLength(2));
+      expect(staleRead?.()).toBe(undefined);
+      expect(configs[1].readHeartbeatAuthHoldFrontendState?.()).toBe(
+        "owner_present_convex_authenticated",
+      );
     });
   });
 

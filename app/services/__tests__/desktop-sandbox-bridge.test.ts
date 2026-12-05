@@ -3156,6 +3156,218 @@ describe("heartbeat auth hold", () => {
     jest.useRealTimers();
   });
 
+  describe("deadline snapshot", () => {
+    const holdStop = () =>
+      jest
+        .mocked(captureAuthenticatedEvent)
+        .mock.calls.find(
+          ([, properties]) => properties?.source === "heartbeat_auth_hold",
+        )?.[1] as Record<string, unknown> | undefined;
+    const snapshotKeys = (properties: Record<string, unknown> | undefined) =>
+      Object.keys(properties ?? {}).filter((key) =>
+        key.startsWith("hold_deadline_"),
+      );
+
+    it("reads the owner-fenced state once at the deadline stop, without sending the held heartbeat", async () => {
+      const onTerminated = jest.fn();
+      const { gate } = heartbeatGate(true, "hold");
+      const attempt = { private: "private-attempt-canary" };
+      // State at hold entry: our token recovery holds Convex in loading.
+      const frontend = "owner_present_convex_loading";
+      let provider: unknown = "token_recovery";
+      let decision: unknown = {
+        mode: "recovery",
+        outcome: "pending",
+        result: "pending",
+        age: "lt_1s",
+        context: "same",
+        attempt,
+      };
+      const readHeartbeatAuthHoldFrontendState = jest.fn(() => frontend);
+      const config = buildConfig({
+        heartbeatAuthGate: gate,
+        onTerminated,
+        readHeartbeatAuthHoldFrontendState,
+        readNativeAuthProviderState: () => provider,
+        readNativeAuthTokenDecision: () => decision,
+      });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        expect(gate).toHaveBeenCalledTimes(2);
+        // State near the deadline differs from entry.
+        provider = "ready";
+        decision = {
+          mode: "recovery",
+          outcome: "null",
+          result: "no_result",
+          age: "lt_1m",
+          context: "superseded",
+          attempt: {},
+        };
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - 1,
+        );
+        expect(readHeartbeatAuthHoldFrontendState).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+
+        expect(readHeartbeatAuthHoldFrontendState).toHaveBeenCalledTimes(1);
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        const properties = holdStop();
+        expect(properties).toEqual(
+          expect.objectContaining({
+            state: "disconnected",
+            reason: "heartbeat_auth_hold_exhausted",
+            holdEnd: "deadline",
+            hold_deadline_snapshot_version: 1,
+            hold_deadline_frontend_state: "owner_present_convex_loading",
+            hold_deadline_provider_state: "ready",
+            hold_deadline_token_mode: "recovery",
+            hold_deadline_token_outcome: "null",
+            hold_deadline_token_result: "no_result",
+            hold_deadline_token_age: "lt_1m",
+            hold_deadline_token_context: "superseded",
+          }),
+        );
+        expect(snapshotKeys(properties)).toHaveLength(8);
+        // Never attributed to a backend call: none was invoked.
+        expect(
+          Object.keys(properties ?? {}).filter(
+            (key) =>
+              key.startsWith("native_auth_") ||
+              key === "convex_function" ||
+              key === "convex_request_id",
+          ),
+        ).toEqual([]);
+        expect(JSON.stringify(properties)).not.toContain("private-attempt");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+        expect(config.refreshCentrifugoTokenDesktop).not.toHaveBeenCalled();
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("keeps closed values only, reporting a malformed read as unavailable", async () => {
+      const { gate } = heartbeatGate(true, "hold");
+      const config = buildConfig({
+        heartbeatAuthGate: gate,
+        readHeartbeatAuthHoldFrontendState: () => "user-a@example.com",
+        readNativeAuthProviderState: () => {
+          throw new Error("provider read failed");
+        },
+        readNativeAuthTokenDecision: () => ({ mode: "secret" }),
+      });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        await jest.advanceTimersByTimeAsync(
+          2 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        expect(holdStop()).toEqual(
+          expect.objectContaining({
+            holdEnd: "deadline",
+            hold_deadline_snapshot_version: 1,
+            hold_deadline_frontend_state: "unavailable",
+            hold_deadline_provider_state: "unavailable",
+            hold_deadline_token_mode: "unavailable",
+            hold_deadline_token_outcome: "unavailable",
+            hold_deadline_token_result: "unavailable",
+            hold_deadline_token_age: "unavailable",
+            hold_deadline_token_context: "unavailable",
+          }),
+        );
+        expect(JSON.stringify(holdStop())).not.toMatch(/example|secret/);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it.each<[string, () => unknown]>([
+      [
+        "the hold no longer belongs to its owner and generation",
+        () => undefined,
+      ],
+      [
+        "the fenced read fails",
+        () => {
+          throw new Error("fence failed");
+        },
+      ],
+    ])(
+      "omits the snapshot and still stops at the deadline when %s",
+      async (_label, readHeartbeatAuthHoldFrontendState) => {
+        const onTerminated = jest.fn();
+        const { gate } = heartbeatGate(true, "hold");
+        const readTokenDecision = jest.fn(() => undefined);
+        const config = buildConfig({
+          heartbeatAuthGate: gate,
+          onTerminated,
+          readHeartbeatAuthHoldFrontendState,
+          readNativeAuthTokenDecision: readTokenDecision,
+        });
+        const bridge = new DesktopSandboxBridge(config);
+        try {
+          await bridge.start();
+          readTokenDecision.mockClear();
+          await jest.advanceTimersByTimeAsync(
+            2 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+          );
+          expect(onTerminated).toHaveBeenCalledTimes(1);
+          expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+          expect(holdStop()).toEqual(
+            expect.objectContaining({ holdEnd: "deadline" }),
+          );
+          expect(snapshotKeys(holdStop())).toEqual([]);
+          // No unfenced provider or token read is attributed to the stop.
+          expect(readTokenDecision).not.toHaveBeenCalled();
+          expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+        } finally {
+          await bridge.stop();
+        }
+      },
+    );
+
+    it.each<[string, boolean]>([
+      ["a healthy resume", true],
+      ["an auth-ended stop", false],
+    ])("never reads or reports a snapshot for %s", async (_label, answer) => {
+      const readHeartbeatAuthHoldFrontendState = jest.fn(
+        () => "owner_present_convex_loading",
+      );
+      const { gate, wakeLatest } = heartbeatGate(true, "hold", answer);
+      const config = buildConfig({
+        heartbeatAuthGate: gate,
+        readHeartbeatAuthHoldFrontendState,
+      });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        wakeLatest();
+        await flushAsync();
+        const event = holdStop();
+        expect([event?.state, event?.holdEnd]).toEqual(
+          answer ? ["connected", undefined] : ["disconnected", "auth_ended"],
+        );
+        expect(
+          jest
+            .mocked(captureAuthenticatedEvent)
+            .mock.calls.flatMap(([, properties]) =>
+              snapshotKeys(properties as Record<string, unknown>),
+            ),
+        ).toEqual([]);
+        expect(readHeartbeatAuthHoldFrontendState).not.toHaveBeenCalled();
+      } finally {
+        await bridge.stop();
+      }
+    });
+  });
+
   it("sends every interval when the gate allows, without holding", async () => {
     const { gate, asks } = heartbeatGate(true);
     const config = buildConfig({ heartbeatAuthGate: gate });

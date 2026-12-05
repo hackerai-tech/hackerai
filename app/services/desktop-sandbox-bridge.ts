@@ -795,6 +795,14 @@ interface DesktopBridgeConfig {
   observeHeartbeatAuthSettlement?: (
     report: (outcome: HeartbeatAuthSettlementOutcome) => void,
   ) => void;
+  /**
+   * Diagnostics only. Read synchronously once, at a held heartbeat's deadline
+   * stop: the committed frontend state while the hold still belongs to the
+   * gate's bridge generation and session owner, otherwise undefined. Must not
+   * start, wake or stop anything.
+   */
+  readHeartbeatAuthHoldFrontendState?: () =>
+    NativeAuthFrontendState | undefined;
 }
 
 type NativeAuthStateReaders = Pick<
@@ -943,6 +951,42 @@ export class DesktopSandboxBridge {
     };
   }
 
+  /**
+   * Frontend context read at a held heartbeat's deadline stop, for the same
+   * owner and generation the hold began under. The hold only begins while our
+   * token recovery holds that owner's Convex session in loading, so this is
+   * the state near the deadline to compare with that entry. It is not backend
+   * state and does not attribute the stop: no request was sent, so it carries
+   * no Convex function or request ID. Closed values only; omitted when the
+   * owner or generation changed or the fenced read failed. Relay telemetry
+   * still samples per signature: a repeated stop's summary carries the last
+   * stop's snapshot.
+   */
+  private heartbeatAuthHoldDeadlineSnapshot(): Record<string, string | number> {
+    let fenced: NativeAuthFrontendState | undefined;
+    try {
+      fenced = this.config.readHeartbeatAuthHoldFrontendState?.();
+    } catch {
+      return {};
+    }
+    if (fenced === undefined) return {};
+    const tokenDecision = readNativeAuthTokenDecision(
+      this.config.readNativeAuthTokenDecision,
+    );
+    return {
+      hold_deadline_snapshot_version: 1,
+      hold_deadline_frontend_state: readNativeAuthFrontendState(() => fenced),
+      hold_deadline_provider_state: readClosedConvexAuthProviderState(
+        this.config.readNativeAuthProviderState,
+      ),
+      hold_deadline_token_mode: tokenDecision.mode,
+      hold_deadline_token_outcome: tokenDecision.outcome,
+      hold_deadline_token_result: tokenDecision.result,
+      hold_deadline_token_age: tokenDecision.age,
+      hold_deadline_token_context: tokenDecision.context,
+    };
+  }
+
   private async sendHeartbeat(): Promise<void> {
     const connectionId = this.connectionId;
     const generation = this.startupGeneration;
@@ -1026,6 +1070,7 @@ export class DesktopSandboxBridge {
       source: "heartbeat_auth_hold",
       reason: "heartbeat_auth_hold_exhausted",
       holdEnd,
+      ...(holdEnd === "deadline" && this.heartbeatAuthHoldDeadlineSnapshot()),
     });
     this.terminateClient("unauthenticated");
   }
