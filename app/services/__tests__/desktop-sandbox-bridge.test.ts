@@ -3629,6 +3629,523 @@ describe("heartbeat auth hold", () => {
       await bridge.stop();
     }
   });
+  describe("after a heartbeat auth rejection during token recovery", () => {
+    const AUTHENTICATED = "owner_present_convex_authenticated";
+    const LOADING = "owner_present_convex_loading";
+    const UNAUTHENTICATED = "owner_present_convex_unauthenticated";
+    const rejection = () =>
+      Object.assign(
+        new Error(
+          "[CONVEX M(localSandbox:heartbeatDesktop)] [Request ID: 0123456789abcdef] Server Error",
+        ),
+        UNAUTHORIZED,
+      );
+    let frontend: string;
+    let provider: string;
+    let owner: string;
+    let probeAnswer: (() => boolean) | undefined;
+
+    // The owner's gate contract, driven by the committed state: hold first
+    // asks only during our token recovery; once held, resume only for the same
+    // owner committed authenticated, and end on unauthenticated or a new owner.
+    function stateGate() {
+      const waiters: Array<() => void> = [];
+      const asks: Array<{ signal: AbortSignal; previouslyDeferred: boolean }> =
+        [];
+      const gate = jest.fn(
+        (
+          signal: AbortSignal,
+          previouslyDeferred: boolean,
+        ): boolean | Promise<void> => {
+          asks.push({ signal, previouslyDeferred });
+          if (!previouslyDeferred) {
+            if (frontend !== LOADING || provider !== "token_recovery")
+              return true;
+            if (probeAnswer) return probeAnswer();
+          } else {
+            if (owner !== "user-1" || frontend === UNAUTHENTICATED)
+              return false;
+            if (frontend === AUTHENTICATED) return true;
+          }
+          return new Promise<void>((resolve) => waiters.push(resolve));
+        },
+      );
+      // A committed auth/owner change wakes every pending waiter.
+      const commit = (nextFrontend: string, nextProvider = "ready") => {
+        frontend = nextFrontend;
+        provider = nextProvider;
+        for (const wake of waiters.splice(0)) wake();
+      };
+      return { gate, asks, commit };
+    }
+
+    // Invokes the second heartbeat while committed authenticated with the
+    // provider ready; our token recovery then holds Convex in loading before
+    // the backend's UNAUTHORIZED reaches the catch.
+    async function rejectedDuringRecovery(
+      overrides: Record<string, unknown> = {},
+      {
+        requestFrontend = AUTHENTICATED,
+        requestProvider = "ready",
+        stopFrontend = LOADING,
+        stopProvider = "token_recovery",
+      } = {},
+    ) {
+      frontend = requestFrontend;
+      provider = requestProvider;
+      const onTerminated = jest.fn();
+      const { gate, asks, commit } = stateGate();
+      const config = buildConfig({
+        heartbeatAuthGate: gate,
+        onTerminated,
+        readNativeAuthFrontendState: () => frontend,
+        readNativeAuthProviderState: () => provider,
+        ...overrides,
+      });
+      let rejectPending!: (reason: unknown) => void;
+      config.heartbeatDesktop
+        .mockResolvedValueOnce({ success: true })
+        .mockReturnValueOnce(
+          new Promise((_resolve, reject) => {
+            rejectPending = reject;
+          }),
+        );
+      const bridge = new DesktopSandboxBridge(config);
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(1_000);
+      frontend = stopFrontend;
+      provider = stopProvider;
+      rejectPending(rejection());
+      await flushAsync();
+      return { bridge, config, onTerminated, gate, asks, commit };
+    }
+
+    const heartbeatStops = () =>
+      jest
+        .mocked(captureAuthenticatedEvent)
+        .mock.calls.filter(
+          ([event, properties]) =>
+            event === "desktop_bridge_relay_state_changed" &&
+            properties?.reason === "heartbeat_unauthenticated",
+        )
+        .map(([, properties]) => properties);
+    const connectionIds = (config: ReturnType<typeof buildConfig>) =>
+      config.heartbeatDesktop.mock.calls.map(([args]) => args.connectionId);
+
+    beforeEach(() => {
+      owner = "user-1";
+      probeAnswer = undefined;
+    });
+
+    it("defers the stop unsent and reissues once on the same connection after Convex settles authenticated", async () => {
+      const { bridge, config, onTerminated, gate, asks, commit } =
+        await rejectedDuringRecovery();
+      try {
+        // The rejection probed the gate's initial wait and did not stop.
+        expect(asks.map((ask) => ask.previouslyDeferred)).toEqual([
+          false,
+          false,
+          false,
+        ]);
+        expect(onTerminated).not.toHaveBeenCalled();
+        expect(bridge.getConnectionId()).toBe("conn-123");
+        expect(heartbeatStops()).toEqual([]);
+
+        // Still recovering: a wake neither sends nor stops.
+        commit(LOADING, "token_recovery");
+        await flushAsync();
+        expect(asks.at(-1)?.previouslyDeferred).toBe(true);
+        // An interval tick while held neither sends nor asks again.
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - 1_000,
+        );
+        expect(gate).toHaveBeenCalledTimes(4);
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+
+        commit(AUTHENTICATED);
+        await flushAsync();
+        expect(connectionIds(config)).toEqual([
+          "conn-123",
+          "conn-123",
+          "conn-123",
+        ]);
+        expect(onTerminated).not.toHaveBeenCalled();
+        expect(bridge.getConnectionId()).toBe("conn-123");
+        expect(heartbeatStops()).toEqual([]);
+        const recovered = jest
+          .mocked(captureAuthenticatedEvent)
+          .mock.calls.filter(
+            ([, properties]) => properties?.source === "heartbeat_auth_retry",
+          );
+        expect(recovered).toHaveLength(1);
+        expect(recovered[0][1]).toMatchObject({
+          state: "connected",
+        });
+        expect(recovered[0][1]).not.toHaveProperty("convex_request_id");
+
+        // The next tick is one ordinary heartbeat, not a drained backlog.
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(4);
+        expect(asks.at(-1)?.previouslyDeferred).toBe(false);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it.each(["UNAUTHORIZED again", "success: false"])(
+      "never reissues twice: a reissue answered %s stays terminal",
+      async (outcome) => {
+        const { bridge, config, onTerminated, gate, commit } =
+          await rejectedDuringRecovery();
+        try {
+          let settleReissue!: (outcome: "reject" | "resolve") => void;
+          config.heartbeatDesktop.mockReturnValueOnce(
+            new Promise((resolve, reject) => {
+              settleReissue = (how) =>
+                how === "reject"
+                  ? reject(rejection())
+                  : resolve({ success: false });
+            }),
+          );
+          commit(AUTHENTICATED);
+          await flushAsync();
+          expect(config.heartbeatDesktop).toHaveBeenCalledTimes(3);
+          const asked = gate.mock.calls.length;
+          // The same recovery race again: it must not open another hold.
+          frontend = LOADING;
+          provider = "token_recovery";
+          settleReissue(
+            outcome === "UNAUTHORIZED again" ? "reject" : "resolve",
+          );
+          await flushAsync();
+
+          if (outcome === "UNAUTHORIZED again") {
+            expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+            expect(heartbeatStops()).toEqual([
+              expect.objectContaining({
+                source: "heartbeat_auth_retry",
+                native_auth_request_frontend_state: AUTHENTICATED,
+                native_auth_frontend_state: LOADING,
+                native_auth_provider_state: "token_recovery",
+              }),
+            ]);
+            expect(heartbeatStops()[0]).not.toHaveProperty("holdEnd");
+          } else {
+            expect(onTerminated).toHaveBeenCalledWith("connection_inactive");
+          }
+          expect(onTerminated).toHaveBeenCalledTimes(1);
+          expect(gate).toHaveBeenCalledTimes(asked);
+          expect(bridge.getConnectionId()).toBeNull();
+          await jest.advanceTimersByTimeAsync(
+            3 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+          );
+          expect(config.heartbeatDesktop).toHaveBeenCalledTimes(3);
+        } finally {
+          await bridge.stop();
+        }
+      },
+    );
+
+    it("stops unsent as the original rejection one interval after it arrived", async () => {
+      const { bridge, config, onTerminated, asks } =
+        await rejectedDuringRecovery();
+      try {
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - 1,
+        );
+        expect(onTerminated).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+        expect(onTerminated).toHaveBeenCalledTimes(1);
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        expect(asks.at(-1)?.signal.aborted).toBe(true);
+        expect(heartbeatStops()).toEqual([
+          expect.objectContaining({
+            convex_function: "localSandbox:heartbeatDesktop",
+            convex_request_id: "0123456789abcdef",
+            native_auth_request_frontend_state: AUTHENTICATED,
+            native_auth_request_provider_state: "ready",
+            native_auth_frontend_state: LOADING,
+            native_auth_provider_state: "token_recovery",
+            source: "heartbeat_auth_retry",
+            holdEnd: "deadline",
+          }),
+        ]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("keeps the original timeout when a clock rollback wakes a pending hold", async () => {
+      const { bridge, config, onTerminated, commit } =
+        await rejectedDuringRecovery();
+      try {
+        const elapsed = 10_000;
+        await jest.advanceTimersByTimeAsync(elapsed);
+        jest.setSystemTime(Date.now() - 60 * 60 * 1_000);
+        commit(LOADING, "token_recovery");
+        await flushAsync();
+
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - elapsed - 1,
+        );
+        expect(onTerminated).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        expect(heartbeatStops()).toEqual([
+          expect.objectContaining({ holdEnd: "deadline" }),
+        ]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("does not reissue when the authenticated commit wakes it after the deadline", async () => {
+      const { bridge, config, onTerminated, commit } =
+        await rejectedDuringRecovery();
+      try {
+        // A suspended webview: wall time passed, but the timer has not run.
+        jest.setSystemTime(Date.now() + LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+        commit(AUTHENTICATED);
+        await flushAsync();
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        expect(heartbeatStops()).toEqual([
+          expect.objectContaining({ holdEnd: "deadline" }),
+        ]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it.each([
+      ["Convex settles unauthenticated", () => UNAUTHENTICATED, "user-1"],
+      ["another account commits", () => AUTHENTICATED, "user-2"],
+    ])("stays terminal unsent when %s", async (_label, next, nextOwner) => {
+      const { bridge, config, onTerminated, commit } =
+        await rejectedDuringRecovery();
+      try {
+        owner = nextOwner;
+        commit(next());
+        await flushAsync();
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        expect(heartbeatStops()).toEqual([
+          expect.objectContaining({
+            source: "heartbeat_auth_retry",
+            holdEnd: "auth_ended",
+          }),
+        ]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("lets stop abort the deferral synchronously, and a restart is not sent to or stopped by it", async () => {
+      const { bridge, config, onTerminated, asks, commit } =
+        await rejectedDuringRecovery();
+      try {
+        const probe = asks.at(-1)!;
+        const stopped = bridge.stop();
+        expect(probe.signal.aborted).toBe(true);
+        await stopped;
+        commit(AUTHENTICATED);
+        await flushAsync();
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+
+        config.connectDesktop.mockResolvedValueOnce({
+          connectionId: "conn-new",
+          centrifugoToken: createTestJwt("user-456"),
+          centrifugoWsUrl: "ws://localhost:8000/connection/websocket",
+        });
+        await bridge.start();
+        // The full old deadline passes without stopping the replacement.
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        expect(onTerminated).not.toHaveBeenCalled();
+        expect(bridge.getConnectionId()).toBe("conn-new");
+        expect(connectionIds(config)).toEqual([
+          "conn-123",
+          "conn-123",
+          "conn-new",
+          "conn-new",
+        ]);
+        expect(heartbeatStops()).toEqual([]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it.each([
+      ["the gate answers true", { probe: () => true }, 3],
+      ["the gate answers false", { probe: () => false }, 3],
+      [
+        "the gate faults",
+        {
+          probe: () => {
+            throw new Error("gate fault");
+          },
+        },
+        3,
+      ],
+      ["there is no gate", { noGate: true }, 0],
+      [
+        "Convex was not committed authenticated at invocation",
+        {
+          request: {
+            requestFrontend: LOADING,
+            requestProvider: "authkit_loading",
+          },
+        },
+        2,
+      ],
+      [
+        "the provider was not ready at invocation",
+        { request: { requestProvider: "authkit_loading" } },
+        2,
+      ],
+      [
+        "Convex already settled unauthenticated (terminal evidence)",
+        { request: { stopFrontend: UNAUTHENTICATED, stopProvider: "ready" } },
+        2,
+      ],
+      [
+        "AuthKit is also loading at the rejection",
+        { request: { stopProvider: "authkit_loading_and_token_recovery" } },
+        2,
+      ],
+    ] as const)(
+      "keeps the existing immediate stop when %s",
+      async (_label, options, gateAsks) => {
+        if ("probe" in options) probeAnswer = options.probe;
+        const { bridge, config, onTerminated, gate } =
+          await rejectedDuringRecovery(
+            "noGate" in options ? { heartbeatAuthGate: undefined } : {},
+            "request" in options ? options.request : {},
+          );
+        try {
+          expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+          expect(bridge.getConnectionId()).toBeNull();
+          expect(gate).toHaveBeenCalledTimes(gateAsks);
+          expect(heartbeatStops()).toHaveLength(1);
+          expect(heartbeatStops()[0]).not.toHaveProperty(
+            "source",
+            "heartbeat_auth_retry",
+          );
+          await jest.advanceTimersByTimeAsync(
+            2 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+          );
+          expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        } finally {
+          await bridge.stop();
+        }
+      },
+    );
+
+    it("does not hold again after a pre-send hold", async () => {
+      // The second heartbeat is held before sending, then sent once Convex
+      // commits authenticated, and is rejected during a new token recovery.
+      frontend = AUTHENTICATED;
+      provider = "ready";
+      const onTerminated = jest.fn();
+      const { gate, asks, commit } = stateGate();
+      const config = buildConfig({
+        heartbeatAuthGate: gate,
+        onTerminated,
+        readNativeAuthFrontendState: () => frontend,
+        readNativeAuthProviderState: () => provider,
+      });
+      let rejectPending!: (reason: unknown) => void;
+      config.heartbeatDesktop
+        .mockResolvedValueOnce({ success: true })
+        .mockReturnValueOnce(
+          new Promise((_resolve, reject) => {
+            rejectPending = reject;
+          }),
+        );
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        frontend = LOADING;
+        provider = "token_recovery";
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+        commit(AUTHENTICATED);
+        await flushAsync();
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        frontend = LOADING;
+        provider = "token_recovery";
+        rejectPending(rejection());
+        await flushAsync();
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(asks.map((ask) => ask.previouslyDeferred)).toEqual([
+          false,
+          false,
+          true,
+        ]);
+        expect(heartbeatStops()).toHaveLength(1);
+        expect(heartbeatStops()[0]).not.toHaveProperty(
+          "source",
+          "heartbeat_auth_retry",
+        );
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("keeps a follow-up token refresh rejection terminal", async () => {
+      frontend = AUTHENTICATED;
+      provider = "ready";
+      const onTerminated = jest.fn();
+      const { gate } = stateGate();
+      let rejectRefresh!: (reason: unknown) => void;
+      const config = buildConfig({
+        heartbeatAuthGate: gate,
+        onTerminated,
+        readNativeAuthFrontendState: () => frontend,
+        readNativeAuthProviderState: () => provider,
+        refreshCentrifugoTokenDesktop: jest.fn(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectRefresh = reject;
+            }),
+        ),
+      });
+      config.heartbeatDesktop
+        .mockResolvedValueOnce({ success: true })
+        .mockResolvedValueOnce({ success: false });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        expect(config.refreshCentrifugoTokenDesktop).toHaveBeenCalledTimes(1);
+        frontend = LOADING;
+        provider = "token_recovery";
+        rejectRefresh(UNAUTHORIZED);
+        await flushAsync();
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(gate).toHaveBeenCalledTimes(2);
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        expect(heartbeatStops()).toEqual([
+          expect.objectContaining({
+            convex_function: "localSandbox:refreshCentrifugoTokenDesktop",
+          }),
+        ]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+  });
 });
 
 // ── targetConnectionId filtering ──────────────────────────────────────
