@@ -1566,6 +1566,8 @@ type AgentCompletionAnalyticsArgs = {
   /** Added by run reporting: the manual-resume stop this run resumed. */
   resumeFromFinishReason?: string;
   resumeTrigger?: AgentResumeTrigger;
+  /** Added by run reporting: the project the task belongs to, if any. */
+  projectId?: string;
 };
 
 export function captureAgentRun({
@@ -1632,6 +1634,7 @@ export function captureAgentRun({
   localRecoverySummary,
   resumeFromFinishReason,
   resumeTrigger,
+  projectId,
 }: Omit<
   AgentCompletionAnalyticsArgs,
   | "endpoint"
@@ -1798,6 +1801,7 @@ export function captureAgentRun({
       subscription,
       subscription_tier: subscription,
       chat_id: chatId,
+      ...(projectId && { project_id: projectId }),
       outcome,
       ...(outcome === "aborted" &&
         abortSource && { abort_source: abortSource }),
@@ -2186,6 +2190,7 @@ export function captureAgentCompletionAnalytics(
     localRecoverySummary: args.localRecoverySummary,
     resumeFromFinishReason: args.resumeFromFinishReason,
     resumeTrigger: args.resumeTrigger,
+    projectId: args.projectId,
   });
 }
 

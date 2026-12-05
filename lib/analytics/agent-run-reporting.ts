@@ -269,6 +269,7 @@ export function createAgentRunReporting(context: {
   let stage: FailureStage = "setup";
   let agentModelContextFlag: AgentModelContextFlag = AGENT_MODEL_CONTEXT_FLAG;
   let agentModelContextVariant: AgentModelContextVariant | undefined;
+  let projectId: string | undefined;
   let failure:
     { stage: FailureStage; kind: FailureKind; category: string } | undefined;
   let selectedComputerDiagnostics:
@@ -359,6 +360,10 @@ export function createAgentRunReporting(context: {
     ) {
       agentModelContextFlag = flag;
       agentModelContextVariant = variant;
+    },
+    /** The task's project, so run events can measure project adoption. */
+    setProjectId(id: string | undefined) {
+      projectId = id;
     },
     setStage(next: FailureStage) {
       stage = next;
@@ -495,6 +500,7 @@ export function createAgentRunReporting(context: {
         "hackerai-agent_run",
         capture,
         agentModelContextVariant ||
+          projectId ||
           localStop ||
           modelRecoveryHistory ||
           localRecovery ||
@@ -505,6 +511,7 @@ export function createAgentRunReporting(context: {
                 agentModelContextVariant,
                 agentModelContextFlag,
               }),
+              ...(projectId && { projectId }),
               ...(localStop && { localConnectionLostError: localStop }),
               ...(modelRecoveryHistory && { modelRecoveryHistory }),
               ...(localRecovery && { localRecoverySummary: localRecovery }),
@@ -616,6 +623,7 @@ export function createAgentRunReporting(context: {
         subscription: context.subscription,
         subscription_tier: context.subscription,
         chat_id: context.chatId,
+        ...(projectId && { project_id: projectId }),
         trigger_run_id: context.runId,
         endpoint: context.endpoint,
         terminal_reporting_version: 1,

@@ -2299,6 +2299,7 @@ export const agentLongTask = task({
             organizationId,
           }),
       ]);
+      runReporting.setProjectId(projectContext.projectId);
       const extraUsageAvailable = canUseExtraUsage(baseExtraUsageConfig);
       selectedModelOverride =
         normalizeMaxModelForSubscription(selectedModelOverride, subscription, {
