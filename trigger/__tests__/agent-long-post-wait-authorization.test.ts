@@ -215,6 +215,21 @@ describe("agent-long post-wait authorization contract", () => {
     expect(cost).toBeGreaterThan(reacquire);
   });
 
+  it("rechecks the free monthly cap when a free run takes its lock back without an approval", () => {
+    const keepLock = findRequiredSource("const keepFreeRunLock");
+    const callbackStart = findRequiredSource(
+      "reacquire: async () =>",
+      keepLock,
+    );
+    const callbackEnd = findRequiredSource("stopRun:", callbackStart);
+    const callback = taskSource.slice(callbackStart, callbackEnd);
+    const reacquire = callback.indexOf("await acquireFreeRunConcurrencyLock(");
+    const cost = callback.indexOf("await checkFreeMonthlyCostLimit(");
+
+    expect(reacquire).toBeGreaterThan(-1);
+    expect(cost).toBeGreaterThan(reacquire);
+  });
+
   it("releases the free concurrency lock from the outer task cleanup", () => {
     const cleanupAnchor = taskSource.indexOf(
       "runtimeSettlementWatchdog?.dispose()",

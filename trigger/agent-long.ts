@@ -3291,6 +3291,9 @@ export const agentLongTask = task({
                     FREE_AGENT_LONG_RUN_LOCK_TTL_SECONDS,
                   );
                   releaseFreeRunLock = lock.release;
+                  // Another free run may have spent the rest of the monthly
+                  // allowance during the wait.
+                  await checkFreeMonthlyCostLimit(freeUsageSubject);
                 },
                 stopRun: () =>
                   stopSignal.abort("post_wait_authorization_denied"),

@@ -2697,7 +2697,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     );
     expect(
       taskSrc.match(/checkFreeMonthlyCostLimit\(\s*freeUsageSubject\s*\)/g),
-    ).toHaveLength(5); // Includes revalidation after wait_for_user resumes.
+    ).toHaveLength(6); // Includes revalidation after wait_for_user resumes and after an approval wait that ends without an approval.
 
     expect(taskSrc).not.toMatch(
       /checkFreeMonthlyCostLimit\(freeUsageSubject,\s*userId/,
