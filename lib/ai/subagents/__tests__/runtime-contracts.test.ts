@@ -1,6 +1,10 @@
 import { readFileSync } from "fs";
 import { join } from "path";
 import { describe, expect, it } from "@jest/globals";
+import {
+  SUBAGENT_GENERATION_WAIT_PHASES,
+  type SubagentGenerationWaitPhase,
+} from "../hard-cap-diagnostics";
 
 const root = process.cwd();
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -382,6 +386,52 @@ describe("security validation subagent runtime contracts", () => {
     expect(markerContext).not.toMatch(/user_id|userId/);
     expect(markerContext).toContain(
       "triggerUsage.getCurrent().compute.attempt.durationMs",
+    );
+  });
+
+  it("labels each outer generation await where it starts and clears stale labels", () => {
+    const source = read("trigger/subagent.ts");
+    // The cap snapshot reports this label, so it must be assigned right before
+    // the await it names (or, for the drain, where execute stops awaiting).
+    const labelBeforeAwait: Record<SubagentGenerationWaitPhase, RegExp> = {
+      result_recovery:
+        /generationWaitPhase = "result_recovery";\s*if \(!\(await beginStructuredResultRecovery\("missing_result"\)\)\)/,
+      preparing_stream:
+        /generationWaitPhase = "preparing_stream";\s*const generation = streamText\(\{[\s\S]{0,400}?system: await getSystemPrompt\(\),/,
+      structured_stream:
+        /generationWaitPhase = "structured_stream";\s*await generation\.consumeStream\(\);/,
+      structured_output:
+        /generationWaitPhase = "structured_output";\s*const recoveredResult = await generation\.output;/,
+      ui_stream:
+        /generationWaitPhase = "ui_stream";\s*try \{\s*await pipeSubagentUiMessageStream\(/,
+      response:
+        /generationWaitPhase = "response";\s*try \{\s*const response = await generation\.response;/,
+      response_recovery:
+        /generationWaitPhase = "response_recovery";\s*const partialMessages = await convertToModelMessages\(/,
+      stream_drain:
+        /generationWaitPhase = "stream_drain";\s*\} catch \(error\) \{\s*generationWaitPhase = "stream_drain";\s*runtimeFailure = error;/,
+    };
+    expect(Object.keys(labelBeforeAwait).sort()).toEqual(
+      [...SUBAGENT_GENERATION_WAIT_PHASES].sort(),
+    );
+    for (const pattern of Object.values(labelBeforeAwait)) {
+      expect(source).toMatch(pattern);
+    }
+    expect(source).toMatch(
+      /generationWaitPhase = "result_recovery";\s*await beginStructuredResultRecovery\("reserved_step_budget"\);/,
+    );
+    // Retry bookkeeping and delays after a response are not a named wait.
+    expect(source).toMatch(
+      /modelContext\.finishAttempt\(\{ partialMessages \}\);\s*\}\s*generationWaitPhase = undefined;/,
+    );
+    expect(source).toMatch(
+      /await waitForAgentUiStream\([^;]*\);\s*generationWaitPhase = undefined;/,
+    );
+    expect(source).toMatch(
+      /return \{ subagentId: row\.subagent_id, status: "completed" \};\s*\} catch \(error\) \{\s*generationWaitPhase = undefined;/,
+    );
+    expect(source).toMatch(
+      /readHardCapState = \(\) => \{[^}]*generationWaitPhase,\s*resultAccepted: resultValue !== undefined,/,
     );
   });
 

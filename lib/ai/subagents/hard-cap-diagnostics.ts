@@ -28,6 +28,28 @@ const RUNTIME_STAGES = new Set([
   "persistence",
 ]);
 
+/**
+ * Outer awaits of the generation loop in trigger/subagent.ts. Reported only
+ * after the active budget fired during an eligible outer wait. Each label is
+ * assigned right before its await.
+ */
+export const SUBAGENT_GENERATION_WAIT_PHASES = [
+  "result_recovery",
+  "preparing_stream",
+  "structured_stream",
+  "structured_output",
+  "ui_stream",
+  "response",
+  "response_recovery",
+  // execute returned; the UI stream and its remote copy are still closing.
+  "stream_drain",
+] as const;
+export type SubagentGenerationWaitPhase =
+  (typeof SUBAGENT_GENERATION_WAIT_PHASES)[number];
+const GENERATION_WAIT_PHASES: ReadonlySet<string> = new Set(
+  SUBAGENT_GENERATION_WAIT_PHASES,
+);
+
 const CLEANUP_STEPS = new Set([
   "approval_waits",
   "provider_history",
@@ -41,6 +63,8 @@ export type SubagentHardCapState =
   | {
       lifecyclePhase: "runtime" | "cleanup";
       runtimeStage: string;
+      generationWaitPhase?: SubagentGenerationWaitPhase;
+      resultAccepted: boolean;
       cleanupStep?: string;
       activeBudgetFiredAtMs?: number;
       activeBudgetFiredStage?: string;
@@ -151,6 +175,22 @@ export function createSubagentHardCapMarker({
     }
     const firedAtMs = state.activeBudgetFiredAtMs;
     const fired = firedAtMs !== undefined;
+    const waitPhase = state.generationWaitPhase;
+    // Accepting a result changes failure attribution before the enclosing
+    // stream and response finish. Keep both observations for those waits.
+    const acceptedResultWait =
+      state.runtimeStage === "result_finalization" &&
+      state.resultAccepted &&
+      (waitPhase === "ui_stream" ||
+        waitPhase === "response" ||
+        waitPhase === "response_recovery" ||
+        waitPhase === "stream_drain");
+    const reportWaitPhase =
+      fired &&
+      state.lifecyclePhase === "runtime" &&
+      (state.runtimeStage === "generation" || acceptedResultWait) &&
+      typeof waitPhase === "string" &&
+      GENERATION_WAIT_PHASES.has(waitPhase);
     return {
       ...base,
       hard_cap_phase:
@@ -161,6 +201,7 @@ export function createSubagentHardCapMarker({
             : "active_budget_not_fired",
       lifecycle_phase: state.lifecyclePhase,
       runtime_stage: closed(state.runtimeStage, RUNTIME_STAGES),
+      ...(reportWaitPhase ? { generation_wait_phase: waitPhase } : {}),
       cleanup_step: closed(state.cleanupStep, CLEANUP_STEPS),
       active_budget_fired: fired,
       active_budget_fired_stage: closed(
