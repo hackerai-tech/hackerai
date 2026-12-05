@@ -187,6 +187,7 @@ const findingClosureReasonValidator = v.union(
   v.literal("already_fixed"),
   v.literal("wont_fix"),
   v.literal("false_positive"),
+  v.literal("out_of_scope"),
 );
 
 const cvss31BreakdownValidator = v.object({

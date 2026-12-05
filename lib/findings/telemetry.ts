@@ -1,3 +1,5 @@
+import type { FindingClosureReason } from "./lifecycle";
+
 /** Deliberately content-free: never pass reports, errors, paths or search text here. */
 export type FindingOperation =
   | "create"
@@ -33,7 +35,7 @@ export interface FindingEvent {
   surface?: "computer_sidebar" | "findings_page" | "detail";
   format?: "markdown" | "csv" | "pdf" | "html" | "json" | "sarif";
   answer?: "useful" | "needs_correction" | "not_checked";
-  closure_reason?: "already_fixed" | "wont_fix" | "false_positive";
+  closure_reason?: FindingClosureReason;
   result_count?: number;
   has_search?: boolean;
 }

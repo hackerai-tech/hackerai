@@ -50,6 +50,8 @@ closes a finding automatically and preserves existing drafts.
 
 Linked cards in private chats and Findings summaries read the saved decision.
 A false-positive closure is Dismissed, and a revised active report is Corrected.
+An out-of-scope closure records a valid finding that a program won't accept, so
+it keeps its Out of scope label instead of becoming Dismissed.
 Unreviewed means there is no saved correction or closure decision. Closed reports
 are excluded from the active severity counts. The original transcript remains
 available.
