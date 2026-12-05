@@ -454,6 +454,9 @@ export const createInteractTerminalSession = (context: ToolContext) => {
 
         const postApprovalSandbox = await getMatchingSessionSandbox(session);
         if ("error" in postApprovalSandbox) return postApprovalSandbox.error;
+        // The shell may have exited while the approval was pending.
+        const postApprovalExit =
+          (await peekExited(session)) ?? peekSessionExit(session);
         const postApprovalSendError = getHostSendError();
         if (postApprovalSendError) return postApprovalSendError;
 
@@ -463,6 +466,11 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         ) {
           return changedDuringAutoReviewError(sessionId, "send");
         }
+
+        if (postApprovalExit && "outcomeUnknown" in postApprovalExit)
+          return refusedSendError();
+        if (postApprovalExit)
+          return exitedSendError(sessionId, postApprovalExit, false);
 
         emitPriorContext(session);
 

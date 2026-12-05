@@ -537,6 +537,33 @@ describe("interact_terminal_session — PTY action dispatch", () => {
       return { context, handle, sessionId: session.sessionId };
     };
 
+    test("reports a verified shell exit while waiting for approval", async () => {
+      const { context, handle, sessionId } = await setup(jest.fn());
+      const prompted = Promise.withResolvers<void>();
+      const decision = Promise.withResolvers<{ approved: true }>();
+      context.requestToolApproval = jest.fn(() => {
+        prompted.resolve();
+        return decision.promise;
+      });
+
+      const send = runTool(createInteractTerminalSession(context), {
+        action: "send",
+        session: sessionId,
+        input: "echo hello\n",
+      });
+      await prompted.promise;
+      handle.resolveExit(0);
+      decision.resolve({ approved: true });
+
+      expect(await send).toMatchObject({
+        result: {
+          error: expect.stringContaining("has exited"),
+          exited: { exitCode: 0 },
+        },
+      });
+      expect(handle.sendInput).not.toHaveBeenCalled();
+    });
+
     test.each(["unconfirmed", "canceled"] as const)(
       "holds the next send while the previous delivery is pending (%s)",
       async (outcome) => {
