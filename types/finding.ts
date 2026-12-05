@@ -108,6 +108,8 @@ export type FindingRetestState =
       enabled: true;
       chat_title: string;
       retests: FindingAgentRetestView[];
+      /** Whether this user is offered "Retest in 7 days" and "Retest weekly". */
+      reminders?: boolean;
     };
 
 /** One individually saved hunt candidate. Agent judgment, never a finding. */

@@ -12,8 +12,17 @@ jest.mock("@/app/contexts/ComposerState", () => ({
 }));
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: (...args: unknown[]) => mockCapture(...args),
+  captureQueuedAuthenticatedEvent: (...args: unknown[]) => mockQueued(...args),
+}));
+jest.mock("@/app/hooks/useFindingReports", () => ({
+  useFindingReports: () => ({
+    data: { visible: true, enabled: true, schedules: [] },
+    mutate: jest.fn(),
+  }),
+  updateFindingReport: jest.fn(),
 }));
 const mockCapture = jest.fn();
+const mockQueued = jest.fn();
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import {
   fireEvent,
@@ -581,6 +590,41 @@ describe("Agent check rollouts", () => {
         { surface: "findings_page", hunt_count: 1 },
       ],
     ]);
+  });
+
+  it("offers Retest later in the Retests tab only to users in the experiment", async () => {
+    mockQueued.mockClear();
+    (global as any).fetch = respond({
+      hunts,
+      retests: { ...retests, reminders: true },
+    });
+    const { unmount } = render(
+      <FindingDetail finding={finding} surface="findings_page" />,
+    );
+    const tab = await screen.findByRole("tab", { name: /^Retests/ });
+    // Assigned, but the actions are behind a closed tab: not an exposure.
+    expect(mockQueued).not.toHaveBeenCalled();
+
+    fireEvent.mouseDown(tab);
+    expect(
+      await screen.findByRole("button", { name: "Retest in 7 days" }),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Retest weekly" })).toBeVisible();
+    expect(mockQueued.mock.calls.map(([call]: any) => call.event)).toEqual([
+      "finding_retest_reminder_shown",
+    ]);
+    unmount();
+
+    // Outside the experiment the Retests tab is unchanged and silent.
+    mockQueued.mockClear();
+    (global as any).fetch = respond({ hunts, retests });
+    render(<FindingDetail finding={finding} surface="findings_page" />);
+    fireEvent.mouseDown(await screen.findByRole("tab", { name: /^Retests/ }));
+    expect(await screen.findByText("Still reproduces.")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Retest in 7 days" }),
+    ).not.toBeInTheDocument();
+    expect(mockQueued).not.toHaveBeenCalled();
   });
 
   it.each([

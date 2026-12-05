@@ -16,6 +16,7 @@ import {
   agentRetestResultKey,
   parseAgentRetestResult,
 } from "../lib/findings/agent-retest";
+import { MAX_SCHEDULES } from "../lib/schedules/recurrence";
 
 export const AGENT_RETEST_HISTORY_LIMIT = 20;
 export const AGENT_RETESTS_PER_HOUR = 20;
@@ -31,7 +32,7 @@ type Run = Doc<"finding_agent_retest_runs">;
  * Re-authorize the finding, its source chat and the user's history access on
  * every operation. A deleting chat or user is treated as unavailable.
  */
-async function authorizeFinding(
+export async function authorizeFinding(
   ctx: ReadCtx,
   userId: string,
   findingId: string,
@@ -112,6 +113,25 @@ function toView(
         }),
     ...(run.environment && { environment: run.environment }),
   };
+}
+
+/**
+ * When the finding's retest reminder was last posted before this retest
+ * started, so a completed retest can be attributed to the reminder.
+ */
+async function reminderPostedBefore(ctx: ReadCtx, run: Run) {
+  const schedules = await ctx.db
+    .query("finding_report_schedules")
+    .withIndex("by_user_and_state", (q) => q.eq("user_id", run.user_id))
+    .take(MAX_SCHEDULES);
+  const posted = schedules.flatMap((schedule) =>
+    schedule.finding_id === run.finding_id &&
+    schedule.posted_at !== undefined &&
+    schedule.posted_at <= run.started_at
+      ? [schedule.posted_at]
+      : [],
+  );
+  return posted.length ? Math.max(...posted) : undefined;
 }
 
 const findRun = (ctx: ReadCtx, findingId: string, assistantMessageId: string) =>
@@ -353,6 +373,7 @@ export const completeForBackend = mutation({
       success: v.literal(true),
       retest_id: v.string(),
       duplicate: v.boolean(),
+      reminder_posted_at: v.optional(v.number()),
     }),
     v.object({
       success: v.literal(false),
@@ -456,10 +477,14 @@ export const completeForBackend = mutation({
       ...(args.environment && { environment: args.environment }),
       result_key: key,
     });
+    const reminderPostedAt = await reminderPostedBefore(ctx, run);
     return {
       success: true as const,
       retest_id: run._id as string,
       duplicate: false,
+      ...(reminderPostedAt !== undefined && {
+        reminder_posted_at: reminderPostedAt,
+      }),
     };
   },
 });

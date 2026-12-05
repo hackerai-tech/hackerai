@@ -36,10 +36,14 @@ jest.mock("@/lib/findings/retest-policy", () => ({
 jest.mock("@/lib/findings/agent-retest-service", () => ({
   getAgentRetestHistory: (...args: unknown[]) => mockHistory(...args),
 }));
+jest.mock("@/lib/schedules/access", () => ({
+  canUseRetestReminders: (...args: unknown[]) => mockReminders(...args),
+}));
 import * as route from "../route";
 
 const mockEnabled = jest.fn(),
-  mockHistory = jest.fn();
+  mockHistory = jest.fn(),
+  mockReminders = jest.fn();
 
 const get = (findingId: string | null) =>
   ({
@@ -53,6 +57,7 @@ describe("/api/finding-retests", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockEnabled.mockResolvedValue(true);
+    mockReminders.mockResolvedValue(false);
   });
 
   it("requires a signed-in user before reading anything", async () => {
@@ -106,7 +111,15 @@ describe("/api/finding-retests", () => {
       enabled: true,
       chat_title: "Scan",
       retests,
+      reminders: false,
     });
+
+    // The reminder actions follow the signed-in user's experiment arm.
+    mockReminders.mockResolvedValue(true);
+    expect(await (await route.GET(get("finding-1"))).json()).toMatchObject({
+      reminders: true,
+    });
+    expect(mockReminders).toHaveBeenLastCalledWith("owner", "pro");
   });
 
   it("hides findings the user can't read and rejects invalid IDs", async () => {

@@ -2,7 +2,11 @@ import { schedules, logger } from "@trigger.dev/sdk";
 import { api } from "@/convex/_generated/api";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { getCurrentAgentEntitlementContext } from "@/lib/db/actions";
-import { canUseSchedules } from "@/lib/schedules/access";
+import { canUseRetestReminders, canUseSchedules } from "@/lib/schedules/access";
+import {
+  RETEST_REMINDER_EVENTS,
+  retestReminderEventProperties,
+} from "@/lib/schedules/retest-reminder";
 import { phLogger } from "@/lib/posthog/server";
 import {
   SCHEDULE_EVENT,
@@ -34,6 +38,20 @@ function captureScheduledRun(
   }
 }
 
+function captureReminderPosted(userId: string, postedAt: number) {
+  try {
+    phLogger.event(RETEST_REMINDER_EVENTS.posted, {
+      ...retestReminderEventProperties({
+        trigger: "scheduled",
+        reminder_posted_at: postedAt,
+      }),
+      userId,
+    });
+  } catch {
+    /* best effort */
+  }
+}
+
 export const dispatchFindingReports = schedules.task({
   id: "dispatch-finding-reports",
   cron: {
@@ -55,25 +73,39 @@ export const dispatchFindingReports = schedules.task({
           try {
             const { subscription } =
               await getCurrentAgentEntitlementContext(row);
-            access = (await canUseSchedules(row.userId, subscription))
+            // A reminder also needs its experiment arm, so turning the
+            // flag off stops due reminders as well as hiding the actions.
+            access = (await (
+              row.findingId === undefined
+                ? canUseSchedules
+                : canUseRetestReminders
+            )(row.userId, subscription))
               ? "eligible"
               : "ineligible";
           } catch {
             access = "unavailable";
           }
           try {
-            const at = await db.mutation(api.findingReports.generate, {
+            const result = await db.mutation(api.findingReports.generate, {
               serviceKey,
               id: row.id,
               userId: row.userId,
               tick: { dueAt: row.dueAt, revision: row.revision, access },
             });
-            // A fenced (stale) tick returns null and generated nothing.
-            if (at !== null)
-              captureScheduledRun(row.userId, {
-                outcome: "success",
-                run_status: RUN_STATUS[access],
-              });
+            // A fenced (stale) tick, or a reminder deferred because its task
+            // is running, returns null and recorded nothing.
+            if (result === null) return;
+            const reminder = typeof result === "object" ? result : null;
+            captureScheduledRun(row.userId, {
+              outcome: "success",
+              // An eligible reminder that did not post lost its finding.
+              run_status:
+                reminder && !reminder.posted && access === "eligible"
+                  ? "skipped"
+                  : RUN_STATUS[access],
+            });
+            if (reminder?.posted)
+              captureReminderPosted(row.userId, reminder.at);
           } catch (error) {
             captureScheduledRun(row.userId, { outcome: "failed" });
             // Back off this schedule so it cannot occupy a due slot every minute.

@@ -100,6 +100,48 @@ describe("Agent finding retest tools", () => {
     expect(result).toMatchObject({ success: true, retest_id: "r1" });
   });
 
+  it("links a completed retest to its reminder in analytics only", async () => {
+    const HOUR = 3_600_000;
+    complete.mockResolvedValue({
+      success: true,
+      retest_id: "r1",
+      duplicate: false,
+      reminder_posted_at: 1_000,
+    });
+    const now = jest.spyOn(Date, "now").mockReturnValue(1_000 + 5 * HOUR);
+    const { createCompleteFindingRetest } = await tools();
+    try {
+      const result = await createCompleteFindingRetest(context).execute!(
+        input(),
+        options,
+      );
+      expect(logEvent).toHaveBeenCalledWith("finding_retest_completed", {
+        userId: "user-1",
+        outcome: "inconclusive",
+        reminder_posted_at: 1_000,
+        hours_since_reminder: 5,
+      });
+      // The model sees the saved result, not the experiment bookkeeping.
+      expect(result).not.toHaveProperty("reminder_posted_at");
+      expect(result).toMatchObject({ success: true, retest_id: "r1" });
+
+      // A retest no reminder preceded is reported as before.
+      logEvent.mockClear();
+      complete.mockResolvedValue({
+        success: true,
+        retest_id: "r2",
+        duplicate: false,
+      });
+      await createCompleteFindingRetest(context).execute!(input(), options);
+      expect(logEvent).toHaveBeenCalledWith("finding_retest_completed", {
+        userId: "user-1",
+        outcome: "inconclusive",
+      });
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it("refuses to record without server message provenance", async () => {
     const { createStartFindingRetest, createCompleteFindingRetest } =
       await tools();

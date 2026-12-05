@@ -215,7 +215,8 @@ function ScheduleRow({
         <div className="mt-3 divide-y divide-border border-t border-border">
           {schedule.runs.map((run) => (
             <div key={run.at}>
-              {run.status === "completed" ? (
+              {run.status === "completed" &&
+              schedule.findingId === undefined ? (
                 <>
                   <button
                     className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 py-2 text-left text-xs"
@@ -240,7 +241,11 @@ function ScheduleRow({
               ) : (
                 <p className="py-2 text-xs text-muted-foreground">
                   {formatNextRun(run.at, { timeZone: timezone })} ·{" "}
-                  {run.status === "failed" ? "Could not generate" : "Skipped"}
+                  {run.status === "completed"
+                    ? "Reminder posted"
+                    : run.status === "failed"
+                      ? "Could not generate"
+                      : "Skipped"}
                 </p>
               )}
             </div>
@@ -297,6 +302,8 @@ export function SchedulesPage() {
       const result = await updateFindingReport(kind, schedule.id);
       await mutate();
       if (result.at) setOpenReport({ id: schedule.id, at: result.at });
+      if (result.posted === false)
+        toast.info("This reminder's finding or task is no longer available.");
     } catch (issue) {
       toast.error(
         issue instanceof Error

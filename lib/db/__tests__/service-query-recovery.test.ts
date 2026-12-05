@@ -63,6 +63,11 @@ jest.mock("@/lib/findings/hunt-policy", () => ({
 jest.mock("@/lib/findings/retest-policy", () => ({
   isFindingRetestsEnabled: async () => true,
 }));
+// The retest reminder experiment reads flags, not history.
+jest.mock("@/lib/schedules/access", () => ({
+  ...jest.requireActual("@/lib/schedules/access"),
+  canUseRetestReminders: async () => false,
+}));
 // Report creation's model-based dedupe is unused by history reads.
 jest.mock("@/lib/findings/semantic-dedupe", () => ({
   createFindingWithDedupe: jest.fn(),

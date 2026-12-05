@@ -6,7 +6,12 @@ import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { ChatSDKError } from "@/lib/errors";
 import { phLogger } from "@/lib/posthog/server";
-import { canUseSchedules } from "@/lib/schedules/access";
+import { canUseRetestReminders, canUseSchedules } from "@/lib/schedules/access";
+import {
+  RETEST_REMINDER_EVENTS,
+  retestReminderEventProperties,
+  type RetestReminderEvent,
+} from "@/lib/schedules/retest-reminder";
 import { validateSchedule } from "@/lib/schedules/recurrence";
 import {
   SCHEDULE_EVENT,
@@ -25,6 +30,7 @@ async function context(req: NextRequest) {
   return {
     enabled,
     organizationId,
+    subscription,
     userId,
     owner: { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, userId },
   };
@@ -40,7 +46,7 @@ function handleError(error: unknown) {
     const status =
       error.data === "Schedule not found."
         ? 404
-        : error.data.startsWith("Wait a minute")
+        : error.data.startsWith("Wait ")
           ? 429
           : 400;
     return failure(error.data, status);
@@ -81,6 +87,22 @@ export async function GET(req: NextRequest) {
   }
 }
 
+/** Best effort; the POST handler flushes after the response. */
+function captureRetestReminder(
+  userId: string,
+  event: (typeof RETEST_REMINDER_EVENTS)["scheduleCreated" | "posted"],
+  properties: RetestReminderEvent,
+) {
+  try {
+    phLogger.event(event, {
+      ...retestReminderEventProperties(properties),
+      userId,
+    });
+  } catch {
+    /* best effort */
+  }
+}
+
 type Tracked = { userId: string } & Omit<ScheduleEvent, "outcome">;
 const TRACKED_ACTIONS = new Set<string>([
   "save",
@@ -117,7 +139,8 @@ export async function POST(req: NextRequest) {
 
 async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
   try {
-    const { enabled, owner, organizationId, userId } = await context(req);
+    const { enabled, owner, organizationId, subscription, userId } =
+      await context(req);
     const body = await req.json().catch(() => null);
     if (!body || typeof body.action !== "string")
       return failure("Choose an action.", 400);
@@ -153,23 +176,48 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
           400,
         );
       }
+      // A new schedule for a finding is a retest reminder.
+      const findingId =
+        !id && typeof body.findingId === "string" ? body.findingId : undefined;
+      if (
+        findingId !== undefined &&
+        (!findingId ||
+          findingId.length > 128 ||
+          definition.timing.type === "interval" ||
+          !(await canUseRetestReminders(userId, subscription)))
+      )
+        return failure(
+          "Retest reminders are unavailable for this account.",
+          403,
+        );
       const saved = await db.mutation(api.findingReports.save, {
         ...owner,
         ...definition,
         ...(id ? { id } : {}),
         ...(organizationId ? { organizationId } : {}),
+        ...(findingId !== undefined && { findingId }),
       });
+      if (findingId !== undefined && definition.timing.type !== "interval")
+        captureRetestReminder(userId, RETEST_REMINDER_EVENTS.scheduleCreated, {
+          cadence: definition.timing.type,
+        });
       return NextResponse.json({ id: saved });
     }
     if (!id) return failure("Choose a schedule.", 400);
     if (action === "run") {
-      const at = await db.mutation(api.findingReports.generate, {
+      const result = await db.mutation(api.findingReports.generate, {
         ...owner,
         id,
       });
-      return at === null
-        ? failure("This schedule is unavailable.", 409)
-        : NextResponse.json({ at });
+      if (result === null) return failure("This schedule is unavailable.", 409);
+      if (typeof result === "number") return NextResponse.json({ at: result });
+      // A retest reminder: the prepared request went to the finding's chat.
+      if (result.posted)
+        captureRetestReminder(userId, RETEST_REMINDER_EVENTS.posted, {
+          trigger: "manual",
+          reminder_posted_at: result.at,
+        });
+      return NextResponse.json({ posted: result.posted });
     }
     if (action === "delete") {
       await db.mutation(api.findingReports.removeArchived, { ...owner, id });

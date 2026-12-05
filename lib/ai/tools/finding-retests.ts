@@ -15,6 +15,7 @@ import {
   startAgentRetest,
   type AgentRetestEnvironment,
 } from "@/lib/findings/agent-retest-service";
+import { hoursSinceReminder } from "@/lib/schedules/retest-reminder";
 import { prepareFindingEvidence } from "./findings";
 
 // Schemas live here, not in the shared tool schemas module, so the Head Start
@@ -339,9 +340,20 @@ export const createCompleteFindingRetest = (
           phLogger.event("finding_retest_completed", {
             userId: context.userID,
             outcome: parsed.result.outcome,
+            // Set when a posted retest reminder preceded this retest, so the
+            // readout can count reminders that led to a completed retest.
+            ...(result.reminder_posted_at !== undefined && {
+              reminder_posted_at: result.reminder_posted_at,
+              hours_since_reminder: hoursSinceReminder(
+                result.reminder_posted_at,
+                Date.now(),
+              ),
+            }),
           });
         return {
-          ...result,
+          success: result.success,
+          retest_id: result.retest_id,
+          duplicate: result.duplicate,
           message:
             "Assessment saved to the report's retest history. The report itself was not changed.",
           ...(prepared.evidenceVerification?.warning && {

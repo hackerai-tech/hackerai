@@ -197,6 +197,22 @@ describe("AgentInputNotifications", () => {
     expect(mockPush).toHaveBeenCalledWith("/c/report-1");
   });
 
+  it("names a retest reminder's alert and opens the finding's chat", async () => {
+    const tab = renderTab();
+    tab.updateReports([]);
+    await flush();
+
+    tab.updateReports([
+      { chatId: "source-1", requestId: "schedule-retest:s:2" },
+    ]);
+    await waitFor(() => expect(MockNotification.instances).toHaveLength(1));
+    expect(MockNotification.instances[0].title).toBe(
+      "Scheduled retest is ready",
+    );
+    act(() => MockNotification.instances[0].onclick?.());
+    expect(mockPush).toHaveBeenCalledWith("/c/source-1");
+  });
+
   it("does not alert for reports while notifications are off", async () => {
     writeAgentInputNotificationsEnabled("user-1", false);
     const tab = renderTab();
