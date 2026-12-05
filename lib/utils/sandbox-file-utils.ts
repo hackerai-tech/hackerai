@@ -2030,6 +2030,16 @@ export const getSandboxUploadUserMessage = (
   }
 
   const primaryFailure = result.failureDetails?.[0];
+  const downloadFailure = primaryFailure?.downloadFailureContext;
+  if (
+    primaryFailure?.kind === "url" &&
+    primaryFailure.phase === "transfer" &&
+    downloadFailure &&
+    "attachment_download_runner_spawn_error" in downloadFailure &&
+    downloadFailure.attachment_download_runner_spawn_error === "spawn_enoent"
+  ) {
+    return "The local connector could not start the attachment command. Check that its shell is installed, restart the connector from an existing folder, and try the attachment again.";
+  }
   // Only a few E2B URL failures can probe disk space. Another file in the
   // same batch can confirm disk exhaustion even when the first write could not.
   const reason =

@@ -8249,7 +8249,7 @@ describe("CentrifugoSandbox", () => {
       },
     );
 
-    it("forwards a runner download terminal to the existing staging sinks", async () => {
+    it("guides recovery and forwards the runner download spawn failure to staging sinks", async () => {
       const { sandbox } = sandboxFor(false, "linux", (c) =>
         c.includes("curl -fsSL"),
       );
@@ -8273,6 +8273,9 @@ describe("CentrifugoSandbox", () => {
         await sendTerminal(errorFrame("spawn /bin/bash ENOENT"));
         const result = await pending;
         expect(result.failedCount).toBe(1);
+        expect(getSandboxUploadUserMessage(result)).toBe(
+          "The local connector could not start the attachment command. Check that its shell is installed, restart the connector from an existing folder, and try the attachment again.",
+        );
         const sinks = [
           ...event.mock.calls
             .filter(([name]) => name === "sandbox_attachment_staging_failed")
