@@ -258,6 +258,7 @@ describe("createAgentPartialSavePost", () => {
     expect(mockVerifyAgentRunCorrelationToken).toHaveBeenCalledTimes(1);
     expect(mockAssertUserCanAccessChatHistory).toHaveBeenCalledWith("user-1", {
       retryNetworkFailure: true,
+      retryServiceUnavailable: true,
       signal: controller.signal,
       attemptTimeoutMs: 4_000,
     });
@@ -823,6 +824,7 @@ describe("createAgentPartialSavePost", () => {
     expect(mockGetUserID).toHaveBeenCalled();
     expect(mockAssertUserCanAccessChatHistory).toHaveBeenCalledWith("user-1", {
       retryNetworkFailure: true,
+      retryServiceUnavailable: true,
       signal: undefined,
       attemptTimeoutMs: 4_000,
     });

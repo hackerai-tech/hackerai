@@ -28,12 +28,19 @@ const BACKEND_REQUEST_ID = /^\[Request ID: ([a-f0-9]{16})\]/;
 const elapsedMs = (from: number, to: number) =>
   Math.min(PROOF_TIMING_CAP_MS, Math.max(0, Math.round(to - from)));
 
+/** Bounded status supplied to an opted-in, caller-scoped signed query. */
+export type ServiceQueryResponseObserver = (response: {
+  status: number;
+  hasRetryAfter: boolean;
+}) => void;
+
 /** Wrap SDK RPCs with scoped service proofs, error redaction and bounded diagnostics. */
 export function createServiceFetch(
   deployment: string,
   transport: typeof fetch = globalThis.fetch,
   clientInstanceId?: string,
   clientSignal?: AbortSignal,
+  onServiceQueryResponse?: ServiceQueryResponseObserver,
 ): typeof fetch {
   return async (input, init) => {
     const url = new URL(String(input));
@@ -221,6 +228,16 @@ export function createServiceFetch(
       });
       if (proofTiming) proofTiming.headersAt = performance.now();
       statusCode = response.status;
+      if (onServiceQueryResponse && type === "query" && secret) {
+        try {
+          onServiceQueryResponse({
+            status: statusCode,
+            hasRetryAfter: response.headers.has("retry-after"),
+          });
+        } catch {
+          // Optional observation must not change the query result or receipt.
+        }
+      }
       // Only the bounded Cloudflare correlation ID is permitted. Never copy
       // arbitrary response headers into logs or the reconstructed SDK response.
       try {
@@ -332,7 +349,7 @@ export function createServiceFetch(
         },
       );
     }
-    if (result.status === "error" || result.logLines?.length) {
+    if (result?.status === "error" || result?.logLines?.length) {
       const scrub = (value: unknown): unknown => {
         if (typeof value === "string") {
           return redactSensitiveErrorMessage(
@@ -407,7 +424,10 @@ export function createServiceFetch(
 
 export function createServiceConvexClient(
   url: string,
-  options?: { signal?: AbortSignal },
+  options?: {
+    signal?: AbortSignal;
+    onServiceQueryResponse?: ServiceQueryResponseObserver;
+  },
 ): ConvexHttpClient {
   let clientInstanceId: string | undefined;
   try {
@@ -514,7 +534,13 @@ export function createServiceConvexClient(
       }
     : globalThis.fetch;
   const client = new ConvexHttpClient(url, {
-    fetch: createServiceFetch(url, transport, clientInstanceId, signal),
+    fetch: createServiceFetch(
+      url,
+      transport,
+      clientInstanceId,
+      signal,
+      options?.onServiceQueryResponse,
+    ),
   });
   // SDK serialization happens before fetch and can echo the original arguments.
   return new Proxy(client, {

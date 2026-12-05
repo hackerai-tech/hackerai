@@ -1,6 +1,9 @@
 import type { ConvexHttpClient } from "convex/browser";
 import { ChatSDKError } from "@/lib/errors";
-import { createServiceConvexClient } from "@/lib/db/service-client";
+import {
+  createServiceConvexClient,
+  type ServiceQueryResponseObserver,
+} from "@/lib/db/service-client";
 
 // Shared singleton so Trigger.dev's setConvexUrl() override reaches every
 // caller. Lazy-init the client so this module is safe to import from code
@@ -20,9 +23,16 @@ export function getConvexUrl(): string {
   return url;
 }
 
-export function getConvexClient(signal?: AbortSignal): ConvexHttpClient {
+export function getConvexClient(
+  signal?: AbortSignal,
+  onServiceQueryResponse?: ServiceQueryResponseObserver,
+): ConvexHttpClient {
   // A scoped reader must not change the singleton's fetch/cancellation options.
-  if (signal) return createServiceConvexClient(getConvexUrl(), { signal });
+  if (signal || onServiceQueryResponse)
+    return createServiceConvexClient(getConvexUrl(), {
+      signal,
+      onServiceQueryResponse,
+    });
   if (!client) {
     client = createServiceConvexClient(getConvexUrl());
   }
