@@ -1321,3 +1321,153 @@ describe("get_terminal_files", () => {
     );
   });
 });
+
+describe("get_terminal_files host read guard", () => {
+  const desktop = {
+    sandboxKind: "centrifugo",
+    getConnectionId: () => "desktop-a",
+    getWorkingDirectory: () => "/home/me/project",
+    getConnectionInfo: () => ({ isDesktop: true, connectionId: "desktop-a" }),
+  };
+  const stored = {
+    fileId: "file-1",
+    name: "x",
+    sizeBytes: 1,
+    sourceEnvironment: "desktop",
+  } as never;
+  const desktopContext = (overrides: Partial<ToolContext> = {}) => {
+    const context = makeContext(overrides);
+    jest
+      .mocked(context.sandboxManager.getSandbox)
+      .mockResolvedValue({ sandbox: desktop } as never);
+    return context;
+  };
+
+  beforeEach(() => {
+    mockUploadSandboxFileToConvex.mockReset();
+    mockUploadSandboxFileToConvex.mockResolvedValue(stored);
+  });
+
+  it("asks before reading a secret on a connected machine and skips it when denied", async () => {
+    const requestHostCommandApproval = jest.fn(async () => ({
+      approved: false as const,
+      reason: "The user denied approval for this operation.",
+    }));
+    const context = desktopContext({ requestHostCommandApproval });
+
+    const result = await runTool(createGetTerminalFiles(context), {
+      files: ["~/.ssh/id_rsa", "report.pdf"],
+    });
+
+    expect(requestHostCommandApproval).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolName: "get_terminal_files",
+        operation: "file_read",
+        target: "~/.ssh/id_rsa",
+        hostCommandGuard: expect.stringMatching(
+          /^Safety check: this file read involves reading SSH/,
+        ),
+      }),
+    );
+    // The unflagged file is still delivered, and it is the only upload.
+    expect(
+      mockUploadSandboxFileToConvex.mock.calls.map(([args]) => args.fullPath),
+    ).toEqual(["report.pdf"]);
+    expect(result).toMatchObject({
+      approvalDenied: true,
+      files: [{ path: "report.pdf" }],
+      failedFiles: [
+        {
+          path: "~/.ssh/id_rsa",
+          reason: "The user denied approval for this operation.",
+        },
+      ],
+    });
+    // Diagnostics count the refusal apart from upload failures.
+    const [, fields] = jest.mocked(phLogger.event).mock.calls.at(-1)!;
+    expect(fields).toMatchObject({
+      failed_file_count: 1,
+      failure_phase_counts: { approval_refused: 1 },
+    });
+  });
+
+  it("resolves relative paths against the connected machine's working directory", async () => {
+    const requestHostCommandApproval = jest.fn(async () => ({
+      approved: false as const,
+      reason: "denied",
+    }));
+    const context = desktopContext({ requestHostCommandApproval });
+
+    await runTool(createGetTerminalFiles(context), {
+      files: ["../../../etc/shadow", "../.aws/credentials"],
+    });
+
+    expect(requestHostCommandApproval).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: "../../../etc/shadow\n../.aws/credentials",
+      }),
+    );
+    expect(mockUploadSandboxFileToConvex).not.toHaveBeenCalled();
+  });
+
+  it("reads a flagged file once the user approves it", async () => {
+    const requestHostCommandApproval = jest.fn(async () => ({
+      approved: true as const,
+      approvalId: "approval-1",
+      sandboxIdentity: "connection:desktop-a" as const,
+    }));
+    const context = desktopContext({ requestHostCommandApproval });
+
+    await runTool(createGetTerminalFiles(context), {
+      files: ["/etc/shadow"],
+    });
+
+    expect(requestHostCommandApproval).toHaveBeenCalledTimes(1);
+    expect(mockUploadSandboxFileToConvex).toHaveBeenCalledWith(
+      expect.objectContaining({ fullPath: "/etc/shadow" }),
+    );
+  });
+
+  it("refuses a flagged read when no approval channel exists", async () => {
+    const context = desktopContext();
+
+    const result = await runTool(createGetTerminalFiles(context), {
+      files: ["~/.aws/credentials"],
+    });
+
+    expect(mockUploadSandboxFileToConvex).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      approvalDenied: true,
+      failedFiles: [
+        {
+          path: "~/.aws/credentials",
+          reason: expect.stringContaining("Approval is unavailable"),
+        },
+      ],
+    });
+  });
+
+  it("reads ordinary files on a connected machine without a prompt", async () => {
+    const requestHostCommandApproval = jest.fn();
+    const context = desktopContext({ requestHostCommandApproval });
+
+    await runTool(createGetTerminalFiles(context), {
+      files: ["/home/me/project/report.pdf"],
+    });
+
+    expect(requestHostCommandApproval).not.toHaveBeenCalled();
+    expect(mockUploadSandboxFileToConvex).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves cloud reads unchanged", async () => {
+    const requestHostCommandApproval = jest.fn();
+    const context = makeContext({ requestHostCommandApproval });
+
+    await runTool(createGetTerminalFiles(context), {
+      files: ["/home/user/.ssh/id_rsa"],
+    });
+
+    expect(requestHostCommandApproval).not.toHaveBeenCalled();
+    expect(mockUploadSandboxFileToConvex).toHaveBeenCalled();
+  });
+});

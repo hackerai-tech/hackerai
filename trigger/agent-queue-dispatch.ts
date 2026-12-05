@@ -19,6 +19,7 @@ import {
 } from "@/lib/api/agent-run-start";
 import type { AgentLongPayload, agentLongTask } from "./agent-long";
 import type { QueuedMessageSettings } from "@/lib/chat/queued-message";
+import { agentRunNeedsApprovalSession } from "@/lib/chat/agent-approval-session-policy";
 import {
   coerceSelectedModel,
   normalizeSelectedModelOverrideForSubscription,
@@ -55,18 +56,27 @@ async function withRetries<T>(start: () => Promise<T>): Promise<T> {
 }
 
 // Approval sessions need the browser's live approval channel, so a queued
-// message for such a run waits for the user instead of starting unattended.
+// message for a run that needs one waits for the user instead of starting
+// unattended. That covers the approval modes and Full access on a connected
+// machine (the host command guard asks there); cloud Full access does not.
 const runsUnattended = (payload: AgentLongPayload) =>
-  (payload.agentPermissionMode ?? "full_access") === "full_access";
+  !agentRunNeedsApprovalSession(
+    payload.agentPermissionMode ?? "full_access",
+    payload.sandboxPreference,
+  );
 
 // The user's current settings decide, never the finished run's: they may have
-// switched to approvals or another sandbox since. Anything but full access in
-// the same sandbox waits for the browser.
+// switched to approvals or another sandbox since. Anything that needs an
+// approval session, or a different sandbox, waits for the browser.
 const allowsUnattendedSend = (
   settings: QueuedMessageSettings | null | undefined,
   run: AgentLongPayload,
 ): settings is QueuedMessageSettings =>
   settings?.agentPermissionMode === "full_access" &&
+  !agentRunNeedsApprovalSession(
+    settings.agentPermissionMode,
+    settings.sandboxPreference,
+  ) &&
   (settings.sandboxPreference ?? "e2b") === (run.sandboxPreference ?? "e2b");
 
 /**

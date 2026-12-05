@@ -33,7 +33,9 @@ const payload = {
   goalGeneration: 2,
   goalWorkerVersion: "version1",
   approvalProtocolVersion: 2,
-  sandboxPreference: "desktop",
+  // Cloud Full access dispatches through tasks.trigger; connected machines
+  // open an approval session (see the host command guard test below).
+  sandboxPreference: "e2b",
   selectedModel: "auto",
   agentPermissionMode: "full_access",
   messages: [],
@@ -92,8 +94,9 @@ describe("bounded goal continuation dispatch", () => {
     expect(tasks.trigger).toHaveBeenCalledWith(
       "agent-long",
       expect.objectContaining({
-        sandboxPreference: "desktop",
+        sandboxPreference: "e2b",
         agentPermissionMode: "full_access",
+        approvalSessionId: undefined,
         goalGeneration: 2,
         isAutomaticContinuation: true,
         isNewChat: false,
@@ -114,6 +117,41 @@ describe("bounded goal continuation dispatch", () => {
     expect(successor.isAutomaticContinuation).toBe(true);
     expect(successor.resumeFromFinishReason).toBeUndefined();
   });
+  it.each(["desktop", "remote-connection-1", "desktop-environment:computer-1"])(
+    "opens an approval session for a full_access Goal on %s so the host command guard can ask",
+    async (sandboxPreference) => {
+      await expect(
+        run({ ...payload, sandboxPreference } as AgentLongPayload),
+      ).resolves.toEqual({ runId: "worker" });
+      expect(tasks.trigger).not.toHaveBeenCalled();
+      expect(sessions.start).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "agent-long-approval.v2",
+          externalId: "goal:goal:2",
+          tags: expect.arrayContaining(["permission_full_access"]),
+          triggerConfig: expect.objectContaining({
+            basePayload: expect.objectContaining({
+              approvalSessionId: "goal:goal:2",
+              agentPermissionMode: "full_access",
+              sandboxPreference,
+            }),
+          }),
+        }),
+      );
+    },
+  );
+
+  it.each([["e2b"], [undefined]])(
+    "starts a full_access Goal with sandbox preference %s without an approval session",
+    async (sandboxPreference) => {
+      await run({ ...payload, sandboxPreference } as AgentLongPayload);
+      expect(sessions.start).not.toHaveBeenCalled();
+      expect(
+        (tasks.trigger as jest.Mock).mock.calls[0][1].approvalSessionId,
+      ).toBeUndefined();
+    },
+  );
+
   it("reopens the existing approval protocol instead of bypassing approvals", async () => {
     await expect(
       run({ ...payload, agentPermissionMode: "ask_approval" }),

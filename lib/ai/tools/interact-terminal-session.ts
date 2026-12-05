@@ -33,6 +33,12 @@ import {
   resolveToolErrorMessage,
 } from "./utils/sandbox-fallback";
 import { createTerminalRecordStore } from "./utils/terminal-execution-record";
+import { isCentrifugoSandbox } from "./utils/sandbox-types";
+import {
+  applyTerminalInput,
+  classifyHostCommand,
+  describeHostCommandRisks,
+} from "./utils/host-command-guard";
 import { terminalExecutionProvenance } from "./utils/terminal-execution-provenance";
 
 // ─── Interactive PTY constants ──────────────────────────────────────────
@@ -49,6 +55,27 @@ const SEND_IMMEDIATE_OUTPUT_WINDOW_MS = 500;
 // `timeout` remains the hard ceiling for processes that never settle.
 const WAIT_QUIET_WINDOW_MS = 500;
 const MAX_AUTO_REVIEW_TERMINAL_OUTPUT_CHARS = 6_000;
+/** Unsubmitted shell line per session on a user's machine. Survives tool
+ * rebuilds because sessions outlive a single tool instance. */
+const pendingHostLines = new WeakMap<
+  PtySession,
+  { line: string; incomplete: boolean }
+>();
+const hostSendTails = new WeakMap<PtySession, Promise<void>>();
+
+// The line used for review must include each earlier send's delivery outcome.
+function inHostSendOrder<T>(session: PtySession, send: () => Promise<T>) {
+  const result = (hostSendTails.get(session) ?? Promise.resolve()).then(send);
+  const tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  hostSendTails.set(session, tail);
+  void tail.then(() => {
+    if (hostSendTails.get(session) === tail) hostSendTails.delete(session);
+  });
+  return result;
+}
 
 export const createInteractTerminalSession = (context: ToolContext) => {
   const { writer, chatId, ptySessionManager } = context;
@@ -246,6 +273,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         inputToSend,
         translatedInput,
         reviewState,
+        hostCommandGuard,
       }: {
         target: string;
         session: PtySession;
@@ -253,8 +281,23 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         inputToSend?: string;
         translatedInput?: string;
         reviewState: ReturnType<typeof captureTerminalReviewState>;
+        hostCommandGuard?: string;
       }): Promise<{ denied: ActionResult } | { autoReviewed: boolean }> => {
-        const approval = await context.requestToolApproval?.({
+        const requestApproval = hostCommandGuard
+          ? (context.requestHostCommandApproval ?? context.requestToolApproval)
+          : context.requestToolApproval;
+        if (hostCommandGuard && !requestApproval) {
+          return {
+            denied: {
+              result: {
+                output: "",
+                error: `${hostCommandGuard} Approval is unavailable in this run, so the input was not sent.`,
+                approvalDenied: true,
+              },
+            },
+          };
+        }
+        const approval = await requestApproval?.({
           toolCallId,
           toolName: "interact_terminal_session",
           operation: "terminal_interact",
@@ -274,6 +317,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             recentOutput: reviewState.recentOutput,
             outputComplete: reviewState.outputComplete,
           },
+          ...(hostCommandGuard ? { hostCommandGuard } : {}),
         });
         if (!approval || approval.approved) {
           return {
@@ -330,21 +374,25 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         return "error" in result ? result.error : null;
       };
 
-      // ─── Handler: send ─────────────────────────────────────────────────────
-      const handleSend = async (): Promise<ActionResult> => {
-        if (input === undefined || input.length === 0) {
-          return errorResult(
-            'action=send requires `input`. To submit just Enter (e.g. to terminate a Python multi-line block or accept a default prompt), pass input="Enter" or input="\\n".',
-          );
-        }
-        const lookup = getSessionOrError("send", sessionId);
-        if ("error" in lookup) return lookup.error;
-        const { session } = lookup;
-        if (session.kind === "command") {
-          return errorResult(
-            `Session ${sessionId} belongs to a non-interactive command and does not accept input. Use action=wait, view, or kill.`,
-          );
-        }
+      const sendInputToSession = async (
+        session: PtySession,
+        input: string,
+      ): Promise<ActionResult | undefined> => {
+        const getHostSendError = () => {
+          if (session.sandboxIdentity === "e2b") return;
+          if (abortSignal?.aborted) {
+            return errorResult(
+              "Input was not sent because the action was canceled.",
+            );
+          }
+          if (ptySessionManager.get(ptyScopeId, sessionId) !== session) {
+            return errorResult(
+              `Session ${sessionId} is no longer active. Input was not sent.`,
+            );
+          }
+        };
+        const queuedSendError = getHostSendError();
+        if (queuedSendError) return queuedSendError;
 
         // Fast-fail if the PTY already exited — otherwise sendInput on E2B
         // rejects with an opaque `[not_found] process with pid N not found`
@@ -355,8 +403,8 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           return refusedSendError();
         if (priorExit) return exitedSendError(sessionId, priorExit, false);
 
-        const sandboxMismatch = await verifySessionSandboxIdentity(session);
-        if (sandboxMismatch) return sandboxMismatch;
+        const sessionSandbox = await getMatchingSessionSandbox(session);
+        if ("error" in sessionSandbox) return sessionSandbox.error;
 
         // Translate and size-check before approval so the exact bounded action
         // reaching the reviewer is the action that can subsequently execute.
@@ -367,19 +415,50 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           );
         }
 
+        const translatedInput = new TextDecoder().decode(bytes);
+        // Input typed into a shell on a user's machine is a command too. The
+        // unsubmitted part of the line from earlier sends is classified with
+        // it, so a command split across sends is still seen whole.
+        const isHostSession = isCentrifugoSandbox(sessionSandbox.sandbox);
+        const pending = pendingHostLines.get(session);
+        const hostInput = isHostSession
+          ? applyTerminalInput(pending?.line ?? "", translatedInput)
+          : undefined;
+        const hostCommandRisks = hostInput
+          ? classifyHostCommand(hostInput.typed)
+          : [];
+        // A pending line kept only in part (over the cap, or after a send
+        // whose delivery was not confirmed) cannot be checked in full, so
+        // submitting it asks first. Editing it or discarding it (a lone
+        // Ctrl-C) does not.
+        if (hostInput && pending?.incomplete && hostInput.pendingSubmitted) {
+          hostCommandRisks.push({
+            category: "obfuscated_execution",
+            label:
+              "a terminal line that could not be reviewed in full before it is submitted",
+          });
+        }
         const reviewState = captureTerminalReviewState(session);
         const approvalResult = await requestTerminalInteractionApproval({
           target: `send to ${sessionId}: ${input}`,
           session,
           action: "send",
           inputToSend: input,
-          translatedInput: new TextDecoder().decode(bytes),
+          translatedInput,
           reviewState,
+          ...(hostCommandRisks.length > 0
+            ? { hostCommandGuard: describeHostCommandRisks(hostCommandRisks) }
+            : {}),
         });
         if ("denied" in approvalResult) return approvalResult.denied;
 
         const postApprovalSandbox = await getMatchingSessionSandbox(session);
         if ("error" in postApprovalSandbox) return postApprovalSandbox.error;
+        // The shell may have exited while the approval was pending.
+        const postApprovalExit =
+          (await peekExited(session)) ?? peekSessionExit(session);
+        const postApprovalSendError = getHostSendError();
+        if (postApprovalSendError) return postApprovalSendError;
 
         if (
           approvalResult.autoReviewed &&
@@ -388,13 +467,36 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           return changedDuringAutoReviewError(sessionId, "send");
         }
 
+        if (postApprovalExit && "outcomeUnknown" in postApprovalExit)
+          return refusedSendError();
+        if (postApprovalExit)
+          return exitedSendError(sessionId, postApprovalExit, false);
+
         emitPriorContext(session);
 
         // Tmux key names (C-c, Up, Enter, ...) were translated before review;
         // raw text has a trailing newline normalized to CR for submission.
         try {
           await session.handle.sendInput(bytes);
+          if (hostInput)
+            pendingHostLines.set(session, {
+              line: hostInput.pendingLine,
+              // Once incomplete, a line stays so until it is submitted or
+              // discarded: shortening it does not bring back what was lost.
+              incomplete:
+                hostInput.pendingTruncated ||
+                (!!pending?.incomplete &&
+                  !hostInput.pendingSubmitted &&
+                  !hostInput.pendingDiscarded),
+            });
         } catch (err) {
+          // The bytes may have reached the shell even though the send
+          // failed, so the pending line is unknown from here on.
+          if (hostInput)
+            pendingHostLines.set(session, {
+              line: hostInput.pendingLine,
+              incomplete: true,
+            });
           if (err instanceof TerminalInputRefusedError)
             return refusedSendError();
           // sendInput may have raced with a natural exit between the
@@ -416,6 +518,32 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           );
         }
         session.lastActivityAt = Date.now();
+      };
+
+      // ─── Handler: send ─────────────────────────────────────────────────────
+      const handleSend = async (): Promise<ActionResult> => {
+        if (input === undefined || input.length === 0) {
+          return errorResult(
+            'action=send requires `input`. To submit just Enter (e.g. to terminate a Python multi-line block or accept a default prompt), pass input="Enter" or input="\\n".',
+          );
+        }
+        const lookup = getSessionOrError("send", sessionId);
+        if ("error" in lookup) return lookup.error;
+        const { session } = lookup;
+        if (session.kind === "command") {
+          return errorResult(
+            `Session ${sessionId} belongs to a non-interactive command and does not accept input. Use action=wait, view, or kill.`,
+          );
+        }
+
+        const sendError =
+          session.sandboxIdentity === "e2b"
+            ? await sendInputToSession(session, input)
+            : await inHostSendOrder(session, () =>
+                sendInputToSession(session, input),
+              );
+        if (sendError) return sendError;
+
         // Capture the immediate response chunk — prompts that echo a reply
         // ("Hello, X!") show up here. Use action=wait for processes that
         // take longer to respond.

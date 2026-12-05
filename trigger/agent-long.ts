@@ -437,8 +437,9 @@ import {
 import { createAgentApprovalSessionWaits } from "@/lib/chat/agent-approval-session-waits";
 import {
   AgentAutoReviewEntitlementRevalidationUnavailableError,
-  buildAgentToolApprovalRequester,
+  buildAgentApprovalRequesters,
 } from "@/lib/chat/agent-tool-approval-requester";
+import { reacquireFreeRunLockAfterDecision } from "@/lib/chat/free-run-approval-lock";
 
 /** Turn-start background inventory budget; a slower sandbox resume skips it. */
 const CLOUD_BACKGROUND_INVENTORY_TIMEOUT_MS = 4_000;
@@ -3221,7 +3222,7 @@ export const agentLongTask = task({
               const { sandbox } = await approvalSandboxManager.getSandbox();
               return getAgentApprovalSandboxIdentity(sandbox);
             };
-            const requestToolApproval = buildAgentToolApprovalRequester({
+            const approvalRequesters = buildAgentApprovalRequesters({
               agentPermissionMode,
               approvalSessionId,
               approvalSessionWaits,
@@ -3275,6 +3276,34 @@ export const agentLongTask = task({
               onApprovalExpired: () => stopSignal.abort("approval_timeout"),
               onApprovalWait: runTimingTracker.recordApprovalWait,
             });
+            // A free run releases its concurrency lock while it waits for
+            // approval; an approval reacquires it while revalidating. Any
+            // other outcome reacquires it here, or stops the run.
+            const keepFreeRunLock = (
+              requester: typeof approvalRequesters.requestToolApproval,
+            ) =>
+              reacquireFreeRunLockAfterDecision(requester, {
+                lockReleased: () =>
+                  subscription === "free" && !releaseFreeRunLock,
+                reacquire: async () => {
+                  const lock = await acquireFreeRunConcurrencyLock(
+                    freeUsageSubject,
+                    FREE_AGENT_LONG_RUN_LOCK_TTL_SECONDS,
+                  );
+                  releaseFreeRunLock = lock.release;
+                  // Another free run may have spent the rest of the monthly
+                  // allowance during the wait.
+                  await checkFreeMonthlyCostLimit(freeUsageSubject);
+                },
+                stopRun: () =>
+                  stopSignal.abort("post_wait_authorization_denied"),
+              });
+            const requestToolApproval = keepFreeRunLock(
+              approvalRequesters.requestToolApproval,
+            );
+            const requestHostCommandApproval = keepFreeRunLock(
+              approvalRequesters.requestHostCommandApproval,
+            );
             const {
               cloudNetworkPrompt,
               tools: baseTools,
@@ -3336,6 +3365,7 @@ export const agentLongTask = task({
                   scheduleTools: { organizationId },
                 }),
                 signal: userStopSignal.signal,
+                requestHostCommandApproval,
                 onReaderUsage: (usage) => usageTracker.recordReaderUsage(usage),
                 keepE2BLeaseAliveForRun: true,
                 renewFileViewPreviewUrls: true,

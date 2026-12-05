@@ -89,6 +89,7 @@ const activeAgentApprovalRequestValidator = v.object({
       v.literal("terminal_interact"),
       v.literal("file_write"),
       v.literal("file_append"),
+      v.literal("file_read"),
       v.literal("file_edit"),
     ),
   ),

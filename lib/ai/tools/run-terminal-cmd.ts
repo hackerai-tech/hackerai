@@ -58,6 +58,10 @@ import {
   resolveToolErrorMessage,
 } from "./utils/sandbox-fallback";
 import {
+  classifyHostCommand,
+  describeHostCommandRisks,
+} from "./utils/host-command-guard";
+import {
   waitForOutput,
   capOutput,
   stripAnsi,
@@ -428,7 +432,50 @@ export const createRunTerminalCmd = (context: ToolContext) => {
         }
       }
 
-      const approval = await context.requestToolApproval?.({
+      // On a user's machine (Desktop or Remote Control), flagged commands need
+      // a person's approval in every permission mode, Full access included.
+      // The isolated cloud sandbox keeps its existing behavior. With a cloud
+      // preference the sandbox is not acquired here, so a flagged command does
+      // not provision one early; the execution check below still refuses a
+      // connected machine that was not reviewed.
+      const hostCommandRisks = classifyHostCommand(command);
+      let hostCommandGuard: string | undefined;
+      if (
+        hostCommandRisks.length > 0 &&
+        sandboxManager?.getEffectivePreference?.() !== "e2b"
+      ) {
+        try {
+          const { sandbox } = await getSandboxWithFallbackGuard({
+            sandboxManager,
+          });
+          if (isCentrifugoSandbox(sandbox)) {
+            hostCommandGuard = describeHostCommandRisks(hostCommandRisks);
+          }
+        } catch (error) {
+          return {
+            result: {
+              output: "",
+              exitCode: 1,
+              error: resolveToolErrorMessage(error),
+            },
+          };
+        }
+      }
+      const requestApproval = hostCommandGuard
+        ? (context.requestHostCommandApproval ?? context.requestToolApproval)
+        : context.requestToolApproval;
+      if (hostCommandGuard && !requestApproval) {
+        return {
+          result: {
+            output: "",
+            exitCode: 1,
+            error: `${hostCommandGuard} Approval is unavailable in this run, so the command was not run.`,
+            approvalDenied: true,
+          },
+        };
+      }
+
+      const approval = await requestApproval?.({
         toolCallId,
         toolName: "run_terminal_cmd",
         operation: "terminal_execute",
@@ -441,6 +488,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           command,
           ...(terminalInspection ? { inspection: terminalInspection } : {}),
         },
+        ...(hostCommandGuard ? { hostCommandGuard } : {}),
       });
       if (approval && !approval.approved) {
         return {
@@ -461,6 +509,15 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           sandboxManager,
           expectedSandboxIdentity: approvedSandboxIdentity,
         });
+        if (
+          hostCommandRisks.length > 0 &&
+          !hostCommandGuard &&
+          isCentrifugoSandbox(result.sandbox)
+        ) {
+          throw new Error(
+            "The sandbox changed to a connected machine after this command was checked. The command was not run. Retry it so it can be reviewed.",
+          );
+        }
         if (
           approval?.approved &&
           approval.approvalSource === "auto_review" &&

@@ -564,7 +564,8 @@ export type AgentToolApprovalOperation =
   | "terminal_interact"
   | "file_write"
   | "file_append"
-  | "file_edit";
+  | "file_edit"
+  | "file_read";
 
 const AGENT_TOOL_APPROVAL_OPERATIONS = [
   "terminal_execute",
@@ -572,6 +573,7 @@ const AGENT_TOOL_APPROVAL_OPERATIONS = [
   "file_write",
   "file_append",
   "file_edit",
+  "file_read",
 ] as const satisfies readonly AgentToolApprovalOperation[];
 
 export type AgentToolApprovalPromptKind = "terminal" | "file";
@@ -614,6 +616,9 @@ export const getAgentToolApprovalPromptTitle = ({
   if (operation === "file_edit") {
     return "Allow HackerAI to edit this file?";
   }
+  if (operation === "file_read") {
+    return "Allow HackerAI to read this file?";
+  }
   return fallback;
 };
 
@@ -624,6 +629,9 @@ export const getAgentToolApprovalPromptDetail = ({
   operation: AgentToolApprovalOperation | undefined;
   fallback?: string;
 }): string | undefined => {
+  if (operation === "file_read") {
+    return "Approve to continue, or deny to stop this file read.";
+  }
   const kind = getAgentToolApprovalPromptKind(operation);
   if (kind === "terminal") {
     return "Approve to continue, or deny to stop this command.";
@@ -644,6 +652,12 @@ export type AgentToolApprovalRequest = {
   prefixRule?: string[];
   /** Exact in-memory action context for the separate Auto review call. */
   autoReviewContext?: AgentAutoReviewActionContext;
+  /**
+   * Set when the host command guard flagged this action on a user's machine.
+   * The reason is shown to the user; saved grants and Auto review are skipped
+   * so only a person can approve it.
+   */
+  hostCommandGuard?: string;
 };
 
 export type AgentToolApprovalPendingRequest = {
@@ -765,6 +779,11 @@ export interface ToolContext {
   onReaderUsage?: ReaderUsageReporter;
   /** Optional approval gate for mutating or command-executing agent tools. */
   requestToolApproval?: AgentToolApprovalRequester;
+  /**
+   * Human approval for host commands the guard flags. Present in every
+   * permission mode when the run has an approval session.
+   */
+  requestHostCommandApproval?: AgentToolApprovalRequester;
   /** Collect bounded read-only evidence for the separate automatic reviewer. */
   autoReviewEvidenceEnabled?: boolean;
   /** Aggregates active wall time for cost attribution in Trigger-hosted Agent runs. */

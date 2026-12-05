@@ -66,6 +66,7 @@ import {
   requireOptionalIdentifier,
   requireRetiredTemporaryFieldAbsent,
 } from "@/lib/api/chat-request-validation";
+import { agentRunNeedsApprovalSession } from "@/lib/chat/agent-approval-session-policy";
 import { readAnalyticsRequestContext } from "@/lib/analytics/request-context";
 import { resolveProjectExecutionContext } from "@/lib/chat/project-context";
 import { isDesktopPreference } from "@/lib/sandbox/environment";
@@ -251,10 +252,16 @@ type AgentTriggerRequestBody = {
   localAutoContinue?: { stoppedRunId: string };
 };
 
-export const buildAgentPermissionRunSnapshot = (mode: AgentPermissionMode) => ({
+export const buildAgentPermissionRunSnapshot = (
+  mode: AgentPermissionMode,
+  sandboxPreference?: SandboxPreference,
+) => ({
   mode,
   triggerTag: `permission_${mode}`,
-  requiresApprovalSession: mode === "ask_approval" || mode === "auto_review",
+  requiresApprovalSession: agentRunNeedsApprovalSession(
+    mode,
+    sandboxPreference,
+  ),
 });
 
 export const AGENT_APPROVAL_TRIGGER_TAG_LIMIT = 5;
@@ -940,8 +947,10 @@ export const createAgentTriggerPost = ({
       }
       // Snapshot permission behavior once for this run. UI changes made while
       // it is active apply to the next run and cannot mutate a resumed run.
-      const permissionSnapshot =
-        buildAgentPermissionRunSnapshot(agentPermissionMode);
+      const permissionSnapshot = buildAgentPermissionRunSnapshot(
+        agentPermissionMode,
+        sandboxPreference,
+      );
       const triggerTags = [`user_${userId}`, `chat_${chatId}`];
       if (subscription !== "free") triggerTags.push(`sub_${subscription}`);
       triggerTags.push(permissionSnapshot.triggerTag);

@@ -1191,6 +1191,20 @@ describe("useSandboxPreference", () => {
     expect(result.current.sandboxPreference).toBe("e2b");
   });
 
+  // Agent requests send this value as `sandboxPreference`. The server opens an
+  // approval session for Full access only when it names a connected machine,
+  // so the Desktop app must never send an empty preference for local runs.
+  it.each([
+    ["no saved preference", null],
+    ["the legacy tauri preference", "tauri"],
+  ])("defaults Desktop to the local sandbox with %s", (_case, stored) => {
+    if (stored) window.localStorage.setItem("sandbox-preference", stored);
+
+    const { result } = renderHook(() => useSandboxPreference(false));
+
+    expect(result.current.sandboxPreference).toBe("desktop");
+  });
+
   it("preserves an explicit saved cloud preference on Desktop", () => {
     window.localStorage.setItem("sandbox-preference", "e2b");
 

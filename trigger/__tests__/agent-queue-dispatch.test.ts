@@ -188,6 +188,28 @@ describe("server dispatch of queued follow-ups", () => {
     expect(releaseCalls()).toHaveLength(4);
   });
 
+  it.each(["desktop", "remote-connection-1", "desktop-environment:computer-1"])(
+    "waits for the browser for a full_access follow-up on %s, even in the same sandbox",
+    async (sandboxPreference) => {
+      // The host command guard needs an approval session, which only the
+      // browser can open; an unattended start would refuse flagged commands.
+      // Both settings reads see the same sandbox as the finished run.
+      mockQuery.mockResolvedValue({
+        id: "queued-1",
+        text: "new task",
+        settings: { agentPermissionMode: "full_access", sandboxPreference },
+      });
+
+      await expect(
+        dispatch({ ...finishedRun, sandboxPreference } as AgentLongPayload),
+      ).resolves.toEqual({ outcome: "settings_changed" });
+      // Refused at the first settings check, before any admission work.
+      expect(mockEntitlement).not.toHaveBeenCalled();
+      expect(mockSaveMessage).not.toHaveBeenCalled();
+      expect(tasks.trigger).not.toHaveBeenCalled();
+    },
+  );
+
   it("checks the settings again just before sending", async () => {
     // The user switches to approvals while entitlement and chat checks run.
     mockQuery
@@ -361,6 +383,10 @@ describe("server dispatch of queued follow-ups", () => {
       for (const run of [
         { ...finishedRun, goalGeneration: 3 },
         { ...finishedRun, agentPermissionMode: "ask_approval" },
+        // Full access on a connected machine needs the browser's approval
+        // channel, like the approval modes; cloud Full access (above) does not.
+        { ...finishedRun, sandboxPreference: "desktop" },
+        { ...finishedRun, sandboxPreference: "remote-connection-1" },
       ] as AgentLongPayload[])
         await scheduleQueuedMessageDispatch(run, "run-done");
       expect(mockMutation).not.toHaveBeenCalled();

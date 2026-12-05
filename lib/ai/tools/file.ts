@@ -28,6 +28,10 @@ import {
   resolveToolErrorMessage,
 } from "./utils/sandbox-fallback";
 import {
+  classifyHostPath,
+  describeHostCommandRisks,
+} from "./utils/host-command-guard";
+import {
   createFileEditToolSchema,
   createFileToolSchema,
   createFileWriteToolSchema,
@@ -1397,14 +1401,90 @@ export const createFile = (
             };
           }
           let approvedSandboxIdentity: AgentApprovalSandboxIdentity | undefined;
+          // On a user's machine, reading credential files and changing
+          // credential, startup or /etc paths need a person's approval in
+          // every permission mode.
+          const changesFile =
+            action === "write" || action === "append" || action === "edit";
+          // A raster image cannot be read as text, whatever its directory:
+          // redirect before asking for approval to read it.
+          if (action === "read" && isRasterImagePath(path)) {
+            return { error: RASTER_READ_REDIRECT_MESSAGE };
+          }
+          const readsFile = action === "read" || action === "view";
+          const hostAccess = changesFile
+            ? ("write" as const)
+            : readsFile
+              ? ("read" as const)
+              : undefined;
+          // Without a working directory a relative sensitive file name (such
+          // as authorized_keys) counts as risky on its own.
+          let hostFileRisks = hostAccess
+            ? classifyHostPath(path, { access: hostAccess })
+            : [];
+          let hostCommandGuard: string | undefined;
+          if (
+            hostAccess &&
+            sandboxManager?.getEffectivePreference?.() !== "e2b"
+          ) {
+            const { sandbox } = await getSandboxForFileTool();
+            if (isCentrifugoSandbox(sandbox)) {
+              // Resolve a relative path where the connected machine would.
+              hostFileRisks = classifyHostPath(path, {
+                access: hostAccess,
+                workingDirectory: sandbox.getWorkingDirectory?.(),
+              });
+              if (hostFileRisks.length > 0) {
+                hostCommandGuard = describeHostCommandRisks(
+                  hostFileRisks,
+                  hostAccess === "read" ? "file read" : "file change",
+                );
+              }
+            }
+          }
+          if (readsFile && hostCommandGuard) {
+            const requestApproval =
+              context.requestHostCommandApproval ?? context.requestToolApproval;
+            if (!requestApproval) {
+              return {
+                error: `${hostCommandGuard} Approval is unavailable in this run, so the file was not read.`,
+                approvalDenied: true,
+                executionOutcome: "not_executed" as const,
+              };
+            }
+            const approval = await requestApproval({
+              toolCallId,
+              toolName,
+              operation: "file_read",
+              target: path,
+              brief,
+              hostCommandGuard,
+            });
+            if (!approval.approved) {
+              return { error: approval.reason, approvalDenied: true };
+            }
+            // Read from the machine the user approved, never a successor.
+            approvedSandboxIdentity = approval.sandboxIdentity;
+          }
           if (action === "write" || action === "append" || action === "edit") {
+            const requestApproval = hostCommandGuard
+              ? (context.requestHostCommandApproval ??
+                context.requestToolApproval)
+              : context.requestToolApproval;
+            if (hostCommandGuard && !requestApproval) {
+              return {
+                error: `${hostCommandGuard} Approval is unavailable in this run, so the file was not changed.`,
+                approvalDenied: true,
+                executionOutcome: "not_executed" as const,
+              };
+            }
             const serializedEdits = edits ? JSON.stringify(edits) : undefined;
             const exactContent =
               action === "edit" ? serializedEdits : (text ?? undefined);
             const autoReviewContentComplete =
               exactContent !== undefined &&
               exactContent.length <= MAX_AUTO_REVIEW_FILE_CHANGE_CHARS;
-            const approval = await context.requestToolApproval?.({
+            const approval = await requestApproval?.({
               toolCallId,
               toolName,
               operation:
@@ -1433,6 +1513,7 @@ export const createFile = (
                     : {}),
                 complete: autoReviewContentComplete,
               },
+              ...(hostCommandGuard ? { hostCommandGuard } : {}),
             });
             if (approval && !approval.approved) {
               return {
@@ -1448,6 +1529,26 @@ export const createFile = (
           const { sandbox } = await getSandboxForFileTool(
             approvedSandboxIdentity,
           );
+          // Check again against the machine actually acquired, with its own
+          // working directory: the earlier check may have run with no
+          // directory, or against another sandbox. Anything the user did not
+          // approve is refused.
+          if (hostAccess && isCentrifugoSandbox(sandbox)) {
+            const approvedLabels = hostCommandGuard
+              ? new Set(hostFileRisks.map((risk) => risk.label))
+              : new Set<string>();
+            const unapproved = classifyHostPath(path, {
+              access: hostAccess,
+              workingDirectory: sandbox.getWorkingDirectory?.(),
+            }).filter((risk) => !approvedLabels.has(risk.label));
+            if (unapproved.length > 0) {
+              return {
+                error:
+                  "This file on the connected machine needs approval, but the run's sandbox selection did not point to that machine, so nothing asked for it. The file was not read or changed. Select the connected machine as the sandbox, then retry.",
+                executionOutcome: "not_executed" as const,
+              };
+            }
+          }
 
           source = {
             environment: getSandboxLogFields(sandbox).sandbox_type,
@@ -1579,10 +1680,6 @@ export const createFile = (
             }
 
             case "read": {
-              if (isRasterImagePath(path)) {
-                return { error: RASTER_READ_REDIRECT_MESSAGE };
-              }
-
               const filename = path.split("/").pop() || path;
               const readPayload = await readSandboxTextFileWithFallback(
                 sandbox,

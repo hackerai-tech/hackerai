@@ -144,6 +144,9 @@ const { AgentApprovalProvider, useAgentApproval } = jest.requireActual<
 const { AgentAutoReviewAvailabilityProvider } = jest.requireActual<
   typeof import("../../contexts/AgentAutoReviewAvailabilityContext")
 >("../../contexts/AgentAutoReviewAvailabilityContext");
+const { ToolApprovalControls } = jest.requireActual<
+  typeof import("../tools/ToolApprovalControls")
+>("../tools/ToolApprovalControls");
 
 // Wrapper with real providers
 const TestWrapper = ({ children }: { children: ReactNode }) => {
@@ -2323,6 +2326,132 @@ describe("ChatInput - Integration Tests", () => {
         await screen.findByTestId("agent-auto-review-summary"),
       ).toHaveTextContent("This action needs your approval");
       expect(screen.getByText("ping -c 4 hackerone.com")).toBeInTheDocument();
+    });
+
+    describe("host safety check reason", () => {
+      const SAFETY_CHECK =
+        "Safety check: this command involves system configuration in /etc. HackerAI asks before running commands like this on a connected machine, even with Full access.";
+      const storedRequest = (justification: string) => ({
+        approvalId: "approval-1",
+        toolCallId: "tool-1",
+        title: "Allow HackerAI to run this terminal command?",
+        target: "cp /tmp/hosts /etc/hosts",
+        justification,
+        operation: "terminal_execute" as const,
+      });
+      // The registration a terminal tool part makes while it waits: its
+      // justification is the model's own input, which the model may omit.
+      const ToolPartApproval = ({
+        justification,
+      }: {
+        justification?: string;
+      }) => (
+        <ToolApprovalControls
+          approvalId="approval-1"
+          toolCallId="tool-1"
+          title="Allow HackerAI to run this terminal command?"
+          target="cp /tmp/hosts /etc/hosts"
+          justification={justification}
+          detail="Approve to continue, or deny to stop this command."
+          kind="terminal"
+          operation="terminal_execute"
+        />
+      );
+      const renderPrompt = ({
+        toolPart,
+        modelJustification,
+        stored,
+      }: {
+        toolPart: boolean;
+        modelJustification?: string;
+        stored: ReturnType<typeof storedRequest> | null;
+      }) => (
+        <TestWrapper>
+          <AgentModeSetter />
+          {toolPart ? (
+            <ToolPartApproval justification={modelJustification} />
+          ) : null}
+          <ChatInput
+            onSubmit={mockOnSubmit}
+            onStop={mockOnStop}
+            status="streaming"
+            chatId="approval-chat"
+            hasMessages
+            storedApprovalRequest={stored}
+          />
+        </TestWrapper>
+      );
+
+      it("shows the stored reason when the model gave no justification", async () => {
+        render(
+          renderPrompt({ toolPart: true, stored: storedRequest(SAFETY_CHECK) }),
+        );
+
+        expect(
+          await screen.findByTestId("agent-approval-prompt"),
+        ).toHaveTextContent(SAFETY_CHECK);
+      });
+
+      it("shows the stored reason ahead of the model's own justification", async () => {
+        const stored = `${SAFETY_CHECK}\n\nAgent's stated purpose: Restore the hosts file.`;
+        render(
+          renderPrompt({
+            toolPart: true,
+            modelJustification: "Restore the hosts file.",
+            stored: storedRequest(stored),
+          }),
+        );
+
+        const prompt = await screen.findByTestId("agent-approval-prompt");
+        expect(prompt).toHaveTextContent("Safety check: this command involves");
+        expect(prompt).toHaveTextContent(
+          "Agent's stated purpose: Restore the hosts file.",
+        );
+      });
+
+      it("keeps the stored reason when the tool part registers after a reload or resume", () => {
+        // Reload or resume: the stored record arrives first, then the
+        // restored tool part registers the same approval.
+        const stored = storedRequest(SAFETY_CHECK);
+        const { rerender } = render(renderPrompt({ toolPart: false, stored }));
+        expect(screen.getByTestId("agent-approval-prompt")).toHaveTextContent(
+          SAFETY_CHECK,
+        );
+
+        rerender(renderPrompt({ toolPart: true, stored }));
+
+        expect(screen.getByTestId("agent-approval-prompt")).toHaveTextContent(
+          SAFETY_CHECK,
+        );
+      });
+
+      it("shows the tool part's justification until the stored record arrives", async () => {
+        render(
+          renderPrompt({
+            toolPart: true,
+            modelJustification: "Restore the hosts file.",
+            stored: null,
+          }),
+        );
+
+        expect(
+          await screen.findByTestId("agent-approval-prompt"),
+        ).toHaveTextContent("Restore the hosts file.");
+      });
+
+      it("shows the tool part's justification when the stored one is only whitespace", async () => {
+        render(
+          renderPrompt({
+            toolPart: true,
+            modelJustification: "Restore the hosts file.",
+            stored: storedRequest(" "),
+          }),
+        );
+
+        expect(
+          await screen.findByTestId("agent-approval-prompt"),
+        ).toHaveTextContent("Restore the hosts file.");
+      });
     });
 
     it("renders recovery controls while a stored approval reconnects", () => {
