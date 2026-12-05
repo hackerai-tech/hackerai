@@ -15,6 +15,21 @@ jobs to finish and verify existing findings in both the global and project views
 Never select a deployment from its `dev` or `prod` label alone. Local and Preview
 acceptance do not authorize running this migration in Production.
 
+The Severity sort on the Findings page reads `severity_rank`, a numeric copy of
+severity saved with every new or corrected finding. After deploying that schema
+to an explicitly verified environment, and before the page that offers the sort,
+run `findings:backfillFindingSeverityRank` with `{"cursor":null}` under the same
+rules. Until it finishes, findings without a rank are listed after every ranked
+finding in Severity order; Newest order and the totals do not use the rank. The
+mutation writes only rows whose rank is missing or wrong, so it can be run again.
+
+The totals above the list are counted on the server for the current project and
+filters, not from loaded rows. One count reads at most 1,000 findings or 8 MB;
+beyond that the numbers are shown as a floor with a plus sign. A project total
+follows each finding's stored project, so after a task moves between projects it
+can briefly include findings the list already hides, until the membership update
+has finished.
+
 Evidence basis is an Agent-reported assessment, separate from severity,
 confidence and active/closed lifecycle. Source review, runtime reproduction and
 inconclusive are explicit saved fields with a factual reason. Older records stay
