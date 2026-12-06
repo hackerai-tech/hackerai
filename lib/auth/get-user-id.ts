@@ -134,7 +134,10 @@ export const getUserIDAndPro = async (
               session.user.createdAt,
             )
           : undefined,
-      accountCreatedAt: session.user.createdAt,
+      accountCreatedAt:
+        typeof session.user.createdAt === "string"
+          ? session.user.createdAt
+          : undefined,
     };
   } catch (error) {
     if (error instanceof ChatSDKError) {

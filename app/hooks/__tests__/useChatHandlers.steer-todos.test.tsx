@@ -3478,7 +3478,7 @@ describe("useChatHandlers steer todo handoff", () => {
           chatId: "chat-1",
           messages,
           sendMessage: mockSendMessage,
-          ...(withAdmissionSender && { sendGoalMessage: mockAdmittedSend }),
+          ...(withAdmissionSender && { sendAdmittedMessage: mockAdmittedSend }),
           agentComputerSendDisabledReason,
           stop: mockStop,
           regenerate: jest.fn(),
@@ -3549,6 +3549,7 @@ describe("useChatHandlers steer todo handoff", () => {
           expect.objectContaining({
             body: expect.not.objectContaining({ goal: expect.anything() }),
           }),
+          "goal",
           RETEST_WORDING,
         );
         expect(mockAdmittedSend).toHaveBeenCalledWith(
@@ -3559,13 +3560,14 @@ describe("useChatHandlers steer todo handoff", () => {
               retestReminder: true,
             }),
           }),
+          "goal",
           RETEST_WORDING,
         );
         // The goal was neither read to resume nor paused, stopped or cleared.
         expect(global.fetch).not.toHaveBeenCalled();
         // Only the admission-aware sender is used, with retest wording.
         expect(mockSendMessage).not.toHaveBeenCalled();
-        expect(mockAdmittedSend.mock.calls[0][2]).toEqual(RETEST_WORDING);
+        expect(mockAdmittedSend.mock.calls[0][3]).toEqual(RETEST_WORDING);
       },
     );
 
@@ -3581,6 +3583,7 @@ describe("useChatHandlers steer todo handoff", () => {
         expect.objectContaining({
           body: expect.not.objectContaining({ goal: expect.anything() }),
         }),
+        "goal",
         RETEST_WORDING,
       );
     });
@@ -3621,6 +3624,7 @@ describe("useChatHandlers steer todo handoff", () => {
             retestReminder: true,
           }),
         }),
+        "goal",
         RETEST_WORDING,
       );
     });

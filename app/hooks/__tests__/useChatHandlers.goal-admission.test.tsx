@@ -94,7 +94,7 @@ const renderHandlers = (
       chatId: "goal-chat",
       messages: [],
       sendMessage: jest.fn(async () => undefined),
-      sendGoalMessage,
+      sendAdmittedMessage: sendGoalMessage,
       stop: jest.fn(),
       regenerate: jest.fn(),
       setMessages: jest.fn(),
