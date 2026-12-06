@@ -1841,7 +1841,7 @@ describe("GET status wait progress", () => {
     },
   );
 
-  it("opts in only the GET status request, with the same start options", async () => {
+  it("opts in only the GET status request, with the same start options and its own stderr observer", async () => {
     const { run } = await rejectedGet(timeout(), () => "");
 
     const [command, options] = run.mock.calls[0];
@@ -1855,7 +1855,12 @@ describe("GET status wait progress", () => {
       user: "root",
       timeoutMs: 7_000,
       background: true,
+      onStderr: expect.any(Function),
     });
+    // The SDK awaits each callback; a synchronous undefined adds no new await.
+    expect((options!.onStderr as (data: unknown) => unknown)("x")).toBe(
+      undefined,
+    );
   });
 
   it("neither reads stderr nor logs when the status and frame succeed", async () => {
@@ -1903,8 +1908,10 @@ describe("GET status wait progress", () => {
       closeStdin: jest.fn(async () => undefined),
       wait: jest.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
     };
+    const statusOptions: Array<Record<string, unknown> | undefined> = [];
     connect(async (command: string, options?: Record<string, unknown>) => {
       commands.push(command);
+      if (command.includes("stream_status")) statusOptions.push(options);
       if (options?.background) return options.stdin ? input : handle;
       return {
         exitCode: 0,
@@ -1934,6 +1941,10 @@ describe("GET status wait progress", () => {
       { action: "stream_status" },
       { action: "stream_status" },
     ]);
+    // No stderr observer on any unopted status run.
+    expect(statusOptions).toHaveLength(2);
+    for (const options of statusOptions)
+      expect(options).not.toHaveProperty("onStderr");
     const { event, fields } = loggedEvent();
     expect(event).toBe("agent_browser_preview_post_unavailable");
     expect(fields).toMatchObject({
@@ -1944,6 +1955,403 @@ describe("GET status wait progress", () => {
     expect(fields).not.toHaveProperty("capture_sdk_wait_progress_v1");
     expect(fields).not.toHaveProperty("capture_sdk_wait_timeout_origin_v1");
     expect(fields).not.toHaveProperty("capture_sdk_delivered_exit_progress_v1");
+    expect(fields).not.toHaveProperty("capture_sdk_write_progress_delivery_v1");
     expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+  });
+
+  describe("write-progress first delivery", () => {
+    const WRITE_PREFIX = frames("ecw");
+    type Chunk = { at: number; data: unknown; clock?: () => number };
+    /**
+     * A synthetic pinned-SDK transport on a deterministic monotonic clock. Like
+     * e2b 2.52.1's CommandHandle, each decoded stderr chunk is appended to the
+     * handle's buffer and then passed to this run's own onStderr, possibly
+     * before the start call resolves to its caller. `early` chunks arrive
+     * before acknowledgement, `late` ones during wait, then wait rejects.
+     */
+    async function deliveringGet({
+      early = [],
+      late = [],
+      error = () => sdkTimeout("rpc_deadline"),
+      finalStderr,
+      request = getRequest,
+      startAt = 1_000,
+      ackAt = 1_200,
+      rejectAt = 8_100,
+      start,
+    }: {
+      early?: Chunk[];
+      late?: Chunk[];
+      error?: () => unknown;
+      finalStderr?: () => unknown;
+      request?: () => NextRequest;
+      startAt?: number;
+      ackAt?: number;
+      rejectAt?: number;
+      start?: () => unknown;
+    }) {
+      let now = startAt;
+      const clockReads = jest
+        .spyOn(performance, "now")
+        .mockImplementation(() => now);
+      let buffered = "";
+      const callbackResults: unknown[] = [];
+      let deliver = (_chunk: Chunk) => {};
+      const handle = {
+        pid: 1,
+        wait: jest.fn(async () => {
+          for (const chunk of late) deliver(chunk);
+          now = rejectAt;
+          throw error();
+        }),
+        get stderr() {
+          return finalStderr ? finalStderr() : buffered;
+        },
+        kill: jest.fn(),
+        disconnect: jest.fn(),
+      };
+      const run = jest.fn(
+        async (_command: string, options?: Record<string, unknown>) => {
+          const onStderr = options?.onStderr as
+            ((data: unknown) => unknown) | undefined;
+          deliver = (chunk) => {
+            now = chunk.at;
+            if (chunk.clock) clockReads.mockImplementationOnce(chunk.clock);
+            if (typeof chunk.data === "string") buffered += chunk.data;
+            if (onStderr) callbackResults.push(onStderr(chunk.data));
+          };
+          for (const chunk of early) deliver(chunk);
+          if (start) start();
+          now = ackAt;
+          return handle;
+        },
+      );
+      connect(run);
+      const response = await get(request(), routeContext());
+      return { response, run, wait: handle.wait, clockReads, callbackResults };
+    }
+    const deliveryOf = (fields: Record<string, unknown>) =>
+      fields.capture_sdk_write_progress_delivery_v1;
+
+    it.each<[string, number, string]>([
+      ["well before the helper's own 6s deadline", 1_400, "lt1s"],
+      ["under three seconds", 3_999, "lt3s"],
+      ["just before the helper's own 6s deadline", 6_999, "lt6s"],
+      ["at the helper's own 6s deadline", 7_000, "lt7s"],
+      ["just inside the SDK's 7s cutoff", 7_999, "lt7s"],
+      ["at the SDK's 7s cutoff", 8_000, "gte7s"],
+    ])(
+      "buckets the first full write prefix delivered %s, last after the unchanged marker",
+      async (_case, at, bucket) => {
+        // Frame boundaries split across chunks; only the final byte completes it.
+        const { response, run, wait, callbackResults } = await deliveringGet({
+          late: [
+            { at: 1_300, data: "hp1:e\nhp" },
+            { at: 1_350, data: "1:c\nhp1:w" },
+            { at, data: "\n" },
+          ],
+        });
+
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({ state: "disconnected" });
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(wait).toHaveBeenCalledTimes(1);
+        expect(callbackResults).toEqual([undefined, undefined, undefined]);
+        const { event, fields } = loggedEvent();
+        expect(event).toBe("agent_browser_preview_get_unavailable");
+        expect(progressFields(fields)).toEqual({
+          capture_sdk_command_diagnostic_version: 1,
+          capture_sdk_command_phase: "wait",
+          capture_sdk_start_ack_latency: "lt1s",
+          // The existing marker, still sampled at rejection.
+          capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+          capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+          capture_sdk_write_progress_delivery_v1: bucket,
+        });
+        // Appended after every existing field, so it displaces none.
+        expect(Object.keys(fields).at(-1)).toBe(
+          "capture_sdk_write_progress_delivery_v1",
+        );
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
+
+    it("times a prefix delivered before the start acknowledgement", async () => {
+      const { clockReads } = await deliveringGet({
+        early: [
+          { at: 1_100, data: "hp1:e\n" },
+          { at: 1_150, data: "hp1:c\nhp1:w\n" },
+        ],
+        ackAt: 1_900,
+      });
+
+      const { fields } = loggedEvent();
+      expect(fields).toMatchObject({
+        capture_sdk_start_ack_latency: "lt1s",
+        capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+        capture_sdk_write_progress_delivery_v1: "lt1s",
+      });
+      // Start, the one completing callback, acknowledgement and rejection.
+      expect(clockReads).toHaveBeenCalledTimes(4);
+    });
+
+    it("keeps the first delivery when a disposition frame follows", async () => {
+      await deliveringGet({
+        late: [
+          { at: 2_500, data: WRITE_PREFIX },
+          { at: 7_900, data: "hp1:d\n" },
+        ],
+      });
+
+      const { fields } = loggedEvent();
+      expect(fields).toMatchObject({
+        capture_sdk_wait_progress_v1: "write_deadline:gte7s",
+        capture_sdk_write_progress_delivery_v1: "lt3s",
+      });
+    });
+
+    it("observes the fresh own-port status lookup the same way", async () => {
+      const { run } = await deliveringGet({
+        request: () => freshRequest(),
+        late: [{ at: 7_050, data: WRITE_PREFIX }],
+      });
+
+      expect(requestOf(run.mock.calls[0][0])).toEqual({
+        action: "stream_status",
+        recognize_closed: true,
+        observe_progress: true,
+      });
+      const { fields } = loggedEvent();
+      expect(fields).toMatchObject({
+        fresh_requested: true,
+        capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+        capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+        capture_sdk_write_progress_delivery_v1: "lt7s",
+      });
+    });
+
+    it.each<[string, () => unknown]>([
+      ["a canceled request", () => sdkTimeout("rpc_canceled")],
+      ["an unavailable sandbox", () => sdkTimeout("sandbox_unavailable")],
+      ["a gone sandbox", () => sdkTimeout("sandbox_gone")],
+      ["an unclassified TimeoutError", () => timeout()],
+      [
+        "another error carrying the deadline text",
+        () => new Error(`${PRIVATE_PREFIX}: ${SDK_TEXTS.rpc_deadline}`),
+      ],
+    ])(
+      "omits the delivery for %s and keeps the existing group",
+      async (_case, error) => {
+        await deliveringGet({
+          error,
+          late: [{ at: 2_000, data: WRITE_PREFIX }],
+        });
+
+        const { fields } = loggedEvent();
+        expect(fields).toMatchObject({
+          capture_sdk_command_phase: "wait",
+          capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+        });
+        expect(fields).not.toHaveProperty(
+          "capture_sdk_write_progress_delivery_v1",
+        );
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
+
+    it.each<[string, Partial<Parameters<typeof deliveringGet>[0]>, string]>([
+      [
+        "an incomplete prefix",
+        { late: [{ at: 2_000, data: "hp1:e\nhp1:c\n" }] },
+        "connecting:gte7s",
+      ],
+      ["no delivered frames", { late: [] }, "none_delivered:gte7s"],
+      [
+        "a foreign chunk the buffer also holds",
+        {
+          late: [
+            { at: 1_500, data: "PRIVATE\n" },
+            { at: 2_000, data: WRITE_PREFIX },
+          ],
+        },
+        "unrecognized:gte7s",
+      ],
+      [
+        "an invalid frame after the prefix",
+        {
+          late: [
+            { at: 2_000, data: WRITE_PREFIX },
+            { at: 2_100, data: "hp1:x\n" },
+          ],
+        },
+        "unrecognized:gte7s",
+      ],
+      [
+        "a foreign callback chunk the final buffer lacks",
+        {
+          late: [
+            { at: 1_500, data: "PRIVATE" },
+            { at: 2_000, data: WRITE_PREFIX },
+          ],
+          finalStderr: () => WRITE_PREFIX,
+        },
+        "write_attempted:gte7s",
+      ],
+      [
+        "a non-string callback chunk",
+        {
+          late: [
+            { at: 1_500, data: new TextEncoder().encode("hp1:e\n") },
+            { at: 2_000, data: "hp1:c\nhp1:w\n" },
+          ],
+          finalStderr: () => WRITE_PREFIX,
+        },
+        "write_attempted:gte7s",
+      ],
+      [
+        "an oversized callback chunk",
+        {
+          late: [{ at: 2_000, data: WRITE_PREFIX + "x".repeat(100_000) }],
+          finalStderr: () => WRITE_PREFIX,
+        },
+        "write_attempted:gte7s",
+      ],
+      [
+        "a final buffer without the write frame",
+        {
+          late: [{ at: 2_000, data: WRITE_PREFIX }],
+          finalStderr: () => frames("ec"),
+        },
+        "connecting:gte7s",
+      ],
+      [
+        "an unreadable final buffer",
+        {
+          late: [{ at: 2_000, data: WRITE_PREFIX }],
+          finalStderr: () => {
+            throw new Error("PRIVATE getter");
+          },
+        },
+        "unreadable:gte7s",
+      ],
+    ])(
+      "omits the delivery for %s and keeps the existing marker",
+      async (_case, input, marker) => {
+        const { response } = await deliveringGet(input);
+
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({ state: "disconnected" });
+        const { fields } = loggedEvent();
+        expect(fields).toMatchObject({
+          capture_sdk_wait_progress_v1: marker,
+          capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+        });
+        expect(fields).not.toHaveProperty(
+          "capture_sdk_write_progress_delivery_v1",
+        );
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
+
+    it.each<[string, () => number]>([
+      [
+        "throws",
+        () => {
+          throw new Error("PRIVATE clock");
+        },
+      ],
+      ["runs backwards", () => 999],
+      ["is not finite", () => Number.NaN],
+    ])(
+      "omits the delivery when the completing callback's clock %s",
+      async (_case, clockAt) => {
+        const { response, callbackResults } = await deliveringGet({
+          late: [
+            { at: 1_500, data: "hp1:e\nhp1:c\nhp1:w" },
+            // Only the completing callback reads the clock during delivery.
+            { at: 2_000, data: "\n", clock: clockAt },
+            // A later frame with a working clock must not re-time the prefix.
+            { at: 3_000, data: "hp1:d\n" },
+          ],
+        });
+
+        expect(response.status).toBe(503);
+        expect(callbackResults).toEqual([undefined, undefined, undefined]);
+        const { fields } = loggedEvent();
+        expect(fields).toMatchObject({
+          capture_sdk_start_ack_latency: "lt1s",
+          capture_sdk_wait_progress_v1: "write_deadline:gte7s",
+          capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+        });
+        expect(fields).not.toHaveProperty(
+          "capture_sdk_write_progress_delivery_v1",
+        );
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
+
+    it("keeps hostile callback input from changing the rejection", async () => {
+      const hostile = {
+        get length() {
+          throw new Error("PRIVATE length");
+        },
+        toString() {
+          throw new Error("PRIVATE string");
+        },
+      };
+      const { response, callbackResults } = await deliveringGet({
+        late: [
+          { at: 1_500, data: hostile },
+          { at: 1_600, data: null },
+          { at: 2_000, data: WRITE_PREFIX },
+        ],
+      });
+
+      expect(response.status).toBe(503);
+      expect(callbackResults).toEqual([undefined, undefined, undefined]);
+      const { fields } = loggedEvent();
+      expect(fields).toMatchObject({
+        capture_error_kind: "timeout",
+        capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+        capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+      });
+      expect(fields).not.toHaveProperty(
+        "capture_sdk_write_progress_delivery_v1",
+      );
+      expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+    });
+
+    it("omits the delivery when the start request rejects after delivering it", async () => {
+      await deliveringGet({
+        early: [{ at: 1_100, data: WRITE_PREFIX }],
+        start: () => {
+          throw sdkTimeout("rpc_deadline");
+        },
+      });
+
+      const { fields } = loggedEvent();
+      expect(progressFields(fields)).toEqual({
+        capture_sdk_command_diagnostic_version: 1,
+        capture_sdk_command_phase: "start",
+      });
+    });
+
+    it("omits the delivery for a delivered helper exit", async () => {
+      const Exit = CommandExitError as unknown as new (
+        message: string,
+      ) => Error;
+      await deliveringGet({
+        late: [{ at: 2_000, data: frames("ecwd") }],
+        error: () =>
+          Object.assign(new Exit("PRIVATE exit"), {
+            result: { exitCode: 3, stdout: "", stderr: frames("ecwd") },
+          }),
+      });
+
+      const { fields } = loggedEvent();
+      expect(progressFields(fields)).toEqual({
+        capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      });
+    });
   });
 });
