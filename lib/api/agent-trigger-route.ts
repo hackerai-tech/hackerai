@@ -33,6 +33,7 @@ import { geolocation } from "@vercel/functions";
 import type { UIMessage } from "ai";
 
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
+import { canUseRetestReminders } from "@/lib/schedules/access";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
 import {
   getChatById,
@@ -247,6 +248,7 @@ type AgentTriggerRequestBody = {
   isAutomaticContinuation?: boolean;
   limitRescue?: LimitRescueRequest;
   agentRunRequestId?: string;
+  retestReminder?: boolean;
   projectId?: string;
   /** Only the server's automatic continuation of a claimed stop sends this. */
   localAutoContinue?: { stoppedRunId: string };
@@ -392,6 +394,7 @@ const parseAgentTriggerRequestBody = async (
       chatId: body.chatId,
       todos: Array.isArray(body.todos) ? (body.todos as Todo[]) : undefined,
       regenerate: body.regenerate === true,
+      retestReminder: body.retestReminder === true,
       sandboxPreference:
         typeof body.sandboxPreference === "string"
           ? (body.sandboxPreference as SandboxPreference)
@@ -519,6 +522,7 @@ export const createAgentTriggerPost = ({
         isAutomaticContinuation,
         limitRescue,
         agentRunRequestId,
+        retestReminder,
         projectId: requestedProjectId,
         goal: goalRequest,
         localAutoContinue,
@@ -535,6 +539,16 @@ export const createAgentTriggerPost = ({
       } = await getUserIDAndPro(req);
       const freeQuotaSubject = freeUsageQuotaSubject ?? legacyQuotaSubject;
       diagnosticContext.userId = userId.slice(0, 128);
+      // An open reminder card can still reflect an earlier experiment result.
+      // Recheck before the request can save a message or start a run.
+      if (
+        retestReminder &&
+        !(await canUseRetestReminders(userId, subscription))
+      )
+        throw new ChatSDKError(
+          "forbidden:api",
+          "Retest reminders are currently disabled.",
+        );
       if (localAutoContinue) {
         // Only the one claimed start of this stop may run as automatic.
         stage = "local_auto_continue_claim";

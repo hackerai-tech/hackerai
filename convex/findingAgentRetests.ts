@@ -16,6 +16,7 @@ import {
   agentRetestResultKey,
   parseAgentRetestResult,
 } from "../lib/findings/agent-retest";
+import { MAX_SCHEDULES } from "../lib/schedules/recurrence";
 
 export const AGENT_RETEST_HISTORY_LIMIT = 20;
 export const AGENT_RETESTS_PER_HOUR = 20;
@@ -31,7 +32,7 @@ type Run = Doc<"finding_agent_retest_runs">;
  * Re-authorize the finding, its source chat and the user's history access on
  * every operation. A deleting chat or user is treated as unavailable.
  */
-async function authorizeFinding(
+export async function authorizeFinding(
   ctx: ReadCtx,
   userId: string,
   findingId: string,
@@ -112,6 +113,30 @@ function toView(
         }),
     ...(run.environment && { environment: run.environment }),
   };
+}
+
+/**
+ * When the finding's retest reminder was last posted before a retest that
+ * starts now, so the completed retest can be attributed to the reminder.
+ */
+async function reminderPostedBefore(
+  ctx: ReadCtx,
+  userId: string,
+  findingId: string,
+  startedAt: number,
+) {
+  const schedules = await ctx.db
+    .query("finding_report_schedules")
+    .withIndex("by_user_and_state", (q) => q.eq("user_id", userId))
+    .take(MAX_SCHEDULES);
+  const posted = schedules.flatMap((schedule) =>
+    schedule.finding_id === findingId &&
+    schedule.posted_at !== undefined &&
+    schedule.posted_at <= startedAt
+      ? [schedule.posted_at]
+      : [],
+  );
+  return posted.length ? Math.max(...posted) : undefined;
 }
 
 const findRun = (ctx: ReadCtx, findingId: string, assistantMessageId: string) =>
@@ -316,7 +341,17 @@ export const startForBackend = mutation({
         "The hourly retest limit was reached. Report results in chat only.",
       );
 
+    // Read now: the schedule may be deleted before the retest completes.
+    const reminderPostedAt = await reminderPostedBefore(
+      ctx,
+      args.userId,
+      finding.finding_id,
+      now,
+    );
     const id = await ctx.db.insert("finding_agent_retest_runs", {
+      ...(reminderPostedAt !== undefined && {
+        reminder_posted_at: reminderPostedAt,
+      }),
       user_id: args.userId,
       chat_id: chat.id,
       finding_id: finding.finding_id,
@@ -353,6 +388,7 @@ export const completeForBackend = mutation({
       success: v.literal(true),
       retest_id: v.string(),
       duplicate: v.boolean(),
+      reminder_posted_at: v.optional(v.number()),
     }),
     v.object({
       success: v.literal(false),
@@ -460,6 +496,9 @@ export const completeForBackend = mutation({
       success: true as const,
       retest_id: run._id as string,
       duplicate: false,
+      ...(run.reminder_posted_at !== undefined && {
+        reminder_posted_at: run.reminder_posted_at,
+      }),
     };
   },
 });

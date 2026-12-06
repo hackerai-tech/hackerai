@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, jest } from "@jest/globals";
 
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: (config: unknown) => config,
+  internalMutation: (config: unknown) => config,
   query: (config: unknown) => config,
 }));
+jest.mock("../_generated/api", () => ({ internal: {} }));
 jest.mock("../lib/utils", () => ({ validateServiceKey: jest.fn() }));
 jest.mock("../lib/suspensionGuards", () => ({
   assertUserCanAccessChatHistory: jest.fn(),

@@ -6,6 +6,11 @@ import {
 import { UIMessage } from "@ai-sdk/react";
 import { MemoizedMarkdown } from "./MemoizedMarkdown";
 import { SteerMessageBubble } from "./SteerMessageBubble";
+import { RetestReminderCard } from "./RetestReminderCard";
+import {
+  RETEST_REMINDER_PART_TYPE,
+  isRetestReminderPart,
+} from "@/lib/schedules/retest-reminder";
 import { SandboxAttachmentContext } from "./SandboxAttachmentLink";
 import {
   mayContainSandboxAttachmentLink,
@@ -243,7 +248,10 @@ export function areMessagePartHandlerPropsEqual(
     return deepEqual(prevProps.part.data, nextProps.part?.data);
   }
 
-  if (prevProps.part?.type === "data-shared-finding") {
+  if (
+    prevProps.part?.type === "data-shared-finding" ||
+    prevProps.part?.type === RETEST_REMINDER_PART_TYPE
+  ) {
     return deepEqual(prevProps.part.data, nextProps.part.data);
   }
 
@@ -530,6 +538,22 @@ export const MessagePartHandler = memo(function MessagePartHandler({
       // A follow-up the Agent read mid-run, shown where it read it.
       return isAgentSteerPart(part) ? (
         <SteerMessageBubble text={part.data.text} />
+      ) : null;
+
+    case RETEST_REMINDER_PART_TYPE:
+      // A prepared retest request a schedule posted; sent only on click.
+      return isRetestReminderPart(part) ? (
+        <RetestReminderCard
+          request={part.data.request}
+          findingId={part.data.findingId}
+          // A branched copy cannot retest: the finding belongs to the
+          // original task.
+          isLatest={
+            isLastMessage === true &&
+            !(message as { sourceMessageId?: string }).sourceMessageId
+          }
+          ready={status === "ready"}
+        />
       ) : null;
 
     case "data-shared-finding":

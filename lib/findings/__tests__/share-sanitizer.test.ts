@@ -235,3 +235,16 @@ it("drops private report reads/lists and sanitizes update inputs from shares and
     /secret|private-id|evidence|changes|reason/,
   );
 });
+
+it("drops a prepared retest request and keeps the rest of the message", () => {
+  const note = { type: "text", text: "Scheduled retest." };
+  expect(
+    sanitizeFindingPartsForShare([
+      note,
+      {
+        type: "data-finding-retest-reminder",
+        data: { findingId: "private-finding-id", request: "Retest it" },
+      },
+    ]),
+  ).toEqual([note]);
+});

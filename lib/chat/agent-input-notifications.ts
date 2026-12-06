@@ -19,6 +19,8 @@ export type AgentInputTransport = "desktop" | "browser";
 export const AGENT_INPUT_NOTIFICATION_TITLE = "HackerAI needs your input";
 /** Fixed, content-free title for a scheduled report posted to a chat. */
 export const SCHEDULE_REPORT_NOTIFICATION_TITLE = "New scheduled report";
+/** Fixed, content-free title for a retest reminder posted to a chat. */
+export const SCHEDULE_RETEST_NOTIFICATION_TITLE = "Scheduled retest is ready";
 /** Native click events carry only a chat ID, validated again here. */
 export const AGENT_INPUT_NOTIFICATION_OPEN_EVENT =
   "agent-input-notification-open";
