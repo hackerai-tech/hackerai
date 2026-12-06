@@ -1001,3 +1001,187 @@ describe("new payer review receipts", () => {
     ]);
   });
 });
+
+describe("new payer shadow comparisons", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const REVIEWED_AT = PAID_AT + DAY + 60_000;
+  const receipt = {
+    ...identity,
+    runId: RUN,
+    version: "new-payer-review-v6",
+    status: "labeled",
+    verdict: "abuse",
+    categories: ["crypto_theft_or_fraud"],
+    coverage: "complete",
+  };
+  const comparison = {
+    version: "new-payer-shadow-comparison-v1",
+    incumbentRoute: "ergo",
+    incumbentDisposition: "would_flag",
+    excerptCoverage: "complete",
+    candidateStatus: "labeled",
+    candidateVerdict: "suspicious",
+    candidateDisposition: "manual_review",
+    candidateCost: { status: "reported", usd: 0.004 },
+  };
+  const compare = (
+    ctx: any,
+    overrides: Record<string, unknown> = {},
+    fields: Record<string, unknown> = {},
+  ) =>
+    run(reviews.recordShadowComparison, ctx, {
+      ...identity,
+      runId: RUN,
+      comparison: { ...comparison, ...fields },
+      ...overrides,
+    });
+  const reviewed = async (overrides: Record<string, unknown> = {}) => {
+    const ctx = database() as any;
+    await run(reviews.record, ctx, { ...receipt, ...overrides });
+    return ctx;
+  };
+  const stored = (ctx: any) => ctx.tables.new_payer_reviews[0];
+  beforeEach(() => {
+    clock.mockReturnValue(REVIEWED_AT);
+  });
+
+  it("appends one comparison to the run's own receipt and reports it", async () => {
+    const ctx = await reviewed();
+    const before = { ...stored(ctx) };
+    clock.mockReturnValue(REVIEWED_AT + 45_000);
+    await expect(compare(ctx)).resolves.toEqual({ status: "recorded" });
+    await expect(
+      compare(ctx, {}, { candidateCost: { status: "unknown" } }),
+    ).resolves.toEqual({ status: "existing" });
+    const expected = { ...comparison, comparedAt: REVIEWED_AT + 45_000 };
+    // The incumbent's own receipt fields are untouched.
+    expect(stored(ctx)).toEqual({ ...before, shadow_comparison: expected });
+    const result = await run(report.daily, ctx, {
+      serviceKey: "report-key",
+      from: REVIEWED_AT - 60_000,
+      to: REVIEWED_AT + 60_000,
+      includeReviews: true,
+    });
+    expect(result.reviews[0]).toMatchObject({
+      status: "labeled",
+      verdict: "abuse",
+      shadowComparison: expected,
+    });
+  });
+
+  it.each([
+    ["another run", { runId: "run_other1" }],
+    ["another account", { userId: OTHER }],
+    ["another payment time", { paidAt: PAID_AT + 1 }],
+    ["another invoice", { stripeInvoiceId: "in_synthetic2" }],
+    ["a manual test invoice", { stripeInvoiceId: `${INVOICE}:test` }],
+  ])("writes nothing for %s", async (_name, overrides) => {
+    const ctx = await reviewed();
+    await expect(compare(ctx, overrides)).resolves.toEqual({
+      status: "ineligible",
+    });
+    expect(stored(ctx)).not.toHaveProperty("shadow_comparison");
+  });
+
+  it("writes nothing long after the receipt or for an account being deleted", async () => {
+    const late = await reviewed();
+    clock.mockReturnValue(REVIEWED_AT + 16 * 60 * 1000);
+    await expect(compare(late)).resolves.toEqual({ status: "ineligible" });
+    expect(stored(late)).not.toHaveProperty("shadow_comparison");
+
+    clock.mockReturnValue(REVIEWED_AT);
+    const deleting = await reviewed();
+    await deleting.db.insert("user_deletion_fences", {
+      user_id: USER,
+      started_at: REVIEWED_AT,
+    });
+    await expect(compare(deleting)).resolves.toEqual({ status: "ineligible" });
+    expect(stored(deleting)).not.toHaveProperty("shadow_comparison");
+  });
+
+  it.each([
+    ["an unknown version", {}, { version: "synthetic" }],
+    [
+      "labels on an unlabeled candidate",
+      {},
+      { candidateStatus: "unavailable", candidateCost: { status: "unknown" } },
+    ],
+    [
+      "a skip with a charge",
+      {},
+      {
+        candidateStatus: "skipped",
+        candidateVerdict: "insufficient_evidence",
+        candidateDisposition: "none",
+        reason: "time_budget",
+      },
+    ],
+    [
+      "a candidate beside a DeepSeek-routed incumbent",
+      {},
+      { incumbentRoute: "deepseek" },
+    ],
+    [
+      "a candidate after the incumbent sent nothing",
+      {
+        status: "no_messages",
+        verdict: "insufficient_evidence",
+        categories: [],
+      },
+      { incumbentDisposition: "none" },
+    ],
+    [
+      "an incumbent disposition the receipt cannot have",
+      {
+        status: "unavailable",
+        verdict: "insufficient_evidence",
+        categories: [],
+      },
+      {},
+    ],
+  ])("rejects %s", async (_name, receiptOverrides, fields) => {
+    const ctx = await reviewed(receiptOverrides);
+    await expect(compare(ctx, {}, fields)).resolves.toEqual({
+      status: "ineligible",
+    });
+    expect(stored(ctx)).not.toHaveProperty("shadow_comparison");
+  });
+
+  it("records skips that sent nothing, and distrusts an implausible charge", async () => {
+    const empty = await reviewed({
+      status: "no_messages",
+      verdict: "insufficient_evidence",
+      categories: [],
+    });
+    const skipped = {
+      incumbentRoute: "unavailable",
+      incumbentDisposition: "none",
+      excerptCoverage: "none",
+      candidateStatus: "skipped",
+      candidateVerdict: "insufficient_evidence",
+      candidateDisposition: "none",
+      candidateCost: { status: "not_called" },
+      reason: "no_messages",
+    };
+    await expect(compare(empty, {}, skipped)).resolves.toEqual({
+      status: "recorded",
+    });
+    expect(stored(empty).shadow_comparison).toMatchObject(skipped);
+
+    const costly = await reviewed();
+    await compare(
+      costly,
+      {},
+      { candidateCost: { status: "reported", usd: 1e6 } },
+    );
+    expect(stored(costly).shadow_comparison.candidateCost).toEqual({
+      status: "unknown",
+    });
+  });
+
+  it("rejects the report key", async () => {
+    await expect(
+      compare(await reviewed(), { serviceKey: "report-key" }),
+    ).rejects.toThrow("Unauthorized");
+  });
+});

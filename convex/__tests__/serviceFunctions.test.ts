@@ -177,9 +177,10 @@ describe("service registration boundary", () => {
     expect(handler.mock.calls[0][1]).toEqual({ serviceKey: reportSecret });
     for (const [name, key] of [
       // The report key cannot sign any other function, including the
-      // review receipt write.
+      // review receipt and shadow comparison writes.
       ["newPayerRisk:usageSummary", reportSecret],
       ["newPayerReviews:record", reportSecret],
+      ["newPayerReviews:recordShadowComparison", reportSecret],
       // Neither broader key can sign the report.
       [reportName, secret],
       [reportName, researchSecret],

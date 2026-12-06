@@ -16,6 +16,12 @@ import {
   NEW_PAYER_REVIEW_VERDICTS,
   NEW_PAYER_STATED_AUTHORIZATIONS,
 } from "../../lib/abuse/new-payer-review-facts";
+import {
+  NEW_PAYER_SHADOW_CANDIDATE_STATUSES,
+  NEW_PAYER_SHADOW_COMPARISON_DISPOSITIONS,
+  NEW_PAYER_SHADOW_COMPARISON_REASONS,
+  NEW_PAYER_SHADOW_INCUMBENT_ROUTES,
+} from "../../lib/abuse/new-payer-shadow-comparison-labels";
 
 const literals = <T extends string>(values: readonly T[]) =>
   v.union(...values.map((value) => v.literal(value)));
@@ -65,3 +71,27 @@ export const newPayerReviewRequestValidator = literals(
 export const newPayerStatedAuthorizationValidator = literals(
   NEW_PAYER_STATED_AUTHORIZATIONS,
 );
+
+const shadowComparisonFields = {
+  incumbentRoute: literals(NEW_PAYER_SHADOW_INCUMBENT_ROUTES),
+  incumbentDisposition: literals(NEW_PAYER_SHADOW_COMPARISON_DISPOSITIONS),
+  excerptCoverage: newPayerReviewCoverageValidator,
+  candidateStatus: literals(NEW_PAYER_SHADOW_CANDIDATE_STATUSES),
+  candidateVerdict: newPayerReviewVerdictValidator,
+  candidateDisposition: literals(NEW_PAYER_SHADOW_COMPARISON_DISPOSITIONS),
+  candidateCost: newPayerModelCostValidator,
+  reason: v.optional(literals(NEW_PAYER_SHADOW_COMPARISON_REASONS)),
+};
+
+/** What the scheduled worker sends; Convex re-checks it before storing. */
+export const newPayerShadowComparisonInputValidator = v.object({
+  version: v.string(),
+  ...shadowComparisonFields,
+});
+
+/** Stored on a review receipt, and reported, with its record time. */
+export const newPayerShadowComparisonValidator = v.object({
+  version: v.string(),
+  ...shadowComparisonFields,
+  comparedAt: v.number(),
+});

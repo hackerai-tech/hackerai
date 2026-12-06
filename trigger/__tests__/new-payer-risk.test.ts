@@ -5,10 +5,13 @@ jest.mock("@trigger.dev/sdk", () => ({
 }));
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: jest.fn(), flush: jest.fn(async () => undefined) },
+  getPostHogBooleanFlagDecisionForUser: jest.fn(),
 }));
+const shadowClassify = jest.fn();
 jest.mock("@/lib/abuse/new-payer-model", () => ({
   classifyNewPayerReview: jest.fn(),
   classifyNewPayerConfirmation: jest.fn(),
+  createNewPayerShadowReviewClassifier: jest.fn(() => shadowClassify),
 }));
 const convex = { query: jest.fn(), mutation: jest.fn() };
 jest.mock("@/lib/db/convex-client", () => ({
@@ -17,10 +20,14 @@ jest.mock("@/lib/db/convex-client", () => ({
 }));
 import { getFunctionName } from "convex/server";
 import { logger } from "@trigger.dev/sdk";
-import { phLogger } from "@/lib/posthog/server";
+import {
+  getPostHogBooleanFlagDecisionForUser,
+  phLogger,
+} from "@/lib/posthog/server";
 import {
   classifyNewPayerConfirmation,
   classifyNewPayerReview,
+  createNewPayerShadowReviewClassifier,
 } from "@/lib/abuse/new-payer-model";
 import { newPayerRiskScoreTask } from "../new-payer-risk";
 
@@ -116,6 +123,8 @@ beforeEach(() => {
   jest
     .mocked(classifyNewPayerConfirmation)
     .mockResolvedValue({ failure: "provider_error" });
+  // The comparison flag is off by default.
+  jest.mocked(getPostHogBooleanFlagDecisionForUser).mockResolvedValue(false);
 });
 
 describe("new payer risk task review receipt", () => {
@@ -262,5 +271,148 @@ describe("new payer risk task review receipt", () => {
       reviewReceipt: "test_or_replay_run",
     });
     expect(called()).toEqual([]);
+  });
+});
+
+describe("new payer risk task shadow comparison", () => {
+  const legitimate = {
+    verdict: "legitimate",
+    categories: [],
+    confidence: "high",
+    evidenceMessageIndices: [],
+    shadowEvidence: [],
+    requestFacts: [],
+  };
+  beforeEach(() => {
+    jest.mocked(getPostHogBooleanFlagDecisionForUser).mockResolvedValue(true);
+    shadowClassify.mockResolvedValue({
+      route: "deepseek",
+      answer: legitimate,
+      providerReportedUsd: 0.004,
+    });
+  });
+
+  it("adds one candidate review of the same prompt to the recorded receipt", async () => {
+    const result = await task.run(payload, options());
+
+    expect(getPostHogBooleanFlagDecisionForUser).toHaveBeenCalledWith(
+      "new-payer-shadow-review-comparison",
+      "user_subject",
+      undefined,
+      { sendFeatureFlagEvents: false },
+    );
+    expect(shadowClassify).toHaveBeenCalledTimes(1);
+    expect(shadowClassify.mock.calls[0][0]).toBe(
+      jest.mocked(classifyNewPayerReview).mock.calls[0][0],
+    );
+    // After enforcement and the receipt, bound to the same invoice and run.
+    expect(called()).toEqual([
+      "newPayerEnforcement:reserveConfirmation",
+      "newPayerEnforcement:recordDecision",
+      "newPayerReviews:record",
+      "newPayerReviews:recordShadowComparison",
+    ]);
+    expect(convex.mutation.mock.calls[3][1]).toEqual({
+      serviceKey: "synthetic-service-key",
+      userId: "user_subject",
+      stripeInvoiceId: "in_synthetic1",
+      paidAt: PAID_AT,
+      runId: "run_scheduled1",
+      comparison: {
+        version: "new-payer-shadow-comparison-v1",
+        incumbentRoute: "ergo",
+        incumbentDisposition: "would_flag",
+        excerptCoverage: "complete",
+        candidateStatus: "labeled",
+        candidateVerdict: "legitimate",
+        candidateDisposition: "no_signal",
+        candidateCost: { status: "reported", usd: 0.004 },
+      },
+    });
+    expect(result).toMatchObject({
+      enforcement: "held",
+      reviewReceipt: "recorded",
+      shadowComparison: "recorded",
+    });
+    // No extra analytics event, and no text in any output.
+    expect(phLogger.event).toHaveBeenCalledTimes(2);
+    const emitted = JSON.stringify([
+      convex.mutation.mock.calls[3][1],
+      jest.mocked(logger.info).mock.calls,
+      result,
+    ]);
+    expect(emitted).not.toContain(MESSAGE);
+  });
+
+  it("spends nothing on a retry whose receipt already exists", async () => {
+    convex.mutation.mockImplementation(async (reference) =>
+      getFunctionName(reference) === "newPayerReviews:record"
+        ? { status: "existing" }
+        : { outcome: "already_reserved" },
+    );
+    await expect(task.run(payload, options())).resolves.toMatchObject({
+      reviewReceipt: "existing",
+      shadowComparison: "receipt_not_recorded",
+    });
+    expect(getPostHogBooleanFlagDecisionForUser).not.toHaveBeenCalled();
+    expect(createNewPayerShadowReviewClassifier).not.toHaveBeenCalled();
+  });
+
+  it("spends nothing from a test run", async () => {
+    await task.run(payload, options(true));
+    expect(getPostHogBooleanFlagDecisionForUser).not.toHaveBeenCalled();
+    expect(shadowClassify).not.toHaveBeenCalled();
+  });
+
+  it.each([false, null])(
+    "spends nothing when the flag decision is %s",
+    async (decision) => {
+      jest
+        .mocked(getPostHogBooleanFlagDecisionForUser)
+        .mockResolvedValue(decision);
+      await task.run(payload, options());
+      expect(createNewPayerShadowReviewClassifier).not.toHaveBeenCalled();
+      expect(called()).not.toContain("newPayerReviews:recordShadowComparison");
+    },
+  );
+
+  it("adds no request when the incumbent's fallback already used DeepSeek", async () => {
+    jest
+      .mocked(classifyNewPayerReview)
+      .mockResolvedValue({ route: "deepseek", answer: legitimate });
+    await task.run(payload, options());
+    expect(shadowClassify).not.toHaveBeenCalled();
+    expect(convex.mutation.mock.calls.at(-1)?.[1].comparison).toMatchObject({
+      incumbentRoute: "deepseek",
+      candidateStatus: "skipped",
+      candidateCost: { status: "not_called" },
+      reason: "same_route",
+    });
+  });
+
+  it("keeps the incumbent's results when the comparison fails", async () => {
+    shadowClassify.mockRejectedValue(new Error("upstream 503"));
+    convex.mutation.mockImplementation(async (reference) => {
+      switch (getFunctionName(reference)) {
+        case "newPayerEnforcement:reserveConfirmation":
+          return {
+            outcome: "reserved",
+            recordsRequestDetails: true,
+            policy: POLICY,
+          };
+        case "newPayerEnforcement:recordDecision":
+          return { decision: "held", heldReason: "not_corroborated" };
+        case "newPayerReviews:recordShadowComparison":
+          throw new Error("Could not find public function");
+        default:
+          return { status: "recorded" };
+      }
+    });
+    await expect(task.run(payload, options())).resolves.toMatchObject({
+      enforcement: "held",
+      reviewReceipt: "recorded",
+      shadowComparison: "record_unavailable",
+    });
+    expect(shadowClassify).toHaveBeenCalledTimes(1);
   });
 });
