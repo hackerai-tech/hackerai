@@ -86,7 +86,6 @@ describe("free allowance reset assignment", () => {
 
   it.each<[string, Partial<FreeAllowanceResetInput>]>([
     ["paid accounts", { subscription: "pro" }],
-    ["team members", { organizationId: "org_1" }],
     [
       "restricted Free policies",
       { freeLimits: { dailyRequests: 5, monthlyCostDollars: 0.1 } },

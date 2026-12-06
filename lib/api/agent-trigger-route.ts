@@ -550,7 +550,6 @@ export const createAgentTriggerPost = ({
               posthog: PostHogClient(),
               userId,
               subscription,
-              organizationId,
               freeUsageSubject: freeQuotaSubject ?? userId,
               accountCreatedAt,
               analyticsAccountCohort,

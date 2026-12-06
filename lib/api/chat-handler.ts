@@ -414,7 +414,6 @@ export const createChatHandler = () => {
               posthog: (posthog ??= PostHogClient()),
               userId,
               subscription,
-              organizationId,
               freeUsageSubject,
               accountCreatedAt,
               analyticsAccountCohort,

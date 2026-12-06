@@ -119,8 +119,12 @@ const isProductionRuntime = (): boolean =>
 export type FreeAllowanceResetInput = {
   posthog: Pick<PostHog, "getFeatureFlagResult"> | null;
   userId: string;
+  /**
+   * Paid and Team members are excluded by tier. A WorkOS organization alone is
+   * not a Team signal: /api/subscribe creates one when a Free user starts
+   * checkout, and enrolled users must keep their arm if they do not pay.
+   */
   subscription: SubscriptionTier;
-  organizationId?: string;
   /** The subject every Free cost cap for this account is charged to. */
   freeUsageSubject: string;
   /** From the verified AuthKit session user, never the request body. */
@@ -162,7 +166,6 @@ export async function resolveFreeAllowanceResetAssignment(
       !input.posthog ||
       !input.userId ||
       input.subscription !== "free" ||
-      input.organizationId ||
       input.freeLimits ||
       !Number.isSafeInteger(createdMs) ||
       createdMs <= 0 ||
