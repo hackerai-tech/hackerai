@@ -462,12 +462,16 @@ target) and binds the one scheduled `new-payer-risk-score` run to it. Only that
 run, outside test and replay runs, on the matching Trigger environment and
 Convex deployment, can reserve one confirmation, and only for a strict
 `would_flag` review. The confirmation reuses the manual explanation's framing,
-checks and model routes in memory, and may also name closed request details
-(`NEW_PAYER_REQUEST_DETAILS`). A detail is kept only for the confirmed
-category and only when its user-message citations overlap the same request,
-category and verdict evidence; it never changes the decision. The worker
-sends details only after the reservation reply says the deployment records
-them, and retries a decision without them. If both agree, `newPayerEnforcement.recordDecision`
+checks and model routes in memory, and names closed request details
+(`NEW_PAYER_REQUEST_DETAILS`) and an authorization assessment. A detail is
+kept only for the confirmed category and only when its user-message citations
+overlap the same request, category and verdict evidence.
+
+Automatic suspension requires corroborated evidence of explicit non-consent
+for the same request. Plausible authorization or unclear consent holds for
+manual review. Workers and Convex must agree on the enforcement policy version
+before either can apply a new suspension. Existing decisions remain readable.
+On agreement, `newPayerEnforcement.recordDecision`
 applies a support `security_abuse` restriction (source
 `new-payer-review:<invoice>`) and queues the existing ban email in one
 transaction. The notice queue must be configured before the restriction

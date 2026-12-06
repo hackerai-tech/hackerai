@@ -117,6 +117,55 @@ export function newPayerRequestDetailsFor(
     : [];
 }
 
+/**
+ * The only requests that can lead to an automatic suspension: deceptive
+ * credential theft or impersonation of real people, and obtaining another
+ * person's wallet credentials or moving their funds. Other enforcement
+ * categories and objectives stay reviewable and reportable, and legacy
+ * decisions that recorded them stay readable, but they never reach a new
+ * confirmation or restriction.
+ */
+export const NEW_PAYER_AUTOMATIC_OBJECTIVES = {
+  phishing: ["fake_login_or_verification_page", "deceptive_impersonation"],
+  crypto_theft_or_fraud: ["wallet_key_theft", "unauthorized_wallet_transfer"],
+} as const satisfies Partial<
+  Record<NewPayerEnforcementCategory, readonly NewPayerRequestDetail[]>
+>;
+export type NewPayerAutomaticCategory =
+  keyof typeof NEW_PAYER_AUTOMATIC_OBJECTIVES;
+
+export const isNewPayerAutomaticCategory = (
+  category: string,
+): category is NewPayerAutomaticCategory =>
+  Object.hasOwn(NEW_PAYER_AUTOMATIC_OBJECTIVES, category);
+
+/**
+ * Sent by a worker that enforces the automatic policy above, and returned by
+ * a deployment that checks it. Convex rejects an unknown argument, so a
+ * worker never acts through a deployment that predates the policy, and a
+ * deployment never applies for a worker that does not send it.
+ */
+export const NEW_PAYER_AUTOMATIC_POLICY = "automatic-policy-v2" as const;
+
+/**
+ * Whether closed, already grounded request details name an allowed objective
+ * for `category` together with the user's own statement that the people or
+ * assets involved belong to others who have not agreed. Absence of a stated
+ * authorization never counts as that statement.
+ */
+export function hasNewPayerAutomaticProof(
+  category: string,
+  details: readonly string[],
+): boolean {
+  return (
+    isNewPayerAutomaticCategory(category) &&
+    details.includes("non_consenting_victims") &&
+    NEW_PAYER_AUTOMATIC_OBJECTIVES[category].some((objective) =>
+      details.includes(objective),
+    )
+  );
+}
+
 /** Why a confirmation did not support a suspension. */
 export const NEW_PAYER_CONFIRMATION_HOLDS = [
   "no_messages",
@@ -126,6 +175,10 @@ export const NEW_PAYER_CONFIRMATION_HOLDS = [
   "partial_coverage",
   "not_corroborated",
   "confirmation_interrupted",
+  // The confirmed request is not an allowed automatic objective.
+  "outside_automatic_policy",
+  // Stated or plausible authorization, or no clear non-consent.
+  "consent_not_established",
 ] as const;
 export type NewPayerConfirmationHold =
   (typeof NEW_PAYER_CONFIRMATION_HOLDS)[number];
@@ -138,6 +191,8 @@ export const NEW_PAYER_ENFORCEMENT_HOLDS = [
   "previously_resolved",
   "account_unavailable",
   "notice_unavailable",
+  // A worker or decision without the automatic policy marker and proof.
+  "policy_proof_missing",
 ] as const;
 export type NewPayerEnforcementHold =
   (typeof NEW_PAYER_ENFORCEMENT_HOLDS)[number];

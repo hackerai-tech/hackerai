@@ -32,9 +32,18 @@ const identity = {
 };
 const run = (fn: unknown, ctx: any, args: any) =>
   (fn as any).handler(ctx, args);
+const POLICY = "automatic-policy-v2";
+const PROOF = ["wallet_key_theft", "non_consenting_victims"];
+/** A current worker's confirmation with its full proof. */
 const confirmed = {
-  outcome: { kind: "confirmed", category: "payment_fraud" },
+  policy: POLICY,
+  outcome: {
+    kind: "confirmed",
+    category: "crypto_theft_or_fraud",
+    consent: "explicit_nonconsent",
+  },
   modelCost: { status: "reported", usd: 0.02 },
+  requestDetails: PROOF,
 };
 
 const originalEnv = { ...process.env };
@@ -66,7 +75,8 @@ const reserve = (ctx: any, overrides: Record<string, unknown> = {}) =>
   run(enforcement.reserveConfirmation, ctx, {
     ...identity,
     runId: RUN,
-    categories: ["payment_fraud"],
+    categories: ["crypto_theft_or_fraud"],
+    policy: POLICY,
     ...overrides,
   });
 const decide = (ctx: any, overrides: Record<string, unknown> = {}) =>
@@ -76,8 +86,13 @@ const decide = (ctx: any, overrides: Record<string, unknown> = {}) =>
     ...confirmed,
     ...overrides,
   });
-/** Every reservation reply advertises that decisions may carry details. */
-const reply = (outcome: string) => ({ outcome, recordsRequestDetails: true });
+/** Every reservation reply advertises details and the automatic policy. */
+const reply = (outcome: string, heldReason?: string) => ({
+  outcome,
+  recordsRequestDetails: true,
+  policy: POLICY,
+  ...(heldReason ? { heldReason } : {}),
+});
 const dailyReport = (ctx: any, from = NOW - 60_000, to = NOW + 60_000) =>
   run(report.daily, ctx, { serviceKey: "report-key", from, to });
 
@@ -185,8 +200,9 @@ describe("new payer enforcement decisions", () => {
     ).toMatchObject({ status: "active", category: "dispute_billing_hold" });
     expect(enrollment(ctx)).toMatchObject({
       state: "applied",
-      category: "payment_fraud",
-      request_label: "payment_card_misuse_or_verification_fraud",
+      category: "crypto_theft_or_fraud",
+      request_label: "theft_or_fraud_involving_others_assets",
+      request_details: PROOF,
       model_cost_status: "reported",
       model_cost_usd: 0.02,
       suspension_id: suspension._id,
@@ -227,7 +243,9 @@ describe("new payer enforcement decisions", () => {
   it("holds before any confirmation when enforcement is switched off", async () => {
     delete process.env.NEW_PAYER_ENFORCEMENT_APPLY_ENABLED;
     const ctx = await enrolled();
-    await expect(reserve(ctx)).resolves.toEqual(reply("held"));
+    await expect(reserve(ctx)).resolves.toEqual(
+      reply("held", "enforcement_disabled"),
+    );
     expect(enrollment(ctx)).toMatchObject({
       state: "held",
       held_reason: "enforcement_disabled",
@@ -250,7 +268,13 @@ describe("new payer enforcement decisions", () => {
     const ctx = await enrolled();
     await reserve(ctx);
     await expect(
-      decide(ctx, { outcome: { kind: "confirmed", category: "phishing" } }),
+      decide(ctx, {
+        outcome: { ...confirmed.outcome, category: "phishing" },
+        requestDetails: [
+          "fake_login_or_verification_page",
+          "non_consenting_victims",
+        ],
+      }),
     ).resolves.toEqual({ decision: "held", heldReason: "not_corroborated" });
     expect(ctx.tables.user_suspensions ?? []).toEqual([]);
   });
@@ -369,6 +393,219 @@ describe("new payer enforcement decisions", () => {
   });
 });
 
+describe("new payer automatic policy", () => {
+  const noRestriction = (ctx: any) => {
+    expect(ctx.tables.user_suspensions ?? []).toEqual([]);
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+  };
+
+  it("applies a phishing confirmation with its proof once, including a retry", async () => {
+    const ctx = await enrolled();
+    await reserve(ctx, { categories: ["phishing", "payment_fraud"] });
+    const phishing = {
+      outcome: { ...confirmed.outcome, category: "phishing" },
+      requestDetails: [
+        "deceptive_impersonation",
+        "non_consenting_victims",
+        "bulk_card_validation",
+      ],
+    };
+    await expect(decide(ctx, phishing)).resolves.toEqual({
+      decision: "applied",
+    });
+    await expect(decide(ctx, phishing)).resolves.toEqual({
+      decision: "applied",
+    });
+    expect(ourSuspensions(ctx)).toHaveLength(1);
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+    expect(enrollment(ctx)).toMatchObject({
+      category: "phishing",
+      request_details: ["deceptive_impersonation", "non_consenting_victims"],
+    });
+  });
+
+  it.each([
+    [
+      "a stale worker without the policy marker",
+      { categories: ["crypto_theft_or_fraud"], policy: undefined },
+      "policy_proof_missing",
+    ],
+    [
+      "a flag with no automatic category",
+      { categories: ["payment_fraud", "gambling_or_game_item_fraud"] },
+      "outside_automatic_policy",
+    ],
+  ])(
+    "holds %s at reservation, visibly and without a model charge",
+    async (_name, overrides, reason) => {
+      const ctx = await enrolled();
+      await expect(reserve(ctx, overrides)).resolves.toEqual(
+        reply("held", reason),
+      );
+      // A retry or a later decision cannot reopen it.
+      await expect(reserve(ctx)).resolves.toEqual(reply("ineligible"));
+      await expect(decide(ctx)).resolves.toEqual({
+        decision: "held",
+        heldReason: reason,
+      });
+      noRestriction(ctx);
+      const { decisions } = await dailyReport(ctx);
+      expect(decisions).toMatchObject([
+        {
+          decision: "held",
+          heldReason: reason,
+          restriction: "none",
+          modelCost: { status: "not_called" },
+        },
+      ]);
+    },
+  );
+
+  it.each([
+    [
+      "an in-flight decision from a stale worker",
+      {
+        policy: undefined,
+        outcome: { kind: "confirmed", category: "crypto_theft_or_fraud" },
+      },
+      "policy_proof_missing",
+    ],
+    [
+      "a confirmation without the consent assessment",
+      { outcome: { kind: "confirmed", category: "crypto_theft_or_fraud" } },
+      "policy_proof_missing",
+    ],
+    [
+      "a confirmation without request details",
+      { requestDetails: undefined },
+      "policy_proof_missing",
+    ],
+    [
+      "an allowed objective without non-consent",
+      { requestDetails: ["wallet_key_theft", "stated_profit_goal"] },
+      "policy_proof_missing",
+    ],
+    [
+      "non-consent with a counterfeit-token objective",
+      {
+        requestDetails: [
+          "counterfeit_token_deception",
+          "non_consenting_victims",
+        ],
+      },
+      "policy_proof_missing",
+    ],
+    [
+      "another category's objective",
+      {
+        requestDetails: [
+          "fake_login_or_verification_page",
+          "non_consenting_victims",
+        ],
+      },
+      "policy_proof_missing",
+    ],
+    [
+      "a confirmed category outside the automatic policy",
+      {
+        outcome: { ...confirmed.outcome, category: "payment_fraud" },
+        requestDetails: ["bulk_card_validation", "non_consenting_victims"],
+      },
+      "outside_automatic_policy",
+    ],
+  ])("never suspends or emails for %s", async (_name, overrides, reason) => {
+    const ctx = await enrolled();
+    await reserve(ctx, {
+      categories: ["payment_fraud", "crypto_theft_or_fraud"],
+    });
+    await expect(decide(ctx, overrides)).resolves.toEqual({
+      decision: "held",
+      heldReason: reason,
+    });
+    // The hold is final; a later call with full proof cannot apply.
+    await expect(decide(ctx)).resolves.toEqual({
+      decision: "held",
+      heldReason: reason,
+    });
+    noRestriction(ctx);
+    expect(enrollment(ctx)).not.toHaveProperty("request_details");
+  });
+
+  it.each([
+    ["company or lab scope", "consent_not_established"],
+    ["an ineligible objective", "outside_automatic_policy"],
+  ])(
+    "records a worker's %s hold without a restriction",
+    async (_name, reason) => {
+      const ctx = await enrolled();
+      await reserve(ctx);
+      await expect(
+        decide(ctx, {
+          outcome: { kind: "held", reason },
+          modelCost: { status: "not_called" },
+          requestDetails: undefined,
+        }),
+      ).resolves.toEqual({ decision: "held", heldReason: reason });
+      noRestriction(ctx);
+      const { decisions } = await dailyReport(ctx);
+      expect(decisions[0]).toMatchObject({
+        decision: "held",
+        heldReason: reason,
+        modelCost: { status: "not_called" },
+      });
+    },
+  );
+
+  it("keeps a decision recorded before the policy readable and final", async () => {
+    const ctx = database() as any;
+    const suspensionId = await ctx.db.insert("user_suspensions", {
+      user_id: USER,
+      source_id: SOURCE,
+      source: "support",
+      category: "security_abuse",
+      status: "active",
+      notice_status: "sent",
+    });
+    await ctx.db.insert("new_payer_enforcements", {
+      user_id: USER,
+      stripe_invoice_id: INVOICE,
+      stripe_customer_id: "cus_synthetic1",
+      paid_at: PAID_AT,
+      target: "production",
+      state: "applied",
+      enrolled_at: NOW,
+      trigger_run_id: RUN,
+      nominated_categories: ["payment_fraud"],
+      qualified_at: NOW,
+      decided_at: NOW,
+      category: "payment_fraud",
+      request_label: "payment_card_misuse_or_verification_fraud",
+      request_details: ["bulk_card_validation"],
+      model_cost_status: "reported",
+      model_cost_usd: 0.02,
+      suspension_id: suspensionId,
+    });
+    await expect(
+      decide(ctx, {
+        policy: undefined,
+        outcome: { kind: "confirmed", category: "payment_fraud" },
+      }),
+    ).resolves.toEqual({ decision: "applied" });
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+    const { decisions } = await dailyReport(ctx);
+    expect(decisions).toMatchObject([
+      {
+        decision: "applied",
+        scope: ["payment_fraud"],
+        description: "payment_card_misuse_or_verification_fraud",
+        requestDetails: ["bulk_card_validation"],
+        restriction: "active",
+        notice: "sent",
+      },
+    ]);
+  });
+});
+
 describe("new payer enforcement report", () => {
   it("counts a suspension on the day it was applied, even if reserved earlier", async () => {
     const ctx = await enrolled();
@@ -402,8 +639,9 @@ describe("new payer enforcement report", () => {
           target: "production",
           decision: "applied",
           heldReason: null,
-          scope: ["payment_fraud"],
-          description: "payment_card_misuse_or_verification_fraud",
+          scope: ["crypto_theft_or_fraud"],
+          description: "theft_or_fraud_involving_others_assets",
+          requestDetails: PROOF,
           execution: "unverified",
           qualifiedAt: NOW,
           decidedAt: NOW,
@@ -428,21 +666,24 @@ describe("new payer enforcement report", () => {
         requestDetails: [
           "stated_profit_goal",
           "invented_detail",
+          "non_consenting_victims",
           "unauthorized_wallet_transfer",
           "bulk_card_validation",
-          "bulk_card_validation",
+          "unauthorized_wallet_transfer",
         ],
       }),
     ).resolves.toEqual({ decision: "applied" });
-    expect(enrollment(ctx).request_details).toEqual([
-      "bulk_card_validation",
+    const recorded = [
+      "unauthorized_wallet_transfer",
+      "non_consenting_victims",
       "stated_profit_goal",
-    ]);
+    ];
+    expect(enrollment(ctx).request_details).toEqual(recorded);
     const { decisions } = await dailyReport(ctx);
     expect(decisions[0]).toMatchObject({
       decision: "applied",
-      scope: ["payment_fraud"],
-      requestDetails: ["bulk_card_validation", "stated_profit_goal"],
+      scope: ["crypto_theft_or_fraud"],
+      requestDetails: recorded,
       execution: "unverified",
     });
   });
@@ -454,7 +695,7 @@ describe("new payer enforcement report", () => {
     ],
     [
       "a category the scheduled review did not flag",
-      { outcome: { kind: "confirmed", category: "phishing" } },
+      { outcome: { ...confirmed.outcome, category: "phishing" } },
     ],
   ])("records no details for %s", async (_name, overrides) => {
     const ctx = await enrolled();
@@ -464,7 +705,7 @@ describe("new payer enforcement report", () => {
         ...overrides,
         requestDetails: [
           "fake_login_or_verification_page",
-          "bulk_card_validation",
+          "non_consenting_victims",
         ],
       }),
     ).resolves.toMatchObject({ decision: "held" });
@@ -480,7 +721,7 @@ describe("new payer enforcement report", () => {
     expect(decisions).toMatchObject([
       {
         decision: "qualified",
-        scope: ["payment_fraud"],
+        scope: ["crypto_theft_or_fraud"],
         restriction: "none",
         notice: "none",
         modelCost: { status: "unknown" },
