@@ -15,6 +15,10 @@ export function isReportChatId(chatId: string): boolean {
   return chatId.startsWith(REPORT_CHAT_PREFIX);
 }
 
+/** Notification request ID prefixes for a posted report and a retest reminder. */
+export const SCHEDULE_REPORT_POST = "schedule-report";
+export const SCHEDULE_RETEST_POST = "schedule-retest";
+
 /** Posting every run would bury real news; only new Findings, or a first report, reach the chat. */
 export function shouldPostReport({
   hasChat,
@@ -34,7 +38,7 @@ export type ReportChatEntry = {
   repeated: boolean;
 };
 
-function escapeMarkdown(text: string): string {
+export function escapeMarkdown(text: string): string {
   return text.replace(/[\\`*_[\]()<>#|~!]/g, "\\$&").replace(/\s+/g, " ");
 }
 

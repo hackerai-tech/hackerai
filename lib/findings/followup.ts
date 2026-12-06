@@ -2,7 +2,10 @@ import type { FindingDetailRecord } from "@/types/finding";
 
 export type FindingFollowupIntent = "verify" | "retest" | "hunt";
 
-const readReport = (finding: FindingDetailRecord) =>
+/** The saved report a follow-up refers to; the Agent reads its content. */
+type FollowupFinding = Pick<FindingDetailRecord, "finding_id" | "updated_at">;
+
+const readReport = (finding: FollowupFinding) =>
   `Read get_report for finding_id ${JSON.stringify(finding.finding_id)} in this source chat. The last viewed revision was ${finding.updated_at}; read the current saved report before acting.`;
 
 const SCOPE =
@@ -10,7 +13,7 @@ const SCOPE =
 
 /** A bounded hunt for the seed's root cause on sibling surfaces. Saves only
  * Agent assessments to the report's hunt history; never creates findings. */
-function huntPrompt(finding: FindingDetailRecord): string {
+function huntPrompt(finding: FollowupFinding): string {
   return [
     "Hunt for other surfaces in the currently authorized target that may share this saved finding's root cause.",
     readReport(finding),
@@ -26,7 +29,7 @@ function huntPrompt(finding: FindingDetailRecord): string {
  * With recordRetest, the Agent saves its judgment to the report's retest
  * history through start_finding_retest and complete_finding_retest. */
 export function findingFollowupPrompt(
-  finding: FindingDetailRecord,
+  finding: FollowupFinding,
   intent: FindingFollowupIntent,
   { recordRetest = false }: { recordRetest?: boolean } = {},
 ): string {

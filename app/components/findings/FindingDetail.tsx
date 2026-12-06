@@ -59,6 +59,7 @@ import {
   FindingEvidenceBadge,
 } from "./FindingEvidenceBadge";
 import { FindingFollowupActions } from "./FindingFollowupActions";
+import { FindingRetestReminder } from "./FindingRetestReminder";
 import {
   FindingAgentRetests,
   RETEST_OUTCOMES,
@@ -854,6 +855,13 @@ export function FindingDetail({
               value="retests"
               className="pt-6 focus-visible:outline-none"
             >
+              {retestState.reminder_arm ? (
+                <FindingRetestReminder
+                  arm={retestState.reminder_arm}
+                  finding={finding}
+                  chatTitle={retestState.chat_title}
+                />
+              ) : null}
               <FindingAgentRetests state={retestState} />
             </Tabs.Content>
           ) : null}

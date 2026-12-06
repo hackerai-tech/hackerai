@@ -47,10 +47,12 @@ export async function updateFindingReport(
   action: "save" | "pause" | "resume" | "run" | "archive" | "delete",
   id?: string,
   definition?: ScheduleDefinition,
+  /** Saves a retest reminder for this finding instead of a report. */
+  findingId?: string,
 ) {
-  return request<{ at?: number }>("/api/schedules", {
+  return request<{ at?: number; posted?: boolean }>("/api/schedules", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action, id, definition }),
+    body: JSON.stringify({ action, id, definition, findingId }),
   });
 }

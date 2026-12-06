@@ -14,11 +14,13 @@ import {
   listenForDesktopNotificationOpen,
   readAgentInputNotificationsEnabled,
   SCHEDULE_REPORT_NOTIFICATION_TITLE,
+  SCHEDULE_RETEST_NOTIFICATION_TITLE,
   showBrowserAgentInputNotification,
   showDesktopAgentInputNotification,
   type AgentInputTransport,
   type PendingAgentInput,
 } from "@/lib/chat/agent-input-notifications";
+import { SCHEDULE_RETEST_POST } from "@/lib/schedules/report-chat";
 
 function useOpenChat() {
   const router = useRouter();
@@ -127,7 +129,9 @@ export function useScheduleReportNotifications(userId: string): void {
           showBrowserAgentInputNotification(
             item,
             openChat,
-            SCHEDULE_REPORT_NOTIFICATION_TITLE,
+            item.requestId.startsWith(`${SCHEDULE_RETEST_POST}:`)
+              ? SCHEDULE_RETEST_NOTIFICATION_TITLE
+              : SCHEDULE_REPORT_NOTIFICATION_TITLE,
           ),
       });
     }

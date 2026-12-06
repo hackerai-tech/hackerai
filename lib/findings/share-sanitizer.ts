@@ -2,6 +2,7 @@ import {
   isToolInputValidationError,
   SAFE_TOOL_INPUT_ERROR_TEXT,
 } from "../chat/tool-error-display";
+import { RETEST_REMINDER_PART_TYPE } from "../schedules/retest-reminder";
 
 type SharedFindingPart = {
   type: "data-shared-finding";
@@ -66,6 +67,8 @@ const sanitizeFindingToolPart = (part: any): SharedFindingPart | null => {
 
 export const sanitizeFindingPartsForShare = (parts: any[]): any[] =>
   parts.flatMap((part) => {
+    // A prepared retest request is the owner's private follow-up.
+    if (part?.type === RETEST_REMINDER_PART_TYPE) return [];
     if (
       (part?.type === "dynamic-tool" &&
         PRIVATE_FINDING_FOLLOWUP_TOOLS.has(part?.toolName)) ||

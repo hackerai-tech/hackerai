@@ -52,6 +52,13 @@ const mockHandleInitialChatAndUserMessage = jest.fn<any>();
 const mockCancelAgentTriggerRun = jest.fn<any>();
 const mockCloseAgentApprovalSession = jest.fn<any>();
 const mockGetUserIDAndPro = jest.fn<any>();
+const mockRetestReminderAccess = jest.fn<any>();
+jest.mock("@/lib/schedules/access", () => ({
+  ...jest.requireActual<typeof import("@/lib/schedules/access")>(
+    "@/lib/schedules/access",
+  ),
+  canUseRetestReminders: mockRetestReminderAccess,
+}));
 const mockGetFeatureFlagResult = jest.fn<any>();
 const mockTriggerTask = jest.fn<any>();
 const mockGoalMutation = jest.fn<any>();
@@ -221,6 +228,7 @@ describe("web request correlation at Agent dispatch", () => {
       userId: "user-1",
       subscription: "pro",
     });
+    mockRetestReminderAccess.mockReset().mockResolvedValue(false);
     usePersistedChats();
     getUserCustomization.mockResolvedValue(null);
     stripLocalDesktopSourcePaths.mockImplementation(
@@ -427,6 +435,33 @@ describe("web request correlation at Agent dispatch", () => {
       expect(sessions.start).not.toHaveBeenCalled();
     },
   );
+
+  it("refuses a reminder send when the flag is off before saving or dispatching", async () => {
+    const response = await start("/api/agent", "full_access", requestId, {
+      retestReminder: true,
+    });
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({
+      cause: "Retest reminders are currently disabled.",
+    });
+    expect(mockRetestReminderAccess).toHaveBeenCalledWith("user-1", "pro");
+    expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+    expect(mockTriggerTask).not.toHaveBeenCalled();
+    expect(sessions.start).not.toHaveBeenCalled();
+  });
+
+  it("admits a reminder send when the flag is on", async () => {
+    mockRetestReminderAccess.mockResolvedValue(true);
+
+    const response = await start("/api/agent", "full_access", requestId, {
+      retestReminder: true,
+    });
+
+    expect(response.status).toBe(200);
+    expect(mockRetestReminderAccess).toHaveBeenCalledWith("user-1", "pro");
+    expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+  });
 
   it("preserves valid history and empty parts arrays", async () => {
     const messages = [

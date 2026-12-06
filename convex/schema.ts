@@ -637,6 +637,9 @@ export default defineSchema({
     // The chat that receives this schedule's reports, and when it last did.
     chat_id: v.optional(v.string()),
     posted_at: v.optional(v.number()),
+    // Set on a retest reminder: runs post the prepared retest request into
+    // this finding's source chat instead of a Findings report.
+    finding_id: v.optional(v.string()),
   })
     .index("by_user_and_state", ["user_id", "state"])
     .index("by_state_and_next_at", ["state", "next_at"]),
@@ -925,6 +928,9 @@ export default defineSchema({
     limitations: v.optional(v.array(v.string())),
     environment: v.optional(agentRetestEnvironmentValidator),
     result_key: v.optional(v.string()),
+    // When this finding's retest reminder was last posted before the retest
+    // started. Saved at start so attribution survives a deleted schedule.
+    reminder_posted_at: v.optional(v.number()),
   })
     .index("by_finding_and_started", ["finding_id", "started_at"])
     .index("by_finding_and_message", ["finding_id", "assistant_message_id"])

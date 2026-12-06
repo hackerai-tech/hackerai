@@ -1,5 +1,6 @@
 import { parseGoalCommand, goalResumeMessage } from "@/lib/goals/commands";
 import { useRef, RefObject, useEffect, useLayoutEffect, useState } from "react";
+import { flushSync } from "react-dom";
 
 import { useMutation } from "convex/react";
 import { getConvexSize, type Value } from "convex/values";
@@ -24,6 +25,8 @@ import { getPendingAgentLongRunStart } from "@/lib/chat/agent-long-transport";
 import {
   GoalSubmissionUnconfirmedError,
   isGoalWorkspaceSelectionRefusal,
+  RetestReminderRefusedError,
+  type AdmissionWording,
 } from "@/lib/chat/goal-submission";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
 import {
@@ -83,6 +86,17 @@ import {
 type StopCompactor =
   typeof import("@/lib/chat/compaction/prune-tool-outputs").compactMessageForStorage;
 
+// A prepared retest request is not a goal, so the admission-aware sender
+// gets this wording for failures that carry no server reason.
+const RETEST_ADMISSION_WORDING: AdmissionWording = {
+  busy: "Another request is starting in this task. Try again in a moment.",
+  failed: "Nothing was sent. Try again.",
+};
+const RETEST_SEND_UNCONFIRMED =
+  "The request may have been sent. Check this task before sending again.";
+const RETEST_SEND_UNAVAILABLE =
+  "This task cannot confirm a send right now. Nothing was sent.";
+
 type StopSnapshot = {
   parts: ChatMessage["parts"];
   preparation?: "not_needed" | "measurement_failed";
@@ -100,6 +114,11 @@ interface UseChatHandlersProps {
   goalGeneration?: number;
   persistedTriggerRunId?: string;
   sendDisabledReason?: string;
+  /**
+   * Why the selected computer cannot run an Agent turn, even while the chat is
+   * in Ask, where `sendDisabledReason` leaves it out.
+   */
+  agentComputerSendDisabledReason?: string;
   pendingUserWait?: ActiveAgentUserWait | null;
   chatId: string;
   messages: ChatMessage[];
@@ -107,7 +126,12 @@ interface UseChatHandlersProps {
     message?: any,
     options?: { body?: any },
   ) => void | Promise<void>;
-  sendGoalMessage?: (message: any, options?: { body?: any }) => Promise<void>;
+  /** Resolves at durable admission; rejects when the request is refused. */
+  sendGoalMessage?: (
+    message: any,
+    options?: { body?: any },
+    wording?: AdmissionWording,
+  ) => Promise<void>;
   sendQueuedMessage?: (
     id: string,
     body: Record<string, unknown>,
@@ -180,6 +204,7 @@ export const useChatHandlers = ({
   onStopCallback,
   resetAutoContinueCount,
   sendDisabledReason,
+  agentComputerSendDisabledReason,
   pendingUserWait,
   goalState,
   goalGeneration,
@@ -189,10 +214,14 @@ export const useChatHandlers = ({
   const isSubmittingReplyRef = useRef(false);
   const { setIsAutoResuming } = useDataStreamDispatch();
   const sendDisabledReasonRef = useCommittedRef(sendDisabledReason);
+  const agentComputerSendDisabledReasonRef = useCommittedRef(
+    agentComputerSendDisabledReason,
+  );
   const {
     getInput,
     getUploadedFiles,
     chatMode,
+    setChatMode,
     clearInput,
     clearUploadedFiles,
     todos,
@@ -225,6 +254,10 @@ export const useChatHandlers = ({
   // values.
   const requestSelectedModelRef = useCommittedRef(requestSelectedModel);
   const chatModeRef = useCommittedRef(chatMode);
+  const chatModeGenerationRef = useRef(0);
+  useLayoutEffect(() => {
+    chatModeGenerationRef.current += 1;
+  }, [chatMode]);
   const messageQueueRef = useLatestRef(messageQueue);
   const sandboxPreferenceRef = useCommittedRef(sandboxPreference);
   const desktopEnvironmentIdRef = useCommittedRef(desktopEnvironmentId);
@@ -862,6 +895,11 @@ export const useChatHandlers = ({
     e: React.FormEvent,
     inputOverride?: string,
     structuredReply = false,
+    /**
+     * A standalone Agent turn, such as a prepared retest request: the text is
+     * never read as a goal command and never resumes a waiting goal.
+     */
+    standalone = false,
   ): Promise<boolean> => {
     e.preventDefault();
     // Completing a durable wait does not require this computer. Keep the
@@ -879,7 +917,7 @@ export const useChatHandlers = ({
     let goalCommand;
     let resumeMessage: string | undefined;
     let goalSettings: Record<string, unknown> = {};
-    if (!pendingUserWait && !structuredReply) {
+    if (!pendingUserWait && !structuredReply && !standalone) {
       try {
         goalCommand = parseGoalCommand(input);
       } catch (error) {
@@ -892,6 +930,7 @@ export const useChatHandlers = ({
     // A reply to a request for help continues that goal; an explicitly paused
     // goal remains paused. The saved state is checked again before admission.
     const resumeOnReply =
+      !standalone &&
       !pendingUserWait &&
       !goalCommand &&
       isExistingChat &&
@@ -1057,7 +1096,8 @@ export const useChatHandlers = ({
     if (uploadedFiles.some((file) => file.uploading || file.error)) {
       return false;
     }
-    const currentChatMode = chatModeRef.current;
+    const startingChatMode = chatModeRef.current;
+    const currentChatMode = standalone ? "agent" : startingChatMode;
     const hasUnavailableLocalFiles = uploadedFiles.some(
       (file) =>
         file.storage === "local-desktop" &&
@@ -1261,8 +1301,19 @@ export const useChatHandlers = ({
     const serverSendingQueued = messageQueueRef.current.some(
       (queued) => queued.dispatching,
     );
+    // A reminder must reach the admission check as its own request. If work
+    // started during validation, keep the card available to retry.
+    if (
+      standalone &&
+      (statusRef.current !== "ready" || serverSendingQueued) &&
+      !stoppedGoalForMessage
+    ) {
+      toast.info(RETEST_ADMISSION_WORDING.busy);
+      return false;
+    }
     // While an Agent run is starting or streaming, honor the queue behavior.
     if (
+      !standalone &&
       !stoppedGoalForMessage &&
       (status === "streaming" || status === "submitted" || serverSendingQueued)
     ) {
@@ -1392,6 +1443,7 @@ export const useChatHandlers = ({
         agentPermissionMode: agentPermissionModeRef.current,
         selectedModel: requestSelectedModel,
         ...(goalCommand ? { goal: goalCommand } : {}),
+        ...(standalone ? { retestReminder: true } : {}),
         ...goalSettings,
       },
     };
@@ -1419,6 +1471,42 @@ export const useChatHandlers = ({
         );
         return false;
       }
+    } else if (standalone) {
+      // Fail closed: the plain sender cannot tell a refused request from a
+      // sent one, so it is never used here.
+      if (!sendGoalMessage) throw new Error(RETEST_SEND_UNAVAILABLE);
+      // The transport reads the committed mode. Switch only after validation,
+      // and preserve a mode the user selected while validation was pending.
+      const modeSwitchVisit = chatVisitRef.current;
+      let switchedModeGeneration: number | undefined;
+      if (chatModeRef.current !== "agent") {
+        if (chatModeRef.current !== startingChatMode) return false;
+        flushSync(() => setChatMode("agent"));
+        switchedModeGeneration = chatModeGenerationRef.current;
+      }
+      try {
+        // Resolves at durable admission, so a refused request is never
+        // reported, counted or cleared as sent. A server reason is rethrown
+        // as it is; the sender's own fallbacks use the retest wording.
+        await sendGoalMessage(
+          outgoingMessage,
+          outgoingOptions,
+          RETEST_ADMISSION_WORDING,
+        );
+      } catch (error) {
+        if (error instanceof RetestReminderRefusedError) {
+          if (
+            chatVisitRef.current === modeSwitchVisit &&
+            switchedModeGeneration === chatModeGenerationRef.current
+          ) {
+            setChatMode(startingChatMode);
+          }
+          throw error.reason;
+        }
+        if (error instanceof GoalSubmissionUnconfirmedError)
+          throw new Error(RETEST_SEND_UNCONFIRMED);
+        throw error;
+      }
     } else {
       void runChatAction("send message", () =>
         sendMessage(outgoingMessage, outgoingOptions),
@@ -1433,6 +1521,55 @@ export const useChatHandlers = ({
     });
     clearSubmittedDraft();
     return true;
+  };
+
+  const handleSubmitRef = useCommittedRef(handleSubmit);
+  /**
+   * One-click Send for a prepared retest request a schedule posted. It is its
+   * own Agent turn: it does not replace an unsent draft, answer a paused
+   * Agent, or resume a goal. Resolves true once the request is admitted and
+   * false when it was refused before sending; rejects when the send fails.
+   */
+  const handleSendRetestReminder = async (
+    request: string,
+  ): Promise<boolean> => {
+    if (getInput().trim() || getUploadedFiles().length > 0) {
+      toast.info("Send or clear your draft first", {
+        description: "The retest request stays here until you send it.",
+      });
+      return false;
+    }
+    if (pendingUserWait) {
+      toast.info("Answer the Agent first", {
+        description:
+          "This task is waiting for your reply. Send the retest request after it.",
+      });
+      return false;
+    }
+    // The request runs in Agent mode, so the computer must be ready for Agent
+    // even when the chat is in Ask; checked before the mode switch.
+    const disabledReason =
+      sendDisabledReasonRef.current ||
+      agentComputerSendDisabledReasonRef.current;
+    if (disabledReason) {
+      toast.info(disabledReason);
+      return false;
+    }
+    // Refused before the mode switch, like the offline case below.
+    if (!sendGoalMessage) throw new Error(RETEST_SEND_UNAVAILABLE);
+    // Before the mode switch: an offline click must not change the composer.
+    if (!getOnlineStatusSnapshot()) {
+      toast.info("You're offline", {
+        description: "Reconnect before sending the retest request.",
+      });
+      return false;
+    }
+    return handleSubmitRef.current(
+      { preventDefault: () => {} } as React.FormEvent,
+      request,
+      false,
+      true,
+    );
   };
 
   const handleStop = async (options?: {
@@ -2314,6 +2451,7 @@ export const useChatHandlers = ({
     /** Changes when Send Now releases the queue hold. */
     sendNowReleaseVersion,
     handleSubmit,
+    handleSendRetestReminder,
     handleStop,
     handleRegenerate,
     handleRetry,

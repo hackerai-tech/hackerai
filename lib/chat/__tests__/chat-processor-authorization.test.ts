@@ -184,3 +184,40 @@ describe("processChatMessages authorization metadata", () => {
     );
   });
 });
+
+describe("processChatMessages UI-only parts", () => {
+  it("never sends a prepared retest request card to the model", async () => {
+    process.env.OPENAI_API_KEY = "test-key";
+    mockModerationsCreate.mockResolvedValue({
+      results: [{ categories: {}, category_scores: { illicit: 0 } }],
+    });
+    const note = { type: "text" as const, text: "Scheduled retest." };
+
+    const result = await processChatMessages({
+      messages: [
+        makeMessage("Find issues in my app"),
+        {
+          id: "reminder",
+          role: "assistant",
+          parts: [
+            note,
+            {
+              type: "data-finding-retest-reminder",
+              data: { findingId: "finding-1", request: "Retest it" },
+            },
+          ],
+        },
+        { ...makeMessage("Retest it"), id: "message-2" },
+      ],
+      mode: "agent",
+      userId: "user-1",
+      subscription: "pro",
+    });
+
+    // The visible note stays; only the UI part is removed.
+    expect(result.processedMessages[1].parts).toEqual([note]);
+    expect(JSON.stringify(result.processedMessages)).not.toContain(
+      "data-finding-retest-reminder",
+    );
+  });
+});

@@ -36,10 +36,14 @@ jest.mock("@/lib/findings/retest-policy", () => ({
 jest.mock("@/lib/findings/agent-retest-service", () => ({
   getAgentRetestHistory: (...args: unknown[]) => mockHistory(...args),
 }));
+jest.mock("@/lib/schedules/access", () => ({
+  getRetestReminderArm: (...args: unknown[]) => mockReminders(...args),
+}));
 import * as route from "../route";
 
 const mockEnabled = jest.fn(),
-  mockHistory = jest.fn();
+  mockHistory = jest.fn(),
+  mockReminders = jest.fn();
 
 const get = (findingId: string | null) =>
   ({
@@ -53,6 +57,7 @@ describe("/api/finding-retests", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockEnabled.mockResolvedValue(true);
+    mockReminders.mockResolvedValue(null);
   });
 
   it("requires a signed-in user before reading anything", async () => {
@@ -107,6 +112,16 @@ describe("/api/finding-retests", () => {
       chat_title: "Scan",
       retests,
     });
+
+    // Users in the experiment get their arm, control included, so the
+    // browser can record exposure for both.
+    for (const arm of ["test", "control"]) {
+      mockReminders.mockResolvedValue(arm);
+      expect(await (await route.GET(get("finding-1"))).json()).toMatchObject({
+        reminder_arm: arm,
+      });
+    }
+    expect(mockReminders).toHaveBeenLastCalledWith("owner", "pro");
   });
 
   it("hides findings the user can't read and rejects invalid IDs", async () => {

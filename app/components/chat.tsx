@@ -56,6 +56,7 @@ import { userInputQuestionsSchema } from "@/lib/chat/user-input-questions";
 import { useGlobalState } from "../contexts/GlobalState";
 import { resolveFreeDesktopSandboxPreference } from "@/lib/activation/free-desktop-sandbox";
 import { useComposerInput } from "../contexts/ComposerState";
+import { RetestReminderSendContext } from "./RetestReminderCard";
 import { useChatRoutePresentation } from "../contexts/ChatRoutePresentationContext";
 import {
   type ActiveAgentToolApprovalRequest,
@@ -74,9 +75,12 @@ import {
 import { getSafeErrorEventMessage } from "@/lib/utils/error-event";
 import { getBranchErrorMessage } from "@/lib/chat/branch-error";
 import {
+  GOAL_ADMISSION_WORDING,
   GoalSubmissionUnconfirmedError,
   isGoalAdmissionRefused,
+  RetestReminderRefusedError,
   isGoalWorkspaceSelectionRefusal,
+  type AdmissionWording,
 } from "@/lib/chat/goal-submission";
 import {
   cancelAgentLongRealtimeStreams,
@@ -581,8 +585,10 @@ export const Chat = ({ autoResume }: { autoResume: boolean }) => {
 
 const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   const convex = useConvex();
-  const { sendDisabledReason: connectionSendDisabledReason } =
-    useSelectedComputerConnection();
+  const {
+    sendDisabledReason: connectionSendDisabledReason,
+    agentSendDisabledReason: agentConnectionSendDisabledReason,
+  } = useSelectedComputerConnection();
   const params = useParams();
   const pathname = usePathname();
   // The URL owns the displayed chat. Back/Forward can restore the home-page
@@ -1670,11 +1676,16 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         metadata?: ChatMessage["metadata"];
       },
       options?: { body?: Record<string, unknown> },
+      wording: AdmissionWording = GOAL_ADMISSION_WORDING,
     ) => {
-      const disabledReason = computerSendDisabledReasonRef.current;
-      if (disabledReason) throw new Error(disabledReason);
-      if (goalAdmissionRef.current)
-        throw new Error("A goal is already starting.");
+      const isRetestReminder = options?.body?.retestReminder === true;
+      const refusalReason =
+        computerSendDisabledReasonRef.current ||
+        (goalAdmissionRef.current ? wording.busy : undefined);
+      if (refusalReason) {
+        const error = new Error(refusalReason);
+        throw isRetestReminder ? new RetestReminderRefusedError(error) : error;
+      }
       const id = uuidv4();
       let accepted = false;
       let resolveAdmission!: () => void;
@@ -1713,10 +1724,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         if (!accepted) {
           if (pending.aborted)
             throw new DOMException("Goal submission stopped", "AbortError");
-          throw (
-            pending.error ??
-            new Error("Goal could not start. Your draft is saved; try again.")
-          );
+          throw pending.error ?? new Error(wording.failed);
         }
       } catch (error) {
         // Stream setup can reject in the same turn as admission. Once the
@@ -1763,6 +1771,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         }
         // A late acknowledgement may arrive while the lookup is in flight.
         if (accepted) return;
+        if (isRetestReminder && rejected)
+          throw new RetestReminderRefusedError(error);
         if (
           !stopped &&
           !rejected &&
@@ -2780,6 +2790,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   // Chat handlers
   const {
     handleSubmit,
+    handleSendRetestReminder,
     handleStop,
     handleRegenerate,
     handleRetry,
@@ -2823,9 +2834,18 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     },
     resetAutoContinueCount,
     sendDisabledReason: computerSendDisabledReason,
+    agentComputerSendDisabledReason: agentConnectionSendDisabledReason,
     pendingUserWait,
     computerTabsEnabled,
   });
+
+  // One-click Send for a prepared retest request a schedule posted. The
+  // context value stays stable so posted cards do not re-render with the chat.
+  const sendRetestReminderRef = useCommittedRef(handleSendRetestReminder);
+  const sendRetestReminder = useCallback(
+    (request: string) => sendRetestReminderRef.current(request),
+    [sendRetestReminderRef],
+  );
 
   const agentRunActive =
     !!activeTriggerRunId ||
@@ -3381,53 +3401,59 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                       <SlowLoadingNotice key={chatId} label="Loading task…" />
                     </div>
                   ) : (
-                    <Messages
-                      key={chatId}
-                      chatId={chatId}
-                      pendingSteers={agentRunActive ? pendingSteers : undefined}
-                      scrollRef={scrollRef}
-                      contentRef={contentRef}
-                      messages={messages}
-                      setMessages={setMessages}
-                      onRegenerate={handleRegenerate}
-                      onRetry={handleRetry}
-                      onContinue={
-                        goalOwnsAbandonedRun ? undefined : handleContinue
-                      }
-                      onReconnect={resumeStream}
-                      onEditMessage={handleEditMessage}
-                      onBranchMessage={handleBranchMessage}
-                      status={status}
-                      error={error || null}
-                      paginationStatus={paginatedMessages.status}
-                      loadMore={paginatedMessages.loadMore}
-                      isMobile={isMobile}
-                      tempChatFileDetails={tempChatFileDetails}
-                      finishReason={chatDataForCurrentChat?.finish_reason}
-                      continueDisabledReason={
-                        showLocalAutoContinue
-                          ? "Continuing automatically."
-                          : computerSendDisabledReason
-                      }
-                      stoppedComputerReconnected={stoppedComputerReconnected({
-                        finishReason: chatDataForCurrentChat?.finish_reason,
-                        savedSandboxPreference: storedSandboxType,
-                        sandboxPreference,
-                        computerUnavailableReason: computerSendDisabledReason,
-                      })}
-                      agentRunSpendCapWarning={agentRunSpendCapWarning}
-                      uploadStatus={uploadStatus}
-                      summarizationStatus={summarizationStatus}
-                      mode={
-                        chatMode ??
-                        (chatDataForCurrentChat as any)?.default_model_slug
-                      }
-                      chatTitle={chatTitle}
-                      branchedFromChatId={branchedFromChatId}
-                      branchedFromChatTitle={branchedFromChatTitle}
-                      anchorMessageId={timelineAnchorMessageId}
-                      contentInsetEndAdjustment={composerOverlayHeight}
-                    />
+                    <RetestReminderSendContext.Provider
+                      value={sendRetestReminder}
+                    >
+                      <Messages
+                        key={chatId}
+                        chatId={chatId}
+                        pendingSteers={
+                          agentRunActive ? pendingSteers : undefined
+                        }
+                        scrollRef={scrollRef}
+                        contentRef={contentRef}
+                        messages={messages}
+                        setMessages={setMessages}
+                        onRegenerate={handleRegenerate}
+                        onRetry={handleRetry}
+                        onContinue={
+                          goalOwnsAbandonedRun ? undefined : handleContinue
+                        }
+                        onReconnect={resumeStream}
+                        onEditMessage={handleEditMessage}
+                        onBranchMessage={handleBranchMessage}
+                        status={status}
+                        error={error || null}
+                        paginationStatus={paginatedMessages.status}
+                        loadMore={paginatedMessages.loadMore}
+                        isMobile={isMobile}
+                        tempChatFileDetails={tempChatFileDetails}
+                        finishReason={chatDataForCurrentChat?.finish_reason}
+                        continueDisabledReason={
+                          showLocalAutoContinue
+                            ? "Continuing automatically."
+                            : computerSendDisabledReason
+                        }
+                        stoppedComputerReconnected={stoppedComputerReconnected({
+                          finishReason: chatDataForCurrentChat?.finish_reason,
+                          savedSandboxPreference: storedSandboxType,
+                          sandboxPreference,
+                          computerUnavailableReason: computerSendDisabledReason,
+                        })}
+                        agentRunSpendCapWarning={agentRunSpendCapWarning}
+                        uploadStatus={uploadStatus}
+                        summarizationStatus={summarizationStatus}
+                        mode={
+                          chatMode ??
+                          (chatDataForCurrentChat as any)?.default_model_slug
+                        }
+                        chatTitle={chatTitle}
+                        branchedFromChatId={branchedFromChatId}
+                        branchedFromChatTitle={branchedFromChatTitle}
+                        anchorMessageId={timelineAnchorMessageId}
+                        contentInsetEndAdjustment={composerOverlayHeight}
+                      />
+                    </RetestReminderSendContext.Provider>
                   )}
                 </div>
               ) : (

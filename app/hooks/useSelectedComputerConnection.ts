@@ -94,12 +94,18 @@ export function useSelectedComputerConnection() {
   const computerConnectionPending = selectedNativeDesktop
     ? desktopBridgeStatus === "idle" || desktopBridgeStatus === "connecting"
     : heartbeatPending || initialConnectionPending;
+  // Why an Agent turn could not run on the selected computer, whatever the
+  // current mode: a send that switches to Agent checks it before switching.
+  const agentSendDisabledReason =
+    sandboxPreference !== "e2b" && !connected
+      ? computerConnectionPending
+        ? "Checking your computer connection"
+        : "Reconnect your computer or choose another environment"
+      : undefined;
   const selectedComputerUnavailable =
-    isAgentMode(chatMode) && sandboxPreference !== "e2b" && !connected;
+    isAgentMode(chatMode) && agentSendDisabledReason !== undefined;
   const sendDisabledReason = selectedComputerUnavailable
-    ? computerConnectionPending
-      ? "Checking your computer connection"
-      : "Reconnect your computer or choose another environment"
+    ? agentSendDisabledReason
     : undefined;
 
   return {
@@ -107,5 +113,6 @@ export function useSelectedComputerConnection() {
     computerConnectionPending,
     selectedComputerUnavailable,
     sendDisabledReason,
+    agentSendDisabledReason,
   };
 }
