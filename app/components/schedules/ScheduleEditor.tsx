@@ -35,7 +35,11 @@ function timeZoneOptions(selected: string) {
     typeof Intl.supportedValuesOf === "function"
       ? Intl.supportedValuesOf("timeZone")
       : [];
-  return !selected || zones.includes(selected) ? zones : [selected, ...zones];
+  // Chromium omits UTC from the enumeration, but schedules accept it.
+  const options = zones.includes("UTC") ? zones : ["UTC", ...zones];
+  return !selected || options.includes(selected)
+    ? options
+    : [selected, ...options];
 }
 
 function localDateTime(at: number) {
