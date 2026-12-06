@@ -106,6 +106,37 @@ it.each([['{"role":"user","role":"admin"}'], ['{"a":1,"\\u0061":2}']])(
     ).toBe(raw);
   },
 );
+it.each([['{"host":"a","443":"https","80":"http"}'], ['{"10":1,"9":2}']])(
+  "shows JSON %s unformatted when formatting would reorder its numeric keys",
+  (raw) => {
+    render(
+      <WorkspaceFilePreview
+        {...callbacks}
+        file={{ name: "ports.json", path: "ports.json", text: raw }}
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: "Formatted", exact: true }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(
+      screen.getByText((_, element) => element?.tagName === "PRE").textContent,
+    ).toBe(raw);
+  },
+);
+it.each([
+  ['{"2":1,"10":2,"a":3}', '{\n  "2": 1,\n  "10": 2,\n  "a": 3\n}'],
+  ['{"a":1,"4294967295":2}', '{\n  "a": 1,\n  "4294967295": 2\n}'],
+])("pretty-prints JSON %s whose key order survives formatting", (raw, out) => {
+  render(
+    <WorkspaceFilePreview
+      {...callbacks}
+      file={{ name: "keys.json", path: "keys.json", text: raw }}
+    />,
+  );
+  expect(
+    screen.getByText((_, element) => element?.tagName === "PRE").textContent,
+  ).toBe(out);
+});
 it("pretty-prints JSON whose sibling objects share key names", () => {
   render(
     <WorkspaceFilePreview

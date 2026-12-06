@@ -34,21 +34,28 @@ function decimalKey(token: string): string | null {
 
 /**
  * True when valid JSON survives a parse/stringify round trip: every number
- * literal keeps its value and no object repeats a key (JSON.parse keeps only
- * the last value for a repeated key).
+ * literal keeps its value, no object repeats a key (JSON.parse keeps only
+ * the last value for a repeated key), and no object's keys are reordered
+ * (JavaScript lists array-index keys such as "80" first, in ascending order).
  */
 function jsonRoundTrips(json: string): boolean {
-  const openObjectKeys: Set<string>[] = [];
+  // lastIndex is the object's last array-index key, or Infinity once a
+  // non-index key appears, so any later index key would move ahead of it.
+  const openObjects: { keys: Set<string>; lastIndex: number }[] = [];
   for (const [token, quoted, colon] of json.matchAll(
     /("(?:[^"\\]|\\.)*")(\s*:)?|[{}]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
   )) {
-    if (token === "{") openObjectKeys.push(new Set());
-    else if (token === "}") openObjectKeys.pop();
+    if (token === "{") openObjects.push({ keys: new Set(), lastIndex: -1 });
+    else if (token === "}") openObjects.pop();
     else if (colon) {
-      const keys = openObjectKeys.at(-1);
+      const object = openObjects.at(-1);
       const key: string = JSON.parse(quoted);
-      if (!keys || keys.has(key)) return false;
-      keys.add(key);
+      if (!object || object.keys.has(key)) return false;
+      object.keys.add(key);
+      const index = /^(?:0|[1-9]\d*)$/.test(key) ? Number(key) : Infinity;
+      if (index >= 2 ** 32 - 1) object.lastIndex = Infinity;
+      else if (index < object.lastIndex) return false;
+      else object.lastIndex = index;
     } else if (quoted === undefined) {
       if (decimalKey(token) !== decimalKey(String(Number(token)))) return false;
     }
