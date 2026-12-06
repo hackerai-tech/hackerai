@@ -21,6 +21,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { useMediaQuery } from "@/hooks/use-media-query";
+import { detectTextDirection } from "@/lib/chat/markdown-direction";
 
 interface QueuedMessagesPanelProps {
   messages: QueuedMessage[];
@@ -122,6 +123,9 @@ const QueuedMessageRow = ({
 }: QueuedMessageRowProps) => {
   const [editText, setEditText] = useState(message.text);
   const canHover = useMediaQuery("(hover: hover) and (pointer: fine)");
+  // Lay out an Arabic or Hebrew prompt right to left, so truncation clips its
+  // end and punctuation stays on the correct side.
+  const dir = detectTextDirection(message.text) ?? undefined;
 
   const startEditing = () => {
     setEditText(message.text);
@@ -196,6 +200,7 @@ const QueuedMessageRow = ({
                 <TooltipTrigger asChild>
                   <div
                     tabIndex={0}
+                    dir={dir}
                     className="text-sm truncate text-foreground rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     {message.text}
@@ -206,13 +211,14 @@ const QueuedMessageRow = ({
                   align="start"
                   sideOffset={8}
                   collisionPadding={16}
-                  className="max-w-[min(36rem,calc(100vw-2rem))] max-h-[min(50vh,var(--radix-tooltip-content-available-height))] overflow-y-auto overscroll-contain whitespace-pre-wrap wrap-anywhere text-sm text-left text-pretty leading-relaxed p-4"
+                  dir={dir}
+                  className="max-w-[min(36rem,calc(100vw-2rem))] max-h-[min(50vh,var(--radix-tooltip-content-available-height))] overflow-y-auto overscroll-contain whitespace-pre-wrap wrap-anywhere text-sm text-start text-pretty leading-relaxed p-4"
                 >
                   {message.text}
                 </TooltipContent>
               </Tooltip>
             ) : (
-              <div className="text-sm truncate text-foreground">
+              <div dir={dir} className="text-sm truncate text-foreground">
                 {message.text}
               </div>
             )}
