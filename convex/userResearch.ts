@@ -7,6 +7,7 @@ import {
   type QueryCtx,
 } from "./lib/serviceFunctions";
 import { validateUserResearchServiceKey } from "./lib/userResearchAuth";
+import { extractMessageText } from "./lib/messageText";
 import {
   researchCohortReportValidator,
   researchCoverageValidator,
@@ -73,28 +74,6 @@ const researchMode = (
   return "unknown";
 };
 
-const extractText = (parts: unknown[]): string =>
-  parts
-    .flatMap((part) => {
-      if (
-        !part ||
-        typeof part !== "object" ||
-        !("type" in part) ||
-        !("text" in part)
-      ) {
-        return [];
-      }
-      const candidate = part as { type?: unknown; text?: unknown };
-      return candidate.type === "text" && typeof candidate.text === "string"
-        ? [candidate.text]
-        : [];
-    })
-    .join("\n")
-    .trim()
-    .slice(0, MAX_MESSAGE_CHARS)
-    // Convex cannot serialize a surrogate pair split by the UTF-16 limit.
-    .replace(/[\uD800-\uDBFF]$/, "");
-
 const getRunningResearchMember = async (
   ctx: ResearchCtx,
   analysisId: string,
@@ -117,6 +96,24 @@ const getRunningResearchMember = async (
     throw new ConvexError("User is not part of this research run");
   }
   return { run, member };
+};
+
+/**
+ * The audited inclusive time bounds of a pre-event member, or undefined when
+ * the run samples representative lifetime history. Messages must be created
+ * inside these bounds; update_time is an additional exclusion guard for edits.
+ */
+const getEvidenceWindow = (
+  run: Doc<"research_runs">,
+  member: Doc<"research_run_members">,
+): { startAt: number; endAt: number } | undefined => {
+  if ((run.sampling_mode ?? "representative") !== "pre_event") return undefined;
+  const endAt = member.evidence_anchor_at;
+  const days = run.evidence_window_days;
+  if (endAt === undefined || days === undefined) {
+    throw new ConvexError("Pre-event research evidence window is incomplete");
+  }
+  return { startAt: endAt - days * DAY_MS, endAt };
 };
 
 export const createRun = mutation({
@@ -409,30 +406,16 @@ export const listRepresentativeChats = query({
       "maxChats",
     );
 
-    const samplingMode = run.sampling_mode ?? "representative";
-    const evidenceWindowEndAt = member.evidence_anchor_at;
-    const evidenceWindowDays = run.evidence_window_days;
-    if (
-      samplingMode === "pre_event" &&
-      (evidenceWindowEndAt === undefined || evidenceWindowDays === undefined)
-    ) {
-      throw new ConvexError("Pre-event research evidence window is incomplete");
-    }
-    const evidenceWindowStartAt =
-      evidenceWindowEndAt !== undefined && evidenceWindowDays !== undefined
-        ? evidenceWindowEndAt - evidenceWindowDays * DAY_MS
-        : undefined;
+    const evidenceWindow = getEvidenceWindow(run, member);
 
     const queryChats = (minimumUpdatedAt?: number) =>
       ctx.db.query("chats").withIndex("by_user_and_updated", (q) => {
         const scoped = q.eq("user_id", args.userId);
-        const lowerBound =
-          minimumUpdatedAt ??
-          (samplingMode === "pre_event" ? evidenceWindowStartAt : undefined);
+        const lowerBound = minimumUpdatedAt ?? evidenceWindow?.startAt;
         if (lowerBound === undefined) return scoped;
         const afterLowerBound = scoped.gte("update_time", lowerBound);
-        return samplingMode === "pre_event"
-          ? afterLowerBound.lte("update_time", evidenceWindowEndAt!)
+        return evidenceWindow
+          ? afterLowerBound.lte("update_time", evidenceWindow.endAt)
           : afterLowerBound;
       });
     const oldest = await queryChats().order("asc").first();
@@ -501,7 +484,12 @@ export const getMessageExcerpt = query({
   }),
   handler: async (ctx, args) => {
     validateUserResearchServiceKey(args.serviceKey);
-    await getRunningResearchMember(ctx, args.analysisId, args.userId);
+    const { run, member } = await getRunningResearchMember(
+      ctx,
+      args.analysisId,
+      args.userId,
+    );
+    const evidenceWindow = getEvidenceWindow(run, member);
     assertIntegerInRange(
       args.maxMessages,
       MIN_MESSAGES_PER_CHAT,
@@ -519,18 +507,40 @@ export const getMessageExcerpt = query({
 
     const firstLimit = Math.ceil(args.maxMessages / 2);
     const lastLimit = Math.floor(args.maxMessages / 2);
+    // Convex appends _creationTime to every index, so the existing chat index
+    // can seek directly to messages created in the audited window without
+    // another large-table backfill. Messages created earlier are intentionally
+    // excluded even if later edited inside the window; the update_time check
+    // below also excludes content edited after the audited event.
+    const queryMessages = () =>
+      ctx.db.query("messages").withIndex("by_chat_id", (q) => {
+        const chatRange = q.eq("chat_id", args.chatId);
+        return evidenceWindow
+          ? chatRange
+              .gte("_creationTime", evidenceWindow.startAt)
+              .lte("_creationTime", evidenceWindow.endAt)
+          : chatRange;
+      });
     const readEnd = async (direction: "asc" | "desc", limit: number) => {
       const rows: Doc<"messages">[] = [];
       let bytesRead = 0;
       let byteLimited = false;
-      for await (const message of ctx.db
-        .query("messages")
-        .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
-        .order(direction)) {
-        rows.push(message);
+      for await (const message of queryMessages().order(direction)) {
         // Count the full stored document, including hidden/tool/reasoning
-        // content and the lookahead, before applying any output filtering.
+        // content, out-of-window rows, and the lookahead, before filtering.
         bytesRead += getDocumentSize(message);
+        if (
+          evidenceWindow &&
+          (message.update_time < evidenceWindow.startAt ||
+            message.update_time > evidenceWindow.endAt)
+        ) {
+          if (bytesRead >= EXCERPT_END_READ_BYTES) {
+            byteLimited = true;
+            break;
+          }
+          continue;
+        }
+        rows.push(message);
         if (rows.length >= limit) break;
         if (bytesRead >= EXCERPT_END_READ_BYTES) {
           byteLimited = true;
@@ -564,7 +574,7 @@ export const getMessageExcerpt = query({
         ) {
           return [];
         }
-        const text = extractText(message.parts);
+        const text = extractMessageText(message.parts, MAX_MESSAGE_CHARS);
         return text ? [{ role: message.role, text }] : [];
       });
 

@@ -9,7 +9,8 @@ import { createChatFinishObserver } from "@/lib/api/chat-finish-observer";
 import { markLoopRecoveryCheckpoint } from "@/lib/chat/message-reconciliation";
 import { resolvePaidProAutoModel } from "@/lib/ai/paid-model-routing";
 import { isExpandedAgentContextEligible } from "@/lib/experiments/agent-model-context";
-import { isAbliterationModel } from "@/lib/ai/abliteration";
+import { getAgentContextPolicy } from "@/lib/ai/agent-context-budget";
+import { isInferenceCyberModel } from "@/lib/ai/inference";
 import {
   enforceRegionalSubscriptionFirst,
   subscriptionFirstCountryFromRequest,
@@ -34,7 +35,8 @@ import {
   AGENT_LOOP_CONTINUATION_PROMPT,
   PROVIDER_DISCONNECT_CONTINUATION_PROMPT,
 } from "@/lib/chat/agent-long-provider-retry";
-import { createRecoverableProviderErrorFilter } from "@/lib/chat/provider-error-stream";
+import { createProviderErrorDeferral } from "@/lib/chat/provider-error-stream";
+import { isTrustedBrowserHandoffReadFailure } from "@/lib/ai/browser-handoff/read-error";
 import { selectTaskOutcomeSurvey } from "@/lib/feedback/select-task-outcome";
 import { evaluateAbliteratedModel } from "@/lib/experiments/abliterated-model";
 import { AbliteratedModelTelemetry } from "@/lib/analytics/abliterated-model";
@@ -104,6 +106,11 @@ import {
 } from "@/lib/token-utils";
 import { ChatSDKError } from "@/lib/errors";
 import PostHogClient from "@/app/posthog";
+import {
+  checkFreeCostCapWithExposure,
+  freeAllowancePolicyForAssignment,
+  resolveFreeAllowanceResetAssignment,
+} from "@/lib/experiments/free-allowance-reset";
 import { getRegionalExecutionContextForVercelRequest } from "@/lib/api/trigger-region";
 import {
   captureAgentBudgetAbort,
@@ -168,6 +175,7 @@ import {
   createVisionSummaryRecoveryController,
   describeImageAttachmentsWithAuxiliaryVision,
   describeImageWithAuxiliaryVision,
+  getAuxiliaryVisionRecoveryFailureDiagnostic,
 } from "@/lib/chat/auxiliary-vision";
 import { summarizeIncompleteToolParts } from "@/lib/chat/tool-abort-utils";
 import {
@@ -202,15 +210,10 @@ import {
 } from "@/lib/utils/stream-writer-utils";
 import { Id } from "@/convex/_generated/dataModel";
 import { phLogger } from "@/lib/posthog/server";
+import type { ExperimentAnalyticsContext } from "@/lib/analytics/experiment-context";
 import { PAID_FUNNEL_EVENTS } from "@/lib/analytics/paid-funnel";
 import { readAnalyticsRequestContext } from "@/lib/analytics/request-context";
 import { buildAgentStepLimitTelemetry } from "@/lib/analytics/agent-step-limit-telemetry";
-import {
-  captureDeepSeekV4Pro0813ExperimentExposure,
-  evaluateDeepSeekV4Pro0813Experiment,
-  getActiveDeepSeekV4Pro0813ExperimentAssignment,
-  getDeepSeekV4Pro0813ExperimentContext,
-} from "@/lib/experiments/deepseek-v4-pro-0813";
 import {
   evaluateFlashRouting,
   getActiveFlashRoutingAssignment,
@@ -243,9 +246,11 @@ import {
 import { resolveProjectExecutionContext } from "@/lib/chat/project-context";
 import { isDesktopPreference } from "@/lib/sandbox/environment";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
+import { canUseSchedules } from "@/lib/schedules/access";
 import {
   createAgentStream,
   initAgentStreamState,
+  recordExplicitModelFallback,
   resetServedModelTelemetryForRetry,
   retryUsesDifferentModel,
   type AgentStreamContext,
@@ -263,6 +268,7 @@ import {
 } from "@/lib/chat/multimodal-tool-result-recovery";
 import {
   detectAssistantContentLoopFromParts,
+  getProviderRetryUsageOptions,
   shouldRetryProviderStreamAfterNonDurableOutputLimit,
   shouldRetryProviderStreamAfterReasoningOnlyOutput,
   shouldRetryProviderStreamAfterInterruptedToolInput,
@@ -411,10 +417,25 @@ export const createChatHandler = () => {
         organizationId,
         freeQuotaSubject: legacyQuotaSubject,
         freeUsageQuotaSubject,
+        analyticsAccountCohort,
+        accountCreatedAt,
       } = identity;
       const freeQuotaSubject = freeUsageQuotaSubject ?? legacyQuotaSubject;
       paidDailyFreeAllowanceUserId = userId;
       const freeUsageSubject = freeQuotaSubject ?? userId;
+      // Never rejects; overlaps the remaining preflight and is awaited only
+      // at the cost-cap check, where exposure is recorded.
+      const freeAllowanceResetAssignmentPromise =
+        subscription === "free"
+          ? resolveFreeAllowanceResetAssignment({
+              posthog: (posthog ??= PostHogClient()),
+              userId,
+              subscription,
+              freeUsageSubject,
+              accountCreatedAt,
+              analyticsAccountCohort,
+            })
+          : Promise.resolve(undefined);
       let selectedModelOverride: SelectedModel | undefined =
         normalizeSelectedModelOverrideForSubscription(
           coerceSelectedModel(rawSelectedModel ?? null),
@@ -506,7 +527,11 @@ export const createChatHandler = () => {
           newMessages: requestMessages,
           regenerate,
           mode,
-          agentModelContextEnabled,
+          agentContextPolicy: getAgentContextPolicy({
+            subscription,
+            mode,
+            selectedModelOverride,
+          }),
           useClientMessagesForRegenerate,
         }),
       ]);
@@ -579,9 +604,30 @@ export const createChatHandler = () => {
         projectId: projectContext.projectId,
       });
 
+      // The weekly window is frozen for this request's check and settlement.
+      const freeAllowanceResetAssignment =
+        await freeAllowanceResetAssignmentPromise;
+      const freeAllowance = freeAllowancePolicyForAssignment(
+        freeAllowanceResetAssignment,
+      );
       const freeMonthlyBudgetSnapshot =
         subscription === "free"
-          ? await checkFreeMonthlyCostLimit(freeUsageSubject)
+          ? await checkFreeCostCapWithExposure(
+              () =>
+                checkFreeMonthlyCostLimit(
+                  freeUsageSubject,
+                  undefined,
+                  freeAllowance,
+                ),
+              {
+                posthog,
+                userId,
+                assignment: freeAllowanceResetAssignment,
+                surface: isAgentMode(mode) ? "agent" : "ask",
+                mode,
+                dedupeId: requestId,
+              },
+            )
           : null;
 
       // Free ask: pre-flight rate-limit before any token counting/model work.
@@ -691,25 +737,13 @@ export const createChatHandler = () => {
         subscription,
       });
 
-      const deepSeekV4Pro0813Experiment =
-        await evaluateDeepSeekV4Pro0813Experiment({
-          posthog: (posthog ??= PostHogClient()),
-          userId,
-          selectedModel,
-          requestId,
-        });
-      if (deepSeekV4Pro0813Experiment) {
-        selectedModel = deepSeekV4Pro0813Experiment.modelKey;
-      }
       selectedModel = resolvePaidProAutoModel({
         userId,
         subscription,
         selectedModel,
         selectedModelOverride,
         limitRescue: Boolean(limitRescue),
-        modelPolicyActive: Boolean(
-          abliteratedExperiment || deepSeekV4Pro0813Experiment,
-        ),
+        modelPolicyActive: Boolean(abliteratedExperiment),
       });
       let requestHasImages =
         countFileAttachments(fetched.truncatedMessages).imageCount > 0 ||
@@ -722,9 +756,7 @@ export const createChatHandler = () => {
         selectedModel,
         hasImages: requestHasImages,
         limitRescue: Boolean(limitRescue),
-        modelPolicyActive: Boolean(
-          abliteratedExperiment || deepSeekV4Pro0813Experiment,
-        ),
+        modelPolicyActive: Boolean(abliteratedExperiment),
       });
       if (flashRoutingAssignment)
         selectedModel = flashRoutingAssignment.modelKey;
@@ -735,6 +767,8 @@ export const createChatHandler = () => {
       const findingHuntAssignment = isAgentMode(mode)
         ? isFindingHuntsEnabled(userId)
         : Promise.resolve(false);
+      const scheduleToolsEnabled =
+        isAgentMode(mode) && canUseSchedules(subscription);
       const notesEnabled =
         (subscription !== "free" || isAgentMode(mode)) &&
         (userCustomization?.include_notes ?? true);
@@ -827,8 +861,10 @@ export const createChatHandler = () => {
           throw error;
         }
 
-        const allowanceReservation =
-          await reservePaidDailyFreeAllowanceRequest(allowanceContext);
+        const allowanceReservation = await reservePaidDailyFreeAllowanceRequest(
+          allowanceContext,
+          { requireExistingConsent: !limitRescue },
+        );
         error.metadata = {
           ...error.metadata,
           paidDailyFreeAllowance: paidDailyFreeAllowanceStatusToMetadata(
@@ -874,11 +910,6 @@ export const createChatHandler = () => {
         });
       }
 
-      const activeDeepSeekV4Pro0813Experiment =
-        getActiveDeepSeekV4Pro0813ExperimentAssignment(
-          deepSeekV4Pro0813Experiment,
-          selectedModel,
-        );
       const activeFlashRoutingAssignment = getActiveFlashRoutingAssignment(
         flashRoutingAssignment,
         selectedModel,
@@ -897,20 +928,18 @@ export const createChatHandler = () => {
         subscription,
         requestId: assistantMessageId,
       });
-      const routingExperimentContext = activeAbliteratedExperiment
-        ? {
-            key: activeAbliteratedExperiment.key,
-            variant: activeAbliteratedExperiment.variant,
-            requestId: assistantMessageId,
-          }
-        : ((activeFlashRoutingAssignment && {
-            ...activeFlashRoutingAssignment,
-            requestId: assistantMessageId,
-            startedAt: Date.now(),
-          }) ??
-          getDeepSeekV4Pro0813ExperimentContext(
-            activeDeepSeekV4Pro0813Experiment,
-          ));
+      const routingExperimentContext: ExperimentAnalyticsContext | undefined =
+        activeAbliteratedExperiment
+          ? {
+              key: activeAbliteratedExperiment.key,
+              variant: activeAbliteratedExperiment.variant,
+              requestId: assistantMessageId,
+            }
+          : activeFlashRoutingAssignment && {
+              ...activeFlashRoutingAssignment,
+              requestId: assistantMessageId,
+              startedAt: Date.now(),
+            };
 
       usageRefundTracker.recordDeductions(rateLimitInfo);
 
@@ -1097,7 +1126,11 @@ export const createChatHandler = () => {
                 notesRelevantRecallEnabled:
                   notesEnabled && (await notesRecallAssignment),
                 findingHuntToolsEnabled: await findingHuntAssignment,
+                ...(scheduleToolsEnabled && {
+                  scheduleTools: { organizationId },
+                }),
                 signal: userStopSignal.signal,
+                onReaderUsage: (usage) => usageTracker.recordReaderUsage(usage),
               },
             );
 
@@ -1390,6 +1423,7 @@ export const createChatHandler = () => {
               paidDailyFreeAllowanceReservation
                 ? createPaidDailyFreeAllowanceBudgetSnapshot(
                     paidDailyFreeAllowanceReservation,
+                    mode,
                   )
                 : null;
             const effectiveBudgetSnapshot =
@@ -1424,7 +1458,7 @@ export const createChatHandler = () => {
             let retryUsedFallbackModel = false;
             const retrySelectionModel =
               abliteratedExperiment &&
-              isAbliterationModel(abliteratedExperiment.modelKey)
+              isInferenceCyberModel(abliteratedExperiment.modelKey)
                 ? abliteratedExperiment.baselineModel
                 : selectedModel;
             const isAutoModel = isAutoModelSelectionForRetry({
@@ -1433,7 +1467,7 @@ export const createChatHandler = () => {
             });
             let fallbackModel =
               abliteratedExperiment &&
-              isAbliterationModel(abliteratedExperiment.modelKey)
+              isInferenceCyberModel(abliteratedExperiment.modelKey)
                 ? abliteratedExperiment.baselineModel
                 : getRetryFallbackModel(
                     maxBaselineModel ?? selectedModel,
@@ -1556,6 +1590,7 @@ export const createChatHandler = () => {
                         configuredModelId,
                         accountingModel: usageRecordArgs.accountingModel,
                         rateLimitInfo,
+                        modelFallback: state.usageModelFallback,
                       });
                       const cutOff = state.stoppedDueToBudgetExhaustion;
                       capturePaidDailyFreeAllowanceServerEvent({
@@ -1592,6 +1627,7 @@ export const createChatHandler = () => {
                       await recordFreeMonthlyCost(
                         freeUsageSubject,
                         usageCostRecord.costDollars,
+                        freeAllowance,
                       );
                     } else {
                       const deductionResult = await deductUsage(
@@ -1672,6 +1708,7 @@ export const createChatHandler = () => {
                         accountingModel: usageRecordArgs.accountingModel,
                         rateLimitInfo,
                         billingBreakdown,
+                        modelFallback: state.usageModelFallback,
                       });
                     }
                     captureUsageCost({
@@ -1893,10 +1930,8 @@ export const createChatHandler = () => {
                 }),
               abliteratedTelemetry,
               ...(activeAbliteratedExperiment &&
-                isAbliterationModel(activeAbliteratedExperiment.modelKey) && {
+                isInferenceCyberModel(activeAbliteratedExperiment.modelKey) && {
                   abliteratedStepRouting: {
-                    inferenceCyberEnabled:
-                      activeAbliteratedExperiment.inferenceCyberEnabled,
                     baselineModel: activeAbliteratedExperiment.baselineModel,
                     generationStepLimit:
                       activeAbliteratedExperiment.generationStepLimit,
@@ -1996,6 +2031,7 @@ export const createChatHandler = () => {
                 preemptiveTimeout?.isPreemptive() ? "timeout" : null,
             };
 
+            let lastStreamModel = selectedModel;
             const createStream = (
               modelName: string,
               excludedProviderModelSlugs?: readonly string[],
@@ -2007,21 +2043,18 @@ export const createChatHandler = () => {
               streamCtx.tools = getToolsForModel(modelName);
               streamCtx.excludedProviderModelSlugs = excludedProviderModelSlugs;
               setCurrentModelName(modelName);
+              if (retryUsesDifferentModel(lastStreamModel, modelName)) {
+                recordExplicitModelFallback(
+                  state,
+                  trackedProvider.languageModel(modelName).modelId,
+                );
+                lastStreamModel = modelName;
+              }
               return createAgentStream(modelName, streamCtx, state);
             };
 
             let result;
             try {
-              captureDeepSeekV4Pro0813ExperimentExposure({
-                posthog,
-                userId,
-                subscription,
-                mode,
-                selectedModelOverride,
-                selectedModel,
-                configuredModel: configuredModelId,
-                assignment: activeDeepSeekV4Pro0813Experiment,
-              });
               result = await createStream(selectedModel);
             } catch (error) {
               const shouldRecoverVisionApiError =
@@ -2039,6 +2072,7 @@ export const createChatHandler = () => {
               if (
                 !isRetryWithFallback &&
                 !userStopSignal.signal.aborted &&
+                !isTrustedBrowserHandoffReadFailure(error) &&
                 (shouldRecoverAbliterationApiError ||
                   (isProviderApiError(error) &&
                     !(error instanceof AbliterationVisionError) &&
@@ -2142,22 +2176,17 @@ export const createChatHandler = () => {
               }
             }
 
+            // onFinish below drops this attempt's terminal error/finish only
+            // once its retry is merged; otherwise they are published unchanged.
+            // A failed local safety read is never recovered: publish it at once.
+            const primaryProviderErrors = createProviderErrorDeferral({
+              publishImmediately: () =>
+                isTrustedBrowserHandoffReadFailure(state.providerError),
+            });
             const mergePrimaryStream = (
               stream: Parameters<typeof writer.merge>[0],
             ) => {
-              writer.merge(
-                stream.pipeThrough(
-                  createRecoverableProviderErrorFilter(
-                    () =>
-                      !isRetryWithFallback &&
-                      shouldRetryAbliterationError(
-                        activeAbliteratedExperiment,
-                        activeModelName,
-                        userStopSignal.signal,
-                      ),
-                  ),
-                ),
-              );
+              writer.merge(stream.pipeThrough(primaryProviderErrors.filter()));
             };
 
             mergePrimaryStream(
@@ -2313,7 +2342,12 @@ export const createChatHandler = () => {
                       state.providerError ??
                       new Error("Direct vision route failed");
 
+                    // Provider recovery cannot repair a failed local browser
+                    // safety read; fence it before any model selection.
                     primaryProviderRecovery: if (
+                      !isTrustedBrowserHandoffReadFailure(
+                        state.providerError,
+                      ) &&
                       !uncertainToolOutcome &&
                       (!loopTriggeredRetry || loopContinuation !== undefined) &&
                       (shouldRecoverAbliterationStreamError ||
@@ -2430,6 +2464,9 @@ export const createChatHandler = () => {
                             userId,
                             subscription,
                             ...extractErrorDetails(summaryError),
+                            ...getAuxiliaryVisionRecoveryFailureDiagnostic(
+                              summaryError,
+                            ),
                           });
                         }
                       }
@@ -2590,9 +2627,13 @@ export const createChatHandler = () => {
                             emptyResponseContinuation ??
                             prepareProviderDisconnectContinuation(messages);
                           if (!continuation?.preservedCompletedToolCount) {
-                            usageTracker.prepareModelRetry({
-                              isLoopRecovery: loopTriggeredRetry,
-                            });
+                            usageTracker.prepareModelRetry(
+                              getProviderRetryUsageOptions({
+                                loopRecovery: loopTriggeredRetry,
+                                nonDurableOutputLimit:
+                                  shouldRetryNonDurableOutputLimit,
+                              }),
+                            );
                           }
                           if (
                             continuation &&
@@ -2616,9 +2657,13 @@ export const createChatHandler = () => {
                           }
                         } else if (shouldRetryWithVisionSummary) {
                           state.finalMessages = recoveredVisionMessages!;
-                          usageTracker.prepareModelRetry({
-                            isLoopRecovery: loopTriggeredRetry,
-                          });
+                          usageTracker.prepareModelRetry(
+                            getProviderRetryUsageOptions({
+                              loopRecovery: loopTriggeredRetry,
+                              nonDurableOutputLimit:
+                                shouldRetryNonDurableOutputLimit,
+                            }),
+                          );
                         } else if (shouldRetryWithoutImageToolResults) {
                           state.finalMessages =
                             omitTrailingStepStartAssistantMessage(
@@ -2626,10 +2671,14 @@ export const createChatHandler = () => {
                             );
                         } else {
                           // Ordinary failed-provider retries replace model usage;
-                          // loop recovery retains work already delivered.
-                          usageTracker.prepareModelRetry({
-                            isLoopRecovery: loopTriggeredRetry,
-                          });
+                          // loop recovery and output-limit legs stay billed.
+                          usageTracker.prepareModelRetry(
+                            getProviderRetryUsageOptions({
+                              loopRecovery: loopTriggeredRetry,
+                              nonDurableOutputLimit:
+                                shouldRetryNonDurableOutputLimit,
+                            }),
+                          );
                         }
 
                         abliteratedTelemetry?.setMessageId(retryMessageId);
@@ -2679,9 +2728,14 @@ export const createChatHandler = () => {
                                 const retryAssistant = retryMessages.findLast(
                                   (message) => message.role === "assistant",
                                 );
+                                // A failed local safety read is the terminal
+                                // error; never replace it with a provider empty answer.
                                 const retryEmptyResponse =
                                   !retryAborted &&
                                   !userStopSignal.signal.aborted &&
+                                  !isTrustedBrowserHandoffReadFailure(
+                                    state.providerError,
+                                  ) &&
                                   isTerminalEmptyAssistantResponse(
                                     retryAssistant?.parts ?? [],
                                     state.streamFinishReason,
@@ -2751,9 +2805,20 @@ export const createChatHandler = () => {
                                   isProviderContentFilterFinishReason(
                                     state.streamFinishReason,
                                   );
+                                // A local browser safety read can fail during a
+                                // fallback leg; it is terminal, never success.
+                                // A failed prepareStep never sets an "error"
+                                // finish reason, so the error itself decides.
+                                const retryTerminalTrustedLocalReadError =
+                                  !retryAborted &&
+                                  isTrustedBrowserHandoffReadFailure(
+                                    state.providerError,
+                                  );
                                 const outcome = retryAborted
                                   ? "aborted"
-                                  : providerContentBlocked || retryEmptyResponse
+                                  : providerContentBlocked ||
+                                      retryTerminalTrustedLocalReadError ||
+                                      retryEmptyResponse
                                     ? "error"
                                     : "success";
                                 captureAgentCompletionAnalytics({
@@ -2811,12 +2876,14 @@ export const createChatHandler = () => {
                                       stepCount: state.agentStepCount,
                                       stepLimitReached:
                                         state.stoppedDueToStepLimit,
+                                      finalStepHasText: state.lastStepHasText,
                                       todoRunMetrics:
                                         getTodoManager().getRunMetrics(),
                                     }),
                                 });
                                 if (
                                   providerContentBlocked ||
+                                  retryTerminalTrustedLocalReadError ||
                                   retryEmptyResponse
                                 ) {
                                   chatLogger!.emitUnexpectedError(
@@ -3026,15 +3093,23 @@ export const createChatHandler = () => {
                           }),
                         );
 
+                        primaryProviderErrors.discard();
                         retryScheduled = true;
                         return; // Skip normal cleanup - retry handles it
                       }
                     }
 
+                    // No recovery (success, declined or Stop): publish the
+                    // held terminal chunks before any trailing writes.
+                    primaryProviderErrors.release();
+
+                    // A failed local safety read is the terminal error; a
+                    // stale "stop" must not replace it with a provider empty answer.
                     if (
                       terminalEmptyResponse &&
                       !isAborted &&
-                      !userStopSignal.signal.aborted
+                      !userStopSignal.signal.aborted &&
+                      !isTrustedBrowserHandoffReadFailure(state.providerError)
                     ) {
                       state.streamFinishReason = "error";
                       state.providerError = new Error(
@@ -3183,9 +3258,17 @@ export const createChatHandler = () => {
                       isProviderContentFilterFinishReason(
                         state.streamFinishReason,
                       );
+                    // A failed local browser safety read is never recovered
+                    // above, so its terminal error cannot be reported as success.
+                    // A failed prepareStep never sets an "error" finish reason
+                    // (it is unset or a completed step's), so the error decides.
+                    const terminalTrustedLocalReadError =
+                      !isAborted &&
+                      isTrustedBrowserHandoffReadFailure(state.providerError);
                     const outcome = isAborted
                       ? "aborted"
                       : finalProviderContentBlocked ||
+                          terminalTrustedLocalReadError ||
                           visionSummaryRecoveryFailure ||
                           (terminalEmptyResponse &&
                             state.streamFinishReason === "error")
@@ -3235,6 +3318,7 @@ export const createChatHandler = () => {
                         configuredMaxSteps: state.configuredMaxSteps,
                         stepCount: state.agentStepCount,
                         stepLimitReached: state.stoppedDueToStepLimit,
+                        finalStepHasText: state.lastStepHasText,
                         todoRunMetrics: getTodoManager().getRunMetrics(),
                       }),
                     });
@@ -3244,6 +3328,7 @@ export const createChatHandler = () => {
                       );
                     } else if (
                       finalProviderContentBlocked ||
+                      terminalTrustedLocalReadError ||
                       (terminalEmptyResponse &&
                         state.streamFinishReason === "error")
                     ) {

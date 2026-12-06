@@ -17,6 +17,7 @@ const mockDetachPaymentMethod = jest.fn();
 const mockUpdateCustomer = jest.fn();
 const mockRetrieveCharge = jest.fn();
 const mockUpdateCharge = jest.fn();
+const mockCreateRefund = jest.fn();
 const mockConvexMutation = jest.fn();
 const mockResolveUserIdsFromCustomer = jest.fn();
 
@@ -24,6 +25,7 @@ jest.mock("next/server", () => ({
   NextResponse: {
     json: jest.fn((body: unknown, init?: ResponseInit) => ({
       status: init?.status ?? 200,
+      headers: init?.headers,
       json: async () => body,
     })),
   },
@@ -51,6 +53,7 @@ jest.mock("@/app/api/stripe", () => ({
       retrieve: mockRetrieveCharge,
       update: mockUpdateCharge,
     },
+    refunds: { create: mockCreateRefund },
   },
 }));
 
@@ -401,11 +404,253 @@ describe("POST /api/fraud/webhook", () => {
     expect(mockUpdateCustomer).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps a failed customer lookup retryable before cleanup", async () => {
+  it.each(["fraudulent", "duplicate"])(
+    "acknowledges a %s dispute only after durable review for its deleted customer",
+    async (reason) => {
+      mockConstructEvent.mockImplementation(() => ({
+        id: "evt_dispute",
+        type: "charge.dispute.created",
+        data: {
+          object: {
+            id: "dp_fraudulent",
+            reason,
+            amount: 4200,
+            charge: "ch_disputed",
+            created: 1_788_000_000,
+          },
+        },
+      }));
+      mockResolveUserIdsFromCustomer.mockResolvedValue({
+        userIds: [],
+        orgId: null,
+        reason: "customer_deleted",
+      } as never);
+      let reviewRecorded = false;
+      mockConvexMutation.mockImplementation(async (operation: unknown) => {
+        if (operation === "extraUsage.claimWebhookProcessing") {
+          return reviewRecorded
+            ? { state: "review_required", acknowledgeReview: true }
+            : { state: "acquired" };
+        }
+        if (operation === "extraUsage.markFraudWebhookReviewRequired") {
+          reviewRecorded = true;
+          return null;
+        }
+        throw new Error("Unexpected fraud mutation");
+      });
+
+      const { POST } = await import("../route");
+      const response = await POST(makeRequest());
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        received: true,
+        reviewRequired: true,
+      });
+      expect(mockConvexMutation).toHaveBeenCalledWith(
+        "extraUsage.markFraudWebhookReviewRequired",
+        expect.objectContaining({
+          eventId: "evt_dispute",
+          claimToken: expect.any(String),
+          customerId: "cus_deleted",
+          reason: "deleted_customer_dispute",
+        }),
+      );
+      expect((await POST(makeRequest())).status).toBe(200);
+      expect(mockRetrieveCharge).toHaveBeenCalledTimes(1);
+      expect(mockResolveUserIdsFromCustomer).toHaveBeenCalledTimes(1);
+      expect(
+        mockConvexMutation.mock.calls.map(([operation]) => operation),
+      ).toEqual([
+        "extraUsage.claimWebhookProcessing",
+        "extraUsage.markFraudWebhookReviewRequired",
+        "extraUsage.claimWebhookProcessing",
+      ]);
+      expect(mockListCheckoutSessions).not.toHaveBeenCalled();
+      expect(mockListSubscriptions).not.toHaveBeenCalled();
+      expect(mockListPaymentMethods).not.toHaveBeenCalled();
+      expect(mockUpdateCustomer).not.toHaveBeenCalled();
+      expect(mockUpdateCharge).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a deleted-customer dispute retryable when recording review fails", async () => {
     mockResolveUserIdsFromCustomer.mockResolvedValue({
       userIds: [],
       orgId: null,
-      reason: "lookup_failed",
+      reason: "customer_deleted",
+    } as never);
+    mockConvexMutation.mockImplementation(async (operation: unknown) => {
+      if (operation === "extraUsage.claimWebhookProcessing")
+        return { state: "acquired" };
+      if (operation === "extraUsage.markFraudWebhookReviewRequired")
+        throw new Error("storage failure");
+      throw new Error("Unexpected fraud mutation");
+    });
+
+    const { POST } = await import("../route");
+    const response = await POST(makeRequest());
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: "Review record failed" });
+    expect(mockListSubscriptions).not.toHaveBeenCalled();
+  });
+
+  describe("early fraud warning for a deleted customer", () => {
+    const warningEvent = {
+      id: "evt_efw",
+      type: "radar.early_fraud_warning.created",
+      data: {
+        object: {
+          id: "issfr_deleted",
+          charge: "ch_efw",
+          fraud_type: "made_with_stolen_card",
+          created: 1_788_000_000,
+        },
+      },
+    };
+
+    beforeEach(() => {
+      mockConstructEvent.mockReturnValue(warningEvent);
+      mockRetrieveCharge.mockResolvedValue({
+        id: "ch_efw",
+        customer: "cus_deleted",
+        amount: 4200,
+        amount_refunded: 0,
+      } as never);
+      mockCreateRefund.mockResolvedValue({ id: "re_efw" } as never);
+      mockResolveUserIdsFromCustomer.mockResolvedValue({
+        userIds: [],
+        orgId: null,
+        reason: "customer_deleted",
+      } as never);
+    });
+
+    function expectNoCustomerCleanup() {
+      expect(mockListCheckoutSessions).not.toHaveBeenCalled();
+      expect(mockListSubscriptions).not.toHaveBeenCalled();
+      expect(mockListPaymentMethods).not.toHaveBeenCalled();
+      expect(mockUpdateCustomer).not.toHaveBeenCalled();
+      expect(mockUpdateCharge).not.toHaveBeenCalled();
+    }
+
+    it("records warning review after a terminal refund response and does not refund again", async () => {
+      mockCreateRefund.mockRejectedValueOnce({
+        statusCode: 400,
+        code: "charge_not_refundable",
+      } as never);
+      let reviewRecorded = false;
+      mockConvexMutation.mockImplementation(async (operation: unknown) => {
+        if (operation === "extraUsage.claimWebhookProcessing") {
+          return reviewRecorded
+            ? { state: "review_required" }
+            : { state: "acquired" };
+        }
+        if (operation === "extraUsage.markFraudWebhookReviewRequired") {
+          reviewRecorded = true;
+          return null;
+        }
+        throw new Error("Unexpected fraud mutation");
+      });
+
+      const { POST } = await import("../route");
+      for (let delivery = 0; delivery < 2; delivery++) {
+        const response = await POST(makeRequest());
+        expect(response.status).toBe(503);
+        expect(response.headers).toEqual({ "Retry-After": "600" });
+        expect(await response.json()).toEqual({
+          error: "Manual review required",
+          reviewRequired: true,
+        });
+      }
+
+      expect(mockCreateRefund).toHaveBeenCalledTimes(1);
+      expect(mockCreateRefund).toHaveBeenCalledWith(
+        { charge: "ch_efw", reason: "fraudulent", amount: 4200 },
+        { idempotencyKey: "efw-refund:issfr_deleted:4200" },
+      );
+      expect(mockRetrieveCharge).toHaveBeenCalledTimes(1);
+      expect(mockResolveUserIdsFromCustomer).toHaveBeenCalledTimes(1);
+      expect(
+        mockConvexMutation.mock.calls.map(([operation]) => operation),
+      ).toEqual([
+        "extraUsage.claimWebhookProcessing",
+        "extraUsage.markFraudWebhookReviewRequired",
+        "extraUsage.claimWebhookProcessing",
+      ]);
+      const { claimToken } = mockConvexMutation.mock.calls[0]![1] as {
+        claimToken: string;
+      };
+      expect(claimToken).toEqual(expect.any(String));
+      expect(mockConvexMutation).toHaveBeenNthCalledWith(
+        2,
+        "extraUsage.markFraudWebhookReviewRequired",
+        {
+          serviceKey: "service_role_test",
+          eventId: "evt_efw",
+          claimToken,
+          customerId: "cus_deleted",
+          reason: "deleted_customer_early_fraud_warning",
+        },
+      );
+      expect(mockCreateRefund.mock.invocationCallOrder[0]).toBeLessThan(
+        mockConvexMutation.mock.invocationCallOrder[1]!,
+      );
+      expectNoCustomerCleanup();
+    });
+
+    it("stays retryable without cleanup when recording review fails", async () => {
+      mockConvexMutation.mockImplementation(async (operation: unknown) => {
+        if (operation === "extraUsage.claimWebhookProcessing")
+          return { state: "acquired" };
+        if (operation === "extraUsage.markFraudWebhookReviewRequired")
+          throw new Error("storage failure");
+        throw new Error("Unexpected fraud mutation");
+      });
+
+      const { POST } = await import("../route");
+      const response = await POST(makeRequest());
+
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({ error: "Review record failed" });
+      expect(mockConvexMutation).toHaveBeenCalledWith(
+        "extraUsage.markFraudWebhookReviewRequired",
+        expect.objectContaining({
+          reason: "deleted_customer_early_fraud_warning",
+        }),
+      );
+      expectNoCustomerCleanup();
+    });
+
+    it("keeps other unmapped warning customers retryable without review", async () => {
+      mockResolveUserIdsFromCustomer.mockResolvedValue({
+        userIds: [],
+        orgId: "org_opaque",
+        reason: "no_active_memberships",
+      } as never);
+
+      const { POST } = await import("../route");
+      const response = await POST(makeRequest());
+
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({ error: "Handler failed" });
+      expect(mockConvexMutation).not.toHaveBeenCalledWith(
+        "extraUsage.markFraudWebhookReviewRequired",
+        expect.any(Object),
+      );
+      expectNoCustomerCleanup();
+    });
+  });
+
+  it.each([
+    "lookup_failed",
+    "legacy_user_metadata",
+    "missing_workos_organization_metadata",
+    "no_active_memberships",
+  ])("keeps a %s user lookup retryable before cleanup", async (reason) => {
+    mockResolveUserIdsFromCustomer.mockResolvedValue({
+      userIds: [],
+      orgId: null,
+      reason,
     } as never);
 
     const { POST } = await import("../route");
@@ -478,6 +723,38 @@ describe("POST /api/fraud/webhook", () => {
     );
     expect(mockConvexMutation).not.toHaveBeenCalledWith(
       "extraUsage.finalizeWebhookProcessing",
+      expect.any(Object),
+    );
+  });
+
+  it("reports the charge before detaching the customer's other cards", async () => {
+    mockListPaymentMethods.mockResolvedValue({
+      data: [{ id: "pm_other_card" }],
+      has_more: false,
+    } as never);
+
+    const { POST } = await import("../route");
+    expect((await POST(makeRequest())).status).toBe(200);
+
+    // Stripe only blocks cards still attached when the charge is reported.
+    expect(mockDetachPaymentMethod).toHaveBeenCalledWith("pm_other_card");
+    expect(mockUpdateCharge.mock.invocationCallOrder[0]).toBeLessThan(
+      mockDetachPaymentMethod.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("stops before detaching cards when the fraud report fails", async () => {
+    mockUpdateCharge.mockRejectedValue(transientStripeError as never);
+    mockListPaymentMethods.mockResolvedValue({
+      data: [{ id: "pm_other_card" }],
+      has_more: false,
+    } as never);
+
+    const { POST } = await import("../route");
+    expect((await POST(makeRequest())).status).toBe(500);
+    expect(mockDetachPaymentMethod).not.toHaveBeenCalled();
+    expect(mockConvexMutation).not.toHaveBeenCalledWith(
+      "extraUsage.markWebhookHandled",
       expect.any(Object),
     );
   });

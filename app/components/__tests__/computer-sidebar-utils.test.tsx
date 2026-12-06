@@ -1,4 +1,4 @@
-import { getActionText } from "../computer-sidebar-utils";
+import { getActionText, getLanguageFromPath } from "../computer-sidebar-utils";
 import {
   computeShellTerminalBlock,
   getTerminalExecutionPhase,
@@ -176,5 +176,18 @@ describe("terminal Computer sidebar labels", () => {
     expect(
       getActionText({ ...terminal, executionPhase: "awaiting_approval" }),
     ).toBe("Awaiting approval");
+  });
+});
+
+describe("getLanguageFromPath", () => {
+  it.each(["notes.constructor", "payload.__proto__"])(
+    "falls back to text for %s instead of an inherited object member",
+    (path) => {
+      expect(getLanguageFromPath(path)).toBe("text");
+    },
+  );
+
+  it("still maps known extensions case-insensitively", () => {
+    expect(getLanguageFromPath("src/App.TSX")).toBe("typescript");
   });
 });

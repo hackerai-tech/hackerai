@@ -37,6 +37,7 @@ const mockInvoicesFinalize = jest.fn();
 const mockInvoicesPay = jest.fn();
 const mockInvoicesVoid = jest.fn();
 const mockInvoicesDelete = jest.fn();
+const mockCheckoutSessionsCreate = jest.fn();
 jest.mock("stripe", () => {
   const Stripe = jest.fn().mockImplementation(() => ({
     customers: {
@@ -44,6 +45,9 @@ jest.mock("stripe", () => {
     },
     subscriptions: {
       list: mockSubscriptionsList,
+    },
+    checkout: {
+      sessions: { create: mockCheckoutSessionsCreate },
     },
     invoices: {
       create: mockInvoicesCreate,
@@ -194,6 +198,7 @@ function makeMockCtx(opts?: {
   const webhooks: WebhookRow[] = [...(opts?.webhooks ?? [])];
   const revenue: RevenueRow[] = [...(opts?.revenue ?? [])];
   const rollups: UnitEconomicsDailyRow[] = [...(opts?.rollups ?? [])];
+  const teamRevenueDays: Array<{ _id: string; day: string }> = [];
 
   let nextId = 1;
   const mintId = () => `id-${nextId++}`;
@@ -202,11 +207,21 @@ function makeMockCtx(opts?: {
     return {
       withIndex: jest.fn((_indexName: string, predicate: any) => {
         const captured: Record<string, string> = {};
+        const lowerBounds: Record<string, number> = {};
+        const upperBounds: Record<string, number> = {};
         let depth = 0;
         const captureProxy = {
           eq: (field: string, value: string) => {
             captured[field] = value;
             depth++;
+            return captureProxy;
+          },
+          gte: (field: string, value: number) => {
+            lowerBounds[field] = value;
+            return captureProxy;
+          },
+          lt: (field: string, value: number) => {
+            upperBounds[field] = value;
             return captureProxy;
           },
         };
@@ -230,9 +245,20 @@ function makeMockCtx(opts?: {
             return webhooks.filter((r) => r.event_id === captured.event_id);
           }
           if (table === "revenue_events") {
+            if (captured.source) {
+              return revenue.filter(
+                (r: any) =>
+                  r.source === captured.source &&
+                  r.occurred_at >= lowerBounds.occurred_at &&
+                  r.occurred_at < upperBounds.occurred_at,
+              );
+            }
             return revenue.filter(
               (r) => r.idempotency_key === captured.idempotency_key,
             );
+          }
+          if (table === "team_extra_usage_revenue_daily") {
+            return teamRevenueDays.filter((r) => r.day === captured.day);
           }
           if (table === "unit_economics_daily") {
             return rollups.filter(
@@ -248,6 +274,7 @@ function makeMockCtx(opts?: {
 
         return {
           first: async () => matches[0] ?? null,
+          take: async (limit: number) => matches.slice(0, limit),
           unique: async () => {
             if (matches.length === 0) return null;
             if (matches.length > 1) {
@@ -274,11 +301,19 @@ function makeMockCtx(opts?: {
         else if (table === "processed_webhooks") webhooks.push(row);
         else if (table === "revenue_events") revenue.push(row);
         else if (table === "unit_economics_daily") rollups.push(row);
-        else throw new Error(`unexpected table: ${table}`);
+        else if (table === "team_extra_usage_revenue_daily") {
+          teamRevenueDays.push(row);
+        } else throw new Error(`unexpected table: ${table}`);
         return id;
       }),
       patch: jest.fn(async (id: string, patch: any) => {
-        const all: any[] = [...team, ...members, ...webhooks, ...rollups];
+        const all: any[] = [
+          ...team,
+          ...members,
+          ...webhooks,
+          ...rollups,
+          ...teamRevenueDays,
+        ];
         const row = all.find((r) => r._id === id);
         if (!row) throw new Error(`row ${id} not found`);
         Object.assign(row, patch);
@@ -290,7 +325,7 @@ function makeMockCtx(opts?: {
     },
   };
 
-  return { ctx, team, members, webhooks, revenue, rollups };
+  return { ctx, team, members, webhooks, revenue, rollups, teamRevenueDays };
 }
 
 async function callDeduct(
@@ -845,6 +880,44 @@ describe("team auto-reload operation claims", () => {
       paymentAllowed: false,
       paymentBlockedReason: "reload_amount_insufficient",
     });
+  });
+});
+
+describe("createTeamPurchaseSession", () => {
+  it("refuses Checkout for a fraud-blocked team customer", async () => {
+    jest.clearAllMocks();
+    mockGetOrganization.mockResolvedValue({
+      stripeCustomerId: "cus_team",
+    } as never);
+    mockCustomerRetrieve.mockResolvedValue({
+      deleted: false,
+      metadata: {
+        blocked: "true",
+        blocked_reason: "early_fraud_warning:card_never_received",
+      },
+    } as never);
+    const { createTeamPurchaseSession } =
+      await import("../teamExtraUsageActions");
+    const { getSuspensionMessage } =
+      await import("../../lib/suspensionMessage");
+
+    // A member who joined after the fraud event has no user suspension.
+    const result = await (createTeamPurchaseSession as any).handler(
+      { runQuery: jest.fn().mockResolvedValue(null as never) },
+      {
+        serviceKey: SERVICE_KEY,
+        organizationId: ORG_ID,
+        userId: USER_ID,
+        amountDollars: 50,
+        baseUrl: "https://hackerai.test",
+      },
+    );
+
+    expect(result).toEqual({
+      url: null,
+      error: getSuspensionMessage("early_fraud_warning:card_never_received"),
+    });
+    expect(mockCheckoutSessionsCreate).not.toHaveBeenCalled();
   });
 });
 

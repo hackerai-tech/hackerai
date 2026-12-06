@@ -1,11 +1,20 @@
 import {
+  CURL_PROGRESS_WRITE_OUT,
+  getAttachmentDownloadFailureContext,
   recordAttachmentDownloadFailure,
   recordAttachmentDownloadBoundary,
   recordAttachmentCommandReceiver,
   recordAttachmentCommandSetupAttempt,
+  readAttachmentCommandReceiverClientError,
+  classifyRunnerSpawnError,
+  type AttachmentClientSelection,
+  type AttachmentCommandTerminal,
+  type AttachmentCommandReceiverClientError,
   type AttachmentDownloadBoundary,
+  type AttachmentDownloadShellContextObservation,
 } from "./attachment-download-diagnostics";
 import {
+  AUTHORIZED_FILE_REQUEST_ACL_DENIAL,
   DesktopFileBridgeError,
   desktopFileUnavailableMessage,
   getDesktopFileFailure,
@@ -17,6 +26,7 @@ import {
 
 import { CONNECTED_AGENT_BROWSER_GUIDANCE } from "@/lib/ai/browser-guidance";
 import { phLogger } from "@/lib/posthog/server";
+import { emitPostHogLog } from "@/lib/posthog/logs";
 import { WINDOWS_COMMAND_SHELL_GUIDANCE } from "@/lib/ai/windows-guidance";
 import {
   classifyPersistenceFailure,
@@ -25,20 +35,37 @@ import {
 import {
   createReceiverDiagnostics,
   type ReceiverCleanupReason,
+  type AttachmentLocalCopyOwnerStage,
 } from "@/lib/centrifugo/receiver-diagnostics";
 import { sandboxOperationChannel } from "@/packages/local/src/operation-channels";
 import {
   dispatchIsolatedOperation,
   RelayOperationReadinessTimeout,
+  type IsolatedOperationPhase,
 } from "@/lib/centrifugo/dispatch-operation";
 import {
+  AttachmentLocalCopySetupDeadlineError,
   runAttachmentCommand,
   throwIfAttachmentAborted,
 } from "./attachment-command";
 import { recordLocalCopyFailure } from "./local-copy-failure-context";
 import { abortableDelay } from "@/lib/utils/abortable-delay";
+import {
+  DESKTOP_SESSION_CHALLENGE,
+  DESKTOP_SESSION_PROOF,
+  continuesPastUnknownOutcome,
+  type DesktopDispatchGate,
+  type PublishedDesktopCommand,
+} from "@/lib/centrifugo/desktop-session";
+import {
+  LocalConnectionLostError,
+  type LocalOperationKind,
+  type LocalUnreconciledCause,
+} from "@/lib/chat/local-connection-stop";
+import { IncompleteFileWriteError } from "./incomplete-file-write";
 import { EventEmitter } from "events";
-import { Centrifuge, type Subscription } from "centrifuge";
+import { createHash } from "node:crypto";
+import { Centrifuge, errorCodes, type Subscription } from "centrifuge";
 
 import { generateCentrifugoToken } from "@/lib/centrifugo/jwt";
 import {
@@ -89,8 +116,12 @@ import {
   type NativePathResolutionFailure,
   type NativePathReceiverMode,
   getLocalFileRequestFailure,
+  hasUnknownExecutionOutcome,
   isLocalCommandRelayUnsubscribedError,
+  markDesktopStopUnconfirmed,
 } from "./local-sandbox-errors";
+import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
+import { classifyNativeTerminalError } from "@/lib/analytics/desktop-terminal-error-diagnostics";
 
 const VALID_MESSAGE_TYPES = new Set([
   "command_output_unavailable",
@@ -106,6 +137,8 @@ const VALID_MESSAGE_TYPES = new Set([
 const IGNORED_MESSAGE_TYPES = new Set([
   "command_output_ack",
   "command_output_resume",
+  DESKTOP_SESSION_CHALLENGE,
+  DESKTOP_SESSION_PROOF,
   "file_stat",
   "file_read",
   "file_write",
@@ -136,6 +169,9 @@ const COMMAND_CANCEL_RETRY_MS = 1500;
 const TRANSIENT_COMMAND_TIMEOUT_ERROR_PATTERN =
   /\b(?:deadline_exceeded|operation timed out:.*\btimeoutMs\b|exceeding ['"]?timeoutMs['"]?|Command timeout after \d+ms)\b/i;
 
+/** Which path of a local copy issued a setup command. */
+type LocalCopyRole = "source" | "destination";
+
 /** Classify rejected conversion output without retaining any path or output text. */
 function nativePathOutputShape(value: string) {
   if (value.startsWith("\uFEFF")) return "leading_bom";
@@ -149,6 +185,49 @@ function nativePathOutputShape(value: string) {
   return "relative_or_other";
 }
 
+const NATIVE_PATH_STDERR_SCAN_CODE_UNITS = 2048;
+
+type NativePathStderrFamily =
+  | "empty"
+  | "utility_name_prefix"
+  | "runtime_fatal_shape"
+  | "shell_command_not_found"
+  | "shell_no_such_file"
+  | "unknown";
+
+/**
+ * Classify returned conversion stderr by a fixed leading text shape only. A
+ * shape is not proof of its producer or cause, and no text is retained.
+ */
+function nativePathStderrFamily(
+  stderr: string,
+  exitCode: number,
+): NativePathStderrFamily {
+  if (stderr.length === 0) return "empty";
+  const line = stderr
+    .slice(0, NATIVE_PATH_STDERR_SCAN_CODE_UNITS)
+    .split(/[\r\n]/, 1)[0];
+  // MSYS2 cygpath.cc leads its own messages with its program name.
+  if (/^cygpath(?:\.exe)?: /.test(line)) return "utility_name_prefix";
+  if (exitCode === 127) {
+    const shellReport =
+      /^(?:\/(?:usr\/)?bin\/)?bash(?:\.exe)?: (?:line \d{1,8}: )?\/usr\/bin\/cygpath: (command not found|No such file or directory)$/.exec(
+        line,
+      );
+    if (shellReport)
+      return shellReport[1] === "command not found"
+        ? "shell_command_not_found"
+        : "shell_no_such_file";
+  }
+  // MSYS2/Cygwin api_fatal: "<n> [<thread>] <program> (<pid>) <path>: *** fatal error".
+  if (
+    /^ {0,16}\d{1,12} \[[A-Za-z0-9_]{1,32}\] /.test(line) &&
+    line.includes(": *** fatal error")
+  )
+    return "runtime_fatal_shape";
+  return "unknown";
+}
+
 type NativeReceiverErrorClass =
   | "authorization_invalid"
   | "origin_unavailable_or_denied"
@@ -156,6 +235,9 @@ type NativeReceiverErrorClass =
   | "authorization_send_unavailable"
   | "authorization_denied"
   | "authorization_response_invalid"
+  | "authorized_ipc_denied"
+  | "authorization_message_invalid"
+  | "authorized_file_request_invalid"
   | "other";
 
 // Exact public authorization errors from the Desktop native file command
@@ -181,6 +263,87 @@ const NATIVE_RECEIVER_ERROR_CLASSES: ReadonlyMap<
   ["Desktop operation was not authorized", "authorization_denied"],
   ["Invalid Desktop authorization response", "authorization_response_invalid"],
 ]);
+
+// Exact rejections of an authorized_desktop_file_request invocation: Tauri's
+// release ACL denial for that command (pinned tauri src/webview/mod.rs), the
+// authorization message shape check and the redeemed file request shape checks
+// (packages/desktop/src-tauri/src/lib.rs). Classified only when the receiver
+// reports that exact invoke boundary, so other adapters' text stays "other".
+const AUTHORIZED_NATIVE_RECEIVER_ERROR_CLASSES: ReadonlyMap<
+  string,
+  NativeReceiverErrorClass
+> = new Map([
+  [AUTHORIZED_FILE_REQUEST_ACL_DENIAL, "authorized_ipc_denied"],
+  ["Invalid Desktop operation", "authorization_message_invalid"],
+  ["Desktop operation type is missing", "authorized_file_request_invalid"],
+  [
+    "Desktop operation type is not allowed here",
+    "authorized_file_request_invalid",
+  ],
+  ["File path is missing", "authorized_file_request_invalid"],
+]);
+
+function nativeReceiverErrorClass(
+  message: string,
+  diagnostic: DesktopFileReceiverDiagnostic | undefined,
+): NativeReceiverErrorClass {
+  const authorizedInvoke =
+    diagnostic?.version === 1 &&
+    diagnostic.stage === "native_invoke" &&
+    diagnostic.adapter === "authorized_native";
+  return (
+    NATIVE_RECEIVER_ERROR_CLASSES.get(message) ??
+    (authorizedInvoke
+      ? AUTHORIZED_NATIVE_RECEIVER_ERROR_CLASSES.get(message)
+      : undefined) ??
+    "other"
+  );
+}
+
+/**
+ * Version 1 of the last sender step the read-only capability probe entered.
+ * Each phase means only that the server began that step. None implies that a
+ * request reached the Desktop, that native code ran, or that a step finished.
+ * - path_resolution: resolving the probe path (Windows may run a shell lookup).
+ * - token: minting the reply-channel token.
+ * - reply_subscription: reply client created; waiting for its subscription.
+ * - shared_presence / shared_publish: connection-channel presence check and
+ *   publish call (Desktop without operation channels).
+ * - control_ready ... ready_received: the existing isolated dispatch phases;
+ *   "publish" begins before operation authorization.
+ * - response_wait: dispatch returned; awaiting the matched native response.
+ * - response_received: matched response accepted; ACK and cleanup pending.
+ */
+type FileProbeSenderPhase =
+  | "path_resolution"
+  | "token"
+  | "reply_subscription"
+  | "shared_presence"
+  | "shared_publish"
+  | IsolatedOperationPhase
+  | "response_wait"
+  | "response_received";
+
+/**
+ * Observation-only probe state. It must never drive request behavior.
+ * dispatchEntered: the reply subscription's dispatch handler ran (not delivery).
+ * publicationStarted: a request publish was attempted (not delivery/execution).
+ * Once frozen at the deadline or settlement, late callbacks cannot rewrite it.
+ */
+interface FileProbeSenderState {
+  phase: FileProbeSenderPhase;
+  fileRequestId: string | null;
+  dispatchEntered: boolean;
+  publicationStarted: boolean;
+  frozen: boolean;
+}
+
+function noteFileProbe(
+  probe: FileProbeSenderState | undefined,
+  update: Partial<Omit<FileProbeSenderState, "frozen">>,
+): void {
+  if (probe && !probe.frozen) Object.assign(probe, update);
+}
 
 type HttpClient = "curl" | "wget" | "powershell";
 
@@ -230,8 +393,61 @@ const redactTransferDetails = (
   return redacted;
 };
 
+// A published operation whose outcome is unknown may still run on the host:
+// sending it again could duplicate it, so it is never retried.
 const isTransientCommandTimeoutError = (error: unknown): boolean =>
+  !hasUnknownExecutionOutcome(error) &&
   TRANSIENT_COMMAND_TIMEOUT_ERROR_PATTERN.test(getErrorMessage(error));
+
+/**
+ * A command's own relay socket closed before it connected, so the command was
+ * never published. Decided only from this receiver's typed rejection and the
+ * closed snapshot it bound to that rejection; never from error text. Any
+ * connection, subscription, publication or message, a connection-limit
+ * predicate or missing evidence leaves the original failure terminal.
+ */
+const isPreconnectTransportClosure = (error: unknown): boolean => {
+  if (
+    !(error instanceof LocalCommandDispatchError) ||
+    error.dispatched !== false ||
+    error.retryable !== true
+  )
+    return false;
+  const receiver = getAttachmentDownloadFailureContext(error);
+  return (
+    receiver?.attachment_command_receiver_version === 1 &&
+    receiver.attachment_command_receiver_reason === "client_error" &&
+    receiver.attachment_command_receiver_connected_observed === false &&
+    receiver.attachment_command_receiver_subscribed_observed === false &&
+    receiver.attachment_command_receiver_publication_started === false &&
+    receiver.attachment_command_receiver_publish_completed === false &&
+    receiver.attachment_command_receiver_first_message_observed === false &&
+    receiver.attachment_command_receiver_client_error_version === 1 &&
+    receiver.attachment_command_receiver_client_error_type === "transport" &&
+    receiver.attachment_command_receiver_client_error_code ===
+      errorCodes.transportClosed &&
+    receiver.attachment_command_receiver_client_error_connection_limit_predicate ===
+      false
+  );
+};
+
+/** The content-free cause of a receiver that ended without a terminal. */
+function unreconciledCause(
+  reason: ReceiverCleanupReason,
+): LocalUnreconciledCause {
+  switch (reason) {
+    case "unreconciled":
+      return "host_returned_unretained";
+    case "deadline":
+      return "receiver_deadline";
+    case "output_unavailable":
+      return "output_unavailable";
+    case "cancel_failed":
+      return "cancel_unconfirmed";
+    default:
+      return "receiver_failed";
+  }
+}
 
 const delay = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -392,6 +608,31 @@ export interface CentrifugoConfig {
   tokenSecret: string;
 }
 
+/** A published operation this run continued past with an unknown outcome. */
+export type UnknownDesktopOperation = Readonly<{
+  operationId: string;
+  kind: LocalOperationKind;
+  cause: LocalUnreconciledCause;
+}>;
+
+/** The owner's handle on one published operation's registry entry. */
+export interface PublishedOperationRegistration {
+  /** Settled with a known outcome: nothing remains to reconcile. */
+  release(): void;
+  /**
+   * Its outcome is unknown and it may still run. It stays recorded for the
+   * run, is never reconciled or published again, and the gate is told so a
+   * later dispatch first needs a fresh proof of the same session. Pass
+   * `reconciled` only when the observer itself settled it during a proof it
+   * accepted, which needs no further report. Idempotent.
+   */
+  markUnknown(cause: LocalUnreconciledCause, reconciled?: boolean): void;
+}
+
+/** Output could not be recovered after the same Desktop session returned. */
+export const DESKTOP_OUTPUT_UNRECONCILED_MESSAGE =
+  "The Desktop connection was interrupted and its output could not be recovered after it reconnected";
+
 /**
  * Centrifugo-based sandbox that implements E2B-compatible interface.
  * Uses Centrifugo pub/sub for real-time command streaming.
@@ -408,10 +649,28 @@ export class CentrifugoSandbox extends EventEmitter {
       acknowledgedOutput: boolean;
       terminalAckPublished: boolean;
       lastReceivedSequence: number;
+      /** The received frame type that settled this result. */
+      terminal: AttachmentCommandTerminal;
+      /** A Desktop receiver's own error frame carried the exact native
+       * stop-unconfirmed message. Never set from output or other hosts. */
+      desktopStopUnconfirmed?: true;
+      desktopNativeCommandTimedOut?: true;
     }
   >();
   private readonly reportedNativePathFailures =
     new Set<NativePathResolutionFailure>();
+  /** The owning run's live host readiness, checked before each publication. */
+  private dispatchGate?: DesktopDispatchGate;
+  /** Commands whose execution publication began and that have not settled. */
+  private readonly publishedCommands = new Map<
+    string,
+    PublishedDesktopCommand
+  >();
+  /** Published operations with an unknown outcome; never forgotten or resent. */
+  private readonly unknownOperations = new Map<
+    string,
+    UnknownDesktopOperation
+  >();
 
   constructor(
     private userId: string,
@@ -449,6 +708,60 @@ export class CentrifugoSandbox extends EventEmitter {
     return this.workingDirectory;
   }
 
+  /**
+   * Admit new command and file publications only while the owning run's
+   * selected host is verified. Undefined restores ungated dispatch.
+   */
+  setDispatchGate(gate: DesktopDispatchGate | undefined): void {
+    this.dispatchGate = gate;
+  }
+
+  /** The owning run's readiness, for transports that publish on their own. */
+  getDispatchGate(): DesktopDispatchGate | undefined {
+    return this.dispatchGate;
+  }
+
+  /** In-flight commands to reconcile after the selected host returns. */
+  getPublishedCommands(): PublishedDesktopCommand[] {
+    return [...this.publishedCommands.values()];
+  }
+
+  /** Operations this run continued past with an unknown outcome. */
+  getUnknownOperations(): UnknownDesktopOperation[] {
+    return [...this.unknownOperations.values()];
+  }
+
+  /**
+   * Record an operation whose execution publication began, until it settles.
+   * One without replayable output reports outputComplete() false, so a host
+   * return while it is active settles it as an unknown outcome.
+   */
+  registerPublishedOperation(
+    operation: PublishedDesktopCommand,
+  ): PublishedOperationRegistration {
+    const { commandId, kind } = operation;
+    // The gate that admitted this publication is the one told of its outcome.
+    const gate = this.dispatchGate;
+    this.publishedCommands.set(commandId, operation);
+    const take = () => {
+      if (this.publishedCommands.get(commandId) !== operation) return false;
+      this.publishedCommands.delete(commandId);
+      return true;
+    };
+    return {
+      release: () => void take(),
+      markUnknown: (cause, reconciled = false) => {
+        if (!take()) return;
+        this.unknownOperations.set(
+          commandId,
+          Object.freeze({ operationId: commandId, kind, cause }),
+        );
+        if (!reconciled)
+          gate?.reportUncertainExecution?.({ cause, operation: kind });
+      },
+    };
+  }
+
   supportsPty(): boolean {
     return this.connectionInfo.capabilities?.pty !== false;
   }
@@ -476,8 +789,19 @@ export class CentrifugoSandbox extends EventEmitter {
     // Confirm on that same connection before choosing artifact paths/transport.
     // Do not grant commandStdin or bypass Local's private-storage preparation.
     const controller = new AbortController();
-    const deadline = setTimeout(() => controller.abort(), 3000);
-    let failure: string | undefined;
+    // Dispatch begins with path resolution; the deadline covers every phase.
+    const sender: FileProbeSenderState = {
+      phase: "path_resolution",
+      fileRequestId: null,
+      dispatchEntered: false,
+      publicationStarted: false,
+      frozen: false,
+    };
+    const deadline = setTimeout(() => {
+      sender.frozen = true;
+      controller.abort();
+    }, 3000);
+    let failure: ReturnType<typeof getLocalFileRequestFailure> | undefined;
     let fileFailure: DesktopFileFailure | undefined;
     let receiverErrorClass: NativeReceiverErrorClass | undefined;
     let receiverDiagnostic: DesktopFileReceiverDiagnostic | undefined;
@@ -487,12 +811,21 @@ export class CentrifugoSandbox extends EventEmitter {
         new Set(["file_stat_result"]),
         3000,
         controller.signal,
+        undefined,
+        sender,
       );
       this.nativeFileRelayConfirmed = true;
     } catch (error) {
-      failure = controller.signal.aborted
-        ? "timeout"
-        : getLocalFileRequestFailure(error);
+      // A matched same-request file_error is final at receipt, even when its
+      // bounded ACK wait outlasts the deadline; only that receipt keeps its
+      // class. Anything else after the deadline remains a timeout.
+      const matchedReceipt =
+        error instanceof LocalFileRequestError &&
+        error.failure === "native_error";
+      failure =
+        controller.signal.aborted && !matchedReceipt
+          ? "timeout"
+          : getLocalFileRequestFailure(error);
       fileFailure =
         error instanceof LocalFileRequestError ? error.fileFailure : undefined;
       // Only the matched file_error's own text; unrecognized text stays "other".
@@ -501,14 +834,23 @@ export class CentrifugoSandbox extends EventEmitter {
         fileFailure === "unknown" &&
         error instanceof LocalFileRequestError
       )
-        receiverErrorClass =
-          NATIVE_RECEIVER_ERROR_CLASSES.get(error.message) ?? "other";
+        receiverErrorClass = nativeReceiverErrorClass(
+          error.message,
+          error.receiverDiagnostic,
+        );
       // Observation only: the receiver's last attempted boundary and adapter.
       if (failure === "native_error" && error instanceof LocalFileRequestError)
         receiverDiagnostic = error.receiverDiagnostic;
     } finally {
       clearTimeout(deadline);
+      sender.frozen = true;
     }
+    // Only beside the exact authorized ACL denial: whether the receiver's
+    // own timed-out version IPC settled within its bounded window.
+    const receiverLateLookup =
+      receiverErrorClass === "authorized_ipc_denied"
+        ? receiverDiagnostic?.nativeVersionLateLookup
+        : undefined;
     console.info(
       JSON.stringify({
         event: "desktop_file_capability_probe",
@@ -523,9 +865,65 @@ export class CentrifugoSandbox extends EventEmitter {
         receiver_stage: receiverDiagnostic?.stage,
         receiver_adapter: receiverDiagnostic?.adapter,
         receiver_native_version_lookup: receiverDiagnostic?.nativeVersionLookup,
+        receiver_native_version_late_lookup: receiverLateLookup,
+        // Overall-deadline failures only: where the sender was when it expired.
+        ...(failure === "timeout" && {
+          sender_phase_version: 1,
+          sender_phase: sender.phase,
+          sender_file_request_id: sender.fileRequestId,
+          sender_dispatch_entered: sender.dispatchEntered,
+          sender_publication_started: sender.publicationStarted,
+        }),
       }),
     );
     if (!this.nativeFileRelayConfirmed) {
+      // Correlate the closed failure taxonomy with the Agent run in PostHog.
+      // The existing Agent log flush handles delivery.
+      const runId = this.triggerRunId;
+      if (typeof runId === "string" && /^run_[a-z0-9]{20,40}$/.test(runId)) {
+        try {
+          emitPostHogLog({
+            level: "warn",
+            event: "desktop_file_capability_probe",
+            body: "desktop_file_capability_probe",
+            attributes: {
+              probe_mirror_version: 1,
+              trigger_run_id: runId,
+              outcome: "unavailable",
+              failure,
+              file_failure: fileFailure,
+              receiver_error_class: receiverErrorClass,
+              receiver_stage_version: receiverDiagnostic?.version,
+              receiver_stage: receiverDiagnostic?.stage,
+              receiver_adapter: receiverDiagnostic?.adapter,
+              receiver_native_version_lookup:
+                receiverDiagnostic?.nativeVersionLookup,
+              receiver_native_version_late_lookup: receiverLateLookup,
+              ...(failure === "timeout" && {
+                sender_phase_version: 1,
+                sender_phase: sender.phase,
+                sender_dispatch_entered: sender.dispatchEntered,
+                sender_publication_started: sender.publicationStarted,
+                // The sender did not see readiness. The request UUID digest
+                // lets operators join this to an exact receiver receipt.
+                ...(sender.phase === "operation_ready" &&
+                  sender.dispatchEntered &&
+                  sender.publicationStarted &&
+                  typeof sender.fileRequestId === "string" &&
+                  /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(
+                    sender.fileRequestId,
+                  ) && {
+                    sender_file_request_sha256: createHash("sha256")
+                      .update(sender.fileRequestId)
+                      .digest("hex"),
+                  }),
+              }),
+            },
+          });
+        } catch {
+          // Best-effort telemetry cannot replace the unavailable-bridge error.
+        }
+      }
       throw new DesktopFileBridgeError(
         fileFailure ?? "unknown",
         desktopFileUnavailableMessage(fileFailure ?? "unknown"),
@@ -663,6 +1061,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     timeoutMs: number,
     signal?: AbortSignal,
     nativePaths?: Map<string, string>,
+    probe?: FileProbeSenderState,
   ): Promise<T> {
     signal?.throwIfAborted();
     // Resolve before subscribing so a failed/cancelled shell lookup cannot
@@ -679,6 +1078,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         : undefined;
     signal?.throwIfAborted();
     const requestId = crypto.randomUUID();
+    noteFileProbe(probe, { phase: "token", fileRequestId: requestId });
     const isolated = this.supportsOperationChannels();
     const channel = isolated
       ? sandboxOperationChannel(
@@ -691,6 +1091,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     const tokenExpSeconds = Math.ceil(timeoutMs / 1000) + 30;
     const token = await generateCentrifugoToken(this.userId, tokenExpSeconds);
     signal?.throwIfAborted();
+    noteFileProbe(probe, { phase: "reply_subscription" });
     const client = new Centrifuge(this.config.wsUrl, { token });
     this.activeClients.push(client);
 
@@ -748,6 +1149,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       const fail = (error: Error) => {
         if (settled) return;
         settled = true;
+        if (probe) probe.frozen = true;
         cleanup();
         reject(error);
       };
@@ -790,6 +1192,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           return;
 
         settled = true;
+        noteFileProbe(probe, { phase: "response_received" });
+        if (probe) probe.frozen = true;
         // Receipt is final even if the broker never acknowledges our ACK.
         // Keep the subscription briefly for delivery, but bound caller cleanup.
         let finished = false;
@@ -850,6 +1254,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         // File writes and appends are not safe to replay after a reconnect.
         if (requestDispatchStarted) return;
         requestDispatchStarted = true;
+        noteFileProbe(probe, {
+          dispatchEntered: true,
+          ...(!isolated && { phase: "shared_presence" }),
+        });
 
         void (async () => {
           try {
@@ -894,6 +1302,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             targetConnectionId: this.connectionInfo.connectionId,
           } as FileRequestMessage;
 
+          const gate = this.dispatchGate;
           try {
             if (isolated) {
               await dispatchIsolatedOperation(
@@ -905,13 +1314,23 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 subscription!,
                 () => {
                   requestPublicationStarted = true;
+                  noteFileProbe(probe, { publicationStarted: true });
                 },
-                undefined,
+                probe && ((phase) => noteFileProbe(probe, { phase })),
                 this.connectionInfo.isDesktop === true,
+                { gate, signal },
               );
             } else {
+              while (gate && !gate.isReady()) await gate.waitUntilReady(signal);
+              signal?.throwIfAborted();
+              if (settled) return;
+              noteFileProbe(probe, {
+                phase: "shared_publish",
+                publicationStarted: true,
+              });
               await subscription.publish(request);
             }
+            noteFileProbe(probe, { phase: "response_wait" });
           } catch (error) {
             if (
               isolated &&
@@ -962,6 +1381,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         signal?: AbortSignal;
         onCancelReady?: (cancel: () => Promise<boolean>) => void;
       },
+      /** Server-internal diagnostics only; never published to the host. */
+      copyOwnerStage?: AttachmentLocalCopyOwnerStage,
     ): Promise<{
       stdout: string;
       stderr: string;
@@ -1012,13 +1433,21 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
 
       const result = await new Promise<CommandResult>((resolve, fail) => {
         let commandPublicationStarted = false;
-        const reject = (error: unknown, retryable = false) => {
+        // Settled as unknown on a run that continues past it.
+        let outcomeUnknown = false;
+        const reject = (
+          error: unknown,
+          retryable = false,
+          // Only the terminal client_error branch supplies this snapshot.
+          clientError?: AttachmentCommandReceiverClientError,
+        ) => {
           const rejection = isLocalCommandRelayUnsubscribedError(error)
             ? error
             : new LocalCommandDispatchError(
                 error,
                 commandPublicationStarted,
                 retryable && !commandPublicationStarted,
+                outcomeUnknown,
               );
           // Every rejection follows cleanup; never fabricate a reason.
           if (cleanupReason)
@@ -1029,6 +1458,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               publicationStarted: commandPublicationStarted,
               publishCompleted: Boolean(tPublished),
               firstMessageObserved: Boolean(tFirstMessage),
+              ...(clientError && { clientError }),
             });
           fail(rejection);
         };
@@ -1058,6 +1488,13 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         let terminalCursorPublished = false;
         let terminalReceivedDuringCancellation = false;
         let completeTerminal: (() => void) | undefined;
+        // Desktop retains this command's output only when it was requested.
+        const requestsAcknowledgedOutput =
+          isolated && this.connectionInfo.isDesktop === true;
+        const gate = this.dispatchGate;
+        // Ends only readiness waits before publication starts; never a
+        // published command, whose Stop goes to the host.
+        const dispatchAbort = new AbortController();
         const diagnostics = createReceiverDiagnostics(
           {
             commandId,
@@ -1066,6 +1503,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             // Requested execution intent, not maxWaitTime's delivery window.
             requestedBackground: opts?.background === true,
             requestedTimeoutMs: timeout,
+            attachmentLocalCopyOwnerStage: copyOwnerStage,
           },
           () => ({
             sequence: lastStreamSequence,
@@ -1077,8 +1515,15 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         diagnostics.start();
         const sendOutputCursor = async (
           type: "command_output_ack" | "command_output_resume",
+          // A host that returned may hold output this receiver never saw.
+          requested = false,
         ) => {
-          if (!subscription || settled || !acknowledgedOutput) return;
+          if (
+            !subscription ||
+            settled ||
+            !(acknowledgedOutput || (requested && requestsAcknowledgedOutput))
+          )
+            return;
           // A preceding output ACK may complete after terminal receipt. Only
           // a successfully published terminal cursor can release its receiver.
           const sequence = lastStreamSequence;
@@ -1133,9 +1578,43 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         let tFirstMessage = 0;
         let cleanupReason: ReceiverCleanupReason | undefined;
 
+        const published: PublishedDesktopCommand = {
+          commandId,
+          kind: "command",
+          // Sequenced frames are accepted only in order, so a received
+          // terminal means every frame before it was received too.
+          outputComplete: () => acknowledgedOutput && terminalReceived,
+          resumeOutput: () => {
+            void sendOutputCursor("command_output_resume", true);
+          },
+          abandon: () => {
+            if (settled) return;
+            settled = true;
+            cleanup("unreconciled");
+            reject(new Error(DESKTOP_OUTPUT_UNRECONCILED_MESSAGE));
+          },
+        };
+        let registration: PublishedOperationRegistration | undefined;
+        const markPublicationStarted = () => {
+          commandPublicationStarted = true;
+          registration ??= this.registerPublishedOperation(published);
+        };
+
         const cleanup = (reason: ReceiverCleanupReason) => {
           cleanupReason = reason;
           diagnostics.finish(reason);
+          // Published, but neither a terminal nor a confirmed cancellation
+          // arrived: execution may continue. Keep it recorded as unknown, and
+          // let no later dispatch proceed past it without a fresh proof.
+          if (!terminalReceived && reason !== "canceled") {
+            registration?.markUnknown(
+              unreconciledCause(reason),
+              reason === "unreconciled",
+            );
+            outcomeUnknown =
+              registration !== undefined && continuesPastUnknownOutcome(gate);
+          } else registration?.release();
+          dispatchAbort.abort();
           clearTimeout(acknowledgementTimer);
           // Every terminal path must release Stop callers before clearing the
           // cancellation timers. Confirmed cancellation resolves true first.
@@ -1233,7 +1712,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             diagnostics.transition("cancel_requested");
           }
           if (!publishedCommand || !subscription) {
-            if (commandPublishInFlight) return;
+            if (commandPublishInFlight) {
+              // Still unpublished: end any readiness wait now. Once
+              // publication starts, Stop waits for it and targets the host.
+              if (!commandPublicationStarted) dispatchAbort.abort();
+              return;
+            }
             resolveCanceled();
             return;
           }
@@ -1283,7 +1767,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           triggeredBySignal = false,
         ): Promise<boolean> => {
           cancelTriggeredBySignal ||= triggeredBySignal;
-          if (settled) return Promise.resolve(true);
+          // Settled. A command whose outcome is unknown may still run, so
+          // Stop never reports it terminated. It also sends no command_cancel:
+          // the receiver is already closed, and nothing about an unknown
+          // operation is published again. Stop reports it unconfirmed and
+          // the caller keeps reporting its outcome as unknown.
+          if (settled) return Promise.resolve(!outcomeUnknown);
           if (cancelAttemptPromise) return cancelAttemptPromise;
 
           cancelAttemptPromise = new Promise<boolean>((resolveAttempt) => {
@@ -1497,6 +1986,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   acknowledgedOutput,
                   terminalAckPublished: terminalCursorPublished,
                   lastReceivedSequence: lastStreamSequence,
+                  terminal: { type: "exit" },
                 });
                 resolve(completed);
               };
@@ -1582,6 +2072,26 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   acknowledgedOutput,
                   terminalAckPublished: terminalCursorPublished,
                   lastReceivedSequence: lastStreamSequence,
+                  terminal: {
+                    type: "error",
+                    // Only this frame's own message from a non-Desktop
+                    // runner; Desktop and unknown hosts stay unclassified.
+                    ...(this.connectionInfo.isDesktop === false && {
+                      runnerSpawnError: classifyRunnerSpawnError(
+                        message.message,
+                      ),
+                    }),
+                  },
+                  ...(this.connectionInfo.isDesktop === true &&
+                    terminalCursorPublished &&
+                    classifyNativeTerminalError(message.message) ===
+                      "native_command_timeout" && {
+                      desktopNativeCommandTimedOut: true as const,
+                    }),
+                  ...(this.connectionInfo.isDesktop === true &&
+                    message.message === STOP_UNCONFIRMED_MESSAGE && {
+                      desktopStopUnconfirmed: true as const,
+                    }),
                 });
                 resolve(completed);
               };
@@ -1718,7 +2228,6 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 : {}),
             };
 
-            if (!isolated) commandPublicationStarted = true;
             commandPublishInFlight = true;
 
             (async () => {
@@ -1730,20 +2239,44 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   commandMessage as unknown as Record<string, unknown>,
                   () => !settled,
                   subscription!,
-                  () => {
-                    commandPublicationStarted = true;
-                  },
+                  markPublicationStarted,
                   diagnostics.dispatchPhase,
                   this.connectionInfo.isDesktop === true,
+                  { gate, signal: dispatchAbort.signal },
                 );
-              } else if (opts?.stdin === undefined) {
+                return;
+              }
+              // The same live admission as isolated dispatch, read in the
+              // tick that starts publication.
+              while (gate && !gate.isReady())
+                await gate.waitUntilReady(dispatchAbort.signal);
+              dispatchAbort.signal.throwIfAborted();
+              if (settled)
+                throw new Error("Command ended before dispatch completed");
+              markPublicationStarted();
+              if (opts?.stdin === undefined) {
                 // Preserve the legacy command shape for local clients that do
                 // not implement transport-fragment reassembly.
                 await subscription!.publish(commandMessage);
               } else {
+                let first = true;
                 for (const fragment of fragmentCentrifugoMessage(
                   commandMessage as unknown as Record<string, unknown>,
                 )) {
+                  // As in isolated dispatch: each later fragment waits for a
+                  // verified host, and none follows once the command settled
+                  // (for example as unknown). A partial request is never
+                  // restarted or completed.
+                  if (!first) {
+                    while (gate && !gate.isReady())
+                      await gate.waitUntilReady(dispatchAbort.signal);
+                    dispatchAbort.signal.throwIfAborted();
+                    if (settled)
+                      throw new Error(
+                        "Command ended before dispatch completed",
+                      );
+                  }
+                  first = false;
                   await subscription!.publish(fragment);
                 }
               }
@@ -1758,6 +2291,20 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               })
               .catch((err: unknown) => {
                 commandPublishInFlight = false;
+                if (!settled && !commandPublicationStarted) {
+                  // Nothing reached the host: a pending Stop completes here,
+                  // and a lost selected host keeps its own cause.
+                  if (cancelRequested || opts?.signal?.aborted) {
+                    resolveCanceled();
+                    return;
+                  }
+                  if (err instanceof LocalConnectionLostError) {
+                    settled = true;
+                    cleanup("dispatch_failed");
+                    reject(err);
+                    return;
+                  }
+                }
                 if (
                   !settled &&
                   isolated &&
@@ -1854,19 +2401,25 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             const msg = ctx.error?.message ?? "unknown";
             const isConnectionLimit =
               msg.includes("connection limit") || ctx.error?.code === 4503;
-            reject(
-              new Error(
-                isConnectionLimit
-                  ? "Centrifugo connection limit reached. The server has too many active connections. Please try again later."
-                  : `Centrifugo client error: ${msg}`,
-              ),
-              isConnectionLimit ||
-                ctx.type === "transport" ||
-                (ctx.type === "connect" &&
-                  (ctx.error.code < 100 ||
-                    ("temporary" in ctx.error &&
-                      ctx.error.temporary === true))),
+            const error = new Error(
+              isConnectionLimit
+                ? "Centrifugo connection limit reached. The server has too many active connections. Please try again later."
+                : `Centrifugo client error: ${msg}`,
             );
+            const retryable =
+              isConnectionLimit ||
+              ctx.type === "transport" ||
+              (ctx.type === "connect" &&
+                (ctx.error.code < 100 ||
+                  ("temporary" in ctx.error && ctx.error.temporary === true)));
+            // Only after the original outcome is settled: descriptor reads can
+            // reach SDK-context traps, so they must not affect it. Closed
+            // values plus the predicate above; never the message.
+            const clientError = readAttachmentCommandReceiverClientError(
+              ctx,
+              isConnectionLimit,
+            );
+            reject(error, retryable, clientError);
           }
         });
 
@@ -1938,13 +2491,14 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     path: string,
     signal?: AbortSignal,
     nativePaths?: Map<string, string>,
+    copyRole?: LocalCopyRole,
   ): Promise<string> {
     signal?.throwIfAborted();
     if (!this.isWindows()) return path;
     if (
       path.startsWith("/") &&
       !path.startsWith("//") &&
-      (await this.detectShell(signal)) === "bash"
+      (await this.detectShell(signal, copyRole)) === "bash"
     ) {
       const cached = nativePaths?.get(path);
       if (cached !== undefined) return cached;
@@ -1952,7 +2506,11 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       // Use its installed utility, independent of PATH or project executables.
       const result = await this.runSetupCommand(
         `/usr/bin/cygpath -w -- ${CentrifugoSandbox.escapePath(path)}`,
-        { signal },
+        {
+          signal,
+          copyOwnerStage: copyRole && `${copyRole}_native_path_conversion`,
+          retryReturnedNativeTimeout: true,
+        },
       );
       const resolved = result.stdout.replace(/\r?\n$/, "");
       if (
@@ -2002,6 +2560,21 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               terminal_ack_published: receipt?.terminalAckPublished,
               last_received_sequence: receipt?.lastReceivedSequence,
               exit_success: result.exitCode === 0,
+              ...(result.exitCode !== 0 && {
+                exit_observation_version: 1,
+                // Keep only a POSIX status; native error terminals (-1) and
+                // any other returned value collapse to "other".
+                exit_code:
+                  Number.isInteger(result.exitCode) &&
+                  result.exitCode >= 1 &&
+                  result.exitCode <= 255
+                    ? result.exitCode
+                    : "other",
+                stderr_family: nativePathStderrFamily(
+                  result.stderr,
+                  result.exitCode,
+                ),
+              }),
               ...(failure === "non_absolute_output" && {
                 stdout_shape_version: 1,
                 stdout_shape: nativePathOutputShape(resolved),
@@ -2013,7 +2586,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             // Diagnostics cannot replace the original guarded failure.
           }
         }
-        throw new NativePathResolutionError(
+        const resolutionError = new NativePathResolutionError(
           failure,
           receiverMode
             ? {
@@ -2022,6 +2595,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               }
             : undefined,
         );
+        throw receipt?.desktopStopUnconfirmed
+          ? markDesktopStopUnconfirmed(resolutionError)
+          : resolutionError;
       }
       nativePaths?.set(path, resolved);
       return resolved;
@@ -2072,7 +2648,13 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
    * Probe: `echo $BASH_VERSION` — cmd.exe echoes the literal variable while
    * POSIX shells either expand it (Bash) or emit an empty line (sh/dash/zsh).
    */
-  async detectShell(signal?: AbortSignal): Promise<"bash" | "cmd"> {
+  async detectShell(
+    signal?: AbortSignal,
+    /** Set only by a local copy, to attribute a probe it actually issues. */
+    copyRole?: LocalCopyRole,
+    /** Caller-owned; receives only this call's own probe failure outcome. */
+    observation?: AttachmentDownloadShellContextObservation,
+  ): Promise<"bash" | "cmd"> {
     signal?.throwIfAborted();
     if (this.shellKind) return this.shellKind;
     const declaredPlatform = this.connectionInfo.osInfo?.platform;
@@ -2083,12 +2665,52 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       this.shellKind = "bash";
       return "bash";
     }
-    const probe = await this.runSetupCommand("echo $BASH_VERSION", {
-      signal,
-      displayName: "",
-    });
+    let probe: CommandResult;
+    try {
+      probe = await this.runSetupCommand("echo $BASH_VERSION", {
+        signal,
+        displayName: "",
+        copyOwnerStage: copyRole && "shell_detection",
+      });
+    } catch (error) {
+      if (observation) {
+        observation.detectShellResult = "rejected";
+        delete observation.detectShellTerminal;
+      }
+      throw error;
+    }
     if (probe.exitCode !== 0) {
-      throw persistenceCommandError("Failed to detect local shell", probe);
+      if (observation) {
+        observation.detectShellResult =
+          probe.exitCode === -1
+            ? "nonzero_exit_minus_one"
+            : "nonzero_exit_other";
+        const receipt =
+          probe.exitCode === -1 ? this.commandReceipts.get(probe) : undefined;
+        if (receipt) observation.detectShellTerminal = { ...receipt.terminal };
+        else delete observation.detectShellTerminal;
+        if (
+          this.connectionInfo.isDesktop === true &&
+          receipt?.terminal.type === "error"
+        ) {
+          try {
+            // Join only the exact probe receipt to existing native ACKs.
+            // Keep the identifier out of the attachment error and its metadata.
+            phLogger.info("attachment_download_desktop_shell_probe_error", {
+              diagnostic_version: 1,
+              service: this.getRelayTrafficSource(),
+              trigger_run_id: this.triggerRunId,
+              command_id: receipt.commandId,
+            });
+          } catch {
+            // Correlation logging must not change the attachment failure.
+          }
+        }
+      }
+      throw this.persistenceErrorForCommand(
+        "Failed to detect local shell",
+        probe,
+      );
     }
     this.shellKind = probe.stdout.trim() === "$BASH_VERSION" ? "cmd" : "bash";
     return this.shellKind;
@@ -2100,6 +2722,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       displayName?: string;
       timeoutMs?: number;
       signal?: AbortSignal;
+      /** Reused by each attempt; every attempt is its own command. */
+      copyOwnerStage?: AttachmentLocalCopyOwnerStage;
+      /** The Windows path conversion only reads the shell mount mapping. */
+      retryReturnedNativeTimeout?: boolean;
     } = {},
   ): Promise<CommandResult> {
     for (let attempt = 1; attempt <= SETUP_COMMAND_MAX_ATTEMPTS; attempt++) {
@@ -2112,9 +2738,19 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             timeoutMs: options.timeoutMs ?? SETUP_COMMAND_TIMEOUT_MS,
             displayName: options.displayName ?? "",
           },
+          options.copyOwnerStage,
         );
         options.signal?.throwIfAborted();
-        return result;
+        if (
+          attempt === SETUP_COMMAND_MAX_ATTEMPTS ||
+          !options.retryReturnedNativeTimeout ||
+          !this.commandReceipts.get(result)?.desktopNativeCommandTimedOut
+        )
+          return result;
+        // A new invocation still goes through Desktop’s stop fence.
+        console.warn(
+          "[centrifugo-setup] Windows path conversion timed out, retrying once",
+        );
       } catch (error) {
         throwIfAttachmentAborted(options.signal, error);
         if (
@@ -2127,11 +2763,11 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         console.warn(
           `[centrifugo-setup] command timeout on attempt ${attempt}/${SETUP_COMMAND_MAX_ATTEMPTS}, retrying: ${getErrorMessage(error)}`,
         );
-        await abortableDelay(
-          SETUP_COMMAND_RETRY_DELAY_MS * attempt,
-          options.signal,
-        );
       }
+      await abortableDelay(
+        SETUP_COMMAND_RETRY_DELAY_MS * attempt,
+        options.signal,
+      );
     }
 
     throw new Error("Setup command failed without returning a result");
@@ -2143,11 +2779,14 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
    * returns escaping helpers for paths and arbitrary shell values.
    *
    * Centralizes the branching that used to be duplicated across every
-   * `files.*` method and `ensureDirectory`.
+   * `files.*` method and `ensureDirectory`. A caller-owned `observation`
+   * receives the call last entered; it never affects this context.
    */
   private async shellContext(
     rawPath: string,
     signal?: AbortSignal,
+    observation?: AttachmentDownloadShellContextObservation,
+    copyRole?: LocalCopyRole,
   ): Promise<{
     useBash: boolean;
     path: string;
@@ -2155,12 +2794,16 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     escapePath: (value: string) => string;
     escapeValue: (value: string) => string;
   }> {
-    const shell = await this.detectShell(signal);
+    if (observation) observation.stage = "detect_shell";
+    const shell = await this.detectShell(signal, copyRole, observation);
     signal?.throwIfAborted();
     const useBash = shell === "bash";
+    if (observation) observation.stage = "native_path_conversion";
     const nativePath = await this.toNativePath(
       this.resolveWorkingPath(rawPath),
       signal,
+      undefined,
+      copyRole,
     );
     const path =
       useBash && this.isWindows()
@@ -2199,12 +2842,29 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       signal,
     });
     if (result.exitCode !== 0) {
-      throw persistenceCommandError("Failed to create directory", result);
+      throw this.persistenceErrorForCommand(
+        "Failed to create directory",
+        result,
+      );
     }
   }
 
-  // Cache for the detected HTTP client.
+  /** This relay's own `result` ended in a Desktop receiver's exact native
+   * stop-unconfirmed `error` frame. Copies, output and other hosts are false. */
+  isDesktopStopUnconfirmedResult(result: CommandResult): boolean {
+    return this.commandReceipts.get(result)?.desktopStopUnconfirmed === true;
+  }
+
+  private persistenceErrorForCommand(message: string, result: CommandResult) {
+    const error = persistenceCommandError(message, result);
+    return this.isDesktopStopUnconfirmedResult(result)
+      ? markDesktopStopUnconfirmed(error)
+      : error;
+  }
+
+  // Cache for the detected HTTP client, and whether a probe found it.
   private httpClient: HttpClient | null = null;
+  private httpClientProbePositive: boolean | undefined;
   private powerShellExecutable: string | undefined;
   private uploadReadDiagnosticStarted = false;
 
@@ -2267,6 +2927,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     }
   }
 
+  private throwIfAttachmentProbeStopUnconfirmed(result: CommandResult): void {
+    if (this.isDesktopStopUnconfirmedResult(result)) {
+      throw markDesktopStopUnconfirmed(new Error(STOP_UNCONFIRMED_MESSAGE));
+    }
+  }
+
   private async resolvePowerShellExecutable(
     signal?: AbortSignal,
   ): Promise<string> {
@@ -2294,6 +2960,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         { displayName: "", timeoutMs: 5_000, signal },
       );
       signal?.throwIfAborted();
+      this.throwIfAttachmentProbeStopUnconfirmed(result);
       if (
         result.exitCode === 0 &&
         result.stdout.trim() === "hackerai-powershell-ready"
@@ -2410,9 +3077,29 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
    * Alpine Linux uses wget by default, most other distros have curl.
    * Windows falls back to PowerShell when curl.exe is unavailable.
    */
-  private async detectHttpClient(signal?: AbortSignal): Promise<HttpClient> {
+  private async detectHttpClient(
+    signal?: AbortSignal,
+    /** Owned by one transfer; set as this call selects, before it returns. */
+    observation?: { selection?: AttachmentClientSelection },
+  ): Promise<HttpClient> {
     signal?.throwIfAborted();
-    if (this.httpClient) return this.httpClient;
+    if (this.httpClient) {
+      // A cache without recorded provenance stays unattributed.
+      if (observation && this.httpClientProbePositive !== undefined)
+        observation.selection = this.httpClientProbePositive
+          ? "cached_probe_positive"
+          : "cached_unverified_default";
+      return this.httpClient;
+    }
+    const select = (client: HttpClient, probePositive: boolean) => {
+      this.httpClient = client;
+      this.httpClientProbePositive = probePositive;
+      if (observation)
+        observation.selection = probePositive
+          ? "current_probe_positive"
+          : "current_unverified_default";
+      return client;
+    };
 
     // Most supported Windows versions bundle curl.exe, but hardened or older
     // installations can omit it. Probe with syntax matching the selected
@@ -2423,17 +3110,16 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         shell === "bash" ? "command -v curl || true" : "where curl 2>nul",
         { displayName: "", signal },
       );
+      this.throwIfAttachmentProbeStopUnconfirmed(curlCheck);
       if (
         curlCheck.exitCode === 0 &&
         /curl(?:\.exe)?/i.test(curlCheck.stdout)
       ) {
-        this.httpClient = "curl";
-        return "curl";
+        return select("curl", true);
       }
 
       await this.resolvePowerShellExecutable(signal);
-      this.httpClient = "powershell";
-      return "powershell";
+      return select("powershell", true);
     }
 
     const curlCheck = await this.runSetupCommand("command -v curl || true", {
@@ -2445,8 +3131,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     // can report the destination writable while Snap curl still cannot open
     // that same host path, so prefer the already-supported wget when present.
     if (curlPath && !curlPath.endsWith("/snap/bin/curl")) {
-      this.httpClient = "curl";
-      return "curl";
+      return select("curl", true);
     }
 
     const wgetCheck = await this.runSetupCommand("command -v wget || true", {
@@ -2475,17 +3160,15 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           }),
         );
       }
-      this.httpClient = "wget";
-      return "wget";
+      return select("wget", true);
     }
 
+    // Snap curl found without wget is still a positive probe.
     if (curlPath) {
-      this.httpClient = "curl";
-      return "curl";
+      return select("curl", true);
     }
 
-    this.httpClient = "curl";
-    return "curl";
+    return select("curl", false);
   }
 
   private static encodePowerShellValue(value: string): string {
@@ -2656,26 +3339,34 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     // This avoids per-chunk relay probes without reusing stale mounts on a later
     // operation or replacement connection, or redirecting an append mid-write.
     const nativePaths = new Map<string, string>();
-    for (
-      let offset = 0;
-      offset < encodedContent.length;
-      offset += CentrifugoSandbox.MAX_NATIVE_FILE_MESSAGE_CHARS
-    ) {
-      await this.runFileRequest<FileOkMessage>(
-        {
-          type: offset === 0 ? firstChunkType : "file_append",
-          path: rawPath,
-          content: encodedContent.slice(
-            offset,
-            offset + CentrifugoSandbox.MAX_NATIVE_FILE_MESSAGE_CHARS,
-          ),
-          isBase64: true,
-        },
-        new Set(["file_ok"]),
-        120000,
-        signal,
-        nativePaths,
-      );
+    const chunkSize = CentrifugoSandbox.MAX_NATIVE_FILE_MESSAGE_CHARS;
+    const totalChunks = Math.ceil(encodedContent.length / chunkSize);
+    for (let index = 0; index < totalChunks; index++) {
+      const offset = index * chunkSize;
+      try {
+        await this.runFileRequest<FileOkMessage>(
+          {
+            type: index === 0 ? firstChunkType : "file_append",
+            path: rawPath,
+            content: encodedContent.slice(offset, offset + chunkSize),
+            isBase64: true,
+          },
+          new Set(["file_ok"]),
+          120000,
+          signal,
+          nativePaths,
+        );
+      } catch (error) {
+        // A single message either applied or did not; a sequence that stopped
+        // partway has an unknown result on disk, even at its first chunk.
+        if (totalChunks === 1) throw error;
+        throw new IncompleteFileWriteError(
+          index,
+          totalChunks,
+          firstChunkType === "file_write" ? "write" : "append",
+          { cause: error },
+        );
+      }
     }
   }
 
@@ -2843,7 +3534,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               { displayName: i === 0 ? `Writing: ${fileName}` : "", signal },
             );
             if (result.exitCode !== 0) {
-              throw persistenceCommandError("Failed to write file", result);
+              throw this.persistenceErrorForCommand(
+                "Failed to write file",
+                result,
+              );
             }
           }
           // files.write replaces existing checkpoints, as the native and POSIX paths do.
@@ -2853,7 +3547,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             { displayName: "", signal },
           );
           if (decodeResult.exitCode !== 0) {
-            throw persistenceCommandError(
+            throw this.persistenceErrorForCommand(
               "Failed to decode file",
               decodeResult,
             );
@@ -2877,7 +3571,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             signal,
           });
           if (result.exitCode !== 0) {
-            throw persistenceCommandError("Failed to write file", result);
+            throw this.persistenceErrorForCommand(
+              "Failed to write file",
+              result,
+            );
           }
           return;
         }
@@ -2899,7 +3596,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             { displayName: offset === 0 ? `Writing: ${fileName}` : "", signal },
           );
           if (result.exitCode !== 0) {
-            throw persistenceCommandError("Failed to write file", result);
+            throw this.persistenceErrorForCommand(
+              "Failed to write file",
+              result,
+            );
           }
         }
       }
@@ -2931,11 +3631,56 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     copyLocal: async (
       sourceRawPath: string,
       destRawPath: string,
-      options?: { signal?: AbortSignal },
+      options?: {
+        signal?: AbortSignal;
+        /** Absolute epoch ms bounding only read-only shell/path setup. */
+        setupDeadlineAt?: number;
+      },
     ): Promise<void> => {
       options?.signal?.throwIfAborted();
-      const sourceCtx = await this.shellContext(sourceRawPath, options?.signal);
-      const destCtx = await this.shellContext(destRawPath, options?.signal);
+      const deadlineAt = options?.setupDeadlineAt;
+      let setupSignal = options?.signal;
+      let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+      if (deadlineAt !== undefined) {
+        const expired = new AbortController();
+        const expire = () =>
+          expired.abort(new AttachmentLocalCopySetupDeadlineError());
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs > 0) deadlineTimer = setTimeout(expire, remainingMs);
+        else expire();
+        // A caller's Stop that is already pending keeps its own reason.
+        setupSignal = options?.signal
+          ? AbortSignal.any([options.signal, expired.signal])
+          : expired.signal;
+      }
+      // The deadline bounds only these read-only shell/path probes. Each
+      // role attributes only the setup commands it actually issues.
+      const [sourceCtx, destCtx] = await (async () => {
+        try {
+          const source = await this.shellContext(
+            sourceRawPath,
+            setupSignal,
+            undefined,
+            "source",
+          );
+          const destination = await this.shellContext(
+            destRawPath,
+            setupSignal,
+            undefined,
+            "destination",
+          );
+          // Never start the write once the setup budget is spent.
+          setupSignal?.throwIfAborted();
+          return [source, destination] as const;
+        } finally {
+          clearTimeout(deadlineTimer);
+        }
+      })();
+      // A resolved probe can resume before an overdue timer callback.
+      options?.signal?.throwIfAborted();
+      if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+        throw new AttachmentLocalCopySetupDeadlineError();
+      }
       const fileName = getSandboxFileName(destCtx.path, this.isWindows());
       const dir = this.parentDir(destCtx.path);
 
@@ -2950,6 +3695,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         ? `cp -f ${sourceCtx.escapePath(sourceCtx.path)} ${destCtx.escapePath(destCtx.path)}`
         : `copy /Y ${sourceCtx.escapePath(sourceCtx.path)} ${destCtx.escapePath(destCtx.path)} >nul`;
 
+      // One combined mutation; never split into separate directory/copy stages.
       const result = await runAttachmentCommand(
         this,
         `${mkdirPart} ${copyPart}`,
@@ -2957,26 +3703,27 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         {
           displayName: `Preparing: ${fileName}`,
         },
+        "directory_and_copy",
       );
       options?.signal?.throwIfAborted();
       if (result.exitCode !== 0) {
         const failureDetail =
           result.stderr || result.stdout || `exit status ${result.exitCode}`;
-        throw recordLocalCopyFailure(
-          Object.assign(
-            new Error(`Failed to prepare local file: ${failureDetail}`),
-            { exitCode: result.exitCode },
-          ),
-          {
-            shell: destCtx.useBash ? "bash" : "cmd",
-            receiverMode: () => this.receiverMode(),
-            sourcePath: sourceCtx.path,
-            destinationPath: destCtx.path,
-            stderr: result.stderr,
-            // Only this relay's returned result has a receipt.
-            receipt: this.commandReceipts.get(result),
-          },
+        const copyError = Object.assign(
+          new Error(`Failed to prepare local file: ${failureDetail}`),
+          { exitCode: result.exitCode },
         );
+        if (this.isDesktopStopUnconfirmedResult(result))
+          markDesktopStopUnconfirmed(copyError);
+        throw recordLocalCopyFailure(copyError, {
+          shell: destCtx.useBash ? "bash" : "cmd",
+          receiverMode: () => this.receiverMode(),
+          sourcePath: sourceCtx.path,
+          destinationPath: destCtx.path,
+          stderr: result.stderr,
+          // Only this relay's returned result has a receipt.
+          receipt: this.commandReceipts.get(result),
+        });
       }
     },
 
@@ -3051,6 +3798,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       let diagnosticAttempt = 0;
       let resultState: AttachmentDownloadBoundary["resultState"] =
         "not_observed";
+      const shellContextObservation: AttachmentDownloadShellContextObservation =
+        {};
       try {
         const signal = options?.signal;
         signal?.throwIfAborted();
@@ -3062,9 +3811,16 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         // causing curl to fail with the Windows "invalid filename syntax" error.
         phase = "shell_context";
         const { useBash, path, nativePath, escapePath, escapeValue } =
-          await this.shellContext(rawPath, signal);
+          await this.shellContext(rawPath, signal, shellContextObservation);
         phase = "http_client";
-        const httpClient = await this.detectHttpClient(signal);
+        // This call's own selection; later awaits and concurrent transfers
+        // sharing the adapter cache cannot change it.
+        const clientObservation: { selection?: AttachmentClientSelection } = {};
+        const httpClient = await this.detectHttpClient(
+          signal,
+          clientObservation,
+        );
+        const clientSelection = clientObservation.selection;
         phase = "prepare_command";
         const dir = this.parentDir(path);
         const fileName = getSandboxFileName(path, this.isWindows());
@@ -3086,6 +3842,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             ? `mkdir -p ${escapedDir} &&`
             : `(if not exist ${escapedDir} mkdir ${escapedDir}) &&`;
         let downloadPart: string;
+        // Windows Git Bash only: the body goes to -o, so stdout carries just
+        // this static marker, read only for a terminal curl exit 28 or 23.
+        const curlProgress =
+          httpClient === "curl" && useBash && this.isWindows();
         if (httpClient === "curl") {
           phase = "curl_capabilities";
           const caps = await this.detectCurlCaps(signal);
@@ -3097,6 +3857,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             "--retry-delay 1",
             caps.retryAllErrors ? "--retry-all-errors" : "",
             caps.retryConnrefused ? "--retry-connrefused" : "",
+            curlProgress ? `-w ${escapeValue(CURL_PROGRESS_WRITE_OUT)}` : "",
           ]
             .filter(Boolean)
             .join(" ");
@@ -3166,14 +3927,19 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               phase = "check_result";
             } catch (error) {
               throwIfAttachmentAborted(signal, error);
+              // Shares this loop's attempt budget with every other cause.
+              const preconnectClosure = isPreconnectTransportClosure(error);
               if (
                 attempt === MAX_ATTEMPTS ||
-                !isTransientCommandTimeoutError(error)
+                (!preconnectClosure && !isTransientCommandTimeoutError(error))
               ) {
                 throw error;
               }
               console.warn(
-                `[centrifugo-download] command timeout on attempt ${attempt}/${MAX_ATTEMPTS}, retrying: ${redactTransferDetails(getErrorMessage(error), url, [rawPath, path])}`,
+                preconnectClosure
+                  ? // Closed marker only: no error text, URL or path.
+                    `[centrifugo-download] relay transport closed before connecting on attempt ${attempt}/${MAX_ATTEMPTS}, retrying`
+                  : `[centrifugo-download] command timeout on attempt ${attempt}/${MAX_ATTEMPTS}, retrying: ${redactTransferDetails(getErrorMessage(error), url, [rawPath, path])}`,
               );
               phase = "retry_delay";
               await abortableDelay(500 * attempt, signal);
@@ -3237,30 +4003,83 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               path,
               nativePath,
             ]);
-            throw recordAttachmentDownloadFailure(
-              new Error(
-                `Failed to download file: ${safeStderr}\n` +
-                  `  source: [redacted-url]\n` +
-                  `  destination: [redacted-destination-path]\n` +
-                  `  command: ${httpClient}\n` +
-                  `  exitCode: ${result.exitCode}\n` +
-                  `  diagnostics: ${diagnosticOutput}`,
-              ),
-              {
-                platform: this.isWindows()
-                  ? "windows"
-                  : ["linux", "darwin", "freebsd", "openbsd"].includes(
-                        this.connectionInfo.osInfo?.platform ?? "",
-                      )
-                    ? "posix"
-                    : "unknown",
-                shell: useBash ? "bash" : "cmd",
-                httpClient,
-                exitCode: result.exitCode,
-                stderr: result.stderr,
-                directoryProbe,
-              },
+            const downloadError = new Error(
+              `Failed to download file: ${safeStderr}\n` +
+                `  source: [redacted-url]\n` +
+                `  destination: [redacted-destination-path]\n` +
+                `  command: ${httpClient}\n` +
+                `  exitCode: ${result.exitCode}\n` +
+                `  diagnostics: ${diagnosticOutput}`,
             );
+            // Only the final attempt's own receipt.
+            const commandReceipt = this.commandReceipts.get(result);
+            const runId = this.triggerRunId;
+            if (
+              this.connectionInfo.isDesktop === true &&
+              commandReceipt?.terminal.type === "error" &&
+              typeof runId === "string" &&
+              /^run_[a-z0-9]{20,40}$/.test(runId) &&
+              /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(
+                commandReceipt.commandId,
+              )
+            ) {
+              try {
+                // Join this exact command to native ACKs by digest only.
+                // Keep it out of the attachment error and its metadata.
+                const receipt = {
+                  diagnostic_version: 1,
+                  trigger_run_id: runId,
+                  command_sha256: createHash("sha256")
+                    .update(commandReceipt.commandId)
+                    .digest("hex"),
+                  http_client: httpClient,
+                };
+                if (
+                  commandReceipt.desktopNativeCommandTimedOut &&
+                  this.isWindows()
+                ) {
+                  phLogger.info(
+                    "windows_attachment_download_native_timeout_receipt",
+                    receipt,
+                  );
+                } else {
+                  // Output-protocol facts only: neither says the terminal
+                  // ACK was delivered or that the HTTP request was authorized.
+                  phLogger.info(
+                    "desktop_attachment_download_terminal_error_receipt",
+                    {
+                      ...receipt,
+                      acknowledged_output: commandReceipt.acknowledgedOutput,
+                      terminal_ack_published:
+                        commandReceipt.terminalAckPublished,
+                    },
+                  );
+                }
+              } catch {
+                // Correlation logging must not change the download failure.
+              }
+            }
+            if (this.isDesktopStopUnconfirmedResult(result))
+              markDesktopStopUnconfirmed(downloadError);
+            throw recordAttachmentDownloadFailure(downloadError, {
+              platform: this.isWindows()
+                ? "windows"
+                : ["linux", "darwin", "freebsd", "openbsd"].includes(
+                      this.connectionInfo.osInfo?.platform ?? "",
+                    )
+                  ? "posix"
+                  : "unknown",
+              shell: useBash ? "bash" : "cmd",
+              httpClient,
+              exitCode: result.exitCode,
+              stderr: result.stderr,
+              directoryProbe,
+              clientSelection,
+              ...(curlProgress && { curlProgressStdout: result.stdout }),
+              terminal: commandReceipt?.terminal,
+              desktopNativeCommandTimedOut:
+                commandReceipt?.desktopNativeCommandTimedOut,
+            });
           }
         } finally {
           await cleanupPowerShellScript?.().catch(() => undefined);
@@ -3270,6 +4089,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           phase,
           attempt: diagnosticAttempt,
           resultState,
+          shellContextStage: shellContextObservation.stage,
+          shellContextDetectResult: shellContextObservation.detectShellResult,
+          shellContextDetectTerminal:
+            shellContextObservation.detectShellTerminal,
         });
         throw error;
       }
@@ -3279,6 +4102,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       rawPath: string,
       uploadUrl: string,
       contentType: string,
+      signedContentLength?: number,
     ): Promise<void> => {
       const { useBash, path, nativePath, escapePath, escapeValue } =
         await this.shellContext(rawPath);
@@ -3330,6 +4154,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             : buildPosixCurlUploadCommand(uploadPath, uploadUrl, contentType, {
                 sslNoRevoke:
                   this.isWindows() && (await this.detectCurlCaps()).sslNoRevoke,
+                signedContentLength,
               });
       } else if (httpClient === "wget") {
         command = `wget -q --method=PUT --header=${escapedContentType} --body-file=${escapedPath} -O - ${escapedUrl}`;

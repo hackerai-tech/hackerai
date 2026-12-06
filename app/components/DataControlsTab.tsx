@@ -73,6 +73,14 @@ const DataControlsTab = () => {
 
       if (!response.ok) {
         const data = await response.json();
+        if (
+          response.status === 409 &&
+          data?.code === "workspace_recovery_hold" &&
+          typeof data.error === "string"
+        ) {
+          toast.error(data.error);
+          return;
+        }
         throw new Error(data.error || "Failed to delete sandbox");
       }
 

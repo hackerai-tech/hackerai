@@ -1,5 +1,6 @@
 import type { ChatMessage } from "@/types";
 import type { FilePart } from "@/types/file";
+import { AGENT_STEER_PART_TYPE } from "@/lib/chat/agent-steer";
 
 type MessagePart = ChatMessage["parts"][number];
 
@@ -27,14 +28,14 @@ export type IndexedMessagePart = { part: MessagePart; partIndex: number };
 export type WorkedForParts = {
   fileParts: FilePart[];
   nonFileParts: MessagePart[];
-  /** Work shown in Worked for; excludes saved hunt results. */
+  /** Work shown in Worked for; excludes saved results. */
   workParts: MessagePart[];
   workPartIndexes: number[];
   trailingTextParts: MessagePart[];
   /** Index of the first trailing text part among non-file parts. */
   trailingTextOffset: number;
-  /** Saved hunt result parts, with their indexes in the message. */
-  savedHuntResults: IndexedMessagePart[];
+  /** Saved hunt results and read reports, with their message indexes. */
+  savedResults: IndexedMessagePart[];
 };
 
 export type AgentWorkActivity = {
@@ -88,6 +89,8 @@ const shouldProjectWorkPart = (part: MessagePart) => {
     type === "text" ||
     type === "reasoning" ||
     type === "data-summarization" ||
+    // A follow-up the Agent read mid-run, shown where it read it.
+    type === AGENT_STEER_PART_TYPE ||
     Boolean(type?.startsWith("tool-"))
   );
 };
@@ -760,6 +763,15 @@ export const isSavedHuntResultPart = (part: MessagePart) => {
   return result?.success === true && !toolPartHasKnownFailure(part);
 };
 
+/**
+ * Saved receipts shown outside collapsed work: confirmed hunt results and a
+ * successfully read report, whose card carries the Download PDF action the
+ * Agent points to. Created, updated and listed reports keep their place.
+ */
+export const isSavedResultPart = (part: MessagePart) =>
+  isSavedHuntResultPart(part) ||
+  (getPartType(part) === "tool-get_report" && reportToolSucceeded(part));
+
 export function splitWorkedForParts(
   parts: ChatMessage["parts"],
 ): WorkedForParts {
@@ -796,11 +808,9 @@ export function splitWorkedForParts(
   }
 
   const work: IndexedMessagePart[] = [];
-  const savedHuntResults: IndexedMessagePart[] = [];
+  const savedResults: IndexedMessagePart[] = [];
   for (const indexed of indexedNonFileParts.slice(0, trailingStart)) {
-    (isSavedHuntResultPart(indexed.part) ? savedHuntResults : work).push(
-      indexed,
-    );
+    (isSavedResultPart(indexed.part) ? savedResults : work).push(indexed);
   }
 
   return {
@@ -810,6 +820,6 @@ export function splitWorkedForParts(
     workPartIndexes: work.map(({ partIndex }) => partIndex),
     trailingTextParts: nonFileParts.slice(trailingStart, trailingEnd),
     trailingTextOffset: trailingStart,
-    savedHuntResults,
+    savedResults,
   };
 }

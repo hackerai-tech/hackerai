@@ -5,6 +5,7 @@ jest.mock("../_generated/api", () => ({
     findingHunts: { deleteForFinding: "deleteFindingHunts" },
     findings: {
       backfillFindingProjects: "backfillFindingProjects",
+      backfillFindingSeverityRank: "backfillFindingSeverityRank",
       syncChatFindingProject: "syncChatFindingProject",
     },
   },
@@ -126,6 +127,8 @@ function createResult(
   rows: Row[],
   filters: Array<[string, unknown]>,
   paginationFailure?: unknown,
+  rankFirst = false,
+  pageExtras: Record<string, unknown> = {},
 ) {
   const filtered = () =>
     rows.filter((row) =>
@@ -141,13 +144,18 @@ function createResult(
     collect: jest.fn(async () => filtered()),
     take: jest.fn(async (limit: number) => filtered().slice(0, limit)),
     order: jest.fn((direction: "asc" | "desc") => {
-      rows = [...filtered()].sort((a, b) =>
-        direction === "desc"
+      rows = [...filtered()].sort((a, b) => {
+        // A [severity_rank, created_at] index: a missing rank sorts lowest.
+        const byRank = rankFirst
+          ? (a.severity_rank ?? -1) - (b.severity_rank ?? -1)
+          : 0;
+        if (byRank !== 0) return direction === "desc" ? -byRank : byRank;
+        return direction === "desc"
           ? (b.latest_finding_at ?? b.created_at ?? 0) -
-            (a.latest_finding_at ?? a.created_at ?? 0)
+              (a.latest_finding_at ?? a.created_at ?? 0)
           : (a.latest_finding_at ?? a.created_at ?? 0) -
-            (b.latest_finding_at ?? b.created_at ?? 0),
-      );
+              (b.latest_finding_at ?? b.created_at ?? 0);
+      });
       filters = [];
       return result;
     }),
@@ -179,6 +187,7 @@ function createResult(
           page,
           isDone: next >= all.length,
           continueCursor: next >= all.length ? "" : String(next),
+          ...pageExtras,
         };
       },
     ),
@@ -193,6 +202,8 @@ function createMockCtx(
   tables: Tables,
   subject = "user-1",
   paginationFailure?: unknown,
+  // Extra fields every paginate() result carries, such as a split request.
+  pageExtras: Record<string, unknown> = {},
 ) {
   let nextId = 1;
   const indexes: string[] = [];
@@ -210,7 +221,13 @@ function createMockCtx(
         },
       };
       build(q);
-      return createResult(tables[table] ?? [], filters, paginationFailure);
+      return createResult(
+        tables[table] ?? [],
+        filters,
+        paginationFailure,
+        index.includes("severity_rank"),
+        pageExtras,
+      );
     }),
     withSearchIndex: jest.fn((_index: string, build: (q: any) => any) => {
       const filters: Array<[string, unknown]> = [];
@@ -231,7 +248,7 @@ function createMockCtx(
           .toLowerCase()
           .includes(search),
       );
-      return createResult(rows, filters, paginationFailure);
+      return createResult(rows, filters, paginationFailure, false, pageExtras);
     }),
   }));
   const insert = jest.fn(async (table: string, value: Record<string, any>) => {
@@ -1484,6 +1501,514 @@ describe("semantic finding deduplication", () => {
   });
 });
 
+describe("exact finding identity", () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  const loadContext = async (ctx: any, input: ReturnType<typeof report>) => {
+    const { getFindingDedupeContextForBackend } = await import("../findings");
+    const { createFindingDedupeKey } =
+      await import("../../lib/findings/validation");
+    return getFindingDedupeContextForBackend.handler(ctx, {
+      serviceKey: "service-key",
+      userId: "user-1",
+      chatId: "chat-1",
+      dedupeKey: createFindingDedupeKey(input),
+      report: input,
+    });
+  };
+
+  // Saves `first`, then reports what the backend does with `second`: whether the
+  // context reader short-circuits model comparison and whether creation saves it.
+  // A resubmission of `first` with cosmetic changes must still be rejected.
+  async function submitPair(
+    first: ReturnType<typeof report>,
+    second: ReturnType<typeof report>,
+    resubmission: ReturnType<typeof report>,
+  ) {
+    const { createFindingForBackend } = await import("../findings");
+    const tables = seedTables();
+    const { ctx } = createMockCtx(tables);
+    const saved = await createFindingForBackend.handler(
+      ctx,
+      createArgs({ report: first }),
+    );
+    if (!saved.success) throw new Error("Expected the first report to save");
+    const context = await loadContext(ctx, second);
+    const distinct = await createFindingForBackend.handler(
+      ctx,
+      createArgs({ toolCallId: "tool-2", report: second }),
+    );
+    const retryContext = await loadContext(ctx, resubmission);
+    const retried = await createFindingForBackend.handler(
+      ctx,
+      createArgs({ toolCallId: "tool-3", report: resubmission }),
+    );
+    return {
+      tables,
+      savedId: saved.finding_id,
+      context,
+      distinct,
+      // Shows the rejection kind, which a partial object diff would hide.
+      distinctRejection: distinct.success ? null : distinct.error,
+      retryContext,
+      retried,
+    };
+  }
+
+  const sqlShared = {
+    title: "SQL injection in list sort parameter",
+    target: "example-shop repository",
+    endpoint: undefined,
+    method: undefined,
+    cwe: "CWE-89",
+  };
+  const usersSql = report({
+    ...sqlShared,
+    description:
+      "listUsers builds its ORDER BY clause from the caller's sort argument.",
+    impact: "A signed-in caller can read the password_hash column of users.",
+    technical_analysis:
+      "src/users.ts listUsers concatenates args.sort into its own raw SQL string. It does not share a query builder with any other module.",
+    poc_description: "Pass a CASE expression as the users list sort value.",
+    poc_script_code:
+      "listUsers({ sort: \"(CASE WHEN substr(password_hash,1,1)='a' THEN id END)\" })",
+    remediation_steps:
+      "Map the users sort argument to an allowlist of column names in listUsers.",
+    evidence:
+      "The users list order changed with the injected CASE expression in a local test database.",
+    code_locations: [
+      {
+        file: "src/users.ts",
+        start_line: 40,
+        end_line: 42,
+        label: "listUsers ORDER BY interpolation",
+      },
+    ],
+  });
+  const ordersSql = report({
+    ...sqlShared,
+    description:
+      "listOrders builds its ORDER BY clause from the caller's sort argument.",
+    impact: "A signed-in caller can read other customers' order totals.",
+    technical_analysis:
+      "src/orders.ts listOrders concatenates args.sort into a separate raw SQL string. Fixing listUsers does not change this function.",
+    poc_description: "Pass a CASE expression as the orders list sort value.",
+    poc_script_code:
+      'listOrders({ sort: "(CASE WHEN customer_id=2 THEN total END)" })',
+    remediation_steps:
+      "Map the orders sort argument to an allowlist of column names in listOrders.",
+    evidence:
+      "The orders list order changed with the injected CASE expression in a local test database.",
+    code_locations: [
+      {
+        file: "src/orders.ts",
+        start_line: 88,
+        end_line: 90,
+        label: "listOrders ORDER BY interpolation",
+      },
+    ],
+  });
+  const usersSqlRetry = {
+    ...usersSql,
+    title: "  SQL INJECTION in list sort parameter ",
+  };
+
+  // Convex runs one paginated query per query function, which the recent window
+  // uses. The coarse-key group must be read through a bounded iterator instead.
+  // Returns the total number of paginated reads made through this context.
+  const paginatedReads = (ctx: any) => {
+    let count = 0;
+    for (const { value } of ctx.db.query.mock.results)
+      value.withIndex.mock.calls.forEach(([index]: [string], i: number) => {
+        const result = value.withIndex.mock.results[i].value;
+        count += result.paginate.mock.calls.length;
+        if (index !== "by_user_chat_dedupe") return;
+        for (const unbounded of ["paginate", "collect", "take", "first"])
+          expect(result[unbounded]).not.toHaveBeenCalled();
+      });
+    return count;
+  };
+
+  // One group row older than the 25 most recent findings in the chat.
+  async function seedOlderGroupRow() {
+    const { createFindingForBackend } = await import("../findings");
+    const tables = seedTables();
+    const mock = createMockCtx(tables);
+    const saved = await createFindingForBackend.handler(
+      mock.ctx,
+      createArgs({ report: usersSql }),
+    );
+    if (!saved.success) throw new Error("Expected the group row to save");
+    for (let i = 0; i < 30; i++) {
+      const filler = await createFindingForBackend.handler(
+        mock.ctx,
+        createArgs({ report: report({ title: `Unrelated finding ${i}` }) }),
+      );
+      if (!filler.success) throw new Error("Expected filler to save");
+    }
+    tables.findings.forEach((row, index) => (row.created_at = index));
+    return { tables, ctx: mock.ctx, olderId: saved.finding_id };
+  }
+
+  it("preserves distinct findings on case-distinct endpoints served by different handlers", async () => {
+    const shared = {
+      title: "Missing authorization on user record endpoint",
+      target: "https://app.example.test",
+      method: "GET",
+      cwe: "CWE-862",
+    };
+    const legacyAdmin = report({
+      ...shared,
+      endpoint: "/api/Users/:id",
+      description:
+        "A customer can call the legacy administrative user endpoint and read any account's role and email.",
+      impact: "A customer can enumerate administrator accounts and emails.",
+      technical_analysis:
+        "The router matches paths case-sensitively. /api/Users/:id is registered to LegacyAdminUsersController.show without the requireAdmin middleware.",
+      poc_description:
+        "Request account 42 from the capitalized administrative path as a customer.",
+      poc_script_code:
+        "curl -H 'Authorization: Bearer customer-a' https://app.example.test/api/Users/42",
+      remediation_steps:
+        "Register LegacyAdminUsersController behind requireAdmin or remove the legacy route.",
+      evidence:
+        "GET /api/Users/42 as customer-a returned 200 from LegacyAdminUsersController with role=admin.",
+    });
+    const profile = report({
+      ...shared,
+      endpoint: "/api/users/:id",
+      description:
+        "A customer can read another customer's private profile through the profile endpoint.",
+      impact: "A customer can disclose another customer's phone number.",
+      technical_analysis:
+        "The router matches paths case-sensitively. /api/users/:id is registered to ProfileController.show, which loads the profile by id without comparing it to the session user. Adding requireAdmin to the legacy controller does not change this handler.",
+      poc_description:
+        "Request customer 7's profile from the lowercase profile path as customer A.",
+      poc_script_code:
+        "curl -H 'Authorization: Bearer customer-a' https://app.example.test/api/users/7",
+      remediation_steps:
+        "Scope ProfileController.show to the session user or an explicit sharing grant.",
+      evidence:
+        "GET /api/users/7 as customer-a returned 200 from ProfileController with customer 7's phone number.",
+    });
+    const legacyAdminRetry = {
+      ...legacyAdmin,
+      title: "  MISSING authorization on user record endpoint ",
+      target: "HTTPS://APP.EXAMPLE.TEST",
+      method: "get",
+    };
+
+    const result = await submitPair(legacyAdmin, profile, legacyAdminRetry);
+
+    expect({
+      exactMatchBeforeComparison: result.context.exact_duplicate_id,
+      distinctRejection: result.distinctRejection,
+      distinct: result.distinct,
+      retryExactMatch: result.retryContext.exact_duplicate_id,
+      retried: result.retried,
+    }).toMatchObject({
+      exactMatchBeforeComparison: null,
+      distinctRejection: null,
+      distinct: { success: true, endpoint: "/api/users/:id" },
+      retryExactMatch: result.savedId,
+      retried: {
+        success: false,
+        error: "duplicate",
+        duplicate_of: result.savedId,
+      },
+    });
+    expect(result.tables.findings.map((row) => row.endpoint)).toEqual([
+      "/api/Users/:id",
+      "/api/users/:id",
+    ]);
+  });
+
+  it("preserves distinct findings in different source files when endpoint and method are omitted", async () => {
+    const result = await submitPair(usersSql, ordersSql, usersSqlRetry);
+
+    expect({
+      exactMatchBeforeComparison: result.context.exact_duplicate_id,
+      distinctRejection: result.distinctRejection,
+      distinct: result.distinct,
+      retryExactMatch: result.retryContext.exact_duplicate_id,
+      retried: result.retried,
+    }).toMatchObject({
+      exactMatchBeforeComparison: null,
+      distinctRejection: null,
+      distinct: { success: true },
+      retryExactMatch: result.savedId,
+      retried: {
+        success: false,
+        error: "duplicate",
+        duplicate_of: result.savedId,
+      },
+    });
+    expect(
+      result.tables.findings.map((row) => row.code_locations?.[0]?.file),
+    ).toEqual(["src/users.ts", "src/orders.ts"]);
+  });
+
+  it("rejects a true duplicate of a later row in a shared group with that row's ID", async () => {
+    const { createFindingForBackend } = await import("../findings");
+    const tables = seedTables();
+    const { ctx } = createMockCtx(tables);
+    await createFindingForBackend.handler(
+      ctx,
+      createArgs({ report: usersSql }),
+    );
+    const orders = await createFindingForBackend.handler(
+      ctx,
+      createArgs({ report: ordersSql }),
+    );
+    if (!orders.success) throw new Error("Expected the second row to save");
+
+    const context = await loadContext(ctx, ordersSql);
+    const duplicate = await createFindingForBackend.handler(
+      ctx,
+      createArgs({
+        toolCallId: "tool-3",
+        report: { ...ordersSql, title: "SQL Injection In List Sort Parameter" },
+      }),
+    );
+
+    expect(context.exact_duplicate_id).toBe(orders.finding_id);
+    expect(duplicate).toMatchObject({
+      success: false,
+      error: "duplicate",
+      duplicate_of: orders.finding_id,
+    });
+    expect(tables.findings).toHaveLength(2);
+  });
+
+  it("does not claim an exact match from a changed narrative or a legacy caller without a report", async () => {
+    const { createFindingForBackend, getFindingDedupeContextForBackend } =
+      await import("../findings");
+    const { createFindingDedupeKey } =
+      await import("../../lib/findings/validation");
+    const tables = seedTables();
+    const { ctx } = createMockCtx(tables);
+    await createFindingForBackend.handler(
+      ctx,
+      createArgs({ report: usersSql }),
+    );
+    const changedEvidence = {
+      ...usersSql,
+      evidence: "A different capture showed the users list leaking emails.",
+    };
+
+    const legacy = await getFindingDedupeContextForBackend.handler(ctx, {
+      serviceKey: "service-key",
+      userId: "user-1",
+      chatId: "chat-1",
+      dedupeKey: createFindingDedupeKey(usersSql),
+    });
+    const changed = await loadContext(ctx, changedEvidence);
+
+    expect(legacy.exact_duplicate_id).toBeNull();
+    expect(legacy.candidates).toHaveLength(1);
+    expect(changed.exact_duplicate_id).toBeNull();
+    expect(changed.candidates).toHaveLength(1);
+  });
+
+  it("corrects reports sharing a group independently and rejects a correction into a copy", async () => {
+    const { createFindingForBackend, updateFindingForBackend } =
+      await import("../findings");
+    const tables = seedTables();
+    const { ctx } = createMockCtx(tables);
+    await createFindingForBackend.handler(
+      ctx,
+      createArgs({ report: usersSql }),
+    );
+    await createFindingForBackend.handler(
+      ctx,
+      createArgs({ report: ordersSql }),
+    );
+    const [users, orders] = tables.findings;
+    const update = (row: Row, changes: Record<string, unknown>) =>
+      updateFindingForBackend.handler(ctx, {
+        serviceKey: "service-key",
+        userId: "user-1",
+        chatId: "chat-1",
+        messageId: "update-message",
+        toolCallId: "update-call",
+        update: {
+          finding_id: row.finding_id,
+          expected_updated_at: row.updated_at,
+          reason: "Clarify the demonstrated impact",
+          changes,
+        },
+      });
+
+    expect(
+      await update(users, { impact: "Users: password hashes are readable." }),
+    ).toMatchObject({ success: true });
+    expect(
+      await update(orders, { impact: "Orders: totals are readable." }),
+    ).toMatchObject({ success: true });
+    const usersBefore = JSON.stringify(users);
+    const intoCopy = await update(
+      users,
+      Object.fromEntries(
+        [
+          "description",
+          "impact",
+          "technical_analysis",
+          "poc_description",
+          "poc_script_code",
+          "remediation_steps",
+          "evidence",
+          "code_locations",
+        ].map((field) => [field, orders[field]]),
+      ),
+    );
+
+    expect(intoCopy).toMatchObject({ success: false, error: "duplicate" });
+    expect(JSON.stringify(users)).toBe(usersBefore);
+  });
+
+  it("compares and matches a group row older than the recent window", async () => {
+    const { createFindingForBackend } = await import("../findings");
+    const { tables, ctx, olderId } = await seedOlderGroupRow();
+
+    const sibling = await loadContext(ctx, ordersSql);
+    const retry = await loadContext(ctx, usersSqlRetry);
+    const semanticDuplicate = await createFindingForBackend.handler(
+      ctx,
+      createArgs({
+        toolCallId: "tool-semantic",
+        report: ordersSql,
+        comparisonSnapshot: sibling.candidates.map(
+          ({ finding_id, updated_at }) => ({ finding_id, updated_at }),
+        ),
+        semanticDuplicateId: olderId,
+      }),
+    );
+    const exactDuplicate = await createFindingForBackend.handler(
+      ctx,
+      createArgs({ toolCallId: "tool-exact", report: usersSqlRetry }),
+    );
+
+    expect(sibling.exact_duplicate_id).toBeNull();
+    expect(sibling.candidates).toHaveLength(26);
+    expect(sibling.candidates.at(-1)?.finding_id).toBe(olderId);
+    expect(retry.exact_duplicate_id).toBe(olderId);
+    expect(semanticDuplicate).toMatchObject({
+      success: false,
+      error: "duplicate",
+      duplicate_of: olderId,
+    });
+    expect(exactDuplicate).toMatchObject({
+      success: false,
+      error: "duplicate",
+      duplicate_of: olderId,
+    });
+    expect(tables.findings).toHaveLength(31);
+    paginatedReads(ctx);
+  });
+
+  it("bounds the coarse-key group by rows and soft bytes with one paginated query", async () => {
+    const { createFindingForBackend } = await import("../findings");
+    const tables = seedTables();
+    const { ctx } = createMockCtx(tables);
+    const inFile = (index: number) => ({
+      ...usersSql,
+      code_locations: [
+        { file: `src/list-${index}.ts`, start_line: 1, end_line: 2 },
+      ],
+    });
+    for (let i = 0; i < 12; i++)
+      await createFindingForBackend.handler(
+        ctx,
+        createArgs({ report: inFile(i) }),
+      );
+    for (let i = 0; i < 30; i++)
+      await createFindingForBackend.handler(
+        ctx,
+        createArgs({ report: report({ title: `Unrelated finding ${i}` }) }),
+      );
+    // All twelve group rows are older than the 25 most recent findings.
+    tables.findings.forEach((row, index) => (row.created_at = index));
+    const groupIds = tables.findings.slice(0, 12).map((row) => row.finding_id);
+    const loadedGroup = (context: any) =>
+      context.candidates.slice(25).map((c: any) => c.finding_id);
+
+    const beforeRows = paginatedReads(ctx);
+    const rowBounded = await loadContext(ctx, inFile(99));
+    expect(paginatedReads(ctx) - beforeRows).toBe(1);
+    expect(loadedGroup(rowBounded)).toEqual(groupIds.slice(0, 10));
+
+    // Stored fields outside the report count toward the read size. Two rows stay
+    // under the soft cap; the third crosses it and is the last row loaded.
+    for (const row of tables.findings.slice(0, 3))
+      row.search_text = "x".repeat(400_000);
+    const byteBounded = await loadContext(ctx, inFile(99));
+    expect(loadedGroup(byteBounded)).toEqual(groupIds.slice(0, 3));
+    expect((await loadContext(ctx, inFile(2))).exact_duplicate_id).toBe(
+      groupIds[2],
+    );
+    // A row beyond the bound is not evidence either way.
+    expect((await loadContext(ctx, inFile(3))).exact_duplicate_id).toBeNull();
+    paginatedReads(ctx);
+  });
+
+  it("rejects a stale comparison after an older group row changes", async () => {
+    const { createFindingForBackend } = await import("../findings");
+    const { tables, ctx } = await seedOlderGroupRow();
+    const context = await loadContext(ctx, ordersSql);
+    tables.findings[0].updated_at++;
+
+    expect(
+      await createFindingForBackend.handler(
+        ctx,
+        createArgs({
+          report: ordersSql,
+          comparisonSnapshot: context.candidates.map(
+            ({ finding_id, updated_at }) => ({ finding_id, updated_at }),
+          ),
+        }),
+      ),
+    ).toEqual({ success: false, error: "comparison_stale" });
+    expect(tables.findings).toHaveLength(31);
+  });
+
+  it("does not reject on coarse-key equality when the group page is truncated", async () => {
+    const { createFindingForBackend } = await import("../findings");
+    const tables = seedTables();
+    const { ctx } = createMockCtx(tables);
+    const inFile = (index: number) => ({
+      ...usersSql,
+      code_locations: [
+        { file: `src/list-${index}.ts`, start_line: 1, end_line: 2 },
+      ],
+    });
+    for (let i = 0; i < 11; i++)
+      expect(
+        await createFindingForBackend.handler(
+          ctx,
+          createArgs({ report: inFile(i) }),
+        ),
+      ).toMatchObject({ success: true });
+
+    expect(
+      await createFindingForBackend.handler(
+        ctx,
+        createArgs({ report: inFile(11) }),
+      ),
+    ).toMatchObject({ success: true });
+    expect(
+      await createFindingForBackend.handler(
+        ctx,
+        createArgs({ report: inFile(0) }),
+      ),
+    ).toMatchObject({
+      success: false,
+      error: "duplicate",
+      duplicate_of: tables.findings[0].finding_id,
+    });
+    expect(tables.findings).toHaveLength(12);
+  });
+});
+
 describe("Agent report cursor validation", () => {
   beforeEach(() => jest.clearAllMocks());
   const scope = { serviceKey: "service", userId: "user-1", chatId: "chat-1" };
@@ -1750,5 +2275,531 @@ describe("project finding membership and evidence basis", () => {
       cursor: null,
     });
     expect(tables.findings[0].project_id).toBe("project-2");
+  });
+});
+
+describe("saved finding decisions in current summaries", () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  it("projects a dismissal only to its owner's exact current summaries", async () => {
+    const api = await import("../findings");
+    const tables = seedTables();
+    const { ctx } = createMockCtx(tables);
+    const saved = await (api.createFindingForBackend as any).handler(
+      ctx,
+      createArgs({ report: report({ title: "Sensitive data in help text" }) }),
+    );
+    tables.findings.push({
+      _id: "findings-other",
+      finding_id: "other-finding",
+      user_id: "other-user",
+      chat_id: "chat-other",
+      title: "Private other report",
+      status: "closed",
+      closure_reason: "false_positive",
+      closure_context: "Other user's private reason.",
+    });
+    await api.closeFinding.handler(ctx, {
+      findingId: saved.finding_id,
+      reason: "false_positive",
+      context: "Synthetic public help text, not sensitive data.",
+    });
+
+    const summaries = await (api.getFindingSummaries as any).handler(ctx, {
+      findingIds: [
+        saved.finding_id,
+        saved.finding_id,
+        "other-finding",
+        "missing-finding",
+      ],
+    });
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]).toMatchObject({
+      finding_id: saved.finding_id,
+      title: "Sensitive data in help text",
+      status: "closed",
+      disposition: {
+        kind: "dismissed",
+        label: "Dismissed",
+        reason: "Synthetic public help text, not sensitive data.",
+      },
+    });
+    // Legacy absent evidence stays absent; the decision is not evidence.
+    expect(summaries[0].evidence_status).toBeUndefined();
+    expect(JSON.stringify(summaries)).not.toMatch(
+      /Other user's private reason|poc_script_code|technical_analysis/,
+    );
+
+    const listed = await (api.listFindings as any).handler(ctx, {
+      paginationOpts: { cursor: null, numItems: 25 },
+    });
+    expect(listed.page).toEqual([
+      expect.objectContaining({
+        finding_id: saved.finding_id,
+        disposition: expect.objectContaining({ label: "Dismissed" }),
+      }),
+    ]);
+
+    const other = createMockCtx(tables, "other-user").ctx;
+    expect(
+      await (api.getFindingSummaries as any).handler(other, {
+        findingIds: [saved.finding_id],
+      }),
+    ).toEqual([]);
+    const signedOut = createMockCtx(tables, "").ctx;
+    expect(
+      await (api.getFindingSummaries as any).handler(signedOut, {
+        findingIds: [saved.finding_id],
+      }),
+    ).toEqual([]);
+    await expect(
+      (api.getFindingSummaries as any).handler(ctx, {
+        findingIds: Array.from({ length: 26 }, (_, i) => `finding-${i}`),
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("labels a material correction Corrected while it stays active and inconclusive", async () => {
+    const api = await import("../findings");
+    const tables = seedTables();
+    const { ctx } = createMockCtx(tables);
+    const saved = await (api.createFindingForBackend as any).handler(
+      ctx,
+      createArgs(),
+    );
+    const row = tables.findings[0];
+    const update = (reason: string, changes: Record<string, unknown>) =>
+      (api.updateFindingForBackend as any).handler(ctx, {
+        serviceKey: "service-key",
+        userId: "user-1",
+        chatId: "chat-1",
+        messageId: "update-message",
+        toolCallId: "update-call",
+        update: {
+          finding_id: saved.finding_id,
+          expected_updated_at: row.updated_at,
+          reason,
+          changes,
+        },
+      });
+    expect(
+      await update("Error text is a code, not a stack trace.", {
+        impact: "Only a generic error code and request ID are shown.",
+        evidence_status: "inconclusive",
+        evidence_status_reason: "The original capture was not re-checked.",
+      }),
+    ).toMatchObject({ success: true });
+    // A no-op update is not a newer correction.
+    expect(
+      await update("No change", {
+        impact: "Only a generic error code and request ID are shown.",
+      }),
+    ).toMatchObject({ success: true });
+    expect(row.correction_history.at(-1).changed_fields).toEqual([]);
+
+    const [summary] = await (api.getFindingSummaries as any).handler(ctx, {
+      findingIds: [saved.finding_id],
+    });
+    expect(summary).toMatchObject({
+      status: "active",
+      evidence_status: "inconclusive",
+      disposition: {
+        kind: "corrected",
+        label: "Corrected",
+        reason: "Error text is a code, not a stack trace.",
+      },
+    });
+    const listed = await (api.listReportsForBackend as any).handler(ctx, {
+      serviceKey: "service-key",
+      userId: "user-1",
+      chatId: "chat-1",
+      paginationOpts: { numItems: 25, cursor: null },
+    });
+    expect(listed.reports[0].disposition).toMatchObject({ label: "Corrected" });
+  });
+});
+
+describe("finding totals, severity sort and rank backfill", () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  const finding = (id: string, overrides: Record<string, unknown> = {}) => ({
+    _id: `finding-${id}`,
+    finding_id: id,
+    user_id: "user-1",
+    chat_id: "chat-1",
+    title: `Finding ${id}`,
+    target: "app.example.test",
+    category: "injection",
+    status: "active",
+    severity: "high",
+    severity_rank: 3,
+    cvss_score: 7.1,
+    search_text: `Finding ${id}`,
+    created_at: 1,
+    ...overrides,
+  });
+  const noSeverity = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+  const ids = (result: any) => result.page.map((item: any) => item.finding_id);
+
+  it("counts every matching finding for the filters, not one loaded page", async () => {
+    const { getFindingCounts, listFindings } = await import("../findings");
+    const tables = seedTables();
+    tables.findings = [
+      ...Array.from({ length: 30 }, (_, index) =>
+        finding(`high-${index}`, { created_at: index + 1 }),
+      ),
+      finding("critical-1", { severity: "critical" }),
+      finding("critical-2", { severity: "critical" }),
+      finding("critical-closed", { severity: "critical", status: "closed" }),
+      finding("low-idor", {
+        severity: "low",
+        category: "access_control",
+        search_text: "Finding low-idor needle",
+      }),
+      // Saved before lifecycle support: read as active, like the list does.
+      finding("legacy", { severity: "medium", status: undefined }),
+      finding("foreign", { user_id: "other-user", severity: "critical" }),
+    ];
+    const { ctx } = createMockCtx(tables);
+    const count = (args: Record<string, unknown> = {}) =>
+      (getFindingCounts as any).handler(ctx, args);
+
+    const firstPage = await (listFindings as any).handler(ctx, {
+      paginationOpts: { cursor: null, numItems: 25 },
+    });
+    expect(firstPage.page).toHaveLength(25);
+    expect(await count()).toEqual({
+      active: 34,
+      closed: 1,
+      active_by_severity: { critical: 2, high: 30, medium: 1, low: 1, info: 0 },
+      truncated: false,
+    });
+    expect(await count({ severity: "critical" })).toEqual({
+      active: 2,
+      closed: 1,
+      active_by_severity: { ...noSeverity, critical: 2 },
+      truncated: false,
+    });
+    expect(await count({ status: "closed" })).toEqual({
+      active: 0,
+      closed: 1,
+      active_by_severity: noSeverity,
+      truncated: false,
+    });
+    expect(await count({ category: "access_control" })).toMatchObject({
+      active: 1,
+      closed: 0,
+      active_by_severity: { ...noSeverity, low: 1 },
+    });
+    expect(await count({ search: " needle " })).toMatchObject({
+      active: 1,
+      active_by_severity: { ...noSeverity, low: 1 },
+    });
+    expect(await count({ search: "no such finding" })).toMatchObject({
+      active: 0,
+      closed: 0,
+    });
+  });
+
+  it("counts an owned project by stored membership without reading chats, and nothing when signed out", async () => {
+    const { getFindingCounts } = await import("../findings");
+    const tables = seedTables();
+    tables.projects = [
+      { _id: "project-1", user_id: "user-1" },
+      { _id: "project-deleting", user_id: "user-1", deletion_started_at: 5 },
+      { _id: "foreign-project", user_id: "other-user" },
+    ];
+    tables.chats[0].project_id = "project-1";
+    tables.findings = [
+      finding("member", { project_id: "project-1" }),
+      finding("member-closed", { project_id: "project-1", status: "closed" }),
+      // The chat already left the project; its row has not been synced yet,
+      // so the total still includes it until the membership sync has run.
+      finding("moved-away", { project_id: "project-1", chat_id: "chat-2" }),
+      finding("unfiled"),
+      finding("deleting", { project_id: "project-deleting" }),
+    ];
+    const { ctx, indexes } = createMockCtx(tables);
+    const empty = {
+      active: 0,
+      closed: 0,
+      active_by_severity: noSeverity,
+      truncated: false,
+    };
+
+    expect(
+      await (getFindingCounts as any).handler(ctx, { projectId: "project-1" }),
+    ).toEqual({
+      active: 2,
+      closed: 1,
+      active_by_severity: { ...noSeverity, high: 2 },
+      truncated: false,
+    });
+    // One index range for the project, and no read per finding's chat.
+    expect(indexes).toEqual(["by_user_project_created"]);
+    for (const projectId of ["project-deleting", "foreign-project", "missing"])
+      expect(
+        await (getFindingCounts as any).handler(ctx, { projectId }),
+      ).toEqual(empty);
+    expect(
+      await (getFindingCounts as any).handler(
+        createMockCtx(tables, "").ctx,
+        {},
+      ),
+    ).toEqual(empty);
+  });
+
+  it("stops at the row and byte bounds and reports the totals as truncated", async () => {
+    const { getFindingCounts } = await import("../findings");
+    const tables = seedTables();
+    tables.findings = Array.from({ length: 1_000 }, (_, index) =>
+      finding(`row-${index}`, { created_at: index + 1 }),
+    );
+    // Exactly at the bound every row was counted: the totals are exact.
+    expect(
+      await (getFindingCounts as any).handler(createMockCtx(tables).ctx, {}),
+    ).toMatchObject({ active: 1_000, truncated: false });
+
+    // One more row, the newest. The count keeps the newest 1,000, the rows
+    // the list shows first, and leaves out the oldest.
+    tables.findings[0].severity = "low";
+    tables.findings.push(
+      finding("newest", { severity: "critical", created_at: 5_000 }),
+    );
+    expect(
+      await (getFindingCounts as any).handler(createMockCtx(tables).ctx, {}),
+    ).toEqual({
+      active: 1_000,
+      closed: 0,
+      active_by_severity: { ...noSeverity, critical: 1, high: 999 },
+      truncated: true,
+    });
+
+    tables.findings = Array.from({ length: 3 }, (_, index) =>
+      finding(`large-${index}`, { evidence: "x".repeat(4_000_000) }),
+    );
+    expect(
+      await (getFindingCounts as any).handler(createMockCtx(tables).ctx, {}),
+    ).toMatchObject({ active: 2, truncated: true });
+  });
+
+  it("sorts critical to info, newest first within a severity, across pages and filters", async () => {
+    const { listFindings } = await import("../findings");
+    const tables = seedTables();
+    tables.projects = [{ _id: "project-1", user_id: "user-1" }];
+    tables.chats[0].project_id = "project-1";
+    tables.findings = [
+      finding("info", { severity: "info", severity_rank: 0, created_at: 60 }),
+      // Not backfilled yet: listed after every ranked finding.
+      finding("unranked", {
+        severity: "critical",
+        severity_rank: undefined,
+        created_at: 50,
+      }),
+      finding("high-new", { created_at: 40, category: "access_control" }),
+      finding("high-old", { created_at: 30, project_id: "project-1" }),
+      finding("critical-new", {
+        severity: "critical",
+        severity_rank: 4,
+        created_at: 20,
+        project_id: "project-1",
+      }),
+      finding("critical-closed", {
+        severity: "critical",
+        severity_rank: 4,
+        created_at: 10,
+        status: "closed",
+      }),
+      finding("foreign", {
+        user_id: "other-user",
+        severity: "critical",
+        severity_rank: 4,
+        created_at: 70,
+      }),
+    ];
+    const { ctx, indexes } = createMockCtx(tables);
+    const list = (args: Record<string, unknown> = {}, cursor: any = null) =>
+      (listFindings as any).handler(ctx, {
+        paginationOpts: { cursor, numItems: 10 },
+        sort: "severity",
+        ...args,
+      });
+
+    expect(ids(await list())).toEqual([
+      "critical-new",
+      "critical-closed",
+      "high-new",
+      "high-old",
+      "info",
+      "unranked",
+    ]);
+    expect(indexes).toContain("by_user_severity_rank_created");
+
+    const first = await list({ paginationOpts: { cursor: null, numItems: 2 } });
+    expect(ids(first)).toEqual(["critical-new", "critical-closed"]);
+    expect(first.isDone).toBe(false);
+    expect(
+      ids(
+        await list({
+          paginationOpts: { cursor: first.continueCursor, numItems: 2 },
+        }),
+      ),
+    ).toEqual(["high-new", "high-old"]);
+
+    expect(ids(await list({ status: "active" }))).toEqual([
+      "critical-new",
+      "high-new",
+      "high-old",
+      "info",
+      "unranked",
+    ]);
+    expect(
+      ids(await list({ status: "active", category: "access_control" })),
+    ).toEqual(["high-new"]);
+
+    expect(ids(await list({ projectId: "project-1" }))).toEqual([
+      "critical-new",
+      "high-old",
+    ]);
+    expect(indexes).toContain("by_user_project_severity_rank_created");
+
+    // One severity is one rank: the newest-first facet index is enough.
+    indexes.length = 0;
+    expect(ids(await list({ severity: "high" }))).toEqual([
+      "high-new",
+      "high-old",
+    ]);
+    expect(indexes).toContain("by_user_severity_created");
+    expect(indexes).not.toContain("by_user_severity_rank_created");
+
+    // Search keeps relevance order: the rank indexes are not read.
+    tables.findings[0].search_text = "Finding info needle";
+    tables.findings[4].search_text = "Finding critical-new needle";
+    indexes.length = 0;
+    expect(ids(await list({ search: "needle" }))).toEqual([
+      "info",
+      "critical-new",
+    ]);
+    expect(indexes.join()).not.toContain("severity_rank");
+
+    expect(ids(await list({ sort: "newest" }))).toEqual([
+      "info",
+      "unranked",
+      "high-new",
+      "high-old",
+      "critical-new",
+      "critical-closed",
+    ]);
+  });
+
+  it("passes a page split request through for every list order", async () => {
+    const { listFindings } = await import("../findings");
+    const tables = seedTables();
+    tables.findings = [finding("only", { search_text: "Finding only needle" })];
+    const split = { pageStatus: "SplitRequired", splitCursor: "split-here" };
+    const { ctx } = createMockCtx(tables, "user-1", undefined, split);
+
+    for (const args of [{}, { sort: "severity" }, { search: "needle" }]) {
+      const result = await (listFindings as any).handler(ctx, {
+        paginationOpts: { cursor: null, numItems: 25 },
+        ...args,
+      });
+      expect(ids(result)).toEqual(["only"]);
+      expect(result).toMatchObject({ ...split, isDone: true });
+    }
+  });
+
+  it("writes the rank with a new finding and when a correction changes its severity", async () => {
+    const { createFindingForBackend, updateFindingForBackend } =
+      await import("../findings");
+    const tables = seedTables();
+    const { ctx } = createMockCtx(tables);
+    const saved = await (createFindingForBackend as any).handler(
+      ctx,
+      createArgs(),
+    );
+    const row = tables.findings[0];
+    expect([row.severity, row.severity_rank]).toEqual(["medium", 2]);
+
+    const result = await (updateFindingForBackend as any).handler(ctx, {
+      serviceKey: "service-key",
+      userId: "user-1",
+      chatId: "chat-1",
+      messageId: "update-message",
+      toolCallId: "update-call",
+      update: {
+        finding_id: saved.finding_id,
+        expected_updated_at: row.updated_at,
+        reason: "The same request also allows edits without an account",
+        changes: {
+          cvss_breakdown: {
+            ...report().cvss_breakdown,
+            privileges_required: "N",
+            integrity: "H",
+            availability: "H",
+          },
+        },
+      },
+    });
+    expect(result).toMatchObject({ success: true, severity: "critical" });
+    expect(row.severity_rank).toBe(4);
+  });
+
+  it("backfills missing ranks in bounded batches and writes nothing on a rerun", async () => {
+    const { backfillFindingSeverityRank } = await import("../findings");
+    const tables = seedTables();
+    const severities = ["info", "low", "medium", "high", "critical"];
+    tables.findings = [
+      finding("already-ranked", { created_at: 0 }),
+      // A rank that disagrees with the severity is repaired, not trusted.
+      finding("wrong-rank", {
+        severity: "low",
+        severity_rank: 4,
+        created_at: 0,
+      }),
+      ...Array.from({ length: 21 }, (_, index) =>
+        finding(`legacy-${index}`, {
+          severity: severities[index % 5],
+          severity_rank: undefined,
+          created_at: index + 1,
+          updated_at: 100,
+        }),
+      ),
+    ];
+    const { ctx, patch } = createMockCtx(tables);
+    const run = (cursor: string | null) =>
+      (backfillFindingSeverityRank as any).handler(ctx, { cursor });
+
+    await run(null);
+    // 20 rows read, one of them already ranked.
+    expect(patch).toHaveBeenCalledTimes(19);
+    expect(tables.findings[1].severity_rank).toBe(1);
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      "backfillFindingSeverityRank",
+      { cursor: "20" },
+    );
+    await run("20");
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+    expect(patch).toHaveBeenCalledTimes(22);
+    expect(
+      tables.findings.map((row) => [row.severity, row.severity_rank]),
+    ).toEqual([
+      ["high", 3],
+      ["low", 1],
+      ...Array.from({ length: 21 }, (_, index) => [
+        severities[index % 5],
+        index % 5,
+      ]),
+    ]);
+    // The rank is the only field written: the report version is untouched.
+    expect(
+      tables.findings.slice(2).every((row) => row.updated_at === 100),
+    ).toBe(true);
+
+    await run(null);
+    await run("20");
+    expect(patch).toHaveBeenCalledTimes(22);
   });
 });

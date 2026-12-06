@@ -22,12 +22,22 @@ type ReasoningHandlerProps = {
 
 const LONG_REASONING_THRESHOLD = 12_000;
 const LONG_REASONING_TAIL_LENGTH = 6_000;
+// Start the preview at a line boundary only when the lines after it still
+// fill this much of the tail; otherwise one long paragraph would collapse it.
+const MIN_LINE_ALIGNED_TAIL_LENGTH = LONG_REASONING_TAIL_LENGTH / 2;
 
 const getReasoningTail = (content: string): string => {
-  const tail = content.slice(-LONG_REASONING_TAIL_LENGTH);
+  // Drop a leading low surrogate so the cut never leaves half an emoji.
+  const tail = content
+    .slice(-LONG_REASONING_TAIL_LENGTH)
+    .replace(/^[\uDC00-\uDFFF]/, "");
   const firstNewline = tail.indexOf("\n");
+  if (firstNewline < 0) return tail;
 
-  return firstNewline >= 0 ? tail.slice(firstNewline + 1) : tail;
+  const lineAlignedTail = tail.slice(firstNewline + 1);
+  return lineAlignedTail.length >= MIN_LINE_ALIGNED_TAIL_LENGTH
+    ? lineAlignedTail
+    : tail;
 };
 
 const ReasoningBody = memo(function ReasoningBody({

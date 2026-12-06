@@ -6,6 +6,7 @@ import {
   readSidebarTaskLastVisitedAt,
   subscribeSidebarTaskLastVisitedAt,
 } from "@/lib/utils/client-storage";
+import { isReportChatId } from "@/lib/schedules/report-chat";
 
 export function useSidebarTaskUnreadCompletion({
   taskId,
@@ -30,10 +31,9 @@ export function useSidebarTaskUnreadCompletion({
     getServerSidebarTaskLastVisitedAt,
   );
 
-  return Boolean(
-    !isActive &&
-    lastRunFinishedAt !== undefined &&
-    lastVisitedAt !== undefined &&
-    lastRunFinishedAt > lastVisitedAt,
-  );
+  if (isActive || lastRunFinishedAt === undefined) return false;
+  // This browser never opened the chat. Only a server-created report chat is
+  // news in that case; other chats may simply have been opened elsewhere.
+  if (lastVisitedAt === undefined) return isReportChatId(taskId);
+  return lastRunFinishedAt > lastVisitedAt;
 }

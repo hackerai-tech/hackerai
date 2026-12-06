@@ -2,6 +2,7 @@ import "server-only";
 
 import type { UIMessageStreamWriter } from "ai";
 import type {
+  ChatMode,
   ExtraUsageConfig,
   RateLimitInfo,
   SubscriptionTier,
@@ -27,6 +28,8 @@ export const BUDGET_THRESHOLDS = [75, 90, 100] as const;
 
 export interface BudgetSnapshot {
   budgetPeriod?: "daily" | "monthly";
+  /** Free weekly experiment arm; the monthly* fields then describe that week. */
+  allowancePeriod?: "weekly";
   monthlyLimitPoints: number;
   monthlyRemainingAtStart: number;
   monthlyResetTime: Date;
@@ -37,6 +40,12 @@ export interface BudgetSnapshot {
   extraUsageMonthlyRemainingAtStart?: number;
   capReasonOnExhaustion?: LimitCapReason;
   extraUsageOverflowAllowed?: boolean;
+  /**
+   * Set when this budget is a paid user's daily free allowance. Threshold
+   * warnings then update the allowance banner shown at stream start instead
+   * of a generic usage banner that does not say which limit it is.
+   */
+  paidDailyFreeAllowance?: { mode: ChatMode };
 }
 
 export type BudgetBillingStopReason =
@@ -62,6 +71,20 @@ export interface BudgetAbortDetails {
   extraUsageMonthlyRemainingDollars?: number;
   extraUsageAvailable: boolean;
 }
+
+/** How far this run is from the usage stop that `checkAfterStep` enforces. */
+export interface BudgetStopHeadroom {
+  /** Points the run can still spend before the stop. */
+  remainingPoints: number;
+  /** Largest of the latest checked step costs, in points. */
+  recentStepCostPoints: number;
+  /** Projected included-usage percent after the latest checked step. */
+  usedPercent: number;
+}
+
+/** Recent steps used to estimate the next one. Agent steps grow with context,
+ * so a short window follows the trend while absorbing one cheap step. */
+const RECENT_STEP_COST_WINDOW = 3;
 
 export type BudgetCheckDecision =
   | { type: "continue" }
@@ -113,6 +136,9 @@ export function captureBudgetSnapshot(args: {
 export class BudgetMonitor {
   private highestThresholdEmitted: number;
   private hasEmittedAgentRunSpendCap = false;
+  private lastProjectedUsedPoints: number | undefined;
+  private lastUsedSinceStartPoints = 0;
+  private recentStepCostsPoints: number[] = [];
 
   constructor(
     private readonly snapshot: BudgetSnapshot,
@@ -178,6 +204,12 @@ export class BudgetMonitor {
       usedSinceStartPoints;
     const usedPercent =
       (projectedUsedPoints / snapshot.monthlyLimitPoints) * 100;
+    this.lastProjectedUsedPoints = projectedUsedPoints;
+    this.recentStepCostsPoints = [
+      ...this.recentStepCostsPoints,
+      Math.max(0, usedSinceStartPoints - this.lastUsedSinceStartPoints),
+    ].slice(-RECENT_STEP_COST_WINDOW);
+    this.lastUsedSinceStartPoints = usedSinceStartPoints;
 
     let abortDetails: BudgetAbortDetails | null = null;
 
@@ -194,14 +226,10 @@ export class BudgetMonitor {
         const guardrailAllowsOverflow =
           guardrailRemaining === undefined ||
           overflowDollars <= guardrailRemaining;
-        const balanceAllowsOverflow =
-          snapshot.extraUsageAutoReload ||
-          snapshot.extraUsageBalanceAtStart >= overflowDollars;
+        const overflowCapDollars = this.extraUsageOverflowCapDollars();
         const hasExtraCushion =
-          snapshot.extraUsageOverflowAllowed !== false &&
-          snapshot.extraUsageEnabledAtStart &&
-          guardrailAllowsOverflow &&
-          balanceAllowsOverflow;
+          overflowCapDollars !== undefined &&
+          overflowDollars <= overflowCapDollars;
 
         if (hasExtraCushion) {
           if (threshold <= this.highestThresholdEmitted) {
@@ -250,6 +278,43 @@ export class BudgetMonitor {
       : { type: "continue" };
   }
 
+  /**
+   * Distance to the usage stop after the latest checked step. Undefined before
+   * the first step, or when extra usage has no cap or balance that stops it.
+   */
+  getStopHeadroom(): BudgetStopHeadroom | undefined {
+    const used = this.lastProjectedUsedPoints;
+    if (used === undefined) return undefined;
+    const overflowCapPoints =
+      (this.extraUsageOverflowCapDollars() ?? 0) * POINTS_PER_DOLLAR;
+    if (!Number.isFinite(overflowCapPoints)) return undefined;
+    return {
+      remainingPoints:
+        this.snapshot.monthlyLimitPoints + overflowCapPoints - used,
+      recentStepCostPoints: Math.max(0, ...this.recentStepCostsPoints),
+      usedPercent: (used / this.snapshot.monthlyLimitPoints) * 100,
+    };
+  }
+
+  /**
+   * Largest overflow past the included budget that extra usage absorbs, from
+   * the run-start snapshot. Undefined when extra usage cannot absorb any.
+   */
+  private extraUsageOverflowCapDollars(): number | undefined {
+    const { snapshot } = this;
+    if (
+      snapshot.extraUsageOverflowAllowed === false ||
+      !snapshot.extraUsageEnabledAtStart
+    )
+      return undefined;
+    return Math.min(
+      snapshot.extraUsageMonthlyRemainingAtStart ?? Infinity,
+      snapshot.extraUsageAutoReload
+        ? Infinity
+        : snapshot.extraUsageBalanceAtStart,
+    );
+  }
+
   private buildAbortDetails(args: {
     capReason: LimitCapReason;
     overflowDollars: number;
@@ -261,13 +326,7 @@ export class BudgetMonitor {
       this.snapshot.monthlyRemainingAtStart / POINTS_PER_DOLLAR;
     const extraUsageMonthlyRemainingDollars =
       this.snapshot.extraUsageMonthlyRemainingAtStart;
-    const extraUsageAvailable =
-      this.snapshot.extraUsageOverflowAllowed !== false &&
-      this.snapshot.extraUsageEnabledAtStart &&
-      (this.snapshot.extraUsageAutoReload ||
-        this.snapshot.extraUsageBalanceAtStart > 0) &&
-      (extraUsageMonthlyRemainingDollars === undefined ||
-        extraUsageMonthlyRemainingDollars > 0);
+    const extraUsageAvailable = (this.extraUsageOverflowCapDollars() ?? 0) > 0;
 
     return {
       capReason: args.capReason,
@@ -329,8 +388,26 @@ export class BudgetMonitor {
     cutOff?: boolean;
     capReason?: LimitCapReason;
   }): void {
+    const allowance = this.snapshot.paidDailyFreeAllowance;
+    // The cut-off keeps the token-bucket warning: it drives blocked-chat
+    // billing recovery and its cap reason already names this allowance.
+    if (allowance && !args.cutOff) {
+      writeRateLimitWarning(this.writer, {
+        warningType: "paid-daily-free-allowance",
+        resetTime: this.snapshot.monthlyResetTime.toISOString(),
+        subscription: this.subscription,
+        mode: allowance.mode,
+        costLimitDollars: this.snapshot.monthlyLimitPoints / POINTS_PER_DOLLAR,
+        usedDollars:
+          Math.round((args.projectedUsedPoints / POINTS_PER_DOLLAR) * 100) /
+          100,
+        midStream: true,
+      });
+      return;
+    }
     const ctx: TokenBucketEmitContext = {
       bucketType: this.snapshot.budgetPeriod ?? "monthly",
+      allowancePeriod: this.snapshot.allowancePeriod,
       usedPercent: args.usedPercent,
       projectedUsedPoints: args.projectedUsedPoints,
       monthlyLimitPoints: this.snapshot.monthlyLimitPoints,

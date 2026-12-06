@@ -1,4 +1,6 @@
 import { describe, it, expect } from "@jest/globals";
+import { rethrowBrowserHandoffReadError } from "@/lib/ai/browser-handoff/read-error";
+import { APICallError } from "ai";
 import {
   isCancellationError,
   classifyProviderOverflowError,
@@ -14,6 +16,7 @@ import {
   isProviderContentBlockedFinishReasonError,
   isProviderContentFilterFinishReason,
   isProviderStreamTerminatedError,
+  isProviderRequestRejectionError,
   isRetriableProviderStreamDisconnectError,
 } from "../error-utils";
 
@@ -355,6 +358,41 @@ describe("extractErrorDetails -> wrapped provider errors", () => {
     expect(details).not.toHaveProperty("providerData");
     expect(serialized).not.toContain(privateAttachmentText);
     expect(serialized).not.toContain(inlineImage);
+  });
+
+  it("redacts credential flag assignments from the message, stack and cause", () => {
+    const cause = new Error(
+      "child exited 1: login --password='FAKE_CAUSE_PASSWORD' --retries=3",
+    );
+    const err = Object.assign(
+      new Error(
+        'scanner --api-key=FAKE_API_KEY --token="FAKE QUOTED TOKEN" --max_tokens=4096 failed',
+        { cause },
+      ),
+      { statusCode: 401, code: "EAUTH" },
+    );
+
+    const details = extractErrorDetails(err);
+    const serialized = JSON.stringify(details);
+
+    for (const secret of [
+      "FAKE_API_KEY",
+      "FAKE QUOTED TOKEN",
+      "FAKE_CAUSE_PASSWORD",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(details).toMatchObject({
+      errorMessage:
+        'scanner --api-key="[Redacted]" --token="[Redacted]" --max_tokens=4096 failed',
+      cause: 'child exited 1: login --password="[Redacted]" --retries=3',
+      statusCode: 401,
+      errorCode: "EAUTH",
+    });
+    expect(details.errorStack).toContain(
+      'scanner --api-key="[Redacted]" --token="[Redacted]" --max_tokens=4096 failed',
+    );
+    expect(getProviderErrorCategory(details)).toBe("provider_4xx");
   });
 
   it("omits malformed response bodies and circular provider data", () => {
@@ -787,6 +825,64 @@ describe("SSE upstream abort recovery", () => {
   });
 });
 
+describe("trusted browser read failures are not provider disconnects", () => {
+  const disconnect = (cause: unknown = new Error("read ECONNRESET")) =>
+    Object.assign(new TypeError("fetch failed"), { cause });
+  const brand = <T extends object>(error: T): T => {
+    try {
+      rethrowBrowserHandoffReadError(error);
+    } catch {
+      // Branded by identity, exactly as the browser safety read does.
+    }
+    return error;
+  };
+  const auxiliaryTimeout = () =>
+    Object.assign(new Error("Image analysis timed out after 20000ms"), {
+      name: "AuxiliaryVisionTimeoutError",
+      origin: "auxiliary_vision",
+    });
+
+  it("declines direct, wrapped and retry-history local reads without reclassifying them", () => {
+    const local = Object.freeze(brand(disconnect()));
+    for (const failure of [
+      local,
+      new Error("terminated", { cause: local }),
+      retryError([local]),
+    ]) {
+      expect(isRetriableProviderStreamDisconnectError(failure)).toBe(false);
+    }
+    expect(isRetriableProviderStreamDisconnectError(disconnect())).toBe(true);
+    expect(getProviderErrorCategory(extractErrorDetails(local))).toBe(
+      "stream_terminated",
+    );
+    expect(Object.isFrozen(local)).toBe(true);
+  });
+
+  it("declines a local read whose diagnostic origin is masked by a nested auxiliary wrapper", () => {
+    const masked = brand(disconnect(auxiliaryTimeout()));
+    // The computed origin is diagnostic only and names the wrong owner here.
+    expect(extractErrorDetails(masked).errorOrigin).toBe("auxiliary_vision");
+    expect(isRetriableProviderStreamDisconnectError(masked)).toBe(false);
+    expect(
+      isRetriableProviderStreamDisconnectError(disconnect(auxiliaryTimeout())),
+    ).toBe(true);
+  });
+
+  it("keeps spoofed origin strings on genuine provider failures retriable", () => {
+    for (const spoofed of [
+      {
+        code: 503,
+        message: "terminated",
+        origin: "browser_handoff_read",
+        errorOrigin: "browser_handoff_read",
+      },
+      Object.assign(disconnect(), { origin: "browser_handoff_read" }),
+    ]) {
+      expect(isRetriableProviderStreamDisconnectError(spoofed)).toBe(true);
+    }
+  });
+});
+
 describe("isCancellationError", () => {
   it("preserves unrelated failures after cancellation", () => {
     const controller = new AbortController();
@@ -802,5 +898,57 @@ describe("isCancellationError", () => {
     expect(
       isCancellationError(new TypeError("terminated"), controller.signal),
     ).toBe(false);
+  });
+});
+
+describe("provider request rejections", () => {
+  // The Nov 29 Max failure: Bedrock refused the request's tool definitions.
+  const bedrockSchemaRejection = () =>
+    new APICallError({
+      message:
+        "[Amazon Bedrock] tools[8].parameters: 'maxLength' must not exceed 10000.",
+      url: "https://us.openrouter.ai/api/v1/chat/completions",
+      requestBodyValues: {},
+      statusCode: 400,
+      isRetryable: false,
+    });
+
+  it("recognizes a refused request, which is not a disconnect", () => {
+    const error = bedrockSchemaRejection();
+    expect(isProviderRequestRejectionError(error)).toBe(true);
+    expect(isRetriableProviderStreamDisconnectError(error)).toBe(false);
+    expect(
+      isProviderRequestRejectionError(
+        apiCallError({ statusCode: 404, message: "No endpoints found" }),
+      ),
+    ).toBe(true);
+  });
+
+  it("leaves size, media, content, rate-limit, auth, server and local failures to their own handling", () => {
+    for (const error of [
+      apiCallError({ statusCode: 400, message: "context_length_exceeded" }),
+      apiCallError({
+        statusCode: 400,
+        message: "Downloaded image content cannot exceed 10MB",
+      }),
+      apiCallError({ statusCode: 413, message: "Payload too large" }),
+      apiCallError({ statusCode: 429, message: "Rate limited" }),
+      apiCallError({ statusCode: 401, message: "Unauthorized" }),
+      apiCallError({ statusCode: 403, message: "Forbidden" }),
+      apiCallError({ statusCode: 500 }),
+      createProviderContentBlockedFinishReasonError(),
+      apiCallError({
+        statusCode: 400,
+        message: "Request too large for the local guard",
+        responseHeaders: {
+          "x-hackerai-openrouter-request-size-guard": "rejected",
+        },
+      }),
+      Object.assign(new Error("Image analysis failed"), {
+        statusCode: 400,
+        origin: "auxiliary_vision",
+      }),
+    ])
+      expect(isProviderRequestRejectionError(error)).toBe(false);
   });
 });

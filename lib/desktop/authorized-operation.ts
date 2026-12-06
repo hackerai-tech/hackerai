@@ -3,7 +3,10 @@ import { createRedisClient } from "@/lib/rate-limit/redis";
 import {
   createAuthorizationDiagnostic,
   readAuthorizationDiagnostic,
+  recordDesktopAuthorizationLookupUnavailable,
+  recordDesktopAuthorizationRedemptionFailed,
   type AuthorizationDiagnostic,
+  type DesktopAuthorizationRedemptionStage,
 } from "@/lib/desktop/authorization-diagnostics";
 
 const OPERATION_TTL_SECONDS = 90;
@@ -71,11 +74,28 @@ export async function redeemDesktopOperation(
   id: string,
 ): Promise<AuthorizedDesktopOperation | null> {
   if (!/^[a-f0-9]{64}$/.test(id)) return null;
-  const redis = createRedisClient();
-  if (!redis) return null;
-  const operation = await redis.getdel<Record<string, unknown>>(
-    `${KEY_PREFIX}${id}`,
-  );
+  const redemptionStartedAt = performance.now();
+  let stage: DesktopAuthorizationRedemptionStage = "redis_client";
+  let operation: Record<string, unknown> | null;
+  try {
+    const redis = createRedisClient();
+    if (!redis) {
+      recordDesktopAuthorizationLookupUnavailable("no_redis_client");
+      return null;
+    }
+    stage = "getdel";
+    operation = await redis.getdel<Record<string, unknown>>(
+      `${KEY_PREFIX}${id}`,
+    );
+  } catch (error) {
+    // Report only the fixed stage; the caller still receives the original error.
+    recordDesktopAuthorizationRedemptionFailed(stage, redemptionStartedAt);
+    throw error;
+  }
+  if (operation === null || operation === undefined) {
+    recordDesktopAuthorizationLookupUnavailable("empty_lookup");
+    return null;
+  }
   if (
     !operation ||
     typeof operation.userId !== "string" ||
@@ -83,6 +103,7 @@ export async function redeemDesktopOperation(
     typeof operation.digest !== "string" ||
     !/^[a-f0-9]{64}$/.test(operation.digest)
   ) {
+    recordDesktopAuthorizationLookupUnavailable("invalid_record");
     return null;
   }
   const diagnostic = readAuthorizationDiagnostic(operation);

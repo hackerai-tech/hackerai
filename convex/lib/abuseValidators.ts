@@ -194,3 +194,100 @@ export const abuseResponseSummary = v.object({
   inProgress: v.boolean(),
   outstanding: v.array(v.string()),
 });
+
+// Retired automated egress review. Its receipts stay stored and unwritten; the
+// validator keeps their closed vocabularies so existing rows still validate.
+const literals = <T extends string>(values: readonly T[]) =>
+  v.union(...values.map((value) => v.literal(value)));
+export const legacyEgressReviewReceiptFields = {
+  digest: v.string(),
+  reference: v.optional(v.string()),
+  decision: literals(["keep_active", "block_applied", "enforcement_pending"]),
+  reason: literals([
+    "legitimate_corroborated",
+    "no_harmful_intent",
+    "coverage_incomplete",
+    "inconclusive",
+    "intent_not_established",
+    "unlinked_history",
+    "harmful_intent_confirmed",
+    "enforcement_disabled",
+    "enforcement_unavailable",
+    "enforcement_refused",
+  ]),
+  reviewReason: literals([
+    "legitimate_corroborated",
+    "no_harmful_intent",
+    "attribution_unverified",
+    "no_acquisition_link",
+    "acquisition_incomplete",
+    "subagent_unresolved",
+    "evidence_unavailable",
+    "multiple_runs",
+    "account_runs_unverified",
+    "no_matching_run",
+    "observation_incomplete",
+    "no_command_evidence",
+    "privacy_guard",
+    "classifier_unavailable",
+    "classifier_invalid",
+    "ambiguous",
+    "legitimate_uncorroborated",
+    "concerning_uncorroborated",
+    "account_activity_concerning",
+    "concerning_unauthorized",
+  ]),
+  evidenceMode: literals(["exact_run", "account_activity", "none"]),
+  coverage: literals(["complete", "incomplete", "not_read"]),
+  caseOutcome: literals(["created", "existing", "none"]),
+  refusal: v.optional(
+    literals([
+      "enforcement_disabled",
+      "case_exists",
+      "stale_burst",
+      "account_unavailable",
+      "run_unverified",
+      "run_active",
+      "evidence_mismatch",
+      "competing_case",
+      "restriction_conflict",
+    ]),
+  ),
+  intentKind: v.optional(
+    literals([
+      "service_disruption",
+      "unauthorized_access",
+      "credential_theft",
+      "data_theft",
+      "extortion",
+    ]),
+  ),
+  classification: v.optional(
+    v.object({
+      verdict: literals([
+        "clearly_legitimate",
+        "concerning_unauthorized",
+        "ambiguous",
+      ]),
+      activity: literals([
+        "ordinary_development",
+        "authorized_security_testing",
+        "lab_or_ctf",
+        "network_scanning",
+        "credential_attack",
+        "denial_of_service",
+        "exploitation",
+        "other_concerning",
+        "unclear",
+      ]),
+      authorization: literals([
+        "in_scope",
+        "scope_mismatch",
+        "not_stated",
+        "unclear",
+      ]),
+    }),
+  ),
+  createdAt: v.number(),
+  expiresAt: v.number(),
+};

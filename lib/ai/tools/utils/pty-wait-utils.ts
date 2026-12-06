@@ -1,12 +1,52 @@
+import { sliceHead, sliceTail } from "@/lib/utils/terminal-executor";
 import type { PtySession } from "./pty-session-manager";
+import type { PtyExitResult } from "./pty-exited-promise";
+
+/** The Ask-mode unknown-outcome wording, for a terminal the run continues past. */
+export const TERMINAL_OUTCOME_UNKNOWN_ERROR =
+  "Terminal outcome is unknown: the connection to this terminal was interrupted and its output could not be recovered. It may still be running, and it no longer accepts input. Do not rerun this command automatically; it may already have executed.";
+
+/** An exit observed while the connection was being re-verified. */
+export const TERMINAL_OUTPUT_INCOMPLETE_ERROR =
+  "Terminal output may be incomplete: this process exited while the connection to it was interrupted, so some of its output may be missing. It already ran; rerunning it would run it again.";
+
+/**
+ * Model-facing exit fields. A terminal whose outcome is unknown never reads
+ * as exited: it carries the unknown outcome and its do-not-rerun guidance.
+ * An exit whose output may be missing still reads as exited, with a warning.
+ */
+export function terminalExitFields(exit: PtyExitResult | null | undefined) {
+  if (!exit) return {};
+  if (exit.outcomeUnknown)
+    return {
+      executionOutcome: "unknown" as const,
+      error: TERMINAL_OUTCOME_UNKNOWN_ERROR,
+    };
+  if (exit.outputIncomplete)
+    return {
+      exited: { exitCode: exit.exitCode },
+      outputIncomplete: true as const,
+      error: TERMINAL_OUTPUT_INCOMPLETE_ERROR,
+    };
+  return { exited: { exitCode: exit.exitCode } };
+}
 
 /**
  * Strip CSI + OSC ANSI escape sequences from model-facing output. Keeping a
  * small inline helper avoids pulling in `strip-ansi` which isn't currently a
  * dep. UI-side consumers still get the raw bytes via `data-terminal` events.
+ *
+ * Mirrors what a terminal displays for 7-bit ESC controls:
+ * - OSC ends at BEL or ESC \, and CAN or SUB cancels it. For an unterminated
+ *   OSC, recover only within the same line so later output is kept, and leave
+ *   any new ESC for the next match.
+ * - ESC + intermediate bytes (e.g. charset `ESC ( B`) is one sequence.
+ * - An ESC directly followed by another ESC is discarded, and a sequence cut
+ *   off at the end of the text (chunk or excerpt boundary) is dropped.
+ * Decoded C1 code points (U+0080-U+009F) are left as text.
  */
 export const ANSI_REGEX =
-  /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g;
+  /\x1B(?:\[[0-?]*[ -/]*(?:[@-~]|$)|\](?:[^\x07\x18\x1A\x1B]*(?:[\x07\x18\x1A]|\x1B\\)|[^\x07\x18\x1A\x1B\n]*(?=\x1B|$))|[ -/]+(?:[0-~]|$)|[@-Z\\-_]|(?=\x1B)|$)/g;
 
 export const stripAnsi = (text: string): string => text.replace(ANSI_REGEX, "");
 
@@ -105,11 +145,11 @@ export function capOutput(text: string, maxBytes: number = 8 * 1024): string {
   if (text.length <= maxBytes) return text;
   const head = Math.floor(maxBytes * 0.7);
   const tail = maxBytes - head - 64;
-  return (
-    text.slice(0, head) +
-    `\n...[truncated ${text.length - head - tail} bytes]...\n` +
-    text.slice(-tail)
-  );
+  // Surrogate-safe cuts: a lone surrogate makes OpenRouter reject the request.
+  const start = sliceHead(text, head);
+  const end = sliceTail(text, tail);
+  const dropped = text.length - start.length - end.length;
+  return start + `\n...[truncated ${dropped} bytes]...\n` + end;
 }
 
 /**
@@ -118,8 +158,8 @@ export function capOutput(text: string, maxBytes: number = 8 * 1024): string {
  */
 export async function peekExited(
   session: PtySession,
-): Promise<{ exitCode: number | null } | null> {
-  const sentinel: { exitCode: number | null } = { exitCode: -0xdeadbeef };
+): Promise<PtyExitResult | null> {
+  const sentinel: PtyExitResult = { exitCode: -0xdeadbeef };
   const result = await Promise.race([
     session.handle.exited,
     new Promise<typeof sentinel>((r) => {

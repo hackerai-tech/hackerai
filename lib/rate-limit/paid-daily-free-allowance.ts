@@ -30,6 +30,10 @@ const PAID_DAILY_FREE_ALLOWANCE_AGENT_RESERVATION_TTL_MS =
  * Reserve the shared per-user allowance for one active rescue request. The
  * tokenized lease serializes Ask and Agent spending until settlement, while a
  * bounded TTL recovers a lease if the worker exits without cleanup.
+ *
+ * Without an explicit rescue, consent is an earlier reservation in the same
+ * UTC day. Checking it here, against the bucket being reserved, keeps a
+ * request that read yesterday's consent from opening a new day unasked.
  */
 const RESERVE_PAID_DAILY_FREE_ALLOWANCE_SCRIPT = `
 local requestKey = KEYS[1]
@@ -40,12 +44,17 @@ local costLimit = tonumber(ARGV[1])
 local counterTtlMs = tonumber(ARGV[2])
 local reservationTtlMs = tonumber(ARGV[3])
 local reservationToken = ARGV[4]
+local requireExistingConsent = ARGV[5] == "1"
 
 local currentRequests = tonumber(redis.call("GET", requestKey) or "0")
 local currentCost = tonumber(redis.call("GET", costKey) or "0")
 
 if currentCost >= costLimit then
   return {0, "cost_limit_reached", currentRequests, currentCost}
+end
+
+if requireExistingConsent and currentRequests < 1 then
+  return {0, "consent_required", currentRequests, currentCost}
 end
 
 -- An older worker may still own the date-scoped lease during rollout.
@@ -115,6 +124,15 @@ redis.call("PEXPIRE", costKey, ttlMs)
 return nextCost
 `;
 
+// Read-only: compares inside Redis so the token is never deserialized or
+// returned, and never renews, replaces, or settles the lease.
+const VERIFY_PAID_DAILY_FREE_ALLOWANCE_RESERVATION_SCRIPT = `
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return 1
+end
+return 0
+`;
+
 export type PaidDailyFreeAllowanceUnavailableReason =
   | "unsupported_model"
   | "unsupported_subscription"
@@ -123,6 +141,13 @@ export type PaidDailyFreeAllowanceUnavailableReason =
   | "redis_unavailable"
   | "request_in_progress"
   | "cost_limit_reached";
+
+/**
+ * Why a reservation was refused. `consent_required` leaves the allowance
+ * available, so the client can offer the explicit opt-in again.
+ */
+export type PaidDailyFreeAllowanceBlockReason =
+  PaidDailyFreeAllowanceUnavailableReason | "consent_required";
 
 export interface PaidDailyFreeAllowanceStatus {
   type: "paid_daily_free_allowance";
@@ -144,7 +169,7 @@ export interface PaidDailyFreeAllowanceStatus {
 export interface PaidDailyFreeAllowanceReservation {
   allowed: boolean;
   status: PaidDailyFreeAllowanceStatus;
-  blockReason?: PaidDailyFreeAllowanceUnavailableReason;
+  blockReason?: PaidDailyFreeAllowanceBlockReason;
   /** Server-only Redis lease identity, present for production reservations. */
   redisReservation?: {
     bucket: string;
@@ -392,7 +417,15 @@ export function hasPaidDailyFreeAllowanceConsent(
 
 export async function reservePaidDailyFreeAllowanceRequest(
   ctx: PaidDailyFreeAllowanceContext,
+  options: {
+    /**
+     * Admit only after an earlier reservation today. Callers waive it only
+     * for a request carrying the explicit rescue opt-in.
+     */
+    requireExistingConsent?: boolean;
+  } = {},
 ): Promise<PaidDailyFreeAllowanceReservation> {
+  const requireExistingConsent = options.requireExistingConsent === true;
   const status = await getPaidDailyFreeAllowanceStatus(ctx);
   if (!status.available) {
     return { allowed: false, status, blockReason: status.unavailableReason };
@@ -400,6 +433,9 @@ export async function reservePaidDailyFreeAllowanceRequest(
 
   const redis = getRedisClient();
   if (!redis) {
+    if (requireExistingConsent && status.requestsUsed < 1) {
+      return { allowed: false, status, blockReason: "consent_required" };
+    }
     if (process.env.NODE_ENV !== "production") {
       return {
         allowed: true,
@@ -432,7 +468,7 @@ export async function reservePaidDailyFreeAllowanceRequest(
       : PAID_DAILY_FREE_ALLOWANCE_ASK_RESERVATION_TTL_MS;
   let result: [
     number,
-    PaidDailyFreeAllowanceUnavailableReason | "ok",
+    PaidDailyFreeAllowanceBlockReason | "ok",
     number,
     number,
   ];
@@ -440,13 +476,14 @@ export async function reservePaidDailyFreeAllowanceRequest(
     result = (await redis.eval(
       RESERVE_PAID_DAILY_FREE_ALLOWANCE_SCRIPT,
       [requestsKey, costKey, reservationKey, legacyReservationKey],
-      [status.costLimitPoints, ttlMs, reservationTtlMs, reservationToken],
-    )) as [
-      number,
-      PaidDailyFreeAllowanceUnavailableReason | "ok",
-      number,
-      number,
-    ];
+      [
+        status.costLimitPoints,
+        ttlMs,
+        reservationTtlMs,
+        reservationToken,
+        requireExistingConsent ? "1" : "0",
+      ],
+    )) as [number, PaidDailyFreeAllowanceBlockReason | "ok", number, number];
   } catch {
     return {
       allowed: false,
@@ -468,9 +505,10 @@ export async function reservePaidDailyFreeAllowanceRequest(
     status.costLimitPoints - costUsedPoints,
   );
   const blockReason = allowed ? undefined : rawReason;
+  const consentRequired = blockReason === "consent_required";
   const nextStatus: PaidDailyFreeAllowanceStatus = {
     ...status,
-    available: allowed && costRemainingPoints > 0,
+    available: (allowed || consentRequired) && costRemainingPoints > 0,
     requestsUsed,
     costUsedPoints,
     costUsedDollars: pointsToDollars(costUsedPoints),
@@ -479,7 +517,8 @@ export async function reservePaidDailyFreeAllowanceRequest(
     resetTime: new Date(reset),
     resetTimestamp: reset,
     ...(blockReason &&
-      blockReason !== "ok" && {
+      blockReason !== "ok" &&
+      blockReason !== "consent_required" && {
         unavailableReason: blockReason,
       }),
   };
@@ -495,6 +534,60 @@ export async function reservePaidDailyFreeAllowanceRequest(
       },
     }),
   };
+}
+
+export type PaidDailyFreeAllowanceReservationOwnership =
+  | { owned: true }
+  | {
+      owned: false;
+      reason: "reservation_unavailable" | "redis_unavailable";
+    };
+
+/**
+ * Whether an admitted run still holds its exact original lease. A run that
+ * resumes after waiting for the user keeps spending against the reservation
+ * and cap it was admitted with; a lost, replaced, or settled lease means
+ * another request may own the allowance, so the caller must stop instead of
+ * reserving again or falling back to other billing.
+ */
+export async function verifyPaidDailyFreeAllowanceReservationOwnership(
+  userId: string,
+  reservation: PaidDailyFreeAllowanceReservation,
+): Promise<PaidDailyFreeAllowanceReservationOwnership> {
+  if (!reservation.allowed) {
+    return { owned: false, reason: "reservation_unavailable" };
+  }
+
+  const redis = getRedisClient();
+  const lease = reservation.redisReservation;
+  if (!lease) {
+    // Only a local run admitted without Redis has no lease to verify.
+    const admittedWithoutRedis =
+      process.env.NODE_ENV !== "production" &&
+      reservation.status.rateLimitSkipped === true &&
+      !redis;
+    return admittedWithoutRedis
+      ? { owned: true }
+      : { owned: false, reason: "reservation_unavailable" };
+  }
+  if (!redis) return { owned: false, reason: "redis_unavailable" };
+
+  const { reservationKey } = getPaidDailyFreeAllowanceKeys(
+    userId,
+    lease.bucket,
+  );
+  try {
+    const matched = await redis.eval(
+      VERIFY_PAID_DAILY_FREE_ALLOWANCE_RESERVATION_SCRIPT,
+      [reservationKey],
+      [lease.token],
+    );
+    return Number(matched) === 1
+      ? { owned: true }
+      : { owned: false, reason: "reservation_unavailable" };
+  } catch {
+    return { owned: false, reason: "redis_unavailable" };
+  }
 }
 
 export async function recordPaidDailyFreeAllowanceCost(

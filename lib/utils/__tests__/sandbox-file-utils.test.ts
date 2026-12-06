@@ -1,7 +1,16 @@
 import {
+  CURL_PROGRESS_WRITE_OUT,
   recordAttachmentDownloadFailure,
   recordAttachmentDownloadBoundary,
 } from "@/lib/ai/tools/utils/attachment-download-diagnostics";
+// Passthrough: only the pinned-marker tests replace a worker-resolved address.
+jest.mock("../cloud-attachment-dns", () => {
+  const actual = jest.requireActual("../cloud-attachment-dns");
+  return {
+    ...actual,
+    resolveCloudAttachmentDnsPin: jest.fn(actual.resolveCloudAttachmentDnsPin),
+  };
+});
 jest.mock("../sandbox-upload-readiness", () => ({
   checkAttachmentReadiness: jest.fn(),
   sampleAttachmentFailureMetrics: jest.fn(async () => ({
@@ -17,6 +26,11 @@ import {
   CloudAcquisitionBudgetExhaustedError,
 } from "@/lib/ai/tools/utils/cloud-acquisition-budget";
 import { phLogger } from "@/lib/posthog/server";
+import {
+  LocalCommandDispatchError,
+  markDesktopStopUnconfirmed,
+} from "@/lib/ai/tools/utils/local-sandbox-errors";
+import { resolveCloudAttachmentDnsPin } from "../cloud-attachment-dns";
 import {
   collectSandboxFiles,
   getSandboxUploadFailureMetadata,
@@ -790,6 +804,43 @@ describe("desktop-local sandbox file helpers", () => {
     },
   );
 
+  it("omits client selection from a classified E2B curl exit 127", async () => {
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const run = jest.fn().mockResolvedValue({
+      stdout: "",
+      stderr: "/bin/sh: curl: inaccessible or not found",
+      exitCode: 127,
+    });
+    try {
+      const result = await uploadSandboxFiles(
+        [
+          {
+            kind: "url",
+            url: "https://example.com/report.pdf",
+            localPath: "/home/user/upload/report.pdf",
+          },
+        ],
+        async () => ({ files: {}, commands: { run } }),
+      );
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(getSandboxUploadFailureMetadata(result)).toMatchObject({
+        upload_failure_reason: "attachment_client_not_executable",
+        upload_failure_sandbox_provider: "e2b",
+        attachment_download_exit_code: 127,
+      });
+      // The generic route selects no client, so its receipt has no reason.
+      expect(
+        Object.keys(getSandboxUploadFailureMetadata(result) ?? {}).filter(
+          (key) => key.startsWith("attachment_client_selection_"),
+        ),
+      ).toEqual([]);
+    } finally {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
   it("logs the final copy exit status when the fallback upload path also fails", async () => {
     const consoleErrorSpy = jest
       .spyOn(console, "error")
@@ -853,6 +904,78 @@ describe("desktop-local sandbox file helpers", () => {
       consoleErrorSpy.mockRestore();
       consoleWarnSpy.mockRestore();
     }
+  });
+
+  it("selects restart guidance when a later attachment has the verified Desktop failure", () => {
+    const firstFailure = {
+      kind: "localPath",
+      reason: "attachment_disk_full",
+      error: "",
+      exitCode: 1,
+      transientSandboxCommand: false,
+      sandboxReadinessReason: "unknown",
+    } as const;
+    const result = { failedCount: 2, pathRewrites: [] };
+
+    expect(
+      getSandboxUploadUserMessage({
+        ...result,
+        failureDetails: [
+          firstFailure,
+          { ...firstFailure, reason: "attachment_permission_denied" },
+        ],
+      }),
+    ).toContain("has no space");
+
+    expect(
+      getSandboxUploadUserMessage({
+        ...result,
+        failureDetails: [
+          firstFailure,
+          { ...firstFailure, reason: "desktop_stop_unconfirmed" },
+        ],
+      }),
+    ).toContain("Quit and reopen HackerAI Desktop");
+  });
+
+  it("preserves verified Desktop restart guidance through the fallback copy wrapper", async () => {
+    const fallback = markDesktopStopUnconfirmed(
+      new Error("The native terminal rejected the command"),
+    );
+    const copyLocal = jest
+      .fn()
+      .mockRejectedValueOnce(new Error("Permission denied"))
+      .mockRejectedValueOnce(fallback);
+    const sandbox = {
+      files: { copyLocal },
+      commands: {
+        run: jest.fn().mockResolvedValue({
+          exitCode: 0,
+          stdout: "/home/alice/hackerai-upload/fallback/report.pdf",
+          stderr: "",
+        }),
+      },
+    };
+
+    const result = await uploadSandboxFiles(
+      [
+        {
+          kind: "localPath",
+          path: "/private/report.pdf",
+          localPath: "/tmp/hackerai-upload/report.pdf",
+        },
+      ],
+      async () => sandbox,
+    );
+
+    expect(copyLocal).toHaveBeenCalledTimes(2);
+    expect(result.failedCount).toBe(1);
+    expect(getSandboxUploadUserMessage(result)).toContain(
+      "Quit and reopen HackerAI Desktop",
+    );
+    expect(getSandboxUploadFailureMetadata(result)).toMatchObject({
+      upload_failure_reason: "desktop_stop_unconfirmed",
+    });
   });
 
   it("normalizes thrown E2B curl write errors and retries in a writable directory", async () => {
@@ -1180,6 +1303,121 @@ describe("desktop-local sandbox file helpers", () => {
       jest.useRealTimers();
       consoleWarnSpy.mockRestore();
       consoleErrorSpy.mockRestore();
+    }
+  });
+
+  // Staging again re-sends every attachment. A transfer that was published
+  // and may still be writing its destination must never be sent twice.
+  it.each([
+    ["alone", []],
+    [
+      "next to a failure that never reached the host",
+      ["2: [unknown] Request handshake timed out after 60000ms"],
+    ],
+  ])(
+    "never stages again after a transfer whose outcome is unknown (%s)",
+    async (_name, otherFailures) => {
+      const consoleErrorSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      const downloadFromUrl = jest.fn(async (url: string) => {
+        if (url.endsWith("/published.png"))
+          throw new LocalCommandDispatchError(
+            new Error(LOCAL_COMMAND_NO_RESPONSE_MESSAGE),
+            true,
+            false,
+            true,
+          );
+        throw new Error(otherFailures[0]);
+      });
+      const ensureSandbox = jest.fn(async () => ({
+        files: { downloadFromUrl },
+        commands: { run: jest.fn() },
+        getConnectionId: () => "conn-desktop",
+      }));
+      const files = [
+        "https://example.com/published.png",
+        ...otherFailures.map(() => "https://example.com/unsent.png"),
+      ].map((url) => ({
+        kind: "url" as const,
+        url,
+        localPath: `/home/user/upload/${url.split("/").pop()}`,
+      }));
+
+      try {
+        const result = await uploadSandboxFiles(files, ensureSandbox, {
+          retryAfterReconnectOnTransientFailure: true,
+        });
+
+        expect(result.failedCount).toBe(files.length);
+        expect(result.retriedAfterReconnect).toBeUndefined();
+        expect(ensureSandbox).toHaveBeenCalledTimes(1);
+        expect(
+          downloadFromUrl.mock.calls.filter(([url]) =>
+            url.endsWith("/published.png"),
+          ),
+        ).toHaveLength(1);
+      } finally {
+        consoleErrorSpy.mockRestore();
+      }
+    },
+  );
+
+  it("never stages again after a fallback transfer whose outcome is unknown", async () => {
+    const consoleErrorSpy = jest
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    const consoleWarnSpy = jest
+      .spyOn(console, "warn")
+      .mockImplementation(() => {});
+    const downloadFromUrl = jest.fn(async (url: string, localPath: string) => {
+      if (url.endsWith("/unsent.png"))
+        throw new Error(
+          "2: [unknown] Request handshake timed out after 60000ms",
+        );
+      // The first path is unwritable; the fallback transfer was published.
+      if (localPath.startsWith("/home/user/upload/"))
+        throw new Error("curl: (23) Failure writing output: permission denied");
+      throw new LocalCommandDispatchError(
+        new Error(LOCAL_COMMAND_NO_RESPONSE_MESSAGE),
+        true,
+        false,
+        true,
+      );
+    });
+    const ensureSandbox = jest.fn(async () => ({
+      files: { downloadFromUrl },
+      commands: {
+        run: jest.fn(async () => ({
+          stdout: "/tmp/fallback-published.png",
+          stderr: "",
+          exitCode: 0,
+        })),
+      },
+      getConnectionId: () => "conn-desktop",
+    }));
+    const files = ["published.png", "unsent.png"].map((name) => ({
+      kind: "url" as const,
+      url: `https://example.com/${name}`,
+      localPath: `/home/user/upload/${name}`,
+    }));
+
+    try {
+      const result = await uploadSandboxFiles(files, ensureSandbox, {
+        retryAfterReconnectOnTransientFailure: true,
+      });
+
+      expect(result.failedCount).toBe(2);
+      expect(result.retriedAfterReconnect).toBeUndefined();
+      expect(ensureSandbox).toHaveBeenCalledTimes(1);
+      expect(
+        downloadFromUrl.mock.calls.filter(
+          ([, localPath]) => localPath === "/tmp/fallback-published.png",
+        ),
+      ).toHaveLength(1);
+    } finally {
+      consoleErrorSpy.mockRestore();
+      consoleWarnSpy.mockRestore();
     }
   });
 
@@ -2307,6 +2545,52 @@ describe("attachment write fallback observability", () => {
     },
   );
 
+  it("shows confirmed E2B disk exhaustion when the first URL has a generic write failure", async () => {
+    const sandbox = makeSandbox(
+      true,
+      false,
+      JSON.stringify({ ...JSON.parse(probeOutput), available_bytes: 0 }),
+    );
+    const run = sandbox.commands.run;
+    const runCommand = run.getMockImplementation()!;
+    let finishFirstDownload!: () => void;
+    const otherFilesProbed = new Promise<void>((resolve) => {
+      finishFirstDownload = resolve;
+    });
+    let probes = 0;
+    run.mockImplementation(async (command) => {
+      if (command.startsWith("curl") && command.includes(file.localPath))
+        await otherFilesProbed;
+      if (
+        command.startsWith("timeout --kill-after=1s 3s python3") &&
+        ++probes === 3
+      )
+        finishFirstDownload();
+      return runCommand(command);
+    });
+
+    const files = [
+      file,
+      ...[1, 2, 3].map((id) => ({
+        ...file,
+        localPath: `/home/user/upload/file-${id}.pdf`,
+      })),
+    ];
+    const result = await uploadSandboxFiles(files, async () => sandbox, {
+      logContext: context,
+    });
+
+    expect(result.failureDetails?.map(({ reason }) => reason)).toEqual([
+      "attachment_write_failed",
+      "attachment_disk_full",
+      "attachment_disk_full",
+      "attachment_disk_full",
+    ]);
+    expect(getSandboxUploadUserMessage(result)).toContain(
+      "Free some disk space",
+    );
+  });
+
   it("can recover onto a fallback filesystem with available space", async () => {
     const sandbox = makeSandbox(
       false,
@@ -2948,6 +3232,299 @@ it("retains curl1 wording from generic E2B result evidence without raw stderr", 
     error.mockRestore();
     event.mockRestore();
   }
+});
+
+describe("generic E2B curl progress marker", () => {
+  const marker = (connect: string, tls: string) =>
+    `hackerai_curl_progress_v1 n=0.004211 c=${connect} a=${tls} h=000 b=0 r=0.000000\n`;
+  const LOOKUP_ONLY = marker("0.000000", "0.000000");
+  const CONNECTED = marker("0.031002", "0.000000");
+  const AFTER_TLS = marker("0.031002", "0.129800");
+  const RESOLVING = "curl: (28) Resolving timed out after 10000 milliseconds";
+  const file = {
+    kind: "url",
+    url: "https://private.example/target?token=query-canary",
+    localPath: "/tmp/path-canary.png",
+  } as const;
+  /** One curl invocation's settled SDK result. `reported: false` is an exit
+   * known only from message text; `stdout` undefined means the SDK gave none. */
+  type Outcome = {
+    exitCode: number;
+    stderr: string;
+    stdout?: string;
+    reported?: false;
+  };
+
+  /** E2B-shaped workspace: each curl run gets its own handle and rejection. */
+  const e2bSandbox = (outcomes: Outcome[]) => {
+    let pid = 100;
+    const run = jest.fn(async (command: string) => {
+      const outcome = outcomes.shift();
+      if (!command.startsWith("curl ") || !outcome)
+        throw new Error("unexpected command");
+      const rejection = Object.assign(new Error(outcome.stderr), {
+        name: "CommandExitError",
+        ...(outcome.reported !== false && { exitCode: outcome.exitCode }),
+        ...(outcome.stdout !== undefined && { stdout: outcome.stdout }),
+        stderr: outcome.stderr,
+      });
+      return {
+        pid: ++pid,
+        exitCode: outcome.exitCode,
+        wait: () => Promise.reject(rejection),
+        disconnect: async () => {},
+      };
+    });
+    return {
+      sandboxId: "owned-fixture",
+      commands: { run, kill: jest.fn(async () => true) },
+    };
+  };
+
+  const stage = async (sandbox: ReturnType<typeof e2bSandbox>) => {
+    const result = await uploadSandboxFiles([file], async () => sandbox, {
+      signal: new AbortController().signal,
+      logContext: {
+        service: "agent-long",
+        requestId: "run-diag",
+        userId: "opaque-user",
+        chatId: "opaque-chat",
+      },
+    });
+    expect(result.failedCount).toBe(1);
+    const metadata = getSandboxUploadFailureMetadata(result)!;
+    const stagingEvent = jest
+      .mocked(phLogger.event)
+      .mock.calls.find(
+        ([name]) => name === "sandbox_attachment_staging_failed",
+      );
+    const progress = (fields: object | undefined) =>
+      Object.fromEntries(
+        Object.entries(fields ?? {}).filter(([key]) =>
+          key.includes("curl_progress"),
+        ),
+      );
+    // Raw marker, timing values, URL and destination never reach either consumer.
+    expect(
+      JSON.stringify([
+        Object.entries(metadata).filter(([key]) =>
+          key.startsWith("attachment_download_"),
+        ),
+        stagingEvent,
+      ]),
+    ).not.toMatch(/hackerai_curl|\d\.\d{6}|private\.example|canary/);
+    expect(progress(stagingEvent?.[1] as object)).toEqual(progress(metadata));
+    const curlCommands = sandbox.commands.run.mock.calls.map(([c]) => c);
+    for (const command of curlCommands) {
+      // One static write-out; the body still goes only to the destination.
+      expect(command.split(` -w '${CURL_PROGRESS_WRITE_OUT}' `)).toHaveLength(
+        2,
+      );
+      expect(command).toContain(` -o '${file.localPath}' `);
+    }
+    return { metadata, progress: progress(metadata), curlCommands };
+  };
+
+  // Restore only these spies: the module mock keeps its passthrough.
+  let spies: jest.SpyInstance[] = [];
+  beforeEach(() => {
+    spies = [
+      ...(["info", "warn", "error"] as const).map((level) =>
+        jest.spyOn(console, level).mockImplementation(() => {}),
+      ),
+      jest.spyOn(phLogger, "event").mockImplementation(() => {}),
+    ];
+  });
+  afterEach(() => spies.forEach((spy) => spy.mockRestore()));
+
+  it.each([
+    [
+      "an observed exit 28",
+      {
+        exitCode: 28,
+        stderr:
+          "curl: (28) Failed to connect to private.example port 443 after 10002 ms: Timeout was reached",
+        stdout: CONNECTED,
+      },
+      { state: "observed", milestone: "connect" },
+    ],
+    [
+      "an observed exit 35",
+      {
+        exitCode: 35,
+        stderr:
+          "curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to private.example:443 ",
+        stdout: AFTER_TLS,
+      },
+      { state: "observed", milestone: "tls_handshake" },
+    ],
+    [
+      "an observed exit 35 with extra stdout",
+      {
+        exitCode: 35,
+        stderr: "curl: (35) private detail",
+        stdout: `private body canary\n${AFTER_TLS}`,
+      },
+      { state: "unrecognized", milestone: null },
+    ],
+    [
+      "an observed exit 35 without SDK stdout",
+      { exitCode: 35, stderr: "curl: (35) private detail" },
+      undefined,
+    ],
+    [
+      "another observed curl exit",
+      {
+        exitCode: 22,
+        stderr: "curl: (22) The requested URL returned error: 403",
+        stdout: CONNECTED,
+      },
+      undefined,
+    ],
+    [
+      "an exit known only from message text",
+      {
+        exitCode: 35,
+        stderr: "exit status 35 curl: (35) private detail",
+        stdout: AFTER_TLS,
+        reported: false,
+      },
+      undefined,
+    ],
+  ] as const)(
+    "reports curl progress for %s only from its own observed result",
+    async (_, outcome, expected) => {
+      const sandbox = e2bSandbox([{ ...outcome }]);
+      const { metadata, progress, curlCommands } = await stage(sandbox);
+
+      expect(curlCommands).toHaveLength(1);
+      expect(progress).toEqual(
+        expected
+          ? {
+              attachment_download_curl_progress_version: 1,
+              attachment_download_curl_progress_state: expected.state,
+              attachment_download_curl_progress_milestone: expected.milestone,
+            }
+          : {},
+      );
+      if ("reported" in outcome)
+        expect(metadata).not.toHaveProperty(
+          "attachment_download_diagnostic_version",
+        );
+      else
+        expect(metadata).toMatchObject({
+          attachment_download_route: "generic_command",
+          attachment_download_platform: "unknown",
+          attachment_download_exit_code: outcome.exitCode,
+        });
+    },
+  );
+
+  it.each([
+    [
+      "an observed pinned exit 35 replaces the original with its own marker",
+      { exitCode: 35, stderr: "curl: (35) private detail", stdout: AFTER_TLS },
+      { exitCode: 35, retryResult: "nonzero", milestone: "tls_handshake" },
+    ],
+    [
+      "an unobserved pinned result keeps the original marker",
+      {
+        exitCode: 35,
+        stderr: "exit status 35",
+        stdout: AFTER_TLS,
+        reported: false,
+      },
+      { exitCode: 28, retryResult: "unobserved", milestone: "name_lookup" },
+    ],
+  ] as const)("%s", async (_, pinned, expected) => {
+    jest
+      .mocked(resolveCloudAttachmentDnsPin)
+      .mockImplementationOnce(async (_sandbox, _url, _signal, onDecision) => {
+        onDecision?.("pin_available");
+        return "private.example:443:93.184.216.34";
+      });
+    const sandbox = e2bSandbox([
+      { exitCode: 28, stderr: RESOLVING, stdout: LOOKUP_ONLY },
+      { ...pinned },
+    ]);
+    const { metadata, curlCommands } = await stage(sandbox);
+
+    expect(curlCommands).toHaveLength(2);
+    expect(curlCommands[1]).toContain(" --resolve ");
+    expect(metadata).toMatchObject({
+      attachment_download_exit_code: expected.exitCode,
+      attachment_download_dns_fallback_retry_result: expected.retryResult,
+      attachment_download_curl_progress_state: "observed",
+      attachment_download_curl_progress_milestone: expected.milestone,
+    });
+  });
+
+  it.each([
+    [
+      "a confirmed exit 60 without reported stdout",
+      {
+        exitCode: 60,
+        stderr:
+          "curl: (60) SSL: no alternative certificate subject name matches target hostname 'private.example'\nMore details here: https://curl.se/docs/sslcerts.html\n",
+      },
+      "hostname_mismatch",
+    ],
+    [
+      "an exit 60 known only from message text",
+      {
+        exitCode: 60,
+        stderr:
+          "exit status 60 curl: (60) SSL certificate problem: certificate has expired",
+        stdout: CONNECTED,
+        reported: false,
+      },
+      undefined,
+    ],
+  ] as const)(
+    "classifies curl60 wording for %s without another command or retry",
+    async (_, outcome, hint) => {
+      const sandbox = e2bSandbox([{ ...outcome }]);
+      const { metadata, progress, curlCommands } = await stage(sandbox);
+      const stagingEvent = jest
+        .mocked(phLogger.event)
+        .mock.calls.find(
+          ([name]) => name === "sandbox_attachment_staging_failed",
+        )?.[1] as object;
+      const curl60 = (fields: object) =>
+        Object.fromEntries(
+          Object.entries(fields).filter(([key]) => key.includes("curl60")),
+        );
+
+      // Exit 60 is not transient and never enters DNS-pin recovery.
+      expect(curlCommands).toHaveLength(1);
+      expect(resolveCloudAttachmentDnsPin).not.toHaveBeenCalled();
+      expect(progress).toEqual({});
+      expect(curl60(stagingEvent)).toEqual(curl60(metadata));
+      expect(JSON.stringify(stagingEvent)).not.toMatch(
+        /curl\.se|subject name|target host|certificate problem|has expired/,
+      );
+      if (!hint) {
+        expect(metadata).not.toHaveProperty(
+          "attachment_download_diagnostic_version",
+        );
+        expect(curl60(metadata)).toEqual({});
+        return;
+      }
+      expect(metadata).toMatchObject({
+        attachment_download_route: "generic_command",
+        attachment_download_platform: "unknown",
+        attachment_download_exit_code: 60,
+        attachment_download_stderr_signal: "tls",
+        attachment_download_reported_http_status: null,
+        attachment_download_stderr_truncated: false,
+      });
+      expect(curl60(metadata)).toEqual({
+        attachment_download_curl60_version: 1,
+        attachment_download_curl60_line_present: true,
+        attachment_download_curl60_hint: hint,
+      });
+    },
+  );
 });
 
 it.each([

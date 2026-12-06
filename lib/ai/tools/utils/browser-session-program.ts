@@ -1,3 +1,9 @@
+/**
+ * Printed (with a newline) only by an explicit cleanup after its own successful
+ * root removal; never by expiry or an already-absent root. Not a deletion time.
+ */
+export const BROWSER_SESSION_ROOT_REMOVED = "hackerai-browser-root-removed-v1";
+
 // Runs inside the cloud sandbox. No authentication data or encryption keys are
 // embedded in this program, its arguments, or its output.
 export const BROWSER_SESSION_PROGRAM = String.raw`
@@ -44,7 +50,15 @@ def ambient_idle_timeout():
     if timeout > 18446744073709551615: return 'unparsed'
     return 'disabled' if timeout == 0 else 'lt_15m' if timeout < 900000 else '15m' if timeout == 900000 else 'gt_15m'
 
-def cleanup():
+def report_root_removed():
+    """Optional constant receipt: this explicit cleanup removed the root itself.
+    Unbuffered, so an output failure cannot change the exit status or exception."""
+    try:
+        os.write(1, b'${BROWSER_SESSION_ROOT_REMOVED}\n')
+    except Exception:
+        pass
+
+def cleanup(report=False):
     try:
         if root.exists():
             try:
@@ -65,6 +79,9 @@ def cleanup():
                     shutil.rmtree(root)
                 except FileNotFoundError:
                     pass  # Completion and the expiry watchdog can race.
+                else:
+                    if report:
+                        report_root_removed()
     finally:
         if shim_root.exists():
             info = shim_root.lstat()
@@ -119,7 +136,24 @@ if skip_next or not name or len(name) > 80 or any(c in name for c in '/\\x00\\r\
 if verify.exists() and active.read_text().strip() != name:
     raise RuntimeError('Snapshot the current browser before changing sessions')
 sys.argv = [sys.argv[0], '--session', name, *args]
-active.write_text(name)
+def publish_active(value):
+    """Required: the same plain selection, published as a new private regular inode
+    on every invocation under this lock before the real CLI can run. A close proof
+    links to exactly this inode, so any later publication supersedes that proof."""
+    temporary = root / ('.active-session-' + os.urandom(12).hex())
+    fd = os.open(str(temporary), os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'w') as output:
+            output.write(value)
+            output.flush()
+            info = os.fstat(output.fileno())
+        os.replace(str(temporary), str(active))
+    except BaseException:
+        try: os.unlink(str(temporary))
+        except OSError: pass
+        raise
+    return (info.st_dev, info.st_ino)
+active_identity = publish_active(name)
 def write_receipt(filename, value):
     temporary = None
     created = False
@@ -187,9 +221,9 @@ def own_process_identity():
         return None
 
 def open_socket_at_return():
-    """Private code for the selected socket when a wrapped OPEN returned 0.
-    Only lstat: never connect, read, signal or retry. Presence at this return is not
-    daemon health, idle state or a cause of a later capture failure."""
+    """Private code for the selected socket when a wrapped OPEN returned 0, or before
+    an exact CLOSE runs. Only lstat: never connect, read, signal or retry. Presence
+    is not daemon health, idle state or a cause of a later capture failure."""
     # 0 unavailable, 1 owned socket, 2 missing in a valid scope,
     # 3 invalid scope/type/owner, 4 unreadable or other filesystem error.
     try:
@@ -212,7 +246,67 @@ def open_socket_at_return():
     except Exception:
         return 0
 
-def record_wrapper(phase, status=None, executed=False):
+def close_target():
+    """None only for an exact unprefixed close or close --all, in this root's own
+    socket directory, config and default namespace, while the selected original
+    socket is owned. Closing nothing or another namespace never earns a proof.
+    Otherwise the first refusing check as a private c1 code (an index of
+    BROWSER_CLOSE_PROOF_PUBLICATIONS): 0 argument shape, 1 namespace declared,
+    2 managed routing changed, then that same socket lstat: 3 unmeasured,
+    4 missing, 5 invalid, 6 unreadable. Never the argument, a value or a cause."""
+    try:
+        if sys.argv[3:] not in (['close'], ['close', '--all']):
+            return 0
+        if 'AGENT_BROWSER_NAMESPACE' in os.environ:
+            return 1
+        if any(os.environ.get(key) != str(root / leaf)
+               for key, leaf in (('AGENT_BROWSER_SOCKET_DIR', 'sockets'), ('AGENT_BROWSER_CONFIG', 'config.json'))):
+            return 2
+        socket_code = open_socket_at_return()
+        return None if socket_code == 1 else {2: 4, 3: 5, 4: 6}.get(socket_code, 3)
+    except Exception:
+        return 3
+
+def publish_closed():
+    """Optional private proof, under this lock after that exact close returned 0: a link
+    to this invocation's own still-current selection inode, atomically replacing any
+    older proof. Readers also require the socket to be absent. Failure never changes
+    the CLI result; a later invocation's required publication supersedes it.
+    Returns only whether that replacement itself returned; never raises."""
+    temporary = None
+    published = False
+    try:
+        temporary = root / ('.closed-session-' + os.urandom(12).hex())
+        os.link(str(active), str(temporary), follow_symlinks=False)
+        try:
+            info = os.lstat(str(temporary))
+            if (__import__('stat').S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+                    not info.st_mode & 0o077 and (info.st_dev, info.st_ino) == active_identity):
+                os.replace(str(temporary), str(root / 'closed-session'))
+                published = True
+        finally:
+            try: os.unlink(str(temporary))
+            except OSError: pass
+    except Exception:
+        pass
+    return published
+
+def own_result(status, executed):
+    """Private [1, result, elapsed bucket] of this wrapper's own return, timed only
+    by this process's monotonic clock. Results: 0 exit0, 1 nonzero exit, 2 signal,
+    3 verification gate. Not a compound shell result, daemon state or cause."""
+    try:
+        if type(status) is not int or wrapper_started is None: return None
+        elapsed = time.monotonic() - wrapper_started
+        if not 0 <= elapsed < float('inf'): return None
+        if executed: result = 0 if status == 0 else 1 if status > 0 else 2
+        elif status == 75: result = 3
+        else: return None
+        return [1, result, 0 if elapsed < 1 else 1 if elapsed < 10 else 2 if elapsed < 30 else 3 if elapsed < 60 else 4 if elapsed < 300 else 5]
+    except Exception:
+        return None
+
+def record_wrapper(phase, status=None, executed=False, close_code=None):
     """Atomically record finite wrapper state without changing CLI admission or its result."""
     # Diagnostic only, in the existing private ephemeral root. Never store argv,
     # targets or output; the reader exports session equality, not its name.
@@ -260,14 +354,24 @@ def record_wrapper(phase, status=None, executed=False):
         # Root-scoped retained observations, not proof of browser startup or of
         # no execution. A later version check must not erase a returned CLI call.
         previous_fd = None
+        result = own_result(status, executed) if phase == 'completed' else None
         try:
             previous_fd = os.open(str(root / 'wrapper-receipt.json'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             previous_info = os.fstat(previous_fd)
             if not __import__('stat').S_ISREG(previous_info.st_mode) or previous_info.st_uid != os.getuid() or previous_info.st_mode & 0o077 or not 0 < previous_info.st_size <= 512:
                 raise ValueError('Unavailable receipt')
-            history = json.loads(os.read(previous_fd, 513)).get('history')
+            previous = json.loads(os.read(previous_fd, 513))
+            history = previous.get('history')
             if isinstance(history, list) and len(history) == 3 and type(history[0]) is int and history[0] == 1 and type(history[1]) is bool and type(history[2]) is bool and (not history[2] or history[1]):
                 value['history'] = [1, history[1] or (executed and action != 'version'), history[2] or (executed and option_prefix)]
+            # Carry only the immediately preceding wrapper's own valid result, and only
+            # when it COMPLETED for this same session; anything else stays unmeasured.
+            carried = previous.get('lr')
+            if (phase == 'started' and previous.get('v') == 1 and previous.get('phase') == 'completed' and
+                    previous.get('session_key') == value['session_key'] and isinstance(carried, list) and
+                    len(carried) == 3 and all(type(code) is int for code in carried) and carried[0] == 1 and
+                    0 <= carried[1] <= 3 and 0 <= carried[2] <= 5):
+                result = carried
         except Exception:
             pass  # Legacy, missing and unreadable history remains unmeasured.
         finally:
@@ -283,6 +387,16 @@ def record_wrapper(phase, status=None, executed=False):
         classified = dict(latest, k1=('wait', 'snapshot', 'screenshot', 'open', 'close', 'version', 'other', 'unparsed').index(command))
         if len(json.dumps(classified)) <= 512:
             latest = classified
+        # Latest-command receipt only, appended last and omitted at the same cap.
+        if result is not None and len(json.dumps(dict(latest, lr=result))) <= 512:
+            latest = dict(latest, lr=result)
+        # e1: STARTED only, for the exact normalized plain eval with one script argument
+        # that is not option-shaped; any other prefix, option or argv shape is omitted.
+        # A declaration, never the argument, execution or a cause. Appended last and
+        # omitted rather than displacing any field at the same cap.
+        if (phase == 'started' and len(sys.argv) == 5 and sys.argv[1:4] == ['--session', name, 'eval'] and
+                sys.argv[4] and not sys.argv[4].startswith('-') and len(json.dumps(dict(latest, e1=1))) <= 512):
+            latest = dict(latest, e1=1)
         # Keep wrapped open/close observations even after version/other commands.
         # These are observations, not proof that a browser is still running.
         write_receipt('wrapper-receipt.json', latest)
@@ -300,12 +414,37 @@ def record_wrapper(phase, status=None, executed=False):
             informational = (1 if '--help' in tokens or '-h' in tokens else 0) + (2 if '--version' in tokens or '-V' in tokens else 0)
             if len(json.dumps(dict(opened, o1=informational))) <= 512:
                 opened = dict(opened, o1=informational)
+            # Only beside a plain successful OPEN whose selected socket was missing
+            # at return: this wrapped CLI's own AGENT_BROWSER_SOCKET_DIR declaration,
+            # 0 exactly this root's managed directory, 1 unset or empty, 2 any other
+            # value. Never the value, nor where the CLI or daemon actually routed.
+            # Appended last and omitted rather than displacing any field at the cap.
+            if opened.get('os1') == 2 and opened.get('o1') == 0:
+                try:
+                    declared_dir = os.environ.get('AGENT_BROWSER_SOCKET_DIR')
+                    directory_code = 0 if declared_dir == str(root / 'sockets') else 1 if not declared_dir else 2
+                    if len(json.dumps(dict(opened, sd1=directory_code))) <= 512:
+                        opened = dict(opened, sd1=directory_code)
+                except Exception:
+                    pass
             write_receipt('open-receipt.json', opened)
         elif action == 'close':
-            write_receipt('close-receipt.json', value)
+            closed = value
+            # c1: only this executed CLOSE's own exit-0 completion, the closed code of
+            # the proof decision above (7 publication failed, 8 published). Omitted
+            # rather than displacing any field at the reader's 512-byte cap.
+            if (phase == 'completed' and executed and type(status) is int and status == 0 and
+                    type(close_code) is int and 0 <= close_code <= 8 and
+                    len(json.dumps(dict(value, c1=close_code))) <= 512):
+                closed = dict(value, c1=close_code)
+            write_receipt('close-receipt.json', closed)
     except Exception:
         pass
 
+try:
+    wrapper_started = time.monotonic()
+except Exception:
+    wrapper_started = None
 record_wrapper('started')
 verify = root / 'verify-required'
 # Keep the last successful terminal environment as the handoff baseline.
@@ -335,11 +474,14 @@ if verify.exists():
         verify.unlink(missing_ok=True)
     record_wrapper('completed', result.returncode, True)
     sys.exit(result.returncode)
+closing = close_target()  # Snapshot before the close can remove the socket.
 result = __import__('subprocess').run([%r, *sys.argv[1:]], close_fds=True)
 if result.returncode == 0:
     environment_path.write_text(environment_digest)
     environment_path.chmod(0o600)
-record_wrapper('completed', result.returncode, True)
+    if closing is None:
+        closing = 8 if publish_closed() else 7
+record_wrapper('completed', result.returncode, True, closing)
 sys.exit(result.returncode)
 ''' % (str(root), real, real)
         path = gate_bin / 'agent-browser'
@@ -391,7 +533,7 @@ elif action == 'expire':
         time.sleep(min(5, max(0, deadline - time.time())))
     cleanup()
 elif action == 'cleanup':
-    cleanup()
+    cleanup(report=True)
 elif action == 'status':
     validate()
     name = (root / 'active-session').read_text().strip()

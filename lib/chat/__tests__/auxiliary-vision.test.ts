@@ -4,10 +4,13 @@ jest.mock("ai", () => ({
   generateText: jest.fn(),
 }));
 
-import { generateText } from "ai";
+import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import { APICallError, generateText } from "ai";
 
+import { rethrowBrowserHandoffReadError } from "@/lib/ai/browser-handoff/read-error";
 import {
   AUXILIARY_VISION_SLUG,
+  createOpenRouterPatchFetch,
   DEEPSEEK_V4_FLASH_VISION_SLUG,
   GLM_5_3_FLASH_SLUG,
 } from "@/lib/ai/providers";
@@ -19,6 +22,7 @@ import {
   createVisionSummaryRecoveryController,
   describeImageAttachmentsWithAuxiliaryVision,
   describeImageWithAuxiliaryVision,
+  getAuxiliaryVisionRecoveryFailureDiagnostic,
   type AuxiliaryVisionModelRunner,
 } from "@/lib/chat/auxiliary-vision";
 
@@ -82,6 +86,70 @@ describe("auxiliary vision", () => {
       else expect(warnings[0]).not.toHaveProperty("provider_status_code");
       expect(warnings[0]).not.toHaveProperty("response_finish_reason");
       expect(JSON.stringify(warnings)).not.toMatch(/PRIVATE|private\.invalid/);
+    },
+  );
+
+  it.each([
+    ["disconnect", undefined, "stream_terminated"],
+    ["rate limit", 429, "rate_limited"],
+    ["5xx", 503, "provider_5xx"],
+  ] as const)(
+    "retries an unmarked %s once but never a local browser read failure",
+    async (_kind, statusCode, category) => {
+      const failure = () =>
+        Object.assign(new TypeError("fetch failed"), {
+          statusCode,
+          cause: Object.assign(new Error("read ECONNRESET"), {
+            code: "ECONNRESET",
+          }),
+        });
+      const success = { text: "A login form.", usage: {} };
+      const local = Object.freeze(failure());
+      try {
+        rethrowBrowserHandoffReadError(local);
+      } catch {
+        // Branded by identity, as the browser safety read does.
+      }
+      const wrap = (inner: unknown) =>
+        new Error("terminated", { cause: inner });
+      for (const unmarked of [failure(), wrap(failure())]) {
+        const unmarkedRunner = jest
+          .fn()
+          .mockRejectedValueOnce(unmarked)
+          .mockResolvedValueOnce(success);
+        await expect(
+          describeImageWithAuxiliaryVision({
+            image: "data:image/png;base64,aW1hZ2U=",
+            mediaType: "image/png",
+            source: "attachment",
+            modelRunner: unmarkedRunner,
+          }),
+        ).resolves.toMatchObject({ description: "A login form." });
+        expect(unmarkedRunner).toHaveBeenCalledTimes(2);
+      }
+
+      for (const rejected of [local, wrap(local)]) {
+        (console.warn as jest.Mock).mockClear();
+        const localRunner = jest
+          .fn()
+          .mockRejectedValueOnce(rejected)
+          .mockResolvedValueOnce(success);
+        await expect(
+          describeImageWithAuxiliaryVision({
+            image: "data:image/png;base64,aW1hZ2U=",
+            mediaType: "image/png",
+            source: "attachment",
+            modelRunner: localRunner,
+          }),
+        ).rejects.toBe(rejected);
+        expect(localRunner).toHaveBeenCalledTimes(1);
+        expect(
+          JSON.parse(String((console.warn as jest.Mock).mock.calls[0][0])),
+        ).toMatchObject({
+          provider_error_category: category,
+          will_retry: false,
+        });
+      }
     },
   );
 
@@ -354,6 +422,7 @@ describe("auxiliary vision", () => {
 
   it.each([
     "deepseek/deepseek-v4.1-flash",
+    "deepseek/deepseek-v4-flash-vision-exp",
     DEEPSEEK_V4_FLASH_VISION_SLUG,
     GLM_5_3_FLASH_SLUG,
   ])(
@@ -867,5 +936,369 @@ describe("auxiliary vision", () => {
       will_retry: false,
     });
     expect(JSON.stringify(warnings)).not.toContain("PRIVATE");
+  });
+});
+
+describe("vision summary recovery failure diagnostic", () => {
+  const sdk = jest.requireActual<typeof import("ai")>("ai");
+  // jsdom has no fetch Response; this is the Fetch implementation Next bundles.
+  const { Response: FetchResponse } = jest.requireActual(
+    "next/dist/compiled/@edge-runtime/primitives/fetch",
+  );
+  const IMAGE_A = "data:image/png;base64,UFJJVkFURV9B";
+  const IMAGE_B = "data:image/png;base64,UFJJVkFURV9C";
+  type WireFailure = {
+    status: number;
+    body: unknown;
+    headers?: Record<string, string>;
+  };
+
+  beforeEach(() => {
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  const notFound = (message: string, metadata?: Record<string, unknown>) => ({
+    error: {
+      code: 404,
+      message,
+      ...(metadata && {
+        metadata: {
+          provider_name: "PRIVATE_PROVIDER",
+          raw: "PRIVATE_RAW",
+          ...metadata,
+        },
+      }),
+    },
+  });
+
+  /** Runs recovery through the real production fetch wrapper and SDK. */
+  const recoveryFailure = async (
+    wire: WireFailure | ((body: string) => WireFailure),
+    {
+      images = [IMAGE_A],
+      baseURL,
+    }: { images?: string[]; baseURL?: string } = {},
+  ) => {
+    const fetch = jest.fn(async (_url: unknown, init?: { body?: unknown }) => {
+      const { status, body, headers } =
+        typeof wire === "function" ? wire(String(init?.body)) : wire;
+      return new FetchResponse(JSON.stringify(body), {
+        status,
+        headers: {
+          "content-type": "application/json",
+          "set-cookie": "PRIVATE_COOKIE",
+          "request-id": "req-01HAUXVISION",
+          ...headers,
+        },
+      });
+    });
+    const provider = createOpenRouter({
+      apiKey: "test-key",
+      fetch: createOpenRouterPatchFetch(fetch as typeof globalThis.fetch),
+      ...(baseURL && { baseURL }),
+    });
+    const modelRunner: AuxiliaryVisionModelRunner = async ({
+      image,
+      mediaType,
+      abortSignal,
+    }) => {
+      const result = await sdk.generateText({
+        model: provider(AUXILIARY_VISION_SLUG),
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "PRIVATE_PROMPT" },
+              { type: "image", image, mediaType },
+            ],
+          },
+        ],
+        maxRetries: 0,
+        abortSignal,
+        providerOptions: AUXILIARY_VISION_PROVIDER_OPTIONS,
+      });
+      return { text: result.text };
+    };
+    const error = await describeImageAttachmentsWithAuxiliaryVision({
+      messages: [
+        {
+          id: "message-1",
+          role: "user",
+          parts: images.map((url) => ({
+            type: "file" as const,
+            mediaType: "image/png",
+            filename: "PRIVATE_FILENAME.png",
+            url,
+          })),
+        },
+      ],
+      userId: "PRIVATE_USER",
+      chatId: "PRIVATE_CHAT",
+      modelRunner,
+    }).then(
+      () => {
+        throw new Error("Expected recovery to fail");
+      },
+      (failure: unknown) => failure,
+    );
+    expect(fetch).toHaveBeenCalledTimes(images.length);
+    for (const [, init] of fetch.mock.calls) {
+      expect(JSON.parse(String(init?.body)).provider).toMatchObject({
+        zdr: true,
+        data_collection: "deny",
+      });
+    }
+    return error as AggregateError;
+  };
+
+  const ROUTING = "No endpoints found supporting your data region.";
+  it.each([
+    [
+      "typed image_not_found",
+      notFound("Not Found", { error_type: "image_not_found" }),
+      "image_not_found",
+    ],
+    [
+      "typed generic not_found",
+      notFound("Not Found", { error_type: "not_found" }),
+      "not_found",
+    ],
+    ["verbatim routing message", notFound(ROUTING), "data_region_routing"],
+    [
+      "routing message without period or with padding",
+      notFound(" No endpoints found supporting your data region\n"),
+      "data_region_routing",
+    ],
+    [
+      "routing message with generic not_found",
+      notFound(ROUTING, { error_type: "not_found" }),
+      "data_region_routing",
+    ],
+    [
+      "routing message contradicting image_not_found",
+      notFound(ROUTING, { error_type: "image_not_found" }),
+      "unclassified",
+    ],
+    [
+      "routing near-miss",
+      notFound("No endpoints found supporting your data region or tools."),
+      "unclassified",
+    ],
+    [
+      "routing message with different case",
+      notFound(ROUTING.toLowerCase()),
+      "unclassified",
+    ],
+    [
+      "unknown error type",
+      notFound("Not Found", { error_type: "PRIVATE_TYPE" }),
+      "unclassified",
+    ],
+    ["untyped 404", notFound("PRIVATE_MESSAGE"), "unclassified"],
+  ])("classifies a real SDK 404 with %s", async (_case, body, reason) => {
+    const error = await recoveryFailure({ status: 404, body });
+    // The fixture is the SDK's own nonretryable leaf inside the batch error.
+    expect(error).toBeInstanceOf(AggregateError);
+    expect(APICallError.isInstance(error.errors[0])).toBe(true);
+    expect(error.errors[0]).toMatchObject({
+      statusCode: 404,
+      isRetryable: false,
+    });
+    expect(getAuxiliaryVisionRecoveryFailureDiagnostic(error)).toEqual({
+      auxiliaryVisionFailureDiagnosticVersion: 1,
+      auxiliaryVisionFailureCount: 1,
+      auxiliaryVisionOpenRouter404Count: 1,
+      auxiliaryVisionOpenRouter404Reason: reason,
+      auxiliaryVisionOpenRouterRequestId: "req-01HAUXVISION",
+    });
+  });
+
+  it.each([
+    [{ "request-id": "gen-1767-abc_DEF" }, "gen-1767-abc_DEF"],
+    [{ "request-id": "", "x-request-id": "req-fallback" }, "req-fallback"],
+    [{ "x-request-id": "req-01HAUXVISION" }, "req-01HAUXVISION"],
+    // Conflicting router IDs name nothing; the edge ray still names the response.
+    [{ "x-request-id": "req-other" }, undefined],
+    [
+      { "x-request-id": "req-other", "cf-ray": "8f1c2d3e4a5b6c7d-ORD" },
+      "8f1c2d3e4a5b6c7d-ORD",
+    ],
+    [
+      { "request-id": "PRIVATE_ID", "cf-ray": "8f1c2d3e4a5b6c7d-ORD" },
+      "8f1c2d3e4a5b6c7d-ORD",
+    ],
+    [{ "request-id": "PRIVATE_ID", "cf-ray": "PRIVATE_RAY" }, undefined],
+    [{ "request-id": `req-${"a".repeat(129)}` }, undefined],
+  ])("keeps only a format-checked provider ID from %j", async (headers, id) => {
+    const error = await recoveryFailure({
+      status: 404,
+      body: notFound("Not Found", { error_type: "image_not_found" }),
+      headers,
+    });
+    const diagnostic = getAuxiliaryVisionRecoveryFailureDiagnostic(error);
+    expect(diagnostic).toMatchObject({
+      auxiliaryVisionOpenRouter404Reason: "image_not_found",
+    });
+    expect(
+      "auxiliaryVisionOpenRouterRequestId" in diagnostic
+        ? diagnostic.auxiliaryVisionOpenRouterRequestId
+        : undefined,
+    ).toBe(id);
+  });
+
+  it.each([
+    [
+      "the US router base URL",
+      { status: 404, baseURL: "https://us.openrouter.ai/api/v1" },
+    ],
+    ["a non-404 rejection", { status: 400 }],
+  ] as Array<[string, { status: number; baseURL?: string }]>)(
+    "ignores %s",
+    async (_case, { status, baseURL }) => {
+      const error = await recoveryFailure(
+        {
+          status,
+          body: notFound("Not Found", { error_type: "image_not_found" }),
+        },
+        { baseURL },
+      );
+      expect(getAuxiliaryVisionRecoveryFailureDiagnostic(error)).toEqual({});
+    },
+  );
+
+  it("ignores leaves outside a bounded batch or without the SDK's typed shape", async () => {
+    const error = await recoveryFailure({
+      status: 404,
+      body: notFound("Not Found", { error_type: "image_not_found" }),
+    });
+    const leaf = error.errors[0];
+    const forged = Object.fromEntries(
+      Object.entries(leaf).filter(([key]) => key !== "name"),
+    );
+    Object.assign(forged, {
+      [Symbol.for("vercel.ai.error")]: true,
+      [Symbol.for("vercel.ai.error.AI_APICallError")]: true,
+    });
+    for (const candidate of [
+      leaf,
+      new Error("wrapped", { cause: error }),
+      new AggregateError([forged]),
+      new AggregateError(Array(6).fill(leaf)),
+      new AggregateError([]),
+    ]) {
+      expect(getAuxiliaryVisionRecoveryFailureDiagnostic(candidate)).toEqual(
+        {},
+      );
+    }
+    // A sixth direct child is beyond the inspected batch, not ignored silently.
+    expect(
+      getAuxiliaryVisionRecoveryFailureDiagnostic(
+        new AggregateError(Array(5).fill(leaf)),
+      ),
+    ).toMatchObject({ auxiliaryVisionOpenRouter404Count: 5 });
+  });
+
+  it("does not invoke accessors and treats them as missing evidence", async () => {
+    const error = await recoveryFailure({
+      status: 404,
+      body: notFound("Not Found", { error_type: "image_not_found" }),
+    });
+    const read = jest.fn(() => {
+      throw new Error("PRIVATE_GETTER");
+    });
+    Object.defineProperty(error.errors[0], "data", { get: read });
+    Object.defineProperty(error.errors[0].responseHeaders, "request-id", {
+      get: read,
+      enumerable: true,
+    });
+    expect(getAuxiliaryVisionRecoveryFailureDiagnostic(error)).toEqual({
+      auxiliaryVisionFailureDiagnosticVersion: 1,
+      auxiliaryVisionFailureCount: 1,
+      auxiliaryVisionOpenRouter404Count: 1,
+      auxiliaryVisionOpenRouter404Reason: "unclassified",
+    });
+    expect(read).not.toHaveBeenCalled();
+    const throwing = new Proxy(new AggregateError([]), {
+      getOwnPropertyDescriptor: () => {
+        throw new Error("PRIVATE_TRAP");
+      },
+    });
+    expect(getAuxiliaryVisionRecoveryFailureDiagnostic(throwing)).toEqual({});
+  });
+
+  it.each([
+    [
+      "agreeing leaves",
+      notFound("Not Found", { error_type: "image_not_found" }),
+      {
+        status: 404,
+        body: notFound("Not Found", { error_type: "image_not_found" }),
+      },
+      {
+        auxiliaryVisionOpenRouter404Count: 2,
+        auxiliaryVisionOpenRouter404Reason: "image_not_found",
+      },
+    ],
+    [
+      "disagreeing leaves",
+      notFound("Not Found", { error_type: "image_not_found" }),
+      { status: 404, body: notFound(ROUTING) },
+      {
+        auxiliaryVisionOpenRouter404Count: 2,
+        auxiliaryVisionOpenRouter404Reason: "ambiguous",
+      },
+    ],
+  ])(
+    "omits the provider ID for %s in one batch",
+    async (_case, firstBody, second, expected) => {
+      const error = await recoveryFailure(
+        (body) =>
+          body.includes("UFJJVkFURV9B")
+            ? {
+                status: 404,
+                body: firstBody,
+                headers: { "request-id": "req-a" },
+              }
+            : { ...second, headers: { "request-id": "req-b" } },
+        { images: [IMAGE_A, IMAGE_B] },
+      );
+      expect(getAuxiliaryVisionRecoveryFailureDiagnostic(error)).toEqual({
+        auxiliaryVisionFailureDiagnosticVersion: 1,
+        auxiliaryVisionFailureCount: 2,
+        ...expected,
+      });
+    },
+  );
+
+  it("attributes a unique 404 leaf beside an unrelated failure without copying provider content", async () => {
+    const error = await recoveryFailure(
+      (body): WireFailure =>
+        body.includes("UFJJVkFURV9B")
+          ? {
+              status: 404,
+              body: notFound("PRIVATE_MESSAGE", {
+                error_type: "image_not_found",
+              }),
+              headers: { "x-private": "PRIVATE_HEADER" },
+            }
+          : {
+              status: 400,
+              body: notFound("PRIVATE_OTHER", { error_type: "not_found" }),
+              headers: { "request-id": "req-other" },
+            },
+      { images: [IMAGE_A, IMAGE_B] },
+    );
+    const diagnostic = getAuxiliaryVisionRecoveryFailureDiagnostic(error);
+    expect(diagnostic).toEqual({
+      auxiliaryVisionFailureDiagnosticVersion: 1,
+      auxiliaryVisionFailureCount: 2,
+      auxiliaryVisionOpenRouter404Count: 1,
+      auxiliaryVisionOpenRouter404Reason: "image_not_found",
+      auxiliaryVisionOpenRouterRequestId: "req-01HAUXVISION",
+    });
+    expect(JSON.stringify(diagnostic)).not.toMatch(
+      /PRIVATE|openrouter\.ai|UFJJ|test-key/,
+    );
   });
 });

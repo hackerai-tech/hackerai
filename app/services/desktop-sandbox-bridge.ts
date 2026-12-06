@@ -1,21 +1,36 @@
 import {
+  prepareDesktopStreamCancel,
   registerDesktopCommand,
   wasDesktopRunStopped,
 } from "./desktop-command-cancellation";
 import { AcknowledgedCommandOutput } from "@/lib/centrifugo/acknowledged-command-output";
+import {
+  DESKTOP_SESSION_CHALLENGE,
+  DESKTOP_SESSION_ENDED,
+  answerDesktopSessionChallenge,
+  parseDesktopSessionChallenge,
+  readDesktopSessionIdentity,
+  type DesktopSessionChallenge,
+  type DesktopSessionIdentity,
+} from "@/lib/centrifugo/desktop-session";
 import { OperationChannelRouter } from "@/packages/local/src/operation-channels";
 import { Centrifuge, errorCodes, type Subscription } from "centrifuge";
 import {
   captureAuthenticatedEvent,
+  captureQueuedAuthenticatedEvent,
   getIdentifiedAnalyticsUserId,
+  getPermittedAnalyticsUserId,
 } from "@/lib/analytics/client";
 import {
+  AUTHORIZED_FILE_REQUEST_ACL_DENIAL,
+  DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS,
   DesktopFileBridgeError,
   getDesktopFileFailure,
   type DesktopFileFailure,
   type DesktopFileReceiverAdapter,
   type DesktopFileReceiverDiagnostic,
   type DesktopFileReceiverStage,
+  type DesktopNativeVersionLateLookup,
   type DesktopNativeVersionLookup,
 } from "@/lib/centrifugo/desktop-file-errors";
 import { DesktopAckTelemetry } from "@/lib/analytics/desktop-ack";
@@ -26,8 +41,12 @@ import {
   nativeAuthorizationIoDiagnostic,
   nativeAuthorizationMitigationDiagnostic,
   nativeAuthorizationResponseDiagnostic,
+  nativeAuthorizationResponseReadDiagnostic,
+  nativeAuthorizationResponseReadTimingDiagnostic,
   nativeAuthorizationTransportDiagnostic,
   parseNativeAuthorizationResponseMitigation,
+  parseNativeAuthorizationResponseRead,
+  parseNativeAuthorizationResponseReadTiming,
   parseNativeAuthorizationResponseReceipt,
   parseNativeAuthorizationSendCause,
   parseNativeAuthorizationSendConnector,
@@ -35,6 +54,8 @@ import {
   parseNativeAuthorizationSendReceipt,
   parseNativeAuthorizationSendTransport,
   type NativeAuthorizationResponseMitigation,
+  type NativeAuthorizationResponseRead,
+  type NativeAuthorizationResponseReadTiming,
   type NativeAuthorizationResponseReceipt,
   type NativeAuthorizationSendCause,
   type NativeAuthorizationSendConnector,
@@ -51,8 +72,35 @@ import {
   desktopTerminalErrorDiagnostic,
   type DesktopTerminalErrorKind,
 } from "@/lib/analytics/desktop-terminal-error-diagnostics";
+import {
+  classifyNativeInvocationRejectionMessage,
+  desktopInvocationAdmissionDiagnostic,
+  desktopInvocationRejectionDiagnostic,
+  desktopInvocationSpawnHintDiagnostic,
+  desktopInvocationUnknownDiagnostic,
+  desktopStreamFenceDiagnostic,
+  desktopStreamFenceRendererCancelDiagnostic,
+  desktopStreamFenceWindowsLeaderWaitDiagnostic,
+  parseNativeStreamFenceRejection,
+  type DesktopInvocationAdmissionDiagnostic,
+  type DesktopInvocationRejectionDiagnostic,
+  type DesktopInvocationSpawnHintDiagnostic,
+  type DesktopInvocationUnknownDiagnostic,
+  type DesktopStreamFenceCancelWaitOwnerPhase,
+  type DesktopStreamFenceCleanupFailure,
+  type DesktopStreamFenceOrigin,
+  type DesktopStreamFenceStopRequestSource,
+  type DesktopStreamFenceWindowsLeaderState,
+  type NativeStreamFenceDarwinStop,
+  type NativeStreamFenceWindowsTaskkill,
+} from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
 import { DesktopRelayTelemetry } from "@/lib/analytics/desktop-relay";
 import { captureDesktopOperationReadinessFailure } from "@/lib/analytics/desktop-operation-readiness";
+import {
+  isAuthorizationChallengeOrigin,
+  parseNativeAuthorizationChallenge,
+  uploadNativeAuthorizationChallenge,
+} from "@/lib/desktop/authorization-challenge-diagnostic";
 import { isUnauthenticatedConvexError } from "@/lib/auth/expected-auth-errors";
 import {
   readClosedConvexAuthProviderState,
@@ -91,7 +139,10 @@ import {
   RelayOutputOverflowError,
 } from "@/packages/local/src/centrifugo-transport";
 import { buildCentrifugoTransportConfig } from "@/packages/local/src/centrifugo-endpoints";
-import { LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS } from "@/lib/centrifugo/presence";
+import {
+  LOCAL_RUN_HOST_RECOVERY_MS,
+  LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+} from "@/lib/centrifugo/presence";
 import { normalizeSandboxPlatform } from "@/lib/ai/tools/utils/platform-utils";
 
 type RefreshTokenResult =
@@ -145,6 +196,9 @@ const DESKTOP_STREAM_PENDING_MAX_BYTES = 256 * 1024;
 const DESKTOP_STREAM_PENDING_MAX_CHUNKS = 256;
 const DESKTOP_BRIDGE_READY_TIMEOUT_MS = 15_000;
 const DESKTOP_BRIDGE_RECONNECT_TIMEOUT_MS = 30_000;
+// An Agent run on this connection is evidenced by its session challenge or a
+// dispatched operation. Model steps between operations rarely run this long.
+const DESKTOP_RUN_ACTIVITY_WINDOW_MS = 15 * 60_000;
 const DESKTOP_FILE_PROBE_TIMEOUT_MS = 3_000;
 
 /** An ACL denial does not establish that a command registration is missing. */
@@ -166,8 +220,155 @@ function usesPublishedLegacyDesktopCommands(version: string): boolean {
   return patch >= 1 && patch <= 72;
 }
 
-/** Distinguishes the 500ms deadline from a native lookup resolving undefined. */
+/** The version lookup's first deadline; its class is recorded at this point. */
+const NATIVE_VERSION_LOOKUP_DEADLINE_MS = 500;
+
+/** Distinguishes the 500ms timer from a lookup without an in-window result. */
 const NATIVE_VERSION_LOOKUP_TIMED_OUT = Symbol("native version lookup timeout");
+
+/**
+ * Only the native package version, never the fixed browser user agent or
+ * arbitrary error text.
+ */
+function classifyNativeVersion(value: unknown): {
+  version: string;
+  lookup: "resolved_published_legacy" | "resolved_other" | "invalid";
+} {
+  if (typeof value === "string" && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(value))
+    return {
+      version: value,
+      lookup: usesPublishedLegacyDesktopCommands(value)
+        ? "resolved_published_legacy"
+        : "resolved_other",
+    };
+  return { version: "unknown", lookup: "invalid" };
+}
+
+interface NativeVersionSettlement {
+  readonly elapsedMs: number;
+  readonly version: string;
+  readonly lookup: Exclude<
+    DesktopNativeVersionLateLookup,
+    "pending" | "unresolved"
+  >;
+}
+
+/** Read the monotonic clock when it returns a finite timestamp. */
+function readDiagnosticClock(): number | undefined {
+  try {
+    const now = performance.now();
+    return Number.isFinite(now) ? now : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The analytics queue owner, read for diagnostics only; never throws. */
+function readAnalyticsOwner(): string | undefined {
+  try {
+    return getPermittedAnalyticsUserId() ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Non-negative elapsed time since a diagnostics clock read, if readable. */
+function diagnosticElapsedSince(startedAt: number): number | undefined {
+  const now = readDiagnosticClock();
+  if (now === undefined || now < startedAt) return undefined;
+  return now - startedAt;
+}
+
+/**
+ * One start generation's own version IPC after its 500ms deadline. Written
+ * only by that IPC's settlement inside the window; holds no raw version.
+ */
+interface NativeVersionLateObservation {
+  readonly startedAt: number;
+  /**
+   * Consent-permitted analytics owner read before this start's version IPC;
+   * cleared if it changes across registration. Gates only the follow-up and
+   * is never sent, stored or put on the transport.
+   */
+  owner?: string;
+  settled?: Exclude<DesktopNativeVersionLateLookup, "pending" | "unresolved">;
+  /** Armed at most once, by an exact ACL denial read while still pending. */
+  report?: (outcome: DesktopNativeVersionLateLookup) => void;
+}
+
+/**
+ * The armed pending case's single follow-up: how that same lookup IPC ended
+ * within its window, after the immediate file_error could only say pending.
+ */
+const NATIVE_VERSION_LATE_LOOKUP_EVENT = "desktop_native_version_late_lookup";
+
+/** Read once at a failure; undefined (omitted) when the clock is unusable. */
+function nativeVersionLateLookup(
+  observation: NativeVersionLateObservation,
+): DesktopNativeVersionLateLookup | undefined {
+  if (observation.settled) return observation.settled;
+  const elapsed = diagnosticElapsedSince(observation.startedAt);
+  if (elapsed === undefined) return undefined;
+  // Inclusive, like settlement: a response at the boundary could still count.
+  return elapsed <= DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS
+    ? "pending"
+    : "unresolved";
+}
+
+const NATIVE_PREVIOUS_EXITS = new Set(["clean", "unclean", "none", "unknown"]);
+const NATIVE_WEB_PROCESS_TERMINATIONS = new Set([
+  "none",
+  "crashed",
+  "memory_limit",
+  "api",
+  "unknown",
+]);
+
+type NativeLifecycleTelemetry = {
+  native_launch_id?: string;
+  native_previous_exit?: string;
+  native_previous_web_process_termination?: string;
+  native_page_generation?: number;
+  native_web_process_termination?: string;
+};
+
+/**
+ * Native lifecycle evidence from get_desktop_os_info, kept only when every
+ * fixed field validates. Older binaries omit it. An unclean previous exit is
+ * not a crash: forced quit and installer restarts look the same. The previous
+ * web process termination is the prior native process's last WebKit reason.
+ */
+function nativeLifecycleTelemetry(value: unknown): NativeLifecycleTelemetry {
+  if (typeof value !== "object" || value === null) return {};
+  const {
+    launchId,
+    previousExit,
+    previousWebProcessTermination,
+    pageGeneration,
+    webProcessTermination,
+  } = value as Record<string, unknown>;
+  if (
+    typeof launchId !== "string" ||
+    !/^[0-9a-f]{32}$/.test(launchId) ||
+    typeof previousExit !== "string" ||
+    !NATIVE_PREVIOUS_EXITS.has(previousExit) ||
+    typeof previousWebProcessTermination !== "string" ||
+    !NATIVE_WEB_PROCESS_TERMINATIONS.has(previousWebProcessTermination) ||
+    typeof pageGeneration !== "number" ||
+    !Number.isSafeInteger(pageGeneration) ||
+    pageGeneration < 0 ||
+    typeof webProcessTermination !== "string" ||
+    !NATIVE_WEB_PROCESS_TERMINATIONS.has(webProcessTermination)
+  )
+    return {};
+  return {
+    native_launch_id: launchId,
+    native_previous_exit: previousExit,
+    native_previous_web_process_termination: previousWebProcessTermination,
+    native_page_generation: pageGeneration,
+    native_web_process_termination: webProcessTermination,
+  };
+}
 
 /**
  * One file_stat invocation's last attempted boundary and selected adapter, with
@@ -178,21 +379,31 @@ interface FileStatReceiverTrace {
   stage?: DesktopFileReceiverStage;
   adapter?: DesktopFileReceiverAdapter;
   nativeVersionLookup?: DesktopNativeVersionLookup;
+  /** Captured with nativeVersionLookup from the same start. */
+  nativeVersionLate?: NativeVersionLateObservation;
 }
 
 function fileStatReceiverDiagnostic(
   trace: FileStatReceiverTrace,
 ): DesktopFileReceiverDiagnostic | undefined {
-  return trace.stage && trace.adapter
-    ? {
-        version: 1,
-        stage: trace.stage,
-        adapter: trace.adapter,
-        ...(trace.nativeVersionLookup && {
-          nativeVersionLookup: trace.nativeVersionLookup,
-        }),
-      }
-    : undefined;
+  if (!trace.stage || !trace.adapter) return undefined;
+  // Read once, at the failure; only the timed-out authorized invoke reports it.
+  const late =
+    trace.stage === "native_invoke" &&
+    trace.adapter === "authorized_native" &&
+    trace.nativeVersionLookup === "timeout" &&
+    trace.nativeVersionLate
+      ? nativeVersionLateLookup(trace.nativeVersionLate)
+      : undefined;
+  return {
+    version: 1,
+    stage: trace.stage,
+    adapter: trace.adapter,
+    ...(trace.nativeVersionLookup && {
+      nativeVersionLookup: trace.nativeVersionLookup,
+    }),
+    ...(late && { nativeVersionLateLookup: late }),
+  };
 }
 
 /** Recognize browser transport failures without swallowing native filesystem errors. */
@@ -276,6 +487,7 @@ type OutputControl = {
 
 type TargetedIncomingMessage =
   | OutputControl
+  | DesktopSessionChallenge
   | CommandMessage
   | CommandCancelMessage
   | FileRequestMessage
@@ -283,6 +495,18 @@ type TargetedIncomingMessage =
   | PtyInputMessage
   | PtyResizeMessage
   | PtyKillMessage;
+
+const HEARTBEAT_AUTH_OPERATION_REJECTED =
+  "Desktop authentication is recovering. Wait for reconnection before trying again.";
+
+function canReceiveDuringHeartbeatRecovery(type: unknown): boolean {
+  return (
+    type === "command_cancel" ||
+    type === "command_output_ack" ||
+    type === "command_output_resume" ||
+    type === "pty_kill"
+  );
+}
 
 function isTargetedIncomingMessage(
   message: unknown,
@@ -300,6 +524,7 @@ function isTargetedIncomingMessage(
       type === "command_cancel" ||
       type === "command_output_ack" ||
       type === "command_output_resume" ||
+      type === DESKTOP_SESSION_CHALLENGE ||
       type === "file_stat" ||
       type === "file_read" ||
       type === "file_write" ||
@@ -360,6 +585,57 @@ type NativeAuthInvocation = {
   providerState: ConvexAuthProviderState;
   tokenDecision: ClosedConvexAuthTokenDecision;
 };
+
+/**
+ * The first committed Convex auth result its owner observed for the same page,
+ * session owner and bridge generation after a heartbeat auth stop, or
+ * "unsettled" when the owner's window closed with Convex still loading. This
+ * is frontend SDK state only: not relay presence or the backend principal.
+ */
+export type HeartbeatAuthSettlementOutcome =
+  "authenticated" | "unauthenticated" | "unsettled";
+
+const HEARTBEAT_AUTH_SETTLEMENT_EVENT =
+  "desktop_bridge_heartbeat_auth_settlement";
+// Our token recovery holds Convex in loading; only these invocations qualify.
+const HEARTBEAT_AUTH_RECOVERY_PROVIDER_STATES =
+  new Set<ConvexAuthProviderState>([
+    "token_recovery",
+    "authkit_loading_and_token_recovery",
+  ]);
+
+/** Settles on a gate wake, ended auth, or abort; never rejects. */
+async function waitForHeartbeatAuth(
+  wake: Promise<void>,
+  signal: AbortSignal,
+): Promise<"wake" | "auth_ended" | "aborted"> {
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      wake.then(
+        () => "wake" as const,
+        () => "auth_ended" as const,
+      ),
+      new Promise<"aborted">((resolve) => {
+        onAbort = () => resolve("aborted");
+        if (signal.aborted) return resolve("aborted");
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/** Coarse latency from the stop's monotonic read; never a timestamp. */
+function heartbeatAuthSettlementLatency(startedAt: number | undefined) {
+  const elapsed =
+    startedAt === undefined ? undefined : diagnosticElapsedSince(startedAt);
+  if (elapsed === undefined) return "unavailable";
+  if (elapsed < 1_000) return "lt_1s";
+  if (elapsed < 5_000) return "1s_5s";
+  return elapsed < 30_000 ? "5s_30s" : "30s_plus";
+}
 
 // The committed provider's latest token attempt is telemetry context only: it
 // does not identify the token a heartbeat/token callback actually carried.
@@ -460,6 +736,7 @@ interface DesktopBridgeConfig {
       operationChannels?: boolean;
       commandStdin?: boolean;
     };
+    nativeSession?: { launchId: string; pageGeneration: number };
   }) => Promise<{
     connectionId: string;
     centrifugoToken: string;
@@ -485,7 +762,54 @@ interface DesktopBridgeConfig {
   readNativeAuthProviderState?: () => ConvexAuthProviderState;
   // Defaults to the committed provider's module state; injectable for tests.
   readNativeAuthTokenDecision?: () => unknown;
+  /**
+   * Asked synchronously immediately before registration. Returns true when
+   * connectDesktop may be invoked now; otherwise a promise that settles when
+   * the committed auth state or session owner may have changed (or `signal`
+   * aborts), after which it is asked again. Throws when this start no longer
+   * belongs to the current session.
+   */
+  registrationAuthGate?: (signal: AbortSignal) => true | Promise<void>;
+  /**
+   * Asked synchronously immediately before each periodic heartbeat. Returns
+   * true when heartbeatDesktop may be invoked now; false when this session's
+   * auth has ended, so the heartbeat stops as unauthenticated without being
+   * sent; otherwise a promise that settles when the committed auth state or
+   * session owner may have changed (or `signal` aborts), after which it is
+   * asked again with `previouslyDeferred` true. A held heartbeat waits at
+   * most one heartbeat interval from its first deferral. Must not throw.
+   * Also asked once with `previouslyDeferred` false after a narrow heartbeat
+   * auth rejection (see `rejectedHeartbeatRecovery`); only a promise there
+   * defers that rejection's stop.
+   */
+  heartbeatAuthGate?: (
+    signal: AbortSignal,
+    previouslyDeferred: boolean,
+  ) => boolean | Promise<void>;
+  /**
+   * Diagnostics only. Offered once, after a heartbeat's own authentication
+   * stop has completed, when that heartbeat was invoked during our token
+   * recovery and Convex was still loading at the stop. The owner may call
+   * `report` at most once while the same page, session owner and bridge
+   * generation remain; ignoring the offer is always safe.
+   */
+  observeHeartbeatAuthSettlement?: (
+    report: (outcome: HeartbeatAuthSettlementOutcome) => void,
+  ) => void;
+  /**
+   * Diagnostics only. Read synchronously once, at a held heartbeat's deadline
+   * stop: the committed frontend state while the hold still belongs to the
+   * gate's bridge generation and session owner, otherwise undefined. Must not
+   * start, wake or stop anything.
+   */
+  readHeartbeatAuthHoldFrontendState?: () =>
+    NativeAuthFrontendState | undefined;
 }
+
+type HeartbeatAuthGate = NonNullable<DesktopBridgeConfig["heartbeatAuthGate"]>;
+type HeartbeatAuthHoldEnd = "deadline" | "auth_ended";
+/** Whether, and why, this heartbeat invocation followed an auth hold. */
+type HeartbeatAuthHoldOrigin = "none" | "pre_send" | "post_rejection";
 
 type NativeAuthStateReaders = Pick<
   DesktopBridgeConfig,
@@ -493,6 +817,18 @@ type NativeAuthStateReaders = Pick<
   | "readNativeAuthProviderState"
   | "readNativeAuthTokenDecision"
 >;
+
+/** One runless Windows acknowledged invocation's renderer
+ * `cancel_stream_command` IPC attempts, by caller, until its first terminal. */
+interface RendererCancelAttempts {
+  readonly router: OperationChannelRouter<Subscription>;
+  open: boolean;
+  relay_command_cancel: boolean;
+  output_overflow: boolean;
+}
+
+/** Bounds stop()'s wait for the session-ended notice to reach the relay. */
+const SESSION_ENDED_PUBLISH_TIMEOUT_MS = 1_000;
 
 export class DesktopSandboxBridge {
   private environmentId?: string;
@@ -520,7 +856,22 @@ export class DesktopSandboxBridge {
   private nativeAppVersion = "unknown";
   // Always assigned together with nativeAppVersion.
   private nativeVersionLookup: DesktopNativeVersionLookup = "unobserved";
+  // Cleared at each start; set only by a timed-out lookup of a start that
+  // passed its stop guard, so a stale start cannot overwrite it.
+  private nativeVersionLate: NativeVersionLateObservation | undefined;
+  // That observation's only follow-up timer; cleared at stop/start/terminate.
+  private nativeVersionLateTimer: ReturnType<typeof setTimeout> | undefined;
   private nativePlatform = "unknown";
+  private nativeLifecycle: NativeLifecycleTelemetry = {};
+  /** Native identity proven at startup; older binaries have none. */
+  private nativeSession: DesktopSessionIdentity | undefined;
+  private sessionChallengeInFlight = false;
+  /** The current start's pending registration auth wait, aborted at stop. */
+  private registrationAuthWait: AbortController | null = null;
+  /** The current heartbeat's pending auth hold, aborted at stop/restart. */
+  private heartbeatAuthHold: AbortController | null = null;
+  /** A server auth rejection fences relay work until a successful heartbeat. */
+  private relayAwaitingAuthenticatedHeartbeat = false;
 
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   private heartbeatInFlightGeneration: number | null = null;
@@ -529,6 +880,10 @@ export class DesktopSandboxBridge {
   private successfulRelayConnections = 0;
   private relayStarted = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When the current wait for a ready subscription began. */
+  private reconnectWaitStartedAt: number | null = null;
+  /** Last session challenge or dispatched operation for this connection. */
+  private lastRunActivityAt: number | null = null;
   private readonly relayTelemetry: DesktopRelayTelemetry;
   private readonly ackTelemetry = new DesktopAckTelemetry();
   constructor(config: DesktopBridgeConfig) {
@@ -536,6 +891,19 @@ export class DesktopSandboxBridge {
     this.relayTelemetry =
       config.relayTelemetry ??
       new DesktopRelayTelemetry(captureAuthenticatedEvent);
+  }
+
+  /** Read after getOsInfo(), which proves this launch's native identity. */
+  private registrationNativeSession() {
+    const session = this.nativeSession;
+    return session
+      ? {
+          nativeSession: {
+            launchId: session.launchId,
+            pageGeneration: session.pageGeneration,
+          },
+        }
+      : {};
   }
 
   getConnectionId(): string | null {
@@ -551,6 +919,7 @@ export class DesktopSandboxBridge {
       clientSurface: "desktop_bridge",
       state,
       reconnectAttempt: Math.max(0, this.successfulRelayConnections - 1),
+      ...this.nativeLifecycle,
       ...details,
     };
     const message = JSON.stringify({
@@ -590,6 +959,42 @@ export class DesktopSandboxBridge {
     };
   }
 
+  /**
+   * Frontend context read at a held heartbeat's deadline stop, for the same
+   * owner and generation the hold began under. The hold only begins while our
+   * token recovery holds that owner's Convex session in loading, so this is
+   * the state near the deadline to compare with that entry. It is not backend
+   * state and does not attribute the stop: no request was sent, so it carries
+   * no Convex function or request ID. Closed values only; omitted when the
+   * owner or generation changed or the fenced read failed. Relay telemetry
+   * still samples per signature: a repeated stop's summary carries the last
+   * stop's snapshot.
+   */
+  private heartbeatAuthHoldDeadlineSnapshot(): Record<string, string | number> {
+    let fenced: NativeAuthFrontendState | undefined;
+    try {
+      fenced = this.config.readHeartbeatAuthHoldFrontendState?.();
+    } catch {
+      return {};
+    }
+    if (fenced === undefined) return {};
+    const tokenDecision = readNativeAuthTokenDecision(
+      this.config.readNativeAuthTokenDecision,
+    );
+    return {
+      hold_deadline_snapshot_version: 1,
+      hold_deadline_frontend_state: readNativeAuthFrontendState(() => fenced),
+      hold_deadline_provider_state: readClosedConvexAuthProviderState(
+        this.config.readNativeAuthProviderState,
+      ),
+      hold_deadline_token_mode: tokenDecision.mode,
+      hold_deadline_token_outcome: tokenDecision.outcome,
+      hold_deadline_token_result: tokenDecision.result,
+      hold_deadline_token_age: tokenDecision.age,
+      hold_deadline_token_context: tokenDecision.context,
+    };
+  }
+
   private async sendHeartbeat(): Promise<void> {
     const connectionId = this.connectionId;
     const generation = this.startupGeneration;
@@ -601,8 +1006,196 @@ export class DesktopSandboxBridge {
       return;
 
     // Convex queues unresolved mutations across disconnects. Keep the timer from
-    // building a heartbeat backlog while the current request is still pending.
+    // building a heartbeat backlog while the current request is still pending
+    // or held for auth.
     this.heartbeatInFlightGeneration = generation;
+    try {
+      const gate = this.config.heartbeatAuthGate;
+      if (!gate) {
+        await this.invokeHeartbeat(connectionId, generation, "none");
+        return;
+      }
+      await this.holdHeartbeatForAuth(
+        gate,
+        new AbortController(),
+        connectionId,
+        generation,
+        undefined,
+        (held) =>
+          this.invokeHeartbeat(
+            connectionId,
+            generation,
+            held ? "pre_send" : "none",
+          ),
+        (holdEnd) => this.stopHeldHeartbeat(holdEnd),
+      );
+    } finally {
+      if (this.heartbeatInFlightGeneration === generation) {
+        this.heartbeatInFlightGeneration = null;
+      }
+    }
+  }
+
+  /**
+   * Asks the gate (or awaits `initialWake`, an answer it already gave) until
+   * it permits this connection's heartbeat, holding at most one heartbeat
+   * interval from the first deferral. `send` runs synchronously with the
+   * gate's permitting answer, with no await between them, so a stale
+   * continuation cannot heartbeat under a newer auth state. Stop/restart end
+   * the hold silently; a deadline or ended auth calls `stopUnsent` instead.
+   */
+  private async holdHeartbeatForAuth(
+    gate: HeartbeatAuthGate,
+    hold: AbortController,
+    connectionId: string,
+    generation: number,
+    initialWake: Promise<void> | undefined,
+    send: (held: boolean) => Promise<void>,
+    stopUnsent: (holdEnd: HeartbeatAuthHoldEnd) => void,
+  ): Promise<void> {
+    this.heartbeatAuthHold = hold;
+    let wake = initialWake;
+    let held = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timerExpired = false;
+    hold.signal.addEventListener("abort", () => clearTimeout(timer), {
+      once: true,
+    });
+    try {
+      let deadline: number | undefined;
+      for (;;) {
+        // Wall time keeps advancing while the computer sleeps, so a late
+        // wake past the deadline never sends.
+        if (deadline !== undefined && !(Date.now() < deadline)) {
+          stopUnsent("deadline");
+          return;
+        }
+        let answer: boolean | Promise<void>;
+        if (wake) {
+          answer = wake;
+          wake = undefined;
+        } else {
+          try {
+            answer = gate(hold.signal, held);
+          } catch {
+            // A gate fault can never create a hold, only end one.
+            answer = !held;
+          }
+        }
+        if (answer === true) break;
+        if (answer === false) {
+          stopUnsent("auth_ended");
+          return;
+        }
+        held = true;
+        if (deadline === undefined) {
+          deadline = Date.now() + LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS;
+          // Keep the original timer across wakes, even if the wall clock
+          // moves backward.
+          timer = setTimeout(() => {
+            timerExpired = true;
+            hold.abort();
+          }, LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+        }
+        const result = await waitForHeartbeatAuth(answer, hold.signal);
+        if (
+          this.heartbeatAuthHold !== hold ||
+          this.isStoppingOrStopped ||
+          this.connectionId !== connectionId ||
+          this.startupGeneration !== generation
+        )
+          return;
+        if (timerExpired) {
+          stopUnsent("deadline");
+          return;
+        }
+        if (result === "aborted" || hold.signal.aborted) return;
+        if (result === "auth_ended") {
+          stopUnsent(result);
+          return;
+        }
+      }
+    } finally {
+      // Detach any pending auth waiter and deadline timer.
+      hold.abort();
+      if (this.heartbeatAuthHold === hold) this.heartbeatAuthHold = null;
+    }
+    // Reached synchronously from the gate's permitting answer.
+    await send(held);
+  }
+
+  /** A held heartbeat is never sent: it stops as an auth failure would. */
+  private stopHeldHeartbeat(holdEnd: HeartbeatAuthHoldEnd): void {
+    this.logRelayState("disconnected", {
+      source: "heartbeat_auth_hold",
+      reason: "heartbeat_auth_hold_exhausted",
+      holdEnd,
+      ...(holdEnd === "deadline" && this.heartbeatAuthHoldDeadlineSnapshot()),
+    });
+    this.terminateClient("unauthenticated");
+  }
+
+  /**
+   * The one recovery for a heartbeat auth rejection that raced our token
+   * recovery: invoked directly while Convex was committed authenticated with
+   * the provider ready, not after any auth hold, and caught while our token
+   * recovery holds Convex in loading. The SDK can clear auth for a missing
+   * token in that window, so this rejection alone does not prove the session
+   * ended; the backend rejects it before any read or write. Only the existing
+   * gate's initial wait for this owner and generation defers the stop: any
+   * other answer, a missing gate or a gate fault keeps it terminal now.
+   * Synchronous, so a declined recovery stops exactly as before.
+   */
+  private rejectedHeartbeatRecovery(
+    invocation: NativeAuthInvocation,
+    diagnostics: Record<string, string | number>,
+  ):
+    | { gate: HeartbeatAuthGate; hold: AbortController; wake: Promise<void> }
+    | undefined {
+    const gate = this.config.heartbeatAuthGate;
+    if (
+      !gate ||
+      invocation.convexFunction !== "localSandbox:heartbeatDesktop" ||
+      invocation.frontendState !== "owner_present_convex_authenticated" ||
+      invocation.providerState !== "ready" ||
+      diagnostics.native_auth_frontend_state !==
+        "owner_present_convex_loading" ||
+      diagnostics.native_auth_provider_state !== "token_recovery"
+    )
+      return undefined;
+    const hold = new AbortController();
+    let answer: boolean | Promise<void>;
+    try {
+      answer = gate(hold.signal, false);
+    } catch {
+      answer = true;
+    }
+    if (typeof answer === "boolean") {
+      hold.abort();
+      return undefined;
+    }
+    return { gate, hold, wake: answer };
+  }
+
+  /** A deferred rejection that never recovered stops as it would have. */
+  private stopRejectedHeartbeat(
+    diagnostics: Record<string, string | number>,
+    holdEnd: HeartbeatAuthHoldEnd,
+  ): void {
+    this.logRelayState("disconnected", {
+      reason: "heartbeat_unauthenticated",
+      ...diagnostics,
+      source: "heartbeat_auth_retry",
+      holdEnd,
+    });
+    this.terminateClient("unauthenticated");
+  }
+
+  private async invokeHeartbeat(
+    connectionId: string,
+    generation: number,
+    holdOrigin: HeartbeatAuthHoldOrigin,
+  ): Promise<void> {
     let invocation = this.nativeAuthInvocation("localSandbox:heartbeatDesktop");
     try {
       const result = await this.config.heartbeatDesktop({ connectionId });
@@ -638,6 +1231,17 @@ export class DesktopSandboxBridge {
         this.terminateClient(reason);
         return;
       }
+      // Success proves the live backend authenticated the owner of this
+      // connection. A frontend auth wake alone never reopens the relay.
+      this.relayAwaitingAuthenticatedHeartbeat = false;
+      if (holdOrigin !== "none") {
+        this.logRelayState("connected", {
+          source:
+            holdOrigin === "post_rejection"
+              ? "heartbeat_auth_retry"
+              : "heartbeat_auth_hold",
+        });
+      }
       if (this.consecutiveHeartbeatFailures > 0) {
         this.logRelayState("connected", {
           source: "heartbeat",
@@ -653,11 +1257,50 @@ export class DesktopSandboxBridge {
       )
         return;
       if (isUnauthenticatedConvexError(error)) {
+        const diagnostics = nativeAuthDiagnostics(
+          error,
+          invocation,
+          this.config,
+        );
+        // One reissue per tick: never after a pre-send hold or a reissue.
+        const recovery =
+          holdOrigin === "none"
+            ? this.rejectedHeartbeatRecovery(invocation, diagnostics)
+            : undefined;
+        if (recovery) {
+          this.relayAwaitingAuthenticatedHeartbeat = true;
+          await this.holdHeartbeatForAuth(
+            recovery.gate,
+            recovery.hold,
+            connectionId,
+            generation,
+            recovery.wake,
+            () =>
+              this.invokeHeartbeat(connectionId, generation, "post_rejection"),
+            (holdEnd) => this.stopRejectedHeartbeat(diagnostics, holdEnd),
+          );
+          return;
+        }
         this.logRelayState("disconnected", {
           reason: "heartbeat_unauthenticated",
-          ...nativeAuthDiagnostics(error, invocation, this.config),
+          ...diagnostics,
+          ...(holdOrigin === "post_rejection" && {
+            source: "heartbeat_auth_retry",
+          }),
         });
+        const settlement = this.heartbeatAuthSettlementReport(
+          connectionId,
+          invocation,
+          diagnostics,
+        );
         this.terminateClient("unauthenticated");
+        if (settlement) {
+          try {
+            this.config.observeHeartbeatAuthSettlement?.(settlement);
+          } catch {
+            // Diagnostics only.
+          }
+        }
         return;
       }
       this.consecutiveHeartbeatFailures += 1;
@@ -672,10 +1315,67 @@ export class DesktopSandboxBridge {
             error instanceof Error ? error.message : String(error ?? "unknown"),
         });
       }
-    } finally {
-      if (this.heartbeatInFlightGeneration === generation) {
-        this.heartbeatInFlightGeneration = null;
-      }
+    }
+  }
+
+  /**
+   * The one-shot report for an exact heartbeat auth stop that the stop's own
+   * fields cannot settle: invoked during our token recovery and still loading
+   * at the stop. Carries only the stop's existing correlation fields and is
+   * bound to the analytics owner read at the stop.
+   */
+  private heartbeatAuthSettlementReport(
+    connectionId: string,
+    invocation: NativeAuthInvocation,
+    diagnostics: Record<string, string | number>,
+  ): ((outcome: HeartbeatAuthSettlementOutcome) => void) | undefined {
+    try {
+      const owner = readAnalyticsOwner();
+      if (
+        !this.config.observeHeartbeatAuthSettlement ||
+        invocation.convexFunction !== "localSandbox:heartbeatDesktop" ||
+        !HEARTBEAT_AUTH_RECOVERY_PROVIDER_STATES.has(
+          invocation.providerState,
+        ) ||
+        diagnostics.native_auth_frontend_state !==
+          "owner_present_convex_loading" ||
+        !owner
+      )
+        return undefined;
+      const startedAt = readDiagnosticClock();
+      const { native_launch_id, native_page_generation } = this.nativeLifecycle;
+      const requestId = diagnostics.convex_request_id;
+      let open = true;
+      return (outcome) => {
+        if (!open) return;
+        open = false;
+        try {
+          if (readAnalyticsOwner() !== owner) return;
+          captureQueuedAuthenticatedEvent({
+            event: HEARTBEAT_AUTH_SETTLEMENT_EVENT,
+            properties: {
+              connectionId,
+              version: 1,
+              outcome,
+              ...(outcome !== "unsettled" && {
+                latency: heartbeatAuthSettlementLatency(startedAt),
+              }),
+              ...(typeof requestId === "string" && {
+                convex_request_id: requestId,
+              }),
+              ...(native_launch_id !== undefined && {
+                native_launch_id,
+                native_page_generation,
+              }),
+            },
+            dedupeKey: connectionId,
+          });
+        } catch {
+          // Diagnostics only.
+        }
+      };
+    } catch {
+      return undefined;
     }
   }
 
@@ -688,6 +1388,8 @@ export class DesktopSandboxBridge {
   }
 
   private stopHeartbeat(): void {
+    this.heartbeatAuthHold?.abort();
+    this.heartbeatAuthHold = null;
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
       this.heartbeatInterval = null;
@@ -697,11 +1399,30 @@ export class DesktopSandboxBridge {
   private clearReconnectTimer(): void {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    this.reconnectWaitStartedAt = null;
+  }
+
+  /**
+   * A run whose watcher proved this native session waits up to
+   * LOCAL_RUN_HOST_RECOVERY_MS for this same connection to return; a new
+   * registration can never satisfy it. Only recent run activity counts, so an
+   * idle bridge still renegotiates its transport after the shorter timeout.
+   */
+  private runMayAwaitConnection(now: number): boolean {
+    const outageStartedAt = this.reconnectWaitStartedAt;
+    const activityAt = this.lastRunActivityAt;
+    return (
+      outageStartedAt !== null &&
+      activityAt !== null &&
+      outageStartedAt - activityAt <= DESKTOP_RUN_ACTIVITY_WINDOW_MS &&
+      now - outageStartedAt < LOCAL_RUN_HOST_RECOVERY_MS
+    );
   }
 
   private watchRelayReconnect(): void {
     if (!this.relayStarted || this.reconnectTimer || this.isStoppingOrStopped)
       return;
+    this.reconnectWaitStartedAt ??= Date.now();
     // Centrifuge pins its first working transport. A fresh bridge lets its
     // WebSocket/HTTP fallback negotiation run again after a persistent outage.
     // Only a ready subscription clears this deadline, not a socket handshake.
@@ -711,10 +1432,12 @@ export class DesktopSandboxBridge {
       // An executing command and its retained output belong to this connection.
       // Re-registering while the worker still awaits it abandons that output.
       // Keep the SDK reconnecting until the bounded command delivery window ends.
+      const now = Date.now();
       if (
         [...this.commandDeliveryDeadlines.values()].some(
-          (deadline) => deadline > Date.now(),
-        )
+          (deadline) => deadline > now,
+        ) ||
+        this.runMayAwaitConnection(now)
       ) {
         this.watchRelayReconnect();
         return;
@@ -734,6 +1457,7 @@ export class DesktopSandboxBridge {
     this.commandDeliveryDeadlines.clear();
     for (const timer of this.commandDeliveryCleanupTimers) clearTimeout(timer);
     this.commandDeliveryCleanupTimers.clear();
+    this.clearNativeVersionLateReportTimer();
     this.stopHeartbeat();
     this.relayStarted = false;
     this.clearReconnectTimer();
@@ -772,10 +1496,21 @@ export class DesktopSandboxBridge {
     const generation = ++this.startupGeneration;
     const wasStopped = () =>
       this.isStoppingOrStopped || generation !== this.startupGeneration;
+    this.registrationAuthWait?.abort();
+    this.heartbeatAuthHold?.abort();
+    this.heartbeatAuthHold = null;
+    this.relayAwaitingAuthenticatedHeartbeat = false;
     this.isStoppingOrStopped = false;
     this.commandOutputStopSource = "command_cleanup";
     this.nativeFileIpcAvailable = null;
     this.nativeFileIpcFailure = undefined;
+    this.nativeLifecycle = {};
+    this.nativeSession = undefined;
+    this.lastRunActivityAt = null;
+    this.nativeVersionLate = undefined;
+    this.clearNativeVersionLateReportTimer();
+    // Diagnostics only: the analytics owner before this start's first IPC.
+    const analyticsOwner = readAnalyticsOwner();
     // Older desktop binaries do not expose identity yet. Keep their legacy
     // registration path until the native update is installed.
     const { invoke } = await import("@tauri-apps/api/core");
@@ -798,10 +1533,23 @@ export class DesktopSandboxBridge {
     if (environmentId) {
       this.config.onConnectionState?.("connecting", environmentId);
     }
-    const nativeVersion = await this.lookupNativeAppVersion();
-    this.nativeAppVersion = nativeVersion.version;
-    this.nativeVersionLookup = nativeVersion.lookup;
+    const nativeVersion = await this.lookupNativeAppVersion(
+      generation,
+      analyticsOwner,
+    );
     if (wasStopped()) throw new Error("Desktop bridge stopped during startup");
+    // Every adapter choice below reads this version, so a timed-out lookup
+    // gets the rest of its existing late window on that same IPC first.
+    const version = nativeVersion.pending
+      ? ((await this.settleTimedOutNativeVersion(nativeVersion.pending)) ??
+        nativeVersion.version)
+      : nativeVersion.version;
+    if (wasStopped()) throw new Error("Desktop bridge stopped during startup");
+    // Only a start that is still current may commit its version or publish
+    // its late observation. The lookup class still records the 500ms result.
+    this.nativeAppVersion = version;
+    this.nativeVersionLookup = nativeVersion.lookup;
+    this.nativeVersionLate = nativeVersion.late;
     const osInfo = await this.getOsInfo();
     if (wasStopped()) throw new Error("Desktop bridge stopped during startup");
     const platform =
@@ -815,6 +1563,42 @@ export class DesktopSandboxBridge {
     const commandStdin = await this.probeCommandStdin();
     if (wasStopped()) throw new Error("Desktop bridge stopped during startup");
 
+    // Local identity is already published above; only the backend
+    // registration waits for the session's auth to settle.
+    const gate = this.config.registrationAuthGate;
+    if (gate) {
+      const wait = new AbortController();
+      this.registrationAuthWait = wait;
+      try {
+        for (
+          let ready = gate(wait.signal);
+          ready !== true;
+          ready = gate(wait.signal)
+        ) {
+          // Do not accumulate abort listeners across auth-state wakes.
+          let onAbort: (() => void) | undefined;
+          const aborted = new Promise<void>((resolve) => {
+            onAbort = resolve;
+            if (wait.signal.aborted) resolve();
+            else wait.signal.addEventListener("abort", onAbort, { once: true });
+          });
+          try {
+            await Promise.race([ready, aborted]);
+          } finally {
+            if (onAbort) wait.signal.removeEventListener("abort", onAbort);
+          }
+          if (wasStopped())
+            throw new Error("Desktop bridge stopped during startup");
+        }
+        if (wasStopped())
+          throw new Error("Desktop bridge stopped during startup");
+      } finally {
+        if (this.registrationAuthWait === wait)
+          this.registrationAuthWait = null;
+      }
+    }
+    // No await between the gate's final answer and this invocation, so a
+    // stale continuation cannot register under a newer auth state.
     const registration = this.nativeAuthInvocation(
       "localSandbox:connectDesktop",
     );
@@ -831,6 +1615,8 @@ export class DesktopSandboxBridge {
           operationChannels: true,
           ...(commandStdin && { commandStdin: true }),
         },
+        // Lets the server recognize this same session when it reconnects.
+        ...this.registrationNativeSession(),
       });
     } catch (error) {
       // Observe only: an authentication rejection before any connection ID
@@ -864,6 +1650,13 @@ export class DesktopSandboxBridge {
     }
 
     this.connectionId = connectionId;
+    // Diagnostics only: an analytics identity switch across registration
+    // forfeits this connection's optional late-version follow-up.
+    if (
+      this.nativeVersionLate &&
+      readAnalyticsOwner() !== this.nativeVersionLate.owner
+    )
+      this.nativeVersionLate.owner = undefined;
 
     const transportConfig = buildCentrifugoTransportConfig(centrifugoWsUrl);
     this.client = new Centrifuge(transportConfig.endpoints, {
@@ -970,7 +1763,8 @@ export class DesktopSandboxBridge {
       this.relayUnavailableAt = null;
     });
     client.on("disconnected", (ctx) => {
-      if (this.isStoppingOrStopped) return;
+      // A client replaced by a restart must not tear down its successor.
+      if (this.isStoppingOrStopped || this.client !== client) return;
       this.logRelayState("disconnected", {
         code: ctx.code,
         reason: ctx.reason,
@@ -988,7 +1782,8 @@ export class DesktopSandboxBridge {
     });
 
     subscription.on("subscribing", (ctx) => {
-      if (this.isStoppingOrStopped) return;
+      if (this.isStoppingOrStopped || this.subscription !== subscription)
+        return;
       if (this.relayUnavailableAt === null) {
         this.relayUnavailableAt = Date.now();
       }
@@ -1001,7 +1796,8 @@ export class DesktopSandboxBridge {
       });
     });
     subscription.on("subscribed", (ctx) => {
-      if (this.isStoppingOrStopped) return;
+      if (this.isStoppingOrStopped || this.subscription !== subscription)
+        return;
       this.clearReconnectTimer();
       this.config.onConnectionState?.("connected");
       this.logRelayState("connected", {
@@ -1011,7 +1807,8 @@ export class DesktopSandboxBridge {
       });
     });
     subscription.on("unsubscribed", (ctx) => {
-      if (this.isStoppingOrStopped) return;
+      if (this.isStoppingOrStopped || this.subscription !== subscription)
+        return;
       this.logRelayState("disconnected", {
         source: "subscription",
         code: ctx.code,
@@ -1029,7 +1826,10 @@ export class DesktopSandboxBridge {
       });
     });
 
-    const handleIncoming = (message: unknown) => {
+    const handleIncoming = (
+      message: unknown,
+      receivedDuringAuthRecovery = false,
+    ) => {
       if (!isTargetedIncomingMessage(message)) {
         return;
       }
@@ -1037,6 +1837,18 @@ export class DesktopSandboxBridge {
       if (message.targetConnectionId !== this.connectionId) {
         return;
       }
+      if (
+        (receivedDuringAuthRecovery ||
+          this.relayAwaitingAuthenticatedHeartbeat) &&
+        !canReceiveDuringHeartbeatRecovery(message.type)
+      ) {
+        void this.rejectUnauthenticatedRelayOperation(message).catch(() => {
+          console.error("[DesktopSandboxBridge] Auth recovery reply failed");
+        });
+        return;
+      }
+      // Any targeted operation or session challenge comes from a run.
+      this.lastRunActivityAt = Date.now();
 
       switch (message.type) {
         case "command":
@@ -1056,6 +1868,12 @@ export class DesktopSandboxBridge {
           else stream?.resume(message.sequence);
           break;
         }
+
+        case DESKTOP_SESSION_CHALLENGE:
+          void this.answerSessionChallenge(message).catch(() => {
+            console.error("[DesktopSandboxBridge] Session proof failed");
+          });
+          break;
 
         case "command_cancel":
           this.handleCommandCancel(message as CommandCancelMessage).catch(
@@ -1135,14 +1953,28 @@ export class DesktopSandboxBridge {
       userId,
       connectionId,
       (operation) => {
+        // The invocation this overflow belongs to, before any await.
+        const owner =
+          operation.kind === "command"
+            ? this.rendererCancelAttempts.get(operation.id)
+            : undefined;
+        const cancelCommand =
+          operation.kind === "command"
+            ? prepareDesktopStreamCancel(operation.id, "output_overflow")
+            : null;
         void import("@tauri-apps/api/core")
           .then(({ invoke }) => {
             if (operation.kind === "pty")
               return invoke("execute_pty_kill", { sessionId: operation.id });
-            if (operation.kind === "command")
-              return invoke("cancel_stream_command", {
-                commandId: operation.id,
-              });
+            if (cancelCommand) {
+              this.markRendererCancelAttempt(
+                operation.id,
+                owner,
+                "output_overflow",
+                operationRouter,
+              );
+              return cancelCommand(invoke);
+            }
           })
           .catch(() => {
             console.error(
@@ -1178,12 +2010,28 @@ export class DesktopSandboxBridge {
         this.operationRouter !== operationRouter
       )
         return;
-      void operationRouter.dispatch(message, handleIncoming).catch((error) => {
-        console.error(
-          "[DesktopSandboxBridge] Operation subscription failed:",
-          error,
-        );
-      });
+      // An isolated route can become ready after the heartbeat succeeds.
+      // Carry the admission decision for its initial publication across that wait.
+      const receivedDuringAuthRecovery =
+        this.relayAwaitingAuthenticatedHeartbeat;
+      void operationRouter
+        .dispatch(
+          message,
+          (incoming) =>
+            handleIncoming(
+              incoming,
+              incoming === message && receivedDuringAuthRecovery,
+            ),
+          (control) =>
+            !this.relayAwaitingAuthenticatedHeartbeat ||
+            canReceiveDuringHeartbeatRecovery(control.type),
+        )
+        .catch((error) => {
+          console.error(
+            "[DesktopSandboxBridge] Operation subscription failed:",
+            error,
+          );
+        });
     });
 
     this.subscription.subscribe();
@@ -1224,9 +2072,54 @@ export class DesktopSandboxBridge {
     return payload.sub;
   }
 
+  private async rejectUnauthenticatedRelayOperation(
+    operation: TargetedIncomingMessage,
+  ): Promise<void> {
+    const message = HEARTBEAT_AUTH_OPERATION_REJECTED;
+    switch (operation.type) {
+      case "command":
+        await this.publishResult({
+          type: "error",
+          commandId: operation.commandId,
+          message,
+        });
+        return;
+      case "file_stat":
+      case "file_read":
+      case "file_write":
+      case "file_append":
+      case "file_remove":
+      case "file_list":
+        await this.publishResult({
+          type: "file_error",
+          requestId: operation.requestId,
+          message,
+        });
+        return;
+      case "pty_create":
+      case "pty_input":
+        await this.publishResult({
+          type: "pty_error",
+          sessionId: operation.sessionId,
+          message,
+        });
+        return;
+    }
+  }
+
+  private assertRelayOperationAllowed(type: string, generation: number): void {
+    if (this.isStoppingOrStopped || this.startupGeneration !== generation)
+      throw new Error("Desktop connection ended before the operation started.");
+    if (
+      this.relayAwaitingAuthenticatedHeartbeat &&
+      !canReceiveDuringHeartbeatRecovery(type)
+    )
+      throw new Error(HEARTBEAT_AUTH_OPERATION_REJECTED);
+  }
+
   /** Select the installed binary's command set; a native denial never downgrades it. */
   private async invokeAuthorizedDesktopOperation<T>(
-    message: { authorizationId?: string },
+    message: { type: string; authorizationId?: string },
     authorizedCommand: string,
     legacyCommand: string,
     legacyArgs: Record<string, unknown>,
@@ -1235,10 +2128,13 @@ export class DesktopSandboxBridge {
     authorizedOnlyArgs: Record<string, unknown> = {},
     trace: FileStatReceiverTrace = {},
   ): Promise<T> {
+    const generation = this.startupGeneration;
     trace.stage = "module_load";
     const { invoke } = await import("@tauri-apps/api/core");
+    this.assertRelayOperationAllowed(message.type, generation);
     trace.stage = "native_invoke";
     trace.nativeVersionLookup = this.nativeVersionLookup;
+    trace.nativeVersionLate = this.nativeVersionLate;
     if (usesPublishedLegacyDesktopCommands(this.nativeAppVersion)) {
       trace.adapter = "published_legacy_native";
       return invoke<T>(legacyCommand, { ...legacyArgs, ...channelArgs });
@@ -1253,46 +2149,217 @@ export class DesktopSandboxBridge {
       });
     } catch (error) {
       if (!nativeCommandMissing(error, authorizedCommand)) throw error;
+      this.assertRelayOperationAllowed(message.type, generation);
       trace.adapter = "compatibility_native";
       return invoke<T>(legacyCommand, { ...legacyArgs, ...channelArgs });
     }
   }
 
-  private async lookupNativeAppVersion(): Promise<{
+  /**
+   * Keep the closed classification from the same in-window settlement used
+   * for adapter selection. A superseded start records nothing.
+   */
+  private observeLateNativeVersion(
+    settlement: Promise<NativeVersionSettlement | undefined>,
+    startedAt: number | undefined,
+    generation: number,
+    owner: string | undefined,
+  ): NativeVersionLateObservation | undefined {
+    if (startedAt === undefined) return undefined;
+    const late: NativeVersionLateObservation = { startedAt, owner };
+    void settlement.then((result) => {
+      try {
+        if (result && generation === this.startupGeneration) {
+          late.settled = result.lookup;
+          late.report?.(result.lookup);
+        }
+      } catch {
+        // Diagnostics only.
+      }
+    });
+    return late;
+  }
+
+  /**
+   * Arm this start's single follow-up for an exact authorized ACL denial whose
+   * receiver field could only say pending. It reports the same IPC's in-window
+   * settlement, or unresolved from one diagnostic-only timer at the window's
+   * end, or at once if the window already closed after that pending read.
+   * Fenced to the arming generation, connection and the analytics owner taken
+   * before this start's version IPC; never touches the failure reply,
+   * selection or dispatch, and any failure only omits it.
+   */
+  private armNativeVersionLateReport(
+    observation: NativeVersionLateObservation,
+  ): void {
+    try {
+      const connectionId = this.connectionId;
+      const generation = this.startupGeneration;
+      const { owner } = observation;
+      if (
+        observation.report ||
+        observation.settled ||
+        observation !== this.nativeVersionLate ||
+        this.isStoppingOrStopped ||
+        !connectionId ||
+        !owner ||
+        readAnalyticsOwner() !== owner
+      )
+        return;
+      const elapsed = diagnosticElapsedSince(observation.startedAt);
+      if (elapsed === undefined) return;
+      let open = true;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const report = (outcome: DesktopNativeVersionLateLookup) => {
+        if (!open) return;
+        open = false;
+        clearTimeout(timer);
+        if (this.nativeVersionLateTimer === timer)
+          this.nativeVersionLateTimer = undefined;
+        try {
+          if (
+            this.isStoppingOrStopped ||
+            this.startupGeneration !== generation ||
+            this.connectionId !== connectionId ||
+            this.nativeVersionLate !== observation ||
+            observation.owner !== owner ||
+            readAnalyticsOwner() !== owner
+          )
+            return;
+          // Queued and identity-bound, so a boot-time PostHog load cannot
+          // drop it; one per connection by its opaque ID.
+          captureQueuedAuthenticatedEvent({
+            event: NATIVE_VERSION_LATE_LOOKUP_EVENT,
+            properties: { connectionId, version: 1, outcome },
+            dedupeKey: connectionId,
+          });
+        } catch {
+          // Diagnostics only.
+        }
+      };
+      observation.report = report;
+      // The pending read was inside the window but this one is past it: the
+      // window already closed unsettled, so no timer is needed.
+      if (elapsed > DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS) {
+        report("unresolved");
+        return;
+      }
+      // One past the inclusive bound, so a boundary settlement reports first.
+      timer = setTimeout(
+        () => report("unresolved"),
+        DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS - elapsed + 1,
+      );
+      this.nativeVersionLateTimer = timer;
+    } catch {
+      // Diagnostics only.
+    }
+  }
+
+  private clearNativeVersionLateReportTimer(): void {
+    clearTimeout(this.nativeVersionLateTimer);
+    this.nativeVersionLateTimer = undefined;
+  }
+
+  /** Wait only for the remainder of the original lookup's window. */
+  private async settleTimedOutNativeVersion({
+    call,
+    startedAt,
+  }: {
+    call: Promise<NativeVersionSettlement | undefined>;
+    startedAt: number;
+  }): Promise<string | undefined> {
+    const elapsed = diagnosticElapsedSince(startedAt);
+    const remaining =
+      elapsed === undefined
+        ? 0
+        : Math.max(0, DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS - elapsed);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // A settled in-window result wins even if startup resumes at the deadline.
+      const result = await Promise.race([
+        call,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), remaining);
+        }),
+      ]);
+      return result?.version;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async lookupNativeAppVersion(
+    generation: number,
+    owner: string | undefined,
+  ): Promise<{
     version: string;
     lookup: DesktopNativeVersionLookup;
+    late?: NativeVersionLateObservation;
+    pending?: {
+      call: Promise<NativeVersionSettlement | undefined>;
+      startedAt: number;
+    };
   }> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      const version = await Promise.race([
-        invoke<unknown>("plugin:app|version"),
+      const startedAt = readDiagnosticClock();
+      const settle = (
+        value: unknown,
+        rejected = false,
+      ): NativeVersionSettlement | undefined => {
+        const elapsedMs =
+          startedAt === undefined
+            ? undefined
+            : diagnosticElapsedSince(startedAt);
+        // A delayed timer callback cannot make an expired result eligible.
+        if (
+          elapsedMs === undefined ||
+          elapsedMs > DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS
+        )
+          return undefined;
+        return {
+          ...(rejected
+            ? { version: "unknown", lookup: "rejected" }
+            : classifyNativeVersion(value)),
+          elapsedMs,
+        };
+      };
+      const call = invoke<unknown>("plugin:app|version").then(
+        (value) => settle(value),
+        () => settle(undefined, true),
+      );
+      const initial = await Promise.race([
+        call,
         new Promise<typeof NATIVE_VERSION_LOOKUP_TIMED_OUT>((resolve) => {
           timer = setTimeout(
             () => resolve(NATIVE_VERSION_LOOKUP_TIMED_OUT),
-            500,
+            NATIVE_VERSION_LOOKUP_DEADLINE_MS,
           );
         }),
       ]);
-      if (version === NATIVE_VERSION_LOOKUP_TIMED_OUT)
-        return { version: "unknown", lookup: "timeout" };
-      // Only the native package version, never the fixed browser user agent or
-      // arbitrary error text. Diagnostics must not delay or prevent recovery.
       if (
-        typeof version === "string" &&
-        /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(version)
+        initial &&
+        initial !== NATIVE_VERSION_LOOKUP_TIMED_OUT &&
+        initial.elapsedMs <= NATIVE_VERSION_LOOKUP_DEADLINE_MS
       )
-        return {
-          version,
-          lookup: usesPublishedLegacyDesktopCommands(version)
-            ? "resolved_published_legacy"
-            : "resolved_other",
-        };
-      return { version: "unknown", lookup: "invalid" };
+        return initial;
+      return {
+        version:
+          initial === NATIVE_VERSION_LOOKUP_TIMED_OUT
+            ? "unknown"
+            : (initial?.version ?? "unknown"),
+        lookup: "timeout",
+        late: this.observeLateNativeVersion(call, startedAt, generation, owner),
+        ...(initial === NATIVE_VERSION_LOOKUP_TIMED_OUT &&
+          startedAt !== undefined && {
+            pending: { call, startedAt },
+          }),
+      };
     } catch {
       return { version: "unknown", lookup: "rejected" };
     } finally {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
     }
   }
 
@@ -1328,10 +2395,16 @@ export class DesktopSandboxBridge {
             arch: string;
             release: string;
             hostname: string;
+            lifecycle?: unknown;
           }>("get_desktop_os_info");
+          this.nativeLifecycle = nativeLifecycleTelemetry(native.lifecycle);
+          this.nativeSession = readDesktopSessionIdentity(native.lifecycle);
+          // Registration validates exactly these fields; never forward extras.
           return {
-            ...native,
             platform: normalizeSandboxPlatform(native.platform),
+            arch: native.arch,
+            release: native.release,
+            hostname: native.hostname,
           };
         } catch (error) {
           if (!nativeCommandMissing(error, "get_desktop_os_info")) throw error;
@@ -1400,6 +2473,29 @@ export class DesktopSandboxBridge {
   }
 
   private acknowledgedOutputs = new Map<string, AcknowledgedCommandOutput>();
+  /** Each entry is set and removed only by its own invocation. */
+  private rendererCancelAttempts = new Map<string, RendererCancelAttempts>();
+
+  /** Record a renderer cancel IPC attempt, just before its call, only for the
+   * `owner` its caller captured before any await: still open, still this
+   * command's entry and active, and started by this live router. A stale
+   * owner is never redirected to a replacement invocation. */
+  private markRendererCancelAttempt(
+    commandId: string,
+    owner: RendererCancelAttempts | undefined,
+    caller: "relay_command_cancel" | "output_overflow",
+    router: OperationChannelRouter<Subscription> | null,
+  ): void {
+    if (
+      owner?.open &&
+      this.rendererCancelAttempts.get(commandId) === owner &&
+      this.activeCommands.has(commandId) &&
+      owner.router === router &&
+      this.operationRouter === router &&
+      !this.isStoppingOrStopped
+    )
+      owner[caller] = true;
+  }
 
   private async handleAcknowledgedCommand(
     command: CommandMessage,
@@ -1421,9 +2517,47 @@ export class DesktopSandboxBridge {
     // The IO supplement has its own channel and latch too, and joins only the
     // v1, cause and transport receipts that describe the same IO error. The
     // connector snapshot has its own channel and latch and joins only the v1
-    // receipt.
+    // receipt. The JSON read snapshot has its own channel and latch, and joins
+    // only a `json_error` response receipt; either may arrive first. The
+    // native stream fence origin is no callback: an opted-in authorized
+    // command carries it in its own exact unconfirmed-stop rejection, and it
+    // joins only that rejection as this invocation's first terminal. An
+    // `owner_stop_requested` origin's cleanup failure rides the same rejection
+    // and latch, as does a `tree_unconfirmed` failure's Windows taskkill
+    // receipt, its not-found exit code report's first stop request source,
+    // Darwin's own stop source and final group probe beside a
+    // `tree_unconfirmed` failure, and a `cancel_wait_timeout` origin's owner
+    // phase.
     const { nativeAppVersion } = this;
     const receiptOwner = getIdentifiedAnalyticsUserId();
+    // The same gate as the optional channels: only an identified owner's
+    // invocation of an authorized-capable native app offers the opt-in.
+    const streamFenceOffered =
+      Boolean(receiptOwner) &&
+      !usesPublishedLegacyDesktopCommands(nativeAppVersion);
+    // The owner phase and the stop request source are scoped to Windows
+    // Desktop: no other platform offers either, so no other platform ever
+    // reports them.
+    const streamFenceWindowsOffered =
+      streamFenceOffered && this.nativePlatform === "windows";
+    // Darwin's own stop source and final group probe: offered only to
+    // Darwin Desktop, so no other platform ever reports them.
+    const streamFenceDarwinOffered =
+      streamFenceOffered && this.nativePlatform === "darwin";
+    // Only that Windows offer's `cancel_ipc` source of a runless command can
+    // report which renderer cancel IPC callers were attempted before this
+    // invocation's first terminal; the first terminal closes it. Runless is
+    // an absent run ID: any other representation never reports.
+    const runless = command.triggerRunId === undefined;
+    const cancelAttempts: RendererCancelAttempts | null =
+      streamFenceWindowsOffered && runless
+        ? {
+            router,
+            open: true,
+            relay_command_cancel: false,
+            output_overflow: false,
+          }
+        : null;
     const receiptFenced = () =>
       this.isStoppingOrStopped ||
       this.operationRouter !== router ||
@@ -1436,6 +2570,26 @@ export class DesktopSandboxBridge {
     let connectorOpen = true;
     let responseOpen = true;
     let mitigationOpen = true;
+    let responseReadOpen = true;
+    let responseReadTimingOpen = true;
+    // The challenge record has its own latch and fence, independent of the
+    // analytics identity: it is uploaded once and never joins any final.
+    let challengeOpen = true;
+    const challengeFenced = () =>
+      this.isStoppingOrStopped ||
+      this.operationRouter !== router ||
+      this.connectionId !== connectionId;
+    let streamFenceOrigin: DesktopStreamFenceOrigin | null = null;
+    let streamFenceCleanupFailure: DesktopStreamFenceCleanupFailure | null =
+      null;
+    let streamFenceWindowsTaskkill: NativeStreamFenceWindowsTaskkill | null =
+      null;
+    let streamFenceOwnerPhase: DesktopStreamFenceCancelWaitOwnerPhase | null =
+      null;
+    let streamFenceStopRequestSource: DesktopStreamFenceStopRequestSource | null =
+      null;
+    let streamFenceDarwinStop: NativeStreamFenceDarwinStop | null = null;
+    let windowsLeaderState: DesktopStreamFenceWindowsLeaderState | null = null;
     let sendReceipt: NativeAuthorizationSendReceipt | null = null;
     let sendCause: NativeAuthorizationSendCause | null = null;
     let sendTransport: NativeAuthorizationSendTransport | null = null;
@@ -1443,17 +2597,31 @@ export class DesktopSandboxBridge {
     let sendConnector: NativeAuthorizationSendConnector | null = null;
     let responseReceipt: NativeAuthorizationResponseReceipt | null = null;
     let responseMitigation: NativeAuthorizationResponseMitigation | null = null;
+    let responseRead: NativeAuthorizationResponseRead | null = null;
+    let responseReadTiming: NativeAuthorizationResponseReadTiming | null = null;
     let invocationRejected = false;
     // The stream keeps only the first terminal it is handed, so the kind
     // latches with it, synchronously before append can settle. A later
     // terminal, a fenced callback or settlement itself can never set it.
     let terminalLatched = false;
     let terminalErrorKind: DesktopTerminalErrorKind | null = null;
+    /** True only when this call recorded `errorKind` as the first terminal. */
     const latchTerminal = (errorKind: DesktopTerminalErrorKind | null) => {
-      if (terminalLatched) return;
+      if (terminalLatched) return false;
       terminalLatched = true;
-      if (errorKind && !receiptFenced()) terminalErrorKind = errorKind;
+      if (cancelAttempts) cancelAttempts.open = false;
+      if (!errorKind || receiptFenced()) return false;
+      terminalErrorKind = errorKind;
+      return true;
     };
+    // The rejection's message class, and its admission, spawn or unknown
+    // refinement, join only that recorded kind. The trace reports the command
+    // set the existing adapter selected.
+    const invocationTrace: FileStatReceiverTrace = {};
+    let invocationRejection: DesktopInvocationRejectionDiagnostic | null = null;
+    let invocationAdmission: DesktopInvocationAdmissionDiagnostic | null = null;
+    let invocationSpawnHint: DesktopInvocationSpawnHintDiagnostic | null = null;
+    let invocationUnknown: DesktopInvocationUnknownDiagnostic | null = null;
     const onSettled = this.ackTelemetry.start({
       connectionId,
       commandId: command.commandId,
@@ -1476,7 +2644,41 @@ export class DesktopSandboxBridge {
         connectorOpen = false;
         responseOpen = false;
         mitigationOpen = false;
+        responseReadOpen = false;
+        responseReadTimingOpen = false;
+        challengeOpen = false;
         terminalLatched = true;
+        if (cancelAttempts) cancelAttempts.open = false;
+        const streamFence =
+          terminalErrorKind === "invocation_rejected"
+            ? desktopStreamFenceDiagnostic(
+                invocationRejection,
+                invocationUnknown,
+                streamFenceOrigin,
+                streamFenceCleanupFailure,
+                streamFenceWindowsTaskkill,
+                streamFenceOwnerPhase,
+                streamFenceStopRequestSource,
+                streamFenceDarwinStop,
+              )
+            : null;
+        const windowsLeaderWait = desktopStreamFenceWindowsLeaderWaitDiagnostic(
+          streamFence,
+          windowsLeaderState,
+        );
+        const rendererCancel =
+          cancelAttempts &&
+          desktopStreamFenceRendererCancelDiagnostic(
+            streamFence,
+            runless,
+            cancelAttempts.relay_command_cancel
+              ? cancelAttempts.output_overflow
+                ? "both"
+                : "relay_command_cancel"
+              : cancelAttempts.output_overflow
+                ? "output_overflow"
+                : "unobserved",
+          );
         onSettled(
           {
             ...settlement,
@@ -1484,6 +2686,20 @@ export class DesktopSandboxBridge {
             ...(terminalErrorKind && {
               terminalError: desktopTerminalErrorDiagnostic(terminalErrorKind),
             }),
+            ...(terminalErrorKind === "invocation_rejected" &&
+              invocationRejection && {
+                invocationRejection,
+                ...(invocationAdmission && { invocationAdmission }),
+                ...(invocationSpawnHint && { invocationSpawnHint }),
+                ...(invocationUnknown && { invocationUnknown }),
+                ...(streamFence && {
+                  streamFence: {
+                    ...streamFence,
+                    ...rendererCancel,
+                    ...windowsLeaderWait,
+                  },
+                }),
+              }),
             ...(invocationRejected &&
               sendReceipt && {
                 nativeAuthorization: nativeAuthorizationDiagnostic(
@@ -1515,6 +2731,24 @@ export class DesktopSandboxBridge {
                   nativeAuthorizationMitigation:
                     nativeAuthorizationMitigationDiagnostic(responseMitigation),
                 }),
+                ...(responseRead &&
+                  responseReceipt.approval === "json_error" && {
+                    nativeAuthorizationResponseRead:
+                      nativeAuthorizationResponseReadDiagnostic(responseRead),
+                    // Only this invocation's classified read timeout.
+                    ...(responseReadTiming &&
+                      responseRead.kind === "timeout" &&
+                      terminalErrorKind === "invocation_rejected" &&
+                      invocationRejection?.desktop_invocation_rejection_reason ===
+                        "authorization_response_invalid" &&
+                      invocationRejection?.desktop_invocation_rejection_adapter ===
+                        "authorized_native" && {
+                        nativeAuthorizationResponseReadTiming:
+                          nativeAuthorizationResponseReadTimingDiagnostic(
+                            responseReadTiming,
+                          ),
+                      }),
+                  }),
               }),
           },
           this.commandOutputStopSource,
@@ -1522,6 +2756,8 @@ export class DesktopSandboxBridge {
       },
     );
     this.acknowledgedOutputs.set(command.commandId, stream);
+    if (cancelAttempts)
+      this.rendererCancelAttempts.set(command.commandId, cancelAttempts);
     this.commandDeliveryDeadlines.set(command.commandId, deadline);
     this.activeCommands.add(command.commandId);
     let diagnosticChannel: object | undefined;
@@ -1531,6 +2767,11 @@ export class DesktopSandboxBridge {
     let transportChannel: object | undefined;
     let ioChannel: object | undefined;
     let connectorChannel: object | undefined;
+    let responseReadChannel: object | undefined;
+    let responseReadTimingChannel: object | undefined;
+    let challengeChannel: object | undefined;
+    // Set before the invocation, once both channels it joins exist.
+    let readTimingConnectorOffered = false;
     try {
       const { invoke, Channel } = await import("@tauri-apps/api/core");
       // Optional: construction or delivery failure leaves the command unchanged.
@@ -1635,12 +2876,77 @@ export class DesktopSandboxBridge {
               if (!connectorOpen) return;
               connectorOpen = false;
               if (receiptFenced()) return;
-              sendConnector = parseNativeAuthorizationSendConnector(value);
+              sendConnector = parseNativeAuthorizationSendConnector(
+                value,
+                this.nativePlatform,
+              );
             };
             connectorChannel = channel;
           } catch {
             connectorChannel = undefined;
           }
+        }
+        // A read snapshot is only ever reported with the response receipt.
+        if (responseChannel) {
+          try {
+            const channel = new Channel<unknown>();
+            channel.onmessage = (value) => {
+              if (!responseReadOpen) return;
+              responseReadOpen = false;
+              if (receiptFenced()) return;
+              responseRead = parseNativeAuthorizationResponseRead(value);
+            };
+            responseReadChannel = channel;
+          } catch {
+            responseReadChannel = undefined;
+          }
+        }
+        // A read timing is only ever reported with a timeout read snapshot.
+        if (responseReadChannel) {
+          try {
+            const channel = new Channel<unknown>();
+            channel.onmessage = (value) => {
+              if (!responseReadTimingOpen) return;
+              responseReadTimingOpen = false;
+              if (receiptFenced()) return;
+              // A connector member is accepted only when this call offered it.
+              responseReadTiming = parseNativeAuthorizationResponseReadTiming(
+                value,
+                readTimingConnectorOffered,
+              );
+            };
+            responseReadTimingChannel = channel;
+          } catch {
+            responseReadTimingChannel = undefined;
+          }
+        }
+        // The native app reads the connector record only beside its own
+        // connector channel, and reports it only within the read timing.
+        readTimingConnectorOffered = Boolean(
+          responseReadTimingChannel && connectorChannel,
+        );
+      }
+      // Created after every optional receipt channel, so none of their
+      // construction changes. Offered to any authorized-capable native app on
+      // the canonical or a localhost page, whatever the analytics identity; an
+      // older native app ignores it. A record goes only to this origin's own
+      // endpoint.
+      if (
+        !usesPublishedLegacyDesktopCommands(nativeAppVersion) &&
+        isAuthorizationChallengeOrigin(globalThis.location?.origin)
+      ) {
+        try {
+          const challenge = new Channel<unknown>();
+          challenge.onmessage = (value) => {
+            if (!challengeOpen) return;
+            challengeOpen = false;
+            if (challengeFenced()) return;
+            const record = parseNativeAuthorizationChallenge(value);
+            if (record) uploadNativeAuthorizationChallenge(record);
+          };
+          challengeChannel = challenge;
+        } catch {
+          challengeChannel = undefined;
         }
       }
       const channel = new Channel<StreamChunk>();
@@ -1688,19 +2994,117 @@ export class DesktopSandboxBridge {
               ...(mitigationChannel && {
                 onAuthorizationMitigationDiagnostic: mitigationChannel,
               }),
+              ...(challengeChannel && {
+                onAuthorizationChallengeDiagnostic: challengeChannel,
+              }),
               ...(transportChannel && {
                 onAuthorizationTransportDiagnostic: transportChannel,
               }),
               ...(ioChannel && { onAuthorizationIoDiagnostic: ioChannel }),
               ...(connectorChannel && {
                 onAuthorizationConnectorDiagnostic: connectorChannel,
+                // Older Windows builds ignore the opt-in and keep v1.
+                ...(this.nativePlatform === "windows" && {
+                  includeConnectorTcpProgress: true,
+                }),
+              }),
+              ...(responseReadChannel && {
+                onAuthorizationResponseReadDiagnostic: responseReadChannel,
+              }),
+              // An older native app ignores it and sends no timing.
+              ...(responseReadTimingChannel && {
+                onAuthorizationResponseReadTimingDiagnostic:
+                  responseReadTimingChannel,
+              }),
+              // An older native app ignores it and keeps the v1 timing.
+              ...(readTimingConnectorOffered && {
+                includeResponseReadTimingConnector: true,
+              }),
+              // Outside the signed message; never sent to a legacy command.
+              // The cleanup opt-in is only ever offered with the origin one,
+              // the taskkill opt-in only with both, and its root report
+              // opt-in only with all three. An older native app ignores it
+              // and keeps the v1 taskkill receipt, which is still accepted.
+              ...(streamFenceOffered && {
+                includeStreamFenceOrigin: true,
+                includeStreamFenceCleanup: true,
+                includeStreamFenceWindowsTaskkill: true,
+                includeStreamFenceWindowsTaskkillRootReport: true,
+              }),
+              // Only with the origin opt-in, and only to Windows Desktop. An
+              // older native app ignores it and keeps the origin alone. The
+              // stop request source opt-in, offered only beside all four
+              // above, likewise leaves an older app's v2 receipt unchanged.
+              ...(streamFenceWindowsOffered && {
+                includeStreamFenceCancelWaitOwnerPhase: true,
+                includeStreamFenceStopRequestSource: true,
+                includeStreamFenceWindowsLeaderWait: true,
+              }),
+              // Only with the origin and cleanup opt-ins, and only to Darwin
+              // Desktop. An older native app ignores it and keeps the cleanup.
+              ...(streamFenceDarwinOffered && {
+                includeStreamFenceDarwinStop: true,
               }),
             },
+            invocationTrace,
           );
         }
-      } catch (error) {
+      } catch (caught) {
         invocationRejected = true;
-        latchTerminal("invocation_rejected");
+        // Only the authorized command offered the opt-in can carry the fence
+        // origin in its rejection; it is unwrapped to the exact original
+        // message. Every other rejection is kept exactly as received.
+        const fenceRejection =
+          streamFenceOffered && invocationTrace.adapter === "authorized_native"
+            ? parseNativeStreamFenceRejection(caught)
+            : null;
+        const error: unknown = fenceRejection ? fenceRejection.message : caught;
+        // Classified before append can settle; the product message is unchanged.
+        // A failure before any command set was selected is never read as a
+        // native message.
+        if (latchTerminal("invocation_rejected")) {
+          streamFenceOrigin = fenceRejection?.origin ?? null;
+          streamFenceCleanupFailure = fenceRejection?.cleanupFailure ?? null;
+          streamFenceWindowsTaskkill = fenceRejection?.windowsTaskkill ?? null;
+          // Never kept unless this invocation offered them.
+          streamFenceOwnerPhase = streamFenceWindowsOffered
+            ? (fenceRejection?.cancelWaitOwnerPhase ?? null)
+            : null;
+          streamFenceStopRequestSource = streamFenceWindowsOffered
+            ? (fenceRejection?.stopRequestSource ?? null)
+            : null;
+          streamFenceDarwinStop = streamFenceDarwinOffered
+            ? (fenceRejection?.darwinStop ?? null)
+            : null;
+          windowsLeaderState = streamFenceWindowsOffered
+            ? (fenceRejection?.windowsLeaderState ?? null)
+            : null;
+          if (invocationTrace.adapter) {
+            // One read of the message yields every class.
+            const rejection = classifyNativeInvocationRejectionMessage(error);
+            invocationRejection = desktopInvocationRejectionDiagnostic(
+              rejection.reason,
+              invocationTrace.adapter,
+            );
+            invocationAdmission = desktopInvocationAdmissionDiagnostic(
+              invocationRejection,
+              rejection.admission,
+            );
+            invocationSpawnHint = desktopInvocationSpawnHintDiagnostic(
+              invocationRejection,
+              rejection.spawnOsCodeHint,
+            );
+            // Only an authorized `unknown` group admits it.
+            invocationUnknown = desktopInvocationUnknownDiagnostic(
+              invocationRejection,
+              rejection.unknownClass,
+            );
+          } else
+            invocationRejection = desktopInvocationRejectionDiagnostic(
+              "unknown",
+              "not_selected",
+            );
+        }
         stream.append({
           type: "error",
           message: error instanceof Error ? error.message : String(error),
@@ -1741,6 +3145,9 @@ export class DesktopSandboxBridge {
         transportChannel,
         ioChannel,
         connectorChannel,
+        responseReadChannel,
+        responseReadTimingChannel,
+        challengeChannel,
       ]) {
         try {
           (
@@ -1751,6 +3158,8 @@ export class DesktopSandboxBridge {
         }
       }
       this.acknowledgedOutputs.delete(command.commandId);
+      if (this.rendererCancelAttempts.get(command.commandId) === cancelAttempts)
+        this.rendererCancelAttempts.delete(command.commandId);
       this.commandDeliveryDeadlines.delete(command.commandId);
       this.activeCommands.delete(command.commandId);
       // Retain only the lightweight route after cancellation: a lost cancel
@@ -1760,10 +3169,13 @@ export class DesktopSandboxBridge {
   }
 
   private async handleCommand(command: CommandMessage): Promise<void> {
+    // Only a Windows command can report an unconfirmed native cancel, and only
+    // to the analytics owner identified when it started.
     const unregister = registerDesktopCommand(
       command.commandId,
       command.chatId,
       command.triggerRunId,
+      this.nativePlatform === "windows" ? getIdentifiedAnalyticsUserId() : null,
     );
     try {
       await this.executeCommand(command);
@@ -2185,7 +3597,8 @@ export class DesktopSandboxBridge {
   private async callLegacyLocalFileServer<T>(
     route: string,
     body: Record<string, unknown>,
-    trace: FileStatReceiverTrace = {},
+    trace: FileStatReceiverTrace,
+    assertAllowed: () => void,
   ): Promise<T> {
     trace.adapter = "legacy_loopback";
     trace.stage = "module_load";
@@ -2202,6 +3615,7 @@ export class DesktopSandboxBridge {
       );
     }
 
+    assertAllowed();
     trace.stage = "loopback_request";
     const response = await fetch(`http://127.0.0.1:${info.port}${route}`, {
       method: "POST",
@@ -2303,9 +3717,14 @@ export class DesktopSandboxBridge {
       | "file_list",
     legacyRoute: string,
     body: Record<string, unknown>,
-    message?: { authorizationId?: string },
+    message?: FileRequestMessage,
     trace: FileStatReceiverTrace = {},
   ): Promise<T> {
+    const generation = this.startupGeneration;
+    const assertAllowed = () => {
+      if (message) this.assertRelayOperationAllowed(message.type, generation);
+    };
+    assertAllowed();
     if (this.nativeFileIpcAvailable !== false) {
       // A module failure here precedes the authorized helper's own selection.
       trace.stage = "module_load";
@@ -2314,6 +3733,7 @@ export class DesktopSandboxBridge {
         ? "published_legacy_native"
         : "authorized_native";
       const { invoke } = await import("@tauri-apps/api/core");
+      assertAllowed();
       try {
         const request = { ...body, type: requestType };
         let payload: T;
@@ -2377,7 +3797,12 @@ export class DesktopSandboxBridge {
       );
     }
     try {
-      return await this.callLegacyLocalFileServer<T>(legacyRoute, body, trace);
+      return await this.callLegacyLocalFileServer<T>(
+        legacyRoute,
+        body,
+        trace,
+        assertAllowed,
+      );
     } catch (error) {
       if (isFileTransportError(error)) {
         throw this.fileTransportFailure(requestType, "legacy_http");
@@ -2510,12 +3935,16 @@ export class DesktopSandboxBridge {
         ...(payload.kind === "file" ? { sizeBytes: payload.sizeBytes } : {}),
       });
     } catch (error) {
-      await this.publishFileError(
-        requestId,
-        error,
-        reply,
-        fileStatReceiverDiagnostic(trace),
-      );
+      const diagnostic = fileStatReceiverDiagnostic(trace);
+      // Only the exact authorized ACL denial whose field could only say
+      // pending; the reply below neither waits for nor depends on it.
+      if (
+        diagnostic?.nativeVersionLateLookup === "pending" &&
+        trace.nativeVersionLate &&
+        this.getErrorMessage(error) === AUTHORIZED_FILE_REQUEST_ACL_DENIAL
+      )
+        this.armNativeVersionLateReport(trace.nativeVersionLate);
+      await this.publishFileError(requestId, error, reply, diagnostic);
     }
   }
 
@@ -2625,18 +4054,71 @@ export class DesktopSandboxBridge {
     }
   }
 
+  /**
+   * Answer the run observer's challenge on this connection with identity read
+   * from native code now and this session's retained command output. This
+   * never invokes execution. One answer at a time bounds native reads.
+   */
+  private async answerSessionChallenge(message: unknown): Promise<void> {
+    const challenge = parseDesktopSessionChallenge(message);
+    const connectionId = this.connectionId;
+    const generation = this.startupGeneration;
+    const queue = this.publishQueue;
+    if (!challenge || !connectionId || !queue || this.sessionChallengeInFlight)
+      return;
+    this.sessionChallengeInFlight = true;
+    try {
+      const proof = await answerDesktopSessionChallenge(challenge, {
+        connectionId,
+        startup: this.nativeSession,
+        readNativeOsInfo: async () => {
+          const { invoke } = await import("@tauri-apps/api/core");
+          return invoke<unknown>("get_desktop_os_info");
+        },
+        // An entry stays mapped until native invocation settles, even after
+        // its window closed (e.g. overflow): only a live window is retained.
+        retainsOutput: (commandId) =>
+          this.acknowledgedOutputs.get(commandId)?.resumable === true,
+      });
+      // A late answer from a stopped or replaced bridge is never published.
+      if (
+        !proof ||
+        this.isStoppingOrStopped ||
+        this.connectionId !== connectionId ||
+        this.startupGeneration !== generation ||
+        this.publishQueue !== queue
+      )
+        return;
+      await queue.publish(proof as unknown as Record<string, unknown>);
+    } finally {
+      this.sessionChallengeInFlight = false;
+    }
+  }
+
   private async handleCommandCancel(
     command: CommandCancelMessage,
   ): Promise<void> {
     // Cancellation is idempotent: if the command already left the active set,
     // there is no process left to terminate.
     let canceled = !this.activeCommands.has(command.commandId);
+    // The router that delivered this control, and the invocation it targets,
+    // before any await.
+    const router = this.operationRouter;
+    const owner = this.rendererCancelAttempts.get(command.commandId);
+    const cancelCommand = prepareDesktopStreamCancel(
+      command.commandId,
+      "relay_command_cancel",
+    );
     if (this.activeCommands.has(command.commandId)) {
       try {
         const { invoke } = await import("@tauri-apps/api/core");
-        canceled = await invoke<boolean>("cancel_stream_command", {
-          commandId: command.commandId,
-        });
+        this.markRendererCancelAttempt(
+          command.commandId,
+          owner,
+          "relay_command_cancel",
+          router,
+        );
+        canceled = await cancelCommand(invoke);
       } catch (error) {
         console.error(
           "[desktop-bridge]",
@@ -3263,12 +4745,15 @@ export class DesktopSandboxBridge {
     this.startupGeneration += 1;
     this.commandOutputStopSource = "bridge_stop";
     this.isStoppingOrStopped = true;
+    this.registrationAuthWait?.abort();
+    this.registrationAuthWait = null;
     for (const stream of this.acknowledgedOutputs.values()) stream.stop();
     this.ackTelemetry.dispose();
     this.acknowledgedOutputs.clear();
     this.commandDeliveryDeadlines.clear();
     for (const timer of this.commandDeliveryCleanupTimers) clearTimeout(timer);
     this.commandDeliveryCleanupTimers.clear();
+    this.clearNativeVersionLateReportTimer();
     this.stopHeartbeat();
     this.relayStarted = false;
     this.clearReconnectTimer();
@@ -3284,26 +4769,50 @@ export class DesktopSandboxBridge {
     const connectionId = this.connectionId;
     this.connectionId = null;
 
-    if (this.subscription) {
+    // Captured before the bounded wait below: a restart during that wait owns
+    // the new client and subscription, which this stop must not tear down.
+    const client = this.client;
+    const subscription = this.subscription;
+    if (subscription) {
+      // A run waiting for this connection would otherwise wait out its whole
+      // recovery window. The client writes a publish only while connected, so
+      // wait (bounded) for it before teardown; a failed send changes nothing.
+      if (connectionId) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            subscription
+              .publish({ type: DESKTOP_SESSION_ENDED, connectionId })
+              .catch(() => {}),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, SESSION_ENDED_PUBLISH_TIMEOUT_MS);
+            }),
+          ]);
+        } catch {
+          // Not subscribed: the run's own window still bounds its wait.
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       try {
-        this.subscription.unsubscribe();
-        this.subscription.removeAllListeners();
+        subscription.unsubscribe();
+        subscription.removeAllListeners();
       } catch (error) {
         console.warn("[DesktopSandboxBridge] Failed to unsubscribe:", error);
       }
-      this.subscription = null;
+      if (this.subscription === subscription) this.subscription = null;
     }
 
-    if (this.client) {
+    if (client) {
       try {
-        this.client.disconnect();
+        client.disconnect();
       } catch (error) {
         console.warn(
           "[DesktopSandboxBridge] Failed to disconnect client:",
           error,
         );
       }
-      this.client = null;
+      if (this.client === client) this.client = null;
     }
 
     // Convex queues mutations while offline. Local cleanup and recovery must

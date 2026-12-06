@@ -33,6 +33,70 @@ it("does not count normalized summary input as reported provider usage", () => {
   });
 });
 
+it("never lets an explicit summary report make malformed input reported", () => {
+  const tracker = new UsageTracker();
+  tracker.accumulateSummarization({
+    inputTokens: -5,
+    inputTokensReported: true,
+    outputTokens: 1.5,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    cost: 0.0125,
+    model: "model",
+  });
+
+  expect(tracker.inputTokens).toBe(0);
+  expect(tracker.summarizationInputTokens).toBe(0);
+  expect(tracker.outputTokens).toBe(0);
+  expect(tracker.hasCacheData).toBe(false);
+  // The valid fractional cost remains the summary's billed model cost.
+  expect(tracker.computeModelCostDollars("model")).toBe(0.0125);
+  expect(tracker.measurementProperties("model")).toMatchObject({
+    usage_input_reported_records: 0,
+    usage_cache_read_reported_records: 0,
+    usage_provider_cost_records: 1,
+    usage_unreported_model_records: 0,
+    usage_summary_cost_dollars: 0.0125,
+  });
+});
+
+it("discounts summary cache reads only when bounded by reported input", () => {
+  const tracker = new UsageTracker();
+  const opus = "anthropic/claude-4.6-opus-20260205";
+  // Unreported input cannot bound its cache read, even when it is a number.
+  tracker.accumulateSummarization({
+    inputTokens: 100_000,
+    inputTokensReported: false,
+    outputTokens: 0,
+    cacheReadTokens: 100_000,
+    model: opus,
+  });
+  // A read larger than its reported input is not a cache subset.
+  tracker.accumulateSummarization({
+    inputTokens: 100_000,
+    outputTokens: 0,
+    cacheReadTokens: 200_000,
+    model: opus,
+  });
+  tracker.accumulateSummarization({
+    inputTokens: 100_000,
+    outputTokens: 0,
+    cacheReadTokens: 80_000,
+    model: opus,
+  });
+
+  expect(tracker.summarizationCacheReadTokens).toBe(80_000);
+  // Two full-price summaries ($0.50 each) plus 20k uncached and 80k reads.
+  expect(tracker.computeModelCostDollars(opus)).toBeCloseTo(1.14, 10);
+  expect(tracker.measurementProperties(opus)).toMatchObject({
+    usage_input_reported_records: 2,
+    usage_cache_read_reported_records: 1,
+    usage_unreported_model_records: 1,
+    usage_cache_covered_input_tokens: 100_000,
+    usage_cache_covered_read_tokens: 80_000,
+  });
+});
+
 it("retains observed retry costs without adding them back to customer billing", () => {
   const tracker = new UsageTracker();
   tracker.recordModelCall();
@@ -90,7 +154,7 @@ it("reports known incurred cost across providers without changing billable cost"
   tracker.prepareModelRetry();
   tracker.accumulateStep(
     { inputTokens: 10, outputTokens: 1, raw: { cost: 0.25 } },
-    "abliterated-model-large-flash",
+    "deepseek/deepseek-v4.1-flash-1017",
   );
   tracker.accumulateSummarization({
     inputTokens: 5,
@@ -107,8 +171,7 @@ it("reports known incurred cost across providers without changing billable cost"
     usage_measurement_version: 2,
     usage_discarded_retry_cost_dollars: 2.5,
     usage_inference_model_cost_dollars: 0.5,
-    usage_abliteration_model_cost_dollars: 0.25,
-    usage_openrouter_model_cost_dollars: 2.125,
+    usage_openrouter_model_cost_dollars: 2.375,
     usage_trigger_run_cost_dollars: 0.0625,
     usage_known_incurred_cost_dollars: 2.5 + 0.25 + 0.125 + 0.0625,
   });
@@ -184,5 +247,58 @@ it("distinguishes missing telemetry from explicit zero reads and unfinished call
     usage_cache_read_reported_records: 1,
     usage_cache_covered_input_tokens: 10,
     usage_cache_covered_read_tokens: 0,
+  });
+});
+
+it("meters Reader calls without changing customer amounts or settlement", () => {
+  const withoutReader = new UsageTracker();
+  const withReader = new UsageTracker();
+  for (const tracker of [withoutReader, withReader]) {
+    tracker.accumulateStep(
+      { inputTokens: 100, outputTokens: 10, raw: { cost: 0.5 } },
+      "model",
+    );
+    tracker.nonModelCost = 0.25;
+  }
+  withReader.recordReaderUsage({ usageTokens: 1200 });
+  withReader.recordReaderUsage({ usageTokens: 0 });
+  withReader.recordReaderUsage({ usageTokens: undefined });
+
+  const record = (tracker: UsageTracker) =>
+    tracker.createUsageCostRecord({
+      selectedModel: "model",
+      configuredModelId: "model",
+      rateLimitInfo: { remaining: 0, resetTime: new Date(0), limit: 0 },
+    });
+  expect(record(withReader)).toEqual(record(withoutReader));
+  expect(withReader.providerCost).toBe(withoutReader.providerCost);
+  expect(withReader.hasUsage).toBe(withoutReader.hasUsage);
+
+  // Reader work already happened, so a model fallback must not erase it.
+  withReader.prepareModelRetry();
+  expect(withReader.measurementProperties("model")).toMatchObject({
+    usage_reader_provider_calls: 3,
+    usage_reader_reported_tokens: 1200,
+    usage_reader_unreported_calls: 1,
+  });
+});
+
+it("distinguishes a reported zero Reader count from a missing one", () => {
+  const zero = new UsageTracker();
+  zero.recordReaderUsage({ usageTokens: 0 });
+  const missing = new UsageTracker();
+  missing.recordReaderUsage({ usageTokens: undefined });
+
+  expect(zero.hasIncurredMeasurement).toBe(true);
+  expect(zero.hasUsage).toBe(false);
+  expect(zero.measurementProperties("model")).toMatchObject({
+    usage_reader_provider_calls: 1,
+    usage_reader_reported_tokens: 0,
+    usage_reader_unreported_calls: 0,
+  });
+  expect(missing.measurementProperties("model")).toMatchObject({
+    usage_reader_provider_calls: 1,
+    usage_reader_reported_tokens: 0,
+    usage_reader_unreported_calls: 1,
   });
 });

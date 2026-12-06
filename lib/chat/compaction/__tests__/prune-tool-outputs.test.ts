@@ -11,6 +11,7 @@ import {
   limitModelImageToolResults,
   MODEL_IMAGE_TOOL_RESULT_LIMIT,
 } from "../prune-tool-outputs";
+import { resolveSandboxAttachments } from "@/lib/chat/sandbox-attachment-links";
 
 // Helper to create a UIMessage with tool parts
 function makeAssistantMessage(
@@ -95,6 +96,29 @@ describe("pruneToolOutputs", () => {
       expect(placeholder).not.toContain("x".repeat(100));
     },
   );
+
+  it("shortens long terminal commands without splitting an emoji", () => {
+    const command = `${"a".repeat(76)}🚀${"b".repeat(20)}`;
+    const messages = [
+      makeAssistantMessage([
+        makeToolPart(
+          "run_terminal_cmd",
+          { exitCode: 0, stdout: "x".repeat(5000) },
+          { command },
+        ),
+      ]),
+      makeAssistantMessage(
+        [makeToolPart("file", { content: "recent" }, { path: "/tmp/recent" })],
+        "new",
+      ),
+    ];
+
+    const result = pruneToolOutputs(messages, 1, NO_MIN);
+    const placeholder = (result.messages[0].parts[0] as any).output as string;
+
+    expect(placeholder).toContain(`ran '${"a".repeat(76)}...'`);
+    expect(placeholder).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+  });
 
   it("returns messages unchanged when total tool output tokens are within budget", () => {
     const messages: UIMessage[] = [
@@ -1063,6 +1087,53 @@ describe("compactMessageForStorage", () => {
     expect(listNotesPart.output.notes[0].content).toContain(
       "[truncated for storage]",
     );
+  });
+
+  it("keeps protected note excerpts well-formed at both storage cuts", () => {
+    const head = "a".repeat(315);
+    const tail = "z".repeat(168);
+    const notes = Array.from({ length: 30 }, (_, index) => ({
+      note_id: `note-${index}`,
+      title: `Note ${index}`,
+      content: `${head}🙂${"middle".repeat(5_000)}🙂${tail}`,
+    }));
+    const message = makeAssistantMessage([
+      makeToolPart("list_notes", {
+        success: true,
+        notes,
+        total_count: notes.length,
+      }),
+    ]);
+
+    const result = compactMessageForStorage(message);
+    const part = result.message.parts[0] as any;
+
+    expect(result.compacted).toBe(true);
+    expect(result.afterSizeBytes).toBeLessThanOrEqual(850 * 1024);
+    expect(part.output.notes[0].content).toBe(
+      `${head}... [truncated for storage]${tail}`,
+    );
+  });
+
+  it("keeps the saved reasoning tail from starting with half a character", () => {
+    const prefix = "[Earlier reasoning compacted for storage]\n\n";
+    const tail = "z".repeat(8_000 - prefix.length - 1);
+    const message = makeAssistantMessage([
+      {
+        type: "reasoning",
+        text: `${"x".repeat(16_000)}🙂${tail}`,
+        state: "done",
+      },
+    ]);
+
+    const result = compactMessageForStorage(message, {
+      softLimitBytes: 12_000,
+    });
+
+    expect(result.afterSizeBytes).toBeLessThanOrEqual(12_000);
+    expect(result.message.parts).toEqual([
+      { type: "reasoning", text: prefix + tail, state: "done" },
+    ]);
   });
 
   it("enforces the byte cap for a single oversized assistant text part", () => {
@@ -2119,5 +2190,201 @@ describe("file mutation outcomes survive compaction", () => {
     expect((result.messages[0].parts[0] as any).output).toContain(
       "outcome unknown",
     );
+  });
+});
+
+describe("get_terminal_files delivery records", () => {
+  // Mirrors the object returned by createGetTerminalFiles.
+  const makeDeliveryOutput = (delivered: number, failedReason?: string) => {
+    const paths = Array.from(
+      { length: delivered },
+      (_, index) => `/home/user/report-${index}.txt`,
+    );
+    return {
+      result: failedReason
+        ? `Partially provided ${delivered} of ${delivered + 1} file(s) to the user. 1 file(s) could not be retrieved: /home/user/missing.zip: ${failedReason}.`
+        : `Successfully provided ${delivered} file(s) to the user`,
+      files: paths.map((path) => ({ path })),
+      deliveryReceipts: paths.map((path, index) => ({
+        fileId: `file-${index}`,
+        sourcePath: path,
+        name: path.split("/").pop(),
+        sizeBytes: 100,
+        sourceEnvironment: "cloud",
+        storageStatus: "stored",
+        validation: "not_performed_by_delivery_tool",
+      })),
+      failedFiles: failedReason
+        ? [{ path: "/home/user/missing.zip", reason: failedReason }]
+        : [],
+    };
+  };
+  const newerTerminalPart = () =>
+    makeToolPart(
+      "run_terminal_cmd",
+      { result: { output: "scan output\n".repeat(2000), exitCode: 0 } },
+      { command: "nmap target" },
+    );
+
+  it("keeps old delivery receipts in the chat history the runner prunes", () => {
+    const delivery = makeDeliveryOutput(2);
+    const messages = [
+      makeAssistantMessage([makeToolPart("get_terminal_files", delivery)]),
+      makeAssistantMessage([newerTerminalPart()], "msg-new"),
+    ];
+
+    const result = pruneToolOutputs(messages, 1, NO_MIN);
+
+    expect((result.messages[0].parts[0] as any).output).toEqual(delivery);
+  });
+
+  it("keeps old delivery receipts in the live model loop", () => {
+    const delivery = makeDeliveryOutput(2, "upload failed");
+    const messages = [
+      makeAssistantModelMsg([
+        {
+          toolCallId: "deliver",
+          toolName: "get_terminal_files",
+          args: { files: ["/home/user/report-0.txt"] },
+        },
+      ]),
+      makeToolModelMsg([
+        {
+          toolCallId: "deliver",
+          toolName: "get_terminal_files",
+          output: { type: "json", value: delivery },
+        },
+      ]),
+      makeAssistantModelMsg([
+        {
+          toolCallId: "scan",
+          toolName: "run_terminal_cmd",
+          args: { command: "nmap target" },
+        },
+      ]),
+      makeToolModelMsg([
+        {
+          toolCallId: "scan",
+          toolName: "run_terminal_cmd",
+          output: { type: "text", value: "scan output\n".repeat(2000) },
+        },
+      ]),
+    ];
+
+    const result = pruneModelMessages(messages, 1, NO_MIN);
+
+    expect((result.messages[1].content as any)[0].output).toEqual({
+      type: "json",
+      value: delivery,
+    });
+  });
+
+  it("keeps every requested path a string when storage compacts a failed delivery", () => {
+    const requested = Array.from(
+      { length: 25 },
+      (_, index) => `/home/user/missing-${index}.zip`,
+    );
+    const message = makeAssistantMessage([
+      makeToolPart(
+        "get_terminal_files",
+        {
+          result: "x".repeat(40_000),
+          files: [],
+          deliveryReceipts: [],
+          failedFiles: requested.map((path) => ({ path, reason: "not found" })),
+        },
+        { files: requested },
+      ),
+    ]);
+    const before = estimateSerializedSizeBytes(message.parts);
+
+    const result = compactMessageForStorage(message, {
+      softLimitBytes: before - 10_000,
+      toolOutputTokenBudget: 0,
+    });
+
+    // The file card falls back to these paths when nothing was delivered.
+    expect((result.message.parts[0] as any).input.files).toEqual(requested);
+  });
+
+  it("keeps every receipt, path, and failure when the storage byte cap compacts a delivery", () => {
+    const delivered = 25;
+    const delivery = makeDeliveryOutput(delivered, "x".repeat(20_000));
+    const lastPath = `/home/user/report-${delivered - 1}.txt`;
+    const message = makeAssistantMessage([
+      makeToolPart("get_terminal_files", delivery, {
+        files: [...delivery.files.map(({ path }) => path), "missing.zip"],
+      }),
+      { type: "text", text: `Download [the report](sandbox:${lastPath}).` },
+    ]);
+    const before = estimateSerializedSizeBytes(message.parts);
+
+    const result = compactMessageForStorage(message, {
+      softLimitBytes: before - 10_000,
+      toolOutputTokenBudget: 0,
+    });
+    const output = (result.message.parts[0] as any).output;
+
+    expect(result.afterSizeBytes).toBeLessThanOrEqual(before - 10_000);
+    // The file card counts these entries; each must still be a real path.
+    expect(output.files).toEqual(delivery.files);
+    expect(output.failedFiles).toHaveLength(1);
+    expect(output.failedFiles[0].path).toBe("/home/user/missing.zip");
+    expect(output.deliveryReceipts).toEqual(delivery.deliveryReceipts);
+    // The compacted record still tells the model exactly what was delivered.
+    expect(output.result).toContain(`delivered ${delivered} of 26 file(s)`);
+    expect(output.result).toContain(lastPath);
+    expect(output.result).toContain("failed 1: /home/user/missing.zip");
+    // Inline sandbox links resolve against these receipts after reload.
+    const attachments = resolveSandboxAttachments(result.message.parts, [
+      { fileId: `file-${delivered - 1}`, name: "report.txt" } as any,
+    ]);
+    expect(attachments.get(lastPath)?.fileId).toBe(`file-${delivered - 1}`);
+  });
+
+  it.each([
+    ["one oversized text part", []],
+    [
+      "two oversized text parts",
+      [{ type: "text", text: "Earlier report\n".repeat(90_000) }],
+    ],
+  ] as const)("preserves the receipt when fitting %s", (_case, earlierText) => {
+    const delivery = makeDeliveryOutput(1);
+    const path = "/home/user/report-0.txt";
+    const link = `Download [the report](sandbox:${path}).`;
+    // One Agent turn: deliver the file, then answer with a near-1 MiB report.
+    const message = makeAssistantMessage([
+      { type: "step-start" },
+      makeToolPart("get_terminal_files", delivery, { files: [path] }),
+      { type: "step-start" },
+      ...earlierText,
+      { type: "text", text: `${"Finding détail ✓\n".repeat(55_000)}${link}` },
+    ]);
+    const limit = 850 * 1024;
+    expect(estimateSerializedSizeBytes(message.parts)).toBeGreaterThan(
+      1_000_000,
+    );
+
+    const result = compactMessageForStorage(message);
+    const parts = result.message.parts as any[];
+
+    expect(result.afterSizeBytes).toBeLessThanOrEqual(limit);
+    expect(estimateSerializedSizeBytes(parts)).toBe(result.afterSizeBytes);
+    // The receipt and the step boundary before the answer survive in order;
+    // only the answer text is shortened.
+    expect(parts.map((part) => part.type)).toEqual([
+      "tool-get_terminal_files",
+      "step-start",
+      ...earlierText.map((part) => part.type),
+      "text",
+    ]);
+    expect(parts[0].output.deliveryReceipts).toEqual(delivery.deliveryReceipts);
+    expect(parts.at(-1).text).toContain("[truncated for storage]");
+    expect(parts.at(-1).text.endsWith(link)).toBe(true);
+    // The link in the stored answer still resolves after reload.
+    const attachments = resolveSandboxAttachments(parts, [
+      { fileId: "file-0", name: "report-0.txt" } as any,
+    ]);
+    expect(attachments.get(path)?.fileId).toBe("file-0");
   });
 });

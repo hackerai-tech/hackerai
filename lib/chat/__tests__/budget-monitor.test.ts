@@ -5,6 +5,7 @@ import {
   type BudgetSnapshot,
 } from "../budget-monitor";
 import type { ExtraUsageConfig, RateLimitInfo } from "@/types";
+import { parseRateLimitWarning } from "@/lib/utils/parse-rate-limit-warning";
 
 const makeWriter = () =>
   ({
@@ -207,6 +208,7 @@ describe("BudgetMonitor", () => {
         extraUsageAutoReload: false,
         extraUsageOverflowAllowed: false,
         capReasonOnExhaustion: "paid_daily_free_allowance_cut_off",
+        paidDailyFreeAllowance: { mode: "agent" },
       },
       writer,
       "pro",
@@ -230,6 +232,43 @@ describe("BudgetMonitor", () => {
           capReason: "paid_daily_free_allowance_cut_off",
           limitDollars: 0.1,
         }),
+      }),
+    );
+  });
+
+  it("updates the paid daily allowance banner when a threshold is crossed", () => {
+    const writer = makeWriter();
+    const monitor = new BudgetMonitor(
+      {
+        monthlyLimitPoints: 2500,
+        monthlyRemainingAtStart: 2500,
+        monthlyResetTime: new Date("2026-06-12T00:00:00.000Z"),
+        extraUsageEnabledAtStart: false,
+        extraUsageHasBalanceAtStart: false,
+        extraUsageBalanceAtStart: 0,
+        extraUsageAutoReload: false,
+        extraUsageOverflowAllowed: false,
+        capReasonOnExhaustion: "paid_daily_free_allowance_cut_off",
+        paidDailyFreeAllowance: { mode: "agent" },
+      },
+      writer,
+      "pro",
+    );
+
+    expect(monitor.checkAfterStep(0.2)).toEqual({ type: "continue" });
+    expect(writer.write).toHaveBeenCalledTimes(1);
+    expect(writer.write).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "data-rate-limit-warning",
+        data: {
+          warningType: "paid-daily-free-allowance",
+          resetTime: "2026-06-12T00:00:00.000Z",
+          subscription: "pro",
+          mode: "agent",
+          costLimitDollars: 0.25,
+          usedDollars: 0.2,
+          midStream: true,
+        },
       }),
     );
   });
@@ -384,4 +423,127 @@ it("cuts off total serving cost at the remaining daily Free Agent budget", () =>
       }),
     }),
   );
+});
+
+it("cuts off a weekly Free response with the week's reset in old and new clients", () => {
+  const writer = makeWriter();
+  const weeklyReset = new Date("2026-12-10T15:30:00.000Z");
+  const monitor = new BudgetMonitor(
+    {
+      monthlyLimitPoints: 2500,
+      monthlyRemainingAtStart: 500,
+      monthlyResetTime: weeklyReset,
+      allowancePeriod: "weekly",
+      extraUsageEnabledAtStart: false,
+      extraUsageHasBalanceAtStart: false,
+      extraUsageBalanceAtStart: 0,
+      extraUsageAutoReload: false,
+    },
+    writer,
+    "free",
+  );
+
+  expect(monitor.checkAfterStep(0.06)).toMatchObject({
+    type: "abort",
+    details: { capReason: "free_monthly_exhausted" },
+  });
+  const data = writer.write.mock.lastCall[0].data;
+  // Clients without weekly support still accept a "monthly" bucket.
+  expect(data).toMatchObject({
+    bucketType: "monthly",
+    allowancePeriod: "weekly",
+    cutOff: true,
+    resetTime: weeklyReset.toISOString(),
+  });
+  expect(
+    parseRateLimitWarning(data, { hasUserDismissed: false }),
+  ).toMatchObject({ allowancePeriod: "weekly", resetTime: weeklyReset });
+});
+
+describe("BudgetMonitor stop headroom", () => {
+  const noExtraUsage = {
+    ...baseSnapshot,
+    monthlyRemainingAtStart: 20,
+    extraUsageEnabledAtStart: false,
+  };
+
+  it("reports headroom after each step from the latest step costs", () => {
+    const monitor = new BudgetMonitor(noExtraUsage, makeWriter(), "pro");
+    // A run starting near its limit has no step cost to project from yet.
+    expect(monitor.getStopHeadroom()).toBeUndefined();
+    monitor.checkAfterStep(0.0005); // 5 points → 85%
+    expect(monitor.getStopHeadroom()).toEqual({
+      remainingPoints: 15,
+      recentStepCostPoints: 5,
+      usedPercent: 85,
+    });
+    monitor.checkAfterStep(0.0011); // a 6-point step
+    for (const cost of [0.0012, 0.0013, 0.0014]) monitor.checkAfterStep(cost);
+    // The expensive step has left the recent window.
+    expect(monitor.getStopHeadroom()).toEqual({
+      remainingPoints: 6,
+      recentStepCostPoints: 1,
+      usedPercent: 94,
+    });
+  });
+
+  it.each([
+    ["overflow is disallowed", { extraUsageOverflowAllowed: false }, 0],
+    ["the monthly cap is spent", { extraUsageMonthlyRemainingAtStart: 0 }, 0],
+    [
+      "the balance is empty",
+      { extraUsageAutoReload: false, extraUsageBalanceAtStart: 0 },
+      0,
+    ],
+    [
+      "a balance covers some overflow",
+      { extraUsageAutoReload: false, extraUsageBalanceAtStart: 0.002 },
+      20,
+    ],
+    [
+      "a monthly cap limits auto-reload",
+      { extraUsageMonthlyRemainingAtStart: 0.001 },
+      10,
+    ],
+  ])("counts extra usage when %s", (_, overrides, overflowPoints) => {
+    const monitor = new BudgetMonitor(
+      { ...baseSnapshot, ...overrides, monthlyRemainingAtStart: 20 },
+      makeWriter(),
+      "pro",
+    );
+    monitor.checkAfterStep(0.0011);
+    expect(monitor.getStopHeadroom()?.remainingPoints).toBe(9 + overflowPoints);
+  });
+
+  it("reports no stop when uncapped auto-reload absorbs overflow", () => {
+    const monitor = new BudgetMonitor(
+      { ...baseSnapshot, monthlyRemainingAtStart: 20 },
+      makeWriter(),
+      "pro",
+    );
+    monitor.checkAfterStep(0.0011);
+    expect(monitor.getStopHeadroom()).toBeUndefined();
+  });
+
+  it.each([
+    ["included usage only", noExtraUsage],
+    [
+      "a partial extra-usage balance",
+      {
+        ...noExtraUsage,
+        extraUsageEnabledAtStart: true,
+        extraUsageAutoReload: false,
+        extraUsageBalanceAtStart: 0.0013,
+      },
+    ],
+  ])("runs out of headroom exactly when %s stops the run", (_, snapshot) => {
+    const monitor = new BudgetMonitor(snapshot, makeWriter(), "pro");
+    for (let step = 1; step <= 10; step++) {
+      const decision = monitor.checkAfterStep(step * 0.0006);
+      const { remainingPoints } = monitor.getStopHeadroom()!;
+      expect(decision.type).toBe(remainingPoints < 0 ? "abort" : "continue");
+      if (decision.type === "abort") return;
+    }
+    throw new Error("run never stopped");
+  });
 });

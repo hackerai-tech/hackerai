@@ -4,15 +4,22 @@ import {
   type AgentModelContextFlag,
 } from "@/lib/experiments/agent-model-context";
 import {
-  paidAgentContextAnalyticsProperties,
-  type PaidAgentContextAssignment,
-} from "@/lib/experiments/paid-agent-context";
-import {
   PAID_DEEPSEEK_1017_KEY,
   PAID_MODEL_OUTCOME_EVENT,
 } from "@/lib/experiments/paid-deepseek-1017";
-import { agentRunEventUuid } from "@/lib/analytics/agent-run-reporting";
-import { localStopAnalyticsProperties } from "@/lib/chat/local-connection-stop";
+import {
+  agentRunEventUuid,
+  modelRecoveryAnalyticsProperties,
+} from "@/lib/analytics/agent-run-reporting";
+import {
+  localRecoveryAnalyticsProperties,
+  localStopAnalyticsProperties,
+  type LocalRunRecoverySummary,
+} from "@/lib/chat/local-connection-stop";
+import {
+  resumeAnalyticsProperties,
+  type AgentResumeTrigger,
+} from "@/lib/chat/manual-agent-resume";
 import {
   FREE_ASK_DEEPSEEK_1017_KEY,
   FREE_ASK_MODEL_OUTCOME_EVENT,
@@ -33,6 +40,11 @@ import {
   type WideEventBuilder,
 } from "@/lib/logger";
 import type { ChatApiEndpoint } from "@/lib/api/agent-endpoints";
+import type { ProviderFailedImageReferenceDiagnostics } from "@/lib/ai/provider-failed-image-reference";
+import type {
+  ProviderImageReferenceMatchCounts,
+  ProviderRequestMediaCounts,
+} from "@/lib/ai/provider-request-media";
 import type {
   AgentPermissionMode,
   ChatMode,
@@ -212,6 +224,97 @@ function posthogProviderException(
   // or serialize those properties even when the top-level message is safe.
   return enriched;
 }
+
+const isCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+const IMAGE_DIAGNOSTIC_SHARED_KEYS = [
+  "user_image_parts",
+  "tool_image_parts",
+  "url_expiry_hint_expired_images",
+  "url_expiry_hint_near_images",
+  "url_expiry_hint_later_images",
+  "url_expiry_hint_unknown_images",
+  "user_url_images_with_file_reference_match",
+  "user_url_images_without_file_reference_match",
+] as const;
+
+const IMAGE_DIAGNOSTIC_MEDIA_KEYS = [
+  "url_images",
+  ...IMAGE_DIAGNOSTIC_SHARED_KEYS,
+] as const satisfies readonly (keyof ProviderRequestMediaCounts)[];
+
+const IMAGE_DIAGNOSTIC_MATCH_KEYS = [
+  "image_parts",
+  ...IMAGE_DIAGNOSTIC_SHARED_KEYS,
+] as const satisfies readonly (keyof ProviderImageReferenceMatchCounts)[];
+
+const FAILED_IMAGE_REFERENCE_STATUSES: Record<
+  ProviderFailedImageReferenceDiagnostics["status"],
+  true
+> = {
+  matched: true,
+  unmatched: true,
+  redacted: true,
+  unavailable: true,
+  ambiguous: true,
+  bounded: true,
+  unreadable: true,
+};
+
+const FAILED_IMAGE_REFERENCE_CANDIDATE_COUNTS: Record<
+  NonNullable<ProviderFailedImageReferenceDiagnostics["candidate_count"]>,
+  true
+> = { none: true, one: true, multiple: true };
+
+/**
+ * Flat, parseable image-fetch evidence for a rejected provider request. The
+ * PostHog OTLP exporter truncates each attribute to 2,000 characters and keeps
+ * at most 80 attributes, so the nested provider_request can arrive as invalid
+ * JSON or be dropped. This projection holds only safe-integer counts and closed
+ * enums (worst case well under 2,000 characters); callers place it beside
+ * request_id, ahead of variable-length error fields. Never add URLs or text.
+ */
+const getProviderImageDiagnostic = (
+  category: ProviderErrorCategory,
+  providerRequest: ProviderRequestDiagnostics | undefined,
+): Record<string, number | string> | undefined => {
+  if (category !== "provider_4xx") return undefined;
+  try {
+    const media = providerRequest?.media_counts;
+    if (!media || !isCount(media.url_images) || media.url_images === 0)
+      return undefined;
+
+    const diagnostic: Record<string, number | string> = {};
+    for (const key of IMAGE_DIAGNOSTIC_MEDIA_KEYS) {
+      const value = media[key];
+      if (isCount(value)) diagnostic[key] = value;
+    }
+    const failed = providerRequest.failed_image_reference;
+    const status = failed?.status;
+    if (
+      failed &&
+      typeof status === "string" &&
+      FAILED_IMAGE_REFERENCE_STATUSES[status] === true
+    ) {
+      diagnostic.failed_reference_status = status;
+      const candidateCount = failed.candidate_count;
+      if (
+        typeof candidateCount === "string" &&
+        FAILED_IMAGE_REFERENCE_CANDIDATE_COUNTS[candidateCount] === true
+      )
+        diagnostic.failed_reference_candidate_count = candidateCount;
+      for (const key of IMAGE_DIAGNOSTIC_MATCH_KEYS) {
+        const value = failed.matches?.[key];
+        if (isCount(value)) diagnostic[`failed_reference_${key}`] = value;
+      }
+    }
+    return diagnostic;
+  } catch {
+    // Optional diagnostics cannot prevent the underlying error from being logged.
+    return undefined;
+  }
+};
 
 const truncateLogString = (value: string, maxLength = 500): string =>
   value.length > maxLength ? `${value.slice(0, maxLength)}...` : value;
@@ -940,8 +1043,16 @@ export function createChatLogger(config: ChatLoggerConfig) {
         );
       }
 
+      const providerImageDiagnostic = getProviderImageDiagnostic(
+        category,
+        providerRequest,
+      );
       const phContext = {
         ...builder.getDiagnosticContext(),
+        // Keep within the first OTLP attributes; see getProviderImageDiagnostic.
+        ...(providerImageDiagnostic && {
+          provider_image_diagnostic_v1: providerImageDiagnostic,
+        }),
         event: providerErrorEventName(category),
         chatId: config.chatId,
         endpoint: config.endpoint,
@@ -1342,6 +1453,8 @@ export type AgentAbortSource =
   | "elapsed_timeout"
   | "user_wait_timeout"
   | "user_wait_failed"
+  | "approval_timeout"
+  | "browser_handoff_abandoned"
   | "user_stop"
   | "request_cancel"
   | "unknown";
@@ -1364,11 +1477,14 @@ export function resolveAgentAbortSource({
   stopSource?: import("@/lib/chat/agent-stop-signal").AgentStopSignalSource;
 }): AgentAbortSource | undefined {
   if (outcome !== "aborted") return undefined;
+  if (stopSource === "browser_handoff_abandoned")
+    return "browser_handoff_abandoned";
   if (stoppedDueToBudgetExhaustion) return "budget_exhausted";
   if (stoppedDueToAgentRunSpendCap) return "agent_spend_cap";
   if (stoppedDueToElapsedTimeout) return "elapsed_timeout";
   if (stopSource === "wait_for_user_timeout") return "user_wait_timeout";
   if (stopSource === "wait_for_user") return "user_wait_failed";
+  if (stopSource === "approval_timeout") return "approval_timeout";
   if (userStopRequested) return "user_stop";
   if (requestCancelled) return "request_cancel";
   return "unknown";
@@ -1377,8 +1493,6 @@ export function resolveAgentAbortSource({
 type AgentCompletionAnalyticsArgs = {
   agentModelContextVariant?: AgentModelContextVariant;
   agentModelContextFlag?: AgentModelContextFlag;
-  /** Added by run reporting for paid_agent_context_480k_v1 assignments. */
-  paidAgentContext?: PaidAgentContextAssignment;
   cacheHistoryTelemetry?: import("@/lib/analytics/cache-history").CacheHistoryTelemetry;
   usageMeasurement?: ReturnType<
     import("@/lib/usage-tracker").UsageTracker["measurementProperties"]
@@ -1445,12 +1559,22 @@ type AgentCompletionAnalyticsArgs = {
   providerRecoverySucceeded?: boolean;
   /** First abort reason; only a constructed error contributes closed fields. */
   localConnectionLostError?: unknown;
+  /** Added by run reporting; only its own history contributes closed fields. */
+  modelRecoveryHistory?: unknown;
+  /** Added by run reporting: outages the watched local host recovered from. */
+  localRecoverySummary?: LocalRunRecoverySummary;
+  /** Added by run reporting: the manual-resume stop this run resumed. */
+  resumeFromFinishReason?: string;
+  resumeTrigger?: AgentResumeTrigger;
+  /** Added by run reporting: the project the task belongs to, if any. */
+  projectId?: string;
+  /** Added by run reporting: general-delegation tools were available. */
+  generalDelegationAvailable?: boolean;
 };
 
 export function captureAgentRun({
   agentModelContextFlag = AGENT_MODEL_CONTEXT_FLAG,
   agentModelContextVariant,
-  paidAgentContext,
   cacheHistoryTelemetry,
   usageMeasurement,
   abliteratedProviderSummary,
@@ -1508,6 +1632,12 @@ export function captureAgentRun({
   providerRecoveryModels,
   providerRecoverySucceeded,
   localConnectionLostError,
+  modelRecoveryHistory,
+  localRecoverySummary,
+  resumeFromFinishReason,
+  resumeTrigger,
+  projectId,
+  generalDelegationAvailable,
 }: Omit<
   AgentCompletionAnalyticsArgs,
   | "endpoint"
@@ -1665,7 +1795,6 @@ export function captureAgentRun({
       ...(agentModelContextVariant && {
         [`$feature/${agentModelContextFlag}`]: agentModelContextVariant,
       }),
-      ...paidAgentContextAnalyticsProperties(paidAgentContext),
       ...cacheHistoryProperties(cacheHistoryTelemetry),
       ...usageMeasurement,
       ...(handledToolFailureCount !== undefined && {
@@ -1675,6 +1804,8 @@ export function captureAgentRun({
       subscription,
       subscription_tier: subscription,
       chat_id: chatId,
+      ...(projectId && { project_id: projectId }),
+      ...(generalDelegationAvailable && { subagent_available: true }),
       outcome,
       ...(outcome === "aborted" &&
         abortSource && { abort_source: abortSource }),
@@ -1801,6 +1932,7 @@ export function captureAgentRun({
         configured_max_steps: stepLimitTelemetry.configuredMaxSteps,
         agent_step_count: stepLimitTelemetry.stepCount,
         step_limit_reached: stepLimitTelemetry.stepLimitReached,
+        final_step_has_text: stepLimitTelemetry.finalStepHasText,
         initial_todo_count: stepLimitTelemetry.initialTodoCount,
         initial_unfinished_todo_count:
           stepLimitTelemetry.initialUnfinishedTodoCount,
@@ -1821,6 +1953,12 @@ export function captureAgentRun({
         budget_abort_mid_stream: budgetAbortDetails.midStream,
       }),
       ...localStopAnalyticsProperties(localConnectionLostError),
+      ...localRecoveryAnalyticsProperties(
+        localRecoverySummary,
+        localConnectionLostError,
+      ),
+      ...resumeAnalyticsProperties(resumeFromFinishReason, resumeTrigger),
+      ...modelRecoveryAnalyticsProperties(modelRecoveryHistory, outcome),
       ...getExperimentAnalyticsProperties(experiment),
     },
   });
@@ -2011,7 +2149,6 @@ export function captureAgentCompletionAnalytics(
   captureAgentRun({
     agentModelContextVariant: args.agentModelContextVariant,
     agentModelContextFlag: args.agentModelContextFlag,
-    paidAgentContext: args.paidAgentContext,
     cacheHistoryTelemetry: args.cacheHistoryTelemetry,
     usageMeasurement: args.usageMeasurement,
     abliteratedProviderSummary: args.abliteratedProviderSummary,
@@ -2070,6 +2207,12 @@ export function captureAgentCompletionAnalytics(
     providerRecoveryModels: args.providerRecoveryModels,
     providerRecoverySucceeded: args.providerRecoverySucceeded,
     localConnectionLostError: args.localConnectionLostError,
+    modelRecoveryHistory: args.modelRecoveryHistory,
+    localRecoverySummary: args.localRecoverySummary,
+    resumeFromFinishReason: args.resumeFromFinishReason,
+    resumeTrigger: args.resumeTrigger,
+    projectId: args.projectId,
+    generalDelegationAvailable: args.generalDelegationAvailable,
   });
 }
 
@@ -2105,10 +2248,7 @@ export function captureUsageCost({
   usageSettlementId,
   usageLog,
   subagent,
-  paidAgentContext,
 }: {
-  /** Added by run reporting for paid_agent_context_480k_v1 assignments. */
-  paidAgentContext?: PaidAgentContextAssignment;
   cacheHistoryTelemetry?: import("@/lib/analytics/cache-history").CacheHistoryTelemetry;
   usageMeasurement?: ReturnType<
     import("@/lib/usage-tracker").UsageTracker["measurementProperties"]
@@ -2269,7 +2409,6 @@ export function captureUsageCost({
           paidDailyFreeAllowance.resetTimestamp,
       }),
       ...getExperimentAnalyticsProperties(experiment),
-      ...paidAgentContextAnalyticsProperties(paidAgentContext),
     },
   });
 }

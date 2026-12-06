@@ -2,6 +2,7 @@ import {
   isToolInputValidationError,
   SAFE_TOOL_INPUT_ERROR_TEXT,
 } from "../chat/tool-error-display";
+import { RETEST_REMINDER_PART_TYPE } from "../schedules/retest-reminder";
 
 type SharedFindingPart = {
   type: "data-shared-finding";
@@ -14,7 +15,8 @@ type SharedFindingPart = {
 };
 
 const VALID_SEVERITIES = new Set(["critical", "high", "medium", "low", "info"]);
-// Retest and hunt parts carry private targets, observations and evidence paths.
+// Retest and hunt parts carry private targets, observations and evidence
+// paths; schedule parts carry the owner's private schedule names.
 const PRIVATE_FINDING_FOLLOWUP_TOOLS = new Set([
   "get_finding_retests",
   "start_finding_retest",
@@ -25,6 +27,7 @@ const PRIVATE_FINDING_FOLLOWUP_TOOLS = new Set([
   "start_finding_hunt",
   "record_finding_hunt_candidate",
   "complete_finding_hunt",
+  "manage_schedules",
 ]);
 
 const sanitizeFindingToolPart = (part: any): SharedFindingPart | null => {
@@ -64,6 +67,8 @@ const sanitizeFindingToolPart = (part: any): SharedFindingPart | null => {
 
 export const sanitizeFindingPartsForShare = (parts: any[]): any[] =>
   parts.flatMap((part) => {
+    // A prepared retest request is the owner's private follow-up.
+    if (part?.type === RETEST_REMINDER_PART_TYPE) return [];
     if (
       (part?.type === "dynamic-tool" &&
         PRIVATE_FINDING_FOLLOWUP_TOOLS.has(part?.toolName)) ||

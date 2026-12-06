@@ -3,10 +3,14 @@ import {
   captureAuthenticatedEvent,
   getIdentifiedAnalyticsUserId,
 } from "../client";
+import { sampleDiagnosticOperation } from "../diagnostic-sampling";
 
 jest.mock("../client", () => ({
   captureAuthenticatedEvent: jest.fn(),
   getIdentifiedAnalyticsUserId: jest.fn(),
+}));
+jest.mock("../diagnostic-sampling", () => ({
+  sampleDiagnosticOperation: jest.fn(() => false),
 }));
 
 describe("visible chat timings", () => {
@@ -22,6 +26,113 @@ describe("visible chat timings", () => {
     });
   });
   afterEach(() => jest.restoreAllMocks());
+
+  describe("routine response sampling", () => {
+    const sampled = jest.mocked(sampleDiagnosticOperation);
+    type Scenario = {
+      firstText?: number | null;
+      secondText?: number;
+      finishAt?: number;
+      background?: boolean;
+      outcome?: "aborted" | "error" | "navigated";
+      superseded?: boolean;
+    };
+    // Defaults are just inside every routine threshold.
+    const respond = ({
+      firstText = 9_999,
+      secondText = 14_998,
+      finishAt = 44_997,
+      background = false,
+      outcome,
+      superseded = false,
+    }: Scenario = {}) => {
+      const tracker = new ChatPerformanceTracker();
+      tracker.start("chat", "agent", []);
+      const id = tracker.id!;
+      if (firstText !== null) {
+        now = firstText;
+        tracker.textPainted(id);
+        now = secondText;
+        tracker.textPainted(id);
+      }
+      if (background) tracker.background();
+      now = finishAt;
+      if (superseded) tracker.start("chat", "agent", []);
+      else tracker.finish(outcome);
+      return id;
+    };
+
+    beforeEach(() => sampled.mockReturnValue(false));
+
+    it("drops an unselected routine foreground response", () => {
+      respond();
+      expect(captureAuthenticatedEvent).not.toHaveBeenCalled();
+    });
+
+    it("emits a response selected by its opaque sample ID at its inclusion probability", () => {
+      let selectedId = "";
+      sampled.mockImplementation((id) => id === selectedId);
+      const tracker = new ChatPerformanceTracker();
+      tracker.start("chat", "ask", []);
+      selectedId = tracker.id!;
+      now = 1000;
+      tracker.textPainted(selectedId);
+      now = 2000;
+      tracker.finish();
+      expect(sampled).toHaveBeenCalledWith(selectedId, 0.1);
+      expect(captureAuthenticatedEvent).toHaveBeenCalledWith(
+        "chat_visible_response_performance",
+        expect.objectContaining({
+          sample_id: selectedId,
+          outcome: "completed",
+          first_visible_text_ms: 1000,
+          trailing_text_wait_ms: 1000,
+          performance_event_version: 2,
+          telemetry_sample_rate: 0.1,
+        }),
+      );
+    });
+
+    it.each<[string, Scenario, Record<string, unknown>]>([
+      ["error", { outcome: "error" }, { outcome: "error" }],
+      ["abort", { outcome: "aborted" }, { outcome: "aborted" }],
+      ["navigation", { outcome: "navigated" }, { outcome: "navigated" }],
+      ["superseded request", { superseded: true }, { outcome: "superseded" }],
+      [
+        "missing visible text",
+        { firstText: null },
+        { visible_text_observed: false, first_visible_text_ms: null },
+      ],
+      ["background", { background: true }, { backgrounded: true }],
+      [
+        "first text at 10s",
+        { firstText: 10_000, secondText: 10_001, finishAt: 10_002 },
+        { first_visible_text_ms: 10_000 },
+      ],
+      [
+        "5s text update stall",
+        { secondText: 14_999 },
+        { max_visible_text_gap_ms: 5000, visible_text_gap_ge5s_count: 1 },
+      ],
+      [
+        "30s tail after the last text",
+        { finishAt: 44_998 },
+        { trailing_text_wait_ms: 30_000 },
+      ],
+    ])("keeps every response with %s", (_, scenario, expected) => {
+      const id = respond(scenario);
+      expect(captureAuthenticatedEvent).toHaveBeenCalledTimes(1);
+      expect(captureAuthenticatedEvent).toHaveBeenCalledWith(
+        "chat_visible_response_performance",
+        expect.objectContaining({
+          ...expected,
+          sample_id: id,
+          performance_event_version: 2,
+          telemetry_sample_rate: 1,
+        }),
+      );
+    });
+  });
 
   it("reports first rendered text and gaps without content", () => {
     const tracker = new ChatPerformanceTracker();

@@ -65,9 +65,15 @@ describe("formatDuration", () => {
     expect(formatDuration(59_400)).toBe("59s");
   });
 
+  it("switches to minutes when a duration rounds up to 60 seconds", () => {
+    expect(formatDuration(59_500)).toBe("1m 0s");
+    expect(formatDuration(59_999)).toBe("1m 0s");
+  });
+
   it("formats >=1m durations as minutes and seconds", () => {
     expect(formatDuration(60_000)).toBe("1m 0s");
     expect(formatDuration(96_000)).toBe("1m 36s");
+    expect(formatDuration(119_600)).toBe("2m 0s");
     expect(formatDuration(120_000)).toBe("2m 0s");
     expect(formatDuration(3_661_000)).toBe("61m 1s");
   });

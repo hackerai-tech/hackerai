@@ -1,5 +1,6 @@
 import type { UIMessage } from "ai";
 import { safeCountTokens } from "@/lib/token-utils";
+import { collectSandboxDeliveryReceipts } from "@/lib/chat/sandbox-attachment-links";
 
 /**
  * Default rolling token budget for tool outputs (protection window).
@@ -30,6 +31,9 @@ const PROTECTED_TOOLS = new Set([
   "delete_note",
   "create_vulnerability_report",
   "update_vulnerability_report",
+  // Delivery receipts are the model's record of what the user received and
+  // resolve inline sandbox: links after reload. Each file adds a small receipt.
+  "get_terminal_files",
 ]);
 
 const TOOL_TYPE_PREFIX = "tool-";
@@ -126,6 +130,79 @@ const fileMutationOutcome = (output: any, explicitFailure: boolean): string => {
   return "outcome unknown";
 };
 
+type FileDeliveryOutput = {
+  files?: unknown;
+  fileUrls?: unknown;
+  failedFiles?: unknown;
+  deliveryReceipts?: unknown;
+};
+
+const asFileDeliveryOutput = (output: unknown): FileDeliveryOutput | null =>
+  output && typeof output === "object" && !Array.isArray(output)
+    ? (output as FileDeliveryOutput)
+    : null;
+
+const deliveryEntries = (value: unknown): Array<Record<string, unknown>> =>
+  Array.isArray(value)
+    ? value.filter(
+        (entry): entry is Record<string, unknown> =>
+          !!entry && typeof entry === "object",
+      )
+    : [];
+
+const deliveryPath = (entry: Record<string, unknown>): string =>
+  typeof entry.path === "string"
+    ? entry.path.replace(/[\r\n]+/g, " ").slice(0, 512)
+    : "unknown";
+
+/**
+ * Lists every delivered and failed path from a get_terminal_files result so a
+ * compacted record still says exactly which files the user received.
+ */
+const summarizeFileDelivery = (output: unknown): string => {
+  const delivery = asFileDeliveryOutput(output);
+  if (!delivery) return "[Files: no delivery result; treat as not delivered]";
+  const delivered = [
+    ...deliveryEntries(delivery.files),
+    // Legacy messages stored successful deliveries as fileUrls.
+    ...deliveryEntries(delivery.fileUrls),
+  ].map(deliveryPath);
+  const failed = deliveryEntries(delivery.failedFiles).map(deliveryPath);
+  const total = delivered.length + failed.length;
+  const parts = [
+    `delivered ${delivered.length} of ${total} file(s)${
+      delivered.length ? `: ${delivered.join(", ")}` : ""
+    }`,
+    failed.length && `failed ${failed.length}: ${failed.join(", ")}`,
+  ].filter(Boolean);
+  return `[Files: ${parts.join("; ")}]`;
+};
+
+/** Keeps the fields the file card and inline sandbox links read after reload. */
+const compactFileDeliveryForStorage = (output: unknown): unknown => {
+  const delivery = asFileDeliveryOutput(output);
+  if (!delivery) return compactToolInputForStorage(output);
+  return {
+    result: summarizeFileDelivery(delivery),
+    files: deliveryEntries(delivery.files).map(({ path }) => ({ path })),
+    failedFiles: deliveryEntries(delivery.failedFiles).map(
+      ({ path, reason }) => ({
+        path,
+        ...(typeof reason === "string" && {
+          reason: truncateStorageString(reason, 200),
+        }),
+      }),
+    ),
+    deliveryReceipts: deliveryEntries(delivery.deliveryReceipts),
+    ...(Array.isArray(delivery.fileUrls) && {
+      fileUrls: deliveryEntries(delivery.fileUrls).map(({ path }) => ({
+        path,
+      })),
+    }),
+    __hackeraiStorageCompacted: true,
+  };
+};
+
 /**
  * Builds a compact placeholder string given the tool name, its input args, and output.
  * Shared by both UIMessage and ModelMessage pruners.
@@ -146,7 +223,8 @@ const buildPlaceholderFromParts = (
         (input?.action
           ? `${input.action} ${input.session ?? ""}`.trim()
           : "unknown");
-      const shortCmd = cmd.length > 80 ? cmd.slice(0, 77) + "..." : cmd;
+      const shortCmd =
+        cmd.length > 80 ? sliceStorageText(cmd, 0, 77) + "..." : cmd;
       const exitCode =
         output?.exitCode ??
         output?.exit_code ??
@@ -248,10 +326,8 @@ const buildPlaceholderFromParts = (
       return `[Search: '${query}']`;
     }
 
-    case "get_terminal_files": {
-      const n = Array.isArray(output) ? output.length : "?";
-      return `[Files: retrieved ${n} files]`;
-    }
+    case "get_terminal_files":
+      return summarizeFileDelivery(output);
 
     case "open_url": {
       const url = input?.url ?? "unknown";
@@ -277,6 +353,12 @@ const buildPlaceholder = (part: ToolPart): string => {
 const isCompactPlaceholderOutput = (output: unknown): output is string =>
   typeof output === "string" && COMPACT_PLACEHOLDER_PATTERN.test(output);
 
+/** Replaces a completed part's full result with its placeholder, once. */
+const withCompactOutput = (part: ToolPart): ToolPart =>
+  isCompactPlaceholderOutput(part.output)
+    ? part
+    : { ...part, output: buildPlaceholder(part) };
+
 const isPrunableToolPart = (part: ToolPart): boolean => {
   const toolName = part.type?.startsWith(TOOL_TYPE_PREFIX)
     ? part.type.slice(TOOL_TYPE_PREFIX.length)
@@ -295,21 +377,35 @@ const isCompletedToolPart = (part: ToolPart): boolean =>
   (part.state === "output-available" || part.state === "output-error") &&
   part.output != null;
 
+const splitsPairAt = (value: string, offset: number): boolean =>
+  (value.codePointAt(offset - 1) ?? 0) > 0xffff;
+
+// Move an edge inward if retaining it would split a UTF-16 surrogate pair.
+const sliceStorageText = (
+  value: string,
+  start: number,
+  end = value.length,
+): string => {
+  const safeStart = splitsPairAt(value, start) ? start + 1 : start;
+  const safeEnd = splitsPairAt(value, end) ? end - 1 : end;
+  return value.slice(safeStart, safeEnd);
+};
+
 const truncateStorageString = (
   value: string,
   maxLength = STORAGE_TOOL_INPUT_STRING_LIMIT,
 ): string => {
   if (value.length <= maxLength) return value;
   if (maxLength <= STORAGE_COMPACTED_STRING_SUFFIX.length) {
-    return value.slice(0, maxLength);
+    return sliceStorageText(value, 0, maxLength);
   }
 
   const contentBudget = maxLength - STORAGE_COMPACTED_STRING_SUFFIX.length;
   const headBudget = Math.ceil(contentBudget * 0.65);
   const tailBudget = contentBudget - headBudget;
 
-  return `${value.slice(0, headBudget)}${STORAGE_COMPACTED_STRING_SUFFIX}${
-    tailBudget > 0 ? value.slice(-tailBudget) : ""
+  return `${sliceStorageText(value, 0, headBudget)}${STORAGE_COMPACTED_STRING_SUFFIX}${
+    tailBudget > 0 ? sliceStorageText(value, value.length - tailBudget) : ""
   }`;
 };
 
@@ -368,6 +464,32 @@ const compactToolInputForStorage = (value: unknown, depth = 0): unknown => {
   return compacted;
 };
 
+/**
+ * The file card reads `input.files` as path strings, so storage compaction
+ * keeps that list complete and string-only instead of appending a marker.
+ */
+const compactToolPartInputForStorage = (
+  toolName: string | null,
+  input: unknown,
+): unknown => {
+  if (
+    toolName !== "get_terminal_files" ||
+    !input ||
+    typeof input !== "object" ||
+    Array.isArray(input) ||
+    !Array.isArray((input as { files?: unknown }).files)
+  ) {
+    return compactToolInputForStorage(input);
+  }
+  const { files, ...rest } = input as { files: unknown[] };
+  return {
+    ...(compactToolInputForStorage(rest) as Record<string, unknown>),
+    files: files
+      .filter((path): path is string => typeof path === "string")
+      .map((path) => truncateStorageString(path, 512)),
+  };
+};
+
 const compactNoteForStorage = (value: unknown): unknown => {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return compactToolInputForStorage(value);
@@ -419,6 +541,9 @@ const compactProtectedToolOutputForStorage = (
   toolName: string,
   output: unknown,
 ): unknown => {
+  if (toolName === "get_terminal_files") {
+    return compactFileDeliveryForStorage(output);
+  }
   if (
     toolName !== "list_notes" ||
     !output ||
@@ -455,13 +580,13 @@ const compactToolPartForStorage = (
   }
 
   return {
-    ...part,
-    input: compactToolInputForStorage(part.input),
-    output: PROTECTED_TOOLS.has(toolName)
-      ? compactProtectedToolOutputForStorage(toolName, part.output)
-      : isCompactPlaceholderOutput(part.output)
-        ? part.output
-        : buildPlaceholder(part),
+    ...(PROTECTED_TOOLS.has(toolName)
+      ? {
+          ...part,
+          output: compactProtectedToolOutputForStorage(toolName, part.output),
+        }
+      : withCompactOutput(part)),
+    input: compactToolPartInputForStorage(toolName, part.input),
   };
 };
 
@@ -626,7 +751,7 @@ const compactReasoningParts = (
         text: `${STORAGE_COMPACTED_REASONING_PREFIX.slice(
           0,
           prefixBudget,
-        )}${tailBudget > 0 ? text.slice(-tailBudget) : ""}`,
+        )}${tailBudget > 0 ? sliceStorageText(text, text.length - tailBudget) : ""}`,
       };
     })
     .filter((part): part is UIMessage["parts"][number] => part !== null)
@@ -707,7 +832,10 @@ const compactNonCompletedPartForStorage = (
   if (toolPart.type?.startsWith(TOOL_TYPE_PREFIX)) {
     return {
       ...toolPart,
-      input: compactToolInputForStorage(toolPart.input),
+      input: compactToolPartInputForStorage(
+        toolPart.type.slice(TOOL_TYPE_PREFIX.length),
+        toolPart.input,
+      ),
     } as UIMessage["parts"][number];
   }
 
@@ -721,34 +849,53 @@ const compactNonCompletedPartForStorage = (
   return part;
 };
 
+type TextPart = Extract<
+  UIMessage["parts"][number],
+  { type: "text" | "reasoning" }
+>;
+
+const isTextPart = (part: UIMessage["parts"][number]): part is TextPart =>
+  (part.type === "text" || part.type === "reasoning") &&
+  typeof part.text === "string";
+
+/** Keeps the longest truncation of a text part that `fits` accepts. */
+const truncateTextPartToFit = (
+  part: TextPart,
+  fits: (candidate: UIMessage["parts"][number]) => boolean,
+): UIMessage["parts"][number] | null => {
+  const truncatedTo = (length: number) =>
+    ({
+      ...part,
+      text: truncateStorageString(part.text, length),
+    }) as UIMessage["parts"][number];
+  let best = truncatedTo(0);
+  if (!fits(best)) return null;
+
+  let low = 1;
+  let high = part.text.length;
+  while (low <= high) {
+    const midpoint = Math.floor((low + high) / 2);
+    const candidate = truncatedTo(midpoint);
+    if (fits(candidate)) {
+      best = candidate;
+      low = midpoint + 1;
+    } else {
+      high = midpoint - 1;
+    }
+  }
+  return best;
+};
+
 const fitSinglePartToByteLimit = (
   part: UIMessage["parts"][number],
   byteLimit: number,
   estimateSizeBytes: (value: unknown) => number,
 ): UIMessage["parts"][number] | null => {
-  if (
-    (part.type === "text" || part.type === "reasoning") &&
-    typeof part.text === "string"
-  ) {
-    let low = 0;
-    let high = part.text.length;
-    let best: UIMessage["parts"][number] | null = null;
-
-    while (low <= high) {
-      const midpoint = Math.floor((low + high) / 2);
-      const candidate = {
-        ...part,
-        text: truncateStorageString(part.text, midpoint),
-      } as UIMessage["parts"][number];
-      if (estimateSizeBytes([candidate]) <= byteLimit) {
-        best = candidate;
-        low = midpoint + 1;
-      } else {
-        high = midpoint - 1;
-      }
-    }
-
-    return best;
+  if (isTextPart(part)) {
+    return truncateTextPartToFit(
+      part,
+      (candidate) => estimateSizeBytes([candidate]) <= byteLimit,
+    );
   }
 
   const toolPart = part as ToolPart;
@@ -813,7 +960,47 @@ const enforceStorageByteLimit = (
     afterSizeBytes = estimateSizeBytes(compactedParts);
   }
 
+  // Fit the largest text first. If it cannot make enough space on its own,
+  // continue with the next largest part before giving up the receipt.
+  const fitTextAroundReceipt = (): boolean => {
+    const textParts = compactedParts
+      .flatMap((part, index) =>
+        isTextPart(part) && part.text.length > 0
+          ? [{ part, index, sizeBytes: estimateSizeBytes(part) }]
+          : [],
+      )
+      .sort((a, b) => b.sizeBytes - a.sizeBytes);
+    const fittedParts = compactedParts.slice();
+    let shortenedCount = 0;
+
+    for (const { part, index } of textParts) {
+      const fittedPart = truncateTextPartToFit(part, (candidate) => {
+        fittedParts[index] = candidate;
+        return estimateSizeBytes(fittedParts) <= byteLimit;
+      });
+      shortenedCount++;
+      if (fittedPart) {
+        fittedParts[index] = fittedPart;
+        compactedParts = fittedParts;
+        compactedCount += shortenedCount;
+        afterSizeBytes = estimateSizeBytes(compactedParts);
+        return true;
+      }
+      fittedParts[index] = { ...part, text: "" };
+    }
+
+    return false;
+  };
+
   while (compactedParts.length > 1 && afterSizeBytes > byteLimit) {
+    // Inline sandbox links resolve only through stored delivery receipts, so
+    // shorten text rather than drop a receipt while that alone meets the cap.
+    if (
+      collectSandboxDeliveryReceipts([compactedParts[0]]).length > 0 &&
+      fitTextAroundReceipt()
+    ) {
+      break;
+    }
     compactedParts = compactedParts.slice(1);
     compactedCount++;
     afterSizeBytes = estimateSizeBytes(compactedParts);
@@ -1065,13 +1252,7 @@ export function pruneToolOutputs(
     const newParts = msg.parts.map((part, pi) => {
       if (!toPrune.has(`${mi}:${pi}`)) return part;
 
-      const toolPart = part as ToolPart;
-      const placeholder = buildPlaceholder(toolPart);
-
-      return {
-        ...toolPart,
-        output: placeholder,
-      } as typeof part;
+      return withCompactOutput(part as ToolPart) as typeof part;
     });
 
     return { ...msg, parts: newParts } as typeof msg;

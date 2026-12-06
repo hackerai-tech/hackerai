@@ -21,6 +21,10 @@ import {
 import { validateMonthlyCapDollars } from "./lib/extraUsageValidation";
 import { consumeBundleReservation } from "./lib/extraUsageBundleCap";
 import { redactSensitiveErrorMessage } from "../lib/utils/error-redaction";
+import {
+  DELETED_CUSTOMER_DISPUTE_REVIEW,
+  isDeletedCustomerReview,
+} from "../lib/billing/fraud-webhook-review";
 
 type ExtraUsagePurchaseStatus = "created" | "paid_seen" | "credited" | "failed";
 type ExtraUsagePurchaseRoute =
@@ -299,7 +303,7 @@ const STALE_CLAIM_MS = 10 * 60 * 1000;
  * both pass the pre-check and both run side effects before either landed the
  * mark.
  *
- * Returns one of four states atomically:
+ * Returns one of these states atomically:
  *   - "acquired"          : caller now owns the claim; run handler, mark it
  *                           handled, then finalize on success
  *   - "already_processed" : event was finalized previously; skip with 200
@@ -307,6 +311,9 @@ const STALE_CLAIM_MS = 10 * 60 * 1000;
  *   - "claim_held"        : another worker is currently processing this event;
  *                           return a retryable non-2xx response so a failed
  *                           holder does not lose the provider delivery
+ *   - "review_required"   : leave the claim in review. acknowledgeReview is
+ *                           only returned for a recorded deleted-customer
+ *                           dispute that reached review before cleanup
  *
  * If a `pending` row's claim is older than STALE_CLAIM_MS, this mutation
  * reclaims it and returns "acquired" — this is what allows Stripe webhook
@@ -327,6 +334,7 @@ export const claimWebhookProcessing = mutation({
       v.literal("claim_held"),
       v.literal("review_required"),
     ),
+    acknowledgeReview: v.optional(v.literal(true)),
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
@@ -376,6 +384,17 @@ export const claimWebhookProcessing = mutation({
       return { state: "already_processed" as const };
     }
     if (status === "review_required") {
+      if (
+        hadSourceId &&
+        args.sourceId === existing.source_id &&
+        existing.review_reason === DELETED_CUSTOMER_DISPUTE_REVIEW &&
+        existing.review_customer_id
+      ) {
+        return {
+          state: "review_required" as const,
+          acknowledgeReview: true as const,
+        };
+      }
       return { state: "review_required" as const };
     }
     if (status === "handled") {
@@ -469,6 +488,14 @@ export const markFraudWebhookReviewRequired = mutation({
       existing.claim_token !== args.claimToken
     )
       throw new Error("Fraud webhook claim no longer owns review");
+    if (
+      isDeletedCustomerReview(args.reason) &&
+      (existing.status !== "pending" || !existing.source_id)
+    ) {
+      throw new Error(
+        "Deleted-customer review requires a pre-cleanup fraud claim",
+      );
+    }
     await ctx.db.patch(existing._id, {
       status: "review_required",
       review_customer_id: args.customerId,

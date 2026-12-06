@@ -9,11 +9,16 @@ import {
   getSafeToolErrorText,
   isToolInputValidationError as isToolInputValidationErrorValue,
 } from "@/lib/chat/tool-error-display";
-import type { AgentAutoReviewLifecycleStatus, SidebarTerminal } from "@/types";
+import type {
+  AgentAutoReviewLifecycleStatus,
+  SidebarTerminal,
+  SidebarTerminalCommandSource,
+} from "@/types";
 import {
   isUserStoppedToolError,
   LOCAL_CONNECTION_LOST_TOOL_ERROR_TEXT,
 } from "@/lib/chat/tool-abort-utils";
+import { CLOUD_UNAVAILABLE_AGENT_GUIDANCE } from "@/lib/ai/tools/utils/cloud-unavailability-message";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -373,6 +378,16 @@ const AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS = new Map([
   ],
 ]);
 
+const stripCloudUnavailableGuidance = (output: string): string => {
+  const trimmed = output.trimEnd();
+  const guidance = CLOUD_UNAVAILABLE_AGENT_GUIDANCE.find((suffix) =>
+    trimmed.endsWith(suffix),
+  );
+  return guidance
+    ? trimmed.slice(0, -guidance.length) + output.slice(trimmed.length)
+    : output;
+};
+
 /**
  * Removes platform-authored recovery guidance before terminal output is shown
  * in the Computer sidebar. The persisted/model-facing tool result is unchanged.
@@ -403,7 +418,7 @@ export function stripAgentOnlyTerminalGuidance(output: string): string {
     userFacingOutput = userFacingOutput.replace(suffix, "");
   }
 
-  return userFacingOutput;
+  return stripCloudUnavailableGuidance(userFacingOutput);
 }
 
 // ---------------------------------------------------------------------------
@@ -544,11 +559,24 @@ export function computeShellTerminalBlock(
   const shellPid = shellInput?.pid ?? shellOutput?.pid;
   const shellSession = shellInput?.session ?? shellOutput?.session;
 
+  // The sidebar text and the input field it came from are chosen together:
+  // an interactive brief wins over its command, then command, then brief.
+  // Labels (action names, failure text) carry no source.
+  let commandSource: SidebarTerminalCommandSource | undefined;
+  if (isInteractiveAction && shellInput?.brief) {
+    commandSource = "interactive_brief";
+  } else if (isShellTool ? shellInput?.command : legacyCommand) {
+    commandSource = "command";
+  } else if (isShellTool && shellInput?.brief) {
+    commandSource = "brief";
+  }
+
   const sidebarContent: SidebarTerminal | null =
     !displayCommand && !isInteractiveAction
       ? null
       : {
           command: isInteractiveAction ? displayTarget : displayCommand,
+          ...(commandSource && { commandSource }),
           output: stripAgentOnlyTerminalGuidance(finalOutput),
           isExecuting,
           executionPhase,

@@ -1,10 +1,20 @@
 import { hasMeaningfulToolInput } from "@/lib/chat/tool-abort-utils";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import {
+  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_1017_SLUG,
+} from "@/lib/experiments/paid-deepseek-1017";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
 import { getAgentContextBudget } from "@/lib/ai/agent-context-budget";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import type { ToolResultCycle } from "@/lib/chat/tool-loop-observer";
 import type { SubscriptionTier } from "@/types";
 import { OUTPUT_LIMIT_FINISH_REASON } from "@/lib/chat/stop-conditions";
+import {
+  extractErrorDetails,
+  getProviderErrorCategory,
+  isProviderRequestRejectionError,
+} from "@/lib/utils/error-utils";
 import {
   isStaticToolUIPart,
   type UIMessage,
@@ -177,10 +187,57 @@ const DEEPSEEK_PRO_MODEL = "model-deepseek-v4-pro-0813";
 const DEEPSEEK_PRO_RECOVERY_CHAIN = ["model-glm-5.3", "model-kimi-k3"] as const;
 
 /**
- * Return the next bounded app-side recovery after a stream disconnect.
- * Max uses GLM for Grok text recovery or DeepSeek 1017 for images/control,
- * then a context-checked Grok attempt. Existing Pro
- * recovery remains DeepSeek Pro -> GLM -> Kimi. Counts are attempts started.
+ * First recovery for a durable Max Agent run: Grok 4.6 on Amazon Bedrock
+ * before DeepSeek 1017. It serves legacy xAI-direct Grok runs, since Bedrock
+ * can answer requests xAI refuses, and text-only Max Ergo.
+ */
+export const getMaxAgentFirstRecoveryModel = ({
+  mode,
+  selectedModelOverride,
+  baselineModel,
+}: {
+  mode: string;
+  selectedModelOverride?: string;
+  baselineModel: string;
+}): typeof GROK_4_6_BEDROCK_MODEL_KEY | undefined =>
+  mode === "agent" &&
+  selectedModelOverride === "hackerai-max" &&
+  (baselineModel === "model-grok-4.6" || baselineModel === MAX_ERGO_MODEL_KEY)
+    ? GROK_4_6_BEDROCK_MODEL_KEY
+    : undefined;
+
+/**
+ * Admit a DeepSeek 1017 recovery input only within the compaction threshold
+ * its own Agent budget would enforce. An unknown size cannot be admitted.
+ */
+export const fitsDeepSeek1017RecoveryContext = ({
+  requiredContextTokens,
+  agentModelContextEnabled,
+  subscription,
+}: {
+  requiredContextTokens?: number;
+  agentModelContextEnabled?: boolean;
+  subscription?: SubscriptionTier;
+}): boolean => {
+  if (
+    requiredContextTokens === undefined ||
+    !Number.isFinite(requiredContextTokens) ||
+    requiredContextTokens < 0
+  )
+    return false;
+  const budget = getAgentContextBudget({
+    enabled: agentModelContextEnabled,
+    mode: "agent",
+    subscription,
+    modelId: DEEPSEEK_1017_SLUG,
+  });
+  return requiredContextTokens <= getSummarizationThresholdTokens(budget);
+};
+
+/**
+ * Return the next bounded app-side recovery after a failed recovery attempt.
+ * A Max Bedrock recovery can continue on DeepSeek when its context fits.
+ * Existing Pro recovery remains DeepSeek Pro -> GLM -> Kimi.
  */
 export const getNextProviderDisconnectRetryModel = ({
   originalModel,
@@ -190,6 +247,7 @@ export const getNextProviderDisconnectRetryModel = ({
   agentModelContextEnabled,
   subscription,
   requiredContextTokens,
+  afterPromptContextRecovery = false,
 }: {
   originalModel: string;
   failedModel: string;
@@ -198,32 +256,29 @@ export const getNextProviderDisconnectRetryModel = ({
   agentModelContextEnabled?: boolean;
   subscription?: SubscriptionTier;
   requiredContextTokens?: number;
+  /** The failed attempt was the single Grok prompt-context recovery. */
+  afterPromptContextRecovery?: boolean;
 }):
   | (typeof DEEPSEEK_PRO_RECOVERY_CHAIN)[number]
-  | "model-grok-4.6"
+  | typeof DEEPSEEK_1017_MODEL_KEY
   | undefined => {
+  // That recovery already used the run's one DeepSeek attempt; a failure
+  // there is terminal rather than the first of a disconnect chain.
+  if (afterPromptContextRecovery) return undefined;
   if (selectedModelOverride === "hackerai-max") {
-    // Match the recovery already started. New image results can change the
-    // next media policy while GLM is in flight; they must not erase its slot.
+    // Only the first Bedrock or DeepSeek recovery may be followed by one more
+    // attempt. Bedrock is never a later attempt, so its failure needs no count
+    // (a content-filter retry records no disconnect attempt).
     const isFirstRecovery =
-      failedModel === DEEPSEEK_1017_MODEL_KEY ||
-      (originalModel === "model-grok-4.6" && failedModel === "model-glm-5.3");
-    if (
-      completedRetryCount !== 1 ||
-      !isFirstRecovery ||
-      requiredContextTokens === undefined ||
-      !Number.isFinite(requiredContextTokens) ||
-      requiredContextTokens < 0
-    )
-      return;
-    const grokBudget = getAgentContextBudget({
-      enabled: agentModelContextEnabled,
-      mode: "agent",
-      subscription,
-      modelId: "x-ai/grok-4.6",
-    });
-    return requiredContextTokens <= getSummarizationThresholdTokens(grokBudget)
-      ? "model-grok-4.6"
+      failedModel === GROK_4_6_BEDROCK_MODEL_KEY ||
+      (completedRetryCount === 1 && failedModel === DEEPSEEK_1017_MODEL_KEY);
+    return isFirstRecovery &&
+      fitsDeepSeek1017RecoveryContext({
+        requiredContextTokens,
+        agentModelContextEnabled,
+        subscription,
+      })
+      ? DEEPSEEK_1017_MODEL_KEY
       : undefined;
   }
   if (originalModel !== DEEPSEEK_PRO_MODEL) return undefined;
@@ -341,6 +396,184 @@ export const prepareProviderDisconnectContinuation = (
         getPartType(part) === "text" && Boolean(getPartText(part)?.trim()),
     ).length,
   };
+};
+
+/**
+ * Checkpoint for a provider that rejected the next request's prompt before
+ * generating anything. Unlike a disconnect, the rejected step must be empty:
+ * text or tool input in it means the failure is not a clean prompt rejection.
+ * Every tool already in the response must be settled with a known outcome;
+ * an unpaired, approval-pending or unknown call declines rather than becoming
+ * an unknown-outcome record. A response with no assistant message proves no
+ * tool started in this leg.
+ */
+export const prepareProviderPromptRejectionContinuation = (
+  messages: UIMessage[],
+): ProviderDisconnectContinuation | undefined => {
+  if (
+    messages.some(
+      (message) =>
+        message.role === "assistant" &&
+        (message.parts ?? []).some(
+          (part) =>
+            getPartType(part) === "dynamic-tool" ||
+            (isToolPart(part) &&
+              (!isCompletedToolPart(part) || hasUnknownExecutionOutcome(part))),
+        ),
+    )
+  )
+    return undefined;
+  const continuation = prepareProviderDisconnectContinuation(messages, {
+    allowEmptyResponse: true,
+  });
+  if (!continuation || continuation.preservedUnknownToolCount > 0) return;
+  const parts =
+    messages.findLast((message) => message.role === "assistant")?.parts ?? [];
+  const rejectedStep = parts.slice(
+    parts.length - continuation.removedPartCount,
+  );
+  return rejectedStep.every(isFallbackSafeProviderPart)
+    ? continuation
+    : undefined;
+};
+
+/**
+ * Ergo has its own limited Bedrock capacity. A rate limit on an Ergo step is
+ * not a reason to stop the run, because its Grok fallback has separate capacity.
+ */
+const isMaxErgoCapacityError = (failedModel: string, error: unknown) =>
+  failedModel === MAX_ERGO_MODEL_KEY &&
+  getProviderErrorCategory(extractErrorDetails(error)) === "rate_limited";
+
+/**
+ * Continue once on the run's fallback model after a provider refused the next
+ * request before generating anything, such as Amazon Bedrock rejecting a tool
+ * schema after earlier steps completed, or rate-limiting an Ergo step. The
+ * same model would be refused again, so a fallback equal to the refused step's
+ * model declines.
+ */
+export const prepareProviderRequestRejectionContinuation = ({
+  error,
+  failedModel,
+  retryModel,
+  messages,
+  cancelled,
+  alreadyRetried,
+  competingRecovery,
+}: {
+  error: unknown;
+  /** The model of the refused step, not the run's initial model. */
+  failedModel: string;
+  retryModel: string;
+  messages: UIMessage[];
+  cancelled: boolean;
+  alreadyRetried: boolean;
+  /** Another recovery or stop condition owns this failure. */
+  competingRecovery: boolean;
+}): ProviderDisconnectContinuation | undefined =>
+  !cancelled &&
+  !alreadyRetried &&
+  !competingRecovery &&
+  retryModel !== failedModel &&
+  (isProviderRequestRejectionError(error) ||
+    isMaxErgoCapacityError(failedModel, error))
+    ? prepareProviderPromptRejectionContinuation(messages)
+    : undefined;
+
+export type GrokBedrockContextRecoveryReason =
+  | "eligible"
+  | "not_max_bedrock_step"
+  | "cancelled"
+  | "already_retried"
+  | "competing_recovery"
+  | "unsafe_checkpoint"
+  | "size_unknown"
+  | "oversize";
+
+/**
+ * One DeepSeek 1017 continuation after Grok 4.6 on Bedrock rejected a Max
+ * Agent step's prompt as over its window. DeepSeek 1017 has a larger window,
+ * but the rejected prompt is replayed, not shrunk, so admission depends on
+ * the actual continuation's size under DeepSeek's own compaction threshold.
+ * Grok's reported count is not a DeepSeek size: Bedrock counts an image as
+ * hundreds of thousands of prompt tokens, so a request of a few hundred
+ * kilobytes with one or two images can report millions. Only the
+ * continuation's own estimate decides admission.
+ * Returns undefined when the error is not this rejection.
+ */
+export const prepareGrokBedrockContextRecovery = async ({
+  rejection,
+  mode,
+  selectedModelOverride,
+  activeModelName,
+  cancelled,
+  alreadyRetried,
+  competingRecovery,
+  messages,
+  buildRecoveryMessages,
+  estimateRequiredContextTokens,
+  agentModelContextEnabled,
+  subscription,
+}: {
+  rejection: { promptTokens: number; maxTokens: number } | undefined;
+  mode: string;
+  selectedModelOverride?: string;
+  /** The model of the step that failed, not the run's initial model. */
+  activeModelName: string;
+  cancelled: boolean;
+  alreadyRetried: boolean;
+  /** Content filter, loop, image or vision recovery owns this failure. */
+  competingRecovery: boolean;
+  messages: UIMessage[];
+  buildRecoveryMessages: (continuation: UIMessage[]) => UIMessage[];
+  estimateRequiredContextTokens: (
+    messages: UIMessage[],
+  ) => Promise<number | undefined>;
+  agentModelContextEnabled?: boolean;
+  subscription?: SubscriptionTier;
+}): Promise<
+  | { reason: Exclude<GrokBedrockContextRecoveryReason, "eligible"> }
+  | {
+      reason: "eligible";
+      continuation: ProviderDisconnectContinuation;
+      messages: UIMessage[];
+    }
+  | undefined
+> => {
+  if (!rejection) return undefined;
+  const decline = (
+    reason: Exclude<GrokBedrockContextRecoveryReason, "eligible">,
+  ) => ({ reason });
+  if (
+    mode !== "agent" ||
+    selectedModelOverride !== "hackerai-max" ||
+    activeModelName !== GROK_4_6_BEDROCK_MODEL_KEY
+  )
+    return decline("not_max_bedrock_step");
+  if (cancelled) return decline("cancelled");
+  if (alreadyRetried) return decline("already_retried");
+  if (competingRecovery) return decline("competing_recovery");
+  const continuation = prepareProviderPromptRejectionContinuation(messages);
+  if (!continuation) return decline("unsafe_checkpoint");
+  let recoveryMessages: UIMessage[];
+  let requiredContextTokens: number | undefined;
+  try {
+    recoveryMessages = buildRecoveryMessages(continuation.messages);
+    requiredContextTokens =
+      await estimateRequiredContextTokens(recoveryMessages);
+  } catch {
+    return decline("size_unknown");
+  }
+  if (requiredContextTokens === undefined) return decline("size_unknown");
+  if (
+    !fitsDeepSeek1017RecoveryContext({
+      requiredContextTokens,
+      agentModelContextEnabled,
+      subscription,
+    })
+  )
+    return decline("oversize");
+  return { reason: "eligible", continuation, messages: recoveryMessages };
 };
 
 export const AGENT_LOOP_CONTINUATION_PROMPT =
@@ -804,6 +1037,23 @@ export const shouldRetryProviderStreamAfterNonDurableOutputLimit = (
 ): boolean =>
   options.finishReason === OUTPUT_LIMIT_FINISH_REASON &&
   isOutputLimitWithoutDurableOutput(parts);
+
+/**
+ * Accounting for a full provider retry. A provider that finished at its output
+ * limit charged for that leg even though nothing durable was saved, so the
+ * fallback must not refund it; repeated prompts could otherwise obtain
+ * unbilled output. Ordinary provider failures still replace the failed leg.
+ */
+export const getProviderRetryUsageOptions = ({
+  loopRecovery,
+  nonDurableOutputLimit,
+}: {
+  loopRecovery: boolean;
+  nonDurableOutputLimit: boolean;
+}) => ({
+  isLoopRecovery: loopRecovery,
+  preserveIncurredUsage: nonDurableOutputLimit,
+});
 
 export const shouldRetryProviderStreamWithFallback = (
   parts: unknown[],

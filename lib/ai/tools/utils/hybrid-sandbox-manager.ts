@@ -9,9 +9,13 @@ import {
   type SubscriptionErrorContext,
 } from "centrifuge";
 import { trackPresenceTraffic } from "@/lib/centrifugo/presence-traffic";
-import { watchLocalRunConnection } from "@/lib/centrifugo/watch-local-run-connection";
+import {
+  watchLocalRunConnection,
+  type LocalRunConnectionWatch,
+} from "@/lib/centrifugo/watch-local-run-connection";
 import {
   LocalConnectionLostError,
+  type LocalRunRecoverySummary,
   type LocalStopReason,
 } from "@/lib/chat/local-connection-stop";
 import type {
@@ -21,6 +25,7 @@ import type {
   SandboxManager,
   SandboxType,
   SubscriptionTier,
+  SandboxHealthCheckToken,
 } from "@/types";
 import {
   CentrifugoSandbox,
@@ -98,9 +103,9 @@ export interface SandboxFallbackInfo {
  * - Reconnect-required errors when the selected computer is unavailable
  * - Dangerous mode (no Docker) with OS context for AI
  */
-// Match DefaultSandboxManager: stop retries in this Agent run after the
-// initial readiness check and one reconnect both fail. E2B reset remains
-// connection-only and never kills the shared per-user sandbox.
+// Match DefaultSandboxManager: after the initial readiness check and one
+// reconnect both fail, cloud tools cool down and a local sandbox stops for this
+// run. E2B reset remains connection-only and never kills the shared sandbox.
 const MAX_SANDBOX_HEALTH_FAILURES = 2;
 export { LOCAL_SANDBOX_PRESENCE_GRACE_MS };
 const LOCAL_SANDBOX_PRESENCE_TIMEOUT_MS = 2_000;
@@ -347,8 +352,12 @@ async function queryLiveSandboxConnectionIds(
 
 export class HybridSandboxManager implements SandboxManager {
   private onLocalConnectionLost?: (error: LocalConnectionLostError) => void;
-  private stopLocalConnectionWatch?: () => void;
+  private localConnectionWatch?: LocalRunConnectionWatch;
   private watchedConnectionId?: string;
+  /** Sandboxes admitted by this run's watch; their commands are reconciled. */
+  private readonly gatedSandboxes = new Set<CentrifugoSandbox>();
+  /** Set when this run's local monitoring is disposed; no new local sandbox. */
+  private localMonitoringEnded = false;
   /** The first loss; every later access rethrows it with its original cause. */
   private localConnectionLost?: LocalConnectionLostError;
 
@@ -356,12 +365,53 @@ export class HybridSandboxManager implements SandboxManager {
     onLost: (error: LocalConnectionLostError) => void,
   ): () => void {
     this.onLocalConnectionLost = onLost;
-    if (this.currentConnectionId)
-      this.watchRunConnection(this.currentConnectionId);
+    if (this.currentConnectionId) {
+      const sandbox =
+        this.sandbox &&
+        isCentrifugoSandbox(this.sandbox) &&
+        this.sandbox.getConnectionId() === this.currentConnectionId
+          ? this.sandbox
+          : undefined;
+      // Without known Desktop metadata the watch keeps fail-closed departure.
+      this.watchRunConnection({
+        connectionId: this.currentConnectionId,
+        isDesktop: sandbox?.getConnectionInfo().isDesktop,
+      });
+    }
     return () => {
-      this.stopLocalConnectionWatch?.();
+      // The stopped watch stays attached: a run-owned sandbox captured by
+      // queued or later work can never publish after the run ends.
+      this.localConnectionWatch?.stop();
+      this.gatedSandboxes.clear();
       this.onLocalConnectionLost = undefined;
+      // A local acquisition still pending must not publish its sandbox, and
+      // none may start: a new run owns a new manager.
+      this.localMonitoringEnded = true;
+      this.localAcquisitionGeneration++;
     };
+  }
+
+  /** Outages this run's watched host recovered from; content-free. */
+  getLocalRecoverySummary(): LocalRunRecoverySummary | undefined {
+    return this.localConnectionWatch?.recoverySummary();
+  }
+
+  /**
+   * Completion boundary: a fresh lookup (and Desktop session proof) of the
+   * watched connection, never a cached readiness. Unwatched runs (Cloud, or
+   * after the run's own monitoring ended) have nothing to confirm.
+   */
+  async confirmLocalConnection(signal?: AbortSignal): Promise<void> {
+    if (this.localConnectionLost) throw this.localConnectionLost;
+    const watch = this.localConnectionWatch;
+    if (!watch || !this.onLocalConnectionLost) return;
+    try {
+      await watch.confirmReady(signal);
+    } catch (error) {
+      // The watch's own loss is recorded here first; prefer that instance.
+      throw this.localConnectionLost ?? error;
+    }
+    if (this.localConnectionLost) throw this.localConnectionLost;
   }
 
   private loseRunConnection(
@@ -375,26 +425,56 @@ export class HybridSandboxManager implements SandboxManager {
               connectionId: this.watchedConnectionId,
             });
       this.sandboxUnavailable = true;
-      this.stopLocalConnectionWatch?.();
+      // Pending and later dispatch fails with this loss's own cause.
+      this.localConnectionWatch?.stop(this.localConnectionLost);
       this.onLocalConnectionLost?.(this.localConnectionLost);
     }
     return this.localConnectionLost;
   }
 
-  private watchRunConnection(connectionId: string): void {
+  private watchRunConnection(
+    connection: Pick<ConnectionInfo, "connectionId" | "isDesktop">,
+  ): void {
     if (this.localConnectionLost) throw this.localConnectionLost;
     if (!this.onLocalConnectionLost) return;
+    const { connectionId } = connection;
     if (this.watchedConnectionId === connectionId) return;
     if (this.watchedConnectionId)
       throw this.loseRunConnection("watched_connection_replaced");
     this.watchedConnectionId = connectionId;
-    this.stopLocalConnectionWatch = watchLocalRunConnection({
+    this.localConnectionWatch = watchLocalRunConnection({
       userId: this.userID,
       connectionId,
       onLost: (error) => {
         this.loseRunConnection(error);
       },
+      // CLI hosts never answer a session proof; any departure stays terminal.
+      ...(connection.isDesktop === true && {
+        desktopSession: {
+          publishedCommands: () =>
+            [...this.gatedSandboxes].flatMap((sandbox) =>
+              sandbox.getConnectionId() === connectionId
+                ? sandbox.getPublishedCommands()
+                : [],
+            ),
+        },
+      }),
     });
+    if (
+      this.sandbox &&
+      isCentrifugoSandbox(this.sandbox) &&
+      this.sandbox.getConnectionId() === connectionId
+    )
+      this.gateSandbox(this.sandbox);
+  }
+
+  /** New publications on the watched connection wait for its readiness. */
+  private gateSandbox(sandbox: CentrifugoSandbox): void {
+    const watch = this.localConnectionWatch;
+    if (!watch || sandbox.getConnectionId() !== this.watchedConnectionId)
+      return;
+    sandbox.setDispatchGate(watch);
+    this.gatedSandboxes.add(sandbox);
   }
   private sandbox: SandboxInstance | null = null;
   private isLocal = false;
@@ -406,6 +486,8 @@ export class HybridSandboxManager implements SandboxManager {
   private persistedQuarantinedConnectionIds = new Set<string>();
   private requiredConnectionIdAfterQuarantine: string | null = null;
   private healthFailureCount = 0;
+  // Advances on every recorded health failure; see beginHealthCheck.
+  private healthEpoch = 0;
   private sandboxUnavailable = false;
   private activeCloudProvider: CloudSandboxProvider;
   private localSelection: {
@@ -443,10 +525,17 @@ export class HybridSandboxManager implements SandboxManager {
       "e2b";
   }
 
+  beginHealthCheck(): SandboxHealthCheckToken {
+    return {
+      epoch: this.healthEpoch,
+      generation: this.acquisitionBudget.readinessGeneration(),
+    };
+  }
+
   recordHealthFailure(): boolean {
+    this.healthEpoch++;
     this.healthFailureCount++;
     if (this.healthFailureCount >= MAX_SANDBOX_HEALTH_FAILURES) {
-      // Mark as unavailable regardless of sandbox type.
       // Don't auto-fallback from local to E2B — the user explicitly chose local
       // and switching environments mid-conversation loses files, network context,
       // and tools the agent was working with.
@@ -454,19 +543,39 @@ export class HybridSandboxManager implements SandboxManager {
         console.warn(
           `[${this.userID}] Local sandbox health failures exceeded threshold, marking unavailable`,
         );
+        this.sandboxUnavailable = true;
+      } else {
+        this.healthFailureCount = 0;
+        this.acquisitionBudget.recordReadinessFailure({
+          userId: this.userID,
+          chatId: this.chatId,
+          ...this.cloudSandboxContext,
+        });
+        return true;
       }
-      this.sandboxUnavailable = true;
     }
     return this.sandboxUnavailable;
   }
 
-  resetHealthFailures(): void {
+  resetHealthFailures(token?: SandboxHealthCheckToken): void {
+    // A check that began before a newer failure must not erase it.
+    if (token && token.epoch !== this.healthEpoch) return;
     this.healthFailureCount = 0;
     this.sandboxUnavailable = false;
+    if (!this.isLocal)
+      this.acquisitionBudget.recordReadinessSuccess(token?.generation);
   }
 
   isSandboxUnavailable(): boolean {
-    return this.sandboxUnavailable;
+    return (
+      this.sandboxUnavailable ||
+      (!this.isLocal && this.acquisitionBudget.isBlocked())
+    );
+  }
+
+  getSandboxUnavailableMessage(): string | undefined {
+    if (this.sandboxUnavailable || this.isLocal) return undefined;
+    return this.acquisitionBudget.blockedMessage();
   }
 
   async quarantineLocalConnection(
@@ -1022,7 +1131,11 @@ export class HybridSandboxManager implements SandboxManager {
     connection: ConnectionInfo,
     generation: number,
   ): Promise<void> {
-    this.watchRunConnection(connection.connectionId);
+    if (this.localMonitoringEnded)
+      throw new Error(
+        "This run has ended its local connection monitoring. Start a new run to use this computer.",
+      );
+    this.watchRunConnection(connection);
     await this.closeCurrentSandbox();
     this.assertLocalAcquisitionCurrent(generation);
     const centrifugoWsUrl = process.env.CENTRIFUGO_WS_URL;
@@ -1065,6 +1178,7 @@ export class HybridSandboxManager implements SandboxManager {
         "Desktop file access is unavailable. Update and restart the HackerAI Desktop app, reconnect this computer, then retry. Agent mode needs the native file bridge to save terminal output safely.",
       );
     }
+    this.gateSandbox(sandbox);
     this.sandbox = sandbox;
     this.isLocal = true;
     this.currentConnectionId = connection.connectionId;
@@ -1074,15 +1188,20 @@ export class HybridSandboxManager implements SandboxManager {
 
   private async getCloudSandbox(): Promise<{ sandbox: AnySandbox }> {
     if (this.cloudAcquisition) return this.cloudAcquisition;
+    // A cooldown's re-probe must reconnect rather than reuse the unready client.
+    if (
+      !this.isLocal &&
+      this.sandbox &&
+      this.acquisitionBudget.blocksCachedSandbox()
+    )
+      this.sandbox = null;
     if (!this.isLocal && this.sandbox) {
+      const cached = this.sandbox;
       let reacquire = false;
-      if (isE2BSandbox(this.sandbox)) {
+      if (isE2BSandbox(cached)) {
         try {
-          await assertCloudWorkspaceAvailable(
-            this.userID,
-            this.sandbox.sandboxId,
-          );
-          await refreshE2BSandboxLeaseBestEffort(this.sandbox, {
+          await assertCloudWorkspaceAvailable(this.userID, cached.sandboxId);
+          await refreshE2BSandboxLeaseBestEffort(cached, {
             source: "hybrid_manager_cache",
           });
         } catch (error) {
@@ -1090,7 +1209,18 @@ export class HybridSandboxManager implements SandboxManager {
           reacquire = true;
         }
       }
-      if (!reacquire) return { sandbox: this.sandbox };
+      // A concurrent call may have replaced the client, switched transport, or
+      // started a cooldown during the awaits; re-evaluate instead of returning
+      // a cleared or stale cache.
+      // A switch to the local transport goes back through getSandbox so the
+      // selected Desktop connection is kept rather than replaced by cloud.
+      if (this.isLocal) return this.getSandbox();
+      if (
+        this.sandbox !== cached ||
+        this.acquisitionBudget.blocksCachedSandbox()
+      )
+        return this.getCloudSandbox();
+      if (!reacquire) return { sandbox: cached };
       this.sandbox = null;
     }
 
@@ -1155,7 +1285,8 @@ export class HybridSandboxManager implements SandboxManager {
       getCloudSandboxProviderForInstance(sandbox) ?? this.activeCloudProvider;
     this.isLocal = isCentrifugoSandbox(sandbox);
     if (this.isLocal && isCentrifugoSandbox(sandbox)) {
-      this.watchRunConnection(sandbox.getConnectionId());
+      this.watchRunConnection(sandbox.getConnectionInfo());
+      if (sandbox instanceof CentrifugoSandbox) this.gateSandbox(sandbox);
       this.currentConnectionId = sandbox.getConnectionId();
       this.currentConnectionName = sandbox.getConnectionName();
     } else {
@@ -1216,7 +1347,7 @@ export class HybridSandboxManager implements SandboxManager {
     );
 
     if (preferredConnection) {
-      this.watchRunConnection(preferredConnection.connectionId);
+      this.watchRunConnection(preferredConnection);
       if (
         preferredConnection.isDesktop &&
         preferredConnection.capabilities?.files !== true

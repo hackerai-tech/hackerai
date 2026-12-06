@@ -1,6 +1,10 @@
 import { readFileSync } from "fs";
 import { join } from "path";
 import { describe, expect, it } from "@jest/globals";
+import {
+  SUBAGENT_GENERATION_WAIT_PHASES,
+  type SubagentGenerationWaitPhase,
+} from "../hard-cap-diagnostics";
 
 const root = process.cwd();
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -42,7 +46,8 @@ describe("security validation subagent runtime contracts", () => {
     expect(source).toContain(
       "resolveSubagentAllowedToolNamesForPermissionMode",
     );
-    expect(source).toContain("buildAgentToolApprovalRequester");
+    expect(source).toContain("buildAgentApprovalRequesters");
+    expect(source).toContain("requestHostCommandApproval");
     expect(source).toContain("requestToolApproval");
     expect(source).toContain("sourceAgentId");
     expect(source).toContain("activeRuntimeBudget");
@@ -89,6 +94,29 @@ describe("security validation subagent runtime contracts", () => {
     expect(profiles).not.toMatch(
       /allowedToolNames:[\s\S]{0,500}"create_agent"/,
     );
+  });
+
+  it("charges free children to the parent run's frozen allowance window", () => {
+    const tools = read("lib/ai/tools/subagent-tools.ts");
+    const parent = read("trigger/agent-long.ts");
+    const child = read("trigger/subagent.ts");
+    // New and continued children both receive the parent's week.
+    expect(tools.match(/freeAllowance: config\.freeAllowance/g)).toHaveLength(
+      2,
+    );
+    expect(parent.match(/freeQuotaSubject,\s*freeAllowance,/g)).toHaveLength(2);
+    expect(child).toContain("parseFreeAllowancePolicy(payload.freeAllowance)");
+    // Every child gate and both cumulative settlements use that window.
+    expect(
+      child.match(
+        /freeQuotaSubject: row\.free_quota_subject,\s*freeAllowance,/g,
+      ),
+    ).toHaveLength(3);
+    expect(
+      child.match(
+        /recordFreeMonthlySubagentCost\([^)]*undefined,\s*freeAllowance,\s*\)/g,
+      ),
+    ).toHaveLength(2);
   });
 
   it("starts asynchronously, waits durably, and scopes the browser token to the owned child run", () => {
@@ -161,15 +189,13 @@ describe("security validation subagent runtime contracts", () => {
     );
   });
 
-  it("routes by task requirements and promotes one-way for image results", () => {
+  it("inherits the parent's model and promotes one-way for image results", () => {
     const tools = read("lib/ai/tools/subagent-tools.ts");
     const child = read("trigger/subagent.ts");
     expect(tools).toContain("selectedModel: resolveInitialSubagentModel");
-    expect(read("lib/ai/subagents/model-routing.ts")).toContain(
-      'input.capabilities.includes("browser_qa")',
-    );
-    expect(tools).not.toContain(
-      "selectedModel: context.getCurrentModelName?.() ?? context.modelName",
+    expect(tools).toContain("parentModel: config.parentModel");
+    expect(read("trigger/agent-long.ts")).toContain(
+      "parentModel: selectedModel,",
     );
     expect(child).toContain("toolResultsContainImageViewResult");
     expect(child).toContain("resolveSubagentModelForImageToolResults");
@@ -361,6 +387,92 @@ describe("security validation subagent runtime contracts", () => {
     );
     expect(read("trigger/subagent.ts")).toContain(
       'finishOutcome !== "updated"',
+    );
+  });
+
+  it("arms the cap diagnostic before subagent setup with the platform attempt clock", () => {
+    const source = read("trigger/subagent.ts");
+    expectMarkerOrder(
+      source,
+      "const hardCapMarker = createSubagentHardCapMarker({",
+      "await assertUserCanMakeCostIncurringRequest(row.user_id);",
+    );
+    const markerContext = source.slice(
+      source.indexOf("const hardCapMarker = createSubagentHardCapMarker({"),
+      source.indexOf(
+        "await assertUserCanMakeCostIncurringRequest(row.user_id);",
+      ),
+    );
+    expect(markerContext).toContain(
+      "hardCapMs: SUBAGENT_MAX_DURATION_SECONDS * 1_000",
+    );
+    expect(markerContext).not.toMatch(/user_id|userId/);
+    expect(markerContext).toContain(
+      "triggerUsage.getCurrent().compute.attempt.durationMs",
+    );
+  });
+
+  it("samples memory from runtime start until the runtime finally stops it", () => {
+    const source = read("trigger/subagent.ts");
+    // Created right before the runtime try, so its finally always disposes it.
+    expect(
+      /const memoryCheckpoints = createSubagentMemoryCheckpoints\(\{[\s\S]*?readState: \(\) => readHardCapState\(\),[\s\S]*?\}\);\s+try \{\s+runtimeStage = "authorization";/.test(
+        source,
+      ),
+    ).toBe(true);
+    expectMarkerOrder(
+      source,
+      "readHardCapState = () => {",
+      "const memoryCheckpoints = createSubagentMemoryCheckpoints({",
+    );
+    expect(source).toMatch(
+      /\} finally \{\s+hardCapMarker\.dispose\(\);\s+memoryCheckpoints\.dispose\(\);\s+\}/,
+    );
+  });
+
+  it("labels each outer generation await where it starts and clears stale labels", () => {
+    const source = read("trigger/subagent.ts");
+    // The cap snapshot reports this label, so it must be assigned right before
+    // the await it names (or, for the drain, where execute stops awaiting).
+    const labelBeforeAwait: Record<SubagentGenerationWaitPhase, RegExp> = {
+      result_recovery:
+        /generationWaitPhase = "result_recovery";\s*if \(!\(await beginStructuredResultRecovery\("missing_result"\)\)\)/,
+      preparing_stream:
+        /generationWaitPhase = "preparing_stream";\s*const generation = streamText\(\{[\s\S]{0,400}?system: await getSystemPrompt\(\),/,
+      structured_stream:
+        /generationWaitPhase = "structured_stream";\s*await generation\.consumeStream\(\);/,
+      structured_output:
+        /generationWaitPhase = "structured_output";\s*const recoveredResult = await generation\.output;/,
+      ui_stream:
+        /generationWaitPhase = "ui_stream";\s*try \{\s*await pipeSubagentUiMessageStream\(/,
+      response:
+        /generationWaitPhase = "response";\s*try \{\s*const response = await generation\.response;/,
+      response_recovery:
+        /generationWaitPhase = "response_recovery";\s*const partialMessages = await convertToModelMessages\(/,
+      stream_drain:
+        /generationWaitPhase = "stream_drain";\s*\} catch \(error\) \{\s*generationWaitPhase = "stream_drain";\s*runtimeFailure = error;/,
+    };
+    expect(Object.keys(labelBeforeAwait).sort()).toEqual(
+      [...SUBAGENT_GENERATION_WAIT_PHASES].sort(),
+    );
+    for (const pattern of Object.values(labelBeforeAwait)) {
+      expect(source).toMatch(pattern);
+    }
+    expect(source).toMatch(
+      /generationWaitPhase = "result_recovery";\s*await beginStructuredResultRecovery\("reserved_step_budget"\);/,
+    );
+    // Retry bookkeeping and delays after a response are not a named wait.
+    expect(source).toMatch(
+      /modelContext\.finishAttempt\(\{ partialMessages \}\);\s*\}\s*generationWaitPhase = undefined;/,
+    );
+    expect(source).toMatch(
+      /await waitForAgentUiStream\([^;]*\);\s*generationWaitPhase = undefined;/,
+    );
+    expect(source).toMatch(
+      /return \{ subagentId: row\.subagent_id, status: "completed" \};\s*\} catch \(error\) \{\s*generationWaitPhase = undefined;/,
+    );
+    expect(source).toMatch(
+      /readHardCapState = \(\) => \{[^}]*generationWaitPhase,\s*resultAccepted: resultValue !== undefined,/,
     );
   });
 

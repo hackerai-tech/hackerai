@@ -20,6 +20,10 @@ const frame = {
 const response = (data: unknown, ok = true, status = ok ? 200 : 503) =>
   ({ ok, status, json: async () => data }) as Response;
 const originalFetch = global.fetch;
+const captureUrl = (url: unknown) => new URL(String(url), "https://app.test");
+// Optional diagnostic keys may follow fresh=1; classify by its parsed value.
+const isFreshCapture = (url: unknown) =>
+  captureUrl(url).searchParams.get("fresh") === "1";
 let actions: Array<Record<string, unknown>>;
 let handleAction: (body: Record<string, unknown>) => Promise<Response>;
 
@@ -1206,7 +1210,7 @@ it.each(["changed", "unchanged", "failed", "transient"])(
           }),
         };
       if (url === "https://relay.example/input") return response({ ok: true });
-      if (String(url).endsWith("?fresh=1")) {
+      if (isFreshCapture(url)) {
         if (capture === "transient" && transientAttempts++ === 0)
           return response({ state: "disconnected" }, false);
         if (capture === "transient" && transientAttempts === 2)
@@ -1241,7 +1245,7 @@ it.each(["changed", "unchanged", "failed", "transient"])(
       // Fast persistent failures must not hammer the sandbox every second.
       expect(
         (global.fetch as jest.Mock).mock.calls.filter(([url]) =>
-          String(url).endsWith("?fresh=1"),
+          isFreshCapture(url),
         ).length,
       ).toBeLessThan(10);
       expect(
@@ -1309,7 +1313,7 @@ it("does not overwrite a newer streamed image with a delayed refresh", async () 
           },
         }),
       };
-    if (String(url).endsWith("?fresh=1"))
+    if (isFreshCapture(url))
       return new Promise<Response>((resolve) => {
         finish = resolve;
       });
@@ -1342,7 +1346,7 @@ it("does not overwrite a newer streamed image with a delayed refresh", async () 
   // Normal streaming stays live without paying for fallback screenshots.
   const refreshes = () =>
     (global.fetch as jest.Mock).mock.calls.filter(([url]) =>
-      String(url).endsWith("?fresh=1"),
+      isFreshCapture(url),
     ).length;
   const before = refreshes();
   for (let second = 0; second < 12; second++) {
@@ -1416,6 +1420,55 @@ it.each(["503", "transport", "no-frame"])(
   },
 );
 
+it("keeps a frameless 202 loading setup response connecting with bounded backoff until a frame arrives", async () => {
+  let settingUp = true;
+  const requestedAt: number[] = [];
+  global.fetch = jest.fn(async () => {
+    requestedAt.push(Date.now());
+    return settingUp
+      ? response({ state: "loading" }, true, 202)
+      : response({ frame });
+  });
+  await mount();
+  const startedAt = requestedAt[0];
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(23_000);
+  });
+  // Setup is not a disconnect: the existing loading words stay visible.
+  expect(screen.getByRole("status")).toHaveTextContent("Connecting browser…");
+  expect(screen.getByText("Waiting for Agent browser…")).toBeInTheDocument();
+  expect(
+    screen.queryByText(/Browser preview disconnected/),
+  ).not.toBeInTheDocument();
+  expect(screen.queryByText("Preview unavailable")).not.toBeInTheDocument();
+  expect(
+    screen.queryByAltText("Current Agent browser viewport"),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Take control of Agent browser" }),
+  ).toBeDisabled();
+  // A long setup slows to one request per eight seconds instead of a loop.
+  expect(requestedAt.map((time) => time - startedAt)).toEqual([
+    0, 1000, 3000, 7000, 15_000, 23_000,
+  ]);
+
+  settingUp = false;
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(8000);
+  });
+  expect(screen.getByAltText("Current Agent browser viewport")).toHaveAttribute(
+    "src",
+    frame.image,
+  );
+  expect(screen.getByRole("status")).toHaveTextContent("Live preview");
+  expect(
+    screen.queryByText("Waiting for Agent browser…"),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Take control of Agent browser" }),
+  ).toBeEnabled();
+});
+
 it("discards the old session's pending preview retry when the session changes", async () => {
   global.fetch = jest.fn(async () => response({ state: "waiting" }, false));
   const view = await mount();
@@ -1438,14 +1491,14 @@ it("discards the old session's pending preview retry when the session changes", 
   });
   expect(global.fetch).toHaveBeenCalledTimes(5);
   for (const [url] of (global.fetch as jest.Mock).mock.calls)
-    expect(url).toBe("/api/agent/browser/session-b");
+    expect(captureUrl(url).pathname).toBe("/api/agent/browser/session-b");
 });
 
 it("refreshes repeatedly cached passive frames with an authoritative screenshot", async () => {
   const updated = { ...frame, image: "data:image/png;base64,updated" };
   const defaultFetch = (global.fetch as jest.Mock).getMockImplementation()!;
   global.fetch = jest.fn(async (url, options) =>
-    String(url).endsWith("?fresh=1")
+    isFreshCapture(url)
       ? response({ frame: updated })
       : defaultFetch(url, options),
   );
@@ -1457,6 +1510,395 @@ it("refreshes repeatedly cached passive frames with an authoritative screenshot"
     "src",
     updated.image,
   );
+});
+
+describe("refresh deferral during an Agent browser WAIT", () => {
+  const deferral = { state: "agent", refreshDeferred: true };
+  const deferWaitRequested = (url: unknown) =>
+    captureUrl(url).searchParams.getAll("deferWait").join(",") === "1";
+  const freshGets = () =>
+    (global.fetch as jest.Mock).mock.calls.filter(
+      ([url, options]) => !options?.body && isFreshCapture(url),
+    );
+  const takeButton = () =>
+    screen.getByRole("button", { name: "Take control of Agent browser" });
+  const viewport = () => screen.getByAltText("Current Agent browser viewport");
+
+  it("keeps the verified frame and its age while deferred, then resumes strict screenshots", async () => {
+    let waiting = true;
+    const updated = { ...frame, image: "data:image/png;base64,updated" };
+    global.fetch = jest.fn(async (url) =>
+      !isFreshCapture(url)
+        ? response({ frame })
+        : waiting && deferWaitRequested(url)
+          ? response(deferral, true, 202)
+          : response({ frame: updated }),
+    );
+    await mount();
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(4000);
+    });
+    // The first refresh opts in beside the unchanged fresh=1 and is deferred.
+    expect(freshGets()).toHaveLength(1);
+    expect(captureUrl(freshGets()[0][0]).searchParams.getAll("fresh")).toEqual([
+      "1",
+    ]);
+    expect(deferWaitRequested(freshGets()[0][0])).toBe(true);
+    expect(screen.getByText("Live preview")).toBeInTheDocument();
+    expect(takeButton()).toBeEnabled();
+
+    // Deferrals never renew the frame: it still goes stale on its original clock.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(7000);
+    });
+    expect(freshGets().length).toBeGreaterThan(3);
+    expect(viewport()).toHaveAttribute("src", frame.image);
+    expect(screen.getByText("Agent is waiting…")).toBeInTheDocument();
+    expect(
+      screen.getByText(/The Agent is waiting on this page/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Browser preview disconnected/),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Preview unavailable")).not.toBeInTheDocument();
+    // Existing input rules: a stale frame cannot be taken over.
+    expect(takeButton()).toBeDisabled();
+    expect(actions).toEqual([]);
+
+    // The WAIT ends: the next strict screenshot restores the live view.
+    waiting = false;
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(1600);
+    });
+    expect(viewport()).toHaveAttribute("src", updated.image);
+    expect(screen.getByText("Live preview")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/The Agent is waiting on this page/),
+    ).not.toBeInTheDocument();
+    expect(takeButton()).toBeEnabled();
+  });
+
+  it("keeps the verified frame behind a still-running OPEN without describing it as a WAIT", async () => {
+    let opening = true;
+    const updated = { ...frame, image: "data:image/png;base64,updated" };
+    const deferOpenRequested = (url: unknown) =>
+      captureUrl(url).searchParams.getAll("deferOpen").join(",") === "1";
+    global.fetch = jest.fn(async (url) =>
+      !isFreshCapture(url)
+        ? response({ frame })
+        : opening && deferOpenRequested(url)
+          ? response({ ...deferral, refreshDeferredReason: "open" }, true, 202)
+          : response({ frame: updated }),
+    );
+    await mount();
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(4000);
+    });
+    // Both opt-ins are sent, each once, beside the unchanged fresh=1.
+    expect(freshGets()).toHaveLength(1);
+    const first = captureUrl(freshGets()[0][0]).searchParams;
+    expect(first.getAll("fresh")).toEqual(["1"]);
+    expect(first.getAll("deferWait")).toEqual(["1"]);
+    expect(first.getAll("deferOpen")).toEqual(["1"]);
+    expect(screen.getByText("Live preview")).toBeInTheDocument();
+    expect(takeButton()).toBeEnabled();
+
+    // The OPEN deferral never renews the frame; it goes stale on its own clock
+    // with the existing waiting-for-browser words, never the WAIT wording.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(7000);
+    });
+    expect(freshGets().length).toBeGreaterThan(3);
+    expect(viewport()).toHaveAttribute("src", frame.image);
+    expect(screen.getByText("Connecting browser…")).toBeInTheDocument();
+    expect(screen.getByText("Waiting for Agent browser…")).toBeInTheDocument();
+    expect(screen.queryByText("Agent is waiting…")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/The Agent is waiting on this page/),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Browser preview disconnected/),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Preview unavailable")).not.toBeInTheDocument();
+    expect(takeButton()).toBeDisabled();
+    expect(actions).toEqual([]);
+
+    // The OPEN returns: the next strict screenshot at the normal cadence wins.
+    opening = false;
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(1600);
+    });
+    expect(viewport()).toHaveAttribute("src", updated.image);
+    expect(screen.getByText("Live preview")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Waiting for Agent browser…"),
+    ).not.toBeInTheDocument();
+    expect(takeButton()).toBeEnabled();
+  });
+
+  it.each<[string, Response]>([
+    ["a 200 deferral", response(deferral)],
+    [
+      "a non-boolean flag",
+      response({ ...deferral, refreshDeferred: "true" }, true, 202),
+    ],
+    ["another state", response({ ...deferral, state: "waiting" }, true, 202)],
+    ["a frame field", response({ ...deferral, frame }, true, 202)],
+    ["an error status", response(deferral, false, 503)],
+    [
+      "an unknown deferral reason",
+      response({ ...deferral, refreshDeferredReason: "close" }, true, 202),
+    ],
+    [
+      "an explicit wait reason",
+      response({ ...deferral, refreshDeferredReason: "wait" }, true, 202),
+    ],
+    [
+      "a 200 open deferral",
+      response({ ...deferral, refreshDeferredReason: "open" }),
+    ],
+  ])("keeps %s a real refresh failure", async (_case, reply) => {
+    global.fetch = jest.fn(async (url) =>
+      isFreshCapture(url) ? reply : response({ frame }),
+    );
+    await mount();
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(4000);
+    });
+    expect(freshGets()).toHaveLength(1);
+    expect(
+      screen.getByText(/Browser preview disconnected/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/The Agent is waiting on this page/),
+    ).not.toBeInTheDocument();
+    expect(takeButton()).toBeDisabled();
+    // Real failures keep their backoff instead of the normal cadence.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(999);
+    });
+    expect(freshGets()).toHaveLength(1);
+  });
+
+  it("does not opt in outside a passive Agent-state refresh or honor an unrequested deferral", async () => {
+    mockSession = { sessionId: "session-a", state: "waiting" };
+    global.fetch = jest.fn(async (url) =>
+      isFreshCapture(url) ? response(deferral, true, 202) : response({ frame }),
+    );
+    await mount();
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(4000);
+    });
+    const gets = (global.fetch as jest.Mock).mock.calls;
+    expect(gets.length).toBeGreaterThan(1);
+    expect(
+      gets.some(([url]) => captureUrl(url).searchParams.has("deferWait")),
+    ).toBe(false);
+    expect(
+      gets.some(([url]) => captureUrl(url).searchParams.has("deferOpen")),
+    ).toBe(false);
+    expect(
+      screen.getByText(/Browser preview disconnected/),
+    ).toBeInTheDocument();
+  });
+
+  it("never honors an unrequested OPEN deferral outside a passive Agent-state refresh", async () => {
+    mockSession = { sessionId: "session-a", state: "waiting" };
+    global.fetch = jest.fn(async (url) =>
+      isFreshCapture(url)
+        ? response({ ...deferral, refreshDeferredReason: "open" }, true, 202)
+        : response({ frame }),
+    );
+    await mount();
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(4000);
+    });
+    expect(
+      screen.getByText(/Browser preview disconnected/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Waiting for Agent browser…"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("does not opt in while this viewer holds a control grant", async () => {
+    await mount();
+    await takeControl();
+    const before = freshGets().length;
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(8000);
+    });
+    const after = freshGets().slice(before);
+    expect(after.length).toBeGreaterThan(0);
+    expect(
+      after.some(
+        ([url]) =>
+          captureUrl(url).searchParams.has("deferWait") ||
+          captureUrl(url).searchParams.has("deferOpen"),
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("ordinary preview polling during a takeover", () => {
+  const gets = () =>
+    (global.fetch as jest.Mock).mock.calls.filter(
+      ([, options]) => !options?.body,
+    );
+  const viewport = () => screen.getByAltText("Current Agent browser viewport");
+  const rerenderPreview = (view: ReturnType<typeof render>) =>
+    view.rerender(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+      />,
+    );
+
+  it.each<[string, Response]>([
+    ["rejected", response({ state: "closed" }, false)],
+    [
+      "completed",
+      response({ frame: { ...frame, image: "data:image/png;base64,late" } }),
+    ],
+  ])(
+    "stops GETs while this renderer takes control and resumes once the take is %s",
+    async (outcome, lateReply) => {
+      const pendingGets: Array<{
+        signal: AbortSignal;
+        resolve: (value: Response) => void;
+      }> = [];
+      let finishTake!: (value: Response) => void;
+      let getCount = 0;
+      global.fetch = jest.fn((_url, options) => {
+        if (options?.body) {
+          const body = JSON.parse(String(options.body));
+          actions.push(body);
+          return body.action === "take"
+            ? new Promise<Response>((resolve) => {
+                finishTake = resolve;
+              })
+            : Promise.resolve(response({ frame }));
+        }
+        // The first GET verifies a frame; later ones settle only when told to,
+        // like a suspended fetch that ignores its abort signal.
+        if (getCount++ === 0) return Promise.resolve(response({ frame }));
+        return new Promise<Response>((resolve) => {
+          pendingGets.push({ signal: options!.signal as AbortSignal, resolve });
+        });
+      });
+      await mount();
+      expect(viewport()).toHaveAttribute("src", frame.image);
+      // The next ordinary refresh is in flight when the user takes control.
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(1600);
+      });
+      expect(pendingGets).toHaveLength(1);
+      await takeControl();
+      expect(actions.map((body) => body.action)).toEqual(["take"]);
+      expect(pendingGets[0].signal.aborted).toBe(true);
+
+      // A late reply to the cancelled GET changes neither the frame nor its
+      // health, and schedules nothing while the take is still pending.
+      await act(async () => {
+        pendingGets[0].resolve(lateReply);
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(6000);
+      });
+      expect(gets()).toHaveLength(2);
+      expect(viewport()).toHaveAttribute("src", frame.image);
+
+      if (outcome === "rejected") {
+        await act(async () => {
+          finishTake(response({ error: "Connection failed" }, false));
+        });
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "Connection failed",
+        );
+        // Polling resumes at once. Suspension never renewed the frame's age,
+        // so this is a strict screenshot, and the ignored failure left the
+        // still-recent frame usable.
+        expect(gets()).toHaveLength(3);
+        expect(isFreshCapture(gets()[2][0])).toBe(true);
+        expect(screen.getByText("Live preview")).toBeInTheDocument();
+        expect(
+          screen.getByRole("button", { name: "Take control of Agent browser" }),
+        ).toBeEnabled();
+        const updated = { ...frame, image: "data:image/png;base64,updated" };
+        await act(async () => {
+          pendingGets[1].resolve(response({ frame: updated }));
+        });
+        expect(viewport()).toHaveAttribute("src", updated.image);
+      } else {
+        const taken = { ...frame, image: "data:image/png;base64,taken" };
+        await act(async () => {
+          finishTake(response({ grant: "grant-a", frame: taken }));
+        });
+        expect(screen.getByRole("application", { hidden: true })).toBeVisible();
+        expect(viewport()).toHaveAttribute("src", taken.image);
+        // The granted watchdog starts at once, as after any new grant.
+        expect(gets()).toHaveLength(3);
+      }
+    },
+  );
+
+  it.each(["expires", "ends"])(
+    "pauses GETs while another window's claim is live and resumes when it %s",
+    async (end) => {
+      const view = await mount();
+      mockSession = {
+        sessionId: "session-a",
+        state: "claiming",
+        grantExpiresAt: Date.now() + 5000,
+      };
+      rerenderPreview(view);
+      await act(async () => {});
+      const before = gets().length;
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(4000);
+      });
+      expect(gets()).toHaveLength(before);
+      expect(screen.getByText("Pausing Agent…")).toBeInTheDocument();
+      expect(viewport()).toHaveAttribute("src", frame.image);
+      expect(actions).toEqual([]);
+
+      if (end === "ends") {
+        mockSession = { sessionId: "session-a", state: "agent" };
+        rerenderPreview(view);
+        await act(async () => {});
+        expect(gets()).toHaveLength(before + 1);
+        expect(screen.getByText("Live preview")).toBeInTheDocument();
+      } else {
+        // The committed expiry hands the session to the existing recovery
+        // polling without a Convex update.
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(1000);
+        });
+        expect(gets()).toHaveLength(before + 1);
+        expect(screen.getByText("Paused for handoff")).toBeInTheDocument();
+      }
+    },
+  );
+
+  it("keeps a granted watchdog refreshing while the committed claim lags", async () => {
+    const view = await mount();
+    await takeControl();
+    mockSession = {
+      sessionId: "session-a",
+      state: "claiming",
+      grantExpiresAt: Date.now() + 30_000,
+    };
+    rerenderPreview(view);
+    await act(async () => {});
+    const before = gets().length;
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(5000);
+    });
+    expect(gets().length).toBeGreaterThan(before);
+    expect(screen.getByRole("application", { hidden: true })).toBeVisible();
+  });
 });
 
 it("reconnects lost control in full screen and preserves the unsent exit note", async () => {
@@ -2711,4 +3153,225 @@ it("isolates a reconnected grant from an old timed-out input and its cleanup", a
     expect.objectContaining({ kind: "text", text: "c" }),
     expect.objectContaining({ kind: "text", text: "d" }),
   ]);
+});
+
+describe("capture GET activation diagnostics", () => {
+  const BUILD = "ABCDEF0123".repeat(4);
+  const originalBuild = process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+  beforeEach(() => {
+    process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = BUILD;
+  });
+  afterEach(() => {
+    if (originalBuild === undefined)
+      delete process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+    else process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = originalBuild;
+  });
+
+  const captureGets = () =>
+    (global.fetch as jest.Mock).mock.calls.filter(
+      ([url, options]) =>
+        captureUrl(url).pathname.startsWith("/api/agent/browser/") &&
+        !options?.body,
+    );
+  const reported = (url: unknown) => {
+    const params = captureUrl(url).searchParams;
+    return {
+      version: params.getAll("preview_diag_v"),
+      activation: params.getAll("preview_activation"),
+      reader: params.getAll("preview_reader"),
+    };
+  };
+  const activation = (url: unknown) => reported(url).activation.join(",");
+  const renderPreview = (props: { browserRequested?: boolean } = {}) =>
+    render(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        {...props}
+      />,
+    );
+
+  it.each([
+    ["waiting", "8"],
+    ["claiming", "16"],
+    ["human", "32"],
+    ["recovery", "64"],
+    ["resuming", "128"],
+  ])(
+    "reports the %s handoff state that keeps terminal history polling",
+    async (state, mask) => {
+      mockSession = {
+        sessionId: "session-a",
+        state,
+        // A live claim pauses ordinary polling; an expired one still polls
+        // and reports its committed state.
+        grantExpiresAt: Date.now() + (state === "claiming" ? 0 : 30_000),
+        updatedAt: Date.now(),
+        controlledSessionName: "PRIVATE_SESSION_NAME",
+      };
+      renderPreview();
+      await act(async () => {});
+      const [[url]] = captureGets();
+      expect(reported(url)).toEqual({
+        version: ["1"],
+        activation: [mask],
+        reader: [BUILD.toLowerCase()],
+      });
+      expect(String(url)).not.toMatch(/PRIVATE|default/);
+    },
+  );
+
+  it("reports a takeover restored from a saved exit request", async () => {
+    sessionStorage.setItem(
+      "hackerai:browser-handoff-note:chat:parent:session-a",
+      "PRIVATE_NOTE",
+    );
+    sessionStorage.setItem(
+      "hackerai:browser-handoff-note:chat:parent:session-a:request",
+      "11111111-1111-4111-8111-111111111111",
+    );
+    renderPreview();
+    await act(async () => {});
+    const gets = captureGets();
+    expect(gets.length).toBeGreaterThan(0);
+    expect(gets.map(([url]) => activation(url))).toEqual(gets.map(() => "4"));
+    expect(JSON.stringify(gets)).not.toMatch(/PRIVATE|1111-4111/);
+  });
+
+  it("reports full screen, taken control and the live handoff state together", async () => {
+    const view = await mount();
+    expect(captureGets().map(([url]) => activation(url))).toEqual(["1"]);
+    await takeControl();
+    mockSession = { sessionId: "session-a", state: "human" };
+    view.rerender(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+      />,
+    );
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(1000);
+    });
+    // Browser tool (1), full screen (2), taken control (4) and human (32).
+    expect(activation(captureGets().at(-1)![0])).toBe("39");
+  });
+
+  it.each([
+    ["the loaded commit, normalized", BUILD, BUILD.toLowerCase()],
+    ["unknown for an invalid build value", "not-a-commit", "unknown"],
+    ["unknown for a missing build value", undefined, "unknown"],
+  ])(
+    "keeps normal and fresh request options while reporting %s",
+    async (_name, build, reader) => {
+      if (build === undefined)
+        delete process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+      else process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = build;
+      mockSession = {
+        sessionId: "session-a",
+        state: "agent",
+        controlledSessionName: "PRIVATE_SESSION_NAME",
+      };
+      await mount();
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(8000);
+      });
+      const gets = captureGets();
+      const normal = gets.find(([url]) => !isFreshCapture(url))!;
+      const fresh = gets.find(([url]) => isFreshCapture(url))!;
+      for (const [url, options] of [normal, fresh]) {
+        expect(captureUrl(url).pathname).toBe("/api/agent/browser/session-a");
+        expect(options).toEqual({
+          cache: "no-store",
+          credentials: "same-origin",
+          signal: expect.any(AbortSignal),
+        });
+        expect(reported(url)).toEqual({
+          version: ["1"],
+          activation: ["1"],
+          reader: [reader],
+        });
+        expect(String(url)).not.toMatch(/PRIVATE|default/);
+      }
+      expect(captureUrl(normal[0]).searchParams.has("fresh")).toBe(false);
+      expect(captureUrl(fresh[0]).searchParams.getAll("fresh")).toEqual(["1"]);
+    },
+  );
+
+  it("sends the latest committed flags on the scheduled retry without resetting backoff", async () => {
+    const requestedAt: number[] = [];
+    const masks: string[] = [];
+    global.fetch = jest.fn(async (url) => {
+      requestedAt.push(Date.now());
+      masks.push(activation(url));
+      return response({ state: "waiting" }, false);
+    });
+    const view = await mount();
+    const startedAt = requestedAt[0];
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(2000);
+    });
+    // The handoff now waits for the user while the browser tool stays selected.
+    mockSession = { sessionId: "session-a", state: "waiting" };
+    view.rerender(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+      />,
+    );
+    await act(async () => {});
+    expect(requestedAt).toHaveLength(2);
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(21_000);
+    });
+    // The selection moves to a terminal command; the waiting state keeps it open.
+    view.rerender(
+      <AgentBrowserPreview chatId="chat" agentId="parent" liveSelection />,
+    );
+    await act(async () => {});
+    expect(requestedAt).toHaveLength(6);
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(8000);
+    });
+    expect(requestedAt.map((time) => time - startedAt)).toEqual([
+      0, 1000, 3000, 7000, 15_000, 23_000, 31_000,
+    ]);
+    expect(masks).toEqual(["1", "1", "9", "9", "9", "9", "8"]);
+  });
+
+  it("keeps an in-flight capture and its result when flags change", async () => {
+    const signals: AbortSignal[] = [];
+    const pending: Array<(value: Response) => void> = [];
+    const urls: unknown[] = [];
+    global.fetch = jest.fn((url, options) => {
+      urls.push(url);
+      signals.push(options?.signal as AbortSignal);
+      return new Promise<Response>((resolve) => {
+        pending.push(resolve);
+      });
+    });
+    const view = await mount();
+    expect(urls).toHaveLength(1);
+    mockSession = { sessionId: "session-a", state: "recovery" };
+    view.rerender(
+      <AgentBrowserPreview chatId="chat" agentId="parent" liveSelection />,
+    );
+    await act(async () => {});
+    expect(signals[0].aborted).toBe(false);
+    expect(urls).toHaveLength(1);
+    await act(async () => {
+      pending[0](response({ frame }));
+    });
+    expect(
+      screen.getByAltText("Current Agent browser viewport"),
+    ).toHaveAttribute("src", frame.image);
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(1600);
+    });
+    expect(urls.map(activation)).toEqual(["1", "64"]);
+  });
 });

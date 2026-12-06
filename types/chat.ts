@@ -276,10 +276,19 @@ export interface SidebarFile {
   previewError?: string;
 }
 
+/** Which tool input field a producer chose as `SidebarTerminal.command`. */
+export type SidebarTerminalCommandSource =
+  "command" | "brief" | "interactive_brief";
+
 export interface SidebarTerminal {
   /** One explicit user click; discarded when the sidebar selection closes. */
   browserTakeoverRequest?: { requestId: string; sessionId: string };
   command: string;
+  /**
+   * Diagnostic provenance set by the producer that chose `command`; absent
+   * for labels, formatted send input or older producers. Never affects UI.
+   */
+  commandSource?: SidebarTerminalCommandSource;
   output: string;
   isExecuting: boolean;
   /** Structured process exit code, available after command completion. */
@@ -446,6 +455,17 @@ export interface SidebarSubagentOrigin {
   returnContent: SidebarSubagents;
 }
 
+export interface SidebarWorkspaceFiles {
+  kind: "workspace-files";
+  chatId: string;
+  toolCallId: string;
+}
+
+export const isSidebarWorkspaceFiles = (
+  content: SidebarContent,
+): content is SidebarWorkspaceFiles =>
+  "kind" in content && content.kind === "workspace-files";
+
 export interface SidebarGoal {
   kind: "goal";
   chatId: string;
@@ -454,6 +474,7 @@ export interface SidebarGoal {
 
 type SidebarContentValue =
   | SidebarGoal
+  | SidebarWorkspaceFiles
   | SidebarFile
   | SidebarTerminal
   | SidebarProxy
@@ -565,6 +586,8 @@ export type MessageMetadata = {
   generationStartedAt?: number;
   generationTimeMs?: number;
   recoverySourceMessageId?: string;
+  /** Saved after an explicit Stop ended this turn; never inferred locally. */
+  userStopped?: boolean;
 };
 
 export type ChatMessage = UIMessage<MessageMetadata> & {
@@ -609,6 +632,14 @@ export interface ExtraUsageConfig {
 
 export interface QueuedMessage {
   deliveryStatus?: "sending" | "failed" | "active";
+  /** A steer the Agent never read, returned after its run ended. */
+  fromSteer?: boolean;
+  /** The server is sending it as the next turn after the run that finished. */
+  dispatching?: boolean;
+  /** Stored on the server, where a finished run can send it. */
+  onServer?: boolean;
+  /** Waits for the user to send it; automatic delivery stops at it. */
+  held?: boolean;
   firstAttemptAt?: number;
   id: string;
   text: string;
@@ -616,7 +647,8 @@ export interface QueuedMessage {
   timestamp: number;
 }
 
-export type QueueBehavior = "queue" | "stop-and-send";
+/** What sending does while an Agent run is working. */
+export type QueueBehavior = "steer" | "queue" | "stop-and-send";
 
 /**
  * Persisted sandbox selection: legacy `e2b` means any managed cloud sandbox,

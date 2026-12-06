@@ -3,7 +3,9 @@ import {
   recordAttachmentDownloadFailure,
 } from "../attachment-download-diagnostics";
 import { AcknowledgedCommandOutput } from "@/lib/centrifugo/acknowledged-command-output";
+import { IncompleteFileWriteError } from "../incomplete-file-write";
 import { phLogger } from "@/lib/posthog/server";
+import { emitPostHogLog } from "@/lib/posthog/logs";
 import { WINDOWS_COMMAND_SHELL_GUIDANCE } from "@/lib/ai/windows-guidance";
 /**
  * Tests for CentrifugoSandbox real-time command relay.
@@ -48,6 +50,7 @@ import {
 } from "../persistence-failure";
 import {
   LOCAL_COMMAND_RELAY_UNSUBSCRIBED_ERROR_CODE,
+  LocalCommandDispatchError,
   LocalCommandRelayUnsubscribedError,
   isLocalCommandRelayUnsubscribedError,
   getLocalFileRequestFailure,
@@ -58,10 +61,16 @@ import {
 } from "@/packages/local/src/centrifugo-transport";
 import {
   getSandboxUploadFailureMetadata,
+  getSandboxUploadUserMessage,
   uploadSandboxFiles,
 } from "@/lib/utils/sandbox-file-utils";
 import { getLocalCopyFailureContext } from "../local-copy-failure-context";
+import {
+  AttachmentCommandCleanupError,
+  AttachmentLocalCopySetupDeadlineError,
+} from "../attachment-command";
 import { generateCentrifugoToken } from "@/lib/centrifugo/jwt";
+import { authorizeDesktopOperation } from "@/lib/desktop/authorized-operation";
 import {
   DesktopFileBridgeError,
   desktopFileUnavailableMessage,
@@ -104,11 +113,18 @@ class MockCentrifugeClient extends EventEmitter {
 }
 
 jest.mock("centrifuge", () => ({
+  ...jest.requireActual("centrifuge"),
   Centrifuge: jest.fn(() => {
     const client = new MockCentrifugeClient();
     mockClients.push(client);
     return client;
   }),
+}));
+
+jest.mock("@/lib/posthog/logs", () => ({
+  ...jest.requireActual("@/lib/posthog/logs"),
+  // No export sink in tests, matching the real no-token result.
+  emitPostHogLog: jest.fn(() => false),
 }));
 
 jest.mock("@/lib/centrifugo/jwt", () => ({
@@ -497,6 +513,292 @@ describe("CentrifugoSandbox", () => {
     await expect(result).resolves.toMatchObject({ exitCode: 130 });
     expect(mockSubscriptions[1].publish).toHaveBeenCalledTimes(1);
     expect(jest.getTimerCount()).toBe(0);
+  });
+
+  describe("a fragmented command whose host becomes unverified mid-publication", () => {
+    /** The run's live readiness, opened, closed and failed by the test. */
+    function controllableGate() {
+      let ready = true;
+      const waiters = new Set<{
+        resolve: () => void;
+        reject: (error: unknown) => void;
+      }>();
+      return {
+        gate: {
+          isReady: () => ready,
+          waitUntilReady: (signal?: AbortSignal) =>
+            new Promise<void>((resolve, reject) => {
+              const waiter = { resolve, reject };
+              waiters.add(waiter);
+              signal?.addEventListener(
+                "abort",
+                () => {
+                  waiters.delete(waiter);
+                  reject(signal.reason);
+                },
+                { once: true },
+              );
+            }),
+          reportUncertainExecution: jest.fn(),
+        },
+        close: () => {
+          ready = false;
+        },
+        open: () => {
+          ready = true;
+          for (const waiter of [...waiters]) waiter.resolve();
+          waiters.clear();
+        },
+        fail: (error: Error) => {
+          for (const waiter of [...waiters]) waiter.reject(error);
+          waiters.clear();
+        },
+      };
+    }
+
+    /** Starts a large Desktop command and holds its first fragment's publish. */
+    async function publishFirstFragment() {
+      const sandbox = new CentrifugoSandbox(
+        "user-1",
+        {
+          ...defaultConnection,
+          isDesktop: true,
+          capabilities: { commands: true, operationChannels: true },
+        },
+        defaultConfig,
+      );
+      const readiness = controllableGate();
+      sandbox.setDispatchGate(readiness.gate);
+      // Large enough for several actual transport fragments.
+      const result = sandbox.commands.run(`printf '${"x".repeat(80_000)}'`);
+      void result.catch(() => {});
+      await jest.advanceTimersByTimeAsync(0);
+      const reply = mockSubscriptions[0];
+      const control = new MockSubscription();
+      let releaseFirst!: () => void;
+      control.publish = jest
+        .fn()
+        .mockImplementationOnce(
+          () => new Promise<void>((resolve) => (releaseFirst = resolve)),
+        )
+        .mockResolvedValue(undefined);
+      mockClients[0].newSubscription.mockImplementationOnce(() => {
+        mockSubscriptions.push(control);
+        return control;
+      });
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      expect(control.publish).toHaveBeenCalledTimes(1);
+      // The host becomes unverified while the first fragment is in flight.
+      readiness.close();
+      releaseFirst();
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(control.publish).toHaveBeenCalledTimes(1);
+      const indexes = () =>
+        control.publish.mock.calls.map(([fragment]) => fragment.index);
+      return {
+        sandbox,
+        result,
+        readiness,
+        mockClient: mockClients[0],
+        indexes,
+      };
+    }
+
+    it("continues only once verified, each fragment exactly once", async () => {
+      const { readiness, indexes, mockClient } = await publishFirstFragment();
+      readiness.open();
+      await jest.advanceTimersByTimeAsync(0);
+      const sent = indexes();
+      expect(sent.length).toBeGreaterThan(2);
+      expect(sent).toEqual([...sent.keys()]);
+      expect(readiness.gate.reportUncertainExecution).not.toHaveBeenCalled();
+      mockClient.emit("disconnected", { reason: "test teardown" });
+    });
+
+    it.each([
+      [
+        "the host is lost",
+        ({ readiness }: Awaited<ReturnType<typeof publishFirstFragment>>) =>
+          readiness.fail(new Error("local connection lost")),
+      ],
+      [
+        "the receiver ends",
+        ({ mockClient }: Awaited<ReturnType<typeof publishFirstFragment>>) =>
+          mockClient.emit("disconnected", { reason: "relay closed" }),
+      ],
+    ])(
+      "never sends the rest when %s, and keeps the partial request recorded as unknown",
+      async (_name, end) => {
+        const started = await publishFirstFragment();
+        end(started);
+        await expect(started.result).rejects.toBeDefined();
+        started.readiness.open();
+        await jest.advanceTimersByTimeAsync(10_000);
+        expect(started.indexes()).toEqual([0]);
+        // The gate requires a fresh proof before any later dispatch.
+        expect(
+          started.readiness.gate.reportUncertainExecution,
+        ).toHaveBeenCalledTimes(1);
+        expect(
+          started.readiness.gate.reportUncertainExecution,
+        ).toHaveBeenCalledWith({
+          cause: "receiver_failed",
+          operation: "command",
+        });
+        // Never forgotten, and never offered for reconciliation again.
+        expect(started.sandbox.getPublishedCommands()).toEqual([]);
+        expect(started.sandbox.getUnknownOperations()).toEqual([
+          expect.objectContaining({
+            kind: "command",
+            cause: "receiver_failed",
+          }),
+        ]);
+      },
+    );
+
+    it("never sends the rest of a terminal's creation once its outcome is unknown", async () => {
+      const sandbox = new CentrifugoSandbox(
+        "user-1",
+        {
+          ...defaultConnection,
+          isDesktop: true,
+          capabilities: { commands: true, pty: true, operationChannels: true },
+        },
+        defaultConfig,
+      );
+      const readiness = controllableGate();
+      sandbox.setDispatchGate(readiness.gate);
+      // Large enough for several actual transport fragments.
+      const created = createCentrifugoPtyHandle(sandbox, {
+        command: `printf '${"x".repeat(80_000)}'`,
+        cols: 80,
+        rows: 24,
+      }).catch((error: unknown) => error);
+      await jest.advanceTimersByTimeAsync(0);
+      const reply = mockSubscriptions[0];
+      const control = new MockSubscription();
+      let releaseFirst!: () => void;
+      control.publish = jest
+        .fn()
+        .mockImplementationOnce(
+          () => new Promise<void>((resolve) => (releaseFirst = resolve)),
+        )
+        .mockResolvedValue(undefined);
+      mockClients[0].newSubscription.mockImplementationOnce(() => {
+        mockSubscriptions.push(control);
+        return control;
+      });
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      readiness.close();
+      releaseFirst();
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(control.publish).toHaveBeenCalledTimes(1);
+
+      // The same session returned without this terminal: it is settled as
+      // unknown before later dispatch is admitted again.
+      sandbox.getPublishedCommands()[0].abandon();
+      readiness.open();
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(
+        control.publish.mock.calls.map(([fragment]) => fragment.index),
+      ).toEqual([0]);
+      await expect(created).resolves.toMatchObject({
+        executionOutcome: "unknown",
+      });
+      expect(sandbox.getUnknownOperations()).toEqual([
+        expect.objectContaining({
+          kind: "pty",
+          cause: "host_returned_unretained",
+        }),
+      ]);
+    });
+
+    it("a receiver without operation channels sends no later stdin fragment while unverified or once settled", async () => {
+      const sandbox = new CentrifugoSandbox(
+        "user-1",
+        {
+          ...defaultConnection,
+          isDesktop: true,
+          capabilities: { commands: true, commandStdin: true },
+        },
+        defaultConfig,
+      );
+      const readiness = controllableGate();
+      sandbox.setDispatchGate(readiness.gate);
+      const result = sandbox.commands
+        .run("cat > bounded-record", { stdin: Buffer.alloc(100_000, "s") })
+        .catch((error: unknown) => error);
+      await jest.advanceTimersByTimeAsync(0);
+      const reply = mockSubscriptions[0];
+      let releaseFirst!: () => void;
+      reply.publish
+        .mockImplementationOnce(
+          () => new Promise<void>((resolve) => (releaseFirst = resolve)),
+        )
+        .mockResolvedValue(undefined);
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      readiness.close();
+      releaseFirst();
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(reply.publish).toHaveBeenCalledTimes(1);
+
+      sandbox.getPublishedCommands()[0].abandon();
+      readiness.open();
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(
+        reply.publish.mock.calls.map(([fragment]) => fragment.index),
+      ).toEqual([0]);
+      await expect(result).resolves.toMatchObject({
+        executionOutcome: "unknown",
+      });
+    });
+  });
+
+  it("never reports a command whose outcome became unknown as stopped, and sends it no Stop", async () => {
+    const sandbox = new CentrifugoSandbox(
+      "user-1",
+      {
+        ...defaultConnection,
+        isDesktop: true,
+        capabilities: { commands: true, operationChannels: true },
+      },
+      defaultConfig,
+    );
+    // A watched Desktop run: it continues past an unknown outcome.
+    sandbox.setDispatchGate({
+      isReady: () => true,
+      waitUntilReady: async () => {},
+      reportUncertainExecution: jest.fn(),
+    } as never);
+    let cancel!: () => Promise<boolean>;
+    const result = sandbox.commands
+      .run("bounded long command", {
+        onCancelReady: (fn) => {
+          cancel = fn;
+        },
+      })
+      .catch((error: unknown) => error);
+    await jest.advanceTimersByTimeAsync(0);
+    const reply = mockSubscriptions[0];
+    reply.emit("subscribed");
+    await jest.advanceTimersByTimeAsync(0);
+    reply.emit("publication", {
+      data: { type: "operation_ready", commandId: FIXED_UUID },
+    });
+    await jest.advanceTimersByTimeAsync(0);
+
+    // The same session returned without this command's output.
+    sandbox.getPublishedCommands()[0].abandon();
+    await expect(result).resolves.toMatchObject({
+      executionOutcome: "unknown",
+    });
+    await expect(cancel()).resolves.toBe(false);
+    expect(reply.publish).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "command_cancel" }),
+    );
   });
 
   it.each(["setup timeout", "publish denied"])(
@@ -1908,7 +2210,15 @@ describe("CentrifugoSandbox", () => {
       { path: "success", record: { outcome: "recovered" } },
       {
         path: "timeout",
-        record: { outcome: "unavailable", failure: "timeout" },
+        record: {
+          outcome: "unavailable",
+          failure: "timeout",
+          sender_phase_version: 1,
+          sender_phase: "response_wait",
+          sender_file_request_id: FIXED_UUID,
+          sender_dispatch_entered: true,
+          sender_publication_started: true,
+        },
       },
       {
         path: "subscription_error",
@@ -2020,6 +2330,121 @@ describe("CentrifugoSandbox", () => {
       expect(probeRecords()).toHaveLength(1);
     });
 
+    const authorizedInvoke = {
+      ...receiverDiagnostic,
+      adapter: "authorized_native",
+    };
+    const aclDenial =
+      "Command authorized_desktop_file_request not allowed by ACL";
+
+    it.each([
+      [aclDenial, authorizedInvoke, "authorized_ipc_denied"],
+      [
+        "Invalid Desktop operation",
+        authorizedInvoke,
+        "authorization_message_invalid",
+      ],
+      [
+        "Desktop operation type is missing",
+        authorizedInvoke,
+        "authorized_file_request_invalid",
+      ],
+      [
+        "Desktop operation type is not allowed here",
+        authorizedInvoke,
+        "authorized_file_request_invalid",
+      ],
+      [
+        "File path is missing",
+        authorizedInvoke,
+        "authorized_file_request_invalid",
+      ],
+      // Existing classes keep their meaning at this boundary.
+      [
+        "Desktop operation was not authorized",
+        authorizedInvoke,
+        "authorization_denied",
+      ],
+      // Lookalikes stay other: no prefix, case or whitespace matching.
+      [
+        "Command desktop_file_request not allowed by ACL",
+        authorizedInvoke,
+        "other",
+      ],
+      [`${aclDenial}: PRIVATE_PATH`, authorizedInvoke, "other"],
+      ["Invalid Desktop operation PRIVATE_ID", authorizedInvoke, "other"],
+      ["file path is missing", authorizedInvoke, "other"],
+      [" Desktop operation type is missing", authorizedInvoke, "other"],
+      // The same text from another adapter, stage or an older sender is other.
+      [aclDenial, receiverDiagnostic, "other"],
+      [
+        "Invalid Desktop operation",
+        { ...authorizedInvoke, adapter: "compatibility_native" },
+        "other",
+      ],
+      [
+        "File path is missing",
+        { ...authorizedInvoke, stage: "module_load" },
+        "other",
+      ],
+      ["Desktop operation type is missing", undefined, "other"],
+      [aclDenial, { ...authorizedInvoke, version: 2 }, "other"],
+    ])(
+      "classifies authorized native rejection %j at %j as %s",
+      async (message, diagnostic, receiverErrorClass) => {
+        const sandbox = unavailableDesktop();
+        const { pending, reply, control } = await dispatchProbe(sandbox);
+        // Another request's authorized rejection must not classify this probe.
+        reply.emit("publication", {
+          data: {
+            type: "file_error",
+            requestId: "other-request",
+            message: aclDenial,
+            receiverDiagnostic: authorizedInvoke,
+          },
+        });
+        reply.emit("publication", {
+          data: {
+            type: "file_error",
+            requestId: FIXED_UUID,
+            message,
+            ...(diagnostic && { receiverDiagnostic: diagnostic }),
+          },
+        });
+        const error = await pending;
+
+        expect(error).toBeInstanceOf(DesktopFileBridgeError);
+        expect(error).toMatchObject({
+          fileFailure: "unknown",
+          message: desktopFileUnavailableMessage("unknown"),
+        });
+        const accepted = diagnostic?.version === 1 ? diagnostic : undefined;
+        expect(probeRecords()).toEqual([
+          {
+            ...probeRecord,
+            outcome: "unavailable",
+            failure: "native_error",
+            file_failure: "unknown",
+            receiver_error_class: receiverErrorClass,
+            ...(accepted && {
+              receiver_stage_version: 1,
+              receiver_stage: accepted.stage,
+              receiver_adapter: accepted.adapter,
+            }),
+          },
+        ]);
+        const logs = JSON.stringify(receiverLog.mock.calls);
+        expect(logs).not.toContain(message.trim());
+        expect(logs).not.toContain("PRIVATE");
+        expect(sandbox.supportsNativeFileRelay()).toBe(false);
+        expect(control.publish).toHaveBeenCalledTimes(1);
+        await expect(sandbox.confirmNativeFileRelay()).rejects.toBe(error);
+        expect(probeRecords()).toHaveLength(1);
+        expect(mockClients).toHaveLength(1);
+        expect(jest.getTimerCount()).toBe(0);
+      },
+    );
+
     it.each([
       ["timeout", "timeout"],
       ["resolved_published_legacy", "resolved_published_legacy"],
@@ -2077,6 +2502,85 @@ describe("CentrifugoSandbox", () => {
       },
     );
 
+    // The exact shape a current bridge publishes after its 500ms lookup timed
+    // out and the installed binary's ACL denied the authorized file command.
+    const timedOutAuthorized = {
+      ...authorizedInvoke,
+      nativeVersionLookup: "timeout",
+    };
+
+    it.each<[string, string, string, boolean]>([
+      [aclDenial, "resolved_published_legacy", "authorized_ipc_denied", true],
+      // A raw version is dropped by the reader.
+      [aclDenial, "0.0.71", "authorized_ipc_denied", false],
+      // Another authorized rejection keeps its class without the late value.
+      [
+        "Desktop operation was not authorized",
+        "resolved_published_legacy",
+        "authorization_denied",
+        false,
+      ],
+    ])(
+      "projects the late version lookup for %j with %s only for %s: %s",
+      async (message, late, receiverErrorClass, projected) => {
+        const diagnostic = timedOutAuthorized;
+        const sandbox = unavailableDesktop();
+        const { pending, reply, control } = await dispatchProbe(sandbox);
+        // Another request's late evidence must not attach to this probe.
+        reply.emit("publication", {
+          data: {
+            type: "file_error",
+            requestId: "other-request",
+            message: aclDenial,
+            receiverDiagnostic: {
+              ...timedOutAuthorized,
+              nativeVersionLateLookup: "resolved_other",
+            },
+          },
+        });
+        reply.emit("publication", {
+          data: {
+            type: "file_error",
+            requestId: FIXED_UUID,
+            message,
+            receiverDiagnostic: {
+              ...diagnostic,
+              nativeVersionLateLookup: late,
+            },
+          },
+        });
+        const error = await pending;
+
+        // The probe outcome and the thrown failure are unchanged.
+        expect(error).toBeInstanceOf(DesktopFileBridgeError);
+        expect(error).toMatchObject({
+          fileFailure: "unknown",
+          message: desktopFileUnavailableMessage("unknown"),
+        });
+        expect(probeRecords()).toEqual([
+          {
+            ...probeRecord,
+            outcome: "unavailable",
+            failure: "native_error",
+            file_failure: "unknown",
+            receiver_error_class: receiverErrorClass,
+            receiver_stage_version: 1,
+            receiver_stage: "native_invoke",
+            receiver_adapter: "authorized_native",
+            receiver_native_version_lookup: diagnostic.nativeVersionLookup,
+            ...(projected && { receiver_native_version_late_lookup: late }),
+          },
+        ]);
+        const logs = JSON.stringify(receiverLog.mock.calls);
+        expect(logs).not.toContain(message);
+        expect(logs).not.toContain("0.0.71");
+        expect(sandbox.supportsNativeFileRelay()).toBe(false);
+        expect(control.publish).toHaveBeenCalledTimes(1);
+        await expect(sandbox.confirmNativeFileRelay()).rejects.toBe(error);
+        expect(probeRecords()).toHaveLength(1);
+      },
+    );
+
     it.each([
       ["an old producer", undefined],
       ["an unknown version", { ...receiverDiagnostic, version: 2 }],
@@ -2120,31 +2624,243 @@ describe("CentrifugoSandbox", () => {
       },
     );
 
-    it("omits a matched receiver stage when the probe deadline won", async () => {
+    it("keeps a matched receipt's class when its ACK wait outlasts the deadline", async () => {
       const sandbox = unavailableDesktop();
-      const { pending, reply } = await dispatchProbe(sandbox);
-      // The ACK never settles, so the reply is finalized after the deadline.
+      const { pending, reply, control } = await dispatchProbe(sandbox);
+      // Received before the 3s deadline; the ACK never settles, so the bounded
+      // ACK wait finalizes the same receipt after the deadline aborted.
       reply.publish.mockReturnValueOnce(new Promise(() => {}));
       await jest.advanceTimersByTimeAsync(2500);
       reply.emit("publication", {
         data: {
           type: "file_error",
           requestId: FIXED_UUID,
-          message: "PRIVATE_NATIVE_FAILURE",
-          receiverDiagnostic,
+          message: aclDenial,
+          receiverDiagnostic: {
+            ...timedOutAuthorized,
+            nativeVersionLateLookup: "pending",
+          },
         },
       });
       await jest.advanceTimersByTimeAsync(1000);
-      await pending;
+      const error = await pending;
 
+      // The thrown failure and ACK handling are unchanged.
+      expect(error).toBeInstanceOf(DesktopFileBridgeError);
+      expect(error).toMatchObject({
+        fileFailure: "unknown",
+        message: desktopFileUnavailableMessage("unknown"),
+      });
+      expect(reply.publish).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "file_response_ack",
+          requestId: FIXED_UUID,
+        }),
+      );
       expect(probeRecords()).toEqual([
         {
           ...probeRecord,
           outcome: "unavailable",
-          failure: "timeout",
+          failure: "native_error",
           file_failure: "unknown",
+          receiver_error_class: "authorized_ipc_denied",
+          receiver_stage_version: 1,
+          receiver_stage: "native_invoke",
+          receiver_adapter: "authorized_native",
+          receiver_native_version_lookup: "timeout",
+          receiver_native_version_late_lookup: "pending",
         },
       ]);
+      expect(JSON.stringify(receiverLog.mock.calls)).not.toContain(aclDenial);
+      expect(sandbox.supportsNativeFileRelay()).toBe(false);
+      expect(control.publish).toHaveBeenCalledTimes(1);
+    });
+
+    describe("OTLP mirror of an unavailable probe", () => {
+      const runId = `run_${"a1".repeat(12)}`;
+      const emitLog = jest.mocked(emitPostHogLog);
+      const agentDesktop = (triggerRunId?: string) =>
+        new CentrifugoSandbox(
+          "user-1",
+          {
+            ...defaultConnection,
+            isDesktop: true,
+            capabilities: {
+              commands: true,
+              files: false,
+              operationChannels: true,
+            },
+          },
+          defaultConfig,
+          "/project",
+          triggerRunId,
+        );
+      const probeLogs = () =>
+        emitLog.mock.calls
+          .map(([options]) => options)
+          .filter(({ event }) => event === "desktop_file_capability_probe");
+
+      beforeEach(() => emitLog.mockClear());
+
+      it.each([
+        {
+          path: "unknown authorized native rejection",
+          settle: (reply: MockSubscription) =>
+            reply.emit("publication", {
+              data: {
+                type: "file_error",
+                requestId: FIXED_UUID,
+                message: aclDenial,
+                receiverDiagnostic: {
+                  ...timedOutAuthorized,
+                  nativeVersionLateLookup: "resolved_published_legacy",
+                },
+              },
+            }),
+          attributes: {
+            failure: "native_error",
+            file_failure: "unknown",
+            receiver_error_class: "authorized_ipc_denied",
+            receiver_stage_version: 1,
+            receiver_stage: "native_invoke",
+            receiver_adapter: "authorized_native",
+            receiver_native_version_lookup: "timeout",
+            receiver_native_version_late_lookup: "resolved_published_legacy",
+          },
+        },
+        {
+          path: "unrecognized native error text",
+          settle: (reply: MockSubscription) =>
+            reply.emit("publication", {
+              data: {
+                type: "file_error",
+                requestId: FIXED_UUID,
+                message: "PRIVATE_NATIVE_FAILURE C:\\Users\\private",
+              },
+            }),
+          attributes: {
+            failure: "native_error",
+            file_failure: "unknown",
+            receiver_error_class: "other",
+          },
+        },
+        {
+          path: "overall deadline",
+          settle: () => jest.advanceTimersByTimeAsync(3000),
+          attributes: {
+            failure: "timeout",
+            sender_phase_version: 1,
+            sender_phase: "response_wait",
+            sender_dispatch_entered: true,
+            sender_publication_started: true,
+          },
+        },
+      ])(
+        "mirrors the closed taxonomy for a validated run after $path",
+        async ({ settle, attributes }) => {
+          const sandbox = agentDesktop(runId);
+          const { pending, reply } = await dispatchProbe(sandbox);
+          await settle(reply);
+          const error = await pending;
+
+          // The thrown failure and the console receipt are unchanged.
+          expect(error).toBeInstanceOf(DesktopFileBridgeError);
+          expect(error).toMatchObject({
+            fileFailure: "unknown",
+            message: desktopFileUnavailableMessage("unknown"),
+          });
+          expect(probeRecords()).toEqual([
+            expect.objectContaining({
+              service: "agent-long",
+              request_id: runId,
+              connection_id: "conn-1",
+              outcome: "unavailable",
+              failure: attributes.failure,
+            }),
+          ]);
+          expect(probeLogs()).toEqual([
+            {
+              level: "warn",
+              event: "desktop_file_capability_probe",
+              body: "desktop_file_capability_probe",
+              attributes: {
+                probe_mirror_version: 1,
+                trigger_run_id: runId,
+                outcome: "unavailable",
+                ...attributes,
+              },
+            },
+          ]);
+          const exported = JSON.stringify(emitLog.mock.calls);
+          expect(exported).not.toContain("conn-1");
+          expect(exported).not.toContain(FIXED_UUID);
+          expect(exported).not.toContain("user-1");
+          expect(exported).not.toContain("/project");
+          expect(exported).not.toContain(aclDenial);
+          expect(exported).not.toContain("PRIVATE");
+          // The cached rejection does not emit again.
+          await expect(sandbox.confirmNativeFileRelay()).rejects.toBe(error);
+          expect(probeLogs()).toHaveLength(1);
+        },
+      );
+
+      it.each([
+        { name: "a recovered probe", triggerRunId: runId, recover: true },
+        { name: "no Trigger run", triggerRunId: undefined, recover: false },
+        {
+          name: "an unvalidated run ID",
+          triggerRunId: `run_PRIVATE_${"a".repeat(20)}`,
+          recover: false,
+        },
+      ])("emits nothing for $name", async ({ triggerRunId, recover }) => {
+        const sandbox = agentDesktop(triggerRunId);
+        const { pending, reply } = await dispatchProbe(sandbox);
+        reply.emit("publication", {
+          data: recover
+            ? {
+                type: "file_stat_result",
+                requestId: FIXED_UUID,
+                kind: "not_file",
+                path: "/project",
+              }
+            : {
+                type: "file_error",
+                requestId: FIXED_UUID,
+                message: aclDenial,
+              },
+        });
+        await pending;
+
+        expect(sandbox.supportsNativeFileRelay()).toBe(recover);
+        expect(probeRecords()).toHaveLength(1);
+        expect(probeLogs()).toEqual([]);
+      });
+
+      it("keeps the original failure when the log sink throws", async () => {
+        emitLog.mockImplementationOnce(() => {
+          throw new Error("sink unavailable");
+        });
+        const sandbox = agentDesktop(runId);
+        const { pending, reply } = await dispatchProbe(sandbox);
+        reply.emit("publication", {
+          data: {
+            type: "file_error",
+            requestId: FIXED_UUID,
+            message: aclDenial,
+            receiverDiagnostic: authorizedInvoke,
+          },
+        });
+        const error = await pending;
+
+        expect(emitLog).toHaveBeenCalledTimes(1);
+        expect(error).toBeInstanceOf(DesktopFileBridgeError);
+        expect(error).toMatchObject({
+          fileFailure: "unknown",
+          message: desktopFileUnavailableMessage("unknown"),
+        });
+        expect(sandbox.supportsNativeFileRelay()).toBe(false);
+        await expect(sandbox.confirmNativeFileRelay()).rejects.toBe(error);
+      });
     });
 
     it.each([
@@ -2203,6 +2919,549 @@ describe("CentrifugoSandbox", () => {
       expect(sandbox.supportsCommandStdin()).toBe(false);
       expect(mockClients[0].disconnect).toHaveBeenCalled();
       expect(jest.getTimerCount()).toBe(0);
+    });
+
+    describe("sender phase at the overall probe deadline", () => {
+      const deferred = <T>() => {
+        let resolve!: (value: T) => void;
+        const promise = new Promise<T>((done) => (resolve = done));
+        return { promise, resolve };
+      };
+      // Canary paths/tokens must never reach the probe record.
+      const probeDesktop = (
+        isolated: boolean,
+        platform?: string,
+        triggerRunId?: string,
+      ) =>
+        new CentrifugoSandbox(
+          "user-1",
+          {
+            ...defaultConnection,
+            isDesktop: true,
+            capabilities: isolated
+              ? { commands: true, files: false, operationChannels: true }
+              : { commands: true },
+            ...(platform && {
+              osInfo: {
+                platform,
+                arch: "x64",
+                release: "10.0.22631",
+                hostname: "PRIVATE_HOST",
+              },
+            }),
+          },
+          defaultConfig,
+          "/PRIVATE_PROJECT",
+          triggerRunId,
+        );
+      const stalledControl = (
+        stall: (control: MockSubscription) => void,
+      ): void => {
+        mockClients[0].newSubscription.mockImplementationOnce(() => {
+          const control = new MockSubscription();
+          stall(control);
+          mockSubscriptions.push(control);
+          return control;
+        });
+      };
+      const fileStatPublishes = () =>
+        mockSubscriptions.flatMap((sub) =>
+          sub.publish.mock.calls.filter(
+            ([value]) => value.type === "file_stat",
+          ),
+        ).length;
+
+      // Each case stalls one sender step past the unchanged 3000ms deadline,
+      // then releases it late to prove no phase regression, replay, or extra
+      // record. dispatchEntered also selects whether the reply subscribes.
+      const cases: Array<{
+        name: string;
+        expected: {
+          phase: string;
+          requestAllocated: boolean;
+          dispatchEntered: boolean;
+          publicationStarted: boolean;
+        };
+        start: () => Promise<{
+          sandbox: CentrifugoSandbox;
+          late: () => Promise<void> | void;
+          stall?: () => void;
+          ready?: boolean;
+        }>;
+      }> = [
+        {
+          name: "a Windows path lookup",
+          expected: {
+            phase: "path_resolution",
+            requestAllocated: false,
+            dispatchEntered: false,
+            publicationStarted: false,
+          },
+          start: async () => {
+            const sandbox = probeDesktop(true, "win32");
+            (sandbox as any).shellKind = "bash";
+            const lookup = deferred<{
+              stdout: string;
+              stderr: string;
+              exitCode: number;
+            }>();
+            jest.spyOn(sandbox.commands, "run").mockReturnValue(lookup.promise);
+            return {
+              sandbox,
+              late: () =>
+                lookup.resolve({
+                  stdout: "C:\\PRIVATE_PROJECT\n",
+                  stderr: "",
+                  exitCode: 0,
+                }),
+            };
+          },
+        },
+        {
+          name: "token minting",
+          expected: {
+            phase: "token",
+            requestAllocated: true,
+            dispatchEntered: false,
+            publicationStarted: false,
+          },
+          start: async () => {
+            const token = deferred<string>();
+            jest
+              .mocked(generateCentrifugoToken)
+              .mockReturnValueOnce(token.promise);
+            return {
+              sandbox: probeDesktop(true),
+              late: () => token.resolve("PRIVATE_TOKEN"),
+            };
+          },
+        },
+        {
+          name: "the reply subscription",
+          expected: {
+            phase: "reply_subscription",
+            requestAllocated: true,
+            dispatchEntered: false,
+            publicationStarted: false,
+          },
+          start: async () => ({
+            sandbox: probeDesktop(true),
+            late: () => mockSubscriptions[0].emit("subscribed"),
+          }),
+        },
+        {
+          name: "isolated control readiness",
+          expected: {
+            phase: "control_ready",
+            requestAllocated: true,
+            dispatchEntered: true,
+            publicationStarted: false,
+          },
+          start: async () => {
+            const ready = deferred<void>();
+            return {
+              sandbox: probeDesktop(true),
+              late: () => ready.resolve(),
+              stall: () =>
+                stalledControl((control) =>
+                  control.ready.mockReturnValue(ready.promise),
+                ),
+            };
+          },
+        },
+        {
+          name: "isolated presence",
+          expected: {
+            phase: "presence",
+            requestAllocated: true,
+            dispatchEntered: true,
+            publicationStarted: false,
+          },
+          start: async () => {
+            const presence = deferred<unknown>();
+            return {
+              sandbox: probeDesktop(true),
+              late: () =>
+                presence.resolve({
+                  clients: { c: { connInfo: { connectionId: "conn-1" } } },
+                }),
+              stall: () =>
+                stalledControl((control) =>
+                  control.presence.mockReturnValue(presence.promise as any),
+                ),
+            };
+          },
+        },
+        {
+          // "publish" begins before authorization; nothing was published yet.
+          name: "operation authorization",
+          expected: {
+            phase: "publish",
+            requestAllocated: true,
+            dispatchEntered: true,
+            publicationStarted: false,
+          },
+          start: async () => {
+            const authorization = deferred<string>();
+            jest
+              .mocked(authorizeDesktopOperation)
+              .mockReturnValueOnce(authorization.promise);
+            return {
+              sandbox: probeDesktop(true),
+              late: () => authorization.resolve("b".repeat(64)),
+            };
+          },
+        },
+        {
+          name: "the operation readiness reply",
+          expected: {
+            phase: "operation_ready",
+            requestAllocated: true,
+            dispatchEntered: true,
+            publicationStarted: true,
+          },
+          start: async () => ({
+            sandbox: probeDesktop(true),
+            // The existing 5s readiness timer is released after the probe.
+            late: () => jest.advanceTimersByTimeAsync(5000),
+          }),
+        },
+        {
+          name: "a matched isolated response",
+          expected: {
+            phase: "response_wait",
+            requestAllocated: true,
+            dispatchEntered: true,
+            publicationStarted: true,
+          },
+          start: async () => ({
+            sandbox: probeDesktop(true),
+            late: () =>
+              mockSubscriptions[0].emit("publication", {
+                data: {
+                  type: "file_stat_result",
+                  requestId: FIXED_UUID,
+                  kind: "not_file",
+                  path: "/PRIVATE_PROJECT",
+                },
+              }),
+            ready: true,
+          }),
+        },
+        {
+          name: "shared presence",
+          expected: {
+            phase: "shared_presence",
+            requestAllocated: true,
+            dispatchEntered: true,
+            publicationStarted: false,
+          },
+          start: async () => {
+            const presence = deferred<unknown>();
+            return {
+              sandbox: probeDesktop(false),
+              late: () =>
+                presence.resolve({
+                  clients: { c: { connInfo: { connectionId: "conn-1" } } },
+                }),
+              stall: () =>
+                mockSubscriptions[0].presence.mockReturnValue(
+                  presence.promise as any,
+                ),
+            };
+          },
+        },
+        {
+          name: "a shared publish",
+          expected: {
+            phase: "shared_publish",
+            requestAllocated: true,
+            dispatchEntered: true,
+            publicationStarted: true,
+          },
+          start: async () => {
+            const publish = deferred<void>();
+            return {
+              sandbox: probeDesktop(false),
+              late: () => publish.resolve(),
+              stall: () =>
+                mockSubscriptions[0].publish.mockReturnValueOnce(
+                  publish.promise,
+                ),
+            };
+          },
+        },
+        {
+          name: "a matched shared response",
+          expected: {
+            phase: "response_wait",
+            requestAllocated: true,
+            dispatchEntered: true,
+            publicationStarted: true,
+          },
+          start: async () => ({
+            sandbox: probeDesktop(false),
+            late: () =>
+              mockSubscriptions[0].emit("publication", {
+                data: {
+                  type: "file_stat_result",
+                  requestId: FIXED_UUID,
+                  kind: "not_file",
+                  path: "/PRIVATE_PROJECT",
+                },
+              }),
+          }),
+        },
+      ];
+
+      it.each(cases)(
+        "records the last sender phase when the deadline expires during $name",
+        async ({ expected, start }) => {
+          const { sandbox, late, stall, ready } = await start();
+          // Concurrent callers share one probe, one request, and one record.
+          const first = sandbox.confirmNativeFileRelay().catch((e) => e);
+          const second = sandbox.confirmNativeFileRelay().catch((e) => e);
+          let settled = false;
+          void first.then(() => (settled = true));
+          await jest.advanceTimersByTimeAsync(0);
+          const reply = mockSubscriptions[0];
+          if (reply && expected.dispatchEntered) {
+            stall?.();
+            reply.emit("subscribed");
+            await jest.advanceTimersByTimeAsync(0);
+          }
+          if (ready)
+            reply.emit("publication", {
+              data: { type: "operation_ready", requestId: FIXED_UUID },
+            });
+          // Another request's response must not settle or advance this probe.
+          reply?.emit("publication", {
+            data: {
+              type: "file_stat_result",
+              requestId: "other-request",
+              kind: "not_file",
+              path: "/PRIVATE_OTHER",
+            },
+          });
+          await jest.advanceTimersByTimeAsync(2999);
+          expect(settled).toBe(false);
+          expect(probeRecords()).toEqual([]);
+          await jest.advanceTimersByTimeAsync(1);
+          await late();
+          await jest.advanceTimersByTimeAsync(0);
+          const error = await first;
+
+          expect(await second).toBe(error);
+          expect(error).toBeInstanceOf(DesktopFileBridgeError);
+          expect(error).toMatchObject({
+            fileFailure: "unknown",
+            message: desktopFileUnavailableMessage("unknown"),
+          });
+          expect(probeRecords()).toEqual([
+            {
+              ...probeRecord,
+              outcome: "unavailable",
+              failure: "timeout",
+              sender_phase_version: 1,
+              sender_phase: expected.phase,
+              sender_file_request_id: expected.requestAllocated
+                ? FIXED_UUID
+                : null,
+              sender_dispatch_entered: expected.dispatchEntered,
+              sender_publication_started: expected.publicationStarted,
+            },
+          ]);
+          // The boolean reflects actual publish attempts; nothing is replayed.
+          expect(fileStatPublishes()).toBe(expected.publicationStarted ? 1 : 0);
+          expect(sandbox.supportsNativeFileRelay()).toBe(false);
+          await expect(sandbox.confirmNativeFileRelay()).rejects.toBe(error);
+          expect(probeRecords()).toHaveLength(1);
+          expect(mockClients.length).toBeLessThanOrEqual(1);
+          for (const client of mockClients)
+            expect(client.disconnect).toHaveBeenCalled();
+          expect(jest.getTimerCount()).toBe(0);
+          expect(JSON.stringify(receiverLog.mock.calls)).not.toContain(
+            "PRIVATE",
+          );
+        },
+      );
+
+      it("keeps a matched response's class when dispatch completes after the deadline", async () => {
+        const sandbox = probeDesktop(true);
+        const pending = sandbox.confirmNativeFileRelay().catch((e) => e);
+        await jest.advanceTimersByTimeAsync(0);
+        const reply = mockSubscriptions[0];
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        // The ACK never settles, so the reply is finalized after the deadline.
+        reply.publish.mockReturnValueOnce(new Promise(() => {}));
+        await jest.advanceTimersByTimeAsync(2500);
+        reply.emit("publication", {
+          data: {
+            type: "file_error",
+            requestId: FIXED_UUID,
+            message: "PRIVATE_NATIVE_FAILURE",
+          },
+        });
+        // Readiness arriving after the response must not change its outcome.
+        reply.emit("publication", {
+          data: { type: "operation_ready", requestId: FIXED_UUID },
+        });
+        await jest.advanceTimersByTimeAsync(1000);
+        await pending;
+
+        // Received before the deadline, so it is that native error, not a
+        // timeout; timeout-only sender fields do not apply.
+        expect(probeRecords()).toEqual([
+          {
+            ...probeRecord,
+            outcome: "unavailable",
+            failure: "native_error",
+            file_failure: "unknown",
+            receiver_error_class: "other",
+          },
+        ]);
+        expect(JSON.stringify(receiverLog.mock.calls)).not.toContain("PRIVATE");
+        expect(jest.getTimerCount()).toBe(0);
+      });
+
+      describe("request digest in the Agent mirror", () => {
+        const runId = `run_${"c3".repeat(12)}`;
+        // Wire contract, computed outside this code:
+        // printf %s <requestId> | shasum -a 256
+        const requestId = "3f2c9a1e-7b4d-4c8a-9e21-5d6f0a1b2c3d";
+        const requestSha256 =
+          "94f6bbb9372e2d4efc05f5195d5e79fd69be2ec70d3b8a85f59138b395eb5f97";
+        const emitLog = jest.mocked(emitPostHogLog);
+        const mirrored = () =>
+          emitLog.mock.calls
+            .map(([options]) => options)
+            .filter(({ event }) => event === "desktop_file_capability_probe");
+
+        beforeEach(() => emitLog.mockClear());
+
+        // Publishes the isolated probe, optionally accepts its readiness, and
+        // lets the unchanged 3000ms deadline expire with no terminal reply.
+        const expireProbe = async ({
+          generatedId = requestId,
+          ready = false,
+          stall,
+        }: {
+          generatedId?: string;
+          ready?: boolean;
+          stall?: () => () => void;
+        }) => {
+          crypto.randomUUID = jest.fn(() => generatedId) as any;
+          const release = stall?.();
+          const sandbox = probeDesktop(true, undefined, runId);
+          const pending = sandbox.confirmNativeFileRelay().catch((e) => e);
+          await jest.advanceTimersByTimeAsync(0);
+          const reply = mockSubscriptions[0];
+          reply.emit("subscribed");
+          await jest.advanceTimersByTimeAsync(0);
+          if (ready)
+            reply.emit("publication", {
+              data: { type: "operation_ready", requestId: generatedId },
+            });
+          await jest.advanceTimersByTimeAsync(3000);
+          release?.();
+          // The existing 5s readiness timer is released after the probe.
+          await jest.advanceTimersByTimeAsync(5000);
+          const error = await pending;
+          expect(error).toBeInstanceOf(DesktopFileBridgeError);
+          expect(jest.getTimerCount()).toBe(0);
+          return { sandbox, error };
+        };
+        const timeoutAttributes = {
+          probe_mirror_version: 1,
+          trigger_run_id: runId,
+          outcome: "unavailable",
+          failure: "timeout",
+          sender_phase_version: 1,
+          sender_dispatch_entered: true,
+        };
+
+        it("mirrors only the digest once when a published request never becomes ready", async () => {
+          const { sandbox, error } = await expireProbe({});
+
+          // Published once; neither readiness nor a terminal reply arrived.
+          expect(fileStatPublishes()).toBe(1);
+          // The console receipt keeps its existing raw field.
+          expect(probeRecords()).toEqual([
+            expect.objectContaining({
+              failure: "timeout",
+              sender_phase: "operation_ready",
+              sender_file_request_id: requestId,
+            }),
+          ]);
+          expect(mirrored()).toEqual([
+            {
+              level: "warn",
+              event: "desktop_file_capability_probe",
+              body: "desktop_file_capability_probe",
+              attributes: {
+                ...timeoutAttributes,
+                sender_phase: "operation_ready",
+                sender_publication_started: true,
+                sender_file_request_sha256: requestSha256,
+              },
+            },
+          ]);
+          expect(JSON.stringify(emitLog.mock.calls)).not.toContain(requestId);
+          // The cached rejection neither re-probes nor mirrors again.
+          await expect(sandbox.confirmNativeFileRelay()).rejects.toBe(error);
+          expect(fileStatPublishes()).toBe(1);
+          expect(mirrored()).toHaveLength(1);
+        });
+
+        it.each([
+          {
+            name: "a deadline after readiness",
+            options: { ready: true },
+            phase: "response_wait",
+            published: true,
+          },
+          {
+            name: "a non-canonical generated ID",
+            options: { generatedId: requestId.toUpperCase() },
+            phase: "operation_ready",
+            published: true,
+          },
+          {
+            name: "a deadline before publication",
+            options: {
+              stall: () => {
+                const authorization = deferred<string>();
+                jest
+                  .mocked(authorizeDesktopOperation)
+                  .mockReturnValueOnce(authorization.promise);
+                return () => authorization.resolve("b".repeat(64));
+              },
+            },
+            phase: "publish",
+            published: false,
+          },
+        ])(
+          "omits the digest for $name",
+          async ({ options, phase, published }) => {
+            await expireProbe(options);
+
+            expect(fileStatPublishes()).toBe(published ? 1 : 0);
+            expect(mirrored()).toEqual([
+              expect.objectContaining({
+                attributes: {
+                  ...timeoutAttributes,
+                  sender_phase: phase,
+                  sender_publication_started: published,
+                },
+              }),
+            ]);
+            const exported = JSON.stringify(emitLog.mock.calls);
+            expect(exported).not.toContain(options.generatedId ?? requestId);
+            expect(exported).not.toContain(requestSha256);
+          },
+        );
+      });
     });
   });
 
@@ -2426,9 +3685,32 @@ describe("CentrifugoSandbox", () => {
     const entries = Array.from({ length: 2_000 }, (_, index) => ({
       name: `${index}-${"x".repeat(600)}`,
     }));
-    expect(
-      estimateRelayPayloadBytes({ type: "file_list_result", entries }),
-    ).toBeGreaterThan(1024 * 1024);
+    const estimate = estimateRelayPayloadBytes({
+      type: "file_list_result",
+      entries,
+    });
+    expect(estimate).toBeGreaterThan(1024 * 1024);
+    const serialized = Buffer.byteLength(JSON.stringify(entries));
+    expect(Math.abs(estimate - 128 - serialized)).toBeLessThan(
+      serialized * 0.01,
+    );
+  });
+
+  it("estimates circular and deeply nested file-list entries without throwing", () => {
+    const circular: Record<string, unknown> = { name: "loop" };
+    circular.self = circular;
+    let deep: unknown = { name: "leaf" };
+    for (let depth = 0; depth < 200_000; depth++) deep = [deep];
+    expect(() => JSON.stringify([deep])).toThrow();
+
+    for (const entries of [[circular], [deep]]) {
+      const estimate = estimateRelayPayloadBytes({
+        type: "file_list_result",
+        entries,
+      });
+      expect(Number.isFinite(estimate)).toBe(true);
+      expect(estimate).toBeGreaterThan(128);
+    }
   });
 
   describe("attachment cancellation", () => {
@@ -2457,6 +3739,7 @@ describe("CentrifugoSandbox", () => {
         expect.objectContaining({
           displayName: "Preparing: prefix\\report.txt",
         }),
+        "directory_and_copy",
       );
     });
 
@@ -2748,6 +4031,216 @@ describe("CentrifugoSandbox", () => {
         ),
       ).rejects.toMatchObject({ name: "AbortError" });
       expect(run).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("local copy setup deadline", () => {
+    const windowsSandbox = () =>
+      createSandbox({
+        osInfo: {
+          platform: "win32",
+          arch: "x64",
+          release: "10.0.22631",
+          hostname: "WIN-DEV",
+        },
+      } as any);
+    const outcome = (promise: Promise<unknown>) => {
+      const state: { settled: boolean; value?: unknown; error?: unknown } = {
+        settled: false,
+      };
+      promise.then(
+        (value) => Object.assign(state, { settled: true, value }),
+        (error) => Object.assign(state, { settled: true, error }),
+      );
+      return state;
+    };
+    const files = [
+      {
+        kind: "localPath" as const,
+        path: "/tmp/PRIVATE_A.pdf",
+        localPath: "/tmp/hackerai-upload/A.pdf",
+      },
+      {
+        kind: "localPath" as const,
+        path: "/tmp/PRIVATE_B.pdf",
+        localPath: "/tmp/hackerai-upload/B.pdf",
+      },
+    ];
+
+    it("ends every copy's shell setup at one absolute deadline, across a setup retry, without writing or falling back", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const error = jest.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const sandbox = windowsSandbox();
+        const entry = Date.now();
+        // Each first shell probe hits the 30s-class transient timeout at 40s
+        // and is retried; the retry must not get a fresh budget.
+        const run = jest.spyOn(sandbox.commands, "run").mockImplementation(
+          (_command, options) =>
+            new Promise((resolve, reject) => {
+              if (Date.now() < entry + 40_000)
+                setTimeout(
+                  () => reject(new Error(PRODUCTION_COMMAND_TIMEOUT_MESSAGE)),
+                  entry + 40_000 - Date.now(),
+                );
+              else
+                options?.signal?.addEventListener(
+                  "abort",
+                  () => resolve({ stdout: "", stderr: "", exitCode: 130 }),
+                  { once: true },
+                );
+            }),
+        );
+        const result = outcome(
+          uploadSandboxFiles(files, async () => sandbox, {
+            localCopySetupDeadlineAt: entry + 45_000,
+          }),
+        );
+        await jest.advanceTimersByTimeAsync(44_999);
+        expect(result.settled).toBe(false);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(result.error).toBeInstanceOf(
+          AttachmentLocalCopySetupDeadlineError,
+        );
+        expect(JSON.stringify(result.error)).not.toMatch(/PRIVATE|tmp/);
+        const commands = run.mock.calls.map(([command]) => command);
+        expect(commands).toEqual(Array(4).fill("echo $BASH_VERSION"));
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        warn.mockRestore();
+        error.mockRestore();
+      }
+    });
+
+    it("does not start the write when the budget is already spent", async () => {
+      const sandbox = createDesktopSandbox(undefined, "linux");
+      const run = jest.spyOn(sandbox.commands, "run");
+      await expect(
+        sandbox.files.copyLocal(files[0].path, files[0].localPath, {
+          setupDeadlineAt: Date.now(),
+        }),
+      ).rejects.toBeInstanceOf(AttachmentLocalCopySetupDeadlineError);
+      expect(run).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("does not write when a shell reply resumes before the overdue timer callback", async () => {
+      const sandbox = windowsSandbox();
+      const setupDeadlineAt = Date.now() + 45_000;
+      const run = jest
+        .spyOn(sandbox.commands, "run")
+        .mockResolvedValue({ stdout: "", stderr: "", exitCode: 0 })
+        .mockImplementationOnce(async () => {
+          jest.setSystemTime(setupDeadlineAt);
+          return { stdout: "$BASH_VERSION", stderr: "", exitCode: 0 };
+        });
+
+      await expect(
+        sandbox.files.copyLocal(files[0].path, files[0].localPath, {
+          setupDeadlineAt,
+        }),
+      ).rejects.toBeInstanceOf(AttachmentLocalCopySetupDeadlineError);
+
+      expect(run.mock.calls.map(([command]) => command)).toEqual([
+        "echo $BASH_VERSION",
+      ]);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it.each([false, true])(
+      "lets a write that started before the deadline finish (caller signal=%s)",
+      async (withCallerSignal) => {
+        const sandbox = createDesktopSandbox(undefined, "linux");
+        const controller = new AbortController();
+        let finishWrite!: () => void;
+        let writeSignal: AbortSignal | undefined;
+        const run = jest
+          .spyOn(sandbox.commands, "run")
+          .mockImplementation((_command, options) => {
+            writeSignal = options?.signal;
+            return new Promise((resolve) => {
+              finishWrite = () =>
+                resolve({ stdout: "", stderr: "", exitCode: 0 });
+            });
+          });
+        const result = outcome(
+          uploadSandboxFiles([files[0]], async () => sandbox, {
+            localCopySetupDeadlineAt: Date.now() + 1_000,
+            ...(withCallerSignal && { signal: controller.signal }),
+          }),
+        );
+        await jest.advanceTimersByTimeAsync(0);
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(run.mock.calls[0][0]).toContain("cp -f");
+        // The write keeps only the caller's own signal.
+        expect(writeSignal).toBe(
+          withCallerSignal ? controller.signal : undefined,
+        );
+        await jest.advanceTimersByTimeAsync(60_000);
+        expect(result.settled).toBe(false);
+        finishWrite();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(result.value).toMatchObject({ failedCount: 0 });
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(jest.getTimerCount()).toBe(0);
+      },
+    );
+
+    it("keeps a caller Stop during setup authoritative over the deadline", async () => {
+      const sandbox = windowsSandbox();
+      const controller = new AbortController();
+      jest
+        .spyOn(sandbox.commands, "run")
+        .mockImplementation(
+          (_command, options) =>
+            new Promise((resolve) =>
+              options?.signal?.addEventListener(
+                "abort",
+                () => resolve({ stdout: "", stderr: "", exitCode: 130 }),
+                { once: true },
+              ),
+            ),
+        );
+      const result = outcome(
+        sandbox.files.copyLocal(files[0].path, files[0].localPath, {
+          signal: controller.signal,
+          setupDeadlineAt: Date.now() + 45_000,
+        }),
+      );
+      await jest.advanceTimersByTimeAsync(1_000);
+      controller.abort();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(result.error).toBe(controller.signal.reason);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("reports unconfirmed setup cancellation at the deadline as a cleanup failure", async () => {
+      const sandbox = windowsSandbox();
+      jest
+        .spyOn(sandbox.commands, "run")
+        .mockImplementation(
+          (_command, options) =>
+            new Promise((_resolve, reject) =>
+              options?.signal?.addEventListener(
+                "abort",
+                () =>
+                  reject(
+                    new Error(
+                      "Local command cancellation was not acknowledged.",
+                    ),
+                  ),
+                { once: true },
+              ),
+            ),
+        );
+      const result = outcome(
+        uploadSandboxFiles([files[0]], async () => sandbox, {
+          localCopySetupDeadlineAt: Date.now() + 45_000,
+        }),
+      );
+      await jest.advanceTimersByTimeAsync(45_000);
+      expect(result.error).toBeInstanceOf(AttachmentCommandCleanupError);
+      expect(jest.getTimerCount()).toBe(0);
     });
   });
 
@@ -4129,6 +5622,51 @@ describe("CentrifugoSandbox", () => {
       expect(result.exitCode).toBe(-1);
       expect(result.stderr).toContain("command not found");
     });
+
+    // stream_lifecycle.rs STOP_UNCONFIRMED, as the Desktop bridge relays it.
+    const STOP =
+      "Desktop could not confirm an earlier command stopped. New commands are blocked for this session. Close and reopen Desktop before running more commands.";
+    const errorOf = (message: string) => ({ type: "error", message });
+    it.each([
+      ["a Desktop receiver's exact error frame", true, [errorOf(STOP)], true],
+      ["a non-Desktop runner's identical frame", false, [errorOf(STOP)], false],
+      ["an unknown host's identical frame", undefined, [errorOf(STOP)], false],
+      ["a wrapped Desktop message", true, [errorOf(`${STOP} x`)], false],
+      [
+        "the message copied into Desktop stderr",
+        true,
+        [
+          { type: "stderr", data: STOP },
+          { type: "exit", exitCode: 1 },
+        ],
+        false,
+      ],
+    ] as const)(
+      "reports stop-unconfirmed only for %s",
+      async (_case, isDesktop, frames, expected) => {
+        const sandbox = createSandbox(
+          isDesktop === undefined ? {} : ({ isDesktop } as object),
+        );
+        const { promise } = startCommand(sandbox, "reader", {
+          timeoutMs: 5000,
+        });
+        await jest.advanceTimersByTimeAsync(0);
+        const sub = mockSubscriptions[0];
+        sub.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        for (const frame of frames)
+          sub.emit("publication", {
+            data: { commandId: FIXED_UUID, ...frame },
+          });
+        const result = await promise;
+
+        expect(sandbox.isDesktopStopUnconfirmedResult(result)).toBe(expected);
+        // Only this relay's own result object carries the receipt.
+        expect(sandbox.isDesktopStopUnconfirmedResult({ ...result })).toBe(
+          false,
+        );
+      },
+    );
   });
 
   describe("commands.run command filtering", () => {
@@ -4744,6 +6282,50 @@ describe("CentrifugoSandbox", () => {
         ).toString("utf8"),
       ).toBe(content);
     });
+    it("reports an interrupted chunked write as unknown with chunks confirmed, never as written", async () => {
+      const sandbox = createDesktopSandbox();
+      const content = "x".repeat(110 * 1024);
+      const settled = sandbox.files.write("C:\\repo\\large.txt", content).then(
+        () => ({ written: true }),
+        (error: unknown) => ({ error }),
+      );
+
+      await jest.advanceTimersByTimeAsync(0);
+      const firstSub = mockSubscriptions[0];
+      firstSub.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      const firstRequest = (firstSub.publish as jest.Mock).mock.calls[0][0];
+      expect(firstRequest.type).toBe("file_write");
+      firstSub.emit("publication", {
+        data: { type: "file_ok", requestId: firstRequest.requestId },
+      });
+
+      // The connection drops before the second chunk is confirmed.
+      await jest.advanceTimersByTimeAsync(0);
+      const secondSub = mockSubscriptions[1];
+      secondSub.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      expect((secondSub.publish as jest.Mock).mock.calls[0][0].type).toBe(
+        "file_append",
+      );
+      secondSub.emit("unsubscribed", { code: 3000, reason: "lost" });
+      await jest.advanceTimersByTimeAsync(130_000);
+
+      const outcome = await settled;
+      expect(outcome).not.toHaveProperty("written");
+      const { error } = outcome as { error: IncompleteFileWriteError };
+      expect(error).toBeInstanceOf(IncompleteFileWriteError);
+      expect(error).toMatchObject({
+        writeOutcome: "unknown",
+        confirmedChunks: 1,
+        totalChunks: 4,
+      });
+      expect(error.message).toContain("1 of 4 chunks were confirmed");
+      expect(error.message).toContain("do not append the missing part");
+      expect(error.message).toContain("rewrite the whole file");
+      // The remaining chunk is never sent after the interruption.
+      expect(mockSubscriptions).toHaveLength(2);
+    });
   });
 
   describe("close()", () => {
@@ -4788,6 +6370,7 @@ describe("CentrifugoSandbox", () => {
       // and auto-resolve commands when publish() is called.
       const origFactory = (require("centrifuge") as { Centrifuge: jest.Mock })
         .Centrifuge;
+      const restoreFactory = origFactory.getMockImplementation()!;
       origFactory.mockImplementation(() => {
         const client = new MockCentrifugeClient();
         const origNewSub = client.newSubscription.bind(client);
@@ -4841,6 +6424,7 @@ describe("CentrifugoSandbox", () => {
         );
         expect(writeCmd.command).toContain("hello world");
       } finally {
+        origFactory.mockImplementation(restoreFactory);
         jest.useFakeTimers();
       }
     }, 15000);
@@ -5045,6 +6629,11 @@ describe("CentrifugoSandbox", () => {
             terminal_ack_published: sequenced,
             last_received_sequence: sequenced ? 0 : -1,
             exit_success: terminal === "exit",
+            ...(terminal === "error" && {
+              exit_observation_version: 1,
+              exit_code: "other",
+              stderr_family: "unknown",
+            }),
             stdout_bytes: 0,
             stderr_bytes:
               terminal === "exit" ? 0 : "PRIVATE_ERROR_CANARY".length,
@@ -5094,8 +6683,201 @@ describe("CentrifugoSandbox", () => {
           stdout_shape: shape,
           stdout_shape_version: 1,
         });
+        // Zero-exit output-shape failures keep their nonempty stderr unprojected.
+        expect(records[0][1]).not.toHaveProperty("exit_observation_version");
+        expect(records[0][1]).not.toHaveProperty("exit_code");
+        expect(records[0][1]).not.toHaveProperty("stderr_family");
         expect(JSON.stringify(records)).not.toMatch(
           /PRIVATE|host|cygpath|file\.txt/,
+        );
+        expect(command).toHaveBeenCalledTimes(2);
+        expect(mockSubscriptions).toHaveLength(0);
+      },
+    );
+
+    it("projects a returned nonzero cygpath exit onto its exact command receipt", async () => {
+      const id = "33333333-3333-4333-8333-333333333333";
+      crypto.randomUUID = jest.fn().mockReturnValueOnce(id);
+      const sandbox = createDesktopSandbox("/tmp/PRIVATE_PATH_CANARY");
+      (sandbox as any).shellKind = "bash";
+      const command = jest.spyOn(sandbox.commands, "run");
+      const pending = sandbox.files
+        .write("file.txt", "PRIVATE_CONTENT_CANARY")
+        .catch((error: unknown) => error);
+      await jest.advanceTimersByTimeAsync(0);
+      const reply = mockSubscriptions[0];
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      const stderr = `cygpath: error converting "/tmp/PRIVATE_PATH_CANARY/file.txt" - ${"PRIVATE_SUFFIX_CANARY".repeat(15)}\n`;
+      reply.emit("publication", {
+        data: { type: "stderr", commandId: id, data: stderr },
+      });
+      reply.emit("publication", {
+        data: { type: "exit", commandId: id, exitCode: 1 },
+      });
+      const error = await pending;
+      expect(checkpointFailureOrigin(error)).toBe(
+        "windows_path_command_failed",
+      );
+      expect(checkpointCommandContext(error)).toMatchObject({
+        native_path_command_id: id,
+      });
+      const records = guardLog.mock.calls.filter(
+        ([event]) => event === "windows_native_path_resolution_failed",
+      );
+      expect(records).toHaveLength(1);
+      expect(records[0][1]).toMatchObject({
+        reason: "command_failed",
+        command_id: id,
+        receipt_available: true,
+        exit_success: false,
+        exit_observation_version: 1,
+        exit_code: 1,
+        stderr_family: "utility_name_prefix",
+        stdout_bytes: 0,
+        stderr_bytes: Buffer.byteLength(stderr, "utf8"),
+      });
+      expect(JSON.stringify(records)).not.toMatch(
+        /PRIVATE|cygpath|file\.txt|error converting/,
+      );
+      expect(command).toHaveBeenCalledTimes(1);
+      expect(mockSubscriptions).toHaveLength(1);
+    });
+
+    const RUNTIME_HEADER = "      1 [main] cygpath (4321) C:\\PRIVATE_GIT\\";
+    it.each([
+      // Utility program-name prefix, independent of a long private suffix.
+      [
+        1,
+        `cygpath: ${"PRIVATE_SUFFIX_CANARY".repeat(200)}`,
+        "command_failed",
+        1,
+        "utility_name_prefix",
+      ],
+      [
+        255,
+        "cygpath.exe: can't convert PRIVATE_PATH_CANARY\r\n",
+        "command_failed",
+        255,
+        "utility_name_prefix",
+      ],
+      [
+        255,
+        `${RUNTIME_HEADER}cygpath.exe: *** fatal error - PRIVATE_SUFFIX_CANARY\r\nThis problem is probably due to PRIVATE_SUFFIX_CANARY\n`,
+        "command_failed",
+        255,
+        "runtime_fatal_shape",
+      ],
+      [2, "", "command_failed", 2, "empty"],
+      // Classify exact shell reports for exit 127 without inferring their cause.
+      [
+        127,
+        "bash: /usr/bin/cygpath: command not found",
+        "missing_utility",
+        127,
+        "shell_command_not_found",
+      ],
+      [
+        127,
+        "/usr/bin/bash: line 1: /usr/bin/cygpath: No such file or directory\r\nPRIVATE",
+        "command_failed",
+        127,
+        "shell_no_such_file",
+      ],
+      [
+        127,
+        "bash: line 1: /usr/bin/other: command not found",
+        "missing_utility",
+        127,
+        "unknown",
+      ],
+      [
+        127,
+        "bash: /usr/bin/cygpath: No such file or directory PRIVATE",
+        "command_failed",
+        127,
+        "unknown",
+      ],
+      [
+        1,
+        "bash: /usr/bin/cygpath: No such file or directory",
+        "command_failed",
+        1,
+        "unknown",
+      ],
+      [
+        1,
+        "PRIVATE_PREFIX_CANARY cygpath: PRIVATE",
+        "command_failed",
+        1,
+        "unknown",
+      ],
+      [1, "PRIVATE\ncygpath: PRIVATE", "command_failed", 1, "unknown"],
+      // A runtime header alone, or a fatal marker beyond the scan, is not fatal.
+      [
+        1,
+        "      0 [main] cygpath 4321 child_info_fork::abort: PRIVATE",
+        "command_failed",
+        1,
+        "unknown",
+      ],
+      [
+        1,
+        `${RUNTIME_HEADER}${"P".repeat(2048)}: *** fatal error - PRIVATE`,
+        "command_failed",
+        1,
+        "unknown",
+      ],
+      [
+        1,
+        `PRIVATE ${RUNTIME_HEADER}cygpath.exe: *** fatal error - PRIVATE`,
+        "command_failed",
+        1,
+        "unknown",
+      ],
+      // Unsupported returned codes collapse to one finite value.
+      [
+        -1,
+        "cygpath: PRIVATE",
+        "command_failed",
+        "other",
+        "utility_name_prefix",
+      ],
+      [256, "", "command_failed", "other", "empty"],
+      [3221225794, "PRIVATE", "command_failed", "other", "unknown"],
+      [Number.NaN, "PRIVATE", "command_failed", "other", "unknown"],
+      [undefined, "PRIVATE", "command_failed", "other", "unknown"],
+    ] as const)(
+      "projects returned nonzero exit %s without copying stderr",
+      async (exitCode, stderr, reason, exitObservation, family) => {
+        const sandbox = createDesktopSandbox("/tmp/PRIVATE_PATH_CANARY");
+        (sandbox as any).shellKind = "bash";
+        const command = jest.spyOn(sandbox.commands, "run").mockResolvedValue({
+          stdout: "",
+          stderr,
+          exitCode: exitCode as number,
+        });
+        for (let i = 0; i < 2; i++) {
+          await expect(
+            sandbox.files.write("file.txt", "PRIVATE_CONTENT_CANARY"),
+          ).rejects.toMatchObject({ failure: reason });
+        }
+        const records = guardLog.mock.calls.filter(
+          ([event]) => event === "windows_native_path_resolution_failed",
+        );
+        expect(records).toHaveLength(1);
+        expect(records[0][1]).toMatchObject({
+          reason,
+          exit_success: false,
+          exit_observation_version: 1,
+          exit_code: exitObservation,
+          stderr_family: family,
+          stdout_bytes: 0,
+          stderr_bytes: Buffer.byteLength(stderr, "utf8"),
+        });
+        expect(records[0][1]).not.toHaveProperty("stdout_shape");
+        expect(JSON.stringify(records)).not.toMatch(
+          /PRIVATE|cygpath|\[main\]|C:|file\.txt|4321/,
         );
         expect(command).toHaveBeenCalledTimes(2);
         expect(mockSubscriptions).toHaveLength(0);
@@ -5333,6 +7115,11 @@ describe("CentrifugoSandbox", () => {
           attachment_download_result_context_present: false,
         });
         expect(context).not.toHaveProperty("attachment_download_exit_code");
+        // An unobserved shell-context stage, or one a later phase passed, is
+        // never reported.
+        expect(context).not.toHaveProperty(
+          "attachment_download_shell_context_stage",
+        );
         expect(JSON.stringify(context)).not.toMatch(
           /private|secret|hidden|token/,
         );
@@ -5563,6 +7350,1364 @@ describe("CentrifugoSandbox", () => {
     });
   });
 
+  describe("remote curl client selection diagnostics", () => {
+    const URL = "https://private.example/object?X-Amz-Signature=PRIVATE_TOKEN";
+    const DEST = "/tmp/hackerai-upload/PRIVATE_DEST.pdf";
+    const CURL_PROBE = "command -v curl || true";
+    const WGET_PROBE = "command -v wget || true";
+    const notExecutable = {
+      stdout: "PRIVATE_STDOUT",
+      stderr: "/system/bin/sh: curl: inaccessible or not found",
+      exitCode: 127,
+    };
+    const ok = (stdout = "") => ({ stdout, stderr: "", exitCode: 0 });
+    type Reply = { stdout: string; stderr: string; exitCode: number };
+
+    /** Linux remote connection; probes and transfer replies are per test. */
+    function linuxSandbox(reply: {
+      curl?: () => Reply | Promise<Reply>;
+      wget?: string;
+      download?: Reply | ((command: string) => Promise<Reply>);
+    }) {
+      const sandbox = createSandbox({
+        osInfo: {
+          platform: "linux",
+          arch: "arm64",
+          release: "test",
+          hostname: "test",
+        },
+      });
+      const commands: string[] = [];
+      (sandbox as any).commands.run = jest.fn(async (command: string) => {
+        commands.push(command);
+        if (command === CURL_PROBE) return reply.curl?.() ?? ok();
+        if (command === WGET_PROBE) return ok(reply.wget ?? "");
+        if (command === "curl --help all 2>&1") return ok();
+        if (command.includes("target_dir_exists"))
+          return ok("target_dir_exists=true\ntarget_dir_writable=true\n");
+        return typeof reply.download === "function"
+          ? reply.download(command)
+          : (reply.download ?? notExecutable);
+      });
+      return { sandbox, commands };
+    }
+    const download = (sandbox: CentrifugoSandbox, dest = DEST) =>
+      sandbox.files.downloadFromUrl(URL, dest).catch((error: unknown) => error);
+    const selection = (reason: string) => ({
+      attachment_client_selection_version: 1,
+      attachment_client_selection_reason: reason,
+    });
+    const selectionOf = (record: unknown) =>
+      Object.fromEntries(
+        Object.entries(
+          (record as Record<string, unknown> | undefined) ?? {},
+        ).filter(([key]) => key.startsWith("attachment_client_selection_")),
+      );
+    const failureSelection = (error: unknown) =>
+      selectionOf(getAttachmentDownloadFailureContext(error));
+
+    it.each([
+      ["a native curl", "/usr/bin/curl\n", "probe_positive"],
+      // Snap curl is kept only when wget is missing; the probe still found it.
+      ["a Snap curl without wget", "/snap/bin/curl\n", "probe_positive"],
+      ["no client", "", "unverified_default"],
+    ])(
+      "attributes %s to this call, then to the adapter cache",
+      async (_case, curlPath, basis) => {
+        const { sandbox, commands } = linuxSandbox({
+          curl: () => ok(curlPath),
+        });
+        const first = (await download(sandbox)) as Error;
+        const second = (await download(sandbox)) as Error;
+
+        // The returned result keeps its existing message and classification.
+        expect(first.message).toMatch(
+          /^Failed to download file: \/system\/bin\/sh: curl: inaccessible or not found\n/,
+        );
+        expect(getAttachmentDownloadFailureContext(first)).toMatchObject({
+          attachment_download_exit_code: 127,
+          attachment_download_http_client: "curl",
+          attachment_download_phase: "failure_diagnostics",
+        });
+        expect(failureSelection(first)).toEqual(selection(`current_${basis}`));
+        expect(failureSelection(second)).toEqual(selection(`cached_${basis}`));
+        // No added probe, transfer or retry: one detection serves both calls.
+        expect(commands.filter((c) => c === CURL_PROBE)).toHaveLength(1);
+        expect(commands.filter((c) => c.includes("curl -fsSL"))).toHaveLength(
+          2,
+        );
+      },
+    );
+
+    it("keeps concurrent detecting calls' selections owned by each transfer", async () => {
+      let resolveFirstProbe!: (reply: Reply) => void;
+      let probes = 0;
+      const pending = new Map<string, (reply: Reply) => void>();
+      const { sandbox, commands } = linuxSandbox({
+        curl: () =>
+          ++probes === 1
+            ? new Promise<Reply>((resolve) => (resolveFirstProbe = resolve))
+            : ok("/usr/bin/curl\n"),
+        download: (command) =>
+          new Promise<Reply>((resolve) =>
+            pending.set(/(first|second|third)\.pdf/.exec(command)![1], resolve),
+          ),
+      });
+      const first = download(sandbox, "/tmp/hackerai-upload/first.pdf");
+      await jest.advanceTimersByTimeAsync(0);
+      // The second transfer probes and selects while the first still waits.
+      const second = download(sandbox, "/tmp/hackerai-upload/second.pdf");
+      await jest.advanceTimersByTimeAsync(0);
+      // The first then completes a different selection, rewriting the cache,
+      // before the second transfer's result returns.
+      resolveFirstProbe(ok());
+      await jest.advanceTimersByTimeAsync(0);
+      expect([...pending.keys()].sort()).toEqual(["first", "second"]);
+      pending.get("second")!(notExecutable);
+      const secondFailure = await second;
+      pending.get("first")!(notExecutable);
+      const firstFailure = await first;
+
+      expect(failureSelection(secondFailure)).toEqual(
+        selection("current_probe_positive"),
+      );
+      expect(failureSelection(firstFailure)).toEqual(
+        selection("current_unverified_default"),
+      );
+      expect(commands.filter((c) => c === CURL_PROBE)).toHaveLength(2);
+      // The cache keeps the last completed selection with its own provenance.
+      const third = download(sandbox, "/tmp/hackerai-upload/third.pdf");
+      await jest.advanceTimersByTimeAsync(0);
+      pending.get("third")!(notExecutable);
+      expect(failureSelection(await third)).toEqual(
+        selection("cached_unverified_default"),
+      );
+    });
+
+    it("omits selection for a cached client without recorded provenance", async () => {
+      const { sandbox, commands } = linuxSandbox({});
+      (sandbox as any).httpClient = "curl";
+      const failure = await download(sandbox);
+      expect(getAttachmentDownloadFailureContext(failure)).toMatchObject({
+        attachment_download_exit_code: 127,
+      });
+      expect(failureSelection(failure)).toEqual({});
+      expect(commands).not.toContain(CURL_PROBE);
+    });
+
+    it.each(["fails", "succeeds"])(
+      "forwards only a classified failure's selection to staging sinks when the transfer %s",
+      async (outcome) => {
+        const { sandbox } = linuxSandbox(
+          outcome === "fails" ? {} : { download: ok() },
+        );
+        const event = jest
+          .spyOn(phLogger, "event")
+          .mockImplementation(() => {});
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const error = jest.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          const result = await uploadSandboxFiles(
+            [{ kind: "url", url: URL, localPath: DEST }],
+            async () => sandbox,
+            {
+              logContext: {
+                service: "agent-long",
+                requestId: "run-client-selection",
+                userId: "user-1",
+                chatId: "chat-client-selection",
+              },
+            },
+          );
+          const records = (spy: jest.SpyInstance, name: string) =>
+            spy.mock.calls
+              .map(([value]) => {
+                try {
+                  return JSON.parse(value);
+                } catch {
+                  return {};
+                }
+              })
+              .filter((record) => record.event === name);
+          const sinks = [
+            ...event.mock.calls
+              .filter(([name]) => name === "sandbox_attachment_staging_failed")
+              .map(([, fields]) => fields),
+            ...records(error, "sandbox_attachment_staging_failed"),
+            ...records(warn, "sandbox_attachment_failure_diagnostics"),
+            ...(getSandboxUploadFailureMetadata(result)
+              ? [getSandboxUploadFailureMetadata(result)]
+              : []),
+          ];
+          if (outcome === "succeeds") {
+            expect(result).toEqual({ failedCount: 0, pathRewrites: [] });
+            expect(sinks).toEqual([]);
+            return;
+          }
+          expect(result.failedCount).toBe(1);
+          expect(result.failureDetails?.[0]?.reason).toBe(
+            "attachment_client_not_executable",
+          );
+          expect(sinks).toHaveLength(4);
+          // Exact finite fields: the default used when no client was found.
+          for (const sink of sinks)
+            expect(selectionOf(sink)).toEqual(
+              selection("current_unverified_default"),
+            );
+        } finally {
+          event.mockRestore();
+          warn.mockRestore();
+          error.mockRestore();
+        }
+      },
+    );
+  });
+
+  describe("Windows file download shell-context stage diagnostics", () => {
+    const SHELL_PROBE = "echo $BASH_VERSION";
+    const URL = "https://private.example/object?X-Amz-Signature=PRIVATE_TOKEN";
+    const DEST = "/tmp/hackerai-upload/PRIVATE_DEST.pdf";
+    const cygpath = (path: string) => `/usr/bin/cygpath -w -- '${path}'`;
+    const bash = { stdout: "5.2.37(1)-release\n", stderr: "", exitCode: 0 };
+    const stageFields = (error: unknown) =>
+      Object.fromEntries(
+        Object.entries(getAttachmentDownloadFailureContext(error) ?? {}).filter(
+          ([key]) => key.startsWith("attachment_download_shell_context_"),
+        ),
+      );
+    const stage = (value: string, detect?: string) => ({
+      attachment_download_shell_context_diagnostic_version: 1,
+      attachment_download_shell_context_stage: value,
+      ...(detect && {
+        attachment_download_shell_context_detect_version: 1,
+        attachment_download_shell_context_detect_result: detect,
+      }),
+    });
+    // No cached shell, mount or HTTP client: every setup call is actually run.
+    function windowsSandbox(
+      run: (command: string) => Promise<unknown> | unknown,
+    ) {
+      const sandbox = createSandbox({
+        osInfo: {
+          platform: "win32",
+          arch: "x86_64",
+          release: "10.0.19045",
+          hostname: "WIN-DEV",
+        },
+      });
+      const commands: string[] = [];
+      (sandbox as any).commands.run = jest.fn(async (command: string) => {
+        commands.push(command);
+        return run(command);
+      });
+      return { sandbox, commands };
+    }
+
+    it.each([
+      ["detect_shell", "rejects", "rejected"],
+      ["detect_shell", "exits", "nonzero_exit_other"],
+      ["detect_shell", "exits_sentinel", "nonzero_exit_minus_one"],
+      ["native_path_conversion", "rejects", undefined],
+      ["native_path_conversion", "exits", undefined],
+      ["native_path_conversion", "exits_sentinel", undefined],
+    ] as const)(
+      "records the actual %s call when its command %s, without later setup",
+      async (expectedStage, outcome, detect) => {
+        const original = Object.freeze(new Error("PRIVATE_SETUP_REJECTION"));
+        const failing =
+          expectedStage === "detect_shell" ? SHELL_PROBE : cygpath(DEST);
+        const { sandbox, commands } = windowsSandbox((command) => {
+          if (command === failing) {
+            if (outcome === "rejects") throw original;
+            return {
+              stdout: "PRIVATE_STDOUT",
+              stderr: "bash: /usr/bin/cygpath: command not found",
+              exitCode: outcome === "exits_sentinel" ? -1 : 127,
+            };
+          }
+          if (command === SHELL_PROBE) return bash;
+          throw new Error("unexpected later command");
+        });
+        const failure = await sandbox.files
+          .downloadFromUrl(URL, DEST)
+          .catch((error: unknown) => error);
+
+        if (outcome === "rejects") expect(failure).toBe(original);
+        else if (expectedStage === "detect_shell")
+          expect(checkpointCommandContext(failure)).toMatchObject({
+            command_stage: "detect_shell",
+            // The existing command context buckets the -1 sentinel.
+            command_exit_code: outcome === "exits_sentinel" ? "other" : 127,
+          });
+        else if (outcome === "exits")
+          expect(checkpointFailureOrigin(failure)).toBe(
+            "windows_path_missing_utility",
+          );
+        // Shell and path setup keep their order; no HTTP client or transfer runs.
+        expect(commands).toEqual(
+          expectedStage === "detect_shell"
+            ? [SHELL_PROBE]
+            : [SHELL_PROBE, cygpath(DEST)],
+        );
+        const context = getAttachmentDownloadFailureContext(failure);
+        expect(context).toMatchObject({
+          attachment_download_boundary_version: 1,
+          attachment_download_phase: "shell_context",
+          attachment_download_attempt: 0,
+          attachment_download_result_state: "not_observed",
+          attachment_download_error_kind: "error",
+        });
+        // The probe result is kept only for the probe's own failure.
+        expect(stageFields(failure)).toEqual(stage(expectedStage, detect));
+        expect(JSON.stringify(context)).not.toMatch(
+          /PRIVATE|private|cygpath|hackerai-upload|command not found/,
+        );
+      },
+    );
+
+    it("observes only a shell probe this call actually ran and saw fail", async () => {
+      const original = Object.freeze(new Error("PRIVATE_PROBE_REJECTION"));
+      let probe: () => unknown = () => bash;
+      const { sandbox, commands } = windowsSandbox((command) => {
+        if (command !== SHELL_PROBE) throw new Error("unexpected command");
+        return probe();
+      });
+      const observe = async (signal?: AbortSignal) => {
+        const observation: Record<string, unknown> = {};
+        const failure = await sandbox
+          .detectShell(signal, undefined, observation as never)
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        return { observation, failure };
+      };
+
+      const controller = new AbortController();
+      controller.abort(original);
+      expect(await observe(controller.signal)).toEqual({
+        observation: {},
+        failure: original,
+      });
+      expect(commands).toEqual([]);
+
+      probe = () => {
+        throw original;
+      };
+      expect(await observe()).toEqual({
+        observation: { detectShellResult: "rejected" },
+        failure: original,
+      });
+      probe = () => ({ stdout: "PRIVATE", stderr: "", exitCode: -1 });
+      expect((await observe()).observation).toEqual({
+        detectShellResult: "nonzero_exit_minus_one",
+      });
+      probe = () => ({ stdout: "PRIVATE", stderr: "", exitCode: 1 });
+      expect((await observe()).observation).toEqual({
+        detectShellResult: "nonzero_exit_other",
+      });
+      probe = () => bash;
+      expect(await observe()).toEqual({ observation: {}, failure: undefined });
+      // Cached: no probe runs, so nothing is observed.
+      expect(await observe()).toEqual({ observation: {}, failure: undefined });
+      expect(commands.filter((c) => c === SHELL_PROBE)).toHaveLength(4);
+
+      // A declared Unix host never probes.
+      const unix = createSandbox({
+        osInfo: {
+          platform: "linux",
+          arch: "x86_64",
+          release: "6.8.0",
+          hostname: "LINUX-DEV",
+        },
+      });
+      const unixRun = jest.fn();
+      (unix as any).commands.run = unixRun;
+      const unixObservation: Record<string, unknown> = {};
+      await expect(
+        unix.detectShell(undefined, undefined, unixObservation as never),
+      ).resolves.toBe("bash");
+      expect(unixObservation).toEqual({});
+      expect(unixRun).not.toHaveBeenCalled();
+    });
+
+    it("drops an earlier stage when the same rejection fails a later download phase", async () => {
+      const reused = Object.freeze(new Error("PRIVATE_REUSED_REJECTION"));
+      let shellAvailable = false;
+      const { sandbox, commands } = windowsSandbox((command) => {
+        if (command === SHELL_PROBE) {
+          if (!shellAvailable) throw reused;
+          return bash;
+        }
+        if (command.startsWith("/usr/bin/cygpath "))
+          return gitBashMountResult(command);
+        throw reused;
+      });
+      expect(
+        await sandbox.files.downloadFromUrl(URL, DEST).catch((e) => e),
+      ).toBe(reused);
+      expect(stageFields(reused)).toEqual(stage("detect_shell", "rejected"));
+
+      shellAvailable = true;
+      expect(
+        await sandbox.files.downloadFromUrl(URL, DEST).catch((e) => e),
+      ).toBe(reused);
+      expect(commands).toEqual([
+        SHELL_PROBE,
+        SHELL_PROBE,
+        cygpath(DEST),
+        "command -v curl || true",
+      ]);
+      expect(getAttachmentDownloadFailureContext(reused)).toMatchObject({
+        attachment_download_phase: "http_client",
+        attachment_download_attempt: 0,
+      });
+      expect(stageFields(reused)).toEqual({});
+    });
+
+    it("keeps concurrent downloads' stages owned by each call", async () => {
+      const shellFailure = Object.freeze(new Error("PRIVATE_SHELL_FAILURE"));
+      const pathFailure = Object.freeze(new Error("PRIVATE_PATH_FAILURE"));
+      let rejectShell!: (error: unknown) => void;
+      let rejectPath!: (error: unknown) => void;
+      let probes = 0;
+      const { sandbox, commands } = windowsSandbox((command) => {
+        if (command === SHELL_PROBE)
+          return ++probes === 1
+            ? new Promise((_, reject) => (rejectShell = reject))
+            : bash;
+        if (command === cygpath("/tmp/hackerai-upload/second.pdf"))
+          return new Promise((_, reject) => (rejectPath = reject));
+        throw new Error("unexpected command");
+      });
+      const first = sandbox.files
+        .downloadFromUrl(URL, "/tmp/hackerai-upload/first.pdf")
+        .catch((error: unknown) => error);
+      const second = sandbox.files
+        .downloadFromUrl(URL, "/tmp/hackerai-upload/second.pdf")
+        .catch((error: unknown) => error);
+      await jest.advanceTimersByTimeAsync(0);
+      // The second call entered path conversion while the first still awaits
+      // its shell probe; the first then fails with its own stage.
+      expect(commands).toEqual([
+        SHELL_PROBE,
+        SHELL_PROBE,
+        cygpath("/tmp/hackerai-upload/second.pdf"),
+      ]);
+      rejectShell(shellFailure);
+      expect(await first).toBe(shellFailure);
+      rejectPath(pathFailure);
+      expect(await second).toBe(pathFailure);
+      expect(stageFields(shellFailure)).toEqual(
+        stage("detect_shell", "rejected"),
+      );
+      // The second call's own probe succeeded; the first's result is not shared.
+      expect(stageFields(pathFailure)).toEqual(stage("native_path_conversion"));
+    });
+
+    it.each([
+      ["detect_shell", "direct"],
+      ["native_path_conversion", "fallback"],
+    ] as const)(
+      "forwards the %s stage of the %s transfer to existing staging sinks",
+      async (expectedStage, transfer) => {
+        const original = Object.freeze(new Error("PRIVATE_SETUP_REJECTION"));
+        const fallbackDest =
+          "/tmp/hackerai-upload/fallback-PRIVATE/PRIVATE_DEST.pdf";
+        const { sandbox, commands } = windowsSandbox((command) => {
+          if (command === SHELL_PROBE) {
+            if (transfer === "direct") throw original;
+            return bash;
+          }
+          if (command === cygpath(fallbackDest)) throw original;
+          const mount = gitBashMountResult(command);
+          if (mount) return mount;
+          if (command.includes("for base in"))
+            return { stdout: fallbackDest, stderr: "", exitCode: 0 };
+          if (command.includes("curl -fsSL"))
+            return {
+              stdout: "",
+              stderr: "Permission denied PRIVATE_STDERR",
+              exitCode: 1,
+            };
+          return { stdout: "", stderr: "", exitCode: 0 };
+        });
+        (sandbox as any).httpClient = "curl";
+        (sandbox as any).curlCaps = {
+          retryAllErrors: false,
+          retryConnrefused: false,
+          sslNoRevoke: false,
+        };
+        const event = jest
+          .spyOn(phLogger, "event")
+          .mockImplementation(() => {});
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const error = jest.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          const result = await uploadSandboxFiles(
+            [{ kind: "url", url: URL, localPath: DEST }],
+            async () => sandbox,
+            {
+              logContext: {
+                service: "agent-long",
+                requestId: "run-shell-context",
+                userId: "user-1",
+                chatId: "chat-shell-context",
+              },
+            },
+          );
+          expect(result.failedCount).toBe(1);
+          // Only the fallback path reached a transfer; its shell was cached.
+          expect(commands.filter((c) => c === SHELL_PROBE)).toHaveLength(1);
+          expect(commands.filter((c) => c.includes("curl -fsSL"))).toHaveLength(
+            transfer === "direct" ? 0 : 1,
+          );
+          const consoleRecords = (spy: jest.SpyInstance, name: string) =>
+            spy.mock.calls
+              .map(([value]) => {
+                try {
+                  return JSON.parse(value);
+                } catch {
+                  return {};
+                }
+              })
+              .filter((record) => record.event === name);
+          const sinks = [
+            ...event.mock.calls
+              .filter(([name]) => name === "sandbox_attachment_staging_failed")
+              .map(([, fields]) => fields),
+            ...consoleRecords(error, "sandbox_attachment_staging_failed"),
+            getSandboxUploadFailureMetadata(result),
+          ];
+          expect(sinks).toHaveLength(3);
+          for (const sink of sinks) {
+            const fields = Object.fromEntries(
+              Object.entries(sink ?? {}).filter(([key]) =>
+                key.startsWith("attachment_download_"),
+              ),
+            );
+            expect(fields).toMatchObject({
+              attachment_download_route: "native_method",
+              attachment_download_boundary_present: true,
+              attachment_download_phase: "shell_context",
+              attachment_download_attempt: 0,
+            });
+            expect(
+              Object.fromEntries(
+                Object.entries(fields).filter(([key]) =>
+                  key.startsWith("attachment_download_shell_context_"),
+                ),
+              ),
+            ).toEqual(
+              stage(
+                expectedStage,
+                expectedStage === "detect_shell" ? "rejected" : undefined,
+              ),
+            );
+            expect(JSON.stringify(fields)).not.toMatch(
+              /PRIVATE|private\.example|cygpath|hackerai-upload|Permission/,
+            );
+          }
+        } finally {
+          event.mockRestore();
+          warn.mockRestore();
+          error.mockRestore();
+        }
+      },
+    );
+  });
+
+  describe("attachment command terminal source diagnostics", () => {
+    const URL = "https://private.example/object?X-Amz-Signature=PRIVATE_TOKEN";
+    const DEST = "/tmp/hackerai-upload/PRIVATE_DEST.pdf";
+    const SHELL_PROBE = "echo $BASH_VERSION";
+    const terminalFields = (context: object | undefined) =>
+      Object.fromEntries(
+        Object.entries(context ?? {}).filter(([key]) =>
+          /_terminal_|runner_spawn_error/.test(key),
+        ),
+      );
+    const download = (type: string, spawn?: string) => ({
+      attachment_download_terminal_version: 1,
+      attachment_download_terminal_type: type,
+      ...(spawn && { attachment_download_runner_spawn_error: spawn }),
+    });
+    const probe = (type: string, spawn?: string) => ({
+      attachment_download_shell_context_detect_terminal_version: 1,
+      attachment_download_shell_context_detect_terminal_type: type,
+      ...(spawn && {
+        attachment_download_shell_context_detect_runner_spawn_error: spawn,
+      }),
+    });
+    /** Only `relayed` commands reach the real receiver and its receipts. */
+    function sandboxFor(
+      isDesktop: boolean | undefined,
+      platform: string,
+      relayed: (command: string) => boolean,
+      operationChannels = false,
+      triggerRunId = "run-probe-test",
+    ) {
+      const sandbox = new CentrifugoSandbox(
+        "user-1",
+        {
+          ...defaultConnection,
+          ...(isDesktop !== undefined && { isDesktop }),
+          ...(operationChannels && { capabilities: { operationChannels } }),
+          osInfo: {
+            platform,
+            arch: "x64",
+            release: "PRIVATE_RELEASE",
+            hostname: "PRIVATE_HOST",
+          },
+        },
+        defaultConfig,
+        undefined,
+        triggerRunId,
+      );
+      (sandbox as any).httpClient = "curl";
+      (sandbox as any).httpClientProbePositive = true;
+      (sandbox as any).curlCaps = {
+        retryAllErrors: false,
+        retryConnrefused: false,
+        sslNoRevoke: false,
+      };
+      const relay = sandbox.commands.run;
+      const commands: string[] = [];
+      jest
+        .spyOn(sandbox.commands, "run")
+        .mockImplementation(async (command, opts) => {
+          commands.push(command);
+          if (relayed(command)) return relay(command, opts);
+          const mount = gitBashMountResult(command);
+          return (
+            mount ?? {
+              stdout: "target_dir_exists=true\ntarget_dir_writable=true\n",
+              stderr: "",
+              exitCode: 0,
+            }
+          );
+        });
+      return { sandbox, commands };
+    }
+    async function sendTerminal(
+      frame: Record<string, unknown>,
+      commandId = FIXED_UUID,
+    ) {
+      await jest.advanceTimersByTimeAsync(0);
+      const reply = mockSubscriptions.at(-1)!;
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      reply.emit("publication", { data: { commandId, ...frame } });
+      return reply;
+    }
+    const errorFrame = (message: string) => ({ type: "error", message });
+    let warn: jest.SpyInstance;
+    let info: jest.SpyInstance;
+    const shellProbeReceipts = () =>
+      info.mock.calls.filter(
+        ([name]) => name === "attachment_download_desktop_shell_probe_error",
+      );
+    beforeEach(() => {
+      warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      info = jest.spyOn(phLogger, "info").mockImplementation(() => {});
+    });
+    afterEach(() => {
+      warn.mockRestore();
+      info.mockRestore();
+    });
+
+    const pathTimeout = errorFrame("Command timed out after 30000ms");
+    const convertDestination = `/usr/bin/cygpath -w -- '${DEST}'`;
+
+    const RECEIPT_RUN_ID = "run_cmabc123def456ghi789jkl0";
+    const RECEIPT_COMMAND_ID = "11111111-1111-4111-8111-111111111111";
+    const RECEIPT_COMMAND_SHA256 =
+      "bd7662a5eeb41614e720d477abfcb2272e19a8a70a93b7e3bc8560d44ad326e9";
+    const timeoutReceipts = () =>
+      info.mock.calls.filter(
+        ([name]) =>
+          name === "windows_attachment_download_native_timeout_receipt",
+      );
+    const terminalErrorReceipts = () =>
+      info.mock.calls.filter(
+        ([name]) =>
+          name === "desktop_attachment_download_terminal_error_receipt",
+      );
+    const terminalErrorReceipt = (
+      acknowledgedOutput: boolean,
+      terminalAckPublished = acknowledgedOutput,
+    ) => [
+      "desktop_attachment_download_terminal_error_receipt",
+      {
+        diagnostic_version: 1,
+        trigger_run_id: RECEIPT_RUN_ID,
+        command_sha256: RECEIPT_COMMAND_SHA256,
+        http_client: "curl",
+        acknowledged_output: acknowledgedOutput,
+        terminal_ack_published: terminalAckPublished,
+      },
+    ];
+    async function failDownloadWith(
+      isDesktop: boolean,
+      acknowledged: boolean,
+      message: string,
+      runId: string,
+      client: "curl" | "powershell" = "curl",
+      platform = "win32",
+    ) {
+      crypto.randomUUID = jest.fn(() => RECEIPT_COMMAND_ID) as any;
+      const preparedDownload = "powershell -File synthetic-transfer.ps1";
+      const isDownload = (command: string) =>
+        client === "powershell"
+          ? command === preparedDownload
+          : command.includes("curl -fsSL");
+      const { sandbox, commands } = sandboxFor(
+        isDesktop,
+        platform,
+        isDownload,
+        true,
+        runId,
+      );
+      const cleanup = jest.fn().mockResolvedValue(undefined);
+      if (client === "powershell") {
+        (sandbox as any).httpClient = client;
+        jest
+          .spyOn(sandbox as any, "preparePowerShellCommand")
+          .mockResolvedValue({ command: preparedDownload, cleanup });
+      }
+      const pending = sandbox.files
+        .downloadFromUrl(URL, DEST)
+        .catch((error: unknown) => error);
+      const reply = await sendTerminal(
+        { type: "operation_ready" },
+        RECEIPT_COMMAND_ID,
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      reply.emit("publication", {
+        data: {
+          ...errorFrame(message),
+          commandId: RECEIPT_COMMAND_ID,
+          ...(acknowledged && { sequence: 0, outputProtocol: "ack-v1" }),
+        },
+      });
+      const failure = await pending;
+      const context = getAttachmentDownloadFailureContext(failure);
+      expect(context).toMatchObject({
+        attachment_download_attempt: 1,
+        attachment_download_exit_code: -1,
+        attachment_download_terminal_type: "error",
+      });
+      expect(commands.filter(isDownload)).toHaveLength(1);
+      // Receipt correlation never reaches the attachment error or metadata.
+      const surfaced = JSON.stringify([context, (failure as Error).message]);
+      expect(surfaced).not.toContain(RECEIPT_COMMAND_ID);
+      expect(surfaced).not.toContain(RECEIPT_COMMAND_SHA256.slice(0, 12));
+      return { failure, context, cleanup };
+    }
+
+    it.each([
+      [true, true, "Command timed out after 120000ms", RECEIPT_RUN_ID, true],
+      [true, false, "Command timed out after 120000ms", RECEIPT_RUN_ID, false],
+      [false, true, "Command timed out after 120000ms", RECEIPT_RUN_ID, false],
+      [
+        true,
+        true,
+        "Command timed out after 120000ms (unverified)",
+        RECEIPT_RUN_ID,
+        false,
+      ],
+      [true, true, "Command timed out after 120000ms", "run-probe-test", true],
+    ] as const)(
+      "only attributes the download's acknowledged native timeout (Desktop=%s, acknowledged=%s, %s, run=%s)",
+      async (isDesktop, acknowledged, message, runId, acknowledgedTimeout) => {
+        const { failure, context } = await failDownloadWith(
+          isDesktop,
+          acknowledged,
+          message,
+          runId,
+        );
+        expect(
+          context?.attachment_download_desktop_native_timeout_acknowledged,
+        ).toBe(acknowledgedTimeout || undefined);
+        // Only a validated run joins the exact final command, by digest only.
+        expect(timeoutReceipts()).toEqual(
+          acknowledgedTimeout && runId === RECEIPT_RUN_ID
+            ? [
+                [
+                  "windows_attachment_download_native_timeout_receipt",
+                  {
+                    diagnostic_version: 1,
+                    trigger_run_id: RECEIPT_RUN_ID,
+                    command_sha256: RECEIPT_COMMAND_SHA256,
+                    http_client: "curl",
+                  },
+                ],
+              ]
+            : [],
+        );
+        // Every other validated Desktop error gets the general receipt; the
+        // dedicated Windows timeout receipt is never duplicated.
+        expect(terminalErrorReceipts()).toEqual(
+          isDesktop && !acknowledgedTimeout && runId === RECEIPT_RUN_ID
+            ? [terminalErrorReceipt(acknowledged)]
+            : [],
+        );
+        expect((failure as Error).message).toContain(message);
+      },
+    );
+
+    it.each([
+      ["linux", "Command timed out after 120000ms", true],
+      ["darwin", "Desktop operation authorization unavailable", true],
+      ["darwin", "spawn /bin/bash EACCES", false],
+    ] as const)(
+      "joins the final POSIX Desktop receiver error by digest (%s, %s, acknowledged=%s)",
+      async (platform, message, acknowledged) => {
+        await failDownloadWith(
+          true,
+          acknowledged,
+          message,
+          RECEIPT_RUN_ID,
+          "curl",
+          platform,
+        );
+        expect(terminalErrorReceipts()).toEqual([
+          terminalErrorReceipt(acknowledged),
+        ]);
+        expect(timeoutReceipts()).toEqual([]);
+      },
+    );
+
+    it("does not join a final -1 result without a receiver receipt", async () => {
+      const { sandbox } = sandboxFor(
+        true,
+        "darwin",
+        () => false,
+        true,
+        RECEIPT_RUN_ID,
+      );
+      const relayFree = jest.mocked(sandbox.commands.run);
+      const fallback = relayFree.getMockImplementation()!;
+      relayFree.mockImplementation(async (command, opts) =>
+        command.includes("curl -fsSL")
+          ? { stdout: "", stderr: "Command failed", exitCode: -1 }
+          : fallback(command, opts),
+      );
+      const failure = await sandbox.files
+        .downloadFromUrl(URL, DEST)
+        .catch((error: unknown) => error);
+      expect(getAttachmentDownloadFailureContext(failure)).toMatchObject({
+        attachment_download_exit_code: -1,
+      });
+      expect(terminalErrorReceipts()).toEqual([]);
+      expect(timeoutReceipts()).toEqual([]);
+    });
+
+    it("identifies the final PowerShell download and still cleans up its script", async () => {
+      const { cleanup } = await failDownloadWith(
+        true,
+        true,
+        "Command timed out after 120000ms",
+        RECEIPT_RUN_ID,
+        "powershell",
+      );
+      expect(timeoutReceipts()).toEqual([
+        [
+          "windows_attachment_download_native_timeout_receipt",
+          {
+            diagnostic_version: 1,
+            trigger_run_id: RECEIPT_RUN_ID,
+            command_sha256: RECEIPT_COMMAND_SHA256,
+            http_client: "powershell",
+          },
+        ],
+      ]);
+      expect(cleanup).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["win32", "windows_attachment_download_native_timeout_receipt"],
+      ["linux", "desktop_attachment_download_terminal_error_receipt"],
+    ] as const)(
+      "keeps the acknowledged %s failure when its receipt log throws",
+      async (platform, event) => {
+        info.mockImplementation((name: string) => {
+          if (name === event) throw new Error("logger unavailable");
+        });
+        const { failure, context } = await failDownloadWith(
+          true,
+          true,
+          "Command timed out after 120000ms",
+          RECEIPT_RUN_ID,
+          "curl",
+          platform,
+        );
+        expect(info.mock.calls.filter(([name]) => name === event)).toHaveLength(
+          1,
+        );
+        expect((failure as Error).message).not.toContain("logger unavailable");
+        expect(context).toMatchObject({
+          attachment_download_desktop_native_timeout_acknowledged: true,
+        });
+      },
+    );
+
+    it.each([
+      ["recovers after one conversion retry", pathTimeout, "exit", true],
+      ["stops after the second native timeout", pathTimeout, "error", true],
+      [
+        "keeps a plain exit 1 terminal",
+        { type: "exit", exitCode: 1 },
+        null,
+        true,
+      ],
+      [
+        "keeps a native error with extra text",
+        errorFrame("Command timed out after 30000ms (unverified)"),
+        null,
+        true,
+      ],
+      [
+        "does not retry an unacknowledged native timeout",
+        pathTimeout,
+        null,
+        false,
+      ],
+    ] as const)("%s", async (_label, first, second, acknowledged) => {
+      const { sandbox, commands } = sandboxFor(
+        true,
+        "win32",
+        (command) => command.startsWith("/usr/bin/cygpath "),
+        true,
+      );
+      const retryId = "22222222-2222-4222-8222-222222222222";
+      jest.mocked(crypto.randomUUID).mockReturnValueOnce(FIXED_UUID);
+      jest.mocked(crypto.randomUUID).mockReturnValueOnce(retryId);
+      const pending = sandbox.files.downloadFromUrl(URL, DEST).then(
+        () => null,
+        (failure: unknown) => failure,
+      );
+
+      async function openConversion(commandId: string) {
+        await jest.advanceTimersByTimeAsync(0);
+        const reply = mockSubscriptions.at(-1)!;
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        reply.emit("publication", {
+          data: { type: "operation_ready", commandId },
+        });
+        await jest.advanceTimersByTimeAsync(0);
+        return reply;
+      }
+
+      const original = await openConversion(FIXED_UUID);
+      original.emit("publication", {
+        data: {
+          ...first,
+          commandId: FIXED_UUID,
+          ...(acknowledged && { sequence: 0, outputProtocol: "ack-v1" }),
+        },
+      });
+      await jest.advanceTimersByTimeAsync(500);
+      if (second) {
+        expect(commands).toEqual([
+          SHELL_PROBE,
+          convertDestination,
+          convertDestination,
+        ]);
+        const reply = await openConversion(retryId);
+        if (second === "exit") {
+          reply.emit("publication", {
+            data: {
+              type: "stdout",
+              commandId: retryId,
+              data: "C:\\Temp\\hackerai-upload\\file.pdf\n",
+              sequence: 0,
+              outputProtocol: "ack-v1",
+            },
+          });
+          reply.emit("publication", {
+            data: {
+              type: "exit",
+              commandId: retryId,
+              exitCode: 0,
+              sequence: 1,
+              outputProtocol: "ack-v1",
+            },
+          });
+        } else {
+          reply.emit("publication", {
+            data: {
+              ...pathTimeout,
+              commandId: retryId,
+              sequence: 0,
+              outputProtocol: "ack-v1",
+            },
+          });
+        }
+      }
+
+      const failure = await pending;
+      if (second === "exit") {
+        expect(failure).toBeNull();
+        expect(
+          commands.filter((command) => command.includes("curl -fsSL")),
+        ).toHaveLength(1);
+      } else {
+        expect(failure).toMatchObject({ failure: "command_failed" });
+        expect(commands).toEqual([
+          SHELL_PROBE,
+          convertDestination,
+          ...(second ? [convertDestination] : []),
+        ]);
+      }
+    });
+
+    it.each([
+      [
+        false,
+        errorFrame("spawn /bin/bash ENOENT"),
+        download("error", "spawn_enoent"),
+      ],
+      [
+        false,
+        errorFrame("spawn C:\\Program Files\\Git\\bin\\bash.exe EACCES"),
+        download("error", "spawn_eacces"),
+      ],
+      [false, errorFrame("spawn EPERM"), download("error", "spawn_eperm")],
+      [false, errorFrame("spawn /bin/bash EAGAIN"), download("error", "other")],
+      [
+        false,
+        errorFrame("PRIVATE spawn /bin/bash ENOENT"),
+        download("error", "other"),
+      ],
+      [
+        false,
+        errorFrame("spawn /bin/bash ENOENT\nPRIVATE"),
+        download("error", "other"),
+      ],
+      // Desktop and an unknown host never receive a runner category.
+      [true, errorFrame("spawn /bin/bash ENOENT"), download("error")],
+      [undefined, errorFrame("spawn /bin/bash ENOENT"), download("error")],
+      [true, { type: "exit", exitCode: -1 }, download("exit")],
+      [false, { type: "exit", exitCode: -1 }, download("exit")],
+      // Another exit status never reads a terminal.
+      [false, { type: "exit", exitCode: 22 }, {}],
+    ] as const)(
+      "records the download result's own terminal (isDesktop=%s, %j)",
+      async (isDesktop, frame, expected) => {
+        const { sandbox, commands } = sandboxFor(isDesktop, "linux", (c) =>
+          c.includes("curl -fsSL"),
+        );
+        const pending = sandbox.files
+          .downloadFromUrl(URL, DEST)
+          .catch((error: unknown) => error);
+        await sendTerminal(frame);
+        const failure = await pending;
+        const context = getAttachmentDownloadFailureContext(failure);
+        expect(context).toMatchObject({
+          attachment_download_phase: "failure_diagnostics",
+          attachment_download_result_state: "nonzero",
+          attachment_download_exit_code:
+            "exitCode" in frame ? frame.exitCode : -1,
+        });
+        expect(terminalFields(context)).toEqual(expected);
+        expect(JSON.stringify(context)).not.toMatch(
+          /PRIVATE|private\.example|spawn |bin\/bash|Program Files|cmd-test-uuid/,
+        );
+        expect(shellProbeReceipts()).toEqual([]);
+        // One download attempt and its existing directory probe only.
+        expect(commands.filter((c) => c.includes("curl -fsSL"))).toHaveLength(
+          1,
+        );
+      },
+    );
+
+    it.each([
+      [true, errorFrame("spawn bash.exe ENOENT"), probe("error")],
+      [
+        false,
+        errorFrame("spawn bash.exe ENOENT"),
+        probe("error", "spawn_enoent"),
+      ],
+      [true, { type: "exit", exitCode: -1 }, probe("exit")],
+      [false, { type: "exit", exitCode: 1 }, {}],
+    ] as const)(
+      "records the shell probe's own -1 terminal (isDesktop=%s, %j)",
+      async (isDesktop, frame, expected) => {
+        const { sandbox, commands } = sandboxFor(
+          isDesktop,
+          "win32",
+          (c) => c === SHELL_PROBE,
+        );
+        const pending = sandbox.files
+          .downloadFromUrl(URL, DEST)
+          .catch((error: unknown) => error);
+        await sendTerminal(frame);
+        const failure = await pending;
+        const context = getAttachmentDownloadFailureContext(failure);
+        expect(context).toMatchObject({
+          attachment_download_phase: "shell_context",
+          attachment_download_shell_context_stage: "detect_shell",
+          attachment_download_shell_context_detect_result:
+            "exitCode" in frame && frame.exitCode === 1
+              ? "nonzero_exit_other"
+              : "nonzero_exit_minus_one",
+        });
+        expect(terminalFields(context)).toEqual(expected);
+        expect(JSON.stringify(context)).not.toMatch(
+          /PRIVATE|private\.example|spawn |bash\.exe|cmd-test-uuid/,
+        );
+        expect(commands).toEqual([SHELL_PROBE]);
+        expect(shellProbeReceipts()).toEqual(
+          isDesktop && frame.type === "error"
+            ? [
+                [
+                  "attachment_download_desktop_shell_probe_error",
+                  {
+                    diagnostic_version: 1,
+                    service: "agent-long",
+                    trigger_run_id: "run-probe-test",
+                    command_id: FIXED_UUID,
+                  },
+                ],
+              ]
+            : [],
+        );
+      },
+    );
+
+    it("guides recovery and forwards the runner download spawn failure to staging sinks", async () => {
+      const { sandbox } = sandboxFor(false, "linux", (c) =>
+        c.includes("curl -fsSL"),
+      );
+      const event = jest.spyOn(phLogger, "event").mockImplementation(() => {});
+      const error = jest.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const pending = uploadSandboxFiles(
+          [{ kind: "url", url: URL, localPath: DEST }],
+          async () => sandbox,
+          {
+            logContext: {
+              service: "agent-long",
+              requestId: "run-terminal-source",
+              userId: "user-1",
+              chatId: "chat-terminal-source",
+            },
+          },
+        );
+        for (let i = 0; i < 20 && mockSubscriptions.length === 0; i++)
+          await jest.advanceTimersByTimeAsync(0);
+        await sendTerminal(errorFrame("spawn /bin/bash ENOENT"));
+        const result = await pending;
+        expect(result.failedCount).toBe(1);
+        expect(getSandboxUploadUserMessage(result)).toBe(
+          "The local connector could not start the attachment command. Check that its shell is installed, restart the connector from an existing folder, and try the attachment again.",
+        );
+        const sinks = [
+          ...event.mock.calls
+            .filter(([name]) => name === "sandbox_attachment_staging_failed")
+            .map(([, fields]) => fields),
+          getSandboxUploadFailureMetadata(result),
+        ];
+        expect(sinks).toHaveLength(2);
+        for (const sink of sinks) {
+          expect(terminalFields(sink)).toEqual(
+            download("error", "spawn_enoent"),
+          );
+          expect(JSON.stringify(terminalFields(sink))).not.toMatch(
+            /PRIVATE|bin\/bash/,
+          );
+        }
+      } finally {
+        event.mockRestore();
+        error.mockRestore();
+      }
+    });
+
+    // stream_lifecycle.rs STOP_UNCONFIRMED, as the Desktop bridge relays it.
+    const STOP =
+      "Desktop could not confirm an earlier command stopped. New commands are blocked for this session. Close and reopen Desktop before running more commands.";
+    const STOP_GUIDANCE =
+      "Desktop could not confirm an earlier command stopped. Quit and reopen HackerAI Desktop, then try the attachment again.";
+    const GENERIC =
+      "Failed to upload 1 attachment to the computer. Please try again.";
+    const isDownload = (c: string) => c.includes("curl -fsSL");
+    const isCopy = (c: string) => c.includes("cp -f");
+    const urlFile = { kind: "url" as const, url: URL, localPath: DEST };
+    const copyFile = {
+      kind: "localPath" as const,
+      path: "/Users/PRIVATE/report.pdf",
+      localPath: DEST,
+    };
+    it.each([
+      [
+        "Desktop download",
+        true,
+        "darwin",
+        urlFile,
+        isDownload,
+        [errorFrame(STOP)],
+        STOP_GUIDANCE,
+      ],
+      [
+        "Desktop local copy",
+        true,
+        "darwin",
+        copyFile,
+        isCopy,
+        [errorFrame(STOP)],
+        STOP_GUIDANCE,
+      ],
+      [
+        "Desktop shell probe",
+        true,
+        "win32",
+        copyFile,
+        (c: string) => c === SHELL_PROBE,
+        [errorFrame(STOP)],
+        STOP_GUIDANCE,
+      ],
+      // A non-Desktop or unknown runner's identical message is not native.
+      [
+        "runner download",
+        false,
+        "darwin",
+        urlFile,
+        isDownload,
+        [errorFrame(STOP)],
+        GENERIC,
+      ],
+      [
+        "unknown-host copy",
+        undefined,
+        "darwin",
+        copyFile,
+        isCopy,
+        [errorFrame(STOP)],
+        GENERIC,
+      ],
+      // Copied prose: in command output, or not the exact native message.
+      [
+        "Desktop stderr",
+        true,
+        "darwin",
+        urlFile,
+        isDownload,
+        [
+          { type: "stderr", data: STOP },
+          { type: "exit", exitCode: 1 },
+        ],
+        GENERIC,
+      ],
+      [
+        "Desktop wrapped message",
+        true,
+        "darwin",
+        copyFile,
+        isCopy,
+        [errorFrame(`${STOP} PRIVATE`)],
+        GENERIC,
+      ],
+      [
+        "Desktop unrelated error",
+        true,
+        "darwin",
+        urlFile,
+        isDownload,
+        [errorFrame("spawn /bin/bash ENOENT")],
+        GENERIC,
+      ],
+    ] as const)(
+      "guides only a %s's own exact stop-unconfirmed error frame",
+      async (_name, isDesktop, platform, file, relayed, frames, expected) => {
+        const { sandbox } = sandboxFor(isDesktop, platform, relayed);
+        const pending = uploadSandboxFiles([file], async () => sandbox);
+        for (let i = 0; i < 20 && mockSubscriptions.length === 0; i++)
+          await jest.advanceTimersByTimeAsync(0);
+        const [first, ...rest] = frames;
+        await sendTerminal(first);
+        for (const frame of rest)
+          mockSubscriptions.at(-1)!.emit("publication", {
+            data: { commandId: FIXED_UUID, ...frame },
+          });
+        const result = await pending;
+        expect(result.failedCount).toBe(1);
+        expect(getSandboxUploadUserMessage(result)).toBe(expected);
+        expect(
+          getSandboxUploadFailureMetadata(result)?.upload_failure_reason ===
+            "desktop_stop_unconfirmed",
+        ).toBe(expected === STOP_GUIDANCE);
+      },
+    );
+    it.each([
+      [
+        "native path conversion",
+        (command: string) => command.startsWith("/usr/bin/cygpath"),
+      ],
+      [
+        "curl discovery",
+        (command: string) => command === "command -v curl || true",
+      ],
+      [
+        "PowerShell discovery",
+        (command: string) => command.startsWith("powershell.exe -NoLogo"),
+      ],
+    ] as const)(
+      "preserves Desktop restart guidance during Windows %s",
+      async (_stage, relayed) => {
+        const { sandbox } = sandboxFor(true, "win32", relayed);
+        Object.assign(sandbox, { shellKind: "bash", httpClient: null });
+        const pending = uploadSandboxFiles([urlFile], async () => sandbox);
+        for (let i = 0; i < 20 && mockSubscriptions.length === 0; i++)
+          await jest.advanceTimersByTimeAsync(0);
+        await sendTerminal(errorFrame(STOP));
+        const result = await pending;
+
+        expect(getSandboxUploadUserMessage(result)).toBe(STOP_GUIDANCE);
+        expect(getSandboxUploadFailureMetadata(result)).toMatchObject({
+          upload_failure_reason: "desktop_stop_unconfirmed",
+        });
+      },
+    );
+
+    it.each([
+      ["helper directory creation", "mkdir -p ", STOP, STOP_GUIDANCE],
+      ["helper script write", "printf '%s' ", STOP, STOP_GUIDANCE],
+      ["ordinary directory failure", "mkdir -p ", "Permission denied", GENERIC],
+    ] as const)(
+      "preserves the attachment error during Windows PowerShell %s",
+      async (_stage, commandStart, errorMessage, expected) => {
+        const { sandbox, commands } = sandboxFor(true, "win32", (command) =>
+          command.startsWith(commandStart),
+        );
+        Object.assign(sandbox, {
+          shellKind: "bash",
+          httpClient: "powershell",
+          powerShellExecutable: "powershell.exe",
+        });
+        const pending = uploadSandboxFiles(
+          [{ ...urlFile, localPath: "C:\\Users\\Public\\attachment.pdf" }],
+          async () => sandbox,
+        );
+        for (let i = 0; i < 20 && mockSubscriptions.length === 0; i++)
+          await jest.advanceTimersByTimeAsync(0);
+        await sendTerminal(errorFrame(errorMessage));
+        const result = await pending;
+
+        expect(result.failedCount).toBe(1);
+        expect(commands.some((command) => command.includes(" -File "))).toBe(
+          false,
+        );
+        expect(getSandboxUploadUserMessage(result)).toBe(expected);
+        expect(
+          getSandboxUploadFailureMetadata(result)?.upload_failure_reason ===
+            "desktop_stop_unconfirmed",
+        ).toBe(expected === STOP_GUIDANCE);
+      },
+    );
+  });
+
   describe("command receiver rejection diagnostics", () => {
     const receiverFields = (error: unknown) =>
       Object.fromEntries(
@@ -5594,6 +8739,19 @@ describe("CentrifugoSandbox", () => {
         observed.publishCompleted ?? false,
       attachment_command_receiver_first_message_observed:
         observed.firstMessage ?? false,
+    });
+    const clientErrorGroup = (
+      type: string,
+      code: number | string,
+      temporary: boolean | string,
+      connectionLimitPredicate: boolean,
+    ) => ({
+      attachment_command_receiver_client_error_version: 1,
+      attachment_command_receiver_client_error_type: type,
+      attachment_command_receiver_client_error_code: code,
+      attachment_command_receiver_client_error_temporary: temporary,
+      attachment_command_receiver_client_error_connection_limit_predicate:
+        connectionLimitPredicate,
     });
     // An earlier test replaces the client factory with auto-replying clients;
     // these receivers must only observe what each test emits.
@@ -5783,14 +8941,172 @@ describe("CentrifugoSandbox", () => {
         expect(sub.publish).not.toHaveBeenCalled();
         expect(sub.unsubscribe).toHaveBeenCalledTimes(1);
         expect(client.disconnect).toHaveBeenCalledTimes(1);
-        expect(receiverFields(error)).toEqual(
-          receiver(reason, { connected: true }),
-        );
+        expect(receiverFields(error)).toEqual({
+          ...receiver(reason, { connected: true }),
+          // Only the selected client_error carries its closed SDK detail.
+          ...(reason === "client_error" &&
+            clientErrorGroup("connect", "other", "unavailable", false)),
+        });
         expect(
           JSON.stringify(getAttachmentDownloadFailureContext(error)),
         ).not.toContain("PRIVATE");
       },
     );
+
+    const CONNECTION_LIMIT_MESSAGE =
+      "Centrifugo connection limit reached. The server has too many active connections. Please try again later.";
+    it.each([
+      [
+        "a message-only connection limit",
+        {
+          type: "connect",
+          error: {
+            code: 3501,
+            message: "PRIVATE connection limit reached",
+            temporary: false,
+          },
+        },
+        CONNECTION_LIMIT_MESSAGE,
+        true,
+        clientErrorGroup("connect", "other", false, true),
+      ],
+      [
+        "the public connection-limit code",
+        { type: "connect", error: { code: 4503, message: "PRIVATE_REASON" } },
+        CONNECTION_LIMIT_MESSAGE,
+        true,
+        clientErrorGroup("connect", 4503, "unavailable", true),
+      ],
+      [
+        "a temporary connect rejection",
+        {
+          type: "connect",
+          error: { code: 3500, message: "PRIVATE_REASON", temporary: true },
+        },
+        "Centrifugo client error: PRIVATE_REASON",
+        true,
+        clientErrorGroup("connect", "other", true, false),
+      ],
+      [
+        "a pre-dispatch transport failure",
+        { type: "transport", error: { code: 2, message: "PRIVATE_REASON" } },
+        "Centrifugo client error: PRIVATE_REASON",
+        true,
+        clientErrorGroup("transport", 2, "unavailable", false),
+      ],
+      [
+        "a non-temporary SDK connect code",
+        {
+          type: "connect",
+          error: { code: 3, message: "PRIVATE_REASON", temporary: false },
+        },
+        "Centrifugo client error: PRIVATE_REASON",
+        true,
+        clientErrorGroup("connect", 3, false, false),
+      ],
+      [
+        "another SDK error type",
+        {
+          type: "configuration",
+          error: { code: 7, message: "PRIVATE_REASON" },
+        },
+        "Centrifugo client error: PRIVATE_REASON",
+        false,
+        clientErrorGroup("other", 7, "unavailable", false),
+      ],
+    ] as const)(
+      "attaches closed client-error detail to the exact rejection for %s",
+      async (_name, ctx, message, retryable, group) => {
+        const { sandbox, rejections, nextReceiver } = receiverSandbox(false);
+        const rejection = sandbox.commands
+          .run("PRIVATE_COMMAND", { timeoutMs: 1000 })
+          .catch((error: unknown) => error);
+        const { client, sub } = await nextReceiver();
+        client.emit("connected");
+        client.emit("error", ctx);
+        const error = await rejection;
+        // Original rejection identity, message and retry classification.
+        expect(rejections).toEqual([error]);
+        expect(error).toBeInstanceOf(LocalCommandDispatchError);
+        expect(error).toMatchObject({ dispatched: false, retryable });
+        expect(error.message).toBe(message);
+        expect(error.cause).toBeInstanceOf(Error);
+        expect(error.cause.message).toBe(message);
+        expect(sub.publish).not.toHaveBeenCalled();
+        expect(sub.unsubscribe).toHaveBeenCalledTimes(1);
+        expect(client.disconnect).toHaveBeenCalledTimes(1);
+        expect(receiverFields(error)).toEqual({
+          ...receiver("client_error", { connected: true }),
+          ...group,
+        });
+        expect(receiverFields(error.cause)).toEqual({});
+        expect(
+          JSON.stringify(getAttachmentDownloadFailureContext(error)),
+        ).not.toMatch(/PRIVATE|limit reached/);
+      },
+    );
+
+    it("settles the original client-error outcome before the descriptor snapshot can reach SDK traps", async () => {
+      const { sandbox, rejections, nextReceiver } = receiverSandbox(false);
+      const rejection = sandbox.commands
+        .run("PRIVATE_COMMAND", { timeoutMs: 1000 })
+        .catch((error: unknown) => error);
+      const { client } = await nextReceiver();
+      const target: Record<string, unknown> = {
+        type: "configuration",
+        error: { code: 7, message: "PRIVATE_REASON" },
+      };
+      // A descriptor trap that would make the failure look retryable.
+      const ctx = new Proxy(target, {
+        getOwnPropertyDescriptor(object, key) {
+          object.type = "transport";
+          return Reflect.getOwnPropertyDescriptor(object, key);
+        },
+      });
+      client.emit("error", ctx);
+      const error = await rejection;
+      expect(rejections).toEqual([error]);
+      expect(error).toBeInstanceOf(LocalCommandDispatchError);
+      expect(error).toMatchObject({ dispatched: false, retryable: false });
+      expect(error.message).toBe("Centrifugo client error: PRIVATE_REASON");
+      expect(receiverFields(error)).toMatchObject({
+        attachment_command_receiver_reason: "client_error",
+        attachment_command_receiver_client_error_version: 1,
+      });
+    });
+
+    it("records no client-error detail for an SDK-owned reconnect or a later error", async () => {
+      const { sandbox, rejections, nextReceiver } = receiverSandbox(false);
+      const rejection = sandbox.commands
+        .run("PRIVATE_COMMAND", { timeoutMs: 1000 })
+        .catch((error: unknown) => error);
+      const { client, sub } = await nextReceiver();
+      sub.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      expect(sub.publish).toHaveBeenCalledTimes(1);
+      // A post-dispatch transport retry is not terminal.
+      client.emit("error", {
+        type: "transport",
+        error: { code: 2, message: "PRIVATE_REASON" },
+      });
+      await jest.advanceTimersByTimeAsync(6_001);
+      const error = await rejection;
+      expect(error.message).toContain("Command timeout after 6000ms");
+      // An error after settlement cannot replace the selected rejection.
+      client.emit("error", {
+        type: "connect",
+        error: { code: 4503, message: "PRIVATE connection limit" },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(rejections).toEqual([error]);
+      expect(receiverFields(error)).toEqual(
+        receiver("deadline", {
+          subscribed: true,
+          publicationStarted: true,
+          publishCompleted: true,
+        }),
+      );
+    });
 
     it("marks only the exhausted final setup attempt with its own receiver observations", async () => {
       const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
@@ -6030,6 +9346,288 @@ describe("CentrifugoSandbox", () => {
         error.mockRestore();
         event.mockRestore();
       }
+    });
+
+    it("carries a local copy's closed client-error detail to existing staging sinks", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const error = jest.spyOn(console, "error").mockImplementation(() => {});
+      const event = jest.spyOn(phLogger, "event").mockImplementation(() => {});
+      try {
+        const { sandbox, rejections, nextReceiver } = receiverSandbox();
+        const pending = uploadSandboxFiles(
+          [
+            {
+              kind: "localPath",
+              path: "/home/PRIVATE_USER/PRIVATE_SOURCE.pdf",
+              localPath: PRIVATE_PATH,
+            },
+          ],
+          async () => sandbox,
+          {
+            logContext: {
+              service: "agent-long",
+              requestId: "run-copy",
+              userId: "user-1",
+              chatId: "chat-copy",
+            },
+          },
+        );
+        const { client } = await nextReceiver();
+        client.emit("error", {
+          type: "connect",
+          error: { code: 3500, message: "PRIVATE_REASON", temporary: false },
+        });
+        const result = await pending;
+        expect(result.failedCount).toBe(1);
+        expect(rejections).toHaveLength(1);
+        expect(sandbox.commands.run).toHaveBeenCalledWith(
+          expect.stringContaining("cp -f"),
+          expect.any(Object),
+          "directory_and_copy",
+        );
+
+        const records = (spy: jest.SpyInstance, name: string) =>
+          spy.mock.calls
+            .map(([value]) => {
+              try {
+                return JSON.parse(value);
+              } catch {
+                return {};
+              }
+            })
+            .filter((record) => record.event === name);
+        const events = (name: string) =>
+          event.mock.calls
+            .filter(([eventName]) => eventName === name)
+            .map(([, fields]) => fields);
+        const sinks = [
+          ...events("sandbox_attachment_failure_diagnostics"),
+          ...records(warn, "sandbox_attachment_failure_diagnostics"),
+          ...events("sandbox_attachment_staging_failed"),
+          ...records(error, "sandbox_attachment_staging_failed"),
+          getSandboxUploadFailureMetadata(result),
+        ];
+        expect(sinks).toHaveLength(5);
+        for (const sink of sinks) {
+          const fields = Object.fromEntries(
+            Object.entries(sink ?? {}).filter(([key]) =>
+              key.startsWith("attachment_command_receiver_"),
+            ),
+          );
+          expect(fields).toEqual({
+            ...receiver("client_error", {}),
+            ...clientErrorGroup("connect", "other", false, false),
+          });
+          expect(JSON.stringify(fields)).not.toMatch(
+            /PRIVATE|limit reached|client error:|cp -f|conn-1/,
+          );
+        }
+      } finally {
+        warn.mockRestore();
+        error.mockRestore();
+        event.mockRestore();
+      }
+    });
+
+    describe("preconnect transport closure during a download", () => {
+      // Centrifuge SDK transportClosed, before the receiver ever connected.
+      const TRANSPORT_CLOSED = {
+        type: "transport",
+        error: { code: 2, message: "transport closed" },
+      };
+      const RETRY_MARKER =
+        "[centrifugo-download] relay transport closed before connecting on attempt";
+      let warn: jest.SpyInstance;
+      beforeEach(() => {
+        warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      });
+      afterEach(() => warn.mockRestore());
+      const downloadWarnings = () =>
+        warn.mock.calls
+          .map(([message]) => String(message))
+          .filter((message) => message.startsWith("[centrifugo-download]"));
+      const downloadCommands = (sandbox: CentrifugoSandbox) =>
+        jest
+          .mocked(sandbox.commands.run)
+          .mock.calls.filter(([command]) => command.includes("curl -fsSL"));
+
+      type Harness = ReturnType<typeof receiverSandbox>;
+      async function complete(
+        nextReceiver: Harness["nextReceiver"],
+        stdout = "",
+        exitCode = 0,
+      ) {
+        const { sub } = await nextReceiver();
+        sub.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        if (stdout)
+          sub.emit("publication", {
+            data: { type: "stdout", commandId: FIXED_UUID, data: stdout },
+          });
+        sub.emit("publication", {
+          data: { type: "exit", commandId: FIXED_UUID, exitCode },
+        });
+        await jest.advanceTimersByTimeAsync(0);
+      }
+      // Starts the download and completes curl detection, reaching attempt 1.
+      async function beginDownload(
+        { sandbox, nextReceiver }: Harness,
+        signal?: AbortSignal,
+      ) {
+        const outcome = sandbox.files
+          .downloadFromUrl(PRIVATE_URL, PRIVATE_PATH, signal && { signal })
+          .catch((error: unknown) => error);
+        await complete(nextReceiver, "/usr/bin/curl\n");
+        await complete(
+          nextReceiver,
+          "--retry-all-errors --retry-connrefused\n",
+        );
+        // Wrapped so the caller's await does not adopt the pending download.
+        return { outcome };
+      }
+      async function closeReceiver(
+        nextReceiver: Harness["nextReceiver"],
+        ctx: object = TRANSPORT_CLOSED,
+        connected = false,
+      ) {
+        const { client, sub } = await nextReceiver();
+        if (connected) client.emit("connected");
+        client.emit("error", ctx);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(sub.publish).not.toHaveBeenCalled();
+      }
+
+      it("retries a preconnect transport closure on the same sandbox after the existing backoff", async () => {
+        const harness = receiverSandbox();
+        const { sandbox, rejections, nextReceiver } = harness;
+        const { outcome } = await beginDownload(harness);
+        await closeReceiver(nextReceiver);
+        expect(rejections).toHaveLength(1);
+        expect(rejections[0]).toMatchObject({
+          dispatched: false,
+          retryable: true,
+        });
+        await jest.advanceTimersByTimeAsync(499);
+        expect(downloadCommands(sandbox)).toHaveLength(1);
+        await jest.advanceTimersByTimeAsync(1);
+        await complete(nextReceiver);
+        // Resolves with no rejection value.
+        expect(await outcome).toBeUndefined();
+        // Retry uses the same command on the selected sandbox.
+        const [first, second] = downloadCommands(sandbox);
+        expect(second?.[0]).toBe(first[0]);
+        expect(downloadWarnings()).toEqual([`${RETRY_MARKER} 1/3, retrying`]);
+      });
+
+      it.each([
+        ["a receiver that connected first", TRANSPORT_CLOSED, true],
+        [
+          "another transport code",
+          {
+            type: "transport",
+            error: { code: 3, message: "transport closed" },
+          },
+          false,
+        ],
+        [
+          "a connect rejection with the same code",
+          {
+            type: "connect",
+            error: { code: 2, message: "transport closed" },
+          },
+          false,
+        ],
+        [
+          "the connection-limit predicate",
+          {
+            type: "transport",
+            error: { code: 2, message: "PRIVATE connection limit" },
+          },
+          false,
+        ],
+      ] as const)(
+        "keeps a retryable preconnect transport rejection terminal for %s",
+        async (_name, ctx, connected) => {
+          const harness = receiverSandbox();
+          const { sandbox, rejections, nextReceiver } = harness;
+          const { outcome } = await beginDownload(harness);
+          await closeReceiver(nextReceiver, ctx, connected);
+          await jest.advanceTimersByTimeAsync(5_000);
+          const error = await outcome;
+          // The typed retryable flag alone does not authorize a retry.
+          expect(rejections).toEqual([error]);
+          expect(error).toMatchObject({ dispatched: false, retryable: true });
+          expect(downloadCommands(sandbox)).toHaveLength(1);
+          expect(downloadWarnings()).toEqual([]);
+        },
+      );
+
+      it("does not retry a matching preconnect transport message without the receiver's receipt", async () => {
+        const harness = receiverSandbox();
+        const { sandbox } = harness;
+        const run = jest.mocked(sandbox.commands.run);
+        const forward = run.getMockImplementation()!;
+        const unproven = new LocalCommandDispatchError(
+          new Error("Centrifugo client error: transport closed"),
+          false,
+          true,
+        );
+        run.mockImplementation((command, ...rest) =>
+          command.includes("curl -fsSL")
+            ? Promise.reject(unproven)
+            : forward(command, ...rest),
+        );
+        const { outcome } = await beginDownload(harness);
+        await jest.advanceTimersByTimeAsync(5_000);
+        expect(await outcome).toBe(unproven);
+        expect(downloadCommands(sandbox)).toHaveLength(1);
+        expect(downloadWarnings()).toEqual([]);
+      });
+
+      it("stops a preconnect transport retry when the download is canceled during backoff", async () => {
+        const harness = receiverSandbox();
+        const { sandbox, nextReceiver } = harness;
+        const controller = new AbortController();
+        const reason = new Error("PRIVATE_STOP");
+        const { outcome } = await beginDownload(harness, controller.signal);
+        await closeReceiver(nextReceiver);
+        controller.abort(reason);
+        await jest.advanceTimersByTimeAsync(5_000);
+        expect(await outcome).toBe(reason);
+        expect(downloadCommands(sandbox)).toHaveLength(1);
+      });
+
+      it("keeps preconnect transport retries within the shared three-attempt cap", async () => {
+        const harness = receiverSandbox();
+        const { sandbox, rejections, nextReceiver } = harness;
+        const { outcome } = await beginDownload(harness);
+        // Attempt 1: an existing transient curl exit; attempts 2-3: closures.
+        await complete(nextReceiver, "", 28);
+        await jest.advanceTimersByTimeAsync(500);
+        await closeReceiver(nextReceiver);
+        await jest.advanceTimersByTimeAsync(1_000);
+        await closeReceiver(nextReceiver);
+        await jest.advanceTimersByTimeAsync(10_000);
+        const error = await outcome;
+        expect(downloadCommands(sandbox)).toHaveLength(3);
+        // The final attempt's own rejection, unchanged and with its receipt.
+        expect(rejections).toHaveLength(2);
+        expect(error).toBe(rejections[1]);
+        expect(error).toBeInstanceOf(LocalCommandDispatchError);
+        expect(receiverFields(error)).toEqual({
+          ...receiver("client_error", {}),
+          ...clientErrorGroup("transport", 2, "unavailable", false),
+        });
+        expect(getAttachmentDownloadFailureContext(error)).toMatchObject({
+          attachment_download_phase: "download_command",
+          attachment_download_attempt: 3,
+        });
+        // Exact markers: no error text, URL or destination path.
+        expect(downloadWarnings()).toEqual([
+          "[centrifugo-download] curl exit 28 on attempt 1/3, retrying",
+          `${RETRY_MARKER} 2/3, retrying`,
+        ]);
+      });
     });
   });
 
@@ -7315,6 +10913,175 @@ describe("CentrifugoSandbox", () => {
         expect((error as Error).message).not.toContain("X-Amz-Signature");
       },
     );
+
+    describe("curl progress marker", () => {
+      const bodyObserved =
+        "hackerai_curl_progress_v1 n=0.004000 c=0.031000 a=0.120000 h=200 b=21 r=0.000000\n";
+      const lookupOnly =
+        "hackerai_curl_progress_v1 n=0.004000 c=0.000000 a=0.000000 h=000 b=0 r=0.000000\n";
+      const progressKeys = [
+        "attachment_download_curl_progress_version",
+        "attachment_download_curl_progress_state",
+        "attachment_download_curl_progress_milestone",
+      ];
+      const failingRun =
+        (results: Array<{ stdout: string; exitCode: number }>) =>
+        async (cmd: string) => {
+          const mount = gitBashMountResult(cmd);
+          if (mount) return mount;
+          if (cmd.includes("target_dir_exists"))
+            return {
+              stdout: "target_dir_exists=true\ntarget_dir_writable=true\n",
+              stderr: "",
+              exitCode: 0,
+            };
+          const next = results.shift()!;
+          return {
+            ...next,
+            stderr: `curl: (${next.exitCode}) private detail https://private.example/object`,
+          };
+        };
+      const download = async (sandbox: CentrifugoSandbox) => {
+        const failure = sandbox.files
+          .downloadFromUrl(
+            "https://private.example/object?signature=secret",
+            "/tmp/hackerai-upload/private.png",
+          )
+          .catch((error: unknown) => error);
+        await jest.advanceTimersByTimeAsync(5_000);
+        return (await failure) as Error;
+      };
+
+      it("adds one static write-out to the Windows Bash GET and ignores it on success", async () => {
+        const { sandbox, runs } = createWindowsBashSandbox();
+        const run = (sandbox as any).commands.run as jest.Mock;
+        const original = run.getMockImplementation()!;
+        run.mockImplementation(async (cmd: string, opts?: unknown) => {
+          const result = await original(cmd, opts);
+          return cmd.includes("curl -fsSL")
+            ? { ...result, stdout: bodyObserved }
+            : result;
+        });
+        await expect(
+          sandbox.files.downloadFromUrl(
+            "https://example.com/image.png",
+            "/tmp/hackerai-upload/image.png",
+          ),
+        ).resolves.toBeUndefined();
+        expect(runs).toEqual([
+          "mkdir -p '/c/temp/hackerai-upload' && curl -fsSL --ssl-no-revoke --retry 3 --retry-delay 1 --retry-all-errors --retry-connrefused " +
+            "-w 'hackerai_curl_progress_v1 n=%{time_namelookup} c=%{time_connect} a=%{time_appconnect} h=%{http_code} b=%{size_download} r=%{time_redirect}' " +
+            "-o '/c/temp/hackerai-upload/image.png' 'https://example.com/image.png'",
+        ]);
+      });
+
+      it("reads only the terminal exit28 result and keeps the existing error", async () => {
+        const { sandbox } = createWindowsBashSandbox();
+        // Earlier attempts reached further; only the selected result counts.
+        const run = jest.fn(
+          failingRun([
+            { stdout: bodyObserved, exitCode: 28 },
+            { stdout: bodyObserved, exitCode: 28 },
+            { stdout: lookupOnly, exitCode: 28 },
+          ]),
+        );
+        (sandbox as any).commands.run = run;
+        const error = await download(sandbox);
+
+        expect(
+          run.mock.calls.filter(([cmd]) => cmd.includes("curl -fsSL")),
+        ).toHaveLength(3);
+        const context = getAttachmentDownloadFailureContext(error);
+        expect(context).toMatchObject({
+          attachment_download_exit_code: 28,
+          attachment_download_timeout_hint: "unclassified",
+          attachment_download_attempt: 3,
+          attachment_download_curl_progress_version: 1,
+          attachment_download_curl_progress_state: "observed",
+          attachment_download_curl_progress_milestone: "name_lookup",
+        });
+        expect(JSON.stringify(context)).not.toMatch(
+          /private|signature|0\.00|hackerai_curl|200/,
+        );
+
+        // Same failure without marker output: identical error, no inference.
+        const baseline = createWindowsBashSandbox().sandbox;
+        (baseline as any).commands.run = jest.fn(
+          failingRun([
+            { stdout: "", exitCode: 28 },
+            { stdout: "", exitCode: 28 },
+            { stdout: "", exitCode: 28 },
+          ]),
+        );
+        const baselineError = await download(baseline);
+        expect(error.message).toBe(baselineError.message);
+        expect(error.message).not.toContain("hackerai_curl");
+        expect(
+          getAttachmentDownloadFailureContext(baselineError),
+        ).toMatchObject({
+          attachment_download_curl_progress_state: "absent",
+          attachment_download_curl_progress_milestone: null,
+        });
+      });
+
+      it("omits progress when the terminal result is not exit28", async () => {
+        const { sandbox } = createWindowsBashSandbox();
+        (sandbox as any).commands.run = jest.fn(
+          failingRun([
+            { stdout: bodyObserved, exitCode: 28 },
+            { stdout: bodyObserved, exitCode: 7 },
+            { stdout: bodyObserved, exitCode: 7 },
+          ]),
+        );
+        const context = getAttachmentDownloadFailureContext(
+          await download(sandbox),
+        );
+        expect(context).toMatchObject({ attachment_download_exit_code: 7 });
+        for (const key of progressKeys) expect(context).not.toHaveProperty(key);
+      });
+
+      it.each([
+        ["Windows cmd curl", "win32", "cmd", "curl"],
+        ["POSIX Bash curl", "linux", "bash", "curl"],
+        ["Windows Bash wget", "win32", "bash", "wget"],
+      ])(
+        "leaves %s commands and context unchanged",
+        async (_, platform, shell, client) => {
+          const sandbox = createSandbox({
+            osInfo: {
+              platform,
+              arch: "x86_64",
+              release: "1",
+              hostname: "HOST",
+            },
+          } as any);
+          (sandbox as any).shellKind = shell;
+          (sandbox as any).httpClient = client;
+          (sandbox as any).curlCaps = {
+            retryAllErrors: true,
+            retryConnrefused: true,
+            sslNoRevoke: true,
+          };
+          const run = jest.fn(
+            failingRun([
+              { stdout: bodyObserved, exitCode: 28 },
+              { stdout: bodyObserved, exitCode: 28 },
+              { stdout: bodyObserved, exitCode: 28 },
+            ]),
+          );
+          (sandbox as any).commands.run = run;
+          const context = getAttachmentDownloadFailureContext(
+            await download(sandbox),
+          );
+          expect(context).toMatchObject({ attachment_download_exit_code: 28 });
+          for (const key of progressKeys)
+            expect(context).not.toHaveProperty(key);
+          expect(
+            run.mock.calls.some(([cmd]) => cmd.includes("hackerai_curl")),
+          ).toBe(false);
+        },
+      );
+    });
 
     it.each([
       { client: "curl", exitCode: 26, desktop: true, platform: "windows" },
@@ -8637,6 +12404,250 @@ describe("CentrifugoSandbox", () => {
         sandbox.files.copyLocal("/tmp/source.pdf", "/tmp/dest.pdf"),
       ).resolves.toBeUndefined();
       expect(run).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("local copy receiver owner diagnostics", () => {
+    const ownerKeys = [
+      "attachment_local_copy_owner_version",
+      "attachment_local_copy_owner_stage",
+    ];
+    const windowsShellOutput = (command: string) =>
+      command === "echo $BASH_VERSION"
+        ? "5.2.37(1)-release\n"
+        : (gitBashMountResult(command)?.stdout ?? "");
+    // Receivers must observe only what each test answers.
+    let previousFactory: ReturnType<
+      ReturnType<typeof jest.mocked<typeof Centrifuge>>["getMockImplementation"]
+    >;
+    beforeEach(() => {
+      const factory = jest.mocked(Centrifuge);
+      previousFactory = factory.getMockImplementation();
+      factory.mockImplementation(() => {
+        const client = new MockCentrifugeClient();
+        mockClients.push(client);
+        return client as unknown as Centrifuge;
+      });
+    });
+    afterEach(() => {
+      if (previousFactory)
+        jest.mocked(Centrifuge).mockImplementation(previousFactory);
+    });
+
+    it("records each issued copy stage on its own first Desktop receiver start", async () => {
+      let id = 0;
+      crypto.randomUUID = jest.fn(
+        () => `00000000-0000-4000-8000-${String(++id).padStart(12, "0")}`,
+      ) as any;
+      const sandbox = new CentrifugoSandbox(
+        "user-1",
+        {
+          ...defaultConnection,
+          isDesktop: true,
+          capabilities: { commands: true, operationChannels: true },
+          osInfo: {
+            platform: "win32",
+            arch: "x64",
+            release: "10.0.22631",
+            hostname: "PRIVATE_HOST",
+          },
+        },
+        defaultConfig,
+      );
+      const seen = new Set<MockCentrifugeClient>();
+      const issued: { commandId: string; command: string }[] = [];
+      // Answer the next isolated command through the existing ack-v1 sender.
+      const answerNext = async () => {
+        const active = (sandbox as any).activeClients as MockCentrifugeClient[];
+        const next = () => active.find((client) => !seen.has(client));
+        for (let tick = 0; tick < 20 && !next(); tick++)
+          await jest.advanceTimersByTimeAsync(0);
+        const client = next()!;
+        seen.add(client);
+        const reply: MockSubscription =
+          client.newSubscription.mock.results[0].value;
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        const control: MockSubscription =
+          client.newSubscription.mock.results[1].value;
+        const { commandId, command } = control.publish.mock.calls[0][0];
+        issued.push({ commandId, command });
+        reply.emit("publication", {
+          data: { type: "operation_ready", commandId },
+        });
+        const sender = new AcknowledgedCommandOutput(
+          commandId,
+          Date.now() + 5000,
+          async (frame) => {
+            reply.emit("publication", { data: frame });
+          },
+          () => true,
+        );
+        reply.publish.mockImplementation(async (message) => {
+          if (message.type === "command_output_ack")
+            sender.acknowledge(message.sequence);
+        });
+        const stdout = windowsShellOutput(command);
+        if (stdout) sender.append({ type: "stdout", data: stdout });
+        sender.append({ type: "exit", exitCode: 0 });
+        await jest.advanceTimersByTimeAsync(1000);
+        await sender.delivered;
+      };
+
+      const first = sandbox.files.copyLocal(
+        "/tmp/PRIVATE_SOURCE.pdf",
+        "/tmp/hackerai-upload/PRIVATE_DEST.pdf",
+      );
+      for (let i = 0; i < 4; i++) await answerNext();
+      await expect(first).resolves.toBeUndefined();
+      // Cached shell and a native source path issue no setup command.
+      const second = sandbox.files.copyLocal(
+        "C:\\Users\\PRIVATE_USER\\PRIVATE_SOURCE.pdf",
+        "/tmp/hackerai-upload/PRIVATE_DEST.pdf",
+      );
+      for (let i = 0; i < 2; i++) await answerNext();
+      await expect(second).resolves.toBeUndefined();
+      const generic = sandbox.commands.run("PRIVATE_COMMAND");
+      await answerNext();
+      await expect(generic).resolves.toMatchObject({ exitCode: 0 });
+
+      expect(issued.map(({ command }) => command)).toEqual([
+        "echo $BASH_VERSION",
+        "/usr/bin/cygpath -w -- '/tmp/PRIVATE_SOURCE.pdf'",
+        "/usr/bin/cygpath -w -- '/tmp/hackerai-upload/PRIVATE_DEST.pdf'",
+        "mkdir -p '/c/temp/hackerai-upload' && cp -f '/c/temp/PRIVATE_SOURCE.pdf' '/c/temp/hackerai-upload/PRIVATE_DEST.pdf'",
+        "/usr/bin/cygpath -w -- '/tmp/hackerai-upload/PRIVATE_DEST.pdf'",
+        "mkdir -p '/c/temp/hackerai-upload' && cp -f '/c/Users/PRIVATE_USER/PRIVATE_SOURCE.pdf' '/c/temp/hackerai-upload/PRIVATE_DEST.pdf'",
+        "PRIVATE_COMMAND",
+      ]);
+      const records = receiverRecords();
+      const started = records.filter((record) => record.phase === "started");
+      expect(
+        started.map((record) => [
+          record.command_id,
+          record.attachment_local_copy_owner_version,
+          record.attachment_local_copy_owner_stage,
+        ]),
+      ).toEqual(
+        [
+          "shell_detection",
+          "source_native_path_conversion",
+          "destination_native_path_conversion",
+          "directory_and_copy",
+          "destination_native_path_conversion",
+          "directory_and_copy",
+          undefined,
+        ].map((stage, index) => [issued[index].commandId, stage && 1, stage]),
+      );
+      // Existing request intent is unchanged on the same first record.
+      for (const record of started)
+        expect(record).toMatchObject({
+          request_intent_version: 1,
+          request_background: false,
+          request_timeout_ms: 30_000,
+        });
+      for (const record of records.filter(
+        (record) => record.phase !== "started",
+      ))
+        for (const key of ownerKeys) expect(record).not.toHaveProperty(key);
+      expect(JSON.stringify(records)).not.toMatch(
+        /PRIVATE|hackerai-upload|cygpath|BASH_VERSION|\/c\/|\/tmp|C:/,
+      );
+    });
+
+    it("keeps each overlapping copy's role through shell probes, conversions and setup retries", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const sandbox = createSandbox({
+          osInfo: {
+            platform: "win32",
+            arch: "x64",
+            release: "10.0.19045",
+            hostname: "WIN-DEV",
+          },
+        });
+        const calls: {
+          args: unknown[];
+          resolve: (value: unknown) => void;
+          reject: (error: unknown) => void;
+        }[] = [];
+        (sandbox as any).commands.run = jest.fn(
+          (...args: unknown[]) =>
+            new Promise((resolve, reject) =>
+              calls.push({ args, resolve, reject }),
+            ),
+        );
+        const answer = async (index: number) => {
+          calls[index].resolve({
+            stdout: windowsShellOutput(calls[index].args[0] as string),
+            stderr: "",
+            exitCode: 0,
+          });
+          await jest.advanceTimersByTimeAsync(0);
+        };
+        const X = "/tmp/PRIVATE_X.pdf";
+        const Y = "/tmp/PRIVATE_Y.pdf";
+        // The same path is a source for one copy and a destination for the other.
+        const copyA = sandbox.files.copyLocal(X, Y);
+        const copyB = sandbox.files.copyLocal(Y, X);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(calls).toHaveLength(2);
+        await answer(1); // B's probe; B then converts Y as its source (2).
+        await answer(0); // A's probe; A then converts X as its source (3).
+        await answer(3); // A then converts Y as its destination (4).
+        // B's source conversion times out once and is retried (5).
+        calls[2].reject(new Error(PRODUCTION_COMMAND_TIMEOUT_MESSAGE));
+        await jest.advanceTimersByTimeAsync(0);
+        await jest.advanceTimersByTimeAsync(500);
+        await answer(4); // A then copies (6).
+        await answer(5); // B then converts X as its destination (7).
+        await answer(7); // B then copies (8).
+        await answer(6);
+        await answer(8);
+        await expect(Promise.all([copyA, copyB])).resolves.toEqual([
+          undefined,
+          undefined,
+        ]);
+        const cygpath = (path: string) => `/usr/bin/cygpath -w -- '${path}'`;
+        expect(calls.map(({ args }) => [args[0], args[2]])).toEqual([
+          ["echo $BASH_VERSION", "shell_detection"],
+          ["echo $BASH_VERSION", "shell_detection"],
+          [cygpath(Y), "source_native_path_conversion"],
+          [cygpath(X), "source_native_path_conversion"],
+          [cygpath(Y), "destination_native_path_conversion"],
+          [cygpath(Y), "source_native_path_conversion"],
+          [
+            "mkdir -p '/c/temp' && cp -f '/c/temp/PRIVATE_X.pdf' '/c/temp/PRIVATE_Y.pdf'",
+            "directory_and_copy",
+          ],
+          [cygpath(X), "destination_native_path_conversion"],
+          [
+            "mkdir -p '/c/temp' && cp -f '/c/temp/PRIVATE_Y.pdf' '/c/temp/PRIVATE_X.pdf'",
+            "directory_and_copy",
+          ],
+        ]);
+        expect(warn).toHaveBeenCalledTimes(1);
+
+        // Other callers of the same shell context never carry a copy owner.
+        (sandbox as any).httpClient = "curl";
+        (sandbox as any).curlCaps = {
+          retryAllErrors: true,
+          retryConnrefused: true,
+          sslNoRevoke: true,
+        };
+        const download = sandbox.files.downloadFromUrl(
+          "https://example.com/PRIVATE",
+          X,
+        );
+        await jest.advanceTimersByTimeAsync(0);
+        await answer(9);
+        await answer(10);
+        await expect(download).resolves.toBeUndefined();
+        expect(calls).toHaveLength(11);
+        for (const { args } of calls.slice(9)) expect(args).toHaveLength(2);
+      } finally {
+        warn.mockRestore();
+      }
     });
   });
 

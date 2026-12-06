@@ -9,8 +9,9 @@ import {
   MAX_CONTEXT_SUMMARY_INPUT_TOKENS,
   hasStructuredCompactionSummary,
 } from "@/lib/chat/summarization/compaction-policy";
-import { isAbliterationModel } from "@/lib/ai/abliteration";
 import { isInferenceCyberModel } from "@/lib/ai/inference";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 
 import {
   UIMessage,
@@ -31,8 +32,10 @@ import {
 } from "@/lib/utils/stream-writer-utils";
 import {
   getSandboxArtifactDirectory,
+  isCentrifugoSandbox,
   isCloudSandbox,
 } from "@/lib/ai/tools/utils/sandbox-types";
+import type { CentrifugoSandbox } from "@/lib/ai/tools/utils/centrifugo-sandbox";
 import type { Id } from "@/convex/_generated/dataModel";
 import { KIMI_K3_SLUG, myProvider } from "@/lib/ai/providers";
 import {
@@ -101,6 +104,9 @@ const SUMMARIZATION_RETRY_MODEL_BY_MODE: Record<ChatMode, string> = {
 };
 const SUMMARIZATION_RETRY_FALLBACK_MODEL_SLUGS = [KIMI_K3_SLUG] as const;
 const SUMMARIZATION_ATTEMPT_ERROR_KEY = "__hackeraiSummarizationAttempt";
+// Final summary-only recovery for a rolling Grok Bedrock checkpoint whose
+// policy chain ends in a GLM Flash timeout. Registered with a 1M context.
+const GROK_ROLLING_TIMEOUT_RECOVERY_MODEL = "model-deepseek-v4-pro-0813";
 
 const getLanguageModelId = (
   languageModel: LanguageModel,
@@ -553,6 +559,7 @@ const generateSummaryTextWithRetry = async ({
   onRetry,
   compactionPolicy,
   persistence = "durable",
+  nextStepModelName,
 }: {
   messagesToSummarize: UIMessage[];
   modelMessages?: ModelMessage[];
@@ -571,6 +578,8 @@ const generateSummaryTextWithRetry = async ({
   onRetry?: () => void;
   compactionPolicy?: CompactionModelPolicy;
   persistence?: "durable" | "run_scoped";
+  /** Set only by the ordinary rolling continuation; see compactModelMessagesInRun. */
+  nextStepModelName?: string;
 }): Promise<
   Awaited<ReturnType<typeof generateSummaryText>> & {
     languageModel: LanguageModel;
@@ -585,21 +594,12 @@ const generateSummaryTextWithRetry = async ({
     if (assignment && compactionPolicy) {
       const telemetry = compactionPolicy.start(assignment, persistence);
       const inferencePrimary = isInferenceCyberModel(assignment.model);
-      const deepSeekFirst =
-        assignment.expandedAgentContext &&
-        (isAbliterationModel(assignment.model) || inferencePrimary);
+      // Inference recovers on the exact 1M-context DeepSeek V4.1 Flash route
+      // before GLM, retaining the 484K projection for expanded histories.
+      const deepSeekFirst = inferencePrimary;
       const models = [
         ...new Set([
           assignment.model,
-          // Inference always tries the retained direct provider before the
-          // existing OpenRouter recovery chain, including expanded histories.
-          ...(inferencePrimary &&
-          assignment.fallbackModel &&
-          isAbliterationModel(assignment.fallbackModel)
-            ? [assignment.fallbackModel]
-            : []),
-          // Expanded recovery tries the exact 1M-context DeepSeek route before
-          // GLM, retaining the 484K projection and independent summary fallbacks.
           ...(deepSeekFirst ? [DEEPSEEK_1017_MODEL_KEY] : []),
           ...(inferencePrimary
             ? [COMPACTION_FALLBACK_MODEL]
@@ -614,7 +614,9 @@ const generateSummaryTextWithRetry = async ({
         ]),
       ];
       let servedModel: string | undefined;
+      let grokTimeoutRecovery = false;
       try {
+        // The array iterator is live, so the one appended recovery model runs.
         for (const [index, modelName] of models.entries()) {
           abortSignal?.throwIfAborted();
           const languageModel = myProvider.languageModel(modelName);
@@ -622,8 +624,8 @@ const generateSummaryTextWithRetry = async ({
           // Expanded Max recovery needs the same complete-checkpoint safeguards
           // even when the separate moderation compaction experiment is paused.
           const isStructuredRecovery =
+            grokTimeoutRecovery ||
             (assignment.expandedAgentContext === true &&
-              !isAbliterationModel(modelName) &&
               !isInferenceCyberModel(modelName)) ||
             (assignment.flagEnabled === true &&
               modelName === "model-glm-5.3-flash");
@@ -642,17 +644,11 @@ const generateSummaryTextWithRetry = async ({
               undefined,
               isInferenceCyberModel(modelName)
                 ? { inference: { reasoningEffort: "low" } }
-                : isAbliterationModel(modelName)
-                  ? {
-                      abliteration: {
-                        reasoningEffort: "low",
-                      },
-                    }
-                  : buildStartupCompactionProviderOptions(
-                      providerOptions,
-                      isStructuredRecovery ? mode : undefined,
-                      modelName === "model-glm-5.3-flash",
-                    ),
+                : buildStartupCompactionProviderOptions(
+                    providerOptions,
+                    isStructuredRecovery ? mode : undefined,
+                    modelName === "model-glm-5.3-flash",
+                  ),
               abortSignal,
               modelMessages,
               assignment.expandedAgentContext
@@ -662,10 +658,10 @@ const generateSummaryTextWithRetry = async ({
                 maxRetries: 0,
                 // Direct providers must finish the full checkpoint before
                 // returning; retain bounded recovery and cancellation.
-                timeout:
-                  isAbliterationModel(modelName) ||
-                  isInferenceCyberModel(modelName)
-                    ? 120_000
+                timeout: isInferenceCyberModel(modelName)
+                  ? 120_000
+                  : grokTimeoutRecovery
+                    ? 60_000
                     : isStructuredRecovery
                       ? 75_000
                       : 60_000,
@@ -715,19 +711,27 @@ const generateSummaryTextWithRetry = async ({
               modelName,
             );
             if (
+              !abortSignal?.aborted &&
+              // Both Max experiment arms keep the same compaction recovery.
+              (nextStepModelName === GROK_4_6_BEDROCK_MODEL_KEY ||
+                nextStepModelName === MAX_ERGO_MODEL_KEY) &&
+              index === models.length - 1 &&
+              modelName === COMPACTION_FALLBACK_MODEL &&
+              isCompactionTimeout(error)
+            ) {
+              grokTimeoutRecovery = true;
+              models.push(GROK_ROLLING_TIMEOUT_RECOVERY_MODEL);
+              onRetry?.();
+              continue;
+            }
+            if (
               abortSignal?.aborted ||
               index === models.length - 1 ||
               !(
-                isAbliterationModel(modelName) ||
                 isInferenceCyberModel(modelName) ||
-                // Expanded DeepSeek recovery may also reject the provider
-                // request outright. Give the assigned GLM one final attempt.
+                // DeepSeek recovery may also reject the provider request
+                // outright. Give the assigned GLM one final attempt.
                 (deepSeekFirst && modelName === DEEPSEEK_1017_MODEL_KEY) ||
-                // A cheaper primary can reject a request with a non-retryable
-                // provider error (for example HTTP 400). Still try the assigned
-                // Abliteration fallback once; never retry caller cancellation.
-                (index === 0 &&
-                  isAbliterationModel(assignment.fallbackModel)) ||
                 error instanceof InvalidCompactionSummaryError ||
                 isMalformedProviderJsonError(error) ||
                 isRecoverableStartupCompactionError(error)
@@ -953,17 +957,14 @@ export interface CompactModelMessagesInRunOptions {
   providerPromptPressure?: ProviderPromptPressure | null;
   compactionIndex: number;
   hasExistingSummary: boolean;
-  /** Only in-run warm calls; startup and provider-recovery paths keep their existing policy. */
-  cacheAlignedSummary?: {
-    languageModel: LanguageModel;
-    tools: ToolSet;
-    system: string;
-    providerOptions: Record<string, Record<string, unknown>>;
-    onUsed?: () => void;
-    onDiscardedUsage?: (usage: SummarizationUsage) => void;
-  };
   onPhaseDuration?: ContextCompactionPhaseReporter;
   registerBackgroundWork?: BackgroundWorkRegistrar;
+  /**
+   * Effective model key of the step this checkpoint prepares. Pass it only from
+   * the ordinary rolling continuation: for Grok Bedrock, a policy chain ending
+   * in a GLM Flash timeout gets one final DeepSeek V4 Pro attempt.
+   */
+  nextStepModelName?: string;
 }
 
 export interface InRunModelCompactionResult {
@@ -1001,10 +1002,10 @@ export const compactModelMessagesInRun = async ({
   providerPromptPressure,
   compactionIndex,
   hasExistingSummary,
-  cacheAlignedSummary,
   onPhaseDuration,
   registerBackgroundWork,
   compactionPolicy,
+  nextStepModelName,
 }: CompactModelMessagesInRunOptions): Promise<InRunModelCompactionResult | null> => {
   const summarizationThreshold = getSummarizationThresholdTokens(maxTokens);
   const compactionReason = getCompactionLogReason({
@@ -1047,97 +1048,25 @@ export const compactModelMessagesInRun = async ({
   );
 
   try {
-    // Reserve actual schemas/system plus instruction headroom and bounded output.
-    // If the full prefix cannot fit, keep the existing bounded-summary path.
-    let prefixBudget = 0;
-    if (cacheAlignedSummary) {
-      try {
-        const schemaTokens = safeCountTokens(
-          JSON.stringify(
-            await Promise.all(
-              Object.entries(cacheAlignedSummary.tools).map(
-                async ([name, tool]) => ({
-                  name,
-                  description: tool.description,
-                  schema: await asSchema(tool.inputSchema).jsonSchema,
-                }),
-              ),
-            ),
-          ),
-        );
-        prefixBudget = Math.max(
-          0,
-          maxTokens -
-            Math.max(
-              systemPromptTokens,
-              safeCountTokens(cacheAlignedSummary.system),
-            ) -
-            schemaTokens -
-            12_288,
-        );
-      } catch {
-        // An unplannable warm request must not remove the bounded recovery path.
-      }
-    }
-    const useWarmPrefix =
-      !compactionPolicy &&
-      cacheAlignedSummary &&
-      prefixBudget > 0 &&
-      estimateSummaryInputTokens(modelMessages) <= prefixBudget;
-    let warmPrefixSucceeded = false;
-    const runBoundedSummary = () =>
-      generateSummaryTextWithRetry({
-        onRetry: progress.retry,
-        messagesToSummarize: [],
-        modelMessages,
-        mode,
-        chatSystemPrompt,
-        hasExistingSummary,
-        tools,
-        providerOptions,
-        abortSignal,
-        summaryInputMaxTokens: getSummaryInputMaxTokens(maxTokens),
-        chatId,
-        subscription,
-        reason: compactionReason,
-        onPhaseDuration,
-        compactionPolicy,
-        persistence: "run_scoped",
-      });
-    if (useWarmPrefix) cacheAlignedSummary.onUsed?.();
-    const summaryPromise = useWarmPrefix
-      ? generateSummaryText(
-          [],
-          cacheAlignedSummary.languageModel,
-          mode,
-          cacheAlignedSummary.system,
-          hasExistingSummary,
-          cacheAlignedSummary.tools,
-          cacheAlignedSummary.providerOptions,
-          abortSignal,
-          modelMessages,
-          prefixBudget,
-          {
-            preservePrefix: true,
-            maxRetries: 0,
-            timeout: 60_000,
-            maxOutputTokens: 8192,
-            onDiscardedUsage: cacheAlignedSummary.onDiscardedUsage,
-          },
-        )
-          .then((result) => {
-            warmPrefixSucceeded = true;
-            return {
-              ...result,
-              languageModel: cacheAlignedSummary.languageModel,
-              attempt: "primary" as const,
-            };
-          })
-          .catch((error) => {
-            if (abortSignal?.aborted) throw error;
-            return runBoundedSummary();
-          })
-      : runBoundedSummary();
+    const summaryPromise = generateSummaryTextWithRetry({
+      onRetry: progress.retry,
+      messagesToSummarize: [],
+      modelMessages,
+      mode,
+      chatSystemPrompt,
+      hasExistingSummary,
+      tools,
+      providerOptions,
+      abortSignal,
+      summaryInputMaxTokens: getSummaryInputMaxTokens(maxTokens),
+      chatId,
+      subscription,
+      reason: compactionReason,
+      onPhaseDuration,
+      compactionPolicy,
+      persistence: "run_scoped",
+      nextStepModelName,
+    });
     const transcriptSave = startTranscriptSave({
       messages: [],
       modelMessages: transcriptModelMessages,
@@ -1173,7 +1102,6 @@ export const compactModelMessagesInRun = async ({
         persistence: "run_scoped",
         compaction_model:
           summaryResult.usage.model ?? CONTEXT_COMPACTION_MODEL_NAME,
-        cache_aligned_prefix: warmPrefixSucceeded,
         summary_input_tokens: summaryResult.usage.inputTokens,
         summary_output_tokens: summaryResult.usage.outputTokens,
         estimated_compacted_input_tokens:
@@ -1208,6 +1136,37 @@ export const compactModelMessagesInRun = async ({
   }
 };
 
+const FAILED_TRANSCRIPT_CLEANUP_TIMEOUT_MS = 5_000;
+
+/** Clean up only the file created by this Desktop transcript attempt. */
+const confirmFailedTranscriptRemoved = async (
+  sandbox: CentrifugoSandbox,
+  path: string,
+): Promise<boolean> => {
+  const signal = AbortSignal.timeout(FAILED_TRANSCRIPT_CLEANUP_TIMEOUT_MS);
+  const stat = () =>
+    sandbox.files.stat(path, {
+      signal,
+      timeoutMs: FAILED_TRANSCRIPT_CLEANUP_TIMEOUT_MS,
+    });
+
+  try {
+    const { kind } = await stat();
+    if (kind === "missing") return true;
+    if (kind !== "file") return false;
+
+    try {
+      await sandbox.files.remove(path, { signal });
+      return true;
+    } catch {
+      // Native remove reports an error if the file disappeared since stat.
+      return (await stat()).kind === "missing";
+    }
+  } catch {
+    return false;
+  }
+};
+
 /**
  * Writes a JSON transcript of the summarized messages to the sandbox.
  * Native Desktop uses the selected project; other local clients use /tmp.
@@ -1215,6 +1174,9 @@ export const compactModelMessagesInRun = async ({
  * Content is written as a Buffer (not a string) so that ConvexSandbox's binary
  * chunking path is used, avoiding the shell argument size limits that occur when
  * large strings are embedded in heredoc commands.
+ *
+ * Each attempt writes a fresh path and never reuses or appends to a failed one.
+ * Native Desktop retries require confirmed cleanup of the previous attempt.
  *
  * Returns the file path if saved, or null on failure.
  */
@@ -1225,6 +1187,7 @@ const saveTranscriptToSandbox = async (
 ): Promise<string | null> => {
   const maxRetries = 2;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    let desktopWritePath: string | undefined;
     try {
       const transcriptId = uuidv4();
       const dir = getSandboxArtifactDirectory(sandbox, "agent-transcripts");
@@ -1248,6 +1211,7 @@ const saveTranscriptToSandbox = async (
         // chunking in ConvexSandbox, avoiding shell argument size limits that
         // occur when large strings are embedded in heredoc commands.
         const buf = new TextEncoder().encode(content);
+        if (sandbox.supportsNativeFileRelay()) desktopWritePath = path;
         await sandbox.files.write(path, buf.buffer as ArrayBuffer);
       }
 
@@ -1259,6 +1223,17 @@ const saveTranscriptToSandbox = async (
         errorMsg.includes("connection closed") ||
         errorMsg.includes("connection lost") ||
         errorMsg.includes("program not found");
+      if (
+        desktopWritePath &&
+        isCentrifugoSandbox(sandbox) &&
+        !(await confirmFailedTranscriptRemoved(sandbox, desktopWritePath))
+      ) {
+        console.warn(
+          "[Summarization] Could not confirm cleanup of a failed Desktop transcript; stopping retries.",
+        );
+        return null;
+      }
+
       if (isPublishError && !isUnrecoverable && attempt < maxRetries) {
         console.warn(
           `[Summarization] Transcript save failed (attempt ${attempt + 1}/${maxRetries + 1}), retrying...`,

@@ -1,0 +1,262 @@
+import { after, NextRequest, NextResponse } from "next/server";
+import { ConvexError } from "convex/values";
+import { api } from "@/convex/_generated/api";
+import type { Id } from "@/convex/_generated/dataModel";
+import { getUserIDAndPro } from "@/lib/auth/get-user-id";
+import { getConvexClient } from "@/lib/db/convex-client";
+import { ChatSDKError } from "@/lib/errors";
+import { phLogger } from "@/lib/posthog/server";
+import { canUseRetestReminders, canUseSchedules } from "@/lib/schedules/access";
+import {
+  RETEST_REMINDER_EVENTS,
+  RETEST_REMINDERS_TEST_VARIANT,
+  retestReminderEventProperties,
+  type RetestReminderEvent,
+} from "@/lib/schedules/retest-reminder";
+import { validateSchedule } from "@/lib/schedules/recurrence";
+import {
+  SCHEDULE_EVENT,
+  scheduleEventProperties,
+  scheduleOutcome,
+  type ScheduleEvent,
+} from "@/lib/schedules/telemetry";
+import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
+
+const privateHeaders = { "Cache-Control": "private, no-store" };
+
+async function context(req: NextRequest) {
+  const { userId, subscription, organizationId } = await getUserIDAndPro(req);
+  await assertUserCanAccessChatHistory(userId);
+  const enabled = canUseSchedules(subscription);
+  return {
+    enabled,
+    organizationId,
+    subscription,
+    userId,
+    owner: { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, userId },
+  };
+}
+
+function failure(message: string, status: number) {
+  return NextResponse.json({ message }, { status, headers: privateHeaders });
+}
+
+function handleError(error: unknown) {
+  if (error instanceof ChatSDKError) return error.toResponse();
+  if (error instanceof ConvexError && typeof error.data === "string") {
+    const status =
+      error.data === "Schedule not found."
+        ? 404
+        : error.data.startsWith("Wait ")
+          ? 429
+          : 400;
+    return failure(error.data, status);
+  }
+  console.error("Finding report schedules request failed", {
+    errorType: error instanceof Error ? error.name : "unknown",
+  });
+  return failure("Could not update schedules. Try again.", 500);
+}
+
+export async function GET(req: NextRequest) {
+  try {
+    const { enabled, owner } = await context(req);
+    const db = getConvexClient();
+    const { searchParams } = req.nextUrl;
+    const id = searchParams.get("id") as Id<"finding_report_schedules"> | null;
+    if (id) {
+      const date = searchParams.get("at");
+      if (!date || !Number.isSafeInteger(Number(date)) || Number(date) <= 0) {
+        return failure("Choose a report.", 400);
+      }
+      const entries = await db.query(api.findingReports.readRun, {
+        ...owner,
+        id,
+        at: Number(date),
+      });
+      return entries === null
+        ? failure("Report not found.", 404)
+        : NextResponse.json({ entries }, { headers: privateHeaders });
+    }
+    const schedules = await db.query(api.findingReports.list, owner);
+    return NextResponse.json(
+      { enabled, visible: enabled || schedules.length > 0, schedules },
+      { headers: privateHeaders },
+    );
+  } catch (error) {
+    return handleError(error);
+  }
+}
+
+/**
+ * Only reached after `canUseRetestReminders` passed, so the arm is the
+ * evaluated test variant. Best effort; the POST handler flushes after the
+ * response.
+ */
+function captureRetestReminder(
+  userId: string,
+  event: (typeof RETEST_REMINDER_EVENTS)["scheduleCreated" | "posted"],
+  properties: RetestReminderEvent,
+) {
+  try {
+    phLogger.event(event, {
+      ...retestReminderEventProperties(
+        RETEST_REMINDERS_TEST_VARIANT,
+        properties,
+      ),
+      userId,
+    });
+  } catch {
+    /* best effort */
+  }
+}
+
+type Tracked = { userId: string } & Omit<ScheduleEvent, "outcome">;
+const TRACKED_ACTIONS = new Set<string>([
+  "save",
+  "pause",
+  "resume",
+  "archive",
+  "delete",
+  "run",
+]);
+
+export async function POST(req: NextRequest) {
+  let tracked: Tracked | undefined;
+  const response = await handlePost(req, (fields) => {
+    tracked = fields;
+  });
+  if (tracked) {
+    // Observability must never change the response.
+    try {
+      const { userId, ...event } = tracked;
+      phLogger.event(SCHEDULE_EVENT, {
+        ...scheduleEventProperties({
+          ...event,
+          outcome: scheduleOutcome(response.status),
+        }),
+        userId,
+      });
+      after(() => phLogger.flush());
+    } catch {
+      /* best effort */
+    }
+  }
+  return response;
+}
+
+async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
+  try {
+    const { enabled, owner, organizationId, subscription, userId } =
+      await context(req);
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body.action !== "string")
+      return failure("Choose an action.", 400);
+    const action = body.action;
+    const id =
+      typeof body.id === "string"
+        ? (body.id as Id<"finding_report_schedules">)
+        : undefined;
+    if (TRACKED_ACTIONS.has(action)) {
+      const cadence = body.definition?.timing?.type;
+      track({
+        userId,
+        operation: action as Tracked["operation"],
+        ...(action === "run" && { trigger: "manual" as const }),
+        ...(action === "save" && {
+          created: !id,
+          ...(["once", "interval", "weekly"].includes(cadence) && { cadence }),
+        }),
+      });
+    }
+    if (action !== "save" && !id) return failure("Choose a schedule.", 400);
+    if (!enabled && !["pause", "archive", "delete"].includes(action)) {
+      return failure("Schedules are unavailable for this account.", 403);
+    }
+    const db = getConvexClient();
+    if (action === "save") {
+      let definition;
+      try {
+        definition = validateSchedule(body.definition);
+      } catch (error) {
+        return failure(
+          error instanceof Error ? error.message : "Check your schedule.",
+          400,
+        );
+      }
+      // A new schedule for a finding is a retest reminder.
+      const findingId =
+        !id && typeof body.findingId === "string" ? body.findingId : undefined;
+      if (
+        findingId !== undefined &&
+        (!findingId ||
+          findingId.length > 128 ||
+          definition.timing.type === "interval" ||
+          !(await canUseRetestReminders(userId, subscription)))
+      )
+        return failure(
+          "Retest reminders are unavailable for this account.",
+          403,
+        );
+      const saved = await db.mutation(api.findingReports.save, {
+        ...owner,
+        ...definition,
+        ...(id ? { id } : {}),
+        ...(organizationId ? { organizationId } : {}),
+        ...(findingId !== undefined && { findingId }),
+      });
+      if (findingId !== undefined && definition.timing.type !== "interval")
+        captureRetestReminder(userId, RETEST_REMINDER_EVENTS.scheduleCreated, {
+          cadence: definition.timing.type,
+        });
+      return NextResponse.json({ id: saved });
+    }
+    if (!id) return failure("Choose a schedule.", 400);
+    if (action === "run") {
+      // A reminder also needs its experiment arm, so the flag gates a manual
+      // run as it gates a due one. Report runs keep the check above.
+      const isReminder = (await db.query(api.findingReports.list, owner)).some(
+        (schedule) => schedule.id === id && schedule.findingId !== undefined,
+      );
+      const reminderAccess =
+        isReminder && (await canUseRetestReminders(userId, subscription));
+      const result = await db.mutation(api.findingReports.generate, {
+        ...owner,
+        id,
+        ...(isReminder && { reminderAccess }),
+      });
+      if (result === null) return failure("This schedule is unavailable.", 409);
+      if (typeof result === "number") return NextResponse.json({ at: result });
+      // The run was recorded as skipped and nothing was posted.
+      if (!reminderAccess)
+        return failure(
+          "Retest reminders are unavailable for this account.",
+          403,
+        );
+      // A retest reminder: the prepared request went to the finding's chat.
+      if (result.posted)
+        captureRetestReminder(userId, RETEST_REMINDER_EVENTS.posted, {
+          trigger: "manual",
+          reminder_posted_at: result.at,
+        });
+      return NextResponse.json({ posted: result.posted });
+    }
+    if (action === "delete") {
+      await db.mutation(api.findingReports.removeArchived, { ...owner, id });
+      return NextResponse.json({ ok: true });
+    }
+    const state =
+      action === "pause"
+        ? "paused"
+        : action === "resume"
+          ? "active"
+          : action === "archive"
+            ? "archived"
+            : undefined;
+    if (!state) return failure("Choose an action.", 400);
+    await db.mutation(api.findingReports.setState, { ...owner, id, state });
+    return NextResponse.json({ ok: true });
+  } catch (error) {
+    return handleError(error);
+  }
+}

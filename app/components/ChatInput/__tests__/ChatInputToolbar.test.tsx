@@ -172,7 +172,11 @@ describe("ChatInputToolbar", () => {
       mockFreeAgentActivationStatus = testStatus(3);
 
       const { rerender } = render(
-        <ChatInputToolbar {...defaultProps} chatMode="agent" />,
+        <ChatInputToolbar
+          {...defaultProps}
+          chatMode="agent"
+          showSandboxSelector
+        />,
       );
 
       expect(
@@ -185,7 +189,13 @@ describe("ChatInputToolbar", () => {
       );
 
       mockSandboxPreference = "runner-1";
-      rerender(<ChatInputToolbar {...defaultProps} chatMode="agent" />);
+      rerender(
+        <ChatInputToolbar
+          {...defaultProps}
+          chatMode="agent"
+          showSandboxSelector
+        />,
+      );
       expect(
         within(screen.getByTestId("chat-input-desktop-sandbox")).getByTestId(
           "sandbox-selector",
@@ -273,8 +283,18 @@ describe("ChatInputToolbar", () => {
     ).not.toBeInTheDocument();
     expect(screen.queryByTestId("sandbox-selector")).not.toBeInTheDocument();
 
+    // A chat with messages keeps its environment; no picker in the toolbar.
     rerender(<ChatInputToolbar {...defaultProps} chatMode="agent" />);
     expect(screen.getAllByTestId("agent-permission-selector")).toHaveLength(2);
+    expect(screen.queryByTestId("sandbox-selector")).not.toBeInTheDocument();
+
+    rerender(
+      <ChatInputToolbar
+        {...defaultProps}
+        chatMode="agent"
+        showSandboxSelector
+      />,
+    );
     const desktopSandbox = within(
       screen.getByTestId("chat-input-desktop-sandbox"),
     ).getByTestId("sandbox-selector");
@@ -381,5 +401,39 @@ describe("ChatInputToolbar", () => {
       "data-is-paid",
       "true",
     );
+  });
+
+  it("shows one opted-in context meter just before the model selector in Agent composers", () => {
+    mockAuthUser({ id: "user_123" });
+    const contextMeter = {
+      chatId: "chat-1",
+      snapshot: { usedTokens: 124_000, compactionThresholdTokens: 200_000 },
+      completedCompactions: 2,
+    };
+    const meter = () => screen.queryByTestId("context-details-trigger");
+    const agentProps = {
+      ...defaultProps,
+      chatMode: "agent" as const,
+      contextMeter,
+    };
+
+    const { rerender } = render(<ChatInputToolbar {...agentProps} />);
+    expect(screen.getAllByTestId("context-details-trigger")).toHaveLength(1);
+    expect(meter()!.nextElementSibling).toBe(
+      screen.getByTestId("model-selector"),
+    );
+    expect(meter()).toHaveAccessibleName(
+      "Context: 62% of compaction threshold, 124k / 200k tokens",
+    );
+
+    for (const props of [
+      { ...agentProps, chatMode: "ask" as const },
+      { ...agentProps, isReplyingToAgent: true },
+      { ...agentProps, contextMeter: undefined },
+    ]) {
+      rerender(<ChatInputToolbar {...props} />);
+      expect(screen.getByRole("button", { name: "Send" })).toBeInTheDocument();
+      expect(meter()).not.toBeInTheDocument();
+    }
   });
 });

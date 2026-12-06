@@ -1,8 +1,9 @@
 import { Download, FileText, Loader2, X } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAction } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
+import { isMacPlatform } from "@/lib/keyboard-shortcuts";
 import { isPdfFile, isTextViewableFile } from "@/lib/utils/file-utils";
 import { LocalDesktopFile } from "@/types/file";
 import { useFileUrlCacheContext } from "../contexts/FileUrlCacheContext";
@@ -192,11 +193,44 @@ export const FileContentViewer = ({
     };
   }, [isOpen, file, fileId, localPath, resolveFileUrl]);
 
+  const preRef = useRef<HTMLPreElement>(null);
   useEffect(() => {
     if (!isOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (
+        e.key === "Escape" &&
+        !e.defaultPrevented &&
+        !e.isComposing &&
+        e.keyCode !== 229
+      ) {
+        // React may remove this dialog before later window listeners run, so
+        // mark Escape handled to keep it from also stopping the response.
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      // The overlay does not take focus, so the browser's select all would
+      // otherwise select the chat page behind it instead of the file text.
+      const target = e.target;
+      const isMac = isMacPlatform();
+      if (
+        preRef.current &&
+        e.key.toLowerCase() === "a" &&
+        (isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        !e.isComposing &&
+        !e.defaultPrevented &&
+        !(
+          target instanceof HTMLElement &&
+          (target.isContentEditable ||
+            target.closest("input, textarea, select, [contenteditable]"))
+        )
+      ) {
+        e.preventDefault();
+        window.getSelection()?.selectAllChildren(preRef.current);
+      }
     };
 
     window.addEventListener("keydown", handleKeyDown);
@@ -222,8 +256,19 @@ export const FileContentViewer = ({
     }
   }, [file, fileName, fileId, resolveFileUrl]);
 
+  // A drag that starts inside the dialog (e.g. selecting preview text) and
+  // ends past its edge fires `click` on the backdrop; only close when the
+  // press also started on the backdrop.
+  const pressStartedOnBackdropRef = useRef(false);
+
+  const handleBackdropPointerDown = (e: React.PointerEvent) => {
+    pressStartedOnBackdropRef.current = e.target === e.currentTarget;
+  };
+
   const handleBackdropClick = (e: React.MouseEvent) => {
-    if (e.target === e.currentTarget) onClose();
+    const pressStartedOnBackdrop = pressStartedOnBackdropRef.current;
+    pressStartedOnBackdropRef.current = false;
+    if (pressStartedOnBackdrop && e.target === e.currentTarget) onClose();
   };
 
   if (!isOpen) return null;
@@ -233,6 +278,7 @@ export const FileContentViewer = ({
   return (
     <div
       className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4"
+      onPointerDown={handleBackdropPointerDown}
       onClick={handleBackdropClick}
       role="presentation"
     >
@@ -323,7 +369,9 @@ export const FileContentViewer = ({
                 whiteSpace: "pre-wrap",
               }}
             >
-              <pre className="max-w-full whitespace-pre-wrap">{content}</pre>
+              <pre ref={preRef} className="max-w-full whitespace-pre-wrap">
+                {content}
+              </pre>
               {truncated && (
                 <p className="mt-4 text-xs italic text-muted-foreground">
                   Preview truncated. Open the original file to view its full

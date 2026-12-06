@@ -57,9 +57,17 @@ export const ImageViewer = ({
     if (!isOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      }
+      if (
+        e.key !== "Escape" ||
+        e.defaultPrevented ||
+        e.isComposing ||
+        e.keyCode === 229
+      )
+        return;
+      // React may remove this dialog before later window listeners run, so
+      // mark Escape handled to keep it from also stopping the response.
+      e.preventDefault();
+      onClose();
     };
 
     window.addEventListener("keydown", handleKeyDown);
@@ -172,6 +180,9 @@ export const ImageViewer = ({
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     e.preventDefault();
+    // Sideways trackpad swipes often carry small vertical noise; only a
+    // mostly-vertical scroll or pinch should zoom.
+    if (e.deltaY === 0 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
     const direction = e.deltaY > 0 ? -25 : 25;
     setZoomAtPoint(zoom + direction, { x: e.clientX, y: e.clientY });
   };

@@ -1,6 +1,6 @@
 import "server-only";
 
-import { generateText, type UIMessage } from "ai";
+import { APICallError, generateText, type UIMessage } from "ai";
 
 import {
   AUXILIARY_VISION_SLUG,
@@ -9,6 +9,7 @@ import {
   myProvider,
 } from "@/lib/ai/providers";
 import { getProviderUsageRawModelCost } from "@/lib/provider-usage-cost";
+import { isTrustedBrowserHandoffReadFailure } from "@/lib/ai/browser-handoff/read-error";
 import {
   extractErrorDetails,
   getProviderErrorCategory,
@@ -36,6 +37,8 @@ export const AUXILIARY_VISION_RECOVERY_TIMEOUT_MS = 120_000;
 export const AUXILIARY_VISION_RECOVERY_COST_BUDGET_DOLLARS = 0.25;
 const LEGACY_AUXILIARY_VISION_SLUGS = [
   "deepseek/deepseek-v4.1-flash",
+  // Persisted before DEEPSEEK_V4_FLASH_VISION_SLUG moved to a pinned snapshot.
+  "deepseek/deepseek-v4-flash-vision-exp",
   DEEPSEEK_V4_FLASH_VISION_SLUG,
   GLM_5_3_FLASH_SLUG,
 ] as const;
@@ -74,6 +77,145 @@ const getAuxiliaryVisionFailureDetails = (
     reason: errorNames.includes("AbortError") ? "timeout" : "provider_error",
   };
 };
+
+export type AuxiliaryVisionRecoveryFailureDiagnostic =
+  | Record<string, never>
+  | {
+      auxiliaryVisionFailureDiagnosticVersion: 1;
+      auxiliaryVisionFailureCount: number;
+      auxiliaryVisionOpenRouter404Count: number;
+      auxiliaryVisionOpenRouter404Reason:
+        | "image_not_found"
+        | "not_found"
+        | "data_region_routing"
+        | "unclassified"
+        | "ambiguous";
+      auxiliaryVisionOpenRouterRequestId?: string;
+    };
+
+// The auxiliary model uses the default router; regional routers are excluded.
+const OPENROUTER_CHAT_COMPLETIONS_URL =
+  "https://openrouter.ai/api/v1/chat/completions";
+const OPENROUTER_DATA_REGION_ROUTING_MESSAGE =
+  "No endpoints found supporting your data region";
+const OPENROUTER_REQUEST_ID = /^(?:req|gen)-[A-Za-z0-9_-]{1,128}$/;
+const CLOUDFLARE_RAY_ID = /^[0-9a-f]{16}-[A-Z]{3}$/;
+const MAX_DIAGNOSED_RECOVERY_FAILURES = 5;
+
+/** An own data property; accessors and inherited keys are not evidence. */
+const ownDataValue = (value: unknown, key: string): unknown => {
+  if (typeof value !== "object" || value === null) return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  return descriptor && "value" in descriptor ? descriptor.value : undefined;
+};
+
+const getOpenRouterRequestId = (headers: unknown): string | undefined => {
+  if (typeof headers !== "object" || headers === null) return undefined;
+  const header = (name: string) => {
+    const keys = Object.keys(headers).filter(
+      (key) => key.toLowerCase() === name,
+    );
+    return keys.length === 1 ? ownDataValue(headers, keys[0]) : undefined;
+  };
+  const requestIds = new Set(
+    ["request-id", "x-request-id"]
+      .map(header)
+      .filter(
+        (id): id is string =>
+          typeof id === "string" && OPENROUTER_REQUEST_ID.test(id),
+      ),
+  );
+  if (requestIds.size === 1) return [...requestIds][0];
+  const ray = header("cf-ray");
+  return typeof ray === "string" && CLOUDFLARE_RAY_ID.test(ray)
+    ? ray
+    : undefined;
+};
+
+/** Classifies only the SDK's own HTTP 404 from the default chat endpoint. */
+const getOpenRouter404Reason = (
+  error: unknown,
+):
+  | "image_not_found"
+  | "not_found"
+  | "data_region_routing"
+  | "unclassified"
+  | undefined => {
+  if (
+    !(error instanceof Error) ||
+    !APICallError.isInstance(error) ||
+    ownDataValue(error, "url") !== OPENROUTER_CHAT_COMPLETIONS_URL ||
+    ownDataValue(error, "statusCode") !== 404
+  ) {
+    return undefined;
+  }
+  const providerError = ownDataValue(ownDataValue(error, "data"), "error");
+  const errorType = ownDataValue(
+    ownDataValue(providerError, "metadata"),
+    "error_type",
+  );
+  const message = ownDataValue(providerError, "message");
+  if (
+    typeof message === "string" &&
+    message.length <= 200 &&
+    message.trim().replace(/\.$/, "") === OPENROUTER_DATA_REGION_ROUTING_MESSAGE
+  ) {
+    // Routing is a specific not_found; a contradicting type is not proof.
+    return errorType === undefined ||
+      errorType === null ||
+      errorType === "not_found"
+      ? "data_region_routing"
+      : "unclassified";
+  }
+  return errorType === "image_not_found" || errorType === "not_found"
+    ? errorType
+    : "unclassified";
+};
+
+/**
+ * Content-free nested reason for vision_summary_recovery_failed. Observational
+ * only: it must not feed recovery, retry, routing, accounting or the error.
+ */
+export function getAuxiliaryVisionRecoveryFailureDiagnostic(
+  error: unknown,
+): AuxiliaryVisionRecoveryFailureDiagnostic {
+  try {
+    if (!(error instanceof AggregateError)) return {};
+    const failures = ownDataValue(error, "errors");
+    if (
+      !Array.isArray(failures) ||
+      failures.length === 0 ||
+      failures.length > MAX_DIAGNOSED_RECOVERY_FAILURES
+    ) {
+      return {};
+    }
+    const leaves = Array.from({ length: failures.length }, (_, index) =>
+      ownDataValue(failures, String(index)),
+    ).flatMap((failure) => {
+      const reason = getOpenRouter404Reason(failure);
+      return reason ? [{ failure, reason }] : [];
+    });
+    if (leaves.length === 0) return {};
+    const reasons = new Set(leaves.map(({ reason }) => reason));
+    // An ID is attributable only when exactly one leaf could own it.
+    const requestId =
+      leaves.length === 1
+        ? getOpenRouterRequestId(
+            ownDataValue(leaves[0].failure, "responseHeaders"),
+          )
+        : undefined;
+    return {
+      auxiliaryVisionFailureDiagnosticVersion: 1,
+      auxiliaryVisionFailureCount: failures.length,
+      auxiliaryVisionOpenRouter404Count: leaves.length,
+      auxiliaryVisionOpenRouter404Reason:
+        reasons.size === 1 ? leaves[0].reason : "ambiguous",
+      ...(requestId && { auxiliaryVisionOpenRouterRequestId: requestId }),
+    };
+  } catch {
+    return {};
+  }
+}
 
 export function createVisionSummaryRecoveryController({
   available,
@@ -367,6 +509,7 @@ export async function describeImageWithAuxiliaryVision({
         attempt === 0 &&
         !abortSignal?.aborted &&
         canRetry() &&
+        !isTrustedBrowserHandoffReadFailure(failure) &&
         (isRetriableProviderStreamDisconnectError(failure) ||
           category === "rate_limited");
       console.warn(

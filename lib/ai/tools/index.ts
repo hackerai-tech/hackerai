@@ -11,6 +11,13 @@ import { createRunTerminalCmd } from "./run-terminal-cmd";
 import { createInteractTerminalSession } from "./interact-terminal-session";
 import { createGetTerminalFiles } from "./get-terminal-files";
 import { createFile, createFileEdit, createFileWrite } from "./file";
+import {
+  createFileViewPreviewUrlResolver,
+  type FileViewPreviewUrlRenewalSummary,
+} from "./utils/file-view-preview-urls";
+import { getSandboxUploadedFileUrl } from "./utils/sandbox-file-uploader";
+import type { Id } from "@/convex/_generated/dataModel";
+import type { OwnerCheckedUserImageUrl } from "@/lib/utils/file-transform-utils";
 import { createWebSearch } from "./web-search";
 import { createOpenUrlTool } from "./open-url";
 import { createTodoWrite } from "./todo-write";
@@ -38,6 +45,7 @@ import {
   createRecordFindingHuntCandidate,
   createStartFindingHunt,
 } from "./finding-hunts";
+import { createManageSchedules } from "./schedules";
 // match tool removed — usage analytics showed it wasn't being used enough to justify
 // the added complexity. The agent should use run_terminal_cmd with rg instead.
 // import { createMatch } from "./match";
@@ -55,6 +63,7 @@ import type {
   AgentToolApprovalRequester,
   AgentActiveTimeMeasurer,
   SandboxManager,
+  ReaderUsageReporter,
 } from "@/types";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
 import type { Geo } from "@vercel/functions";
@@ -97,6 +106,13 @@ export type CreateToolsRuntimePolicy = {
   keepE2BLeaseAliveForRun?: boolean;
   browserAgentId?: string;
   onBrowserOwnershipLost?: () => void;
+  onReaderUsage?: ReaderUsageReporter;
+  /** Human approval for host commands the guard flags, in every permission
+   * mode. Without it, flagged commands on a user's machine are refused. */
+  requestHostCommandApproval?: AgentToolApprovalRequester;
+  /** Parent Agent runs only: stop after an abandoned handoff was committed.
+   * Omitting it keeps an uncontrolled handoff holding the run. */
+  onBrowserHandoffAbandoned?: () => void;
   /** Expose Agent retest history tools only when the caller has already
    * evaluated the finding retest rollout for this user. The tools re-check
    * the flag and fail closed on every call. */
@@ -107,6 +123,16 @@ export type CreateToolsRuntimePolicy = {
   /** Expose variant hunt tools only when the caller already evaluated the
    * hunt rollout for this user. Starting a hunt re-checks the flag. */
   findingHuntToolsEnabled?: boolean;
+  /** Present only when the caller already found Schedules available for this
+   * user; carries the request's organization for saved schedules. The tool
+   * re-checks access on every call. */
+  scheduleTools?: { organizationId?: string };
+  /** Durable Agent runs only: keep run-minted file-view preview URLs fresh
+   * across tool rebuilds and provider requests (`renewProviderImageUrls`). */
+  renewFileViewPreviewUrls?: boolean;
+  /** With `renewFileViewPreviewUrls`: the user image URLs this run's
+   * `processMessageFiles` call obtained from the owner-checked lookup. */
+  ownerCheckedUserImageUrls?: readonly OwnerCheckedUserImageUrl[];
 };
 
 export type SandboxSessionUsage = {
@@ -154,6 +180,9 @@ export const createTools = (
   let sandboxBootInfo: SandboxBootInfo | null = null;
   let lastE2BSandbox: Sandbox | null = null;
   let runLeaseHeartbeat: E2BSandboxLeaseHeartbeat | null = null;
+  // Set by run-end cleanup. A slow acquisition that publishes afterwards (for
+  // example the turn-start background inventory) must not keep a lease alive.
+  let runLeaseClosed = false;
   let currentModelName = modelName;
   let sandboxOperationQueue: Promise<void> = Promise.resolve();
   let pendingSandbox: Promise<AnySandbox> | null = null;
@@ -191,7 +220,11 @@ export const createTools = (
     const provider = getCloudSandboxProviderForInstance(newSandbox);
     if (isE2BSandbox(newSandbox)) {
       lastE2BSandbox = newSandbox;
-      if (runtimePolicy.keepE2BLeaseAliveForRun && !runLeaseHeartbeat) {
+      if (runLeaseClosed) {
+        // Let the late client's sandbox auto-pause instead of holding the
+        // acquisition lease; the run has already released its own.
+        void releaseE2BSandboxIdleLeaseBestEffort(newSandbox);
+      } else if (runtimePolicy.keepE2BLeaseAliveForRun && !runLeaseHeartbeat) {
         runLeaseHeartbeat = startE2BSandboxLeaseHeartbeat(
           () => lastE2BSandbox,
           "run_heartbeat",
@@ -295,6 +328,7 @@ export const createTools = (
             }
           : undefined,
         runtimePolicy.onBrowserOwnershipLost,
+        runtimePolicy.onBrowserHandoffAbandoned,
       )
     : undefined;
   const context: ToolContext = {
@@ -321,12 +355,43 @@ export const createTools = (
     appendMetadataStream,
     onToolCost,
     onToolFailure,
+    onReaderUsage: runtimePolicy.onReaderUsage,
     requestToolApproval,
+    requestHostCommandApproval: runtimePolicy.requestHostCommandApproval,
     autoReviewEvidenceEnabled,
     measureAgentActiveTime,
     onSandboxResourceMetrics,
     auxiliaryVision,
   };
+
+  // One resolver per run so aliases outlive model-specific tool rebuilds.
+  const renewalEvent =
+    (event: string) => (summary: FileViewPreviewUrlRenewalSummary) =>
+      phLogger.event(event, {
+        trigger_run_id: triggerRunId,
+        surface: summary.surface,
+        expired_image_count: summary.expired,
+        renewed_image_count: summary.renewed,
+        reused_image_count: summary.reused,
+        failed_image_count: summary.failed,
+        lookup_count: summary.lookups,
+        event_version: 1,
+      });
+  const fileViewPreviewUrls = runtimePolicy.renewFileViewPreviewUrls
+    ? createFileViewPreviewUrlResolver({
+        sign: (fileId) =>
+          getSandboxUploadedFileUrl({
+            fileId: fileId as Id<"files">,
+            userId: userID,
+            signal: runtimePolicy.signal,
+          }),
+        onRenewal: renewalEvent("file_view_preview_url_renewal"),
+        onUserImageRenewal: renewalEvent("user_image_url_renewal"),
+      })
+    : undefined;
+  for (const { fileId, url } of runtimePolicy.ownerCheckedUserImageUrls ?? []) {
+    fileViewPreviewUrls?.rememberUserImage(fileId, url);
+  }
 
   const buildTools = (): ToolSet => {
     // Create all available tools. This is intentionally a factory rather than a
@@ -342,7 +407,7 @@ export const createTools = (
       run_terminal_cmd: createRunTerminalCmd(context),
       interact_terminal_session: createInteractTerminalSession(context),
       get_terminal_files: createGetTerminalFiles(context),
-      file: createFile(context),
+      file: createFile(context, "file", fileViewPreviewUrls),
       file_edit: createFileEdit(context),
       file_write: createFileWrite(context),
       todo_write: createTodoWrite(context),
@@ -374,6 +439,12 @@ export const createTools = (
         complete_finding_hunt: createCompleteFindingHunt(
           context,
           () => sandbox,
+        ),
+      }),
+      ...(runtimePolicy.scheduleTools && {
+        manage_schedules: createManageSchedules(
+          context,
+          runtimePolicy.scheduleTools.organizationId,
         ),
       }),
       ...(notesEnabled && {
@@ -511,6 +582,7 @@ export const createTools = (
   };
 
   const stopE2BSandboxRunLeaseHeartbeat = async (): Promise<void> => {
+    runLeaseClosed = true;
     const heartbeat = runLeaseHeartbeat;
     runLeaseHeartbeat = null;
     await heartbeat?.stop();
@@ -545,6 +617,8 @@ export const createTools = (
     stopE2BSandboxRunLeaseHeartbeat,
     setCurrentModelName,
     getToolsForModel,
+    renewFileViewPreviewImageUrls: fileViewPreviewUrls?.renewProviderMessages,
+    renewUserImageUiMessages: fileViewPreviewUrls?.renewUserImageUiMessages,
   };
 };
 

@@ -113,6 +113,7 @@ const NON_REUSABLE_COMMAND_WRAPPERS = new Set([
   "ash.exe",
   "bash",
   "bash.exe",
+  "builtin",
   "busybox",
   "busybox.exe",
   "cmd",
@@ -131,18 +132,24 @@ const NON_REUSABLE_COMMAND_WRAPPERS = new Set([
   "exec",
   "fish",
   "fish.exe",
+  "gtimeout",
   "ksh",
   "ksh.exe",
+  "nice",
+  "nohup",
   "powershell",
   "powershell.exe",
   "pwsh",
   "pwsh.exe",
+  "setsid",
   "sh",
   "sh.exe",
+  "stdbuf",
   "sudo",
   "start",
   "tcsh",
   "tcsh.exe",
+  "timeout",
   "xargs",
   "wsl",
   "wsl.exe",
@@ -351,6 +358,7 @@ export const deriveAgentApprovalTargetGrant = (
   if (
     request.operation === "file_write" ||
     request.operation === "file_append" ||
+    request.operation === "file_read" ||
     request.operation === "file_edit"
   ) {
     // Reusable file grants cannot be bound to a canonical filesystem object

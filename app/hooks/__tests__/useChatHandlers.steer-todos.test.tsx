@@ -1,9 +1,21 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import { useState } from "react";
 import type { ChatMessage, QueuedMessage, QueueBehavior, Todo } from "@/types";
 import { fetchAgentLongStream } from "@/lib/chat/agent-long-transport";
 import { toast } from "sonner";
 import { AgentReplyConflictError } from "@/lib/chat/agent-user-wait";
+import {
+  GoalSubmissionUnconfirmedError,
+  RetestReminderRefusedError,
+} from "@/lib/chat/goal-submission";
 import { ConvexError } from "convex/values";
 
 jest.mock("@/lib/utils/client-token-validation", () => ({
@@ -35,19 +47,38 @@ jest.mock("@/app/services/desktop-command-cancellation", () => ({
     mockCancelDesktopRunLocally(...args),
 }));
 
-const mockCancelStream = jest.fn(async () => null);
+const mockCancelStream = jest.fn<() => Promise<boolean | null>>(
+  async () => null,
+);
+const mockMarkUserStopped = jest.fn<
+  (args: {
+    chatId: string;
+    messageId: string;
+    role: "user" | "assistant";
+  }) => Promise<boolean>
+>(async () => false);
 const mockSaveAssistantMessage = jest.fn(async () => null);
 const mockDeleteLastAssistantMessage = jest.fn(async () => null);
 const mockRegenerateWithNewContent = jest.fn<
   () => Promise<null | { goalGeneration: number }>
 >(async () => null);
 const mockRemoveQueuedMessage = jest.fn();
+const mockCreateAgentSteer = jest.fn<
+  (args: {
+    chatId: string;
+    id: string;
+    text: string;
+    sentAt: number;
+  }) => Promise<string>
+>(async () => "pending");
+let mockAgentSteeringEnabled = false;
 const mockQueueMessage = jest.fn();
 const mockSendMessage = jest.fn(async () => undefined);
 const mockStop = jest.fn();
 const mockSetMessages = jest.fn();
 const mockSetTodos = jest.fn();
 const mockClearInput = jest.fn();
+const mockSetChatMode = jest.fn();
 const mockClearUploadedFiles = jest.fn();
 const mockResetAutoContinueCount = jest.fn();
 let mockInput = "";
@@ -71,7 +102,11 @@ let mockCurrentTodos: unknown = todos;
 
 jest.mock("@/convex/_generated/api", () => ({
   api: {
-    chatStreams: { cancelStreamFromClient: "cancelStreamFromClient" },
+    chatStreams: {
+      cancelStreamFromClient: "cancelStreamFromClient",
+      markMessageUserStopped: "markMessageUserStopped",
+    },
+    agentSteers: { create: "createAgentSteer" },
     messages: {
       deleteLastAssistantMessage: "deleteLastAssistantMessage",
       regenerateWithNewContent: "regenerateWithNewContent",
@@ -85,12 +120,16 @@ jest.mock("convex/react", () => ({
     switch (mutation) {
       case "cancelStreamFromClient":
         return mockCancelStream;
+      case "markMessageUserStopped":
+        return mockMarkUserStopped;
       case "saveAssistantMessage":
         return mockSaveAssistantMessage;
       case "deleteLastAssistantMessage":
         return mockDeleteLastAssistantMessage;
       case "regenerateWithNewContent":
         return mockRegenerateWithNewContent;
+      case "createAgentSteer":
+        return mockCreateAgentSteer;
       default:
         throw new Error(`Unexpected mutation: ${mutation}`);
     }
@@ -103,6 +142,7 @@ jest.mock("@/app/contexts/GlobalState", () => ({
     uploadedFiles: mockUploadedFiles,
     getUploadedFiles: () => mockUploadedFiles,
     chatMode: mockChatMode,
+    setChatMode: mockSetChatMode,
     clearInput: mockClearInput,
     clearUploadedFiles: mockClearUploadedFiles,
     todos: mockCurrentTodos,
@@ -116,6 +156,7 @@ jest.mock("@/app/contexts/GlobalState", () => ({
     })),
     removeQueuedMessage: mockRemoveQueuedMessage,
     queueBehavior: mockQueueBehavior,
+    agentSteeringEnabled: mockAgentSteeringEnabled,
     sandboxPreference: mockSandboxPreference,
     agentPermissionMode: mockAgentPermissionMode,
     selectedModel: "hackerai-standard",
@@ -179,6 +220,8 @@ describe("useChatHandlers steer todo handoff", () => {
     mockChatMode = "agent";
     mockAgentPermissionMode = "full_access";
     mockQueueBehavior = "queue";
+    mockAgentSteeringEnabled = false;
+    mockCreateAgentSteer.mockResolvedValue("pending");
     mockQueuedDeliveryStatus = undefined;
     mockMessageQueue = [
       { id: "queued-1", text: "Change direction", files: [], timestamp: 123 },
@@ -728,7 +771,197 @@ describe("useChatHandlers steer todo handoff", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
-  const renderSummarySteer = (isSummarizing = true) => {
+  describe("explicit Stop marker", () => {
+    const renderStop = ({
+      mode,
+      runId,
+      currentMessages = messages,
+    }: {
+      mode: "ask" | "agent";
+      runId?: string;
+      currentMessages?: ChatMessage[];
+    }) => {
+      mockChatMode = mode;
+      return renderHook(() =>
+        useChatHandlers({
+          chatId: "chat-1",
+          messages: currentMessages,
+          sendMessage: mockSendMessage,
+          stop: mockStop,
+          regenerate: jest.fn(),
+          setMessages: mockSetMessages,
+          isExistingChat: true,
+          status: "streaming",
+          isSendingNowRef: { current: false },
+          hasManuallyStoppedRef: { current: false },
+          activeTriggerRunRef: { current: runId },
+        }),
+      ).result;
+    };
+    const stop = async (
+      result: { current: ReturnType<typeof useChatHandlers> },
+      options?: Parameters<ReturnType<typeof useChatHandlers>["handleStop"]>[0],
+    ) => {
+      let stopped: boolean | undefined;
+      await act(async () => {
+        stopped = await result.current.handleStop(options);
+      });
+      return stopped;
+    };
+    const localMarkerUpdate = () =>
+      mockSetMessages.mock.calls
+        .map(([update]) => update)
+        .find(
+          (update): update is (prev: ChatMessage[]) => ChatMessage[] =>
+            typeof update === "function",
+        );
+
+    it("marks the partial Ask reply only after Convex confirms it stopped a running stream", async () => {
+      let finishCancel!: (wasRunning: boolean) => void;
+      mockCancelStream.mockImplementationOnce(
+        () => new Promise((resolve) => (finishCancel = resolve)),
+      );
+      mockMarkUserStopped.mockResolvedValueOnce(true);
+      const result = renderStop({ mode: "ask" });
+      let stopping!: Promise<boolean>;
+      act(() => {
+        stopping = result.current.handleStop();
+      });
+      await waitFor(() => expect(mockCancelStream).toHaveBeenCalled());
+      expect(mockMarkUserStopped).not.toHaveBeenCalled();
+      await act(async () => {
+        finishCancel(true);
+        expect(await stopping).toBe(true);
+      });
+      expect(mockMarkUserStopped).toHaveBeenCalledWith({
+        chatId: "chat-1",
+        messageId: "assistant-1",
+        role: "assistant",
+      });
+      expect(localMarkerUpdate()?.(messages)).toEqual([
+        messages[0],
+        { ...messages[1], metadata: { userStopped: true } },
+      ]);
+    });
+
+    it("anchors a Stop before any reply to the user's request", async () => {
+      mockCancelStream.mockResolvedValueOnce(true);
+      mockMarkUserStopped.mockResolvedValueOnce(true);
+      const result = renderStop({
+        mode: "ask",
+        currentMessages: [messages[0]],
+      });
+      expect(await stop(result)).toBe(true);
+      expect(mockMarkUserStopped).toHaveBeenCalledWith({
+        chatId: "chat-1",
+        messageId: "user-1",
+        role: "user",
+      });
+    });
+
+    it.each([
+      { label: "already finished", cancel: () => Promise.resolve(false) },
+      {
+        label: "failed",
+        cancel: () => Promise.reject(new Error("Synthetic cancel failure")),
+      },
+    ])("leaves no marker when Ask cancellation $label", async ({ cancel }) => {
+      const log = jest.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        mockCancelStream.mockImplementationOnce(cancel);
+        const result = renderStop({ mode: "ask" });
+        await stop(result);
+        expect(mockMarkUserStopped).not.toHaveBeenCalled();
+        expect(localMarkerUpdate()).toBeUndefined();
+      } finally {
+        log.mockRestore();
+      }
+    });
+
+    it("marks the reply after the exact Agent run is canceled", async () => {
+      mockMarkUserStopped.mockResolvedValueOnce(true);
+      const result = renderStop({ mode: "agent", runId: "run-1" });
+      expect(await stop(result)).toBe(true);
+      expect(fetch).toHaveBeenCalledWith(
+        "/api/agent/cancel",
+        expect.objectContaining({
+          body: JSON.stringify({
+            chatId: "chat-1",
+            expectedTriggerRunId: "run-1",
+          }),
+        }),
+      );
+      expect(mockMarkUserStopped).toHaveBeenCalledWith({
+        chatId: "chat-1",
+        messageId: "assistant-1",
+        role: "assistant",
+      });
+    });
+
+    it.each([
+      {
+        label: "stale",
+        response: {
+          ok: false,
+          status: 409,
+          json: async () => ({ reason: "stale_run", activeTriggerRunId: null }),
+        },
+      },
+      {
+        label: "rejected",
+        response: { ok: false, status: 400, json: async () => ({}) },
+      },
+    ])(
+      "leaves no marker when the Agent cancellation is $label",
+      async ({ response }) => {
+        const log = jest.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          jest.mocked(global.fetch).mockResolvedValue(response as Response);
+          const result = renderStop({ mode: "agent", runId: "run-1" });
+          expect(await stop(result)).toBe(false);
+          expect(mockMarkUserStopped).not.toHaveBeenCalled();
+        } finally {
+          log.mockRestore();
+        }
+      },
+    );
+
+    it("leaves goal controls unmarked even when their run is canceled", async () => {
+      const result = renderStop({ mode: "agent", runId: "run-1" });
+      expect(
+        await stop(result, {
+          requireSavedResponse: true,
+          expectedTriggerRunId: "run-1",
+        }),
+      ).toBe(true);
+      expect(mockMarkUserStopped).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { label: "refused", mark: () => Promise.resolve(false) },
+      {
+        label: "failed",
+        mark: () => Promise.reject(new Error("Synthetic marker failure")),
+      },
+    ])(
+      "keeps a successful Stop when the marker is $label",
+      async ({ mark }) => {
+        const log = jest.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          mockCancelStream.mockResolvedValueOnce(true);
+          mockMarkUserStopped.mockImplementationOnce(mark);
+          const result = renderStop({ mode: "ask" });
+          expect(await stop(result)).toBe(true);
+          expect(mockMarkUserStopped).toHaveBeenCalledTimes(1);
+          expect(localMarkerUpdate()).toBeUndefined();
+        } finally {
+          log.mockRestore();
+        }
+      },
+    );
+  });
+
+  const renderSummarySteer = (isSummarizing = true, runId = "run-1") => {
     const isSendingNowRef = { current: false };
     const hasManuallyStoppedRef = { current: false };
     const hook = renderHook(
@@ -745,7 +978,7 @@ describe("useChatHandlers steer todo handoff", () => {
           isSummarizing,
           isSendingNowRef,
           hasManuallyStoppedRef,
-          activeTriggerRunRef: { current: "run-1" },
+          activeTriggerRunRef: { current: runId },
         }),
       {
         initialProps: {
@@ -800,6 +1033,43 @@ describe("useChatHandlers steer todo handoff", () => {
       currentMessages: completedMessages,
     });
     expect(mockSendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a deferred Send now until the server's queued message has a run", async () => {
+    const { result, rerender } = renderSummarySteer();
+    await act(async () => result.current.handleSendNow("queued-1"));
+    expect(result.current.hasPendingSummarySteer).toBe(true);
+    // The server claims an earlier row before the summary settles.
+    mockMessageQueue = [
+      {
+        id: "queued-0",
+        text: "Sent by the server",
+        files: [],
+        timestamp: 1,
+        dispatching: true,
+      },
+      ...mockMessageQueue,
+    ];
+    await act(async () => {
+      rerender({
+        isSummarizing: false,
+        chatId: "chat-1",
+        currentMessages: messages,
+      });
+    });
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    expect(result.current.hasPendingSummarySteer).toBe(true);
+    // Its run is attached and the row is gone: the deferred send proceeds.
+    mockMessageQueue = mockMessageQueue.slice(1);
+    await act(async () => {
+      rerender({
+        isSummarizing: false,
+        chatId: "chat-1",
+        currentMessages: messages,
+      });
+    });
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    expect(result.current.hasPendingSummarySteer).toBe(false);
   });
 
   it.each(["submission", "Send now"])(
@@ -899,6 +1169,339 @@ describe("useChatHandlers steer todo handoff", () => {
       );
     },
   );
+
+  describe("mid-run steering", () => {
+    beforeEach(() => {
+      mockAgentSteeringEnabled = true;
+      mockQueueBehavior = "steer";
+      mockInput = "Use the staging host";
+      mockMessageQueue = [];
+    });
+
+    const submit = async (
+      result: { current: ReturnType<typeof useChatHandlers> },
+      event: Record<string, unknown> = {},
+    ) => {
+      let accepted: boolean | undefined;
+      await act(async () => {
+        accepted = await result.current.handleSubmit({
+          preventDefault: jest.fn(),
+          ...event,
+        } as any);
+      });
+      return accepted;
+    };
+
+    it("sends Enter into the running Agent without stopping or queueing", async () => {
+      const { result } = renderSummarySteer(false);
+      expect(await submit(result)).toBe(true);
+      expect(mockCreateAgentSteer).toHaveBeenCalledWith({
+        chatId: "chat-1",
+        id: expect.any(String),
+        text: "Use the staging host",
+        sentAt: expect.any(Number),
+        settings: {
+          agentPermissionMode: "full_access",
+          sandboxPreference: "e2b",
+          selectedModel: "hackerai-standard",
+        },
+      });
+      // The submission carries the steer's ID so its read can be joined.
+      const [{ id: steerId }] = mockCreateAgentSteer.mock.calls[0];
+      expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+        "chat_user_submission",
+        expect.objectContaining({ steered: true, follow_up_id: steerId }),
+      );
+      expect(mockQueueMessage).not.toHaveBeenCalled();
+      expect(mockStop).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(mockClearInput).toHaveBeenCalledTimes(1);
+    });
+
+    it("records the approval mode a steer was sent under", async () => {
+      // If the run ends unread, the steer is queued and must not later start
+      // with more permission than the user chose.
+      mockAgentPermissionMode = "ask_approval";
+      const { result } = renderSummarySteer(false);
+      expect(await submit(result)).toBe(true);
+      expect(mockCreateAgentSteer).toHaveBeenCalledWith(
+        expect.objectContaining({
+          settings: expect.objectContaining({
+            agentPermissionMode: "ask_approval",
+          }),
+        }),
+      );
+    });
+
+    it("queues with Cmd/Ctrl+Enter instead of steering", async () => {
+      const { result } = renderSummarySteer(false);
+      expect(await submit(result, { metaKey: true })).toBe(true);
+      expect(mockCreateAgentSteer).not.toHaveBeenCalled();
+      expect(mockQueueMessage).toHaveBeenCalledWith("Use the staging host", []);
+    });
+
+    it("queues the message when the run ended before it could steer", async () => {
+      mockCreateAgentSteer.mockResolvedValueOnce("no_active_run");
+      const { result } = renderSummarySteer(false);
+      expect(await submit(result)).toBe(true);
+      expect(mockQueueMessage).toHaveBeenCalledWith("Use the staging host", []);
+      expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+        "chat_user_submission",
+        expect.objectContaining({
+          queued: true,
+          follow_up_id: "queued-1",
+          steer_fell_back: true,
+        }),
+      );
+      expect(mockStop).not.toHaveBeenCalled();
+    });
+
+    it("moves a queued message into the running Agent from its Steer button", async () => {
+      mockMessageQueue = [
+        { id: "queued-1", text: "Change direction", files: [], timestamp: 1 },
+      ];
+      const { result, isSendingNowRef } = renderSummarySteer(false);
+      await act(async () => result.current.handleSendNow("queued-1"));
+      // A steer that is never read returns to its original queue position.
+      expect(mockCreateAgentSteer).toHaveBeenCalledWith(
+        expect.objectContaining({ text: "Change direction", sentAt: 1 }),
+      );
+      // The steer gets its own ID; the event links it to the queued row.
+      const [{ id: steerId }] = mockCreateAgentSteer.mock.calls[0];
+      expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+        "agent_follow_up",
+        expect.objectContaining({
+          action: "queued_row_steered",
+          follow_up_id: steerId,
+          queued_follow_up_id: "queued-1",
+        }),
+      );
+      expect(mockRemoveQueuedMessage).toHaveBeenCalledWith("queued-1");
+      expect(mockStop).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(isSendingNowRef.current).toBe(false);
+    });
+
+    it("queues a follow-up with attachments instead of stopping the run", async () => {
+      mockUploadedFiles = [
+        {
+          file: new File(["scan"], "scan.txt"),
+          uploaded: true,
+          fileId: "scan-file",
+        },
+      ];
+      const { result } = renderSummarySteer(false);
+      expect(await submit(result)).toBe(true);
+      expect(mockCreateAgentSteer).not.toHaveBeenCalled();
+      expect(mockQueueMessage).toHaveBeenCalledWith("Use the staging host", [
+        expect.objectContaining({ fileId: "scan-file" }),
+      ]);
+      expect(mockStop).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it("only queues attachments sent during summarization", async () => {
+      mockUploadedFiles = [
+        {
+          file: new File(["scan"], "scan.txt"),
+          uploaded: true,
+          fileId: "scan-file",
+        },
+      ];
+      const { result, rerender } = renderSummarySteer(true);
+      expect(await submit(result)).toBe(true);
+      expect(mockQueueMessage).toHaveBeenCalledTimes(1);
+      expect(result.current.hasPendingSummarySteer).toBe(false);
+      await act(async () => {
+        rerender({
+          isSummarizing: false,
+          chatId: "chat-1",
+          currentMessages: messages,
+        });
+      });
+      expect(mockStop).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+    });
+
+    it("only queues a Cmd/Ctrl+Enter follow-up sent during summarization", async () => {
+      const { result, rerender } = renderSummarySteer(true);
+      expect(await submit(result, { metaKey: true })).toBe(true);
+      expect(mockQueueMessage).toHaveBeenCalledWith("Use the staging host", []);
+      expect(result.current.hasPendingSummarySteer).toBe(false);
+      await act(async () => {
+        rerender({
+          isSummarizing: false,
+          chatId: "chat-1",
+          currentMessages: messages,
+        });
+      });
+      expect(mockCreateAgentSteer).not.toHaveBeenCalled();
+      expect(mockStop).not.toHaveBeenCalled();
+    });
+
+    it("still stops the run for a Stop & send deferred by summarization", async () => {
+      mockQueueBehavior = "stop-and-send";
+      mockQueueMessage.mockImplementationOnce(() => {
+        mockMessageQueue = [
+          { id: "queued-1", text: mockInput, files: [], timestamp: 123 },
+        ];
+        return "queued-1";
+      });
+      const { result, rerender } = renderSummarySteer(true);
+      expect(await submit(result)).toBe(true);
+      expect(result.current.hasPendingSummarySteer).toBe(true);
+      await act(async () => {
+        rerender({
+          isSummarizing: false,
+          chatId: "chat-1",
+          currentMessages: messages,
+        });
+      });
+      expect(mockCreateAgentSteer).not.toHaveBeenCalled();
+      expect(mockStop).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps a queued message edited while its steer was pending", async () => {
+      mockMessageQueue = [
+        { id: "queued-1", text: "Change direction", files: [], timestamp: 1 },
+      ];
+      let accept!: (outcome: string) => void;
+      mockCreateAgentSteer.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            accept = resolve;
+          }),
+      );
+      const { result, rerender } = renderSummarySteer(false);
+      let sending!: Promise<void>;
+      act(() => {
+        sending = result.current.handleSendNow("queued-1");
+      });
+      mockMessageQueue = [
+        { id: "queued-1", text: "Edited meanwhile", files: [], timestamp: 1 },
+      ];
+      rerender({
+        isSummarizing: false,
+        chatId: "chat-1",
+        currentMessages: messages,
+      });
+      await act(async () => {
+        accept("pending");
+        await sending;
+      });
+      expect(mockRemoveQueuedMessage).not.toHaveBeenCalled();
+    });
+
+    it("marks the run Stop cancels so its unread steers come back held", async () => {
+      const { wasRunStopped } = jest.requireActual<
+        typeof import("@/app/hooks/useUnreadSteerRequeue")
+      >("@/app/hooks/useUnreadSteerRequeue");
+      const { result } = renderSummarySteer(false, "run-stop-check");
+      expect(wasRunStopped("run-stop-check")).toBe(false);
+      await act(async () => {
+        await result.current.handleStop();
+      });
+      expect(wasRunStopped("run-stop-check")).toBe(true);
+    });
+
+    it("keeps a queued message queued when the run refuses the steer", async () => {
+      mockCreateAgentSteer.mockResolvedValueOnce("no_active_run");
+      mockMessageQueue = [
+        { id: "queued-1", text: "Change direction", files: [], timestamp: 1 },
+      ];
+      const { result } = renderSummarySteer(false);
+      const releaseVersion = result.current.sendNowReleaseVersion;
+      await act(async () => result.current.handleSendNow("queued-1"));
+      // Automatic delivery rechecks once the hold is released.
+      expect(result.current.sendNowReleaseVersion).toBeGreaterThan(
+        releaseVersion,
+      );
+      expect(mockRemoveQueuedMessage).not.toHaveBeenCalled();
+      expect(mockStop).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+    });
+
+    it("never starts a queued message while the server is sending an earlier one", async () => {
+      mockMessageQueue = [
+        {
+          id: "queued-1",
+          text: "Sent by the server",
+          files: [],
+          timestamp: 1,
+          dispatching: true,
+        },
+        { id: "queued-2", text: "Next", files: [], timestamp: 2 },
+      ];
+      const { result } = renderSummarySteer(false);
+      for (const id of ["queued-1", "queued-2"])
+        await act(async () => result.current.handleSendNow(id));
+      expect(mockCreateAgentSteer).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(mockStop).not.toHaveBeenCalled();
+      expect(mockRemoveQueuedMessage).not.toHaveBeenCalled();
+    });
+
+    it("queues a new message behind one the server is sending", async () => {
+      mockMessageQueue = [
+        {
+          id: "queued-1",
+          text: "Sent by the server",
+          files: [],
+          timestamp: 1,
+          dispatching: true,
+        },
+      ];
+      // No run is active yet: the server has not attached its run.
+      const { result } = renderHook(() =>
+        useChatHandlers({
+          chatId: "chat-1",
+          messages,
+          sendMessage: mockSendMessage,
+          stop: mockStop,
+          regenerate: jest.fn(),
+          setMessages: mockSetMessages,
+          isExistingChat: true,
+          status: "ready",
+          isSummarizing: false,
+          isSendingNowRef: { current: false },
+          hasManuallyStoppedRef: { current: false },
+          activeTriggerRunRef: { current: null },
+        }),
+      );
+      expect(await submit(result)).toBe(true);
+      expect(mockQueueMessage).toHaveBeenCalledWith("Use the staging host", []);
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(mockCreateAgentSteer).not.toHaveBeenCalled();
+    });
+
+    it("leaves Ask mode's Send Now on its existing path", async () => {
+      const toastError = jest.spyOn(toast, "error");
+      mockChatMode = "ask";
+      mockMessageQueue = [
+        { id: "queued-1", text: "Change direction", files: [], timestamp: 1 },
+      ];
+      const { result } = renderSummarySteer(false);
+      await act(async () => result.current.handleSendNow("queued-1"));
+      expect(mockCreateAgentSteer).not.toHaveBeenCalled();
+      expect(toastError).not.toHaveBeenCalledWith(
+        "Could not steer the Agent run",
+        expect.anything(),
+      );
+      toastError.mockRestore();
+    });
+
+    it("never steers when the rollout is off, even with Cmd/Ctrl+Enter", async () => {
+      mockAgentSteeringEnabled = false;
+      mockQueueBehavior = "queue";
+      const { result } = renderSummarySteer(false);
+      expect(await submit(result, { metaKey: true })).toBe(true);
+      expect(mockCreateAgentSteer).not.toHaveBeenCalled();
+      expect(mockQueueMessage).toHaveBeenCalledWith("Use the staging host", []);
+    });
+  });
 
   it("keeps the draft when queue admission fails after rendering available capacity", async () => {
     mockInput = "Keep my draft";
@@ -2020,6 +2623,7 @@ describe("useChatHandlers steer todo handoff", () => {
         mode: "agent",
         subscription_tier: "pro",
         queued: true,
+        follow_up_id: "queued-1",
       },
     );
     expect(globalThis.fetch).not.toHaveBeenCalled();
@@ -2839,6 +3443,459 @@ describe("useChatHandlers steer todo handoff", () => {
       expect(mockClearInput).not.toHaveBeenCalled();
     },
   );
+  describe("a prepared retest reminder", () => {
+    const RETEST = "Retest this saved finding against the authorized target.";
+    const sendReminder = async (result: {
+      current: ReturnType<typeof useChatHandlers>;
+    }) => {
+      let sent: boolean | undefined;
+      await act(async () => {
+        sent = await result.current.handleSendRetestReminder(RETEST);
+      });
+      return sent;
+    };
+    // The task's admission-aware sender; the plain sender must stay unused.
+    const mockAdmittedSend = jest.fn(
+      async (..._args: unknown[]): Promise<void> => undefined,
+    );
+    const RETEST_WORDING = {
+      busy: "Another request is starting in this task. Try again in a moment.",
+      failed: "Nothing was sent. Try again.",
+    };
+    const renderReminder = (
+      goalState: string,
+      withAdmissionSender = true,
+      agentComputerSendDisabledReason?: string,
+      trackMode = false,
+    ) =>
+      renderHook(() => {
+        const [mode, setMode] = useState(mockChatMode);
+        if (trackMode) {
+          mockChatMode = mode;
+          mockSetChatMode.mockImplementation(setMode);
+        }
+        return useChatHandlers({
+          chatId: "chat-1",
+          messages,
+          sendMessage: mockSendMessage,
+          ...(withAdmissionSender && { sendAdmittedMessage: mockAdmittedSend }),
+          agentComputerSendDisabledReason,
+          stop: mockStop,
+          regenerate: jest.fn(),
+          setMessages: mockSetMessages,
+          isExistingChat: true,
+          status: "ready",
+          goalState,
+          goalGeneration: 4,
+          isSendingNowRef: { current: false },
+          hasManuallyStoppedRef: { current: false },
+        });
+      });
+    const sentEvents = () =>
+      mockCaptureCancellationEvent.mock.calls.filter(
+        ([call]: any) => call?.event === "finding_retest_reminder_sent",
+      );
+    /** The real card wired to the hook; resolves its Send button. */
+    const renderCard = (result: {
+      current: ReturnType<typeof useChatHandlers>;
+    }) => {
+      const { RetestReminderCard, RetestReminderSendContext } =
+        require("@/app/components/RetestReminderCard") as typeof import("@/app/components/RetestReminderCard");
+      // The card reads the experiment arm before it offers Send.
+      jest.mocked(global.fetch).mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          enabled: true,
+          chat_title: "Shop scan",
+          retests: [],
+          reminder_arm: "test",
+        }),
+      } as Response);
+      render(
+        <RetestReminderSendContext.Provider
+          value={(request) => result.current.handleSendRetestReminder(request)}
+        >
+          <RetestReminderCard
+            request={RETEST}
+            findingId="finding-1"
+            isLatest
+            ready
+          />
+        </RetestReminderSendContext.Provider>,
+      );
+      return screen.findByRole("button", { name: "Send retest request" });
+    };
+    beforeEach(() => {
+      mockAdmittedSend.mockReset();
+      mockAdmittedSend.mockResolvedValue(undefined);
+      mockMessageQueue = [];
+      // A goal read would succeed: the reminder must not make one.
+      jest.mocked(global.fetch).mockResolvedValue({
+        ok: true,
+        json: async () => ({ enabled: true, goal: savedBlockedGoal }),
+      } as Response);
+    });
+
+    it.each(["needs_input", "blocked"])(
+      "is sent as its own Agent turn and leaves a %s goal untouched",
+      async (goalState) => {
+        const { result } = renderReminder(goalState);
+
+        expect(await sendReminder(result)).toBe(true);
+
+        expect(mockAdmittedSend).toHaveBeenCalledTimes(1);
+        expect(mockAdmittedSend).toHaveBeenCalledWith(
+          expect.objectContaining({ text: RETEST }),
+          expect.objectContaining({
+            body: expect.not.objectContaining({ goal: expect.anything() }),
+          }),
+          "goal",
+          RETEST_WORDING,
+        );
+        expect(mockAdmittedSend).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({
+            body: expect.objectContaining({
+              mode: "agent",
+              retestReminder: true,
+            }),
+          }),
+          "goal",
+          RETEST_WORDING,
+        );
+        // The goal was neither read to resume nor paused, stopped or cleared.
+        expect(global.fetch).not.toHaveBeenCalled();
+        // Only the admission-aware sender is used, with retest wording.
+        expect(mockSendMessage).not.toHaveBeenCalled();
+        expect(mockAdmittedSend.mock.calls[0][3]).toEqual(RETEST_WORDING);
+      },
+    );
+
+    it("is not read as a goal command", async () => {
+      const { result } = renderReminder("needs_input");
+      await act(async () => {
+        await result.current.handleSendRetestReminder("/goal resume");
+      });
+
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect(mockAdmittedSend).toHaveBeenCalledWith(
+        expect.objectContaining({ text: "/goal resume" }),
+        expect.objectContaining({
+          body: expect.not.objectContaining({ goal: expect.anything() }),
+        }),
+        "goal",
+        RETEST_WORDING,
+      );
+    });
+
+    it("leaves the reminder retryable while a queued send is being admitted", async () => {
+      mockChatMode = "ask";
+      mockMessageQueue = [
+        {
+          id: "queued-message",
+          text: "Queued fixture",
+          files: [],
+          timestamp: 1,
+          dispatching: true,
+        },
+      ];
+      const { result } = renderReminder("needs_input");
+
+      expect(await sendReminder(result)).toBe(false);
+      expect(mockSetChatMode).not.toHaveBeenCalled();
+      expect(mockAdmittedSend).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(mockClearInput).not.toHaveBeenCalled();
+      expect(mockCaptureAuthenticatedEvent).not.toHaveBeenCalled();
+    });
+
+    it("switches the task to Agent mode and sends in Agent mode from Ask", async () => {
+      mockChatMode = "ask";
+      const { result } = renderReminder("needs_input");
+
+      expect(await sendReminder(result)).toBe(true);
+
+      expect(mockSetChatMode).toHaveBeenCalledWith("agent");
+      expect(mockAdmittedSend).toHaveBeenCalledWith(
+        expect.objectContaining({ text: RETEST }),
+        expect.objectContaining({
+          body: expect.objectContaining({
+            mode: "agent",
+            retestReminder: true,
+          }),
+        }),
+        "goal",
+        RETEST_WORDING,
+      );
+    });
+
+    it.each(["refused", "uncertain", "mode changed"] as const)(
+      "restores Ask only when it still owns the switch and admission was refused (%s)",
+      async (outcome) => {
+        mockChatMode = "ask";
+        const { result } = renderReminder("needs_input", true, undefined, true);
+        let reject!: (error: Error) => void;
+        mockAdmittedSend.mockImplementationOnce(
+          () => new Promise<void>((_, fail) => (reject = fail)),
+        );
+        let attempt!: Promise<unknown>;
+        try {
+          act(() => {
+            attempt = result.current
+              .handleSendRetestReminder(RETEST)
+              .catch((error: unknown) => error);
+          });
+          await waitFor(() =>
+            expect(mockAdmittedSend).toHaveBeenCalledTimes(1),
+          );
+          expect(mockChatMode).toBe("agent");
+          if (outcome === "mode changed") {
+            act(() => mockSetChatMode("ask"));
+            act(() => mockSetChatMode("agent"));
+          }
+          const original = new Error("Reminder unavailable");
+          await act(async () => {
+            reject(
+              outcome === "uncertain"
+                ? new GoalSubmissionUnconfirmedError(undefined, "chat-1")
+                : new RetestReminderRefusedError(original),
+            );
+            await attempt;
+          });
+          expect(mockChatMode).toBe(outcome === "refused" ? "ask" : "agent");
+          if (outcome === "uncertain") {
+            expect(await attempt).toMatchObject({
+              message:
+                "The request may have been sent. Check this task before sending again.",
+            });
+          } else {
+            expect(await attempt).toBe(original);
+          }
+        } finally {
+          mockSetChatMode.mockReset();
+        }
+      },
+    );
+
+    it.each([
+      ["text", () => (mockInput = "My unsent draft")],
+      [
+        "an attachment",
+        () =>
+          (mockUploadedFiles = [
+            {
+              file: new File(["x"], "note.txt", { type: "text/plain" }),
+              fileId: "file-1",
+              uploaded: true,
+              url: "https://example.com/note.txt",
+            },
+          ]),
+      ],
+    ])(
+      "keeps an unsent draft with %s and sends nothing",
+      async (_kind, draft) => {
+        const info = jest.spyOn(toast, "info").mockImplementation(() => "");
+        draft();
+        const { result } = renderReminder("needs_input");
+
+        expect(await sendReminder(result)).toBe(false);
+
+        expect(mockAdmittedSend).not.toHaveBeenCalled();
+        expect(mockClearInput).not.toHaveBeenCalled();
+        expect(mockClearUploadedFiles).not.toHaveBeenCalled();
+        expect(mockSetChatMode).not.toHaveBeenCalled();
+        expect(info).toHaveBeenCalledWith(
+          "Send or clear your draft first",
+          expect.anything(),
+        );
+        info.mockRestore();
+      },
+    );
+
+    it("waits for admission, and a refused send is not counted or cleared as sent", async () => {
+      let admit!: () => void;
+      mockAdmittedSend.mockImplementationOnce(
+        () =>
+          new Promise<undefined>((resolve) => {
+            admit = () => resolve(undefined);
+          }),
+      );
+      const { result } = renderReminder("needs_input");
+      let settled: boolean | undefined;
+      let pending!: Promise<void>;
+      act(() => {
+        pending = result.current
+          .handleSendRetestReminder(RETEST)
+          .then((sent) => {
+            settled = sent;
+          });
+      });
+      await waitFor(() => expect(mockAdmittedSend).toHaveBeenCalledTimes(1));
+      // Not sent until the request is admitted.
+      expect(settled).toBeUndefined();
+      expect(mockCaptureAuthenticatedEvent).not.toHaveBeenCalled();
+      await act(async () => {
+        admit();
+        await pending;
+      });
+      expect(settled).toBe(true);
+      expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+        "chat_user_submission",
+        expect.objectContaining({ mode: "agent", queued: false }),
+      );
+
+      // A refusal rejects with its reason instead of resolving true.
+      mockCaptureAuthenticatedEvent.mockClear();
+      mockClearInput.mockClear();
+      mockAdmittedSend.mockRejectedValueOnce(new Error("Usage limit reached"));
+      await act(async () => {
+        await expect(
+          result.current.handleSendRetestReminder(RETEST),
+        ).rejects.toThrow("Usage limit reached");
+      });
+      expect(mockCaptureAuthenticatedEvent).not.toHaveBeenCalled();
+      expect(mockClearInput).not.toHaveBeenCalled();
+
+      // A server reason is passed on word for word, even one about goals:
+      // nothing is rewritten by matching the message text.
+      const reason = "Your plan has no goal runs left today.";
+      mockAdmittedSend.mockRejectedValueOnce(new Error(reason));
+      await act(async () => {
+        await expect(
+          result.current.handleSendRetestReminder(RETEST),
+        ).rejects.toThrow(new Error(reason));
+      });
+
+      // An outcome the sender could not confirm is mapped by its type.
+      mockAdmittedSend.mockRejectedValueOnce(
+        new GoalSubmissionUnconfirmedError(undefined, "chat-1"),
+      );
+      await act(async () => {
+        await expect(
+          result.current.handleSendRetestReminder(RETEST),
+        ).rejects.toThrow(
+          new Error(
+            "The request may have been sent. Check this task before sending again.",
+          ),
+        );
+      });
+    });
+
+    it("shows a refused send on the card, records no send and lets the user retry", async () => {
+      const error = jest.spyOn(toast, "error").mockImplementation(() => "");
+      mockAdmittedSend.mockRejectedValueOnce(new Error("Usage limit reached"));
+      const { result } = renderReminder("needs_input");
+      const button = await renderCard(result);
+
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith(
+          "Could not send the retest request",
+          { description: "Usage limit reached" },
+        ),
+      );
+      await waitFor(() => expect(button).toBeEnabled());
+      expect(sentEvents()).toHaveLength(0);
+
+      // The same card can send once the request is accepted.
+      fireEvent.click(button);
+      await waitFor(() => expect(sentEvents()).toHaveLength(1));
+      expect(mockAdmittedSend).toHaveBeenCalledTimes(2);
+      error.mockRestore();
+    });
+
+    it("refuses without the admission-aware sender and leaves the card retryable", async () => {
+      const error = jest.spyOn(toast, "error").mockImplementation(() => "");
+      mockChatMode = "ask";
+      const { result } = renderReminder("needs_input", false);
+      const button = await renderCard(result);
+
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith(
+          "Could not send the retest request",
+          {
+            description:
+              "This task cannot confirm a send right now. Nothing was sent.",
+          },
+        ),
+      );
+      // It fails closed: no fire-and-forget send, no mode switch, no event.
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(mockSetChatMode).not.toHaveBeenCalled();
+      expect(sentEvents()).toHaveLength(0);
+      await waitFor(() => expect(button).toBeEnabled());
+      error.mockRestore();
+    });
+
+    it("keeps an Ask task in Ask and sends nothing when its computer cannot run Agent", async () => {
+      const info = jest.spyOn(toast, "info").mockImplementation(() => "");
+      mockChatMode = "ask";
+      // Ask leaves the computer out of sendDisabledReason; Agent needs it.
+      const reason = "Reconnect your computer or choose another environment";
+      const { result } = renderReminder("needs_input", true, reason);
+
+      expect(await sendReminder(result)).toBe(false);
+
+      expect(info).toHaveBeenCalledWith(reason);
+      expect(mockSetChatMode).not.toHaveBeenCalled();
+      expect(mockAdmittedSend).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      info.mockRestore();
+    });
+
+    it("does not switch an offline task to Agent mode or send", async () => {
+      const info = jest.spyOn(toast, "info").mockImplementation(() => "");
+      mockChatMode = "ask";
+      Object.defineProperty(navigator, "onLine", {
+        configurable: true,
+        value: false,
+      });
+      const { result } = renderReminder("needs_input");
+
+      expect(await sendReminder(result)).toBe(false);
+
+      expect(mockSetChatMode).not.toHaveBeenCalled();
+      expect(mockAdmittedSend).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledWith("You're offline", expect.anything());
+      info.mockRestore();
+    });
+
+    it("does not answer a paused Agent with the retest request", async () => {
+      const info = jest.spyOn(toast, "info").mockImplementation(() => "");
+      const { result } = renderHook(() =>
+        useChatHandlers({
+          chatId: "chat-1",
+          messages,
+          sendMessage: mockSendMessage,
+          stop: mockStop,
+          regenerate: jest.fn(),
+          setMessages: mockSetMessages,
+          isExistingChat: true,
+          status: "ready",
+          pendingUserWait: {
+            runId: "run-1",
+            toolCallId: "tool-1",
+            status: "waiting",
+            published: true,
+          },
+          isSendingNowRef: { current: false },
+          hasManuallyStoppedRef: { current: false },
+        }),
+      );
+
+      expect(await sendReminder(result)).toBe(false);
+
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledWith(
+        "Answer the Agent first",
+        expect.anything(),
+      );
+      info.mockRestore();
+    });
+  });
+
   it("does not resume a blocked Agent goal from Ask", async () => {
     mockChatMode = "ask";
     mockInput = "A separate question";

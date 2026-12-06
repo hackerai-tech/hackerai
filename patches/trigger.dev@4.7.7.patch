@@ -346,3 +346,26 @@ index 0000000000000000000000000000000000000000..6a5e032d993ef9cd3718c96e1654956a
 +        return serialized;
 +    }
 +}
+diff --git a/dist/esm/build/externals.js b/dist/esm/build/externals.js
+--- a/dist/esm/build/externals.js
++++ b/dist/esm/build/externals.js
+@@ -1,4 +1,3 @@
+-import { makeRe } from "minimatch";
+ import { access, mkdir, symlink } from "node:fs/promises";
+ import { dirname, join } from "node:path";
+ import { readPackageJSON, resolvePackageJSON } from "pkg-types";
+@@ -308,13 +307,9 @@
+ function discoverMaybeExternals(target, config, forcedExternal = []) {
+     const external = [];
+     for (const externalName of forcedExternal) {
+-        const externalRegex = makeRe(externalName);
+-        if (!externalRegex) {
+-            continue;
+-        }
+         external.push({
+             raw: externalName,
+-            filter: new RegExp(`^${externalName}$|${externalRegex.source}`),
++            filter: new RegExp(`^${escapeRegExp(externalName)}$`),
+         });
+     }
+     if (config.build?.external) {

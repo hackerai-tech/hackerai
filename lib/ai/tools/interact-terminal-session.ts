@@ -15,7 +15,11 @@ import {
   capOutput,
   stripAnsi,
   peekExited,
+  terminalExitFields,
+  TERMINAL_OUTCOME_UNKNOWN_ERROR,
+  TERMINAL_OUTPUT_INCOMPLETE_ERROR,
 } from "./utils/pty-wait-utils";
+import { TerminalInputRefusedError } from "./utils/pty-exited-promise";
 import { translateInput } from "./utils/pty-keys";
 import {
   INTERACT_TERMINAL_DEFAULT_WAIT_TIMEOUT_SECONDS,
@@ -29,6 +33,12 @@ import {
   resolveToolErrorMessage,
 } from "./utils/sandbox-fallback";
 import { createTerminalRecordStore } from "./utils/terminal-execution-record";
+import { isCentrifugoSandbox } from "./utils/sandbox-types";
+import {
+  applyTerminalInput,
+  classifyHostCommand,
+  describeHostCommandRisks,
+} from "./utils/host-command-guard";
 import { terminalExecutionProvenance } from "./utils/terminal-execution-provenance";
 
 // ─── Interactive PTY constants ──────────────────────────────────────────
@@ -45,6 +55,27 @@ const SEND_IMMEDIATE_OUTPUT_WINDOW_MS = 500;
 // `timeout` remains the hard ceiling for processes that never settle.
 const WAIT_QUIET_WINDOW_MS = 500;
 const MAX_AUTO_REVIEW_TERMINAL_OUTPUT_CHARS = 6_000;
+/** Unsubmitted shell line per session on a user's machine. Survives tool
+ * rebuilds because sessions outlive a single tool instance. */
+const pendingHostLines = new WeakMap<
+  PtySession,
+  { line: string; incomplete: boolean }
+>();
+const hostSendTails = new WeakMap<PtySession, Promise<void>>();
+
+// The line used for review must include each earlier send's delivery outcome.
+function inHostSendOrder<T>(session: PtySession, send: () => Promise<T>) {
+  const result = (hostSendTails.get(session) ?? Promise.resolve()).then(send);
+  const tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  hostSendTails.set(session, tail);
+  void tail.then(() => {
+    if (hostSendTails.get(session) === tail) hostSendTails.delete(session);
+  });
+  return result;
+}
 
 export const createInteractTerminalSession = (context: ToolContext) => {
   const { writer, chatId, ptySessionManager } = context;
@@ -174,6 +205,10 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         return internal.exitedNaturally ?? null;
       };
 
+      // A dead terminal may still run: input is refused, never resent.
+      const refusedSendError = (): ActionResult =>
+        errorResult(`Input was not sent. ${TERMINAL_OUTCOME_UNKNOWN_ERROR}`);
+
       const exitedSendError = (
         sid: string,
         exited: { exitCode: number | null },
@@ -238,6 +273,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         inputToSend,
         translatedInput,
         reviewState,
+        hostCommandGuard,
       }: {
         target: string;
         session: PtySession;
@@ -245,8 +281,23 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         inputToSend?: string;
         translatedInput?: string;
         reviewState: ReturnType<typeof captureTerminalReviewState>;
+        hostCommandGuard?: string;
       }): Promise<{ denied: ActionResult } | { autoReviewed: boolean }> => {
-        const approval = await context.requestToolApproval?.({
+        const requestApproval = hostCommandGuard
+          ? (context.requestHostCommandApproval ?? context.requestToolApproval)
+          : context.requestToolApproval;
+        if (hostCommandGuard && !requestApproval) {
+          return {
+            denied: {
+              result: {
+                output: "",
+                error: `${hostCommandGuard} Approval is unavailable in this run, so the input was not sent.`,
+                approvalDenied: true,
+              },
+            },
+          };
+        }
+        const approval = await requestApproval?.({
           toolCallId,
           toolName: "interact_terminal_session",
           operation: "terminal_interact",
@@ -266,6 +317,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             recentOutput: reviewState.recentOutput,
             outputComplete: reviewState.outputComplete,
           },
+          ...(hostCommandGuard ? { hostCommandGuard } : {}),
         });
         if (!approval || approval.approved) {
           return {
@@ -322,6 +374,152 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         return "error" in result ? result.error : null;
       };
 
+      const sendInputToSession = async (
+        session: PtySession,
+        input: string,
+      ): Promise<ActionResult | undefined> => {
+        const getHostSendError = () => {
+          if (session.sandboxIdentity === "e2b") return;
+          if (abortSignal?.aborted) {
+            return errorResult(
+              "Input was not sent because the action was canceled.",
+            );
+          }
+          if (ptySessionManager.get(ptyScopeId, sessionId) !== session) {
+            return errorResult(
+              `Session ${sessionId} is no longer active. Input was not sent.`,
+            );
+          }
+        };
+        const queuedSendError = getHostSendError();
+        if (queuedSendError) return queuedSendError;
+
+        // Fast-fail if the PTY already exited — otherwise sendInput on E2B
+        // rejects with an opaque `[not_found] process with pid N not found`
+        // that doesn't tell the model the session is dead.
+        const priorExit =
+          (await peekExited(session)) ?? peekSessionExit(session);
+        if (priorExit && "outcomeUnknown" in priorExit)
+          return refusedSendError();
+        if (priorExit) return exitedSendError(sessionId, priorExit, false);
+
+        const sessionSandbox = await getMatchingSessionSandbox(session);
+        if ("error" in sessionSandbox) return sessionSandbox.error;
+
+        // Translate and size-check before approval so the exact bounded action
+        // reaching the reviewer is the action that can subsequently execute.
+        const bytes = translateInput(input);
+        if (bytes.byteLength > MAX_INPUT_BYTES_PER_SEND) {
+          return errorResult(
+            `Input exceeds MAX_INPUT_BYTES_PER_SEND=${MAX_INPUT_BYTES_PER_SEND} (got ${bytes.byteLength}).`,
+          );
+        }
+
+        const translatedInput = new TextDecoder().decode(bytes);
+        // Input typed into a shell on a user's machine is a command too. The
+        // unsubmitted part of the line from earlier sends is classified with
+        // it, so a command split across sends is still seen whole.
+        const isHostSession = isCentrifugoSandbox(sessionSandbox.sandbox);
+        const pending = pendingHostLines.get(session);
+        const hostInput = isHostSession
+          ? applyTerminalInput(pending?.line ?? "", translatedInput)
+          : undefined;
+        const hostCommandRisks = hostInput
+          ? classifyHostCommand(hostInput.typed)
+          : [];
+        // A pending line kept only in part (over the cap, or after a send
+        // whose delivery was not confirmed) cannot be checked in full, so
+        // submitting it asks first. Editing it or discarding it (a lone
+        // Ctrl-C) does not.
+        if (hostInput && pending?.incomplete && hostInput.pendingSubmitted) {
+          hostCommandRisks.push({
+            category: "obfuscated_execution",
+            label:
+              "a terminal line that could not be reviewed in full before it is submitted",
+          });
+        }
+        const reviewState = captureTerminalReviewState(session);
+        const approvalResult = await requestTerminalInteractionApproval({
+          target: `send to ${sessionId}: ${input}`,
+          session,
+          action: "send",
+          inputToSend: input,
+          translatedInput,
+          reviewState,
+          ...(hostCommandRisks.length > 0
+            ? { hostCommandGuard: describeHostCommandRisks(hostCommandRisks) }
+            : {}),
+        });
+        if ("denied" in approvalResult) return approvalResult.denied;
+
+        const postApprovalSandbox = await getMatchingSessionSandbox(session);
+        if ("error" in postApprovalSandbox) return postApprovalSandbox.error;
+        // The shell may have exited while the approval was pending.
+        const postApprovalExit =
+          (await peekExited(session)) ?? peekSessionExit(session);
+        const postApprovalSendError = getHostSendError();
+        if (postApprovalSendError) return postApprovalSendError;
+
+        if (
+          approvalResult.autoReviewed &&
+          terminalStateChanged(sessionId, reviewState.state)
+        ) {
+          return changedDuringAutoReviewError(sessionId, "send");
+        }
+
+        if (postApprovalExit && "outcomeUnknown" in postApprovalExit)
+          return refusedSendError();
+        if (postApprovalExit)
+          return exitedSendError(sessionId, postApprovalExit, false);
+
+        emitPriorContext(session);
+
+        // Tmux key names (C-c, Up, Enter, ...) were translated before review;
+        // raw text has a trailing newline normalized to CR for submission.
+        try {
+          await session.handle.sendInput(bytes);
+          if (hostInput)
+            pendingHostLines.set(session, {
+              line: hostInput.pendingLine,
+              // Once incomplete, a line stays so until it is submitted or
+              // discarded: shortening it does not bring back what was lost.
+              incomplete:
+                hostInput.pendingTruncated ||
+                (!!pending?.incomplete &&
+                  !hostInput.pendingSubmitted &&
+                  !hostInput.pendingDiscarded),
+            });
+        } catch (err) {
+          // The bytes may have reached the shell even though the send
+          // failed, so the pending line is unknown from here on.
+          if (hostInput)
+            pendingHostLines.set(session, {
+              line: hostInput.pendingLine,
+              incomplete: true,
+            });
+          if (err instanceof TerminalInputRefusedError)
+            return refusedSendError();
+          // sendInput may have raced with a natural exit between the
+          // pre-check and now — surface that explicitly when it's the cause.
+          const raceExit =
+            (await peekExited(session)) ?? peekSessionExit(session);
+          // Delivery is unconfirmed: the input may already have run.
+          if (raceExit && "outcomeUnknown" in raceExit)
+            return {
+              result: {
+                output: "",
+                executionOutcome: "unknown",
+                error: `Input delivery was not confirmed. ${TERMINAL_OUTCOME_UNKNOWN_ERROR}`,
+              },
+            };
+          if (raceExit) return exitedSendError(sessionId, raceExit, true);
+          return errorResult(
+            `Failed to send input: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        session.lastActivityAt = Date.now();
+      };
+
       // ─── Handler: send ─────────────────────────────────────────────────────
       const handleSend = async (): Promise<ActionResult> => {
         if (input === undefined || input.length === 0) {
@@ -338,61 +536,14 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           );
         }
 
-        // Fast-fail if the PTY already exited — otherwise sendInput on E2B
-        // rejects with an opaque `[not_found] process with pid N not found`
-        // that doesn't tell the model the session is dead.
-        const priorExit = peekSessionExit(session);
-        if (priorExit) return exitedSendError(sessionId, priorExit, false);
+        const sendError =
+          session.sandboxIdentity === "e2b"
+            ? await sendInputToSession(session, input)
+            : await inHostSendOrder(session, () =>
+                sendInputToSession(session, input),
+              );
+        if (sendError) return sendError;
 
-        const sandboxMismatch = await verifySessionSandboxIdentity(session);
-        if (sandboxMismatch) return sandboxMismatch;
-
-        // Translate and size-check before approval so the exact bounded action
-        // reaching the reviewer is the action that can subsequently execute.
-        const bytes = translateInput(input);
-        if (bytes.byteLength > MAX_INPUT_BYTES_PER_SEND) {
-          return errorResult(
-            `Input exceeds MAX_INPUT_BYTES_PER_SEND=${MAX_INPUT_BYTES_PER_SEND} (got ${bytes.byteLength}).`,
-          );
-        }
-
-        const reviewState = captureTerminalReviewState(session);
-        const approvalResult = await requestTerminalInteractionApproval({
-          target: `send to ${sessionId}: ${input}`,
-          session,
-          action: "send",
-          inputToSend: input,
-          translatedInput: new TextDecoder().decode(bytes),
-          reviewState,
-        });
-        if ("denied" in approvalResult) return approvalResult.denied;
-
-        const postApprovalSandbox = await getMatchingSessionSandbox(session);
-        if ("error" in postApprovalSandbox) return postApprovalSandbox.error;
-
-        if (
-          approvalResult.autoReviewed &&
-          terminalStateChanged(sessionId, reviewState.state)
-        ) {
-          return changedDuringAutoReviewError(sessionId, "send");
-        }
-
-        emitPriorContext(session);
-
-        // Tmux key names (C-c, Up, Enter, ...) were translated before review;
-        // raw text has a trailing newline normalized to CR for submission.
-        try {
-          await session.handle.sendInput(bytes);
-        } catch (err) {
-          // sendInput may have raced with a natural exit between the
-          // pre-check and now — surface that explicitly when it's the cause.
-          const raceExit = peekSessionExit(session);
-          if (raceExit) return exitedSendError(sessionId, raceExit, true);
-          return errorResult(
-            `Failed to send input: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-        session.lastActivityAt = Date.now();
         // Capture the immediate response chunk — prompts that echo a reply
         // ("Hello, X!") show up here. Use action=wait for processes that
         // take longer to respond.
@@ -417,6 +568,9 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             sessionSnapshot: snapshots.cleaned,
             rawSnapshot: snapshots.raw,
             ...(session.bufferTruncated ? { bufferTruncated: true } : {}),
+            // The terminal may have ended, or lost its outcome, during the
+            // wait; a still-active terminal adds nothing.
+            ...terminalExitFields(await peekExited(session)),
           },
         };
       };
@@ -453,7 +607,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           rawSnapshot: snapshots.raw,
         };
         if (session.bufferTruncated) out.bufferTruncated = true;
-        if (exited) out.exited = { exitCode: exited.exitCode };
+        Object.assign(out, terminalExitFields(exited));
         return { result: out };
       };
 
@@ -467,9 +621,6 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         if (snapshot.byteLength > 0) emitTerminal(snapshot);
         await drainEmitQueue();
         const rawText = new TextDecoder().decode(snapshot);
-        const internal = session as {
-          exitedNaturally?: { exitCode: number | null } | null;
-        };
         return {
           result: {
             output: capOutput(stripAnsi(rawText)),
@@ -479,9 +630,9 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             ),
             rawSnapshot: rawText,
             ...(session.bufferTruncated ? { bufferTruncated: true } : {}),
-            ...(internal.exitedNaturally
-              ? { exited: internal.exitedNaturally }
-              : {}),
+            ...terminalExitFields(
+              (await peekExited(session)) ?? peekSessionExit(session),
+            ),
           },
         };
       };
@@ -527,6 +678,14 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           );
         }
         const exit = await exitPromise.catch(() => ({ exitCode: null }));
+        if ("outcomeUnknown" in exit)
+          return {
+            result: {
+              output: "Kill was requested, but no exit was confirmed.",
+              exitCode: null,
+              ...terminalExitFields(exit),
+            },
+          };
         return {
           result: {
             output:
@@ -599,6 +758,10 @@ export const createInteractTerminalSession = (context: ToolContext) => {
                 updatedAt: record.updatedAt,
                 output: capOutput(stripAnsi(record.output)),
                 outputTruncated: record.outputTruncated,
+                ...(record.outputIncomplete && {
+                  outputIncomplete: true as const,
+                  warning: TERMINAL_OUTPUT_INCOMPLETE_ERROR,
+                }),
                 artifactPaths: record.artifactPaths,
                 note: "Historical execution record from the sandbox. No live handle is available. Inspect saved output and artifacts before deciding whether any work remains; this record does not authorize adopting a PID or automatically rerunning the command.",
                 ...(action === "send" || action === "kill"
@@ -619,6 +782,18 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         const result = await handler();
         if (session) {
           await ptySessionManager.checkpoint(session);
+          // The outcome can become unknown during the checkpoint wait: report
+          // it now, not on the next call. A running terminal is unchanged.
+          // A result that already reports it, or any error such as a refused
+          // send, keeps its own more specific message.
+          const exitedNow = await peekExited(session);
+          if (
+            (exitedNow?.outcomeUnknown || exitedNow?.outputIncomplete) &&
+            !("executionOutcome" in result.result) &&
+            !("outputIncomplete" in result.result) &&
+            result.result.error === undefined
+          )
+            Object.assign(result.result, terminalExitFields(exitedNow));
           Object.assign(
             result.result,
             terminalExecutionProvenance(

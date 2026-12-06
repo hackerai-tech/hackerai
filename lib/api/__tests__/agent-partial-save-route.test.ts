@@ -20,6 +20,20 @@ const mockVerifyAgentRunCorrelationToken = jest.fn();
 const mockSuspensionQuery = jest.fn();
 
 jest.mock("server-only", () => ({}), { virtual: true });
+// The real history gate's retry backoff follows Jest's clock in this suite.
+jest.mock("node:timers/promises", () => ({
+  setTimeout: (
+    ms: number,
+    value: unknown,
+    options?: { signal?: AbortSignal },
+  ) =>
+    jest
+      .requireActual<typeof import("@/lib/utils/abortable-delay")>(
+        "@/lib/utils/abortable-delay",
+      )
+      .abortableDelay(ms, options?.signal)
+      .then(() => value),
+}));
 jest.mock("@/convex/_generated/api", () => ({
   api: {
     userSuspensions: { getActiveChatAccessBlockByUser: "history-access" },
@@ -244,7 +258,101 @@ describe("createAgentPartialSavePost", () => {
     expect(mockVerifyAgentRunCorrelationToken).toHaveBeenCalledTimes(1);
     expect(mockAssertUserCanAccessChatHistory).toHaveBeenCalledWith("user-1", {
       retryNetworkFailure: true,
+      retryServiceUnavailable: true,
       signal: controller.signal,
+      attemptTimeoutMs: 4_000,
+    });
+  });
+
+  describe("a silent history read", () => {
+    // Request sent, no response headers: the read itself never settles.
+    const silentRead = () => new Promise<never>(() => {});
+    const expectStoppedBeforeWrites = (req: { text: jest.Mock }) => {
+      expect(req.text).not.toHaveBeenCalled();
+      expect(mockGetChatById).not.toHaveBeenCalled();
+      expect(mockVerifyAgentRunCorrelationToken).not.toHaveBeenCalled();
+      expect(mockSaveMessage).not.toHaveBeenCalled();
+      expect(mockUpdateChat).not.toHaveBeenCalled();
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      useRealHistoryGuard();
+    });
+
+    it("recovers once after the first attempt deadline and saves once", async () => {
+      const { createAgentPartialSavePost } =
+        await import("@/lib/api/agent-partial-save-route");
+      mockSuspensionQuery
+        .mockImplementationOnce(silentRead)
+        .mockResolvedValueOnce(null as never);
+      const pending = createAgentPartialSavePost()(request());
+      await jest.advanceTimersByTimeAsync(3_999);
+      expect(mockSuspensionQuery).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(251);
+      const response = await pending;
+      expect(response.status).toBe(200);
+      expect(mockSuspensionQuery).toHaveBeenCalledTimes(2);
+      expect(mockSaveMessage).toHaveBeenCalledTimes(1);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("returns 503 after two attempt deadlines, before parsing or writes", async () => {
+      const { createAgentPartialSavePost } =
+        await import("@/lib/api/agent-partial-save-route");
+      mockSuspensionQuery.mockImplementation(silentRead);
+      const req = request();
+      const pending = createAgentPartialSavePost()(req);
+      await jest.advanceTimersByTimeAsync(8_250);
+      const response = await pending;
+      expect(response.status).toBe(503);
+      expect(mockSuspensionQuery).toHaveBeenCalledTimes(2);
+      expectStoppedBeforeWrites(req);
+      const failure = errorSpy.mock.calls
+        .map(([line]) => String(line))
+        .find((line) => line.includes("agent_long_client_partial_save_failed"));
+      expect(JSON.parse(failure!)).toMatchObject({
+        stage: "history_access",
+        status_code: 503,
+      });
+      // Bounded before the first slow-request snapshot.
+      expect(warnSpy).not.toHaveBeenCalledWith(
+        expect.stringContaining("agent_long_client_partial_save_slow"),
+      );
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("stops on caller cancellation without a retry or write", async () => {
+      const { createAgentPartialSavePost } =
+        await import("@/lib/api/agent-partial-save-route");
+      mockSuspensionQuery.mockImplementation(silentRead);
+      const controller = new AbortController();
+      const req = { ...request(), signal: controller.signal };
+      const pending = createAgentPartialSavePost()(req);
+      await jest.advanceTimersByTimeAsync(1_000);
+      controller.abort(new Error("client disconnected"));
+      await jest.advanceTimersByTimeAsync(8_000);
+      expect((await pending).status).toBe(500);
+      expect(mockSuspensionQuery).toHaveBeenCalledTimes(1);
+      expectStoppedBeforeWrites(req);
+    });
+
+    it("still blocks when the retry after a deadline returns a denial", async () => {
+      const { createAgentPartialSavePost } =
+        await import("@/lib/api/agent-partial-save-route");
+      mockSuspensionQuery
+        .mockImplementationOnce(silentRead)
+        .mockResolvedValueOnce({
+          category: "support_confirmed_fraud",
+          source: "support",
+          source_id: "PRIVATE_BLOCK_CANARY",
+        } as never);
+      const req = request();
+      const pending = createAgentPartialSavePost()(req);
+      await jest.advanceTimersByTimeAsync(4_250);
+      expect((await pending).status).toBe(403);
+      expect(mockSuspensionQuery).toHaveBeenCalledTimes(2);
+      expectStoppedBeforeWrites(req);
     });
   });
 
@@ -716,7 +824,9 @@ describe("createAgentPartialSavePost", () => {
     expect(mockGetUserID).toHaveBeenCalled();
     expect(mockAssertUserCanAccessChatHistory).toHaveBeenCalledWith("user-1", {
       retryNetworkFailure: true,
+      retryServiceUnavailable: true,
       signal: undefined,
+      attemptTimeoutMs: 4_000,
     });
     expect(mockGetChatById).toHaveBeenCalledWith({ id: "chat-1" });
     expect(mockSaveMessage).toHaveBeenCalledWith(

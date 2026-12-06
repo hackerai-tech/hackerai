@@ -17,6 +17,7 @@ import { decode } from "gpt-tokenizer";
 import { getDocument } from "pdfjs-serverless";
 import { CSVLoader } from "@langchain/community/document_loaders/fs/csv";
 import mammoth from "mammoth";
+import JSZip from "jszip";
 import WordExtractor from "word-extractor";
 import { isBinaryFile } from "isbinaryfile";
 import { internal } from "./_generated/api";
@@ -27,6 +28,10 @@ import {
   getStoredS3Location,
 } from "./s3Utils";
 import { convexLogger } from "./lib/logger";
+import {
+  assertExpectedUploadScope,
+  expectedUploadScopeValidator,
+} from "./lib/fileUploadScope";
 import type {
   FileItemChunk,
   SupportedFileType,
@@ -34,6 +39,7 @@ import type {
 } from "../types/file";
 import { Id } from "./_generated/dataModel";
 import { validateServiceKey } from "./lib/utils";
+import { decodeTextBytes } from "./lib/textDecoding";
 import {
   getUploadLimitsForMode,
   isSupportedImageMediaType,
@@ -44,6 +50,12 @@ import {
   validateImageBytes,
 } from "../lib/utils/image-validation";
 import {
+  assertDocxArchiveFits,
+  DocxArchiveLimitError,
+} from "../lib/utils/docx-archive";
+import { withDocxNotes } from "../lib/utils/docx-notes";
+import { inlineDocxRuby } from "../lib/utils/docx-ruby";
+import {
   FILE_TOKEN_PERCENT,
   MAX_TOKENS_PAID,
   safeCountTokens,
@@ -53,10 +65,8 @@ import {
   MAX_GENERATED_FILE_SIZE_BYTES,
   S3_USER_FILES_PREFIX,
 } from "../lib/constants/s3";
-import {
-  hasPaidEntitlement,
-  parseEntitlements,
-} from "../lib/auth/entitlements";
+import { hasPaidEntitlement } from "../lib/auth/entitlements";
+import { resolveSignedIdentityEntitlements } from "../lib/auth/entitlement-recovery-record";
 
 const FILE_UPLOAD_WINDOW = "5 h";
 
@@ -322,8 +332,7 @@ const processFile = async (
           ];
         } else {
           // For non-binary files, convert to text and process as txt
-          const textDecoder = new TextDecoder("utf-8");
-          const cleanText = textDecoder.decode(fileBuffer);
+          const cleanText = decodeTextBytes(fileBuffer);
           return await processTxtFile(new Blob([cleanText]));
         }
       }
@@ -477,8 +486,7 @@ const processFileAuto = async (
       try {
         const blob = file as Blob;
         const fileBuffer = Buffer.from(await blob.arrayBuffer());
-        const textDecoder = new TextDecoder("utf-8");
-        const textContent = textDecoder.decode(fileBuffer);
+        const textContent = decodeTextBytes(fileBuffer);
         const fallbackTokens = safeCountTokens(textContent);
 
         // Check token limit for fallback processing
@@ -536,7 +544,7 @@ const processPdfFile = async (pdf: Blob): Promise<FileItemChunk[]> => {
   const arrayBuffer = await pdf.arrayBuffer();
   const typedArray = new Uint8Array(arrayBuffer);
 
-  const doc = await getDocument(typedArray).promise;
+  const doc = await getDocument({ data: typedArray }).promise;
   const textPages: string[] = [];
 
   for (let i = 1; i <= doc.numPages; i++) {
@@ -571,8 +579,7 @@ const processCsvFile = async (csv: Blob): Promise<FileItemChunk[]> => {
 
 const processJsonFile = async (json: Blob): Promise<FileItemChunk[]> => {
   const fileBuffer = Buffer.from(await json.arrayBuffer());
-  const textDecoder = new TextDecoder("utf-8");
-  const jsonText = textDecoder.decode(fileBuffer);
+  const jsonText = decodeTextBytes(fileBuffer);
   const parsedJson = JSON.parse(jsonText);
   const completeText = JSON.stringify(parsedJson, null, 2);
 
@@ -586,8 +593,7 @@ const processJsonFile = async (json: Blob): Promise<FileItemChunk[]> => {
 
 const processTxtFile = async (txt: Blob): Promise<FileItemChunk[]> => {
   const fileBuffer = Buffer.from(await txt.arrayBuffer());
-  const textDecoder = new TextDecoder("utf-8");
-  const textContent = textDecoder.decode(fileBuffer);
+  const textContent = decodeTextBytes(fileBuffer);
 
   return [
     {
@@ -602,8 +608,7 @@ const processMarkdownFile = async (
   prepend = "",
 ): Promise<FileItemChunk[]> => {
   const fileBuffer = Buffer.from(await markdown.arrayBuffer());
-  const textDecoder = new TextDecoder("utf-8");
-  const textContent = textDecoder.decode(fileBuffer);
+  const textContent = decodeTextBytes(fileBuffer);
 
   const finalContent =
     prepend + (prepend?.length > 0 ? "\n\n" : "") + textContent;
@@ -637,8 +642,13 @@ const processDocxFile = async (
       completeText = extracted.getBody();
     } else {
       // Use mammoth for .docx files
-      const result = await mammoth.extractRawText({ buffer });
-      completeText = result.value;
+      const zip = await JSZip.loadAsync(buffer);
+      await assertDocxArchiveFits(zip, "process");
+      const source = (await inlineDocxRuby(zip))
+        ? await zip.generateAsync({ type: "nodebuffer" })
+        : buffer;
+      const result = await mammoth.extractRawText({ buffer: source });
+      completeText = await withDocxNotes(result.value, zip);
     }
 
     const tokens = safeCountTokens(completeText);
@@ -650,6 +660,13 @@ const processDocxFile = async (
       },
     ];
   } catch (error) {
+    if (error instanceof DocxArchiveLimitError) {
+      // Reject the upload through the existing ConvexError cleanup path.
+      throw new ConvexError({
+        code: "FILE_SIZE_EXCEEDED",
+        message: `Failed to upload ${fileName ?? "document"}: ${error.message}`,
+      });
+    }
     // Throw clean, user-friendly error message
     const errorMsg = error instanceof Error ? error.message : "Unknown error";
     throw new Error(errorMsg);
@@ -669,6 +686,7 @@ export const saveFile = action({
     serviceKey: v.optional(v.string()),
     userId: v.optional(v.string()),
     skipTokenValidation: v.optional(v.boolean()),
+    expectedUploadScope: expectedUploadScopeValidator,
     mode: v.optional(
       v.union(v.literal("ask"), v.literal("agent"), v.literal("agent-long")),
     ),
@@ -710,8 +728,11 @@ export const saveFile = action({
           message: "Unauthorized: User not authenticated",
         });
       }
+      assertExpectedUploadScope(user, args.expectedUploadScope);
       actingUserId = user.subject;
-      entitlements = parseEntitlements(user.entitlements);
+      // Same signed-identity resolution as upload URL generation, including
+      // the verified billing record for a stale Free token.
+      entitlements = await resolveSignedIdentityEntitlements(user);
 
       // Security: Only backend (service key) flows can directly set skipTokenValidation
       // Client can use mode="agent" to skip validation
@@ -886,9 +907,11 @@ export const saveFile = action({
         const normalizedMediaType =
           normalizeImageMediaType(args.mediaType) ?? args.mediaType;
         if (isSupportedImageMediaType(normalizedMediaType)) {
+          // Validate by the sniffed format: browsers derive File.type from the
+          // extension, so a valid PNG named .jpg is accepted here and its
+          // provider media type is corrected when the message is sent.
           const validation = validateImageBytes(
             new Uint8Array(await file.arrayBuffer()),
-            normalizedMediaType,
           );
           if (!validation.valid) {
             throw new ConvexError({

@@ -245,6 +245,89 @@ describe("QueuedMessagesPanel", () => {
       screen.queryByRole("button", { name: /Reorder queued message/ }),
     ).not.toBeInTheDocument();
   });
+
+  describe("reading direction", () => {
+    const hebrewMessage: QueuedMessage = {
+      id: "message-rtl",
+      text: "שלום, תבדוק את הכותרות",
+      timestamp: 3,
+    };
+    // HTML direction is inherited from the nearest ancestor with `dir`.
+    const directionOf = (element: HTMLElement) =>
+      element.closest("[dir]")?.getAttribute("dir");
+    const panelProps = {
+      onSendNow: jest.fn(),
+      onEdit: jest.fn(),
+      onEditingMessageChange: jest.fn(),
+      onDelete: jest.fn(),
+      isStreaming: true,
+    };
+
+    it("shows each queued preview in the direction of its own text", () => {
+      render(
+        <QueuedMessagesPanel
+          {...panelProps}
+          messages={[hebrewMessage, messages[0]]}
+        />,
+      );
+
+      expect(directionOf(screen.getByText(hebrewMessage.text))).toBe("rtl");
+      expect(directionOf(screen.getByText("do ping now"))).toBe("ltr");
+    });
+
+    it("leaves code out when choosing a preview's direction", () => {
+      const text = "اكتب دالة `function add(a, b) { return a + b; }`";
+      render(
+        <QueuedMessagesPanel
+          {...panelProps}
+          messages={[{ id: "message-code", text, timestamp: 4 }]}
+        />,
+      );
+
+      expect(directionOf(screen.getByText(text))).toBe("rtl");
+    });
+
+    it("keeps prose after a fence that contains a shorter fence line", () => {
+      const text = "Explain\n````\n```\n````\nاشرح هذا الآن";
+      render(
+        <QueuedMessagesPanel
+          {...panelProps}
+          messages={[{ id: "message-fence", text, timestamp: 5 }]}
+        />,
+      );
+
+      // Text matching collapses the line breaks to spaces.
+      const preview = screen.getByText("Explain ```` ``` ```` اشرح هذا الآن");
+      expect(directionOf(preview)).toBe("rtl");
+    });
+
+    it("keeps a right-to-left preview and its full-text tooltip right to left on hover devices", async () => {
+      const { matchMedia, ResizeObserver } = window;
+      window.matchMedia = (query: string) => ({
+        ...matchMedia(query),
+        matches: true,
+      });
+      // The tooltip's positioning measures its arrow; jsdom has no observer.
+      window.ResizeObserver = class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      };
+      try {
+        render(
+          <QueuedMessagesPanel {...panelProps} messages={[hebrewMessage]} />,
+        );
+
+        const preview = screen.getByText(hebrewMessage.text);
+        expect(directionOf(preview)).toBe("rtl");
+        fireEvent.focus(preview);
+        expect(directionOf(await screen.findByRole("tooltip"))).toBe("rtl");
+      } finally {
+        window.matchMedia = matchMedia;
+        window.ResizeObserver = ResizeObserver;
+      }
+    });
+  });
 });
 
 it("shows a held failure with explicit Retry and disables sends while checking", () => {

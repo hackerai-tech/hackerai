@@ -4,6 +4,13 @@ import {
   captureAuthenticatedEvent,
   getIdentifiedAnalyticsUserId,
 } from "./client";
+import { sampleDiagnosticOperation } from "./diagnostic-sampling";
+
+/** Routine responses are sampled; any slower or exceptional one is kept. */
+const ROUTINE_FIRST_TEXT_MS = 10_000;
+const ROUTINE_TEXT_GAP_MS = 5000;
+const ROUTINE_TRAILING_WAIT_MS = 30_000;
+const ROUTINE_SAMPLE_RATE = 0.1;
 
 export type ChatPerformanceOutcome =
   "completed" | "aborted" | "error" | "navigated" | "superseded";
@@ -98,14 +105,26 @@ export class ChatPerformanceTracker {
     const sample = this.sample;
     this.sample = null;
     if (!sample || sample.owner !== getIdentifiedAnalyticsUserId()) return;
+    const now = performance.now();
+    const finalOutcome = outcome ?? sample.outcome ?? "completed";
+    const routine =
+      finalOutcome === "completed" &&
+      !sample.backgrounded &&
+      sample.firstText !== null &&
+      sample.lastText !== null &&
+      sample.firstText - sample.started < ROUTINE_FIRST_TEXT_MS &&
+      sample.maxGap < ROUTINE_TEXT_GAP_MS &&
+      now - sample.lastText < ROUTINE_TRAILING_WAIT_MS;
+    if (routine && !sampleDiagnosticOperation(sample.id, ROUTINE_SAMPLE_RATE))
+      return;
     captureAuthenticatedEvent("chat_visible_response_performance", {
-      performance_event_version: 1,
+      performance_event_version: 2,
       sample_id: sample.id,
       chat_id: sample.chatId,
       trigger_run_id: sample.runId,
       mode: sample.mode,
-      outcome: outcome ?? sample.outcome ?? "completed",
-      duration_ms: Math.round(performance.now() - sample.started),
+      outcome: finalOutcome,
+      duration_ms: Math.round(now - sample.started),
       first_visible_text_ms:
         sample.firstText === null
           ? null
@@ -116,12 +135,10 @@ export class ChatPerformanceTracker {
       visible_text_gap_ge5s_count: sample.gaps,
       visible_text_update_count: sample.updates,
       trailing_text_wait_ms:
-        sample.lastText === null
-          ? null
-          : Math.round(performance.now() - sample.lastText),
+        sample.lastText === null ? null : Math.round(now - sample.lastText),
       backgrounded: sample.backgrounded,
       measurement: "dom_commit_after_animation_frame",
-      telemetry_sample_rate: 1,
+      telemetry_sample_rate: routine ? ROUTINE_SAMPLE_RATE : 1,
     });
   }
 }

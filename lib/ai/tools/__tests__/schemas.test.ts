@@ -273,6 +273,74 @@ describe("agent tool schema descriptions", () => {
     }
   });
 
+  test.each([
+    ["technical_analysis", 12_000, "Technical analysis"],
+    ["evidence", 16_000, "Evidence"],
+  ] as const)(
+    "keeps %s within its existing limit without sending the unsupported maximum",
+    async (field, maximum, label) => {
+      const createSchema = await zodSchema(
+        createVulnerabilityReportToolInputSchema,
+      ).jsonSchema;
+      const updateSchema = await zodSchema(
+        updateVulnerabilityReportToolInputSchema,
+      ).jsonSchema;
+      const changesSchema = updateSchema.properties?.changes;
+      const updateField =
+        typeof changesSchema === "object"
+          ? changesSchema.properties?.[field]
+          : undefined;
+
+      expect(createSchema.required).toContain(field);
+      for (const schema of [createSchema.properties?.[field], updateField]) {
+        expect(schema).not.toHaveProperty("maxLength");
+        expect(schema).toMatchObject({
+          type: "string",
+          minLength: 1,
+          description: expect.stringContaining(maximum.toLocaleString("en-US")),
+        });
+      }
+
+      for (const length of [maximum, maximum + 1]) {
+        const value = "x".repeat(length);
+        const create = {
+          ...validFindingReport(),
+          [field]: `  ${value}  `,
+        };
+        const update = {
+          finding_id: "finding-1",
+          expected_updated_at: 10,
+          reason: "Corrected report text",
+          changes: { [field]: `  ${value}  ` },
+        };
+        for (const [actual, expected] of [
+          [
+            createVulnerabilityReportToolInputSchema.safeParse(create),
+            createVulnerabilityReportInputSchema.safeParse(create),
+          ],
+          [
+            updateVulnerabilityReportToolInputSchema.safeParse(update),
+            updateVulnerabilityReportInputSchema.safeParse(update),
+          ],
+        ]) {
+          expect(findingValidationResult(actual)).toEqual(
+            findingValidationResult(expected),
+          );
+          if (length === maximum) {
+            expect(actual.success).toBe(true);
+          } else {
+            expect(actual.error?.issues).toContainEqual(
+              expect.objectContaining({
+                code: "too_big",
+                message: `${label} must be ${maximum.toLocaleString()} characters or fewer`,
+              }),
+            );
+          }
+        }
+      }
+    },
+  );
+
   test("allows one bounded retry only for an explicitly retryable save failure", () => {
     const description = getDescription(createVulnerabilityReportTool);
 
@@ -313,6 +381,14 @@ describe("agent tool schema descriptions", () => {
       "a detached PID is not a reusable terminal session",
     );
     expect(fullAccessDescription).toContain("append ` | cat` to the command");
+    expect(fullAccessDescription).toContain(
+      "Use separate calls for critical install, database configuration, and service startup steps",
+    );
+    expect(fullAccessDescription).toContain(
+      "check `result.status` and `result.exitCode`, then verify the actual postcondition",
+    );
+    expect(fullAccessDescription).toContain("can mask an earlier failure");
+    expect(fullAccessDescription).not.toContain("npm install && npm start");
 
     const approvalGatedTool = createRunTerminalCmdToolSchema({
       approvalGated: true,
@@ -340,6 +416,24 @@ describe("agent tool schema descriptions", () => {
     expect(approvalGatedDescription).not.toContain(
       "append ` | cat` to the command",
     );
+    expect(approvalGatedDescription).not.toContain(
+      "can mask an earlier failure",
+    );
+    for (const description of [
+      fullAccessDescription,
+      approvalGatedDescription,
+    ]) {
+      expect(description).toContain(
+        "start it with `is_background` false and a short initial `timeout`",
+      );
+      expect(description).toContain("check readiness in a separate call");
+      expect(description).toContain(
+        "Do not use `nohup` or a shell `&` when you need a reusable session",
+      );
+      expect(description).toContain(
+        "a detached PID is not a reusable terminal session",
+      );
+    }
     expect(getInputShape(approvalGatedTool)).toHaveProperty("justification");
     expect(getInputShape(approvalGatedTool)).toHaveProperty("prefix_rule");
     expect(getInputShape(approvalGatedTool).justification).toHaveProperty(
@@ -354,6 +448,30 @@ describe("agent tool schema descriptions", () => {
       "justification",
     );
     expect(getInputShape(runTerminalCmdTool)).not.toHaveProperty("prefix_rule");
+  });
+
+  test("cloud guidance starts services in the background instead of run-scoped sessions", () => {
+    const cloudTool = createRunTerminalCmdToolSchema({
+      cloudBackgroundServices: true,
+    });
+    const cloud = getDescription(cloudTool);
+    // Interactive and timed-out sessions are closed at run end, so a cloud
+    // dev server started that way would die between turns.
+    expect(cloud).toContain(
+      "Start long-lived services (dev servers, databases, labs, listeners) with `is_background` true",
+    );
+    expect(cloud).toContain("read output from the log file");
+    expect(cloud).toContain("stop a service with `kill -- -<pid>`");
+    expect(cloud).toContain("At most 5 background processes can run at once");
+    expect(cloud).not.toContain(
+      "start it with `is_background` false and a short initial `timeout`",
+    );
+    expect(getInputShape(cloudTool).is_background).toHaveProperty(
+      "description",
+      expect.stringContaining("written to the returned logPath"),
+    );
+    // Desktop ignores is_background today, so local wording is unchanged.
+    expect(getDescription(runTerminalCmdTool)).not.toContain("logPath");
   });
 
   test("file approval wording is only included for approval-gated schemas", () => {

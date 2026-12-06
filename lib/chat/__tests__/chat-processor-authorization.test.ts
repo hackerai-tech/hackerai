@@ -30,19 +30,14 @@ const makeMessage = (text: string): UIMessage => ({
 
 describe("processChatMessages authorization metadata", () => {
   const originalOpenAiApiKey = process.env.OPENAI_API_KEY;
-  const originalAbliterationKey = process.env.ABLITERATION_API_KEY;
 
   beforeEach(() => {
     process.env.OPENAI_API_KEY = "test-key";
-    process.env.ABLITERATION_API_KEY = "test-only-key";
     mockModerationsCreate.mockReset();
   });
 
   afterEach(() => {
     process.env.OPENAI_API_KEY = originalOpenAiApiKey;
-    if (originalAbliterationKey === undefined)
-      delete process.env.ABLITERATION_API_KEY;
-    else process.env.ABLITERATION_API_KEY = originalAbliterationKey;
   });
 
   it.each([
@@ -186,6 +181,43 @@ describe("processChatMessages authorization metadata", () => {
     expect(result.platformAuthorized).toBe(false);
     expect(JSON.stringify(result.processedMessages)).not.toContain(
       "<platform_authorization>",
+    );
+  });
+});
+
+describe("processChatMessages UI-only parts", () => {
+  it("never sends a prepared retest request card to the model", async () => {
+    process.env.OPENAI_API_KEY = "test-key";
+    mockModerationsCreate.mockResolvedValue({
+      results: [{ categories: {}, category_scores: { illicit: 0 } }],
+    });
+    const note = { type: "text" as const, text: "Scheduled retest." };
+
+    const result = await processChatMessages({
+      messages: [
+        makeMessage("Find issues in my app"),
+        {
+          id: "reminder",
+          role: "assistant",
+          parts: [
+            note,
+            {
+              type: "data-finding-retest-reminder",
+              data: { findingId: "finding-1", request: "Retest it" },
+            },
+          ],
+        },
+        { ...makeMessage("Retest it"), id: "message-2" },
+      ],
+      mode: "agent",
+      userId: "user-1",
+      subscription: "pro",
+    });
+
+    // The visible note stays; only the UI part is removed.
+    expect(result.processedMessages[1].parts).toEqual([note]);
+    expect(JSON.stringify(result.processedMessages)).not.toContain(
+      "data-finding-retest-reminder",
     );
   });
 });

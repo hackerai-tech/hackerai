@@ -7,6 +7,7 @@ const start = jest.fn<any>();
 const complete = jest.fn<any>();
 const logError = jest.fn<any>();
 const logEvent = jest.fn<any>();
+const variant = jest.fn<any>();
 jest.mock("@/lib/findings/retest-policy", () => ({
   isFindingRetestsEnabled: (...args: unknown[]) => enabled(...args),
 }));
@@ -20,6 +21,7 @@ jest.mock("@/lib/posthog/server", () => ({
     error: (...args: unknown[]) => logError(...args),
     event: (...args: unknown[]) => logEvent(...args),
   },
+  getPostHogFeatureFlagVariantForUser: (...args: unknown[]) => variant(...args),
 }));
 // Evidence checks run the report tools' real verification; only report
 // persistence, unused here, is replaced.
@@ -100,6 +102,77 @@ describe("Agent finding retest tools", () => {
     expect(result).toMatchObject({ success: true, retest_id: "r1" });
   });
 
+  it("links a completed retest to its reminder in analytics only", async () => {
+    const HOUR = 3_600_000;
+    complete.mockResolvedValue({
+      success: true,
+      retest_id: "r1",
+      duplicate: false,
+      reminder_posted_at: 1_000,
+    });
+    const now = jest.spyOn(Date, "now").mockReturnValue(1_000 + 5 * HOUR);
+    variant.mockResolvedValue("test");
+    const { createCompleteFindingRetest } = await tools();
+    try {
+      const result = await createCompleteFindingRetest(context).execute!(
+        input(),
+        options,
+      );
+      expect(logEvent).toHaveBeenCalledWith("finding_retest_completed", {
+        userId: "user-1",
+        outcome: "inconclusive",
+        retest_reminder_event_version: 1,
+        "$feature/finding_retest_reminders_v1": "test",
+        reminder_posted_at: 1_000,
+        hours_since_reminder: 5,
+      });
+      // The arm is read silently, never assumed.
+      expect(variant).toHaveBeenCalledWith(
+        "finding_retest_reminders_v1",
+        "user-1",
+        { sendFeatureFlagEvents: false },
+      );
+
+      // With the flag since turned off, or unreadable, the retest still saves
+      // and the event keeps its link without claiming an arm.
+      for (const read of [
+        () => variant.mockResolvedValue(undefined),
+        () => variant.mockRejectedValue(new Error("down")),
+      ]) {
+        logEvent.mockClear();
+        read();
+        await createCompleteFindingRetest(context).execute!(input(), options);
+        expect(logEvent).toHaveBeenCalledWith("finding_retest_completed", {
+          userId: "user-1",
+          outcome: "inconclusive",
+          retest_reminder_event_version: 1,
+          reminder_posted_at: 1_000,
+          hours_since_reminder: 5,
+        });
+      }
+      // The model sees the saved result, not the experiment bookkeeping.
+      expect(result).not.toHaveProperty("reminder_posted_at");
+      expect(result).toMatchObject({ success: true, retest_id: "r1" });
+
+      // A retest no reminder preceded is reported as before.
+      logEvent.mockClear();
+      variant.mockClear();
+      complete.mockResolvedValue({
+        success: true,
+        retest_id: "r2",
+        duplicate: false,
+      });
+      await createCompleteFindingRetest(context).execute!(input(), options);
+      expect(logEvent).toHaveBeenCalledWith("finding_retest_completed", {
+        userId: "user-1",
+        outcome: "inconclusive",
+      });
+      expect(variant).not.toHaveBeenCalled();
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it("refuses to record without server message provenance", async () => {
     const { createStartFindingRetest, createCompleteFindingRetest } =
       await tools();
@@ -174,16 +247,24 @@ describe("Agent finding retest tools", () => {
   it("reads history only for reports in the current chat", async () => {
     history.mockResolvedValue({ available: false });
     const { createGetFindingRetests } = await tools();
+    const abortSignal = new AbortController().signal;
     const result = await createGetFindingRetests(context).execute!(
       { finding_id: "finding-other" },
-      options,
+      { ...options, abortSignal },
     );
-    expect(history).toHaveBeenCalledWith({
+    expect(history).toHaveBeenCalledTimes(1);
+    const { signal, ...args } = history.mock.calls[0][0] as Record<
+      string,
+      unknown
+    >;
+    expect(args).toEqual({
       userId: "user-1",
       chatId: "chat-1",
       findingId: "finding-other",
       limit: 5,
     });
+    // This call's own cancellation reaches the read and any recovery retry.
+    expect(signal).toBe(abortSignal);
     expect(result).toMatchObject({ success: false, error: "not_found" });
   });
 });

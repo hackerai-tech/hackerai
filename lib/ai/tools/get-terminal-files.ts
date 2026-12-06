@@ -6,6 +6,7 @@ import {
   uploadSandboxFileToConvex,
   type GeneratedFileUploadPhase,
   type GeneratedFileTransferAttemptFailure,
+  type GeneratedFileSizeRefresh,
   type NativeStatFailureReason,
 } from "./utils/sandbox-file-uploader";
 import {
@@ -23,6 +24,10 @@ import {
   resolveToolErrorMessage,
 } from "./utils/sandbox-fallback";
 import {
+  classifyHostPath,
+  describeHostCommandRisks,
+} from "./utils/host-command-guard";
+import {
   createGetTerminalFilesToolSchema,
   getTerminalFilesTool,
 } from "./schemas";
@@ -35,7 +40,10 @@ export const createGetTerminalFiles = (context: ToolContext) => {
     inputSchema: createGetTerminalFilesToolSchema({
       modelName: context.getCurrentModelName?.() ?? context.modelName,
     }).inputSchema,
-    execute: async ({ files }: { files: string[] }, { abortSignal }) => {
+    execute: async (
+      { files }: { files: string[] },
+      { abortSignal, toolCallId },
+    ) => {
       let relayRecoveryAttempted = false;
       let relayRecoverySucceeded = false;
       let streamNotificationFailures = 0;
@@ -65,8 +73,17 @@ export const createGetTerminalFiles = (context: ToolContext) => {
           userId: context.userID,
           chat_id: context.chatId,
           trigger_run_id: context.triggerRunId ?? null,
-          transfer_attempt_diagnostic_version: 2,
+          transfer_attempt_diagnostic_version: 3,
           ...failure,
+        });
+      };
+      const recordSizeRefresh = (refresh: GeneratedFileSizeRefresh) => {
+        // Joins a signature rejection to whether the file was still changing.
+        phLogger.event("agent_file_transfer_size_refresh", {
+          userId: context.userID,
+          chat_id: context.chatId,
+          trigger_run_id: context.triggerRunId ?? null,
+          ...refresh,
         });
       };
       type FailurePhase =
@@ -75,6 +92,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
         | "background_process"
         | "relay_recovery"
         | "finalization"
+        | "approval_refused"
         | "unknown";
       let currentPhase: FailurePhase = "sandbox_setup";
       let setupStage:
@@ -188,6 +206,55 @@ export const createGetTerminalFiles = (context: ToolContext) => {
         setupStage = null;
         currentPhase = "unknown";
 
+        // On a user's machine, reading credential, startup or /etc paths
+        // needs a person's approval in every permission mode, as a terminal
+        // command reading them would.
+        const refusedFiles = new Map<number, string>();
+        let approvalDenied = false;
+        if (isCentrifugoSandbox(sandbox)) {
+          const workingDirectory = sandbox.getWorkingDirectory?.();
+          const flagged = files
+            .map((path, index) => ({
+              index,
+              path,
+              risks: classifyHostPath(path, {
+                access: "read",
+                workingDirectory,
+              }),
+            }))
+            .filter((file) => file.risks.length > 0);
+          if (flagged.length > 0) {
+            const hostCommandGuard = describeHostCommandRisks(
+              flagged.flatMap((file) => file.risks),
+              "file read",
+            );
+            const requestApproval =
+              context.requestHostCommandApproval ?? context.requestToolApproval;
+            const approval = requestApproval
+              ? await requestApproval({
+                  toolCallId,
+                  toolName: "get_terminal_files",
+                  operation: "file_read",
+                  target: flagged.map((file) => file.path).join("\n"),
+                  hostCommandGuard,
+                })
+              : undefined;
+            if (!approval?.approved) {
+              approvalDenied = true;
+              const reason = approval
+                ? approval.reason
+                : `${hostCommandGuard} Approval is unavailable in this run, so the file was not read.`;
+              for (const file of flagged) refusedFiles.set(file.index, reason);
+            } else {
+              // Read from the machine the user approved, never a successor.
+              ({ sandbox } = await getSandboxWithFallbackGuard({
+                sandboxManager,
+                expectedSandboxIdentity: approval.sandboxIdentity,
+              }));
+            }
+          }
+        }
+
         const uploadWithRelayRecovery = async (filePath: string) => {
           currentMetadataFailureReason = "unclassified";
           try {
@@ -201,6 +268,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
               },
               onNativeStatFailure: observeNativeStatFailure,
               onTransferAttemptFailure: recordTransferAttemptFailure,
+              onSizeRefresh: recordSizeRefresh,
             });
           } catch (error) {
             const nativeMetadataRelayRejected =
@@ -250,6 +318,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
               },
               onNativeStatFailure: observeNativeStatFailure,
               onTransferAttemptFailure: recordTransferAttemptFailure,
+              onSizeRefresh: recordSizeRefresh,
             });
           }
         };
@@ -277,6 +346,13 @@ export const createGetTerminalFiles = (context: ToolContext) => {
               })),
             );
             break;
+          }
+          const refusedReason = refusedFiles.get(i);
+          if (refusedReason !== undefined) {
+            // Kept apart from upload failures in the delivery diagnostics.
+            countFailure("approval_refused");
+            blockedFiles.push({ path: files[i], reason: refusedReason });
+            continue;
           }
           currentPhase = "sandbox_setup";
           setupStage = "path_preparation";
@@ -460,6 +536,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
           files: providedFiles,
           deliveryReceipts,
           failedFiles: blockedFiles,
+          ...(approvalDenied ? { approvalDenied: true } : {}),
         };
       } catch (error) {
         if (setupStage !== null) {

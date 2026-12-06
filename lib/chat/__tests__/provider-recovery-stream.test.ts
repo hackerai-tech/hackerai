@@ -1,6 +1,10 @@
-import { rethrowBrowserHandoffReadError } from "@/lib/ai/browser-handoff/read-error";
+import {
+  isTrustedBrowserHandoffReadFailure,
+  rethrowBrowserHandoffReadError,
+} from "@/lib/ai/browser-handoff/read-error";
 import { wrapProviderTerminalError } from "@/lib/api/provider-terminal-error";
 import {
+  APICallError,
   createUIMessageStream,
   convertToModelMessages,
   readUIMessageStream,
@@ -22,10 +26,14 @@ import {
   decideProviderRecovery,
   isTerminalEmptyAssistantResponse,
   prepareProviderDisconnectContinuation,
+  prepareProviderRequestRejectionContinuation,
   PROVIDER_EMPTY_RESPONSE_MESSAGE,
   shouldRetryProviderStreamWithFallback,
 } from "../agent-long-provider-retry";
 import { getProviderToolCallDiagnostics } from "../provider-tool-call-batches";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 
 const descriptors = ["WritableStream", "structuredClone"].map(
   (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
@@ -235,6 +243,231 @@ it("continues a tool-only stop from the completed result without replaying its a
     state: "done",
   });
   expect(execute).toHaveBeenCalledTimes(1);
+});
+
+it("continues on the fallback model when the provider refuses the next request after a completed tool", async () => {
+  // Nov 29: Bedrock refused a Max run's next request over its tool schema.
+  // The completed tool made the old fallback unsafe and a 400 is no
+  // disconnect, so the run failed without trying the fallback model.
+  const execute = jest.fn(async () => ({ saved: true }));
+  const tools = { save: tool({ inputSchema: z.object({}), execute }) };
+  const rejection = new APICallError({
+    message:
+      "[Amazon Bedrock] tools[8].parameters: 'maxLength' must not exceed 10000.",
+    url: "https://us.openrouter.ai/api/v1/chat/completions",
+    requestBodyValues: {},
+    statusCode: 400,
+    isRetryable: false,
+  });
+  let failure: unknown;
+  const primary = streamText({
+    model: model(
+      jest
+        .fn()
+        .mockResolvedValueOnce(
+          response([
+            {
+              type: "tool-call",
+              toolCallId: "saved-once",
+              toolName: "save",
+              input: "{}",
+            },
+            finish("tool-calls"),
+          ]),
+        )
+        .mockRejectedValueOnce(rejection),
+    ),
+    messages: [{ role: "user", content: "Save, then tell me what happened." }],
+    tools,
+    stopWhen: stepCountIs(3),
+    maxRetries: 0,
+    onError: ({ error }) => {
+      failure = error;
+    },
+  });
+  let refused: UIMessage | undefined;
+  for await (const message of readUIMessageStream({
+    stream: primary.toUIMessageStream(),
+    onError: () => {},
+  }))
+    refused = message;
+
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect(failure).toBe(rejection);
+  expect(isRetriableProviderStreamDisconnectError(failure)).toBe(false);
+  expect(
+    shouldRetryProviderStreamWithFallback(refused!.parts, {
+      hasTerminalProviderStreamError: true,
+    }),
+  ).toBe(false);
+  const request = {
+    error: failure,
+    failedModel: GROK_4_6_BEDROCK_MODEL_KEY,
+    retryModel: DEEPSEEK_1017_MODEL_KEY,
+    messages: [refused!],
+    cancelled: false,
+    alreadyRetried: false,
+    competingRecovery: false,
+  };
+  // The same route would be refused again; Stop, a spent retry or another
+  // recovery keeps its existing outcome.
+  for (const declined of [
+    { retryModel: GROK_4_6_BEDROCK_MODEL_KEY },
+    { cancelled: true },
+    { alreadyRetried: true },
+    { competingRecovery: true },
+  ])
+    expect(
+      prepareProviderRequestRejectionContinuation({ ...request, ...declined }),
+    ).toBeUndefined();
+  const continuation = prepareProviderRequestRejectionContinuation(request);
+  expect(continuation?.preservedCompletedToolCount).toBe(1);
+
+  const fallback = jest
+    .fn()
+    .mockResolvedValue(
+      response([
+        { type: "text-start", id: "answer" },
+        { type: "text-delta", id: "answer", delta: "Saved once." },
+        { type: "text-end", id: "answer" },
+        finish("stop"),
+      ]),
+    );
+  const recovered = streamText({
+    model: model(fallback),
+    messages: await convertToModelMessages(continuation!.messages, { tools }),
+    tools,
+    maxRetries: 0,
+  });
+  let final: UIMessage | undefined;
+  for await (const message of readUIMessageStream({
+    stream: recovered.toUIMessageStream(),
+  }))
+    final = message;
+  // The fallback receives the original call and its unchanged result.
+  const fallbackPrompt = fallback.mock.calls[0][0].prompt as {
+    content: unknown;
+  }[];
+  expect(fallbackPrompt.flatMap((message) => message.content)).toContainEqual(
+    expect.objectContaining({
+      type: "tool-result",
+      toolCallId: "saved-once",
+      output: { type: "json", value: { saved: true } },
+    }),
+  );
+  expect(final?.parts).toContainEqual({
+    type: "text",
+    text: "Saved once.",
+    state: "done",
+  });
+  expect(execute).toHaveBeenCalledTimes(1);
+});
+
+it("continues a rate-limited Ergo step on Grok without repeating completed tools", async () => {
+  // Dec 2: Bedrock rate-limited Ergo after 15 completed steps. A 429 is no
+  // disconnect, so the Max run failed without trying its Grok fallback.
+  const execute = jest.fn(async () => ({ saved: true }));
+  const tools = { save: tool({ inputSchema: z.object({}), execute }) };
+  const rateLimit = new APICallError({
+    message:
+      "[Amazon Bedrock] amazon/ergo-1.0 is temporarily rate-limited upstream.",
+    url: "https://us.openrouter.ai/api/v1/chat/completions",
+    requestBodyValues: {},
+    statusCode: 429,
+    isRetryable: true,
+  });
+  let failure: unknown;
+  const primary = streamText({
+    model: model(
+      jest
+        .fn()
+        .mockResolvedValueOnce(
+          response([
+            {
+              type: "tool-call",
+              toolCallId: "saved-once",
+              toolName: "save",
+              input: "{}",
+            },
+            finish("tool-calls"),
+          ]),
+        )
+        .mockRejectedValueOnce(rateLimit),
+    ),
+    messages: [{ role: "user", content: "Save, then tell me what happened." }],
+    tools,
+    stopWhen: stepCountIs(3),
+    maxRetries: 0,
+    onError: ({ error }) => {
+      failure = error;
+    },
+  });
+  let limited: UIMessage | undefined;
+  for await (const message of readUIMessageStream({
+    stream: primary.toUIMessageStream(),
+    onError: () => {},
+  }))
+    limited = message;
+
+  expect(isRetriableProviderStreamDisconnectError(failure)).toBe(false);
+  const request = {
+    error: failure,
+    failedModel: MAX_ERGO_MODEL_KEY,
+    retryModel: GROK_4_6_BEDROCK_MODEL_KEY,
+    messages: [limited!],
+    cancelled: false,
+    alreadyRetried: false,
+    competingRecovery: false,
+  };
+  const continuation = prepareProviderRequestRejectionContinuation(request);
+  expect(continuation?.preservedCompletedToolCount).toBe(1);
+  // Grok keeps its existing handling: a rate limit there is not continued.
+  expect(
+    prepareProviderRequestRejectionContinuation({
+      ...request,
+      failedModel: GROK_4_6_BEDROCK_MODEL_KEY,
+      retryModel: DEEPSEEK_1017_MODEL_KEY,
+    }),
+  ).toBeUndefined();
+  expect(execute).toHaveBeenCalledTimes(1);
+});
+
+it("does not continue past a refused request while a tool awaits approval", () => {
+  const rejection = Object.assign(new Error("Invalid tool schema"), {
+    name: "AI_APICallError",
+    statusCode: 400,
+  });
+  const messages: UIMessage[] = [
+    {
+      id: "assistant",
+      role: "assistant",
+      parts: [
+        { type: "step-start" },
+        {
+          type: "tool-save",
+          toolCallId: "awaiting",
+          state: "approval-requested",
+          input: {},
+          approval: { id: "approval" },
+        },
+      ],
+    } as UIMessage,
+  ];
+  const request = {
+    error: rejection,
+    failedModel: GROK_4_6_BEDROCK_MODEL_KEY,
+    retryModel: DEEPSEEK_1017_MODEL_KEY,
+    cancelled: false,
+    alreadyRetried: false,
+    competingRecovery: false,
+  };
+  // The same refusal before any output is accepted.
+  expect(
+    prepareProviderRequestRejectionContinuation({ ...request, messages: [] }),
+  ).toBeDefined();
+  expect(
+    prepareProviderRequestRejectionContinuation({ ...request, messages }),
+  ).toBeUndefined();
 });
 
 it("shows an unknown tool outcome as failed before the saved empty-answer failure", async () => {
@@ -618,5 +851,12 @@ it("keeps safety-read ownership through real SDK prepareStep error delivery", as
     model: "unknown",
     cause: failure,
   });
-  expect(isRetriableProviderStreamDisconnectError(failure)).toBe(true);
+  // The category stays stream_terminated (above), but a trusted local read is
+  // never a retriable provider disconnect, directly or via its terminal wrapper.
+  expect(isRetriableProviderStreamDisconnectError(failure)).toBe(false);
+  expect(isRetriableProviderStreamDisconnectError(terminal)).toBe(false);
+  expect(isTrustedBrowserHandoffReadFailure(observed.mock.calls[0][0])).toBe(
+    true,
+  );
+  expect(isTrustedBrowserHandoffReadFailure(terminal)).toBe(true);
 });

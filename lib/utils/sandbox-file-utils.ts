@@ -1,6 +1,7 @@
 import "server-only";
 
 import {
+  CURL_PROGRESS_WRITE_OUT,
   copyAttachmentDownloadFailureContext,
   recordAttachmentDownloadDnsFallback,
   recordAttachmentDownloadFailure,
@@ -24,6 +25,10 @@ import {
   sampleAttachmentFailureMetrics,
 } from "./sandbox-upload-readiness";
 import { probeSandboxUploadWrite } from "./sandbox-upload-diagnostics";
+import {
+  CLOUD_SANDBOX_UPLOAD_ROOT,
+  LOCAL_SANDBOX_UPLOAD_ROOT,
+} from "./sandbox-upload-paths";
 import { reserveCloudUploadFallbackPath } from "./cloud-upload-path-recovery";
 import { resolveCloudAttachmentDnsPin } from "./cloud-attachment-dns";
 import { abortableDelay as delay } from "./abortable-delay";
@@ -31,6 +36,7 @@ import {
   runAttachmentCommand,
   throwIfAttachmentAborted,
   AttachmentCommandCleanupError,
+  AttachmentLocalCopySetupDeadlineError,
   getAttachmentCommandFailureContext,
   copyAttachmentCommandFailureContext,
   type AttachmentCommandFailureContext,
@@ -40,6 +46,11 @@ import {
   getLocalCopyFailureContext,
   type LocalCopyFailureContext,
 } from "@/lib/ai/tools/utils/local-copy-failure-context";
+import {
+  hasUnknownExecutionOutcome,
+  isDesktopStopUnconfirmed,
+  markDesktopStopUnconfirmed,
+} from "@/lib/ai/tools/utils/local-sandbox-errors";
 
 import { createHash, randomUUID } from "node:crypto";
 import { UIMessage } from "ai";
@@ -79,6 +90,7 @@ export type SandboxUploadResult = {
 };
 
 export type SandboxUploadFailureReason =
+  | "desktop_stop_unconfirmed"
   | "local_command_no_response"
   | "local_command_unavailable"
   | "local_file_prepare_failed"
@@ -104,6 +116,8 @@ type SandboxCommandResult = {
   error?: string;
   stderrFromErrorMessage?: true;
   exitCodeFromErrorMessage?: true;
+  /** The SDK supplied no stdout string; `stdout` is only a placeholder. */
+  stdoutUnreported?: true;
 };
 
 type LocalCopyFailureReason =
@@ -157,6 +171,8 @@ type SandboxUploadFailureDetail = {
   reason: SandboxUploadFailureReason;
   localCopyFailureReason?: LocalCopyFailureReason;
   transientSandboxCommand: boolean;
+  /** Published, and it may still run: staging again could duplicate it. */
+  executionOutcome?: "unknown";
   sandboxReadinessReason: SandboxReadinessFailureReason;
   readinessProbeReason?: SandboxUploadReadinessProbeReason;
   commandFailureContext?: AttachmentCommandFailureContext;
@@ -184,6 +200,10 @@ type EnsureSandboxForUpload = (options?: SandboxRefreshOptions) => Promise<any>;
 
 type UploadSandboxFilesOptions = {
   signal?: AbortSignal;
+  /** Absolute epoch ms shared by every local copy's read-only setup in this
+   * call, including fallbacks; never reset per file or attempt. A copy whose
+   * write already started is not interrupted. */
+  localCopySetupDeadlineAt?: number;
   retryAfterReconnectOnTransientFailure?: boolean | (() => boolean);
   logContext?: {
     service: "agent-long" | "chat-handler" | "hackerai-web";
@@ -255,15 +275,18 @@ const commandErrorToResult = (error: unknown): SandboxCommandResult | null => {
       ? (error as { stdout?: unknown; stderr?: unknown })
       : {};
   const message = error instanceof Error ? error.message : String(error);
+  const stdout = commandError.stdout;
   const stderr = commandError.stderr;
+  const hasReportedStdout = typeof stdout === "string";
   const hasReportedStderr = typeof stderr === "string" && stderr.length > 0;
 
   return copyAttachmentCommandFailureContext(error, {
-    stdout: typeof commandError.stdout === "string" ? commandError.stdout : "",
+    stdout: hasReportedStdout ? stdout : "",
     stderr: hasReportedStderr ? stderr : message,
     exitCode,
     error: message,
     ...(!hasReportedStderr && { stderrFromErrorMessage: true as const }),
+    ...(!hasReportedStdout && { stdoutUnreported: true as const }),
     ...(reportedExitCode === null && {
       exitCodeFromErrorMessage: true as const,
     }),
@@ -320,11 +343,39 @@ const classifySandboxUploadReadinessProbeFailure = (
     : "unknown";
 };
 
+/** E2B maps envd RPC errors to these own names before rejecting the command. */
+function classifyE2BReadinessStartError(error: unknown) {
+  if (typeof error !== "object" || error === null) return "other_error";
+  try {
+    switch (Object.getOwnPropertyDescriptor(error, "name")?.value) {
+      case "AuthenticationError":
+        return "authentication";
+      case "InvalidArgumentError":
+        return "invalid_argument";
+      case "NotFoundError":
+      case "SandboxNotFoundError":
+        return "not_found";
+      case "RateLimitError":
+        return "rate_limit";
+      case "NotEnoughSpaceError":
+        return "disk_space";
+      case "SandboxError":
+        return "sandbox";
+      default:
+        return "other_error";
+    }
+  } catch {
+    return "unreadable";
+  }
+}
+
 const classifySandboxUploadFailureReason = (
   file: SandboxFile,
   error: unknown,
   sandboxReadinessReason: SandboxReadinessFailureReason,
 ): SandboxUploadFailureReason => {
+  // Relay receipt provenance only; matching error prose is never enough.
+  if (isDesktopStopUnconfirmed(error)) return "desktop_stop_unconfirmed";
   const finalReason =
     file.kind === "url" && error instanceof Error
       ? finalUrlTransferReasons.get(error)
@@ -461,10 +512,14 @@ const runSandboxCommand = async (
         options,
       );
       signal?.throwIfAborted();
+      const stdout = result?.stdout;
       return {
-        stdout: result?.stdout ?? "",
+        stdout: stdout ?? "",
         stderr: result?.stderr ?? "",
         exitCode: typeof result?.exitCode === "number" ? result.exitCode : 0,
+        ...(typeof stdout !== "string" && {
+          stdoutUnreported: true as const,
+        }),
       };
     } catch (error) {
       throwIfAttachmentAborted(signal, error);
@@ -485,16 +540,13 @@ const runSandboxCommand = async (
   throw new Error("Sandbox command failed without returning a result");
 };
 
-/**
- * E2B uses /home/user/upload; any local connection uses /tmp/hackerai-upload
- * since the host machine may not have /home/user (e.g. macOS in dangerous mode).
- */
+/** E2B uses the cloud upload root; any local connection uses the local root. */
 export const getUploadBasePath = (
   sandboxPreference: SandboxPreference | undefined,
 ): string =>
   sandboxPreference === "e2b" || !sandboxPreference
-    ? "/home/user/upload"
-    : "/tmp/hackerai-upload";
+    ? CLOUD_SANDBOX_UPLOAD_ROOT
+    : LOCAL_SANDBOX_UPLOAD_ROOT;
 
 const getLastUserMessageIndex = (messages: UIMessage[]): number => {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -947,7 +999,9 @@ type ObservedCurlFailure = Parameters<
 /**
  * A message-derived exit may preserve existing control flow without proving a
  * process result. Only a confirmed E2B command exit is evidence, and only SDK
- * stderr is evidence of what curl printed.
+ * stderr is evidence of what curl printed. Its own SDK stdout carries only the
+ * command's static progress marker, read by the diagnostic for exit 28 or 35.
+ * The confirmed-exit flag scopes cloud-only exit 60 wording to this caller.
  */
 const observedCloudCurlFailure = (
   sandbox: any,
@@ -976,6 +1030,10 @@ const observedCloudCurlFailure = (
         exitCode: result.exitCode,
         // The legacy error keeps its fallback text; it is not SDK stderr.
         stderr: result.stderrFromErrorMessage ? "" : result.stderr,
+        ...(!result.stdoutUnreported && {
+          cloudCurlProgressStdout: result.stdout,
+        }),
+        cloudCurlExitObserved: true,
       };
     }
   } catch {
@@ -1036,9 +1094,12 @@ const downloadFileToSandbox = async (
     const TRANSIENT_CURL_EXIT_CODES = new Set([6, 7, 18, 56]);
     const MAX_ATTEMPTS = 3;
 
+    // The body goes to -o, so stdout carries only each invocation's static
+    // progress marker, read only from its own observed failing result.
     const buildCurlCommand = (dnsPin?: string) =>
       `curl -fsSL --connect-timeout 10 --max-time 120 ` +
       `--retry 3 --retry-max-time 120 --retry-connrefused --retry-delay 1 --create-dirs ` +
+      `-w ${shellQuote(CURL_PROGRESS_WRITE_OUT)} ` +
       (dnsPin ? `--resolve ${shellQuote(dnsPin)} ` : "") +
       `-o '${escapedLocalPath}' '${escapedUrl}'`;
     const curlCmd = buildCurlCommand();
@@ -1092,8 +1153,10 @@ const downloadFileToSandbox = async (
           sandbox,
           url,
           signal,
-          (decision) => {
+          (decision, networkReason, egressListShape) => {
             fallback.decision = decision;
+            fallback.networkReason = networkReason;
+            fallback.egressListShape = egressListShape;
           },
         );
       } catch (error) {
@@ -1160,6 +1223,7 @@ const copyLocalFileToSandbox = async (
   sourcePath: string,
   localPath: string,
   signal?: AbortSignal,
+  setupDeadlineAt?: number,
 ): Promise<void> => {
   signal?.throwIfAborted();
   if (!sandbox.files?.copyLocal) {
@@ -1171,7 +1235,11 @@ const copyLocalFileToSandbox = async (
   await sandbox.files.copyLocal(
     sourcePath,
     localPath,
-    ...(signal ? [{ signal }] : []),
+    ...(setupDeadlineAt !== undefined
+      ? [{ ...(signal && { signal }), setupDeadlineAt }]
+      : signal
+        ? [{ signal }]
+        : []),
   );
   signal?.throwIfAborted();
 };
@@ -1180,8 +1248,8 @@ const shellQuote = (value: string): string =>
   `'${value.replace(/'/g, "'\\''")}'`;
 
 const UPLOAD_PATH_FALLBACK_PREFIXES = [
-  "/tmp/hackerai-upload/",
-  "/home/user/upload/",
+  `${LOCAL_SANDBOX_UPLOAD_ROOT}/`,
+  `${CLOUD_SANDBOX_UPLOAD_ROOT}/`,
 ];
 
 const UPLOAD_PATH_FALLBACK_ERROR_PATTERN =
@@ -1253,12 +1321,19 @@ const stageSandboxFile = async (
   stagingAttempt: "initial" | "reconnect_retry",
 ): Promise<SandboxFilePathRewrite | null> => {
   const signal = options?.signal;
+  const setupDeadlineAt = options?.localCopySetupDeadlineAt;
   signal?.throwIfAborted();
   try {
     if (file.kind === "url") {
       await downloadFileToSandbox(sandbox, file.url, file.localPath, signal);
     } else {
-      await copyLocalFileToSandbox(sandbox, file.path, file.localPath, signal);
+      await copyLocalFileToSandbox(
+        sandbox,
+        file.path,
+        file.localPath,
+        signal,
+        setupDeadlineAt,
+      );
     }
     return null;
   } catch (error) {
@@ -1266,7 +1341,6 @@ const stageSandboxFile = async (
     if (!shouldTryUploadPathFallback(file.localPath, error)) {
       throw error;
     }
-
     const sandboxFields = getSandboxLogFields(sandbox);
     const diagnostics =
       sandboxFields.sandbox_provider === "e2b" && probeBudget.remaining-- > 0
@@ -1344,6 +1418,14 @@ const stageSandboxFile = async (
       isE2BSandbox(sandbox)
         ? reserveCloudUploadFallbackPath
         : resolveWritableUploadFallbackPath;
+    // Reserving a fallback writes a directory; never start it past the budget.
+    if (
+      file.kind === "localPath" &&
+      setupDeadlineAt !== undefined &&
+      Date.now() >= setupDeadlineAt
+    )
+      throw new AttachmentLocalCopySetupDeadlineError();
+
     let fallbackPath: string | null;
     try {
       fallbackPath = await reserveFallbackPath(
@@ -1381,6 +1463,7 @@ const stageSandboxFile = async (
           fallbackFile.path,
           fallbackFile.localPath,
           signal,
+          setupDeadlineAt,
         );
       }
     } catch (fallbackError) {
@@ -1398,10 +1481,19 @@ const stageSandboxFile = async (
         new Error(
           `${originalMessage}\nFallback upload path also failed: ${fallbackMessage}`,
         ),
-        { exitCode: extractCommandExitCode(fallbackError) },
+        {
+          exitCode: extractCommandExitCode(fallbackError),
+          // Either transfer may still be writing: staging must not repeat.
+          ...([transferError, fallbackError].some(
+            hasUnknownExecutionOutcome,
+          ) && { executionOutcome: "unknown" as const }),
+        },
       );
       copyAttachmentCommandFailureContext(fallbackError, combinedError);
       copyAttachmentDownloadFailureContext(fallbackError, combinedError);
+      // Final attempt only: the first transfer's cause never carries over.
+      if (isDesktopStopUnconfirmed(fallbackError))
+        markDesktopStopUnconfirmed(combinedError);
       if (file.kind === "localPath") {
         // Final attempt only: a thrown retry has no returned-copy context.
         copyLocalCopyFailureContext(fallbackError, combinedError);
@@ -1519,6 +1611,9 @@ const summarizeSandboxUploadFailure = (
         localCopyFailureReason: classifyLocalCopyFailure(error),
       }),
     transientSandboxCommand: isTransientSandboxCommandError(error),
+    ...(hasUnknownExecutionOutcome(error) && {
+      executionOutcome: "unknown" as const,
+    }),
     sandboxReadinessReason,
     // Probe attribution is diagnostic only; acquisition and retry policy keep
     // their existing classification and budget.
@@ -1650,6 +1745,14 @@ const uploadSandboxFilesOnce = async (
   );
   if (cleanupFailure?.status === "rejected") throw cleanupFailure.reason;
   options?.signal?.throwIfAborted();
+  // The caller's budget ends this admission; it is not a per-file failure to
+  // report, fall back from or retry after reconnecting.
+  const setupDeadline = results.find(
+    (result) =>
+      result.status === "rejected" &&
+      result.reason instanceof AttachmentLocalCopySetupDeadlineError,
+  );
+  if (setupDeadline?.status === "rejected") throw setupDeadline.reason;
 
   const failedIndices = results
     .map((r, i) => (r.status === "rejected" ? i : -1))
@@ -1685,6 +1788,17 @@ const uploadSandboxFilesOnce = async (
 
   if (failureDetails.length > 0) {
     const primaryFailure = failureDetails[0];
+    const commandFailure = primaryFailure.commandFailureContext;
+    const readinessStartDiagnostics =
+      primaryFailure.readinessProbeReason === "unknown" &&
+      primaryFailure.sandboxProvider === "e2b" &&
+      commandFailure?.attachment_command_stage === "start" &&
+      commandFailure.attachment_command_error_kind === "other"
+        ? {
+            e2b_readiness_start_error_kind:
+              classifyE2BReadinessStartError(readinessFailure),
+          }
+        : {};
     logSandboxUploadEvent(
       "sandbox_attachment_failure_diagnostics",
       sandbox,
@@ -1698,6 +1812,7 @@ const uploadSandboxFilesOnce = async (
         local_copy_failure_reason:
           primaryFailure.localCopyFailureReason ?? null,
         readiness_probe_reason: primaryFailure.readinessProbeReason ?? null,
+        ...readinessStartDiagnostics,
         ...primaryFailure.commandFailureContext,
         ...primaryFailure.downloadFailureContext,
         ...primaryFailure.localCopyFailureContext,
@@ -1741,6 +1856,7 @@ const uploadSandboxFilesOnce = async (
         transient_sandbox_command: primaryFailure.transientSandboxCommand,
         sandbox_readiness_reason: primaryFailure.sandboxReadinessReason,
         readiness_probe_reason: primaryFailure.readinessProbeReason ?? null,
+        ...readinessStartDiagnostics,
         sandbox_provider: primaryFailure.sandboxProvider ?? null,
         ...primaryFailure.commandFailureContext,
         ...primaryFailure.downloadFailureContext,
@@ -1783,6 +1899,7 @@ const uploadSandboxFilesOnce = async (
         transient_sandbox_command: primaryFailure.transientSandboxCommand,
         sandbox_readiness_reason: primaryFailure.sandboxReadinessReason,
         readiness_probe_reason: primaryFailure.readinessProbeReason ?? null,
+        ...readinessStartDiagnostics,
         sandbox_provider: primaryFailure.sandboxProvider ?? null,
         sandbox_type: getSandboxLogFields(sandbox).sandbox_type,
         ...primaryFailure.commandFailureContext,
@@ -1810,11 +1927,16 @@ const uploadSandboxFilesOnce = async (
   };
 };
 
+// Staging again re-sends every attachment, so one operation whose outcome is
+// unknown rules out the whole retry.
 const hasTransientSandboxCommandFailure = (
   result: SandboxUploadResult,
 ): boolean =>
-  result.failureDetails?.some((detail) => detail.transientSandboxCommand) ??
-  false;
+  !result.failureDetails?.some(
+    (detail) => detail.executionOutcome === "unknown",
+  ) &&
+  (result.failureDetails?.some((detail) => detail.transientSandboxCommand) ??
+    false);
 
 export const getSandboxUploadFailureMetadata = (
   result: SandboxUploadResult,
@@ -1897,8 +2019,43 @@ export const getSandboxUploadFailureMetadata = (
 export const getSandboxUploadUserMessage = (
   result: SandboxUploadResult,
 ): string => {
-  const reason = result.failureDetails?.[0]?.reason;
+  // The Desktop fence blocks every attachment on this connection, even when
+  // an earlier file in the batch failed for a different reason.
+  if (
+    result.failureDetails?.some(
+      ({ reason }) => reason === "desktop_stop_unconfirmed",
+    )
+  ) {
+    return "Desktop could not confirm an earlier command stopped. Quit and reopen HackerAI Desktop, then try the attachment again.";
+  }
 
+  const primaryFailure = result.failureDetails?.[0];
+  const downloadFailure = primaryFailure?.downloadFailureContext;
+  if (
+    primaryFailure?.kind === "url" &&
+    primaryFailure.phase === "transfer" &&
+    downloadFailure &&
+    "attachment_download_runner_spawn_error" in downloadFailure &&
+    downloadFailure.attachment_download_runner_spawn_error === "spawn_enoent"
+  ) {
+    return "The local connector could not start the attachment command. Check that its shell is installed, restart the connector from an existing folder, and try the attachment again.";
+  }
+  // Only a few E2B URL failures can probe disk space. Another file in the
+  // same batch can confirm disk exhaustion even when the first write could not.
+  const reason =
+    primaryFailure?.reason === "attachment_write_failed" &&
+    primaryFailure.kind === "url" &&
+    primaryFailure.phase === "transfer" &&
+    primaryFailure.sandboxProvider === "e2b" &&
+    result.failureDetails?.some(
+      (failure) =>
+        failure.reason === "attachment_disk_full" &&
+        failure.kind === "url" &&
+        failure.phase === "transfer" &&
+        failure.sandboxProvider === "e2b",
+    )
+      ? "attachment_disk_full"
+      : primaryFailure?.reason;
   switch (reason) {
     case "local_command_no_response":
       return "The selected computer stopped responding while preparing the attachment. Reconnect it in Remote Control, then try again.";

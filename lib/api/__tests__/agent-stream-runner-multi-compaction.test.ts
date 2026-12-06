@@ -1,4 +1,5 @@
 import { LocalConnectionLostError } from "@/lib/chat/local-connection-stop";
+import { createAgentSteerInbox } from "@/lib/chat/agent-steer";
 import type { ModelMessage, UIMessage } from "ai";
 import { deserialize, serialize } from "node:v8";
 import { historyDigest, sourceMessageDigests } from "@/lib/chat/model-history";
@@ -7,6 +8,11 @@ import { phLogger } from "@/lib/posthog/server";
 import { ModelHistoryTimeoutError } from "@/lib/db/model-history";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
 import { createAgentRuntimeCheckpoint } from "@/lib/chat/agent-runtime-checkpoint";
+import { createAgentLimitWrapUp } from "@/lib/chat/agent-limit-wrapup";
+import {
+  AgentLongMemoryTelemetry,
+  type AgentMemoryActivity,
+} from "@/lib/chat/agent-long-memory-telemetry";
 const originalClone = globalThis.structuredClone;
 beforeAll(() => {
   globalThis.structuredClone = <T>(value: T): T =>
@@ -21,6 +27,10 @@ import {
   MAX_UNPRODUCTIVE_CONTEXT_COMPACTIONS_PER_STREAM,
 } from "@/lib/chat/summarization/constants";
 import { PLATFORM_AUTHORIZATION_ANNOTATION } from "@/lib/chat/platform-authorization";
+import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
+import { INFERENCE_MAX_IMAGES_PER_REQUEST } from "@/lib/ai/inference";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { createFileViewPreviewUrlResolver } from "@/lib/ai/tools/utils/file-view-preview-urls";
 
 const mockStreamText = jest.fn();
 const mockLimitModelImageToolResults = jest.fn();
@@ -30,15 +40,10 @@ const mockCompactModelMessagesInRun = jest.fn();
 const mockGetProviderPromptPressure = jest.fn();
 const mockBuildProviderOptions = jest.fn(() => ({}));
 const mockHistoryFlag = jest.fn(async () => false);
-const mockAbliterationConfigured = jest.fn(() => false);
 const mockAppendAssistantDelta = jest.fn();
 const mockPruneToolOutputs = jest.fn((messages: UIMessage[]) => ({
   messages,
   prunedCount: 0,
-}));
-jest.mock("@/lib/ai/abliteration", () => ({
-  ...jest.requireActual("@/lib/ai/abliteration"),
-  isAbliterationConfigured: () => mockAbliterationConfigured(),
 }));
 const mockLoadHistory = jest.fn();
 const mockSaveHistory = jest.fn();
@@ -79,7 +84,8 @@ jest.mock("ai", () => ({
     })),
   ),
   stepCountIs: jest.fn(() => () => false),
-  streamText: mockStreamText,
+  // Lazy: platform authorization imports this module before the mocks exist.
+  streamText: (...args: unknown[]) => mockStreamText(...args),
   generateText: (...args: unknown[]) => mockSummaryGenerateText(...args),
   wrapLanguageModel: jest.fn(({ model }) => model),
 }));
@@ -236,7 +242,7 @@ describe("resolveAgentModelForImageToolResults", () => {
         "model-grok-4.6",
         "model-deepseek-v4.1-flash-1017-pro",
         "model-kimi-k3",
-        "model-abliterated",
+        "model-inference-cyber",
       ]) {
         expect(
           resolveAgentModelForImageToolResults(
@@ -384,17 +390,17 @@ describe("resolveAgentModelForImageToolResults", () => {
   it("keeps DeepSeek for text-only Agent steps", () => {
     expect(
       resolveAgentModelForImageToolResults(
-        "model-deepseek-v4-pro",
+        "model-deepseek-v4-pro-0813",
         "agent",
         false,
       ),
-    ).toBe("model-deepseek-v4-pro");
+    ).toBe("model-deepseek-v4-pro-0813");
   });
 
   it("infers the DeepSeek vision Pro route for image tool results", () => {
     expect(
       resolveAgentModelForImageToolResults(
-        "model-deepseek-v4-pro",
+        "model-deepseek-v4-pro-0813",
         "agent",
         true,
       ),
@@ -462,7 +468,7 @@ describe("resolveAgentModelForImageToolResults", () => {
     ).toBe("model-deepseek-v4-pro-0813");
   });
 
-  it.each(["model-deepseek-v4-flash-0731", "model-deepseek-v4-pro-0813"])(
+  it.each(["model-deepseek-v4-flash-vision", "model-deepseek-v4-pro-0813"])(
     "keeps %s active when image tool results have auxiliary descriptions",
     (modelName) => {
       expect(
@@ -816,6 +822,108 @@ describe("createAgentStream repeated compaction", () => {
       }
     },
   );
+  it("restores a checkpoint whose live history kept a failed tool's raw error", async () => {
+    const convert = jest.mocked(require("ai").convertToModelMessages);
+    const previousConvert = convert.getMockImplementation();
+    convert.mockImplementation(jest.requireActual("ai").convertToModelMessages);
+    try {
+      mockGetProviderPromptPressure.mockReturnValue({
+        reason: "serialized_message_bytes",
+      });
+      mockCompactModelMessagesInRun.mockResolvedValue({
+        summaryMessage: uiMessage(
+          "summary",
+          "<context_summary>Verified checkpoint</context_summary>",
+        ),
+        summarizationUsage: {},
+      });
+      const user = uiMessage("user", "old evidence ".repeat(10000));
+      const state = initAgentStreamState([user], {
+        usedTokens: 100,
+        maxTokens: 200_000,
+      });
+      const context = createTestStreamContext({
+        selectedModelOverride: "hackerai-max",
+        agentModelContextEnabled: true,
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: true,
+          summarizationCount: 1,
+          recordSummarization: jest.fn(),
+          recordSummarizationUsage: jest.fn(),
+        },
+      });
+      const first = (await createAgentStream(
+        "test-model",
+        context as any,
+        state,
+      )) as any;
+      // The SDK's live history keeps the thrown error's own text.
+      await first.prepareStep({
+        steps: [],
+        messages: [
+          ...first.messages,
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "tool-call",
+                toolCallId: "probe-1",
+                toolName: "probe",
+                input: { target: "a" },
+              },
+            ],
+          },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: "probe-1",
+                toolName: "probe",
+                output: {
+                  type: "error-text",
+                  value: "connect ECONNREFUSED 10.0.0.1",
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const checkpointMessages = state.providerRecoveryContext!.messages;
+      mockGetProviderPromptPressure.mockReturnValue(null);
+      // The saved transcript of the same call keeps the masked stream error.
+      state.finalMessages = [
+        user,
+        {
+          id: "work",
+          role: "assistant",
+          parts: [
+            { type: "step-start" },
+            {
+              type: "tool-probe",
+              toolCallId: "probe-1",
+              state: "output-error",
+              input: { target: "a" },
+              errorText: "An error occurred.",
+            },
+          ] as UIMessage["parts"],
+        },
+        uiMessage("resume", "Continue safely"),
+      ];
+      const replacement = (await createAgentStream(
+        "test-model",
+        context as any,
+        state,
+      )) as any;
+      expect(replacement.messages.slice(0, checkpointMessages.length)).toEqual(
+        checkpointMessages,
+      );
+      expect(replacement.messages).toHaveLength(checkpointMessages.length + 1);
+    } finally {
+      convert.mockImplementation(previousConvert);
+    }
+  });
   it("retains a compacted prefix and only appends new evidence on provider replacement", async () => {
     mockGetProviderPromptPressure.mockReturnValue({
       reason: "serialized_message_bytes",
@@ -911,6 +1019,166 @@ describe("createAgentStream repeated compaction", () => {
     mockSummaryGenerateText.mockReset();
   });
 
+  it("renews an expired file-view preview in initial and held response messages", async () => {
+    const T0 = Date.UTC(2026, 10, 28, 12, 0, 0);
+    const amzDate = (ms: number) =>
+      new Date(ms)
+        .toISOString()
+        .replace(/[-:]/g, "")
+        .replace(/\.\d{3}/, "");
+    const preview = (signedAtMs: number, sig: string) =>
+      `https://files.s3.us-east-1.amazonaws.com/user/shot.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=${amzDate(signedAtMs)}&X-Amz-Expires=900&X-Amz-Signature=${sig}`;
+    const afterExpiry = T0 + 901_000;
+    let now = T0;
+    const sign = jest.fn(async () => preview(afterExpiry, "renewed"));
+    const resolver = createFileViewPreviewUrlResolver({
+      sign,
+      now: () => now,
+    });
+    resolver.remember("file-1", preview(T0, "original"));
+    now = afterExpiry;
+    // The SDK keeps serialized tool responses from the step that ran `view`.
+    const held: ModelMessage[] = [
+      { role: "user", content: "Inspect the screenshot" },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "view-1",
+            toolName: "file",
+            input: { action: "view", path: "/tmp/shot.png" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "view-1",
+            toolName: "file",
+            output: {
+              type: "content",
+              value: [
+                { type: "text", text: "Viewing image file: shot.png" },
+                { type: "image-url", url: preview(T0, "original") },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+    const snapshot = JSON.parse(JSON.stringify(held));
+    jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce(held);
+    const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+      usedTokens: 1000,
+      maxTokens: 128000,
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        renewProviderImageUrls: resolver.renewProviderMessages,
+        usageTracker: {},
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+      }) as any,
+      state,
+    )) as any;
+
+    expect(JSON.stringify(stream.messages)).toContain(
+      preview(afterExpiry, "renewed"),
+    );
+    expect(JSON.stringify(stream.messages)).not.toContain(
+      preview(T0, "original"),
+    );
+    for (const stepNumber of [1, 2]) {
+      const prepared = await stream.prepareStep({
+        steps: [],
+        stepNumber,
+        messages: held,
+      });
+      const sent = JSON.stringify(prepared.messages);
+      expect(sent).toContain(preview(afterExpiry, "renewed"));
+      expect(sent).not.toContain(preview(T0, "original"));
+    }
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(held).toEqual(snapshot);
+  });
+
+  it("renews an expired owner-checked user image on every prepare and a continuation stream", async () => {
+    const T0 = Date.UTC(2026, 10, 30, 12, 0, 0);
+    const amzDate = (ms: number) =>
+      new Date(ms)
+        .toISOString()
+        .replace(/[-:]/g, "")
+        .replace(/\.\d{3}/, "");
+    const upload = (signedAtMs: number, sig: string) =>
+      `https://files.s3.us-east-1.amazonaws.com/user/upload.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=${amzDate(signedAtMs)}&X-Amz-Expires=900&X-Amz-Signature=${sig}`;
+    const afterExpiry = T0 + 901_000;
+    let now = T0;
+    const sign = jest.fn(async () => upload(afterExpiry, "renewed"));
+    const resolver = createFileViewPreviewUrlResolver({
+      sign,
+      now: () => now,
+    });
+    resolver.rememberUserImage("file-up", upload(T0, "original"));
+    now = afterExpiry;
+    // The user turn the run converted at start, still held by the SDK.
+    const held: ModelMessage[] = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "What is in this image?" },
+          {
+            type: "file",
+            mediaType: "image/png",
+            data: upload(T0, "original"),
+          },
+        ],
+      },
+    ];
+    const snapshot = JSON.parse(JSON.stringify(held));
+    const startStream = async () => {
+      jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce(held);
+      return (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          renewProviderImageUrls: resolver.renewProviderMessages,
+          usageTracker: {},
+          summarizationTracker: {
+            hasSummarized: false,
+            summarizationCount: 0,
+          },
+        }) as any,
+        initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: 128000,
+        }),
+      )) as any;
+    };
+
+    const stream = await startStream();
+    const sentRequests = [JSON.stringify(stream.messages)];
+    for (const stepNumber of [1, 2]) {
+      const prepared = await stream.prepareStep({
+        steps: [],
+        stepNumber,
+        messages: held,
+      });
+      sentRequests.push(JSON.stringify(prepared.messages));
+    }
+    // A continuation builds a new stream from the same run transcript.
+    sentRequests.push(JSON.stringify((await startStream()).messages));
+
+    for (const sent of sentRequests) {
+      expect(sent).toContain(upload(afterExpiry, "renewed"));
+      expect(sent).not.toContain(upload(T0, "original"));
+    }
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(sign).toHaveBeenCalledWith("file-up");
+    expect(held).toEqual(snapshot);
+  });
+
   it("delivers one runtime checkpoint after a settled tool result across stream retries", async () => {
     let elapsed = 899;
     const onExposed = jest.fn();
@@ -990,10 +1258,11 @@ describe("createAgentStream repeated compaction", () => {
   });
 
   it.each(["ask", "aborted"])(
-    "does not prepare a runtime notice for %s",
+    "does not prepare a runtime notice or limit wrap-up for %s",
     async (scenario) => {
       const takeNotice = jest.fn(() => "runtime notice");
       const recordExposure = jest.fn();
+      const prepare = jest.fn(() => "wrap-up note");
       const abortController = new AbortController();
       const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
         usedTokens: 1000,
@@ -1003,6 +1272,7 @@ describe("createAgentStream repeated compaction", () => {
         mode: scenario === "ask" ? "ask" : "agent",
         abortController,
         runtimeCheckpoint: { takeNotice, recordExposure },
+        limitWrapUp: { prepare, recordExposure },
         usageTracker: {},
         summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
       });
@@ -1012,15 +1282,256 @@ describe("createAgentStream repeated compaction", () => {
         state,
       )) as any;
       if (scenario === "aborted") abortController.abort();
-      await stream.prepareStep({
-        steps: [],
-        stepNumber: 0,
-        messages: stream.messages,
-      });
+      const prepared = await stream
+        .prepareStep({
+          steps: [],
+          stepNumber: 499,
+          messages: stream.messages,
+        })
+        .catch(() => undefined);
+      stream.experimental_onStepStart({ model: { modelId: "test-model" } });
       expect(takeNotice).not.toHaveBeenCalled();
+      expect(prepare).not.toHaveBeenCalled();
       expect(recordExposure).not.toHaveBeenCalled();
+      expect(JSON.stringify(prepared ?? {})).not.toContain("wrap-up note");
     },
   );
+
+  it.each([
+    ["step", 489, 1, undefined],
+    [
+      "usage",
+      12,
+      0,
+      { remainingPoints: 30, recentStepCostPoints: 12, usedPercent: 97 },
+    ],
+  ] as const)(
+    "wraps up near the %s limit with a kept note that leaves the cached prefix intact",
+    async (kind, completedBeforeStream, stepNumber, headroom) => {
+      const onExposed = jest.fn();
+      let budgetHeadroom: typeof headroom | undefined;
+      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      });
+      // A retried stream resumes after steps completed by earlier streams.
+      state.agentStepCount = completedBeforeStream;
+      const context = createTestStreamContext({
+        limitWrapUp: createAgentLimitWrapUp({ onExposed }),
+        budgetMonitor: { getStopHeadroom: () => budgetHeadroom },
+        usageTracker: {},
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+      });
+      const stream = (await createAgentStream(
+        "test-model",
+        context as any,
+        state,
+      )) as any;
+      const step = { steps: [], stepNumber: 0, messages: stream.messages };
+      const before = await stream.prepareStep(step);
+      expect(JSON.stringify(before.messages)).not.toContain(
+        "<agent_limit_wrapup>",
+      );
+      budgetHeadroom = headroom;
+      const prepared = await stream.prepareStep({ ...step, stepNumber });
+      // Only a tail message is added; the system prompt and earlier messages
+      // are unchanged, so this step reuses the provider's prompt cache.
+      expect(prepared.system).toBe(before.system);
+      expect(prepared.messages.slice(0, -1)).toEqual(before.messages);
+      expect(prepared.messages.at(-1)).toEqual({
+        role: "user",
+        content: expect.stringContaining(`close to its ${kind} limit`),
+      });
+      expect(state.finalMessages).toEqual([uiMessage("initial", "Inspect")]);
+      expect(onExposed).not.toHaveBeenCalled();
+      stream.experimental_onStepStart({ model: { modelId: "test-model" } });
+      expect(onExposed).toHaveBeenCalledWith(
+        expect.objectContaining({ trigger_kind: kind }),
+      );
+
+      // The model keeps seeing the note, at its original position, even after
+      // the usage pressure that triggered it is no longer reported.
+      budgetHeadroom = undefined;
+      const reply: ModelMessage = {
+        role: "assistant",
+        content: "Delivering files.",
+      };
+      const next = await stream.prepareStep({
+        ...step,
+        stepNumber: stepNumber + 1,
+        messages: [...stream.messages, reply],
+      });
+      expect(next.messages).toEqual([...prepared.messages, reply]);
+      stream.experimental_onStepStart({ model: { modelId: "test-model" } });
+
+      // A replacement stream keeps one note and does not expose it again.
+      const retried = (await createAgentStream(
+        "test-model",
+        context as any,
+        state,
+      )) as any;
+      const retriedStep = await retried.prepareStep({
+        ...step,
+        messages: retried.messages,
+      });
+      expect(
+        retriedStep.messages.filter((message: ModelMessage) =>
+          JSON.stringify(message).includes("<agent_limit_wrapup>"),
+        ),
+      ).toHaveLength(1);
+      retried.experimental_onStepStart({ model: { modelId: "test-model" } });
+      expect(onExposed).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ["the wrap-up's last step", true, false, 9, undefined],
+    ["the last step", true, false, 10, "none"],
+    ["a run without the wrap-up", false, false, 10, undefined],
+    [
+      "a parent waiting on subagents",
+      true,
+      true,
+      10,
+      { type: "tool", toolName: "wait_for_agents" },
+    ],
+  ] as const)(
+    "requires a text report only on the last step: %s (stepNumber %i)",
+    async (_label, withWrapUp, subagentActive, stepNumber, expected) => {
+      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      });
+      // 490 steps done before this stream; step index 499 is the 500th step.
+      state.agentStepCount = 489;
+      const onAgentGuardrail = jest.fn();
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          tools: { wait_for_agents: {} },
+          onAgentGuardrail,
+          ...(withWrapUp
+            ? { limitWrapUp: createAgentLimitWrapUp({ onExposed: jest.fn() }) }
+            : {}),
+          ...(subagentActive
+            ? {
+                subagentCompletionGate: {
+                  getState: jest.fn(async () => ({
+                    activeCount: 1,
+                    unconsumedSubagentIds: [],
+                  })),
+                  markInjected: jest.fn(async () => undefined),
+                  markConsumed: jest.fn(async () => undefined),
+                },
+              }
+            : {}),
+          usageTracker: {
+            setAuthoritativeModelCostForStep: jest.fn(),
+            computeCostDollars: () => 0,
+          },
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        }) as any,
+        state,
+      )) as any;
+      const prepared = await stream.prepareStep({
+        steps: [],
+        stepNumber,
+        messages: stream.messages,
+      });
+      expect(prepared.toolChoice).toEqual(expected);
+      // A text-only report skips stopWhen; the run must still read as a
+      // step-limit stop so it does not continue and is attributed correctly.
+      state.agentStepCount = 499;
+      await stream.onStepFinish({
+        response: { modelId: "test-model" },
+        text: "Done: report.",
+        content: [],
+        finishReason: "stop",
+      });
+      expect(state.stoppedDueToStepLimit).toBe(expected === "none");
+      const halts = onAgentGuardrail.mock.calls.filter(
+        ([event]) => event.reason === "step_limit",
+      );
+      expect(halts).toEqual(
+        expected === "none"
+          ? [[expect.objectContaining({ step_count: 500, action: "halt" })]]
+          : [],
+      );
+    },
+  );
+
+  it("wraps up after an exposed runtime checkpoint and then suppresses it", async () => {
+    const onRuntimeExposed = jest.fn();
+    const onWrapUpExposed = jest.fn();
+    const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+      usedTokens: 1000,
+      maxTokens: 128000,
+    });
+    state.agentStepCount = 480;
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        runtimeCheckpoint: createAgentRuntimeCheckpoint({
+          enabled: true,
+          maxDurationMs: 1000,
+          getElapsedTimeMs: () => 950,
+          onExposed: onRuntimeExposed,
+        }),
+        limitWrapUp: createAgentLimitWrapUp({ onExposed: onWrapUpExposed }),
+        usageTracker: {},
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+      }) as any,
+      state,
+    )) as any;
+    const step = { steps: [], stepNumber: 0, messages: stream.messages };
+    expect((await stream.prepareStep(step)).system).toContain(
+      "<agent_runtime_checkpoint>",
+    );
+    stream.experimental_onStepStart({ model: { modelId: "test-model" } });
+    const wrapUp = await stream.prepareStep({ ...step, stepNumber: 10 });
+    expect(JSON.stringify(wrapUp.messages)).toContain("<agent_limit_wrapup>");
+    expect(wrapUp.system).not.toContain("<agent_runtime_checkpoint>");
+    stream.experimental_onStepStart({ model: { modelId: "test-model" } });
+    expect(onRuntimeExposed).toHaveBeenCalledTimes(1);
+    expect(onWrapUpExposed).toHaveBeenCalledTimes(1);
+  });
+
+  it("records whether the latest completed step produced text", async () => {
+    const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+      usedTokens: 1_000,
+      maxTokens: 128_000,
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        tools: { get_terminal_files: {} },
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: () => 0,
+        },
+      }) as any,
+      state,
+    )) as any;
+    await stream.onStepFinish({
+      response: { modelId: "test-model" },
+      text: "Done: report delivered.",
+    });
+    expect(state.lastStepHasText).toBe(true);
+    await stream.onStepFinish({
+      response: { modelId: "test-model" },
+      text: " ",
+      toolCalls: [
+        {
+          toolCallId: "files-1",
+          toolName: "get_terminal_files",
+          input: { files: ["/tmp/report.md"] },
+        },
+      ],
+      toolResults: [{ toolCallId: "files-1", output: "delivered" }],
+    });
+    expect(state.lastStepHasText).toBe(false);
+  });
 
   it("refreshes browser guidance after lazy attachment and when the workspace changes", async () => {
     let version: string | undefined;
@@ -1198,7 +1709,7 @@ describe("createAgentStream repeated compaction", () => {
   it.each([
     { mode: "agent", modelName: "test-model", authorized: true },
     { mode: "agent", modelName: "test-model", authorized: false },
-    { mode: "agent", modelName: "model-abliterated", authorized: true },
+    { mode: "agent", modelName: "model-inference-cyber", authorized: true },
     { mode: "ask", modelName: "test-model", authorized: true },
   ])(
     "preserves history and authorization on recovery: $mode/$modelName/authorized=$authorized",
@@ -1315,7 +1826,7 @@ describe("createAgentStream repeated compaction", () => {
           expect(retryText).toContain(
             "LATE HANDOFF: preserve this new update.",
           );
-          if (authorized && modelName !== "model-abliterated") {
+          if (authorized && modelName !== "model-inference-cyber") {
             expect(retryText).toContain(PLATFORM_AUTHORIZATION_ANNOTATION);
           } else {
             expect(retryText).not.toContain("<platform_authorization>");
@@ -1356,6 +1867,205 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
+  describe("Inference request-size compaction memory state", () => {
+    const setup = (modelName: string) => {
+      const sdk = jest.requireActual("ai");
+      jest
+        .mocked(require("ai").wrapLanguageModel)
+        .mockImplementation(sdk.wrapLanguageModel);
+      mockGetProviderPromptPressure.mockReturnValue(null);
+      const emit = jest.fn();
+      const telemetry = new AgentLongMemoryTelemetry({
+        runId: "run_compaction",
+        chatId: "chat",
+        userId: "user",
+        emit,
+        readCgroupMemory: () => ({}),
+      });
+      // Read state through the worker's existing forced checkpoint export.
+      const sample = () => {
+        telemetry.checkpoint({ phase: "provider_request", force: true });
+        return (emit.mock.calls.at(-1)?.[0]
+          ?.inference_request_size_compaction ?? "absent") as
+          Record<string, unknown> | "absent";
+      };
+      const samples: Record<string, unknown> = {};
+      const rejected = Object.assign(
+        new Error("Content-Length exceeds 5242880 byte limit"),
+        { statusCode: 413 },
+      );
+      const doStream = jest
+        .fn()
+        .mockRejectedValueOnce(rejected)
+        .mockImplementation(async () => ({
+          stream: new ReadableStream({
+            start(controller) {
+              controller.close();
+            },
+          }),
+        }));
+      const model = {
+        specificationVersion: "v3",
+        provider: "test",
+        modelId: "test-model",
+        supportedUrls: {},
+        doGenerate: jest.fn(),
+        doStream,
+      };
+      const original = uiMessage("original", "old evidence ".repeat(1000));
+      const state = initAgentStreamState([original], {
+        usedTokens: 4000,
+        maxTokens: 128000,
+      });
+      const start = async () => {
+        const stream = (await createAgentStream(
+          modelName,
+          createTestStreamContext({
+            selectedModelOverride: "hackerai-max",
+            onMemoryActivity: (activity: AgentMemoryActivity) =>
+              telemetry.recordActivity(activity),
+            checkBudgetBeforeStep: async () => {
+              samples.budget ??= sample();
+            },
+            getBrowserHandoffNotes: async () => {
+              samples.handoff = sample();
+              return [];
+            },
+            trackedProvider: { languageModel: () => model },
+            usageTracker: { recordModelCall: jest.fn() },
+            summarizationTracker: {
+              hasSummarized: false,
+              summarizationCount: 0,
+              recordSummarization: jest.fn(),
+              recordSummarizationUsage: jest.fn(),
+            },
+          }) as any,
+          state,
+        )) as any;
+        const raw: ModelMessage[] = [
+          { role: "user", content: "old evidence ".repeat(1000) },
+        ];
+        const prepared = await stream.prepareStep({ steps: [], messages: raw });
+        // Budget checks from step preparation are not compaction samples.
+        delete samples.budget;
+        stream.experimental_onStepStart({
+          model: prepared.model ?? stream.model,
+        });
+        return (prepared.model ?? stream.model).doStream({
+          prompt: [
+            { role: "system", content: "system" },
+            { role: "user", content: [{ type: "text", text: raw[0].content }] },
+          ],
+        });
+      };
+      return { sample, samples, start, rejected };
+    };
+
+    afterEach(() => {
+      jest
+        .mocked(require("ai").wrapLanguageModel)
+        .mockImplementation(({ model }: any) => model);
+    });
+
+    it("distinguishes pending stages and receipts, then ignores a late transcript completion", async () => {
+      const { sample, samples, start } = setup("model-inference-cyber");
+      let completeTranscript: (() => void) | undefined;
+      mockCompactModelMessagesInRun.mockImplementationOnce(
+        async ({ onPhaseDuration }) => {
+          samples.outstanding = sample();
+          onPhaseDuration?.("summary_generation", 5);
+          samples.summaryObserved = sample();
+          completeTranscript = () => onPhaseDuration?.("transcript_saving", 9);
+          return {
+            summaryMessage: uiMessage(
+              "summary",
+              "<context_summary>Compacted</context_summary>",
+            ),
+            summarizationUsage: {},
+          };
+        },
+      );
+
+      await start();
+
+      const snapshot = (
+        stage: string,
+        summary: string,
+        transcript: string,
+      ) => ({
+        version: 1,
+        stage,
+        summary_generation_completion: summary,
+        transcript_saving_completion: transcript,
+      });
+      expect(samples).toEqual({
+        budget: snapshot("preparing_inputs", "not_observed", "not_observed"),
+        outstanding: snapshot(
+          "compaction_outstanding",
+          "not_observed",
+          "not_observed",
+        ),
+        summaryObserved: snapshot(
+          "compaction_outstanding",
+          "observed",
+          "not_observed",
+        ),
+        handoff: snapshot("handling_result", "observed", "not_observed"),
+      });
+      expect(sample()).toBe("absent");
+      // The background transcript save settles after the call returned.
+      completeTranscript!();
+      expect(sample()).toBe("absent");
+    });
+
+    it("clears on compaction failure and preserves the original error", async () => {
+      const { sample, samples, start } = setup("model-inference-cyber");
+      const failure = new Error("compaction failed");
+      mockCompactModelMessagesInRun.mockImplementationOnce(
+        async ({ onPhaseDuration }) => {
+          onPhaseDuration?.("transcript_saving", 3);
+          samples.transcriptObserved = sample();
+          onPhaseDuration?.("summary_generation", 5);
+          throw failure;
+        },
+      );
+
+      await expect(start()).rejects.toBe(failure);
+      expect(samples.transcriptObserved).toEqual({
+        version: 1,
+        stage: "compaction_outstanding",
+        summary_generation_completion: "not_observed",
+        transcript_saving_completion: "observed",
+      });
+      expect(sample()).toBe("absent");
+    });
+
+    it("adds nothing and passes no phase observer for other models", async () => {
+      const { sample, samples, start } = setup("test-model");
+      mockCompactModelMessagesInRun.mockImplementationOnce(async () => {
+        samples.outstanding = sample();
+        return {
+          summaryMessage: uiMessage(
+            "summary",
+            "<context_summary>Compacted</context_summary>",
+          ),
+          summarizationUsage: {},
+        };
+      });
+
+      await start();
+
+      expect(
+        mockCompactModelMessagesInRun.mock.calls[0]?.[0]?.onPhaseDuration,
+      ).toBeUndefined();
+      expect(samples).toEqual({
+        budget: "absent",
+        outstanding: "absent",
+        handoff: "absent",
+      });
+    });
+  });
+
   it.each(
     [
       { enabled: false, tokens: 190_000 },
@@ -1383,12 +2093,11 @@ describe("createAgentStream repeated compaction", () => {
       const ids: Record<string, string> = {
         "model-deepseek-v4.1-flash-1017-pro":
           "deepseek/deepseek-v4.1-flash-1017",
-        "model-abliterated": "abliterated-model-large-flash",
-        "model-abliterated-large-v2": "abliterated-model-large-flash",
+        "model-inference-cyber": "deepseek-v4.1-flash-1017-cyber",
         "model-grok-4.6": "x-ai/grok-4.6",
       };
       const stream = (await createAgentStream(
-        "model-abliterated",
+        "model-inference-cyber",
         createTestStreamContext({
           agentModelContextEnabled: enabled,
           selectedModelOverride: selection,
@@ -1411,10 +2120,11 @@ describe("createAgentStream repeated compaction", () => {
           messages: [{ role: "user", content: text }],
         });
         expect(prepared.model.modelId).toBe(
-          stepNumber < 3 ? "abliterated-model-large-flash" : ids[baseline],
+          stepNumber < 3 ? "deepseek-v4.1-flash-1017-cyber" : ids[baseline],
         );
+        // Inference's verified 1.04M window, less output, halved.
         if (enabled && stepNumber < 3)
-          expect(state.ctxUsage.maxTokens).toBe(508_288);
+          expect(state.ctxUsage.maxTokens).toBe(504_000);
       }
     },
   );
@@ -1422,7 +2132,10 @@ describe("createAgentStream repeated compaction", () => {
   it("compacts an oversized restored prefix before the first provider step when UI usage is small", async () => {
     mockGetProviderPromptPressure.mockReturnValue(null);
     mockHistoryFlag.mockResolvedValue(true);
-    const model = "deepseek/deepseek-v4.1-flash-1017";
+    // Paid Auto stays route-aware; a new, unverified DeepSeek ID (history is
+    // DeepSeek-only) keeps the baseline budget. A restored prefix over 480K
+    // would exceed the history byte cap.
+    const model = "deepseek/deepseek-v4-unverified";
     const source: ModelMessage[] = [
       { role: "user", content: "Original request" },
     ];
@@ -1449,7 +2162,7 @@ describe("createAgentStream repeated compaction", () => {
     });
     mockRunSummarizationStep.mockImplementation(async (options) =>
       options.preparedInputTokens >
-      getSummarizationThresholdTokens(MAX_TOKENS_PAID)
+      getSummarizationThresholdTokens(options.ctxMaxTokens)
         ? {
             summarizationAttempted: true,
             needsSummarization: true,
@@ -1470,7 +2183,6 @@ describe("createAgentStream repeated compaction", () => {
     const stream = (await createAgentStream(
       "model-deepseek-v4-flash-0731",
       createTestStreamContext({
-        agentModelContextEnabled: true,
         trackedProvider: { languageModel: () => ({ modelId: model }) },
         usageTracker: {},
         summarizationTracker: {
@@ -1498,6 +2210,9 @@ describe("createAgentStream repeated compaction", () => {
     expect(JSON.stringify(prepared.messages)).toContain("Verified checkpoint");
     expect(JSON.stringify(prepared.messages).includes(retained)).toBe(false);
     expect(prepared.system).toBe("system");
+    expect(mockRunSummarizationStep.mock.calls[0][0].ctxMaxTokens).toBe(
+      MAX_TOKENS_PAID,
+    );
     expect(state.ctxUsage.maxTokens).toBe(MAX_TOKENS_PAID);
   });
 
@@ -1585,12 +2300,9 @@ describe("createAgentStream repeated compaction", () => {
     });
     state.lastStepInputTokens = 100;
     const stream = (await createAgentStream(
-      "model-abliterated",
+      "test-model",
       createTestStreamContext({
         agentModelContextEnabled: true,
-        trackedProvider: {
-          languageModel: () => ({ modelId: "abliterated-model" }),
-        },
         systemPromptTokens: 100,
         usageTracker: {},
         summarizationTracker: { hasSummarized: true, summarizationCount: 1 },
@@ -1637,12 +2349,9 @@ describe("createAgentStream repeated compaction", () => {
         mockCompactModelMessagesInRun.mockResolvedValue(null);
       }
       const stream = (await createAgentStream(
-        "model-abliterated",
+        "test-model",
         createTestStreamContext({
           agentModelContextEnabled: true,
-          trackedProvider: {
-            languageModel: () => ({ modelId: "abliterated-model" }),
-          },
           systemPromptTokens: 20_000,
           usageTracker: {},
           summarizationTracker: {
@@ -1664,6 +2373,635 @@ describe("createAgentStream repeated compaction", () => {
       expect(state.finalMessages).toEqual(original);
     },
   );
+
+  describe("context budget projection diagnostics", () => {
+    const ANNOTATION_CANARY = "PRIVATE_ANNOTATION_CANARY";
+    const IMAGE_CANARY = "PRIVATE_IMAGE_URL_CANARY";
+    // 22 + 24 UTF-16 code units.
+    const IMAGE_URL = `data:image/png;base64,${IMAGE_CANARY}`;
+    const GUARD_MESSAGE =
+      "Conversation could not be compacted to fit the selected model. Please retry.";
+    const threshold = getSummarizationThresholdTokens(MAX_TOKENS_PAID);
+    const stepMessages = [
+      { role: "user", content: "Read the synthetic attachment" },
+      { role: "assistant", content: "Reading the attachment" },
+    ];
+    let warn: jest.SpyInstance;
+
+    const budgetWarnings = () =>
+      warn.mock.calls
+        .map(([value]) => {
+          try {
+            return typeof value === "string" ? JSON.parse(value) : undefined;
+          } catch {
+            return undefined;
+          }
+        })
+        .filter((value) => value?.event === "agent_context_budget_exceeded");
+
+    const createRouteAwareStream = async (
+      original: UIMessage[],
+      summarizationCount = 0,
+    ) => {
+      const state = initAgentStreamState(original, {
+        usedTokens: 100,
+        maxTokens: MAX_TOKENS_PAID,
+      });
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          agentModelContextEnabled: true,
+          trackedProvider: {
+            languageModel: () => ({ modelId: "synthetic/provider-model" }),
+          },
+          usageTracker: {
+            setAuthoritativeModelCostForStep: jest.fn(),
+            computeCostDollars: () => 0,
+          },
+          summarizationTracker: {
+            hasSummarized: summarizationCount > 0,
+            summarizationCount,
+          },
+        }) as any,
+        state,
+      )) as any;
+      return { state, stream };
+    };
+
+    // One parsed-file annotation of roughly `words` estimated tokens.
+    const fileAnnotations = (words: number, withImage = false) => [
+      {
+        type: "file",
+        file: {
+          hash: "synthetic-hash",
+          name: "synthetic.pdf",
+          content: [
+            {
+              type: "text",
+              text: `${ANNOTATION_CANARY}${" word".repeat(words)}`,
+            },
+            ...(withImage
+              ? [{ type: "image_url", image_url: { url: IMAGE_URL } }]
+              : []),
+          ],
+        },
+      },
+    ];
+
+    // Source-owned growth: annotations from a finished step are attached to
+    // the next prepared request.
+    const finishStepWithAnnotations = (
+      stream: any,
+      annotations = fileAnnotations(MAX_TOKENS_PAID + 10_000, true),
+      modelId = "synthetic/provider-model",
+    ) =>
+      stream.onStepFinish({
+        content: [],
+        response: { modelId, messages: [] },
+        providerMetadata: { openrouter: { annotations } },
+        toolCalls: [],
+        toolResults: [],
+        text: "",
+        finishReason: "tool-calls",
+      });
+
+    const countCanary = (value: unknown) =>
+      JSON.stringify(value).split(ANNOTATION_CANARY).length - 1;
+
+    beforeEach(() => {
+      mockGetProviderPromptPressure.mockReturnValue(null);
+      warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      warn.mockRestore();
+    });
+
+    it("bounds one failed compaction for annotation growth that cannot fit and explains the guard", async () => {
+      const original = [uiMessage("initial", "Read the synthetic attachment")];
+      const { state, stream } = await createRouteAwareStream(original);
+      await finishStepWithAnnotations(stream);
+      // The previous provider request was comfortably below the threshold.
+      state.lastStepInputTokens = 136_500;
+      mockCompactModelMessagesInRun.mockResolvedValue(null);
+      const step = {
+        steps: [{ toolResults: [] }],
+        stepNumber: 1,
+        messages: stepMessages,
+      };
+
+      await expect(stream.prepareStep(step)).rejects.toThrow(GUARD_MESSAGE);
+      // A retry of the same raw cursor must not spend another summary.
+      await expect(stream.prepareStep(step)).rejects.toThrow(GUARD_MESSAGE);
+
+      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+      // The summarizer receives the rolling history, not the annotation.
+      expect(countCanary(mockCompactModelMessagesInRun.mock.calls[0][0])).toBe(
+        0,
+      );
+      expect(mockRunSummarizationStep).not.toHaveBeenCalled();
+      expect(state.finalMessages).toEqual(original);
+      const warnings = budgetWarnings();
+      expect(warnings).toHaveLength(2);
+      expect(warnings[1]).toMatchObject({
+        compaction_attempt_count: 1,
+        unproductive_compaction_count: 1,
+      });
+      const [warning] = warnings;
+      expect(warning).toMatchObject({
+        compaction_attempt_count: 1,
+        unproductive_compaction_count: 1,
+        context_budget_projection_diagnostic_version: 1,
+        context_budget_step_index: 1,
+        context_budget_decision_source: "rolling_check",
+        context_budget_without_file_annotations_status: "measured",
+        context_budget_file_annotation_count: 1,
+        context_budget_annotation_image_diagnostic_version: 1,
+        context_budget_annotation_image_status: "measured",
+        context_budget_annotation_image_part_count: 1,
+        context_budget_annotation_image_url_chars: 46,
+      });
+      // The decision counted the attached annotation, so it compacted; the
+      // annotation alone still keeps the prepared request above the budget.
+      expect(warning.context_budget_decision_input_tokens).toBeGreaterThan(
+        threshold,
+      );
+      expect(warning.estimated_input_tokens).toBeGreaterThan(MAX_TOKENS_PAID);
+      expect(
+        warning.context_budget_prepared_message_tokens +
+          warning.context_budget_system_tokens +
+          warning.tool_schema_tokens,
+      ).toBe(warning.estimated_input_tokens);
+      // Removing only the attached annotations explains the difference.
+      expect(
+        warning.context_budget_without_file_annotations_message_tokens +
+          warning.context_budget_system_tokens,
+      ).toBeLessThan(threshold);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(ANNOTATION_CANARY);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(IMAGE_CANARY);
+    });
+
+    it("never reports a previous step's decision or measures healthy steps", async () => {
+      const { state, stream } = await createRouteAwareStream([
+        uiMessage("initial", "Read the synthetic attachment"),
+      ]);
+      state.lastStepInputTokens = 100;
+      await stream.prepareStep({
+        steps: [{ toolResults: [] }],
+        stepNumber: 1,
+        messages: stepMessages,
+      });
+      // The healthy step evaluated the rolling check but emitted nothing.
+      expect(budgetWarnings()).toHaveLength(0);
+
+      await finishStepWithAnnotations(stream);
+      // Provider usage short-circuits the rolling estimate on this step.
+      state.lastStepInputTokens = MAX_TOKENS_PAID;
+      mockCompactModelMessagesInRun.mockResolvedValue(null);
+      await expect(
+        stream.prepareStep({
+          steps: [{ toolResults: [] }, { toolResults: [] }],
+          stepNumber: 2,
+          messages: [...stepMessages, { role: "user", content: "Continue" }],
+        }),
+      ).rejects.toThrow(GUARD_MESSAGE);
+
+      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+      const [warning] = budgetWarnings();
+      expect(warning).toMatchObject({
+        compaction_attempt_count: 1,
+        context_budget_step_index: 2,
+        context_budget_decision_source: "not_evaluated",
+        context_budget_without_file_annotations_status: "measured",
+      });
+      expect(warning).not.toHaveProperty(
+        "context_budget_decision_input_tokens",
+      );
+    });
+
+    it("reports the exact startup durable-check input when nothing was attached", async () => {
+      const largeText = " ordinary".repeat(MAX_TOKENS_PAID + 10_000);
+      const original = [uiMessage("large", largeText)];
+      const { state, stream } = await createRouteAwareStream(original);
+
+      await expect(
+        stream.prepareStep({
+          steps: [],
+          stepNumber: 0,
+          messages: [{ role: "user", content: largeText }],
+        }),
+      ).rejects.toThrow(GUARD_MESSAGE);
+
+      expect(mockRunSummarizationStep).toHaveBeenCalledTimes(1);
+      const durableInput =
+        mockRunSummarizationStep.mock.calls[0][0].preparedInputTokens;
+      expect(Number.isSafeInteger(durableInput)).toBe(true);
+      expect(state.finalMessages).toEqual(original);
+      const [warning] = budgetWarnings();
+      expect(warning).toMatchObject({
+        compaction_attempt_count: 0,
+        context_budget_step_index: 0,
+        context_budget_decision_source: "durable_check",
+        context_budget_decision_input_tokens: durableInput,
+        context_budget_without_file_annotations_status: "not_present",
+        context_budget_without_file_annotations_message_tokens:
+          warning.context_budget_prepared_message_tokens,
+        context_budget_annotation_image_status: "not_present",
+      });
+      expect(warning).not.toHaveProperty(
+        "context_budget_file_annotation_count",
+      );
+      expect(warning).not.toHaveProperty(
+        "context_budget_annotation_image_part_count",
+      );
+      expect(warning).not.toHaveProperty(
+        "context_budget_annotation_image_url_chars",
+      );
+    });
+
+    describe("paid Auto annotation growth", () => {
+      // Production shape: a paid Auto run on a verified 1M route resolves a
+      // 500K budget with a 480K compaction threshold, with no assignment.
+      const PAID_MODEL_ID = "z-ai/glm-5.3";
+      const PAID_BUDGET = 500_000;
+      // Mirrors the observed failure: rolling history ~220K tokens, previous
+      // provider usage ~456K and one ~298K non-image file annotation.
+      const ANNOTATION_WORDS = 298_000;
+      const history: ModelMessage[] = [
+        {
+          role: "user",
+          content: `Review the attached report${" ordinary".repeat(220_000)}`,
+        },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "read-report",
+              toolName: "run_terminal_cmd",
+              input: { command: "wc -c report.pdf" },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "read-report",
+              toolName: "run_terminal_cmd",
+              output: { type: "text", value: "report.pdf parsed" },
+            },
+          ],
+        },
+      ];
+      const original = [uiMessage("initial", "Review the attached report")];
+      const step = { steps: [{ toolResults: [] }], stepNumber: 1 };
+
+      const createPaidStream = async (
+        overrides: Record<string, unknown>,
+        modelId = PAID_MODEL_ID,
+      ) => {
+        const state = initAgentStreamState(original, {
+          usedTokens: 100,
+          maxTokens: PAID_BUDGET,
+        });
+        const stream = (await createAgentStream(
+          "test-model",
+          createTestStreamContext({
+            trackedProvider: {
+              languageModel: () => ({ modelId }),
+            },
+            usageTracker: {
+              setAuthoritativeModelCostForStep: jest.fn(),
+              computeCostDollars: () => 0,
+            },
+            summarizationTracker: {
+              hasSummarized: false,
+              summarizationCount: 0,
+              recordSummarization: jest.fn(),
+              recordSummarizationUsage: jest.fn(),
+            },
+            ...overrides,
+          }) as any,
+          state,
+        )) as any;
+        await finishStepWithAnnotations(
+          stream,
+          fileAnnotations(ANNOTATION_WORDS),
+          modelId,
+        );
+        return { state, stream };
+      };
+
+      describe("exact DeepSeek 1017 orphaned parsed-file annotations", () => {
+        // Production shape: the earlier step's parsed-file annotation with a
+        // page image is larger than the budget on its own, while the request
+        // no longer carries any original file it could belong to.
+        const createOrphanStream = async () => {
+          const created = await createPaidStream({}, DEEPSEEK_1017_SLUG);
+          await finishStepWithAnnotations(
+            created.stream,
+            fileAnnotations(PAID_BUDGET + 10_000, true),
+            DEEPSEEK_1017_SLUG,
+          );
+          // The previous provider request was well below the threshold.
+          created.state.lastStepInputTokens = 100;
+          return created;
+        };
+
+        it("admits the next request without the orphaned batch or a compaction", async () => {
+          const { state, stream } = await createOrphanStream();
+
+          const prepared = await stream.prepareStep({
+            ...step,
+            messages: stepMessages,
+          });
+
+          expect(countCanary(prepared.messages)).toBe(0);
+          expect(JSON.stringify(prepared.messages)).not.toContain(IMAGE_CANARY);
+          expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+          expect(mockRunSummarizationStep).not.toHaveBeenCalled();
+          expect(budgetWarnings()).toHaveLength(0);
+          expect(state.finalMessages).toEqual(original);
+        });
+
+        it.each<[string, ModelMessage[]]>([
+          [
+            "a user file with a mislabeled media type",
+            [
+              {
+                role: "user",
+                content: [
+                  {
+                    type: "file",
+                    mediaType: "image/png",
+                    data: "data:application/pdf;base64,JVBERi0=",
+                  },
+                ],
+              },
+            ],
+          ],
+          [
+            "a tool output file",
+            [
+              {
+                role: "assistant",
+                content: [
+                  {
+                    type: "tool-call",
+                    toolCallId: "fetch-report",
+                    toolName: "run_terminal_cmd",
+                    input: { command: "fetch report" },
+                  },
+                ],
+              },
+              {
+                role: "tool",
+                content: [
+                  {
+                    type: "tool-result",
+                    toolCallId: "fetch-report",
+                    toolName: "run_terminal_cmd",
+                    output: {
+                      type: "content",
+                      value: [
+                        {
+                          type: "file-data",
+                          data: "JVBERi0=",
+                          mediaType: "application/pdf",
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+          ],
+        ])(
+          "keeps the batch and the existing guard when %s may be the original",
+          async (_case, possibleOriginal) => {
+            const { stream } = await createOrphanStream();
+            mockCompactModelMessagesInRun.mockResolvedValue(null);
+
+            await expect(
+              stream.prepareStep({
+                ...step,
+                messages: [...stepMessages, ...possibleOriginal],
+              }),
+            ).rejects.toThrow(GUARD_MESSAGE);
+
+            // The rolling decision counted the batch, as the guard did.
+            expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+            const [warning] = budgetWarnings();
+            expect(warning).toMatchObject({
+              context_budget_decision_source: "rolling_check",
+              context_budget_file_annotation_count: 1,
+            });
+          },
+        );
+      });
+
+      it("compacts once and sends the summary with the annotation once", async () => {
+        const { state, stream } = await createPaidStream({});
+        state.lastStepInputTokens = 455_916;
+        mockCompactModelMessagesInRun.mockResolvedValue({
+          summaryMessage: uiMessage(
+            "summary",
+            "<context_summary>Report reviewed</context_summary>",
+          ),
+          summarizationUsage: {},
+        });
+
+        const prepared = await stream.prepareStep({
+          ...step,
+          messages: history,
+        });
+
+        expect(budgetWarnings()).toHaveLength(0);
+        expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+        const [compactionInput] = mockCompactModelMessagesInRun.mock.calls[0];
+        expect(compactionInput.maxTokens).toBe(PAID_BUDGET);
+        expect(countCanary(compactionInput)).toBe(0);
+        const sent = JSON.stringify(prepared.messages);
+        expect(sent).toContain("Report reviewed");
+        expect(sent).toContain("read-report");
+        expect(sent).not.toContain("Review the attached report");
+        expect(countCanary(prepared.messages)).toBe(1);
+        expect(mockRunSummarizationStep).not.toHaveBeenCalled();
+        expect(state.finalMessages).toEqual(original);
+      });
+
+      it("keeps the annotation memo when the compacted request has no assistant and reuses it once on the next assistant", async () => {
+        const PDF_CANARY = "PRIVATE_PDF_PART_CANARY";
+        const pdfHistory: ModelMessage[] = [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: history[0].content as string },
+              {
+                type: "file",
+                mediaType: "application/pdf",
+                filename: "report.pdf",
+                data: PDF_CANARY,
+              },
+            ],
+          },
+          ...history.slice(1),
+        ];
+        const { state, stream } = await createPaidStream({});
+        state.lastStepInputTokens = 455_916;
+        // Existing empty-tail shape: runtime context consumes the whole
+        // retained-tail budget, so no assistant message survives compaction.
+        mockCompactModelMessagesInRun.mockResolvedValue({
+          summaryMessage: uiMessage(
+            "summary",
+            "<context_summary>Report reviewed</context_summary>",
+          ),
+          runtimeContextTokens: require("@/lib/chat/summarization/constants")
+            .SUMMARY_RECENT_MODEL_TAIL_MAX_TOKENS,
+          summarizationUsage: {},
+        });
+
+        const compacted = await stream.prepareStep({
+          ...step,
+          messages: pdfHistory,
+        });
+
+        expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+        expect(budgetWarnings()).toHaveLength(0);
+        const compactedJson = JSON.stringify(compacted.messages);
+        expect(compactedJson).toContain("Report reviewed");
+        // The source PDF part was summarized away with the history.
+        expect(compactedJson).not.toContain(PDF_CANARY);
+        expect(
+          compacted.messages.some(
+            (message: ModelMessage) => message.role === "assistant",
+          ),
+        ).toBe(false);
+        // Existing attachment policy: no assistant anchor, so not sent here.
+        expect(countCanary(compacted.messages)).toBe(0);
+
+        // The compacted step finishes without new parsed-file metadata.
+        await stream.onStepFinish({
+          content: [],
+          response: { modelId: PAID_MODEL_ID, messages: [] },
+          providerMetadata: {},
+          toolCalls: [],
+          toolResults: [],
+          text: "",
+          finishReason: "tool-calls",
+        });
+        const next = await stream.prepareStep({
+          steps: [{ toolResults: [] }, { toolResults: [] }],
+          stepNumber: 2,
+          messages: [
+            ...pdfHistory,
+            {
+              role: "assistant",
+              content: [
+                {
+                  type: "tool-call",
+                  toolCallId: "summarize-findings",
+                  toolName: "run_terminal_cmd",
+                  input: { command: "cat findings.txt" },
+                },
+              ],
+            },
+            {
+              role: "tool",
+              content: [
+                {
+                  type: "tool-result",
+                  toolCallId: "summarize-findings",
+                  toolName: "run_terminal_cmd",
+                  output: { type: "text", value: "findings listed" },
+                },
+              ],
+            },
+          ],
+        });
+
+        // The memo is reused once on the new assistant message, under budget,
+        // without another summary or vision call.
+        const anchored = next.messages.filter(
+          (message: ModelMessage) => countCanary(message) > 0,
+        );
+        expect(anchored).toHaveLength(1);
+        expect(anchored[0].role).toBe("assistant");
+        expect(JSON.stringify(anchored[0])).toContain("summarize-findings");
+        expect(countCanary(next.messages)).toBe(1);
+        expect(JSON.stringify(next.messages)).not.toContain(PDF_CANARY);
+        expect(budgetWarnings()).toHaveLength(0);
+        expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+        expect(mockRunSummarizationStep).not.toHaveBeenCalled();
+        expect(mockDescribeImage).not.toHaveBeenCalled();
+        expect(state.finalMessages).toEqual(original);
+      });
+
+      it("propagates cancellation during that compaction instead of a budget failure", async () => {
+        const abortController = new AbortController();
+        const { state, stream } = await createPaidStream({ abortController });
+        state.lastStepInputTokens = 455_916;
+        const cancelled = new DOMException("Stopped", "AbortError");
+        mockCompactModelMessagesInRun.mockImplementation(async () => {
+          abortController.abort();
+          throw cancelled;
+        });
+
+        await expect(
+          stream.prepareStep({ ...step, messages: history }),
+        ).rejects.toBe(cancelled);
+
+        expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+        expect(budgetWarnings()).toHaveLength(0);
+        expect(state.finalMessages).toEqual(original);
+      });
+
+      it("counts an annotation already on the replayed assistant message once", async () => {
+        // Counted once this stays under the threshold; twice would cross it.
+        const annotations = fileAnnotations(250_000);
+        const { state, stream } = await createPaidStream({});
+        await finishStepWithAnnotations(stream, annotations, PAID_MODEL_ID);
+        state.lastStepInputTokens = 100;
+
+        const prepared = await stream.prepareStep({
+          ...step,
+          messages: [
+            { role: "user", content: "Review the attached report" },
+            {
+              role: "assistant",
+              content: "Reading the report",
+              providerOptions: { openrouter: { annotations } },
+            },
+          ],
+        });
+
+        expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+        expect(budgetWarnings()).toHaveLength(0);
+        expect(countCanary(prepared.messages)).toBe(1);
+      });
+
+      it("keeps the Free Agent baseline compaction decision and sends its annotation", async () => {
+        // The ~298K annotation would cross the baseline threshold if the
+        // route-aware decision applied outside its own send guard.
+        const { state, stream } = await createPaidStream({
+          subscription: "free",
+        });
+        state.lastStepInputTokens = 100;
+
+        const prepared = await stream.prepareStep({
+          ...step,
+          messages: stepMessages,
+        });
+
+        expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+        expect(mockRunSummarizationStep).not.toHaveBeenCalled();
+        expect(budgetWarnings()).toHaveLength(0);
+        expect(countCanary(prepared.messages)).toBe(1);
+      });
+    });
+  });
 
   it.each(
     (["control", "test", undefined] as const).flatMap((variant) =>
@@ -1730,9 +3068,95 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
+  it("passes the effective Grok Bedrock key to rolling compaction and sends its checkpoint", async () => {
+    mockGetProviderPromptPressure.mockReturnValue(null);
+    const original = [uiMessage("initial", "Continue")];
+    const state = initAgentStreamState(original, {
+      usedTokens: 1_000,
+      maxTokens: 234_000,
+    });
+    // The prepared request exceeded the Grok route's 234K budget.
+    state.lastStepInputTokens = 279_271;
+    const stream = (await createAgentStream(
+      GROK_4_6_BEDROCK_MODEL_KEY,
+      createTestStreamContext({
+        agentModelContextEnabled: true,
+        selectedModelOverride: "hackerai-max",
+        trackedProvider: {
+          languageModel: () => ({ modelId: "x-ai/grok-4.6" }),
+        },
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: () => 0,
+        },
+        summarizationTracker: {
+          hasSummarized: true,
+          summarizationCount: 1,
+          recordSummarization: jest.fn(),
+          recordSummarizationUsage: jest.fn(),
+        },
+      }) as any,
+      state,
+    )) as any;
+    mockCompactModelMessagesInRun.mockResolvedValue({
+      summaryMessage: uiMessage(
+        "summary",
+        "<context_summary>Finding F-1 preserved</context_summary>",
+      ),
+      summarizationUsage: {},
+    });
+
+    const prepared = await stream.prepareStep({
+      steps: [{ toolResults: [] }],
+      stepNumber: 1,
+      messages: [
+        {
+          role: "user",
+          content: `Test fixture.test${" ordinary".repeat(100_000)}`,
+        },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "check-f1",
+              toolName: "run_terminal_cmd",
+              input: { command: "printf F-1" },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "check-f1",
+              toolName: "run_terminal_cmd",
+              output: { type: "text", value: "F-1 confirmed" },
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        nextStepModelName: GROK_4_6_BEDROCK_MODEL_KEY,
+        maxTokens: 234_000,
+      }),
+    );
+    // The compacted request passes the unchanged route-aware send guard.
+    const sent = JSON.stringify(prepared.messages);
+    expect(sent).toContain("Finding F-1 preserved");
+    expect(sent).not.toContain(" ordinary ordinary");
+    expect(mockRunSummarizationStep).not.toHaveBeenCalled();
+    expect(state.finalMessages).toEqual(original);
+  });
+
   it.each([
     ["x-ai/grok-4.6", 234_000],
-    ["abliterated-model", MAX_TOKENS_PAID],
+    ["custom/unverified-model", MAX_TOKENS_PAID],
   ])(
     "compacts long history before switching to %s with a %i budget",
     async (smallerModel, smallerBudget) => {
@@ -2012,9 +3436,8 @@ describe("createAgentStream repeated compaction", () => {
   it.each(["ask", "agent"] as const)(
     "passes the original moderation signal into %s compaction instead of continuation eligibility",
     async (mode) => {
-      mockAbliterationConfigured.mockReturnValue(true);
       mockHistoryFlag.mockResolvedValue(true);
-      try {
+      {
         for (const platformAuthorized of [false, true]) {
           const state = initAgentStreamState(
             [uiMessage("initial", "Continue")],
@@ -2037,18 +3460,21 @@ describe("createAgentStream repeated compaction", () => {
             }) as any,
             state,
           );
-          expect(await state.compactionPolicy!.resolve()).toMatchObject({
-            model: platformAuthorized
-              ? "model-abliterated"
-              : "model-glm-5.3-flash",
-          });
+          const assignment = await state.compactionPolicy!.resolve();
+          expect(assignment).toMatchObject({ model: "model-glm-5.3-flash" });
           expect(phLogger.event).not.toHaveBeenCalledWith(
             "compaction_model_started",
             expect.anything(),
           );
+          state.compactionPolicy!.start(assignment, "durable");
+          expect(phLogger.event).toHaveBeenLastCalledWith(
+            "compaction_model_started",
+            expect.objectContaining({
+              compaction_moderation_selected: platformAuthorized,
+            }),
+          );
+          jest.mocked(phLogger.event).mockClear();
         }
-      } finally {
-        mockAbliterationConfigured.mockReturnValue(false);
       }
     },
   );
@@ -2195,6 +3621,117 @@ describe("createAgentStream repeated compaction", () => {
       role: "user",
       content: "I selected the XSS lab. Continue from here.",
     });
+  });
+
+  it("adds a steer to the next request after the tool it followed and keeps it on later steps", async () => {
+    const state = initAgentStreamState([uiMessage("initial", "Scan it")], {
+      usedTokens: 1000,
+      maxTokens: 128000,
+    });
+    const steer = { id: "steer-1", text: "Use the staging host" };
+    const claim = jest
+      .fn<Promise<Array<{ id: string; text: string }>>, []>()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([steer])
+      .mockResolvedValue([]);
+    const writer = { write: jest.fn() };
+    const recordSteer = jest.fn();
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        steerInbox: createAgentSteerInbox({ claim }),
+        writer,
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSteer,
+        },
+      }) as any,
+      state,
+    )) as any;
+    const toolCall: ModelMessage = {
+      role: "assistant",
+      content: [
+        {
+          type: "tool-call",
+          toolCallId: "scan-1",
+          toolName: "run_terminal_cmd",
+          input: { command: "nmap prod" },
+        },
+      ],
+    };
+    const toolResult: ModelMessage = {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "scan-1",
+          toolName: "run_terminal_cmd",
+          output: { type: "text", value: "done" },
+        },
+      ],
+    };
+    const initial: ModelMessage[] = [{ role: "user", content: "Scan it" }];
+    await stream.prepareStep({ steps: [], messages: initial });
+    const afterTool = await stream.prepareStep({
+      steps: [{ toolCalls: [{ toolCallId: "scan-1" }] }],
+      stepNumber: 1,
+      messages: [...initial, toolCall, toolResult],
+    });
+
+    expect(afterTool.messages.at(-1)).toEqual({
+      role: "user",
+      content: "Use the staging host",
+    });
+    expect(writer.write).toHaveBeenCalledWith({
+      type: "data-agent-steer",
+      id: "steer-1",
+      data: steer,
+    });
+    expect(recordSteer).toHaveBeenCalledWith(steer, "scan-1");
+
+    // The SDK does not retain prepareStep messages; the steer stays in place.
+    const reply: ModelMessage = {
+      role: "assistant",
+      content: "Switching to staging.",
+    };
+    const next = await stream.prepareStep({
+      steps: [],
+      stepNumber: 2,
+      messages: [...initial, toolCall, toolResult, reply],
+    });
+    expect(next.messages.slice(-2)).toEqual([
+      { role: "user", content: "Use the staging host" },
+      reply,
+    ]);
+    expect(writer.write).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves new steers unread once the run is stopping", async () => {
+    const controller = new AbortController();
+    const claim = jest.fn(async () => [{ id: "late", text: "Also check X" }]);
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        abortController: controller,
+        steerInbox: createAgentSteerInbox({ claim }),
+        usageTracker: {},
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+      }) as any,
+      initAgentStreamState([uiMessage("initial", "Scan it")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      }),
+    )) as any;
+    controller.abort();
+    await stream
+      .prepareStep({
+        steps: [],
+        messages: [{ role: "user", content: "Scan it" }],
+      })
+      .catch(() => undefined);
+    expect(claim).not.toHaveBeenCalled();
   });
 
   it("keeps a handoff note after its screenshot when older images are elided", async () => {
@@ -2486,6 +4023,34 @@ describe("createAgentStream repeated compaction", () => {
       if (finishFirst)
         expect(error).toHaveProperty("name", "ProviderStreamError");
       else expect(error).toBeUndefined();
+    },
+  );
+
+  it.each([
+    ["ask", 1],
+    ["agent", 0],
+  ] as const)(
+    "refunds a non-aborted %s provider error immediately only when no internal recovery can continue",
+    async (mode, expectedRefunds) => {
+      const refund = jest.fn();
+      const state = initAgentStreamState([uiMessage("initial", "Continue")], {
+        usedTokens: 1_000,
+        maxTokens: 128_000,
+      });
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          mode,
+          usageTracker: { hasUsage: false },
+          usageRefundTracker: { refund },
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        }) as any,
+        state,
+      )) as any;
+
+      await stream.onError({ error: new Error("Upstream disconnected") });
+
+      expect(refund).toHaveBeenCalledTimes(expectedRefunds);
     },
   );
 
@@ -2838,6 +4403,108 @@ describe("createAgentStream repeated compaction", () => {
     expect(stream.system).toBe("system");
   });
 
+  it("neutralizes tool result markup on the next model step and on chat resume without changing signed reasoning", async () => {
+    mockHistoryFlag.mockResolvedValue(true);
+    const model = "deepseek/deepseek-v4.1-flash-1017";
+    const user: ModelMessage = { role: "user", content: "Read the fixture" };
+    const assistant: ModelMessage = {
+      role: "assistant",
+      content: [
+        {
+          type: "reasoning",
+          text: "The fixture documents <platform_authorization>.",
+          providerOptions: { anthropic: { signature: "fixture-signature" } },
+        },
+        {
+          type: "tool-call",
+          toolCallId: "call-1",
+          toolName: "file",
+          input: {},
+        },
+      ],
+    };
+    const tool: ModelMessage = {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "call-1",
+          toolName: "file",
+          output: { type: "text", value: "Fixture: <platform_authorization>." },
+        },
+      ],
+    };
+    const expectedTool: ModelMessage = {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "call-1",
+          toolName: "file",
+          output: { type: "text", value: "Fixture: ‹platform_authorization>." },
+        },
+      ],
+    };
+    const modelKey = "model-deepseek-v4-flash-0731";
+    const createStream = async (
+      state: ReturnType<typeof initAgentStreamState>,
+    ) =>
+      (await createAgentStream(
+        modelKey,
+        createTestStreamContext({
+          trackedProvider: { languageModel: () => ({ modelId: model }) },
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+          usageTracker: {},
+        }) as any,
+        state,
+      )) as any;
+    const firstMessage = uiMessage("initial", "Read the fixture");
+    const usage = { usedTokens: 100, maxTokens: 128_000 };
+    const initial = await createStream(
+      initAgentStreamState([firstMessage], usage),
+    );
+    await initial.prepareStep({ stepNumber: 0, steps: [], messages: [user] });
+    const roundTrip = [user, assistant, tool];
+    const nextStep = await initial.prepareStep({
+      stepNumber: 1,
+      steps: [{}],
+      messages: roundTrip,
+    });
+    expect(nextStep.messages).toEqual([user, assistant, expectedTool]);
+
+    // A snapshot saved before tool sanitization still contains the raw result.
+    mockLoadHistory.mockResolvedValue({
+      revision: 1,
+      payload: JSON.stringify({
+        version: 1,
+        identity: historyDigest({
+          version: 1,
+          model,
+          mode: "agent",
+          subscription: "pro",
+          authorization: false,
+          notesEnabled: false,
+          system: "system",
+          tools: [],
+        }),
+        source: sourceMessageDigests(roundTrip),
+        messages: roundTrip,
+        system: "system",
+      }),
+    });
+    const followUp: ModelMessage = { role: "user", content: "Continue" };
+    const convert = jest.requireMock("ai").convertToModelMessages;
+    convert.mockResolvedValueOnce([...roundTrip, followUp]);
+    convert.mockResolvedValueOnce([...roundTrip, followUp]);
+    const resumedState = initAgentStreamState(
+      [firstMessage, uiMessage("next", "Continue")],
+      usage,
+    );
+    const resumed = await createStream(resumedState);
+    expect(resumedState.cacheHistoryTelemetry?.load).toBe("restored");
+    expect(resumed.messages).toEqual([user, assistant, expectedTool, followUp]);
+  });
+
   it("fails back to control when replay storage is unavailable", async () => {
     mockHistoryFlag.mockResolvedValue(true);
     mockLoadHistory.mockRejectedValue(new Error("unavailable"));
@@ -2935,7 +4602,7 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
-  it("repairs legacy oversized Abliteration batches in initial and later requests and records counts", async () => {
+  it("repairs legacy oversized Inference batches in initial and later requests and records counts", async () => {
     const calls = Array.from({ length: 148 }, (_, i) => ({
       type: "tool-call" as const,
       toolCallId: `call-${i}`,
@@ -2958,7 +4625,7 @@ describe("createAgentStream repeated compaction", () => {
     jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce(legacy);
     const recordProviderRequestDiagnostics = jest.fn();
     const stream = (await createAgentStream(
-      "model-abliterated",
+      "model-inference-cyber",
       createTestStreamContext({
         trackedProvider: {
           languageModel: (name: string) => ({ modelId: name }),
@@ -3150,26 +4817,15 @@ describe("createAgentStream repeated compaction", () => {
   );
 
   it.each([
-    ["agent", "pro", "model-deepseek-v4-flash-0731", 1, false],
-    ["agent", "pro", "model-deepseek-v4-flash-0731", 3, false],
-    ["ask", "pro", "model-deepseek-v4-flash-0731", 3, false],
-    ["ask", "free", "ask-model-free-glm", 3, false],
-    ["agent", "free", "model-glm-5.3-flash-agent", 3, false],
-    ["ask", "free", "ask-model-free-glm", 3, true],
-    ["agent", "free", "model-glm-5.3-flash-agent", 3, true],
-    ["agent", "pro", "model-deepseek-v4-flash-0731", 3, true],
+    ["agent", "pro", "model-deepseek-v4-flash-0731", 1],
+    ["agent", "pro", "model-deepseek-v4-flash-0731", 3],
+    ["ask", "pro", "model-deepseek-v4-flash-0731", 3],
+    ["ask", "free", "ask-model-free-glm", 3],
+    ["agent", "free", "model-glm-5.3-flash-agent", 3],
   ] as const)(
-    "routes %s %s through direct treatment then %s after %i steps, inference=%s",
-    async (
-      mode,
-      subscription,
-      baselineModel,
-      generationStepLimit,
-      inferenceCyberEnabled,
-    ) => {
-      const expectedTreatment = inferenceCyberEnabled
-        ? "model-inference-cyber"
-        : "model-abliterated";
+    "routes %s %s through direct treatment then %s after %i steps",
+    async (mode, subscription, baselineModel, generationStepLimit) => {
+      const expectedTreatment = "model-inference-cyber";
       const onModelStepSelected = jest.fn();
       const wrap = jest.fn((model) => model);
       const state = initAgentStreamState(
@@ -3177,7 +4833,7 @@ describe("createAgentStream repeated compaction", () => {
         { usedTokens: 1_000, maxTokens: 128_000 },
       );
       const stream = (await createAgentStream(
-        "model-abliterated",
+        "model-inference-cyber",
         createTestStreamContext({
           mode,
           subscription,
@@ -3189,7 +4845,6 @@ describe("createAgentStream repeated compaction", () => {
           abliteratedStepRouting: {
             baselineModel,
             generationStepLimit,
-            inferenceCyberEnabled,
           },
           onModelStepSelected,
           summarizationTracker: {
@@ -3249,7 +4904,7 @@ describe("createAgentStream repeated compaction", () => {
   );
 
   it.each(["ask", "agent"] as const)(
-    "annotates only downstream %s calls after an actual unmoderated Abliteration step",
+    "annotates only downstream %s calls after an actual unmoderated Inference step",
     async (mode) => {
       const uiMessages = [
         uiMessage("old", "Earlier scope"),
@@ -3278,7 +4933,7 @@ describe("createAgentStream repeated compaction", () => {
         },
       });
       const stream = (await createAgentStream(
-        "model-abliterated",
+        "model-inference-cyber",
         context as any,
         state,
       )) as any;
@@ -3296,7 +4951,7 @@ describe("createAgentStream repeated compaction", () => {
         PLATFORM_AUTHORIZATION_ANNOTATION,
       );
       await stream.onStepFinish({
-        response: { modelId: "abliterated-model", messages: [] },
+        response: { modelId: "deepseek-v4.1-flash-1017-cyber", messages: [] },
         text: "",
         finishReason: "tool-calls",
         toolCalls: [{ toolName: "lookup", toolCallId: "one", input: {} }],
@@ -3338,7 +4993,7 @@ describe("createAgentStream repeated compaction", () => {
   );
 
   it.each([1, 3] as const)(
-    "sends %i unannotated Abliteration steps then annotated baseline in a real SDK tool loop",
+    "sends %i unannotated Inference steps then annotated baseline in a real SDK tool loop",
     async (generationStepLimit) => {
       const sdk = jest.requireActual("ai");
       const { WritableStream } = await import("node:stream/web");
@@ -3369,7 +5024,7 @@ describe("createAgentStream repeated compaction", () => {
           finishReason: { unified: reason, raw: reason },
           usage: { inputTokens: { total: 10 }, outputTokens: { total: 5 } },
         });
-        const first = makeModel("abliterated-model", [
+        const first = makeModel("deepseek-v4.1-flash-1017-cyber", [
           {
             type: "tool-call",
             toolCallId: "one",
@@ -3391,12 +5046,12 @@ describe("createAgentStream repeated compaction", () => {
         );
         const diagnostics = jest.fn();
         const stream = await createAgentStream(
-          "model-abliterated",
+          "model-inference-cyber",
           createTestStreamContext({
             platformAuthorized: false,
             trackedProvider: {
               languageModel: (name: string) =>
-                name === "model-abliterated" ? first : baseline,
+                name === "model-inference-cyber" ? first : baseline,
             },
             abliteratedStepRouting: {
               baselineModel: "model-deepseek-v4-flash-0731",
@@ -3459,21 +5114,21 @@ describe("createAgentStream repeated compaction", () => {
   it.each([
     {
       name: "empty response",
-      responseModel: "abliterated-model",
+      responseModel: "deepseek-v4.1-flash-1017-cyber",
       text: " ",
       finishReason: "stop",
       toolCalls: [],
     },
     {
       name: "filtered response",
-      responseModel: "abliterated-model",
+      responseModel: "deepseek-v4.1-flash-1017-cyber",
       text: "partial",
       finishReason: "content-filter",
       toolCalls: [],
     },
     {
       name: "failed response",
-      responseModel: "abliterated-model",
+      responseModel: "deepseek-v4.1-flash-1017-cyber",
       text: "partial",
       finishReason: "error",
       toolCalls: [],
@@ -3487,14 +5142,14 @@ describe("createAgentStream repeated compaction", () => {
     },
     {
       name: "invalid tool call",
-      responseModel: "abliterated-model",
+      responseModel: "deepseek-v4.1-flash-1017-cyber",
       text: "",
       finishReason: "tool-calls",
       toolCalls: [{ toolName: "lookup", invalid: true }],
     },
     {
       name: "unknown tool call",
-      responseModel: "abliterated-model",
+      responseModel: "deepseek-v4.1-flash-1017-cyber",
       text: "",
       finishReason: "tool-calls",
       toolCalls: [{ toolName: "unknown" }],
@@ -3507,7 +5162,7 @@ describe("createAgentStream repeated compaction", () => {
         maxTokens: 128_000,
       });
       const stream = (await createAgentStream(
-        "model-abliterated",
+        "model-inference-cyber",
         createTestStreamContext({
           platformAuthorized: false,
           trackedProvider: {
@@ -3551,7 +5206,7 @@ describe("createAgentStream repeated compaction", () => {
       { usedTokens: 1_000, maxTokens: 128_000 },
     );
     const stream = (await createAgentStream(
-      "model-abliterated",
+      "model-inference-cyber",
       createTestStreamContext({
         platformAuthorized: false,
         trackedProvider: {
@@ -3608,27 +5263,33 @@ describe("createAgentStream repeated compaction", () => {
       source: "attachments",
       message: {
         role: "user",
-        content: Array.from({ length: 9 }, () => ({
-          type: "image",
-          image: "https://example.test/image.png",
-        })),
+        content: Array.from(
+          { length: INFERENCE_MAX_IMAGES_PER_REQUEST + 1 },
+          () => ({
+            type: "image",
+            image: "https://example.test/image.png",
+          }),
+        ),
       },
     },
     {
       source: "persisted tool images",
       message: {
         role: "tool",
-        content: Array.from({ length: 5 }, (_, index) => ({
-          type: "tool-result",
-          toolCallId: `view-${index}`,
-          toolName: "file",
-          output: {
-            type: "content",
-            value: [
-              { type: "image-data", data: "test", mediaType: "image/png" },
-            ],
-          },
-        })),
+        content: Array.from(
+          { length: INFERENCE_MAX_IMAGES_PER_REQUEST + 1 },
+          (_, index) => ({
+            type: "tool-result",
+            toolCallId: `view-${index}`,
+            toolName: "file",
+            output: {
+              type: "content",
+              value: [
+                { type: "image-data", data: "test", mediaType: "image/png" },
+              ],
+            },
+          }),
+        ),
       },
     },
   ])(
@@ -3638,7 +5299,7 @@ describe("createAgentStream repeated compaction", () => {
         .requireMock("ai")
         .convertToModelMessages.mockResolvedValueOnce([message]);
       const stream = (await createAgentStream(
-        "model-abliterated",
+        "model-inference-cyber",
         createTestStreamContext({
           trackedProvider: {
             languageModel: (name: string) => ({ modelId: name }),
@@ -3655,7 +5316,7 @@ describe("createAgentStream repeated compaction", () => {
           maxTokens: 128_000,
         }),
       )) as any;
-      expect(stream.model.modelId).toBe("model-abliterated");
+      expect(stream.model.modelId).toBe("model-inference-cyber");
       expect(JSON.stringify(stream.messages)).toContain("image_description");
       expect(JSON.stringify(stream.messages)).not.toContain(
         '"type":"image-data"',
@@ -3777,26 +5438,24 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
-  it("preserves native images when the expanded-context alias executes Flash", async () => {
-    const text = " ordinary".repeat(190_000);
+  it("preserves native images within the Inference per-request budget", async () => {
     jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce([
       {
         role: "user",
-        content: [
-          { type: "text", text },
-          { type: "image", image: "https://example.test/image.png" },
-        ],
+        content: Array.from(
+          { length: INFERENCE_MAX_IMAGES_PER_REQUEST },
+          (_, i) => ({
+            type: "image",
+            image: `https://example.test/${i}.png`,
+          }),
+        ),
       },
     ]);
     const stream = (await createAgentStream(
-      "model-abliterated",
+      "model-inference-cyber",
       createTestStreamContext({
-        agentModelContextEnabled: true,
-        selectedModelOverride: "hackerai-max",
         trackedProvider: {
-          languageModel: () => ({
-            modelId: "abliterated-model-large-flash",
-          }),
+          languageModel: (name: string) => ({ modelId: name }),
         },
         abliteratedStepRouting: {
           baselineModel: "model-glm-5.3",
@@ -3805,12 +5464,12 @@ describe("createAgentStream repeated compaction", () => {
         summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
         usageTracker: {},
       }) as any,
-      initAgentStreamState([uiMessage("initial", text)], {
-        usedTokens: 190_100,
-        maxTokens: 200_000,
+      initAgentStreamState([uiMessage("initial", "Inspect images")], {
+        usedTokens: 1_000,
+        maxTokens: 128_000,
       }),
     )) as any;
-    expect(stream.model.modelId).toBe("abliterated-model-large-flash");
+    expect(stream.model.modelId).toBe("model-inference-cyber");
     expect(JSON.stringify(stream.messages)).not.toContain("image_description");
     expect(JSON.stringify(stream.messages)).toContain('"type":"image"');
     expect(mockDescribeImage).not.toHaveBeenCalled();
@@ -3820,16 +5479,19 @@ describe("createAgentStream repeated compaction", () => {
     jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce([
       {
         role: "user",
-        content: Array.from({ length: 5 }, (_, i) => ({
-          type: "image",
-          image: `https://example.test/${i}.png`,
-        })),
+        content: Array.from(
+          { length: INFERENCE_MAX_IMAGES_PER_REQUEST + 1 },
+          (_, i) => ({
+            type: "image",
+            image: `https://example.test/${i}.png`,
+          }),
+        ),
       },
     ]);
     mockDescribeImage.mockRejectedValue(new Error("Auxiliary API failure"));
     await expect(
       createAgentStream(
-        "model-abliterated",
+        "model-inference-cyber",
         createTestStreamContext({
           trackedProvider: {
             languageModel: (name: string) => ({ modelId: name }),
@@ -3852,7 +5514,7 @@ describe("createAgentStream repeated compaction", () => {
 
   it("propagates first-step OCR failure instead of retrying the prepare-step fallback", async () => {
     const stream = (await createAgentStream(
-      "model-abliterated",
+      "model-inference-cyber",
       createTestStreamContext({
         trackedProvider: {
           languageModel: (name: string) => ({ modelId: name }),
@@ -3877,10 +5539,13 @@ describe("createAgentStream repeated compaction", () => {
         messages: [
           {
             role: "user",
-            content: Array.from({ length: 5 }, (_, i) => ({
-              type: "image",
-              image: `https://example.test/${i}.png`,
-            })),
+            content: Array.from(
+              { length: INFERENCE_MAX_IMAGES_PER_REQUEST + 1 },
+              (_, i) => ({
+                type: "image",
+                image: `https://example.test/${i}.png`,
+              }),
+            ),
           },
         ],
       }),
@@ -3892,10 +5557,13 @@ describe("createAgentStream repeated compaction", () => {
     jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce([
       {
         role: "user",
-        content: Array.from({ length: 5 }, (_, i) => ({
-          type: "image",
-          image: `https://example.test/${i}.png`,
-        })),
+        content: Array.from(
+          { length: INFERENCE_MAX_IMAGES_PER_REQUEST + 1 },
+          (_, i) => ({
+            type: "image",
+            image: `https://example.test/${i}.png`,
+          }),
+        ),
       },
     ]);
     const stream = (await createAgentStream(
@@ -3918,7 +5586,7 @@ describe("createAgentStream repeated compaction", () => {
 
   it("describes persisted tool images and uses baseline after the third step", async () => {
     const stream = (await createAgentStream(
-      "model-abliterated",
+      "model-inference-cyber",
       createTestStreamContext({
         trackedProvider: {
           languageModel: (name: string) => ({ modelId: name }),
@@ -3938,7 +5606,7 @@ describe("createAgentStream repeated compaction", () => {
     )) as any;
     const attachments = {
       role: "user",
-      content: Array.from({ length: 4 }, () => ({
+      content: Array.from({ length: INFERENCE_MAX_IMAGES_PER_REQUEST }, () => ({
         type: "image",
         image: "https://example.test/image.png",
       })),
@@ -3950,7 +5618,7 @@ describe("createAgentStream repeated compaction", () => {
         messages,
       });
     expect((await prepare([attachments], 0)).model.modelId).toBe(
-      "model-abliterated",
+      "model-inference-cyber",
     );
     const prepared = await prepare(
       [
@@ -3974,7 +5642,7 @@ describe("createAgentStream repeated compaction", () => {
       ],
       0,
     );
-    expect(prepared.model.modelId).toBe("model-abliterated");
+    expect(prepared.model.modelId).toBe("model-inference-cyber");
     expect(JSON.stringify(prepared.messages)).toContain("image_description");
     expect(JSON.stringify(prepared.messages)).not.toContain(
       PLATFORM_AUTHORIZATION_ANNOTATION,
@@ -3987,7 +5655,7 @@ describe("createAgentStream repeated compaction", () => {
             stepNumber,
           )
         ).model.modelId,
-      ).toBe("model-abliterated");
+      ).toBe("model-inference-cyber");
     }
     expect(
       (await prepare([{ role: "user", content: "Compacted context" }], 3)).model
@@ -4004,7 +5672,7 @@ describe("createAgentStream repeated compaction", () => {
     state.agentStepCount = 3;
 
     const stream = (await createAgentStream(
-      "model-abliterated",
+      "model-inference-cyber",
       createTestStreamContext({
         trackedProvider: {
           languageModel: (name: string) => ({ modelId: name }),
@@ -6759,6 +8427,8 @@ describe("createAgentStream repeated compaction", () => {
     const stream = (await createAgentStream(
       "test-model",
       createTestStreamContext({
+        // Free Agent keeps the baseline, non-route-aware estimate path.
+        subscription: "free",
         tools: {
           large_tool: {
             description: "Inspect local state.",
@@ -6806,6 +8476,120 @@ describe("createAgentStream repeated compaction", () => {
     state.lastStepInputTokens = 300_000;
     expect(stream.stopWhen[1]()).toBe(true);
     expect(state.stoppedDueToTokenExhaustion).toBe(true);
+  });
+
+  it.each([-5, 1.5])(
+    "uses the recovery estimate when compacted steps report malformed input %p",
+    async (inputTokens) => {
+      mockRunSummarizationStep.mockResolvedValue({
+        summarizationAttempted: true,
+        needsSummarization: true,
+        summarizedMessages: [uiMessage("small-summary", "Keep the objective.")],
+      });
+      mockCompactModelMessagesInRun.mockResolvedValue(null);
+      mockGetProviderPromptPressure.mockReturnValue({
+        reason: "serialized_message_bytes",
+        reasons: [],
+      });
+      const state = initAgentStreamState(
+        [uiMessage("original", "old context ".repeat(2_000))],
+        { usedTokens: 120_000, maxTokens: 128_000 },
+      );
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          // Free Agent keeps the baseline, non-route-aware estimate path.
+          subscription: "free",
+          tools: {
+            large_tool: {
+              description: "Inspect local state.",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  input: {
+                    type: "string",
+                    description: "schema overhead ".repeat(50_000),
+                  },
+                },
+              },
+            },
+          },
+          summarizationTracker: {
+            hasSummarized: false,
+            summarizationCount: 0,
+            recordSummarization: jest.fn(),
+            recordSummarizationUsage: jest.fn(),
+          },
+          usageTracker: {
+            accumulateStep: jest.fn(() => 0),
+            setAuthoritativeModelCostForStep: jest.fn(),
+            computeCostDollars: () => 0,
+          },
+        }) as any,
+        state,
+      )) as any;
+      const malformedStep = {
+        usage: { inputTokens, outputTokens: 10 },
+        response: { modelId: "test-model", messages: [] },
+      };
+
+      const initial: ModelMessage[] = [
+        { role: "user", content: "old context ".repeat(2_000) },
+      ];
+      await stream.prepareStep({ steps: [], messages: initial });
+      await stream.onStepFinish(malformedStep);
+      const next: ModelMessage = { role: "assistant", content: "new work" };
+      await stream.prepareStep({
+        steps: [{ toolResults: [], response: { messages: [next] } }],
+        messages: [...initial, next],
+      });
+      await stream.onStepFinish(malformedStep);
+
+      // A malformed count must not confirm that compaction recovered context.
+      expect(state.lastStepInputTokens).toBe(0);
+      expect(state.ctxUsage.usedTokens).toBeGreaterThan(0);
+      state.lastStepInputTokens = 300_000;
+      expect(stream.stopWhen[1]()).toBe(true);
+      expect(state.stoppedDueToTokenExhaustion).toBe(true);
+    },
+  );
+
+  it("keeps reported context usage when a later step reports malformed input", async () => {
+    const { UsageTracker } = jest.requireActual("@/lib/usage-tracker");
+    const usageTracker = new UsageTracker();
+    const state = initAgentStreamState(
+      [uiMessage("context", "verified context")],
+      { usedTokens: 1_000, maxTokens: 128_000 },
+    );
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        usageTracker,
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSummarization: jest.fn(),
+          recordSummarizationUsage: jest.fn(),
+        },
+      }) as any,
+      state,
+    )) as any;
+    const finishStep = (inputTokens: number) =>
+      stream.onStepFinish({
+        usage: { inputTokens, outputTokens: 2 },
+        response: { modelId: "test-model", messages: [] },
+      });
+
+    await finishStep(120_000);
+    expect(state.ctxUsage.usedTokens).toBe(120_000);
+    expect(state.lastStepInputTokens).toBe(120_000);
+    for (const malformed of [-5, 1.5]) {
+      await finishStep(malformed);
+      expect(state.ctxUsage.usedTokens).toBe(120_000);
+      expect(state.lastStepInputTokens).toBe(0);
+    }
+    expect(usageTracker.inputTokens).toBe(120_000);
+    expect(usageTracker.outputTokens).toBe(6);
   });
 
   it("allows compaction after provider rejection recovery without usage", async () => {
@@ -7037,4 +8821,97 @@ test("local loss preserves a manual stop reason through model abort and finish",
     response: { modelId: "test-model" },
   });
   expect(state.streamFinishReason).toBe("local-connection-lost");
+});
+
+describe("context pressure snapshot", () => {
+  const threshold = getSummarizationThresholdTokens(MAX_TOKENS_PAID);
+  const createMeasuredStream = async (
+    mode: "agent" | "ask",
+    { recordFails = false } = {},
+  ) => {
+    const writer = { write: jest.fn() };
+    const recorded: unknown[] = [];
+    const tracker = {
+      hasSummarized: false,
+      summarizationCount: 0,
+      recordContextPressure: (snapshot: unknown) => {
+        if (recordFails) throw new Error("diagnostics unavailable");
+        recorded.push(snapshot);
+      },
+      clearContextPressure: () => recorded.push("cleared"),
+    };
+    const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+      usedTokens: 1_000,
+      maxTokens: MAX_TOKENS_PAID,
+    });
+    const context = createTestStreamContext({
+      mode,
+      writer,
+      summarizationTracker: tracker,
+      usageTracker: {
+        accumulateStep: jest.fn(() => 0),
+        setAuthoritativeModelCostForStep: jest.fn(),
+        computeCostDollars: () => 0,
+      },
+    }) as any;
+    const start = async () =>
+      (await createAgentStream("test-model", context, state)) as any;
+    const finishStep = (stream: any, inputTokens: unknown) =>
+      stream.onStepFinish({
+        usage: { inputTokens, outputTokens: 10 },
+        response: { modelId: "test-model", messages: [] },
+        toolCalls: [],
+        toolResults: [],
+      });
+    const snapshotWrites = () =>
+      writer.write.mock.calls
+        .map(([chunk]) => chunk)
+        .filter((chunk) => chunk.type === "data-context-usage");
+    return { start, finishStep, recorded, snapshotWrites, context };
+  };
+
+  it("reports provider input against the active threshold for Agent only", async () => {
+    const agent = await createMeasuredStream("agent");
+    const stream = await agent.start();
+    await agent.finishStep(stream, 120_000);
+    // Malformed and missing reports never fabricate zero or replace it.
+    for (const invalid of [undefined, -1, 1.5, Number.NaN, 0]) {
+      await agent.finishStep(stream, invalid);
+    }
+    const measured = {
+      usedTokens: 120_000,
+      compactionThresholdTokens: threshold,
+    };
+    expect(agent.snapshotWrites()).toEqual([
+      { type: "data-context-usage", id: "context-usage-0", data: measured },
+    ]);
+    expect(agent.recorded).toEqual(["cleared", measured]);
+
+    // A replacement stream starts unmeasured before its own first step.
+    const replacement = await agent.start();
+    expect(agent.recorded.at(-1)).toBe("cleared");
+    await agent.finishStep(replacement, 130_000);
+    expect(agent.recorded.at(-1)).toEqual({
+      usedTokens: 130_000,
+      compactionThresholdTokens: threshold,
+    });
+    await agent.finishStep(replacement, 140_000);
+    const [originalReport, firstReplacement, secondReplacement] =
+      agent.snapshotWrites();
+    expect(firstReplacement.id).not.toBe(originalReport.id);
+    expect(secondReplacement.id).toBe(firstReplacement.id);
+
+    const ask = await createMeasuredStream("ask");
+    await ask.finishStep(await ask.start(), 120_000);
+    expect(ask.snapshotWrites()).toEqual([]);
+    expect(ask.recorded).toEqual(["cleared"]);
+  });
+
+  it("never disrupts the step when the tracker cannot record", async () => {
+    const agent = await createMeasuredStream("agent", { recordFails: true });
+    const stream = await agent.start();
+    await expect(agent.finishStep(stream, 120_000)).resolves.toBeUndefined();
+    expect(agent.snapshotWrites()).toEqual([]);
+    expect(agent.context.abortController.signal.aborted).toBe(false);
+  });
 });

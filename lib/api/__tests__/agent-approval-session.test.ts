@@ -67,4 +67,48 @@ describe("agent approval session lifecycle", () => {
       closeAgentApprovalSession("session-outage", "outage"),
     ).rejects.toThrow();
   });
+
+  it("reports a cancel response only when the SDK call itself fulfilled", async () => {
+    const { cancelAgentTriggerRun } = await import("../agent-approval-session");
+    const onCancelResponse = jest.fn();
+
+    mockRunsCancel.mockResolvedValueOnce({ id: "run-accepted" });
+    await expect(
+      cancelAgentTriggerRun("run-accepted", onCancelResponse),
+    ).resolves.toBe(true);
+    expect(onCancelResponse).toHaveBeenCalledTimes(1);
+
+    for (const status of [400, 404, 409, 410, 422]) {
+      mockRunsCancel.mockRejectedValueOnce(new MockApiError(status));
+      await expect(
+        cancelAgentTriggerRun("run-tolerated", onCancelResponse),
+      ).resolves.toBe(true);
+    }
+    mockRunsCancel.mockRejectedValueOnce(new MockApiError(503));
+    await expect(
+      cancelAgentTriggerRun("run-outage", onCancelResponse),
+    ).rejects.toThrow();
+    await expect(
+      cancelAgentTriggerRun(undefined, onCancelResponse),
+    ).resolves.toBe(false);
+
+    expect(onCancelResponse).toHaveBeenCalledTimes(1);
+    expect(mockRunsCancel.mock.calls.map(([id]) => id)).toEqual([
+      "run-accepted",
+      ...Array(5).fill("run-tolerated"),
+      "run-outage",
+    ]);
+  });
+
+  it("keeps the cancel result when the response callback throws", async () => {
+    const { cancelAgentTriggerRun } = await import("../agent-approval-session");
+    mockRunsCancel.mockResolvedValueOnce({ id: "run-accepted" });
+
+    await expect(
+      cancelAgentTriggerRun("run-accepted", () => {
+        throw new Error("diagnostic failure");
+      }),
+    ).resolves.toBe(true);
+    expect(mockRunsCancel).toHaveBeenCalledTimes(1);
+  });
 });

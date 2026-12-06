@@ -1,9 +1,15 @@
 import { withServiceQueryRecovery } from "@/lib/db/service-query-recovery.node";
 import { captureGoalLifecycle } from "@/lib/goals/analytics";
 import { captureAgentRunAdmitted } from "@/lib/analytics/agent-admission";
-import { api as goalApi } from "@/convex/_generated/api";
-import { getConvexClient as goalConvex } from "@/lib/db/convex-client";
-import { goalServiceKey, reconcileGoal } from "@/lib/goals/server";
+import { api, api as goalApi } from "@/convex/_generated/api";
+import {
+  createIsolatedConvexClient,
+  getConvexClient,
+  isConvexOutcomeUnknownError,
+  type ConvexCallScope,
+} from "@/lib/db/convex-client";
+import { withAgentConvexScope } from "@/lib/api/agent-convex";
+import { getGoal, goalServiceKey, reconcileGoal } from "@/lib/goals/server";
 import type { GoalReconciliationStep } from "@/lib/goals/reconciliation-diagnostics";
 import type { GoalContract } from "@/lib/goals/contracts";
 import { validGoalRequest } from "@/lib/goals/contracts";
@@ -13,6 +19,9 @@ import {
   assertCloudWorkspaceAvailable,
 } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import { LOCAL_CONNECTION_LOST_FINISH_REASON } from "@/lib/chat/local-connection-stop";
+import { requiresManualAgentResume } from "@/lib/chat/manual-agent-resume";
+import { STOPPED_RUN_ID } from "@/lib/chat/local-auto-continue";
+import { cancelLocalAutoContinuesForChat } from "@/lib/api/local-auto-continue-route";
 import {
   enforceRegionalSubscriptionFirst,
   subscriptionFirstCountryFromRequest,
@@ -25,6 +34,7 @@ import { geolocation } from "@vercel/functions";
 import type { UIMessage } from "ai";
 
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
+import { canUseRetestReminders } from "@/lib/schedules/access";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
 import {
   getChatById,
@@ -54,9 +64,11 @@ import {
 } from "@/types";
 import { ChatSDKError } from "@/lib/errors";
 import {
+  isClientChatMessageRole,
   requireOptionalIdentifier,
   requireRetiredTemporaryFieldAbsent,
 } from "@/lib/api/chat-request-validation";
+import { agentRunNeedsApprovalSession } from "@/lib/chat/agent-approval-session-policy";
 import { readAnalyticsRequestContext } from "@/lib/analytics/request-context";
 import { resolveProjectExecutionContext } from "@/lib/chat/project-context";
 import { isDesktopPreference } from "@/lib/sandbox/environment";
@@ -75,6 +87,7 @@ import {
   assertLocalSandboxFallbackAllowed,
   getSandboxWithFallbackGuard,
 } from "@/lib/ai/tools/utils/sandbox-fallback";
+import { AttachmentLocalCopySetupDeadlineError } from "@/lib/ai/tools/utils/attachment-command";
 import {
   getUploadBasePath,
   hasLocalDesktopSourcePaths,
@@ -90,6 +103,26 @@ import {
   closeAgentApprovalSession,
 } from "@/lib/api/agent-approval-session";
 import { createAgentRunCorrelationToken } from "@/lib/api/agent-run-correlation";
+import { resolveFreeAllowanceResetAssignment } from "@/lib/experiments/free-allowance-reset";
+import PostHogClient from "@/app/posthog";
+import {
+  buildAgentApprovalSessionId,
+  buildAgentRunDedupeKeyParts,
+  buildAgentRunIdempotencyKey,
+  finalizeStartedAgentRun,
+  getAgentTriggerMachine,
+  getAgentTriggerPriority,
+  isAgentRunAssociationUnconfirmed,
+  type AgentRunPreviousOwner,
+} from "@/lib/api/agent-run-start";
+
+// Existing importers of the route module keep working.
+export {
+  buildAgentApprovalSessionId,
+  buildAgentRunDedupeKeyParts,
+  finalizeStartedAgentRun,
+  getAgentTriggerMachine,
+};
 import {
   AGENT_START_REJECTION_HEADER,
   AGENT_START_TRIGGER_PAYLOAD_TOO_LARGE,
@@ -99,27 +132,10 @@ import {
   type AgentAutoReviewAssignment,
 } from "@/lib/experiments/agent-auto-review";
 
-type AgentTriggerMachinePreset = "small-1x" | "small-2x";
-
-const AGENT_TRIGGER_MACHINE_BY_SUBSCRIPTION: Record<
-  SubscriptionTier,
-  AgentTriggerMachinePreset
-> = {
-  free: "small-1x",
-  pro: "small-2x",
-  "pro-plus": "small-2x",
-  ultra: "small-2x",
-  team: "small-2x",
-};
-
-const AGENT_TRIGGER_PRIORITY_BY_SUBSCRIPTION: Record<SubscriptionTier, number> =
-  {
-    free: 0,
-    pro: 5,
-    "pro-plus": 5,
-    ultra: 10,
-    team: 5,
-  };
+// Both Agent routes have a 60s maxDuration. Desktop local-copy shell/path
+// setup for one admission shares this budget from handler entry, leaving room
+// for an in-flight setup command's bounded Stop and the response.
+const DESKTOP_LOCAL_COPY_SETUP_BUDGET_MS = 45_000;
 
 // Trigger.dev rejects a single trigger payload above 3 MiB. tasks.trigger()
 // offloads large packets, but sessions.start() sends triggerConfig.basePayload
@@ -174,13 +190,6 @@ export const createAgentTriggerPayloadTooLargeResponse = () =>
       },
     },
   );
-
-const getAgentTriggerPriority = (subscription: SubscriptionTier) =>
-  AGENT_TRIGGER_PRIORITY_BY_SUBSCRIPTION[subscription];
-
-/** Keep paid Agent starts on the latency-optimized 1 GB worker. */
-export const getAgentTriggerMachine = (subscription: SubscriptionTier) =>
-  AGENT_TRIGGER_MACHINE_BY_SUBSCRIPTION[subscription];
 
 type AgentDeploymentEnvironment = {
   NODE_ENV?: string;
@@ -242,13 +251,22 @@ type AgentTriggerRequestBody = {
   isAutomaticContinuation?: boolean;
   limitRescue?: LimitRescueRequest;
   agentRunRequestId?: string;
+  retestReminder?: boolean;
   projectId?: string;
+  /** Only the server's automatic continuation of a claimed stop sends this. */
+  localAutoContinue?: { stoppedRunId: string };
 };
 
-export const buildAgentPermissionRunSnapshot = (mode: AgentPermissionMode) => ({
+export const buildAgentPermissionRunSnapshot = (
+  mode: AgentPermissionMode,
+  sandboxPreference?: SandboxPreference,
+) => ({
   mode,
   triggerTag: `permission_${mode}`,
-  requiresApprovalSession: mode === "ask_approval" || mode === "auto_review",
+  requiresApprovalSession: agentRunNeedsApprovalSession(
+    mode,
+    sandboxPreference,
+  ),
 });
 
 export const AGENT_APPROVAL_TRIGGER_TAG_LIMIT = 5;
@@ -316,6 +334,23 @@ const parseAgentTriggerRequestBody = async (
       }),
     };
   }
+  // Clients may send only user and assistant messages, as in
+  // requireChatMessagesArray. System and tool messages are built by the
+  // server; a client-sent one would reach the model with that authority.
+  if (
+    body.messages.some(
+      (message) =>
+        !isClientChatMessageRole((message as { role?: unknown }).role),
+    )
+  ) {
+    return {
+      ok: false,
+      response: new NextResponse(
+        "Each message role must be user or assistant",
+        { status: 400 },
+      ),
+    };
+  }
   if (
     body.agentRunRequestId !== undefined &&
     (typeof body.agentRunRequestId !== "string" ||
@@ -324,6 +359,25 @@ const parseAgentTriggerRequestBody = async (
     return {
       ok: false,
       response: new NextResponse("Invalid Agent run request ID", {
+        status: 400,
+      }),
+    };
+  }
+
+  const localAutoContinue = body.localAutoContinue as
+    { stoppedRunId?: unknown } | undefined;
+  if (
+    localAutoContinue !== undefined &&
+    (typeof localAutoContinue !== "object" ||
+      localAutoContinue === null ||
+      typeof localAutoContinue.stoppedRunId !== "string" ||
+      !STOPPED_RUN_ID.test(localAutoContinue.stoppedRunId) ||
+      body.isAutoContinue !== true ||
+      body.isAutomaticContinuation === true)
+  ) {
+    return {
+      ok: false,
+      response: new NextResponse("Invalid automatic continuation", {
         status: 400,
       }),
     };
@@ -343,6 +397,7 @@ const parseAgentTriggerRequestBody = async (
       chatId: body.chatId,
       todos: Array.isArray(body.todos) ? (body.todos as Todo[]) : undefined,
       regenerate: body.regenerate === true,
+      retestReminder: body.retestReminder === true,
       sandboxPreference:
         typeof body.sandboxPreference === "string"
           ? (body.sandboxPreference as SandboxPreference)
@@ -365,282 +420,13 @@ const parseAgentTriggerRequestBody = async (
           ? body.agentRunRequestId
           : undefined,
       projectId: requireOptionalIdentifier("projectId", body.projectId),
+      ...(localAutoContinue && {
+        localAutoContinue: {
+          stoppedRunId: localAutoContinue.stoppedRunId as string,
+        },
+      }),
     },
   };
-};
-
-const getLastRequestMessageId = (messages: UIMessage[]): string | undefined => {
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const id = messages[index]?.id;
-    if (typeof id === "string" && id.length > 0) return id;
-  }
-  return undefined;
-};
-
-export const buildAgentRunDedupeKeyParts = ({
-  userId,
-  chatId,
-  requestMessages,
-  regenerate,
-  isAutoContinue,
-  existingChatUpdateTime,
-  triggerRequestedAt,
-  agentRunRequestId,
-}: {
-  userId: string;
-  chatId: string;
-  requestMessages: UIMessage[];
-  regenerate?: boolean;
-  isAutoContinue?: boolean;
-  existingChatUpdateTime?: number;
-  triggerRequestedAt: number;
-  agentRunRequestId?: string;
-}) => {
-  const operation = regenerate
-    ? "regenerate"
-    : isAutoContinue
-      ? "auto-continue"
-      : "send";
-  const turnKey =
-    (regenerate ? agentRunRequestId : undefined) ??
-    getLastRequestMessageId(requestMessages) ??
-    (existingChatUpdateTime !== undefined
-      ? `chat-update:${existingChatUpdateTime}`
-      : `request:${triggerRequestedAt}`);
-
-  return ["agent-run", userId, chatId, operation, turnKey];
-};
-
-const buildAgentRunIdempotencyKey = async (
-  keyParts: ReturnType<typeof buildAgentRunDedupeKeyParts>,
-) => idempotencyKeys.create(keyParts, { scope: "global" });
-
-export const buildAgentApprovalSessionId = ({
-  chatId,
-  keyParts,
-  approvalProtocolVersion,
-  approvalWorkerVersion,
-  approvalExternalDeploymentId,
-}: {
-  chatId: string;
-  keyParts: ReturnType<typeof buildAgentRunDedupeKeyParts>;
-  approvalProtocolVersion: number;
-  approvalWorkerVersion: string | undefined;
-  approvalExternalDeploymentId?: string;
-}) => {
-  const digest = createHash("sha256")
-    .update(
-      [
-        `protocol:${approvalProtocolVersion}`,
-        approvalWorkerVersion
-          ? `worker:${approvalWorkerVersion}`
-          : approvalExternalDeploymentId
-            ? `deployment:${approvalExternalDeploymentId}`
-            : "worker:unversioned",
-        ...keyParts,
-      ].join("\0"),
-    )
-    .digest("base64url")
-    .slice(0, 32);
-  return `agent-approval:v${approvalProtocolVersion}:${chatId}:${digest}`;
-};
-
-type StartedAgentRunAccess = {
-  publicAccessToken: string;
-  approvalSessionPublicAccessToken?: string;
-};
-
-export const finalizeStartedAgentRun = async ({
-  expectedRunId = null,
-  chatId,
-  runId,
-  approvalSessionId,
-  goal,
-}: {
-  chatId: string;
-  runId: string;
-  approvalSessionId: string | undefined;
-  goal?: { userId: string; generation: number };
-  expectedRunId?: string | null;
-}): Promise<StartedAgentRunAccess> => {
-  let failureStage:
-    | "create_tokens"
-    | "associate_run"
-    | "cancel_previous_run"
-    | "close_previous_session" = "create_tokens";
-  try {
-    const [publicAccessToken, approvalSessionPublicAccessToken] =
-      await Promise.all([
-        auth.createPublicToken({
-          scopes: { read: { runs: [runId] } },
-          // 6h is enough to cover the max task duration plus reconnect grace.
-          expirationTime: "6h",
-        }),
-        approvalSessionId
-          ? auth.createPublicToken({
-              scopes: {
-                write: { sessions: approvalSessionId },
-              } as any,
-              expirationTime: AGENT_APPROVAL_TOKEN_EXPIRATION,
-            })
-          : Promise.resolve(undefined),
-      ]);
-
-    failureStage = "associate_run";
-    let expectedApprovalSessionId: string | null = null;
-    if (!goal) {
-      const previousChat = await getChatById({ id: chatId });
-      const previousRunId = previousChat?.active_trigger_run_id ?? null;
-      expectedApprovalSessionId =
-        previousChat?.active_agent_approval_session_id ?? null;
-      if (
-        previousRunId !== null &&
-        previousRunId !== runId &&
-        previousRunId !== expectedRunId
-      ) {
-        throw new ChatSDKError(
-          "bad_request:api",
-          "Another Agent run started in this chat. Reconnect to that run before sending again.",
-          { agent_run_association: "stale" },
-        );
-      }
-      // Keep the previous ownership record until both cleanup operations finish.
-      // A failed close must remain discoverable by Stop or a later send.
-      if (previousRunId && previousRunId !== runId) {
-        failureStage = "cancel_previous_run";
-        await cancelAgentTriggerRun(previousRunId);
-      }
-      if (
-        expectedApprovalSessionId &&
-        expectedApprovalSessionId !== approvalSessionId
-      ) {
-        failureStage = "close_previous_session";
-        await closeAgentApprovalSession(
-          expectedApprovalSessionId,
-          "agent-run-replaced",
-        );
-      }
-    }
-
-    failureStage = "associate_run";
-    // Goal startup has its own generation fence and must not reattach a worker
-    // that already finished. Ordinary sends atomically replace the prior owner.
-    const association = goal
-      ? (await goalConvex().mutation(goalApi.agentGoals.associateStartedRun, {
-          serviceKey: goalServiceKey(),
-          chatId,
-          runId,
-          approvalSessionId,
-          ...goal,
-        }))
-        ? { previousRunId: null, previousApprovalSessionId: null }
-        : "stale"
-      : await replaceActiveTriggerRun({
-          expectedRunId,
-          expectedApprovalSessionId,
-          chatId,
-          triggerRunId: runId,
-          approvalSessionId: approvalSessionId ?? null,
-        });
-    if (association === "stale") {
-      throw new ChatSDKError(
-        "bad_request:api",
-        "Another Agent run started in this chat. Reconnect to that run before sending again.",
-        { agent_run_association: association },
-      );
-    }
-    if (typeof association === "string") {
-      throw new ChatSDKError(
-        "not_found:chat",
-        "The chat was deleted while the Agent run was starting.",
-        { agent_run_association: association },
-      );
-    }
-
-    return {
-      publicAccessToken,
-      ...(approvalSessionPublicAccessToken
-        ? { approvalSessionPublicAccessToken }
-        : {}),
-    };
-  } catch (error) {
-    // A started run must never be returned when its chat association fails.
-    // Close both resources because Session close and run cancellation are
-    // independently idempotent and either one may already be terminal.
-    const cleanupResults = await Promise.allSettled([
-      closeAgentApprovalSession(
-        approvalSessionId,
-        "agent-run-association-failed",
-      ),
-      cancelAgentTriggerRun(runId),
-      setActiveTriggerRun({
-        chatId,
-        triggerRunId: null,
-        approvalSessionId: null,
-        expectedRunId: runId,
-        clearApprovalPending: true,
-      }),
-    ]);
-    try {
-      const associationRejection =
-        error instanceof ChatSDKError
-          ? error.metadata?.agent_run_association
-          : undefined;
-      const [sessionCleanup, runCleanup, associationCleanup] = cleanupResults;
-      const clearAssociationResult =
-        associationCleanup.status === "rejected"
-          ? "rejected"
-          : typeof associationCleanup.value === "string" &&
-              ["updated", "stale", "not_found", "deleting"].includes(
-                associationCleanup.value,
-              )
-            ? associationCleanup.value
-            : "unrecognized";
-      // Helper fulfillment is not proof of Trigger termination or lasting chat
-      // ownership. Keep only the conditional write's bounded acknowledgement.
-      console.warn(
-        JSON.stringify({
-          level: "warn",
-          event: "agent_run_handoff_cleanup_result",
-          service: "hackerai-web",
-          timestamp: new Date().toISOString(),
-          failure_stage: failureStage,
-          // This is the original guard rejection, not the later clear result.
-          // Null leaves the original association outcome unobserved.
-          association_rejection_reason:
-            failureStage === "associate_run" &&
-            (associationRejection === "stale" ||
-              associationRejection === "not_found" ||
-              associationRejection === "deleting")
-              ? associationRejection
-              : null,
-          chat_id: /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(chatId)
-            ? chatId
-            : undefined,
-          trigger_run_id: /^run_[a-z0-9]{20,64}$/.test(runId)
-            ? runId
-            : undefined,
-          close_session_status: approvalSessionId
-            ? sessionCleanup.status
-            : "not_requested",
-          cancel_run_status: runCleanup.status,
-          clear_association_result: clearAssociationResult,
-        }),
-      );
-    } catch {
-      // Optional diagnostics must not replace the original handoff failure.
-    }
-    for (const cleanupResult of cleanupResults) {
-      if (cleanupResult.status === "rejected") {
-        console.error("Failed to clean up an unreturned Agent run:", {
-          chatId,
-          runId,
-          error: cleanupResult.reason,
-        });
-      }
-    }
-    throw error;
-  }
 };
 
 /** Share recovery across admission reads without replaying persistence or run dispatch. */
@@ -699,12 +485,18 @@ export const createAgentTriggerPost = ({
     }, 10_000);
     let reservedGoal:
       { chatId: string; userId: string; generation: number } | undefined;
+    // Goal lifecycle reads and writes keep their existing unbounded timing and
+    // order, on one fresh client per admission so another chat's pending write
+    // on the shared singleton cannot hold them.
+    let goalConvex: ConvexCallScope | undefined;
+    const getGoalConvex = () =>
+      (goalConvex ??= { client: createIsolatedConvexClient() });
     const releaseReservedGoal = async () => {
       if (!reservedGoal) return;
       const goal = reservedGoal;
       reservedGoal = undefined;
       try {
-        await goalConvex().mutation(goalApi.agentGoals.failDispatch, {
+        await getGoalConvex().client.mutation(goalApi.agentGoals.failDispatch, {
           serviceKey: goalServiceKey(),
           ...goal,
         });
@@ -733,8 +525,10 @@ export const createAgentTriggerPost = ({
         isAutomaticContinuation,
         limitRescue,
         agentRunRequestId,
+        retestReminder,
         projectId: requestedProjectId,
         goal: goalRequest,
+        localAutoContinue,
       } = parsedBody.body;
 
       diagnosticContext.chatId = chatId.slice(0, 128);
@@ -745,9 +539,57 @@ export const createAgentTriggerPost = ({
         organizationId,
         freeQuotaSubject: legacyQuotaSubject,
         freeUsageQuotaSubject,
+        analyticsAccountCohort,
+        accountCreatedAt,
       } = await getUserIDAndPro(req);
       const freeQuotaSubject = freeUsageQuotaSubject ?? legacyQuotaSubject;
+      // Resolved once from this authenticated session; the worker records
+      // exposure at its first cost-cap check. Never rejects.
+      const freeAllowanceResetPromise =
+        subscription === "free"
+          ? resolveFreeAllowanceResetAssignment({
+              posthog: PostHogClient(),
+              userId,
+              subscription,
+              freeUsageSubject: freeQuotaSubject ?? userId,
+              accountCreatedAt,
+              analyticsAccountCohort,
+            })
+          : Promise.resolve(undefined);
       diagnosticContext.userId = userId.slice(0, 128);
+      // An open reminder card can still reflect an earlier experiment result.
+      // Recheck before the request can save a message or start a run.
+      if (
+        retestReminder &&
+        !(await canUseRetestReminders(userId, subscription))
+      )
+        throw new ChatSDKError(
+          "forbidden:api",
+          "Retest reminders are currently disabled.",
+        );
+      if (localAutoContinue) {
+        // Only the one claimed start of this stop may run as automatic.
+        stage = "local_auto_continue_claim";
+        const claim = await getConvexClient().query(
+          api.agentLocalAutoContinues.getClaim,
+          {
+            serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+            stoppedRunId: localAutoContinue.stoppedRunId,
+          },
+        );
+        // Bound to the computer that came back: a generic Desktop
+        // preference could otherwise select another connected one.
+        if (
+          !claim ||
+          claim.userId !== userId ||
+          claim.chatId !== chatId ||
+          claim.sandboxPreference !== sandboxPreference
+        )
+          return new NextResponse(
+            "This automatic continuation is no longer pending.",
+            { status: 409 },
+          );
+      }
       let selectedModelOverride: SelectedModel | undefined =
         normalizeSelectedModelOverrideForSubscription(
           coerceSelectedModel(rawSelectedModel ?? null),
@@ -833,7 +675,9 @@ export const createAgentTriggerPost = ({
       // soon as possible after the suspension check succeeds.
       stage = "load_chat_and_preferences";
       const [existingChat, userCustomization] = await Promise.all([
-        getChatById({ id: chatId }),
+        withAgentConvexScope("startChatRead", (convex) =>
+          getChatById({ id: chatId }, convex),
+        ),
         getUserCustomization({ userId }),
       ]);
       if (
@@ -866,9 +710,14 @@ export const createAgentTriggerPost = ({
       }
       stage = "reconcile_goal";
       const existingGoal = existingChat
-        ? await reconcileGoal(chatId, userId, (step) => {
-            goalReconciliationStep = step;
-          })
+        ? await reconcileGoal(
+            chatId,
+            userId,
+            (step) => {
+              goalReconciliationStep = step;
+            },
+            getGoalConvex(),
+          )
         : null;
       // Later local guards did not fail inside a reconciliation step.
       goalReconciliationStep = undefined;
@@ -914,13 +763,17 @@ export const createAgentTriggerPost = ({
           organizationId,
         }),
       ]);
+      // A stale client may still send its automatic continuation after the
+      // run saved a stop that only the user can resume.
       if (
         isAutomaticContinuation &&
-        existingChat?.finish_reason === LOCAL_CONNECTION_LOST_FINISH_REASON
+        requiresManualAgentResume(existingChat?.finish_reason)
       ) {
         throw new ChatSDKError(
           "bad_request:api",
-          "The local connection was lost. Resume manually from the chat when your computer is connected.",
+          existingChat?.finish_reason === LOCAL_CONNECTION_LOST_FINISH_REASON
+            ? "The local connection was lost. Resume manually from the chat when your computer is connected."
+            : "Browser takeover was not completed in time. Resume manually from the chat when you're ready.",
         );
       }
       const isNewChat = !existingChat && !regenerate && !isAutoContinue;
@@ -988,6 +841,8 @@ export const createAgentTriggerPost = ({
                 return sandbox;
               },
               {
+                localCopySetupDeadlineAt:
+                  routeStartedAt + DESKTOP_LOCAL_COPY_SETUP_BUDGET_MS,
                 logContext: {
                   service: "hackerai-web",
                   requestId:
@@ -996,6 +851,14 @@ export const createAgentTriggerPost = ({
                   chatId: chatId.slice(0, 128),
                 },
               },
+            );
+          } catch (error) {
+            // Unconfirmed cancellation and other failures keep their own path.
+            if (!(error instanceof AttachmentLocalCopySetupDeadlineError))
+              throw error;
+            throw new ChatSDKError(
+              "bad_request:api",
+              "Your computer took too long to prepare local attachments. Reconnect this computer, then send the message again.",
             );
           } finally {
             desktopAttachmentStep = "close_sandbox";
@@ -1020,9 +883,10 @@ export const createAgentTriggerPost = ({
 
       const reserveGoal = async () => {
         if (!goalRequest) return;
+        const goalClient = getGoalConvex().client;
         const savedGoal =
           goalRequest.action === "start"
-            ? await goalConvex().mutation(goalApi.agentGoals.start, {
+            ? await goalClient.mutation(goalApi.agentGoals.start, {
                 serviceKey: goalServiceKey(),
                 chatId,
                 userId,
@@ -1039,7 +903,7 @@ export const createAgentTriggerPost = ({
                 permissionMode: agentPermissionMode,
                 selectedModel: selectedModelOverride ?? "auto",
               })
-            : await goalConvex().mutation(goalApi.agentGoals.control, {
+            : await goalClient.mutation(goalApi.agentGoals.control, {
                 serviceKey: goalServiceKey(),
                 chatId,
                 userId,
@@ -1061,20 +925,42 @@ export const createAgentTriggerPost = ({
       // otherwise consume. New chats must exist before reserving their goal.
       if (existingChat) await reserveGoal();
       stage = "persist_user_message";
-      await handleInitialChatAndUserMessage({
-        chatId,
-        userId,
-        messages: messagesForPersistence,
-        regenerate,
-        chat: existingChat ?? null,
-        isHidden: isAutoContinue ? true : undefined,
-        projectId: projectContext.projectId,
-        sandboxType: sandboxPreference ?? "e2b",
-        onPersistenceStep: (step) => {
-          initialPersistenceStep = step;
-        },
-      });
+      // One isolated, bounded client runs this admission's chat and message
+      // writes in order. Started after Desktop attachment uploads so they
+      // cannot spend it, and outside the singleton's queue so another chat's
+      // pending write cannot hold them. Goal writes and analytics stay outside.
+      await withAgentConvexScope("startPersistence", (persistence) =>
+        handleInitialChatAndUserMessage(
+          {
+            chatId,
+            userId,
+            messages: messagesForPersistence,
+            regenerate,
+            chat: existingChat ?? null,
+            isHidden: isAutoContinue ? true : undefined,
+            projectId: projectContext.projectId,
+            sandboxType: sandboxPreference ?? "e2b",
+            onPersistenceStep: (step) => {
+              initialPersistenceStep = step;
+            },
+          },
+          persistence,
+        ),
+      );
       initialPersistenceStep = undefined;
+      // The user acted first: once their message or Resume is saved, it
+      // replaces any automatic continuation still waiting for this chat's
+      // computer, even if dispatch below fails. The claim also refuses after
+      // a newer user message, so a failed cancellation cannot undo this.
+      if (
+        !localAutoContinue &&
+        existingChat?.finish_reason === LOCAL_CONNECTION_LOST_FINISH_REASON
+      )
+        await cancelLocalAutoContinuesForChat({
+          userId,
+          chatId,
+          reason: isAutoContinue ? "manual_resume" : "user_message",
+        });
 
       if (!existingChat) await reserveGoal();
       if (reservedGoal && goalRequest?.action === "start") {
@@ -1082,16 +968,21 @@ export const createAgentTriggerPost = ({
           (m) => m.role === "user",
         );
         if (goalMessage)
-          await goalConvex().mutation(goalApi.agentGoals.markMessage, {
-            serviceKey: goalServiceKey(),
-            ...reservedGoal,
-            messageId: goalMessage.id,
-          });
+          await getGoalConvex().client.mutation(
+            goalApi.agentGoals.markMessage,
+            {
+              serviceKey: goalServiceKey(),
+              ...reservedGoal,
+              messageId: goalMessage.id,
+            },
+          );
       }
       // Snapshot permission behavior once for this run. UI changes made while
       // it is active apply to the next run and cannot mutate a resumed run.
-      const permissionSnapshot =
-        buildAgentPermissionRunSnapshot(agentPermissionMode);
+      const permissionSnapshot = buildAgentPermissionRunSnapshot(
+        agentPermissionMode,
+        sandboxPreference,
+      );
       const triggerTags = [`user_${userId}`, `chat_${chatId}`];
       if (subscription !== "free") triggerTags.push(`sub_${subscription}`);
       triggerTags.push(permissionSnapshot.triggerTag);
@@ -1148,6 +1039,7 @@ export const createAgentTriggerPost = ({
       // Approval protocol rollout order is Convex -> Trigger worker -> Vercel.
       // The v2 worker must reject unsupported approvalProtocolVersion values;
       // old workers ignore this field, so the route that emits v2 deploys last.
+      const freeAllowanceReset = await freeAllowanceResetPromise;
       const agentPayload = {
         ...(reservedGoal ? { goalGeneration: reservedGoal.generation } : {}),
         chatId,
@@ -1155,10 +1047,14 @@ export const createAgentTriggerPost = ({
         subscription,
         organizationId,
         freeQuotaSubject,
+        ...(freeAllowanceReset && { freeAllowanceReset }),
         regionalSubscriptionCountry,
         messages: messagesForPayload,
         localDesktopAttachmentsPrepared,
-        baseTodos: Array.isArray(todos) ? todos : [],
+        // Trigger's sessions.start() caps the entire inline body at 32 KiB.
+        // The Agent worker loads todos from Convex, so the session doesn't need
+        // the client's duplicate list. Keep the field's array shape.
+        baseTodos: approvalSessionId || !Array.isArray(todos) ? [] : todos,
         sandboxPreference,
         agentPermissionMode: permissionSnapshot.mode,
         approvalSessionId,
@@ -1170,6 +1066,19 @@ export const createAgentTriggerPost = ({
         requestRegionClass,
         isAutoContinue,
         isAutomaticContinuation,
+        // Content-free analytics link: the run resumes a saved manual stop,
+        // by the user or by the server once its computer came back.
+        ...(isAutoContinue &&
+          !isAutomaticContinuation &&
+          requiresManualAgentResume(existingChat?.finish_reason) && {
+            resumeFromFinishReason: existingChat.finish_reason,
+            resumeTrigger: localAutoContinue
+              ? ("automatic" as const)
+              : ("manual" as const),
+          }),
+        ...(localAutoContinue && {
+          localAutoContinueOfRunId: localAutoContinue.stoppedRunId,
+        }),
         regenerate,
         limitRescue,
         isNewChat,
@@ -1267,45 +1176,67 @@ export const createAgentTriggerPost = ({
         return createAgentTriggerPayloadTooLargeResponse();
       };
 
-      let runId: string;
-      try {
-        stage = triggerApiMethod;
-        if (approvalSessionId) {
-          const approvalTriggerConfig = {
-            basePayload: agentPayload,
-            machine: triggerMachine,
-            tags: getAgentApprovalTriggerTags(triggerTags),
-            region: triggerRegion,
-            ...approvalDeploymentPin,
-          };
-          const approvalSessionBody = {
+      const approvalTriggerConfig = {
+        basePayload: agentPayload,
+        machine: triggerMachine,
+        tags: getAgentApprovalTriggerTags(triggerTags),
+        region: triggerRegion,
+        ...approvalDeploymentPin,
+      };
+      const approvalSessionBody = approvalSessionId
+        ? {
             type: `agent-long-approval.v${AGENT_APPROVAL_PROTOCOL_VERSION}`,
             externalId: approvalSessionId,
             taskIdentifier: AGENT_TRIGGER_TASK_ID,
             tags: triggerTags,
             metadata: triggerMetadata,
             triggerConfig: approvalTriggerConfig,
-          };
-          triggerRequestBodyBytes =
-            getAgentTriggerPayloadSizeBytes(approvalSessionBody);
-          if (
-            isAgentTriggerRequestSizeTooLarge({
-              payloadBytes: triggerPayloadBytes,
-              requestBodyBytes: triggerRequestBodyBytes,
-            })
-          ) {
-            return triggerPayloadTooLargeResponse("payload_limit_exceeded");
           }
+        : undefined;
+      if (approvalSessionBody)
+        triggerRequestBodyBytes =
+          getAgentTriggerPayloadSizeBytes(approvalSessionBody);
+      if (
+        isAgentTriggerRequestSizeTooLarge({
+          payloadBytes: triggerPayloadBytes,
+          requestBodyBytes: triggerRequestBodyBytes,
+        })
+      ) {
+        return triggerPayloadTooLargeResponse("payload_limit_exceeded");
+      }
+
+      // The last ordinary owner read runs before dispatch, so its failure or
+      // timeout cannot leave a started run behind. Goal starts are fenced by
+      // their generation at association instead.
+      let previousOwner: AgentRunPreviousOwner | undefined;
+      if (!reservedGoal) {
+        stage = "read_previous_owner";
+        const ownerChat = await withAgentConvexScope(
+          "startPreviousOwnerRead",
+          (convex) => getChatById({ id: chatId }, convex),
+        );
+        if (!ownerChat || ownerChat.deletion_started_at !== undefined)
+          throw new ChatSDKError(
+            "not_found:chat",
+            "The chat was deleted before the Agent run could start.",
+          );
+        if (ownerChat.user_id !== userId) {
+          guardBoundary = "chat_owner_gate";
+          throw new ChatSDKError("forbidden:chat");
+        }
+        previousOwner = {
+          runId: ownerChat.active_trigger_run_id ?? null,
+          approvalSessionId: ownerChat.active_agent_approval_session_id ?? null,
+        };
+      }
+
+      let runId: string;
+      try {
+        stage = triggerApiMethod;
+        if (approvalSessionBody) {
           const session = await sessions.start(approvalSessionBody);
           runId = session.runId;
         } else {
-          if (
-            isAgentTriggerRequestSizeTooLarge({
-              payloadBytes: triggerPayloadBytes,
-            })
-          ) {
-            return triggerPayloadTooLargeResponse("payload_limit_exceeded");
-          }
           const handle = await tasks.trigger<typeof agentLongTask>(
             AGENT_TRIGGER_TASK_ID,
             agentPayload,
@@ -1330,9 +1261,11 @@ export const createAgentTriggerPost = ({
         await finalizeStartedAgentRun({
           expectedRunId: existingChat?.active_trigger_run_id ?? null,
           chatId,
+          userId,
           runId,
           approvalSessionId,
           goal: reservedGoal,
+          previousOwner,
         });
       // The associated worker owns this generation, even if response creation fails.
       reservedGoal = undefined;
@@ -1373,6 +1306,9 @@ export const createAgentTriggerPost = ({
       });
       return response;
     } catch (error) {
+      // The dispatched worker may already own this generation; failing its
+      // dispatch would fence out the run the chat can still reconnect to.
+      if (isAgentRunAssociationUnconfirmed(error)) reservedGoal = undefined;
       await releaseReservedGoal();
       return handleAgentRouteError({
         error,

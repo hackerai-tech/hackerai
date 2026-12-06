@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
 import type { ModelMessage } from "ai";
-import { preparePlatformAuthorizationForModel } from "./platform-authorization";
+import {
+  preparePlatformAuthorizationForModel,
+  sanitizeToolResultAuthorization,
+} from "./platform-authorization";
 
 export const MODEL_HISTORY_FLAG = "cache_stable_history_v1";
-export const CACHE_ALIGNED_SUMMARY_FLAG = "cache_aligned_summary_v1";
 export const MODEL_HISTORY_MAX_BYTES = 700_000;
 
 export type ModelHistorySnapshot = {
@@ -144,6 +146,9 @@ export function parseModelHistory(
       !isReplayableTextHistory(parsed.messages)
     )
       return;
+    // Older snapshots may have recorded a tool result before this sanitizer
+    // existed. Clean those results before this becomes a trusted replay prefix.
+    parsed.messages = parsed.messages.map(sanitizeToolResultAuthorization);
     return parsed;
   } catch {
     return;

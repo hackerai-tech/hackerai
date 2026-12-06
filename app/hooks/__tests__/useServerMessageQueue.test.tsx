@@ -1,0 +1,752 @@
+import { act, renderHook, waitFor } from "@testing-library/react";
+
+type Row = {
+  id: string;
+  text: string;
+  sentAt: number;
+  fromSteer: boolean;
+  files?: unknown[];
+  dispatchClaimedAt?: number;
+};
+let mockRows: Row[] | undefined;
+const mockEnqueue = jest.fn<Promise<null>, [Record<string, unknown>]>();
+const mockUpdate = jest.fn<Promise<null>, [Record<string, unknown>]>();
+const mockRemove = jest.fn<Promise<null>, [Record<string, unknown>]>();
+const mockApplySettings = jest.fn<Promise<null>, [Record<string, unknown>]>();
+const settledAuth = {
+  isLoading: false,
+  isAuthenticated: true,
+  isRefreshing: false,
+};
+let mockAuth = settledAuth;
+
+jest.mock("@/convex/_generated/api", () => ({
+  api: {
+    queuedMessages: {
+      list: "list",
+      enqueue: "enqueue",
+      update: "update",
+      remove: "remove",
+      applySettings: "applySettings",
+    },
+  },
+}));
+jest.mock("convex/react", () => ({
+  useConvexAuth: () => mockAuth,
+  useQuery: (_query: string, args: unknown) =>
+    args === "skip" ? undefined : mockRows,
+  useMutation: (name: string) =>
+    ({
+      enqueue: mockEnqueue,
+      update: mockUpdate,
+      remove: mockRemove,
+      applySettings: mockApplySettings,
+    })[name],
+}));
+jest.mock("convex/values", () => ({
+  ConvexError: class ConvexError extends Error {
+    constructor(readonly data: { code: string; message: string }) {
+      super(data.message);
+    }
+  },
+}));
+jest.mock("sonner", () => ({ toast: { error: jest.fn() } }));
+
+const { useServerMessageQueue, markQueuedHere } =
+  require("../useServerMessageQueue") as typeof import("../useServerMessageQueue");
+const { ConvexError } = require("convex/values") as {
+  ConvexError: new (data: { code: string; message: string }) => Error;
+};
+
+const render = () =>
+  renderHook(() =>
+    useServerMessageQueue({
+      userId: "user-1",
+      chatId: "chat-1",
+      enabled: true,
+    }),
+  );
+
+describe("useServerMessageQueue", () => {
+  beforeEach(() => {
+    mockRows = [];
+    mockAuth = settledAuth;
+    mockEnqueue.mockReset().mockResolvedValue(null);
+    mockUpdate.mockReset().mockResolvedValue(null);
+    mockRemove.mockReset().mockResolvedValue(null);
+    mockApplySettings.mockReset().mockResolvedValue(null);
+  });
+
+  it("stores this tab's message and lets only this tab send it automatically", async () => {
+    const { result, rerender } = render();
+    let id: string | undefined;
+    act(() => {
+      id = result.current.queueMessage("Also check X");
+    });
+    // Visible before the server confirms it.
+    expect(result.current.messageQueue).toEqual([
+      expect.objectContaining({ id, text: "Also check X" }),
+    ]);
+    await waitFor(() =>
+      expect(mockEnqueue).toHaveBeenCalledWith(
+        expect.objectContaining({ chatId: "chat-1", id, text: "Also check X" }),
+      ),
+    );
+    mockRows = [{ id: id!, text: "Also check X", sentAt: 1, fromSteer: false }];
+    // A row another tab or device queued, or one from before a reload.
+    mockRows.push({
+      id: "elsewhere",
+      text: "Old",
+      sentAt: 2,
+      fromSteer: false,
+    });
+    rerender();
+    expect(
+      result.current.messageQueue.map((item) => [item.id, item.held]),
+    ).toEqual([
+      [id, undefined],
+      ["elsewhere", true],
+    ]);
+  });
+
+  it("keeps a message queued before the server created the chat and stores it later", async () => {
+    jest.useFakeTimers();
+    try {
+      mockEnqueue
+        .mockRejectedValueOnce(
+          new ConvexError({ code: "ACCESS_DENIED", message: "Chat not found" }),
+        )
+        .mockResolvedValue(null);
+      const { result } = render();
+      act(() => {
+        result.current.queueMessage("Queued during the first response");
+      });
+      await act(async () => {});
+      expect(mockEnqueue).toHaveBeenCalledTimes(1);
+      expect(result.current.messageQueue).toHaveLength(1);
+      await act(async () => {
+        jest.advanceTimersByTime(3_000);
+      });
+      expect(mockEnqueue).toHaveBeenCalledTimes(2);
+      // Accepted: never sent to the server again while it waits to be listed.
+      await act(async () => {
+        jest.advanceTimersByTime(10_000);
+      });
+      expect(mockEnqueue).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("drops a stored message once the server no longer lists it", async () => {
+    const { result, rerender } = render();
+    let id: string | undefined;
+    act(() => {
+      id = result.current.queueMessage("Sent from this tab");
+    });
+    await waitFor(() => expect(mockEnqueue).toHaveBeenCalled());
+    mockRows = [
+      { id: id!, text: "Sent from this tab", sentAt: 1, fromSteer: false },
+    ];
+    rerender();
+    // Saving it as a user message retired the row on the server.
+    mockRows = [];
+    rerender();
+    expect(result.current.messageQueue).toEqual([]);
+  });
+
+  it("hides a removed message at once and removes it on the server", () => {
+    mockRows = [{ id: "a", text: "Remove me", sentAt: 1, fromSteer: true }];
+    const { result } = render();
+    act(() => result.current.removeQueuedMessage("a"));
+    expect(result.current.messageQueue).toEqual([]);
+    expect(mockRemove).toHaveBeenCalledWith({ chatId: "chat-1", id: "a" });
+  });
+
+  it("refuses an eleventh message without storing it", () => {
+    mockRows = Array.from({ length: 10 }, (_, index) => ({
+      id: `q${index}`,
+      text: "queued",
+      sentAt: index,
+      fromSteer: false,
+    }));
+    const { result } = render();
+    let id: string | undefined = "unset";
+    act(() => {
+      id = result.current.queueMessage("One too many");
+    });
+    expect(id).toBeUndefined();
+    expect(mockEnqueue).not.toHaveBeenCalled();
+  });
+
+  it("shows an edit at once and keeps it until the server reflects it", () => {
+    mockRows = [{ id: "a", text: "Old", sentAt: 1, fromSteer: false }];
+    const { result, rerender } = render();
+    act(() => result.current.updateQueuedMessage("a", "New"));
+    expect(result.current.messageQueue[0].text).toBe("New");
+    expect(mockUpdate).toHaveBeenCalledWith({
+      chatId: "chat-1",
+      id: "a",
+      text: "New",
+    });
+    // A snapshot from before the edit must not undo it on screen.
+    mockRows = [{ id: "a", text: "Old", sentAt: 1, fromSteer: false }];
+    rerender();
+    expect(result.current.messageQueue[0].text).toBe("New");
+  });
+
+  it("removes a stored message on the server even before a snapshot lists it", async () => {
+    const { result } = render();
+    let id: string | undefined;
+    act(() => {
+      id = result.current.queueMessage("Remove me before the snapshot");
+    });
+    await waitFor(() => expect(mockEnqueue).toHaveBeenCalled());
+    await act(async () => {});
+    act(() => result.current.removeQueuedMessage(id!));
+    expect(mockRemove).toHaveBeenCalledWith({ chatId: "chat-1", id });
+    // The stored row arrives in a snapshot taken before the removal.
+    expect(result.current.messageQueue).toEqual([]);
+  });
+
+  it("shows a held row as sendable once this tab marks it as its own", () => {
+    mockRows = [{ id: "steer-x", text: "Unread", sentAt: 1, fromSteer: true }];
+    const { result } = render();
+    expect(result.current.messageQueue[0].held).toBe(true);
+    act(() => markQueuedHere("steer-x"));
+    expect(result.current.messageQueue[0].held).toBeUndefined();
+  });
+
+  it("keeps messages queued before the rollout resolved, with their IDs", async () => {
+    const { result } = render();
+    act(() =>
+      result.current.adoptLocalMessages("chat-1", [
+        { id: "early", text: "Queued while loading", timestamp: 5 },
+      ]),
+    );
+    expect(result.current.messageQueue).toEqual([
+      expect.objectContaining({ id: "early", text: "Queued while loading" }),
+    ]);
+    expect(result.current.messageQueue[0].held).toBeUndefined();
+    await waitFor(() =>
+      expect(mockEnqueue).toHaveBeenCalledWith(
+        expect.objectContaining({ id: "early", sentAt: 5 }),
+      ),
+    );
+  });
+
+  it("stores messages adopted for a chat that is not open", async () => {
+    const { result } = render();
+    act(() =>
+      result.current.adoptLocalMessages("chat-2", [
+        { id: "other-chat", text: "For another chat", timestamp: 7 },
+      ]),
+    );
+    await waitFor(() =>
+      expect(mockEnqueue).toHaveBeenCalledWith(
+        expect.objectContaining({ chatId: "chat-2", id: "other-chat" }),
+      ),
+    );
+    // It belongs to that chat's queue, not the open one.
+    expect(result.current.messageQueue).toEqual([]);
+  });
+
+  it("shows a message again when removing its stored copy fails", async () => {
+    let finishStore!: () => void;
+    mockEnqueue.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishStore = () => resolve(null);
+        }),
+    );
+    mockRemove.mockRejectedValueOnce(new Error("offline"));
+    const { result } = render();
+    let id: string | undefined;
+    act(() => {
+      id = result.current.queueMessage("Remove me while storing");
+    });
+    await waitFor(() => expect(mockEnqueue).toHaveBeenCalled());
+    act(() => result.current.removeQueuedMessage(id!));
+    expect(result.current.messageQueue).toEqual([]);
+    await act(async () => finishStore());
+    await waitFor(() => expect(mockRemove).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(result.current.messageQueue.map((item) => item.id)).toEqual([id]),
+    );
+  });
+
+  it("shows a server send, and stops showing it when its claim expires", () => {
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(100_000);
+      mockRows = [
+        {
+          id: "a",
+          text: "Sent by the server",
+          sentAt: 1,
+          fromSteer: false,
+          dispatchClaimedAt: 100_000,
+        },
+      ];
+      const { result } = render();
+      expect(result.current.messageQueue[0]).toEqual(
+        expect.objectContaining({ dispatching: true, onServer: true }),
+      );
+      // The dispatcher died: nothing writes the row again.
+      act(() => {
+        jest.advanceTimersByTime(2 * 60 * 1000 + 100);
+      });
+      expect(result.current.messageQueue[0].dispatching).toBeUndefined();
+      // An expired lease schedules nothing more: no refresh loop.
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("still clears Sending when the claim expires between render and effect", () => {
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(100_000 + 2 * 60 * 1000 - 1);
+      mockRows = [
+        {
+          id: "a",
+          text: "Sent by the server",
+          sentAt: 1,
+          fromSteer: false,
+          dispatchClaimedAt: 100_000,
+        },
+      ];
+      // The render sees a live claim; by the effect, the lease has ended.
+      const realNow = Date.now;
+      let calls = 0;
+      jest
+        .spyOn(Date, "now")
+        .mockImplementation(() => (calls++ === 0 ? realNow() : realNow() + 10));
+      const { result } = render();
+      expect(result.current.messageQueue[0].dispatching).toBe(true);
+      act(() => {
+        jest.advanceTimersByTime(100);
+      });
+      expect(result.current.messageQueue[0].dispatching).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.restoreAllMocks();
+      jest.useRealTimers();
+    }
+  });
+
+  it("stores a message with the current settings and applies later changes", async () => {
+    const full = { agentPermissionMode: "full_access" as const };
+    const { result, rerender } = renderHook(
+      ({ settings }) =>
+        useServerMessageQueue({
+          userId: "user-1",
+          chatId: "chat-1",
+          enabled: true,
+          settings,
+        }),
+      { initialProps: { settings: full } },
+    );
+    // Mounting applies nothing; only a change does.
+    expect(mockApplySettings).not.toHaveBeenCalled();
+    act(() => {
+      result.current.queueMessage("new task");
+    });
+    await waitFor(() =>
+      expect(mockEnqueue).toHaveBeenCalledWith(
+        expect.objectContaining({ settings: full }),
+      ),
+    );
+    const askForApproval = { agentPermissionMode: "ask_approval" as const };
+    rerender({ settings: askForApproval });
+    expect(mockApplySettings).toHaveBeenCalledWith({
+      settings: askForApproval,
+    });
+    rerender({ settings: { ...askForApproval } });
+    expect(mockApplySettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a settings change the server did not save", async () => {
+    jest.useFakeTimers();
+    try {
+      mockApplySettings.mockRejectedValueOnce(new Error("offline"));
+      const { rerender } = renderHook(
+        ({ settings }) =>
+          useServerMessageQueue({
+            userId: "user-1",
+            chatId: "chat-1",
+            enabled: true,
+            settings,
+          }),
+        {
+          initialProps: {
+            settings: { agentPermissionMode: "full_access" as const },
+          },
+        },
+      );
+      const askForApproval = { agentPermissionMode: "ask_approval" as const };
+      rerender({ settings: askForApproval });
+      expect(mockApplySettings).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(1_000);
+      });
+      expect(mockApplySettings).toHaveBeenCalledTimes(2);
+      expect(mockApplySettings).toHaveBeenLastCalledWith({
+        settings: askForApproval,
+      });
+      // Once saved, nothing more is sent.
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(60_000);
+      });
+      expect(mockApplySettings).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("retries a failed full-access write only as a hold on unattended sends", async () => {
+    // A late full-access retry could replace a stricter choice saved on
+    // another device. A sandbox change under full access must still land.
+    jest.useFakeTimers();
+    try {
+      mockApplySettings.mockRejectedValueOnce(new Error("offline"));
+      const { rerender } = renderHook(
+        ({ settings }) =>
+          useServerMessageQueue({
+            userId: "user-1",
+            chatId: "chat-1",
+            enabled: true,
+            settings,
+          }),
+        {
+          initialProps: {
+            settings: {
+              agentPermissionMode: "full_access" as
+                "ask_approval" | "full_access",
+              sandboxPreference: "e2b",
+            },
+          },
+        },
+      );
+      rerender({
+        settings: {
+          agentPermissionMode: "full_access",
+          sandboxPreference: "desktop",
+        },
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(60_000);
+      });
+      expect(mockApplySettings.mock.calls.map(([args]) => args)).toEqual([
+        {
+          settings: {
+            agentPermissionMode: "full_access",
+            sandboxPreference: "desktop",
+          },
+        },
+        {
+          settings: {
+            agentPermissionMode: "ask_approval",
+            sandboxPreference: "desktop",
+          },
+        },
+      ]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("lets a later choice of the same settings grant full access again", async () => {
+    jest.useFakeTimers();
+    try {
+      mockApplySettings.mockRejectedValueOnce(new Error("offline"));
+      type Mode = "ask_approval" | "full_access";
+      const desktop = {
+        agentPermissionMode: "full_access" as Mode,
+        sandboxPreference: "desktop",
+      };
+      const { rerender } = renderHook(
+        ({ settings }) =>
+          useServerMessageQueue({
+            userId: "user-1",
+            chatId: "chat-1",
+            enabled: true,
+            settings,
+          }),
+        {
+          initialProps: {
+            settings: {
+              agentPermissionMode: "full_access" as Mode,
+              sandboxPreference: "e2b",
+            },
+          },
+        },
+      );
+      rerender({ settings: desktop });
+      // The failed grant is retried as a hold.
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(1_000);
+      });
+      rerender({
+        settings: {
+          agentPermissionMode: "ask_approval",
+          sandboxPreference: "desktop",
+        },
+      });
+      rerender({ settings: { ...desktop } });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(mockApplySettings).toHaveBeenLastCalledWith({ settings: desktop });
+      expect(mockApplySettings).toHaveBeenCalledTimes(4);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("ignores the late failure of a request a newer one replaced", async () => {
+    jest.useFakeTimers();
+    try {
+      type Mode = "ask_approval" | "full_access";
+      let failFirst: (error: Error) => void = () => undefined;
+      mockApplySettings.mockImplementationOnce(
+        () => new Promise((_, reject) => (failFirst = reject)),
+      );
+      const e2b = {
+        agentPermissionMode: "full_access" as Mode,
+        sandboxPreference: "e2b",
+      };
+      const desktop = { ...e2b, sandboxPreference: "desktop" };
+      const { rerender } = renderHook(
+        ({ settings }) =>
+          useServerMessageQueue({
+            userId: "user-1",
+            chatId: "chat-1",
+            enabled: true,
+            settings,
+          }),
+        { initialProps: { settings: e2b } },
+      );
+      rerender({ settings: desktop }); // pending, fails later
+      rerender({ settings: e2b });
+      rerender({ settings: { ...desktop } }); // succeeds
+      await act(async () => {
+        failFirst(new Error("offline"));
+        await jest.advanceTimersByTimeAsync(60_000);
+      });
+      expect(mockApplySettings).toHaveBeenCalledTimes(3);
+      expect(mockApplySettings).toHaveBeenLastCalledWith({ settings: desktop });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+  describe("settings writes and Convex auth", () => {
+    type Mode = "ask_approval" | "full_access";
+    type Props = {
+      userId: string;
+      settings: { agentPermissionMode: Mode; sandboxPreference?: string };
+    };
+    const ask = { agentPermissionMode: "ask_approval" as Mode };
+    const full = { agentPermissionMode: "full_access" as Mode };
+    const unauthorized = () =>
+      new ConvexError({
+        code: "UNAUTHORIZED",
+        message: "Unauthorized: User not authenticated",
+      });
+    const renderSettings = (initialProps: Props) =>
+      renderHook(
+        ({ userId, settings }: Props) =>
+          useServerMessageQueue({
+            userId,
+            chatId: "chat-1",
+            enabled: true,
+            settings,
+          }),
+        { initialProps },
+      );
+    const sentSettings = () =>
+      mockApplySettings.mock.calls.map(([args]) => args.settings);
+    const advance = (ms: number) =>
+      act(async () => {
+        await jest.advanceTimersByTimeAsync(ms);
+      });
+
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it("stops retrying a write the server rejects as unauthenticated", async () => {
+      // The client still reports a settled session; only the server lacks
+      // an identity, so retrying cannot succeed and only adds failed writes.
+      mockApplySettings.mockRejectedValue(unauthorized());
+      const { rerender } = renderSettings({ userId: "user-1", settings: full });
+      rerender({ userId: "user-1", settings: ask });
+      await advance(10 * 60_000);
+      expect(sentSettings()).toEqual([ask]);
+      expect(jest.getTimerCount()).toBe(0);
+      // A new choice is still sent once.
+      const desktop = { ...ask, sandboxPreference: "desktop" };
+      rerender({ userId: "user-1", settings: desktop });
+      await advance(10 * 60_000);
+      expect(sentSettings()).toEqual([ask, desktop]);
+    });
+
+    it.each([
+      ["a plain error", () => new Error("Unauthorized")],
+      [
+        "another Convex code",
+        () => new ConvexError({ code: "CHAT_UNAUTHORIZED", message: "No" }),
+      ],
+    ])("keeps backing off after %s", async (_label, makeError) => {
+      mockApplySettings
+        .mockRejectedValueOnce(makeError())
+        .mockRejectedValueOnce(makeError())
+        .mockResolvedValue(null);
+      const { rerender } = renderSettings({ userId: "user-1", settings: full });
+      rerender({ userId: "user-1", settings: ask });
+      await advance(999);
+      expect(sentSettings()).toEqual([ask]);
+      await advance(1);
+      expect(sentSettings()).toEqual([ask, ask]);
+      await advance(1_999);
+      expect(sentSettings()).toEqual([ask, ask]);
+      await advance(1);
+      expect(sentSettings()).toEqual([ask, ask, ask]);
+    });
+
+    it("retries after the same account's auth settles again, without granting full access", async () => {
+      mockApplySettings.mockRejectedValueOnce(unauthorized());
+      const desktop = { ...full, sandboxPreference: "desktop" };
+      const { rerender } = renderSettings({
+        userId: "user-1",
+        settings: { ...full, sandboxPreference: "e2b" },
+      });
+      rerender({ userId: "user-1", settings: desktop });
+      await advance(60_000);
+      expect(sentSettings()).toEqual([desktop]);
+      // Convex re-fetches a rejected token; nothing is written meanwhile.
+      mockAuth = { ...settledAuth, isRefreshing: true };
+      rerender({ userId: "user-1", settings: desktop });
+      await advance(60_000);
+      expect(sentSettings()).toEqual([desktop]);
+      mockAuth = settledAuth;
+      rerender({ userId: "user-1", settings: desktop });
+      await advance(60_000);
+      // A late full-access write could undo a stricter choice made elsewhere.
+      expect(sentSettings()).toEqual([
+        desktop,
+        { ...desktop, agentPermissionMode: "ask_approval" },
+      ]);
+    });
+
+    it("retries when auth settled again while the rejected write was in flight", async () => {
+      let reject!: (error: Error) => void;
+      mockApplySettings.mockImplementationOnce(
+        () => new Promise((_, fail) => (reject = fail)),
+      );
+      const { rerender } = renderSettings({ userId: "user-1", settings: full });
+      rerender({ userId: "user-1", settings: ask });
+      mockAuth = { ...settledAuth, isLoading: true };
+      rerender({ userId: "user-1", settings: ask });
+      mockAuth = settledAuth;
+      rerender({ userId: "user-1", settings: ask });
+      await act(async () => reject(unauthorized()));
+      await advance(60_000);
+      expect(sentSettings()).toEqual([ask, ask]);
+    });
+
+    it("waits for settled auth, then sends only the latest choice", async () => {
+      mockAuth = {
+        isLoading: true,
+        isAuthenticated: false,
+        isRefreshing: false,
+      };
+      const { rerender } = renderSettings({ userId: "user-1", settings: full });
+      const desktop = { ...ask, sandboxPreference: "desktop" };
+      rerender({ userId: "user-1", settings: ask });
+      rerender({ userId: "user-1", settings: desktop });
+      await advance(60_000);
+      expect(mockApplySettings).not.toHaveBeenCalled();
+      mockAuth = settledAuth;
+      rerender({ userId: "user-1", settings: desktop });
+      await advance(60_000);
+      expect(sentSettings()).toEqual([desktop]);
+    });
+
+    it("holds a full-access choice deferred by auth recovery even if an older write fails", async () => {
+      let reject!: (error: Error) => void;
+      mockApplySettings.mockImplementationOnce(
+        () => new Promise((_, fail) => (reject = fail)),
+      );
+      const { rerender } = renderSettings({ userId: "user-1", settings: ask });
+      const e2b = { ...full, sandboxPreference: "e2b" };
+      rerender({ userId: "user-1", settings: e2b });
+      mockAuth = { ...settledAuth, isLoading: true };
+      const desktop = { ...full, sandboxPreference: "desktop" };
+      rerender({ userId: "user-1", settings: desktop });
+      await act(async () => reject(unauthorized()));
+      expect(sentSettings()).toEqual([e2b]);
+
+      mockAuth = settledAuth;
+      rerender({ userId: "user-1", settings: desktop });
+      expect(sentSettings()).toEqual([
+        e2b,
+        { ...desktop, agentPermissionMode: "ask_approval" },
+      ]);
+    });
+
+    it("lets a fresh choice grant full access after abandoning a deferred choice", async () => {
+      const { rerender } = renderSettings({ userId: "user-1", settings: ask });
+      mockAuth = { ...settledAuth, isLoading: true };
+      rerender({ userId: "user-1", settings: full });
+      rerender({ userId: "user-1", settings: ask });
+      mockAuth = settledAuth;
+      rerender({ userId: "user-1", settings: ask });
+      rerender({ userId: "user-1", settings: full });
+      expect(sentSettings()).toEqual([full]);
+    });
+
+    it("does not schedule settings retries after unmount", async () => {
+      let reject!: (error: Error) => void;
+      mockApplySettings.mockImplementationOnce(
+        () => new Promise((_, fail) => (reject = fail)),
+      );
+      const { rerender, unmount } = renderSettings({
+        userId: "user-1",
+        settings: full,
+      });
+      rerender({ userId: "user-1", settings: ask });
+      unmount();
+
+      await act(async () => reject(new Error("offline")));
+      await advance(0);
+      expect(jest.getTimerCount()).toBe(0);
+      expect(sentSettings()).toEqual([ask]);
+    });
+
+    it("drops a previous account's pending write and its retry on account change", async () => {
+      mockApplySettings.mockRejectedValueOnce(new Error("offline"));
+      const { rerender } = renderSettings({ userId: "user-1", settings: full });
+      rerender({ userId: "user-1", settings: ask });
+      expect(sentSettings()).toEqual([ask]);
+      // Another account's settings arrive with it: a mount, not a choice.
+      rerender({ userId: "user-2", settings: full });
+      await advance(10 * 60_000);
+      expect(sentSettings()).toEqual([ask]);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("ignores a previous account's rejection that arrives after the switch", async () => {
+      let reject!: (error: Error) => void;
+      mockApplySettings.mockImplementationOnce(
+        () => new Promise((_, fail) => (reject = fail)),
+      );
+      const { rerender } = renderSettings({ userId: "user-1", settings: full });
+      rerender({ userId: "user-1", settings: ask });
+      rerender({ userId: "user-2", settings: ask });
+      await act(async () => reject(new Error("offline")));
+      await advance(10 * 60_000);
+      expect(sentSettings()).toEqual([ask]);
+    });
+  });
+});

@@ -1,4 +1,4 @@
-import { isAbliterationModel } from "@/lib/ai/abliteration";
+import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-messages";
 import { splitProviderToolCallBatches } from "@/lib/chat/provider-tool-call-batches";
 import {
   getStructuredCompactionPrompt,
@@ -7,7 +7,6 @@ import {
 import {
   UIMessage,
   generateText,
-  convertToModelMessages,
   LanguageModel,
   ToolSet,
   ModelMessage,
@@ -45,6 +44,7 @@ import type { RetainedTailMetadata } from "./retained-tail";
 import { InvalidCompactionSummaryError } from "./startup-compaction";
 import { extractOpenRouterMetadata } from "@/lib/api/openrouter-metadata";
 import { getProviderUsageRawModelCost } from "@/lib/provider-usage-cost";
+import { isValidTokenCount } from "@/lib/token-usage";
 
 export interface SummarizationUsage {
   inputTokens: number;
@@ -819,7 +819,6 @@ export const generateSummaryText = async (
   generationOptions?: {
     timeout?: number;
     maxRetries?: number;
-    preservePrefix?: boolean;
     structuredSummary?: boolean;
     maxOutputTokens?: number;
     onDiscardedUsage?: (usage: SummarizationUsage) => void;
@@ -852,36 +851,21 @@ export const generateSummaryText = async (
 
   const sourceModelMessages =
     modelMessages ??
-    (await convertToModelMessages(messagesToSummarize, {
+    (await convertToModelMessagesWithSteers(messagesToSummarize, {
       tools: tools ? createPromptSerializationTools(tools) : undefined,
     }));
-  const compactedModelMessages = generationOptions?.preservePrefix
-    ? sourceModelMessages
-    : compactModelMessagesForSummarization(
-        sourceModelMessages as ModelMessage[],
-      );
-  const boundedModelMessages = generationOptions?.preservePrefix
-    ? compactedModelMessages
-    : boundModelMessagesForSummarization(compactedModelMessages, {
-        maxInputTokens: summaryInputMaxTokens,
-      });
-  // Stored assistant turns can contain more calls than Abliteration accepts.
-  // Repair only the outgoing projection, preserving every paired call/result.
-  const summaryModelMessages = isAbliterationModel(
-    getLanguageModelIdentifier(languageModel),
-  )
-    ? splitProviderToolCallBatches(boundedModelMessages).messages
-    : boundedModelMessages;
+  const compactedModelMessages = compactModelMessagesForSummarization(
+    sourceModelMessages as ModelMessage[],
+  );
+  const boundedModelMessages = boundModelMessagesForSummarization(
+    compactedModelMessages,
+    { maxInputTokens: summaryInputMaxTokens },
+  );
+  const summaryModelMessages = boundedModelMessages;
   const estimatedCompactedInputTokens =
     estimateSummaryInputTokens(summaryModelMessages);
   if (sourceModelMessages.length > 0 && summaryModelMessages.length === 0) {
     throw new Error("Summary input budget cannot retain any source history");
-  }
-  if (
-    generationOptions?.preservePrefix &&
-    estimatedCompactedInputTokens > summaryInputMaxTokens
-  ) {
-    throw new Error("Cache-aligned summary exceeds its input budget");
   }
 
   const result = await generateText({
@@ -923,24 +907,18 @@ export const generateSummaryText = async (
       };
     }
   )?.inputTokenDetails;
+  // Malformed counts are unknown: report them as absent rather than coerced.
+  const inputTokens = result.usage?.inputTokens;
+  const outputTokens = result.usage?.outputTokens;
+  const cacheReadTokens = details?.cacheReadTokens;
+  const cacheWriteTokens = details?.cacheWriteTokens;
   const usage: SummarizationUsage = {
-    inputTokens: result.usage?.inputTokens ?? 0,
-    inputTokensReported:
-      typeof result.usage?.inputTokens === "number" &&
-      Number.isFinite(result.usage.inputTokens) &&
-      result.usage.inputTokens >= 0,
-    outputTokens: result.usage?.outputTokens ?? 0,
+    inputTokens: isValidTokenCount(inputTokens) ? inputTokens : 0,
+    inputTokensReported: isValidTokenCount(inputTokens),
+    outputTokens: isValidTokenCount(outputTokens) ? outputTokens : 0,
     estimatedCompactedInputTokens,
-    ...(typeof details?.cacheReadTokens === "number" &&
-    Number.isFinite(details.cacheReadTokens) &&
-    details.cacheReadTokens >= 0
-      ? { cacheReadTokens: details.cacheReadTokens }
-      : undefined),
-    ...(typeof details?.cacheWriteTokens === "number" &&
-    Number.isFinite(details.cacheWriteTokens) &&
-    details.cacheWriteTokens >= 0
-      ? { cacheWriteTokens: details.cacheWriteTokens }
-      : undefined),
+    ...(isValidTokenCount(cacheReadTokens) ? { cacheReadTokens } : undefined),
+    ...(isValidTokenCount(cacheWriteTokens) ? { cacheWriteTokens } : undefined),
     ...(typeof providerCost === "number" &&
     Number.isFinite(providerCost) &&
     providerCost >= 0
@@ -953,9 +931,10 @@ export const generateSummaryText = async (
     finishReason: result.finishReason,
     reasoningTokens: result.usage?.outputTokenDetails?.reasoningTokens,
   };
-  const summaryText = generationOptions?.structuredSummary
+  const structured = generationOptions?.structuredSummary
     ? renderStructuredCompaction(result.text, mode)
-    : result.text;
+    : undefined;
+  const summaryText = structured ? structured.text : result.text;
   // A discarded warm attempt can still be billable. Account for its reported
   // usage separately before trying a differently priced bounded fallback.
   if (
@@ -967,14 +946,16 @@ export const generateSummaryText = async (
   ) {
     generationOptions?.onDiscardedUsage?.(usage);
     abortSignal?.throwIfAborted();
+    const reason = !result.text.trim()
+      ? usage.reasoningTokens && usage.reasoningTokens > 0
+        ? "reasoning_only"
+        : "empty_summary"
+      : result.finishReason !== "stop"
+        ? "non_stop_finish"
+        : "missing_sections";
     throw new InvalidCompactionSummaryError(
-      !result.text.trim()
-        ? usage.reasoningTokens && usage.reasoningTokens > 0
-          ? "reasoning_only"
-          : "empty_summary"
-        : result.finishReason !== "stop"
-          ? "non_stop_finish"
-          : "missing_sections",
+      reason,
+      reason === "missing_sections" ? structured?.failureKind : undefined,
     );
   }
   return { text: summaryText, usage };

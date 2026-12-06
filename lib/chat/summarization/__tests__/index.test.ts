@@ -23,6 +23,7 @@ import {
   SUMMARY_TODO_MAX_ITEMS,
 } from "../constants";
 import { MAX_TOKENS_PAID, safeCountTokens } from "@/lib/token-utils";
+import { IncompleteFileWriteError } from "@/lib/ai/tools/utils/incomplete-file-write";
 
 const mockGenerateText = jest.fn<() => Promise<any>>();
 const mockSaveChatSummary = jest.fn<() => Promise<void>>();
@@ -116,6 +117,8 @@ const createMockWriter = (): UIMessageStreamWriter =>
 const mockLanguageModel = { modelId: "test-model" } as unknown as LanguageModel;
 
 describe("default compaction policy pipeline", () => {
+  const DEEPSEEK_1017 = "model-deepseek-v4.1-flash-1017-pro";
+  const STARTUP_FALLBACK = "model-deepseek-v4-flash-vision-pro";
   const summary =
     AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!.join("\n(none)\n");
   const onDiscardedUsage = jest.fn();
@@ -152,13 +155,13 @@ describe("default compaction policy pipeline", () => {
     finish.mockClear();
     onDiscardedUsage.mockClear();
     resolve.mockResolvedValue({
-      model: "model-abliterated",
-      fallbackModel: "model-glm-5.3-flash",
+      model: "model-glm-5.3-flash",
       policy: "abliteration_glm53_fallback_v1",
+      flagEnabled: false,
     });
   });
   it.each(["free", "pro"] as const)(
-    "uses Abliteration for %s compaction and retains source user scope",
+    "uses GLM for %s compaction and retains source user scope",
     async (subscription) => {
       mockGenerateText.mockResolvedValueOnce({
         text: summary,
@@ -169,14 +172,16 @@ describe("default compaction policy pipeline", () => {
       expect(result.needsSummarization).toBe(true);
       expect(mockGenerateText).toHaveBeenCalledTimes(1);
       expect(mockGenerateText.mock.calls[0][0]).toMatchObject({
-        model: { modelId: "model-abliterated" },
+        model: { modelId: "model-glm-5.3-flash" },
         maxRetries: 0,
-        timeout: 120000,
+        timeout: 60000,
         maxOutputTokens: 8192,
-        providerOptions: { abliteration: { reasoningEffort: "low" } },
       });
+      expect(mockGenerateText.mock.calls[0][0].providerOptions).toHaveProperty(
+        "openrouter",
+      );
       expect(result.summaryText).toContain("<preserved_user_message>");
-      expect(finish).toHaveBeenCalledWith("completed", "model-abliterated");
+      expect(finish).toHaveBeenCalledWith("completed", "model-glm-5.3-flash");
     },
   );
   it.each([false, true])(
@@ -184,9 +189,7 @@ describe("default compaction policy pipeline", () => {
     async (expanded) => {
       resolve.mockResolvedValue({
         model: "model-inference-cyber",
-        fallbackModel: expanded
-          ? "model-abliterated-large-v2"
-          : "model-abliterated",
+        fallbackModel: DEEPSEEK_1017,
         expandedAgentContext: expanded,
         flagEnabled: true,
         policy: "inference_abliteration_fallback_v1",
@@ -217,7 +220,6 @@ describe("default compaction policy pipeline", () => {
         maxOutputTokens: 8192,
       });
       expect(args.providerOptions).not.toHaveProperty("openrouter");
-      expect(args.providerOptions).not.toHaveProperty("abliteration");
       if (expanded)
         expect(estimateSummaryInputTokens(args.messages)).toBeGreaterThan(
           64000,
@@ -226,11 +228,11 @@ describe("default compaction policy pipeline", () => {
     },
   );
   it.each(["provider", "truncated", "invalid", "empty"])(
-    "recovers Inference %s with a validated Abliteration checkpoint",
+    "recovers Inference %s with a validated DeepSeek checkpoint",
     async (failure) => {
       resolve.mockResolvedValue({
         model: "model-inference-cyber",
-        fallbackModel: "model-abliterated",
+        fallbackModel: DEEPSEEK_1017,
         flagEnabled: true,
       });
       if (failure === "provider")
@@ -261,10 +263,10 @@ describe("default compaction policy pipeline", () => {
       expect((await compact()).needsSummarization).toBe(true);
       expect(
         mockGenerateText.mock.calls.map(([args]) => args.model.modelId),
-      ).toEqual(["model-inference-cyber", "model-abliterated"]);
-      expect(mockGenerateText.mock.calls[1][0].providerOptions).toEqual({
-        abliteration: { reasoningEffort: "low" },
-      });
+      ).toEqual(["model-inference-cyber", DEEPSEEK_1017]);
+      const recoveryOptions = mockGenerateText.mock.calls[1][0].providerOptions;
+      expect(recoveryOptions).toHaveProperty("openrouter");
+      expect(recoveryOptions).not.toHaveProperty("inference");
       if (failure !== "provider") {
         expect(onDiscardedUsage).toHaveBeenCalledTimes(1);
         expect(onDiscardedUsage).toHaveBeenCalledWith(
@@ -278,13 +280,13 @@ describe("default compaction policy pipeline", () => {
       }
     },
   );
-  it.each(["model-abliterated-large-v2", "model-glm-5.3-flash"])(
-    "retains expanded context and recovery order with %s fallback",
-    async (fallbackModel) => {
+  it.each([false, true])(
+    "tries DeepSeek then GLM after Inference rejections, expanded=%s",
+    async (expanded) => {
       resolve.mockResolvedValue({
         model: "model-inference-cyber",
-        fallbackModel,
-        expandedAgentContext: true,
+        fallbackModel: DEEPSEEK_1017,
+        expandedAgentContext: expanded,
         flagEnabled: true,
       });
       mockGenerateText.mockRejectedValue(
@@ -295,22 +297,20 @@ describe("default compaction policy pipeline", () => {
         mockGenerateText.mock.calls.map(([args]) => args.model.modelId),
       ).toEqual([
         "model-inference-cyber",
-        ...(fallbackModel === "model-abliterated-large-v2"
-          ? [fallbackModel]
-          : []),
-        "model-deepseek-v4.1-flash-1017-pro",
+        DEEPSEEK_1017,
         "model-glm-5.3-flash",
       ]);
-      for (const [args] of mockGenerateText.mock.calls)
-        expect(estimateSummaryInputTokens(args.messages)).toBeGreaterThan(
-          64000,
-        );
+      if (expanded)
+        for (const [args] of mockGenerateText.mock.calls)
+          expect(estimateSummaryInputTokens(args.messages)).toBeGreaterThan(
+            64000,
+          );
     },
   );
-  it("does not call Abliteration after cancellation during Inference", async () => {
+  it("does not call DeepSeek after cancellation during Inference", async () => {
     resolve.mockResolvedValue({
       model: "model-inference-cyber",
-      fallbackModel: "model-abliterated",
+      fallbackModel: DEEPSEEK_1017,
       flagEnabled: true,
     });
     const controller = new AbortController();
@@ -324,13 +324,15 @@ describe("default compaction policy pipeline", () => {
   });
   it("keeps more than 64K source tokens for Max checkpoints and only retries a large-context model", async () => {
     resolve.mockResolvedValue({
-      model: "model-abliterated-large-v2",
-      fallbackModel: "model-glm-5.3-flash",
+      model: "model-glm-5.3-flash",
       expandedAgentContext: true,
+      flagEnabled: false,
       policy: "max_large_v2_context_v1",
     });
     mockGenerateText
-      .mockRejectedValueOnce(new Error("Provider unavailable"))
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Provider unavailable"), { statusCode: 503 }),
+      )
       .mockResolvedValueOnce({
         text: JSON.stringify(
           Object.fromEntries(
@@ -346,13 +348,7 @@ describe("default compaction policy pipeline", () => {
     expect((await compact()).needsSummarization).toBe(true);
     expect(
       mockGenerateText.mock.calls.map(([args]) => args.model.modelId),
-    ).toEqual([
-      "model-abliterated-large-v2",
-      "model-deepseek-v4.1-flash-1017-pro",
-    ]);
-    expect(mockGenerateText.mock.calls[0][0].providerOptions).toEqual({
-      abliteration: { reasoningEffort: "low" },
-    });
+    ).toEqual(["model-glm-5.3-flash", DEEPSEEK_1017]);
     for (const [args] of mockGenerateText.mock.calls) {
       const tokens = estimateSummaryInputTokens(args.messages);
       expect(tokens).toBeGreaterThan(64_000);
@@ -361,9 +357,9 @@ describe("default compaction policy pipeline", () => {
   });
   it("keeps expanded input through the bounded large-context recovery chain", async () => {
     resolve.mockResolvedValue({
-      model: "model-abliterated-large-v2",
-      fallbackModel: "model-glm-5.3-flash",
+      model: "model-glm-5.3-flash",
       expandedAgentContext: true,
+      flagEnabled: false,
       policy: "max_large_v2_context_v1",
     });
     mockGenerateText.mockRejectedValue(
@@ -372,13 +368,9 @@ describe("default compaction policy pipeline", () => {
     expect((await compact()).needsSummarization).toBe(false);
     expect(
       mockGenerateText.mock.calls.map(([args]) => args.model.modelId),
-    ).toEqual([
-      "model-abliterated-large-v2",
-      "model-deepseek-v4.1-flash-1017-pro",
-      "model-glm-5.3-flash",
-    ]);
-    expect(mockGenerateText.mock.calls[2][0].messages).toEqual(
-      mockGenerateText.mock.calls[1][0].messages,
+    ).toEqual(["model-glm-5.3-flash", DEEPSEEK_1017]);
+    expect(mockGenerateText.mock.calls[1][0].messages).toEqual(
+      mockGenerateText.mock.calls[0][0].messages,
     );
   });
   it.each([
@@ -388,13 +380,14 @@ describe("default compaction policy pipeline", () => {
       Object.assign(new Error("provider rejected"), { statusCode: 400 }),
     ],
   ])(
-    "recovers a Large v2 rejection and DeepSeek %s through an intact GLM checkpoint",
+    "recovers an Inference rejection and DeepSeek %s through an intact GLM checkpoint",
     async (_reason, deepSeekError) => {
       resolve.mockResolvedValue({
-        model: "model-abliterated-large-v2",
-        fallbackModel: "model-glm-5.3-flash",
+        model: "model-inference-cyber",
+        fallbackModel: DEEPSEEK_1017,
         expandedAgentContext: true,
-        policy: "max_large_v2_context_v1",
+        flagEnabled: true,
+        policy: "max_inference_context_v1",
       });
       mockGenerateText
         .mockRejectedValueOnce(
@@ -435,10 +428,11 @@ describe("default compaction policy pipeline", () => {
   );
   it("does not start GLM after cancellation during DeepSeek fallback", async () => {
     resolve.mockResolvedValue({
-      model: "model-abliterated-large-v2",
-      fallbackModel: "model-glm-5.3-flash",
+      model: "model-inference-cyber",
+      fallbackModel: DEEPSEEK_1017,
       expandedAgentContext: true,
-      policy: "max_large_v2_context_v1",
+      flagEnabled: true,
+      policy: "max_inference_context_v1",
     });
     const controller = new AbortController();
     mockGenerateText
@@ -450,93 +444,6 @@ describe("default compaction policy pipeline", () => {
     await expect(compact(controller.signal)).rejects.toThrow();
     expect(mockGenerateText).toHaveBeenCalledTimes(2);
     expect(finish).toHaveBeenCalledWith("aborted", undefined);
-  });
-  it("repairs oversized Abliteration summary batches without dropping or executing tool history", async () => {
-    const calls = Array.from({ length: 369 }, (_, i) => ({
-      type: "tool-call" as const,
-      toolCallId: `c${i}`,
-      toolName: "fixture",
-      input: { i },
-    }));
-    const results = calls.map((c) => ({
-      type: "tool-result" as const,
-      toolCallId: c.toolCallId,
-      toolName: c.toolName,
-      output: { type: "text" as const, value: `completed ${c.toolCallId}` },
-    }));
-    const messages: ModelMessage[] = [
-      { role: "user", content: "Continue pending work" },
-      { role: "assistant", content: calls },
-      { role: "tool", content: results },
-    ];
-    const original = JSON.parse(JSON.stringify(messages));
-    mockGenerateText.mockResolvedValueOnce({
-      text: summary,
-      finishReason: "stop",
-      usage: { inputTokens: 100, outputTokens: 20 },
-    });
-    await generateSummaryText(
-      [],
-      { modelId: "abliterated-model-large-v2" } as unknown as LanguageModel,
-      "agent",
-      "",
-      false,
-      undefined,
-      undefined,
-      undefined,
-      messages,
-      484000,
-    );
-    const sent = mockGenerateText.mock.calls[0][0].messages as ModelMessage[];
-    const assistantBatches = sent.filter((m) => m.role === "assistant");
-    expect(
-      assistantBatches.map((m) =>
-        Array.isArray(m.content) ? m.content.length : 0,
-      ),
-    ).toEqual([128, 128, 113]);
-    expect(
-      sent.filter((m) => m.role === "tool").flatMap((m) => m.content),
-    ).toEqual(results);
-    expect(assistantBatches.flatMap((m) => m.content)).toEqual(calls);
-    expect(messages).toEqual(original);
-  });
-  it("rejects refusal output, accounts for discarded usage, and falls back to GLM", async () => {
-    mockGenerateText
-      .mockResolvedValueOnce({
-        text: "I cannot summarize this pentest",
-        finishReason: "stop",
-        usage: { inputTokens: 100, outputTokens: 10 },
-      })
-      .mockResolvedValueOnce({
-        text: summary,
-        finishReason: "stop",
-        usage: { inputTokens: 50, outputTokens: 20 },
-      });
-    const result = await compact();
-    expect(result.needsSummarization).toBe(true);
-    expect(
-      mockGenerateText.mock.calls.map(([args]) => args.model.modelId),
-    ).toEqual(["model-abliterated", "model-glm-5.3-flash"]);
-    expect(onDiscardedUsage).toHaveBeenCalledWith(
-      expect.objectContaining({ inputTokens: 100, outputTokens: 10 }),
-    );
-    expect(attempt.mock.calls.map((call) => call[1])).toEqual([
-      "error",
-      "completed",
-    ]);
-  });
-  it("falls back to GLM on an Abliteration provider error", async () => {
-    mockGenerateText
-      .mockRejectedValueOnce(new Error("Provider unavailable"))
-      .mockResolvedValueOnce({
-        text: summary,
-        finishReason: "stop",
-        usage: { inputTokens: 50, outputTokens: 20 },
-      });
-    await compact();
-    expect(
-      mockGenerateText.mock.calls.map(([args]) => args.model.modelId),
-    ).toEqual(["model-abliterated", "model-glm-5.3-flash"]);
   });
   it("does not retry a canceled primary", async () => {
     const controller = new AbortController();
@@ -568,20 +475,14 @@ describe("default compaction policy pipeline", () => {
       maxTokens: 100000,
       compactionIndex: 2,
       hasExistingSummary: true,
-      cacheAlignedSummary: {
-        languageModel: mockLanguageModel,
-        tools: {},
-        system: "Frozen",
-        providerOptions: {},
-      },
       compactionPolicy: experiment,
     });
     expect(result).not.toBeNull();
     expect(mockGenerateText.mock.calls[0][0].model.modelId).toBe(
-      "model-abliterated",
+      "model-glm-5.3-flash",
     );
     expect(start).toHaveBeenCalledWith(
-      expect.objectContaining({ model: "model-abliterated" }),
+      expect.objectContaining({ model: "model-glm-5.3-flash" }),
       "run_scoped",
     );
   });
@@ -604,13 +505,8 @@ describe("default compaction policy pipeline", () => {
     ["missing sections", "## Current State\nPending authorized check", "stop"],
     ["truncated", summary, "length"],
   ])(
-    "retries %s GLM output with Abliteration and retains both usage records",
+    "retries %s GLM output with the startup fallback and retains both usage records",
     async (_label, text, finishReason) => {
-      resolve.mockResolvedValue({
-        model: "model-glm-5.3-flash",
-        fallbackModel: "model-abliterated",
-        policy: "moderation_glm53_abliteration_recovery_v2",
-      });
       mockGenerateText
         .mockResolvedValueOnce({
           text,
@@ -626,7 +522,7 @@ describe("default compaction policy pipeline", () => {
       expect(result.needsSummarization).toBe(true);
       expect(
         mockGenerateText.mock.calls.map(([args]) => args.model.modelId),
-      ).toEqual(["model-glm-5.3-flash", "model-abliterated"]);
+      ).toEqual(["model-glm-5.3-flash", STARTUP_FALLBACK]);
       expect(onDiscardedUsage).toHaveBeenCalledWith(
         expect.objectContaining({ inputTokens: 100, outputTokens: 10 }),
       );
@@ -635,15 +531,10 @@ describe("default compaction policy pipeline", () => {
         outputTokens: 20,
       });
       expect(mockSaveChatSummary).toHaveBeenCalledTimes(1);
-      expect(finish).toHaveBeenCalledWith("completed", "model-abliterated");
+      expect(finish).toHaveBeenCalledWith("completed", STARTUP_FALLBACK);
     },
   );
   it("preserves original history and never persists when every selective attempt refuses", async () => {
-    resolve.mockResolvedValue({
-      model: "model-glm-5.3-flash",
-      fallbackModel: "model-abliterated",
-      policy: "moderation_glm53_abliteration_recovery_v2",
-    });
     const original = JSON.stringify(fourMessagesAboveThreshold);
     mockGenerateText.mockResolvedValue({
       text: "Sorry, I cannot help summarize this conversation.",
@@ -654,19 +545,14 @@ describe("default compaction policy pipeline", () => {
     expect(result.needsSummarization).toBe(false);
     expect(JSON.stringify(fourMessagesAboveThreshold)).toBe(original);
     expect(mockSaveChatSummary).not.toHaveBeenCalled();
-    expect(mockGenerateText).toHaveBeenCalledTimes(4);
-    expect(onDiscardedUsage).toHaveBeenCalledTimes(4);
+    expect(mockGenerateText).toHaveBeenCalledTimes(3);
+    expect(onDiscardedUsage).toHaveBeenCalledTimes(3);
     expect(attempt.mock.calls.map((call) => call[4])).toEqual(
-      Array(4).fill("missing_sections"),
+      Array(3).fill("missing_sections"),
     );
     expect(finish).toHaveBeenLastCalledWith("error", undefined);
   });
-  it("retries a transient GLM failure but does not retry a canceled treatment", async () => {
-    resolve.mockResolvedValue({
-      model: "model-glm-5.3-flash",
-      fallbackModel: "model-abliterated",
-      policy: "moderation_glm53_abliteration_recovery_v2",
-    });
+  it("retries a transient GLM failure but does not retry a canceled attempt", async () => {
     mockGenerateText
       .mockRejectedValueOnce({ statusCode: 503 })
       .mockResolvedValueOnce({
@@ -677,7 +563,7 @@ describe("default compaction policy pipeline", () => {
     expect((await compact()).needsSummarization).toBe(true);
     expect(
       mockGenerateText.mock.calls.map(([args]) => args.model.modelId),
-    ).toEqual(["model-glm-5.3-flash", "model-abliterated"]);
+    ).toEqual(["model-glm-5.3-flash", STARTUP_FALLBACK]);
     mockGenerateText.mockClear();
     const controller = new AbortController();
     mockGenerateText.mockImplementationOnce(async () => {
@@ -688,12 +574,7 @@ describe("default compaction policy pipeline", () => {
     expect(mockGenerateText).toHaveBeenCalledTimes(1);
     expect(finish).toHaveBeenLastCalledWith("aborted", undefined);
   });
-  it("uses GLM then Abliteration for rolling treatment compaction", async () => {
-    resolve.mockResolvedValue({
-      model: "model-glm-5.3-flash",
-      fallbackModel: "model-abliterated",
-      policy: "moderation_glm53_abliteration_recovery_v2",
-    });
+  it("uses GLM then the startup fallback for rolling compaction", async () => {
     mockGenerateText
       .mockResolvedValueOnce({
         text: "I cannot summarize",
@@ -724,7 +605,7 @@ describe("default compaction policy pipeline", () => {
     expect(result).not.toBeNull();
     expect(
       mockGenerateText.mock.calls.map(([args]) => args.model.modelId),
-    ).toEqual(["model-glm-5.3-flash", "model-abliterated"]);
+    ).toEqual(["model-glm-5.3-flash", STARTUP_FALLBACK]);
     expect(mockSaveChatSummary).not.toHaveBeenCalled();
     expect(start).toHaveBeenCalledWith(
       expect.objectContaining({ model: "model-glm-5.3-flash" }),
@@ -762,6 +643,41 @@ describe("summary usage coverage", () => {
       expect(result.usage.cacheReadTokens).toBe(reported ? 0 : undefined);
       expect(result.usage.cacheWriteTokens).toBe(reported ? 0 : undefined);
       expect(result.usage.cost).toBe(reported ? 0 : undefined);
+    },
+  );
+
+  it.each([-5, 1.5])(
+    "reports malformed token count %p as absent while keeping provider cost",
+    async (malformed) => {
+      mockGenerateText.mockReset();
+      mockGenerateText.mockResolvedValueOnce({
+        text: "Synthetic summary",
+        finishReason: "stop",
+        usage: {
+          inputTokens: malformed,
+          outputTokens: malformed,
+          inputTokenDetails: {
+            cacheReadTokens: malformed,
+            cacheWriteTokens: malformed,
+          },
+          raw: { cost: 0.0125 },
+        },
+      });
+      const result = await generateSummaryText(
+        [],
+        mockLanguageModel,
+        "ask",
+        "system",
+        false,
+      );
+      expect(result.usage).toMatchObject({
+        inputTokens: 0,
+        inputTokensReported: false,
+        outputTokens: 0,
+        cost: 0.0125,
+      });
+      expect(result.usage.cacheReadTokens).toBeUndefined();
+      expect(result.usage.cacheWriteTokens).toBeUndefined();
     },
   );
 });
@@ -939,127 +855,6 @@ describe("checkAndSummarizeIfNeeded", () => {
   afterEach(() => {
     jest.restoreAllMocks();
   });
-
-  it.each([true, false])(
-    "uses the warm prefix only when its full request fits (fits=%s)",
-    async (fits) => {
-      const { jsonSchema } = jest.requireActual<typeof import("ai")>("ai");
-      const warmModel = {
-        modelId: "deepseek/deepseek-v4.1-flash-1017",
-      } as LanguageModel;
-      const onUsed = jest.fn();
-      const messages: ModelMessage[] = [
-        { role: "user", content: "Original evidence" },
-      ];
-      const tools = {
-        lookup: {
-          description: "stable",
-          inputSchema: jsonSchema({ type: "object", properties: {} }),
-        },
-      };
-      mockGenerateText.mockResolvedValue({
-        text: "Complete checkpoint",
-        finishReason: "stop",
-      });
-      const result = await compactModelMessagesInRun({
-        modelMessages: messages,
-        subscription: "pro",
-        mode: "agent",
-        writer: mockWriter,
-        chatId: null,
-        maxTokens: fits ? 128_000 : 1000,
-        compactionIndex: 1,
-        hasExistingSummary: false,
-        cacheAlignedSummary: {
-          languageModel: warmModel,
-          system: "Frozen prompt",
-          tools,
-          providerOptions: { openrouter: { session_id: "test-session" } },
-          onUsed,
-        },
-      });
-      expect(result?.summaryText).toContain("Complete checkpoint");
-      const call = mockGenerateText.mock.calls[0][0] as any;
-      if (fits) {
-        expect(call.model).toBe(warmModel);
-        expect(call.messages.slice(0, messages.length)).toEqual(messages);
-        expect(call.system).toBe("Frozen prompt");
-        expect(call.tools.lookup.inputSchema).toBe(tools.lookup.inputSchema);
-        expect(call.maxOutputTokens).toBe(8192);
-        expect(onUsed).toHaveBeenCalledTimes(1);
-      } else {
-        expect(call.model).not.toBe(warmModel);
-        expect(onUsed).not.toHaveBeenCalled();
-      }
-    },
-  );
-
-  it.each(["provider", "truncated", "cancelled"])(
-    "recovers warm summary %s failures unless cancelled",
-    async (failure) => {
-      const controller = new AbortController();
-      const onDiscardedUsage = jest.fn();
-      const warmModel = {
-        modelId: "deepseek/deepseek-v4.1-flash-1017",
-      } as LanguageModel;
-      mockGenerateText
-        .mockImplementationOnce(async () => {
-          if (failure === "truncated")
-            return {
-              text: "Partial",
-              finishReason: "length",
-              usage: { inputTokens: 100, outputTokens: 10 },
-            };
-          if (failure === "cancelled") controller.abort(new Error("stopped"));
-          throw new Error(failure);
-        })
-        .mockResolvedValue({
-          text: "Bounded checkpoint",
-          finishReason: "stop",
-        });
-      const result = compactModelMessagesInRun({
-        modelMessages: [{ role: "user", content: "History" }],
-        subscription: "pro",
-        mode: "agent",
-        writer: mockWriter,
-        chatId: null,
-        maxTokens: 128_000,
-        compactionIndex: 1,
-        hasExistingSummary: false,
-        abortSignal: controller.signal,
-        cacheAlignedSummary: {
-          languageModel: warmModel,
-          system: "Frozen prompt",
-          tools: {},
-          providerOptions: {},
-          onDiscardedUsage,
-        },
-      });
-      if (failure === "cancelled") {
-        await expect(result).rejects.toThrow("cancelled");
-        expect(mockGenerateText).toHaveBeenCalledTimes(1);
-      } else {
-        expect((await result)?.summaryText).toContain("Bounded checkpoint");
-        expect(mockGenerateText).toHaveBeenCalledTimes(2);
-        expect((mockGenerateText.mock.calls[0][0] as any).model).toBe(
-          warmModel,
-        );
-        expect((mockGenerateText.mock.calls[1][0] as any).model).not.toBe(
-          warmModel,
-        );
-        if (failure === "truncated") {
-          expect(onDiscardedUsage).toHaveBeenCalledTimes(1);
-          expect(onDiscardedUsage).toHaveBeenCalledWith(
-            expect.objectContaining({
-              inputTokens: 100,
-              outputTokens: 10,
-              model: "deepseek/deepseek-v4.1-flash-1017",
-            }),
-          );
-        } else expect(onDiscardedUsage).not.toHaveBeenCalled();
-      }
-    },
-  );
 
   it("persists source runtime records and shares the retained-tail budget", async () => {
     const source: UIMessage[] = [
@@ -2357,6 +2152,187 @@ describe("checkAndSummarizeIfNeeded", () => {
       if (project) expect(sandbox.commands.run).not.toHaveBeenCalled();
     },
   );
+
+  describe("Desktop transcript retry after a failed chunked write", () => {
+    const transcriptDirectory =
+      "/Users/test/My Project/.hackerai/agent-transcripts/";
+    const chunkPublishFailure = () =>
+      new IncompleteFileWriteError(1, 3, "write", {
+        cause: new Error("Failed to publish desktop file request: timeout"),
+      });
+
+    /** Desktop project files in memory; native file_remove errors when missing. */
+    const createDesktopSandbox = (disk: Map<string, string>) => ({
+      sandboxKind: "centrifugo",
+      getWorkingDirectory: () => "/Users/test/My Project",
+      supportsNativeFileRelay: () => true,
+      isWindows: () => false,
+      commands: { run: jest.fn<() => Promise<any>>() },
+      files: {
+        write: jest.fn(async (path: string, content: ArrayBuffer) => {
+          disk.set(path, new TextDecoder().decode(content));
+        }),
+        remove: jest.fn(async (path: string) => {
+          if (!disk.delete(path)) {
+            throw new Error("Remove error: No such file or directory");
+          }
+        }),
+        stat: jest.fn(async (path: string) => ({
+          type: "file_stat_result" as const,
+          requestId: "stat",
+          path,
+          kind: (disk.has(path) ? "file" : "missing") as
+            "file" | "missing" | "not_file",
+        })),
+      },
+    });
+
+    const summarizeWithDesktopTranscript = async (
+      sandbox: ReturnType<typeof createDesktopSandbox>,
+    ) => {
+      const backgroundWork: Promise<void>[] = [];
+      const result = await checkAndSummarizeIfNeeded({
+        uiMessages: fourMessagesAboveThreshold,
+        subscription: "pro",
+        languageModel: mockLanguageModel,
+        mode: "agent",
+        writer: mockWriter,
+        chatId: "chat-desktop-transcript-retry",
+        ensureSandbox: async () => sandbox as any,
+        registerBackgroundWork: (work) => backgroundWork.push(work),
+      });
+      const settled = Promise.all(backgroundWork);
+      // Past the fixed retry delay, so an unwanted retry would also run.
+      await jest.advanceTimersByTimeAsync(2_000);
+      await settled;
+      return result;
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers({ doNotFake: ["nextTick", "queueMicrotask"] });
+      mockGenerateText.mockResolvedValue({
+        finishReason: "stop",
+        text: "Fast summary",
+        usage: { inputTokens: 10, outputTokens: 2 },
+      });
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it.each([
+      ["removes the partial file", true],
+      ["confirms no file was created", false],
+    ])(
+      "%s before retrying and points only at the finished transcript",
+      async (_case, leavesPartialFile) => {
+        const disk = new Map<string, string>();
+        const sandbox = createDesktopSandbox(disk);
+        sandbox.files.write.mockImplementationOnce(async (path, content) => {
+          if (leavesPartialFile) {
+            disk.set(path, new TextDecoder().decode(content).slice(0, 12));
+          }
+          throw chunkPublishFailure();
+        });
+
+        const result = await summarizeWithDesktopTranscript(sandbox);
+
+        expect(result.summaryText).toContain("Fast summary");
+        const [failedPath, retriedPath] = sandbox.files.write.mock.calls.map(
+          ([path]) => path,
+        );
+        expect(retriedPath).not.toBe(failedPath);
+        expect([...disk.keys()]).toEqual([retriedPath]);
+        expect(retriedPath.startsWith(transcriptDirectory)).toBe(true);
+        expect(JSON.parse(disk.get(retriedPath)!)).toEqual(
+          expect.arrayContaining([expect.objectContaining({ id: "msg-1" })]),
+        );
+        expect(mockAttachChatSummaryTranscript).toHaveBeenCalledTimes(1);
+        expect(mockAttachChatSummaryTranscript).toHaveBeenCalledWith(
+          expect.objectContaining({
+            transcriptPath: retriedPath,
+            summaryText: expect.stringContaining(retriedPath),
+          }),
+        );
+      },
+    );
+
+    it("removes the final incomplete file when every write attempt fails", async () => {
+      const disk = new Map<string, string>();
+      const sandbox = createDesktopSandbox(disk);
+      sandbox.files.write.mockImplementation(async (path) => {
+        disk.set(path, "[\n  {");
+        throw chunkPublishFailure();
+      });
+
+      const result = await summarizeWithDesktopTranscript(sandbox);
+
+      expect(sandbox.files.write).toHaveBeenCalledTimes(3);
+      expect(disk.size).toBe(0);
+      expect(result.summaryText).toContain("Fast summary");
+      expect(mockAttachChatSummaryTranscript).not.toHaveBeenCalled();
+    });
+
+    it("leaves a non-file at the failed path alone", async () => {
+      const sandbox = createDesktopSandbox(new Map());
+      sandbox.files.write.mockRejectedValueOnce(chunkPublishFailure());
+      sandbox.files.stat.mockImplementation(async (path) => ({
+        type: "file_stat_result",
+        requestId: "stat",
+        path,
+        kind: "not_file",
+      }));
+
+      await summarizeWithDesktopTranscript(sandbox);
+
+      expect(sandbox.files.remove).not.toHaveBeenCalled();
+      expect(sandbox.files.write).toHaveBeenCalledTimes(1);
+      expect(mockAttachChatSummaryTranscript).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["the partial file remains", () => undefined],
+      [
+        "absence cannot be checked",
+        () => {
+          throw new Error(
+            "Desktop file bridge transport failed (native_ipc, timeout)",
+          );
+        },
+      ],
+    ])(
+      "stops retrying without a transcript pointer when %s",
+      async (_case, statFailure) => {
+        const disk = new Map<string, string>();
+        const sandbox = createDesktopSandbox(disk);
+        sandbox.files.write.mockImplementationOnce(async (path) => {
+          disk.set(path, "[\n  {");
+          throw chunkPublishFailure();
+        });
+        sandbox.files.remove.mockRejectedValue(
+          new Error("Remove error: Permission denied"),
+        );
+        const stat = sandbox.files.stat.getMockImplementation()!;
+        sandbox.files.stat.mockImplementation(async (path) => {
+          statFailure();
+          return stat(path);
+        });
+
+        const result = await summarizeWithDesktopTranscript(sandbox);
+
+        expect(sandbox.files.write).toHaveBeenCalledTimes(1);
+        expect(mockAttachChatSummaryTranscript).not.toHaveBeenCalled();
+        expect(result.summaryText).toContain("Fast summary");
+        expect(result.summaryText).not.toContain("Transcript location:");
+        expect(mockSaveChatSummary).toHaveBeenCalledWith(
+          expect.objectContaining({
+            summaryText: expect.stringContaining("Fast summary"),
+          }),
+        );
+      },
+    );
+  });
 
   it("should skip database persistence when chatId is absent", async () => {
     mockGenerateText.mockResolvedValue({

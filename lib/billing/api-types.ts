@@ -42,6 +42,8 @@ export type SubscriptionCancellationStatus = {
   /** Safe summary of the latest attempt on the open renewal invoice. */
   renewalPaymentFailure?:
     "insufficient_funds" | "authentication_required" | "declined";
+  /** Stripe's next automatic retry of the open renewal (ms), only when in the future. */
+  renewalNextPaymentAttempt?: number;
   stripePriceId?: string;
   stripePriceLookupKey?: string;
   renewalAmountDollars?: number;
@@ -92,6 +94,8 @@ export type CancelSubscriptionResult = {
 
 export type GetRetentionOffersInput = {
   reasonCategory: CancellationReasonCategory;
+  /** Optional follow-up answer; it can rule an offer out. */
+  reasonSubcategory?: CancellationReasonSubcategory;
 };
 
 export type RetentionPauseOption = {
@@ -116,8 +120,23 @@ export type RetentionDowngradeOffer =
       currency?: string;
       /** When the cheaper plan takes effect: the current paid-through date (ms). */
       effectiveAt?: number;
+      /**
+       * Stripe's preview of the first invoice on the cheaper plan, present
+       * only when it was verified against the target price, currency and
+       * renewal date. Otherwise show `targetAmountDollars` as the regular
+       * monthly rate, not as the charge.
+       */
+      renewalCharge?: RetentionDowngradeRenewalCharge;
     }
   | { eligible: false; reason: DowngradeOfferIneligibilityReason };
+
+export type RetentionDowngradeRenewalCharge = {
+  /** Invoice amount due, including tax, discounts and account credit. */
+  amountDollars: number;
+  currency: string;
+  /** When Stripe would attempt the charge: the cheaper plan's start (ms). */
+  chargeAt: number;
+};
 
 export type RetentionOffers = {
   offersEnabled: boolean;
@@ -129,6 +148,8 @@ export type RetentionOffers = {
 
 export type DowngradeSubscriptionInput = {
   cancellationReason: CancellationReasonInput;
+  /** Opaque UUID of the offer impression being accepted. Analytics only. */
+  offerImpressionId?: string;
 };
 
 export type DowngradeSubscriptionResult = {
@@ -164,9 +185,16 @@ export type PauseSubscriptionResult = {
   alreadyScheduled: boolean;
 };
 
-export type ResumeSubscriptionResult = {
-  resumed: true;
-  stripeSubscriptionId?: string;
-  /** The customer already had a live subscription, so nothing was created. */
-  alreadyActive: boolean;
-};
+export type ResumeSubscriptionResult =
+  | {
+      resumed: true;
+      stripeSubscriptionId?: string;
+      /** The customer already had a live subscription, so nothing was created. */
+      alreadyActive: boolean;
+    }
+  | {
+      /** Nothing was charged; the plan resumes once this invoice is paid. */
+      resumed: false;
+      /** Stripe-hosted invoice page (https://invoice.stripe.com only). */
+      paymentUrl: string;
+    };

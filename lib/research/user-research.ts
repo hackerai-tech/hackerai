@@ -29,6 +29,61 @@ export const researchSamplingModeSchema = z.enum([
   "pre_event",
 ]);
 
+// Why a requested user has no profile in the cohort report.
+export const researchExclusionReasonSchema = z.enum([
+  "model_content_filter",
+  "no_eligible_evidence",
+  "profile_failed",
+]);
+export type ResearchExclusionReason = z.infer<
+  typeof researchExclusionReasonSchema
+>;
+
+// Cohort-run failure reasons the PM gateway may return. Trigger error text is
+// otherwise never reflected, so only these closed codes cross that boundary.
+export const RESEARCH_RUN_FAILURE_REASONS = [
+  "no_analyzable_profiles",
+  "comparison_group_below_minimum",
+  "synthesis_blocked_by_content_filter",
+] as const;
+export type ResearchRunFailureReason =
+  (typeof RESEARCH_RUN_FAILURE_REASONS)[number];
+
+export const formatResearchRunFailure = (reason?: ResearchRunFailureReason) =>
+  reason
+    ? `User research analysis failed [${reason}]. Review the restricted Trigger run for diagnostics.`
+    : "User research analysis failed. Review the restricted Trigger run for diagnostics.";
+
+export const parseResearchRunFailureReason = (
+  message: unknown,
+): ResearchRunFailureReason | undefined => {
+  if (typeof message !== "string") return undefined;
+  const code = /^User research analysis failed \[([a-z_]+)\]\./.exec(
+    message,
+  )?.[1];
+  return RESEARCH_RUN_FAILURE_REASONS.find((reason) => reason === code);
+};
+
+const MAX_UNKNOWNS = 8;
+
+/**
+ * Content-filter exclusions are not random: the refused conversations are
+ * likely the most offense-heavy. Record that in the report itself so the
+ * finding cannot be read as covering the whole requested cohort.
+ */
+export const withContentFilterLimitation = <T extends { unknowns: string[] }>(
+  synthesis: T,
+  blockedUsers: number,
+  usersRequested: number,
+): T => {
+  if (blockedUsers === 0) return synthesis;
+  const limitation = `${blockedUsers} of ${usersRequested} requested users were not analyzed because the model's content filter refused their conversations. Their work may differ from analyzed users, so these findings can under-represent them.`;
+  return {
+    ...synthesis,
+    unknowns: [limitation, ...synthesis.unknowns].slice(0, MAX_UNKNOWNS),
+  };
+};
+
 const evidenceAnchorSchema = z.object({
   userId: z.string().trim().min(1).max(200),
   anchorAt: z.number().int().positive(),
@@ -403,8 +458,21 @@ export const pmUserResearchResultSchema = z
       .min(USER_RESEARCH_MIN_COMPARISON_GROUPS)
       .max(USER_RESEARCH_MAX_COMPARISON_GROUPS)
       .optional(),
+    // Includes blockedProfiles, matching report.coverage.profilesFailed.
     failedProfiles: z.number().int().min(0).max(20),
     skippedProfiles: z.number().int().min(0).max(20).optional(),
+    // Optional for results created before content-filter exclusions were
+    // reported separately.
+    blockedProfiles: z.number().int().min(0).max(20).optional(),
+    excludedUsers: z
+      .array(
+        z.object({
+          userId: z.string().trim().min(1).max(200),
+          reason: researchExclusionReasonSchema,
+        }),
+      )
+      .max(USER_RESEARCH_MAX_COHORT_SIZE)
+      .optional(),
     usersAnalyzed: z.number().int().min(USER_RESEARCH_MIN_COHORT_SIZE).max(20),
     report: researchCohortReportSchema,
   })
@@ -445,13 +513,57 @@ export type ResearchChatEvidence = {
 };
 
 const fencedCodePattern = /```[\s\S]*?```/g;
-const secretAssignmentPattern =
-  /\b((?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|secret|password|authorization|private[_-]?key))\b\s*[:=]\s*(?:"[^"]+"|'[^']+'|[^\s,;]+)/gi;
+const credentialName =
+  /(?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|secret|password|authorization|private[_-]?key)/
+    .source;
+const secretAssignmentPattern = new RegExp(
+  String.raw`\b${credentialName}\b\s*[:=]\s*(?:"[^"]+"|'[^']+'|[^\s,;]+)`,
+  "gi",
+);
+// Stop at the property's value so adjacent JSON fields are kept.
+const quotedSecretPropertyPattern = new RegExp(
+  String.raw`(["'])${credentialName}\1\s*:\s*(?:"(?:\\[\s\S]|[^"\\])*"?|'(?:\\[\s\S]|[^'\\])*'?|[^\s,}\]]+)`,
+  "gi",
+);
+const omittedSecretProperty = '"[secret property omitted]":null';
 const bearerPattern = /\bbearer\s+[a-z0-9._~+/=-]+/gi;
 const jwtPattern = /\beyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b/g;
 const privateKeyBlockPattern =
   /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----[\s\S]*?-----END(?: [A-Z0-9]+)* PRIVATE KEY-----/gi;
 const privateKeyMarkerPattern = /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----/i;
+const unterminatedPrivateKeyPattern =
+  /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----[\s\S]*/gi;
+/**
+ * `secretAssignmentPattern` for redaction: the value is the whole shell
+ * argument, any run of quoted parts, escaped characters and other non-space
+ * characters, so nothing the shell would pass as part of it is left behind.
+ * Inside single quotes, `\'` is literal in a shell but an escaped quote in
+ * most other languages; it is read as an escape only when another quote
+ * follows, so neither reading leaves part of the value behind.
+ */
+const secretAssignmentRedactionPattern = new RegExp(
+  String.raw`\b${credentialName}\b\s*[:=]\s*(?:"(?:\\[\s\S]|[^"\\])*"?|'(?:\\'(?=[^']*')|[^'])*'?|\\[\s\S]|[^\s"'\\])+`,
+  "gi",
+);
+const doubleQuotedAuthorization =
+  /"(?:proxy-)?authorization\s*[:=](?:\\[^\r\n]|[^"\\\r\n])*"/.source;
+// A JSON value ends at its closing quote. Only shell arguments continue
+// through adjacent quoted or unquoted segments.
+const quotedAuthorizationArgumentPattern = new RegExp(
+  String.raw`((?:\{|,|\[)\s*(?:"(?:\\[^\r\n]|[^"\\\r\n])*"\s*:\s*)?)${doubleQuotedAuthorization}(?=\s*[,}\]])|(?:'(?:proxy-)?authorization\s*[:=][^'\r\n]*'|${doubleQuotedAuthorization})(?:'[^'\r\n]*'|"(?:\\[^\r\n]|[^"\\\r\n])*"|\\[^\r\n]|[^\s'"\\;&|<>])*`,
+  "gi",
+);
+const omittedAuthorization = (_match: string, jsonPrefix?: string) =>
+  jsonPrefix === undefined
+    ? "'[secret omitted]'"
+    : `${jsonPrefix}"[secret omitted]"`;
+/**
+ * An Authorization header's optional scheme and its credential. A
+ * credential has no spaces or quotes, so a header inside a quoted argument
+ * stops at its closing quote.
+ */
+const authorizationHeaderRedactionPattern =
+  /\b(?:proxy-)?authorization\s*[:=]\s*(?:[a-z][a-z0-9_-]*\s+)?[^\s'"]+/gi;
 const standaloneSecretPatterns = [
   /\bsk-(?:proj-|svcacct-)?[a-zA-Z0-9_-]{20,}\b/gi,
   /\b(?:gh[pousr]_[a-zA-Z0-9]{20,255}|github_pat_[a-zA-Z0-9_]{20,255})\b/gi,
@@ -459,6 +571,9 @@ const standaloneSecretPatterns = [
 ] as const;
 const emailPattern = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
 const urlPattern = /\b(?:https?|ftp):\/\/[^\s<>{}\[\]"']+/gi;
+const urlUserInfoPattern = /^((?:https?|ftp):\/\/)[^/?#@]+@/i;
+const urlCredentialParamPattern =
+  /([?&#])(?:access[_-]?token|refresh[_-]?token|api[_-]?key|token|password|sig|x-amz-(?:signature|security-token)|x-goog-signature)=[^?&#]+/gi;
 const ipv4Pattern =
   /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g;
 const uuidPattern =
@@ -486,18 +601,81 @@ const patternMatches = (pattern: RegExp, value: string): boolean => {
   return matches;
 };
 
-export const containsUnredactedResearchSecret = (value: string): boolean =>
-  patternMatches(secretAssignmentPattern, value) ||
-  patternMatches(bearerPattern, value) ||
-  patternMatches(jwtPattern, value) ||
-  patternMatches(privateKeyMarkerPattern, value) ||
-  standaloneSecretPatterns.some((pattern) => patternMatches(pattern, value));
+/** Closed labels for the first secret family the prompt guard matched. */
+export type ResearchPromptSecretCategory =
+  | "secret_assignment"
+  | "bearer"
+  | "jwt"
+  | "private_key_marker"
+  | "standalone_key";
 
-export const assertResearchPromptIsSafe = (prompt: string): void => {
-  if (containsUnredactedResearchSecret(prompt)) {
-    throw new Error("Research prompt contains unredacted secret material");
+const findUnredactedResearchSecretCategory = (
+  value: string,
+): ResearchPromptSecretCategory | undefined => {
+  if (
+    patternMatches(secretAssignmentPattern, value) ||
+    patternMatches(quotedSecretPropertyPattern, value) ||
+    patternMatches(quotedAuthorizationArgumentPattern, value)
+  ) {
+    return "secret_assignment";
   }
+  if (patternMatches(bearerPattern, value)) return "bearer";
+  if (patternMatches(jwtPattern, value)) return "jwt";
+  if (patternMatches(privateKeyMarkerPattern, value)) {
+    return "private_key_marker";
+  }
+  if (
+    standaloneSecretPatterns.some((pattern) => patternMatches(pattern, value))
+  )
+    return "standalone_key";
+  return undefined;
 };
+
+export const containsUnredactedResearchSecret = (value: string): boolean =>
+  findUnredactedResearchSecretCategory(value) !== undefined;
+
+/**
+ * Throws before a model call when a prompt still contains secret material.
+ * `onUnsafe` receives only the closed category; it is best effort and can
+ * never admit the prompt or replace the guard's error.
+ */
+export const assertResearchPromptIsSafe = (
+  prompt: string,
+  onUnsafe?: (category: ResearchPromptSecretCategory) => void,
+): void => {
+  const category = findUnredactedResearchSecretCategory(prompt);
+  if (category === undefined) return;
+  try {
+    onUnsafe?.(category);
+  } catch {
+    // Diagnostics must not change the guard outcome.
+  }
+  throw new Error("Research prompt contains unredacted secret material");
+};
+
+/**
+ * Replace recognized credentials while keeping context such as command flags
+ * and targets, including URLs after removing their authentication material.
+ */
+export const redactResearchSecrets = (value: string): string =>
+  redactStandaloneSecrets(
+    value
+      .replace(privateKeyBlockPattern, "[secret omitted]")
+      // A key without its END marker: everything after BEGIN is key material.
+      .replace(unterminatedPrivateKeyPattern, "[secret omitted]")
+      .replace(urlPattern, (url) =>
+        url
+          .replace(urlUserInfoPattern, "$1[secret omitted]@")
+          .replace(urlCredentialParamPattern, "$1[secret omitted]"),
+      )
+      // An Authorization value is a scheme and its credentials.
+      .replace(quotedAuthorizationArgumentPattern, omittedAuthorization)
+      .replace(quotedSecretPropertyPattern, omittedSecretProperty)
+      .replace(authorizationHeaderRedactionPattern, "[secret omitted]")
+      .replace(bearerPattern, "Bearer [secret omitted]")
+      .replace(secretAssignmentRedactionPattern, "[secret omitted]")
+      .replace(jwtPattern, "[token omitted]"),
+  );
 
 /**
  * Remove direct identifiers, secrets, targets, and bulky payloads while
@@ -508,6 +686,8 @@ export const sanitizeResearchText = (value: string): string =>
     value
       .replace(fencedCodePattern, "[code omitted]")
       .replace(privateKeyBlockPattern, "[secret omitted]")
+      .replace(quotedAuthorizationArgumentPattern, omittedAuthorization)
+      .replace(quotedSecretPropertyPattern, omittedSecretProperty)
       .replace(bearerPattern, "Bearer [secret omitted]")
       .replace(secretAssignmentPattern, "[secret omitted]")
       .replace(jwtPattern, "[token omitted]"),

@@ -1,11 +1,13 @@
 import {
   afterAll,
+  afterEach,
   beforeEach,
   describe,
   expect,
   it,
   jest,
 } from "@jest/globals";
+import type { AuthkitOptions } from "@workos-inc/authkit-nextjs";
 import type { NextRequest } from "next/server";
 
 const mockAuthkit = jest.fn();
@@ -293,11 +295,24 @@ describe("proxy", () => {
       "https://deployment.vercel.app/callback",
     ],
     ["preview", "untrusted.example", "https://deployment.vercel.app/callback"],
+    // The configured QA alias keeps its own callback; look-alikes do not.
+    ["preview", "preview.hackerai.co", "https://preview.hackerai.co/callback"],
+    [
+      "preview",
+      "preview.hackerai.co.evil.example",
+      "https://deployment.vercel.app/callback",
+    ],
     ["production", "qa-branch.vercel.app", undefined],
+    ["production", "preview.hackerai.co", undefined],
   ])(
     "keeps auth on a trusted Preview branch origin (%s / %s)",
     async (environment, host, redirectUri) => {
-      const keys = ["VERCEL_ENV", "VERCEL_URL", "VERCEL_BRANCH_URL"] as const;
+      const keys = [
+        "VERCEL_ENV",
+        "VERCEL_URL",
+        "VERCEL_BRANCH_URL",
+        "PREVIEW_QA_HOST",
+      ] as const;
       const previous = Object.fromEntries(
         keys.map((key) => [key, process.env[key]]),
       );
@@ -305,6 +320,7 @@ describe("proxy", () => {
         VERCEL_ENV: environment,
         VERCEL_URL: "deployment.vercel.app",
         VERCEL_BRANCH_URL: "qa-branch.vercel.app",
+        PREVIEW_QA_HOST: "preview.hackerai.co",
       });
       mockAuthkit.mockResolvedValue({
         session: { user: { id: "user" } },
@@ -410,6 +426,11 @@ describe("proxy", () => {
           auth_refresh_cause_kind: "TypeError",
           auth_refresh_cause_code: "ECONNRESET",
         });
+        // A thrown AuthKit error never passed through the refresh callback.
+        expect(JSON.parse(encoded)).not.toHaveProperty("auth_refresh_stage");
+        expect(JSON.parse(encoded)).not.toHaveProperty(
+          "auth_refresh_stage_diagnostic_version",
+        );
       } finally {
         warning.mockRestore();
         if (oldBuild === undefined) delete process.env.VERCEL_GIT_COMMIT_SHA;
@@ -532,6 +553,7 @@ describe("proxy", () => {
   it.each([
     "/api/internal/user-research",
     "/api/internal/influencers/partners",
+    "/api/internal/egress-telemetry",
   ])(
     "bypasses AuthKit for independently authenticated gateway %s",
     async (pathname) => {
@@ -552,31 +574,33 @@ describe("proxy", () => {
     },
   );
 
-  it("does not bypass AuthKit for sibling internal API paths", async () => {
-    mockAuthkit.mockResolvedValue({
-      session: { user: null },
-      headers: new Headers(),
-      authorizationUrl: "https://auth.hackerai.co/login",
-    });
-    const { default: proxy } = await import("../proxy");
+  it.each([
+    "/api/internal/user-research/status",
+    "/api/internal/egress-telemetry/batches",
+    "/api/internal/egress-telemetry-read",
+  ])(
+    "does not bypass AuthKit for sibling internal API path %s",
+    async (pathname) => {
+      mockAuthkit.mockResolvedValue({
+        session: { user: null },
+        headers: new Headers(),
+        authorizationUrl: "https://auth.hackerai.co/login",
+      });
+      const { default: proxy } = await import("../proxy");
 
-    await proxy(
-      createRequest({
-        pathname: "/api/internal/user-research/status",
-        method: "POST",
-      }),
-    );
+      await proxy(createRequest({ pathname, method: "POST" }));
 
-    expect(mockAuthkit).toHaveBeenCalledTimes(1);
-    expect(mockNextResponseJson).toHaveBeenCalledWith(
-      {
-        code: "unauthorized:auth",
-        message: "You need to sign in before continuing.",
-        cause: "Session expired or invalid",
-      },
-      expect.objectContaining({ status: 401 }),
-    );
-  });
+      expect(mockAuthkit).toHaveBeenCalledTimes(1);
+      expect(mockNextResponseJson).toHaveBeenCalledWith(
+        {
+          code: "unauthorized:auth",
+          message: "You need to sign in before continuing.",
+          cause: "Session expired or invalid",
+        },
+        expect.objectContaining({ status: 401 }),
+      );
+    },
+  );
 
   it.each(["/robots.txt", "/sitemap.xml"])(
     "bypasses AuthKit for the public SEO route %s",
@@ -960,7 +984,7 @@ describe("proxy", () => {
   );
 
   it.each([true, false])(
-    "logs AuthKit's transient classification (%s) without changing its response",
+    "logs AuthKit's transient classification (%s) and keeps a transient session retryable",
     async (isTransient) => {
       const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
       const sessionCookie = isTransient
@@ -1012,6 +1036,96 @@ describe("proxy", () => {
         expect(String(warnSpy.mock.calls[0][0])).not.toContain(
           "private-refresh-cause",
         );
+        // A transient failure is not a session expiry, so it must not read as signed out.
+        expect(mockNextResponseJson).toHaveBeenCalledWith(
+          isTransient
+            ? { code: "rate_limited", message: "Please retry shortly." }
+            : {
+                code: "unauthorized:auth",
+                message: "You need to sign in before continuing.",
+                cause: "Session expired or invalid",
+              },
+          expect.objectContaining({ status: isTransient ? 503 : 401 }),
+        );
+        const responseInit = mockNextResponseJson.mock.calls[0][1] as {
+          headers: Headers;
+        };
+        expect(responseInit.headers.get("set-cookie")).toBe(sessionCookie);
+        expect(request.cookies.delete).not.toHaveBeenCalled();
+        expect(mockAuthkit).toHaveBeenCalledTimes(1);
+        expect(mockNextResponseRedirect).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+    },
+  );
+
+  it.each<[string, unknown, string]>([
+    [
+      "before the SDK request",
+      "before_refresh_request",
+      "before_refresh_request",
+    ],
+    ["during the SDK request", "refresh_request", "refresh_request"],
+    [
+      "after the SDK response",
+      "after_refresh_response",
+      "after_refresh_response",
+    ],
+    ["from an older AuthKit build", undefined, "unavailable"],
+    ["with private text", "private-stage-marker eyJhbGciOi", "unavailable"],
+    ["with a near-miss label", "Refresh_Request", "unavailable"],
+    [
+      "with a non-string value",
+      { toString: () => "refresh_request" },
+      "unavailable",
+    ],
+  ])(
+    "adds only a closed refresh stage %s to the existing warning",
+    async (_case, refreshStage, expectedStage) => {
+      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const sessionCookie = "wos-session=; Max-Age=0; Path=/; HttpOnly";
+      const jwtInvalid = Object.assign(
+        new Error(
+          "JWTs must use Compact JWS serialization, JWT must be a string",
+        ),
+        { name: "JWTInvalid", code: "ERR_JWT_INVALID" },
+      );
+      try {
+        mockAuthkit.mockImplementation((_request, options: any) => {
+          options.onSessionRefreshError({
+            error: jwtInvalid,
+            isTransient: false,
+            refreshStage,
+          });
+          return Promise.resolve({
+            session: { user: null },
+            headers: new Headers({ "set-cookie": sessionCookie }),
+            authorizationUrl: "https://auth.hackerai.co/login",
+          });
+        });
+        const { default: proxy } = await import("../proxy");
+        const request = createRequest({
+          pathname: "/api/subscription-details",
+          hasSession: true,
+        });
+
+        await proxy(request);
+
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        const encoded = String(warnSpy.mock.calls[0][0]);
+        expect(encoded).not.toContain("private-");
+        expect(encoded).not.toContain("eyJ");
+        expect(JSON.parse(encoded)).toMatchObject({
+          event: "auth.session_refresh_failed",
+          is_transient: false,
+          auth_refresh_diagnostic_version: 2,
+          auth_refresh_error_kind: "JWTInvalid",
+          auth_refresh_error_code: "ERR_JWT_INVALID",
+          auth_refresh_stage_diagnostic_version: 1,
+          auth_refresh_stage: expectedStage,
+        });
+        expect(mockNextResponseJson).toHaveBeenCalledTimes(1);
         expect(mockNextResponseJson).toHaveBeenCalledWith(
           {
             code: "unauthorized:auth",
@@ -1025,10 +1139,66 @@ describe("proxy", () => {
         };
         expect(responseInit.headers.get("set-cookie")).toBe(sessionCookie);
         expect(request.cookies.delete).not.toHaveBeenCalled();
-        expect(mockAuthkit).toHaveBeenCalledTimes(1);
         expect(mockNextResponseRedirect).not.toHaveBeenCalled();
       } finally {
         warnSpy.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    [
+      "invalid refresh token",
+      {
+        status: 400,
+        error: "invalid_grant",
+        errorDescription: "Invalid refresh token.",
+      },
+    ],
+    [
+      "ended session",
+      {
+        error: "invalid_grant",
+        errorDescription: "Session has already ended.",
+      },
+    ],
+    ["rate limit", Object.assign(new Error("Rate limit"), { status: 429 })],
+  ])(
+    "keeps the %s refresh branch free of stage metadata",
+    async (_case, error) => {
+      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const infoSpy = jest.spyOn(console, "info").mockImplementation(() => {});
+      try {
+        mockAuthkit.mockImplementation((_request, options: any) => {
+          options.onSessionRefreshError({
+            error,
+            isTransient: false,
+            refreshStage: "refresh_request",
+          });
+          return Promise.resolve({
+            session: { user: null },
+            headers: new Headers(),
+            authorizationUrl: "https://auth.hackerai.co/login",
+          });
+        });
+        const { default: proxy } = await import("../proxy");
+
+        await proxy(
+          createRequest({
+            pathname: "/api/subscription-details",
+            hasSession: true,
+          }),
+        );
+
+        const logged = [...warnSpy.mock.calls, ...infoSpy.mock.calls].map(
+          (call) => String(call[0]),
+        );
+        expect(logged).toHaveLength(1);
+        expect(logged[0]).not.toContain("auth.session_refresh_failed");
+        expect(logged[0]).not.toContain("auth_refresh_stage");
+      } finally {
+        warnSpy.mockRestore();
+        infoSpy.mockRestore();
       }
     },
   );
@@ -1204,6 +1374,121 @@ describe("proxy", () => {
     }
   });
 
+  describe("refresh that WorkOS could not answer", () => {
+    let warn: ReturnType<typeof jest.spyOn>;
+    beforeEach(() => {
+      warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    });
+    afterEach(() => warn.mockRestore());
+
+    // AuthKit's shape after the bounded SDK gives up on a stalled refresh: no
+    // session, only its PKCE cookie, and the session cookie left in place.
+    function mockTransientRefresh(isTransient: boolean) {
+      mockAuthkit.mockImplementation((_request, options: any) => {
+        options.onSessionRefreshError({
+          error: Object.assign(new Error("Error: Request timeout"), {
+            name: "OauthException",
+            status: 408,
+            error: "Request timeout",
+          }),
+          isTransient,
+          refreshStage: "refresh_request",
+        });
+        return Promise.resolve({
+          session: { user: null },
+          headers: new Headers({
+            "x-workos-middleware": "true",
+            "set-cookie": "wos-auth-verifier=sealed-state; Path=/; HttpOnly",
+          }),
+          authorizationUrl: "https://auth.hackerai.co/login",
+        });
+      });
+    }
+
+    function expectSessionCookieKept(response: any, init: any) {
+      expect(response.cookies.delete).not.toHaveBeenCalledWith("wos-session");
+      expect(init.headers.get("set-cookie") ?? "").not.toContain(
+        "wos-session=",
+      );
+    }
+
+    it.each([
+      ["a JSON client", "application/json"],
+      ["a client that accepts HTML", "text/html,*/*"],
+    ])(
+      "asks %s of an API to retry instead of answering 401",
+      async (_c, accept) => {
+        mockTransientRefresh(true);
+        const { default: proxy } = await import("../proxy");
+
+        const response = await proxy(
+          createRequest({ pathname: "/api/agent", accept, hasSession: true }),
+        );
+
+        expect(mockNextResponseJson).toHaveBeenCalledTimes(1);
+        const [body, init] = mockNextResponseJson.mock.calls[0] as [
+          unknown,
+          { status: number; headers: Headers },
+        ];
+        expect(body).toEqual({
+          code: "rate_limited",
+          message: "Please retry shortly.",
+        });
+        expect(init.status).toBe(503);
+        expect(init.headers.get("retry-after")).toBe("5");
+        expectSessionCookieKept(response, init);
+        // The existing categorical refresh diagnostic identifies the timeout.
+        const fields = JSON.parse(warn.mock.calls[0][0] as string);
+        expect(fields).toMatchObject({
+          event: "auth.session_refresh_failed",
+          is_transient: true,
+          auth_refresh_error_kind: "OauthException",
+          auth_refresh_error_status: 408,
+          auth_refresh_stage: "refresh_request",
+        });
+      },
+    );
+
+    it("lets a browser page load without a login redirect", async () => {
+      mockTransientRefresh(true);
+      const { default: proxy } = await import("../proxy");
+
+      const response = await proxy(
+        createRequest({
+          pathname: "/c/chat-1",
+          accept: "text/html",
+          hasSession: true,
+          userAgent: "Mozilla/5.0",
+          // A caller replaying its own sealed session must not become authenticated.
+          headers: { "x-workos-session": "caller-supplied-sealed-session" },
+        }),
+      );
+
+      expect(mockNextResponseRedirect).not.toHaveBeenCalled();
+      expect(mockNextResponseNext).toHaveBeenCalledTimes(1);
+      const init = mockNextResponseNext.mock.calls[0][0] as {
+        request: { headers: Headers };
+        headers: Headers;
+      };
+      // No session context is forwarded, so the page stays unauthenticated.
+      expect(init.request.headers.get("x-workos-session")).toBeNull();
+      expect(init.request.headers.get("x-workos-middleware")).toBe("true");
+      expectSessionCookieKept(response, init);
+    });
+
+    it("still answers 401 when the refresh failure is terminal", async () => {
+      mockTransientRefresh(false);
+      const { default: proxy } = await import("../proxy");
+
+      await proxy(createRequest({ pathname: "/api/agent", hasSession: true }));
+
+      expect(mockNextResponseJson).toHaveBeenCalledWith(
+        expect.objectContaining({ code: "unauthorized:auth" }),
+        expect.objectContaining({ status: 401 }),
+      );
+    });
+  });
+
   describe("malformed session cookie recovery", () => {
     const invalidCookie = "bad*1*a*b*c*d*e*f";
 
@@ -1369,6 +1654,274 @@ describe("proxy", () => {
         expect(mockNextResponseNext).not.toHaveBeenCalled();
       },
     );
+  });
+
+  describe("Desktop sign-in proxy handoff", () => {
+    const requestId = "iad1::fra1::abc12-1794282623256-a92d4497977c";
+    const privateMarker = "private-sign-in-canary";
+    const anonymousAuthkit = {
+      session: { user: null },
+      headers: new Headers(),
+    };
+
+    it.each([
+      ["/desktop-login", "desktop_login", "authkit_pass_through"],
+      [
+        "/api/auth/desktop-callback",
+        "desktop_oauth_callback",
+        "authkit_pass_through",
+      ],
+      ["/desktop-login", "desktop_login", "ended_session"],
+      [
+        "/api/auth/desktop-callback",
+        "desktop_oauth_callback",
+        "anonymous_context_retry",
+      ],
+    ])(
+      "records only bounded join fields for %s through %s (%s)",
+      async (pathname, routeKind, branch) => {
+        const info = jest.spyOn(console, "info").mockImplementation(() => {});
+        const warning = jest
+          .spyOn(console, "warn")
+          .mockImplementation(() => {});
+        const env = jest.replaceProperty(process, "env", {
+          ...process.env,
+          VERCEL_GIT_COMMIT_SHA: "B".repeat(40),
+        });
+        try {
+          mockAuthkit.mockResolvedValue(anonymousAuthkit);
+          if (branch === "ended_session") {
+            mockAuthkit.mockRejectedValueOnce({
+              name: "TokenRefreshError",
+              isTransient: false,
+              cause: {
+                status: 400,
+                error: "invalid_grant",
+                errorDescription: "Invalid refresh token.",
+              },
+            });
+          } else if (branch === "anonymous_context_retry") {
+            mockAuthkit.mockRejectedValueOnce(new Error("Wrong mac prefix"));
+          }
+
+          const { default: proxy } = await import("../proxy");
+          const response = await proxy(
+            createRequest({
+              pathname: `${pathname}?code=${privateMarker}&state=${privateMarker}`,
+              headers: {
+                "x-vercel-id": requestId,
+                "x-unrelated": privateMarker,
+              },
+              cookieValues: { "wos-session": privateMarker },
+            }),
+          );
+
+          expect(response).toBe(mockNextResponseNext.mock.results[0]?.value);
+          expect(info).toHaveBeenCalledTimes(1);
+          const encoded = info.mock.calls[0][0] as string;
+          expect(encoded).not.toContain(privateMarker);
+          expect(JSON.parse(encoded)).toEqual({
+            event: "desktop_sign_in_proxy_handoff",
+            diagnostic_version: 1,
+            boundary: "proxy",
+            route_kind: routeKind,
+            branch,
+            vercel_request_id: requestId,
+            web_build_commit: "b".repeat(40),
+          });
+        } finally {
+          env.restore();
+          warning.mockRestore();
+          info.mockRestore();
+        }
+      },
+    );
+
+    it.each([
+      { pathname: "/desktop-login", method: "POST", id: requestId },
+      { pathname: "/desktop-callback", method: "GET", id: requestId },
+      {
+        pathname: "/api/auth/desktop-callback",
+        method: "GET",
+        id: privateMarker,
+      },
+    ])(
+      "does not log an unrelated or unjoinable $method $pathname",
+      async ({ pathname, method, id }) => {
+        const info = jest.spyOn(console, "info").mockImplementation(() => {});
+        try {
+          mockAuthkit.mockResolvedValue(anonymousAuthkit);
+          const { default: proxy } = await import("../proxy");
+          await proxy(
+            createRequest({ pathname, method, headers: { "x-vercel-id": id } }),
+          );
+          expect(info).not.toHaveBeenCalled();
+        } finally {
+          info.mockRestore();
+        }
+      },
+    );
+
+    it("keeps a proxy throw distinct from a completed handoff", async () => {
+      const info = jest.spyOn(console, "info").mockImplementation(() => {});
+      const warning = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const error = new Error("AuthKit unavailable");
+        mockAuthkit.mockRejectedValue(error);
+        const { default: proxy } = await import("../proxy");
+        await expect(
+          proxy(
+            createRequest({
+              pathname: "/api/auth/desktop-callback",
+              headers: { "x-vercel-id": requestId },
+            }),
+          ),
+        ).rejects.toBe(error);
+        expect(mockNextResponseNext).not.toHaveBeenCalled();
+        expect(info).not.toHaveBeenCalled();
+        expect(warning.mock.calls[0]?.[0]).toContain(
+          "proxy_authkit_failure_context",
+        );
+      } finally {
+        warning.mockRestore();
+        info.mockRestore();
+      }
+    });
+
+    it("preserves the pass-through response when logging throws", async () => {
+      const info = jest.spyOn(console, "info").mockImplementation(() => {
+        throw new Error("logger unavailable");
+      });
+      try {
+        mockAuthkit.mockResolvedValue(anonymousAuthkit);
+        const { default: proxy } = await import("../proxy");
+        const response = await proxy(
+          createRequest({
+            pathname: "/desktop-login",
+            headers: { "x-vercel-id": requestId },
+          }),
+        );
+        expect(info).toHaveBeenCalledTimes(1);
+        expect(response).toBe(mockNextResponseNext.mock.results[0]?.value);
+      } finally {
+        info.mockRestore();
+      }
+    });
+  });
+
+  describe("public page auth context provenance", () => {
+    const requestId = "iad1::fra1::abc12-1794282623256-a92d4497977c";
+    const canary = "private-canary-marker";
+
+    async function runPublicPage({
+      pathname = "/",
+      method = "GET",
+      hasSession = false,
+      incomingContext = true,
+      sdkContext = false,
+      vercelId = requestId,
+    }: {
+      pathname?: string;
+      method?: string;
+      hasSession?: boolean;
+      incomingContext?: boolean;
+      sdkContext?: boolean;
+      vercelId?: string;
+    } = {}) {
+      mockAuthkit.mockResolvedValue({
+        session: { user: hasSession ? { id: "user" } : null },
+        headers: new Headers({
+          "x-workos-middleware": "true",
+          ...(sdkContext ? { "x-workos-session": "sdk-present" } : {}),
+        }),
+      });
+      const { default: proxy } = await import("../proxy");
+      const response = await proxy(
+        createRequest({
+          pathname: `${pathname}?utm=${canary}`,
+          method,
+          hasSession,
+          userAgent: `Mozilla/5.0 ${canary}`,
+          headers: {
+            "x-vercel-id": vercelId,
+            "x-unrelated-metadata": canary,
+            ...(incomingContext ? { "x-workos-session": "present" } : {}),
+          },
+          cookieValues: { unrelated: canary },
+        }),
+      );
+      expect(response).toBe(mockNextResponseNext.mock.results[0]?.value);
+      return mockNextResponseNext.mock.calls[0]?.[0] as {
+        request: { headers: Headers };
+      };
+    }
+
+    it.each([
+      ["/", false],
+      ["/download", true],
+      ["/signup", false],
+    ])(
+      "records only bounded join fields for %s (session cookie=%s)",
+      async (pathname, hasSession) => {
+        const warning = jest
+          .spyOn(console, "warn")
+          .mockImplementation(() => {});
+        const oldBuild = process.env.VERCEL_GIT_COMMIT_SHA;
+        process.env.VERCEL_GIT_COMMIT_SHA = "B".repeat(40);
+        try {
+          const init = await runPublicPage({ pathname, hasSession });
+          // Pass-through request headers are unchanged by the receipt.
+          expect(init.request.headers.get("x-workos-session")).toBe("present");
+          expect(warning).toHaveBeenCalledTimes(1);
+          const encoded = warning.mock.calls[0][0] as string;
+          expect(encoded).not.toContain(canary);
+          expect(JSON.parse(encoded)).toEqual({
+            event: "public_page_auth_context_provenance",
+            diagnostic_version: 1,
+            boundary: "proxy",
+            reason: "context_without_sdk_projection",
+            pathname,
+            request_method: "GET",
+            had_session_cookie: hasSession,
+            vercel_request_id: requestId,
+            web_build_commit: "b".repeat(40),
+          });
+        } finally {
+          warning.mockRestore();
+          if (oldBuild === undefined) delete process.env.VERCEL_GIT_COMMIT_SHA;
+          else process.env.VERCEL_GIT_COMMIT_SHA = oldBuild;
+        }
+      },
+    );
+
+    it.each<[string, Parameters<typeof runPublicPage>[0]]>([
+      ["SDK projected the context", { sdkContext: true }],
+      ["no incoming context header", { incomingContext: false }],
+      ["unjoinable request ID", { vercelId: `bad-${canary}` }],
+      ["HEAD request", { method: "HEAD" }],
+      ["other public path", { pathname: "/pricing" }],
+    ])("does not record when %s", async (_label, options) => {
+      const warning = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await runPublicPage(options);
+        expect(warning).not.toHaveBeenCalled();
+      } finally {
+        warning.mockRestore();
+      }
+    });
+
+    it("preserves the pass-through response when logging throws", async () => {
+      const warning = jest.spyOn(console, "warn").mockImplementation(() => {
+        throw new Error("logger unavailable");
+      });
+      try {
+        const init = await runPublicPage({ pathname: "/signup" });
+        expect(warning).toHaveBeenCalledTimes(1);
+        expect(init.request.headers.get("x-workos-middleware")).toBe("true");
+      } finally {
+        warning.mockRestore();
+      }
+    });
   });
 
   it("treats thrown ended-session refresh errors as unauthenticated home requests", async () => {
@@ -1565,5 +2118,320 @@ describe("proxy", () => {
     expect(mockNextResponseRedirect).toHaveBeenCalledWith(
       new URL("/login", "https://hackerai.co/dashboard"),
     );
+  });
+
+  describe("pending AuthKit warning", () => {
+    const requestId = "iad1::fra1::abc12-1794282623256-a92d4497977c";
+    const privateMarker = "private-pending-marker";
+    const signedInAuthkit = {
+      session: { user: { id: "user" } },
+      headers: new Headers(),
+    };
+
+    /** An AuthKit call the test settles explicitly. */
+    function deferredAuthkit() {
+      let resolve!: (value: unknown) => void;
+      let reject!: (error: unknown) => void;
+      const promise = new Promise((onResolve, onReject) => {
+        resolve = onResolve;
+        reject = onReject;
+      });
+      return { promise, resolve, reject };
+    }
+
+    /** Pass any phase, including values outside the typed set, to the proxy's observer. */
+    function reportPhases(options: unknown, phases: unknown[]) {
+      const observe = (options as AuthkitOptions).onSessionPhase as
+        ((phase: unknown) => void) | undefined;
+      for (const phase of phases) observe?.(phase);
+    }
+
+    function pendingWarnings(warning: { mock: { calls: unknown[][] } }) {
+      return warning.mock.calls
+        .map(([message]) => message)
+        .filter(
+          (message): message is string =>
+            typeof message === "string" &&
+            message.includes('"event":"proxy_authkit_pending"'),
+        );
+    }
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it("warns once with the latest phase while a session-cookie AuthKit call is pending", async () => {
+      const warning = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const env = jest.replaceProperty(process, "env", {
+        ...process.env,
+        VERCEL_ENV: "production",
+        VERCEL_GIT_COMMIT_SHA: "C".repeat(40),
+      });
+      const pending = deferredAuthkit();
+      try {
+        mockAuthkit.mockImplementationOnce(
+          (_request: unknown, options: unknown) => {
+            reportPhases(options, [
+              "verify_access_token",
+              "refresh_request",
+              privateMarker,
+            ]);
+            return pending.promise;
+          },
+        );
+        const { default: proxy } = await import("../proxy");
+        const response = proxy(
+          createRequest({
+            pathname: `/c/${privateMarker}?secret=${privateMarker}`,
+            method: "POST",
+            accept: "text/html",
+            userAgent: `Mozilla/5.0 ${privateMarker}`,
+            hasSession: true,
+            headers: {
+              "x-vercel-id": requestId,
+              authorization: privateMarker,
+            },
+            cookieValues: { unrelated: privateMarker },
+          }),
+        );
+
+        await jest.advanceTimersByTimeAsync(9_999);
+        expect(warning).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+        expect(warning).toHaveBeenCalledTimes(1);
+        const encoded = warning.mock.calls[0][0] as string;
+        expect(encoded).not.toContain(privateMarker);
+        expect(JSON.parse(encoded)).toEqual({
+          event: "proxy_authkit_pending",
+          diagnostic_version: 1,
+          boundary: "proxy",
+          authkit_session_phase: "refresh_request",
+          elapsed_ms: 10_000,
+          warning_threshold_ms: 10_000,
+          timer_lateness_ms: 0,
+          request_method: "POST",
+          route_kind: "chat_page",
+          vercel_request_id: requestId,
+          web_build_commit: "c".repeat(40),
+          environment: "production",
+        });
+
+        await jest.advanceTimersByTimeAsync(60_000);
+        pending.resolve(signedInAuthkit);
+        const result = await response;
+        expect(result).toBe(mockNextResponseNext.mock.results[0]?.value);
+        expect(result).toMatchObject({ kind: "next" });
+        expect(warning).toHaveBeenCalledTimes(1);
+      } finally {
+        env.restore();
+        warning.mockRestore();
+      }
+    });
+
+    it("reports an unobserved phase, drops malformed fields and keeps the AuthKit error", async () => {
+      const warning = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const env = jest.replaceProperty(process, "env", {
+        ...process.env,
+        VERCEL_ENV: privateMarker,
+        VERCEL_GIT_COMMIT_SHA: privateMarker,
+      });
+      const pending = deferredAuthkit();
+      const error = new Error("provider unavailable");
+      try {
+        mockAuthkit.mockImplementationOnce(
+          (_request: unknown, options: unknown) => {
+            reportPhases(options, [privateMarker, undefined]);
+            return pending.promise;
+          },
+        );
+        const { default: proxy } = await import("../proxy");
+        const response = proxy(
+          createRequest({
+            pathname: `/api/${privateMarker}`,
+            method: "PRIVATE-METHOD-MARKER",
+            hasSession: true,
+            headers: { "x-vercel-id": privateMarker },
+          }),
+        );
+
+        await jest.advanceTimersByTimeAsync(10_000);
+        const [encoded] = pendingWarnings(warning);
+        expect(encoded).not.toContain(privateMarker);
+        expect(encoded).not.toContain("PRIVATE-");
+        expect(JSON.parse(encoded)).toEqual({
+          event: "proxy_authkit_pending",
+          diagnostic_version: 1,
+          boundary: "proxy",
+          authkit_session_phase: "not_observed",
+          elapsed_ms: 10_000,
+          warning_threshold_ms: 10_000,
+          timer_lateness_ms: 0,
+          request_method: "OTHER",
+          route_kind: "api",
+          environment: "unknown",
+        });
+
+        pending.reject(error);
+        await expect(response).rejects.toBe(error);
+        expect(mockAuthkit).toHaveBeenCalledTimes(1);
+        expect(pendingWarnings(warning)).toHaveLength(1);
+        expect(warning).toHaveBeenLastCalledWith(
+          expect.stringContaining('"event":"proxy_authkit_failure_context"'),
+        );
+      } finally {
+        env.restore();
+        warning.mockRestore();
+      }
+    });
+
+    it.each([
+      {
+        outcome: "signed-in result",
+        settle: (call: ReturnType<typeof deferredAuthkit>) =>
+          call.resolve(signedInAuthkit),
+        expected: { kind: "next" },
+      },
+      {
+        outcome: "ended-session rejection",
+        settle: (call: ReturnType<typeof deferredAuthkit>) =>
+          call.reject(
+            Object.assign(new Error("invalid_grant"), {
+              name: "TokenRefreshError",
+              cause: {
+                error: "invalid_grant",
+                errorDescription: "Session has already ended.",
+              },
+            }),
+          ),
+        expected: { kind: "json", status: 401 },
+      },
+      {
+        outcome: "unexpected rejection",
+        settle: (call: ReturnType<typeof deferredAuthkit>) =>
+          call.reject(new Error("provider unavailable")),
+        expected: { error: "provider unavailable" },
+      },
+    ])(
+      "does not warn after AuthKit settles before the threshold: $outcome",
+      async ({ settle, expected }) => {
+        const warning = jest
+          .spyOn(console, "warn")
+          .mockImplementation(() => {});
+        const pending = deferredAuthkit();
+        try {
+          mockAuthkit.mockReturnValueOnce(pending.promise);
+          const { default: proxy } = await import("../proxy");
+          const response = proxy(
+            createRequest({ pathname: "/api/example", hasSession: true }),
+          ).then(
+            (value) => value,
+            (error: Error) => ({ error: error.message }),
+          );
+
+          await jest.advanceTimersByTimeAsync(9_999);
+          settle(pending);
+          expect(await response).toMatchObject(expected);
+          await jest.advanceTimersByTimeAsync(60_000);
+          expect(pendingWarnings(warning)).toEqual([]);
+        } finally {
+          warning.mockRestore();
+        }
+      },
+    );
+
+    it("does not time an anonymous AuthKit call", async () => {
+      const warning = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const pending = deferredAuthkit();
+      try {
+        mockAuthkit.mockReturnValueOnce(pending.promise);
+        const { default: proxy } = await import("../proxy");
+        const response = proxy(createRequest({ pathname: "/" }));
+
+        await jest.advanceTimersByTimeAsync(60_000);
+        expect(pendingWarnings(warning)).toEqual([]);
+        pending.resolve({ session: { user: null }, headers: new Headers() });
+        expect(await response).toMatchObject({ kind: "next" });
+      } finally {
+        warning.mockRestore();
+      }
+    });
+
+    it("does not time a bypassed request", async () => {
+      const warning = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const { default: proxy } = await import("../proxy");
+        const response = await proxy(
+          createRequest({ pathname: "/api/health/core", hasSession: true }),
+        );
+        await jest.advanceTimersByTimeAsync(60_000);
+        expect(response).toMatchObject({ kind: "next" });
+        expect(mockAuthkit).not.toHaveBeenCalled();
+        expect(warning).not.toHaveBeenCalled();
+      } finally {
+        warning.mockRestore();
+      }
+    });
+
+    it("does not time the anonymous retry after a malformed session cookie", async () => {
+      const warning = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const retry = deferredAuthkit();
+      try {
+        mockAuthkit
+          .mockRejectedValueOnce(new Error("Wrong mac prefix"))
+          .mockReturnValueOnce(retry.promise);
+        const { default: proxy } = await import("../proxy");
+        const response = proxy(
+          createRequest({
+            pathname: "/",
+            accept: "text/html",
+            cookieValues: { "wos-session": "bad*1*a*b*c*d*e*f" },
+          }),
+        );
+
+        await jest.advanceTimersByTimeAsync(60_000);
+        expect(mockAuthkit).toHaveBeenCalledTimes(2);
+        expect(pendingWarnings(warning)).toEqual([]);
+        retry.resolve({ session: { user: null }, headers: new Headers() });
+        const result = await response;
+        expect(result).toMatchObject({ kind: "next" });
+        expect(result.cookies.delete).toHaveBeenCalledWith("wos-session");
+      } finally {
+        warning.mockRestore();
+      }
+    });
+
+    it("preserves the AuthKit response when the pending warning logger throws", async () => {
+      const warning = jest.spyOn(console, "warn").mockImplementation(() => {
+        throw new Error("logger unavailable");
+      });
+      const pending = deferredAuthkit();
+      const sessionCookie = "wos-session=refreshed; Path=/; HttpOnly";
+      try {
+        mockAuthkit.mockReturnValueOnce(pending.promise);
+        const { default: proxy } = await import("../proxy");
+        const response = proxy(
+          createRequest({ pathname: "/api/example", hasSession: true }),
+        );
+
+        await jest.advanceTimersByTimeAsync(10_000);
+        expect(warning).toHaveBeenCalledTimes(1);
+        pending.resolve({
+          session: { user: { id: "user" } },
+          headers: new Headers({ "set-cookie": sessionCookie }),
+        });
+        const result = await response;
+        expect(result).toBe(mockNextResponseNext.mock.results[0]?.value);
+        const init = mockNextResponseNext.mock.calls[0]?.[0] as {
+          headers: Headers;
+        };
+        expect(init.headers.get("set-cookie")).toBe(sessionCookie);
+      } finally {
+        warning.mockRestore();
+      }
+    });
   });
 });

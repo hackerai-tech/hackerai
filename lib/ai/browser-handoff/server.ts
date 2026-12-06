@@ -13,6 +13,7 @@ import { getE2BClusterRouting } from "@/lib/ai/tools/utils/e2b-cluster";
 import { browserSessionCommand } from "@/lib/ai/tools/utils/browser-session-program";
 import { buildSandboxCommandOptions } from "@/lib/ai/tools/utils/sandbox-command-options";
 import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
+import { validateImageBytes } from "@/lib/utils/image-validation";
 import {
   BROWSER_BRIDGE_CLOSED_EXIT,
   browserBridgeCommand,
@@ -27,12 +28,23 @@ import {
   BROWSER_OPEN_IDLE_ENV_VALUES,
   BROWSER_DAEMON_DEADLINE_PHASES,
   BROWSER_DAEMON_RESPONSE_VALIDATIONS,
+  BROWSER_DAEMON_SCREENSHOT_REFUSALS,
   BROWSER_CLI_AT_PREPARE_STATUSES,
   BROWSER_WRAPPER_PROCESS_VISIBILITIES,
   BROWSER_OPEN_SOCKET_RETURN_STATUSES,
   BROWSER_OPEN_INFO_FLAGS,
+  BROWSER_OPEN_SOCKET_DIRECTORY_DECLARATIONS,
   BROWSER_WRAPPER_COMMAND_CLASSES,
+  BROWSER_WRAPPER_RESULTS,
+  BROWSER_WRAPPER_RESULT_ELAPSED,
   BROWSER_DAEMON_VERSION_FILE_STATUSES,
+  BROWSER_CLOSE_PROOF_FAILURES,
+  BROWSER_CLOSE_PROOF_PUBLICATIONS,
+  BROWSER_DAEMON_WAIT_DEFERRED,
+  BROWSER_DAEMON_OPEN_DEFERRED,
+  BROWSER_DAEMON_SESSION_CLOSED,
+  BROWSER_DAEMON_PROGRESS_FRAMES,
+  BROWSER_DAEMON_PROGRESS_SEQUENCES,
 } from "./daemon-program";
 import {
   browserRelayProgram,
@@ -56,6 +68,19 @@ export type BrowserSessionLocation = {
 export class BrowserPreviewUnavailable extends Error {
   constructor(readonly state: "loading" | "disconnected" | "closed") {
     super(`Browser preview ${state}`);
+  }
+}
+
+/**
+ * An opted-in fresh capture yielded to the selected session's verified active
+ * WAIT, or its status lookup reached the original deadline behind a verified
+ * still-running plain OPEN (reason "open"). Carries no frame, freshness or
+ * failure context; only the opted-in passive GET may present it, and nothing
+ * else should treat it as a capture.
+ */
+export class BrowserPreviewRefreshDeferred extends Error {
+  constructor(readonly reason: "wait" | "open" = "wait") {
+    super("Browser preview refresh deferred");
   }
 }
 
@@ -122,6 +147,18 @@ export function browserRelayRenewFailureContext(error: unknown) {
 }
 
 const returnedRelayStopExits = new WeakMap<object, number | "other">();
+/** The daemon helper's closed exit3 deadline tuple; any other shape is unmeasured. */
+const daemonDeadlinePhase = (parsed: unknown) => {
+  const deadline = (parsed as { deadline?: unknown } | null | undefined)
+    ?.deadline;
+  return Array.isArray(deadline) &&
+    deadline.length === 2 &&
+    deadline[0] === 1 &&
+    BROWSER_DAEMON_DEADLINE_PHASES.includes(deadline[1])
+    ? (deadline[1] as (typeof BROWSER_DAEMON_DEADLINE_PHASES)[number])
+    : undefined;
+};
+
 const exitStatus = (value: unknown) =>
   typeof value === "number" &&
   Number.isInteger(value) &&
@@ -232,7 +269,10 @@ function relayStopReceipt(
 }
 
 /** Read an own data property of a result; anything else throws to the caller. */
-function ownResultValue(result: unknown, key: "exitCode" | "stdout") {
+function ownResultValue(
+  result: unknown,
+  key: "exitCode" | "stdout" | "stderr",
+) {
   if (typeof result !== "object" || result === null)
     throw new TypeError("Unreadable command result");
   const descriptor = Object.getOwnPropertyDescriptor(result, key);
@@ -350,6 +390,29 @@ export function browserSessionReadFailureContext(error: unknown) {
 
 const SESSION_NAME_RE = /^[^/\u0000\r\n]{1,80}$/;
 
+type SandboxIdentityGuardReason =
+  "not_running" | "user_mismatch" | "cluster_mismatch" | "template_mismatch";
+
+// Keyed only by the identity guard's own rejection; holds the closed reason,
+// never the compared metadata or the session's identifiers.
+const sandboxIdentityGuardFailures = new WeakMap<
+  object,
+  SandboxIdentityGuardReason
+>();
+
+/** The first identity guard that refused this rejection, else nothing; never throws. */
+export function browserSandboxIdentityFailureContext(error: unknown) {
+  const reason =
+    typeof error === "object" && error !== null
+      ? sandboxIdentityGuardFailures.get(error)
+      : undefined;
+  if (reason === undefined) return undefined;
+  return {
+    sandbox_identity_guard_version: 1,
+    sandbox_identity_guard_reason: reason,
+  } as const;
+}
+
 /** Connect only to the exact running, user-owned cloud workspace. */
 export async function connectBrowserSandbox(session: BrowserSessionLocation) {
   const region = session.triggerRegion as TriggerRunRegion | null;
@@ -365,17 +428,25 @@ export async function connectBrowserSandbox(session: BrowserSessionLocation) {
     console.warn("[browser-preview] sandbox lookup unavailable");
     throw new BrowserPreviewUnavailable("disconnected");
   }
-  if (
-    info.state !== "running" ||
-    info.metadata?.userID !== session.userId ||
-    // Older reusable sandboxes predate cluster metadata. The selected E2B
-    // account and endpoint still bind discovery to the intended region.
-    (info.metadata?.e2bCluster != null &&
-      info.metadata.e2bCluster !== cluster.cluster) ||
-    info.metadata?.template !== cluster.template
-  ) {
+  // The first failing guard in the original short-circuit order, with the same reads.
+  const mismatch: SandboxIdentityGuardReason | undefined =
+    info.state !== "running"
+      ? "not_running"
+      : info.metadata?.userID !== session.userId
+        ? "user_mismatch"
+        : // Older reusable sandboxes predate cluster metadata. The selected E2B
+          // account and endpoint still bind discovery to the intended region.
+          info.metadata?.e2bCluster != null &&
+            info.metadata.e2bCluster !== cluster.cluster
+          ? "cluster_mismatch"
+          : info.metadata?.template !== cluster.template
+            ? "template_mismatch"
+            : undefined;
+  if (mismatch !== undefined) {
     console.warn("[browser-preview] sandbox identity mismatch");
-    throw new BrowserPreviewUnavailable("disconnected");
+    const unavailable = new BrowserPreviewUnavailable("disconnected");
+    sandboxIdentityGuardFailures.set(unavailable, mismatch);
+    throw unavailable;
   }
   return Sandbox.connect(session.sandboxId, {
     ...options,
@@ -416,7 +487,65 @@ type StatusCommandRejection = {
   error: unknown;
   phase: "start" | "wait";
   startAckMs?: number;
+  progress?: StatusWaitProgress;
+  timeoutOrigin?: StatusWaitTimeoutOrigin;
+  deliveredExitProgress?: StatusProgressLabel;
+  writeProgressDelivery?: StatusDeliveryElapsedLabel;
 };
+
+/**
+ * The pinned E2B SDK's own static texts, each appended after ": " to a private
+ * transport message when it constructs a TimeoutError. Only these exact
+ * endings are compared; the prefix is never parsed or emitted.
+ */
+const SDK_WAIT_TIMEOUT_SUFFIXES = {
+  // ConnectRPC DeadlineExceeded: the request's own command execution deadline.
+  rpc_deadline:
+    ": This error is likely due to exceeding 'timeoutMs' — the total time a long running request (like command execution or directory watch) can be active. It can be modified by passing 'timeoutMs' when making the request. Use '0' to disable the timeout.",
+  // ConnectRPC Canceled: the SDK's requestTimeoutMs hint.
+  rpc_canceled:
+    ": This error is likely due to exceeding 'requestTimeoutMs'. You can pass the request timeout value as an option when making the request.",
+  // ConnectRPC Unavailable: the SDK's sandbox lifetime hint.
+  sandbox_unavailable:
+    ": This error is likely due to sandbox timeout. You can modify the sandbox timeout by passing 'timeoutMs' when starting the sandbox or calling '.setTimeout' on the sandbox with the desired timeout.",
+  // A dropped stream whose SDK health check then reported the sandbox gone.
+  sandbox_gone:
+    ": The sandbox was killed or reached its end of life while the request was in flight.",
+} as const;
+
+type StatusWaitTimeoutOrigin =
+  keyof typeof SDK_WAIT_TIMEOUT_SUFFIXES | "unclassified";
+
+/**
+ * Which pinned-SDK TimeoutError text ends this rejection's own message data: a
+ * hint about the SDK's mapping, not a cause, and no proof the helper or daemon
+ * did or did not run. Any other TimeoutError (modified, compacted, accessor or
+ * non-string message) is unclassified; any other value is unmeasured.
+ */
+function statusWaitTimeoutOrigin(
+  error: unknown,
+): StatusWaitTimeoutOrigin | undefined {
+  if (!(error instanceof TimeoutError)) return undefined;
+  let message: unknown;
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(error, "message");
+    if (descriptor && "value" in descriptor) message = descriptor.value;
+  } catch {
+    return "unclassified";
+  }
+  if (typeof message !== "string") return "unclassified";
+  for (const [origin, suffix] of Object.entries(SDK_WAIT_TIMEOUT_SUFFIXES))
+    if (message.endsWith(suffix)) return origin as StatusWaitTimeoutOrigin;
+  return "unclassified";
+}
+
+type StatusProgressLabel =
+  | (typeof BROWSER_DAEMON_PROGRESS_SEQUENCES)[keyof typeof BROWSER_DAEMON_PROGRESS_SEQUENCES]
+  | "unrecognized"
+  | "unreadable";
+type StatusElapsedLabel =
+  "lt1s" | "lt3s" | "lt6s" | "lt7s" | "gte7s" | "unmeasured";
+type StatusWaitProgress = `${StatusProgressLabel}:${StatusElapsedLabel}`;
 
 const monotonicNow = () => {
   try {
@@ -426,10 +555,157 @@ const monotonicNow = () => {
   }
 };
 
+/** Only exact bounded helper sequences count. No stderr content is retained. */
+function readStatusProgressLabel(
+  readStderr: () => unknown,
+): StatusProgressLabel {
+  try {
+    const stderr = readStderr();
+    if (typeof stderr !== "string") return "unreadable";
+    // At most four six-character frames; never match against longer output.
+    if (stderr.length > 24 || !BROWSER_DAEMON_PROGRESS_FRAMES.test(stderr))
+      return "unrecognized";
+    let letters = "";
+    for (let index = 4; index < stderr.length; index += 6)
+      letters += stderr[index];
+    return Object.hasOwn(BROWSER_DAEMON_PROGRESS_SEQUENCES, letters)
+      ? BROWSER_DAEMON_PROGRESS_SEQUENCES[
+          letters as keyof typeof BROWSER_DAEMON_PROGRESS_SEQUENCES
+        ]
+      : "unrecognized";
+  } catch {
+    return "unreadable";
+  }
+}
+
+/**
+ * Coarse monotonic elapsed time from before the status start request. Beside
+ * progress delivered before wait rejected, absence does not tell us whether
+ * the helper wrote frames.
+ */
+function statusElapsedLabel(
+  startedAt: number | undefined,
+  at: number | undefined,
+): StatusElapsedLabel {
+  const elapsed =
+    typeof startedAt === "number" && typeof at === "number"
+      ? at - startedAt
+      : Number.NaN;
+  return !Number.isFinite(elapsed) || elapsed < 0
+    ? "unmeasured"
+    : elapsed < 1_000
+      ? "lt1s"
+      : elapsed < 3_000
+        ? "lt3s"
+        : elapsed < 6_000
+          ? "lt6s"
+          : elapsed < 7_000
+            ? "lt7s"
+            : "gte7s";
+}
+
+type StatusDeliveryElapsedLabel = Exclude<StatusElapsedLabel, "unmeasured">;
+
+// The helper's exact frames for entry, socket path and its local write-attempt
+// boundary (sequence "ecw"), then at most one disposition frame.
+const STATUS_WRITE_PREFIX = "hp1:e\nhp1:c\nhp1:w\n";
+const STATUS_DISPOSITION_FRAME = "hp1:?\n";
+
+/**
+ * One opted-in status run's own SDK onStderr observer: when that callback first
+ * received the complete write-attempt prefix, by this server's monotonic clock.
+ * Not guest write, daemon receipt or transport latency. Frames may split across
+ * chunks or arrive before the start call resolves. Keeps only a count, one
+ * disposition letter and one time; never throws, awaits or retains content.
+ * A non-string, foreign, invalid or oversized chunk, or a failed clock read,
+ * closes it for this run.
+ */
+function statusWriteDeliveryObserver() {
+  // Matched characters of the frames above, or -1 once closed.
+  let matched = 0;
+  let disposition = "";
+  let deliveredAt: number | undefined;
+  return {
+    onStderr(data: unknown): void {
+      try {
+        if (matched < 0) return;
+        if (
+          typeof data !== "string" ||
+          data.length > STATUS_WRITE_PREFIX.length + 6 - matched
+        ) {
+          matched = -1;
+          return;
+        }
+        for (let index = 0; index < data.length; index++, matched++) {
+          const char = data[index];
+          const offset = matched - STATUS_WRITE_PREFIX.length;
+          const valid =
+            offset < 0
+              ? char === STATUS_WRITE_PREFIX[matched]
+              : offset === 4
+                ? char === "s" || char === "d" || char === "o"
+                : char === STATUS_DISPOSITION_FRAME[offset];
+          if (!valid) {
+            matched = -1;
+            return;
+          }
+          if (offset === 4) disposition = char;
+        }
+        if (
+          deliveredAt === undefined &&
+          matched >= STATUS_WRITE_PREFIX.length
+        ) {
+          const at = monotonicNow();
+          if (typeof at === "number" && Number.isFinite(at)) deliveredAt = at;
+          else matched = -1;
+        }
+      } catch {
+        matched = -1;
+      }
+    },
+    /**
+     * Only when this run's sampled marker is exactly the recognized sequence the
+     * callback received in full; read once, then closed.
+     */
+    elapsed(
+      label: StatusProgressLabel,
+      startedAt: number | undefined,
+    ): StatusDeliveryElapsedLabel | undefined {
+      const letters = `ecw${disposition}` as const;
+      const complete =
+        matched ===
+        (disposition
+          ? STATUS_WRITE_PREFIX.length + 6
+          : STATUS_WRITE_PREFIX.length);
+      matched = -1;
+      if (
+        !complete ||
+        !Object.hasOwn(BROWSER_DAEMON_PROGRESS_SEQUENCES, letters) ||
+        BROWSER_DAEMON_PROGRESS_SEQUENCES[
+          letters as keyof typeof BROWSER_DAEMON_PROGRESS_SEQUENCES
+        ] !== label
+      )
+        return undefined;
+      const bucket = statusElapsedLabel(startedAt, deliveredAt);
+      return bucket === "unmeasured" ? undefined : bucket;
+    },
+  };
+}
+
 /**
  * Only a non-fresh preview passes ownedListener: the helper may then return a
  * port its daemon provably listens on without waiting behind serialized daemon
- * work, and otherwise sends this same status request.
+ * work, and otherwise sends this same status request. Only a fresh passive
+ * preview may request WAIT or OPEN deferral. The helper's corresponding
+ * literal rejects with BrowserPreviewRefreshDeferred.
+ * Independently, only the Browser Preview GET passes recognizeClosed: an absent
+ * owned socket with the wrapper's verified close of the still-current selection
+ * then rejects with the existing closed state instead of the missing-socket exit.
+ * Only that GET also passes observeProgress with onRejected: the helper then
+ * writes fixed stderr progress frames. SDK-only wait rejections and delivered
+ * helper deadline exits use separate bounded progress observations. That same
+ * run alone passes the SDK an onStderr observer that only times the first
+ * complete write-attempt prefix, for an rpc_deadline wait rejection.
  */
 export async function getPrivateStreamPort(
   sandbox: Sandbox,
@@ -437,13 +713,28 @@ export async function getPrivateStreamPort(
   browserSessionName: string,
   ownedListener = false,
   onRejected?: (rejection: StatusCommandRejection) => void,
+  deferDuringWait = false,
+  recognizeClosed = false,
+  observeProgress = false,
+  deferDuringOpen = false,
 ) {
+  const observed = observeProgress && onRejected !== undefined;
+  const closed: { recognize_closed?: true; observe_progress?: true } = {
+    ...(recognizeClosed && { recognize_closed: true }),
+    ...(observed && { observe_progress: true }),
+  };
+  const deferOpen = deferDuringOpen && !ownedListener;
   const command = browserDaemonCommand(
     session.directory,
     browserSessionName,
     ownedListener
-      ? { action: "stream_status", owned_port: true }
-      : { action: "stream_status" },
+      ? { action: "stream_status", owned_port: true, ...closed }
+      : {
+          action: "stream_status",
+          ...(deferDuringWait && { defer_wait: true as const }),
+          ...(deferOpen && { defer_open: true as const }),
+          ...closed,
+        },
   );
   const options = { ...buildSandboxCommandOptions(sandbox), timeoutMs: 7_000 };
   let result: CommandResult;
@@ -458,12 +749,15 @@ export async function getPrivateStreamPort(
         /* Observers cannot replace the SDK rejection. */
       }
     };
+    // Only the opted-in GET's own run; nothing is observed otherwise.
+    const writeDelivery = observed ? statusWriteDeliveryObserver() : undefined;
     const startedAt = monotonicNow();
     let handle: CommandHandle;
     try {
       handle = await sandbox.commands.run(command, {
         ...options,
         background: true,
+        ...(writeDelivery && { onStderr: writeDelivery.onStderr }),
       });
     } catch (error) {
       report({ error, phase: "start" });
@@ -473,6 +767,48 @@ export async function getPrivateStreamPort(
     try {
       result = await handle.wait();
     } catch (error) {
+      let progress: StatusWaitProgress | undefined;
+      let progressLabel: StatusProgressLabel | undefined;
+      let deliveredExitProgress: StatusProgressLabel | undefined;
+      try {
+        if (observed) {
+          if (error instanceof CommandExitError) {
+            const result = Object.getOwnPropertyDescriptor(
+              error,
+              "result",
+            )?.value;
+            if (result?.exitCode === 3) {
+              const label = readStatusProgressLabel(() => result.stderr);
+              if (label !== "unrecognized" && label !== "unreadable")
+                deliveredExitProgress = label;
+            }
+          } else {
+            const rejectedAt = monotonicNow();
+            progressLabel = readStatusProgressLabel(() => handle.stderr);
+            progress = `${progressLabel}:${statusElapsedLabel(startedAt, rejectedAt)}`;
+          }
+        }
+      } catch {
+        /* Optional progress cannot replace the SDK rejection. */
+      }
+      let timeoutOrigin: StatusWaitTimeoutOrigin | undefined;
+      try {
+        // The same opt-in; a delivered exit is never a TimeoutError.
+        if (observed) timeoutOrigin = statusWaitTimeoutOrigin(error);
+      } catch {
+        /* An unreadable value omits only this hint. */
+      }
+      let writeProgressDelivery: StatusDeliveryElapsedLabel | undefined;
+      try {
+        // Only the SDK's own command deadline, beside a sampled marker.
+        if (timeoutOrigin === "rpc_deadline" && progressLabel !== undefined)
+          writeProgressDelivery = writeDelivery?.elapsed(
+            progressLabel,
+            startedAt,
+          );
+      } catch {
+        /* Optional timing cannot replace the SDK rejection. */
+      }
       report({
         error,
         phase: "wait",
@@ -480,11 +816,26 @@ export async function getPrivateStreamPort(
           typeof acknowledgedAt === "number" && {
             startAckMs: acknowledgedAt - startedAt,
           }),
+        ...(progress !== undefined && { progress }),
+        ...(timeoutOrigin !== undefined && { timeoutOrigin }),
+        ...(deliveredExitProgress !== undefined && { deliveredExitProgress }),
+        ...(writeProgressDelivery !== undefined && { writeProgressDelivery }),
       });
       throw error;
     }
   }
   if (result.exitCode !== 0) throw new BrowserPreviewUnavailable("closed");
+  // Only the requested helper-only literals; never a parsed daemon reply field.
+  if (recognizeClosed && result.stdout === BROWSER_DAEMON_SESSION_CLOSED)
+    throw new BrowserPreviewUnavailable("closed");
+  if (
+    deferDuringWait &&
+    !ownedListener &&
+    result.stdout === BROWSER_DAEMON_WAIT_DEFERRED
+  )
+    throw new BrowserPreviewRefreshDeferred();
+  if (deferOpen && result.stdout === BROWSER_DAEMON_OPEN_DEFERRED)
+    throw new BrowserPreviewRefreshDeferred("open");
   let parsed: Record<string, unknown>;
   try {
     parsed = JSON.parse(result.stdout) as Record<string, unknown>;
@@ -718,6 +1069,10 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // Absent means unmeasured (older writer or budget).
   capture_response_diagnostic_version?: 1;
   capture_response_validation?: (typeof BROWSER_DAEMON_RESPONSE_VALIDATIONS)[number];
+  // Fresh screenshot success_false only: the error's fixed upstream message
+  // family, not a transport, errno or cause. Absent means unmeasured.
+  capture_screenshot_refusal_version?: 1;
+  capture_screenshot_refusal?: (typeof BROWSER_DAEMON_SCREENSHOT_REFUSALS)[number];
   capture_cli_at_prepare_diagnostic_version?: 1;
   capture_cli_at_prepare_status?: (typeof BROWSER_CLI_AT_PREPARE_STATUSES)[number];
   capture_cli_at_prepare_major?: number;
@@ -736,6 +1091,15 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // command or a cause. Absent means unmeasured (older writer or budget).
   capture_wrapper_command_version?: 1;
   capture_wrapper_command_class?: (typeof BROWSER_WRAPPER_COMMAND_CLASSES)[number];
+  // Selected session only: its latest returned wrapped CLI process (the receipt's
+  // own wrapper when COMPLETED, the immediately preceding one when STARTED) and its
+  // wrapper-measured elapsed bucket. Not a compound shell result, daemon/CDP state
+  // or capture cause. Absent means unmeasured (older writer, budget, or a preceding
+  // wrapper that ended without a completion record or for another session).
+  capture_wrapper_result_version?: 1;
+  capture_wrapper_result_scope?: "latest_wrapper" | "previous_wrapper";
+  capture_wrapper_result?: (typeof BROWSER_WRAPPER_RESULTS)[number];
+  capture_wrapper_result_elapsed?: (typeof BROWSER_WRAPPER_RESULT_ELAPSED)[number];
   capture_wrapper_history_version?: 1;
   capture_wrapper_history_scope?: "handoff_root";
   // Other than a recognized version-only invocation; leading options stay ambiguous.
@@ -768,6 +1132,10 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // its effective CLI result or daemon state. Absent means unmeasured, never none.
   capture_open_info_version?: 1;
   capture_open_info_flags?: (typeof BROWSER_OPEN_INFO_FLAGS)[number];
+  // Status exit2 socket_stat missing only, beside that matching OPEN's missing
+  // at-return socket and no informational tokens: its own AGENT_BROWSER_SOCKET_DIR
+  // declaration class. Never the value or effective routing; absent is unmeasured.
+  capture_open_socket_directory_v1?: (typeof BROWSER_OPEN_SOCKET_DIRECTORY_DECLARATIONS)[number];
   // The selected daemon's .version sidecar declaration beside that matching OPEN's
   // socket; not a verified daemon version, identity or health. Absent is unmeasured.
   capture_daemon_version_file_version?: 1;
@@ -775,6 +1143,35 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   capture_daemon_version_file_major?: number;
   capture_daemon_version_file_minor?: number;
   capture_daemon_version_file_patch?: number;
+  // Exit3 awaiting_response beside that matching successful OPEN, or beside the same
+  // selected plain OPEN whose exact wrapper is still started and visible: selected-path stream
+  // connections visible beside the selected daemon's own listener at the deadline,
+  // sampled before the helper closes its own connection, so they may include it;
+  // each saturated at 15. Pending were not yet accepted;
+  // held are accepted connections that daemon PID holds. Not request acceptance,
+  // the lock holder, Chromium state or a cause. Absent is unmeasured.
+  capture_daemon_socket_queue_version?: 1;
+  capture_daemon_socket_pending_count?: number;
+  capture_daemon_socket_held_count?: number;
+  // Fresh screenshot only, beside that queue for the still-started plain OPEN: whether
+  // that OPEN's wrapper STARTED record precedes or follows the screenshot helper's local
+  // write attempt on the same guest's millisecond clock. Not daemon receipt or order,
+  // file state or a cause; a sent screenshot can still write after cleanup. Absent is
+  // unmeasured (older helper, tie, budget or any other stage).
+  capture_open_start_write_order_v1?: "before_write" | "after_write";
+  // Opted-in passive status only, beside that queue for the still-started plain OPEN
+  // with exactly one held and at least one pending connection: whether that held
+  // connection's inode was already held in one sample taken before the helper connected
+  // (same socket, daemon PID, listener and OPEN invocation). Not which client it is,
+  // request acceptance or a cause. Absent is unmeasured (older helper, any unverified
+  // sample, other counts, budget or any other stage).
+  capture_open_preconnect_held_v1?: "present" | "absent";
+  // Opted-in passive status only, beside that queue for the matching successful OPEN
+  // with none pending and at least two held: the selected session's live STARTED other
+  // wrapper (its exact incarnation, reread after the sample) declared a plain eval.
+  // A declaration, not the daemon's active command, its progress or a cause. Absent is
+  // unmeasured (older writer or helper, any other argv, count or stage, or budget).
+  capture_active_other_command_v1?: "eval";
   capture_close_receipt_version?: 1;
   capture_close_receipt_status?:
     "unavailable" | "not_observed" | "unreadable" | "recorded";
@@ -783,12 +1180,88 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   capture_close_scope?: "selected_session" | "other_session" | "all_sessions";
   capture_close_age?: (typeof BROWSER_WRAPPER_AGES)[number];
   capture_close_open_order?: "after" | "before" | "same_time" | "unavailable";
+  // Status exit2 socket_stat missing only, for the Browser Preview GET's own (fresh or
+  // owned-port) recognizeClosed lookup: the first check of the existing close-proof verification
+  // that refused it. Proves neither that a close ran nor its absence, and is no cause.
+  // Absent is unmeasured (older helper, budget or an unclassified error).
+  capture_close_proof_failure_v1?: (typeof BROWSER_CLOSE_PROOF_FAILURES)[number];
+  // That same recognizeClosed status exit2 with no close proof only, beside the selected
+  // session's lt10s sticky CLOSE completed with exit 0 that the helper matched to the
+  // latest wrapper's same completed exit-0 CLOSE: the wrapper's own recorded proof
+  // decision for that CLOSE (a pre-close check that skipped publication, or whether the
+  // existing replacement returned). Not a cause or the CLI's effect. Absent is
+  // unmeasured (older writer, any other record or stage, or budget).
+  capture_close_proof_publication_v1?: (typeof BROWSER_CLOSE_PROOF_PUBLICATIONS)[number];
+  // Same recognizeClosed status exit2 with no close proof only: the helper reread
+  // the selected session's latest wrapper and sticky OPEN records once and both still
+  // showed that same plain OPEN STARTED with its exact incarnation visible. Not daemon
+  // startup, a socket it will create or a cause. Route decision only, never logged.
+  capture_open_pre_socket_v1?: "still_started";
   // Stream-status SDK rejection without an exit only: start means no process
   // handle was returned; wait means one was, with its acknowledgement latency.
   capture_sdk_command_diagnostic_version?: 1;
   capture_sdk_command_phase?: "start" | "wait";
   capture_sdk_start_ack_latency?: "lt1s" | "lt3s" | "lt6s" | "gte6s";
+  // Opted-in GET wait rejection only: "<helper progress>:<total elapsed>". The
+  // exact helper frame sequence delivered to this handle: entry, socket path,
+  // local write-attempt boundary (not daemon receipt) and helper-selected
+  // disposition (not actual exit delivery). Frames can be dropped, so
+  // none_delivered or unrecognized/unreadable output never proves the helper
+  // did not run. Elapsed is from before the start request, not acknowledgement.
+  capture_sdk_wait_progress_v1?: StatusWaitProgress;
+  // Same opted-in GET wait rejection, SDK TimeoutError only: which pinned-SDK
+  // static text ends its message (deadline, canceled, unavailable, or a health
+  // check reporting the sandbox gone mid-request); unclassified for any other
+  // TimeoutError. A hint about the SDK's error family, not a cause.
+  capture_sdk_wait_timeout_origin_v1?: StatusWaitTimeoutOrigin;
+  // Opted-in status wait only, with a settled helper-deadline result (exit 3).
+  // A recognized frame establishes delivery on this command.
+  capture_sdk_delivered_exit_progress_v1?: StatusProgressLabel;
+  // Same opted-in GET wait rejection with the rpc_deadline origin only, beside
+  // a marker whose exact recognized sequence includes the local write-attempt
+  // frame: coarse time from before the start request until this run's own SDK
+  // stderr callback first received that complete prefix, by this server's
+  // monotonic clock. Not guest write, daemon receipt or transport latency, and
+  // not a cause. Absent is unmeasured, never "not delivered".
+  capture_sdk_write_progress_delivery_v1?: StatusDeliveryElapsedLabel;
+  // Fresh_read only: the SDK read call or converting its result, with the SDK
+  // projection only for sdk_read. Absent means unmeasured (other stages, older
+  // builds, or a cleanup exception that replaced the failure), never none.
+  capture_fresh_read_diagnostic_version?: 1;
+  capture_fresh_read_phase?: "sdk_read" | "bytes_convert";
+  capture_fresh_read_error_kind?: string;
+  capture_fresh_read_http_status?: number | "none" | "other";
+  capture_fresh_read_type_error_signal?:
+    "fetch_failed" | "other_type_error" | "unreadable";
+  capture_fresh_read_transport_code?: string;
 };
+
+/** The whole version-1 group; only an SDK read carries the bounded SDK labels. */
+function freshReadContext(
+  phase: "sdk_read" | "bytes_convert",
+  error: unknown,
+): Pick<
+  BrowserCaptureFailureContext,
+  Extract<keyof BrowserCaptureFailureContext, `capture_fresh_read_${string}`>
+> {
+  const group = {
+    capture_fresh_read_diagnostic_version: 1,
+    capture_fresh_read_phase: phase,
+  } as const;
+  if (phase === "bytes_convert") return group;
+  const cloud = checkpointCloudErrorContext(error);
+  return {
+    ...group,
+    capture_fresh_read_error_kind: cloud.cloud_error_kind,
+    capture_fresh_read_http_status: cloud.cloud_http_status,
+    ...(cloud.cloud_type_error_signal === undefined
+      ? {}
+      : {
+          capture_fresh_read_type_error_signal: cloud.cloud_type_error_signal,
+          capture_fresh_read_transport_code: cloud.cloud_transport_code,
+        }),
+  };
+}
 
 /** The whole version-1 group, or nothing when a wait latency is unusable. */
 function statusSdkPhaseContext({
@@ -827,9 +1300,72 @@ function statusSdkPhaseContext({
 }
 
 /**
+ * The display size of a structurally valid baseline or progressive JPEG, read
+ * from its only frame header before the first scan. Anything unusual (no or
+ * several frame headers or EXIF data that could rotate the displayed image)
+ * returns undefined. JPEG pixels can exceed the CSS viewport at higher device
+ * scale factors. The existing screenshot byte limit still applies.
+ */
+function screenshotJpegSize(bytes: Buffer) {
+  if (!validateImageBytes(bytes, "image/jpeg").valid) return undefined;
+  let size: { width: number; height: number } | undefined;
+  let offset = 2;
+  while (offset < bytes.length && bytes[offset] === 0xff) {
+    while (offset < bytes.length && bytes[offset] === 0xff) offset++;
+    if (offset + 2 >= bytes.length) return undefined;
+    const marker = bytes[offset];
+    if (marker === 0xda) return size;
+    // Standalone markers do not belong before the first scan.
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) return undefined;
+    const length = bytes.readUInt16BE(offset + 1);
+    if (length < 2 || offset + 1 + length > bytes.length) return undefined;
+    if (
+      marker >= 0xc0 &&
+      marker <= 0xcf &&
+      marker !== 0xc4 &&
+      marker !== 0xc8 &&
+      marker !== 0xcc
+    ) {
+      if (size || length < 8) return undefined;
+      const height = bytes.readUInt16BE(offset + 4);
+      const width = bytes.readUInt16BE(offset + 6);
+      if (width === 0 || height === 0) return undefined;
+      size = { width, height };
+    } else if (
+      marker === 0xe1 &&
+      bytes.toString("latin1", offset + 3, offset + 7) === "Exif"
+    )
+      return undefined;
+    offset += 1 + length;
+  }
+  return undefined;
+}
+
+/**
  * Capture a validated frame, requesting a separate screenshot when freshness is required.
  * The optional failure observer receives only bounded context; observer failures
  * cannot replace the original rejection or change capture, cleanup, or retry behavior.
+ * Only the passive preview GET opts into deferDuringWait for a fresh capture that
+ * looks up its own port; its status or later screenshot may then reject with
+ * BrowserPreviewRefreshDeferred, which is not a capture failure, returns no
+ * frame and reaches no observer. Without verified WAIT and listener proof the
+ * original strict capture runs unchanged. That GET may independently opt into
+ * deferDuringOpen for the same fresh own-port capture: only its status lookup
+ * (never the fresh screenshot) may then reject with
+ * BrowserPreviewRefreshDeferred("open") at the unchanged deadline. Only that GET
+ * also opts into recognizeClosed when it looks up its own port: a verified close
+ * of the absent selected socket, at status or during the fresh screenshot,
+ * then rejects with the existing closed state.
+ * With onFailure, only that GET opts into observeStatusProgress for its own
+ * port lookup, adding one bounded progress field to an SDK wait rejection,
+ * plus a closed origin hint when that rejection is an SDK TimeoutError, and
+ * for the rpc_deadline origin a coarse first-delivery time of the helper's
+ * write-attempt prefix.
+ * Only that GET's passive fresh Agent refresh opts into freshScreenshotOnly for
+ * its own port lookup: after status validates the selected session it skips the
+ * frame bridge, whose image the fresh screenshot would replace anyway, and
+ * returns that screenshot with its own verified JPEG dimensions. Every other
+ * caller keeps the bridge frame and its dimensions.
  */
 export async function captureBrowserFrame(
   sandbox: Sandbox,
@@ -838,11 +1374,35 @@ export async function captureBrowserFrame(
   requireFresh = false,
   streamPort?: number,
   onFailure?: (context: BrowserCaptureFailureContext) => void,
+  options?: {
+    deferDuringWait?: boolean;
+    deferDuringOpen?: boolean;
+    recognizeClosed?: boolean;
+    observeStatusProgress?: boolean;
+    freshScreenshotOnly?: boolean;
+  },
 ) {
   let stage: BrowserCaptureFailureContext["capture_stage"] = "stream_status";
   let decodeDiagnostic: FrameDecodeDiagnostic = {};
   let returnedBridgeFailure: unknown;
   let statusRejection: StatusCommandRejection | undefined;
+  let freshReadPhase: "sdk_read" | "bytes_convert" | undefined;
+  const deferDuringWait =
+    requireFresh &&
+    streamPort === undefined &&
+    options?.deferDuringWait === true;
+  const deferDuringOpen =
+    requireFresh &&
+    streamPort === undefined &&
+    options?.deferDuringOpen === true;
+  // This request's own status lookup that opts in, with or without owned_port.
+  const statusRecognizesClosed =
+    streamPort === undefined && options?.recognizeClosed === true;
+  const screenshotRecognizesClosed = requireFresh && statusRecognizesClosed;
+  const freshScreenshotOnly =
+    requireFresh &&
+    streamPort === undefined &&
+    options?.freshScreenshotOnly === true;
   try {
     const port =
       streamPort ??
@@ -855,68 +1415,82 @@ export async function captureBrowserFrame(
           ((rejection) => {
             statusRejection = rejection;
           }),
+        deferDuringWait,
+        options?.recognizeClosed === true,
+        options?.observeStatusProgress === true,
+        deferDuringOpen,
       ));
-    stage = "frame_bridge";
-    const result = await sandbox.commands.run(
-      browserBridgeCommand(port, "frame"),
-      {
-        ...buildSandboxCommandOptions(sandbox),
-        timeoutMs: 8_000,
-      },
-    );
-    if (result.exitCode !== 0) {
-      returnedBridgeFailure = result;
-      throw new BrowserPreviewUnavailable(
-        bridgeReportedClosed(result) ? "closed" : "disconnected",
+    // Assigned by the bridge frame, or only by the fresh screenshot below.
+    let imageUrl = "";
+    let width = 0;
+    let height = 0;
+    let capturedAt = 0;
+    if (!freshScreenshotOnly) {
+      stage = "frame_bridge";
+      const result = await sandbox.commands.run(
+        browserBridgeCommand(port, "frame"),
+        {
+          ...buildSandboxCommandOptions(sandbox),
+          timeoutMs: 8_000,
+        },
       );
-    }
-    let frame: {
-      data: string;
-      width: number;
-      height: number;
-      capturedAt: number;
-    };
-    stage = "frame_decode";
-    let stdout: unknown;
-    try {
-      stdout = result.stdout;
-      frame = JSON.parse(stdout as string) as typeof frame;
-    } catch (error) {
-      try {
-        decodeDiagnostic = frameDecodeDiagnostic(stdout, error);
-      } catch {
-        /* Optional diagnostics cannot replace the existing capture failure. */
+      if (result.exitCode !== 0) {
+        returnedBridgeFailure = result;
+        throw new BrowserPreviewUnavailable(
+          bridgeReportedClosed(result) ? "closed" : "disconnected",
+        );
       }
-      throw new BrowserPreviewUnavailable("disconnected");
+      let frame: {
+        data: string;
+        width: number;
+        height: number;
+        capturedAt: number;
+      };
+      stage = "frame_decode";
+      let stdout: unknown;
+      try {
+        stdout = result.stdout;
+        frame = JSON.parse(stdout as string) as typeof frame;
+      } catch (error) {
+        try {
+          decodeDiagnostic = frameDecodeDiagnostic(stdout, error);
+        } catch {
+          /* Optional diagnostics cannot replace the existing capture failure. */
+        }
+        throw new BrowserPreviewUnavailable("disconnected");
+      }
+      stage = "frame_validation";
+      if (
+        typeof frame.data !== "string" ||
+        frame.data.length > 900_000 ||
+        !Number.isFinite(frame.width) ||
+        !Number.isFinite(frame.height) ||
+        frame.width < 1 ||
+        frame.height < 1 ||
+        !Number.isFinite(frame.capturedAt)
+      )
+        throw new BrowserPreviewUnavailable("disconnected");
+      const image = Buffer.from(frame.data, "base64");
+      if (image.byteLength < 4 || image.byteLength > 675_000)
+        throw new BrowserPreviewUnavailable("disconnected");
+      const mime =
+        image[0] === 0xff && image[1] === 0xd8
+          ? "image/jpeg"
+          : image[0] === 0x89 && image[1] === 0x50
+            ? "image/png"
+            : null;
+      if (!mime) throw new BrowserPreviewUnavailable("disconnected");
+      imageUrl = `data:${mime};base64,${frame.data}`;
+      ({ width, height, capturedAt } = frame);
     }
-    stage = "frame_validation";
-    if (
-      typeof frame.data !== "string" ||
-      frame.data.length > 900_000 ||
-      !Number.isFinite(frame.width) ||
-      !Number.isFinite(frame.height) ||
-      frame.width < 1 ||
-      frame.height < 1 ||
-      !Number.isFinite(frame.capturedAt)
-    )
-      throw new BrowserPreviewUnavailable("disconnected");
-    const image = Buffer.from(frame.data, "base64");
-    if (image.byteLength < 4 || image.byteLength > 675_000)
-      throw new BrowserPreviewUnavailable("disconnected");
-    const mime =
-      image[0] === 0xff && image[1] === 0xd8
-        ? "image/jpeg"
-        : image[0] === 0x89 && image[1] === 0x50
-          ? "image/png"
-          : null;
-    if (!mime) throw new BrowserPreviewUnavailable("disconnected");
-    let imageUrl = `data:${mime};base64,${frame.data}`;
-    let capturedAt = frame.capturedAt;
     if (requireFresh) {
       // agent-browser 0.26 can replay cached frames with timestamp=0. A new
       // screenshot proves freshness without assigning a new age to that cache.
       const path = `${session.directory}/preview-${randomBytes(16).toString("hex")}.jpg`;
       capturedAt = Date.now();
+      // A WAIT can start after status answered; the same opt-in lets the
+      // screenshot yield to it, and the helper otherwise sends it unchanged.
+      let screenshotDeferred = false;
       try {
         stage = "fresh_screenshot";
         const screenshot = await sandbox.commands.run(
@@ -925,6 +1499,10 @@ export async function captureBrowserFrame(
             path,
             format: "jpeg",
             quality: 65,
+            ...(deferDuringWait && { defer_wait: true as const }),
+            ...(screenshotRecognizesClosed && {
+              recognize_closed: true as const,
+            }),
           }),
           {
             ...buildSandboxCommandOptions(sandbox),
@@ -933,6 +1511,22 @@ export async function captureBrowserFrame(
         );
         if (screenshot.exitCode !== 0)
           throw new BrowserPreviewUnavailable("disconnected");
+        // The selected session closed after status answered. The daemon may
+        // already have written the file, so the cleanup below still runs.
+        if (
+          screenshotRecognizesClosed &&
+          screenshot.stdout === BROWSER_DAEMON_SESSION_CLOSED
+        )
+          throw new BrowserPreviewUnavailable("closed");
+        // Only the requested helper-only literal; never a parsed daemon reply field.
+        if (
+          deferDuringWait &&
+          screenshot.stdout === BROWSER_DAEMON_WAIT_DEFERRED
+        ) {
+          // The helper sent no screenshot, so no file can exist to remove.
+          screenshotDeferred = true;
+          throw new BrowserPreviewRefreshDeferred();
+        }
         stage = "fresh_stat";
         const info = await sandbox.files.getInfo(path, {
           user: "root",
@@ -941,13 +1535,14 @@ export async function captureBrowserFrame(
         if (info.size < 4 || info.size > 675_000)
           throw new BrowserPreviewUnavailable("disconnected");
         stage = "fresh_read";
-        const fresh = Buffer.from(
-          await sandbox.files.read(path, {
-            format: "bytes",
-            user: "root",
-            requestTimeoutMs: 4_000,
-          }),
-        );
+        freshReadPhase = "sdk_read";
+        const bytes = await sandbox.files.read(path, {
+          format: "bytes",
+          user: "root",
+          requestTimeoutMs: 4_000,
+        });
+        freshReadPhase = "bytes_convert";
+        const fresh = Buffer.from(bytes);
         stage = "fresh_validation";
         if (
           fresh.byteLength < 4 ||
@@ -956,22 +1551,45 @@ export async function captureBrowserFrame(
           fresh[1] !== 0xd8
         )
           throw new BrowserPreviewUnavailable("disconnected");
+        if (freshScreenshotOnly) {
+          const size = screenshotJpegSize(fresh);
+          if (!size) throw new BrowserPreviewUnavailable("disconnected");
+          ({ width, height } = size);
+        }
         imageUrl = `data:image/jpeg;base64,${fresh.toString("base64")}`;
       } finally {
         // The private memory-backed run directory is also erased at run cleanup.
-        await sandbox.files
-          .remove(path, { user: "root", requestTimeoutMs: 4_000 })
-          .catch(() => undefined);
+        if (!screenshotDeferred) {
+          try {
+            await sandbox.files
+              .remove(path, { user: "root", requestTimeoutMs: 4_000 })
+              .catch(() => undefined);
+          } catch (error) {
+            // This cleanup exception replaces any read failure; never attribute it.
+            freshReadPhase = undefined;
+            throw error;
+          }
+        }
       }
     }
     return {
       image: imageUrl,
-      width: frame.width,
-      height: frame.height,
+      width,
+      height,
       capturedAt,
       browserSessionName,
     };
   } catch (error) {
+    // An explicit deferral outcome, never a failure: no diagnostics or relabeling.
+    if (
+      error instanceof BrowserPreviewRefreshDeferred &&
+      (error.reason === "open"
+        ? deferDuringOpen && stage === "stream_status"
+        : error.reason === "wait" &&
+          deferDuringWait &&
+          (stage === "stream_status" || stage === "fresh_screenshot"))
+    )
+      throw error;
     if (onFailure) {
       let kind: BrowserCaptureFailureContext["capture_error_kind"] =
         "unreadable";
@@ -991,6 +1609,10 @@ export async function captureBrowserFrame(
         | "capture_wrapper_process_visibility"
         | "capture_wrapper_command_version"
         | "capture_wrapper_command_class"
+        | "capture_wrapper_result_version"
+        | "capture_wrapper_result_scope"
+        | "capture_wrapper_result"
+        | "capture_wrapper_result_elapsed"
         | "capture_wrapper_history_version"
         | "capture_wrapper_history_scope"
         | "capture_wrapper_other_cli_completed"
@@ -999,6 +1621,8 @@ export async function captureBrowserFrame(
         | "capture_deadline_phase"
         | "capture_response_diagnostic_version"
         | "capture_response_validation"
+        | "capture_screenshot_refusal_version"
+        | "capture_screenshot_refusal"
         | "capture_cli_at_prepare_diagnostic_version"
         | "capture_cli_at_prepare_status"
         | "capture_cli_at_prepare_major"
@@ -1019,11 +1643,18 @@ export async function captureBrowserFrame(
         | "capture_open_socket_return_status"
         | "capture_open_info_version"
         | "capture_open_info_flags"
+        | "capture_open_socket_directory_v1"
         | "capture_daemon_version_file_version"
         | "capture_daemon_version_file_status"
         | "capture_daemon_version_file_major"
         | "capture_daemon_version_file_minor"
         | "capture_daemon_version_file_patch"
+        | "capture_daemon_socket_queue_version"
+        | "capture_daemon_socket_pending_count"
+        | "capture_daemon_socket_held_count"
+        | "capture_open_start_write_order_v1"
+        | "capture_open_preconnect_held_v1"
+        | "capture_active_other_command_v1"
         | "capture_close_receipt_version"
         | "capture_close_receipt_status"
         | "capture_close_phase"
@@ -1031,6 +1662,9 @@ export async function captureBrowserFrame(
         | "capture_close_scope"
         | "capture_close_age"
         | "capture_close_open_order"
+        | "capture_close_proof_failure_v1"
+        | "capture_close_proof_publication_v1"
+        | "capture_open_pre_socket_v1"
       > = {};
       try {
         if (error instanceof CommandExitError) {
@@ -1090,16 +1724,11 @@ export async function captureBrowserFrame(
                   precondition.capture_cli_at_prepare_patch = cli[2] % 1000;
                 }
               }
-              const deadline = parsed?.deadline;
-              if (
-                code === 3 &&
-                Array.isArray(deadline) &&
-                deadline.length === 2 &&
-                deadline[0] === 1 &&
-                BROWSER_DAEMON_DEADLINE_PHASES.includes(deadline[1])
-              ) {
+              const deadline =
+                code === 3 ? daemonDeadlinePhase(parsed) : undefined;
+              if (deadline) {
                 precondition.capture_deadline_diagnostic_version = 1;
-                precondition.capture_deadline_phase = deadline[1];
+                precondition.capture_deadline_phase = deadline;
               }
               const validation = parsed?.r1;
               if (
@@ -1114,6 +1743,21 @@ export async function captureBrowserFrame(
                 precondition.capture_response_diagnostic_version = 1;
                 precondition.capture_response_validation =
                   BROWSER_DAEMON_RESPONSE_VALIDATIONS[validation[1]];
+              }
+              const refusal = parsed?.s1;
+              if (
+                stage === "fresh_screenshot" &&
+                precondition.capture_response_validation === "success_false" &&
+                Array.isArray(refusal) &&
+                refusal.length === 2 &&
+                refusal[0] === 1 &&
+                Number.isInteger(refusal[1]) &&
+                refusal[1] >= 0 &&
+                refusal[1] < BROWSER_DAEMON_SCREENSHOT_REFUSALS.length
+              ) {
+                precondition.capture_screenshot_refusal_version = 1;
+                precondition.capture_screenshot_refusal =
+                  BROWSER_DAEMON_SCREENSHOT_REFUSALS[refusal[1]];
               }
               const reason = parsed?.diagnostic_reason;
               if (
@@ -1176,6 +1820,30 @@ export async function captureBrowserFrame(
                 precondition.capture_wrapper_command_version = 1;
                 precondition.capture_wrapper_command_class =
                   BROWSER_WRAPPER_COMMAND_CLASSES[command];
+              }
+              const wrapperResult = parsed?.l1;
+              if (
+                precondition.capture_wrapper_receipt_version === 1 &&
+                precondition.capture_wrapper_session_matches === true &&
+                Array.isArray(wrapperResult) &&
+                wrapperResult.length === 3 &&
+                wrapperResult[0] === 1 &&
+                Number.isInteger(wrapperResult[1]) &&
+                wrapperResult[1] >= 0 &&
+                wrapperResult[1] < BROWSER_WRAPPER_RESULTS.length &&
+                Number.isInteger(wrapperResult[2]) &&
+                wrapperResult[2] >= 0 &&
+                wrapperResult[2] < BROWSER_WRAPPER_RESULT_ELAPSED.length
+              ) {
+                precondition.capture_wrapper_result_version = 1;
+                precondition.capture_wrapper_result_scope =
+                  precondition.capture_wrapper_phase === "completed"
+                    ? "latest_wrapper"
+                    : "previous_wrapper";
+                precondition.capture_wrapper_result =
+                  BROWSER_WRAPPER_RESULTS[wrapperResult[1]];
+                precondition.capture_wrapper_result_elapsed =
+                  BROWSER_WRAPPER_RESULT_ELAPSED[wrapperResult[2]];
               }
               const history = parsed?.h1;
               if (history === 0 || history === 1 || history === 3) {
@@ -1279,6 +1947,52 @@ export async function captureBrowserFrame(
                 precondition.capture_open_info_flags =
                   BROWSER_OPEN_INFO_FLAGS[openInfo];
               }
+              const socketDirectory = parsed?.sd1;
+              if (
+                stage === "stream_status" &&
+                code === 2 &&
+                precondition.capture_precondition_reason === "socket_stat" &&
+                precondition.capture_precondition_error === "missing" &&
+                precondition.capture_open_socket_return_status === "missing" &&
+                precondition.capture_open_info_flags === "none" &&
+                Number.isInteger(socketDirectory) &&
+                socketDirectory >= 0 &&
+                socketDirectory <
+                  BROWSER_OPEN_SOCKET_DIRECTORY_DECLARATIONS.length
+              )
+                precondition.capture_open_socket_directory_v1 =
+                  BROWSER_OPEN_SOCKET_DIRECTORY_DECLARATIONS[socketDirectory];
+              // Only this request's own recognizeClosed status lookup; the fresh
+              // screenshot and timeouts never parse it.
+              const closeProof = parsed?.cp1;
+              if (
+                stage === "stream_status" &&
+                code === 2 &&
+                statusRecognizesClosed &&
+                precondition.capture_precondition_reason === "socket_stat" &&
+                precondition.capture_precondition_error === "missing" &&
+                Number.isInteger(closeProof) &&
+                closeProof >= 0 &&
+                closeProof < BROWSER_CLOSE_PROOF_FAILURES.length
+              )
+                precondition.capture_close_proof_failure_v1 =
+                  BROWSER_CLOSE_PROOF_FAILURES[closeProof];
+              // The helper matches the two records and the plain declaration; neither
+              // is exported, so only the code beside the same started OPEN counts.
+              if (
+                precondition.capture_close_proof_failure_v1 ===
+                  "proof_absent" &&
+                precondition.capture_wrapper_action === "open" &&
+                precondition.capture_wrapper_phase === "started" &&
+                precondition.capture_wrapper_session_matches === true &&
+                precondition.capture_wrapper_process_visibility ===
+                  "same_incarnation_visible" &&
+                precondition.capture_open_receipt_status === "recorded" &&
+                precondition.capture_open_phase === "started" &&
+                precondition.capture_open_session_matches === true &&
+                parsed?.op1 === 1
+              )
+                precondition.capture_open_pre_socket_v1 = "still_started";
               const daemonVersion = parsed?.dv;
               if (
                 precondition.capture_open_receipt_status === "recorded" &&
@@ -1310,6 +2024,72 @@ export async function captureBrowserFrame(
                   precondition.capture_daemon_version_file_patch =
                     daemonVersion[2] % 1000;
                 }
+              }
+              const queue = parsed?.q1;
+              if (
+                code === 3 &&
+                precondition.capture_deadline_phase === "awaiting_response" &&
+                precondition.capture_open_receipt_status === "recorded" &&
+                precondition.capture_open_session_matches === true &&
+                ((precondition.capture_open_phase === "completed" &&
+                  precondition.capture_open_exit_code === 0) ||
+                  // The helper also matches this OPEN to the latest wrapper's
+                  // exact record and requires a plain OPEN; neither is exported.
+                  (precondition.capture_open_phase === "started" &&
+                    precondition.capture_wrapper_action === "open" &&
+                    precondition.capture_wrapper_phase === "started" &&
+                    precondition.capture_wrapper_session_matches === true &&
+                    precondition.capture_wrapper_process_visibility ===
+                      "same_incarnation_visible")) &&
+                Array.isArray(queue) &&
+                queue.length === 3 &&
+                queue[0] === 1 &&
+                [queue[1], queue[2]].every(
+                  (count) =>
+                    Number.isInteger(count) && count >= 0 && count <= 15,
+                )
+              ) {
+                precondition.capture_daemon_socket_queue_version = 1;
+                precondition.capture_daemon_socket_pending_count = queue[1];
+                precondition.capture_daemon_socket_held_count = queue[2];
+                // Only the still-started OPEN branch above scopes this order.
+                const order = parsed?.ot1;
+                if (
+                  stage === "fresh_screenshot" &&
+                  precondition.capture_open_phase === "started" &&
+                  (order === 1 || order === 2)
+                )
+                  precondition.capture_open_start_write_order_v1 =
+                    order === 1 ? "before_write" : "after_write";
+                // Only this request's own OPEN opt-in, at its status lookup.
+                const preconnectHeld = parsed?.ph1;
+                if (
+                  stage === "stream_status" &&
+                  deferDuringOpen &&
+                  precondition.capture_open_phase === "started" &&
+                  queue[1] >= 1 &&
+                  queue[2] === 1 &&
+                  (preconnectHeld === 1 || preconnectHeld === 2)
+                )
+                  precondition.capture_open_preconnect_held_v1 =
+                    preconnectHeld === 1 ? "present" : "absent";
+                // Only this request's own OPEN opt-in, at its status lookup, beside the
+                // completed OPEN branch above and the live STARTED other wrapper.
+                if (
+                  stage === "stream_status" &&
+                  deferDuringOpen &&
+                  precondition.capture_open_phase === "completed" &&
+                  precondition.capture_wrapper_action === "other" &&
+                  precondition.capture_wrapper_phase === "started" &&
+                  precondition.capture_wrapper_session_matches === true &&
+                  precondition.capture_wrapper_process_visibility ===
+                    "same_incarnation_visible" &&
+                  precondition.capture_wrapper_command_class === "other" &&
+                  queue[1] === 0 &&
+                  queue[2] >= 2 &&
+                  parsed?.e1 === 1
+                )
+                  precondition.capture_active_other_command_v1 = "eval";
               }
               const openIdle = parsed?.open_idle;
               if (
@@ -1365,6 +2145,32 @@ export async function captureBrowserFrame(
                   precondition.capture_close_open_order = order;
                 }
               }
+              // The helper also matches that CLOSE to the latest wrapper's record by
+              // session and timestamp; neither is exported, so recheck what is.
+              const closePublication = parsed?.c1;
+              if (
+                stage === "stream_status" &&
+                code === 2 &&
+                statusRecognizesClosed &&
+                precondition.capture_precondition_reason === "socket_stat" &&
+                precondition.capture_precondition_error === "missing" &&
+                precondition.capture_close_proof_failure_v1 ===
+                  "proof_absent" &&
+                precondition.capture_wrapper_action === "close" &&
+                precondition.capture_wrapper_phase === "completed" &&
+                precondition.capture_wrapper_exit_code === 0 &&
+                precondition.capture_wrapper_session_matches === true &&
+                precondition.capture_close_receipt_status === "recorded" &&
+                precondition.capture_close_phase === "completed" &&
+                precondition.capture_close_exit_code === 0 &&
+                precondition.capture_close_scope === "selected_session" &&
+                precondition.capture_close_age === "lt10s" &&
+                Number.isInteger(closePublication) &&
+                closePublication >= 0 &&
+                closePublication < BROWSER_CLOSE_PROOF_PUBLICATIONS.length
+              )
+                precondition.capture_close_proof_publication_v1 =
+                  BROWSER_CLOSE_PROOF_PUBLICATIONS[closePublication];
             }
           }
         } else
@@ -1391,6 +2197,12 @@ export async function captureBrowserFrame(
         /* Optional transport metadata cannot replace the original rejection. */
       }
       let sdkPhase: ReturnType<typeof statusSdkPhaseContext> = {};
+      let sdkProgress: Pick<
+        BrowserCaptureFailureContext,
+        | "capture_sdk_wait_progress_v1"
+        | "capture_sdk_wait_timeout_origin_v1"
+        | "capture_sdk_write_progress_delivery_v1"
+      > = {};
       try {
         // Only this exact SDK rejection; an exit already proves a returned handle.
         if (
@@ -1398,10 +2210,41 @@ export async function captureBrowserFrame(
           statusRejection &&
           statusRejection.error === error &&
           !(error instanceof CommandExitError)
-        )
+        ) {
           sdkPhase = statusSdkPhaseContext(statusRejection);
+          const { phase, progress, timeoutOrigin, writeProgressDelivery } =
+            statusRejection;
+          sdkProgress = {
+            ...(progress !== undefined && {
+              capture_sdk_wait_progress_v1: progress,
+            }),
+            ...(phase === "wait" &&
+              timeoutOrigin !== undefined && {
+                capture_sdk_wait_timeout_origin_v1: timeoutOrigin,
+              }),
+            ...(phase === "wait" &&
+              progress !== undefined &&
+              timeoutOrigin === "rpc_deadline" &&
+              writeProgressDelivery !== undefined && {
+                capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
+              }),
+          };
+        }
       } catch {
         /* An unreadable phase omits the group and keeps the original rejection. */
+      }
+      const deliveredExitProgress =
+        stage === "stream_status" &&
+        statusRejection &&
+        statusRejection.error === error
+          ? statusRejection.deliveredExitProgress
+          : undefined;
+      let freshRead: ReturnType<typeof freshReadContext> = {};
+      try {
+        if (stage === "fresh_read" && freshReadPhase)
+          freshRead = freshReadContext(freshReadPhase, error);
+      } catch {
+        /* An unreadable projection omits the group and keeps the rejection. */
       }
       try {
         onFailure({
@@ -1412,6 +2255,11 @@ export async function captureBrowserFrame(
           ...decodeDiagnostic,
           ...bridgeDiagnostic,
           ...sdkPhase,
+          ...sdkProgress,
+          ...(deliveredExitProgress !== undefined && {
+            capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
+          }),
+          ...freshRead,
         });
       } catch {
         /* Observers cannot change capture behavior. */
@@ -1434,6 +2282,21 @@ export async function captureBrowserFrame(
   }
 }
 
+export type BrowserViewportFailureContext = {
+  viewport_diagnostic_version: 1;
+  // The viewport daemon command, or the strict fresh capture that follows it.
+  viewport_failure_phase: "resize_command" | "capture_frame";
+  viewport_error_kind:
+    | ReturnType<
+        typeof browserRelayRenewFailureContext
+      >["relay_renew_error_kind"]
+    | "preview_unavailable";
+  viewport_command_exit_code: number | "none" | "other";
+  // Resize command exit3 only: the helper's own 6s deadline phase, not a cause.
+  // Absent means unmeasured (other exit, older writer or unreadable packet).
+  viewport_deadline_phase?: (typeof BROWSER_DAEMON_DEADLINE_PHASES)[number];
+};
+
 /** Resize only the currently granted session; callers hold the input lease. */
 export async function resizeBrowserViewport(
   sandbox: Sandbox,
@@ -1441,6 +2304,7 @@ export async function resizeBrowserViewport(
   browserSessionName: string,
   width: number,
   height: number,
+  onFailure?: (context: BrowserViewportFailureContext) => void,
 ) {
   if (
     ![width, height].every(
@@ -1448,29 +2312,102 @@ export async function resizeBrowserViewport(
     )
   )
     throw new Error("Invalid browser viewport");
-  const result = await sandbox.commands.run(
-    browserDaemonCommand(session.directory, browserSessionName, {
-      action: "viewport",
-      width,
-      height,
-      deviceScaleFactor: 1,
-    }),
-    {
-      ...buildSandboxCommandOptions(sandbox),
-      timeoutMs: 7_000,
-    },
-  );
-  if (result.exitCode !== 0)
-    throw new BrowserPreviewUnavailable("disconnected");
-  const frame = await captureBrowserFrame(
-    sandbox,
-    session,
-    browserSessionName,
-    true,
-  );
-  // The fresh screenshot uses the new viewport, but the stream can replay
-  // metadata from before the resize. Keep input coordinates in the new space.
-  return { ...frame, width, height };
+  let phase: BrowserViewportFailureContext["viewport_failure_phase"] =
+    "resize_command";
+  let returnedExitCode: number | "other" | undefined;
+  let timeoutResult: unknown;
+  try {
+    const result = await sandbox.commands.run(
+      browserDaemonCommand(session.directory, browserSessionName, {
+        action: "viewport",
+        width,
+        height,
+        deviceScaleFactor: 1,
+      }),
+      {
+        ...buildSandboxCommandOptions(sandbox),
+        timeoutMs: 7_000,
+      },
+    );
+    const exitCode = result.exitCode;
+    if (exitCode !== 0) {
+      returnedExitCode = exitStatus(exitCode);
+      if (exitCode === 3) timeoutResult = result;
+      throw new BrowserPreviewUnavailable("disconnected");
+    }
+    phase = "capture_frame";
+    const frame = await captureBrowserFrame(
+      sandbox,
+      session,
+      browserSessionName,
+      true,
+    );
+    // The fresh screenshot uses the new viewport, but the stream can replay
+    // metadata from before the resize. Keep input coordinates in the new space.
+    return { ...frame, width, height };
+  } catch (error) {
+    if (onFailure) {
+      let kind: BrowserViewportFailureContext["viewport_error_kind"] =
+        "unreadable";
+      let exitCode: number | "none" | "other" = "other";
+      try {
+        if (returnedExitCode !== undefined) {
+          kind = "command_exit";
+          exitCode = returnedExitCode;
+        } else {
+          const command = browserRelayRenewFailureContext(error);
+          kind =
+            command.relay_renew_error_kind === "other_error" &&
+            error instanceof BrowserPreviewUnavailable
+              ? "preview_unavailable"
+              : command.relay_renew_error_kind;
+          exitCode = command.relay_renew_command_exit_code;
+        }
+      } catch {
+        // An unreadable result or value keeps the phase and original error.
+      }
+      let deadline: Pick<
+        BrowserViewportFailureContext,
+        "viewport_deadline_phase"
+      > = {};
+      try {
+        if (phase === "resize_command" && exitCode === 3) {
+          // Returned or SDK-owned result data only; never output accessors.
+          const result =
+            timeoutResult ??
+            (error instanceof CommandExitError
+              ? Object.getOwnPropertyDescriptor(error, "result")?.value
+              : undefined);
+          const stdout =
+            result && typeof result === "object"
+              ? Object.getOwnPropertyDescriptor(result, "stdout")?.value
+              : undefined;
+          // The daemon emits packets no larger than 544 bytes.
+          const value =
+            typeof stdout === "string" &&
+            stdout.length <= 544 &&
+            Buffer.byteLength(stdout) <= 544
+              ? daemonDeadlinePhase(JSON.parse(stdout))
+              : undefined;
+          if (value) deadline = { viewport_deadline_phase: value };
+        }
+      } catch {
+        // A malformed packet omits only this optional field.
+      }
+      try {
+        onFailure({
+          viewport_diagnostic_version: 1,
+          viewport_failure_phase: phase,
+          viewport_error_kind: kind,
+          viewport_command_exit_code: exitCode,
+          ...deadline,
+        });
+      } catch {
+        // Observers cannot replace the original error or retry the resize.
+      }
+    }
+    throw error;
+  }
 }
 
 export type BrowserInputFailureContext = {
@@ -1565,6 +2502,75 @@ export async function sendBrowserInput(
   }
 }
 
+type BrowserPauseFailureContext = {
+  pause_diagnostic_version: 1;
+  pause_error_kind:
+    | "gate_busy"
+    | "transport"
+    | ReturnType<
+        typeof browserRelayRenewFailureContext
+      >["relay_renew_error_kind"];
+  pause_command_exit_code: number | "none" | "other";
+  pause_http_status: number | "none" | "other";
+};
+
+const returnedPauseFailures = new WeakMap<
+  BrowserPreviewUnavailable,
+  BrowserPauseFailureContext
+>();
+
+function pauseCommandOutcome(result: unknown): BrowserPauseFailureContext {
+  const exitCode = exitStatus(ownResultValue(result, "exitCode"));
+  const stderr = ownResultValue(result, "stderr");
+  // The pause program raises this fixed exception after its local lock deadline.
+  const gateBusy =
+    exitCode === 1 &&
+    typeof stderr === "string" &&
+    /(?:^|\n)RuntimeError: Browser command is busy\r?\n?$/.test(
+      stderr.slice(-96),
+    );
+  return {
+    pause_diagnostic_version: 1,
+    pause_error_kind: gateBusy ? "gate_busy" : "command_exit",
+    pause_command_exit_code: exitCode,
+    pause_http_status: "none",
+  };
+}
+
+/** Project the failed pause's bounded SDK or local program outcome. */
+export function browserPauseFailureContext(
+  error: unknown,
+): BrowserPauseFailureContext {
+  try {
+    if (error instanceof BrowserPreviewUnavailable) {
+      const returned = returnedPauseFailures.get(error);
+      if (returned) return returned;
+    }
+    if (error instanceof CommandExitError) {
+      return pauseCommandOutcome(
+        Object.getOwnPropertyDescriptor(error, "result")?.value,
+      );
+    }
+    const cloud = checkpointCloudErrorContext(error);
+    return {
+      pause_diagnostic_version: 1,
+      pause_error_kind:
+        cloud.cloud_type_error_signal === "fetch_failed"
+          ? "transport"
+          : browserRelayRenewFailureContext(error).relay_renew_error_kind,
+      pause_command_exit_code: "none",
+      pause_http_status: cloud.cloud_http_status,
+    };
+  } catch {
+    return {
+      pause_diagnostic_version: 1,
+      pause_error_kind: "unreadable",
+      pause_command_exit_code: "other",
+      pause_http_status: "none",
+    };
+  }
+}
+
 export async function setAgentBrowserPaused(
   sandbox: Sandbox,
   session: BrowserSessionLocation,
@@ -1578,6 +2584,15 @@ export async function setAgentBrowserPaused(
     ),
     { ...buildSandboxCommandOptions(sandbox), timeoutMs: 10_000 },
   );
-  if (result.exitCode !== 0)
-    throw new BrowserPreviewUnavailable("disconnected");
+  if (result.exitCode !== 0) {
+    const error = new BrowserPreviewUnavailable("disconnected");
+    if (paused) {
+      try {
+        returnedPauseFailures.set(error, pauseCommandOutcome(result));
+      } catch {
+        // Optional attribution preserves the original failure.
+      }
+    }
+    throw error;
+  }
 }

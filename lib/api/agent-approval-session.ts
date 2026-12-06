@@ -23,14 +23,26 @@ const isIdempotentTriggerCleanupError = (error: unknown): boolean =>
   error.status !== undefined &&
   IDEMPOTENT_TRIGGER_CLEANUP_STATUSES.has(error.status);
 
+/**
+ * `onCancelResponse` runs only when Trigger answered the cancel request
+ * successfully, not for tolerated errors. It says nothing about the run's
+ * state, and a throwing callback cannot change the result.
+ */
 export const cancelAgentTriggerRun = async (
   triggerRunId: string | undefined,
+  onCancelResponse?: () => void,
 ): Promise<boolean> => {
   if (!triggerRunId) return false;
   try {
     await runs.cancel(triggerRunId);
   } catch (error) {
     if (!isIdempotentTriggerCleanupError(error)) throw error;
+    return true;
+  }
+  try {
+    onCancelResponse?.();
+  } catch {
+    // Optional diagnostics must not change the cleanup result.
   }
   return true;
 };

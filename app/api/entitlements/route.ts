@@ -1,4 +1,4 @@
-import { NextRequest } from "next/server";
+import { after, NextRequest } from "next/server";
 import {
   json,
   extractErrorMessage,
@@ -8,9 +8,20 @@ import {
   parseEntitlements,
   resolveSubscriptionTier,
 } from "@/lib/auth/entitlements";
+import {
+  ENTITLEMENT_API_RECHECK_MS,
+  resolveAuthorizedSubscriptionWithin,
+} from "@/lib/auth/entitlement-recovery";
 import { workos } from "@/app/api/workos";
 
+// The automatic client aborts after 5 s (GlobalState's
+// ENTITLEMENT_REFRESH_TIMEOUT_MS). Answer within this budget so the refreshed
+// session cookie still reaches it; billing that is not verified by then is
+// reported as a provisional result to recheck.
+const RESPONSE_BUDGET_MS = 3_500;
+
 export async function GET(req: NextRequest) {
+  const startedAt = Date.now();
   try {
     // Get the session cookie
     const sessionCookie = req.cookies.get("wos-session")?.value;
@@ -63,15 +74,64 @@ export async function GET(req: NextRequest) {
       ? await session.refresh({ organizationId })
       : await session.refresh();
 
+    // A transient WorkOS failure (rate limit, timeout, 5xx, network) is
+    // reported in the result rather than thrown. The session is still valid,
+    // so answer with a retryable status instead of a Free tier.
+    if (!refreshResult.authenticated && refreshResult.retryable === true) {
+      const rateLimited =
+        String(refreshResult.reason) === "rate_limit_exceeded";
+      return json(
+        {
+          error: rateLimited ? "Rate limited" : "Session refresh unavailable",
+          entitlements: [],
+          subscription: "free",
+        },
+        {
+          status: rateLimited ? 429 : 503,
+          ...(refreshResult.retryAfter !== undefined
+            ? { headers: { "Retry-After": String(refreshResult.retryAfter) } }
+            : {}),
+        },
+      );
+    }
+
     const { sealedSession, entitlements } = refreshResult as any;
 
     const allEntitlements = parseEntitlements(entitlements);
-    const subscription = resolveSubscriptionTier(allEntitlements);
+    const tokenSubscription = resolveSubscriptionTier(allEntitlements);
+    // `entitlements` stays the refreshed token's claims; `subscription` is the
+    // tier server authorization applies, including a billing-backed recovery
+    // of a stale Free token in the refreshed session's organization.
+    const resolvedOrganizationId = refreshResult.authenticated
+      ? refreshResult.organizationId
+      : undefined;
+    const authorized = refreshResult.authenticated
+      ? await resolveAuthorizedSubscriptionWithin({
+          userId: refreshResult.user.id,
+          organizationId: resolvedOrganizationId,
+          tokenSubscription,
+          maxRecordAgeMs: ENTITLEMENT_API_RECHECK_MS,
+          responseBudgetMs: RESPONSE_BUDGET_MS - (Date.now() - startedAt),
+          // A lookup outlasting the budget must still record its result for
+          // the client's recheck; the platform may otherwise freeze it.
+          keepAlive: (work) => after(work),
+        })
+      : { tier: tokenSubscription };
 
-    // Create response with entitlements and normalized subscription tier
+    // Name the organization the refreshed session resolved, so a client whose
+    // session was unscoped can move its access token into that organization;
+    // server authorization reads recovered tiers per organization.
+    // `recheckAfterMs` marks a provisional Free tier: billing could not be
+    // verified, so the client keeps Free access and may ask again after it.
     const response = json({
       entitlements: allEntitlements,
-      subscription,
+      subscription: authorized.tier,
+      ...(resolvedOrganizationId
+        ? { organizationId: resolvedOrganizationId }
+        : {}),
+      ...(authorized.recheckAfterMs !== undefined
+        ? { recheckAfterMs: authorized.recheckAfterMs }
+        : {}),
     });
 
     // Set the updated refresh session data in a cookie

@@ -277,6 +277,43 @@ describe("subagent continuation", () => {
     expect(runAfter).toHaveBeenCalled();
   });
 
+  it("caps a continuation by an active sibling's committed budget", async () => {
+    const { ctx, patch } = makeCtx({
+      parentRuns: [
+        {
+          _id: "run-1",
+          subagent_id: "sa_completed",
+          profile: "general",
+          status: "completed",
+          created_at: 123,
+          cost_dollars: 0.5,
+          cost_limit_dollars: 1,
+        },
+        // A resumed sibling: its prior cost plus its full current cap.
+        {
+          _id: "run-2",
+          subagent_id: "sa_running",
+          profile: "general",
+          status: "running",
+          cost_dollars: 1,
+          cost_limit_dollars: 1,
+        },
+      ],
+    });
+
+    await expect(
+      resumeForBackend.handler(ctx, {
+        serviceKey: "service-key",
+        userId: "user-1",
+        chatId: "chat-1",
+        parentTriggerRunId: "parent-run",
+        targetAgentId: "sa_completed",
+        followUp: "Check one more thing",
+      }),
+    ).resolves.toEqual({ outcome: "resumed", subagentId: "sa_completed" });
+    expect(patch.mock.calls[0]?.[1].cost_limit_dollars).toBeCloseTo(0.5);
+  });
+
   it("does not resume a child after account deletion starts", async () => {
     const { ctx, patch, runAfter } = makeCtx({
       deletionFenced: true,
@@ -444,6 +481,31 @@ describe("subagent reservation", () => {
       expect.objectContaining({ cost_limit_dollars: expect.any(Number) }),
     );
     expect(insert.mock.calls[0]?.[1].cost_limit_dollars).toBeCloseTo(0.6);
+  });
+
+  it("counts active siblings' caps toward the parent budget", async () => {
+    const { ctx, insert } = makeCtx({
+      parentRuns: [
+        { status: "completed", cost_dollars: 1.5, cost_limit_dollars: 1 },
+        { status: "queued", cost_limit_dollars: 1 },
+      ],
+    });
+    await expect(reserveForBackend.handler(ctx, args)).resolves.toMatchObject({
+      outcome: "created",
+    });
+    expect(insert.mock.calls[0]?.[1].cost_limit_dollars).toBeCloseTo(0.5);
+
+    // An active continuation commits its prior cost and its current cap.
+    const full = makeCtx({
+      parentRuns: [
+        { status: "completed", cost_dollars: 1, cost_limit_dollars: 1 },
+        { status: "finalizing", cost_dollars: 1, cost_limit_dollars: 1 },
+      ],
+    });
+    await expect(reserveForBackend.handler(full.ctx, args)).resolves.toEqual({
+      outcome: "spend_limit",
+    });
+    expect(full.insert).not.toHaveBeenCalled();
   });
 
   it("creates a depth-one queued validation child", async () => {
@@ -1436,12 +1498,33 @@ describe("subagent finalization", () => {
 });
 
 describe("subagent deletion cancellation", () => {
-  it("returns active and retryable canceled Trigger ids before chat deletion", async () => {
+  const indexedQuery = (rows: Array<Record<string, unknown>>) =>
+    jest.fn(() => ({
+      withIndex: jest.fn((_name: string, callback: (q: any) => void) => {
+        const equalities: Array<[string, unknown]> = [];
+        const q = {
+          eq: jest.fn((field: string, value: unknown) => {
+            equalities.push([field, value]);
+            return q;
+          }),
+        };
+        callback(q);
+        const matchingRows = rows.filter((row) =>
+          equalities.every(([field, value]) => row[field] === value),
+        );
+        return {
+          take: jest.fn(async (limit: number) => matchingRows.slice(0, limit)),
+        };
+      }),
+    }));
+
+  it("returns canceled Trigger ids again when a later deletion flow uses a different reason", async () => {
     const patch = jest.fn<any>().mockResolvedValue(undefined);
     const rowsByStatus: Record<string, Array<Record<string, unknown>>> = {
       running: [
         {
           _id: "active-child",
+          chat_id: "chat-1",
           user_id: "user-1",
           status: "running",
           trigger_run_id: "child-run-active",
@@ -1450,6 +1533,7 @@ describe("subagent deletion cancellation", () => {
       canceled: [
         {
           _id: "retry-child",
+          chat_id: "chat-1",
           user_id: "user-1",
           status: "canceled",
           trigger_run_id: "child-run-retry",
@@ -1459,23 +1543,7 @@ describe("subagent deletion cancellation", () => {
     };
     const ctx = {
       db: {
-        query: jest.fn(() => ({
-          withIndex: jest.fn((_name: string, callback: (q: any) => void) => {
-            let status = "";
-            const q = {
-              eq: jest.fn((field: string, value: string) => {
-                if (field === "status") status = value;
-                return q;
-              }),
-            };
-            callback(q);
-            return {
-              take: jest
-                .fn<any>()
-                .mockResolvedValue(rowsByStatus[status] ?? []),
-            };
-          }),
-        })),
+        query: indexedQuery(Object.values(rowsByStatus).flat()),
         patch,
       },
     } as any;
@@ -1485,7 +1553,7 @@ describe("subagent deletion cancellation", () => {
         serviceKey: "service-key",
         chatId: "chat-1",
         userId: "user-1",
-        reason: "chat_deleted",
+        reason: "account_deleted",
       }),
     ).resolves.toEqual({
       triggerRunIds: ["child-run-active", "child-run-retry"],
@@ -1496,7 +1564,7 @@ describe("subagent deletion cancellation", () => {
       "active-child",
       expect.objectContaining({
         status: "canceled",
-        cancel_reason: "chat_deleted",
+        cancel_reason: "account_deleted",
       }),
     );
   });
@@ -1512,23 +1580,7 @@ describe("subagent deletion cancellation", () => {
     };
     const ctx = {
       db: {
-        query: jest.fn(() => ({
-          withIndex: jest.fn((_name: string, callback: (q: any) => void) => {
-            let status = "";
-            const q = {
-              eq: jest.fn((field: string, value: string) => {
-                if (field === "status") status = value;
-                return q;
-              }),
-            };
-            callback(q);
-            return {
-              take: jest
-                .fn<any>()
-                .mockResolvedValue(status === "canceled" ? [retryRow] : []),
-            };
-          }),
-        })),
+        query: indexedQuery([retryRow]),
         patch,
       },
     } as any;
@@ -1543,6 +1595,34 @@ describe("subagent deletion cancellation", () => {
       triggerRunIds: ["child-run-retry"],
       hasMore: false,
     });
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("does not let historical canceled rows block user deletion", async () => {
+    const patch = jest.fn<any>().mockResolvedValue(undefined);
+    const canceledRows = Array.from({ length: 101 }, (_, index) => ({
+      _id: `canceled-child-${index}`,
+      user_id: "user-1",
+      status: "canceled",
+      trigger_run_id: `child-run-${index}`,
+      cancel_reason: "chat_deleted",
+    }));
+    const ctx = {
+      db: {
+        query: indexedQuery(canceledRows),
+        patch,
+      },
+    } as any;
+
+    const result = await cancelForUserDeletionBackend.handler(ctx, {
+      serviceKey: "service-key",
+      userId: "user-1",
+      reason: "account_deleted",
+    });
+
+    expect(result.hasMore).toBe(false);
+    expect(result.triggerRunIds).toHaveLength(100);
+    expect(new Set(result.triggerRunIds).size).toBe(100);
     expect(patch).not.toHaveBeenCalled();
   });
 

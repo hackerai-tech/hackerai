@@ -2,11 +2,18 @@
 import type { CompletedPredictionTurn } from "@/lib/chat/next-actions/contracts";
 import { goalResumeMessage } from "@/lib/goals/commands";
 import { CloudWorkspaceRecovery } from "./CloudWorkspaceRecovery";
+import { LocalAutoContinueNotice } from "./LocalAutoContinueNotice";
+import { cancelLocalAutoContinue } from "@/app/services/local-auto-continue-client";
+import { useAttachAutoContinuedRun } from "@/app/hooks/useAttachAutoContinuedRun";
 import {
   CloudRecoveryAdmissionContext,
   useCloudRecoveryAdmission,
 } from "@/app/hooks/useCloudRecoveryAdmission";
-import { LOCAL_CONNECTION_LOST_FINISH_REASON } from "@/lib/chat/local-connection-stop";
+import {
+  BROWSER_HANDOFF_ABANDONED_FINISH_REASON,
+  requiresManualAgentResume,
+  stoppedComputerReconnected,
+} from "@/lib/chat/manual-agent-resume";
 
 import { useChat, type UseChatHelpers } from "@ai-sdk/react";
 import { DefaultChatTransport, type FileUIPart } from "ai";
@@ -42,6 +49,7 @@ import ChatHeader from "./ChatHeader";
 import Footer from "./Footer";
 import { useMessageScroll } from "../hooks/useMessageScroll";
 import { useQueuedMessageDelivery } from "@/app/hooks/useQueuedMessageDelivery";
+import { useUnreadSteerRequeue } from "@/app/hooks/useUnreadSteerRequeue";
 import { useChatHandlers } from "../hooks/useChatHandlers";
 import type { ActiveAgentUserWait } from "@/lib/chat/agent-user-wait";
 import { userInputQuestionsSchema } from "@/lib/chat/user-input-questions";
@@ -50,6 +58,7 @@ import { resolveFreeDesktopSandboxPreference } from "@/lib/activation/free-deskt
 import { isFreeAgentActivationRequiredMetadata } from "@/lib/activation/free-agent-activation";
 import { FREE_AGENT_GATE_SEND_DISABLED_REASON } from "@/app/hooks/useFreeAgentActivation";
 import { useComposerInput } from "../contexts/ComposerState";
+import { RetestReminderSendContext } from "./RetestReminderCard";
 import { useChatRoutePresentation } from "../contexts/ChatRoutePresentationContext";
 import {
   type ActiveAgentToolApprovalRequest,
@@ -68,8 +77,12 @@ import {
 import { getSafeErrorEventMessage } from "@/lib/utils/error-event";
 import { getBranchErrorMessage } from "@/lib/chat/branch-error";
 import {
+  GOAL_ADMISSION_WORDING,
   GoalSubmissionUnconfirmedError,
   isGoalAdmissionRefused,
+  RetestReminderRefusedError,
+  isGoalWorkspaceSelectionRefusal,
+  type AdmissionWording,
 } from "@/lib/chat/goal-submission";
 import {
   cancelAgentLongRealtimeStreams,
@@ -97,7 +110,14 @@ import {
 import { isTauriEnvironment } from "@/app/hooks/useTauri";
 import { stripAgentLongHeartbeatPartsFromMessages } from "@/lib/chat/agent-long-heartbeat";
 import { createAgentPartialSaveQueue } from "@/lib/chat/agent-partial-save-queue";
+import { fetchAgentPartialSaveWithDiagnostic } from "@/lib/analytics/agent-partial-save-diagnostics";
 import { getAgentLongMessageProgressFingerprint } from "@/lib/chat/agent-long-message-progress";
+import {
+  CONTEXT_USAGE_PART_TYPE,
+  selectLatestContextPressure,
+} from "@/lib/chat/context-pressure";
+import { useContextDetailsPreference } from "@/app/hooks/useContextDetailsPreference";
+import type { ContextMeterData } from "./ChatContextDetails";
 import { getLatestAgentLongAssistantMessageForPartialSave } from "@/lib/chat/agent-partial-save-snapshot";
 import { toast } from "sonner";
 import {
@@ -111,6 +131,7 @@ import {
   type Todo,
   type ChatMessage,
 } from "@/types";
+import type { QueuedMessage } from "@/types/chat";
 import {
   getAgentToolApprovalPromptDetail,
   getAgentToolApprovalPromptKind,
@@ -122,8 +143,9 @@ import { v4 as uuidv4 } from "uuid";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useComputerSidebarOverlay } from "@/hooks/use-workspace-layout";
 import { useSelectedComputerConnection } from "@/app/hooks/useSelectedComputerConnection";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, usePathname, useRouter } from "next/navigation";
 import { ConvexErrorBoundary } from "./ConvexErrorBoundary";
+import { useWorkspaceFilesEnabled } from "./ComputerPanelToggle";
 import { SlowLoadingNotice } from "./SlowLoadingNotice";
 import { useAutoResume } from "../hooks/useAutoResume";
 import { useAutoContinue } from "../hooks/useAutoContinue";
@@ -131,13 +153,11 @@ import { findActiveTimelineAnchorMessageId } from "./message-timeline-rows";
 import { useCommittedRef, useLatestRef } from "../hooks/useLatestRef";
 import { useDataStreamDispatch } from "./DataStreamProvider";
 import { useBatchedDataStreamAppend } from "@/app/hooks/useBatchedDataStreamAppend";
-import {
-  markSidebarTaskVisited,
-  removeDraft,
-} from "@/lib/utils/client-storage";
+import { removeDraft } from "@/lib/utils/client-storage";
+import { useMarkSidebarTaskVisited } from "@/app/hooks/useMarkSidebarTaskVisited";
 import { parseRateLimitWarning } from "@/lib/utils/parse-rate-limit-warning";
 import { formatTaskUiCopy } from "@/app/utils/task-ui-copy";
-import { finalizeNewChatRoute } from "./chat-route";
+import { finalizeNewChatRoute, getRouteChatIdFromPathname } from "./chat-route";
 import { ChatPerformanceTracker } from "@/lib/analytics/chat-performance";
 import { useChatPerformance } from "@/app/hooks/useChatPerformance";
 import { useBrowserResponsiveness } from "@/app/hooks/useBrowserResponsiveness";
@@ -269,17 +289,29 @@ export function getExistingChatLoadState({
 const shouldReleaseStreamedTitle = (
   streamedTitle: string | null,
   persistedTitle: string | null | undefined,
-): boolean => Boolean(streamedTitle && persistedTitle === streamedTitle);
+  titleManuallyEdited: boolean | undefined,
+): boolean =>
+  Boolean(
+    streamedTitle && (titleManuallyEdited || persistedTitle === streamedTitle),
+  );
 
 export function useStreamedChatTitle(
   persistedTitle: string | null | undefined,
+  titleManuallyEdited?: boolean,
 ) {
   const [streamedTitle, setStreamedTitle] = useState<string | null>(null);
 
   // The streamed title only bridges the gap until Convex receives the same
-  // generated title. This guarded adjustment restarts the current render
-  // before children commit with a stale title source.
-  if (shouldReleaseStreamedTitle(streamedTitle, persistedTitle)) {
+  // generated title, or the owner's rename supersedes it. This guarded
+  // adjustment restarts the current render before children commit with a
+  // stale title source.
+  if (
+    shouldReleaseStreamedTitle(
+      streamedTitle,
+      persistedTitle,
+      titleManuallyEdited,
+    )
+  ) {
     setStreamedTitle(null);
   }
 
@@ -560,6 +592,9 @@ function ForkAutoSendEffect({
   return null;
 }
 
+/** How long a tab waits for the server to send a stored queued message. */
+const SERVER_QUEUE_DISPATCH_GRACE_MS = 10_000;
+
 export const Chat = ({ autoResume }: { autoResume: boolean }) => {
   return (
     <ConvexErrorBoundary diagnosticScope="chat_content">
@@ -570,10 +605,18 @@ export const Chat = ({ autoResume }: { autoResume: boolean }) => {
 
 const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   const convex = useConvex();
-  const { sendDisabledReason: connectionSendDisabledReason } =
-    useSelectedComputerConnection();
+  const {
+    sendDisabledReason: connectionSendDisabledReason,
+    agentSendDisabledReason: agentConnectionSendDisabledReason,
+  } = useSelectedComputerConnection();
   const params = useParams();
-  const routeChatId = params?.id as string | undefined;
+  const pathname = usePathname();
+  // The URL owns the displayed chat. Back/Forward can restore the home-page
+  // tree (no dynamic params) at a /c/<id> URL saved by finalizeNewChatRoute.
+  const routeChatId =
+    (pathname
+      ? getRouteChatIdFromPathname(pathname)
+      : (params?.id as string | undefined)) ?? undefined;
   const router = useRouter();
   const isMobile = useIsMobile();
   const computerSidebarOverlay = useComputerSidebarOverlay();
@@ -630,6 +673,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     freeAgentGateActive,
     freeAskAwaitsAdmission,
     refreshFreeAgentActivation,
+    agentSteeringEnabled,
   } = useGlobalState();
   // Stream callbacks outlive renders; read the experiment state when they fire.
   const freeAgentActivationRef = useCommittedRef({
@@ -673,7 +717,12 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           ].join(", "),
         ),
       ).filter((element) => {
-        if (element.getClientRects().length === 0) return false;
+        if (
+          element.tabIndex < 0 ||
+          element.closest("[hidden], [inert]") ||
+          element.getClientRects().length === 0
+        )
+          return false;
         // Closed details can still give descendants layout boxes in Chromium.
         // Only their direct summary remains keyboard-accessible.
         for (
@@ -737,12 +786,16 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     };
 
     const focusTimeout = window.setTimeout(() => {
-      if (!hasNestedDialogFocus())
-        (
-          dialog.querySelector<HTMLElement>('[aria-label="Goal objective"]') ??
-          getFocusableElements()[0] ??
-          dialog
-        ).focus();
+      if (hasNestedDialogFocus()) return;
+      const focusableElements = getFocusableElements();
+      (
+        dialog.querySelector<HTMLElement>('[aria-label="Goal objective"]') ??
+        focusableElements.find((element) =>
+          element.matches('[role="tab"][aria-selected="true"]'),
+        ) ??
+        focusableElements[0] ??
+        dialog
+      ).focus();
     }, 0);
     document.addEventListener("keydown", handleKeyDown);
 
@@ -786,6 +839,16 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   const [chatId, setChatId] = useState<string>(() => {
     return routeChatId || uuidv4();
   });
+  // Committed before the route sync below so a new chat started while the old
+  // saved URL is still visible is not mistaken for a route change.
+  const committedChatIdRef = useCommittedRef(chatId);
+  // Only chats adopted from the URL may resume a server stream. A draft that
+  // gains its saved URL already owns its in-flight request.
+  const [routeAdoptedChatId, setRouteAdoptedChatId] = useState<
+    string | undefined
+  >(routeChatId);
+  const lastSyncedRouteChatIdRef = useRef<string | undefined | null>(null);
+  const freshChatIdAwaitingHomeRef = useRef<string | null>(null);
 
   useEffect(() => {
     clearAgentApprovalSession();
@@ -893,33 +956,16 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     chatData && (chatData as any).id === chatId ? chatData : undefined;
   const [chatTitle, setStreamedTitle] = useStreamedChatTitle(
     chatDataForCurrentChat?.title,
+    chatDataForCurrentChat?.title_manually_edited,
   );
   const loadedChatDocumentId = chatDataForCurrentChat?._id;
   const lastRunFinishedAt = chatDataForCurrentChat?.last_run_finished_at;
 
-  // Sync local chat state from URL (single source of truth)
-  useLayoutEffect(() => {
-    setStreamedTitle(null);
-    lastAppliedTodoOutputRef.current = null;
-    if (routeChatId) {
-      setChatId(routeChatId);
-      setIsExistingChat(true);
-    } else {
-      // Navigated to "/" (new chat) — reset to fresh state
-      resetSandboxPreference();
-      setChatId(uuidv4());
-      setIsExistingChat(false);
-      wasNewChatRef.current = true;
-    }
-  }, [routeChatId, setStreamedTitle, resetSandboxPreference]);
-
-  useEffect(() => {
-    if (!loadedChatDocumentId) return;
-    markSidebarTaskVisited(
-      chatId,
-      Math.max(Date.now(), lastRunFinishedAt ?? 0),
-    );
-  }, [chatId, lastRunFinishedAt, loadedChatDocumentId]);
+  useMarkSidebarTaskVisited({
+    taskId: chatId,
+    enabled: Boolean(loadedChatDocumentId),
+    lastRunFinishedAt,
+  });
 
   const paginatedMessageResults =
     paginatedMessages.results &&
@@ -941,6 +987,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   const persistedGoal = useQuery(
     api.agentGoals.get,
     chatDataForCurrentChat ? { chatId } : "skip",
+  );
+  // Starting or running only; a waiting stop looks the same in both arms.
+  const localAutoContinue = useQuery(
+    api.agentLocalAutoContinues.getForChat,
+    isConvexAuthenticated && chatDataForCurrentChat ? { chatId } : "skip",
   );
   const browserHandoff = useQuery(
     api.browserHandoffs.getForUser,
@@ -1421,6 +1472,9 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         }
         return;
       }
+      // A context snapshot replaces itself in its response's parts. It is
+      // display diagnostics, neither Agent progress nor shared stream data.
+      if (dataPart.type === CONTEXT_USAGE_PART_TYPE) return;
       agentLongHasVisibleProgressRef.current = true;
       appendDataPart({ ...dataPart, __chatId: chatId });
       switch (dataPart.type) {
@@ -1643,8 +1697,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         (pendingAdmission.kind === "goal" || freeAgentGateRefused)
       ) {
         pendingAdmission.freeAgentGateRefused = freeAgentGateRefused;
-        pendingAdmission.error =
-          displayError instanceof ChatSDKError
+        // Keep the structured refusal so the composer can offer the selector.
+        pendingAdmission.error = isGoalWorkspaceSelectionRefusal(displayError)
+          ? displayError
+          : displayError instanceof ChatSDKError
             ? new Error(
                 formatTaskUiCopy(
                   typeof displayError.cause === "string"
@@ -1712,15 +1768,20 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         onAdmitted?: () => void;
       },
       kind: MessageAdmission["kind"] = "goal",
+      wording: AdmissionWording = GOAL_ADMISSION_WORDING,
     ) => {
-      const disabledReason = computerSendDisabledReasonRef.current;
-      if (disabledReason) throw new Error(disabledReason);
-      if (messageAdmissionRef.current)
-        throw new Error(
-          kind === "goal"
-            ? "A goal is already starting."
-            : "A message is already sending.",
-        );
+      const isRetestReminder = options?.body?.retestReminder === true;
+      const refusalReason =
+        computerSendDisabledReasonRef.current ||
+        (messageAdmissionRef.current
+          ? kind === "ask"
+            ? "A message is already sending."
+            : wording.busy
+          : undefined);
+      if (refusalReason) {
+        const error = new Error(refusalReason);
+        throw isRetestReminder ? new RetestReminderRefusedError(error) : error;
+      }
       const id = uuidv4();
       let accepted = false;
       let resolveAdmission!: () => void;
@@ -1771,10 +1832,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           if (kind === "ask" && !pending.freeAgentGateRefused) return;
           if (pending.aborted)
             throw new DOMException("Goal submission stopped", "AbortError");
-          throw (
-            pending.error ??
-            new Error("Goal could not start. Your draft is saved; try again.")
-          );
+          throw pending.error ?? new Error(wording.failed);
         }
       } catch (error) {
         // Stream setup can reject in the same turn as admission. Once the
@@ -1823,6 +1881,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         }
         // A late acknowledgement may arrive while the lookup is in flight.
         if (accepted) return;
+        if (isRetestReminder && rejected)
+          throw new RetestReminderRefusedError(error);
         if (
           !stopped &&
           !rejected &&
@@ -2102,6 +2162,43 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     [clearDataStream, setIsAutoResuming],
   );
 
+  useLayoutEffect(() => {
+    if (lastSyncedRouteChatIdRef.current === routeChatId) return;
+    const isInitialSync = lastSyncedRouteChatIdRef.current === null;
+    lastSyncedRouteChatIdRef.current = routeChatId;
+    const freshChatId = freshChatIdAwaitingHomeRef.current;
+    freshChatIdAwaitingHomeRef.current = null;
+    const currentChatId = committedChatIdRef.current;
+    // Keep the mounted draft when its saved URL or explicit New Task
+    // navigation commits. A history traversal still changes ownership.
+    if (
+      !isInitialSync &&
+      (routeChatId === currentChatId ||
+        (routeChatId === undefined && currentChatId === freshChatId))
+    ) {
+      return;
+    }
+
+    const nextChatId = routeChatId ?? uuidv4();
+    // Back/Forward can switch chats within the same mounted home page.
+    if (!isInitialSync && activeChatIdRef.current !== nextChatId) {
+      stopActiveBrowserStream(nextChatId);
+    }
+    setStreamedTitle(null);
+    lastAppliedTodoOutputRef.current = null;
+    if (!routeChatId) resetSandboxPreference();
+    wasNewChatRef.current = !routeChatId;
+    setChatId(nextChatId);
+    setIsExistingChat(!!routeChatId);
+    setRouteAdoptedChatId(routeChatId);
+  }, [
+    routeChatId,
+    committedChatIdRef,
+    resetSandboxPreference,
+    setStreamedTitle,
+    stopActiveBrowserStream,
+  ]);
+
   useEffect(() => {
     setChatNavigationHandler(stopActiveBrowserStream);
     return () => setChatNavigationHandler(null);
@@ -2132,11 +2229,14 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         chatId,
         saveKey,
         async () => {
-          return fetch(AGENT_PARTIAL_SAVE_ENDPOINT, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: requestBody,
-          });
+          return fetchAgentPartialSaveWithDiagnostic(
+            AGENT_PARTIAL_SAVE_ENDPOINT,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: requestBody,
+            },
+          );
         },
       );
     },
@@ -2457,6 +2557,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   useEffect(() => {
     const reset = () => {
       const nextChatId = uuidv4();
+      freshChatIdAwaitingHomeRef.current = nextChatId;
       stopActiveBrowserStream(nextChatId);
       setMessages([]);
       setChatId(nextChatId);
@@ -2858,9 +2959,13 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     activationQueueFencePendingRef.current = false;
   }, []);
 
+  // Matches ComputerSidebar's decision to render tabbed Computer.
+  const computerTabsEnabled = useWorkspaceFilesEnabled(chatId);
+
   // Chat handlers
   const {
     handleSubmit,
+    handleSendRetestReminder,
     handleStop,
     handleRegenerate,
     handleRetry,
@@ -2868,6 +2973,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     handleSendNow,
     handleContinue,
     hasPendingSummarySteer,
+    sendNowReleaseVersion,
   } = useChatHandlers({
     chatId,
     messages,
@@ -2905,7 +3011,9 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     resetAutoContinueCount,
     onExplicitSend: releaseActivationQueueFence,
     sendDisabledReason: computerSendDisabledReason,
+    agentComputerSendDisabledReason: agentConnectionSendDisabledReason,
     pendingUserWait,
+    computerTabsEnabled,
   });
 
   // Entering the free Agent activation gate fences automatic queue delivery,
@@ -2928,6 +3036,132 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     hasManuallyStoppedRef.current = true;
   }, [activeDurableRunId]);
 
+  // One-click Send for a prepared retest request a schedule posted. The
+  // context value stays stable so posted cards do not re-render with the chat.
+  const sendRetestReminderRef = useCommittedRef(handleSendRetestReminder);
+  const sendRetestReminder = useCallback(
+    (request: string) => sendRetestReminderRef.current(request),
+    [sendRetestReminderRef],
+  );
+
+  const agentRunActive =
+    !!activeTriggerRunId ||
+    !!agentLongRunId ||
+    status === "streaming" ||
+    status === "submitted";
+  // After a run ends, the server gets the first chance to send a stored
+  // queued message (trigger/agent-queue-dispatch.ts). This tab sends it only
+  // if the server did not claim it in time, for example after a stop or for
+  // a run that needs approvals, so the two never race on one message.
+  const [agentIdleSince, setAgentIdleSince] = useState<number | null>(null);
+  const [serverGraceTick, setServerGraceTick] = useState(0);
+  useEffect(() => {
+    setAgentIdleSince(agentRunActive ? null : Date.now());
+  }, [agentRunActive]);
+  const headWaitsForServer =
+    agentSteeringEnabled &&
+    !!messageQueue[0]?.onServer &&
+    !messageQueue[0].files?.some((file) => file.storage === "local-desktop") &&
+    (agentIdleSince === null ||
+      Date.now() - agentIdleSince < SERVER_QUEUE_DISPATCH_GRACE_MS);
+  useEffect(() => {
+    if (!headWaitsForServer || agentIdleSince === null) return;
+    const timer = setTimeout(
+      () => setServerGraceTick((tick) => tick + 1),
+      Math.max(0, agentIdleSince + SERVER_QUEUE_DISPATCH_GRACE_MS - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [agentIdleSince, headWaitsForServer]);
+  const { pendingSteers, recovering: recoveringUnreadSteers } =
+    useUnreadSteerRequeue({
+      chatId,
+      enabled: agentSteeringEnabled && isConvexAuthenticated,
+      // Until the chat loads, an active run is unknown; never withdraw early.
+      runActive: !hasLoadedCurrentChat || agentRunActive,
+    });
+
+  // The server continued a run whose computer came back. Attach to it here,
+  // as a reload would; its resume message is hidden, so nothing is added.
+  const autoContinuedRunId =
+    localAutoContinue?.state === "started"
+      ? localAutoContinue.continuedRunId
+      : undefined;
+  useAttachAutoContinuedRun({
+    continuedRunId: autoContinuedRunId,
+    activeTriggerRunId,
+    attachedRunId: agentLongRunId,
+    status,
+    resumeStream,
+  });
+  const showLocalAutoContinue =
+    localAutoContinue?.state === "starting" ||
+    (!!autoContinuedRunId && autoContinuedRunId === activeTriggerRunId);
+  // Stopping the running continuation enforces Stop by itself. Before one
+  // runs, only the stored cancellation does, so its failure reaches the notice.
+  const stopLocalAutoContinue = async () => {
+    const cancelled = cancelLocalAutoContinue(chatId, "user_stop");
+    if (
+      activeTriggerRunId ||
+      status === "streaming" ||
+      status === "submitted"
+    ) {
+      void cancelled.catch(() => undefined);
+      await handleStop();
+      return;
+    }
+    await cancelled;
+  };
+
+  // The server sends the next queued message after a run finishes. Show that
+  // message here and attach to the run it starts, as a reload would, so the
+  // reply streams in this tab too.
+  const serverDispatchRef = useRef<QueuedMessage | null>(null);
+  const attachedServerRunRef = useRef<string | null>(null);
+  const serverDispatch = messageQueue.find((message) => message.dispatching);
+  useEffect(() => {
+    if (serverDispatch) serverDispatchRef.current = serverDispatch;
+  }, [serverDispatch]);
+  useEffect(() => {
+    const dispatched = serverDispatchRef.current;
+    if (
+      !agentSteeringEnabled ||
+      !dispatched ||
+      !activeTriggerRunId ||
+      agentLongRunId ||
+      status !== "ready" ||
+      attachedServerRunRef.current === activeTriggerRunId
+    )
+      return;
+    serverDispatchRef.current = null;
+    attachedServerRunRef.current = activeTriggerRunId;
+    setMessages((current) =>
+      current.some((message) => message.id === dispatched.id)
+        ? current
+        : [
+            ...current,
+            {
+              id: dispatched.id,
+              role: "user",
+              parts: [
+                ...(dispatched.files ?? []),
+                ...(dispatched.text
+                  ? [{ type: "text" as const, text: dispatched.text }]
+                  : []),
+              ] as ChatMessage["parts"],
+              metadata: { createdAt: dispatched.timestamp },
+            } as ChatMessage,
+          ],
+    );
+    void resumeStream();
+  }, [
+    activeTriggerRunId,
+    agentLongRunId,
+    agentSteeringEnabled,
+    resumeStream,
+    setMessages,
+    status,
+  ]);
+
   // Automatic queue processing - send next queued message when ready
   useEffect(() => {
     if (
@@ -2947,15 +3181,20 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       persistedGoal?.state !== "running" &&
       !agentLongRunId &&
       !activeTriggerRunId &&
-      chatDataForCurrentChat?.finish_reason !==
-        LOCAL_CONNECTION_LOST_FINISH_REASON &&
+      // Hold queued messages until the user explicitly resumes this stop.
+      !requiresManualAgentResume(chatDataForCurrentChat?.finish_reason) &&
       !computerSendDisabledReason &&
       messageQueue.length > 0 &&
       !messageQueue[0].deliveryStatus &&
+      !messageQueue[0].held &&
+      // The server is sending a queued message: wait for its run.
+      !messageQueue.some((message) => message.dispatching) &&
+      !headWaitsForServer &&
       editingQueuedMessageId === null &&
       !isProcessingQueue &&
       !isSendingNowRef.current &&
-      !hasManuallyStoppedRef.current
+      !hasManuallyStoppedRef.current &&
+      !recoveringUnreadSteers
     ) {
       setIsProcessingQueue(true);
       const nextMessage = messageQueue[0];
@@ -3030,6 +3269,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     }
   }, [
     status,
+    recoveringUnreadSteers,
+    headWaitsForServer,
+    serverGraceTick,
+    sendNowReleaseVersion,
     hasPendingSummarySteer,
     hasPendingUserWait,
     persistedGoal?.state,
@@ -3108,6 +3351,25 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     });
   const canResolveApprovalPresentation =
     !isInitialExistingChatLoad && chatDataForCurrentChat !== undefined;
+  const [showContextUsage] = useContextDetailsPreference();
+  const latestContextPressure = useMemo(
+    () => (showContextUsage ? selectLatestContextPressure(messages) : null),
+    [messages, showContextUsage],
+  );
+  // Only this chat's loaded record and messages; never a chat in transition.
+  // No meter until this chat has a measured request.
+  const contextMeter: ContextMeterData | undefined =
+    latestContextPressure &&
+    isExistingChat &&
+    hasMessages &&
+    !isChatNotFound &&
+    chatDataForCurrentChat
+      ? {
+          chatId,
+          snapshot: latestContextPressure,
+          completedCompactions: chatDataForCurrentChat.agent_compaction_count,
+        }
+      : undefined;
 
   useEffect(() => {
     if (!isExistingChat || canResolveApprovalPresentation) {
@@ -3159,6 +3421,28 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     ["queued", "running", "needs_approval"].includes(
       persistedGoal?.state ?? "",
     );
+  // A Goal settles its own abandoned handoff run as paused. Its existing Goal
+  // Resume is the only continuation, so the transcript notice has no button.
+  // Goal claims record run-owned message IDs, which survive cancellation.
+  const lastAssistantMessageId = messages.findLast(
+    (message) => message.role === "assistant",
+  )?.id;
+  const isBrowserHandoffAbandoned =
+    chatDataForCurrentChat?.finish_reason ===
+    BROWSER_HANDOFF_ABANDONED_FINISH_REASON;
+  const goalOwnsAbandonedRun =
+    isBrowserHandoffAbandoned &&
+    !!persistedGoal &&
+    ["queued", "running", "waiting", "needs_approval", "paused"].includes(
+      persistedGoal.state,
+    ) &&
+    (!!persistedGoal.activeRunId ||
+      (!!lastAssistantMessageId &&
+        !!persistedGoal.evidenceSources?.some(
+          (source) =>
+            source.messageId === lastAssistantMessageId ||
+            source.runId === lastAssistantMessageId,
+        )));
   const pauseGoalOnSend = [
     "queued",
     "running",
@@ -3213,6 +3497,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         status === "ready" &&
         !activeTriggerRunId &&
         (messageQueue.length === 0 ||
+          // This stop deliberately holds queued messages until a manual resume.
+          isBrowserHandoffAbandoned ||
           persistedGoal?.state === "blocked" ||
           persistedGoal?.state === "needs_input")
       }
@@ -3248,7 +3534,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         sendDisabledReason={computerSendDisabledReason}
         key={chatId}
         chatId={chatId}
-        autoResume={autoResume}
+        autoResume={autoResume || routeAdoptedChatId === chatId}
         serverMessages={serverMessages}
         resumeStream={resumeStream}
         setMessages={setMessages}
@@ -3293,6 +3579,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
               isExistingChat={isExistingChat}
               isChatNotFound={isChatNotFound}
               branchedFromChatTitle={branchedFromChatTitle}
+              messages={messages}
+              hasOlderMessages={
+                paginatedMessages.status === "CanLoadMore" ||
+                paginatedMessages.status === "LoadingMore"
+              }
             />
 
             {usesCloudRecovery && (
@@ -3346,40 +3637,59 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                       <SlowLoadingNotice key={chatId} label="Loading task…" />
                     </div>
                   ) : (
-                    <Messages
-                      key={chatId}
-                      chatId={chatId}
-                      scrollRef={scrollRef}
-                      contentRef={contentRef}
-                      messages={messages}
-                      setMessages={setMessages}
-                      onRegenerate={handleRegenerate}
-                      onRetry={handleRetry}
-                      onContinue={handleContinue}
-                      onReconnect={resumeStream}
-                      onEditMessage={handleEditMessage}
-                      onBranchMessage={handleBranchMessage}
-                      status={status}
-                      error={error || null}
-                      paginationStatus={paginatedMessages.status}
-                      loadMore={paginatedMessages.loadMore}
-                      isMobile={isMobile}
-                      tempChatFileDetails={tempChatFileDetails}
-                      finishReason={chatDataForCurrentChat?.finish_reason}
-                      continueDisabledReason={computerSendDisabledReason}
-                      agentRunSpendCapWarning={agentRunSpendCapWarning}
-                      uploadStatus={uploadStatus}
-                      summarizationStatus={summarizationStatus}
-                      mode={
-                        chatMode ??
-                        (chatDataForCurrentChat as any)?.default_model_slug
-                      }
-                      chatTitle={chatTitle}
-                      branchedFromChatId={branchedFromChatId}
-                      branchedFromChatTitle={branchedFromChatTitle}
-                      anchorMessageId={timelineAnchorMessageId}
-                      contentInsetEndAdjustment={composerOverlayHeight}
-                    />
+                    <RetestReminderSendContext.Provider
+                      value={sendRetestReminder}
+                    >
+                      <Messages
+                        key={chatId}
+                        chatId={chatId}
+                        pendingSteers={
+                          agentRunActive ? pendingSteers : undefined
+                        }
+                        scrollRef={scrollRef}
+                        contentRef={contentRef}
+                        messages={messages}
+                        setMessages={setMessages}
+                        onRegenerate={handleRegenerate}
+                        onRetry={handleRetry}
+                        onContinue={
+                          goalOwnsAbandonedRun ? undefined : handleContinue
+                        }
+                        onReconnect={resumeStream}
+                        onEditMessage={handleEditMessage}
+                        onBranchMessage={handleBranchMessage}
+                        status={status}
+                        error={error || null}
+                        paginationStatus={paginatedMessages.status}
+                        loadMore={paginatedMessages.loadMore}
+                        isMobile={isMobile}
+                        tempChatFileDetails={tempChatFileDetails}
+                        finishReason={chatDataForCurrentChat?.finish_reason}
+                        continueDisabledReason={
+                          showLocalAutoContinue
+                            ? "Continuing automatically."
+                            : computerSendDisabledReason
+                        }
+                        stoppedComputerReconnected={stoppedComputerReconnected({
+                          finishReason: chatDataForCurrentChat?.finish_reason,
+                          savedSandboxPreference: storedSandboxType,
+                          sandboxPreference,
+                          computerUnavailableReason: computerSendDisabledReason,
+                        })}
+                        agentRunSpendCapWarning={agentRunSpendCapWarning}
+                        uploadStatus={uploadStatus}
+                        summarizationStatus={summarizationStatus}
+                        mode={
+                          chatMode ??
+                          (chatDataForCurrentChat as any)?.default_model_slug
+                        }
+                        chatTitle={chatTitle}
+                        branchedFromChatId={branchedFromChatId}
+                        branchedFromChatTitle={branchedFromChatTitle}
+                        anchorMessageId={timelineAnchorMessageId}
+                        contentInsetEndAdjustment={composerOverlayHeight}
+                      />
+                    </RetestReminderSendContext.Provider>
                   )}
                 </div>
               ) : (
@@ -3427,6 +3737,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                     pauseGoalOnSend={pauseGoalOnSend}
                     topNotice={
                       <>
+                        {showChatLayout && showLocalAutoContinue && (
+                          <LocalAutoContinueNotice
+                            onStop={stopLocalAutoContinue}
+                          />
+                        )}
                         {showChatLayout && (
                           <BrowserHandoffEntry
                             chatId={chatId}
@@ -3452,6 +3767,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                     hasMessages={hasMessages}
                     isNewChat={!isExistingChat}
                     chatId={chatId}
+                    contextMeter={contextMeter}
                     sendDisabledReason={
                       pendingUserWait ? undefined : computerSendDisabledReason
                     }
@@ -3492,7 +3808,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
             className={
               computerSidebarOverlay
                 ? sidebarOpen
-                  ? "fixed inset-0 z-50 flex items-center justify-center bg-background p-4"
+                  ? "fixed inset-0 z-50 flex items-center justify-center bg-background p-0 max-sm:pt-[env(safe-area-inset-top)] max-sm:pb-[env(safe-area-inset-bottom)] max-sm:pl-[env(safe-area-inset-left)] max-sm:pr-[env(safe-area-inset-right)] sm:p-4"
                   : "hidden"
                 : `min-w-0 transition-[width] duration-300 ${sidebarOpen ? "w-1/2 flex-shrink-0" : "w-0 overflow-hidden"}`
             }
@@ -3520,7 +3836,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
             >
               {(sidebarOpen || hasOpenedComputerSidebar) && (
                 <ComputerSidebar
-                  key={chatId}
+                  key={chatId ?? "new"}
                   stopGoalRunBeforeControl={stopGoalRunBeforeControl}
                   continueGoal={async (goal) => {
                     if (computerSendDisabledReason)

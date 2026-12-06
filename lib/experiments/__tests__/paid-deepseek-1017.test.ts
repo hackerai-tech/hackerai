@@ -34,7 +34,7 @@ const client = (variant: unknown) => ({
 
 describe("paid 1017 routing", () => {
   it.each([false, true])(
-    "pins Max text, uploads and image tool results to native Grok 4.6 high (direct vision=%s)",
+    "pins Max text, uploads and image tool results to Bedrock-only Grok 4.6 high (direct vision=%s)",
     (directGlmVisionEnabled) => {
       const attachmentModel = selectModel(
         "agent",
@@ -45,7 +45,7 @@ describe("paid 1017 routing", () => {
         { directGlmVisionEnabled },
       );
       const textModel = selectModel("agent", "ultra", "hackerai-max");
-      expect(textModel).toBe("model-grok-4.6");
+      expect(textModel).toBe("model-grok-4.6-bedrock");
       const toolImageModel = resolveAgentModelForImageToolResults(
         textModel,
         "agent",
@@ -76,6 +76,10 @@ describe("paid 1017 routing", () => {
           effort: "high",
         });
         expect(options.openrouter.models).toBeUndefined();
+        expect(options.openrouter.provider).toEqual({
+          only: ["amazon-bedrock"],
+          allow_fallbacks: false,
+        });
         expect(
           isAutoModelSelectionForRetry({
             selectedModel: modelKey,
@@ -93,8 +97,7 @@ describe("paid 1017 routing", () => {
         DEEPSEEK_1017_MODEL_KEY,
         "model-grok-4.6",
         "model-kimi-k3",
-        "model-abliterated",
-        "model-abliterated-large-v2",
+        "model-inference-cyber",
       ]) {
         expect(
           resolveAgentModelForImageToolResults(
@@ -191,7 +194,7 @@ describe("paid 1017 routing", () => {
     { selectedModelOverride: "hackerai-standard" as const },
     { selectedModelOverride: "hackerai-max" as const },
     { selectedModel: "model-glm-5.3" },
-    { selectedModel: "model-abliterated" },
+    { selectedModel: "model-inference-cyber" },
     { selectedModel: "model-deepseek-v4-pro-0813" },
   ])("preserves excluded requests %j", (overrides) => {
     const request = { ...base, ...overrides };

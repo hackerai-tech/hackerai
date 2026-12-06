@@ -241,6 +241,8 @@ test("reports without verified attribution cannot start containment", async () =
 });
 
 test("a second case cannot add a competing account/workspace containment hold", async () => {
+  process.env.CLOUDFLARE_ACCOUNT_ID = "acct";
+  process.env.CLOUDFLARE_EMAIL_API_TOKEN = "token";
   const ctx = database();
   await caseWithReview(ctx);
   const second = "AB-123e4567-e89b-42d3-a456-426614174001";
@@ -266,6 +268,12 @@ test("a second case cannot add a competing account/workspace containment hold", 
     operationToken: "owner",
   };
   await invoke("beginContainment", ctx, begin);
+  const [restriction] = ctx.tables.user_suspensions;
+  expect(restriction.notice_status).toBe("pending");
+  expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+  expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(0, expect.anything(), {
+    suspensionId: restriction._id,
+  });
   await expect(
     invoke("beginContainment", ctx, {
       ...begin,
@@ -273,6 +281,87 @@ test("a second case cannot add a competing account/workspace containment hold", 
       operationToken: "competitor",
     }),
   ).rejects.toThrow("existing active containment");
+  await expect(
+    invoke("beginContainment", ctx, { ...begin, expectedRevision: 2 }),
+  ).rejects.toThrow("Containment already recorded");
   expect(ctx.tables.user_suspensions).toHaveLength(1);
   expect(ctx.tables.abuse_cases[1].containment).toBeUndefined();
+  expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+});
+
+test("containment reuses the case's active restriction without a second notice", async () => {
+  process.env.CLOUDFLARE_ACCOUNT_ID = "acct";
+  process.env.CLOUDFLARE_EMAIL_API_TOKEN = "token";
+  const ctx = database();
+  await caseWithReview(ctx);
+  const suspensionId = await ctx.db.insert("user_suspensions", {
+    user_id: "subject",
+    source_id: `abuse:${operator.reference}`,
+    source: "support",
+    category: "security_abuse",
+    status: "active",
+    notice_status: "sent",
+  });
+
+  await invoke("beginContainment", ctx, {
+    ...operator,
+    expectedRevision: 1,
+    userId: "subject",
+    chatId: "chat",
+    runId: "run_root",
+    transport: "local",
+    preserveSnapshot: false,
+    decision: ciphertext,
+    operationToken: "owner",
+  });
+
+  expect(ctx.tables.user_suspensions).toEqual([
+    expect.objectContaining({ _id: suspensionId, notice_status: "sent" }),
+  ]);
+  expect(ctx.tables.abuse_cases[0]).toMatchObject({
+    status: "containing",
+    evidenceHold: true,
+  });
+  expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+});
+
+test("resolving a case emails that the account is restored after its ban email", async () => {
+  process.env.CLOUDFLARE_ACCOUNT_ID = "acct";
+  process.env.CLOUDFLARE_EMAIL_API_TOKEN = "token";
+  const ctx = database();
+  await caseWithReview(ctx);
+  const row = await invoke("beginContainment", ctx, {
+    ...operator,
+    expectedRevision: 1,
+    userId: "subject",
+    chatId: "chat",
+    runId: "run_root",
+    transport: "local",
+    decision: ciphertext,
+    operationToken: "owner",
+  });
+  await invoke("recordContainment", ctx, {
+    ...operator,
+    operationToken: "owner",
+    containment: { ...row.containment, triggerState: "stopped" },
+    finished: true,
+  });
+  const [restriction] = ctx.tables.user_suspensions;
+  Object.assign(restriction, { notice_status: "sent", notice_updated_at: 1 });
+  ctx.scheduler.runAfter.mockClear();
+
+  await invoke("resolve", ctx, {
+    ...operator,
+    expectedRevision: 3,
+    decision: ciphertext,
+  });
+
+  expect(restriction).toMatchObject({
+    status: "resolved",
+    restore_notice_status: "pending",
+  });
+  expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(0, expect.anything(), {
+    suspensionId: restriction._id,
+    kind: "restoration",
+  });
 });

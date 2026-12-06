@@ -34,6 +34,10 @@ jest.mock("next/server", () => {
 import { ConvexError } from "convex/values";
 import { handleAgentRouteError } from "@/lib/api/agent-route-errors";
 import { ChatSDKError } from "@/lib/errors";
+import {
+  selectedComputerOfflineError,
+  type SelectedComputerLookup,
+} from "@/lib/sandbox/selected-computer-diagnostics";
 
 describe("handleAgentRouteError", () => {
   const originalConsoleError = console.error;
@@ -521,6 +525,159 @@ describe("typed Agent service-unavailable receipts", () => {
   });
 });
 
+describe("selected-computer lookup on the typed503 receipt", () => {
+  let warn: jest.SpyInstance;
+  beforeEach(() => {
+    warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    warn.mockRestore();
+  });
+
+  const lookup: SelectedComputerLookup = {
+    requestedKind: "desktop_environment",
+    resolvedKind: "desktop_alias",
+    registryMatch: true,
+    quarantinedMatch: false,
+    staleMatch: true,
+    otherAvailable: false,
+    presence: "reliable",
+  };
+  const requestId = "bom1::rqd9k-1794820167388-2a61d2a33bf5";
+  const offlineCause =
+    "The selected computer is disconnected. Reconnect that computer to continue this task.";
+
+  const respond = (
+    error: unknown,
+    endpoint: string,
+    action: Parameters<typeof handleAgentRouteError>[0]["action"],
+  ) => {
+    const original = (error as ChatSDKError).toResponse();
+    jest.spyOn(error as ChatSDKError, "toResponse").mockReturnValue(original);
+    const response = handleAgentRouteError({
+      error,
+      endpoint: endpoint as any,
+      action,
+      fallbackMessage: "PRIVATE_FALLBACK",
+      context: {
+        requestId,
+        stage: "prepare_desktop_attachments",
+        userId: "PRIVATE_USER",
+        chatId: "PRIVATE_CHAT",
+      },
+    });
+    expect(response).toBe(original);
+    return response;
+  };
+
+  test.each([
+    ["/api/agent", "start"],
+    ["/api/agent-long", "status"],
+  ] as const)(
+    "adds the exact failure's server tuple on %s %s without exposing it",
+    async (endpoint, action) => {
+      const error = selectedComputerOfflineError(lookup, "acquisition");
+      const response = respond(error, endpoint, action);
+      expect(response.status).toBe(503);
+      // The client response stays the existing wire error with no tuple.
+      expect(await response.json()).toEqual({
+        code: "offline:sandbox",
+        message: offlineCause,
+        cause: offlineCause,
+      });
+      expect(error.metadata).toBeUndefined();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(warn.mock.calls[0][0])).toEqual({
+        timestamp: expect.any(String),
+        level: "warn",
+        event: "agent_route_service_unavailable",
+        service: "hackerai-web",
+        agent_route_error_diagnostic_version: 1,
+        http_status: 503,
+        endpoint,
+        action,
+        stage: "prepare_desktop_attachments",
+        error_code: "offline:sandbox",
+        request_id_kind: "vercel",
+        request_id: requestId,
+        selected_computer_diagnostic_version: 1,
+        selected_computer_failure_phase: "acquisition",
+        selected_computer_requested_kind: "desktop_environment",
+        selected_computer_resolved_kind: "desktop_alias",
+        selected_computer_registry_match: true,
+        selected_computer_quarantined_match: false,
+        selected_computer_stale_match: true,
+        selected_computer_other_available: false,
+        selected_computer_presence: "reliable",
+      });
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("PRIVATE");
+    },
+  );
+
+  test("reports an unavailable lookup as null facts rather than absence", () => {
+    respond(
+      selectedComputerOfflineError(undefined, "prompt_context"),
+      "/api/agent",
+      "start",
+    );
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(warn.mock.calls[0][0])).toMatchObject({
+      selected_computer_diagnostic_version: 1,
+      selected_computer_failure_phase: "prompt_context",
+      selected_computer_requested_kind: "unavailable",
+      selected_computer_resolved_kind: "unavailable",
+      selected_computer_registry_match: null,
+      selected_computer_quarantined_match: null,
+      selected_computer_stale_match: null,
+      selected_computer_other_available: null,
+      selected_computer_presence: "unavailable",
+    });
+  });
+
+  test("does not admit copied, client-supplied or wrapped tuples", () => {
+    const real = selectedComputerOfflineError(lookup, "acquisition");
+    const tuple = {
+      selected_computer_diagnostic_version: 1,
+      selected_computer_presence: "PRIVATE_SPOOF",
+    };
+    const copied = Object.assign(
+      new ChatSDKError("offline:sandbox", offlineCause, tuple),
+      tuple,
+    );
+    const wrapped = new Proxy(real, {});
+    for (const error of [copied, wrapped]) {
+      warn.mockClear();
+      expect(respond(error, "/api/agent", "start").status).toBe(503);
+      expect(warn).toHaveBeenCalledTimes(1);
+      const fields = JSON.parse(warn.mock.calls[0][0]);
+      expect(
+        Object.keys(fields).filter((key) =>
+          key.startsWith("selected_computer"),
+        ),
+      ).toEqual([]);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("PRIVATE");
+    }
+  });
+
+  test.each([
+    ["/api/agent", "resume"],
+    ["/api/chat", "start"],
+  ] as const)("keeps %s %s outside the measured gate", (endpoint, action) => {
+    const error = selectedComputerOfflineError(lookup, "acquisition");
+    expect(respond(error, endpoint, action).status).toBe(503);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  test("returns the original response when the diagnostic sink throws", () => {
+    warn.mockImplementation(() => {
+      throw new Error("sink unavailable");
+    });
+    const error = selectedComputerOfflineError(lookup, "acquisition");
+    expect(respond(error, "/api/agent", "start").status).toBe(503);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("typed Agent start forbidden receipts", () => {
   const previousBuild = process.env.VERCEL_GIT_COMMIT_SHA;
   let warn: jest.SpyInstance;
@@ -695,6 +852,150 @@ describe("typed Agent start forbidden receipts", () => {
     const relabeled = new ChatSDKError("forbidden:chat");
     relabeled.statusCode = 400;
     expect(forbidden("/api/agent", "start", {}, relabeled).status).toBe(400);
+    expect(warn).not.toHaveBeenCalled();
+  });
+});
+
+describe("Agent start on a closed Trigger session", () => {
+  // Pinned @trigger.dev/core 4.7.7 ApiError.generate(409, { error }) yields a
+  // ConflictError whose own name, status and message are exactly these; the
+  // SDK is ESM-only under Jest, so this mirrors that observed shape.
+  const CLOSED =
+    "Session is closed; use a different externalId to create a new session";
+  class TriggerConflict extends Error {
+    status = 409;
+    error: unknown;
+    constructor(message: string) {
+      super(message);
+      this.name = "TriggerApiError";
+      this.error = message;
+    }
+  }
+  const privateContext = {
+    requestId: "iad1::iad1-1792071667623-a1bd20d0daef",
+    userId: "PRIVATE_USER",
+    chatId: "PRIVATE_CHAT",
+    approvalSessionId: "PRIVATE_SESSION",
+    stage: "sessions.start",
+  };
+  let warn: jest.SpyInstance;
+  let error: jest.SpyInstance;
+  beforeEach(() => {
+    warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    error = jest.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    warn.mockRestore();
+    error.mockRestore();
+  });
+
+  const startFailure = (
+    failure: unknown,
+    {
+      endpoint = "/api/agent",
+      action = "start",
+      context = privateContext,
+    }: {
+      endpoint?: string;
+      action?: Parameters<typeof handleAgentRouteError>[0]["action"];
+      context?: Record<string, unknown>;
+    } = {},
+  ) =>
+    handleAgentRouteError({
+      error: failure,
+      endpoint: endpoint as any,
+      action,
+      fallbackMessage: "Failed to start agent run",
+      context: context as any,
+    });
+
+  test.each(["/api/agent", "/api/agent-long"])(
+    "returns 409 with a reload cause and one bounded receipt from %s",
+    async (endpoint) => {
+      const response = startFailure(new TriggerConflict(CLOSED), {
+        endpoint,
+      });
+
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({
+        code: "bad_request:api",
+        message:
+          "The request couldn't be processed. Please check your input and try again.",
+        cause:
+          "This Agent request has already ended. Reload the chat to see its latest state.",
+      });
+      expect(error).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(warn.mock.calls[0][0])).toEqual({
+        timestamp: expect.any(String),
+        level: "warn",
+        event: "agent_start_session_closed",
+        service: "hackerai-web",
+        agent_start_session_closed_diagnostic_version: 1,
+        http_status: 409,
+        endpoint,
+        action: "start",
+        stage: "sessions.start",
+        request_id_kind: "vercel",
+        request_id: privateContext.requestId,
+      });
+      const logged = JSON.stringify(warn.mock.calls);
+      expect(logged).not.toContain("PRIVATE");
+      expect(logged).not.toContain("Session is closed");
+    },
+  );
+
+  test("omits an unrecognized request id from the receipt", () => {
+    startFailure(new TriggerConflict(CLOSED), {
+      context: { ...privateContext, requestId: "PRIVATE_REQUEST" },
+    });
+    const fields = JSON.parse(warn.mock.calls[0][0]);
+    expect(fields.request_id_kind).toBe("unavailable");
+    expect(fields).not.toHaveProperty("request_id");
+  });
+
+  test("keeps the 409 when the diagnostic sink throws", () => {
+    warn.mockImplementation(() => {
+      throw new Error("sink unavailable");
+    });
+    expect(startFailure(new TriggerConflict(CLOSED)).status).toBe(409);
+  });
+
+  const relabeled = (patch: Record<string, unknown>) =>
+    Object.assign(new TriggerConflict(CLOSED), patch);
+  test.each([
+    ["another 409 message", new TriggerConflict("Session is expired")],
+    ["a longer message", new TriggerConflict(`${CLOSED}.`)],
+    ["a different status", relabeled({ status: 422 })],
+    ["a string status", relabeled({ status: "409" })],
+    ["a non-Trigger error name", relabeled({ name: "Error" })],
+    [
+      "a plain object copy",
+      { name: "TriggerApiError", status: 409, message: CLOSED },
+    ],
+  ])("keeps the original 500 for %s", async (_label, failure) => {
+    const response = startFailure(failure);
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({
+      cause: "Failed to start agent run",
+    });
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    [
+      "tasks.trigger stage",
+      { context: { ...privateContext, stage: "tasks.trigger" } },
+    ],
+    ["missing stage", { context: { requestId: privateContext.requestId } }],
+    ["resume action", { action: "resume" as const }],
+    ["approve action", { action: "approve" as const }],
+    ["chat endpoint", { endpoint: "/api/chat" }],
+  ])("keeps the original 500 on the %s", async (_label, options) => {
+    const response = startFailure(new TriggerConflict(CLOSED), options);
+    expect(response.status).toBe(500);
+    expect(error).toHaveBeenCalledTimes(1);
     expect(warn).not.toHaveBeenCalled();
   });
 });

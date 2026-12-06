@@ -33,6 +33,15 @@ const ALLOWED_GATEWAY_ERROR_CODES = new Set([
   "research_run_failed",
   "research_run_status_failed",
 ]);
+// Mirrors RESEARCH_RUN_FAILURE_REASONS in lib/research/user-research.ts.
+const RUN_FAILURE_MESSAGES = {
+  no_analyzable_profiles:
+    "no requested user could be analyzed; check excluded users and evidence windows",
+  comparison_group_below_minimum:
+    "a comparison group fell below three analyzable users after exclusions",
+  synthesis_blocked_by_content_filter:
+    "the model content filter refused the cohort synthesis",
+};
 const ISSUE_MESSAGES = {
   invalid_type: "has an invalid type",
   too_small: "is below the allowed minimum",
@@ -348,6 +357,29 @@ async function loadPendingRequest(path, handle) {
   return payload;
 }
 
+// Another invocation removes the request copy only after saving its accepted
+// run, so a missing copy is safe only when the same handle now has a run ID.
+async function loadPendingOrAcceptedRun(pendingPath, handlePath, handle) {
+  try {
+    return { payload: await loadPendingRequest(pendingPath, handle), handle };
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  const saved = await loadHandle(handlePath);
+  if (
+    saved.requestHash !== handle.requestHash ||
+    saved.idempotencyKey !== handle.idempotencyKey
+  )
+    throw new ResearchRunnerError(
+      "Handle changed during submission; preserve its recovery files and resolve that submission before retrying",
+    );
+  if (!saved.runId)
+    throw new ResearchRunnerError(
+      "Submission outcome is unknown and no saved request exists; retry the original payload with this handle",
+    );
+  return { handle: saved };
+}
+
 export async function runResearch(
   args,
   {
@@ -441,19 +473,12 @@ export async function runResearch(
         throw new ResearchRunnerError(
           "Submission outcome is unknown and its safe retry window expired; do not replay",
         );
-    if (payload === undefined) {
-      try {
-        payload = await loadPendingRequest(pendingPath, handle);
-      } catch (error) {
-        if (error.code !== "ENOENT") throw error;
-        // Another process may have saved the accepted run and removed the copy.
-        handle = await loadHandle(args.handlePath);
-        if (!handle.runId)
-          throw new ResearchRunnerError(
-            "Submission outcome is unknown and no saved request exists; retry the original payload with this handle",
-          );
-      }
-    }
+    if (payload === undefined)
+      ({ payload, handle } = await loadPendingOrAcceptedRun(
+        pendingPath,
+        args.handlePath,
+        handle,
+      ));
     if (!handle.runId) {
       // Keep the exact compiled request durable before POST, including for stdin.
       // The sidecar contains no gateway key, raw cohort query or payer mapping.
@@ -461,8 +486,14 @@ export async function runResearch(
         await saveProtectedJson(pendingPath, payload, true);
       } catch (error) {
         if (error.code !== "EEXIST") throw error;
-        await loadPendingRequest(pendingPath, handle);
+        ({ handle } = await loadPendingOrAcceptedRun(
+          pendingPath,
+          args.handlePath,
+          handle,
+        ));
       }
+    }
+    if (!handle.runId) {
       const started = await request(ENDPOINT, key, {
         method: "POST",
         headers: {
@@ -494,10 +525,14 @@ export async function runResearch(
     const status = await request(statusUrl, key);
     if (args.statusPath) return status;
     if (status.status === "completed") return status.result;
-    if (status.status === "failed")
+    if (status.status === "failed") {
+      const reason = Object.hasOwn(RUN_FAILURE_MESSAGES, status.reason)
+        ? `: ${RUN_FAILURE_MESSAGES[status.reason]}`
+        : "";
       throw new ResearchRunnerError(
-        "Research run failed without a shareable report",
+        `Research run failed without a shareable report${reason}`,
       );
+    }
     if (now() >= deadline) break;
     await sleep(POLL_INTERVAL_MS);
   } while (now() < deadline);

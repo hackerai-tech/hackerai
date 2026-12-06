@@ -200,6 +200,8 @@ export type RateLimitWarningData =
       // Paid users: token bucket (remaining percentage)
       warningType: "token-bucket";
       bucketType: "monthly" | "daily";
+      // Free weekly experiment arm; older clients ignore it and keep the date.
+      allowancePeriod?: "weekly";
       remainingPercent: number;
       resetTime: string;
       subscription: SubscriptionTier;
@@ -229,6 +231,9 @@ export type RateLimitWarningData =
       subscription: SubscriptionTier;
       mode: ChatMode;
       costLimitDollars: number;
+      // Set by mid-stream threshold updates; absent at stream start.
+      usedDollars?: number;
+      midStream?: boolean;
     }
   | {
       // Legacy Pro Agent per-run spend-cap warning.

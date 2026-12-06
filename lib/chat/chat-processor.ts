@@ -25,6 +25,9 @@ import {
 import { stripOpenRouterReasoningMetadataFromMessages } from "@/lib/chat/provider-metadata-sanitizer";
 import { usesGlmFlashForStandardVision } from "@/lib/chat/auxiliary-vision-eligibility";
 import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { CONTEXT_USAGE_PART_TYPE } from "@/lib/chat/context-pressure";
+import { isAgentSteerPart } from "@/lib/chat/agent-steer";
+import { RETEST_REMINDER_PART_TYPE } from "@/lib/schedules/retest-reminder";
 /**
  * Get maximum steps allowed for a request.
  * Agent mode: 500 steps. Ask mode: 15 steps (free users only).
@@ -639,8 +642,10 @@ function stripProviderMetadata(messages: UIMessage[]): UIMessage[] {
 const UI_ONLY_PART_TYPES = new Set([
   "data-agent-auto-review",
   "data-agent-auto-review-lifecycle",
+  CONTEXT_USAGE_PART_TYPE,
   "data-summarization",
   "data-shared-finding",
+  RETEST_REMINDER_PART_TYPE,
 ]);
 
 /**
@@ -706,16 +711,19 @@ export async function processChatMessages({
   );
 
   // Process all file attachments: transform URLs, detect media/PDFs, and add document content
-  const { messages: messagesWithUrls, sandboxFiles } =
-    await processMessageFiles(
-      messagesWithLimitedFiles,
-      mode,
-      userId,
-      uploadBasePath,
-      subscription,
-      allowLocalDesktopFiles,
-      { chatId, triggerRunId, requestId },
-    );
+  const {
+    messages: messagesWithUrls,
+    sandboxFiles,
+    ownerCheckedUserImageUrls,
+  } = await processMessageFiles(
+    messagesWithLimitedFiles,
+    mode,
+    userId,
+    uploadBasePath,
+    subscription,
+    allowLocalDesktopFiles,
+    { chatId, triggerRunId, requestId },
+  );
 
   // Fix incomplete tool invocations and reasoning (from interrupted streams) before filtering.
   // This must happen BEFORE the empty-content filter because fixing incomplete parts can
@@ -736,6 +744,8 @@ export async function processChatMessages({
         if (part.type?.startsWith("tool-")) return true;
         // File parts are valid content
         if (part.type === "file") return !!part.url || !!part.fileId;
+        // A steer the run read is the user's message, even before any output.
+        if (isAgentSteerPart(part)) return true;
         // reasoning and step-start alone are NOT sufficient for assistant messages
         return false;
       });
@@ -795,6 +805,7 @@ export async function processChatMessages({
     processedMessages: cleanedMessages,
     selectedModel,
     sandboxFiles,
+    ownerCheckedUserImageUrls,
     moderationChecked: true,
     platformAuthorized: moderationResult.shouldUncensorResponse,
     allowsFreeAbliteration: moderationResult.allowsFreeAbliteration,

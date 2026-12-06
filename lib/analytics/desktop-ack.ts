@@ -18,6 +18,8 @@ import {
   readNativeAuthorizationIo,
   readNativeAuthorizationMitigation,
   readNativeAuthorizationResponse,
+  readNativeAuthorizationResponseRead,
+  readNativeAuthorizationResponseReadTiming,
   readNativeAuthorizationTransport,
   type NativeAuthorizationCauseDiagnostic,
   type NativeAuthorizationConnectorDiagnostic,
@@ -25,12 +27,30 @@ import {
   type NativeAuthorizationIoDiagnostic,
   type NativeAuthorizationMitigationDiagnostic,
   type NativeAuthorizationResponseDiagnostic,
+  type NativeAuthorizationResponseReadDiagnostic,
+  type NativeAuthorizationResponseReadTimingDiagnostic,
   type NativeAuthorizationTransportDiagnostic,
 } from "./native-authorization-diagnostics";
 import {
   readDesktopTerminalErrorDiagnostic,
   type DesktopTerminalErrorDiagnostic,
 } from "./desktop-terminal-error-diagnostics";
+import {
+  readDesktopInvocationAdmissionDiagnostic,
+  readDesktopInvocationRejectionDiagnostic,
+  readDesktopInvocationSpawnHintDiagnostic,
+  readDesktopInvocationUnknownDiagnostic,
+  readDesktopStreamFenceDiagnostic,
+  readDesktopStreamFenceRendererCancelDiagnostic,
+  readDesktopStreamFenceWindowsLeaderWaitDiagnostic,
+  type DesktopInvocationAdmissionDiagnostic,
+  type DesktopInvocationRejectionDiagnostic,
+  type DesktopInvocationSpawnHintDiagnostic,
+  type DesktopInvocationUnknownDiagnostic,
+  type DesktopStreamFenceDiagnostic,
+  type DesktopStreamFenceRendererCancelDiagnostic,
+  type DesktopStreamFenceWindowsLeaderWaitDiagnostic,
+} from "./desktop-invocation-rejection-diagnostics";
 
 interface DesktopAckContext {
   connectionId: string | null;
@@ -57,9 +77,49 @@ type DesktopAckSettlement = Readonly<AcknowledgedCommandSettlement> & {
   nativeAuthorizationResponse?: NativeAuthorizationResponseDiagnostic;
   /** Same response's mitigation marker; only joined to a valid response. */
   nativeAuthorizationMitigation?: NativeAuthorizationMitigationDiagnostic;
+  /** Same response's failed JSON read; only joined to a valid `json_error`
+   * response. */
+  nativeAuthorizationResponseRead?: NativeAuthorizationResponseReadDiagnostic;
+  /** Same read timeout's timing; only joined to a valid `timeout` read, its
+   * 2xx `json_error` response and an `authorization_response_invalid`
+   * rejection class. */
+  nativeAuthorizationResponseReadTiming?: NativeAuthorizationResponseReadTimingDiagnostic;
   /** Same invocation's first terminal error source; only for a terminal error. */
   terminalError?: DesktopTerminalErrorDiagnostic;
+  /** The same invocation's rejection message class; only joined to a valid
+   * `invocation_rejected` terminal error kind. */
+  invocationRejection?: DesktopInvocationRejectionDiagnostic;
+  /** The same message's admission class; only joined to a valid
+   * `execution_admission` rejection class. */
+  invocationAdmission?: DesktopInvocationAdmissionDiagnostic;
+  /** The same message's OS code hint; only joined to a valid `spawn_failed`
+   * rejection class from a selected native command set. */
+  invocationSpawnHint?: DesktopInvocationSpawnHintDiagnostic;
+  /** The same message's closed unknown class; only joined to a valid
+   * `unknown` rejection class from the authorized command set. */
+  invocationUnknown?: DesktopInvocationUnknownDiagnostic;
+  /** The native stream fence's first origin; only joined to a valid
+   * authorized `lifecycle_stop_unconfirmed` unknown class. Its cleanup
+   * failure is reported only for `owner_stop_requested` on an acknowledged
+   * terminal. Beside its `cancel_ipc` stop request source, a runless
+   * command's renderer cancel attempt pair rides the same carrier. A Darwin
+   * stop's source and final group probe ride it only beside `tree_unconfirmed`. */
+  streamFence?: DesktopStreamFenceDiagnostic &
+    Partial<
+      DesktopStreamFenceRendererCancelDiagnostic &
+        DesktopStreamFenceWindowsLeaderWaitDiagnostic
+    >;
 };
+
+/** Start/final cohort rate. Diagnostic finals outside it are still emitted
+ * with an inclusion probability of 1; summaries count every command. */
+const DETAIL_SAMPLE_RATE = 0.001;
+/** Ordinary command results (success, no match, usage error). An exit code is
+ * not delivery evidence, so these stay routine at any duration; the summary
+ * still counts nonzero and slow commands. */
+const ROUTINE_EXIT_CODES: ReadonlySet<number> = new Set([0, 1, 2]);
+const SLOW_COMMAND_MS = 30_000;
+const SUMMARY_FLUSH_MS = 5 * 60_000;
 
 const emptyCounts = () => ({
   startedCount: 0,
@@ -69,6 +129,7 @@ const emptyCounts = () => ({
   incompleteCount: 0,
   terminalErrorCount: 0,
   nonzeroExitCount: 0,
+  slowCount: 0,
   retryEvidenceCount: 0,
   retryEvidenceAcknowledgedCount: 0,
   bufferLimitCount: 0,
@@ -110,7 +171,7 @@ export class DesktopAckTelemetry {
     this.timer = setTimeout(() => {
       this.timer = null;
       this.flush();
-    }, 60_000);
+    }, SUMMARY_FLUSH_MS);
   }
 
   private capture(
@@ -213,13 +274,15 @@ export class DesktopAckTelemetry {
     }
     const generation = this.generation;
     const dedupeKey = JSON.stringify([context.connectionId, context.commandId]);
-    const sampled = sampleDiagnosticOperation(dedupeKey);
+    // The same key and hash keep each sampled start paired with its final.
+    const sampled = sampleDiagnosticOperation(dedupeKey, DETAIL_SAMPLE_RATE);
     const properties = {
       ...this.properties,
       commandId: context.commandId,
       ...(context.chatId && { chatId: context.chatId }),
       ...(context.triggerRunId && { triggerRunId: context.triggerRunId }),
       telemetry_sampled: sampled,
+      telemetry_detail_sample_rate: DETAIL_SAMPLE_RATE,
     };
     this.markActivity();
     this.counts.startedCount++;
@@ -230,7 +293,7 @@ export class DesktopAckTelemetry {
         "desktop_ack_command_started",
         {
           ...properties,
-          telemetry_sample_rate: 0.1,
+          telemetry_sample_rate: DETAIL_SAMPLE_RATE,
         },
         dedupeKey,
       );
@@ -256,8 +319,8 @@ export class DesktopAckTelemetry {
         result.reason !== "terminal_ack" ||
         !result.terminalAcknowledged ||
         result.terminalType !== "exit" ||
-        result.terminalExitCode !== 0 ||
-        result.durationMs >= 30_000;
+        typeof result.terminalExitCode !== "number" ||
+        !ROUTINE_EXIT_CODES.has(result.terminalExitCode);
       this.markActivity();
       this.pending--;
       this.counts.settledCount++;
@@ -270,6 +333,7 @@ export class DesktopAckTelemetry {
         result.terminalExitCode !== 0
       )
         this.counts.nonzeroExitCount++;
+      if (result.durationMs >= SLOW_COMMAND_MS) this.counts.slowCount++;
       if (recovery) {
         this.counts.retryEvidenceCount++;
         if (result.outcome === "acknowledged")
@@ -304,7 +368,10 @@ export class DesktopAckTelemetry {
         },
       );
       const nativeAuthorizationConnector = nativeAuthorization
-        ? readNativeAuthorizationConnector(result.nativeAuthorizationConnector)
+        ? readNativeAuthorizationConnector(
+            result.nativeAuthorizationConnector,
+            nativeAuthorization.native_platform,
+          )
         : null;
       const nativeAuthorizationResponse =
         result.terminalType === "error"
@@ -315,15 +382,68 @@ export class DesktopAckTelemetry {
             result.nativeAuthorizationMitigation,
           )
         : null;
+      const nativeAuthorizationResponseRead =
+        readNativeAuthorizationResponseRead(
+          result.nativeAuthorizationResponseRead,
+          nativeAuthorizationResponse,
+        );
       const terminalError =
         result.terminalType === "error"
           ? readDesktopTerminalErrorDiagnostic(result.terminalError)
           : null;
+      const invocationRejection =
+        terminalError?.desktop_terminal_error_kind === "invocation_rejected"
+          ? readDesktopInvocationRejectionDiagnostic(result.invocationRejection)
+          : null;
+      const nativeAuthorizationResponseReadTiming =
+        readNativeAuthorizationResponseReadTiming(
+          result.nativeAuthorizationResponseReadTiming,
+          nativeAuthorizationResponse,
+          nativeAuthorizationResponseRead,
+          invocationRejection,
+        );
+      const invocationAdmission = readDesktopInvocationAdmissionDiagnostic(
+        result.invocationAdmission,
+        invocationRejection,
+      );
+      const invocationSpawnHint = readDesktopInvocationSpawnHintDiagnostic(
+        result.invocationSpawnHint,
+        invocationRejection,
+      );
+      const invocationUnknown = readDesktopInvocationUnknownDiagnostic(
+        result.invocationUnknown,
+        invocationRejection,
+      );
+      // The acknowledged terminal admits cleanup for a stop or owner timeout.
+      // A tree-only failure can add its Windows taskkill result. Only an
+      // explicit stop can add its first request source, beside a not-found
+      // report, or, exclusively without any Windows property, Darwin's stop
+      // source and final group probe beside its tree-only failure. A
+      // cancellation-wait timeout may instead add the owner phase.
+      const streamFence = readDesktopStreamFenceDiagnostic(
+        result.streamFence,
+        invocationRejection,
+        invocationUnknown,
+        result.terminalAcknowledged === true,
+      );
+      // Only beside that validated `cancel_ipc` source of a command without
+      // any run ID representation, valid or not.
+      const streamFenceRendererCancel =
+        readDesktopStreamFenceRendererCancelDiagnostic(
+          result.streamFence,
+          streamFence,
+          context.triggerRunId === undefined,
+        );
+      const windowsLeaderWait =
+        readDesktopStreamFenceWindowsLeaderWaitDiagnostic(
+          result.streamFence,
+          streamFence,
+        );
       this.capture(
         "desktop_ack_command_settled",
         {
           ...properties,
-          telemetry_sample_rate: diagnostic ? 1 : 0.1,
+          telemetry_sample_rate: diagnostic ? 1 : DETAIL_SAMPLE_RATE,
           outcome: result.outcome,
           reason: result.reason,
           ...(result.reason === "stopped" &&
@@ -359,7 +479,16 @@ export class DesktopAckTelemetry {
           ...nativeAuthorizationConnector,
           ...nativeAuthorizationResponse,
           ...nativeAuthorizationMitigation,
+          ...nativeAuthorizationResponseRead,
+          ...nativeAuthorizationResponseReadTiming,
           ...terminalError,
+          ...invocationRejection,
+          ...invocationAdmission,
+          ...invocationSpawnHint,
+          ...invocationUnknown,
+          ...streamFence,
+          ...streamFenceRendererCancel,
+          ...windowsLeaderWait,
         },
         dedupeKey,
       );

@@ -45,6 +45,15 @@ export function resolveSubscriptionTier(
   return "free";
 }
 
+/**
+ * The canonical entitlement slug for a paid tier, for callers whose limits are
+ * keyed by entitlement slugs. Free has no entitlement.
+ */
+export function entitlementForTier(tier: SubscriptionTier): string | null {
+  const entry = TIER_ENTITLEMENTS.find((candidate) => candidate.tier === tier);
+  return entry?.slugs[0] ?? null;
+}
+
 export function hasPaidEntitlement(entitlements: readonly string[]): boolean {
   return resolveSubscriptionTier(entitlements) !== "free";
 }

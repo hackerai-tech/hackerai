@@ -263,7 +263,7 @@ async function startRun() {
   const host = startHost();
   stops.push(() => host.stop());
   const onLost = jest.fn();
-  const stop = watchLocalRunConnection({
+  const { stop } = watchLocalRunConnection({
     userId: USER,
     connectionId: SELECTED,
     onLost,
@@ -317,6 +317,9 @@ test("a reconnected subscription alone never restores readiness", async () => {
   await jest.advanceTimersByTimeAsync(1);
   expect(cause()).toEqual({
     reason: "observer_recovery_expired",
+    recoveryWindowMs: 15_000,
+    recoveryPhase: "outage",
+    recoveryElapsedMs: 15_000,
     connectionId: SELECTED,
     hadPositivePresence: true,
     lastPositivePresenceAgeMs: expect.any(Number),

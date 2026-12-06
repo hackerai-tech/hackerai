@@ -29,6 +29,8 @@ export interface FindingSummary {
   created_at: number;
   project_id?: string;
   evidence_status?: import("@/lib/findings/evidence-status").FindingEvidenceStatus;
+  /** Saved closure or latest material correction; absent when none was recorded. */
+  disposition?: import("@/lib/findings/disposition").FindingDisposition;
 }
 
 export interface FindingDetailRecord extends FindingSummary {
@@ -106,6 +108,11 @@ export type FindingRetestState =
       enabled: true;
       chat_title: string;
       retests: FindingAgentRetestView[];
+      /**
+       * The user's arm in the retest reminder experiment; absent when they are
+       * not in it. Only "test" is offered "Retest in 7 days" and "Retest weekly".
+       */
+      reminder_arm?: "control" | "test";
     };
 
 /** One individually saved hunt candidate. Agent judgment, never a finding. */

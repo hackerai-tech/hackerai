@@ -1,8 +1,37 @@
 # Analytics volume and measurement contracts
 
 Keep payment, usage-cost, request outcome and actual experiment exposure events
-unsampled. Apply reductions at the producer so the events never reach ingestion.
+unsampled. The one exception is `hackerai-usage_cost_observation` (below), which
+adds a small post-settlement estimate rather than a charge or primary cost.
+Apply reductions at the producer so the events never reach ingestion.
 Deleting reports or historical data does not replace stopping unnecessary capture.
+
+## Retired and sampled events
+
+These changes took effect with the same release. Saved queries that span it
+must combine the old source before the release with the replacement after it.
+
+- `contextual_next_actions_eligible` is no longer sent. Suggestions serves one
+  arm since its experiments ended, so it duplicated `contextual_next_actions_generated`,
+  which carries the same assignment properties. Budget or reservation denials
+  appear as `server_reason` on `contextual_next_actions_settled`. A new randomized test must
+  record assignment for both arms again.
+- `subagent_available` is no longer sent. `hackerai-agent_run` carries
+  `subagent_available=true` when the run built its general-delegation tools.
+  A run with no terminal event is no longer counted as available.
+- `abliterated_model_eligible`, `abliterated_model_exposed` and
+  `abliterated_model_message_linked` are no longer sent; no Abliteration
+  experiment is running and every request is in one routing arm.
+  `abliterated_model_provider_outcome` keeps only non-completed attempts.
+  Successful attempts remain in request totals on `hackerai-agent_run` (Agent)
+  and `abliterated_model_response_outcome` (Free); paid Ask has no success
+  total. `inference_cyber_requested` is sent only for Ask; Agent runs report
+  `provider_inference_attempt_count` on `hackerai-agent_run`.
+- `hackerai-usage_cost_observation` records a stable 10% of Agent runs, selected
+  by hashing the Trigger run ID, with `telemetry_sample_rate=0.1`. Weight each
+  row by `1 / coalesce(telemetry_sample_rate, 1)` for unrecorded Trigger cost
+  and observation counts; earlier rows have an implicit rate of 1. The estimate
+  is for reporting only and never changes a recorded charge.
 
 `x_referral_visit` records an actual browser arrival with a `t.co`, `x.com`, or
 `twitter.com` referrer, including their subdomains. It requires the existing
@@ -20,13 +49,28 @@ no X evidence and are not inferred to be X traffic.
 
 ## Customer-visible performance
 
-`chat_visible_response_performance` records one best-effort summary per new
-Ask/Agent POST for an already identified, consent-eligible browser user. GET
-reconnects and loaded history do not start samples. Correlate by `sample_id`,
-`chat_id`, and `trigger_run_id` when available. Retain errors, aborts, navigation,
-superseded requests, and null first-text timings; null is not a fast response.
+`chat_visible_response_performance` measures new Ask/Agent POSTs for an
+already identified, consent-eligible browser user. GET reconnects and loaded
+history do not start samples. Correlate by `sample_id`, `chat_id`, and
+`trigger_run_id` when available. Null first-text timings are not fast responses.
 Use `visible_text_observed=true` and `backgrounded=false` for foreground latency
 percentiles, and report the excluded/missing share alongside them.
+
+Version 1 (`performance_event_version=1`) emits every response with
+`telemetry_sample_rate=1`. Version 2 emits a routine response only when its
+opaque `sample_id` falls in the stable 10% hash selection, with
+`telemetry_sample_rate=0.1`. Routine means a completed, never-backgrounded
+response with visible text, first visible text under 10 seconds, every
+inter-update gap under 5 seconds and under 30 seconds from the last visible text
+to finish. Every other version 2 response is emitted with
+`telemetry_sample_rate=1`: errors, aborts, navigation, superseded requests,
+missing visible text, backgrounding, first text at 10 seconds or later, a gap of
+5 seconds or more, or a tail of 30 seconds or more. Weight each event by
+`1 / coalesce(telemetry_sample_rate, 1)` for response counts, shares and
+percentiles; the rate is the exact inclusion probability, so versions can be
+combined in one weighted query. Unweighted version 2 counts and percentiles are
+biased toward slow and exceptional responses. A slow-response rate is the
+weighted retained count over the weighted total, not over raw events.
 
 `first_visible_text_ms` starts at transport dispatch and ends after a DOM text
 commit and two animation-frame callbacks, when a rendered text element intersects
@@ -37,14 +81,42 @@ automatically provider stalls. Partially visible text elements may include
 updates below the viewport. Backgrounding breaks the gap interval. Navigation or
 process termination can truncate/lose a sample; the telemetry is not a ledger.
 
-`chat_browser_responsiveness` uses stable 10% sampling of identified users.
+Use these fields when reporting a gap in progress.
+
+- **Measurement** — the event class, value and sample, such as assistant text
+  and `max_visible_text_gap_ms` for one `sample_id`.
+- **Same-run evidence** — any tool or client observation covering the gap.
+  Use the run ID where available and establish the request and interval when
+  correlating by chat ID alone. Tool logs establish execution activity.
+- **Inference** — what the combined evidence supports. Mark activity visible
+  to the original client as `unknown` unless an observation covers that
+  activity in the original client during the gap.
+- **Current UI** — before proposing a progress change, reproduce the case and
+  record what the running interface shows. A reproduction describes the
+  tested interface.
+
+For example, report a four-minute assistant-text gap with **visible tool
+activity** if a same-run client observation shows the terminal row updating
+during that interval. If the only matching evidence is a
+`terminal_call_finished` record showing a call spanning the interval, report
+**tool activity, original client visibility unknown**. With only the text
+sample, both tool activity and original client visibility are unknown.
+
+`chat_browser_responsiveness` uses stable sampling of identified users by a
+hash of the user ID. Version 1 (`performance_event_version=1`) selected 10%
+(`telemetry_sample_rate=0.1`). Version 2 selects 2% (`telemetry_sample_rate=0.02`);
+its users are a subset of the version 1 cohort, so a selected user keeps
+reporting across the boundary and dropped users stop. Selected users keep the
+same metrics, windows and consent protections.
 It aggregates textarea input-to-frame delay, frame gaps during scrolling,
 Long Tasks, and Event Timing entry counts/durations for at most one minute, flushing on
 visibility change, page hide, and cleanup. Idle windows emit nothing. API support
 booleans distinguish unsupported metrics from observed zeroes. Frame delays are
 main-thread proxies, not compositor frame rates. The maximum Event Timing entry
 duration is not the standardized INP statistic. Compare per-user distributions;
-do not multiply sampled-user counts into exact totals.
+do not multiply sampled-user counts into exact totals. Filter by version when
+comparing periods across the cohort change; the smaller cohort widens the
+uncertainty of tail percentiles.
 
 Both events contain only bounded metadata, timings, counts, and correlation IDs.
 They do not capture message text, keys, DOM content, selectors, or raw browser
@@ -95,6 +167,18 @@ Keep full refresh until an incremental replacement accounts for mutable rows,
 backdated adjustments and deletions. Sync schedules are managed in PostHog,
 independently of Vercel, Trigger and Convex deployments.
 
+Team Extra Usage top-ups are recorded only at organization grain, so user-grain
+`unit_economics_daily` excludes them. Add `team_extra_usage_revenue_daily`
+`net_revenue_dollars` to user-grain net revenue once per UTC day; do not add
+organization-grain `unit_economics_daily` rows, which also hold team
+subscription revenue and mirrored costs. Each row is recomputed from every
+canonical organization-grain `team_extra_usage` receipt for its day on each
+top-up and by `teamExtraUsageRevenue:backfillDaily`. A missing day is unknown,
+not zero; treat contribution for that day as incomplete. The backfill writes
+explicit zeros for swept days, accepts only completed UTC days from
+`2026-06-01` (receipts began mid-day on 2026-05-31) and is safe to repeat. The
+current UTC day is provisional, as in the other daily tables.
+
 ## Desktop acknowledged output
 
 `desktop_ack_command_started` and `desktop_ack_command_settled` measure the
@@ -105,20 +189,38 @@ include the loaded frontend commit when available; worker version alone cannot
 identify the Desktop frontend. Deduplicate by event name, connection and command.
 
 Schema version 1 emits every identified command's start/final. Version 2 keeps
-stable 10% command samples, selected by hashing connection/command IDs at start.
-Sampled starts and finals carry `telemetry_sampled=true`. Every incomplete,
-canceled, error-frame, nonzero/unknown-exit, retry/resume/publish-failure or
-30-second-plus settlement is retained, including unsampled commands; these
-extra finals carry `telemetry_sampled=false`. `telemetry_sample_rate` is 1 for
-always-retained diagnostic finals and 0.1 for routine sampled details. For
-unbiased detailed coverage and latency distributions, filter version 2 to
-`telemetry_sampled=true` on **both** sides, including diagnostic finals in that
-cohort. Do not divide all retained finals by sampled starts.
+stable command samples, selected by hashing connection/command IDs at start;
+the same key selects the final. Sampled starts and finals carry
+`telemetry_sampled=true`. Every incomplete, canceled, error-frame,
+nonzero/unknown-exit, retry/resume/publish-failure or 30-second-plus
+settlement is retained, including unsampled commands; these extra finals carry
+`telemetry_sampled=false` (see the build-specific routine exit codes below).
+`telemetry_sample_rate` is the event's inclusion
+probability: 1 for always-retained diagnostic finals (sampled or not) and the
+detail cohort rate for routine sampled starts and finals.
+
+Earlier version 2 builds sampled 10% and omit `telemetry_detail_sample_rate`.
+Later builds sampled a 1% subset of those commands with
+`telemetry_detail_sample_rate=0.01`. Current builds sample a 0.1% subset of
+the 1% cohort with `telemetry_detail_sample_rate=0.001`. Every start and final
+carries the rate, including diagnostic finals. Treat a missing value as 0.1.
+
+Builds with rate 0.001 also treat exit codes 0, 1 and 2 as routine at any
+duration: an ordinary command result is not delivery evidence. Every other
+exit code, a missing exit code, an error frame, a non-terminal-ACK outcome and
+any retry evidence remain diagnostic. Earlier builds also retained exit 1/2
+finals and 30-second-plus successes, so do not compare raw diagnostic-final
+counts across the rate change; use the summary counters instead. For unbiased detailed coverage
+and latency distributions, filter version 2 to `telemetry_sampled=true` on
+**both** sides, including diagnostic finals in that cohort, group or weight by
+the detail cohort rate, and never pool raw cohorts from mixed builds. Do not
+divide all retained finals by sampled starts.
 
 `desktop_ack_delivery_summary` carries unsampled version 2 counters for every
 consent-eligible identified command, independently of detail sampling. One bridge
-keeps fixed-size counters and flushes after one minute of activity, on page hide,
-on visibility becoming hidden, and after settling streams on bridge shutdown.
+keeps fixed-size counters and flushes five minutes after activity starts a
+window (one minute in builds before detail rate 0.001), on page hide, on
+visibility becoming hidden, and after settling streams on bridge shutdown.
 Summaries include the connection and loaded frontend build, but no command,
 chat or run IDs. `telemetrySessionId` and `windowSequence` distinguish windows
 and let consumers detect missing windows. The authenticated queue also assigns
@@ -134,6 +236,8 @@ Use sums of summary counters for version 2 reliability metrics:
   `sum(retryEvidenceAcknowledgedCount) / sum(retryEvidenceCount)`.
 - Failure diagnostics: `terminalErrorCount`, `nonzeroExitCount`,
   `bufferLimitCount`, `deadlineExceededCount`, `ownershipLostCount`, `stoppedCount`.
+- Slow commands: `slowCount` counts settlements of 30 seconds or more, whatever
+  their outcome. It is absent from earlier builds.
   `publishFailureCount`, `replayCount` and `resumeCount` count attempts/requests,
   whereas `retryEvidenceCount` counts affected commands once.
 
@@ -148,7 +252,7 @@ version 2 detail events to summary counts.
 
 Analytics remains best effort through the existing bounded authenticated queue.
 Identity/consent changes discard pending counters and invalidate old settlements.
-App/process termination can lose the last unflushed minute or queued events;
+App/process termination can lose the last unflushed window or queued events;
 pagehide is not guaranteed on native quit. These counters are observed telemetry,
 not an execution ledger or a census of unidentified clients. Sampled start/final
 coverage and missing summary windows remain useful data-quality checks.
@@ -170,6 +274,16 @@ resume or publish-failure evidence; never claim a retransmission alone proves
 recovery. Counts, pending bytes and duration are frozen before buffer release,
 including when native invocation or publication has not returned. No command
 text, stdout/stderr, error message, paths or environment values are collected.
+
+## Terminal output persistence
+
+`terminal_output_persistence_result` is the canonical PostHog outcome, emitted
+once per eligible full-output save as `saved`, `recovered` or `failed`. Recovered
+and failed results carry the failure metadata. The structured console log named
+`terminal_output_persistence_failure` keeps that same metadata for recovered and
+failed saves; PostHog no longer receives a duplicate event by that name. Use
+`result in ('recovered', 'failed')` on the canonical event in place of the old
+PostHog failure event.
 
 ## Terminal call timing logs
 

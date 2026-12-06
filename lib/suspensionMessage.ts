@@ -17,7 +17,7 @@ export function getSuspensionMessage(blockedReason?: string | null): string {
   return `Your account has been suspended due to ${reasonLabel}. Please contact support via chat at https://help.hackerai.co/ if you believe this is a mistake.`;
 }
 
-function mapBlockedReasonToLabel(blockedReason?: string | null): string {
+export function mapBlockedReasonToLabel(blockedReason?: string | null): string {
   if (!blockedReason) return "suspicious activity";
 
   const category = blockedReason.split(":")[0];

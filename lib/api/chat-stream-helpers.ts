@@ -4,11 +4,6 @@ import {
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
-import {
-  ABLITERATION_LARGE_V2_MODEL_KEY,
-  ABLITERATION_MODEL_KEY,
-  isAbliterationModel,
-} from "@/lib/ai/abliteration";
 /**
  * Chat Stream Helpers
  *
@@ -25,6 +20,12 @@ import type {
 } from "ai";
 import { NoSuchModelError } from "ai";
 import { buildPromptCacheOptions } from "@/lib/ai/prompt-cache";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import {
+  ERGO_1_CANONICAL_SLUG,
+  ERGO_1_SLUG,
+  MAX_ERGO_MODEL_KEY,
+} from "@/lib/experiments/max-ergo-keys";
 import type {
   ChatMode,
   ExtraUsageConfig,
@@ -53,6 +54,7 @@ import {
   findSummarizationInsertIndex,
 } from "@/lib/utils/stream-writer-utils";
 import { POINTS_PER_DOLLAR } from "@/lib/rate-limit/token-bucket";
+import { insertAgentSteerParts, type AgentSteer } from "@/lib/chat/agent-steer";
 import { countMessagesTokens, safeCountTokens } from "@/lib/token-utils";
 import {
   checkAndSummarizeIfNeeded,
@@ -84,6 +86,13 @@ import {
   extractErrorDetails,
   getProviderStatusCode,
 } from "@/lib/utils/error-utils";
+import { redactSensitiveErrorMessage } from "@/lib/utils/error-redaction";
+import {
+  CONTEXT_USAGE_PART_TYPE,
+  isContextUsagePart,
+  type ContextPressureSnapshot,
+} from "@/lib/chat/context-pressure";
+import { AGENT_LONG_HEARTBEAT_PART_TYPE } from "@/lib/chat/agent-long-heartbeat";
 
 /**
  * Check if messages contain file attachments
@@ -256,6 +265,8 @@ export function sendRateLimitWarnings(
  */
 export interface TokenBucketEmitContext {
   bucketType?: "daily" | "monthly";
+  /** Free weekly experiment arm. bucketType stays "monthly" for old clients. */
+  allowancePeriod?: "weekly";
   /** Used percentage (0–100+), pre-rounding. */
   usedPercent: number;
   /** Points consumed against the monthly bucket so far. */
@@ -277,12 +288,15 @@ export function emitTokenBucketThresholdWarning(
   writer: UIMessageStreamWriter,
   ctx: TokenBucketEmitContext,
 ): void {
-  const remainingPercent = Math.max(0, Math.round(100 - ctx.usedPercent));
+  // 0 means exhausted to the client, so only a spent bucket may round to it.
+  const remainingPercent =
+    ctx.usedPercent >= 100 ? 0 : Math.max(1, Math.round(100 - ctx.usedPercent));
   const severity: "info" | "warning" =
     ctx.usedPercent >= 90 ? "warning" : "info";
   writeRateLimitWarning(writer, {
     warningType: "token-bucket",
     bucketType: ctx.bucketType ?? "monthly",
+    ...(ctx.allowancePeriod ? { allowancePeriod: ctx.allowancePeriod } : {}),
     remainingPercent,
     resetTime: ctx.resetTime.toISOString(),
     subscription: ctx.subscription,
@@ -508,7 +522,9 @@ export async function runSummarizationStep(options: {
 
 /**
  * Tracks summarization state and handles inserting the summarization badge
- * into message parts at the correct position during save.
+ * into message parts at the correct position during save. It also carries the
+ * current provider attempt's display-only context snapshot to the response
+ * being saved.
  */
 export class SummarizationTracker {
   hasSummarized = false;
@@ -516,9 +532,47 @@ export class SummarizationTracker {
     part: UIMessagePart<any, any>;
     atStep: number;
   }> = [];
+  private contextPressure:
+    { id: string; data: ContextPressureSnapshot } | undefined;
+  private steers: Array<{
+    steer: AgentSteer;
+    afterToolCallId?: string;
+    /** The first saved response that showed it; a retry's new message skips it. */
+    messageId?: string;
+  }> = [];
+
+  /**
+   * @param onCompactionRecorded Called synchronously with this tracker's
+   * running count after each accepted compaction. Rejected summaries, which
+   * only reach `recordSummarizationUsage`, never call it.
+   */
+  constructor(
+    private readonly onCompactionRecorded?: (completedCount: number) => void,
+  ) {}
 
   get summarizationCount(): number {
     return this.records.length;
+  }
+
+  /** Each valid measurement replaces the last; only the latest is saved. */
+  recordContextPressure(snapshot: ContextPressureSnapshot, id: string): void {
+    this.contextPressure = { id, data: { ...snapshot } };
+  }
+
+  /**
+   * A new provider attempt saves a new response. It must not inherit the
+   * previous attempt's snapshot, which belongs to that response.
+   */
+  clearContextPressure(): void {
+    this.contextPressure = undefined;
+  }
+
+  /**
+   * Record a steer the run read before a step, after the tool call it followed.
+   * Saved responses show it there; retries keep it ahead of their output.
+   */
+  recordSteer(steer: AgentSteer, afterToolCallId?: string): void {
+    this.steers.push({ steer, afterToolCallId });
   }
 
   /**
@@ -541,6 +595,11 @@ export class SummarizationTracker {
     });
 
     this.recordSummarizationUsage(usage, usageTracker);
+    try {
+      this.onCompactionRecorded?.(this.records.length);
+    } catch {
+      // Display-only reporting must never change generation or billing.
+    }
   }
 
   /** Account for generated-summary usage, whether accepted or rejected. */
@@ -555,13 +614,63 @@ export class SummarizationTracker {
 
   /**
    * Insert summarization parts into an assistant message at the correct
-   * position (before the step-start for the step where summarization happened).
-   * Returns the original message unchanged if no summarization occurred.
+   * position (before the step-start for the step where summarization happened)
+   * and replace any streamed context snapshot with this attempt's latest one.
+   * Returns the original message unchanged when neither applies.
    */
-  processMessageForSave<T extends { role: string; parts: any[] }>(
+  processMessageForSave<T extends { id?: string; role: string; parts: any[] }>(
     message: T,
   ): T {
-    if (message.role !== "assistant" || this.records.length === 0) {
+    if (message.role !== "assistant") return message;
+    const response = withoutContextUsageParts(message);
+    const saved = this.withSteerParts(this.withSummarizationParts(response));
+    // A diagnostics snapshot never makes a response without its own content
+    // eligible for persistence.
+    return response.parts?.some(
+      (part) => part?.type !== AGENT_LONG_HEARTBEAT_PART_TYPE,
+    )
+      ? this.withContextPressure(saved)
+      : saved;
+  }
+
+  /**
+   * Place recorded steers in a saved response without other save processing,
+   * for checkpoint saves that keep their own parts. Each steer belongs to the
+   * first response saved after it was read.
+   */
+  withSteerParts<T extends { id?: string; role: string; parts: any[] }>(
+    message: T,
+  ): T {
+    if (message.role !== "assistant") return message;
+    const steers = this.steers.filter(
+      (record) =>
+        record.messageId === undefined || record.messageId === message.id,
+    );
+    for (const record of steers) record.messageId ??= message.id;
+    return insertAgentSteerParts(message, steers);
+  }
+
+  /** Appends exactly one tracked snapshot. */
+  private withContextPressure<T extends { role: string; parts: any[] }>(
+    message: T,
+  ): T {
+    if (!this.contextPressure) return message;
+    return {
+      ...message,
+      parts: [
+        ...message.parts,
+        {
+          type: CONTEXT_USAGE_PART_TYPE,
+          ...this.contextPressure,
+        },
+      ],
+    };
+  }
+
+  private withSummarizationParts<T extends { role: string; parts: any[] }>(
+    message: T,
+  ): T {
+    if (this.records.length === 0) {
       return message;
     }
     const parts = [...message.parts];
@@ -586,6 +695,85 @@ export class SummarizationTracker {
   }
 }
 
+/** Streamed snapshots are replaced by the tracker's value for this response. */
+const withoutContextUsageParts = <T extends { parts: any[] }>(message: T): T =>
+  message.parts?.some(isContextUsagePart)
+    ? {
+        ...message,
+        parts: message.parts.filter((part) => !isContextUsagePart(part)),
+      }
+    : message;
+
+export type AgentCompactionTallyOutcome =
+  "recorded" | "unchanged" | "stale" | "not_found" | "deleting";
+
+/**
+ * Persists one Agent run's completed-compaction count as absolute snapshots.
+ * Sends run one at a time and carry the latest count, so queued reports
+ * coalesce. `flush` resends the latest unconfirmed snapshot once, for example
+ * when the run's first report raced its chat association, and returns the
+ * queue so the caller can wait for it. Each send is bounded by `send` itself.
+ */
+export function createAgentCompactionReporter({
+  send,
+  registerBackgroundWork,
+  signal,
+  onError,
+}: {
+  send: (completedCount: number) => Promise<AgentCompactionTallyOutcome>;
+  registerBackgroundWork: (work: Promise<void>) => void;
+  signal: AbortSignal;
+  onError: (error: unknown) => void;
+}) {
+  let latest: number | undefined;
+  let confirmed = -1;
+  let closed = false;
+  let retryScheduled = false;
+  let queue: Promise<void> = Promise.resolve();
+
+  const deliver = async () => {
+    if (closed || latest === undefined || latest <= confirmed) return;
+    const completedCount = latest;
+    try {
+      const outcome = await send(completedCount);
+      if (outcome === "recorded" || outcome === "unchanged") {
+        confirmed = Math.max(confirmed, completedCount);
+      } else if (outcome === "not_found" || outcome === "deleting") {
+        closed = true;
+      }
+    } catch (error) {
+      try {
+        onError(error);
+      } catch {
+        // Display-only reporting must never fail the run, even while logging.
+      }
+    }
+  };
+  const enqueue = () => {
+    queue = queue.then(deliver);
+    registerBackgroundWork(queue);
+  };
+
+  return {
+    report(completedCount: number) {
+      // A compaction that finishes after the run was stopped is not counted.
+      if (signal.aborted) return;
+      latest = Math.max(latest ?? 0, completedCount);
+      enqueue();
+    },
+    flush(): Promise<void> {
+      // A later flush, such as final cleanup after the stream's own flush,
+      // waits for the retry already queued instead of resolving early.
+      if (retryScheduled) return queue;
+      if (closed || latest === undefined || latest <= confirmed)
+        return Promise.resolve();
+      retryScheduled = true;
+      enqueue();
+      return queue;
+    },
+  };
+}
+
 /**
  * OpenRouter `models` fallback chain, expressed in local registry keys.
  *
@@ -593,20 +781,13 @@ export class SummarizationTracker {
  * stream, OpenRouter rolls forward through this list and bills at the served
  * model's rate (response.modelId reflects what actually ran).
  *
- * Paid Standard uses GLM 5.3 Flash. Pro uses V4 Pro 0813 in Ask and
- * V4.1 Flash in Agent. Max uses Grok 4.6 for text and images. Both DeepSeek
- * Flash routes try GLM 5.3 Flash before the established recovery models.
- * Historical aliases remain recognized for in-flight requests and accounting.
+ * DeepSeek Flash routes try GLM 5.3 Flash before the established recovery
+ * models. V4 Pro 0813 remains only as a recovery model.
  *
  * Keys and values are registry names (see lib/ai/providers.ts) — the actual
  * OpenRouter slugs are resolved at request-build time so this stays in sync
  * with the registry.
  */
-const KIMI_K3_THEN_GROK_FALLBACK_CHAIN = [
-  "model-kimi-k3",
-  "model-grok-4.6",
-] as const satisfies readonly ModelName[];
-
 const GROK_4_6_FALLBACK_CHAIN = [
   "model-glm-5.3",
   "model-kimi-k3",
@@ -643,30 +824,16 @@ const DEEPSEEK_V4_PRO_0813_FALLBACK_CHAIN = [
   ...PRO_TEXT_FALLBACK_CHAIN,
 ] as const satisfies readonly ModelName[];
 
-// Preserve the historical Grok 4.6 Pro alias for in-flight requests. GLM 5.3
-// remains its first fallback, followed by Kimi K3.
-const HACKERAI_PRO_FALLBACK_CHAIN = [
-  "model-glm-5.3",
-  "model-kimi-k3",
-] as const satisfies readonly ModelName[];
-
 const MODEL_FALLBACK_CHAIN: Partial<Record<ModelName, readonly ModelName[]>> = {
   "ask-model-free": DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
   "ask-model-free-glm": GLM_FLASH_AGENT_FALLBACK_CHAIN,
   "ask-model-free-deepseek-v41": DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
   "agent-model-free": DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
   "model-glm-5.3-flash-agent": GLM_FLASH_AGENT_FALLBACK_CHAIN,
-  "model-deepseek-v4-flash-0731": DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
-  "model-deepseek-v4-pro": PRO_TEXT_FALLBACK_CHAIN,
   "model-deepseek-v4-pro-0813": DEEPSEEK_V4_PRO_0813_FALLBACK_CHAIN,
-  "ask-model": GROK_4_6_FALLBACK_CHAIN,
-  "agent-model": GROK_4_6_FALLBACK_CHAIN,
   "model-grok-4.6": GROK_4_6_FALLBACK_CHAIN,
   "model-grok-4.5": ["model-kimi-k3"],
   "model-grok-4.5-pro": ["model-kimi-k3"],
-  "model-grok-4.6-pro": HACKERAI_PRO_FALLBACK_CHAIN,
-  "model-opus-4.6": ["model-grok-4.6"],
-  "model-glm-5.2": KIMI_K3_THEN_GROK_FALLBACK_CHAIN,
   "model-glm-5.3": ["model-kimi-k3"],
   "model-glm-5.3-flash": GLM_FLASH_RECOVERY_FALLBACK_CHAIN,
   "model-glm-5.3-flash-pro": GLM_FLASH_RECOVERY_FALLBACK_CHAIN,
@@ -679,20 +846,18 @@ const MODEL_FALLBACK_CHAIN: Partial<Record<ModelName, readonly ModelName[]>> = {
 };
 
 const AUTO_MODEL_KEYS = new Set<string>([
-  "ask-model",
   "ask-model-free",
   "ask-model-free-glm",
   "ask-model-free-deepseek-v41",
-  "agent-model",
   "agent-model-free",
 ]);
 const EXPLICIT_RETRY_MODEL_KEYS = new Set<string>([
   "model-glm-5.3",
   "model-grok-4.6",
-  "model-grok-4.6-pro",
+  GROK_4_6_BEDROCK_MODEL_KEY,
+  MAX_ERGO_MODEL_KEY,
 ]);
 const EXPLICIT_DEEPSEEK_PRO_RETRY_MODEL_KEYS = new Set<string>([
-  "model-deepseek-v4-pro",
   "model-deepseek-v4-pro-0813",
 ]);
 
@@ -735,14 +900,10 @@ const HIGH_REASONING_MODELS = [
   DEEPSEEK_1017_MODEL_KEY,
   "model-grok-4.5-pro",
   "model-grok-4.6",
-  "model-grok-4.6-pro",
-  "model-deepseek-v4-flash-0731",
   "model-deepseek-v4-pro-0813",
-  "model-glm-5.2",
   "model-glm-5.3",
   "model-glm-5.3-flash-pro",
   "model-deepseek-v4-flash-vision-pro",
-  "model-opus-4.6",
 ] as const satisfies readonly ModelName[];
 
 const isHighReasoningModel = (modelName?: string): boolean =>
@@ -791,29 +952,29 @@ const getFallbackKeys = (
   return MODEL_FALLBACK_CHAIN[modelName as ModelName];
 };
 
-/** Returns the first app-side retry model for a failed provider route. */
+/**
+ * Returns the first app-side retry model for a failed provider route.
+ * `_media` is accepted for existing callers; it no longer changes any route.
+ */
 export function getRetryFallbackModel(
   modelName: ModelName,
   mode: ChatMode,
   selectedModelOverride?: SelectedModel,
-  options: { hasImageInputs?: boolean } = {},
+  _media: { hasImageInputs?: boolean } = {},
 ): ModelName {
-  if (mode === "agent" && selectedModelOverride === "hackerai-max") {
-    if (modelName === "model-grok-4.6" && !options.hasImageInputs)
-      return "model-glm-5.3";
-    // Images and the control route retain DeepSeek recovery.
+  // Text-only Max Ergo keeps Grok 4.6 on Bedrock as its fallback.
+  if (modelName === MAX_ERGO_MODEL_KEY) return GROK_4_6_BEDROCK_MODEL_KEY;
+  // Max serves Grok 4.6 only through Amazon Bedrock. Every Max route recovers
+  // on DeepSeek 1017 with its own literal max reasoning.
+  if (
+    (mode === "agent" && selectedModelOverride === "hackerai-max") ||
+    modelName === GROK_4_6_BEDROCK_MODEL_KEY
+  )
     return DEEPSEEK_1017_MODEL_KEY;
-  }
-  if (modelName === ABLITERATION_LARGE_V2_MODEL_KEY) {
-    return "model-deepseek-v4-pro-0813";
-  }
   if (
     modelName === "model-glm-5.3-flash-agent" ||
     modelName === "ask-model-free-glm"
   ) {
-    return "model-deepseek-v4-flash-vision";
-  }
-  if (modelName === ABLITERATION_MODEL_KEY) {
     return "model-deepseek-v4-flash-vision";
   }
   if (
@@ -821,7 +982,6 @@ export function getRetryFallbackModel(
     modelName === "ask-model-free" ||
     modelName === "ask-model-free-deepseek-v41" ||
     modelName === "agent-model-free" ||
-    modelName === "model-deepseek-v4-flash-0731" ||
     modelName === "model-deepseek-v4-flash-vision" ||
     modelName === "model-deepseek-v4-flash-vision-pro"
   ) {
@@ -830,21 +990,10 @@ export function getRetryFallbackModel(
   if (modelName === "model-deepseek-v4-pro-0813") {
     return "model-glm-5.3";
   }
-  if (modelName === "model-grok-4.6-pro") {
-    return "model-glm-5.3";
-  }
   if (modelName === "model-grok-4.5" || modelName === "model-grok-4.5-pro") {
     return "model-kimi-k3";
   }
-  if (modelName === "model-opus-4.6") {
-    return "model-grok-4.6";
-  }
-  if (modelName === "model-deepseek-v4-pro") {
-    return "model-glm-5.3";
-  }
   if (
-    modelName === "ask-model" ||
-    modelName === "agent-model" ||
     modelName === "model-grok-4.6" ||
     modelName === "model-grok-4.5" ||
     modelName === "fallback-agent-model" ||
@@ -872,7 +1021,7 @@ export function shouldRetryAbliterationError(
 ): boolean {
   return (
     assignment?.variant === "test" &&
-    isAbliterationModel(failedModel) &&
+    isInferenceCyberModel(failedModel) &&
     !abortSignal.aborted
   );
 }
@@ -970,7 +1119,6 @@ export function getFallbackSlugs(
 }
 
 const OPENROUTER_RESPONSE_MODEL_COST_KEYS: Record<string, string> = {
-  "anthropic/claude-opus-4.6": "model-opus-4.6",
   [DEEPSEEK_1017_SLUG]: DEEPSEEK_1017_MODEL_KEY,
   [DEEPSEEK_1017_CANONICAL_SLUG]: DEEPSEEK_1017_MODEL_KEY,
   "deepseek/deepseek-v4-flash": "deepseek/deepseek-v4-flash",
@@ -984,8 +1132,8 @@ const OPENROUTER_RESPONSE_MODEL_COST_KEYS: Record<string, string> = {
   "x-ai/grok-4.5": "model-grok-4.5",
   "x-ai/grok-4.5-20260708": "model-grok-4.5",
   "x-ai/grok-4.6": "model-grok-4.6",
-  "z-ai/glm-5.2": "model-glm-5.2",
-  "z-ai/glm-5.2-20260616": "model-glm-5.2",
+  [ERGO_1_SLUG]: MAX_ERGO_MODEL_KEY,
+  [ERGO_1_CANONICAL_SLUG]: MAX_ERGO_MODEL_KEY,
   "z-ai/glm-5.3": "model-glm-5.3",
   "z-ai/glm-5.3-20260816": "model-glm-5.3",
   [GLM_5_3_FLASH_SLUG]: "model-glm-5.3-flash",
@@ -999,14 +1147,7 @@ const OPENROUTER_RESPONSE_MODEL_COST_KEYS: Record<string, string> = {
 function resolveOpenRouterResponseModelCostKey(
   responseModel: string,
 ): string | undefined {
-  const exactKey = OPENROUTER_RESPONSE_MODEL_COST_KEYS[responseModel];
-  if (exactKey) return exactKey;
-  // Scope Opus response aliases to the priced generation rather than matching
-  // every Claude family or version.
-  if (/^anthropic\/claude-4\.6-opus-\d{8}$/.test(responseModel)) {
-    return "model-opus-4.6";
-  }
-  return undefined;
+  return OPENROUTER_RESPONSE_MODEL_COST_KEYS[responseModel];
 }
 
 function areEquivalentProviderModelIds(
@@ -1067,20 +1208,6 @@ export function buildProviderOptions(
       },
     } as Record<"inference", { reasoningEffort: "max" | "high" }>;
   }
-  // Large Flash maps xhigh to high, so Max must request the literal max mode.
-  if (isAbliterationModel(modelName)) {
-    return {
-      abliteration: {
-        reasoningEffort:
-          options.selectedModelOverride === "hackerai-max" ? "max" : "high",
-        ...buildPromptCacheOptions(modelName ?? "", options.cacheSessionId)
-          .abliteration,
-      },
-    } as Record<
-      "abliteration",
-      { reasoningEffort: "max" | "high"; prompt_cache_key?: string }
-    >;
-  }
   const modelId =
     options.requestedModelSlug ??
     (modelName ? resolveSlug(modelName) : undefined);
@@ -1131,19 +1258,12 @@ export function buildProviderOptions(
     (options.selectedModelOverride === "hackerai-standard" ||
       options.selectedModelOverride === "hackerai-pro");
   const baseProviderRouting = modelId
-    ? getOpenRouterProviderRoutingForModel(modelId)
+    ? getOpenRouterProviderRoutingForModel(modelId, modelName)
     : undefined;
   const providerRouting = options.ignoredProviderSlugs?.length
     ? {
         ...baseProviderRouting,
-        ignore: [
-          ...new Set([
-            ...(baseProviderRouting && "ignore" in baseProviderRouting
-              ? baseProviderRouting.ignore
-              : []),
-            ...options.ignoredProviderSlugs,
-          ]),
-        ],
+        ignore: [...new Set(options.ignoredProviderSlugs)],
       }
     : baseProviderRouting;
   // Max uses the same high effort for native Grok text and vision, including
@@ -1151,52 +1271,57 @@ export function buildProviderOptions(
   const usesFixedMaxGrokReasoning =
     isGrok46 && options.selectedModelOverride === "hackerai-max";
   // GLM titles need mandatory reasoning, kept low for the small output budget.
-  const reasoning = isExplicitPaidFlashTier
-    ? {
-        enabled: true,
-        effort:
-          options.selectedModelOverride === "hackerai-pro" ? "max" : "high",
-      }
-    : modelName === DEEPSEEK_1017_MODEL_KEY
-      ? {
-          enabled: true,
-          effort:
-            mode === "agent" && options.selectedModelOverride === "hackerai-max"
-              ? "max"
-              : "high",
-        }
-      : isTitleGeneration
-        ? { enabled: true, effort: "low" }
-        : isStandardGlmFlashVision
+  // Max Ergo uses the same fixed high effort as Grok Max.
+  const reasoning =
+    modelName === MAX_ERGO_MODEL_KEY
+      ? { enabled: true, effort: "high" }
+      : isExplicitPaidFlashTier
+        ? {
+            enabled: true,
+            effort:
+              options.selectedModelOverride === "hackerai-pro" ? "max" : "high",
+          }
+        : modelName === DEEPSEEK_1017_MODEL_KEY
           ? {
               enabled: true,
-              effort: "high",
+              effort:
+                mode === "agent" &&
+                options.selectedModelOverride === "hackerai-max"
+                  ? "max"
+                  : "high",
             }
-          : isMediumGrok45Vision
-            ? {
-                enabled: true,
-                effort: "medium",
-              }
-            : routesThroughHighReasoningModel
-              ? !usesFixedMaxGrokReasoning &&
-                isHighOrGreaterReasoningOverride(options.reasoningOverride)
-                ? options.reasoningOverride
-                : {
+          : isTitleGeneration
+            ? { enabled: true, effort: "low" }
+            : isStandardGlmFlashVision
+              ? {
+                  enabled: true,
+                  effort: "high",
+                }
+              : isMediumGrok45Vision
+                ? {
                     enabled: true,
-                    effort: "high",
+                    effort: "medium",
                   }
-              : (options.reasoningOverride ??
-                (isHighReasoningModel(modelName) || isAgentDeepSeekV4
-                  ? {
-                      enabled: true,
-                      effort: "high",
-                    }
-                  : isReasoningModel
-                    ? {
+                : routesThroughHighReasoningModel
+                  ? !usesFixedMaxGrokReasoning &&
+                    isHighOrGreaterReasoningOverride(options.reasoningOverride)
+                    ? options.reasoningOverride
+                    : {
                         enabled: true,
-                        ...(isDeepSeekV4 ? { effort: "xhigh" } : {}),
+                        effort: "high",
                       }
-                    : { enabled: false }));
+                  : (options.reasoningOverride ??
+                    (isHighReasoningModel(modelName) || isAgentDeepSeekV4
+                      ? {
+                          enabled: true,
+                          effort: "high",
+                        }
+                      : isReasoningModel
+                        ? {
+                            enabled: true,
+                            ...(isDeepSeekV4 ? { effort: "xhigh" } : {}),
+                          }
+                        : { enabled: false }));
 
   return {
     openrouter: {
@@ -1380,7 +1505,9 @@ export async function injectNotesIntoMessages(
   } catch (error) {
     logger.warn("Failed to fetch notes, continuing without them", {
       userId: opts.userId,
-      error: error instanceof Error ? error.message : String(error),
+      error: redactSensitiveErrorMessage(
+        error instanceof Error ? error.message : String(error),
+      ),
     });
     return messages;
   }
@@ -1476,7 +1603,9 @@ export async function refreshNotesInModelMessages(
   } catch (error) {
     logger.warn("Failed to refresh notes in prepareStep, continuing without", {
       userId: opts.userId,
-      error: error instanceof Error ? error.message : String(error),
+      error: redactSensitiveErrorMessage(
+        error instanceof Error ? error.message : String(error),
+      ),
     });
     return messages;
   }

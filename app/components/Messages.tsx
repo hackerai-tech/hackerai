@@ -1,5 +1,6 @@
 import type { LimitRescueRequest } from "@/types/chat";
 import { LOCAL_CONNECTION_LOST_FINISH_REASON } from "@/lib/chat/local-connection-stop";
+import { requiresManualAgentResume } from "@/lib/chat/manual-agent-resume";
 import { FinishReasonNotice } from "./FinishReasonNotice";
 import { TaskOutcomeFeedback } from "./TaskOutcomeFeedback";
 import {
@@ -18,6 +19,7 @@ import {
 import dynamic from "next/dynamic";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { BrainIcon } from "lucide-react";
+import { SteerMessageBubble } from "./SteerMessageBubble";
 import { MessageItem } from "./MessageItem";
 import { AgentActivityRow } from "./AgentActivityRow";
 import { AgentToolGroupRow } from "./AgentToolGroupRow";
@@ -225,6 +227,8 @@ interface MessagesProps {
   tempChatFileDetails?: Map<string, FileDetails[]>;
   finishReason?: string;
   continueDisabledReason?: string;
+  /** The stopped run's own computer is connected again. */
+  stoppedComputerReconnected?: boolean;
   uploadStatus?: { message: string; isUploading: boolean } | null;
   summarizationStatus?: {
     status: "started" | "completed";
@@ -241,7 +245,11 @@ interface MessagesProps {
   branchedFromChatTitle?: string;
   anchorMessageId?: string | null;
   contentInsetEndAdjustment?: number;
+  /** Steers sent to the running Agent that it has not read yet. */
+  pendingSteers?: Array<{ id: string; text: string }>;
 }
+
+const EMPTY_PENDING_STEERS: Array<{ id: string; text: string }> = [];
 
 export const Messages = ({
   chatId,
@@ -263,6 +271,7 @@ export const Messages = ({
   tempChatFileDetails,
   finishReason,
   continueDisabledReason,
+  stoppedComputerReconnected,
   uploadStatus,
   summarizationStatus,
   mode,
@@ -272,10 +281,12 @@ export const Messages = ({
   branchedFromChatTitle,
   anchorMessageId = null,
   contentInsetEndAdjustment = 0,
+  pendingSteers = EMPTY_PENDING_STEERS,
 }: MessagesProps) => {
   const { isAutoResuming } = useDataStreamState();
   // Prefetch and cache image URLs for better performance
-  const { getCachedUrl, setCachedUrl } = useFileUrlCache(messages);
+  const { getCachedUrl, setCachedUrl, loadImageUrl } =
+    useFileUrlCache(messages);
 
   // Filter out auto-continue messages for rendering
   const visibleMessages = useMemo(
@@ -749,6 +760,7 @@ export const Messages = ({
       status,
       finishReason,
       continueDisabledReason,
+      stoppedComputerReconnected,
       onContinue,
     }),
     [
@@ -756,6 +768,7 @@ export const Messages = ({
       status,
       finishReason,
       continueDisabledReason,
+      stoppedComputerReconnected,
       onContinue,
     ],
   );
@@ -848,6 +861,7 @@ export const Messages = ({
               tempChatFileDetails={tempChatFileDetails}
               finishReason={finishReason}
               continueDisabledReason={continueDisabledReason}
+              stoppedComputerReconnected={stoppedComputerReconnected}
               mode={mode}
               agentRunSpendCapWarning={agentRunSpendCapWarning}
               branchedFromChatId={branchedFromChatId}
@@ -926,6 +940,7 @@ export const Messages = ({
       feedbackInputMessageId,
       finishReason,
       continueDisabledReason,
+      stoppedComputerReconnected,
       captureScrollPosition,
       getCachedUrl,
       handleBranchMessage,
@@ -962,12 +977,15 @@ export const Messages = ({
       </div>
     ) : null;
 
-  const showLocalStopWithoutAssistant =
-    finishReason === LOCAL_CONNECTION_LOST_FINISH_REASON &&
+  // A manual-resume stop before the turn saved an assistant message has no
+  // last-message notice to attach to, so its Resume notice renders here.
+  const showManualResumeWithoutAssistant =
+    requiresManualAgentResume(finishReason) &&
     status !== "streaming" &&
     (lastAssistantMessageIndex ?? -1) <= (lastUserMessageIndex ?? -1);
   const timelineFooter =
-    showLocalStopWithoutAssistant ||
+    pendingSteers.length > 0 ||
+    showManualResumeWithoutAssistant ||
     showSummarizationSeparately ||
     uploadStatus?.isUploading ||
     shouldShowLoadingDots ||
@@ -976,12 +994,14 @@ export const Messages = ({
         className="mx-auto flex min-h-20 w-full max-w-full flex-col items-start sm:max-w-[768px]"
         data-testid="messages-timeline-footer"
       >
-        {showLocalStopWithoutAssistant && (
+        {showManualResumeWithoutAssistant && (
           <FinishReasonNotice
             finishReason={finishReason}
+            lastSavedStep="request"
             mode={mode}
             status={status}
             continueDisabledReason={continueDisabledReason}
+            stoppedComputerReconnected={stoppedComputerReconnected}
             onContinue={onContinue}
           />
         )}
@@ -996,6 +1016,9 @@ export const Messages = ({
         {uploadStatus?.isUploading && (
           <Shimmer className="text-sm">{`${uploadStatus.message}...`}</Shimmer>
         )}
+        {pendingSteers.map((steer) => (
+          <SteerMessageBubble key={steer.id} text={steer.text} pending />
+        ))}
         {shouldShowLoadingDots ? (
           showPendingAgentReasoning ? (
             <PendingAgentReasoning />
@@ -1041,6 +1064,7 @@ export const Messages = ({
     <FileUrlCacheProvider
       getCachedUrl={getCachedUrl}
       setCachedUrl={setCachedUrl}
+      loadImageUrl={loadImageUrl}
     >
       <div className="relative flex-1 min-h-0">
         <LegendList<ChatTimelineRow>

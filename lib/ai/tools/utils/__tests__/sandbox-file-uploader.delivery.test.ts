@@ -127,7 +127,16 @@ posixDescribe(
             "Content-Type": "application/xml",
           });
           response.end(
-            valid ? "" : "<Error><Code>SignatureDoesNotMatch</Code></Error>",
+            valid
+              ? ""
+              : `<Error><Code>SignatureDoesNotMatch</Code><CanonicalRequest>PUT
+/PRIVATE-OBJECT-KEY
+PRIVATE-SIGNED-QUERY
+content-length:${request.headers["content-length"]}
+host:localhost
+
+content-length;host
+UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
           );
         });
       });
@@ -252,6 +261,7 @@ posixDescribe(
         sizeBytes: 1,
       });
       const failures: unknown[] = [];
+      const refreshes: unknown[] = [];
       await expect(
         uploadSandboxFileToConvex({
           sandbox: mismatched,
@@ -259,6 +269,9 @@ posixDescribe(
           fullPath: path,
           onTransferAttemptFailure: (failure) => {
             failures.push(failure);
+          },
+          onSizeRefresh: (refresh) => {
+            refreshes.push(refresh);
           },
         }),
       ).rejects.toThrow("403");
@@ -271,10 +284,16 @@ posixDescribe(
             transfer_attempt_kind: kind,
             upload_reported_http_status: 403,
             upload_reported_storage_code: "SignatureDoesNotMatch",
+            upload_canonical_length_check: "mismatch",
+            upload_canonical_length_direction: "larger",
             upload_storage_diagnostic_present: true,
           }),
         ),
       );
+      // The stat still disagrees with the bytes read: not a changing file.
+      expect(refreshes).toEqual([
+        expect.objectContaining({ size_refresh_result: "unchanged" }),
+      ]);
       expect(getConvexClient().action).toHaveBeenCalledTimes(1);
       expect(generateS3UploadUrl).toHaveBeenCalledTimes(2);
     });
@@ -291,6 +310,7 @@ posixDescribe(
           writeFileSync(path, updated);
           return result;
         });
+      const refreshes: unknown[] = [];
       const saved = await uploadSandboxFileToConvex({
         sandbox: adapter(),
         userId: "fixture",
@@ -298,7 +318,17 @@ posixDescribe(
         onTransferAttemptFailure: () => {
           throw new Error("optional observer unavailable");
         },
+        onSizeRefresh: (refresh) => {
+          refreshes.push(refresh);
+        },
       });
+      expect(refreshes).toEqual([
+        {
+          sandbox_type: expect.any(String),
+          size_refresh_result: "grew",
+          size_refresh_retry: "succeeded",
+        },
+      ]);
       expect(statuses).toEqual([403, 403, 200]);
       expect(accepted).toEqual([updated]);
       expect(generateS3UploadUrl).toHaveBeenCalledTimes(2);

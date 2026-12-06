@@ -11,9 +11,11 @@ import {
 } from "@jest/globals";
 import type { SidebarContent } from "@/types/chat";
 import { createToolInputErrorContent } from "@/lib/chat/tool-error-display";
+import { extractAllSidebarContent } from "@/lib/utils/sidebar-utils";
 
 const mockUseQuery = jest.fn<any>();
 const mockOpenSidebar = jest.fn();
+const mockSetSidebarContent = jest.fn();
 const mockCloseSidebar = jest.fn();
 const mockRetrySubagentRealtime = jest.fn();
 let mockSubagentRealtime: ReturnType<
@@ -73,6 +75,7 @@ jest.mock("@/app/contexts/GlobalState", () => ({
     sidebarContent: mockSidebarContent,
     closeSidebar: mockCloseSidebar,
     openSidebar: mockOpenSidebar,
+    setSidebarContent: mockSetSidebarContent,
   }),
 }));
 
@@ -550,6 +553,36 @@ describe("ComputerSidebar reconnect behavior", () => {
     ["agent-browser open https://example.org", true],
     ["MODE=TEST npx agent-browser@latest snapshot -i", true],
     ['printf "READY!"; agent-browser snapshot -i', true],
+    // A standalone version check never starts a browser.
+    ["agent-browser --version", false],
+    ["env MODE=TEST npx -y agent-browser@latest -V", false],
+    ["agent-browser -V; npx agent-browser --version", false],
+    ["agent-browser --version # check the installed version", false],
+    ["agent-browser -V; # example; agent-browser open about:blank", false],
+    // Anything beyond an exact version flag stays conservative.
+    ["agent-browser --version && agent-browser open about:blank", true],
+    ["agent-browser --version # check\nagent-browser open about:blank", true],
+    ['agent-browser --version "# literal argument"', true],
+    [String.raw`agent-browser --version \#literal`, true],
+    ["agent-browser --version#literal", true],
+    ["agent-browser --version PRIVATE_ARG", true],
+    ["agent-browser --headed -V", true],
+    ["agent-browser", true],
+    // Exact help forms print usage without starting a browser.
+    ["agent-browser --help", false],
+    ["agent-browser -h", false],
+    ["agent-browser open --help", false],
+    ["npx agent-browser open -h # show open usage", false],
+    // Help beside real work, or in any other shape, stays conservative.
+    ["agent-browser --help && agent-browser open about:blank", true],
+    ["agent-browser open -h about:blank", true],
+    ["agent-browser open about:blank --help", true],
+    ["agent-browser open -- --help", true],
+    ['agent-browser open --help "# literal argument"', true],
+    ["agent-browser -h open", true],
+    ["agent-browser --help --version", true],
+    ["agent-browser snapshot --help", true],
+    ["agent-browser OPEN --help", true],
   ])(
     "matches browser invocation rather than mentions: %s",
     (command, expected) => {
@@ -571,6 +604,377 @@ describe("ComputerSidebar reconnect behavior", () => {
       ).toBe(expected);
     },
   );
+
+  it("waits for browser activity after a version check on a registered session", async () => {
+    const originalFetch = global.fetch;
+    const frame = {
+      image: "data:image/png;base64,test",
+      width: 800,
+      height: 600,
+      capturedAt: Date.now(),
+      browserSessionName: "default",
+    };
+    let browserStarted = false;
+    const fetchPreview = jest.fn(async () =>
+      browserStarted
+        ? ({
+            ok: true,
+            json: async () => ({ state: "agent", frame }),
+          } as Response)
+        : ({
+            ok: false,
+            status: 503,
+            json: async () => ({ state: "disconnected" }),
+          } as Response),
+    );
+    mockUseQuery.mockReturnValue({
+      sessionId: "session-a",
+      state: "agent",
+      runActive: true,
+    });
+    global.fetch = fetchPreview;
+
+    try {
+      const props = {
+        sidebarOpen: true,
+        closeSidebar: mockCloseSidebar,
+        browserChatId: "chat",
+        status: "streaming" as const,
+      };
+      const view = render(
+        <ComputerSidebarBase
+          {...props}
+          sidebarContent={{
+            ...activeSidebarContent,
+            command: "agent-browser --version",
+          }}
+        />,
+      );
+      await act(async () => {});
+      expect(fetchPreview).not.toHaveBeenCalled();
+      expect(
+        screen.queryByRole("region", { name: "Agent browser preview" }),
+      ).not.toBeInTheDocument();
+
+      browserStarted = true;
+      view.rerender(
+        <ComputerSidebarBase
+          {...props}
+          sidebarContent={{
+            ...activeSidebarContent,
+            command:
+              "agent-browser --version && agent-browser open about:blank",
+          }}
+        />,
+      );
+      await act(async () => {});
+      expect(fetchPreview).toHaveBeenCalledTimes(1);
+      expect(
+        screen.getByAltText("Current Agent browser viewport"),
+      ).toBeVisible();
+      view.unmount();
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  describe("capture text-source diagnostic", () => {
+    const BRIEF = "agent-browser open the sign-in page";
+    const OPEN = "agent-browser open https://example.org";
+    const shellPart = (toolCallId: string, input: Record<string, unknown>) => ({
+      type: "tool-shell",
+      toolCallId,
+      state: "output-available",
+      input,
+      output: { output: "" },
+    });
+    const messagesWith = (...parts: ReturnType<typeof shellPart>[]) => [
+      { id: "assistant-browser", role: "assistant", parts },
+    ];
+    /** The sidebar item the real live producer selects for this tool. */
+    const produced = (messages: unknown[], toolCallId: string) =>
+      extractAllSidebarContent(messages as never, true).find(
+        (item) => "toolCallId" in item && item.toolCallId === toolCallId,
+      ) as SidebarContent;
+
+    let originalFetch: typeof global.fetch;
+    let fetchPreview: jest.Mock<(url: unknown) => Promise<Response>>;
+    beforeEach(() => {
+      originalFetch = global.fetch;
+      fetchPreview = jest.fn(
+        async (_url: unknown) =>
+          ({
+            ok: false,
+            status: 503,
+            json: async () => ({ state: "disconnected" }),
+          }) as Response,
+      );
+      global.fetch = fetchPreview as unknown as typeof global.fetch;
+    });
+    afterEach(() => {
+      global.fetch = originalFetch;
+    });
+    const sentQuery = (call: number) =>
+      new URL(String(fetchPreview.mock.calls[call][0]), "https://app.example")
+        .searchParams;
+    const renderSelected = (
+      messages: unknown[],
+      toolCallId: string,
+      state = "agent",
+    ) => {
+      mockUseQuery.mockReturnValue({
+        sessionId: "session-a",
+        state,
+        runActive: true,
+      });
+      const props = {
+        sidebarOpen: true,
+        closeSidebar: mockCloseSidebar,
+        browserChatId: "chat",
+        status: "streaming" as const,
+        sidebarContent: produced(messages, toolCallId),
+      };
+      const view = render(
+        <ComputerSidebarBase {...props} messages={messages} />,
+      );
+      return {
+        view,
+        rerender: (next: unknown[]) =>
+          view.rerender(<ComputerSidebarBase {...props} messages={next} />),
+      };
+    };
+
+    it.each([
+      [
+        "brief-only exec",
+        { action: "exec", brief: BRIEF },
+        "1.brief.1",
+        null,
+        null,
+      ],
+      [
+        "real open",
+        { action: "exec", command: OPEN, brief: "Open the site" },
+        "1.command.1",
+        "1.open_only",
+        null,
+      ],
+      [
+        "version-then-open",
+        {
+          action: "exec",
+          command: "agent-browser --version && agent-browser open about:blank",
+        },
+        "1.command.1",
+        "1.info_with_open",
+        null,
+      ],
+      [
+        "bare invocation",
+        { action: "exec", command: "agent-browser" },
+        "1.command.1",
+        "1.other_only",
+        "1.bare",
+      ],
+    ])(
+      "sends the %s selection's producer tag beside the unchanged mask",
+      async (_name, input, expected, intent, otherKind) => {
+        const messages = messagesWith(shellPart("browser-tool", input));
+        const { view } = renderSelected(messages, "browser-tool");
+        await act(async () => {});
+        expect(
+          screen.getByRole("region", { name: "Agent browser preview" }),
+        ).toBeVisible();
+        expect(fetchPreview).toHaveBeenCalledTimes(1);
+        expect(sentQuery(0).get("preview_activation")).toBe("1");
+        expect(sentQuery(0).get("preview_text_source")).toBe(expected);
+        expect(sentQuery(0).getAll("preview_terminal_intent")).toEqual(
+          intent === null ? [] : [intent],
+        );
+        expect(sentQuery(0).get("preview_terminal_other_kind")).toBe(otherKind);
+        // Only the closed tag travels: no text or tool identifiers.
+        expect(
+          decodeURIComponent(String(fetchPreview.mock.calls[0][0])),
+        ).not.toMatch(/sign-in|example\.org|Open the site|browser-tool/);
+        view.unmount();
+      },
+    );
+
+    it("reads a historical selection at the next dispatch without restarting the poll", async () => {
+      const brief = shellPart("browser-tool", { action: "exec", brief: BRIEF });
+      const { view, rerender } = renderSelected(
+        messagesWith(brief),
+        "browser-tool",
+      );
+      await act(async () => {});
+      expect(fetchPreview).toHaveBeenCalledTimes(1);
+      expect(sentQuery(0).get("preview_text_source")).toBe("1.brief.1");
+
+      // A later tool leaves this selection behind the live edge.
+      rerender(
+        messagesWith(
+          brief,
+          shellPart("later-tool", { action: "exec", command: "pwd" }),
+        ),
+      );
+      await act(async () => {});
+      expect(fetchPreview).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        jest.advanceTimersByTime(999);
+      });
+      expect(fetchPreview).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        jest.advanceTimersByTime(1);
+      });
+      expect(fetchPreview).toHaveBeenCalledTimes(2);
+      expect(sentQuery(1).get("preview_activation")).toBe("1");
+      expect(sentQuery(1).get("preview_text_source")).toBe("1.brief.0");
+      // A brief is not the command whose phase the selection displays.
+      expect(sentQuery(1).has("preview_terminal_phase")).toBe(false);
+      view.unmount();
+    });
+
+    it("drops the intent once a live command selection becomes history, without restarting the poll", async () => {
+      const open = shellPart("browser-tool", {
+        action: "exec",
+        command: "agent-browser --headed open https://example.org",
+      });
+      const { view, rerender } = renderSelected(
+        messagesWith(open),
+        "browser-tool",
+      );
+      await act(async () => {});
+      expect(fetchPreview).toHaveBeenCalledTimes(1);
+      expect(sentQuery(0).get("preview_text_source")).toBe("1.command.1");
+      expect(sentQuery(0).get("preview_terminal_intent")).toBe("1.option_only");
+
+      rerender(
+        messagesWith(
+          open,
+          shellPart("later-tool", { action: "exec", command: "pwd" }),
+        ),
+      );
+      await act(async () => {});
+      expect(fetchPreview).toHaveBeenCalledTimes(1);
+      // The failure backoff timing is unchanged by the selection change.
+      await act(async () => {
+        jest.advanceTimersByTime(999);
+      });
+      expect(fetchPreview).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        jest.advanceTimersByTime(1);
+      });
+      expect(fetchPreview).toHaveBeenCalledTimes(2);
+      expect(sentQuery(1).get("preview_activation")).toBe("1");
+      expect(sentQuery(1).get("preview_text_source")).toBe("1.command.0");
+      expect(sentQuery(1).has("preview_terminal_intent")).toBe(false);
+      // The historical command keeps its own display phase.
+      expect(sentQuery(1).getAll("preview_terminal_phase")).toEqual([
+        "1.completed",
+      ]);
+      view.unmount();
+    });
+
+    it.each([
+      ["approval-requested", "1.awaiting_approval"],
+      ["input-available", "1.executing"],
+    ])(
+      "reports a %s selection's display phase, then its settled phase without restarting the poll",
+      async (state, initialPhase) => {
+        const command = { action: "exec", command: OPEN };
+        const pending = { ...shellPart("browser-tool", command), state };
+        const { view, rerender } = renderSelected(
+          messagesWith(pending),
+          "browser-tool",
+        );
+        await act(async () => {});
+        expect(fetchPreview).toHaveBeenCalledTimes(1);
+        expect(sentQuery(0).has("fresh")).toBe(false);
+        expect(sentQuery(0).get("preview_text_source")).toBe("1.command.1");
+        expect(sentQuery(0).getAll("preview_terminal_phase")).toEqual([
+          initialPhase,
+        ]);
+
+        // The same selected tool settles; only the next dispatch reads it.
+        rerender(messagesWith(shellPart("browser-tool", command)));
+        await act(async () => {});
+        expect(fetchPreview).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          jest.advanceTimersByTime(999);
+        });
+        expect(fetchPreview).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          jest.advanceTimersByTime(1);
+        });
+        expect(fetchPreview).toHaveBeenCalledTimes(2);
+        expect(sentQuery(1).getAll("preview_terminal_phase")).toEqual([
+          "1.completed",
+        ]);
+        // Every other parameter, including the mask and intent, is unchanged.
+        const withoutPhase = (call: number) =>
+          [...sentQuery(call).entries()].filter(
+            ([name]) => name !== "preview_terminal_phase",
+          );
+        expect(withoutPhase(1)).toEqual(withoutPhase(0));
+        expect(String(fetchPreview.mock.calls[1][0])).not.toMatch(
+          /example\.org|browser-tool/,
+        );
+        view.unmount();
+      },
+    );
+
+    it.each(["agent-browser --version", "agent-browser open --help"])(
+      "keeps standalone informational %s hidden and untagged",
+      async (command) => {
+        const messages = messagesWith(
+          shellPart("version-tool", { action: "exec", command }),
+        );
+        const { view } = renderSelected(messages, "version-tool");
+        await act(async () => {});
+        expect(fetchPreview).not.toHaveBeenCalled();
+        expect(
+          screen.queryByRole("region", { name: "Agent browser preview" }),
+        ).not.toBeInTheDocument();
+        view.unmount();
+
+        // A handoff state still shows it, but without the browserRequested bit.
+        const waiting = renderSelected(messages, "version-tool", "waiting");
+        await act(async () => {});
+        expect(fetchPreview).toHaveBeenCalledTimes(1);
+        expect(sentQuery(0).get("preview_activation")).toBe("8");
+        expect(sentQuery(0).has("preview_text_source")).toBe(false);
+        expect(sentQuery(0).has("preview_terminal_intent")).toBe(false);
+        waiting.view.unmount();
+      },
+    );
+
+    it("reports unavailable for a selection its producer did not tag", async () => {
+      mockUseQuery.mockReturnValue({
+        sessionId: "session-a",
+        state: "agent",
+        runActive: true,
+      });
+      const view = render(
+        <ComputerSidebarBase
+          sidebarOpen
+          closeSidebar={mockCloseSidebar}
+          browserChatId="chat"
+          status="ready"
+          messages={[otherToolMessage]}
+          sidebarContent={{
+            ...activeSidebarContent,
+            command: OPEN,
+            toolCallId: "persisted-browser",
+          }}
+        />,
+      );
+      await act(async () => {});
+      expect(fetchPreview).toHaveBeenCalledTimes(1);
+      expect(sentQuery(0).get("preview_text_source")).toBe("1.unavailable.1");
+      expect(sentQuery(0).has("preview_terminal_intent")).toBe(false);
+      view.unmount();
+    });
+  });
 
   it("pins the expanded command while later tools arrive", () => {
     const onNavigate = jest.fn();
@@ -1265,7 +1669,7 @@ describe("ComputerSidebar reconnect behavior", () => {
 
     childStatus = "completed";
     rerender(<ComputerSidebar messages={[parentMessage]} status="streaming" />);
-    expect(mockOpenSidebar).not.toHaveBeenCalled();
+    expect(mockSetSidebarContent).not.toHaveBeenCalled();
 
     rerender(
       <ComputerSidebar
@@ -1287,13 +1691,15 @@ describe("ComputerSidebar reconnect behavior", () => {
       />,
     );
 
-    expect(mockOpenSidebar).toHaveBeenCalledWith(
+    expect(mockSetSidebarContent).toHaveBeenCalledWith(
       expect.objectContaining({
         toolCallId: "parent-tool-2",
         command: "git status",
       }),
     );
-    expect(mockOpenSidebar.mock.calls.at(-1)?.[0]).not.toHaveProperty("origin");
+    expect(mockSetSidebarContent.mock.calls.at(-1)?.[0]).not.toHaveProperty(
+      "origin",
+    );
   });
 
   it("keeps a historical subagent command pinned after completion", () => {
@@ -1334,6 +1740,8 @@ describe("ComputerSidebar reconnect behavior", () => {
     const { rerender } = render(
       <ComputerSidebar messages={[parentMessage]} status="streaming" />,
     );
+    const setContentCalls = mockSetSidebarContent.mock.calls.length;
+    const openCalls = mockOpenSidebar.mock.calls.length;
 
     childStatus = "completed";
     rerender(
@@ -1356,7 +1764,65 @@ describe("ComputerSidebar reconnect behavior", () => {
       />,
     );
 
-    expect(mockOpenSidebar).not.toHaveBeenCalled();
+    // Neither a background replacement nor an explicit open moves the pinned view.
+    expect(mockSetSidebarContent).toHaveBeenCalledTimes(setContentCalls);
+    expect(mockOpenSidebar).toHaveBeenCalledTimes(openCalls);
+  });
+
+  describe("captured-file previews", () => {
+    const editMessage = {
+      id: "assistant-edit",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-file",
+          toolCallId: "edit-1",
+          state: "output-available",
+          input: { action: "edit", path: "/work/app.ts" },
+          output: { originalContent: "old\n", modifiedContent: "new\n" },
+        },
+      ],
+    };
+    const editContent: SidebarContent = {
+      path: "/work/app.ts",
+      content: "new\n",
+      action: "editing",
+      toolCallId: "edit-1",
+      originalContent: "old\n",
+      modifiedContent: "new\n",
+    };
+
+    it.each([
+      [undefined, true],
+      [false, true],
+      [true, false],
+    ])(
+      "with capturedFilesEnabled=%s keeps the edit toolbar: %s",
+      (capturedFilesEnabled, toolbar) => {
+        render(
+          <ComputerSidebarBase
+            sidebarOpen
+            closeSidebar={mockCloseSidebar}
+            sidebarContent={editContent}
+            messages={[editMessage]}
+            status="ready"
+            capturedFilesEnabled={capturedFilesEnabled}
+          />,
+        );
+        // The diff (feature off) or capture preview (feature on) loads dynamically.
+        expect(screen.getByTestId("dynamic-component")).toBeInTheDocument();
+        expect(screen.queryByTestId("code-action-buttons") !== null).toBe(
+          toolbar,
+        );
+      },
+    );
+
+    it("keeps the original diff and toolbar in the standalone sidebar", () => {
+      mockSidebarContent = editContent;
+      render(<ComputerSidebar messages={[editMessage]} status="ready" />);
+      expect(screen.getByTestId("dynamic-component")).toBeInTheDocument();
+      expect(screen.getByTestId("code-action-buttons")).toBeInTheDocument();
+    });
   });
 
   it("still follows newly arriving tools in normal messages", () => {

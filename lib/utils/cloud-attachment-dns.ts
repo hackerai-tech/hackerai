@@ -9,6 +9,8 @@ const NETWORK_INFO_TIMEOUT_MS = 5_000;
 const LOOKUP_TIMEOUT_MS = 2_000;
 const LOOKUP_DEADLINE_MS = 3_000;
 const MAX_ANSWERS = 16;
+const MAX_LIST_SHAPE_ENTRIES = 100;
+const ALL_IPV4 = "0.0.0.0/0";
 
 // A lowercase multi-label DNS name. IP literals, single labels and anything a
 // URL parser had to normalize are left to the ordinary transfer.
@@ -107,29 +109,83 @@ function pinnableHostname(url: string): string | null {
     : null;
 }
 
-const isEmptyList = (value: unknown) =>
-  value === undefined || (Array.isArray(value) && value.length === 0);
+export type CloudAttachmentNetworkRefusal =
+  | "info_malformed"
+  | "internet_access_disabled"
+  | "network_absent"
+  | "network_malformed"
+  | "egress_list_null"
+  | "egress_list_malformed"
+  | "egress_list_restricted"
+  | "egress_proxy_present"
+  | "egress_rules_malformed"
+  | "egress_rules_present";
 
-/** Only an explicit network description without any egress control passes. */
-function hasOpenEgress(info: unknown): boolean {
-  if (!info || typeof info !== "object") return false;
+function listRefusal(value: unknown): CloudAttachmentNetworkRefusal | null {
+  if (value === undefined) return null;
+  if (value === null) return "egress_list_null";
+  if (!Array.isArray(value)) return "egress_list_malformed";
+  return value.length === 0 ? null : "egress_list_restricted";
+}
+
+/**
+ * Which of two known shapes a restricted egress list has, from exact literals
+ * only. Not the effective policy: wildcards, CIDRs, other spellings, lists
+ * longer than the bound and unreadable entries are `other`.
+ */
+export type CloudAttachmentEgressListShape =
+  "attachment_host_listed" | "empty_allow_deny_all_ipv4" | "other";
+
+function egressListShape(
+  allowOut: unknown,
+  denyOut: unknown,
+  hostname: string,
+): CloudAttachmentEgressListShape {
+  const holdsExact = (list: unknown, entry: string) =>
+    Array.isArray(list) &&
+    list.length <= MAX_LIST_SHAPE_ENTRIES &&
+    list.includes(entry);
+  try {
+    if (holdsExact(allowOut, hostname)) return "attachment_host_listed";
+    if (
+      Array.isArray(allowOut) &&
+      allowOut.length === 0 &&
+      holdsExact(denyOut, ALL_IPV4)
+    )
+      return "empty_allow_deny_all_ipv4";
+  } catch {
+    // An unreadable entry is unverified, never a different refusal.
+  }
+  return "other";
+}
+
+/** First refusal in the existing gate's order, never the policy's private values.
+ * Only an explicit network description without any egress control passes.
+ * `onLists` receives the lists already read when they restrict egress. */
+function openEgressRefusal(
+  info: unknown,
+  onLists: (allowOut: unknown, denyOut: unknown) => void,
+): CloudAttachmentNetworkRefusal | null {
+  if (!info || typeof info !== "object") return "info_malformed";
   const { network, allowInternetAccess } = info as Record<string, unknown>;
-  if (allowInternetAccess === false) return false;
-  if (!network || typeof network !== "object" || Array.isArray(network))
-    return false;
+  if (allowInternetAccess === false) return "internet_access_disabled";
+  if (network == null) return "network_absent";
+  if (typeof network !== "object" || Array.isArray(network))
+    return "network_malformed";
   const { allowOut, denyOut, egressProxy, rules } = network as Record<
     string,
     unknown
   >;
-  return (
-    isEmptyList(allowOut) &&
-    isEmptyList(denyOut) &&
-    egressProxy == null &&
-    (rules == null ||
-      (typeof rules === "object" &&
-        !Array.isArray(rules) &&
-        (rules instanceof Map ? rules.size : Object.keys(rules).length) === 0))
-  );
+  const refusal = listRefusal(allowOut) ?? listRefusal(denyOut);
+  if (refusal === "egress_list_restricted") onLists(allowOut, denyOut);
+  if (refusal) return refusal;
+  if (egressProxy != null) return "egress_proxy_present";
+  if (rules == null) return null;
+  if (typeof rules !== "object" || Array.isArray(rules))
+    return "egress_rules_malformed";
+  return (rules instanceof Map ? rules.size : Object.keys(rules).length) === 0
+    ? null
+    : "egress_rules_present";
 }
 
 function selectPublicAddress(records: unknown): string | null {
@@ -174,17 +230,29 @@ export type CloudAttachmentDnsDecision =
  * the provider reports the workspace's egress as unrestricted, and only for
  * a public IPv4 address of the URL's own HTTPS host. Unknown, failed or
  * restricted network state and every resolver failure return null. Only Stop
- * rejects, with its original reason, and reports no decision.
+ * rejects, with its original reason, and reports no decision. A restricted
+ * egress list also reports its shape from the same provider description.
  */
 export async function resolveCloudAttachmentDnsPin(
   sandbox: AnySandbox,
   url: string,
   signal?: AbortSignal,
-  onDecision?: (decision: CloudAttachmentDnsDecision) => void,
+  onDecision?: (
+    decision: CloudAttachmentDnsDecision,
+    networkReason?: CloudAttachmentNetworkRefusal,
+    egressListShape?: CloudAttachmentEgressListShape,
+  ) => void,
 ): Promise<string | null> {
-  const decide = (decision: CloudAttachmentDnsDecision) => {
+  const decide = (
+    decision: CloudAttachmentDnsDecision,
+    networkReason?: CloudAttachmentNetworkRefusal,
+    egressListShape?: CloudAttachmentEgressListShape,
+  ) => {
     try {
-      onDecision?.(decision);
+      if (egressListShape)
+        onDecision?.(decision, networkReason, egressListShape);
+      else if (networkReason) onDecision?.(decision, networkReason);
+      else onDecision?.(decision);
     } catch {
       // An optional observer must not change the pin.
     }
@@ -214,8 +282,12 @@ export async function resolveCloudAttachmentDnsPin(
     decide("network_info_unavailable");
     return null;
   }
-  if (!hasOpenEgress(info)) {
-    decide("network_not_verified_open");
+  let shape: CloudAttachmentEgressListShape | undefined;
+  const networkReason = openEgressRefusal(info, (allowOut, denyOut) => {
+    shape = egressListShape(allowOut, denyOut, hostname);
+  });
+  if (networkReason) {
+    decide("network_not_verified_open", networkReason, shape);
     return null;
   }
 

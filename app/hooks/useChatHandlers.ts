@@ -1,5 +1,6 @@
 import { parseGoalCommand, goalResumeMessage } from "@/lib/goals/commands";
-import { useRef, RefObject, useEffect, useState } from "react";
+import { useRef, RefObject, useEffect, useLayoutEffect, useState } from "react";
+import { flushSync } from "react-dom";
 
 import { useMutation } from "convex/react";
 import { getConvexSize, type Value } from "convex/values";
@@ -21,7 +22,12 @@ import {
 } from "@/lib/chat/agent-user-wait";
 
 import { getPendingAgentLongRunStart } from "@/lib/chat/agent-long-transport";
-import { GoalSubmissionUnconfirmedError } from "@/lib/chat/goal-submission";
+import {
+  GoalSubmissionUnconfirmedError,
+  isGoalWorkspaceSelectionRefusal,
+  RetestReminderRefusedError,
+  type AdmissionWording,
+} from "@/lib/chat/goal-submission";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
 import {
   normalizeSelectedModelForSubscription,
@@ -59,6 +65,15 @@ import { isPastedTextAttachmentAvailableInMode } from "@/lib/utils/pasted-text-a
 import { sanitizeForConvexValue } from "@/lib/db/convex-value-sanitizer";
 import { reconcileSidebarContentAfterRegeneration } from "@/lib/utils/sidebar-utils";
 import { v4 as uuidv4 } from "uuid";
+import { AGENT_STEER_MAX_TEXT_LENGTH } from "@/lib/chat/agent-steer";
+import {
+  rememberSteerSentHere,
+  rememberStoppedRun,
+} from "@/app/hooks/useUnreadSteerRequeue";
+import {
+  isAlternateSubmit,
+  resolveFollowUpBehavior,
+} from "@/lib/chat/follow-up-behavior";
 import {
   captureAuthenticatedEvent,
   captureQueuedAuthenticatedEvent,
@@ -70,6 +85,17 @@ import {
 
 type StopCompactor =
   typeof import("@/lib/chat/compaction/prune-tool-outputs").compactMessageForStorage;
+
+// A prepared retest request is not a goal, so the admission-aware sender
+// gets this wording for failures that carry no server reason.
+const RETEST_ADMISSION_WORDING: AdmissionWording = {
+  busy: "Another request is starting in this task. Try again in a moment.",
+  failed: "Nothing was sent. Try again.",
+};
+const RETEST_SEND_UNCONFIRMED =
+  "The request may have been sent. Check this task before sending again.";
+const RETEST_SEND_UNAVAILABLE =
+  "This task cannot confirm a send right now. Nothing was sent.";
 
 type StopSnapshot = {
   parts: ChatMessage["parts"];
@@ -88,6 +114,11 @@ interface UseChatHandlersProps {
   goalGeneration?: number;
   persistedTriggerRunId?: string;
   sendDisabledReason?: string;
+  /**
+   * Why the selected computer cannot run an Agent turn, even while the chat is
+   * in Ask, where `sendDisabledReason` leaves it out.
+   */
+  agentComputerSendDisabledReason?: string;
   pendingUserWait?: ActiveAgentUserWait | null;
   chatId: string;
   messages: ChatMessage[];
@@ -107,6 +138,7 @@ interface UseChatHandlersProps {
       onAdmitted?: () => void;
     },
     kind?: "goal" | "ask",
+    wording?: AdmissionWording,
   ) => Promise<void>;
   /**
    * Gate-eligible free Ask regeneration that the server admits before it
@@ -144,6 +176,8 @@ interface UseChatHandlersProps {
   resetAutoContinueCount?: () => void;
   /** Explicit submit/Send now cancels a pending activation-gate queue fence. */
   onExplicitSend?: () => void;
+  /** Tabbed Computer stays open when its Activity entry is deleted. */
+  computerTabsEnabled?: boolean;
 }
 
 /** Server bound for `deferredRegenerateAssistantIds` (exact chain IDs). */
@@ -205,10 +239,12 @@ export const useChatHandlers = ({
   resetAutoContinueCount,
   onExplicitSend,
   sendDisabledReason,
+  agentComputerSendDisabledReason,
   pendingUserWait,
   goalState,
   goalGeneration,
   persistedTriggerRunId,
+  computerTabsEnabled = false,
 }: UseChatHandlersProps) => {
   const isSubmittingReplyRef = useRef(false);
   const { setIsAutoResuming } = useDataStreamDispatch();
@@ -220,10 +256,14 @@ export const useChatHandlers = ({
     hasManuallyStoppedRef.current = false;
     onExplicitSendRef.current?.();
   };
+  const agentComputerSendDisabledReasonRef = useCommittedRef(
+    agentComputerSendDisabledReason,
+  );
   const {
     getInput,
     getUploadedFiles,
     chatMode,
+    setChatMode,
     clearInput,
     clearUploadedFiles,
     todos,
@@ -233,6 +273,7 @@ export const useChatHandlers = ({
     messageQueue,
     removeQueuedMessage,
     queueBehavior,
+    agentSteeringEnabled,
     editingQueuedMessageId,
     sandboxPreference,
     desktopEnvironmentId,
@@ -240,7 +281,7 @@ export const useChatHandlers = ({
     selectedModel,
     sidebarOpen,
     sidebarContent,
-    openSidebar,
+    setSidebarContent,
     closeSidebar,
     freeAskAwaitsAdmission,
   } = useGlobalState();
@@ -250,16 +291,20 @@ export const useChatHandlers = ({
   );
   // MessageItem intentionally ignores callback identity in its memo comparator,
   // so a rendered Regenerate button can retain an older handler closure.
-  const requestSelectedModelRef = useLatestRef(requestSelectedModel);
-
-  // Avoid stale closure on chatMode: on mobile, a tap on Regenerate can fire
-  // before React commits the new chatMode after a mode toggle, sending the
-  // previous mode in the request body. Reading from a ref always gets the
-  // latest value at the moment of the click.
-  const chatModeRef = useLatestRef(chatMode);
-  const sandboxPreferenceRef = useLatestRef(sandboxPreference);
-  const desktopEnvironmentIdRef = useLatestRef(desktopEnvironmentId);
-  const agentPermissionModeRef = useLatestRef(agentPermissionMode);
+  // Request settings come from refs rather than handler closures, and the refs
+  // update during the commit that applies a settings change. An action started
+  // by an older callback or right after that commit reads the latest committed
+  // values.
+  const requestSelectedModelRef = useCommittedRef(requestSelectedModel);
+  const chatModeRef = useCommittedRef(chatMode);
+  const chatModeGenerationRef = useRef(0);
+  useLayoutEffect(() => {
+    chatModeGenerationRef.current += 1;
+  }, [chatMode]);
+  const messageQueueRef = useLatestRef(messageQueue);
+  const sandboxPreferenceRef = useCommittedRef(sandboxPreference);
+  const desktopEnvironmentIdRef = useCommittedRef(desktopEnvironmentId);
+  const agentPermissionModeRef = useCommittedRef(agentPermissionMode);
   const subscriptionRef = useLatestRef(subscription);
   const freeAskAwaitsAdmissionRef = useLatestRef(freeAskAwaitsAdmission);
   const goalGenerationRef = useLatestRef(goalGeneration);
@@ -267,17 +312,25 @@ export const useChatHandlers = ({
   const recoveryPendingRef = useRef(false);
   const retryPendingRef = useRef(false);
   const currentChatIdRef = useLatestRef(chatId);
-  useEffect(() => {
+  // Ends with each chat visit, so returning to a chat cannot revive an action
+  // that started during an earlier visit. Ownership changes during the commit,
+  // before any awaited work or later layout callback can observe the old chat.
+  const chatVisitRef = useRef(0);
+  const stopGenerationRef = useRef(0);
+  useLayoutEffect(() => {
     currentChatIdRef.current = chatId;
     return () => {
       // Pending reply requests may resolve after this chat unmounts.
       currentChatIdRef.current = "";
+      chatVisitRef.current += 1;
+      // Leaving the chat also fences pending Stop and edit work, before an
+      // action in the next chat can record the generation.
+      stopGenerationRef.current += 1;
     };
   }, [chatId, currentChatIdRef]);
   const todosRef = useLatestRef(todos);
   const statusRef = useLatestRef(status);
   const isSummarizingRef = useCommittedRef(isSummarizing);
-  const stopGenerationRef = useRef(0);
   const stopCompactorRef = useRef<StopCompactor | undefined>(undefined);
   const stopCompactorLoadingRef = useRef(false);
   useEffect(() => {
@@ -302,17 +355,16 @@ export const useChatHandlers = ({
   const [sendNowReleaseVersion, setSendNowReleaseVersion] = useState(0);
   const sidebarOpenRef = useLatestRef(sidebarOpen);
   const sidebarContentRef = useLatestRef(sidebarContent);
+  const computerTabsEnabledRef = useLatestRef(computerTabsEnabled);
   const [summarySteer, setSummarySteer] = useState<{
     chatId: string;
     messageId: string;
     options?: RetryOptions;
+    retryAction?: ReplacementAction;
   } | null>(null);
 
   useEffect(() => {
     setSummarySteer(null);
-    return () => {
-      stopGenerationRef.current += 1;
-    };
   }, [chatId]);
 
   const isSendableUploadedFile = (
@@ -345,6 +397,9 @@ export const useChatHandlers = ({
   );
   const cancelStreamMutation = useMutation(
     api.chatStreams.cancelStreamFromClient,
+  );
+  const markMessageUserStopped = useMutation(
+    api.chatStreams.markMessageUserStopped,
   );
   /** Prepare storage-only parts without awaiting code needed by backend Stop. */
   const getStopSnapshot = (message: ChatMessage): StopSnapshot => {
@@ -558,12 +613,12 @@ export const useChatHandlers = ({
     skipSave?: boolean;
     requireCancelSuccess?: boolean;
     requireSaveSuccess?: boolean;
-  }): Promise<ChatMessage[]> => {
+  }): Promise<boolean> => {
     // Stop the stream immediately (client-side abort)
     stop();
 
     // Early return if no messages to process
-    if (messages.length === 0) return messages;
+    if (messages.length === 0) return false;
 
     // Normalize messages to mark incomplete tools as interrupted/completed
     const { messages: normalizedMessages, hasChanges } = normalizeMessages(
@@ -687,7 +742,7 @@ export const useChatHandlers = ({
       // filtered subset or an invented empty list would overwrite progress.
       ...(isTodoSnapshotForCancellation(todos) ? { todos } : {}),
     });
-    await Promise.all([
+    const [wasRunning] = await Promise.all([
       options?.requireCancelSuccess
         ? cancelPromise
         : cancelPromise.catch((error) => {
@@ -696,11 +751,12 @@ export const useChatHandlers = ({
       savePromise,
     ]);
 
-    return normalizedMessages;
+    return wasRunning === true;
   };
 
   const stopActiveRunForReplacement = async (
     action: "regenerate" | "retry" | "edit",
+    ownsChat: () => boolean,
   ): Promise<boolean> => {
     const requestGeneration = getAgentRunRequestGeneration?.();
     const [triggerCancelResult, streamStopResult] = await Promise.allSettled([
@@ -720,16 +776,70 @@ export const useChatHandlers = ({
       throw streamStopResult.reason;
     }
     if (triggerCancelResult.value.outcome === "stale_run") {
-      await recoverStaleAgentRun(triggerCancelResult.value, requestGeneration);
+      // Reconnecting belongs to the chat visit that requested the replacement.
+      if (ownsChat())
+        await recoverStaleAgentRun(
+          triggerCancelResult.value,
+          requestGeneration,
+        );
       return false;
     }
     return true;
+  };
+
+  const createAgentSteer = useMutation(api.agentSteers.create);
+  /**
+   * Send text into the running Agent's next step. Returns the steer's ID, or
+   * undefined when it could not steer (no Trigger run yet or any more, too
+   * long, or the store refused it) and the caller should queue it instead.
+   */
+  const steerActiveRun = async (
+    text: string,
+    sentAt = Date.now(),
+    /** A queued message leaving the queue with this steer. */
+    queuedId?: string,
+  ): Promise<string | undefined> => {
+    const trimmed = text.trim();
+    if (
+      !agentSteeringEnabled ||
+      chatModeRef.current !== "agent" ||
+      !activeTriggerRunRef?.current ||
+      !trimmed ||
+      trimmed.length > AGENT_STEER_MAX_TEXT_LENGTH
+    )
+      return undefined;
+    const id = uuidv4();
+    // Before the write: the run can end and recovery start while it is pending.
+    rememberSteerSentHere(id);
+    try {
+      const outcome = await createAgentSteer({
+        chatId,
+        id,
+        text: trimmed,
+        sentAt,
+        ...(queuedId ? { queuedId } : {}),
+        // Kept with the steer in case it returns to the queue unread.
+        settings: {
+          agentPermissionMode: agentPermissionModeRef.current,
+          sandboxPreference: sandboxPreferenceRef.current,
+          ...(requestSelectedModelRef.current
+            ? { selectedModel: requestSelectedModelRef.current }
+            : {}),
+        },
+      });
+      return outcome === "pending" ? id : undefined;
+    } catch (error) {
+      console.warn("Could not steer the Agent run; queueing instead", error);
+      return undefined;
+    }
   };
 
   const stopActiveRunForSteer = async (
     action: "stop_and_send" | "send_now",
   ): Promise<boolean> => {
     const requestGeneration = getAgentRunRequestGeneration?.();
+    if (activeTriggerRunRef?.current)
+      rememberStoppedRun(activeTriggerRunRef.current);
     // Persist the latest message and todo snapshot before canceling the Trigger
     // run. The next run reads the persisted todo snapshot.
     // Capture a pending start now, before the todo save can outlive its response.
@@ -829,6 +939,11 @@ export const useChatHandlers = ({
     e: React.FormEvent,
     inputOverride?: string,
     structuredReply = false,
+    /**
+     * A standalone Agent turn, such as a prepared retest request: the text is
+     * never read as a goal command and never resumes a waiting goal.
+     */
+    standalone = false,
   ): Promise<boolean> => {
     e.preventDefault();
     // Completing a durable wait does not require this computer. Keep the
@@ -846,7 +961,7 @@ export const useChatHandlers = ({
     let goalCommand;
     let resumeMessage: string | undefined;
     let goalSettings: Record<string, unknown> = {};
-    if (!pendingUserWait && !structuredReply) {
+    if (!pendingUserWait && !structuredReply && !standalone) {
       try {
         goalCommand = parseGoalCommand(input);
       } catch (error) {
@@ -859,6 +974,7 @@ export const useChatHandlers = ({
     // A reply to a request for help continues that goal; an explicitly paused
     // goal remains paused. The saved state is checked again before admission.
     const resumeOnReply =
+      !standalone &&
       !pendingUserWait &&
       !goalCommand &&
       isExistingChat &&
@@ -1024,7 +1140,8 @@ export const useChatHandlers = ({
     if (uploadedFiles.some((file) => file.uploading || file.error)) {
       return false;
     }
-    const currentChatMode = chatModeRef.current;
+    const startingChatMode = chatModeRef.current;
+    const currentChatMode = standalone ? "agent" : startingChatMode;
     const hasUnavailableLocalFiles = uploadedFiles.some(
       (file) =>
         file.storage === "local-desktop" &&
@@ -1222,18 +1339,74 @@ export const useChatHandlers = ({
       }
     }
 
+    // The server is starting a queued message as the next turn: a new
+    // message waits behind it in the queue, so the queue keeps its order.
+    // Read the latest queue: a claim can land while validation awaits above.
+    const serverSendingQueued = messageQueueRef.current.some(
+      (queued) => queued.dispatching,
+    );
+    // A reminder must reach the admission check as its own request. If work
+    // started during validation, keep the card available to retry.
+    if (
+      standalone &&
+      (statusRef.current !== "ready" || serverSendingQueued) &&
+      !stoppedGoalForMessage
+    ) {
+      toast.info(RETEST_ADMISSION_WORDING.busy);
+      return false;
+    }
     // While an Agent run is starting or streaming, honor the queue behavior.
     if (
+      !standalone &&
       !stoppedGoalForMessage &&
-      (status === "streaming" || status === "submitted")
+      (status === "streaming" || status === "submitted" || serverSendingQueued)
     ) {
       const validFiles = uploadedFiles
         .filter(isSendableUploadedFile)
         .map(createFileMessagePartFromUploadedFile)
         .filter((part): part is NonNullable<typeof part> => part !== null);
 
-      const deferForSummary = wasSummarizing || isSummarizingRef.current;
-      if (deferForSummary || queueBehavior === "queue") {
+      let followUpBehavior = serverSendingQueued
+        ? "queue"
+        : resolveFollowUpBehavior(
+            queueBehavior,
+            agentSteeringEnabled && isAlternateSubmit(e),
+          );
+      // A steer that cannot join the run is only queued. It must never turn
+      // into the stop-and-send that summarization applies to other follow-ups.
+      let steerFellBackToQueue = false;
+      if (followUpBehavior === "steer") {
+        // Attachments cannot join a running step. Queue them rather than
+        // cancelling work the user did not ask to stop.
+        if (validFiles.length > 0) {
+          followUpBehavior = "queue";
+          steerFellBackToQueue = true;
+        } else {
+          const steerId = await steerActiveRun(input);
+          if (steerId) {
+            captureAuthenticatedEvent("chat_user_submission", {
+              definition_version: 1,
+              mode: currentChatMode,
+              subscription_tier: subscription,
+              steered: true,
+              follow_up_id: steerId,
+            });
+            clearSubmittedDraft();
+            return true;
+          }
+          if (currentChatIdRef.current !== chatId) return false;
+          followUpBehavior = "queue";
+          steerFellBackToQueue = true;
+        }
+      }
+
+      // Summarization defers a follow-up that will stop the run. With steering
+      // available, a queue choice (including Cmd/Ctrl+Enter) only queues.
+      const deferForSummary =
+        !steerFellBackToQueue &&
+        (wasSummarizing || isSummarizingRef.current) &&
+        (!agentSteeringEnabled || followUpBehavior === "stop-and-send");
+      if (deferForSummary || followUpBehavior === "queue") {
         // During compaction, accept the draft now and steer as soon as the
         // summary settles. Ordinary queue mode waits for the full response.
         const queuedId = queueMessage(input, validFiles);
@@ -1251,11 +1424,13 @@ export const useChatHandlers = ({
           mode: currentChatMode,
           subscription_tier: subscription,
           queued: true,
+          follow_up_id: queuedId,
+          ...(steerFellBackToQueue ? { steer_fell_back: true } : {}),
         });
         clearSubmittedDraft();
 
         return true;
-      } else if (queueBehavior === "stop-and-send") {
+      } else if (followUpBehavior === "stop-and-send") {
         try {
           if (!(await stopActiveRunForSteer("stop_and_send"))) return false;
         } catch (error) {
@@ -1312,6 +1487,7 @@ export const useChatHandlers = ({
         agentPermissionMode: agentPermissionModeRef.current,
         selectedModel: requestSelectedModel,
         ...(goalCommand ? { goal: goalCommand } : {}),
+        ...(standalone ? { retestReminder: true } : {}),
         ...goalSettings,
       },
     };
@@ -1343,8 +1519,12 @@ export const useChatHandlers = ({
           outgoingOptions,
         );
       } catch (error) {
+        // The composer owns recovery for these. A refused initial start keeps
+        // its structured error so the composer can offer the workspace choice.
         if (
           error instanceof GoalSubmissionUnconfirmedError ||
+          (goalCommand.action === "start" &&
+            isGoalWorkspaceSelectionRefusal(error)) ||
           (error instanceof Error && error.name === "AbortError")
         )
           throw error;
@@ -1354,6 +1534,43 @@ export const useChatHandlers = ({
             : "Goal could not start. Your draft is saved.",
         );
         return false;
+      }
+    } else if (standalone) {
+      // Fail closed: the plain sender cannot tell a refused request from a
+      // sent one, so it is never used here.
+      if (!sendAdmittedMessage) throw new Error(RETEST_SEND_UNAVAILABLE);
+      // The transport reads the committed mode. Switch only after validation,
+      // and preserve a mode the user selected while validation was pending.
+      const modeSwitchVisit = chatVisitRef.current;
+      let switchedModeGeneration: number | undefined;
+      if (chatModeRef.current !== "agent") {
+        if (chatModeRef.current !== startingChatMode) return false;
+        flushSync(() => setChatMode("agent"));
+        switchedModeGeneration = chatModeGenerationRef.current;
+      }
+      try {
+        // Resolves at durable admission, so a refused request is never
+        // reported, counted or cleared as sent. A server reason is rethrown
+        // as it is; the sender's own fallbacks use the retest wording.
+        await sendAdmittedMessage(
+          outgoingMessage,
+          outgoingOptions,
+          "goal",
+          RETEST_ADMISSION_WORDING,
+        );
+      } catch (error) {
+        if (error instanceof RetestReminderRefusedError) {
+          if (
+            chatVisitRef.current === modeSwitchVisit &&
+            switchedModeGeneration === chatModeGenerationRef.current
+          ) {
+            setChatMode(startingChatMode);
+          }
+          throw error.reason;
+        }
+        if (error instanceof GoalSubmissionUnconfirmedError)
+          throw new Error(RETEST_SEND_UNCONFIRMED);
+        throw error;
       }
     } else {
       void runChatAction("send message", () =>
@@ -1369,6 +1586,55 @@ export const useChatHandlers = ({
     });
     clearSubmittedDraft();
     return true;
+  };
+
+  const handleSubmitRef = useCommittedRef(handleSubmit);
+  /**
+   * One-click Send for a prepared retest request a schedule posted. It is its
+   * own Agent turn: it does not replace an unsent draft, answer a paused
+   * Agent, or resume a goal. Resolves true once the request is admitted and
+   * false when it was refused before sending; rejects when the send fails.
+   */
+  const handleSendRetestReminder = async (
+    request: string,
+  ): Promise<boolean> => {
+    if (getInput().trim() || getUploadedFiles().length > 0) {
+      toast.info("Send or clear your draft first", {
+        description: "The retest request stays here until you send it.",
+      });
+      return false;
+    }
+    if (pendingUserWait) {
+      toast.info("Answer the Agent first", {
+        description:
+          "This task is waiting for your reply. Send the retest request after it.",
+      });
+      return false;
+    }
+    // The request runs in Agent mode, so the computer must be ready for Agent
+    // even when the chat is in Ask; checked before the mode switch.
+    const disabledReason =
+      sendDisabledReasonRef.current ||
+      agentComputerSendDisabledReasonRef.current;
+    if (disabledReason) {
+      toast.info(disabledReason);
+      return false;
+    }
+    // Refused before the mode switch, like the offline case below.
+    if (!sendAdmittedMessage) throw new Error(RETEST_SEND_UNAVAILABLE);
+    // Before the mode switch: an offline click must not change the composer.
+    if (!getOnlineStatusSnapshot()) {
+      toast.info("You're offline", {
+        description: "Reconnect before sending the retest request.",
+      });
+      return false;
+    }
+    return handleSubmitRef.current(
+      { preventDefault: () => {} } as React.FormEvent,
+      request,
+      false,
+      true,
+    );
   };
 
   const handleStop = async (options?: {
@@ -1396,7 +1662,17 @@ export const useChatHandlers = ({
     stopGenerationRef.current += 1;
     const stoppedGeneration = stopGenerationRef.current;
     setSummarySteer(null);
-
+    // Only the composer's explicit Stop records the transcript marker; goal
+    // controls stop a run as a side effect of another action. Capture the
+    // turn now: the partial reply, or the request when nothing has streamed.
+    const lastMessage = messages[messages.length - 1];
+    const stopAnchor =
+      options === undefined &&
+      lastMessage &&
+      (lastMessage.role === "assistant" ||
+        (lastMessage.role === "user" && !lastMessage.metadata?.isAutoContinue))
+        ? { messageId: lastMessage.id, role: lastMessage.role }
+        : undefined;
     const requestGeneration = getAgentRunRequestGeneration?.();
     captureAuthenticatedEvent("chat_response_stop_requested", {
       chat_id: chatId,
@@ -1411,6 +1687,9 @@ export const useChatHandlers = ({
 
     // Set manual stop flag to prevent auto-processing of queue
     hasManuallyStoppedRef.current = true;
+    // Its unread steers must wait for the user, not ride this flag.
+    if (activeTriggerRunRef?.current)
+      rememberStoppedRun(activeTriggerRunRef.current);
 
     // Clear any active status indicators immediately
     onStopCallback?.();
@@ -1439,6 +1718,44 @@ export const useChatHandlers = ({
       return false;
     }
 
+    // Agent needs its exact run acknowledged as canceled; Ask needs Convex to
+    // confirm this Stop ended a running stream. Anything else leaves no marker.
+    const stopAcknowledged =
+      triggerCancelResult.status === "fulfilled" &&
+      (triggerCancelResult.value.outcome === "canceled" ||
+        (triggerCancelResult.value.outcome === "not_applicable" &&
+          streamStopResult.status === "fulfilled" &&
+          streamStopResult.value));
+    if (stopAnchor && stopAcknowledged) {
+      try {
+        const marked = await markMessageUserStopped({
+          chatId,
+          messageId: stopAnchor.messageId,
+          role: stopAnchor.role,
+        });
+        if (
+          marked === true &&
+          currentChatIdRef.current === chatId &&
+          stopGenerationRef.current === stoppedGeneration
+        ) {
+          setMessages((current) =>
+            current.map((message) =>
+              message.id === stopAnchor.messageId &&
+              message.role === stopAnchor.role
+                ? {
+                    ...message,
+                    metadata: { ...message.metadata, userStopped: true },
+                  }
+                : message,
+            ),
+          );
+        }
+      } catch (error) {
+        // The run is already stopped; a missing marker must not undo that.
+        console.error("Failed to record the stopped turn:", error);
+      }
+    }
+
     return (
       triggerCancelResult.status === "fulfilled" &&
       streamStopResult.status === "fulfilled" &&
@@ -1465,9 +1782,12 @@ export const useChatHandlers = ({
       );
 
       if (!nextSidebarContent) {
-        closeSidebar();
+        // Tabbed Computer may be showing Files; only drop the deleted Activity entry.
+        if (computerTabsEnabledRef.current) setSidebarContent(null);
+        else closeSidebar();
       } else if (nextSidebarContent !== currentSidebarContent) {
-        openSidebar(nextSidebarContent);
+        // Replace content without an open request so a selected Files tab stays.
+        setSidebarContent(nextSidebarContent);
       }
     }
   };
@@ -1567,18 +1887,41 @@ export const useChatHandlers = ({
     }
   };
 
+  /**
+   * Captures a response replacement when the user acts. A rendered message can
+   * hold an older handler, so read the latest settings now and keep them for
+   * this request; changes made while the old response is stopped or deleted
+   * belong to the next request. Navigation can reuse this hook for another
+   * chat during those awaits, after which the action must not continue.
+   */
+  const captureReplacementAction = () => {
+    const visit = chatVisitRef.current;
+    return {
+      mode: chatModeRef.current,
+      selectedModel: requestSelectedModelRef.current,
+      sandboxPreference: sandboxPreferenceRef.current,
+      desktopEnvironmentId: desktopEnvironmentIdRef.current,
+      agentPermissionMode: agentPermissionModeRef.current,
+      ownsChat: () =>
+        currentChatIdRef.current === chatId && chatVisitRef.current === visit,
+    };
+  };
+  type ReplacementAction = ReturnType<typeof captureReplacementAction>;
+
   const handleRegenerate = async () => {
     if (sendDisabledReasonRef.current) return;
     if (refuseUnboundedFreeAskRerun(getAutoContinueChainAssistantIds(messages)))
       return;
+    const action = captureReplacementAction();
     setIsAutoResuming(false);
     resetAutoContinueCount?.();
 
     // Stop any active stream first to prevent message order issues and wasted tokens
     if (hasActiveRunToReplace()) {
-      if (!(await stopActiveRunForReplacement("regenerate"))) return;
+      if (!(await stopActiveRunForReplacement("regenerate", action.ownsChat)))
+        return;
     }
-    if (sendDisabledReasonRef.current) return;
+    if (sendDisabledReasonRef.current || !action.ownsChat()) return;
     const agentRunRequestId = uuidv4();
 
     // Remove todos from all assistant messages in the auto-continue chain.
@@ -1590,8 +1933,8 @@ export const useChatHandlers = ({
         .slice()
         .reverse()
         .find((message) => message.role === "assistant")?.id,
-      mode: chatModeRef.current,
-      selected_model: requestSelectedModelRef.current ?? "auto",
+      mode: action.mode,
+      selected_model: action.selectedModel ?? "auto",
     });
     const cleanedTodos =
       chainAssistantIds.length > 0
@@ -1617,18 +1960,18 @@ export const useChatHandlers = ({
       : [];
 
     const body = {
-      mode: chatModeRef.current,
+      mode: action.mode,
       messages: persistentRegenerateMessages,
       todos: cleanedTodos,
       regenerate: true,
       agentRunRequestId,
       useClientMessagesForRegenerate: shouldSendClientMessagesForRegenerate,
-      sandboxPreference,
-      agentPermissionMode: agentPermissionModeRef.current,
-      selectedModel: requestSelectedModelRef.current,
+      sandboxPreference: action.sandboxPreference,
+      agentPermissionMode: action.agentPermissionMode,
+      selectedModel: action.selectedModel,
     };
     if (deferDeletion) {
-      if (sendDisabledReasonRef.current) return;
+      if (sendDisabledReasonRef.current || !action.ownsChat()) return;
       await regenerateWithDeferredDeletion(
         { ...body, deferredRegenerateAssistantIds: chainAssistantIds },
         {
@@ -1650,13 +1993,14 @@ export const useChatHandlers = ({
         todos: cleanedTodos,
       });
     }
-    if (sendDisabledReasonRef.current) return;
+    if (sendDisabledReasonRef.current || !action.ownsChat()) return;
     runChatAction("regenerate response", () => regenerate({ body }));
   };
 
   const handleRetry = async (options: RetryOptions = {}) => {
     if (sendDisabledReasonRef.current || retryPendingRef.current) return;
     retryPendingRef.current = true;
+    const action = captureReplacementAction();
     try {
       const lastUserId = messages
         .slice()
@@ -1666,7 +2010,7 @@ export const useChatHandlers = ({
         (message) => message.id === lastUserId && message.deliveryStatus,
       );
       if (queuedAttempt && sendQueuedMessage) {
-        await handleSendNow(queuedAttempt.id, options);
+        await handleSendNow(queuedAttempt.id, options, action);
         return;
       }
       if (
@@ -1674,7 +2018,7 @@ export const useChatHandlers = ({
         getAutoContinueChainAssistantIds(messages).length > 0
       ) {
         try {
-          await continueSavedTask(options);
+          await continueSavedTask(options, action);
         } catch {
           toast.error(
             "Could not resume. Your saved progress is still available.",
@@ -1699,15 +2043,16 @@ export const useChatHandlers = ({
           return;
         }
       }
-      if (sendDisabledReasonRef.current) return;
+      if (sendDisabledReasonRef.current || !action.ownsChat()) return;
       setIsAutoResuming(false);
       resetAutoContinueCount?.();
 
       // Stop any active stream first to prevent message order issues and wasted tokens
       if (hasActiveRunToReplace()) {
-        if (!(await stopActiveRunForReplacement("retry"))) return;
+        if (!(await stopActiveRunForReplacement("retry", action.ownsChat)))
+          return;
       }
-      if (sendDisabledReasonRef.current) return;
+      if (sendDisabledReasonRef.current || !action.ownsChat()) return;
       const agentRunRequestId = uuidv4();
 
       const chainAssistantIds = getAutoContinueChainAssistantIds(messages);
@@ -1747,19 +2092,19 @@ export const useChatHandlers = ({
         : [];
 
       const body = {
-        mode: chatModeRef.current,
+        mode: action.mode,
         messages: persistentRegenerateMessages,
         todos: cleanedTodos,
         regenerate: !retryUnpersistedMessage,
         agentRunRequestId,
         useClientMessagesForRegenerate: shouldSendClientMessagesForRegenerate,
-        sandboxPreference,
-        agentPermissionMode: agentPermissionModeRef.current,
-        selectedModel: options.selectedModel ?? requestSelectedModel,
+        sandboxPreference: action.sandboxPreference,
+        agentPermissionMode: action.agentPermissionMode,
+        selectedModel: options.selectedModel ?? action.selectedModel,
         ...(options.limitRescue && { limitRescue: options.limitRescue }),
       };
       if (deferDeletion) {
-        if (sendDisabledReasonRef.current) return;
+        if (sendDisabledReasonRef.current || !action.ownsChat()) return;
         await regenerateWithDeferredDeletion(
           { ...body, deferredRegenerateAssistantIds: chainAssistantIds },
           {
@@ -1782,7 +2127,7 @@ export const useChatHandlers = ({
         });
       }
 
-      if (sendDisabledReasonRef.current) return;
+      if (sendDisabledReasonRef.current || !action.ownsChat()) return;
       await runChatAction("retry response", () => regenerate({ body }));
     } finally {
       retryPendingRef.current = false;
@@ -1795,6 +2140,7 @@ export const useChatHandlers = ({
     remainingFileIds?: string[],
   ) => {
     if (sendDisabledReasonRef.current) return;
+    const action = captureReplacementAction();
     const lastUserMessageIndex = findLastUserMessageIndex(messages);
     if (
       lastUserMessageIndex === undefined ||
@@ -1827,15 +2173,16 @@ export const useChatHandlers = ({
       )
     ) {
       stoppedGoalRun = (await controlSavedGoal("pause")).stoppedRun;
+      if (sendDisabledReasonRef.current || !action.ownsChat()) return;
     }
     setIsAutoResuming(false);
     resetAutoContinueCount?.();
 
     // Stop any active stream first to prevent message order issues and wasted tokens
     if (!stoppedGoalRun && hasActiveRunToReplace()) {
-      if (!(await stopActiveRunForReplacement("edit"))) return;
+      if (!(await stopActiveRunForReplacement("edit", action.ownsChat))) return;
     }
-    if (sendDisabledReasonRef.current) return;
+    if (sendDisabledReasonRef.current || !action.ownsChat()) return;
     const agentRunRequestId = uuidv4();
     let savedGoal:
       | {
@@ -1873,7 +2220,7 @@ export const useChatHandlers = ({
           );
         }
         if (
-          currentChatIdRef.current !== chatId ||
+          !action.ownsChat() ||
           stopGenerationRef.current !== editStopGeneration
         )
           throw new Error("The task changed. Your edit has not been sent.");
@@ -1925,7 +2272,7 @@ export const useChatHandlers = ({
 
     if (
       sendDisabledReasonRef.current ||
-      currentChatIdRef.current !== chatId ||
+      !action.ownsChat() ||
       stopGenerationRef.current !== editStopGeneration
     )
       return;
@@ -1968,6 +2315,9 @@ export const useChatHandlers = ({
       updatedMessages[editedMessageIndex] = {
         ...currentMessage,
         parts: buildUpdatedParts(currentMessage.parts),
+        ...(currentMessage.metadata?.userStopped
+          ? { metadata: { ...currentMessage.metadata, userStopped: undefined } }
+          : {}),
       };
 
       return updatedMessages;
@@ -1976,14 +2326,14 @@ export const useChatHandlers = ({
     runChatAction("regenerate edited message", () =>
       regenerate({
         body: {
-          mode: chatModeRef.current,
+          mode: action.mode,
           messages: [],
           todos: cleanedTodosForEdit,
           regenerate: true,
           agentRunRequestId,
-          sandboxPreference,
-          agentPermissionMode: agentPermissionModeRef.current,
-          selectedModel: requestSelectedModel,
+          sandboxPreference: action.sandboxPreference,
+          agentPermissionMode: action.agentPermissionMode,
+          selectedModel: action.selectedModel,
           ...(savedGoal && editedGoalGeneration !== undefined
             ? {
                 sandboxPreference: savedGoal.sandboxPreference,
@@ -2000,18 +2350,28 @@ export const useChatHandlers = ({
     );
   };
 
-  const continueSavedTask = async (options: RetryOptions = {}) => {
+  /**
+   * Resumes saved work. A Retry passes the action it captured so recovery
+   * keeps that action's settings and chat visit; Continue uses the settings
+   * current when the request is sent.
+   */
+  const continueSavedTask = async (
+    options: RetryOptions = {},
+    retryAction?: ReplacementAction,
+  ) => {
     if (sendDisabledReasonRef.current || recoveryPendingRef.current) return;
     if (statusRef.current === "streaming" || statusRef.current === "submitted")
       return;
     recoveryPendingRef.current = true;
     const requestGeneration = getAgentRunRequestGeneration?.();
     const isCurrentRequest = () =>
-      currentChatIdRef.current === chatId &&
+      (retryAction
+        ? retryAction.ownsChat()
+        : currentChatIdRef.current === chatId) &&
       getAgentRunRequestGeneration?.() === requestGeneration;
     let partialSaveRejected = false;
     try {
-      if (isAgentMode(chatModeRef.current)) {
+      if (isAgentMode(retryAction?.mode ?? chatModeRef.current)) {
         // An interrupted browser connection does not mean the worker stopped.
         await getPendingAgentLongRunStart(chatId);
         if (!isCurrentRequest() || sendDisabledReasonRef.current) return;
@@ -2041,6 +2401,7 @@ export const useChatHandlers = ({
       hasManuallyStoppedRef.current = false;
       setIsAutoResuming(false);
       resetAutoContinueCount?.();
+      const settings = retryAction ?? captureReplacementAction();
       await sendMessage(
         {
           text: partialSaveRejected
@@ -2050,14 +2411,13 @@ export const useChatHandlers = ({
         },
         {
           body: {
-            mode: chatModeRef.current,
+            mode: settings.mode,
             isAutoContinue: true,
             todos: todosRef.current,
-            sandboxPreference: sandboxPreferenceRef.current,
-            desktopEnvironmentId: desktopEnvironmentIdRef.current,
-            agentPermissionMode: agentPermissionModeRef.current,
-            selectedModel:
-              options.selectedModel ?? requestSelectedModelRef.current,
+            sandboxPreference: settings.sandboxPreference,
+            desktopEnvironmentId: settings.desktopEnvironmentId,
+            agentPermissionMode: settings.agentPermissionMode,
+            selectedModel: options.selectedModel ?? settings.selectedModel,
             ...(options.limitRescue && { limitRescue: options.limitRescue }),
           },
         },
@@ -2072,16 +2432,82 @@ export const useChatHandlers = ({
     limitRescue?: LimitRescueRequest,
   ) => continueSavedTask({ selectedModel: selectedModelOverride, limitRescue });
 
+  /** A Retry passes its captured action so a queued resend keeps its settings. */
   const handleSendNow = async (
     messageId: string,
     options: RetryOptions = {},
+    retryAction?: ReplacementAction,
+    // A follow-up deferred by summarization already chose to stop the run.
+    { allowSteer = true }: { allowSteer?: boolean } = {},
   ) => {
     if (sendDisabledReasonRef.current) return;
     const message = messageQueue.find((m) => m.id === messageId);
     if (!message || message.deliveryStatus === "sending") return;
+    // The server is starting a queued message as the next turn. Nothing else
+    // may start until its run is attached, or the queue would run out of order.
+    if (messageQueue.some((queued) => queued.dispatching)) {
+      toast.info("Sending your queued message first", {
+        description: "Send this one after the Agent starts on it.",
+      });
+      return;
+    }
+    // Goal runs keep the existing pause-and-send path.
+    const goalActive =
+      !!goalStateRef.current &&
+      ["queued", "running", "waiting", "needs_approval"].includes(
+        goalStateRef.current,
+      );
+    if (
+      allowSteer &&
+      agentSteeringEnabled &&
+      chatModeRef.current === "agent" &&
+      !isSendingNowRef.current &&
+      !retryAction &&
+      !goalActive &&
+      !message.deliveryStatus &&
+      !message.files?.length &&
+      hasActiveRunToReplace()
+    ) {
+      // Hold automatic queue delivery while this message moves into the run.
+      isSendingNowRef.current = true;
+      try {
+        // Keep its queue position if the run never reads it.
+        const steerId = await steerActiveRun(
+          message.text,
+          message.timestamp,
+          messageId,
+        );
+        if (steerId) {
+          captureAuthenticatedEvent("agent_follow_up", {
+            telemetry_version: 1,
+            action: "queued_row_steered",
+            from_steer: !!message.fromSteer,
+            // The steer gets a new ID; keep the queued row's for the join.
+            follow_up_id: steerId,
+            queued_follow_up_id: messageId,
+          });
+          // An edit made while the steer was pending stays queued.
+          const latest = messageQueueRef.current.find(
+            (item) => item.id === messageId,
+          );
+          if (!latest || latest.text === message.text)
+            removeQueuedMessage(messageId);
+        } else if (currentChatIdRef.current === chatId) {
+          // Never fall back to stopping a run the user asked to steer.
+          toast.error("Could not steer the Agent run", {
+            description: "Your message is still queued.",
+          });
+        }
+        return;
+      } finally {
+        isSendingNowRef.current = false;
+        // The ref held automatic delivery; ask the queue to check again.
+        setSendNowReleaseVersion((version) => version + 1);
+      }
+    }
     if (isSummarizingRef.current) {
       releaseExplicitSend();
-      setSummarySteer({ chatId, messageId, options });
+      setSummarySteer({ chatId, messageId, options, retryAction });
       return;
     }
     if (isSendingNowRef.current) return;
@@ -2093,6 +2519,15 @@ export const useChatHandlers = ({
 
     // Reset manual stop flag when using Send Now
     releaseExplicitSend();
+    if (agentSteeringEnabled)
+      captureAuthenticatedEvent("agent_follow_up", {
+        telemetry_version: 1,
+        action: "queued_sent_now",
+        follow_up_id: messageId,
+        held: !!message.held,
+        from_steer: !!message.fromSteer,
+        run_active: hasActiveRunToReplace(),
+      });
 
     try {
       setIsAutoResuming(false);
@@ -2110,13 +2545,18 @@ export const useChatHandlers = ({
         sendQueuedMessage &&
         (chatModeRef.current === "agent" || message.deliveryStatus)
       ) {
-        await sendQueuedMessage(messageId, {
+        const settings = retryAction ?? {
           mode: chatModeRef.current,
-          todos,
           sandboxPreference,
           agentPermissionMode: agentPermissionModeRef.current,
-          selectedModel:
-            options.selectedModel ?? requestSelectedModelRef.current,
+          selectedModel: requestSelectedModelRef.current,
+        };
+        await sendQueuedMessage(messageId, {
+          mode: settings.mode,
+          todos,
+          sandboxPreference: settings.sandboxPreference,
+          agentPermissionMode: settings.agentPermissionMode,
+          selectedModel: options.selectedModel ?? settings.selectedModel,
           ...(options.limitRescue && { limitRescue: options.limitRescue }),
         });
         return;
@@ -2211,15 +2651,26 @@ export const useChatHandlers = ({
       sendDisabledReason ||
       editingQueuedMessageId != null ||
       hasManuallyStoppedRef.current ||
-      isSendingNowRef.current
+      isSendingNowRef.current ||
+      // Keep the deferred send until the server's queued message has a run.
+      messageQueue.some((queued) => queued.dispatching)
     ) {
       return;
     }
 
     setSummarySteer(null);
+    // A deferred Retry belongs to the chat visit that captured its settings.
+    if (summarySteer.retryAction && !summarySteer.retryAction.ownsChat())
+      return;
     // Use the latest handler/messages/todos after the completion event, rather
-    // than the snapshot from when the user submitted during compaction.
-    void handleSendNowRef.current(message.id, summarySteer.options);
+    // than the snapshot from when the user submitted during compaction. A
+    // Retry keeps the settings it captured; Send Now uses the latest ones.
+    void handleSendNowRef.current(
+      message.id,
+      summarySteer.options,
+      summarySteer.retryAction,
+      { allowSteer: false },
+    );
   }, [
     summarySteer,
     chatId,
@@ -2235,7 +2686,10 @@ export const useChatHandlers = ({
 
   return {
     hasPendingSummarySteer: summarySteer?.chatId === chatId,
+    /** Changes when Send Now releases the queue hold. */
+    sendNowReleaseVersion,
     handleSubmit,
+    handleSendRetestReminder,
     handleStop,
     handleRegenerate,
     handleRetry,

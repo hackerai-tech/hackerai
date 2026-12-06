@@ -26,6 +26,29 @@ jest.mock("../lib/userResearchAuth", () => ({
 }));
 
 type Row = { _id: string; _creationTime?: number; [key: string]: unknown };
+type FilterExpr = (row: Row) => unknown;
+
+const compareNumbers =
+  (left: FilterExpr, right: unknown, operator: "gte" | "lte"): FilterExpr =>
+  (row) => {
+    const value = left(row);
+    if (typeof value !== "number" || typeof right !== "number") return false;
+    return operator === "gte" ? value >= right : value <= right;
+  };
+
+// Minimal stand-in for Convex's FilterBuilder used by .filter(...).
+const filterBuilder = {
+  field:
+    (name: string): FilterExpr =>
+    (row) =>
+      row[name],
+  gte: (left: FilterExpr, right: unknown) => compareNumbers(left, right, "gte"),
+  lte: (left: FilterExpr, right: unknown) => compareNumbers(left, right, "lte"),
+  and:
+    (...exprs: FilterExpr[]): FilterExpr =>
+    (row) =>
+      exprs.every((expr) => expr(row) === true),
+};
 
 const createCtx = (args: {
   messageCount: number;
@@ -76,7 +99,11 @@ const createCtx = (args: {
     })),
   };
 
-  const reads = { bytes: 0, messageIds: [] as string[] };
+  const reads = {
+    bytes: 0,
+    messageIds: [] as string[],
+    messageIndexes: [] as string[],
+  };
   const recordRead = (row: Row, table: string) => {
     reads.bytes += getDocumentSize(row as never);
     if (table === "messages") reads.messageIds.push(row._id);
@@ -88,7 +115,8 @@ const createCtx = (args: {
   const db = {
     query: jest.fn((table: string) => ({
       withIndex: jest.fn(
-        (_index: string, build: (q: Record<string, unknown>) => unknown) => {
+        (index: string, build: (q: Record<string, unknown>) => unknown) => {
+          if (table === "messages") reads.messageIndexes.push(index);
           const filters: Array<{
             field: string;
             operator: "eq" | "gte" | "lte";
@@ -130,27 +158,46 @@ const createCtx = (args: {
             );
             return direction === "desc" ? sorted.reverse() : sorted;
           };
-          return {
-            unique: jest.fn(async () =>
-              rows[0] ? recordRead(rows[0], table) : null,
-            ),
+          const makeQuery = (matches: (row: Row) => boolean) => ({
+            unique: jest.fn(async () => {
+              const row = rows.find(matches);
+              return row ? recordRead(row, table) : null;
+            }),
             take: jest.fn(async (limit: number) =>
-              rows.slice(0, limit).map((row) => recordRead(row, table)),
+              rows
+                .filter(matches)
+                .slice(0, limit)
+                .map((row) => recordRead(row, table)),
+            ),
+            filter: jest.fn(
+              (buildFilter: (q: typeof filterBuilder) => FilterExpr) => {
+                const predicate = buildFilter(filterBuilder);
+                return makeQuery(
+                  (row) => matches(row) && predicate(row) === true,
+                );
+              },
             ),
             order: jest.fn((direction: "asc" | "desc") => ({
-              first: jest.fn(async () => ordered(direction)[0] ?? null),
+              first: jest.fn(
+                async () => ordered(direction).find(matches) ?? null,
+              ),
               take: jest.fn(async (limit: number) =>
                 ordered(direction)
+                  .filter(matches)
                   .slice(0, limit)
                   .map((row) => recordRead(row, table)),
               ),
               async *[Symbol.asyncIterator]() {
                 for (const row of ordered(direction)) {
-                  yield recordRead(row, table);
+                  // Convex reads every scanned row, including ones a
+                  // .filter() then discards.
+                  recordRead(row, table);
+                  if (matches(row)) yield row;
                 }
               },
             })),
-          };
+          });
+          return makeQuery(() => true);
         },
       ),
     })),
@@ -370,6 +417,78 @@ describe("userResearch.getMessageExcerpt", () => {
         userId,
         chatId,
         maxMessages: 120,
+      }),
+    ).rejects.toThrow(
+      "Research excerpt read budget exhausted before eligible text was found",
+    );
+    expect(reads.messageIds).toHaveLength(8);
+  });
+
+  it("uses the creation-time window and excludes messages edited after the event", async () => {
+    const { getMessageExcerpt } = await import("../userResearch");
+    const anchorAt = Date.UTC(2026, 7, 25);
+    const day = 24 * 60 * 60 * 1_000;
+    const { ctx, userId, chatId, tables, reads } = createCtx({
+      messageCount: 5,
+      samplingMode: "pre_event",
+      evidenceWindowDays: 60,
+      evidenceAnchorAt: anchorAt,
+    });
+    const startAt = anchorAt - 60 * day;
+    // Outside creation bounds, both inclusive bounds, and a message created
+    // inside the window but edited after the audited event.
+    [startAt - 1, startAt, startAt + day, anchorAt, anchorAt + 1].forEach(
+      (creationTime, index) => {
+        tables.messages[index]._creationTime = creationTime;
+        tables.messages[index].update_time = creationTime;
+      },
+    );
+    tables.messages[2].update_time = anchorAt + 1;
+
+    const result = await getMessageExcerpt.handler(ctx as never, {
+      serviceKey: "service-key",
+      analysisId: "analysis-1",
+      userId,
+      chatId,
+      maxMessages: 20,
+    });
+
+    expect(result).toEqual({
+      messages: [
+        { role: "assistant", text: "message 2" },
+        { role: "assistant", text: "message 4" },
+      ],
+      truncated: false,
+    });
+    expect(new Set(reads.messageIndexes)).toEqual(new Set(["by_chat_id"]));
+    expect(new Set(reads.messageIds)).toEqual(
+      new Set(["message-2", "message-3", "message-4"]),
+    );
+  });
+
+  it("bounds reads of out-of-window pre-event messages", async () => {
+    const { getMessageExcerpt } = await import("../userResearch");
+    const anchorAt = Date.UTC(2026, 7, 25);
+    const day = 24 * 60 * 60 * 1_000;
+    const { ctx, userId, chatId, tables, reads } = createCtx({
+      messageCount: 20,
+      samplingMode: "pre_event",
+      evidenceWindowDays: 60,
+      evidenceAnchorAt: anchorAt,
+    });
+    for (const [index, message] of tables.messages.entries()) {
+      message._creationTime = anchorAt - 30 * day + index;
+      message.update_time = anchorAt - 61 * day;
+      message.parts = [{ type: "reasoning", text: "x".repeat(900_000) }];
+    }
+
+    await expect(
+      getMessageExcerpt.handler(ctx as never, {
+        serviceKey: "service-key",
+        analysisId: "analysis-1",
+        userId,
+        chatId,
+        maxMessages: 20,
       }),
     ).rejects.toThrow(
       "Research excerpt read budget exhausted before eligible text was found",

@@ -15,7 +15,12 @@ jest.mock("../cloud-workspace-guard", () => ({
 import { readCloudWorkspaceState } from "../cloud-workspace-guard";
 import { WINDOWS_COMMAND_SHELL_GUIDANCE } from "@/lib/ai/windows-guidance";
 import { CentrifugoSandbox } from "../centrifugo-sandbox";
-const mockWatchLocalRunConnection = jest.fn(() => jest.fn());
+const mockWatchLocalRunConnection = jest.fn(() => ({
+  stop: jest.fn(),
+  isReady: jest.fn(() => true),
+  waitUntilReady: jest.fn(async () => {}),
+  confirmReady: jest.fn(async (_signal?: AbortSignal) => {}),
+}));
 jest.mock("@/lib/centrifugo/watch-local-run-connection", () => ({
   watchLocalRunConnection: (...args: unknown[]) =>
     (mockWatchLocalRunConnection as jest.Mock)(...args),
@@ -2005,6 +2010,186 @@ describe("Agent connection interruption", () => {
     stop();
   });
 
+  describe("selected host session recovery wiring", () => {
+    type WatchOptions = {
+      connectionId: string;
+      desktopSession?: {
+        publishedCommands(): readonly { commandId: string }[];
+      };
+    };
+    const lastWatch = () => {
+      const call = mockWatchLocalRunConnection.mock.calls.at(-1) as unknown as [
+        WatchOptions,
+      ];
+      const result = mockWatchLocalRunConnection.mock.results.at(-1)!.value as {
+        stop: jest.Mock;
+      };
+      return { options: call[0], watch: result };
+    };
+    const acquire = async (isDesktop: boolean) => {
+      const manager = new HybridSandboxManager(
+        "u",
+        jest.fn(),
+        // A CLI runner is selected by its exact session.
+        isDesktop ? "desktop-environment:machine" : "selected",
+        "key",
+        null,
+        "pro",
+      );
+      const onLost = jest.fn();
+      const dispose = manager.stopOnLocalDisconnect(onLost);
+      const list = jest.spyOn(manager, "listConnections").mockResolvedValue([
+        makeConnection({
+          connectionId: "selected",
+          environmentId: "machine",
+          isDesktop,
+          capabilities: {
+            commands: true,
+            pty: true,
+            files: true,
+            operationChannels: true,
+          },
+        }),
+      ]);
+      const gate = jest.spyOn(CentrifugoSandbox.prototype, "setDispatchGate");
+      const { sandbox } = await manager.getSandbox();
+      return { manager, onLost, dispose, list, gate, sandbox };
+    };
+
+    it("lets only a Desktop host reconcile, and gates its sandbox's publications by the run's watch", async () => {
+      const { dispose, gate, sandbox } = await acquire(true);
+      const { options, watch } = lastWatch();
+      expect(options.connectionId).toBe("selected");
+      expect(gate).toHaveBeenLastCalledWith(watch);
+      const inFlight = {
+        commandId: "running",
+        outputComplete: () => false,
+        resumeOutput: () => {},
+      };
+      jest
+        .spyOn(sandbox as CentrifugoSandbox, "getPublishedCommands")
+        .mockReturnValue([inFlight]);
+      // The watch reconciles the run's own in-flight commands, not a copy.
+      expect(options.desktopSession!.publishedCommands()).toEqual([inFlight]);
+      dispose();
+      expect(watch.stop).toHaveBeenCalled();
+      // The stopped watch stays attached: a captured run-owned sandbox never
+      // regains ungated dispatch after the run ends.
+      expect(gate).not.toHaveBeenCalledWith(undefined);
+      expect(gate).toHaveBeenLastCalledWith(watch);
+    });
+
+    it("keeps fail-closed departure for a CLI host", async () => {
+      const { dispose } = await acquire(false);
+      expect(lastWatch().options.desktopSession).toBeUndefined();
+      dispose();
+    });
+
+    it("rejects pending readiness with the manager's own loss cause", async () => {
+      const { manager, onLost, dispose, list } = await acquire(true);
+      const { watch } = lastWatch();
+      list.mockResolvedValue([]);
+      const thrown = await manager.getSandbox().catch((error) => error);
+      expect(onLost).toHaveBeenCalledWith(thrown);
+      expect(watch.stop).toHaveBeenCalledWith(thrown);
+      dispose();
+    });
+
+    it("confirms completion through a fresh watch verification, never cached state", async () => {
+      const { manager, dispose } = await acquire(true);
+      const { watch } = lastWatch() as unknown as {
+        watch: { confirmReady: jest.Mock };
+      };
+      const signal = new AbortController().signal;
+      await manager.confirmLocalConnection(signal);
+      expect(watch.confirmReady).toHaveBeenCalledWith(signal);
+      // After the run's own monitoring ends there is nothing to confirm.
+      dispose();
+      await manager.confirmLocalConnection();
+      expect(watch.confirmReady).toHaveBeenCalledTimes(1);
+    });
+
+    it("reports a loss observed during confirmation as the run's own cause", async () => {
+      const { manager, onLost, dispose } = await acquire(true);
+      const call = mockWatchLocalRunConnection.mock.calls.at(-1) as unknown as [
+        { onLost: (error: LocalConnectionLostError) => void },
+      ];
+      const { watch } = lastWatch() as unknown as {
+        watch: { confirmReady: jest.Mock };
+      };
+      const loss = new LocalConnectionLostError("desktop_session_replaced");
+      watch.confirmReady.mockImplementationOnce(async () => {
+        // As the watcher does: reject the wait, then report the loss.
+        call[0].onLost(loss);
+        throw loss;
+      });
+      await expect(manager.confirmLocalConnection()).rejects.toBe(loss);
+      expect(onLost).toHaveBeenCalledWith(loss);
+      await expect(manager.confirmLocalConnection()).rejects.toBe(loss);
+      dispose();
+    });
+
+    it("never publishes a local sandbox whose acquisition outlived the run's monitoring", async () => {
+      const setSandbox = jest.fn();
+      const manager = new HybridSandboxManager(
+        "u",
+        setSandbox,
+        "desktop-environment:machine",
+        "key",
+        null,
+        "pro",
+      );
+      const dispose = manager.stopOnLocalDisconnect(jest.fn());
+      jest.spyOn(manager, "listConnections").mockResolvedValue([
+        makeConnection({
+          connectionId: "selected",
+          environmentId: "machine",
+          isDesktop: true,
+          capabilities: { commands: true, pty: true, files: true },
+        }),
+      ]);
+      let confirm!: () => void;
+      jest
+        .spyOn(CentrifugoSandbox.prototype, "confirmNativeFileRelay")
+        .mockImplementation(
+          () => new Promise<void>((resolve) => (confirm = resolve)),
+        );
+      const closed = jest.spyOn(CentrifugoSandbox.prototype, "close");
+      const gate = jest.spyOn(CentrifugoSandbox.prototype, "setDispatchGate");
+      const pending = manager.getSandbox();
+      void pending.catch(() => {});
+      for (let i = 0; i < 20 && !confirm; i++) await Promise.resolve();
+      expect(confirm).toBeDefined();
+
+      dispose();
+      confirm();
+      await expect(pending).rejects.toThrow("Sandbox selection changed");
+      // Only its own unpublished instance is closed; nothing is exposed.
+      expect(closed).toHaveBeenCalledTimes(1);
+      expect(setSandbox).not.toHaveBeenCalled();
+      expect(gate).not.toHaveBeenCalled();
+      // And no later acquisition starts for this ended run.
+      await expect(manager.getSandbox()).rejects.toThrow(
+        "ended its local connection monitoring",
+      );
+      expect(setSandbox).not.toHaveBeenCalled();
+    });
+
+    it("has nothing to confirm for a Cloud run", async () => {
+      const manager = new HybridSandboxManager(
+        "u",
+        jest.fn(),
+        "e2b",
+        "key",
+        null,
+        "pro",
+      );
+      const dispose = manager.stopOnLocalDisconnect(jest.fn());
+      await expect(manager.confirmLocalConnection()).resolves.toBeUndefined();
+      dispose();
+    });
+  });
+
   describe("first local stop cause", () => {
     const FIRST = "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
     const SUCCESSOR = "7a2b3c4d-5e6f-4a1b-9c2d-3e4f5a6b7c8d";
@@ -2144,5 +2329,54 @@ describe("Agent connection interruption", () => {
     expect(mockWatchLocalRunConnection.mock.calls.length).toBe(previousCalls);
     expect(onLost).not.toHaveBeenCalled();
     stop();
+  });
+});
+
+describe("HybridSandboxManager cached cloud re-check", () => {
+  it("keeps a concurrent switch to the local sandbox instead of reacquiring cloud", async () => {
+    const guard = jest.requireMock(
+      "../cloud-workspace-guard",
+    ) as typeof import("../cloud-workspace-guard");
+    let releaseCheck!: () => void;
+    const check = jest
+      .spyOn(guard, "assertCloudWorkspaceAvailable")
+      .mockImplementationOnce(
+        () => new Promise<void>((resolve) => (releaseCheck = resolve)),
+      );
+    const manager = new HybridSandboxManager(
+      "user-1",
+      jest.fn(),
+      "desktop",
+      "service-key",
+      null,
+      "pro",
+    );
+    const internals = manager as unknown as {
+      sandbox: unknown;
+      isLocal: boolean;
+      localSelection: unknown;
+      localAcquisitionGeneration: number;
+    };
+    const cloudAcquire = jest
+      .spyOn(manager as any, "acquireCloudSandbox")
+      .mockRejectedValue(new Error("cloud must not be reacquired"));
+    internals.sandbox = { sandboxId: "cloud-1" };
+    try {
+      const pending = manager.getSandbox();
+      // A concurrent call selects the Desktop sandbox during the cached check.
+      const local = { kind: "selected-desktop" };
+      internals.isLocal = true;
+      internals.sandbox = local;
+      internals.localSelection = {
+        generation: internals.localAcquisitionGeneration,
+        promise: Promise.resolve({ sandbox: local }),
+      };
+      releaseCheck();
+
+      await expect(pending).resolves.toEqual({ sandbox: local });
+      expect(cloudAcquire).not.toHaveBeenCalled();
+    } finally {
+      check.mockRestore();
+    }
   });
 });

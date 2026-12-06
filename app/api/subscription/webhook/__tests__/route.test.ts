@@ -33,8 +33,10 @@ const mockListRefunds = jest.fn();
 const mockCreateRefund = jest.fn();
 const mockListMemberships = jest.fn();
 const mockConvexMutation = jest.fn();
+const mockConvexQuery = jest.fn();
 const mockFreezeRateLimitBucketForDelinquency = jest.fn();
 const mockResetRateLimitBucketAfterPayment = jest.fn();
+const mockRestoreAnnualAllowanceSchedule = jest.fn();
 const mockStashTierChangeBucketState = jest.fn();
 const mockApplyProratedTierChangeBucket = jest.fn();
 const mockClearOrgRemovedUsage = jest.fn();
@@ -103,6 +105,7 @@ jest.mock("@/app/api/workos", () => ({
 jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: () => ({
     mutation: mockConvexMutation,
+    query: mockConvexQuery,
   }),
 }));
 
@@ -135,6 +138,10 @@ jest.mock("@/convex/_generated/api", () => ({
     },
     subscriptionPauses: {
       markPauseEffective: "subscriptionPauses.markPauseEffective",
+      getActivePauseForUser: "subscriptionPauses.getActivePauseForUser",
+      claimResume: "subscriptionPauses.claimResume",
+      authorizeResumeSideEffect: "subscriptionPauses.authorizeResumeSideEffect",
+      markResumeSucceeded: "subscriptionPauses.markResumeSucceeded",
     },
   },
 }));
@@ -142,6 +149,7 @@ jest.mock("@/convex/_generated/api", () => ({
 jest.mock("@/lib/rate-limit", () => ({
   freezeRateLimitBucketForDelinquency: mockFreezeRateLimitBucketForDelinquency,
   resetRateLimitBucketAfterPayment: mockResetRateLimitBucketAfterPayment,
+  restoreAnnualAllowanceSchedule: mockRestoreAnnualAllowanceSchedule,
   stashTierChangeBucketState: mockStashTierChangeBucketState,
   applyProratedTierChangeBucket: mockApplyProratedTierChangeBucket,
   clearOrgRemovedUsage: mockClearOrgRemovedUsage,
@@ -163,6 +171,13 @@ jest.mock("@/lib/referrals/config", () => ({
 
 jest.mock("@/lib/suspensions", () => ({
   hasActiveSuspensionForUser: mockHasActiveSuspensionForUser,
+}));
+
+const mockNewPayerRiskScoringEnabled = jest.fn(() => false);
+const mockQueueNewPayerRiskScore = jest.fn(() => Promise.resolve("queued"));
+jest.mock("@/lib/billing/new-payer-risk-intake", () => ({
+  newPayerRiskScoringEnabled: mockNewPayerRiskScoringEnabled,
+  queueNewPayerRiskScore: mockQueueNewPayerRiskScore,
 }));
 
 /** Build the request-body and header boundary used by isolated webhook tests. */
@@ -524,6 +539,7 @@ describe("POST /api/subscription/webhook", () => {
       outcome: "applied",
       recoveredFromPaymentFailure: false,
     } as never);
+    mockRestoreAnnualAllowanceSchedule.mockResolvedValue("applied" as never);
     mockStashTierChangeBucketState.mockResolvedValue({} as never);
     mockApplyProratedTierChangeBucket.mockResolvedValue(null as never);
     mockGetReferralRewardConfig.mockReturnValue({
@@ -2253,10 +2269,18 @@ describe("POST /api/subscription/webhook", () => {
       product: "prod_pro",
     } as never);
 
+    mockNewPayerRiskScoringEnabled.mockReturnValueOnce(true);
+
     const { POST } = await import("../route");
     const response = await POST(makeWebhookRequest());
 
     expect(response.status).toBe(200);
+    // A single-user paid start is queued for its shadow risk score.
+    expect(mockQueueNewPayerRiskScore).toHaveBeenCalledWith({
+      invoiceId: "in_historical_price",
+      customerId: "cus_historical_price",
+      userId: "user_historical_price",
+    });
     expect(mockRetrievePrice).toHaveBeenCalledWith("price_pro_29");
     expect(mockConvexMutation).toHaveBeenCalledWith(
       "unitEconomics.recordRevenueEvent",
@@ -2480,6 +2504,246 @@ describe("POST /api/subscription/webhook", () => {
     });
   });
 
+  describe("paused plan resumed from Stripe's hosted invoice", () => {
+    const PAUSE = {
+      id: "pause_1",
+      userId: "user_paused",
+      organizationId: "org_paused",
+      stripeCustomerId: "cus_paused",
+      stripeSubscriptionId: "sub_paused",
+      stripePriceId: "price_pro_plus",
+      stripePriceLookupKey: "pro-plus-monthly-plan",
+      subscriptionTier: "pro-plus",
+      quantity: 1,
+      pauseMonths: 2,
+      requestedAt: 1_780_000_000_000,
+      pauseEffectiveAt: 1_785_000_000_000,
+      resumeAt: 1_800_000_000_000,
+      status: "paused",
+      resumeAttemptCount: 1,
+    };
+
+    function mockPausedPlanPayment(
+      subscriptionStatus = "active",
+      latestInvoice = "in_pause_resume",
+    ) {
+      mockConstructEvent.mockReturnValue({
+        id: "evt_pause_resume_paid",
+        type: "invoice.paid",
+        created: 1_795_000_100,
+        data: {
+          object: {
+            id: "in_pause_resume",
+            customer: "cus_paused",
+            amount_paid: 6000,
+            currency: "usd",
+            billing_reason: "subscription_create",
+            parent: { subscription_details: { subscription: "sub_resumed" } },
+            lines: {
+              data: [
+                subscriptionInvoiceLine(
+                  "sub_resumed",
+                  "price_pro_plus",
+                  6000,
+                  1,
+                ),
+              ],
+            },
+            status_transitions: { paid_at: 1_795_000_000 },
+          },
+        },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_paused",
+        metadata: { workOSOrganizationId: "org_paused" },
+      } as never);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([{ userId: "user_paused" }]),
+      } as never);
+      mockRetrieveSubscription.mockResolvedValue({
+        id: "sub_resumed",
+        customer: "cus_paused",
+        status: subscriptionStatus,
+        latest_invoice: latestInvoice,
+        metadata: {
+          checkoutType: "pause_resume",
+          checkoutSource: "pause_resume",
+          checkoutSurface: "account_settings",
+          hackeraiPauseId: "pause_1",
+          hackeraiResumedFromSubscriptionId: "sub_paused",
+        },
+        items: {
+          data: [
+            {
+              quantity: 1,
+              current_period_end: 1_797_600_000,
+              price: {
+                id: "price_pro_plus",
+                lookup_key: "pro-plus-monthly-plan",
+                unit_amount: 6000,
+                recurring: { interval: "month", interval_count: 1 },
+                product: {
+                  id: "prod_pro_plus",
+                  name: "HackerAI Pro Plus",
+                  metadata: {},
+                },
+              },
+            },
+          ],
+        },
+      } as never);
+      mockListSubscriptions.mockReturnValue([]);
+    }
+
+    function mockPauseClaim({ claimable = true } = {}) {
+      mockConvexMutation.mockImplementation((mutation) => {
+        if (mutation === "subscriptionPauses.claimResume") {
+          return Promise.resolve(
+            claimable
+              ? {
+                  ...PAUSE,
+                  status: "resuming",
+                  resumeAttemptCount: 2,
+                  resumeClaimedAt: 1_795_000_100_000,
+                  resumeClaimVersion: 2,
+                }
+              : null,
+          );
+        }
+        if (mutation === "subscriptionPauses.authorizeResumeSideEffect") {
+          return Promise.resolve(true);
+        }
+        if (mutation === "involuntaryChurn.recordEvent") {
+          return Promise.resolve({
+            inserted: false,
+            priorFailureSeen: false,
+            recoveryResult: undefined,
+          });
+        }
+        return Promise.resolve({ alreadyProcessed: false });
+      });
+    }
+
+    function mutationCalls(name: string) {
+      return mockConvexMutation.mock.calls.filter(
+        ([mutation]) => mutation === name,
+      );
+    }
+
+    it("completes the pause once its first invoice is actually paid", async () => {
+      mockPausedPlanPayment();
+      mockConvexQuery.mockResolvedValue(PAUSE as never);
+      mockPauseClaim();
+      const { POST } = await import("../route");
+
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      expect(mockConvexQuery).toHaveBeenCalledWith(
+        "subscriptionPauses.getActivePauseForUser",
+        { serviceKey: "service_key", userId: "user_paused" },
+      );
+      expect(mutationCalls("subscriptionPauses.claimResume")).toEqual([
+        [
+          "subscriptionPauses.claimResume",
+          expect.objectContaining({ pauseId: "pause_1", manual: true }),
+        ],
+      ]);
+      expect(mutationCalls("subscriptionPauses.markResumeSucceeded")).toEqual([
+        [
+          "subscriptionPauses.markResumeSucceeded",
+          expect.objectContaining({
+            pauseId: "pause_1",
+            resumedStripeSubscriptionId: "sub_resumed",
+          }),
+        ],
+      ]);
+      expect(mockPostHogEvent).toHaveBeenCalledWith(
+        PAID_FUNNEL_EVENTS.subscriptionPauseResumed,
+        expect.objectContaining({
+          resume_trigger: "manual",
+          stripe_subscription_id: "sub_resumed",
+          $insert_id: `${PAID_FUNNEL_EVENTS.subscriptionPauseResumed}:pause_1`,
+        }),
+      );
+      expect(mockConvexMutation).toHaveBeenCalledWith(
+        "extraUsage.checkAndMarkWebhook",
+        { serviceKey: "service_key", eventId: "evt_pause_resume_paid" },
+      );
+    });
+
+    it("acknowledges a duplicate delivery after the pause already resumed", async () => {
+      mockPausedPlanPayment();
+      mockConvexQuery.mockResolvedValue(null as never);
+      mockPauseClaim();
+      const { POST } = await import("../route");
+
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      expect(mutationCalls("subscriptionPauses.claimResume")).toEqual([]);
+      expect(mutationCalls("subscriptionPauses.markResumeSucceeded")).toEqual(
+        [],
+      );
+      expect(mockPostHogEvent).not.toHaveBeenCalledWith(
+        PAID_FUNNEL_EVENTS.subscriptionPauseResumed,
+        expect.anything(),
+      );
+    });
+
+    it("fails the delivery for Stripe to retry while another resume holds the claim", async () => {
+      mockPausedPlanPayment();
+      mockConvexQuery.mockResolvedValue(PAUSE as never);
+      mockPauseClaim({ claimable: false });
+      const { POST } = await import("../route");
+
+      await expect(POST(makeWebhookRequest())).rejects.toThrow("in progress");
+
+      expect(mutationCalls("subscriptionPauses.markResumeSucceeded")).toEqual(
+        [],
+      );
+      // Nothing else ran, so the redelivery cannot repeat paid side effects.
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+      expect(mockConvexMutation).not.toHaveBeenCalledWith(
+        "extraUsage.checkAndMarkWebhook",
+        { serviceKey: "service_key", eventId: "evt_pause_resume_paid" },
+      );
+    });
+
+    it("reconciles the paid first invoice after a renewal without granting current-period benefits", async () => {
+      mockPausedPlanPayment("active", "in_later_cycle");
+      mockConvexQuery.mockResolvedValue(PAUSE as never);
+      mockPauseClaim();
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      expect(
+        mutationCalls("subscriptionPauses.markResumeSucceeded"),
+      ).toHaveLength(1);
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+    });
+
+    it("asks Stripe to redeliver a paid invoice while the subscription still looks incomplete", async () => {
+      mockPausedPlanPayment("incomplete");
+      mockConvexQuery.mockResolvedValue(PAUSE as never);
+      mockPauseClaim();
+      const { POST } = await import("../route");
+      await expect(POST(makeWebhookRequest())).rejects.toThrow(
+        "still incomplete",
+      );
+      expect(
+        mutationCalls("subscriptionPauses.markResumeSucceeded"),
+      ).toHaveLength(0);
+      expect(mockConvexMutation).not.toHaveBeenCalledWith(
+        "extraUsage.checkAndMarkWebhook",
+        { serviceKey: "service_key", eventId: "evt_pause_resume_paid" },
+      );
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+    });
+  });
+
   it("emits recovery when invoice.paid arrives before the failure webhook", async () => {
     const periodEnd = 1_785_000_000;
     mockResetRateLimitBucketAfterPayment.mockResolvedValueOnce({
@@ -2651,9 +2915,11 @@ describe("POST /api/subscription/webhook", () => {
     const nowSeconds = Math.floor(Date.now() / 1000);
     const periodStart = nowSeconds - 18 * 24 * 60 * 60;
     const periodEnd = nowSeconds + 12 * 24 * 60 * 60;
+    const SUBSCRIPTION_UPDATED_AT = nowSeconds - 60;
     mockConstructEvent.mockReturnValue({
       id: "evt_subscription_updated_upgrade",
       type: "customer.subscription.updated",
+      created: SUBSCRIPTION_UPDATED_AT,
       data: {
         object: {
           id: "sub_upgrade",
@@ -2740,6 +3006,531 @@ describe("POST /api/subscription/webhook", () => {
       mockApplyProratedTierChangeBucket.mock.calls[0][2].proratedRatio,
     ).toBeCloseTo(13 / 30, 4);
     expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+    // A scheduled change is matched to its exact subscription and target
+    // price, ordered by when Stripe applied it.
+    expect(mockPostHogEvent).toHaveBeenCalledWith(
+      "subscription_changed",
+      expect.objectContaining({
+        userId: "user_upgrade",
+        from_tier: "pro",
+        to_tier: "pro-plus",
+        stripe_subscription_id: "sub_upgrade",
+        stripe_price_id: "price_pro_plus",
+        previous_stripe_price_id: "price_pro",
+        occurred_at: new Date(SUBSCRIPTION_UPDATED_AT * 1000).toISOString(),
+      }),
+    );
+  });
+
+  it("keeps subscription_changed identity stable when Stripe retries a failed delivery", async () => {
+    const tierChangeEvent = (id: string) => ({
+      id,
+      type: "customer.subscription.updated",
+      created: 1_790_000_000,
+      data: {
+        object: {
+          id: "sub_team_change",
+          customer: "cus_team_change",
+          metadata: {},
+          items: {
+            data: [
+              {
+                current_period_end: 1_790_000_000 + 30 * 24 * 60 * 60,
+                price: {
+                  id: "price_pro_plus",
+                  lookup_key: "pro-plus-monthly-plan",
+                },
+              },
+            ],
+          },
+        },
+        previous_attributes: {
+          items: {
+            data: [
+              { price: { id: "price_pro", lookup_key: "pro-monthly-plan" } },
+            ],
+          },
+        },
+      },
+    });
+    mockRetrieveCustomer.mockResolvedValue({
+      deleted: false,
+      id: "cus_team_change",
+      metadata: { workOSOrganizationId: "org_team_change" },
+    } as never);
+    mockListMemberships.mockResolvedValue({
+      autoPagination: jest
+        .fn()
+        .mockResolvedValue([
+          { userId: "user_owner" },
+          { userId: "user_member" },
+        ]),
+    } as never);
+    // The first delivery fails after capture, so Stripe redelivers the event.
+    mockStashTierChangeBucketState.mockRejectedValueOnce(
+      new Error("redis unavailable") as never,
+    );
+
+    const { POST } = await import("../route");
+    mockConstructEvent.mockReturnValue(tierChangeEvent("evt_tier_change"));
+    await expect(POST(makeWebhookRequest())).rejects.toThrow(
+      "redis unavailable",
+    );
+    await expect(POST(makeWebhookRequest())).resolves.toMatchObject({
+      status: 200,
+    });
+    mockConstructEvent.mockReturnValue(tierChangeEvent("evt_tier_change_2"));
+    await expect(POST(makeWebhookRequest())).resolves.toMatchObject({
+      status: 200,
+    });
+
+    const identities = mockPostHogEvent.mock.calls
+      .filter(([name]) => name === "subscription_changed")
+      .map(([, fields]) => {
+        const { userId, eventUuid, $insert_id } = fields as Record<
+          string,
+          unknown
+        >;
+        return { userId, eventUuid, $insert_id };
+      });
+    expect(identities).toHaveLength(6);
+    const [owner, member, ownerRetry, memberRetry, ownerNext, memberNext] =
+      identities;
+    expect(ownerRetry).toEqual(owner);
+    expect(memberRetry).toEqual(member);
+    expect(owner).toMatchObject({
+      userId: "user_owner",
+      eventUuid: expect.stringMatching(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      ),
+      $insert_id: expect.any(String),
+    });
+    expect(member.userId).toBe("user_member");
+    const distinct = [owner, member, ownerNext, memberNext];
+    expect(new Set(distinct.map((id) => id.eventUuid)).size).toBe(4);
+    expect(new Set(distinct.map((id) => id.$insert_id)).size).toBe(4);
+  });
+
+  describe("monthly-to-annual allowance transition", () => {
+    const day = 24 * 60 * 60;
+    const switchedAt = 1_790_000_000;
+    const monthlyPeriodEnd = switchedAt + 12 * day;
+    const annualPeriodEnd = switchedAt + 353 * day;
+    const proMonthly = {
+      id: "price_pro_monthly",
+      lookup_key: "pro-monthly-plan",
+      recurring: { interval: "month", interval_count: 1 },
+    };
+    const proYearly = {
+      id: "price_pro_yearly",
+      lookup_key: "pro-yearly-plan",
+      recurring: { interval: "year", interval_count: 1 },
+    };
+    const line = (
+      priceId: string,
+      amount: number,
+      proration: boolean,
+      periodEnd: number,
+      creditedInvoiceId?: string,
+    ) => ({
+      ...subscriptionInvoiceLine("sub_annual", priceId, amount, 1),
+      parent: {
+        type: "subscription_item_details",
+        subscription_item_details: {
+          subscription: "sub_annual",
+          proration,
+          ...(creditedInvoiceId && {
+            proration_details: {
+              credited_items: {
+                invoice: creditedInvoiceId,
+                invoice_line_items: ["il_credited"],
+              },
+            },
+          }),
+        },
+      },
+      period: { start: switchedAt, end: periodEnd },
+    });
+    const subscriptionItem = (price: typeof proYearly, id = "si_annual") => ({
+      id,
+      quantity: 1,
+      current_period_start: annualPeriodEnd - 365 * day,
+      current_period_end: annualPeriodEnd,
+      price: {
+        ...price,
+        product: { id: "prod_pro", name: "HackerAI Pro", metadata: {} },
+      },
+    });
+    const liveSubscription = (price: typeof proYearly) => ({
+      id: "sub_annual",
+      customer: "cus_annual",
+      status: "active",
+      latest_invoice: "in_annual_switch",
+      metadata: {},
+      items: { data: [subscriptionItem(price)] },
+    });
+
+    /**
+     * Stripe's paid invoice for switching the same item from month to year.
+     * Defaults mirror the observed customer invoice: both lines are
+     * prorations from the same date, and the annual charge ends exactly at the
+     * current annual item's period end.
+     */
+    function mockAnnualSwitchPaid({
+      replacedPrice = proMonthly,
+      annualPrice = proYearly,
+      currentPrice = annualPrice,
+      annualProration = true,
+      annualLineEnd = annualPeriodEnd,
+      creditedInvoiceId,
+      extraLines = [],
+    }: {
+      replacedPrice?: typeof proMonthly;
+      annualPrice?: typeof proYearly;
+      currentPrice?: typeof proYearly;
+      annualProration?: boolean;
+      annualLineEnd?: number;
+      creditedInvoiceId?: string;
+      extraLines?: ReturnType<typeof line>[];
+    } = {}) {
+      const invoice = {
+        id: "in_annual_switch",
+        customer: "cus_annual",
+        status: "paid",
+        amount_paid: 25_900,
+        currency: "usd",
+        billing_reason: "subscription_update",
+        parent: { subscription_details: { subscription: "sub_annual" } },
+        status_transitions: { paid_at: switchedAt },
+        lines: {
+          data: [
+            line(
+              replacedPrice.id,
+              -2_900,
+              true,
+              monthlyPeriodEnd,
+              creditedInvoiceId,
+            ),
+            line(annualPrice.id, 28_800, annualProration, annualLineEnd),
+            ...extraLines,
+          ],
+          has_more: false,
+        },
+      };
+      mockConstructEvent.mockReturnValue({
+        id: "evt_annual_switch",
+        type: "invoice.paid",
+        created: switchedAt,
+        data: { object: invoice },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_annual",
+        metadata: { workOSOrganizationId: "org_annual" },
+      } as never);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([{ userId: "user_annual" }]),
+      } as never);
+      mockRetrieveSubscription.mockResolvedValue(
+        liveSubscription(currentPrice) as never,
+      );
+      const prices = [replacedPrice, annualPrice];
+      mockRetrievePrice.mockImplementation((async (id: string) => {
+        const price = prices.find((candidate) => candidate.id === id);
+        if (!price) throw new Error(`Unexpected Price ${id}`);
+        return price;
+      }) as never);
+      return invoice;
+    }
+
+    /**
+     * The applied same-item month-to-year update, delivered after
+     * invoice.paid. Live Stripe state and the latest invoice are re-read.
+     */
+    function mockAppliedSubscriptionUpdate({
+      invoice,
+      live = liveSubscription(proYearly),
+      previousItemId = "si_annual",
+    }: {
+      invoice: unknown;
+      live?: unknown;
+      previousItemId?: string;
+    }) {
+      mockConstructEvent.mockReturnValue({
+        id: "evt_annual_subscription_updated",
+        type: "customer.subscription.updated",
+        created: switchedAt + 1,
+        data: {
+          object: liveSubscription(proYearly),
+          previous_attributes: {
+            items: { data: [subscriptionItem(proMonthly, previousItemId)] },
+          },
+        },
+      });
+      mockRetrieveSubscription.mockResolvedValue(live as never);
+      mockRetrieveInvoice.mockResolvedValue(invoice as never);
+    }
+
+    afterEach(() => {
+      mockRetrievePrice.mockReset();
+    });
+
+    it.each([
+      { shape: "the observed dual-proration invoice", annualProration: true },
+      { shape: "a full annual period invoice", annualProration: false },
+    ])(
+      "moves the monthly bucket onto the annual schedule for $shape",
+      async ({ annualProration }) => {
+        mockAnnualSwitchPaid({ annualProration });
+
+        const { POST } = await import("../route");
+        expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+        expect(mockApplyProratedTierChangeBucket).not.toHaveBeenCalled();
+        expect(mockRestoreAnnualAllowanceSchedule).toHaveBeenCalledTimes(1);
+        expect(mockRestoreAnnualAllowanceSchedule).toHaveBeenCalledWith(
+          "user_annual",
+          "pro",
+          {
+            subscriptionId: "sub_annual",
+            invoiceId: "in_annual_switch",
+            occurredAtMs: switchedAt * 1000,
+            replacedPeriodEndMs: monthlyPeriodEnd * 1000,
+          },
+        );
+        // Annual term length must never mint a fresh allocation.
+        expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+        expect(mockPostHogWarn).not.toHaveBeenCalledWith(
+          "billing_annual_allowance_schedule_unchanged",
+          expect.anything(),
+        );
+      },
+    );
+
+    it.each([
+      {
+        name: "a monthly Pro to annual Pro+ tier change",
+        options: {
+          annualPrice: {
+            ...proYearly,
+            id: "price_pro_plus_yearly",
+            lookup_key: "pro-plus-yearly-plan",
+          },
+        },
+      },
+      {
+        name: "an annual-to-annual Price replacement",
+        options: {
+          replacedPrice: {
+            ...proYearly,
+            id: "price_pro_yearly_legacy",
+          },
+        },
+      },
+      {
+        name: "a subscription whose current Price is still monthly",
+        options: { currentPrice: proMonthly },
+      },
+      {
+        name: "an invoice with an extra prorated charge",
+        options: {
+          extraLines: [line(proYearly.id, 500, true, annualPeriodEnd)],
+        },
+      },
+      {
+        name: "an annual charge ending before the current item's period end",
+        options: { annualLineEnd: annualPeriodEnd - day },
+      },
+    ])("leaves the bucket unchanged for $name", async ({ options }) => {
+      mockAnnualSwitchPaid(options);
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(mockRestoreAnnualAllowanceSchedule).not.toHaveBeenCalled();
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+    });
+
+    it("lets Stripe retry before paid side effects when the replaced Price lookup fails", async () => {
+      // A full-period line selects the current annual Price, so only the
+      // replaced monthly Price needs a lookup.
+      mockAnnualSwitchPaid({ annualProration: false });
+      mockRetrievePrice.mockImplementation((async () => {
+        throw new Error("Stripe unavailable");
+      }) as never);
+
+      const { POST } = await import("../route");
+      await expect(POST(makeWebhookRequest())).rejects.toThrow(
+        "Stripe unavailable",
+      );
+
+      expect(mockRetrievePrice).toHaveBeenCalledWith(proMonthly.id);
+      expect(mockRestoreAnnualAllowanceSchedule).not.toHaveBeenCalled();
+      expect(mockConvexMutation).not.toHaveBeenCalledWith(
+        "unitEconomics.recordRevenueEvent",
+        expect.anything(),
+      );
+      expect(mockConvexMutation).not.toHaveBeenCalledWith(
+        "extraUsage.checkAndMarkWebhook",
+        expect.not.objectContaining({ checkOnly: true }),
+      );
+    });
+
+    it("flags an unchanged bucket for review when Redis holds newer evidence", async () => {
+      mockAnnualSwitchPaid();
+      mockRestoreAnnualAllowanceSchedule.mockResolvedValue("stale" as never);
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(mockPostHogWarn).toHaveBeenCalledWith(
+        "billing_annual_allowance_schedule_unchanged",
+        expect.objectContaining({
+          stripe_invoice_id: "in_annual_switch",
+          replaced_period_end_ms: monthlyPeriodEnd * 1000,
+          outcomes: ["stale"],
+        }),
+      );
+    });
+
+    it("passes the signed credited invoice and annual allowance to the restore", async () => {
+      mockAnnualSwitchPaid({ creditedInvoiceId: "in_tier_change" });
+      mockRestoreAnnualAllowanceSchedule.mockResolvedValue("recorded" as never);
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(mockRestoreAnnualAllowanceSchedule).toHaveBeenCalledWith(
+        "user_annual",
+        "pro",
+        expect.objectContaining({
+          invoiceId: "in_annual_switch",
+          replacedPeriodEndMs: monthlyPeriodEnd * 1000,
+          creditedInvoiceId: "in_tier_change",
+          // The standard annual Price uses the tier allowance.
+          cycleAllocationPoints: undefined,
+        }),
+      );
+      // Recording a marker on a missing or timer-only bucket is not a defect.
+      expect(mockPostHogWarn).not.toHaveBeenCalledWith(
+        "billing_annual_allowance_schedule_unchanged",
+        expect.anything(),
+      );
+      expect(mockPostHogInfo).toHaveBeenCalledWith(
+        "billing_annual_allowance_schedule_restored",
+        expect.objectContaining({ outcomes: ["recorded"] }),
+      );
+    });
+
+    it("restores the schedule when the applied subscription update follows invoice.paid", async () => {
+      // invoice.paid is processed while Stripe still exposes the monthly item.
+      const invoice = mockAnnualSwitchPaid({ currentPrice: proMonthly });
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      expect(mockRestoreAnnualAllowanceSchedule).not.toHaveBeenCalled();
+      // That event found no tier stash; only the follow-up update is checked.
+      mockApplyProratedTierChangeBucket.mockClear();
+
+      mockAppliedSubscriptionUpdate({ invoice });
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(mockRetrieveSubscription).toHaveBeenLastCalledWith(
+        "sub_annual",
+        expect.anything(),
+      );
+      expect(mockRetrieveInvoice).toHaveBeenCalledWith("in_annual_switch");
+      expect(mockRestoreAnnualAllowanceSchedule).toHaveBeenCalledTimes(1);
+      expect(mockRestoreAnnualAllowanceSchedule).toHaveBeenCalledWith(
+        "user_annual",
+        "pro",
+        {
+          subscriptionId: "sub_annual",
+          invoiceId: "in_annual_switch",
+          occurredAtMs: switchedAt * 1000,
+          replacedPeriodEndMs: monthlyPeriodEnd * 1000,
+        },
+      );
+      // Same-tier switches never touch the stash-based tier migration.
+      expect(mockStashTierChangeBucketState).not.toHaveBeenCalled();
+      expect(mockApplyProratedTierChangeBucket).not.toHaveBeenCalled();
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {
+        name: "the latest invoice is unpaid",
+        setup: (invoice: Record<string, unknown>) => ({
+          invoice: { ...invoice, status: "open" },
+        }),
+      },
+      {
+        name: "the latest invoice belongs to another subscription",
+        setup: (invoice: Record<string, unknown>) => ({
+          invoice: {
+            ...invoice,
+            parent: { subscription_details: { subscription: "sub_other" } },
+          },
+        }),
+      },
+      {
+        name: "live Stripe state still exposes the monthly item",
+        setup: (invoice: Record<string, unknown>) => ({
+          invoice,
+          live: liveSubscription(proMonthly),
+        }),
+      },
+      {
+        name: "the live subscription has a pending update",
+        setup: (invoice: Record<string, unknown>) => ({
+          invoice,
+          live: {
+            ...liveSubscription(proYearly),
+            pending_update: { expires_at: switchedAt + day },
+          },
+        }),
+      },
+      {
+        name: "the live subscription is past due",
+        setup: (invoice: Record<string, unknown>) => ({
+          invoice,
+          live: { ...liveSubscription(proYearly), status: "past_due" },
+        }),
+      },
+      {
+        name: "the event replaced a different subscription item",
+        setup: (invoice: Record<string, unknown>) => ({
+          invoice,
+          previousItemId: "si_other",
+        }),
+      },
+    ])(
+      "leaves the bucket unchanged on subscription update when $name",
+      async ({ setup }) => {
+        const invoice = mockAnnualSwitchPaid();
+        mockAppliedSubscriptionUpdate(setup(invoice));
+
+        const { POST } = await import("../route");
+        expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+        expect(mockRestoreAnnualAllowanceSchedule).not.toHaveBeenCalled();
+        expect(mockStashTierChangeBucketState).not.toHaveBeenCalled();
+      },
+    );
+
+    it("leaves the bucket unchanged on subscription update without a resolved user", async () => {
+      const invoice = mockAnnualSwitchPaid();
+      mockAppliedSubscriptionUpdate({ invoice });
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest.fn().mockResolvedValue([]),
+      } as never);
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(mockRestoreAnnualAllowanceSchedule).not.toHaveBeenCalled();
+    });
   });
 
   it("deactivates referral paid eligibility for deleted HackerAI subscriptions resolved from product fallback", async () => {
@@ -4211,6 +5002,862 @@ describe("POST /api/subscription/webhook", () => {
       }),
     );
   });
+
+  describe("subscription_deleted failure step", () => {
+    const requestId = "iad1::delqa-1794168000000-abcdef123456";
+    const build = "b".repeat(40);
+
+    // clearAllMocks keeps implementations; do not leak a throwing event fake.
+    afterEach(() => mockPostHogEvent.mockReset());
+
+    /** Payment-failed paused deletion whose success path enters every boundary. */
+    function mockPaymentFailedDeletion({
+      priceId = "price_PRIVATE_deleted",
+      latestInvoice = "in_PRIVATE_deleted",
+      failedMutation,
+      failure,
+    }: {
+      priceId?: string;
+      latestInvoice?: string | null;
+      failedMutation?: string;
+      failure?: Error;
+    } = {}) {
+      jest.replaceProperty(process, "env", {
+        ...process.env,
+        VERCEL_GIT_COMMIT_SHA: build,
+      });
+      mockGetReferralRewardConfig.mockReturnValue({
+        enabled: true,
+        referrerRewardDollars: 10,
+      });
+      mockConstructEvent.mockReturnValue({
+        id: "evt_PRIVATE_deleted",
+        type: "customer.subscription.deleted",
+        created: 1_790_000_000,
+        data: {
+          object: {
+            id: "sub_PRIVATE_deleted",
+            customer: "cus_PRIVATE_deleted",
+            status: "canceled",
+            latest_invoice: latestInvoice,
+            cancellation_details: { reason: "payment_failed" },
+            metadata: {
+              hackeraiPauseId: "pause_PRIVATE",
+              hackeraiPauseMonths: "2",
+              hackeraiPauseResumeAt: "1795000000000",
+            },
+            items: {
+              data: [
+                {
+                  id: "si_PRIVATE_deleted",
+                  quantity: 1,
+                  price: {
+                    id: priceId,
+                    lookup_key: null,
+                    recurring: {
+                      interval: "month",
+                      interval_count: 1,
+                      usage_type: "licensed",
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      });
+      mockRetrieveSubscription.mockResolvedValue({
+        id: "sub_PRIVATE_deleted",
+        metadata: {},
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: "price_PRIVATE_resolved",
+                lookup_key: "pro-monthly-plan",
+                unit_amount: 2500,
+                recurring: { interval: "month", interval_count: 1 },
+                product: { id: "prod_PRIVATE", name: "HackerAI Pro" },
+              },
+            },
+          ],
+        },
+      } as never);
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_PRIVATE_deleted",
+        metadata: { workOSOrganizationId: "org_PRIVATE_deleted" },
+      } as never);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([{ userId: "user_PRIVATE_deleted" }]),
+      } as never);
+      mockRetrieveInvoice.mockResolvedValue({
+        id: "in_PRIVATE_deleted",
+        customer: "cus_PRIVATE_deleted",
+        amount_due: 2500,
+        amount_remaining: 2500,
+        currency: "usd",
+        status: "open",
+        collection_method: "charge_automatically",
+        billing_reason: "subscription_cycle",
+        attempt_count: 4,
+        parent: {
+          subscription_details: { subscription: "sub_PRIVATE_deleted" },
+        },
+        payments: {
+          data: [
+            {
+              is_default: true,
+              payment: {
+                type: "payment_intent",
+                payment_intent: hydratedPaymentIntent(),
+              },
+            },
+          ],
+        },
+      } as never);
+      mockConvexMutation.mockImplementation((mutation) => {
+        if (mutation === failedMutation) return Promise.reject(failure);
+        return Promise.resolve(
+          mutation === "cancellationReasons.markCancellationCompleted"
+            ? { matchedCount: 1, updatedCount: 1 }
+            : mutation === "subscriptionPauses.markPauseEffective"
+              ? { updatedCount: 1 }
+              : mutation === "involuntaryChurn.recordEvent"
+                ? { inserted: true, priorFailureSeen: false }
+                : { alreadyProcessed: false },
+        );
+      });
+    }
+
+    const mutationCalls = (name: string) =>
+      mockConvexMutation.mock.calls.filter(([mutation]) => mutation === name)
+        .length;
+
+    /** Count each external effect so a failed request cannot hide a replay. */
+    const deletionProgress = () => ({
+      subscriptionLookups: mockRetrieveSubscription.mock.calls.length,
+      customerLookups: mockRetrieveCustomer.mock.calls.length,
+      cancellationCompletions: mutationCalls(
+        "cancellationReasons.markCancellationCompleted",
+      ),
+      pauseUpdates: mutationCalls("subscriptionPauses.markPauseEffective"),
+      referralUpdates: mutationCalls(
+        "referrals.setReferralCodesPaidEligibility",
+      ),
+      invoiceReads: mockRetrieveInvoice.mock.calls.length,
+      churnRecords: mutationCalls("involuntaryChurn.recordEvent"),
+      paymentFailedEvents: mockPostHogEvent.mock.calls.filter(
+        ([event]) => event === PAID_FUNNEL_EVENTS.billingPaymentFailed,
+      ).length,
+      invoiceVoids: mockVoidInvoice.mock.calls.length,
+      idempotencyChecks: mutationCalls("extraUsage.checkAndMarkWebhook"),
+    });
+
+    const failureContexts = () =>
+      mockPostHogWarn.mock.calls.filter(
+        ([event]) => event === "subscription_webhook_failure_context",
+      );
+
+    const noProgress = {
+      subscriptionLookups: 0,
+      customerLookups: 0,
+      cancellationCompletions: 0,
+      pauseUpdates: 0,
+      referralUpdates: 0,
+      invoiceReads: 0,
+      churnRecords: 0,
+      paymentFailedEvents: 0,
+      invoiceVoids: 0,
+      // Only the check-only read; a failure must never mark the event processed.
+      idempotencyChecks: 1,
+    };
+    const throughReferral = {
+      ...noProgress,
+      subscriptionLookups: 1,
+      customerLookups: 1,
+      cancellationCompletions: 1,
+      pauseUpdates: 1,
+      referralUpdates: 1,
+    };
+
+    it.each([
+      {
+        step: "void_unpaid_canceled_renewal_invoice",
+        arrange: (failure: Error) => {
+          mockPaymentFailedDeletion({
+            priceId: HACKERAI_PRO_20_MONTHLY_PRICE_ID,
+          });
+          mockRetrieveInvoice.mockRejectedValueOnce(failure as never);
+        },
+        thrown: "original",
+        progress: { ...noProgress, invoiceReads: 1 },
+      },
+      {
+        step: "record_cancellation_completed",
+        arrange: (failure: Error) =>
+          mockPaymentFailedDeletion({
+            failedMutation: "cancellationReasons.markCancellationCompleted",
+            failure,
+          }),
+        thrown: "original",
+        progress: {
+          ...noProgress,
+          subscriptionLookups: 1,
+          customerLookups: 1,
+          cancellationCompletions: 1,
+        },
+      },
+      {
+        // The handler's own hydration throw follows this boundary's null result.
+        step: "retrieve_invoice_for_failure_analytics",
+        arrange: (failure: Error) => {
+          mockPaymentFailedDeletion();
+          mockRetrieveInvoice.mockRejectedValueOnce(failure as never);
+        },
+        thrown: "Failed to hydrate payment-failed invoice",
+        progress: { ...throughReferral, invoiceReads: 1 },
+      },
+      {
+        step: "record_involuntary_churn_event",
+        arrange: (failure: Error) =>
+          mockPaymentFailedDeletion({
+            failedMutation: "involuntaryChurn.recordEvent",
+            failure,
+          }),
+        thrown: "original",
+        progress: { ...throughReferral, invoiceReads: 1, churnRecords: 1 },
+      },
+      {
+        step: "emit_billing_payment_failed",
+        arrange: (failure: Error) => {
+          mockPaymentFailedDeletion();
+          mockPostHogEvent.mockImplementation((event) => {
+            if (event === PAID_FUNNEL_EVENTS.billingPaymentFailed)
+              throw failure;
+          });
+        },
+        thrown: "original",
+        progress: {
+          ...throughReferral,
+          invoiceReads: 1,
+          churnRecords: 1,
+          paymentFailedEvents: 1,
+        },
+      },
+      {
+        // A synchronous throw after the referral update must not blame it.
+        step: "require_payment_failed_invoice_id",
+        arrange: () => mockPaymentFailedDeletion({ latestInvoice: null }),
+        thrown: "is missing its latest invoice",
+        progress: throughReferral,
+      },
+    ])(
+      "records $step as the last entered deletion step",
+      async ({ step, arrange, thrown, progress }) => {
+        const failure = new Error("PRIVATE_FAILURE");
+        arrange(failure);
+        const { POST } = await import("../route");
+        const rejection = expect(
+          POST(makeWebhookRequest({ requestId })),
+        ).rejects;
+        if (thrown === "original") await rejection.toBe(failure);
+        else await rejection.toThrow(thrown);
+
+        expect(deletionProgress()).toEqual(progress);
+        expect(failureContexts()).toEqual([
+          [
+            "subscription_webhook_failure_context",
+            {
+              diagnostic_version: 1,
+              webhook_phase: "subscription_deleted",
+              subscription_deleted_step: step,
+              request_id: requestId,
+              web_build_commit: build,
+            },
+          ],
+        ]);
+        expect(JSON.stringify(failureContexts())).not.toContain("PRIVATE");
+      },
+    );
+
+    it("keeps the deletion step request-local and omits it in other phases", async () => {
+      const deletionFailure = new Error("PRIVATE_DELETION");
+      mockPaymentFailedDeletion({
+        failedMutation: "cancellationReasons.markCancellationCompleted",
+        failure: deletionFailure,
+      });
+      const { POST } = await import("../route");
+      await expect(POST(makeWebhookRequest({ requestId }))).rejects.toBe(
+        deletionFailure,
+      );
+
+      const { subscription } = mockLateRenewal();
+      subscription.cancellation_details.reason = "cancellation_requested";
+      const invoiceFailure = new Error("PRIVATE_INVOICE");
+      mockUpdateInvoice.mockRejectedValueOnce(invoiceFailure as never);
+      await expect(POST(makeWebhookRequest({ requestId }))).rejects.toBe(
+        invoiceFailure,
+      );
+
+      expect(failureContexts()).toEqual([
+        [
+          "subscription_webhook_failure_context",
+          expect.objectContaining({
+            webhook_phase: "subscription_deleted",
+            subscription_deleted_step: "record_cancellation_completed",
+          }),
+        ],
+        [
+          "subscription_webhook_failure_context",
+          {
+            diagnostic_version: 1,
+            webhook_phase: "invoice_paid",
+            request_id: requestId,
+            web_build_commit: build,
+          },
+        ],
+      ]);
+    });
+  });
+
+  describe("default-card recovery failure step", () => {
+    const requestId = "iad1::cardqa-1794168000000-abcdef123456";
+    const build = "c".repeat(40);
+
+    // clearAllMocks keeps implementations and one-shot values; reset the
+    // boundaries these cases make throw so no failure leaks into later tests.
+    afterEach(() => {
+      for (const mock of [
+        mockPostHogEvent,
+        mockRetrieveCustomer,
+        mockHasActiveSuspensionForUser,
+        mockListSubscriptions,
+        mockRetrieveSubscription,
+        mockRetrieveInvoice,
+        mockListStripeEvents,
+        mockUpdateSubscription,
+        mockPayInvoice,
+      ])
+        mock.mockReset();
+    });
+
+    /**
+     * A renewal recovery whose success path enters every boundary: the
+     * customer scope replaces a stale subscription default before paying.
+     */
+    function mockCardRecovery({
+      scope = "customer",
+      failedMutation,
+      failure,
+      laterSubscriptionUpdateFailure = false,
+    }: {
+      scope?: "customer" | "subscription";
+      failedMutation?: string;
+      failure?: Error;
+      laterSubscriptionUpdateFailure?: boolean;
+    } = {}) {
+      jest.replaceProperty(process, "env", {
+        ...process.env,
+        VERCEL_GIT_COMMIT_SHA: build,
+      });
+      const created = Math.floor(Date.now() / 1000);
+      mockConstructEvent.mockReturnValue(
+        scope === "customer"
+          ? {
+              id: "evt_PRIVATE_card",
+              type: "customer.updated",
+              created,
+              data: {
+                object: {
+                  id: "cus_PRIVATE_card",
+                  invoice_settings: {
+                    default_payment_method: "pm_PRIVATE_new",
+                  },
+                },
+                previous_attributes: {
+                  invoice_settings: {
+                    default_payment_method: "pm_PRIVATE_old",
+                  },
+                },
+              },
+            }
+          : {
+              id: "evt_PRIVATE_card",
+              type: "customer.subscription.updated",
+              created,
+              data: {
+                object: {
+                  id: "sub_PRIVATE_card",
+                  customer: "cus_PRIVATE_card",
+                  default_payment_method: "pm_PRIVATE_new",
+                  cancel_at_period_end: false,
+                  metadata: {},
+                },
+                previous_attributes: {
+                  default_payment_method: "pm_PRIVATE_old",
+                  // Makes the later, unrelated handler write a reversal.
+                  ...(laterSubscriptionUpdateFailure && {
+                    cancel_at_period_end: true,
+                  }),
+                },
+              },
+            },
+      );
+      mockRetrieveCustomer.mockResolvedValue({
+        id: "cus_PRIVATE_card",
+        metadata: { workOSOrganizationId: "org_PRIVATE_card" },
+        invoice_settings: { default_payment_method: "pm_PRIVATE_new" },
+      } as never);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([{ userId: "user_PRIVATE_card" }]),
+      } as never);
+      mockHasActiveSuspensionForUser.mockResolvedValue(false as never);
+      mockListSubscriptions.mockResolvedValue({
+        data: [{ id: "sub_PRIVATE_card", status: "past_due" }],
+        has_more: false,
+      } as never);
+      const subscription = {
+        id: "sub_PRIVATE_card",
+        status: "past_due",
+        customer: "cus_PRIVATE_card",
+        collection_method: "charge_automatically",
+        default_payment_method:
+          scope === "customer" ? "pm_PRIVATE_old" : "pm_PRIVATE_new",
+        latest_invoice: "in_PRIVATE_card",
+        metadata: {},
+        items: {
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: "price_PRIVATE_card",
+                lookup_key: "pro-plus-monthly-plan",
+                recurring: { interval: "month", interval_count: 1 },
+                product: {
+                  id: "prod_PRIVATE_card",
+                  name: "HackerAI Pro Plus",
+                  metadata: {},
+                },
+              },
+            },
+          ],
+        },
+      };
+      mockRetrieveSubscription.mockResolvedValue(subscription as never);
+      mockRetrieveInvoice.mockResolvedValue({
+        id: "in_PRIVATE_card",
+        customer: "cus_PRIVATE_card",
+        amount_due: 6000,
+        amount_remaining: 6000,
+        currency: "usd",
+        status: "open",
+        collection_method: "charge_automatically",
+        billing_reason: "subscription_cycle",
+        attempt_count: 2,
+        parent: { subscription_details: { subscription: "sub_PRIVATE_card" } },
+        payments: {
+          data: [
+            {
+              is_default: true,
+              payment: {
+                type: "payment_intent",
+                payment_intent: hydratedPaymentIntent(),
+              },
+            },
+          ],
+        },
+      } as never);
+      mockListStripeEvents.mockResolvedValue({
+        data: [],
+        has_more: false,
+      } as never);
+      mockUpdateSubscription.mockResolvedValue({} as never);
+      mockPayInvoice.mockResolvedValue({ status: "paid" } as never);
+      mockConvexMutation.mockImplementation((mutation) => {
+        if (mutation === failedMutation) return Promise.reject(failure);
+        return Promise.resolve(
+          mutation === "involuntaryChurn.recordEvent"
+            ? {
+                inserted: true,
+                priorFailureSeen: true,
+                recoveryResult: "payment_method_updated",
+              }
+            : { alreadyProcessed: false },
+        );
+      });
+      return { subscription };
+    }
+
+    const mutationCalls = (name: string) =>
+      mockConvexMutation.mock.calls.filter(([mutation]) => mutation === name)
+        .length;
+
+    /** Count each external effect so a failed request cannot hide a charge. */
+    const recoveryProgress = () => ({
+      customerLookups: mockRetrieveCustomer.mock.calls.length,
+      suspensionChecks: mockHasActiveSuspensionForUser.mock.calls.length,
+      subscriptionLists: mockListSubscriptions.mock.calls.length,
+      subscriptionLookups: mockRetrieveSubscription.mock.calls.length,
+      cardSelectedEvents: mockPostHogEvent.mock.calls.filter(
+        ([event]) => event === PAID_FUNNEL_EVENTS.paymentMethodUpdated,
+      ).length,
+      invoiceReads: mockRetrieveInvoice.mock.calls.length,
+      churnRecords: mutationCalls("involuntaryChurn.recordEvent"),
+      historyReads: mockListStripeEvents.mock.calls.length,
+      defaultUpdates: mockUpdateSubscription.mock.calls.length,
+      invoicePayments: mockPayInvoice.mock.calls.length,
+      // Only the check-only read; a failure must never mark the event processed.
+      idempotencyChecks: mutationCalls("extraUsage.checkAndMarkWebhook"),
+    });
+
+    const failureContexts = () =>
+      mockPostHogWarn.mock.calls.filter(
+        ([event]) => event === "subscription_webhook_failure_context",
+      );
+
+    const recoveryContext = (
+      phase: "customer_updated" | "subscription_updated",
+      step: string,
+      request = requestId,
+    ) => [
+      "subscription_webhook_failure_context",
+      {
+        diagnostic_version: 1,
+        webhook_phase: phase,
+        payment_method_recovery_diagnostic_version: 1,
+        payment_method_recovery_step: step,
+        request_id: request,
+        web_build_commit: build,
+      },
+    ];
+
+    const noProgress = {
+      customerLookups: 0,
+      suspensionChecks: 0,
+      subscriptionLists: 0,
+      subscriptionLookups: 0,
+      cardSelectedEvents: 0,
+      invoiceReads: 0,
+      churnRecords: 0,
+      historyReads: 0,
+      defaultUpdates: 0,
+      invoicePayments: 0,
+      idempotencyChecks: 1,
+    };
+    // The handler's freshness read precedes the shared user resolver's read.
+    const usersResolved = { ...noProgress, customerLookups: 2 };
+    const suspensionsChecked = { ...usersResolved, suspensionChecks: 1 };
+    const subscriptionsListed = { ...suspensionsChecked, subscriptionLists: 1 };
+    const subscriptionResolved = {
+      ...subscriptionsListed,
+      subscriptionLookups: 1,
+    };
+    const cardSelected = { ...subscriptionResolved, cardSelectedEvents: 1 };
+    const invoiceRead = { ...cardSelected, invoiceReads: 1 };
+    const churnRecorded = { ...invoiceRead, churnRecords: 1 };
+    const historyRead = { ...churnRecorded, historyReads: 1 };
+    const defaultUpdated = { ...historyRead, defaultUpdates: 1 };
+
+    it.each([
+      {
+        step: "retrieve_customer",
+        arrange: (failure: Error) =>
+          mockRetrieveCustomer.mockRejectedValueOnce(failure as never),
+        thrown: "original",
+        progress: { ...noProgress, customerLookups: 1 },
+      },
+      {
+        // The shared resolver swallows its read; the handler throws its own.
+        step: "resolve_customer_users",
+        arrange: (failure: Error) =>
+          mockRetrieveCustomer
+            .mockResolvedValueOnce({
+              id: "cus_PRIVATE_card",
+              invoice_settings: { default_payment_method: "pm_PRIVATE_new" },
+            } as never)
+            .mockRejectedValueOnce(failure as never),
+        thrown: "Payment recovery customer lookup failed",
+        progress: usersResolved,
+      },
+      {
+        step: "check_user_suspensions",
+        arrange: (failure: Error) =>
+          mockHasActiveSuspensionForUser.mockRejectedValueOnce(
+            failure as never,
+          ),
+        thrown: "original",
+        progress: suspensionsChecked,
+      },
+      {
+        step: "list_subscriptions",
+        arrange: (failure: Error) =>
+          mockListSubscriptions.mockRejectedValueOnce(failure as never),
+        thrown: "original",
+        progress: subscriptionsListed,
+      },
+      {
+        step: "resolve_subscription",
+        arrange: (failure: Error) =>
+          mockRetrieveSubscription.mockRejectedValueOnce(failure as never),
+        thrown: "original",
+        progress: subscriptionResolved,
+      },
+      {
+        step: "emit_payment_method_updated",
+        arrange: (failure: Error) =>
+          mockPostHogEvent.mockImplementation((event) => {
+            if (event === PAID_FUNNEL_EVENTS.paymentMethodUpdated)
+              throw failure;
+          }),
+        thrown: "original",
+        progress: cardSelected,
+      },
+      {
+        // The lookup helper swallows its read; the handler throws its own.
+        step: "retrieve_invoice",
+        arrange: (failure: Error) =>
+          mockRetrieveInvoice.mockRejectedValueOnce(failure as never),
+        thrown: "Payment recovery invoice lookup failed",
+        progress: invoiceRead,
+      },
+      {
+        step: "record_involuntary_churn_event",
+        failedMutation: "involuntaryChurn.recordEvent",
+        thrown: "original",
+        progress: churnRecorded,
+      },
+      {
+        // An eligibility read inside the shared helper must not blame the
+        // completed churn write that preceded it.
+        step: "recover_subscription_payment",
+        arrange: (
+          failure: Error,
+          { subscription }: ReturnType<typeof mockCardRecovery>,
+        ) => {
+          Object.defineProperty(subscription, "pause_collection", {
+            get: () => {
+              throw failure;
+            },
+          });
+        },
+        thrown: "original",
+        progress: churnRecorded,
+      },
+      {
+        step: "check_subscription_default_history",
+        arrange: (failure: Error) =>
+          mockListStripeEvents.mockRejectedValueOnce(failure as never),
+        thrown: "original",
+        progress: historyRead,
+      },
+      {
+        step: "update_subscription_default",
+        arrange: (failure: Error) =>
+          mockUpdateSubscription.mockRejectedValueOnce(failure as never),
+        thrown: "original",
+        progress: defaultUpdated,
+      },
+      {
+        step: "pay_invoice",
+        arrange: (failure: Error) =>
+          mockPayInvoice.mockRejectedValueOnce(failure as never),
+        thrown: "original",
+        progress: { ...defaultUpdated, invoicePayments: 1 },
+      },
+    ])(
+      "records $step as the last entered customer recovery step",
+      async ({ step, arrange, failedMutation, thrown, progress }) => {
+        const failure = new Error("PRIVATE_FAILURE");
+        const fixture = mockCardRecovery({ failedMutation, failure });
+        arrange?.(failure, fixture);
+        const { POST } = await import("../route");
+        const rejection = expect(
+          POST(makeWebhookRequest({ requestId })),
+        ).rejects;
+        if (thrown === "original") await rejection.toBe(failure);
+        else await rejection.toThrow(thrown);
+
+        expect(recoveryProgress()).toEqual(progress);
+        if (progress.defaultUpdates) {
+          expect(mockUpdateSubscription).toHaveBeenCalledWith(
+            "sub_PRIVATE_card",
+            { default_payment_method: "pm_PRIVATE_new" },
+            {
+              idempotencyKey: "recovery-card:sub_PRIVATE_card:evt_PRIVATE_card",
+            },
+          );
+        }
+        if (progress.invoicePayments) {
+          expect(mockPayInvoice).toHaveBeenCalledWith(
+            "in_PRIVATE_card",
+            { payment_method: "pm_PRIVATE_new" },
+            {
+              idempotencyKey: "recovery-payment:in_PRIVATE_card:pm_PRIVATE_new",
+            },
+          );
+          expect(
+            mockUpdateSubscription.mock.invocationCallOrder[0],
+          ).toBeLessThan(mockPayInvoice.mock.invocationCallOrder[0]);
+        }
+        expect(failureContexts()).toEqual([
+          recoveryContext("customer_updated", step),
+        ]);
+        expect(JSON.stringify(failureContexts())).not.toContain("PRIVATE");
+      },
+    );
+
+    it.each([
+      {
+        step: "resolve_subscription",
+        arrange: (failure: Error) =>
+          mockRetrieveSubscription.mockRejectedValueOnce(failure as never),
+        payments: 0,
+      },
+      {
+        // The subscription already uses the selected card: no history or update.
+        step: "pay_invoice",
+        arrange: (failure: Error) =>
+          mockPayInvoice.mockRejectedValueOnce(failure as never),
+        payments: 1,
+      },
+    ])(
+      "records $step for a subscription-scoped card selection",
+      async ({ step, arrange, payments }) => {
+        const failure = new Error("PRIVATE_FAILURE");
+        mockCardRecovery({ scope: "subscription" });
+        arrange(failure);
+        const { POST } = await import("../route");
+        await expect(POST(makeWebhookRequest({ requestId }))).rejects.toBe(
+          failure,
+        );
+
+        expect(recoveryProgress()).toEqual(
+          expect.objectContaining({
+            // Only the shared user resolver reads the customer.
+            customerLookups: 1,
+            subscriptionLists: 0,
+            historyReads: 0,
+            defaultUpdates: 0,
+            invoicePayments: payments,
+            idempotencyChecks: 1,
+          }),
+        );
+        expect(failureContexts()).toEqual([
+          recoveryContext("subscription_updated", step),
+        ]);
+      },
+    );
+
+    it("does not attribute a later subscription-update failure to completed recovery", async () => {
+      const laterFailure = new Error("PRIVATE_REVERSAL");
+      mockCardRecovery({
+        scope: "subscription",
+        laterSubscriptionUpdateFailure: true,
+        failedMutation: "cancellationReasons.markCancellationReversed",
+        failure: laterFailure,
+      });
+      const { POST } = await import("../route");
+      await expect(POST(makeWebhookRequest({ requestId }))).rejects.toBe(
+        laterFailure,
+      );
+
+      // Recovery finished, then the unrelated handler failed in the same phase.
+      expect(mockPayInvoice).toHaveBeenCalledTimes(1);
+      expect(
+        mutationCalls("cancellationReasons.markCancellationReversed"),
+      ).toBe(1);
+      expect(failureContexts()).toEqual([
+        [
+          "subscription_webhook_failure_context",
+          {
+            diagnostic_version: 1,
+            webhook_phase: "subscription_updated",
+            request_id: requestId,
+            web_build_commit: build,
+          },
+        ],
+      ]);
+    });
+
+    it("omits the recovery step after a successful recovery in a later phase", async () => {
+      mockCardRecovery();
+      const scheduleFailure = new Error("PRIVATE_SCHEDULE");
+      const { after } = await import("next/server");
+      jest.mocked(after).mockImplementationOnce(() => {
+        throw scheduleFailure;
+      });
+      const { POST } = await import("../route");
+      await expect(POST(makeWebhookRequest({ requestId }))).rejects.toBe(
+        scheduleFailure,
+      );
+
+      expect(recoveryProgress()).toEqual({
+        ...defaultUpdated,
+        invoicePayments: 1,
+      });
+      expect(failureContexts()).toEqual([
+        [
+          "subscription_webhook_failure_context",
+          {
+            diagnostic_version: 1,
+            webhook_phase: "schedule_flush",
+            request_id: requestId,
+            web_build_commit: build,
+          },
+        ],
+      ]);
+    });
+
+    it("keeps concurrent recovery steps request-local", async () => {
+      mockCardRecovery();
+      const payFailure = new Error("PRIVATE_PAY");
+      let payEntered!: () => void;
+      const payStarted = new Promise<void>((resolve) => {
+        payEntered = resolve;
+      });
+      let rejectPay!: (error: Error) => void;
+      mockPayInvoice.mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectPay = reject;
+            payEntered();
+          }),
+      );
+      const { POST } = await import("../route");
+      const paymentRequest = "iad1::payqa-1794168000000-abcdef123456";
+      const pendingPayment = expect(
+        POST(makeWebhookRequest({ requestId: paymentRequest })),
+      ).rejects.toBe(payFailure);
+      await payStarted;
+
+      // A second delivery fails earlier while the first is still paying.
+      const lookupFailure = new Error("PRIVATE_LOOKUP");
+      mockRetrieveSubscription.mockRejectedValueOnce(lookupFailure as never);
+      const lookupRequest = "iad1::subqa-1794168000000-abcdef123456";
+      await expect(
+        POST(makeWebhookRequest({ requestId: lookupRequest })),
+      ).rejects.toBe(lookupFailure);
+      rejectPay(payFailure);
+      await pendingPayment;
+
+      expect(mockPayInvoice).toHaveBeenCalledTimes(1);
+      expect(failureContexts()).toEqual([
+        recoveryContext(
+          "customer_updated",
+          "resolve_subscription",
+          lookupRequest,
+        ),
+        recoveryContext("customer_updated", "pay_invoice", paymentRequest),
+      ]);
+    });
+  });
+
   it("records reversals against the event's attempt and occurrence time", async () => {
     mockConstructEvent.mockReturnValue({
       id: "evt_reversed",

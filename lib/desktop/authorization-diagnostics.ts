@@ -2,7 +2,9 @@
  * Correlates a redeemed native Desktop authorization with its dispatched
  * command. This measures only the server decision after a valid request body
  * and Redis lookup; it cannot observe response delivery, native execution, or
- * requests that never reach a decision. Nothing here may affect approval.
+ * requests that never reach a decision. Separate content-free events report
+ * well-formed requests whose lookup yields no usable grant and the Redis stage
+ * that threw during redemption. Nothing here may affect approval.
  */
 
 const DIAGNOSTIC_VERSION = 1;
@@ -18,6 +20,35 @@ export type AuthorizationDiagnostic = {
 };
 
 export type DesktopAuthorizationDecision = "approved" | "mismatch";
+
+/**
+ * Why a well-formed operation id resolved to no grant. `empty_lookup` covers
+ * expired, never-issued and already-consumed ids alike: atomic GETDEL leaves
+ * nothing that could distinguish them without extra Redis state.
+ */
+export type DesktopAuthorizationLookupUnavailableReason =
+  "no_redis_client" | "empty_lookup" | "invalid_record";
+
+const LOOKUP_UNAVAILABLE_DIAGNOSTIC_VERSION = 1;
+const LOOKUP_UNAVAILABLE_WINDOW_MS = 60_000;
+const lookupUnavailableReportedAt = new Map<
+  DesktopAuthorizationLookupUnavailableReason,
+  number
+>();
+
+/**
+ * Where redemption threw: `redis_client` is client construction and `getdel`
+ * is the single SDK GETDEL call, including its transport and response parsing.
+ * Validating the returned JSON record cannot throw and is not a stage.
+ */
+export type DesktopAuthorizationRedemptionStage = "redis_client" | "getdel";
+
+const REDEMPTION_FAILED_DIAGNOSTIC_VERSION = 1;
+const REDEMPTION_FAILED_WINDOW_MS = 60_000;
+const redemptionFailedReportedAt = new Map<
+  DesktopAuthorizationRedemptionStage,
+  number
+>();
 
 /** Reads a plain data property without invoking getters or inherited values. */
 function ownDataValue(object: unknown, key: string): unknown {
@@ -121,6 +152,74 @@ export function recordDesktopAuthorizationDecision(
           lookupElapsed.clamped
             ? "clamped"
             : "within_bounds",
+      }),
+    );
+  } catch {
+    // Diagnostics must never change an authorization decision or response.
+  }
+}
+
+/**
+ * Emits the first unavailable lookup per reason per minute in this process.
+ * The window uses the monotonic clock, so wall-clock changes cannot reopen or
+ * extend it. Only fixed fields are logged; ids, keys, digests and stored
+ * records never reach this function.
+ */
+export function recordDesktopAuthorizationLookupUnavailable(
+  reason: DesktopAuthorizationLookupUnavailableReason,
+): void {
+  try {
+    const now = performance.now();
+    const reportedAt = lookupUnavailableReportedAt.get(reason);
+    if (
+      reportedAt !== undefined &&
+      now - reportedAt < LOOKUP_UNAVAILABLE_WINDOW_MS
+    ) {
+      return;
+    }
+    lookupUnavailableReportedAt.set(reason, now);
+    console.info(
+      JSON.stringify({
+        event: "desktop_authorization_lookup_unavailable",
+        desktop_authorization_lookup_unavailable_diagnostic_version:
+          LOOKUP_UNAVAILABLE_DIAGNOSTIC_VERSION,
+        reason,
+      }),
+    );
+  } catch {
+    // Diagnostics must never change an authorization decision or response.
+  }
+}
+
+/**
+ * Emits the first thrown redemption per stage per minute in this process,
+ * with monotonic elapsed time since redemption began. The thrown value is
+ * never passed here, so its class, message and properties cannot be logged;
+ * neither can ids, keys, digests or stored records.
+ */
+export function recordDesktopAuthorizationRedemptionFailed(
+  stage: DesktopAuthorizationRedemptionStage,
+  redemptionStartedAt: number,
+): void {
+  try {
+    const now = performance.now();
+    const reportedAt = redemptionFailedReportedAt.get(stage);
+    if (
+      reportedAt !== undefined &&
+      now - reportedAt < REDEMPTION_FAILED_WINDOW_MS
+    ) {
+      return;
+    }
+    redemptionFailedReportedAt.set(stage, now);
+    const elapsed = boundedMs(now - redemptionStartedAt);
+    console.info(
+      JSON.stringify({
+        event: "desktop_authorization_redemption_failed",
+        desktop_authorization_redemption_failed_diagnostic_version:
+          REDEMPTION_FAILED_DIAGNOSTIC_VERSION,
+        stage,
+        redemption_elapsed_ms: elapsed.ms,
+        timing_status: elapsed.clamped ? "clamped" : "within_bounds",
       }),
     );
   } catch {

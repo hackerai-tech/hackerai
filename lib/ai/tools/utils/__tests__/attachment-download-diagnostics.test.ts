@@ -6,6 +6,7 @@ import {
   recordAttachmentCommandReceiver,
   recordAttachmentDownloadRoute,
   recordAttachmentCommandSetupAttempt,
+  readAttachmentCommandReceiverClientError,
   type AttachmentCommandReceiver,
 } from "../attachment-download-diagnostics";
 
@@ -272,6 +273,267 @@ it("bounds timeout wording scans and retains it through existing boundary and co
     getAttachmentDownloadFailureContext(copy)?.attachment_download_exit_code,
   ).toBe(28);
 });
+
+const progress = (
+  n: string,
+  c: string,
+  a: string,
+  h: string,
+  b: string,
+  r: string,
+) => `hackerai_curl_progress_v1 n=${n} c=${c} a=${a} h=${h} b=${b} r=${r}`;
+const zero = "0.000000";
+const lookupOnly = progress("0.004211", zero, zero, "000", "0", zero);
+const afterTls = ["0.004211", "0.031002", "0.129800"] as const;
+const progressFields = (curlProgressStdout?: string, overrides = {}) =>
+  getAttachmentDownloadFailureContext(
+    recordAttachmentDownloadFailure(new Error("private original"), {
+      ...input,
+      exitCode: 28,
+      stderr: "curl: (28) private detail",
+      curlProgressStdout,
+      ...overrides,
+    }),
+  );
+
+it.each([
+  [progress(zero, zero, zero, "000", "0", zero), "none_positive"],
+  // Measured stall before any TLS/HTTP bytes: no status, so no response.
+  [`${progress("0.000037", zero, zero, "000", "0", zero)}\n`, "name_lookup"],
+  [progress("0.004211", "0.031002", zero, "000", "0", zero), "connect"],
+  // Measured stall after TLS, before headers.
+  [`${progress(...afterTls, "000", "0", zero)}\r\n`, "tls_handshake"],
+  [progress(...afterTls, "200", "0", zero), "response_status_observed"],
+  // Measured stalled body: a status and positive downloaded bytes.
+  [progress(...afterTls, "200", "21", zero), "response_body_observed"],
+  // Plain HTTP never reports a TLS time; the status still proves a response.
+  [
+    progress("0.004211", "0.031002", zero, "206", "4096", zero),
+    "response_body_observed",
+  ],
+  // Redirect time accumulates across hops, so other values stay ambiguous.
+  [progress(...afterTls, "302", "0", "0.700000"), "redirected_or_ambiguous"],
+  [progress(...afterTls, "200", "21", "0.700000"), "redirected_or_ambiguous"],
+  [
+    progress(zero, zero, zero, "000", "0", "0.000001"),
+    "redirected_or_ambiguous",
+  ],
+])("keeps only the furthest completed curl stage: %j", (stdout, milestone) => {
+  const fields = progressFields(stdout);
+  expect(fields).toMatchObject({
+    attachment_download_timeout_hint: "unclassified",
+    attachment_download_curl_progress_version: 1,
+    attachment_download_curl_progress_state: "observed",
+    attachment_download_curl_progress_milestone: milestone,
+    // The marker's status is never projected as a reported HTTP status.
+    attachment_download_reported_http_status: null,
+  });
+  expect(JSON.stringify(fields)).not.toMatch(
+    /\d\.\d|hackerai_curl|private|200|206|302|4096/,
+  );
+});
+
+it.each([
+  ["", "absent"],
+  [`${lookupOnly}\n${lookupOnly}\n`, "unrecognized"],
+  [`${lookupOnly}\nprivate https://private.example/object\n`, "unrecognized"],
+  [`private body bytes\n${lookupOnly}\n`, "unrecognized"],
+  [` ${lookupOnly}`, "unrecognized"],
+  [lookupOnly.slice(0, -4), "unrecognized"],
+  [lookupOnly.replace("0.004211", "0,004211"), "unrecognized"],
+  [lookupOnly.replace("0.004211", "-0.004211"), "unrecognized"],
+  [lookupOnly.replace(" r=0.000000", ""), "unrecognized"],
+  [lookupOnly.replace("_v1", "_v2"), "unrecognized"],
+  // Body bytes without any HTTP status are contradictory, never a response.
+  [progress(...afterTls, "000", "21", zero), "unrecognized"],
+  [progress(...afterTls, "099", "0", zero), "unrecognized"],
+  [progress(...afterTls, "600", "0", zero), "unrecognized"],
+  [progress(...afterTls, "20", "0", zero), "unrecognized"],
+  [progress(...afterTls, "200", "21.000000", zero), "unrecognized"],
+  [progress(...afterTls, "200", "-1", zero), "unrecognized"],
+  [progress(...afterTls, "200", "1".repeat(16), zero), "unrecognized"],
+  // The superseded marker shape is never read.
+  [
+    `hackerai_curl_progress_v1 n=${afterTls[0]} c=${afterTls[1]} a=${afterTls[2]} t=0.253703 r=${zero}`,
+    "unrecognized",
+  ],
+  [lookupOnly + " ".repeat(300), "unrecognized"],
+  ["private".repeat(100_000), "unrecognized"],
+])(
+  "never interprets missing, malformed or extra private stdout: %#",
+  (stdout, state) => {
+    const fields = progressFields(stdout);
+    expect(fields).toMatchObject({
+      attachment_download_curl_progress_version: 1,
+      attachment_download_curl_progress_state: state,
+      attachment_download_curl_progress_milestone: null,
+      attachment_download_timeout_hint: "unclassified",
+    });
+    expect(JSON.stringify(fields)).not.toMatch(/\d\.\d|hackerai_curl|private/);
+  },
+);
+
+// A curl write failure: the exit code names the local write phase, while the
+// marker shows only the last positive network boundary before it.
+const curl23Stderr =
+  "curl: (23) Failure writing output to destination, passed 16384 returned 4294967295";
+const bodyMarker = progress(...afterTls, "200", "16384", zero);
+
+it("keeps the last positive boundary for a final Windows Bash curl exit23", () => {
+  const original = Object.freeze(new Error("private original"));
+  expect(
+    recordAttachmentDownloadFailure(original, {
+      ...input,
+      exitCode: 23,
+      stderr: curl23Stderr,
+      directoryProbe: {
+        state: "returned",
+        output: "private df output",
+        truncated: false,
+      },
+      curlProgressStdout: `${bodyMarker}\r\n`,
+    }),
+  ).toBe(original);
+  const fields = getAttachmentDownloadFailureContext(original);
+  expect(fields).toMatchObject({
+    attachment_download_exit_code: 23,
+    attachment_download_stderr_signal: "other",
+    attachment_download_reported_http_status: null,
+    attachment_download_target_dir_exists: null,
+    attachment_download_target_dir_writable: null,
+    attachment_download_curl_progress_version: 1,
+    attachment_download_curl_progress_state: "observed",
+    attachment_download_curl_progress_milestone: "response_body_observed",
+  });
+  // Exit23 gains no timeout wording; the marker never becomes a status.
+  expect(fields).not.toHaveProperty("attachment_download_timeout_hint");
+  expect(Object.keys(original)).toEqual([]);
+  expect(JSON.stringify(fields)).not.toMatch(
+    /\d\.\d|hackerai_curl|private|200|16384|4294967295|destination/,
+  );
+  // The same strict parser: absent or repeated markers are never read.
+  for (const [stdout, state] of [
+    ["", "absent"],
+    [`${bodyMarker}\n${bodyMarker}\n`, "unrecognized"],
+  ] as const)
+    expect(
+      progressFields(stdout, { exitCode: 23, stderr: curl23Stderr }),
+    ).toMatchObject({
+      attachment_download_curl_progress_state: state,
+      attachment_download_curl_progress_milestone: null,
+    });
+});
+
+it.each([
+  ["not supplied by the caller", undefined, {}],
+  ["a non-28 exit", lookupOnly, { exitCode: 7 }],
+  [
+    "a real Windows curl exit56 receive failure",
+    bodyMarker,
+    { exitCode: 56, stderr: "curl: (56) Recv failure: Connection was reset" },
+  ],
+  // Windows Bash stays exit28/23-only; the cloud's exit35 scope is separate.
+  ["a Windows exit 35", lookupOnly, { exitCode: 35 }],
+  ["successful exit", lookupOnly, { exitCode: 0 }],
+  ["Windows cmd", lookupOnly, { shell: "cmd" }],
+  ["POSIX Bash", lookupOnly, { platform: "posix" }],
+  ["unknown platform", lookupOnly, { platform: "unknown" }],
+  ["wget", lookupOnly, { httpClient: "wget" }],
+  ["PowerShell", lookupOnly, { httpClient: "powershell" }],
+  // Exit23 is read only on the Windows Bash curl scope.
+  [
+    "Windows cmd exit23",
+    bodyMarker,
+    { exitCode: 23, stderr: curl23Stderr, shell: "cmd" },
+  ],
+  [
+    "POSIX Bash exit23",
+    bodyMarker,
+    { exitCode: 23, stderr: curl23Stderr, platform: "posix" },
+  ],
+  [
+    "unknown-platform exit23",
+    bodyMarker,
+    { exitCode: 23, stderr: curl23Stderr, platform: "unknown" },
+  ],
+  [
+    "wget exit23",
+    bodyMarker,
+    { exitCode: 23, stderr: curl23Stderr, httpClient: "wget" },
+  ],
+] as const)("omits curl progress for %s", (_, stdout, overrides) => {
+  const fields = progressFields(stdout, overrides);
+  expect(fields).toBeDefined();
+  expect(Object.keys(fields!).some((key) => key.includes("progress"))).toBe(
+    false,
+  );
+});
+
+// The generic E2B shape: platform stays unknown, shell bash, client curl.
+const cloudProgressFields = (
+  exitCode: number,
+  cloudCurlProgressStdout?: string,
+  overrides = {},
+) =>
+  getAttachmentDownloadFailureContext(
+    recordAttachmentDownloadFailure(new Error("private original"), {
+      ...input,
+      platform: "unknown",
+      exitCode,
+      stderr: `curl: (${exitCode}) private detail`,
+      cloudCurlProgressStdout,
+      ...overrides,
+    }),
+  );
+
+it.each([28, 35])(
+  "reads a cloud curl exit%i marker only through the shared strict parser",
+  (exitCode) => {
+    const cases = [
+      [progress(...afterTls, "000", "0", zero), "observed", "tls_handshake"],
+      ["", "absent", null],
+      [
+        `${lookupOnly}\nprivate https://private.example/x`,
+        "unrecognized",
+        null,
+      ],
+    ] as const;
+    for (const [stdout, state, milestone] of cases) {
+      const fields = cloudProgressFields(exitCode, stdout);
+      expect(fields).toMatchObject({
+        attachment_download_exit_code: exitCode,
+        attachment_download_curl_progress_version: 1,
+        attachment_download_curl_progress_state: state,
+        attachment_download_curl_progress_milestone: milestone,
+      });
+      expect(JSON.stringify(fields)).not.toMatch(
+        /\d\.\d|hackerai_curl|private/,
+      );
+    }
+  },
+);
+
+it.each([
+  ["not supplied by the caller", 28, undefined, {}],
+  ["another curl exit", 7, lookupOnly, {}],
+  // The Windows exit23 scope never extends to the cloud input.
+  ["a cloud curl exit23", 23, lookupOnly, {}],
+  ["successful exit", 0, lookupOnly, {}],
+  // The cloud input never applies to a local transport's platform or client.
+  ["a Windows platform", 28, lookupOnly, { platform: "windows" }],
+  ["a POSIX platform", 35, lookupOnly, { platform: "posix" }],
+  ["cmd", 28, lookupOnly, { shell: "cmd" }],
+  ["wget", 35, lookupOnly, { httpClient: "wget" }],
+] as const)(
+  "omits cloud curl progress for %s",
+  (_, exitCode, stdout, overrides) => {
+    const fields = cloudProgressFields(exitCode, stdout, overrides);
+    expect(fields).toBeDefined();
+    expect(Object.keys(fields!).some((key) => key.includes("progress"))).toBe(
+      false,
+    );
+  },
+);
 
 const curl1Protocol =
   'curl: (1) Protocol "privateproto" not supported or disabled in libcurl';
@@ -700,6 +962,230 @@ it("adds curl35 fields without changing other context and retains them through b
   expect(Object.keys(original)).toEqual([]);
 });
 
+// Linux curl/OpenSSL exit60 wording; hosts here are privacy canaries.
+const curl60 = (reason: string) =>
+  `curl: (60) SSL certificate problem: ${reason}`;
+const curl60Expired = curl60("certificate has expired");
+const curl60HostMismatch =
+  "curl: (60) SSL: no alternative certificate subject name matches target host name 'private.example'";
+const curl60Footer = [
+  "More details here: https://curl.se/docs/sslcerts.html",
+  "",
+  "curl failed to verify the legitimacy of the server and therefore could not",
+  "establish a secure connection to it. To learn more about this situation and",
+  "how to fix it, please visit the web page mentioned above.",
+].join("\n");
+const curl60PrivacyCanary =
+  /private|secret|token|curl\.se|legitimacy|certificate problem|has expired|not yet valid|issuer cert|first cert|self[- ]signed|subject name|target host|clock/;
+// The generic E2B caller's own confirmed-exit opt-in.
+const cloudCurl60 = {
+  ...input,
+  platform: "unknown" as const,
+  exitCode: 60,
+  cloudCurlExitObserved: true as const,
+};
+const curl60Fields = (stderr: string, overrides: object = {}) =>
+  getAttachmentDownloadFailureContext(
+    recordAttachmentDownloadFailure(new Error("private original"), {
+      ...cloudCurl60,
+      stderr: `${stderr}\nhttps://private.example/secret?token=private`,
+      ...overrides,
+    }),
+  );
+
+it.each([
+  [curl60Expired, true, "certificate_expired"],
+  [`${curl60Expired}\r\n${curl60Footer}\r\n`, true, "certificate_expired"],
+  [curl60("certificate is not yet valid"), true, "certificate_not_yet_valid"],
+  [
+    curl60("certificate is not yet valid or the system clock is incorrect"),
+    true,
+    "certificate_not_yet_valid",
+  ],
+  [
+    curl60("unable to get local issuer certificate"),
+    true,
+    "issuer_unavailable",
+  ],
+  [curl60("unable to get issuer certificate"), true, "issuer_unavailable"],
+  [
+    curl60("unable to verify the first certificate"),
+    true,
+    "issuer_unavailable",
+  ],
+  // OpenSSL 3 hyphenates what 1.1.1 printed with a space.
+  [curl60("self-signed certificate"), true, "self_signed"],
+  [curl60("self signed certificate"), true, "self_signed"],
+  [
+    curl60("self-signed certificate in certificate chain"),
+    true,
+    "self_signed_in_chain",
+  ],
+  [
+    curl60("self signed certificate in certificate chain"),
+    true,
+    "self_signed_in_chain",
+  ],
+  [curl60HostMismatch, true, "hostname_mismatch"],
+  [
+    curl60HostMismatch.replace("target host name", "target hostname"),
+    true,
+    "hostname_mismatch",
+  ],
+  [`${curl60Expired}\n${curl60Expired}`, true, "certificate_expired"],
+  [`${curl60Expired}\n${curl60HostMismatch}`, true, "multiple"],
+  // Other or incomplete wording stays unclassified.
+  [curl60("certificate revoked"), true, "unclassified"],
+  ["curl: (60) SSL certificate verification failed", true, "unclassified"],
+  [curl60("private detail"), true, "unclassified"],
+  [`${curl60Expired} private suffix`, true, "unclassified"],
+  [curl60("Certificate has expired"), true, "unclassified"],
+  [curl60("certificate has expired "), true, "unclassified"],
+  [`${curl60HostMismatch} private`, true, "unclassified"],
+  [curl60HostMismatch.replace("'private.example'", "''"), true, "unclassified"],
+  [
+    curl60HostMismatch.replace("'private.example'", "'private'example'"),
+    true,
+    "unclassified",
+  ],
+  [curl60Expired.slice("curl: (60) ".length), false, "unclassified"],
+  [` ${curl60Expired}`, false, "unclassified"],
+  [`private prefix ${curl60Expired}`, false, "unclassified"],
+  [curl60Expired.replace("(60)", "(35)"), false, "unclassified"],
+  ["", false, "unclassified"],
+])(
+  "keeps only the closed public cloud curl60 wording family: %j",
+  (stderr, linePresent, hint) => {
+    const fields = curl60Fields(stderr);
+    expect(fields).toMatchObject({
+      attachment_download_platform: "unknown",
+      attachment_download_exit_code: 60,
+      attachment_download_reported_http_status: null,
+      attachment_download_curl60_version: 1,
+      attachment_download_curl60_line_present: linePresent,
+      attachment_download_curl60_hint: hint,
+    });
+    expect(JSON.stringify(fields)).not.toMatch(curl60PrivacyCanary);
+  },
+);
+
+const { cloudCurlExitObserved: _optIn, ...withoutOptIn } = cloudCurl60;
+const inheritedOptIn = Object.assign(
+  Object.create({ cloudCurlExitObserved: true }),
+  withoutOptIn,
+);
+const getterOptIn = Object.defineProperty(
+  { ...cloudCurl60 },
+  "cloudCurlExitObserved",
+  {
+    get: () => true,
+    enumerable: true,
+  },
+);
+
+it.each([
+  // A local Desktop or runner with an unrecognized OS has the same shape.
+  ["no confirmed-exit opt-in", { cloudCurlExitObserved: undefined }],
+  ["a non-true opt-in", { cloudCurlExitObserved: "true" }],
+  ["another curl exit", { exitCode: 35 }],
+  ["curl exit28", { exitCode: 28 }],
+  ["successful exit", { exitCode: 0 }],
+  ["a Windows platform", { platform: "windows" }],
+  ["a POSIX platform", { platform: "posix" }],
+  ["cmd", { shell: "cmd" }],
+  ["wget", { httpClient: "wget" }],
+] as const)("omits cloud curl60 fields for %s", (_, overrides) => {
+  const fields = curl60Fields(curl60Expired, overrides);
+  expect(fields).toBeDefined();
+  expect(Object.keys(fields!).some((key) => key.includes("curl60"))).toBe(
+    false,
+  );
+});
+
+it.each([
+  ["an inherited", inheritedOptIn],
+  ["a getter", getterOptIn],
+])("never reads %s cloud curl60 opt-in", (_, base) => {
+  const error = new Error("private original");
+  recordAttachmentDownloadFailure(
+    error,
+    Object.assign(base, { stderr: curl60Expired }),
+  );
+  const fields = getAttachmentDownloadFailureContext(error);
+  expect(fields).toMatchObject({ attachment_download_exit_code: 60 });
+  expect(Object.keys(fields!).some((key) => key.includes("curl60"))).toBe(
+    false,
+  );
+});
+
+it.each([
+  // A newline-terminated line before the cut remains complete.
+  [
+    `${"x".repeat(8000)}\r\n${curl60Expired}\r\n${"y".repeat(500)}`,
+    true,
+    "certificate_expired",
+  ],
+  // The budget can end exactly after the wording while the line continues.
+  [
+    `${"x".repeat(8192 - curl60Expired.length - 1)}\n${curl60Expired} private suffix`,
+    true,
+    "unclassified",
+  ],
+  // A public line cut by the existing budget is present but unclassified.
+  [`${"x".repeat(8150)}\n${curl60Expired}`, true, "unclassified"],
+  [`${"x".repeat(8192)}\n${curl60Expired}`, false, "unclassified"],
+])(
+  "classifies cloud curl60 wording only from lines completed before truncation (%#)",
+  (stderr, linePresent, hint) => {
+    expect(
+      getAttachmentDownloadFailureContext(
+        recordAttachmentDownloadFailure(new Error(), {
+          ...cloudCurl60,
+          stderr,
+        }),
+      ),
+    ).toMatchObject({
+      attachment_download_curl60_line_present: linePresent,
+      attachment_download_curl60_hint: hint,
+      attachment_download_stderr_truncated: true,
+    });
+  },
+);
+
+it("adds only the bounded curl60 group and retains it through boundary and copy propagation", () => {
+  const original = Object.freeze(new Error("private original"));
+  recordAttachmentDownloadFailure(original, {
+    ...cloudCurl60,
+    stderr: `${curl60HostMismatch}\n${curl60Footer}\n`,
+    cloudCurlProgressStdout: "hackerai_curl_progress_v1 private",
+  });
+  recordAttachmentDownloadRoute(original, "generic_command");
+  const copy = copyAttachmentDownloadFailureContext(
+    original,
+    new Error("private wrapper"),
+  );
+  const fields = getAttachmentDownloadFailureContext(copy)!;
+  expect(fields).toEqual({
+    attachment_download_diagnostic_version: 1,
+    attachment_download_platform: "unknown",
+    attachment_download_shell: "bash",
+    attachment_download_http_client: "curl",
+    attachment_download_exit_code: 60,
+    attachment_download_stderr_signal: "tls",
+    attachment_download_reported_http_status: null,
+    attachment_download_stderr_truncated: false,
+    attachment_download_curl60_version: 1,
+    attachment_download_curl60_line_present: true,
+    attachment_download_curl60_hint: "hostname_mismatch",
+    attachment_download_route_version: 1,
+    attachment_download_route: "generic_command",
+    attachment_download_boundary_present: false,
+  });
+  expect(JSON.stringify(fields)).not.toMatch(curl60PrivacyCanary);
+  expect(original.message).toBe("private original");
+  expect(Object.keys(original)).toEqual([]);
+});
+
 const notRecognized = (program: string) =>
   `'${program}' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n`;
 const powerShellParserError = [
@@ -1080,6 +1566,68 @@ it("retains the command hint through existing boundary and copy propagation", ()
   expect(Object.keys(original)).toEqual([]);
 });
 
+const notExecutable = "/system/bin/sh: curl: inaccessible or not found";
+const selectionFields = (error: object) =>
+  Object.fromEntries(
+    Object.entries(getAttachmentDownloadFailureContext(error) ?? {}).filter(
+      ([key]) => key.startsWith("attachment_client_selection_"),
+    ),
+  );
+
+it.each([
+  "current_probe_positive",
+  "cached_probe_positive",
+  "current_unverified_default",
+  "cached_unverified_default",
+] as const)(
+  "keeps the %s selection of a curl exit127 not-executable result through copy",
+  (clientSelection) => {
+    const original = recordAttachmentDownloadFailure(
+      Object.freeze(new Error("private original")),
+      { ...input, exitCode: 127, stderr: notExecutable, clientSelection },
+    );
+    const copy = copyAttachmentDownloadFailureContext(
+      original,
+      new Error("private wrapper"),
+    );
+    for (const error of [original, copy])
+      expect(selectionFields(error)).toEqual({
+        attachment_client_selection_version: 1,
+        attachment_client_selection_reason: clientSelection,
+      });
+    // Existing command-hint evidence for the same result is unchanged.
+    expect(getAttachmentDownloadFailureContext(copy)).toMatchObject({
+      attachment_download_exit_code: 127,
+      attachment_download_command_hint: "unclassified",
+    });
+  },
+);
+
+it.each([
+  ["another client", { httpClient: "wget" as const }],
+  ["another exit", { exitCode: 126 }],
+  ["command-not-found wording", { stderr: "sh: curl: not found" }],
+  [
+    "another program's wording",
+    { stderr: "sh: wget: inaccessible or not found" },
+  ],
+  ["an unrecorded selection", { clientSelection: undefined }],
+  ["an unknown value", { clientSelection: "private" as never }],
+])("omits client selection for %s", (_case, override) => {
+  const error = recordAttachmentDownloadFailure(new Error(), {
+    ...input,
+    exitCode: 127,
+    stderr: notExecutable,
+    clientSelection: "current_probe_positive",
+    ...override,
+  });
+  expect(getAttachmentDownloadFailureContext(error)).toHaveProperty(
+    "attachment_download_diagnostic_version",
+    1,
+  );
+  expect(selectionFields(error)).toEqual({});
+});
+
 const directoryKeys = [
   "attachment_download_directory_probe_version",
   "attachment_download_directory_probe_state",
@@ -1305,6 +1853,183 @@ it("retains receiver and setup context through the later existing boundary", () 
   expect(Object.keys(error)).toEqual([]);
 });
 
+const shellStageKeys = [
+  "attachment_download_shell_context_diagnostic_version",
+  "attachment_download_shell_context_stage",
+  "attachment_download_shell_context_detect_version",
+  "attachment_download_shell_context_detect_result",
+];
+const shellStageFields = (error: unknown) =>
+  Object.fromEntries(
+    Object.entries(getAttachmentDownloadFailureContext(error) ?? {}).filter(
+      ([key]) => shellStageKeys.includes(key),
+    ),
+  );
+
+it.each([
+  ["shell_context", "detect_shell", true],
+  ["shell_context", "native_path_conversion", true],
+  ["shell_context", undefined, false],
+  ["shell_context", "PRIVATE_PATH_CANARY", false],
+  ["shell_context", new String("detect_shell"), false],
+  ["http_client", "detect_shell", false],
+  ["download_command", "native_path_conversion", false],
+] as const)(
+  "binds the %s/%s shell-context stage only to its own closed phase",
+  (phase, stage, recorded) => {
+    const error = Object.freeze(new Error("private original"));
+    recordAttachmentCommandSetupAttempt(error, 1);
+    recordAttachmentDownloadBoundary(error, {
+      phase,
+      attempt: 0,
+      resultState: "not_observed",
+      shellContextStage: stage as never,
+    });
+    expect(shellStageFields(error)).toEqual(
+      recorded
+        ? {
+            attachment_download_shell_context_diagnostic_version: 1,
+            attachment_download_shell_context_stage: stage,
+          }
+        : {},
+    );
+    expect(getAttachmentDownloadFailureContext(error)).toMatchObject({
+      attachment_command_setup_attempt: 1,
+      attachment_download_phase: phase,
+    });
+    expect(
+      JSON.stringify(getAttachmentDownloadFailureContext(error)),
+    ).not.toMatch(/PRIVATE|private/);
+    expect(Object.keys(error)).toEqual([]);
+  },
+);
+
+it.each([
+  ["shell_context", "detect_shell", "rejected", true],
+  ["shell_context", "detect_shell", "nonzero_exit_minus_one", true],
+  ["shell_context", "detect_shell", "nonzero_exit_other", true],
+  ["shell_context", "detect_shell", undefined, false],
+  ["shell_context", "detect_shell", -1, false],
+  ["shell_context", "detect_shell", "PRIVATE_EXIT_CANARY", false],
+  ["shell_context", "native_path_conversion", "nonzero_exit_other", false],
+  ["shell_context", undefined, "rejected", false],
+  ["http_client", "detect_shell", "nonzero_exit_minus_one", false],
+] as const)(
+  "binds the %s/%s shell probe result %s only to its own closed stage",
+  (phase, stage, detect, recorded) => {
+    const error = Object.freeze(new Error("private original"));
+    recordAttachmentDownloadBoundary(error, {
+      phase,
+      attempt: 0,
+      resultState: "not_observed",
+      shellContextStage: stage as never,
+      shellContextDetectResult: detect as never,
+    });
+    const fields = shellStageFields(error);
+    expect(fields).toMatchObject(
+      recorded
+        ? {
+            attachment_download_shell_context_detect_version: 1,
+            attachment_download_shell_context_detect_result: detect,
+          }
+        : {},
+    );
+    if (!recorded) {
+      expect(fields).not.toHaveProperty(
+        "attachment_download_shell_context_detect_version",
+      );
+      expect(fields).not.toHaveProperty(
+        "attachment_download_shell_context_detect_result",
+      );
+    }
+    expect(
+      JSON.stringify(getAttachmentDownloadFailureContext(error)),
+    ).not.toMatch(/PRIVATE|private|-1/);
+    expect(Object.keys(error)).toEqual([]);
+  },
+);
+
+it("clears an earlier shell probe result when the same rejection is recorded again", () => {
+  const reused = Object.freeze(new Error("private reused"));
+  recordAttachmentDownloadBoundary(reused, {
+    phase: "shell_context",
+    attempt: 0,
+    resultState: "not_observed",
+    shellContextStage: "detect_shell",
+    shellContextDetectResult: "nonzero_exit_minus_one",
+  });
+  const copy = copyAttachmentDownloadFailureContext(reused, new Error());
+  // A later probe that never reached a result keeps only its own stage.
+  recordAttachmentDownloadBoundary(reused, {
+    phase: "shell_context",
+    attempt: 0,
+    resultState: "not_observed",
+    shellContextStage: "detect_shell",
+  });
+  expect(shellStageFields(reused)).toEqual({
+    attachment_download_shell_context_diagnostic_version: 1,
+    attachment_download_shell_context_stage: "detect_shell",
+  });
+  recordAttachmentDownloadBoundary(reused, {
+    phase: "shell_context",
+    attempt: 0,
+    resultState: "not_observed",
+    shellContextStage: "native_path_conversion",
+    shellContextDetectResult: "rejected",
+  });
+  expect(shellStageFields(reused)).toEqual({
+    attachment_download_shell_context_diagnostic_version: 1,
+    attachment_download_shell_context_stage: "native_path_conversion",
+  });
+  expect(shellStageFields(copy)).toEqual({
+    attachment_download_shell_context_diagnostic_version: 1,
+    attachment_download_shell_context_stage: "detect_shell",
+    attachment_download_shell_context_detect_version: 1,
+    attachment_download_shell_context_detect_result: "nonzero_exit_minus_one",
+  });
+});
+
+it("clears an earlier shell-context stage when the same rejection reaches a later boundary", () => {
+  const reused = Object.freeze(new Error("private reused"));
+  recordAttachmentDownloadBoundary(reused, {
+    phase: "shell_context",
+    attempt: 0,
+    resultState: "not_observed",
+    shellContextStage: "native_path_conversion",
+  });
+  const copy = copyAttachmentDownloadFailureContext(reused, new Error());
+  expect(shellStageFields(copy)).toEqual({
+    attachment_download_shell_context_diagnostic_version: 1,
+    attachment_download_shell_context_stage: "native_path_conversion",
+  });
+  recordAttachmentCommandSetupAttempt(reused, 2);
+  recordAttachmentDownloadBoundary(reused, {
+    phase: "download_command",
+    attempt: 1,
+    resultState: "not_observed",
+    // A later caller's stale observation is not this phase's evidence.
+    shellContextStage: "detect_shell",
+  });
+  expect(shellStageFields(reused)).toEqual({});
+  expect(getAttachmentDownloadFailureContext(reused)).toMatchObject({
+    attachment_command_setup_attempt: 2,
+    attachment_download_phase: "download_command",
+    attachment_download_attempt: 1,
+  });
+  // A later shell-context failure without an observed stage is not guessed.
+  recordAttachmentDownloadBoundary(reused, {
+    phase: "shell_context",
+    attempt: 0,
+    resultState: "not_observed",
+  });
+  expect(shellStageFields(reused)).toEqual({});
+  // The earlier copy keeps its own finite evidence.
+  expect(shellStageFields(copy)).toEqual({
+    attachment_download_shell_context_diagnostic_version: 1,
+    attachment_download_shell_context_stage: "native_path_conversion",
+  });
+});
+
 it("keeps setup attempts bounded and primitives unrecorded", () => {
   for (const attempt of [0, 3, 1.5, NaN]) {
     const error = new Error();
@@ -1348,5 +2073,413 @@ it("reports only the final rejection's receiver context when an earlier failure 
   expect(getAttachmentDownloadFailureContext(earlier)).toMatchObject({
     attachment_command_receiver_reason: "deadline",
     attachment_command_setup_attempt: 2,
+  });
+});
+
+const clientErrorKeys = [
+  "attachment_command_receiver_client_error_version",
+  "attachment_command_receiver_client_error_type",
+  "attachment_command_receiver_client_error_code",
+  "attachment_command_receiver_client_error_temporary",
+  "attachment_command_receiver_client_error_connection_limit_predicate",
+];
+const clientErrorFields = (error: unknown) =>
+  Object.fromEntries(
+    Object.entries(getAttachmentDownloadFailureContext(error) ?? {}).filter(
+      ([key]) => clientErrorKeys.includes(key),
+    ),
+  );
+const clientErrorReceiver: AttachmentCommandReceiver = {
+  ...deadlineReceiver,
+  reason: "client_error",
+  subscribedObserved: false,
+  publicationStarted: false,
+  publishCompleted: false,
+};
+
+it.each([
+  [
+    "a non-temporary connect rejection",
+    { type: "connect", error: { code: 3500, temporary: false } },
+    { type: "connect", code: "other", temporary: false },
+  ],
+  [
+    "a temporary transport failure",
+    { type: "transport", error: { code: 2, temporary: true } },
+    { type: "transport", code: 2, temporary: true },
+  ],
+  [
+    "the public connection-limit code",
+    { type: "connect", error: { code: 4503 } },
+    { type: "connect", code: 4503, temporary: "unavailable" },
+  ],
+  [
+    "the lowest code",
+    { type: "connect", error: { code: 0 } },
+    { type: "connect", code: 0 },
+  ],
+  [
+    "the highest SDK code",
+    { type: "connect", error: { code: 99 } },
+    { type: "connect", code: 99 },
+  ],
+  ["the first server code", { error: { code: 100 } }, { code: "other" }],
+  ["a negative code", { error: { code: -1 } }, { code: "other" }],
+  ["a fractional code", { error: { code: 1.5 } }, { code: "other" }],
+  ["a NaN code", { error: { code: NaN } }, { code: "other" }],
+  ["an infinite code", { error: { code: Infinity } }, { code: "other" }],
+  ["a numeric string code", { error: { code: "4503" } }, {}],
+  ["an object code", { error: { code: { valueOf: () => 4503 } } }, {}],
+  ["another SDK error type", { type: "subscribe" }, { type: "other" }],
+  ["a numeric type", { type: 7 }, {}],
+  ["a string temporary flag", { error: { temporary: "true" } }, {}],
+  ["a missing error", { type: "connect" }, { type: "connect" }],
+  [
+    "a primitive error",
+    { type: "transport", error: "PRIVATE" },
+    { type: "transport" },
+  ],
+  ["an absent context", undefined, {}],
+  ["a primitive context", "PRIVATE", {}],
+])("snapshots only closed SDK fields for %s", (_name, ctx, expected) => {
+  expect(readAttachmentCommandReceiverClientError(ctx, false)).toEqual({
+    type: "unavailable",
+    code: "unavailable",
+    temporary: "unavailable",
+    connectionLimitPredicate: false,
+    ...expected,
+  });
+});
+
+it("records the supplied connection-limit predicate without re-deriving it from the code", () => {
+  // The receiver's computed predicate is the single source; the reader never
+  // recomputes it from the code (or reads the message).
+  expect(
+    readAttachmentCommandReceiverClientError(
+      { type: "connect", error: { code: 3501, temporary: false } },
+      true,
+    ),
+  ).toMatchObject({ code: "other", connectionLimitPredicate: true });
+  expect(
+    readAttachmentCommandReceiverClientError(
+      { type: "connect", error: { code: 4503 } },
+      false,
+    ),
+  ).toMatchObject({ code: 4503, connectionLimitPredicate: false });
+});
+
+it("reads only own data fields of the SDK context without invoking getters or traps", () => {
+  const getter = jest.fn(() => {
+    throw new Error("PRIVATE_GETTER");
+  });
+  const error = { message: "PRIVATE_MESSAGE" };
+  for (const key of ["code", "temporary", "message"])
+    Object.defineProperty(error, key, { enumerable: true, get: getter });
+  const ctx = Object.defineProperty({ error }, "type", {
+    enumerable: true,
+    get: getter,
+  });
+  // Inherited values are not the SDK's own context.
+  const inherited = Object.create({ type: "connect", error: { code: 1 } });
+  const trap = jest.fn(() => {
+    throw new Error("PRIVATE_TRAP");
+  });
+  const hostile = new Proxy(
+    {},
+    { get: trap, getOwnPropertyDescriptor: trap, ownKeys: trap, has: trap },
+  );
+  for (const value of [ctx, inherited, hostile])
+    expect(readAttachmentCommandReceiverClientError(value, true)).toEqual({
+      type: "unavailable",
+      code: "unavailable",
+      temporary: "unavailable",
+      connectionLimitPredicate: true,
+    });
+  expect(getter).not.toHaveBeenCalled();
+});
+
+it("binds a complete closed client-error group only to a client_error receiver", () => {
+  const error = Object.freeze(new Error("PRIVATE_ORIGINAL"));
+  recordAttachmentCommandReceiver(error, {
+    ...clientErrorReceiver,
+    clientError: {
+      type: "connect",
+      code: 4503,
+      temporary: false,
+      connectionLimitPredicate: true,
+    },
+  });
+  expect(getAttachmentDownloadFailureContext(error)).toEqual({
+    attachment_command_receiver_version: 1,
+    attachment_command_receiver_reason: "client_error",
+    attachment_command_receiver_connected_observed: true,
+    attachment_command_receiver_subscribed_observed: false,
+    attachment_command_receiver_publication_started: false,
+    attachment_command_receiver_publish_completed: false,
+    attachment_command_receiver_first_message_observed: false,
+    attachment_command_receiver_client_error_version: 1,
+    attachment_command_receiver_client_error_type: "connect",
+    attachment_command_receiver_client_error_code: 4503,
+    attachment_command_receiver_client_error_temporary: false,
+    attachment_command_receiver_client_error_connection_limit_predicate: true,
+  });
+  expect(Object.keys(error)).toEqual([]);
+
+  const other = new Error("PRIVATE_OTHER");
+  recordAttachmentCommandReceiver(other, {
+    ...deadlineReceiver,
+    clientError: {
+      type: "transport",
+      code: 1,
+      temporary: true,
+      connectionLimitPredicate: false,
+    },
+  });
+  expect(clientErrorFields(other)).toEqual({});
+  expect(getAttachmentDownloadFailureContext(other)).toMatchObject({
+    attachment_command_receiver_reason: "deadline",
+  });
+});
+
+it.each([
+  ["an unknown type", { type: "PRIVATE" }],
+  ["an unlisted code", { code: 4504 }],
+  ["a numeric string code", { code: "4503" }],
+  ["a non-finite code", { code: Infinity }],
+  ["a string temporary flag", { temporary: "false" }],
+  ["a string predicate", { connectionLimitPredicate: "true" }],
+  ["a missing predicate", { connectionLimitPredicate: undefined }],
+])("omits the whole client-error group for %s", (_name, change) => {
+  const error = new Error("PRIVATE_ORIGINAL");
+  recordAttachmentCommandReceiver(error, {
+    ...clientErrorReceiver,
+    clientError: {
+      type: "connect",
+      code: 3,
+      temporary: true,
+      connectionLimitPredicate: false,
+      ...(change as object),
+    } as never,
+  });
+  expect(clientErrorFields(error)).toEqual({});
+  // The existing receiver fields are still recorded.
+  expect(getAttachmentDownloadFailureContext(error)).toMatchObject({
+    attachment_command_receiver_version: 1,
+    attachment_command_receiver_reason: "client_error",
+  });
+  expect(
+    JSON.stringify(getAttachmentDownloadFailureContext(error)),
+  ).not.toMatch(/PRIVATE/);
+});
+
+it("validates the client-error group from own data fields without invoking getters", () => {
+  const getter = jest.fn(() => "connect");
+  const clientError = Object.defineProperty(
+    { code: 1, temporary: true, connectionLimitPredicate: false },
+    "type",
+    { enumerable: true, get: getter },
+  );
+  const error = new Error();
+  recordAttachmentCommandReceiver(error, {
+    ...clientErrorReceiver,
+    clientError: clientError as never,
+  });
+  expect(getter).not.toHaveBeenCalled();
+  expect(clientErrorFields(error)).toEqual({});
+  expect(getAttachmentDownloadFailureContext(error)).toMatchObject({
+    attachment_command_receiver_reason: "client_error",
+  });
+});
+
+it("clears an earlier client-error group when a reused rejection is recorded again", () => {
+  const reused = Object.freeze(new Error("PRIVATE_REUSED"));
+  const group = {
+    type: "transport",
+    code: 2,
+    temporary: true,
+    connectionLimitPredicate: false,
+  } as const;
+  recordAttachmentCommandReceiver(reused, {
+    ...clientErrorReceiver,
+    clientError: group,
+  });
+  recordAttachmentCommandSetupAttempt(reused, 2);
+  const copy = copyAttachmentDownloadFailureContext(reused, new Error());
+  const expected = {
+    attachment_command_receiver_client_error_version: 1,
+    attachment_command_receiver_client_error_type: "transport",
+    attachment_command_receiver_client_error_code: 2,
+    attachment_command_receiver_client_error_temporary: true,
+    attachment_command_receiver_client_error_connection_limit_predicate: false,
+  };
+  expect(clientErrorFields(copy)).toEqual(expected);
+
+  // A later reason on the same rejection never keeps the earlier detail.
+  recordAttachmentCommandReceiver(reused, deadlineReceiver);
+  expect(clientErrorFields(reused)).toEqual({});
+  expect(getAttachmentDownloadFailureContext(reused)).toMatchObject({
+    attachment_command_receiver_reason: "deadline",
+    attachment_command_setup_attempt: 2,
+  });
+
+  // An invalid replacement group does not partially inherit the earlier one.
+  recordAttachmentCommandReceiver(reused, {
+    ...clientErrorReceiver,
+    clientError: group,
+  });
+  recordAttachmentCommandReceiver(reused, {
+    ...clientErrorReceiver,
+    clientError: { ...group, code: 4504 } as never,
+  });
+  expect(clientErrorFields(reused)).toEqual({});
+
+  // The copy keeps its own complete group.
+  expect(clientErrorFields(copy)).toEqual(expected);
+});
+
+it("retains the client-error group through later route and boundary records but not a result overwrite", () => {
+  const error = new Error("PRIVATE_ORIGINAL");
+  recordAttachmentCommandReceiver(error, {
+    ...clientErrorReceiver,
+    clientError: {
+      type: "connect",
+      code: "other",
+      temporary: "unavailable",
+      connectionLimitPredicate: true,
+    },
+  });
+  recordAttachmentDownloadBoundary(error, {
+    phase: "http_client",
+    attempt: 0,
+    resultState: "not_observed",
+  });
+  recordAttachmentDownloadRoute(error, "native_method");
+  expect(clientErrorFields(error)).toEqual({
+    attachment_command_receiver_client_error_version: 1,
+    attachment_command_receiver_client_error_type: "connect",
+    attachment_command_receiver_client_error_code: "other",
+    attachment_command_receiver_client_error_temporary: "unavailable",
+    attachment_command_receiver_client_error_connection_limit_predicate: true,
+  });
+  // A returned-result failure replaces earlier rejection context entirely.
+  recordAttachmentDownloadFailure(error, input);
+  expect(clientErrorFields(error)).toEqual({});
+});
+
+describe("attachment command terminal source", () => {
+  const terminalFields = (error: unknown) =>
+    Object.fromEntries(
+      Object.entries(getAttachmentDownloadFailureContext(error) ?? {}).filter(
+        ([key]) => /_terminal_|runner_spawn_error/.test(key),
+      ),
+    );
+  const runner = { type: "error", runnerSpawnError: "spawn_enoent" } as const;
+
+  it("keeps a download terminal only for the result's own -1", () => {
+    const minusOne = recordAttachmentDownloadFailure(new Error("x"), {
+      ...input,
+      exitCode: -1,
+      terminal: runner,
+    });
+    expect(terminalFields(minusOne)).toEqual({
+      attachment_download_terminal_version: 1,
+      attachment_download_terminal_type: "error",
+      attachment_download_runner_spawn_error: "spawn_enoent",
+    });
+    const other = recordAttachmentDownloadFailure(new Error("x"), {
+      ...input,
+      exitCode: 22,
+      terminal: runner,
+    });
+    expect(terminalFields(other)).toEqual({});
+    // A runner category never accompanies an exit frame.
+    const exit = recordAttachmentDownloadFailure(new Error("x"), {
+      ...input,
+      exitCode: -1,
+      terminal: { type: "exit", runnerSpawnError: "spawn_enoent" },
+    });
+    expect(terminalFields(exit)).toEqual({
+      attachment_download_terminal_version: 1,
+      attachment_download_terminal_type: "exit",
+    });
+  });
+
+  it("never invokes getters or keeps values outside the closed sets", () => {
+    const getter = jest.fn(() => "error");
+    const cases: unknown[] = [
+      Object.defineProperty({}, "type", { get: getter, enumerable: true }),
+      new Proxy(
+        {},
+        {
+          getOwnPropertyDescriptor() {
+            throw new Error("PRIVATE_TRAP");
+          },
+        },
+      ),
+      Object.create({ type: "error" }),
+      { type: "PRIVATE_TYPE" },
+    ];
+    for (const terminal of cases) {
+      const error = new Error("x");
+      recordAttachmentDownloadFailure(error, {
+        ...input,
+        exitCode: -1,
+        terminal: terminal as never,
+      });
+      expect(getAttachmentDownloadFailureContext(error)).toMatchObject({
+        attachment_download_exit_code: -1,
+      });
+      expect(terminalFields(error)).toEqual({});
+    }
+    const spawn = new Error("x");
+    recordAttachmentDownloadFailure(spawn, {
+      ...input,
+      exitCode: -1,
+      terminal: {
+        type: "error",
+        runnerSpawnError: "PRIVATE spawn /bin/bash" as never,
+      },
+    });
+    expect(terminalFields(spawn)).toEqual({
+      attachment_download_terminal_version: 1,
+      attachment_download_terminal_type: "error",
+    });
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it("keeps a probe terminal only with its -1 and drops it on reuse", () => {
+    const reused = new Error("x");
+    const boundary = {
+      phase: "shell_context",
+      attempt: 0,
+      resultState: "not_observed",
+      shellContextStage: "detect_shell",
+      shellContextDetectTerminal: runner,
+    } as const;
+    recordAttachmentDownloadBoundary(reused, {
+      ...boundary,
+      shellContextDetectResult: "nonzero_exit_minus_one",
+    });
+    expect(terminalFields(reused)).toEqual({
+      attachment_download_shell_context_detect_terminal_version: 1,
+      attachment_download_shell_context_detect_terminal_type: "error",
+      attachment_download_shell_context_detect_runner_spawn_error:
+        "spawn_enoent",
+    });
+    recordAttachmentDownloadBoundary(reused, {
+      ...boundary,
+      shellContextDetectResult: "nonzero_exit_other",
+    });
+    expect(terminalFields(reused)).toEqual({});
+    recordAttachmentDownloadBoundary(reused, {
+      ...boundary,
+      shellContextDetectResult: "nonzero_exit_minus_one",
+    });
+    recordAttachmentDownloadBoundary(reused, {
+      ...boundary,
+      phase: "download_command",
+      shellContextDetectResult: "nonzero_exit_minus_one",
+    });
+    expect(terminalFields(reused)).toEqual({});
   });
 });

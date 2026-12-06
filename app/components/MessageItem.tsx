@@ -1,3 +1,4 @@
+import { isAgentSteerPart } from "@/lib/chat/agent-steer";
 import type { LimitRescueRequest } from "@/types/chat";
 import { GoalTargetIcon } from "@/components/icons/goal-target";
 import { memo, useMemo, useCallback, Fragment, useState } from "react";
@@ -20,7 +21,15 @@ import {
   WorkedForContent,
   WorkedForTrigger,
 } from "@/components/ai-elements/worked-for";
-import { ChevronDown, ChevronUp, FileSearch, CircleCheck } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronUp,
+  FileSearch,
+  CircleCheck,
+  CircleStop,
+} from "lucide-react";
+import { requiresManualAgentResume } from "@/lib/chat/manual-agent-resume";
+import { CLIENT_SAVED_FINISH_REASON } from "@/lib/chat/stop-conditions";
 import {
   extractMessageText,
   hasTextContent,
@@ -51,7 +60,11 @@ const getUserMessagePreview = (text: string) => {
     return lines.slice(0, USER_MESSAGE_PREVIEW_LINE_LIMIT).join("\n");
   }
 
-  return text.slice(0, USER_MESSAGE_PREVIEW_CHAR_LIMIT).trimEnd();
+  // Drop a trailing high surrogate so the cut never leaves half an emoji.
+  return text
+    .slice(0, USER_MESSAGE_PREVIEW_CHAR_LIMIT)
+    .replace(/[\uD800-\uDBFF]$/, "")
+    .trimEnd();
 };
 
 interface MessageItemProps {
@@ -68,6 +81,8 @@ interface MessageItemProps {
   tempChatFileDetails?: Map<string, FileDetails[]>;
   finishReason?: string;
   continueDisabledReason?: string;
+  /** The stopped run's own computer is connected again. */
+  stoppedComputerReconnected?: boolean;
   mode?: ChatMode;
   branchedFromChatId?: string;
   branchedFromChatTitle?: string;
@@ -119,6 +134,8 @@ function areMessageItemPropsEqual(
   if (prev.lastUserMessageIndex !== next.lastUserMessageIndex) return false;
   if (prev.finishReason !== next.finishReason) return false;
   if (prev.continueDisabledReason !== next.continueDisabledReason) return false;
+  if (prev.stoppedComputerReconnected !== next.stoppedComputerReconnected)
+    return false;
   if (prev.onContinue !== next.onContinue) return false;
   if (prev.mode !== next.mode) return false;
   if (prev.agentRunSpendCapWarning !== next.agentRunSpendCapWarning)
@@ -169,6 +186,10 @@ function areMessageItemPropsEqual(
     )
       return false;
     if (
+      prev.message.metadata?.userStopped !== next.message.metadata?.userStopped
+    )
+      return false;
+    if (
       prev.message.metadata?.goal?.sent !== next.message.metadata?.goal?.sent ||
       prev.message.metadata?.goal?.achievedElapsedMs !==
         next.message.metadata?.goal?.achievedElapsedMs
@@ -196,6 +217,7 @@ export const MessageItem = memo(function MessageItem({
   tempChatFileDetails,
   finishReason,
   continueDisabledReason,
+  stoppedComputerReconnected,
   mode,
   branchedFromChatId,
   branchedFromChatTitle,
@@ -254,7 +276,7 @@ export const MessageItem = memo(function MessageItem({
     workPartIndexes,
     trailingTextParts,
     trailingTextOffset,
-    savedHuntResults,
+    savedResults,
   } = useMemo(() => splitWorkedForParts(message.parts), [message.parts]);
   const workProjection = useMemo(
     () =>
@@ -267,10 +289,10 @@ export const MessageItem = memo(function MessageItem({
     workPresentation === "timeline-shell" ? trailingTextParts : nonFileParts;
   const shouldRenderWorkedFor =
     message.metadata?.mode === "agent" && workPresentation === "inline";
-  // Saved hunt results are kept out of the work and shown once below the
-  // answer, so they stay visible when Worked for is collapsed. Other views
-  // render them in place with the rest of the message.
-  const showsSavedHuntResults =
+  // Saved hunt results and read reports are kept out of the work and shown
+  // once below the answer, so they stay visible when Worked for is collapsed.
+  // Other views render them in place with the rest of the message.
+  const showsSavedResults =
     shouldRenderWorkedFor || workPresentation === "timeline-shell";
 
   const shouldCollapseUserMessage =
@@ -337,6 +359,11 @@ export const MessageItem = memo(function MessageItem({
     if (isUser || !effectiveFileDetails) return [];
     return effectiveFileDetails.filter((f) => f.url || f.fileId || f.s3Key);
   }, [isUser, effectiveFileDetails]);
+  const showsFileParts = !isUser && hasFileContent && nonFileParts.length === 0;
+  const showsSavedFiles =
+    !isUser &&
+    savedFiles.length > 0 &&
+    !(status === "streaming" && isLastAssistantMessage);
 
   const renderAssistantPart = (
     part: ChatMessage["parts"][number],
@@ -356,9 +383,32 @@ export const MessageItem = memo(function MessageItem({
     />
   );
 
-  const renderWorkParts = () => (
+  // Steers stay visible once a finished run collapses its work: they show
+  // between Worked for and the answer instead of inside the collapsed work.
+  const steerActivities = workProjection.activities.filter(({ part }) =>
+    isAgentSteerPart(part),
+  );
+  // Only steers would be left inside Worked for: show them without it.
+  const hasCollapsibleWork =
+    steerActivities.length === 0 ||
+    workProjection.activities.length > steerActivities.length;
+  const renderSteers = () =>
+    steerActivities.length > 0 ? (
+      <div key="steers">
+        {steerActivities.map(({ part, partIndex }) =>
+          renderAssistantPart(part, partIndex),
+        )}
+      </div>
+    ) : null;
+
+  const renderWorkParts = (omitSteers = false) => (
     <>
-      {workProjection.activities.map(({ id, part, partIndex, groupedParts }) =>
+      {(omitSteers
+        ? workProjection.activities.filter(
+            ({ part }) => !isAgentSteerPart(part),
+          )
+        : workProjection.activities
+      ).map(({ id, part, partIndex, groupedParts }) =>
         groupedParts ? (
           <SubagentToolGroup
             key={id}
@@ -373,10 +423,10 @@ export const MessageItem = memo(function MessageItem({
     </>
   );
 
-  const renderSavedHuntResults = () =>
-    showsSavedHuntResults && savedHuntResults.length > 0 ? (
-      <div key="saved-hunt-results" className="space-y-3">
-        {savedHuntResults.map(({ part, partIndex }) =>
+  const renderSavedResults = () =>
+    showsSavedResults && savedResults.length > 0 ? (
+      <div key="saved-results" className="space-y-3">
+        {savedResults.map(({ part, partIndex }) =>
           renderAssistantPart(part, partIndex),
         )}
       </div>
@@ -441,6 +491,15 @@ export const MessageItem = memo(function MessageItem({
     return null;
   }
 
+  const showsUserStop =
+    message.metadata?.userStopped === true &&
+    !(isLastMessage && (status === "streaming" || status === "submitted"));
+  // The divider explains a manual Stop; keep notices that need recovery.
+  const userStopOwnsFinishNotice =
+    showsUserStop &&
+    !requiresManualAgentResume(finishReason) &&
+    finishReason !== CLIENT_SAVED_FINISH_REASON;
+
   return (
     <Fragment>
       <div
@@ -483,7 +542,7 @@ export const MessageItem = memo(function MessageItem({
 
             {/* Render text and other parts */}
             {(renderedNonFileParts.length > 0 ||
-              (showsSavedHuntResults && savedHuntResults.length > 0)) && (
+              (showsSavedResults && savedResults.length > 0)) && (
               <div
                 data-testid="message-content"
                 className={`${
@@ -550,7 +609,7 @@ export const MessageItem = memo(function MessageItem({
                         sharedFileDetails={effectiveFileDetails}
                       />
                     ))}
-                    {renderSavedHuntResults()}
+                    {renderSavedResults()}
                   </>
                 ) : shouldShowWorkingTimer ? (
                   <>
@@ -582,18 +641,18 @@ export const MessageItem = memo(function MessageItem({
                         )}
                       </div>
                     )}
-                    {renderSavedHuntResults()}
+                    {renderSavedResults()}
                   </>
                 ) : trailingTextParts.length === 0 ? (
                   // If a run stops before producing final text, keep the work
                   // visible inline instead of leaving only a collapsed header.
                   <>
                     {renderWorkParts()}
-                    {renderSavedHuntResults()}
+                    {renderSavedResults()}
                   </>
                 ) : (
                   <>
-                    {workParts.length > 0 && (
+                    {workParts.length > 0 && hasCollapsibleWork && (
                       <WorkedFor
                         key="work"
                         hasWork={workProjection.hasExpandableWork}
@@ -601,10 +660,11 @@ export const MessageItem = memo(function MessageItem({
                       >
                         <WorkedForTrigger durationMs={generationTimeMs} />
                         <WorkedForContent lazy>
-                          {renderWorkParts}
+                          {() => renderWorkParts(true)}
                         </WorkedForContent>
                       </WorkedFor>
                     )}
+                    {renderSteers()}
                     {trailingTextParts.length > 0 && (
                       <div
                         className={
@@ -619,14 +679,14 @@ export const MessageItem = memo(function MessageItem({
                         )}
                       </div>
                     )}
-                    {renderSavedHuntResults()}
+                    {renderSavedResults()}
                   </>
                 )}
               </div>
             )}
 
             {/* For assistant messages without the user-specific styling, render files mixed with content */}
-            {!isUser && fileParts.length > 0 && nonFileParts.length === 0 && (
+            {showsFileParts && (
               <div className="prose space-y-3 max-w-none dark:prose-invert min-w-0 overflow-hidden">
                 {message.parts.map((part, partIndex) => (
                   <MessagePartHandler
@@ -645,68 +705,66 @@ export const MessageItem = memo(function MessageItem({
         )}
 
         {/* Saved files from tools (hidden only on the actively streaming message - previous messages always show files) */}
-        {!isUser &&
-          savedFiles.length > 0 &&
-          !(status === "streaming" && isLastAssistantMessage) && (
-            <div className="mt-2 flex flex-wrap items-center gap-2 w-full animate-in fade-in-0 duration-200">
-              {savedFiles.length > 2 ? (
-                <>
-                  {/* Show only last file when more than 2 */}
-                  <FilePartRenderer
-                    key={`${message.id}-saved-file-${savedFiles.length - 1}`}
-                    part={{
-                      url: savedFiles[savedFiles.length - 1].url ?? undefined,
-                      fileId: savedFiles[savedFiles.length - 1].fileId,
-                      s3Key: savedFiles[savedFiles.length - 1].s3Key,
-                      name: savedFiles[savedFiles.length - 1].name,
-                      filename: savedFiles[savedFiles.length - 1].name,
-                      mediaType: savedFiles[savedFiles.length - 1].mediaType,
-                      sizeBytes: savedFiles[savedFiles.length - 1].sizeBytes,
-                    }}
-                    partIndex={savedFiles.length - 1}
-                    messageId={message.id}
-                    totalFileParts={savedFiles.length}
+        {showsSavedFiles && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 w-full animate-in fade-in-0 duration-200">
+            {savedFiles.length > 2 ? (
+              <>
+                {/* Show only last file when more than 2 */}
+                <FilePartRenderer
+                  key={`${message.id}-saved-file-${savedFiles.length - 1}`}
+                  part={{
+                    url: savedFiles[savedFiles.length - 1].url ?? undefined,
+                    fileId: savedFiles[savedFiles.length - 1].fileId,
+                    s3Key: savedFiles[savedFiles.length - 1].s3Key,
+                    name: savedFiles[savedFiles.length - 1].name,
+                    filename: savedFiles[savedFiles.length - 1].name,
+                    mediaType: savedFiles[savedFiles.length - 1].mediaType,
+                    sizeBytes: savedFiles[savedFiles.length - 1].sizeBytes,
+                  }}
+                  partIndex={savedFiles.length - 1}
+                  messageId={message.id}
+                  totalFileParts={savedFiles.length}
+                />
+                {/* View all files button */}
+                <button
+                  onClick={() =>
+                    onShowAllFiles(message, effectiveFileDetails || [])
+                  }
+                  className="h-[55px] ps-4 pe-1.5 w-full max-w-80 min-w-64 flex items-center gap-1.5 rounded-[12px] border-[0.5px] border-border bg-background hover:bg-secondary transition-colors"
+                  type="button"
+                  aria-label="View all files"
+                >
+                  <FileSearch
+                    className="w-4 h-4 text-muted-foreground"
+                    strokeWidth={2}
                   />
-                  {/* View all files button */}
-                  <button
-                    onClick={() =>
-                      onShowAllFiles(message, effectiveFileDetails || [])
-                    }
-                    className="h-[55px] ps-4 pe-1.5 w-full max-w-80 min-w-64 flex items-center gap-1.5 rounded-[12px] border-[0.5px] border-border bg-background hover:bg-secondary transition-colors"
-                    type="button"
-                    aria-label="View all files"
-                  >
-                    <FileSearch
-                      className="w-4 h-4 text-muted-foreground"
-                      strokeWidth={2}
-                    />
-                    <span className="text-sm text-muted-foreground">
-                      View all files in this task
-                    </span>
-                  </button>
-                </>
-              ) : (
-                /* Show all files when 2 or less */
-                savedFiles.map((file, fileIndex) => (
-                  <FilePartRenderer
-                    key={`${message.id}-saved-file-${fileIndex}`}
-                    part={{
-                      url: file.url ?? undefined,
-                      fileId: file.fileId,
-                      s3Key: file.s3Key,
-                      name: file.name,
-                      filename: file.name,
-                      mediaType: file.mediaType,
-                      sizeBytes: file.sizeBytes,
-                    }}
-                    partIndex={fileIndex}
-                    messageId={message.id}
-                    totalFileParts={savedFiles.length}
-                  />
-                ))
-              )}
-            </div>
-          )}
+                  <span className="text-sm text-muted-foreground">
+                    View all files in this task
+                  </span>
+                </button>
+              </>
+            ) : (
+              /* Show all files when 2 or less */
+              savedFiles.map((file, fileIndex) => (
+                <FilePartRenderer
+                  key={`${message.id}-saved-file-${fileIndex}`}
+                  part={{
+                    url: file.url ?? undefined,
+                    fileId: file.fileId,
+                    s3Key: file.s3Key,
+                    name: file.name,
+                    filename: file.name,
+                    mediaType: file.mediaType,
+                    sizeBytes: file.sizeBytes,
+                  }}
+                  partIndex={fileIndex}
+                  messageId={message.id}
+                  totalFileParts={savedFiles.length}
+                />
+              ))
+            )}
+          </div>
+        )}
 
         {/* Inline summarization status - only shown when last assistant message has content */}
         {isLastAssistantMessage &&
@@ -723,10 +781,21 @@ export const MessageItem = memo(function MessageItem({
         {/* Finish reason notice under last assistant message */}
         {isLastAssistantMessage &&
           index > (lastUserMessageIndex ?? -1) &&
-          status !== "streaming" && (
+          status !== "streaming" &&
+          !userStopOwnsFinishNotice && (
             <FinishReasonNotice
               finishReason={finishReason}
+              lastSavedStep={
+                messageText.trim() ||
+                showsFileParts ||
+                showsSavedFiles ||
+                workProjection.activities.length > 0 ||
+                message.parts.some((part) => part.type.startsWith("tool-"))
+                  ? "agent-progress"
+                  : "conversation"
+              }
               continueDisabledReason={continueDisabledReason}
+              stoppedComputerReconnected={stoppedComputerReconnected}
               status={status}
               mode={mode}
               agentRunSpendCapPremiumContinuationAllowed={
@@ -788,6 +857,34 @@ export const MessageItem = memo(function MessageItem({
           </div>
         )}
       </div>
+
+      {showsUserStop && (
+        <div
+          data-testid="user-stop-divider"
+          className="mt-2 flex items-center gap-2 py-3 text-sm sm:gap-4"
+        >
+          <div
+            aria-hidden
+            className="h-px min-w-2 flex-1 bg-border sm:min-w-4"
+          />
+          <div className="flex min-w-0 flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5">
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap font-medium text-foreground/80">
+              <CircleStop
+                aria-hidden
+                className="size-4 shrink-0 text-muted-foreground"
+              />
+              Run interrupted
+            </span>{" "}
+            <span className="whitespace-nowrap text-muted-foreground">
+              <span aria-hidden>· </span>Stopped by user
+            </span>
+          </div>
+          <div
+            aria-hidden
+            className="h-px min-w-2 flex-1 bg-border sm:min-w-4"
+          />
+        </div>
+      )}
 
       {/* Branch indicator - show after the branched message */}
       {shouldShowBranchIndicator && (

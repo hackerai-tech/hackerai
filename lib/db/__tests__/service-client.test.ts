@@ -1,11 +1,21 @@
 import { webcrypto } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { makeFunctionReference } from "convex/server";
 import {
   createServiceConvexClient,
   createServiceFetch,
 } from "../service-client";
 import { verifyServiceArgs } from "../service-proof";
+import {
+  serviceTransportObserverKey,
+  serviceTransportRuntime,
+} from "../service-transport-observation";
+import { registerServiceTransportObserver } from "../service-transport-observation.node";
 
+const mockEmitPostHogLog = jest.fn();
+jest.mock("../../posthog/logs", () => ({
+  emitPostHogLog: (...args: unknown[]) => mockEmitPostHogLog(...args),
+}));
 jest.mock("convex/browser", () =>
   jest.requireActual("../../../node_modules/convex/dist/cjs/browser/index.js"),
 );
@@ -131,13 +141,13 @@ describe("bounded RPC failure diagnostics", () => {
         return [];
       }
     });
-  const request = (path = "fixture:accept") => ({
+  const request = (path = "fixture:accept", serviceKey = secret) => ({
     method: "POST",
     headers: { authorization: "PRIVATE_HEADER" },
     body: JSON.stringify({
       path,
       format: "convex_encoded_json",
-      args: [{ serviceKey: secret, target: "PRIVATE_TARGET" }],
+      args: [{ serviceKey, target: "PRIVATE_TARGET" }],
     }),
   });
   beforeEach(() => {
@@ -716,6 +726,440 @@ describe("bounded RPC failure diagnostics", () => {
     );
   });
 
+  describe("public backend error receipts", () => {
+    const receipt = "[Request ID: 0123456789abcdef] Server Error\n";
+    const guard = `${receipt}Uncaught Error: Unauthorized: Invalid service request\n    at handler (PRIVATE_STACK)`;
+    const readLimit = `${receipt}Uncaught Error: Too many bytes read in a single function execution (limit: 16777216 bytes). PRIVATE_HINT`;
+    // The backend producer's caller-visible line (convex/lib/serviceFunctions.ts).
+    const rejection = (label: string) =>
+      `[WARN] '{"level":"warn","event":"service_proof_rejected","timestamp":"2026-11-16T16:04:34.714Z","diagnostic_version":1,"public_input_observation":"${label}"}'`;
+    const body = (overrides: Record<string, unknown> = {}) => ({
+      status: "error",
+      errorMessage: guard,
+      logLines: [
+        `[WARN] '{"level":"warn","event":"other","detail":"PRIVATE_LOG"}'`,
+        rejection("proof_expired"),
+      ],
+      ...overrides,
+    });
+    const expectPrivate = () => {
+      const logged = JSON.stringify(warning.mock.calls);
+      for (const canary of [secret, "PRIVATE", deployment])
+        expect(logged).not.toContain(canary);
+    };
+
+    it.each(["query", "query_at_ts", "mutation", "action"])(
+      "adds one closed label to a %s guard rejection without changing its response",
+      async (kind) => {
+        const transport = jest.fn(
+          async () => new Response(JSON.stringify(body())),
+        );
+        const response = await createServiceFetch(deployment, transport)(
+          `${deployment}/api/${kind}`,
+          request(),
+        );
+        expect(response.status).toBe(200);
+        expect(JSON.parse(await response.text())).toEqual(body());
+        expect(transport).toHaveBeenCalledTimes(1);
+        expect(diagnostics()).toEqual([
+          expect.objectContaining({
+            rpc_kind: kind === "query_at_ts" ? "query" : kind,
+            function_name: "fixture:accept",
+            reason: "application_error",
+            status_code: 200,
+            backend_request_id: "0123456789abcdef",
+            service_error_diagnostic_version: 1,
+            public_backend_error_kind: "invalid_service_request",
+            service_proof_log_lines: "recognized",
+            service_proof_rejection_lines: 1,
+            public_input_observation: "proof_expired",
+          }),
+        ]);
+        expect(diagnostics()[0]).not.toHaveProperty(
+          "browser_handoff_read_diagnostic_version",
+        );
+        expectPrivate();
+      },
+    );
+
+    it("keeps the real SDK guard error and reports an unavailable receipt", async () => {
+      globalThis.fetch = jest.fn(
+        async () => new Response(JSON.stringify(body({ logLines: undefined }))),
+      );
+      const failure = await createServiceConvexClient(deployment)
+        .mutation(makeFunctionReference<"mutation">("fixture:accept"), {
+          serviceKey: secret,
+          target: "PRIVATE_TARGET",
+        })
+        .catch((error: Error) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect(failure.message).toBe(guard);
+      expect(diagnostics()).toEqual([
+        expect.objectContaining({
+          service_proof_log_lines: "unavailable",
+          client_instance_id: expect.stringMatching(/^[a-f0-9-]{36}$/),
+        }),
+      ]);
+      expect(diagnostics()[0]).not.toHaveProperty("public_input_observation");
+      expectPrivate();
+    });
+
+    it("attributes a real SDK read-limit error without copying its text", async () => {
+      globalThis.fetch = jest.fn(
+        async () =>
+          new Response(JSON.stringify(body({ errorMessage: readLimit }))),
+      );
+      const failure = await createServiceConvexClient(deployment)
+        .query(makeFunctionReference<"query">("fixture:accept"), {
+          serviceKey: secret,
+          target: "PRIVATE_TARGET",
+        })
+        .catch((error: Error) => error);
+      expect(failure.message).toBe(readLimit);
+      expect(diagnostics()).toEqual([
+        expect.objectContaining({
+          rpc_kind: "query",
+          function_name: "fixture:accept",
+          reason: "application_error",
+          backend_request_id: "0123456789abcdef",
+          service_error_diagnostic_version: 1,
+          public_backend_error_kind: "read_byte_limit",
+        }),
+      ]);
+      // A read limit is not a proof rejection; its log lines stay unread.
+      expect(diagnostics()[0]).not.toHaveProperty("service_proof_log_lines");
+      expect(JSON.stringify(warning.mock.calls)).not.toContain("16777216");
+      expectPrivate();
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("enriches the existing browser safety-read receipt instead of adding one", async () => {
+      await createServiceFetch(
+        deployment,
+        jest.fn(async () => new Response(JSON.stringify(body()))),
+      )(`${deployment}/api/query`, request("browserHandoffs:getForBackend"));
+      expect(warning).toHaveBeenCalledTimes(1);
+      expect(diagnostics()).toEqual([
+        expect.objectContaining({
+          browser_handoff_read_diagnostic_version: 1,
+          public_input_observation: "proof_expired",
+        }),
+      ]);
+    });
+
+    it.each([
+      ["a redacted", receipt.trim()],
+      ["a private-payload", `${receipt}Uncaught Error: PRIVATE_MESSAGE`],
+      [
+        "a guard-like",
+        `${receipt}Uncaught Error: PRIVATE Unauthorized: Invalid service request`,
+      ],
+    ])(
+      "attributes a real SDK %s native error as unclassified with caller metadata",
+      async (_name, errorMessage) => {
+        globalThis.fetch = jest.fn(
+          async () => new Response(JSON.stringify(body({ errorMessage }))),
+        );
+        const failure = await createServiceConvexClient(deployment)
+          .mutation(makeFunctionReference<"mutation">("fixture:accept"), {
+            serviceKey: secret,
+            target: "PRIVATE_TARGET",
+          })
+          .catch((error: Error) => error);
+        expect(failure.message).toBe(errorMessage);
+        expect(diagnostics()).toEqual([
+          expect.objectContaining({
+            client_instance_id: expect.stringMatching(/^[a-f0-9-]{36}$/),
+            rpc_kind: "mutation",
+            function_name: "fixture:accept",
+            reason: "application_error",
+            backend_request_id: "0123456789abcdef",
+            service_error_diagnostic_version: 1,
+            public_backend_error_kind: "unclassified",
+            // A received public line, not this unknown error's cause.
+            public_input_observation: "proof_expired",
+          }),
+        ]);
+        expectPrivate();
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
+      [
+        "an application error without a native receipt",
+        body({ errorMessage: "PRIVATE Unauthorized: Invalid service request" }),
+        200,
+      ],
+      [
+        "a typed ConvexError with a native receipt",
+        body({ errorData: { reason: "PRIVATE_DATA" } }),
+        200,
+      ],
+      [
+        "a success carrying a rejection line",
+        {
+          status: "success",
+          value: null,
+          logLines: [rejection("proof_expired")],
+        },
+        200,
+      ],
+      ["an HTTP 4xx guard response", body(), 403],
+    ])("stays quiet for %s", async (_name, payload, status) => {
+      const response = await createServiceFetch(
+        deployment,
+        jest.fn(async () => new Response(JSON.stringify(payload), { status })),
+      )(`${deployment}/api/action`, request());
+      expect(response.status).toBe(status);
+      expect(warning).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["guard", guard],
+      ["read-limit", readLimit],
+    ])(
+      "preserves the real SDK %s error when the logger throws",
+      async (_name, errorMessage) => {
+        warning.mockImplementation(() => {
+          throw new Error("logger unavailable");
+        });
+        globalThis.fetch = jest.fn(
+          async () => new Response(JSON.stringify(body({ errorMessage }))),
+        );
+        const failure = await createServiceConvexClient(deployment)
+          .action(makeFunctionReference<"action">("fixture:accept"), {
+            serviceKey: secret,
+          })
+          .catch((error: Error) => error);
+        expect(failure.message).toBe(errorMessage);
+        expect(warning).toHaveBeenCalledTimes(1);
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
+
+  describe("subagent proof timing receipt", () => {
+    const name = "subagents:listForParentBackend";
+    const reference = makeFunctionReference<"query">(name);
+    const receipt = "[Request ID: 0123456789abcdef] Server Error";
+    const issuedAt = 1_800_000_000_000;
+    let clock: number;
+    const errorBody = (overrides: Record<string, unknown> = {}) => ({
+      status: "error",
+      errorMessage: receipt,
+      logLines: [],
+      ...overrides,
+    });
+    // The proof timestamp is captured, then signed before dispatch; the
+    // transport resolves headers after a further delay.
+    const respond =
+      (payload: unknown, { status = 200, headersAfter = 61_000.2 } = {}) =>
+      async () => {
+        clock += headersAfter;
+        return new Response(JSON.stringify(payload), { status });
+      };
+    beforeEach(() => {
+      mockEmitPostHogLog.mockReset();
+      jest.spyOn(Date, "now").mockReturnValue(issuedAt);
+      clock = 1_250.4;
+      jest
+        .spyOn(performance, "now")
+        .mockReturnValueOnce(1_000)
+        .mockImplementation(() => clock);
+    });
+
+    it.each([
+      ["a production redacted", receipt, []],
+      [
+        "a guard rejection with a proof marker",
+        `${receipt}\nUncaught Error: Unauthorized: Invalid service request\n    at PRIVATE_STACK`,
+        [
+          `[WARN] '{"level":"warn","event":"service_proof_rejected","timestamp":"2026-11-16T16:04:34.714Z","diagnostic_version":1,"public_input_observation":"proof_expired"}'`,
+        ],
+      ],
+    ])(
+      "times %s real SDK error once, joined by its receipt",
+      async (_name, errorMessage, logLines) => {
+        let wire: Record<string, unknown> | undefined;
+        const transport = jest.fn(async (_input, init?: RequestInit) => {
+          wire = JSON.parse(String(init?.body)).args[0];
+          return respond(errorBody({ errorMessage, logLines }))();
+        });
+        globalThis.fetch = transport as typeof fetch;
+        const failure = await createServiceConvexClient(deployment)
+          .query(reference, {
+            serviceKey: secret,
+            parentTriggerRunId: "PRIVATE_RUN",
+          } as never)
+          .catch((error: Error) => error);
+
+        expect(failure).toBeInstanceOf(Error);
+        expect((failure as Error).message).toBe(errorMessage);
+        expect(transport).toHaveBeenCalledTimes(1);
+        // The real signer still stamps the proof with wall-clock Date.now.
+        expect(String(wire?.serviceKey)).toMatch(/^hmac1\.1800000000000\./);
+        expect(
+          await verifyServiceArgs(
+            { deployment, name, type: "query" },
+            wire!,
+            secret,
+            issuedAt,
+          ),
+        ).toBe(true);
+        expect(mockEmitPostHogLog.mock.calls).toEqual([
+          [
+            {
+              level: "warn",
+              event: "convex_service_query_proof_timing",
+              body: "convex_service_query_proof_timing",
+              attributes: {
+                function_name: name,
+                backend_request_id: "0123456789abcdef",
+                timestamp_to_dispatch_ms: 250,
+                dispatch_to_headers_ms: 61_000,
+              },
+            },
+          ],
+        ]);
+        // The existing console receipt is unchanged and carries the join key.
+        expect(diagnostics()).toEqual([
+          expect.objectContaining({
+            function_name: name,
+            reason: "application_error",
+            backend_request_id: "0123456789abcdef",
+          }),
+        ]);
+        const emitted = JSON.stringify(mockEmitPostHogLog.mock.calls);
+        for (const canary of [secret, "PRIVATE", deployment, `${issuedAt}`])
+          expect(emitted).not.toContain(canary);
+      },
+    );
+
+    it("caps the header wait at 300 seconds", async () => {
+      await createServiceFetch(
+        deployment,
+        jest.fn(respond(errorBody(), { headersAfter: 900_000 })),
+      )(`${deployment}/api/query`, request(name));
+      expect(mockEmitPostHogLog).toHaveBeenCalledTimes(1);
+      expect(mockEmitPostHogLog.mock.calls[0][0].attributes).toMatchObject({
+        timestamp_to_dispatch_ms: 250,
+        dispatch_to_headers_ms: 300_000,
+      });
+    });
+
+    const unsigned = {
+      method: "POST",
+      body: JSON.stringify({
+        path: name,
+        format: "convex_encoded_json",
+        args: [{ parentTriggerRunId: "PRIVATE_RUN" }],
+      }),
+    };
+    it.each([
+      ["a success", "query", request(name), { status: "success", value: [] }],
+      ["another function", "query", request(), errorBody()],
+      ["the same name as a mutation", "mutation", request(name), errorBody()],
+      ["an unsigned call", "query", unsigned, errorBody()],
+      [
+        "a receipt containing the configured credential",
+        "query",
+        request(name, "456789abcdef"),
+        errorBody(),
+      ],
+      [
+        "an uppercase receipt",
+        "query",
+        request(name),
+        errorBody({ errorMessage: receipt.replace("abcdef", "ABCDEF") }),
+      ],
+      [
+        "a short receipt",
+        "query",
+        request(name),
+        errorBody({ errorMessage: receipt.replace("0123", "123") }),
+      ],
+      [
+        "a missing receipt",
+        "query",
+        request(name),
+        errorBody({ errorMessage: "Server Error" }),
+      ],
+      [
+        "a typed ConvexError",
+        "query",
+        request(name),
+        errorBody({ errorData: { reason: "PRIVATE_DATA" } }),
+      ],
+      [
+        "a read byte limit",
+        "query",
+        request(name),
+        errorBody({
+          errorMessage: `${receipt}\nUncaught Error: Too many bytes read in a single function execution`,
+        }),
+      ],
+    ])("stays quiet for %s", async (_name, kind, init, payload) => {
+      const response = await createServiceFetch(
+        deployment,
+        jest.fn(respond(payload)),
+      )(`${deployment}/api/${kind}`, init);
+      expect(response.status).toBe(200);
+      expect(mockEmitPostHogLog).not.toHaveBeenCalled();
+    });
+
+    it("stays quiet for an HTTP 560 application error", async () => {
+      const response = await createServiceFetch(
+        deployment,
+        jest.fn(respond(errorBody(), { status: 560 })),
+      )(`${deployment}/api/query`, request(name));
+      expect(response.status).toBe(560);
+      expect(diagnostics()).toEqual([
+        expect.objectContaining({ reason: "http_5xx" }),
+      ]);
+      expect(mockEmitPostHogLog).not.toHaveBeenCalled();
+    });
+
+    it("stays quiet for a transport failure and preserves it", async () => {
+      const failure = new TypeError("fetch failed");
+      await expect(
+        createServiceFetch(deployment, jest.fn().mockRejectedValue(failure))(
+          `${deployment}/api/query`,
+          request(name),
+        ),
+      ).rejects.toBe(failure);
+      expect(mockEmitPostHogLog).not.toHaveBeenCalled();
+    });
+
+    it("emits independently when the console receipt throws", async () => {
+      warning.mockImplementation(() => {
+        throw new Error("console unavailable");
+      });
+      const response = await createServiceFetch(
+        deployment,
+        jest.fn(respond(errorBody())),
+      )(`${deployment}/api/query`, request(name));
+      expect(JSON.parse(await response.text())).toEqual(errorBody());
+      expect(warning).toHaveBeenCalledTimes(1);
+      expect(mockEmitPostHogLog).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the console receipt and SDK error when OTLP throws", async () => {
+      mockEmitPostHogLog.mockImplementation(() => {
+        throw new Error("otlp unavailable");
+      });
+      globalThis.fetch = jest.fn(respond(errorBody()));
+      const failure = await createServiceConvexClient(deployment)
+        .query(reference, { serviceKey: secret } as never)
+        .catch((error: Error) => error);
+      expect((failure as Error).message).toBe(receipt);
+      expect(mockEmitPostHogLog).toHaveBeenCalledTimes(1);
+      expect(diagnostics()).toEqual([
+        expect.objectContaining({ backend_request_id: "0123456789abcdef" }),
+      ]);
+    });
+  });
+
   describe("pending RPC diagnostics", () => {
     const pending = () => diagnostics("convex_service_rpc_pending");
     const deferred = <T>() => {
@@ -809,6 +1253,73 @@ describe("bounded RPC failure diagnostics", () => {
       expect(jest.getTimerCount()).toBe(0);
       jest.useRealTimers();
       expect(await completed.text()).toBe('{"value":"ok"}');
+    });
+
+    describe("with the registered Node transport observer", () => {
+      beforeAll(() => registerServiceTransportObserver());
+      // Restore the Node-free fallback asserted elsewhere in this file.
+      afterAll(() => {
+        delete serviceTransportRuntime[serviceTransportObserverKey];
+      });
+
+      it("records the transport progress observed at 10 seconds once, before any platform timeout", async () => {
+        const publish = (name: string, message: object) =>
+          channel(`undici:${name}`).publish(message);
+        const undiciRequest = {
+          origin: deployment,
+          path: "/api/mutation",
+          method: "POST",
+        };
+        const started = deferred<void>();
+        const headers = deferred<Response>();
+        const transport = jest.fn(() => {
+          // Node fetch publishes request creation in the caller's async
+          // context; later events are correlated by request identity.
+          publish("request:create", { request: undiciRequest });
+          started.resolve();
+          return headers.promise;
+        });
+        const result = createServiceFetch(deployment, transport)(
+          `${deployment}/api/mutation`,
+          request(),
+        );
+        await started.promise;
+        publish("client:sendHeaders", { request: undiciRequest, socket: {} });
+        publish("request:bodySent", { request: undiciRequest });
+        await jest.advanceTimersByTimeAsync(10000);
+        const warned = {
+          event: "convex_service_rpc_pending",
+          rpc_kind: "mutation",
+          function_name: "fixture:accept",
+          stage: "request",
+          node_version: process.versions.node,
+          ...(process.versions.undici
+            ? { node_bundled_undici_version: process.versions.undici }
+            : {}),
+          transport_observation: "request_body_sent",
+          transport_request_count: 1,
+          socket_prior_service_use_observed: false,
+          transport_elapsed_ms: 10000,
+        };
+        expect(pending()).toEqual([warned]);
+        // Later progress neither rewrites nor repeats the 10-second record.
+        publish("request:headers", { request: undiciRequest });
+        await jest.advanceTimersByTimeAsync(20000);
+        expect(pending()).toEqual([warned]);
+        const response = new Response("unused", { status: 201 });
+        jest.spyOn(response, "text").mockResolvedValue('{"value":"ok"}');
+        headers.resolve(response);
+        const completed = await result;
+        expect(jest.getTimerCount()).toBe(0);
+        jest.useRealTimers();
+        expect(completed.status).toBe(201);
+        expect(await completed.text()).toBe('{"value":"ok"}');
+        expect(transport).toHaveBeenCalledTimes(1);
+        expect(diagnostics()).toEqual([]);
+        expect(JSON.stringify(warning.mock.calls)).not.toMatch(
+          /PRIVATE|synthetic-credential|fixture\.convex\.cloud|\/api\//,
+        );
+      });
     });
 
     it.each(["success", "request_failure", "body_failure"])(

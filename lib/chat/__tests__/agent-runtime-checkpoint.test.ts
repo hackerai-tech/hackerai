@@ -110,6 +110,23 @@ describe("Agent runtime checkpoint", () => {
     });
   });
 
+  it("re-evaluates a prepared notice that never reached the model", () => {
+    let elapsed = 900;
+    const onExposed = jest.fn();
+    const checkpoint = createAgentRuntimeCheckpoint({
+      enabled: true,
+      maxDurationMs: 1000,
+      getElapsedTimeMs: () => elapsed,
+      onExposed,
+    });
+    expect(checkpoint.takeNotice()).toBeDefined();
+    // A failed preparation is retried after the allowance ran out.
+    elapsed = 1000;
+    expect(checkpoint.takeNotice()).toBeUndefined();
+    checkpoint.recordExposure();
+    expect(onExposed).not.toHaveBeenCalled();
+  });
+
   it.each([NaN, Infinity, -1, 1000, 1100])(
     "does not nudge at invalid or exhausted elapsed time %s",
     (elapsed) => {

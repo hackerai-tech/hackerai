@@ -53,6 +53,7 @@ export function createAgentRuntimeCheckpoint({
   let pendingExposure: { elapsed_ms: number; allowance_ms: number } | undefined;
   return {
     takeNotice() {
+      pendingExposure = undefined;
       if (
         !enabled ||
         taken ||

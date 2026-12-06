@@ -35,7 +35,8 @@ export const metadata: Metadata = {
   },
 };
 
-export const dynamic = "force-static";
+// Signed-in users need their account's pricing offer on this public route.
+export const dynamic = "force-dynamic";
 
 const externalLinkClassName =
   "inline-flex items-center gap-2 rounded-sm text-sm font-medium text-foreground underline underline-offset-4 hover:text-foreground/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
@@ -92,7 +93,7 @@ export default function PricingPage() {
                   Keep working past included usage
                 </h2>
                 <p className="mt-2 max-w-xl text-sm leading-6 text-muted-foreground">
-                  Pro, Pro+, and Ultra can keep working after included monthly
+                  Paid individual plans can keep working after included monthly
                   usage runs out. Extra Usage draws from a prepaid balance, is
                   charged separately from the subscription, and is off until you
                   enable it in Settings.

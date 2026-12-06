@@ -14,10 +14,12 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { WorkspaceFilesShortcut } from "./ComputerPanelToggle";
 import { ShareDialog } from "./ShareDialog";
 import { navigateToAuth } from "@/app/hooks/useTauri";
 import { captureUpgradeCtaImpression } from "@/lib/analytics/client";
 import { formatTaskTitle } from "@/app/utils/task-ui-copy";
+import type { FileMessage } from "@/lib/workspace-preview/chat-files";
 
 interface ChatHeaderProps {
   hasMessages: boolean;
@@ -36,6 +38,8 @@ interface ChatHeaderProps {
   isExistingChat?: boolean;
   isChatNotFound?: boolean;
   branchedFromChatTitle?: string;
+  messages?: readonly FileMessage[];
+  hasOlderMessages?: boolean;
 }
 
 const ChatHeader: React.FC<ChatHeaderProps> = ({
@@ -48,6 +52,8 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
   isExistingChat = false,
   isChatNotFound = false,
   branchedFromChatTitle,
+  messages,
+  hasOlderMessages,
 }) => {
   const { user, loading } = useAuth();
   const {
@@ -228,8 +234,8 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
           existingShareId={chatData?.share_id}
         />
         <div className="px-4 bg-background flex-shrink-0">
-          <div className="flex flex-row items-center justify-between pt-3 pb-1 gap-1 sticky top-0 z-10 bg-background flex-shrink-0">
-            <div className="flex items-center gap-2 min-w-0">
+          <div className="flex flex-row items-center justify-between pt-3 pb-1 gap-1 max-md:gap-2 max-md:pt-2 sticky top-0 z-10 bg-background flex-shrink-0">
+            <div className="flex items-center gap-2 max-md:gap-3 min-w-0">
               {/* Only show sidebar toggle on mobile - desktop uses collapsed sidebar logo */}
               {showSidebarToggle && !chatSidebarOpen && (
                 <Button
@@ -237,13 +243,13 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
                   size="icon"
                   aria-label="Open sidebar"
                   onClick={toggleChatSidebar}
-                  className="h-7 w-7 flex-shrink-0 md:hidden"
+                  className="size-11 flex-shrink-0 rounded-full border border-border bg-muted/60 md:hidden"
                 >
                   <PanelLeft className="size-5" />
                 </Button>
               )}
-              <div className="flex flex-row items-center gap-[6px] min-w-0 text-foreground text-lg font-medium">
-                <span className="whitespace-nowrap text-ellipsis overflow-hidden flex items-center gap-2">
+              <div className="flex flex-row items-center gap-[6px] min-w-0 text-foreground text-lg font-medium max-md:text-[17px] max-md:font-semibold">
+                <span className="whitespace-nowrap text-ellipsis overflow-hidden flex items-center gap-2 min-w-0">
                   {isChatNotFound ? (
                     ""
                   ) : (
@@ -262,17 +268,39 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
                           </Tooltip>
                         </TooltipProvider>
                       )}
-                      {taskTitle || (isExistingChat ? " " : "New Task")}
+                      {/* A flex container cannot ellipsize bare text; this span can. */}
+                      <span className="min-w-0 truncate">
+                        {taskTitle || (isExistingChat ? " " : "New Task")}
+                      </span>
                     </>
                   )}
                 </span>
               </div>
             </div>
-            <div className="flex items-center gap-2 flex-shrink-0">
+            <div className="flex items-center gap-2 flex-shrink-0 max-md:gap-0 max-md:rounded-full max-md:border max-md:border-border max-md:bg-muted/60 max-md:[&:not(:has(>:not([data-desktop-only])))]:hidden">
+              {isMobile && isInChat && showSidebarToggle && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Start new task"
+                  onClick={handleNewChat}
+                  className="size-11 rounded-full"
+                >
+                  <SquarePen className="size-5" />
+                </Button>
+              )}
+              {isExistingChat && id && user && (
+                <WorkspaceFilesShortcut
+                  chatId={id}
+                  messages={messages}
+                  hasOlderMessages={hasOlderMessages}
+                />
+              )}
               {/* Share button stays in the desktop layout so title loading does not shift it. */}
               <button
                 aria-label="Share"
                 data-testid="share-chat-button"
+                data-desktop-only
                 onClick={() => setShowShareDialog(true)}
                 className={`relative flex-shrink-0 rounded-full h-[34px] px-3 py-0 text-sm font-medium transition-colors hover:bg-[#ffffff1a] max-md:hidden ${
                   isExistingChat && id && taskTitle
@@ -285,17 +313,6 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
                   Share
                 </div>
               </button>
-              {isMobile && isInChat && showSidebarToggle && (
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  aria-label="Start new task"
-                  onClick={handleNewChat}
-                  className="h-7 w-7"
-                >
-                  <SquarePen className="size-5" />
-                </Button>
-              )}
             </div>
           </div>
         </div>

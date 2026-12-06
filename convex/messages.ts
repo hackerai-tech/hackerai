@@ -3,6 +3,8 @@ import {
   createChatHistoryAccess,
   ensureChatHistoryAccess,
 } from "./lib/chatHistoryAccess";
+import { retireSavedSteers, withoutWithdrawnSteers } from "./lib/agentSteers";
+import { retireQueuedMessage } from "./lib/queuedMessages";
 import { defaultGoalCriterion, validGoalStart } from "../lib/goals/contracts";
 import { extractPreviewFileIdsFromParts } from "../lib/utils/file-preview-ids";
 import {
@@ -76,6 +78,85 @@ const withMessagePageReadLimit = (
     paginationOpts.maximumBytesRead ?? MESSAGE_PAGE_MAX_BYTES,
     MESSAGE_PAGE_MAX_BYTES,
   ),
+});
+
+/** Saved downloads have their own cursor: reopening Files must not depend on
+ * which conversation pages the user has scrolled into view. Only persisted
+ * file references are returned; resolving bytes never requires a workspace. */
+export const getSavedFilesByChatId = query({
+  args: { chatId: v.string(), paginationOpts: paginationOptsValidator },
+  returns: v.object({
+    page: v.array(
+      v.object({
+        id: v.string(),
+        role: v.literal("assistant"),
+        fileDetails: v.array(
+          v.object({
+            fileId: v.id("files"),
+            name: v.string(),
+            mediaType: v.optional(v.string()),
+            sizeBytes: v.optional(v.number()),
+          }),
+        ),
+      }),
+    ),
+    isDone: v.boolean(),
+    continueCursor: v.string(),
+    pageStatus: v.optional(v.union(v.string(), v.null())),
+    splitCursor: v.optional(v.union(v.string(), v.null())),
+  }),
+  handler: async (ctx, args) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return { page: [], isDone: true, continueCursor: "" };
+    await assertUserCanAccessChatHistory(ctx, identity.subject);
+    await assertChatHistoryOwner(ctx, args.chatId, identity.subject);
+    const result = await ctx.db
+      .query("messages")
+      .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
+      .order("desc")
+      .paginate(
+        withMessagePageReadLimit({
+          ...args.paginationOpts,
+          numItems: Math.min(args.paginationOpts.numItems, 14),
+        }),
+      );
+    const messages = result.page.filter(
+      (message) =>
+        message.role === "assistant" &&
+        message.user_id === identity.subject &&
+        message.is_hidden !== true &&
+        (message.file_ids?.length ?? 0) > 0,
+    );
+    const fileIds = [...new Set(messages.flatMap((m) => m.file_ids ?? []))];
+    const files = await Promise.all(fileIds.map((id) => ctx.db.get(id)));
+    const ownedFiles = new Map(
+      files.flatMap((file) =>
+        file !== null && file.user_id === identity.subject
+          ? [[file._id, file] as const]
+          : [],
+      ),
+    );
+    return {
+      ...result,
+      page: messages.map((message) => ({
+        id: message.id,
+        role: "assistant" as const,
+        fileDetails: [...new Set(message.file_ids ?? [])].flatMap((fileId) => {
+          const file = ownedFiles.get(fileId);
+          return file
+            ? [
+                {
+                  fileId,
+                  name: file.name,
+                  mediaType: file.media_type,
+                  sizeBytes: file.size,
+                },
+              ]
+            : [];
+        }),
+      })),
+    };
+  },
 });
 
 const getOwnedFileInfo = async (
@@ -622,6 +703,13 @@ export const saveMessage = mutation({
     triggerRunId: v.optional(v.string()),
     expectedActiveTriggerRunId: v.optional(v.string()),
     clientSnapshot: v.optional(v.boolean()),
+    /**
+     * Ignored. Agent workers built before the egress review was retired still
+     * send it; in-flight runs keep their worker, so their saves must validate.
+     */
+    terminalEvidenceState: v.optional(
+      v.union(v.literal("complete"), v.literal("incomplete")),
+    ),
     usage: v.optional(v.any()),
     updateOnly: v.optional(v.boolean()),
     isHidden: v.optional(v.boolean()),
@@ -728,7 +816,14 @@ export const saveMessage = mutation({
               ]),
             )
           : args.fileIds;
-      const partsForSave = args.parts;
+      const partsForSave =
+        args.role === "assistant"
+          ? await withoutWithdrawnSteers(ctx, {
+              chatId: args.chatId,
+              userId: args.userId,
+              parts: args.parts,
+            })
+          : args.parts;
 
       failureStage = "find_existing_message";
       const existingMessage = await ctx.db
@@ -886,8 +981,22 @@ export const saveMessage = mutation({
           patch.update_time = Date.now();
           failureStage = "patch_existing_message";
           await ctx.db.patch(existingMessage._id, patch);
+          if (patch.parts && args.role === "assistant")
+            await retireSavedSteers(ctx, {
+              chatId: args.chatId,
+              userId: args.userId,
+              parts: patch.parts as unknown[],
+            });
         }
 
+        // A queued message is sent with its queue ID as the user message ID.
+        // Its user message exists, so no tab or device may send it again.
+        if (existingMessage.role === "user")
+          await retireQueuedMessage(ctx, {
+            id: args.id,
+            chatId: args.chatId,
+            userId: args.userId,
+          });
         return null;
       } else {
         // updateOnly: only patch existing messages, don't create new ones.
@@ -1003,6 +1112,19 @@ export const saveMessage = mutation({
         ...messageDocumentBase,
         content: indexedContent?.content,
       });
+      if (args.role === "assistant")
+        await retireSavedSteers(ctx, {
+          chatId: args.chatId,
+          userId: args.userId,
+          parts: partsForSave,
+        });
+      // Retired with the insert that saves its user message (see above).
+      if (args.role === "user")
+        await retireQueuedMessage(ctx, {
+          id: args.id,
+          chatId: args.chatId,
+          userId: args.userId,
+        });
 
       // Give an admitted legacy chat stable history ownership so its history
       // pages stop depending on chat status writes. Deleting chats are skipped;
@@ -1211,6 +1333,7 @@ export const getMessagesByChatId = query({
         generation_time_ms: v.optional(v.number()),
         generation_started_at: v.optional(v.number()),
         mode: v.optional(v.union(v.literal("agent"), v.literal("ask"))),
+        user_stopped: v.optional(v.boolean()),
         fileDetails: v.optional(
           v.array(
             v.object({
@@ -1351,6 +1474,10 @@ export const getMessagesByChatId = query({
           generation_started_at: message.generation_started_at,
           goal: message.goal,
           generation_time_ms: message.generation_time_ms,
+          ...(message.user_stopped === true &&
+          (message.role !== "assistant" || !message.finish_reason)
+            ? { user_stopped: true }
+            : {}),
           fileDetails,
         });
       }
@@ -1443,15 +1570,21 @@ export const saveAssistantMessage = mutation({
         throw new Error("Chat not found");
       }
 
-      // Save parts as-is - fixing happens at read time in chat-processor.ts
-      const content = extractTextFromParts(args.parts);
+      // Save parts as-is - fixing happens at read time in chat-processor.ts,
+      // except a steer the client already withdrew back to its queue.
+      const parts = await withoutWithdrawnSteers(ctx, {
+        chatId: args.chatId,
+        userId: user.subject,
+        parts: args.parts,
+      });
+      const content = extractTextFromParts(parts);
 
       const messageDocumentBase = {
         id: args.id,
         chat_id: args.chatId,
         user_id: user.subject,
         role: args.role,
-        parts: args.parts,
+        parts,
         update_time: Date.now(),
         model: args.model,
         mode: args.mode,
@@ -1483,6 +1616,12 @@ export const saveAssistantMessage = mutation({
         ...messageDocumentBase,
         content: indexedContent?.content,
       });
+      if (args.role === "assistant")
+        await retireSavedSteers(ctx, {
+          chatId: args.chatId,
+          userId: user.subject,
+          parts,
+        });
 
       return null;
     } catch (error) {
@@ -2508,6 +2647,7 @@ export const branchChat = mutation({
           generation_started_at: msg.generation_started_at,
           generation_time_ms: msg.generation_time_ms,
           finish_reason: msg.finish_reason,
+          user_stopped: msg.user_stopped,
           trigger_run_id: msg.trigger_run_id,
           usage: msg.usage,
         });
@@ -2758,6 +2898,7 @@ export const regenerateWithNewContent = mutation({
             : [{ type: "text", text: args.newContent }],
         content: args.newContent.trim() || undefined,
         file_ids: newFileIds && newFileIds.length > 0 ? newFileIds : undefined,
+        user_stopped: undefined,
         update_time: Date.now(),
       });
 

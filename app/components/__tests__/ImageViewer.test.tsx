@@ -201,3 +201,45 @@ describe("ImageViewer downloads", () => {
     expect(downloaded).toEqual([]);
   });
 });
+
+describe("ImageViewer wheel zoom", () => {
+  beforeEach(() => {
+    render(
+      <ImageViewer
+        isOpen
+        onClose={jest.fn()}
+        imageSrc="https://files.example/screenshot.png"
+        imageAlt="Screenshot"
+      />,
+    );
+  });
+
+  function wheelOverImage(init: WheelEventInit) {
+    fireEvent.wheel(screen.getByRole("img", { name: "Screenshot" }), init);
+  }
+
+  function zoomLabel() {
+    return within(screen.getByRole("dialog")).getByText(/^\d+%$/);
+  }
+
+  it.each([
+    ["purely sideways", { deltaX: 60, deltaY: 0 }],
+    ["mostly sideways", { deltaX: 60, deltaY: 4 }],
+  ])("does not zoom on a %s swipe", (_name, init) => {
+    wheelOverImage(init);
+
+    expect(zoomLabel()).toHaveTextContent("100%");
+  });
+
+  it("zooms on vertical scrolls and pinch gestures", () => {
+    wheelOverImage({ deltaY: 100 });
+    expect(zoomLabel()).toHaveTextContent("75%");
+
+    wheelOverImage({ deltaY: -100 });
+    wheelOverImage({ deltaY: -100 });
+    expect(zoomLabel()).toHaveTextContent("125%");
+
+    wheelOverImage({ ctrlKey: true, deltaX: 0, deltaY: -2 });
+    expect(zoomLabel()).toHaveTextContent("150%");
+  });
+});

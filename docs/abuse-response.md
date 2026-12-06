@@ -160,6 +160,13 @@ stores. Ordinary support membership grants no access.
 4. For an appeal, review the original decision and new facts. Resolve only the
    identified case restriction after the review; appeals never lift it automatically.
 
+The automated egress burst review, its automatic enforcement and its block
+notices have been retired. Cases it opened are historical cases: read them as
+above and close them through the
+[evidence lifecycle](#resolution-and-evidence-lifecycle). Its sanitized
+`egress_review_receipts` rows and the `terminal_evidence_state` field on older
+messages are kept read-only; no code writes, reads or expires them.
+
 ## Containment and recovery
 
 The operator's containment action requires the selected root to remain the chat's
@@ -174,7 +181,34 @@ Goal continuations through the shared suspension gates. It cancels the selected
 root and recorded children and closes that root's approval session. It does not
 change billing holds or restrictions from other sources. A second case cannot
 start competing containment for the same account; use the existing case and add
-cross-references as necessary.
+cross-references as necessary. A newly applied restriction queues the account
+suspension email with the in-app reason. Escalating an already active case to
+containment leaves its prior notice in place.
+
+An account gets one notice per suspension reason. When another active
+restriction of the same category has already sent its notice (or its outcome is
+uncertain), a new restriction's notice is canceled with `account_already_notified`.
+While that other notice is still sending, the new one waits for the send lease
+and checks again, so a failed send still leaves the account owed a notice.
+
+Notices come from `HackerAI <noreply@notify.hackerai.co>` as plain text plus a
+simple HTML version. Replies go to the team inbox set in the Convex variable
+`SUSPENSION_NOTICE_REPLY_TO`; without it the email has no Reply-To and does not
+invite replies. A security-abuse notice that falls back to Proton (below) comes
+from the abuse mailbox instead, and replies go there. Lifting a ban queues a separate "account restored" email
+(`restore_notice_*` fields on the lifted row) when the account was emailed
+about a ban and no chat-blocking ban remains. One restored email covers every
+ban email before it, and it is canceled if the account is banned again before
+it sends.
+
+Suspension notices use the account email from WorkOS. Security-abuse notices
+require a verified address. If Cloudflare definitively refuses the recipient
+because of the sending plan, the notice uses the configured Proton SMTP token.
+A bounce, suppression, or ambiguous Cloudflare outcome does not switch providers.
+A plan refusal is recorded as `http_403:10208` and is the only failure that is
+safe to resend. After a plan change, run `suspensionNotices:requeuePlanRefused`
+with `{"dryRun": true}` to count those notices for active bans, then with
+`{"dryRun": false}` to resend them.
 
 For cloud runs the server verifies the stored selected workspace and provider
 ownership, claims its existing cleanup fence, and terminates that exact sandbox.
@@ -287,7 +321,9 @@ corepack pnpm exec tsx scripts/abuse-response.ts <import|plan|apply|status|retry
    - disconnects connected local/Desktop sessions (100 per transaction, the
      remainder on retry). Any Desktop session left connected is refused a
      token refresh or heartbeat and is disconnected at its next attempt;
-   - sets the evidence hold and moves the case to `needs_followup`.
+   - sets the evidence hold and moves the case to `needs_followup`;
+   - queues the account suspension email only when it created the restriction.
+     An adopted restriction or a resumed response sends no new email.
 
    Other restrictions are untouched. If the case revision, status or
    restriction changed after planning, apply fails with `ABUSE_PLAN_CHANGED`. Plan
@@ -348,6 +384,205 @@ Limits:
   `abuse-late:` or `abuse:` source while that case's operator lease is live or
   its containment is in progress. Resolving a case restriction any other way
   stops further leased steps; only `finish` can release the lease.
+
+## New payer risk points
+
+New paying accounts can receive a shadow risk score 24 hours after their first
+payment, and the riskiest receive an AI review, so payment fraud can be studied
+without reviewing every account. The score and review are measurement only;
+the separately configured automatic suspension below is the only path from
+them to an account restriction.
+
+Set `NEW_PAYER_RISK_SCORING_ENABLED=true` on the web deployment to turn both on;
+it is off by default. When a single-user subscription starts with a paid
+invoice, the Stripe webhook collects payment facts after responding (Radar risk
+level, wallet type, amount, distinct cards declined in the previous day and
+signup time) and schedules the `new-payer-risk-score` Trigger task for 24 hours
+after the charge. That task checks whether the user has any stored message in
+the week before paying (Free requests do not write `usage_logs`), reads
+first-day AI cost and distinct chats from `usage_logs`, computes points in
+`lib/abuse/new-payer-risk.ts` and records a `new_payer_risk_scored` PostHog
+event for every scored account, including low scores, so missed fraud stays
+measurable. First-day counts read at most 2,000 usage rows; past that they are
+lower bounds and the event sets `usage_truncated`. Likewise, the declined-card
+lookup reads at most 1,000 earlier charges and sets `declined_cards_capped`
+when it stops there.
+
+Accounts at or above `NEW_PAYER_REVIEW_THRESHOLD` also get the review in
+`lib/abuse/new-payer-review.ts`. It reads the visible text of the account's
+messages from the week before paying through the day after, leaving out copied
+and hidden messages, tool output and chats being deleted. The backend reads at
+most 120 messages of up to 4,000 characters each and marks coverage partial
+when it clips a message. The prompt keeps targets, code and
+command arguments so Ergo can assess authorization. It replaces recognized
+credentials and skips the model call with `redaction_failed` if the final
+credential check fails. Numbered messages are included oldest first. If the
+next message would exceed the 60,000-character conversation budget, the event
+marks the excerpt truncated.
+
+The task requests zero-data-retention routing and pins Amazon Ergo 1.0 to
+Amazon Bedrock. It uses medium reasoning with a combined reasoning and output
+limit of 8,192 tokens. The model returns a verdict,
+abuse categories, a confidence and the numbers of the messages that support an
+`abuse` verdict. An `abuse` label is kept only with a category and in-range
+message numbers that include a user message; assistant output alone does not
+count. Otherwise the task records `insufficient_evidence` with low confidence.
+The task uses the message numbers in memory to check the label. When Ergo's
+content filter ends the request, either as the finish status or as a
+structured-output error carrying it, the same redacted prompt goes once to
+DeepSeek V4.1 Flash (`deepseek/deepseek-v4.1-flash-1017`) through OpenRouter
+with zero data retention, `require_parameters`, the same output limit and
+schema, and SDK retries disabled. Its label passes the same checks. No other
+failure falls back. A second refusal ends the review with `content_filter`;
+any other failure, from either model, ends it with `unavailable`.
+The `new_payer_ai_reviewed` PostHog event stores the labels, the review status,
+the route that answered (`ergo` or `deepseek`), a shadow disposition and
+message counts; message text, cited message numbers and model prose are never
+stored.
+
+### Shadow fraud categories
+
+The shadow review distinguishes explicit fraud or deceptive intent from
+authorized testing. Labeled reviews record a disposition; for an enrolled
+account, `would_flag` starts the automatic suspension check below.
+
+Change `NEW_PAYER_RISK_VERSION` with any weight or signal change, and
+`NEW_PAYER_REVIEW_VERSION` with any prompt, model route or label change, so
+recorded results stay comparable. Compare scores and labels with later disputes and early fraud
+warnings before using either for enforcement. To roll back, unset the variable;
+runs already scheduled still score and review, so cancel queued
+`new-payer-risk-score` runs in Trigger to stop them.
+
+### Automatic suspension of enrolled new payers
+
+Off unless scoring and every setting below are explicit. The Stripe webhook enrolls a
+single-account first paid start in `new_payer_enforcements` (one row per
+invoice and account, within a day of the charge, Stripe mode matching the
+target) and binds the one scheduled `new-payer-risk-score` run to it. Only that
+run, outside test and replay runs, on the matching Trigger environment and
+Convex deployment, can reserve one confirmation, and only for a strict
+`would_flag` review. The confirmation reuses the manual explanation's framing,
+checks and model routes in memory, and names closed request details
+(`NEW_PAYER_REQUEST_DETAILS`) and an authorization assessment. A detail is
+kept only for the confirmed category and only when its user-message citations
+overlap the same request, category and verdict evidence.
+
+Automatic suspension requires corroborated evidence of explicit non-consent
+for the same request. Plausible authorization or unclear consent holds for
+manual review. Workers and Convex must agree on the enforcement policy version
+before either can apply a new suspension. Existing decisions remain readable.
+On agreement, `newPayerEnforcement.recordDecision`
+applies a support `security_abuse` restriction (source
+`new-payer-review:<invoice>`) and queues the existing ban email in one
+transaction. The notice queue must be configured before the restriction
+can be applied. Anything else, including an interrupted run, records a held
+decision and restricts nothing.
+
+- Web (Vercel): `NEW_PAYER_ENFORCEMENT_PRODUCTION_ENROLLMENT=true` is read only
+  when `VERCEL_ENV=production`; `NEW_PAYER_ENFORCEMENT_PREVIEW_ENROLLMENT=true`
+  only when `VERCEL_ENV=preview`.
+- Convex: `NEW_PAYER_ENFORCEMENT_TARGET` (`production` or `preview`),
+  `NEW_PAYER_ENFORCEMENT_ADMISSION_PERCENT` (integer 0-100, default 0, stable
+  per account) and the kill switch `NEW_PAYER_ENFORCEMENT_APPLY_ENABLED=true`,
+  re-checked on every reservation and decision.
+
+To stop new restrictions, unset the kill switch; to stop enrollment, unset the
+web flag. Lift a restriction with `userSuspensions.resolveBySource`; the
+recorded decision is not repeated.
+
+`newPayerEnforcementReport.daily` returns decisions made in a half-open window
+of at most 26 hours and confirmations still open from that window, with the restriction,
+ban-email and restore-email receipts, closed scope and description, times,
+model-charge availability and identifiers only. Applied suspensions with
+recorded details also carry `requestDetails` (closed keys of what the user
+asked for); older decisions have none. Every row says `execution:
+"unverified"`: details describe requests, not observed activity. It accepts only
+`CONVEX_NEW_PAYER_REPORT_KEY`, which must differ from every other service key.
+Read it with
+`pnpm exec tsx scripts/new-payer-enforcement-report.ts --expect-convex-url <url> --from <ISO> --to <ISO>`
+using `NEXT_PUBLIC_CONVEX_URL` and the report key from the environment.
+
+#### Review receipts
+
+Every reviewed account also gets one private receipt in `new_payer_reviews`
+after any enforcement step, whatever its label, from explicitly non-test,
+non-replay Production or Preview runs whose configured Convex deployment is
+the payload's. Convex re-checks identifiers, the scheduled time window, the
+deletion fence and any enrollment's account, payment time and bound run, and
+writes at most one receipt per invoice. A failed write changes nothing else
+and never retries the task. Receipts hold the closed verdict, status,
+categories and coverage; closed request objectives and user-stated
+authorization (`lib/abuse/new-payer-review-facts.ts`) that the scheduled
+review cited to in-range user messages, never text or citations; and
+first-day `usage_logs` counts by Ask, Agent or unknown mode. A review that
+labeled nothing records `insufficient_evidence` without facts. None of this
+shows that a request ran, and none of it feeds scoring or enforcement.
+Receipts are deleted with the account and expire after 90 days.
+
+`newPayerEnforcementReport.daily` with `includeReviews: true` (the CLI's
+`--include-reviews`) adds `reviews` and its own `reviewsTruncated` for
+receipts recorded in the window; without it the result is unchanged.
+
+### Fraud review cohort and manual explanations
+
+`newPayerRisk.fraudReviewCohort` lets a service-authenticated operator page
+through `user_suspensions`, newest first, at most 200 suspensions per page.
+Pass the same optional `before` creation time on every page to fix the
+snapshot, and follow `continueCursor` until `isDone`; a page can hold fewer
+rows than requested because other categories are skipped. Rows carry only the
+user ID, category, status, source, source ID and time, and the Stripe customer
+and charge IDs. Keep support-confirmed fraud, fraud-coded disputes, and
+early fraud warnings distinct when reporting. Verify each payment anchor
+and the account binding before selecting a case.
+
+The manual-only `new-payer-review-explain` Trigger task explains one account.
+An operator supplies `userId`, `paidAt` in milliseconds and
+`reportPublicKey`. The task uses the worker's configured Convex deployment.
+It reads the same bounded message window as the automatic review and can
+include all 120 messages returned by Convex. It applies the same credential
+redaction and abuse policy and makes one Bedrock-only Ergo request with
+zero-data-retention requested and SDK retries disabled. It falls back to
+DeepSeek exactly as the automatic review does, also without SDK retries. The
+answering route and the shadow disposition, computed by the same helper from
+the explanation's checked labels and coverage, appear only inside the sealed
+report.
+
+The model also returns a broad activity label and up to six findings, each a
+user request, user self-report or assistant narration, with a cited message.
+A finding is kept only when it cites an in-range message from the role its
+basis names. Its two sentences are sanitized to remove code, quotes, hosts,
+URLs, addresses, paths, command flags, identifiers and credentials, then
+shortened to 280 characters. An `abuse` or `suspicious` verdict requires a
+sanitized reason and a kept finding that cites one of the same user messages
+as the verdict. Otherwise the verdict is `insufficient_evidence`. Execution
+is always `unverified`; use independent telemetry to verify actions.
+
+The task returns `status` (`sealed`, `no_messages`, `redaction_failed`,
+`content_filter` or `unavailable`), coarse `coverage` (`none`, `complete` or
+`partial`), a model charge when OpenRouter reports it, and, when sealed,
+`report`. After a fallback the charge is the sum of the charges reported for
+both requests; an unreported charge is not estimated. The report JSON holds
+the route, verdict, reason, categories, confidence, activity, findings,
+`execution`, `shadowDisposition` and exact coverage counts. Only the operator's
+private key opens it.
+
+The manual call allows up to 16,384 combined reasoning and output tokens.
+Unusable model completions can carry a fixed failure code for content filtering,
+the output limit, invalid structure or a provider error. A billed provider
+step can still supply the model charge when the response cannot be parsed.
+
+Sealed report contract (`sealed-report-v1`):
+
+- `reportPublicKey` is a base64 DER SPKI 2048-bit RSA public key, for example
+  `openssl rsa -in key.pem -pubout -outform DER | base64`. Keep the private key
+  outside the task.
+- `report` is `{ version, wrappedKey, iv, tag, ciphertext }`; each value
+  after `version` is standard base64.
+- Decrypt `wrappedKey` with RSA-OAEP using SHA-256 for both the hash and MGF1,
+  with no label, to get a 32-byte key.
+- Decrypt `ciphertext` with AES-256-GCM using that key, the 12-byte `iv`, the
+  16-byte `tag` and the additional authenticated data `sealed-report-v1`
+  (UTF-8). The plaintext is UTF-8 JSON. Reject the report if any step fails.
 
 ## Resolution and evidence lifecycle
 

@@ -335,7 +335,9 @@ export function ChatInputTextarea({
               e.nativeEvent.keyCode !== 229
             ) {
               e.preventDefault();
-              onEnterSubmit(e);
+              // Releasing Shift while Enter is held keeps auto-repeating Enter
+              // without Shift; only a fresh press sends the draft.
+              if (!e.repeat) onEnterSubmit(e);
             }
           }}
         />

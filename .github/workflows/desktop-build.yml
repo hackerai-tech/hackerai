@@ -85,10 +85,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          # The Rust target selects the output architecture on this Intel host.
+          - platform: macos-15-intel
             target: aarch64-apple-darwin
             name: macOS-arm64
-          - platform: macos-latest
+          - platform: macos-15-intel
             target: x86_64-apple-darwin
             name: macOS-x64
           - platform: ubuntu-22.04
@@ -119,22 +120,10 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22.23.4
-
-      - name: Get pnpm store directory
-        shell: bash
-        run: echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
-        id: pnpm-cache
-
-      - name: Setup pnpm cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
-          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('packages/desktop/pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
+          cache: pnpm
 
       - name: Install Rust stable (Linux, Windows)
-        if: matrix.platform != 'macos-latest'
+        if: matrix.platform != 'macos-15-intel'
         uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           toolchain: stable
@@ -144,7 +133,7 @@ jobs:
           cache: false
 
       - name: Install Rust stable (macOS - pinned rustup-init)
-        if: matrix.platform == 'macos-latest'
+        if: matrix.platform == 'macos-15-intel'
         shell: bash
         env:
           RUSTUP_VERSION: 1.29.0
@@ -190,9 +179,14 @@ jobs:
           "$HOME/.cargo/bin/rustc" --version
 
       - name: Rust cache
-        uses: swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: packages/desktop/src-tauri -> target
+          # Restore the cache Desktop PR Builds saves on main pushes. This
+          # signing workflow never saves: workflow_run gets read-only cache
+          # access, and caches it wrote could poison later builds.
+          shared-key: desktop-${{ matrix.target }}
+          save-if: false
 
       - name: Install dependencies (Ubuntu only)
         if: startsWith(matrix.platform, 'ubuntu')
@@ -223,7 +217,7 @@ jobs:
           grep version tauri.conf.json
 
       - name: Import Apple certificate
-        if: matrix.platform == 'macos-latest'
+        if: matrix.platform == 'macos-15-intel'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -263,6 +257,9 @@ jobs:
           projectPath: packages/desktop
           tauriScript: pnpm tauri
           args: --target ${{ matrix.target }}
+          # Retry transient Apple timestamp/authentication failures in the same
+          # workspace, retaining the completed Rust build and all signing checks.
+          retryAttempts: ${{ matrix.platform == 'macos-15-intel' && '2' || '0' }}
 
       - name: Sign Debian updater packages
         if: startsWith(matrix.platform, 'ubuntu')
@@ -278,7 +275,7 @@ jobs:
           pnpm tauri signer sign "${packages[0]}"
 
       - name: Notarize macOS DMG
-        if: matrix.platform == 'macos-latest'
+        if: matrix.platform == 'macos-15-intel'
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
@@ -319,7 +316,7 @@ jobs:
 
               echo "$SUBMIT_OUTPUT"
               echo "Stapling notarization ticket to $DMG..."
-              xcrun stapler staple "$DMG"
+              bash .github/scripts/staple-notarization.sh "$DMG"
 
               echo "Verifying notarization..."
               spctl --assess --type open --context context:primary-signature -v "$DMG" || true
@@ -359,7 +356,7 @@ jobs:
 
   build-macos-universal:
     needs: [prepare, build]
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     permissions:
       contents: read
 
@@ -491,7 +488,7 @@ jobs:
 
           echo "$SUBMIT_OUTPUT"
           echo "Stapling notarization ticket..."
-          xcrun stapler staple "$UNIVERSAL_APP"
+          bash .github/scripts/staple-notarization.sh "$UNIVERSAL_APP"
 
           rm universal-app.zip
 

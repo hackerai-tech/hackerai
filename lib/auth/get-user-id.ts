@@ -1,3 +1,4 @@
+import type { AuthkitOptions } from "@workos-inc/authkit-nextjs";
 import type { NextRequest } from "next/server";
 import { ChatSDKError } from "@/lib/errors";
 import type { SubscriptionTier } from "@/types";
@@ -10,6 +11,7 @@ import {
   resolveSubscriptionTier,
 } from "@/lib/auth/entitlements";
 import { isEndedSessionRefreshError } from "@/lib/auth/expected-auth-errors";
+import { resolveAuthorizedSubscription } from "@/lib/auth/entitlement-recovery";
 import {
   analyticsAccountCohort,
   type AnalyticsAccountCohort,
@@ -55,29 +57,33 @@ export const getUserID = async (req: NextRequest): Promise<string> => {
 };
 
 export type AuthSessionPhase = "load_sdk" | "session" | "entitlements";
+type AuthKitSessionObserver = NonNullable<AuthkitOptions["onSessionPhase"]>;
+export type AuthKitSessionPhase = Parameters<AuthKitSessionObserver>[0];
 
 /**
  * Get the current user ID and pro status from the authenticated session
  * Throws ChatSDKError if user is not authenticated
  *
  * @param req - NextRequest object (server-side only)
- * @param onPhase - Optional finite progress observer; receives no session data.
+ * @param onPhase - Optional finite progress observer.
+ * @param onAuthKitSessionPhase - Optional AuthKit subphase observer.
  * @returns Authenticated identity, subscription and quota metadata.
  * @throws ChatSDKError - When user is not authenticated
  */
 export const getUserIDAndPro = async (
   req: NextRequest,
   onPhase?: (phase: AuthSessionPhase) => void,
+  onAuthKitSessionPhase?: AuthKitSessionObserver,
 ): Promise<{
   userId: string;
   subscription: SubscriptionTier;
   emailVerified: boolean;
   analyticsAccountCohort?: AnalyticsAccountCohort;
   organizationId?: string;
-  /** Verified session creation time; consumers must validate the format. */
-  accountCreatedAt?: string;
   freeQuotaSubject?: string;
   freeUsageQuotaSubject?: string;
+  /** Verified WorkOS account creation time from the sealed session. */
+  accountCreatedAt?: string;
 }> => {
   /** Observe progress without allowing diagnostics to alter authentication. */
   const reportPhase = (phase: AuthSessionPhase) => {
@@ -91,7 +97,9 @@ export const getUserIDAndPro = async (
     reportPhase("load_sdk");
     const { authkit } = await import("@workos-inc/authkit-nextjs");
     reportPhase("session");
-    const { session } = await authkit(req);
+    const { session } = await (onAuthKitSessionPhase
+      ? authkit(req, { onSessionPhase: onAuthKitSessionPhase })
+      : authkit(req));
 
     if (!session?.user?.id) {
       throw new ChatSDKError("unauthorized:auth");
@@ -99,7 +107,16 @@ export const getUserIDAndPro = async (
 
     reportPhase("entitlements");
     const entitlements = parseEntitlements(session.entitlements);
-    const subscription = resolveSubscriptionTier(entitlements);
+    const tokenSubscription = resolveSubscriptionTier(entitlements);
+    const organizationId = (session as any).organizationId as
+      string | undefined;
+    // Match the tier /api/entitlements shows when the token's Stripe sync is
+    // stale. Only Free organization members can reach the shared record.
+    const subscription = await resolveAuthorizedSubscription({
+      userId: session.user.id,
+      organizationId,
+      tokenSubscription,
+    });
 
     return {
       userId: session.user.id,
@@ -108,11 +125,7 @@ export const getUserIDAndPro = async (
       analyticsAccountCohort: analyticsAccountCohort(
         getSessionUserEmail(session),
       ),
-      organizationId: (session as any).organizationId as string | undefined,
-      accountCreatedAt:
-        typeof session.user.createdAt === "string"
-          ? session.user.createdAt
-          : undefined,
+      organizationId,
       freeQuotaSubject: createFreeQuotaSubject(getSessionUserEmail(session)),
       freeUsageQuotaSubject:
         subscription === "free"
@@ -120,6 +133,10 @@ export const getUserIDAndPro = async (
               getSessionUserEmail(session),
               session.user.createdAt,
             )
+          : undefined,
+      accountCreatedAt:
+        typeof session.user.createdAt === "string"
+          ? session.user.createdAt
           : undefined,
     };
   } catch (error) {

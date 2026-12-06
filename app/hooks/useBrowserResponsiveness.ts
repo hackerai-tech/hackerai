@@ -7,11 +7,12 @@ import {
   subscribeAuthenticatedAnalytics,
 } from "@/lib/analytics/client";
 
+/** Stable 2% of identified users, nested within the former 10% cohort. */
 export function sampleBrowserPerformance(userId: string) {
   let hash = 0;
   for (let i = 0; i < userId.length; i++)
     hash = (hash * 31 + userId.charCodeAt(i)) | 0;
-  return (hash >>> 0) % 10 === 0;
+  return (hash >>> 0) % 50 === 0;
 }
 
 /** No keys, DOM text, selectors, URLs, or PerformanceEntry objects leave here. */
@@ -52,8 +53,8 @@ export function observeBrowserResponsiveness(owner: string) {
           ]),
         ),
         observation_ms: Math.round(performance.now() - started),
-        performance_event_version: 1,
-        telemetry_sample_rate: 0.1,
+        performance_event_version: 2,
+        telemetry_sample_rate: 0.02,
         long_task_supported: supported.includes("longtask"),
         event_timing_supported: supported.includes("event"),
         route_kind: "chat",

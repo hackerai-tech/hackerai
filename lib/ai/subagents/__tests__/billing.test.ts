@@ -42,8 +42,46 @@ describe("checkSubagentBillingCapacity", () => {
       ),
     ).resolves.toBeUndefined();
 
-    expect(checkFreeMonthlyCostLimit).toHaveBeenCalledWith("quota-subject");
+    expect(checkFreeMonthlyCostLimit).toHaveBeenCalledWith(
+      "quota-subject",
+      undefined,
+      undefined,
+    );
     expect(checkRateLimitCapacity).not.toHaveBeenCalled();
+  });
+
+  it("checks a free child against its parent's weekly window", async () => {
+    checkFreeMonthlyCostLimit.mockResolvedValue({
+      monthlyLimitPoints: 2_500,
+      monthlyRemainingAtStart: 1_000,
+      monthlyResetTime: new Date("2026-12-08T00:00:00Z"),
+      extraUsageEnabledAtStart: false,
+      extraUsageHasBalanceAtStart: false,
+      extraUsageBalanceAtStart: 0,
+      extraUsageAutoReload: false,
+    });
+    const freeAllowance = {
+      period: "weekly" as const,
+      windowStartMs: Date.parse("2026-12-01T00:00:00Z"),
+      resetMs: Date.parse("2026-12-08T00:00:00Z"),
+    };
+
+    await checkSubagentBillingCapacity(
+      {
+        userId: "user-123",
+        freeQuotaSubject: "quota-subject",
+        freeAllowance,
+        subscription: "free",
+        modelName: "glm-5.3-flash",
+      },
+      dependencies,
+    );
+
+    expect(checkFreeMonthlyCostLimit).toHaveBeenCalledWith(
+      "quota-subject",
+      undefined,
+      freeAllowance,
+    );
   });
 
   it("still blocks free children when the monthly cost cap is exhausted", async () => {

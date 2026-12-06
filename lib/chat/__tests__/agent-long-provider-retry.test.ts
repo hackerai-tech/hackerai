@@ -12,7 +12,9 @@ import {
   isConfirmedToolFailureLoopStop,
   isTerminalEmptyAssistantResponse,
   detectAssistantContentLoopFromText,
+  getMaxAgentFirstRecoveryModel,
   getNextProviderDisconnectRetryModel,
+  getProviderRetryUsageOptions,
   prepareProviderDisconnectContinuation,
   shouldRetryAgentLongWithFallback,
   shouldRetryProviderStreamAfterNonDurableOutputLimit,
@@ -20,6 +22,7 @@ import {
   shouldRetryProviderStreamAfterInterruptedToolInput,
 } from "../agent-long-provider-retry";
 import { convertToModelMessages, type UIMessage } from "ai";
+import { UsageTracker } from "@/lib/usage-tracker";
 
 describe("prepareAgentFinishContinuation", () => {
   const completedTool = {
@@ -367,6 +370,24 @@ describe("getNextProviderDisconnectRetryModel", () => {
 });
 
 describe("shouldRetryAgentLongWithFallback", () => {
+  it("treats an interrupted Desktop file write as unsafe to retry", () => {
+    expect(
+      hasUncertainProviderToolOutcome([
+        {
+          type: "tool-file",
+          state: "output-available",
+          output: {
+            error: "File write did not complete: 2 of 5 chunks were confirmed",
+            executionOutcome: "unknown",
+            writeOutcome: "unknown",
+            confirmedChunks: 2,
+            totalChunks: 5,
+          },
+        },
+      ]),
+    ).toBe(true);
+  });
+
   it("treats a completed terminal result with unknown execution as unsafe to retry", () => {
     expect(
       hasUncertainProviderToolOutcome([
@@ -1125,50 +1146,100 @@ describe("provider recovery decisions", () => {
 });
 
 describe("Agent Max final recovery admission", () => {
-  it.each([213999, 214000, 214001, undefined, NaN, -1])(
-    "checks Grok capacity for %s estimated tokens",
-    (requiredContextTokens) => {
+  const deepSeek = "model-deepseek-v4.1-flash-1017-pro";
+  // Expanded Max context on the 1M DeepSeek route (no transparent fallbacks)
+  // compacts at 488,288 tokens; the baseline subscription budget at 256,000.
+  it.each([
+    [true, 488_288, deepSeek],
+    [true, 488_289, undefined],
+    [false, 256_000, deepSeek],
+    [false, 256_001, undefined],
+    [true, undefined, undefined],
+    [true, NaN, undefined],
+    [true, -1, undefined],
+  ])(
+    "keeps the second recovery on DeepSeek within its capacity (expanded=%s, %s tokens)",
+    (agentModelContextEnabled, requiredContextTokens, expected) => {
+      for (const originalModel of ["model-grok-4.6", "model-glm-5.3"]) {
+        expect(
+          getNextProviderDisconnectRetryModel({
+            originalModel,
+            failedModel: deepSeek,
+            completedRetryCount: 1,
+            selectedModelOverride: "hackerai-max",
+            agentModelContextEnabled,
+            subscription: "ultra",
+            requiredContextTokens,
+          }),
+        ).toBe(expected);
+      }
+    },
+  );
+  it("recovers Max Agent Grok on Bedrock before DeepSeek", () => {
+    expect(
+      getMaxAgentFirstRecoveryModel({
+        mode: "agent",
+        selectedModelOverride: "hackerai-max",
+        baselineModel: "model-grok-4.6",
+      }),
+    ).toBe("model-grok-4.6-bedrock");
+    for (const [mode, selectedModelOverride, baselineModel] of [
+      ["ask", "hackerai-max", "model-grok-4.6"],
+      ["agent", "hackerai-pro", "model-grok-4.6"],
+      ["agent", "hackerai-max", "model-glm-5.3"],
+    ]) {
+      expect(
+        getMaxAgentFirstRecoveryModel({
+          mode,
+          selectedModelOverride,
+          baselineModel,
+        }),
+      ).toBeUndefined();
+    }
+  });
+  // A content-filter retry records no disconnect attempt, so Bedrock's
+  // failure hands off to DeepSeek whichever count it reports.
+  it.each([
+    [0, 256_000, deepSeek],
+    [1, 256_000, deepSeek],
+    [1, 256_001, undefined],
+    [1, undefined, undefined],
+  ])(
+    "hands a failed Bedrock recovery to DeepSeek within its capacity (count=%s, %s tokens)",
+    (completedRetryCount, requiredContextTokens, expected) => {
       expect(
         getNextProviderDisconnectRetryModel({
-          originalModel: "model-glm-5.3",
-          failedModel: "model-deepseek-v4.1-flash-1017-pro",
-          completedRetryCount: 1,
+          originalModel: "model-grok-4.6",
+          failedModel: "model-grok-4.6-bedrock",
+          completedRetryCount,
+          selectedModelOverride: "hackerai-max",
+          agentModelContextEnabled: false,
+          subscription: "ultra",
+          requiredContextTokens,
+        }),
+      ).toBe(expected);
+    },
+  );
+  it.each([
+    ["a third attempt", deepSeek, 2],
+    ["a leg that did not run on DeepSeek", "model-grok-4.6", 1],
+    ["a legacy GLM leg", "model-glm-5.3", 1],
+    ["a recovery after a non-disconnect first leg", deepSeek, 0],
+  ] as const)(
+    "never returns to Grok or Kimi after %s",
+    (_name, failedModel, completedRetryCount) => {
+      expect(
+        getNextProviderDisconnectRetryModel({
+          originalModel: "model-grok-4.6",
+          failedModel,
+          completedRetryCount,
           selectedModelOverride: "hackerai-max",
           agentModelContextEnabled: true,
-          requiredContextTokens,
+          requiredContextTokens: 1000,
         }),
-      ).toBe(
-        requiredContextTokens === 213999 || requiredContextTokens === 214000
-          ? "model-grok-4.6"
-          : undefined,
-      );
+      ).toBeUndefined();
     },
   );
-  it.each([256_000, 256_001])(
-    "enforces the 256k compaction threshold for %s estimated tokens",
-    (requiredContextTokens) => {
-      expect(
-        getNextProviderDisconnectRetryModel({
-          originalModel: "model-glm-5.3",
-          failedModel: "model-deepseek-v4.1-flash-1017-pro",
-          completedRetryCount: 1,
-          selectedModelOverride: "hackerai-max",
-          requiredContextTokens,
-        }),
-      ).toBe(requiredContextTokens === 256_000 ? "model-grok-4.6" : undefined);
-    },
-  );
-  it("never starts a third recovery or returns to Kimi", () => {
-    expect(
-      getNextProviderDisconnectRetryModel({
-        originalModel: "model-glm-5.3",
-        failedModel: "model-grok-4.6",
-        completedRetryCount: 2,
-        selectedModelOverride: "hackerai-max",
-        requiredContextTokens: 1000,
-      }),
-    ).toBeUndefined();
-  });
 });
 
 it("allows an explicitly enabled empty pre-stream recovery but never drops an uncertain tool", () => {
@@ -1352,5 +1423,47 @@ describe("prepareAgentLoopContinuation", () => {
         { id: "second", role: "assistant", parts: [missing] } as UIMessage,
       ])?.messages.map((message) => message.id),
     ).toEqual(["primary", "second"]);
+  });
+});
+
+describe("getProviderRetryUsageOptions", () => {
+  const reasoningOnly = [
+    { type: "step-start" },
+    { type: "reasoning", text: "hidden work" },
+  ];
+
+  // Same derivation both Ask and Agent callers use before a full retry.
+  const retryWithFallback = (finishReason: string) => {
+    const tracker = new UsageTracker();
+    tracker.accumulateStep(
+      { inputTokens: 1_000, outputTokens: 8_000, raw: { cost: 0.5 } },
+      "primary",
+    );
+    tracker.prepareModelRetry(
+      getProviderRetryUsageOptions({
+        loopRecovery: false,
+        nonDurableOutputLimit:
+          shouldRetryProviderStreamAfterNonDurableOutputLimit(reasoningOnly, {
+            finishReason,
+          }),
+      }),
+    );
+    tracker.accumulateStep(
+      { inputTokens: 1_000, outputTokens: 100, raw: { cost: 0.1 } },
+      "fallback",
+    );
+    return tracker;
+  };
+
+  it("bills the primary leg that spent its output allowance without durable output", () => {
+    const tracker = retryWithFallback("length");
+    expect(tracker.computeCostDollars("fallback")).toBeCloseTo(0.6);
+    expect(tracker.outputTokens).toBe(8_100);
+  });
+
+  it("replaces the failed leg after an ordinary provider error", () => {
+    const tracker = retryWithFallback("error");
+    expect(tracker.computeCostDollars("fallback")).toBeCloseTo(0.1);
+    expect(tracker.outputTokens).toBe(100);
   });
 });

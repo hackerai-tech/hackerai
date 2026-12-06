@@ -66,12 +66,12 @@ export async function POST(request: NextRequest) {
       subscription.metadata?.checkoutAttemptId === attemptId &&
       subscription.metadata.checkoutType === "subscription_change" &&
       subscription.metadata.checkoutSource === "annual_switch" &&
-      annualSwitchTier(subscription, "year") &&
+      (await annualSwitchTier(stripe, subscription, "year")) &&
       subscription.items.data[0].price.lookup_key === body.plan
     ) {
       return NextResponse.json({ success: true });
     }
-    const tier = annualSwitchTier(subscription);
+    const tier = await annualSwitchTier(stripe, subscription);
     if (!tier) {
       return conflict(
         "Annual switching is unavailable for this subscription. Review billing and any pending changes first.",

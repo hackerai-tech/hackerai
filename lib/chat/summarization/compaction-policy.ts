@@ -6,31 +6,22 @@ import {
   isInferenceConfigured,
   isInferenceCyberModel,
 } from "@/lib/ai/inference";
-import {
-  ABLITERATION_MODEL_KEY,
-  ABLITERATION_LARGE_V2_MODEL_KEY,
-  isAbliterationConfigured,
-} from "@/lib/ai/abliteration";
+import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import {
   getPostHogBooleanFlagDecisionForUser,
   phLogger,
 } from "@/lib/posthog/server";
 import type { SummarizationUsage } from "@/lib/chat/summarization/helpers";
-import type { InvalidCompactionSummaryError } from "./startup-compaction";
+import { InvalidCompactionSummaryError } from "./startup-compaction";
 import type { ChatMode, SelectedModel, SubscriptionTier } from "@/types";
 import { extractOpenRouterMetadataFromError } from "@/lib/api/openrouter-metadata";
-import {
-  PAID_AGENT_CONTEXT_FLAG,
-  type PaidAgentContextVariant,
-} from "@/lib/experiments/paid-agent-context";
+import type { AgentContextPolicy } from "@/lib/ai/agent-context-budget";
+import { getSafeProviderErrorCode } from "@/lib/ai/inference-request-recovery";
 
 export const COMPACTION_POLICY_VERSION = "abliteration_glm53_fallback_v1";
-export const MODERATION_COMPACTION_FLAG_KEY =
-  "moderation_compaction_recovery_v2";
-export const MODERATION_COMPACTION_POLICY_VERSION =
-  "moderation_glm53_abliteration_recovery_v2";
 export const COMPACTION_FALLBACK_MODEL = "model-glm-5.3-flash";
-export const COMPACTION_PRIMARY_MODEL = ABLITERATION_MODEL_KEY;
+/** Inference summaries recover on DeepSeek V4.1 Flash before GLM. */
+export const INFERENCE_COMPACTION_FALLBACK_MODEL = DEEPSEEK_1017_MODEL_KEY;
 // Keep per-model policy labels so compaction monitoring cannot mix cohorts.
 export const MAX_CONTEXT_COMPACTION_POLICY_VERSION = "max_large_v2_context_v1";
 export const PRO_CONTEXT_COMPACTION_POLICY_VERSION = "pro_large_v2_context_v1";
@@ -40,8 +31,9 @@ export const INFERENCE_MAX_CONTEXT_COMPACTION_POLICY_VERSION =
   "max_inference_context_v1";
 export const INFERENCE_PRO_CONTEXT_COMPACTION_POLICY_VERSION =
   "pro_inference_context_v1";
-// The paid Auto/Standard 480K treatment shares the expanded summary input
-// policy, under its own labels so its cohort never mixes with Pro/Max.
+// Paid Auto/Standard 480K context shares the expanded summary input policy,
+// under its own labels so its compactions never mix with Pro/Max. Saved data
+// references these identifiers; keep them stable.
 export const PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION =
   "paid_480k_large_v2_context_v1";
 export const INFERENCE_PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION =
@@ -49,9 +41,8 @@ export const INFERENCE_PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION =
 export const MAX_CONTEXT_SUMMARY_INPUT_TOKENS = 484_000;
 type CompactionModel =
   | typeof INFERENCE_CYBER_MODEL_KEY
-  | typeof COMPACTION_PRIMARY_MODEL
   | typeof COMPACTION_FALLBACK_MODEL
-  | typeof ABLITERATION_LARGE_V2_MODEL_KEY;
+  | typeof INFERENCE_COMPACTION_FALLBACK_MODEL;
 export type CompactionSelection = {
   model: CompactionModel;
   fallbackModel?: CompactionModel;
@@ -61,7 +52,6 @@ export type CompactionSelection = {
     | typeof INFERENCE_MAX_CONTEXT_COMPACTION_POLICY_VERSION
     | typeof INFERENCE_PRO_CONTEXT_COMPACTION_POLICY_VERSION
     | typeof COMPACTION_POLICY_VERSION
-    | typeof MODERATION_COMPACTION_POLICY_VERSION
     | typeof MAX_CONTEXT_COMPACTION_POLICY_VERSION
     | typeof PRO_CONTEXT_COMPACTION_POLICY_VERSION
     | typeof PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION
@@ -80,22 +70,8 @@ function compactionProviderFailure(
   if (depth > 4 || typeof error !== "object" || error === null) return {};
   const record = error as Record<string, unknown>;
   const status = record.statusCode;
-  let code: unknown;
-  if (
-    typeof record.responseBody === "string" &&
-    record.responseBody.length < 32_768
-  ) {
-    try {
-      code = JSON.parse(record.responseBody)?.error?.code;
-    } catch {
-      /* Not JSON. */
-    }
-  }
-  const knownCodes = [
-    "too_many_tool_calls",
-    "context_length_exceeded",
-    "rate_limit_exceeded",
-  ];
+  // Shared exact allowlist, including Inference's capacity_exceeded.
+  const code = getSafeProviderErrorCode(record);
   return {
     ...compactionProviderFailure(record.cause, depth + 1),
     ...(typeof status === "number" &&
@@ -104,9 +80,7 @@ function compactionProviderFailure(
     status <= 599
       ? { provider_status_code: status }
       : {}),
-    ...(typeof code === "string" && knownCodes.includes(code)
-      ? { provider_error_code: code }
-      : {}),
+    ...(code ? { provider_error_code: code } : {}),
   };
 }
 
@@ -133,9 +107,10 @@ export class CompactionModelPolicy {
       selectedModel?: SelectedModel;
       /** Existing shouldUncensorResponse result, never the continuation signal. */
       platformAuthorized: boolean;
+      /** Shorthand for the `expanded` policy, retained for subagent callers. */
       expandedAgentContext?: boolean;
-      /** Top-level run's paid_agent_context_480k_v1 variant, if assigned. */
-      paidAgentContextVariant?: PaidAgentContextVariant;
+      /** The top-level run's resolved policy; takes precedence over the shorthand. */
+      agentContextPolicy?: AgentContextPolicy;
       onDiscardedUsage: (usage: SummarizationUsage) => void;
     },
   ) {}
@@ -145,18 +120,13 @@ export class CompactionModelPolicy {
   }
 
   private async evaluate(): Promise<CompactionSelection> {
-    const paidContextTreatment =
-      this.context.mode === "agent" &&
-      this.context.expandedAgentContext !== true &&
-      this.context.paidAgentContextVariant === "test";
-    const expandedAgentContext =
-      (this.context.mode === "agent" &&
-        this.context.expandedAgentContext === true) ||
-      paidContextTreatment;
-    const configured = isAbliterationConfigured();
-    const abliterationModel = expandedAgentContext
-      ? ABLITERATION_LARGE_V2_MODEL_KEY
-      : COMPACTION_PRIMARY_MODEL;
+    const policy =
+      this.context.mode !== "agent"
+        ? "baseline"
+        : (this.context.agentContextPolicy ??
+          (this.context.expandedAgentContext ? "expanded" : "baseline"));
+    const paidContext = policy === "paid_480k";
+    const expandedAgentContext = policy !== "baseline";
     // Share the deployed generation rollout's rollback control. Compaction
     // applies to every plan and does not change chat-generation eligibility.
     if (
@@ -173,10 +143,8 @@ export class CompactionModelPolicy {
     ) {
       return {
         model: INFERENCE_CYBER_MODEL_KEY,
-        fallbackModel: configured
-          ? abliterationModel
-          : COMPACTION_FALLBACK_MODEL,
-        policy: paidContextTreatment
+        fallbackModel: INFERENCE_COMPACTION_FALLBACK_MODEL,
+        policy: paidContext
           ? INFERENCE_PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION
           : expandedAgentContext
             ? this.context.selectedModel === "hackerai-pro"
@@ -187,31 +155,16 @@ export class CompactionModelPolicy {
         ...(expandedAgentContext && { expandedAgentContext: true }),
       };
     }
-    const flagEnabled = await getPostHogBooleanFlagDecisionForUser(
-      MODERATION_COMPACTION_FLAG_KEY,
-      this.context.userId,
-      { subscription_tier: this.context.subscription },
-      { sendFeatureFlagEvents: false },
-    );
-    const useAbliteration =
-      configured && (flagEnabled !== true || this.context.platformAuthorized);
     return {
-      model: useAbliteration ? abliterationModel : COMPACTION_FALLBACK_MODEL,
-      fallbackModel: useAbliteration
-        ? COMPACTION_FALLBACK_MODEL
-        : flagEnabled === true && configured
-          ? abliterationModel
-          : undefined,
-      policy: paidContextTreatment
+      model: COMPACTION_FALLBACK_MODEL,
+      policy: paidContext
         ? PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION
         : expandedAgentContext
           ? this.context.selectedModel === "hackerai-pro"
             ? PRO_CONTEXT_COMPACTION_POLICY_VERSION
             : MAX_CONTEXT_COMPACTION_POLICY_VERSION
-          : flagEnabled === true
-            ? MODERATION_COMPACTION_POLICY_VERSION
-            : COMPACTION_POLICY_VERSION,
-      flagEnabled,
+          : COMPACTION_POLICY_VERSION,
+      flagEnabled: false,
       ...(expandedAgentContext && { expandedAgentContext: true }),
     };
   }
@@ -222,14 +175,9 @@ export class CompactionModelPolicy {
       compaction_policy: assignment.policy,
       compaction_flag_key: isInferenceCyberModel(assignment.model)
         ? INFERENCE_CYBER_FLAG
-        : MODERATION_COMPACTION_FLAG_KEY,
+        : null,
       compaction_flag_enabled: assignment.flagEnabled,
       compaction_moderation_selected: this.context.platformAuthorized,
-      compaction_moderation_routed:
-        assignment.flagEnabled === true &&
-        this.context.platformAuthorized &&
-        (assignment.model === COMPACTION_PRIMARY_MODEL ||
-          assignment.model === ABLITERATION_LARGE_V2_MODEL_KEY),
       compaction_run_id: this.context.runId,
       compaction_id: randomUUID(),
       chat_id: this.context.chatId,
@@ -238,12 +186,6 @@ export class CompactionModelPolicy {
       baseline_model: this.context.baselineModel,
       assigned_model: assignment.model,
       persistence: scope,
-      ...(this.context.mode === "agent" &&
-        this.context.paidAgentContextVariant && {
-          [`$feature/${PAID_AGENT_CONTEXT_FLAG}`]:
-            this.context.paidAgentContextVariant,
-          paid_agent_context_variant: this.context.paidAgentContextVariant,
-        }),
       telemetry_version: 8,
       $process_person_profile: false,
     };
@@ -272,6 +214,12 @@ export class CompactionModelPolicy {
           served_model: model,
           outcome,
           failure_reason: failureReason ?? null,
+          ...(failureReason === "missing_sections" &&
+            error instanceof InvalidCompactionSummaryError &&
+            error.structuredFailureKind && {
+              structured_summary_diagnostic_version: 1,
+              structured_summary_failure_kind: error.structuredFailureKind,
+            }),
           ...compactionProviderFailure(error),
           duration_ms: durationMs,
           input_tokens: usage?.inputTokens ?? null,

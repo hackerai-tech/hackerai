@@ -30,9 +30,10 @@ tauri-plugin-single-instance = "2"
 url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+chrono = { version = "=0.4.42", default-features = false, features = ["std"] }
 log = "0.4"
 env_logger = "0.11"
-tokio = { version = "1", features = ["time", "net", "io-util", "process", "sync", "macros"] }
+tokio = { version = "1", features = ["rt", "time", "net", "io-util", "process", "sync", "macros"] }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
 reqwest = { version = "0.12", features = ["json"] }
@@ -51,9 +52,54 @@ cap-fs-ext = "3.4.5"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Already linked through wry at this exact version; used directly only to
+# observe web process termination. Keep it pinned with Tauri's wry.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "=2.0.2", features = ["v2_38"] }
+
+# Agent input notifications on Windows and Linux. The webview gets no plugin
+# permissions; only the two app commands in notifications.rs reach it.
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+tauri-plugin-notification = "=2.8.1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Win32 features own each streamed command's private Job Object
+# (windows_stream_job.rs); Win32_Security only types CreateJobObjectW's
+# optional security attributes.
+windows = { version = "=0.62.2", features = [
+  "UI_Notifications",
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
+# Already linked through hyper-util at this exact version, without its `log`
+# bridge. Used directly only to read hyper-util's own TCP connect callsites
+# while an opted-in authorization connector call is polled.
+tracing = { version = "=0.1.43", default-features = false, features = ["std"] }
+# The passive diagnostic matches TCP callsites in this exact upstream source.
+hyper-util = { version = "=0.1.19", default-features = false }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5"
 objc2-web-kit = { version = "0.2", features = ["WKWebView", "WKNavigation", "objc2-app-kit"] }
+# Agent input notifications use the 0.6 family already locked through Tauri.
+# Renamed so the existing objc2 0.5 web view code keeps its import path.
+objc2_06 = { package = "objc2", version = "0.6" }
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = [
+  "std",
+  "block2",
+  "UNNotification",
+  "UNNotificationContent",
+  "UNNotificationRequest",
+  "UNNotificationResponse",
+  "UNNotificationSettings",
+  "UNNotificationTrigger",
+  "UNUserNotificationCenter",
+] }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

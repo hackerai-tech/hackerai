@@ -59,6 +59,12 @@ import {
 } from "@/lib/ai/provider-stream-timeout";
 import { createSubagentProviderHistory } from "@/lib/ai/subagents/provider-history";
 import {
+  createSubagentHardCapMarker,
+  type SubagentGenerationWaitPhase,
+  type SubagentHardCapState,
+} from "@/lib/ai/subagents/hard-cap-diagnostics";
+import { createSubagentMemoryCheckpoints } from "@/lib/ai/subagents/memory-checkpoints";
+import {
   SUBAGENT_MAX_ACTIVE_SECONDS,
   SUBAGENT_MAX_DURATION_SECONDS,
   SUBAGENT_MAX_STEPS,
@@ -130,6 +136,10 @@ import {
   isHandledUserRateLimitError,
   recordFreeMonthlySubagentCost,
 } from "@/lib/rate-limit";
+import {
+  parseFreeAllowancePolicy,
+  type FreeAllowancePolicy,
+} from "@/lib/rate-limit/free-allowance-period";
 import { checkSubagentBillingCapacity } from "@/lib/ai/subagents/billing";
 import {
   finalizeHandledSubagentRateLimit,
@@ -171,7 +181,7 @@ import {
 import { createAgentApprovalSessionWaits } from "@/lib/chat/agent-approval-session-waits";
 import {
   AgentAutoReviewEntitlementRevalidationUnavailableError,
-  buildAgentToolApprovalRequester,
+  buildAgentApprovalRequesters,
 } from "@/lib/chat/agent-tool-approval-requester";
 import {
   AgentApprovalAuthorizationError,
@@ -203,6 +213,8 @@ type SubagentTaskPayload = {
   subagentId: string;
   convexUrl?: string;
   triggerRegion?: TriggerRunRegion;
+  /** The parent's frozen weekly Free window. Absent (old payloads): monthly. */
+  freeAllowance?: FreeAllowancePolicy;
 };
 
 type CancellationCleanup = {
@@ -460,6 +472,10 @@ export const subagentTask = task({
     }
     const row = await getSubagent(payload.subagentId);
     if (!row) throw new Error("Subagent reservation not found");
+    const freeAllowance =
+      row.subscription === "free"
+        ? parseFreeAllowancePolicy(payload.freeAllowance)
+        : undefined;
     if (SUBAGENT_TERMINAL_STATUSES.has(row.status)) {
       return await reusePersistedTerminalState(row, ctx.run.id, "pre_attach");
     }
@@ -488,6 +504,26 @@ export const subagentTask = task({
       flushProviderHistory: () =>
         providerHistory.flush(true, "cancellation_hook"),
     });
+    // A run killed at maxDuration skips catch and finally. Leave one typed,
+    // content-free phase snapshot shortly before that cap.
+    let readHardCapState: () => SubagentHardCapState = () => ({
+      lifecyclePhase: "setup",
+    });
+    const hardCapMarker = createSubagentHardCapMarker({
+      context: {
+        subagent_id: row.subagent_id,
+        parent_trigger_run_id: row.parent_trigger_run_id,
+        trigger_run_id: ctx.run.id,
+        environment: ctx.environment.type,
+      },
+      hardCapMs: SUBAGENT_MAX_DURATION_SECONDS * 1_000,
+      activeBudgetMs: SUBAGENT_MAX_ACTIVE_SECONDS * 1_000,
+      startedAtMs: startedAt,
+      readComputeMs: () => triggerUsage.getCurrent().compute.attempt.durationMs,
+      readState: () => readHardCapState(),
+      emit: (fields) =>
+        triggerLogger.warn("[subagent] pre hard cap snapshot", fields),
+    });
     try {
       // Keep authorization failures inside setup finalization so an unattached
       // reservation cannot remain queued. Terminal persisted results are reused
@@ -506,6 +542,7 @@ export const subagentTask = task({
           throw new Error("Subagent became unavailable during attachment");
         }
         cancellationCleanup.delete(ctx.run.id);
+        hardCapMarker.dispose();
         return await reusePersistedTerminalState(
           terminalRow,
           ctx.run.id,
@@ -573,6 +610,7 @@ export const subagentTask = task({
         });
       }
       cancellationCleanup.delete(ctx.run.id);
+      hardCapMarker.dispose();
       metadata
         .set("status", status)
         .set("failureCode", failureCode)
@@ -588,6 +626,8 @@ export const subagentTask = task({
     let freeMonthlyCostLimitExceeded = false;
     let freeMonthlyAccountingFailed = false;
     let runtimeAuthorizationRevoked = false;
+    let activeBudgetFiredAtMs: number | undefined;
+    let activeBudgetFiredStage: string | undefined;
     const abortFromParent = () => activeAbort.abort();
     triggerSignal.addEventListener("abort", abortFromParent, { once: true });
     if (triggerSignal.aborted) abortFromParent();
@@ -595,6 +635,8 @@ export const subagentTask = task({
       maxDurationMs: SUBAGENT_MAX_ACTIVE_SECONDS * 1_000,
       onExceeded: () => {
         activeTimedOut = true;
+        activeBudgetFiredAtMs = Date.now();
+        activeBudgetFiredStage = runtimeStage;
         activeAbort.abort();
       },
     });
@@ -640,6 +682,30 @@ export const subagentTask = task({
     metadata
       .set("selectedModel", selectedModel)
       .set("activeModel", activeModelName);
+    let hardCapLifecyclePhase: "runtime" | "cleanup" = "runtime";
+    let hardCapCleanupStep: string | undefined;
+    // Labels the generation loop's pending outer await for the cap snapshot.
+    let generationWaitPhase: SubagentGenerationWaitPhase | undefined;
+    readHardCapState = () => {
+      const provider = providerHistory.inFlightSnapshot();
+      return {
+        lifecyclePhase: hardCapLifecyclePhase,
+        runtimeStage,
+        generationWaitPhase,
+        resultAccepted: resultValue !== undefined,
+        cleanupStep: hardCapCleanupStep,
+        activeBudgetFiredAtMs,
+        activeBudgetFiredStage,
+        activeElapsedMs: activeRuntimeBudget.getElapsedTimeMs(),
+        activeBudgetPaused: activeRuntimeBudget.isPaused(),
+        providerCallInFlight: provider.lastCallPending,
+        providerCallCount: provider.callCount,
+        stepCount,
+        generationAttempt,
+        triggerSignalAborted: triggerSignal.aborted,
+        activeAbortAborted: activeAbort.signal.aborted,
+      };
+    };
 
     const assertRuntimeAuthorized = async (): Promise<void> => {
       try {
@@ -736,7 +802,9 @@ export const subagentTask = task({
         selectedModel,
         responseModel,
       );
-      if (usageSettled || (!usageTracker.hasUsage && costDollars === 0)) {
+      if (usageSettled) return { costDollars, billingFailure: false };
+      if (!usageTracker.hasUsage && costDollars === 0) {
+        if (usageTracker.hasReaderMeasurement) reportIncompleteUsageCost();
         return { costDollars, billingFailure: false };
       }
       if (row.subscription === "free") {
@@ -745,6 +813,8 @@ export const subagentTask = task({
             row.free_quota_subject ?? row.user_id,
             ctx.run.id,
             costDollars,
+            undefined,
+            freeAllowance,
           );
         } catch (error) {
           freeMonthlyAccountingFailed = true;
@@ -833,6 +903,8 @@ export const subagentTask = task({
             row.free_quota_subject ?? row.user_id,
             ctx.run.id,
             currentCostDollars,
+            undefined,
+            freeAllowance,
           );
         } catch (error) {
           freeMonthlyAccountingFailed = true;
@@ -850,6 +922,20 @@ export const subagentTask = task({
       }
     };
 
+    // An OOM kill skips catch and finally, and the hard cap marker only fires
+    // near maxDuration. Leave a bounded memory trail from runtime start; the
+    // finally below stops it.
+    const memoryCheckpoints = createSubagentMemoryCheckpoints({
+      context: {
+        trigger_run_id: ctx.run.id,
+        environment: ctx.environment.type,
+        deployment_version: ctx.deployment?.version,
+      },
+      startedAtMs: startedAt,
+      readState: () => readHardCapState(),
+      emit: (fields) =>
+        triggerLogger.info("[subagent] memory checkpoint", fields),
+    });
     try {
       runtimeStage = "authorization";
       await assertRuntimeAuthorized();
@@ -867,6 +953,7 @@ export const subagentTask = task({
         organizationId: row.organization_id,
         subscription: row.subscription,
         freeQuotaSubject: row.free_quota_subject,
+        freeAllowance,
         extraUsageConfig,
         modelName: selectedModel,
       });
@@ -1108,11 +1195,12 @@ export const subagentTask = task({
                 organizationId: currentEntitlement.organizationId,
                 subscription: currentEntitlement.subscription,
                 freeQuotaSubject: row.free_quota_subject,
+                freeAllowance,
                 extraUsageConfig: currentExtraUsageConfig,
                 modelName: selectedModel,
               });
             };
-            const requestToolApproval = buildAgentToolApprovalRequester({
+            const approvalRequesters = buildAgentApprovalRequesters({
               agentPermissionMode: permissionMode,
               approvalSessionId,
               approvalSessionWaits,
@@ -1207,7 +1295,10 @@ export const subagentTask = task({
               },
               onAutoReviewCircuitBreaker: () => activeAbort.abort(),
               onPostWaitAuthorizationDenied: () => activeAbort.abort(),
+              onApprovalExpired: () => activeAbort.abort(),
             });
+            const { requestToolApproval, requestHostCommandApproval } =
+              approvalRequesters;
             const allowedToolNames =
               resolveSubagentAllowedToolNamesForPermissionMode(
                 row.profile,
@@ -1258,6 +1349,7 @@ export const subagentTask = task({
                 ],
                 browserAgentId: row.subagent_id,
                 signal: activeAbort.signal,
+                requestHostCommandApproval,
                 additionalTools: () => ({
                   search_skills: createSearchSkillsTool(),
                   load_skill: createLoadSkillTool(),
@@ -1269,6 +1361,7 @@ export const subagentTask = task({
                 chargeSandboxRuntime: false,
                 triggerRegion,
                 environment: ctx.environment.type,
+                onReaderUsage: (usage) => usageTracker.recordReaderUsage(usage),
               },
             );
             cleanupBrowserSessions = cleanupToolBrowsers;
@@ -1441,6 +1534,7 @@ export const subagentTask = task({
                     userId: row.user_id,
                     subscription: "free",
                     freeQuotaSubject: row.free_quota_subject,
+                    freeAllowance,
                     modelName: selectedModel,
                   });
                 } catch (error) {
@@ -1521,6 +1615,7 @@ export const subagentTask = task({
                   remainingSteps,
                 })
               ) {
+                generationWaitPhase = "result_recovery";
                 await beginStructuredResultRecovery("reserved_step_budget");
                 remainingSteps = SUBAGENT_MAX_STEPS - stepCount;
               }
@@ -1567,6 +1662,7 @@ export const subagentTask = task({
               let attemptError: unknown;
               let attemptResponseModel: string | undefined;
               let attemptUiMessages: UIMessage[] = [];
+              generationWaitPhase = "preparing_stream";
               const generation = streamText({
                 // Keep tool-loop step results without retaining every serialized prompt.
                 experimental_include: { requestBody: false },
@@ -1778,7 +1874,9 @@ export const subagentTask = task({
 
               if (structuredResultRecovery) {
                 try {
+                  generationWaitPhase = "structured_stream";
                   await generation.consumeStream();
+                  generationWaitPhase = "structured_output";
                   const recoveredResult = await generation.output;
                   if (recoveredResult) {
                     await acceptResult(recoveredResult);
@@ -1807,6 +1905,7 @@ export const subagentTask = task({
                     );
                   },
                 });
+                generationWaitPhase = "ui_stream";
                 try {
                   await pipeSubagentUiMessageStream(attemptStream, (chunk) =>
                     writer.write(chunk),
@@ -1816,6 +1915,7 @@ export const subagentTask = task({
                 }
               }
 
+              generationWaitPhase = "response";
               try {
                 const response = await generation.response;
                 modelContext.finishAttempt({
@@ -1823,6 +1923,7 @@ export const subagentTask = task({
                 });
               } catch (error) {
                 attemptError ??= error;
+                generationWaitPhase = "response_recovery";
                 const partialMessages = await convertToModelMessages(
                   attemptUiMessages,
                   {
@@ -1832,6 +1933,7 @@ export const subagentTask = task({
                 ).catch(() => []);
                 modelContext.finishAttempt({ partialMessages });
               }
+              generationWaitPhase = undefined;
 
               if (isHandledUserRateLimitError(attemptError)) throw attemptError;
               if (resultValue) break;
@@ -1978,6 +2080,7 @@ export const subagentTask = task({
                 continue;
               }
 
+              generationWaitPhase = "result_recovery";
               if (!(await beginStructuredResultRecovery("missing_result"))) {
                 break;
               }
@@ -2000,7 +2103,9 @@ export const subagentTask = task({
               });
               writer.write({ type: "text-end", id: warningId });
             }
+            generationWaitPhase = "stream_drain";
           } catch (error) {
+            generationWaitPhase = "stream_drain";
             runtimeFailure = error;
             runtimeFailureStage = runtimeStage;
             runtimeFailureCode ??=
@@ -2015,6 +2120,7 @@ export const subagentTask = task({
       });
 
       await waitForAgentUiStream(agentUiStream.pipe(sanitizeStream(uiStream)));
+      generationWaitPhase = undefined;
       runtimeStage = "result_finalization";
       await observeFinalization("stream_completion", Boolean(resultValue), () =>
         markSubagentFinalizing(row.subagent_id, ctx.run.id),
@@ -2045,8 +2151,7 @@ export const subagentTask = task({
               ? {
                   status: "failed" as const,
                   code: "free_monthly_cost_cap",
-                  summary:
-                    "Subagent reached the shared free monthly usage limit.",
+                  summary: `Subagent reached the shared free ${freeAllowance ? "weekly" : "monthly"} usage limit.`,
                 }
               : freeMonthlyAccountingFailed
                 ? {
@@ -2239,6 +2344,7 @@ export const subagentTask = task({
       );
       return { subagentId: row.subagent_id, status: "completed" };
     } catch (error) {
+      generationWaitPhase = undefined;
       const handledRateLimitError = isHandledUserRateLimitError(error)
         ? error
         : null;
@@ -2276,8 +2382,7 @@ export const subagentTask = task({
               ? {
                   status: "failed" as const,
                   code: "free_monthly_cost_cap",
-                  summary:
-                    "Subagent reached the shared free monthly usage limit.",
+                  summary: `Subagent reached the shared free ${freeAllowance ? "weekly" : "monthly"} usage limit.`,
                 }
               : freeMonthlyAccountingFailed
                 ? {
@@ -2445,17 +2550,30 @@ export const subagentTask = task({
         .set("runtimeErrorCategory", outerRuntimeDiagnostics.category);
       throw error;
     } finally {
-      // A stopped stream can stop awaiting a tool callback that still holds a
-      // Session waitpoint. Settle it before the task returns.
-      await approvalSessionWaits.finish();
-      providerHistory.flush(activeAbort.signal.aborted);
-      activeRuntimeBudget.dispose();
-      triggerSignal.removeEventListener("abort", abortFromParent);
-      cancellationCleanup.delete(ctx.run.id);
-      await ptySessionManager.closeAll(row.subagent_id).catch(() => undefined);
-      await cleanupBrowserSessions();
-      await phLogger.flush().catch(() => undefined);
-      await posthog?.shutdown().catch(() => undefined);
+      hardCapLifecyclePhase = "cleanup";
+      try {
+        // A stopped stream can stop awaiting a tool callback that still holds a
+        // Session waitpoint. Settle it before the task returns.
+        hardCapCleanupStep = "approval_waits";
+        await approvalSessionWaits.finish();
+        hardCapCleanupStep = "provider_history";
+        providerHistory.flush(activeAbort.signal.aborted);
+        activeRuntimeBudget.dispose();
+        triggerSignal.removeEventListener("abort", abortFromParent);
+        cancellationCleanup.delete(ctx.run.id);
+        hardCapCleanupStep = "pty_sessions";
+        await ptySessionManager
+          .closeAll(row.subagent_id)
+          .catch(() => undefined);
+        hardCapCleanupStep = "browser_sessions";
+        await cleanupBrowserSessions();
+        hardCapCleanupStep = "analytics_flush";
+        await phLogger.flush().catch(() => undefined);
+        await posthog?.shutdown().catch(() => undefined);
+      } finally {
+        hardCapMarker.dispose();
+        memoryCheckpoints.dispose();
+      }
     }
   },
 });

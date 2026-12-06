@@ -1,5 +1,74 @@
 import type { ReceiverCleanupReason } from "@/lib/centrifugo/receiver-diagnostics";
-import type { CloudAttachmentDnsDecision } from "@/lib/utils/cloud-attachment-dns";
+import type {
+  CloudAttachmentDnsDecision,
+  CloudAttachmentEgressListShape,
+  CloudAttachmentNetworkRefusal,
+} from "@/lib/utils/cloud-attachment-dns";
+
+/** How this transfer's own detecting call chose its client: a positive
+ * existence probe or the no-client curl default, made by that call or reused
+ * from the adapter's cache. Not executable identity or failure cause. */
+export type AttachmentClientSelection =
+  | "current_probe_positive"
+  | "cached_probe_positive"
+  | "current_unverified_default"
+  | "cached_unverified_default";
+const CLIENT_SELECTIONS = new Set<unknown>([
+  "current_probe_positive",
+  "cached_probe_positive",
+  "current_unverified_default",
+  "cached_unverified_default",
+] satisfies AttachmentClientSelection[]);
+
+/** Which received relay frame settled a -1 result: a numeric `exit` frame
+ * (such as a native wrapper's missing status) or an `error` frame the server
+ * maps to -1. A frame type, not the failure cause. */
+export type AttachmentCommandTerminalType = "exit" | "error";
+/** Node's spawn failure wording on a non-Desktop runner's error frame,
+ * reduced to its code; any other wording is `other`. Not cause proof. */
+export type AttachmentRunnerSpawnError =
+  "spawn_enoent" | "spawn_eacces" | "spawn_eperm" | "other";
+/** Closed values from the exact result's own command receipt. */
+export type AttachmentCommandTerminal = {
+  type: AttachmentCommandTerminalType;
+  /** Set by the receiver only for a non-Desktop runner's error frame. */
+  runnerSpawnError?: AttachmentRunnerSpawnError;
+};
+const RUNNER_SPAWN_ERRORS = new Set<unknown>([
+  "spawn_enoent",
+  "spawn_eacces",
+  "spawn_eperm",
+  "other",
+] satisfies AttachmentRunnerSpawnError[]);
+
+// Node child_process wording, `spawn ${file} ${code}`. The file is never kept.
+const NODE_SPAWN_ERROR = /^spawn (?:[^\r\n]{1,4096} )?(ENOENT|EACCES|EPERM)$/;
+
+/** Classify only an error frame's own complete message; never output. */
+export function classifyRunnerSpawnError(
+  message: string,
+): AttachmentRunnerSpawnError {
+  const code =
+    message.length <= 4200 ? NODE_SPAWN_ERROR.exec(message)?.[1] : undefined;
+  return code === "ENOENT"
+    ? "spawn_enoent"
+    : code === "EACCES"
+      ? "spawn_eacces"
+      : code === "EPERM"
+        ? "spawn_eperm"
+        : "other";
+}
+
+/** Own data fields only; any invalid type omits the whole terminal. */
+function readTerminal(input: unknown): AttachmentCommandTerminal | undefined {
+  const type = ownDataValue(input, "type");
+  if (type !== "exit" && type !== "error") return undefined;
+  const spawn =
+    type === "error" ? ownDataValue(input, "runnerSpawnError") : undefined;
+  return RUNNER_SPAWN_ERRORS.has(spawn)
+    ? { type, runnerSpawnError: spawn as AttachmentRunnerSpawnError }
+    : { type };
+}
 
 type DownloadInput = {
   platform: "windows" | "posix" | "unknown";
@@ -12,9 +81,95 @@ type DownloadInput = {
   directoryProbe?:
     | { state: "returned"; output: string; truncated: boolean }
     | { state: "unavailable" };
+  /** Kept only for a curl exit 127 with its "inaccessible or not found"
+   * wording; omitted when the caller has no recorded selection. */
+  clientSelection?: AttachmentClientSelection;
+  /** The selected terminal result's own stdout, supplied only when its
+   * Windows Bash curl command carried CURL_PROGRESS_WRITE_OUT. Read only for
+   * exit 28 or 23. Never kept. */
+  curlProgressStdout?: string;
+  /** The selected observed E2B generic curl result's own SDK stdout; its
+   * command carried CURL_PROGRESS_WRITE_OUT. Read only for exit 28 or 35 on
+   * the cloud's unknown-platform Bash shape. Never kept. */
+  cloudCurlProgressStdout?: string;
+  /** Set only by the generic E2B caller for its confirmed command exit, so
+   * a local transport with an unrecognized OS never reads cloud-only wording. */
+  cloudCurlExitObserved?: true;
+  /** The selected result's own relay terminal. Read only for exit -1. */
+  terminal?: AttachmentCommandTerminal;
+  /** This result's native timeout terminal had its Desktop ACK published. */
+  desktopNativeCommandTimedOut?: true;
 };
 
 const contexts = new WeakMap<object, AttachmentDownloadFailureContext>();
+
+/** One static `--write-out` line from the selected curl command. Values are
+ * scoped to curl's report, not to individual attempts. No URL, host or
+ * headers; the status and byte count are read here and never kept.
+ * No backslash escape, so Git Bash commands stay free of backslashes.
+ * time_starttransfer is deliberately absent: curl reports it positive for a
+ * stall before any TLS or HTTP bytes, so it cannot prove a response. */
+export const CURL_PROGRESS_WRITE_OUT =
+  "hackerai_curl_progress_v1 n=%{time_namelookup} c=%{time_connect} a=%{time_appconnect} h=%{http_code} b=%{size_download} r=%{time_redirect}";
+// http_code is `%03ld`: 000 (no response) or a status; size_download an integer.
+const CURL_PROGRESS_LINE =
+  /^hackerai_curl_progress_v1 n=(\d{1,7}\.\d{6}) c=(\d{1,7}\.\d{6}) a=(\d{1,7}\.\d{6}) h=(000|[1-5]\d\d) b=(\d{1,15}) r=(\d{1,7}\.\d{6})(?:\r?\n)?$/;
+// A valid line is ~120 characters; anything longer is never scanned.
+const CURL_PROGRESS_MAX_LENGTH = 256;
+
+/** The furthest stage curl reported as completed. A zero timer is not proof a
+ * stage was never reached, and none of these is the failing phase. Only a real
+ * HTTP status proves a response. curl accumulates redirect time across hops,
+ * so any redirect stays ambiguous. */
+type CurlProgressMilestone =
+  | "none_positive"
+  | "name_lookup"
+  | "connect"
+  | "tls_handshake"
+  | "response_status_observed"
+  | "response_body_observed"
+  | "redirected_or_ambiguous";
+
+const positive = (value: string) => /[1-9]/.test(value);
+
+/** Only one exact, internally consistent marker line is read; empty, truncated,
+ * repeated or extra output is never partially interpreted. Raw values are never kept. */
+function curlProgressContext(stdout: string) {
+  const match =
+    stdout.length <= CURL_PROGRESS_MAX_LENGTH
+      ? CURL_PROGRESS_LINE.exec(stdout)
+      : null;
+  let milestone: CurlProgressMilestone | null = null;
+  // Body bytes without any HTTP status contradict each other: never guessed.
+  const observed =
+    match?.[0] === stdout && !(match[4] === "000" && positive(match[5]));
+  if (observed) {
+    const [, lookup, connect, tls, status, bytes, redirect] = match;
+    const response = status !== "000";
+    milestone = positive(redirect)
+      ? "redirected_or_ambiguous"
+      : response && positive(bytes)
+        ? "response_body_observed"
+        : response
+          ? "response_status_observed"
+          : positive(tls)
+            ? "tls_handshake"
+            : positive(connect)
+              ? "connect"
+              : positive(lookup)
+                ? "name_lookup"
+                : "none_positive";
+  }
+  return {
+    attachment_download_curl_progress_version: 1 as const,
+    attachment_download_curl_progress_state: observed
+      ? ("observed" as const)
+      : stdout === ""
+        ? ("absent" as const)
+        : ("unrecognized" as const),
+    attachment_download_curl_progress_milestone: milestone,
+  };
+}
 
 /** Public curl error-buffer wording only, not a proven network phase or the
  * final inner retry. Conflicting observed families stay explicit. */
@@ -145,6 +300,68 @@ function curl35Context(stderr: string, truncated: boolean) {
   };
 }
 
+type Curl60Hint =
+  | "certificate_expired"
+  | "certificate_not_yet_valid"
+  | "issuer_unavailable"
+  | "self_signed"
+  | "self_signed_in_chain"
+  | "hostname_mismatch";
+
+// curl openssl.c `SSL certificate problem: %s` with OpenSSL's
+// X509_verify_cert_error_string text (1.1.1 spaces, 3.x+ hyphens).
+const CURL60_VERIFY_REASONS = new Map<string, Curl60Hint>([
+  ["certificate has expired", "certificate_expired"],
+  ["certificate is not yet valid", "certificate_not_yet_valid"],
+  [
+    "certificate is not yet valid or the system clock is incorrect",
+    "certificate_not_yet_valid",
+  ],
+  ["unable to get local issuer certificate", "issuer_unavailable"],
+  ["unable to get issuer certificate", "issuer_unavailable"],
+  ["unable to verify the first certificate", "issuer_unavailable"],
+  ["self-signed certificate", "self_signed"],
+  ["self signed certificate", "self_signed"],
+  ["self-signed certificate in certificate chain", "self_signed_in_chain"],
+  ["self signed certificate in certificate chain", "self_signed_in_chain"],
+]);
+const CURL60_VERIFY_PROBLEM =
+  /^curl: \(60\) SSL certificate problem: (.{1,80})$/;
+// curl openssl.c subjectAltName check prints "hostname" or "host name".
+const CURL60_HOSTNAME_MISMATCH =
+  /^curl: \(60\) SSL: no alternative certificate subject name matches target host ?name '[^'\r\n]{1,253}'$/;
+
+/** Complete public curl exit60 certificate-verification lines only, from the
+ * generic E2B caller's confirmed exit. A text observation, not the proven
+ * certificate, trust store or cause; hosts and other wording are never kept. */
+function curl60Context(stderr: string, truncated: boolean) {
+  const lines = stderr.split(/\r?\n/);
+  // A truncated final segment may continue past the scan budget.
+  const complete = truncated ? lines.slice(0, -1) : lines;
+  const hints = new Set<Curl60Hint>();
+  for (const line of complete) {
+    const reason = CURL60_VERIFY_PROBLEM.exec(line)?.[1];
+    const hint =
+      reason === undefined
+        ? CURL60_HOSTNAME_MISMATCH.test(line)
+          ? "hostname_mismatch"
+          : undefined
+        : CURL60_VERIFY_REASONS.get(reason);
+    if (hint) hints.add(hint);
+  }
+  const hint: Curl60Hint | "multiple" | "unclassified" =
+    hints.size > 1
+      ? "multiple"
+      : (hints.values().next().value ?? "unclassified");
+  return {
+    attachment_download_curl60_version: 1 as const,
+    attachment_download_curl60_line_present: lines.some((line) =>
+      /^curl: \(60\) /.test(line),
+    ),
+    attachment_download_curl60_hint: hint,
+  };
+}
+
 const SELECTED_CLIENT_ALIASES: Record<
   DownloadInput["httpClient"],
   readonly string[]
@@ -254,6 +471,26 @@ function directoryProbeContext(
   };
 }
 
+/** Only for the selected result's own -1; other exits never read a terminal. */
+function downloadTerminalContext(input: DownloadInput) {
+  const terminal =
+    input.exitCode === -1
+      ? readTerminal(ownDataValue(input, "terminal"))
+      : undefined;
+  if (!terminal) return {};
+  return {
+    attachment_download_terminal_version: 1 as const,
+    attachment_download_terminal_type: terminal.type,
+    ...(terminal.runnerSpawnError && {
+      attachment_download_runner_spawn_error: terminal.runnerSpawnError,
+    }),
+    ...(terminal.type === "error" &&
+      ownDataValue(input, "desktopNativeCommandTimedOut") === true && {
+        attachment_download_desktop_native_timeout_acknowledged: true as const,
+      }),
+  };
+}
+
 /** Selected client/shell and reported OS are not executable identity. The shell
  * command can fail in mkdir before its client runs; stderr hints are not cause proof. */
 function summarize(input: DownloadInput) {
@@ -311,6 +548,31 @@ function summarize(input: DownloadInput) {
           attachment_download_timeout_hint: curlTimeoutHint(stderr),
         }
       : {}),
+    // For exit 23 the exit code alone names the failing phase (curl's local
+    // write); the milestone is only the last positive HTTP/TLS/body boundary.
+    ...(input.platform === "windows" &&
+    input.shell === "bash" &&
+    input.httpClient === "curl" &&
+    (input.exitCode === 28 || input.exitCode === 23) &&
+    typeof input.curlProgressStdout === "string"
+      ? curlProgressContext(input.curlProgressStdout)
+      : {}),
+    // Cloud scope is a distinct input, so local paths never read it.
+    ...(input.platform === "unknown" &&
+    input.shell === "bash" &&
+    input.httpClient === "curl" &&
+    (input.exitCode === 28 || input.exitCode === 35) &&
+    typeof input.cloudCurlProgressStdout === "string"
+      ? curlProgressContext(input.cloudCurlProgressStdout)
+      : {}),
+    // Only the generic E2B caller's own confirmed exit opts in.
+    ...(input.platform === "unknown" &&
+    input.shell === "bash" &&
+    input.httpClient === "curl" &&
+    input.exitCode === 60 &&
+    ownDataValue(input, "cloudCurlExitObserved") === true
+      ? curl60Context(stderr, input.stderr.length > 8192)
+      : {}),
     ...(input.httpClient === "curl" && input.exitCode === 1
       ? curl1Context(stderr, input.stderr.length > 8192)
       : {}),
@@ -330,6 +592,18 @@ function summarize(input: DownloadInput) {
     ...(input.directoryProbe
       ? directoryProbeContext(input.directoryProbe)
       : {}),
+    ...downloadTerminalContext(input),
+    // The wording gates only whether to keep the caller's closed value.
+    ...(input.httpClient === "curl" &&
+    input.exitCode === 127 &&
+    CLIENT_SELECTIONS.has(input.clientSelection) &&
+    /\bcurl:\s*inaccessible or not found\b/i.test(stderr)
+      ? {
+          attachment_client_selection_version: 1 as const,
+          attachment_client_selection_reason:
+            input.clientSelection as AttachmentClientSelection,
+        }
+      : {}),
   };
 }
 
@@ -348,6 +622,38 @@ export type AttachmentDownloadBoundary = {
     | "failure_diagnostics";
   attempt: number;
   resultState: "not_observed" | "success" | "nonzero";
+  /** Last shell-context call this download entered; kept only for its phase. */
+  shellContextStage?: AttachmentDownloadShellContextStage;
+  /** This call's own shell probe outcome; kept only with the detect_shell stage. */
+  shellContextDetectResult?: AttachmentDownloadShellDetectResult;
+  /** That probe's own relay terminal; kept only with its -1 result. */
+  shellContextDetectTerminal?: AttachmentCommandTerminal;
+};
+
+/** The awaited call last entered inside the shared shell context, not the
+ * native cause, delivery result or recovery. Owned by one download call. */
+export type AttachmentDownloadShellContextStage =
+  "detect_shell" | "native_path_conversion";
+/** How this call's own shell probe failed: its setup command rejected before
+ * returning a result, or returned the native wrapper's -1 sentinel or another
+ * nonzero exit. Not the cause; cached, declared-Unix, aborted-before-run and
+ * successful probes record nothing. */
+export type AttachmentDownloadShellDetectResult =
+  "rejected" | "nonzero_exit_minus_one" | "nonzero_exit_other";
+export type AttachmentDownloadShellContextObservation = {
+  stage?: AttachmentDownloadShellContextStage;
+  detectShellResult?: AttachmentDownloadShellDetectResult;
+  /** Set only with `nonzero_exit_minus_one`, from that probe's own receipt. */
+  detectShellTerminal?: AttachmentCommandTerminal;
+};
+type ShellContextStageContext = {
+  attachment_download_shell_context_diagnostic_version: 1;
+  attachment_download_shell_context_stage: AttachmentDownloadShellContextStage;
+  attachment_download_shell_context_detect_version: 1;
+  attachment_download_shell_context_detect_result: AttachmentDownloadShellDetectResult;
+  attachment_download_shell_context_detect_terminal_version: 1;
+  attachment_download_shell_context_detect_terminal_type: AttachmentCommandTerminalType;
+  attachment_download_shell_context_detect_runner_spawn_error: AttachmentRunnerSpawnError;
 };
 
 type BoundaryContext = {
@@ -367,6 +673,17 @@ type RouteContext = {
   attachment_download_route: AttachmentDownloadRoute;
   attachment_download_boundary_present: boolean;
 };
+/** Closed values from the SDK error context that selected a terminal
+ * client_error. `connectionLimitPredicate` is the receiver's existing computed
+ * predicate (a "connection limit" message phrase or code 4503), recorded as
+ * computed; neither input is a receipt of an actual broker connection quota. */
+export type AttachmentCommandReceiverClientError = {
+  type: "connect" | "transport" | "other" | "unavailable";
+  /** SDK codes 0-99 and the public 4503 code; other numbers are `other`. */
+  code: number | "other" | "unavailable";
+  temporary: boolean | "unavailable";
+  connectionLimitPredicate: boolean;
+};
 /** Observed by the command receiver that selected this rejection. Publish
  * completion is the existing dispatch result, not execution or sender receipt. */
 export type AttachmentCommandReceiver = {
@@ -376,6 +693,8 @@ export type AttachmentCommandReceiver = {
   publicationStarted: boolean;
   publishCompleted: boolean;
   firstMessageObserved: boolean;
+  /** Recorded only with reason `client_error`. */
+  clientError?: AttachmentCommandReceiverClientError;
 };
 type ReceiverContext = {
   attachment_command_receiver_version: 1;
@@ -386,6 +705,102 @@ type ReceiverContext = {
   attachment_command_receiver_publish_completed: boolean;
   attachment_command_receiver_first_message_observed: boolean;
 };
+type ReceiverClientErrorContext = {
+  attachment_command_receiver_client_error_version: 1;
+  attachment_command_receiver_client_error_type: AttachmentCommandReceiverClientError["type"];
+  attachment_command_receiver_client_error_code: AttachmentCommandReceiverClientError["code"];
+  attachment_command_receiver_client_error_temporary: AttachmentCommandReceiverClientError["temporary"];
+  attachment_command_receiver_client_error_connection_limit_predicate: boolean;
+};
+const CLIENT_ERROR_KEYS = [
+  "attachment_command_receiver_client_error_version",
+  "attachment_command_receiver_client_error_type",
+  "attachment_command_receiver_client_error_code",
+  "attachment_command_receiver_client_error_temporary",
+  "attachment_command_receiver_client_error_connection_limit_predicate",
+] as const satisfies readonly (keyof ReceiverClientErrorContext)[];
+
+/** An own data property only: never invokes getters or inherited values. */
+function ownDataValue(value: unknown, key: string): unknown {
+  try {
+    if (
+      (typeof value !== "object" || value === null) &&
+      typeof value !== "function"
+    )
+      return undefined;
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    return descriptor && "value" in descriptor ? descriptor.value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const isClientErrorCode = (
+  code: unknown,
+): code is AttachmentCommandReceiverClientError["code"] =>
+  code === "other" ||
+  code === "unavailable" ||
+  code === 4503 ||
+  (typeof code === "number" &&
+    Number.isInteger(code) &&
+    code >= 0 &&
+    code <= 99);
+
+/** Snapshot an SDK error context's closed type/code/temporary values. Reads
+ * no message or other field, and never throws. */
+export function readAttachmentCommandReceiverClientError(
+  ctx: unknown,
+  connectionLimitPredicate: boolean,
+): AttachmentCommandReceiverClientError {
+  const type = ownDataValue(ctx, "type");
+  const error = ownDataValue(ctx, "error");
+  const code = ownDataValue(error, "code");
+  const temporary = ownDataValue(error, "temporary");
+  return {
+    type:
+      typeof type !== "string"
+        ? "unavailable"
+        : type === "connect" || type === "transport"
+          ? type
+          : "other",
+    code:
+      typeof code !== "number"
+        ? "unavailable"
+        : isClientErrorCode(code)
+          ? code
+          : "other",
+    temporary: typeof temporary === "boolean" ? temporary : "unavailable",
+    connectionLimitPredicate: connectionLimitPredicate === true,
+  };
+}
+
+/** Validate the whole group from own data fields; any invalid value omits it. */
+function clientErrorContext(
+  input: unknown,
+): ReceiverClientErrorContext | undefined {
+  const type = ownDataValue(input, "type");
+  const code = ownDataValue(input, "code");
+  const temporary = ownDataValue(input, "temporary");
+  const predicate = ownDataValue(input, "connectionLimitPredicate");
+  if (
+    (type !== "connect" &&
+      type !== "transport" &&
+      type !== "other" &&
+      type !== "unavailable") ||
+    !isClientErrorCode(code) ||
+    (typeof temporary !== "boolean" && temporary !== "unavailable") ||
+    typeof predicate !== "boolean"
+  )
+    return undefined;
+  return {
+    attachment_command_receiver_client_error_version: 1,
+    attachment_command_receiver_client_error_type: type,
+    attachment_command_receiver_client_error_code: code,
+    attachment_command_receiver_client_error_temporary: temporary,
+    attachment_command_receiver_client_error_connection_limit_predicate:
+      predicate,
+  };
+}
 type SetupContext = {
   attachment_command_setup_version: 1;
   attachment_command_setup_attempt: 1 | 2;
@@ -396,20 +811,29 @@ type SetupContext = {
 export type AttachmentDownloadDnsFallback = {
   decision: CloudAttachmentDnsDecision | "unavailable";
   retryResult: "not_attempted" | "nonzero" | "unobserved" | "threw";
+  networkReason?: CloudAttachmentNetworkRefusal;
+  egressListShape?: CloudAttachmentEgressListShape;
 };
 type DnsFallbackContext = {
   attachment_download_dns_fallback_version: 1;
   attachment_download_dns_fallback_decision: AttachmentDownloadDnsFallback["decision"];
   attachment_download_dns_fallback_retry_result: AttachmentDownloadDnsFallback["retryResult"];
+  attachment_download_dns_fallback_network_version?: 1;
+  attachment_download_dns_fallback_network_reason?: CloudAttachmentNetworkRefusal;
+  /** Only beside `egress_list_restricted`; a list shape, not the policy. */
+  attachment_download_dns_fallback_egress_list_shape?: CloudAttachmentEgressListShape;
 };
-export type AttachmentDownloadFailureContext = Partial<
+type AnyFailureContext = Partial<
   ResultContext &
     BoundaryContext &
+    ShellContextStageContext &
     RouteContext &
     ReceiverContext &
+    ReceiverClientErrorContext &
     SetupContext &
     DnsFallbackContext
-> &
+>;
+export type AttachmentDownloadFailureContext = AnyFailureContext &
   (
     | ResultContext
     | BoundaryContext
@@ -431,8 +855,15 @@ export function recordAttachmentCommandReceiver(
   )
     return;
   try {
+    const previous: AnyFailureContext = { ...contexts.get(error) };
+    // A reused rejection must not keep an earlier receiver's client detail.
+    for (const key of CLIENT_ERROR_KEYS) delete previous[key];
+    const clientError =
+      input.reason === "client_error"
+        ? clientErrorContext(input.clientError)
+        : undefined;
     contexts.set(error, {
-      ...contexts.get(error),
+      ...previous,
       attachment_command_receiver_version: 1,
       attachment_command_receiver_reason: input.reason,
       attachment_command_receiver_connected_observed: input.connectedObserved,
@@ -441,6 +872,7 @@ export function recordAttachmentCommandReceiver(
       attachment_command_receiver_publish_completed: input.publishCompleted,
       attachment_command_receiver_first_message_observed:
         input.firstMessageObserved,
+      ...clientError,
     });
   } catch {
     // Optional diagnostics must preserve the original rejection.
@@ -518,7 +950,24 @@ export function recordAttachmentDownloadBoundary(
     } catch {
       kind = "unreadable";
     }
-    const previous = contexts.get(error);
+    const previous: AnyFailureContext = { ...contexts.get(error) };
+    // A reused rejection must not keep an earlier call's shell-context stage.
+    delete previous.attachment_download_shell_context_diagnostic_version;
+    delete previous.attachment_download_shell_context_stage;
+    delete previous.attachment_download_shell_context_detect_version;
+    delete previous.attachment_download_shell_context_detect_result;
+    delete previous.attachment_download_shell_context_detect_terminal_version;
+    delete previous.attachment_download_shell_context_detect_terminal_type;
+    delete previous.attachment_download_shell_context_detect_runner_spawn_error;
+    const stage = input.shellContextStage;
+    const detect = input.shellContextDetectResult;
+    // Only the probe's own -1 reads its terminal.
+    const terminal =
+      input.phase === "shell_context" &&
+      stage === "detect_shell" &&
+      detect === "nonzero_exit_minus_one"
+        ? readTerminal(ownDataValue(input, "shellContextDetectTerminal"))
+        : undefined;
     contexts.set(error, {
       ...previous,
       attachment_download_boundary_version: 1,
@@ -527,7 +976,34 @@ export function recordAttachmentDownloadBoundary(
       attachment_download_result_state: input.resultState,
       attachment_download_error_kind: kind,
       attachment_download_result_context_present:
-        previous?.attachment_download_diagnostic_version === 1,
+        previous.attachment_download_diagnostic_version === 1,
+      // Missing or unrecognized stages stay absent rather than guessed.
+      ...(input.phase === "shell_context" &&
+      (stage === "detect_shell" || stage === "native_path_conversion")
+        ? {
+            attachment_download_shell_context_diagnostic_version: 1 as const,
+            attachment_download_shell_context_stage: stage,
+          }
+        : {}),
+      // Only the probe's own closed outcome, never with path conversion.
+      ...(input.phase === "shell_context" &&
+      stage === "detect_shell" &&
+      (detect === "rejected" ||
+        detect === "nonzero_exit_minus_one" ||
+        detect === "nonzero_exit_other")
+        ? {
+            attachment_download_shell_context_detect_version: 1 as const,
+            attachment_download_shell_context_detect_result: detect,
+          }
+        : {}),
+      ...(terminal && {
+        attachment_download_shell_context_detect_terminal_version: 1 as const,
+        attachment_download_shell_context_detect_terminal_type: terminal.type,
+        ...(terminal.runnerSpawnError && {
+          attachment_download_shell_context_detect_runner_spawn_error:
+            terminal.runnerSpawnError,
+        }),
+      }),
     });
   } catch {
     // Optional diagnostics must preserve the original rejection.
@@ -559,6 +1035,20 @@ export function recordAttachmentDownloadDnsFallback(
       attachment_download_dns_fallback_version: 1,
       attachment_download_dns_fallback_decision: input.decision,
       attachment_download_dns_fallback_retry_result: input.retryResult,
+      ...(input.decision === "network_not_verified_open" && input.networkReason
+        ? {
+            attachment_download_dns_fallback_network_version: 1 as const,
+            attachment_download_dns_fallback_network_reason:
+              input.networkReason,
+            ...(input.networkReason === "egress_list_restricted" &&
+            input.egressListShape
+              ? {
+                  attachment_download_dns_fallback_egress_list_shape:
+                    input.egressListShape,
+                }
+              : {}),
+          }
+        : {}),
     });
   } catch {
     // Optional diagnostics must preserve the original rejection.

@@ -70,7 +70,12 @@ export async function recordResumeFailure(args: {
     lastFailedAt: Date.now(),
   });
   await recoveryRedis().eval(
-    `local raw = redis.call('GET', KEYS[1]); local next = cjson.decode(ARGV[1]);
+    `local next = cjson.decode(ARGV[1])
+     -- A reset can claim or remove the binding while an SDK resume is in
+     -- flight. Only the currently bound workspace may publish a hold.
+     local ok, workspace = pcall(cjson.decode, redis.call('GET', KEYS[2]) or '')
+     if not ok or type(workspace) ~= 'table' or workspace.version ~= 1 or workspace.phase ~= 'e2b' or workspace.destinationId ~= next.sandboxId or workspace.region ~= next.region then return 0 end
+     local raw = redis.call('GET', KEYS[1])
      if raw then
        local prior = cjson.decode(raw)
        if prior.sandboxId == next.sandboxId and prior.region == next.region and prior.template == next.template and prior.sandboxVersion == next.sandboxVersion then
@@ -89,7 +94,7 @@ export async function recordResumeFailure(args: {
        end
      end
      redis.call('SET', KEYS[1], cjson.encode(next), 'EX', 86400); return 1`,
-    [failureKey(args.userId)],
+    [failureKey(args.userId), cloudWorkspaceStateKey(args.userId)],
     [JSON.stringify(next), args.acquisitionId],
   );
 }

@@ -1,7 +1,21 @@
 import { createParser } from "eventsource-parser";
 
+/**
+ * Diagnostic-only states of one response's terminal observer. Only the first
+ * terminal is observed; a later frame is never inspected.
+ */
+export type OpenRouterWireObserverEvent =
+  "attached" | "finish" | "error" | "error_suppressed";
+
 /** Observe wire terminals before the provider adapter can synthesize a finish on EOF. */
-export function createOpenRouterCompletionObserver() {
+export function createOpenRouterCompletionObserver(
+  options: {
+    /** Called at most once, with the wire error of an error terminal. */
+    onErrorTerminal?: (error: unknown) => void;
+    /** Called at most once, when a finish reason is the first terminal. */
+    onFinishTerminal?: () => void;
+  } = {},
+) {
   const decoder = new TextDecoder();
   let terminalObserved = false;
   const parser = createParser({
@@ -18,11 +32,23 @@ export function createOpenRouterCompletionObserver() {
       if ("error" in value && value.error != null) {
         // Preserve the adapter's original provider error, including its status.
         terminalObserved = true;
+        try {
+          options.onErrorTerminal?.(value.error);
+        } catch {
+          // Diagnostics must not change terminal detection or the stream.
+        }
         return;
       }
       if (!("choices" in value) || !Array.isArray(value.choices)) return;
       const reason = value.choices[0]?.finish_reason;
       terminalObserved = typeof reason === "string" && reason.trim().length > 0;
+      if (terminalObserved) {
+        try {
+          options.onFinishTerminal?.();
+        } catch {
+          // Diagnostics must not change terminal detection or the stream.
+        }
+      }
     },
   });
   return {

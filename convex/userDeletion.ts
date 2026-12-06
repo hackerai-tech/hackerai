@@ -20,6 +20,7 @@ export const USER_DELETION_TABLE_POLICY = {
     "files",
     "feedback",
     "findings",
+    "finding_report_schedules",
     "finding_sources",
     "finding_agent_retest_runs",
     "finding_variant_hunts",
@@ -37,6 +38,8 @@ export const USER_DELETION_TABLE_POLICY = {
     "local_sandbox_tokens",
     "local_sandbox_connections",
     "local_sandbox_heartbeats",
+    "agent_local_auto_continues",
+    "agent_local_auto_continue_blocks",
     "cancellation_reason_details",
     "current_cancellation_reasons",
     "research_run_members",
@@ -45,11 +48,11 @@ export const USER_DELETION_TABLE_POLICY = {
     "subagent_events",
     "subagent_work_items",
     "subagent_runs",
-    "captcha_daily_limits",
+    "new_payer_enforcements",
+    "new_payer_reviews",
   ],
   anonymize: [
     "usage_logs",
-    "captcha_attempts",
     "usage_settlement_operations",
     "usage_settlement_debits",
     "cancellation_reasons",
@@ -71,6 +74,7 @@ export const USER_DELETION_TABLE_POLICY = {
     "user_deletion_fences",
     "team_extra_usage",
     "paid_start_mix_daily",
+    "team_extra_usage_revenue_daily",
     // Unresolved Stripe writes must stay fenced even during account deletion.
     "billing_operations",
     "processed_webhooks",
@@ -469,6 +473,11 @@ async function cleanupUserDataForUser(
     "by_user_and_created",
     (q) => q.eq("user_id", userId),
   );
+  const findingReportSchedulesBatch = await collectByIndexBatch<
+    Doc<"finding_report_schedules">
+  >(ctx, budget, "finding_report_schedules", "by_user_and_state", (q) =>
+    q.eq("user_id", userId),
+  );
   const findingSourcesBatch = await collectByIndexBatch<Doc<"finding_sources">>(
     ctx,
     budget,
@@ -506,6 +515,16 @@ async function cleanupUserDataForUser(
   >(ctx, budget, "user_customization", "by_user_id", (q) =>
     q.eq("user_id", userId),
   );
+  const newPayerEnforcementBatch = await collectByIndexBatch<
+    Doc<"new_payer_enforcements">
+  >(ctx, budget, "new_payer_enforcements", "by_user", (q) =>
+    q.eq("user_id", userId),
+  );
+  const newPayerReviewBatch = await collectByIndexBatch<
+    Doc<"new_payer_reviews">
+  >(ctx, budget, "new_payer_reviews", "by_user", (q) =>
+    q.eq("user_id", userId),
+  );
   const localSandboxTokensBatch = await collectByIndexBatch<
     Doc<"local_sandbox_tokens">
   >(ctx, budget, "local_sandbox_tokens", "by_user_id", (q) =>
@@ -519,6 +538,20 @@ async function cleanupUserDataForUser(
   const localSandboxHeartbeatsBatch = await collectByIndexBatch<
     Doc<"local_sandbox_heartbeats">
   >(ctx, budget, "local_sandbox_heartbeats", "by_user_id", (q) =>
+    q.eq("user_id", userId),
+  );
+  const localAutoContinuesBatch = await collectByIndexBatch<
+    Doc<"agent_local_auto_continues">
+  >(
+    ctx,
+    budget,
+    "agent_local_auto_continues",
+    "by_user_environment_state_stopped_at",
+    (q) => q.eq("user_id", userId),
+  );
+  const localAutoContinueBlocksBatch = await collectByIndexBatch<
+    Doc<"agent_local_auto_continue_blocks">
+  >(ctx, budget, "agent_local_auto_continue_blocks", "by_user_id", (q) =>
     q.eq("user_id", userId),
   );
   const extraUsageBatch = await collectByIndexBatch<Doc<"extra_usage">>(
@@ -586,16 +619,12 @@ async function cleanupUserDataForUser(
     "by_user_id",
     (q) => q.eq("user_id", userId),
   );
-  const captchaLimitsBatch = await collectByIndexBatch<
-    Doc<"captcha_daily_limits">
-  >(ctx, budget, "captcha_daily_limits", "by_bucket_and_day", (q) =>
-    q.eq("bucket", `user:${userId}`),
-  );
   const deletionBatches = [
     projectsBatch,
     chatsBatch,
     filesBatch,
     findingsBatch,
+    findingReportSchedulesBatch,
     findingSourcesBatch,
     findingAgentRetestsBatch,
     findingVariantHuntsBatch,
@@ -609,6 +638,8 @@ async function cleanupUserDataForUser(
     localSandboxTokensBatch,
     localSandboxConnectionsBatch,
     localSandboxHeartbeatsBatch,
+    localAutoContinuesBatch,
+    localAutoContinueBlocksBatch,
     extraUsageBatch,
     teamMemberUsageBatch,
     subscriptionPausesBatch,
@@ -619,7 +650,8 @@ async function cleanupUserDataForUser(
     subagentEventsBatch,
     subagentWorkItemsBatch,
     subagentRunsBatch,
-    captchaLimitsBatch,
+    newPayerEnforcementBatch,
+    newPayerReviewBatch,
   ];
   stats.hasMore ||= deletionBatches.some((batch) => batch.hasMore);
 
@@ -711,8 +743,15 @@ async function cleanupUserDataForUser(
   await deleteDocs(
     ctx,
     stats,
-    "captcha_daily_limits",
-    captchaLimitsBatch.docs,
+    "new_payer_enforcements",
+    newPayerEnforcementBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "new_payer_reviews",
+    newPayerReviewBatch.docs,
     mode,
   );
   await deleteDocs(
@@ -726,6 +765,13 @@ async function cleanupUserDataForUser(
   await deleteDocs(ctx, stats, "projects", projects, mode);
   await deleteFiles(ctx, stats, files, mode);
   await deleteDocs(ctx, stats, "findings", findings, mode);
+  await deleteDocs(
+    ctx,
+    stats,
+    "finding_report_schedules",
+    findingReportSchedulesBatch.docs,
+    mode,
+  );
   await deleteDocs(ctx, stats, "finding_sources", findingSources, mode);
   await deleteDocs(
     ctx,
@@ -785,6 +831,20 @@ async function cleanupUserDataForUser(
     localSandboxHeartbeatsBatch.docs,
     mode,
   );
+  await deleteDocs(
+    ctx,
+    stats,
+    "agent_local_auto_continues",
+    localAutoContinuesBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "agent_local_auto_continue_blocks",
+    localAutoContinueBlocksBatch.docs,
+    mode,
+  );
   await deleteDocs(ctx, stats, "extra_usage", extraUsage, mode);
   await deleteDocs(ctx, stats, "team_member_usage", teamMemberUsage, mode);
   await deleteDocs(
@@ -829,25 +889,6 @@ async function cleanupUserDataForUser(
     stats,
     "research_user_profiles",
     researchUserProfiles,
-    mode,
-  );
-
-  const captchaAttemptsBatch = await collectByIndexBatch<
-    Doc<"captcha_attempts">
-  >(ctx, budget, "captcha_attempts", "by_user_id", (q) =>
-    q.eq("user_id", userId),
-  );
-  stats.hasMore ||= captchaAttemptsBatch.hasMore;
-  await anonymizeDocs(
-    ctx,
-    stats,
-    "captcha_attempts",
-    captchaAttemptsBatch.docs,
-    (row) => ({
-      user_id: DELETED_USER_ID,
-      chat_id: "",
-      run_id: `deleted:${row._id}`,
-    }),
     mode,
   );
 

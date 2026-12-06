@@ -1,8 +1,13 @@
 import { generateId, type UIMessageStreamWriter } from "ai";
-import { logger as triggerLogger, metadata, wait } from "@trigger.dev/sdk";
-import * as triggerSdk from "@trigger.dev/sdk";
+import {
+  logger as triggerLogger,
+  metadata,
+  sessions as triggerSessions,
+  wait,
+} from "@trigger.dev/sdk";
 
 import { setActiveAgentApprovalPending } from "@/lib/db/actions";
+import { ChatSDKError } from "@/lib/errors";
 import { phLogger } from "@/lib/posthog/server";
 import type { AgentAutoReviewAssignment } from "@/lib/experiments/agent-auto-review";
 import {
@@ -25,10 +30,10 @@ import {
   type PersistedAgentApprovalTargetGrant,
 } from "@/lib/chat/agent-approval-grants";
 import type { ActiveRuntimeBudget } from "@/lib/chat/active-runtime-budget";
-import type {
-  AgentApprovalSessionWaitOutcome,
-  AgentApprovalSessionWaitResult,
-  AgentApprovalSessionWaits,
+import {
+  AGENT_APPROVAL_WAIT_TIMEOUT_MS,
+  type AgentApprovalSessionWaitOutcome,
+  type AgentApprovalSessionWaits,
 } from "@/lib/chat/agent-approval-session-waits";
 import { AgentApprovalAuthorizationError } from "@/lib/chat/agent-approval-authorization";
 import {
@@ -37,19 +42,6 @@ import {
   shouldAutoReviewAgentToolAction,
   type AgentAutoReviewDecision,
 } from "@/lib/chat/agent-auto-review";
-
-type TriggerSessionsApi = {
-  open(idOrExternalId: string): {
-    in: {
-      wait<T>(): Promise<AgentApprovalSessionWaitResult<T>>;
-      send(value: unknown): Promise<void>;
-    };
-  };
-};
-
-const triggerSessions = (
-  triggerSdk as unknown as { sessions?: TriggerSessionsApi }
-).sessions;
 
 type ApprovalUiStreamPart = Parameters<UIMessageStreamWriter["write"]>[0];
 
@@ -103,6 +95,13 @@ const APPROVAL_SESSION_CLOSED_REASON =
   "The approval session closed before the tool could run.";
 const APPROVAL_AUTHORIZATION_DENIED_REASON =
   "Your authorization or billing access changed while this approval was pending. The operation was not run. Start a new Agent request and try again.";
+const APPROVAL_EXPIRED_REASON =
+  "This approval request expired before a response arrived. The operation was not run, and this Agent run was stopped. Start a new Agent request to try again.";
+const APPROVAL_SLOT_RELEASE_FAILED_REASON =
+  "HackerAI could not finish recording the previous approval, so this operation was not run and no approval was requested. Retry the action; if it fails again, stop and start a new Agent request.";
+
+/** Delays between attempts to compare-clear one decided approval's slot. */
+const APPROVAL_SLOT_RELEASE_RETRY_DELAYS_MS = [250, 1_000];
 
 export class AgentAutoReviewEntitlementRevalidationUnavailableError extends Error {
   constructor() {
@@ -180,7 +179,15 @@ const buildPendingApprovalRequest = ({
     ...(source.agentName ? { sourceAgentName: source.agentName } : {}),
     operation: request.operation,
     target: request.target,
-    ...(request.justification ? { justification: request.justification } : {}),
+    ...(request.hostCommandGuard
+      ? {
+          justification: request.justification
+            ? `${request.hostCommandGuard}\n\nAgent's stated purpose: ${request.justification}`
+            : request.hostCommandGuard,
+        }
+      : request.justification
+        ? { justification: request.justification }
+        : {}),
     ...(request.prefixRule ? { prefixRule: request.prefixRule } : {}),
     ...(autoReviewSummary ? { autoReview: autoReviewSummary } : {}),
     createdAt: Date.now(),
@@ -230,6 +237,7 @@ export const buildAgentToolApprovalRequester = ({
   onAutoReviewCost,
   onAutoReviewCircuitBreaker,
   onPostWaitAuthorizationDenied,
+  onApprovalExpired,
   onApprovalWait,
 }: {
   agentPermissionMode: AgentPermissionMode;
@@ -264,6 +272,11 @@ export const buildAgentToolApprovalRequester = ({
   onAutoReviewCost?: (costDollars: number) => void;
   onAutoReviewCircuitBreaker: () => void;
   onPostWaitAuthorizationDenied: () => void;
+  /**
+   * Stops the run after an unanswered approval expires, so the model cannot
+   * retry the denied operation.
+   */
+  onApprovalExpired: () => void;
   onApprovalWait?: (durationMs: number, incrementCount: boolean) => void;
 }): AgentToolApprovalRequester | undefined => {
   if (
@@ -278,13 +291,16 @@ export const buildAgentToolApprovalRequester = ({
   const approvedTargetGrants: SandboxScopedAgentApprovalTargetGrant[] = [];
   const claimApprovalSlot = async (
     request: AgentToolApprovalPendingRequest,
-  ): Promise<boolean> => {
-    if (!approvalSessionId) return false;
+    deadline: number,
+  ): Promise<"acquired" | "unavailable" | "expired"> => {
+    if (!approvalSessionId) return "unavailable";
     // The parent and its children share one durable Session inbox. Convex owns
     // the compare-and-set slot so only the action shown in the composer can
     // consume the next approval response.
     let retryDelaySeconds = 1;
     while (!signal.aborted && !approvalSessionWaits.isFinished()) {
+      // Waiting behind another approval counts toward this request's deadline.
+      if (Date.now() >= deadline) return "expired";
       try {
         const outcome = await setActiveAgentApprovalPending({
           chatId,
@@ -293,8 +309,8 @@ export const buildAgentToolApprovalRequester = ({
           expectedRunId: runId,
           expectedApprovalSessionId: approvalSessionId,
         });
-        if (outcome === "acquired") return true;
-        if (outcome !== "busy") return false;
+        if (outcome === "acquired") return "acquired";
+        if (outcome !== "busy") return "unavailable";
       } catch (error) {
         triggerLogger.error("[agent-approval] failed to claim approval slot", {
           chat_id: chatId,
@@ -302,7 +318,7 @@ export const buildAgentToolApprovalRequester = ({
           source_run_id: source.runId,
           error_name: error instanceof Error ? error.name : "UnknownError",
         });
-        return false;
+        return "unavailable";
       }
 
       activeRuntimeBudget.pause();
@@ -316,33 +332,98 @@ export const buildAgentToolApprovalRequester = ({
       } finally {
         activeRuntimeBudget.resume();
       }
-      if (!delayed) return false;
+      if (!delayed) return "unavailable";
       retryDelaySeconds = Math.min(5, retryDelaySeconds * 2);
+    }
+    return "unavailable";
+  };
+  // A decided approval whose slot release failed every attempt. Until a later
+  // identical release succeeds, this requester claims no new slot: the stale
+  // slot would only report "busy" until the approval deadline.
+  let unreleasedApprovalId: string | undefined;
+  /**
+   * Compare-clears this approval's slot. The write is guarded by run, Session
+   * and approval ID, so repeating the identical write after a lost response
+   * cannot clear a successor's slot; it returns "stale" instead. Any returned
+   * outcome means the slot no longer holds this approval.
+   */
+  const releaseApprovalSlot = async (approvalId: string): Promise<boolean> => {
+    if (!approvalSessionId) return true;
+    for (
+      let attempt = 1;
+      attempt <= APPROVAL_SLOT_RELEASE_RETRY_DELAYS_MS.length + 1;
+      attempt++
+    ) {
+      try {
+        const outcome = await setActiveAgentApprovalPending({
+          chatId,
+          pending: false,
+          expectedRunId: runId,
+          expectedApprovalSessionId: approvalSessionId,
+          expectedApprovalId: approvalId,
+        });
+        if (attempt > 1) {
+          triggerLogger.info(
+            "[agent-approval] approval slot release recovered",
+            {
+              chat_id: chatId,
+              run_id: runId,
+              source_run_id: source.runId,
+              approval_id: approvalId,
+              attempt,
+              outcome,
+            },
+          );
+        }
+        return true;
+      } catch (error) {
+        const errorMetadata =
+          error instanceof ChatSDKError ? error.metadata : undefined;
+        const retryDelayMs = APPROVAL_SLOT_RELEASE_RETRY_DELAYS_MS[attempt - 1];
+        triggerLogger.error(
+          "[agent-approval] failed to release approval slot",
+          {
+            chat_id: chatId,
+            run_id: runId,
+            source_run_id: source.runId,
+            approval_id: approvalId,
+            attempt,
+            will_retry: retryDelayMs !== undefined,
+            error_name: error instanceof Error ? error.name : "UnknownError",
+            cause_error_name: errorMetadata?.db_error_name,
+            outcome_unknown: errorMetadata?.db_outcome_unknown === true,
+          },
+        );
+        if (retryDelayMs === undefined) return false;
+        // Short in-process delay, not a durable wait: it also runs after Stop,
+        // when the slot must still be cleared.
+        await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
+      }
     }
     return false;
   };
-  const releaseApprovalSlot = async (approvalId: string): Promise<void> => {
-    if (!approvalSessionId) return;
-    try {
-      await setActiveAgentApprovalPending({
-        chatId,
-        pending: false,
-        expectedRunId: runId,
-        expectedApprovalSessionId: approvalSessionId,
-        expectedApprovalId: approvalId,
-      });
-    } catch (error) {
-      triggerLogger.error("[agent-approval] failed to release approval slot", {
-        chat_id: chatId,
-        run_id: runId,
-        source_run_id: source.runId,
-        approval_id: approvalId,
-        error_name: error instanceof Error ? error.name : "UnknownError",
-      });
+
+  const inactiveDecision = (
+    approvalId: string | undefined,
+    stoppedReason: string,
+  ) => {
+    if (signal.aborted || approvalSessionWaits.isFinished()) {
+      metadata.set("approvalStatus", "aborted");
+      return { approved: false as const, approvalId, reason: stoppedReason };
+    }
+    if (approvalSessionWaits.isSessionClosed()) {
+      metadata.set("approvalStatus", "session_closed");
+      return {
+        approved: false as const,
+        approvalId,
+        reason: APPROVAL_SESSION_CLOSED_REASON,
+      };
     }
   };
 
-  return async (request: AgentToolApprovalRequest) => {
+  const decide: AgentToolApprovalRequester = async (
+    request: AgentToolApprovalRequest,
+  ) => {
     const previousApproval = approvalQueue.catch(() => {});
     let releaseApproval!: () => void;
     approvalQueue = previousApproval.then(
@@ -375,27 +456,52 @@ export const buildAgentToolApprovalRequester = ({
         startedAt: autoReviewStartedAt,
       });
     };
+    const expireApproval = () => {
+      completeAutoReviewLifecycle("dismissed");
+      metadata.set("approvalStatus", "expired");
+      triggerLogger.warn("[agent-long] tool approval expired", {
+        event: "agent_tool_approval_expired",
+        service: "agent-long",
+        runId,
+        source_run_id: source.runId,
+        source_agent_id: source.agentId,
+        approvalId,
+        tool_call_id: request.toolCallId,
+        tool_name: request.toolName,
+        operation: request.operation,
+        slot_acquired: approvalPendingMarked,
+      });
+      onApprovalExpired();
+      return {
+        approved: false as const,
+        approvalId,
+        reason: APPROVAL_EXPIRED_REASON,
+      };
+    };
     try {
       const sandboxIdentity = await resolveSandboxIdentity();
-      const existingGrant =
-        approvedTargetGrants.find(
-          (scopedGrant) =>
-            scopedGrant.sandboxIdentity === sandboxIdentity &&
-            scopedGrant.workingDirectory === workingDirectory &&
-            matchesApprovalTargetGrant(request, scopedGrant.grant),
-        )?.grant ??
-        initialTargetGrants
-          .map((grant) =>
-            restoreSandboxScopedAgentApprovalTargetGrant(
-              grant,
-              sandboxIdentity,
-              workingDirectory,
-            ),
-          )
-          .find(
-            (grant): grant is AgentApprovalTargetGrant =>
-              grant !== null && matchesApprovalTargetGrant(request, grant),
-          );
+      // A grant reflects an earlier choice; flagged host commands need a fresh
+      // decision from the user each time.
+      const existingGrant = request.hostCommandGuard
+        ? undefined
+        : (approvedTargetGrants.find(
+            (scopedGrant) =>
+              scopedGrant.sandboxIdentity === sandboxIdentity &&
+              scopedGrant.workingDirectory === workingDirectory &&
+              matchesApprovalTargetGrant(request, scopedGrant.grant),
+          )?.grant ??
+          initialTargetGrants
+            .map((grant) =>
+              restoreSandboxScopedAgentApprovalTargetGrant(
+                grant,
+                sandboxIdentity,
+                workingDirectory,
+              ),
+            )
+            .find(
+              (grant): grant is AgentApprovalTargetGrant =>
+                grant !== null && matchesApprovalTargetGrant(request, grant),
+            ));
       if (existingGrant) {
         metadata
           .set("approvalStatus", "auto_approved")
@@ -419,6 +525,7 @@ export const buildAgentToolApprovalRequester = ({
       const autoReviewRolloutPhase = autoReviewAssignment?.phase;
       if (
         autoReviewRolloutPhase &&
+        !request.hostCommandGuard &&
         shouldAutoReviewAgentToolAction({
           permissionMode: agentPermissionMode,
           rolloutPhase: autoReviewRolloutPhase,
@@ -587,25 +694,10 @@ export const buildAgentToolApprovalRequester = ({
         };
       }
 
-      if (signal.aborted || approvalSessionWaits.isFinished()) {
-        completeAutoReviewLifecycle("dismissed");
-        metadata.set("approvalStatus", "aborted");
-        return {
-          approved: false,
-          approvalId,
-          reason: "The Agent run was stopped before approval was requested.",
-        };
-      }
-
-      if (approvalSessionWaits.isSessionClosed()) {
-        completeAutoReviewLifecycle("dismissed");
-        metadata.set("approvalStatus", "session_closed");
-        return {
-          approved: false,
-          approvalId,
-          reason: APPROVAL_SESSION_CLOSED_REASON,
-        };
-      }
+      const stoppedBeforeRequest =
+        "The Agent run was stopped before approval was requested.";
+      const inactive = inactiveDecision(approvalId, stoppedBeforeRequest);
+      if (inactive) return inactive;
 
       if (!triggerSessions) {
         completeAutoReviewLifecycle("dismissed");
@@ -616,6 +708,41 @@ export const buildAgentToolApprovalRequester = ({
           reason:
             "Approval sessions are unavailable. Please retry the Agent run.",
         };
+      }
+
+      // Retry the previous decided approval's identical guarded release before
+      // claiming. If the slot still cannot be cleared, deny now: polling a slot
+      // that only this requester can clear would wait out the whole deadline.
+      if (unreleasedApprovalId !== undefined) {
+        const staleApprovalId = unreleasedApprovalId;
+        const released = await releaseApprovalSlot(staleApprovalId);
+        if (released) unreleasedApprovalId = undefined;
+        const stopped = inactiveDecision(approvalId, stoppedBeforeRequest);
+        if (stopped) return stopped;
+        if (!released) {
+          completeAutoReviewLifecycle("dismissed");
+          metadata.set("approvalStatus", "approval_slot_release_failed");
+          triggerLogger.warn(
+            "[agent-long] approval denied after slot release failed",
+            {
+              event: "agent_tool_approval_slot_release_failed",
+              service: "agent-long",
+              runId,
+              source_run_id: source.runId,
+              source_agent_id: source.agentId,
+              approvalId,
+              unreleased_approval_id: staleApprovalId,
+              tool_call_id: request.toolCallId,
+              tool_name: request.toolName,
+              operation: request.operation,
+            },
+          );
+          return {
+            approved: false,
+            approvalId,
+            reason: APPROVAL_SLOT_RELEASE_FAILED_REASON,
+          };
+        }
       }
 
       // Claiming the shared approval slot may checkpoint for longer than the
@@ -645,14 +772,19 @@ export const buildAgentToolApprovalRequester = ({
         }
       }
 
-      approvalPendingMarked = await claimApprovalSlot(
+      // One absolute deadline per request; durable waits never restart it.
+      const approvalDeadline = Date.now() + AGENT_APPROVAL_WAIT_TIMEOUT_MS;
+      const slotClaim = await claimApprovalSlot(
         buildPendingApprovalRequest({
           approvalId,
           request,
           autoReview: autoReviewDecision,
           source,
         }),
+        approvalDeadline,
       );
+      approvalPendingMarked = slotClaim === "acquired";
+      if (slotClaim === "expired") return expireApproval();
       if (!approvalPendingMarked) {
         completeAutoReviewLifecycle("dismissed");
         metadata.set("approvalStatus", "approval_slot_unavailable");
@@ -717,7 +849,8 @@ export const buildAgentToolApprovalRequester = ({
 
       const sessionInput = triggerSessions.open(approvalSessionId).in;
       const approvalInput = {
-        wait: () => sessionInput.wait<AgentToolApprovalInputRecord>(),
+        wait: (options: { timeout: string }) =>
+          sessionInput.wait<AgentToolApprovalInputRecord>(options),
         send: (record: unknown) => sessionInput.send(record),
       };
       let approvalWaitCounted = false;
@@ -726,7 +859,11 @@ export const buildAgentToolApprovalRequester = ({
         activeRuntimeBudget.pause();
         let waitOutcome: AgentApprovalSessionWaitOutcome<AgentToolApprovalInputRecord>;
         try {
-          waitOutcome = await waitForApprovalInput(approvalInput, signal);
+          waitOutcome = await waitForApprovalInput(
+            approvalInput,
+            signal,
+            approvalDeadline,
+          );
         } finally {
           activeRuntimeBudget.resume();
           onApprovalWait?.(
@@ -736,8 +873,9 @@ export const buildAgentToolApprovalRequester = ({
           approvalWaitCounted = true;
         }
         if (waitOutcome.status === "aborted") break;
+        if (waitOutcome.status === "expired") return expireApproval();
 
-        if (waitOutcome.status === "closed" || !waitOutcome.result.ok) {
+        if (waitOutcome.status === "closed") {
           metadata.set("approvalStatus", "session_closed");
           return {
             approved: false,
@@ -745,7 +883,7 @@ export const buildAgentToolApprovalRequester = ({
             reason: APPROVAL_SESSION_CLOSED_REASON,
           };
         }
-        const next = waitOutcome.result;
+        const next = waitOutcome;
 
         if (!isAgentToolApprovalInputRecord(next.output)) {
           if (
@@ -958,10 +1096,54 @@ export const buildAgentToolApprovalRequester = ({
       };
     } finally {
       completeAutoReviewLifecycle("dismissed");
+      // The queued request starts only after these bounded release attempts.
       if (approvalPendingMarked) {
-        await releaseApprovalSlot(approvalId);
+        const released = await releaseApprovalSlot(approvalId);
+        if (!released) unreleasedApprovalId = approvalId;
       }
       releaseApproval();
     }
+  };
+
+  return async (request) => {
+    const decision = await decide(request);
+    // Stop or session closure during release must take effect before a tool
+    // receives permission to start, including tools without their own signal.
+    if (decision.approved) {
+      return (
+        inactiveDecision(
+          decision.approvalId,
+          "The Agent run was stopped before the operation could start.",
+        ) ?? decision
+      );
+    }
+    return decision;
+  };
+};
+
+/**
+ * Builds the run's tool approval requester and the requester for host commands
+ * the guard flags. With Ask for approval or Approve for me they are the same
+ * requester. With Full access only flagged host commands use the second one,
+ * so other tools keep running without approval. It needs the run's approval
+ * session; without one, flagged host commands are refused.
+ */
+export const buildAgentApprovalRequesters = (
+  options: Parameters<typeof buildAgentToolApprovalRequester>[0],
+): {
+  requestToolApproval: AgentToolApprovalRequester | undefined;
+  requestHostCommandApproval: AgentToolApprovalRequester | undefined;
+} => {
+  const requestToolApproval = buildAgentToolApprovalRequester(options);
+  return {
+    requestToolApproval,
+    requestHostCommandApproval:
+      requestToolApproval ??
+      (options.approvalSessionId
+        ? buildAgentToolApprovalRequester({
+            ...options,
+            agentPermissionMode: "ask_approval",
+          })
+        : undefined),
   };
 };

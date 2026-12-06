@@ -28,6 +28,8 @@ export async function GET(request: Request) {
       { status: 503 },
     );
   }
+  let phase: "configuration" | "cost_read" | "persist" | "response" =
+    "configuration";
   try {
     const observedAt = Date.now();
     const token = requireEnvironment("POSTHOG_BILLING_READ_TOKEN");
@@ -55,6 +57,7 @@ export async function GET(request: Request) {
     url.searchParams.set("interval", "day");
     // PostHog requires a JSON array here, not comma-separated IDs.
     url.searchParams.set("team_ids", JSON.stringify(projectIds));
+    phase = "cost_read";
     const rows = await fetchWithRetry(
       url.toString(),
       { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" },
@@ -68,6 +71,7 @@ export async function GET(request: Request) {
         return parsePostHogSpend(payload, window.startDay, window.endDay);
       },
     );
+    phase = "persist";
     const result = await replaceCostWindow({
       vendor: "posthog",
       startDay: window.startDay,
@@ -75,6 +79,7 @@ export async function GET(request: Request) {
       observedAt,
       rows,
     });
+    phase = "response";
     logCostSync("info", "platform_cost_sync_completed", {
       vendor: "posthog",
       row_count: rows.length,
@@ -83,7 +88,10 @@ export async function GET(request: Request) {
     return NextResponse.json({ ok: true, rowCount: rows.length, ...result });
   } catch {
     // Provider errors can include response bodies or request authorization.
-    logCostSync("error", "platform_cost_sync_failed", { vendor: "posthog" });
+    logCostSync("error", "platform_cost_sync_failed", {
+      vendor: "posthog",
+      phase,
+    });
     return NextResponse.json({ error: "Cost sync failed" }, { status: 500 });
   }
 }

@@ -3,17 +3,29 @@ import { Sandbox } from "@e2b/code-interpreter";
 import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
 import { getConvexClient } from "@/lib/db/convex-client";
-import { getConfiguredE2BClustersForCleanup } from "@/lib/ai/tools/utils/e2b-cluster";
+import {
+  getConfiguredE2BClustersForCleanup,
+  type E2BCluster,
+} from "@/lib/ai/tools/utils/e2b-cluster";
 import {
   assertCloudWorkspaceAvailable,
   readCloudWorkspaceState,
 } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import {
   DEFAULT_NETWORK_POLICY,
-  e2bNetwork,
   type NetworkPolicy,
   type NetworkSettings,
 } from "./policy";
+import {
+  desiredE2BNetwork,
+  hasDesiredEgressProxy,
+  managedEgressForCluster,
+  ManagedEgressUnavailableError,
+  resolveManagedEgress,
+  type ManagedEgress,
+  type ManagedEgressConfig,
+} from "./managed-egress";
+import { selectWorkspaceEgress } from "./egress-attribution";
 
 export class NetworkSettingsError extends Error {
   constructor(
@@ -27,7 +39,49 @@ const auth = (userId: string) => ({
   userId,
   serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
 });
+// Revision-only cache for workspaces without managed egress. Managed egress
+// always reads the provider back, so this never holds proxy configuration.
 const checked = new WeakMap<Sandbox, number>();
+
+/** Closed acquisition-verification steps; never carries policy or settings. */
+const CLOUD_NETWORK_SUBOPERATIONS = [
+  "settings_read",
+  "ready_cache_check",
+  "provider_info_read",
+  "policy_compare",
+  "settings_recheck",
+  "policy_apply",
+  "post_check",
+] as const;
+export type CloudNetworkSuboperation =
+  (typeof CLOUD_NETWORK_SUBOPERATIONS)[number];
+export type ReportCloudNetworkSuboperation = (
+  suboperation: CloudNetworkSuboperation,
+) => void;
+export function parseCloudNetworkSuboperation(
+  value: unknown,
+): CloudNetworkSuboperation | undefined {
+  return typeof value === "string" &&
+    (CLOUD_NETWORK_SUBOPERATIONS as readonly string[]).includes(value)
+    ? (value as CloudNetworkSuboperation)
+    : undefined;
+}
+
+/**
+ * Managed egress is resolved, with both regional proxies validated, before any
+ * writer lease or provider call. Its failures stay generic.
+ */
+function selectEgress<T>(select: () => T) {
+  try {
+    return select();
+  } catch (error) {
+    throw new NetworkSettingsError(
+      error instanceof ManagedEgressUnavailableError
+        ? error.message
+        : "Network settings are unavailable. Retry shortly.",
+    );
+  }
+}
 export async function readNetworkSettings(
   userId: string,
 ): Promise<NetworkSettings | null> {
@@ -38,49 +92,101 @@ function sameList(a: string[] | undefined, b: string[]) {
     JSON.stringify([...(a ?? [])].sort()) === JSON.stringify([...b].sort())
   );
 }
-async function matchesSandboxPolicy(
+type ProviderNetwork = Awaited<ReturnType<Sandbox["getInfo"]>>["network"];
+async function readOwnedNetwork(
   sandbox: Sandbox,
   userId: string,
-  policy: NetworkPolicy,
   signal: AbortSignal,
+  report?: ReportCloudNetworkSuboperation,
 ) {
+  report?.("provider_info_read");
   const info = await sandbox.getInfo({ signal, requestTimeoutMs: 15_000 });
+  report?.("policy_compare");
   if (info.metadata?.userID !== userId)
     throw new Error("Workspace ownership mismatch");
-  // Replacing egress must not clear an externally managed proxy or transform.
-  if (
-    info.network?.egressProxy ||
-    Object.keys(info.network?.rules ?? {}).length
-  )
+  // Replacing egress must not clear a credential transform. Proxies are judged
+  // per cluster by hasDesiredEgressProxy: foreign ones are rejected on a
+  // managed cluster, and any proxy is cleared on a direct-egress cluster.
+  if (Object.keys(info.network?.rules ?? {}).length)
     throw new Error("Externally managed network configuration");
-  const network = e2bNetwork(policy);
+  return info.network;
+}
+function matchesNetwork(
+  actual: ProviderNetwork,
+  policy: NetworkPolicy,
+  egress: ManagedEgress | null,
+  cluster: E2BCluster,
+  replacesShared = false,
+) {
+  // The exact shared identity being attributed needs a write, not a rejection.
+  const proxyMatches =
+    !replacesShared &&
+    hasDesiredEgressProxy(actual?.egressProxy, egress, cluster);
+  const network = desiredE2BNetwork(policy, egress);
   return (
-    sameList(info.network?.allowOut, network.allowOut) &&
-    sameList(info.network?.denyOut, network.denyOut)
+    proxyMatches &&
+    sameList(actual?.allowOut, network.allowOut) &&
+    sameList(actual?.denyOut, network.denyOut)
   );
+}
+/**
+ * Reads the owner-verified network and the proxy identity this workspace
+ * should carry. Attribution is selected only after that ownership check.
+ */
+async function readSandboxPolicy(
+  sandbox: Sandbox,
+  userId: string,
+  regionEgress: ManagedEgress | null,
+  signal: AbortSignal,
+  report?: ReportCloudNetworkSuboperation,
+) {
+  const actual = await readOwnedNetwork(sandbox, userId, signal, report);
+  const selected = await selectWorkspaceEgress(
+    regionEgress,
+    actual?.egressProxy,
+    userId,
+    sandbox.sandboxId,
+  );
+  return { actual, ...selected };
 }
 async function applyToSandbox(
   sandbox: Sandbox,
   userId: string,
   policy: NetworkPolicy,
+  cluster: E2BCluster,
+  regionEgress: ManagedEgress | null,
   signal: AbortSignal,
   onWrite: () => void,
 ) {
-  if (await matchesSandboxPolicy(sandbox, userId, policy, signal)) return;
+  const { actual, egress, replacesShared } = await readSandboxPolicy(
+    sandbox,
+    userId,
+    regionEgress,
+    signal,
+  );
+  if (matchesNetwork(actual, policy, egress, cluster, replacesShared)) return;
   onWrite();
-  await sandbox.updateNetwork(e2bNetwork(policy), {
+  // E2B replaces the whole egress configuration, including the proxy, so a
+  // direct-egress write also clears a retired proxy.
+  await sandbox.updateNetwork(desiredE2BNetwork(policy, egress), {
     signal,
     requestTimeoutMs: 15_000,
   });
-  if (!(await matchesSandboxPolicy(sandbox, userId, policy, signal)))
+  const readback = await readOwnedNetwork(sandbox, userId, signal);
+  if (!matchesNetwork(readback, policy, egress, cluster))
     throw new Error("Network readback mismatch");
 }
 
 /** One workspace-wide writer, shared by Settings and sandbox acquisition. */
 async function applyNetwork(
   userId: string,
+  config: ManagedEgressConfig | null,
   input?: { policy: NetworkPolicy; expectedRevision: number },
-  connected?: Sandbox,
+  connected?: {
+    sandbox: Sandbox;
+    cluster: E2BCluster;
+    egress: ManagedEgress | null;
+  },
   parentSignal?: AbortSignal,
 ) {
   const client = getConvexClient();
@@ -120,11 +226,22 @@ async function applyNetwork(
     if (!clusters.length) throw new Error("Cloud provider unavailable");
     const seen = new Set<string>();
     if (connected) {
-      await assertCloudWorkspaceAvailable(userId, connected.sandboxId);
-      await applyToSandbox(connected, userId, settings.policy, signal, onWrite);
-      seen.add(connected.sandboxId);
+      const { sandbox } = connected;
+      await assertCloudWorkspaceAvailable(userId, sandbox.sandboxId);
+      await applyToSandbox(
+        sandbox,
+        userId,
+        settings.policy,
+        connected.cluster,
+        connected.egress,
+        signal,
+        onWrite,
+      );
+      seen.add(sandbox.sandboxId);
     }
     for (const cluster of clusters) {
+      // Each listed workspace uses the proxy of the cluster that listed it.
+      const egress = managedEgressForCluster(config, cluster.cluster);
       const pages = Sandbox.list({
         ...cluster.connectionOptions,
         requestTimeoutMs: 15_000,
@@ -154,6 +271,8 @@ async function applyNetwork(
             sandbox,
             userId,
             settings.policy,
+            cluster.cluster,
+            egress,
             signal,
             onWrite,
           );
@@ -167,7 +286,8 @@ async function applyNetwork(
       token,
       success: true,
     });
-    if (connected) checked.set(connected, settings.revision);
+    if (connected && !connected.egress)
+      checked.set(connected.sandbox, settings.revision);
     return { ...settings, status: "ready" as const };
   } catch {
     await client
@@ -188,18 +308,42 @@ export async function saveNetworkSettings(
   policy: NetworkPolicy,
   expectedRevision: number,
 ) {
-  return applyNetwork(userId, { policy, expectedRevision });
+  const config = selectEgress(() => resolveManagedEgress(userId));
+  return applyNetwork(userId, config, { policy, expectedRevision });
 }
+/**
+ * `cluster` must be the E2B cluster the acquisition path routed this sandbox
+ * through; it selects the managed egress proxy for an enrolled account.
+ */
 export async function ensureCloudNetwork(
   sandbox: Sandbox,
   userId: string,
+  cluster: E2BCluster,
   signal?: AbortSignal,
+  onSuboperation?: ReportCloudNetworkSuboperation,
 ) {
+  const config = selectEgress(() => resolveManagedEgress(userId));
+  const egress = selectEgress(() => managedEgressForCluster(config, cluster));
+  // Names the step entered next for failure diagnostics. A reporter failure
+  // must never change network policy, provider calls or the original error.
+  const report: ReportCloudNetworkSuboperation = (suboperation) => {
+    try {
+      onSuboperation?.(suboperation);
+    } catch {
+      /* Best-effort diagnostics only. */
+    }
+  };
+  report("settings_read");
   const saved = await readNetworkSettings(userId);
+  report("ready_cache_check");
   // An unsaved setting still promises Internet access in the UI; it must not
   // silently inherit stale provider restrictions from a reused workspace.
   const settings = saved ?? defaultNetworkSettings();
-  if (settings.status === "ready" && checked.get(sandbox) === settings.revision)
+  if (
+    !egress &&
+    settings.status === "ready" &&
+    checked.get(sandbox) === settings.revision
+  )
     return;
   // Parent and delegated runs may acquire the same workspace concurrently.
   // A matching, stable ready policy needs no writer lease or provider mutation.
@@ -207,30 +351,43 @@ export async function ensureCloudNetwork(
     const verificationSignal = signal
       ? AbortSignal.any([AbortSignal.timeout(15_000), signal])
       : AbortSignal.timeout(15_000);
+    const provider = await readSandboxPolicy(
+      sandbox,
+      userId,
+      egress,
+      verificationSignal,
+      report,
+    );
     if (
-      await matchesSandboxPolicy(
-        sandbox,
-        userId,
+      matchesNetwork(
+        provider.actual,
         settings.policy,
-        verificationSignal,
+        provider.egress,
+        cluster,
+        provider.replacesShared,
       )
     ) {
+      report("settings_recheck");
       const current =
         (await readNetworkSettings(userId)) ?? defaultNetworkSettings();
       if (
         current.status === "ready" &&
         current.revision === settings.revision
       ) {
+        report("post_check");
         verificationSignal.throwIfAborted();
-        checked.set(sandbox, settings.revision);
+        if (!egress) checked.set(sandbox, settings.revision);
         return;
       }
     }
   }
+  // applyNetwork rewraps its internal failures, so one umbrella step suffices.
+  report("policy_apply");
   await applyNetwork(
     userId,
+    config,
     saved ? undefined : { policy: DEFAULT_NETWORK_POLICY, expectedRevision: 0 },
-    sandbox,
+    { sandbox, cluster, egress },
     signal,
   );
 }

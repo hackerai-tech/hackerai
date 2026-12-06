@@ -5,8 +5,9 @@ import {
 import { userInputQuestionsValidator } from "./lib/userInputQuestions";
 import { userInputQuestionsSchema } from "../lib/chat/user-input-questions";
 import { syncGoalInputTiming } from "./lib/goalInputTiming";
+import { deleteAgentSteersForChat } from "./lib/agentSteers";
+import { deleteQueuedMessagesForChat } from "./lib/queuedMessages";
 import { goalTimingForState } from "../lib/goals/timing";
-import { deleteScopeBatch } from "./lib/legacyEngagementScope";
 import { scheduleFileDeletion } from "./lib/fileDeletion";
 import { deleteModelHistory } from "./modelHistory";
 import { deleteFindingRetestsForChatBatch } from "./findingRetests";
@@ -42,6 +43,7 @@ import {
 import { resolveBranchedFromTitle } from "./lib/branchedChatTitle";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { getSidebarChatAttention } from "./lib/sidebarChatAttention";
+import { deleteScopeBatch } from "./lib/legacyEngagementScope";
 
 const DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE = 10;
 const DELETE_ALL_CHATS_SUMMARY_BATCH_SIZE = 25;
@@ -87,6 +89,7 @@ const activeAgentApprovalRequestValidator = v.object({
       v.literal("terminal_interact"),
       v.literal("file_write"),
       v.literal("file_append"),
+      v.literal("file_read"),
       v.literal("file_edit"),
     ),
   ),
@@ -417,6 +420,13 @@ async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
     .withIndex("by_chatId", (q) => q.eq("chatId", chat.id))
     .unique();
   if (goal) await ctx.db.delete(goal._id);
+  if (
+    (await deleteAgentSteersForChat(ctx, chat.id)) ||
+    (await deleteQueuedMessagesForChat(ctx, chat.id))
+  ) {
+    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    return;
+  }
 
   if (
     (await deleteFindingHuntsForChatBatch(ctx, chat.user_id, chat.id)) ||
@@ -483,6 +493,7 @@ async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
     await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
     return;
   }
+
   // Delete the chat itself
   await deleteChatHistoryAccess(ctx, chat.id);
   await ctx.db.delete(chat._id);
@@ -504,6 +515,13 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
     .withIndex("by_chatId", (q) => q.eq("chatId", chat.id))
     .unique();
   if (goal) await ctx.db.delete(goal._id);
+  if (
+    (await deleteAgentSteersForChat(ctx, chat.id)) ||
+    (await deleteQueuedMessagesForChat(ctx, chat.id))
+  ) {
+    await scheduleDeleteAllChatsBatch(ctx, userId);
+    return true;
+  }
 
   if (
     (await deleteFindingHuntsForChatBatch(ctx, chat.user_id, chat.id)) ||
@@ -554,6 +572,7 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
     await scheduleDeleteAllChatsBatch(ctx, userId);
     return true;
   }
+
   await deleteChatHistoryAccess(ctx, chat.id);
   await ctx.db.delete(chat._id);
   await scheduleDeleteAllChatsBatch(ctx, userId);
@@ -571,6 +590,7 @@ export const getChatByIdFromClient = query({
       _creationTime: v.number(),
       id: v.string(),
       title: v.string(),
+      title_manually_edited: v.optional(v.boolean()),
       user_id: v.string(),
       engagement_scope_expected: v.optional(v.boolean()),
       finish_reason: v.optional(v.string()),
@@ -610,6 +630,8 @@ export const getChatByIdFromClient = query({
         activeAgentApprovalRequestValidator,
       ),
       active_agent_user_wait: v.optional(clientAgentUserWaitValidator),
+      // Absent when this chat's Agent compactions were never tracked.
+      agent_compaction_count: v.optional(v.number()),
       sandbox_type: v.optional(v.string()),
       selected_model: v.optional(v.string()),
       project_id: v.optional(v.id("projects")),
@@ -646,11 +668,15 @@ export const getChatByIdFromClient = query({
         objective_checkpoint: _privateObjectiveCheckpoint,
         active_agent_user_wait: activeUserWait,
         next_actions: _privateNextActions,
+        agent_compaction_tally: compactionTally,
 
         ...chatPublic
       } = chat;
       const clientChat = {
         ...chatPublic,
+        ...(compactionTally
+          ? { agent_compaction_count: compactionTally.total }
+          : {}),
         ...(activeUserWait
           ? {
               active_agent_user_wait: {
@@ -704,6 +730,7 @@ export const getChatById = query({
       _creationTime: v.number(),
       id: v.string(),
       title: v.string(),
+      title_manually_edited: v.optional(v.boolean()),
       user_id: v.string(),
       engagement_scope_expected: v.optional(v.boolean()),
       finish_reason: v.optional(v.string()),
@@ -770,6 +797,7 @@ export const getChatById = query({
         codex_thread_id: _legacy,
         objective_checkpoint: _privateObjectiveCheckpoint,
         next_actions: _privateNextActions,
+        agent_compaction_tally: _privateCompactionTally,
         ...chatPublic
       } = chat;
       return chatPublic;
@@ -1013,6 +1041,8 @@ export const updateChatTitle = mutation({
       // Benign race: the user deleted the chat while its title was generating.
       return null;
     }
+    // The user renamed the chat while its title was generating.
+    if (chat.title_manually_edited) return null;
 
     await ctx.db.patch(chat._id, {
       title,
@@ -1114,14 +1144,11 @@ export const updateChat = mutation({
         updateData.last_run_finished_at = Date.now();
       }
 
-      if (args.title !== undefined) {
-        updateData.title = args.title;
-        await syncFindingSourceChatTitle(
-          ctx,
-          chat.user_id,
-          chat.id,
-          args.title,
-        );
+      // A generated title never replaces the owner's rename.
+      const title = chat.title_manually_edited ? undefined : args.title;
+      if (title !== undefined) {
+        updateData.title = title;
+        await syncFindingSourceChatTitle(ctx, chat.user_id, chat.id, title);
       }
 
       if (args.finishReason !== undefined) {
@@ -1146,7 +1173,7 @@ export const updateChat = mutation({
 
       // Bump update_time only when a sidebar-visible field actually changed.
       if (
-        args.title !== undefined ||
+        title !== undefined ||
         args.defaultModelSlug !== undefined ||
         args.sandboxType !== undefined ||
         args.selectedModel !== undefined
@@ -1268,6 +1295,7 @@ export const getUserChats = query({
           {
             objective_checkpoint: _privateObjectiveCheckpoint,
             next_actions: _privateNextActions,
+            agent_compaction_tally: _privateCompactionTally,
             active_agent_user_wait: privateUserWait,
             ...chat
           },
@@ -1680,6 +1708,7 @@ export const renameChat = mutation({
       // Update the chat title
       await ctx.db.patch(chat._id, {
         title: trimmedTitle,
+        title_manually_edited: true,
         update_time: Date.now(),
       });
       await syncFindingSourceChatTitle(
@@ -1976,6 +2005,59 @@ export const setActiveTriggerRun = mutation({
         : {}),
     });
     return "updated" as const;
+  },
+});
+
+/**
+ * Records an Agent run's absolute count of completed compactions. Only the
+ * chat's active run may write. A repeated or older snapshot of that run is a
+ * no-op, and a new run adds only its own count, so delivery order and retries
+ * cannot double count. Does not touch `update_time`.
+ */
+export const recordAgentCompactionTally = mutation({
+  args: {
+    serviceKey: v.string(),
+    chatId: v.string(),
+    runId: v.string(),
+    completedCount: v.number(),
+  },
+  returns: v.union(
+    v.literal("recorded"),
+    v.literal("unchanged"),
+    v.literal("stale"),
+    v.literal("not_found"),
+    v.literal("deleting"),
+  ),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    if (!Number.isSafeInteger(args.completedCount) || args.completedCount < 0)
+      throw new Error("Invalid completed compaction count");
+    const chat = await ctx.db
+      .query("chats")
+      .withIndex("by_chat_id", (q) => q.eq("id", args.chatId))
+      .first();
+    if (!chat) return "not_found" as const;
+    await assertUserCanAccessChatHistory(ctx, chat.user_id);
+    if (
+      chat.deletion_started_at !== undefined ||
+      (await isUserDeletionFenced(ctx.db, chat.user_id))
+    )
+      return "deleting" as const;
+    if (chat.active_trigger_run_id !== args.runId) return "stale" as const;
+
+    const tally = chat.agent_compaction_tally;
+    const sameRun = tally?.runId === args.runId;
+    const delta = args.completedCount - (sameRun ? tally.runCount : 0);
+    if (delta < 0) return "stale" as const;
+    if (delta === 0 && sameRun) return "unchanged" as const;
+    await ctx.db.patch(chat._id, {
+      agent_compaction_tally: {
+        total: (tally?.total ?? 0) + delta,
+        runId: args.runId,
+        runCount: args.completedCount,
+      },
+    });
+    return "recorded" as const;
   },
 });
 
@@ -2302,6 +2384,71 @@ export const getActiveTriggerRunsForUser = query({
       ),
       hasMore: chats.length > limit,
     };
+  },
+});
+
+/**
+ * Stable IDs for saved waits only. Notifications are generic, so this never
+ * exposes wait tokens, questions, approval targets, titles, or user IDs.
+ */
+function pendingAgentInputRequestIds(chat: Doc<"chats">): string[] {
+  const runId = chat.active_trigger_run_id;
+  if (
+    !runId ||
+    chat.canceled_at !== undefined ||
+    chat.deletion_started_at !== undefined
+  ) {
+    return [];
+  }
+  const requestIds: string[] = [];
+  const wait = chat.active_agent_user_wait;
+  // A submitting wait already has a reply; a different run's wait is stale.
+  if (wait?.status === "waiting" && wait.runId === runId) {
+    requestIds.push(JSON.stringify(["question", runId, wait.toolCallId]));
+  }
+  // Child-agent approvals keep their own sourceRunId but surface on this run.
+  const approvalId = chat.active_agent_approval_request?.approvalId;
+  if (chat.active_agent_approval_pending === true && approvalId) {
+    requestIds.push(JSON.stringify(["approval", runId, approvalId]));
+  }
+  return requestIds;
+}
+
+export const getPendingAgentInputNotifications = query({
+  args: {},
+  returns: v.array(v.object({ chatId: v.string(), requestId: v.string() })),
+  handler: async (ctx) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return [];
+    try {
+      await assertUserCanAccessChatHistory(ctx, identity.subject);
+    } catch (error) {
+      if (
+        getConvexErrorCode(getConvexErrorData(error)) ===
+        CHAT_ACCESS_SUSPENDED_CODE
+      ) {
+        return [];
+      }
+      throw error;
+    }
+    if (await isUserDeletionFenced(ctx.db, identity.subject)) return [];
+
+    // Includes project chats: this index is keyed only by owner and run.
+    const chats = await ctx.db
+      .query("chats")
+      .withIndex("by_user_and_active_trigger_run", (q) =>
+        q.eq("user_id", identity.subject).gt("active_trigger_run_id", ""),
+      )
+      .take(MAX_ACTIVE_TRIGGER_RUNS_TO_RETURN);
+
+    return chats.flatMap((chat) =>
+      chat.user_id === identity.subject
+        ? pendingAgentInputRequestIds(chat).map((requestId) => ({
+            chatId: chat.id,
+            requestId,
+          }))
+        : [],
+    );
   },
 });
 

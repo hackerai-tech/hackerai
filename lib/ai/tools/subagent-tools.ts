@@ -70,6 +70,7 @@ import { toSubagentHandle } from "@/lib/ai/subagents/agent-handle";
 import { resolveDelegatedSubagentSkills } from "@/lib/ai/subagents/skills";
 import { cancelAgentTriggerRun } from "@/lib/api/agent-approval-session";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
+import type { FreeAllowancePolicy } from "@/lib/rate-limit/free-allowance-period";
 import { phLogger } from "@/lib/posthog/server";
 import type { AgentAutoReviewAssignment } from "@/lib/experiments/agent-auto-review";
 
@@ -78,7 +79,11 @@ export type SubagentToolsRuntimeConfig = {
   sandboxPreference?: SandboxPreference;
   permissionMode: AgentPermissionMode;
   subscription: SubscriptionTier;
+  /** The parent run's resolved model; new children run on it. */
+  parentModel?: string;
   freeQuotaSubject?: string;
+  /** The parent run's frozen weekly window; children charge the same week. */
+  freeAllowance?: FreeAllowancePolicy;
   triggerRegion?: TriggerRunRegion;
   approvalSessionId?: string;
   autoReviewAssignment?: AgentAutoReviewAssignment;
@@ -248,10 +253,7 @@ export const createDelegateTaskTool = (
         expectedDurationMinutes: parsed.expected_duration_minutes,
         outputKind: parsed.output_kind,
         selectedModel: resolveInitialSubagentModel({
-          capabilities: parsed.capabilities,
-          complexity: parsed.complexity,
-          expectedDurationMinutes: parsed.expected_duration_minutes,
-          outputKind: parsed.output_kind,
+          parentModel: config.parentModel,
           subscription: config.subscription,
         }),
         subscription: config.subscription,
@@ -338,6 +340,9 @@ export const createDelegateTaskTool = (
               subagentId,
               convexUrl: getConvexUrl(),
               triggerRegion: config.triggerRegion,
+              ...(config.freeAllowance && {
+                freeAllowance: config.freeAllowance,
+              }),
             },
             {
               idempotencyKey: key,
@@ -491,6 +496,9 @@ export const createContinueAgentTool = (
             subagentId: row.subagent_id,
             convexUrl: getConvexUrl(),
             triggerRegion: config.triggerRegion,
+            ...(config.freeAllowance && {
+              freeAllowance: config.freeAllowance,
+            }),
           },
           {
             idempotencyKey: key,

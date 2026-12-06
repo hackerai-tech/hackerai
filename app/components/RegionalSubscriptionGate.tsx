@@ -25,6 +25,19 @@ import {
   type ProMonthlyPricePresentation,
 } from "@/lib/pricing/pro-monthly";
 import { PRICING } from "@/lib/pricing/config";
+import { proPlusMonthlyIncludedUsage } from "@/lib/pricing/features";
+import {
+  PRO_PLUS_MONTHLY_LOOKUP_KEY,
+  isProPlusEntryVariant,
+  type ProPlusEntryVariant,
+} from "@/lib/experiments/pro-plus-entry";
+import { useProPlusEntryExposure } from "@/app/hooks/useProPlusEntry";
+
+type EntryPrice = Omit<ProMonthlyPricePresentation, "priceLookupKey"> & {
+  priceLookupKey:
+    typeof PRO_MONTHLY_PRICE_LOOKUP_KEY | typeof PRO_PLUS_MONTHLY_LOOKUP_KEY;
+  variant?: ProPlusEntryVariant;
+};
 
 function SubscriptionOffer({
   assignment,
@@ -32,9 +45,11 @@ function SubscriptionOffer({
   assignment: RegionalSubscriptionAssignment;
 }) {
   const { handleUpgrade, upgradeLoading } = useUpgrade();
-  const [price, setPrice] = useState<ProMonthlyPricePresentation>();
+  const [price, setPrice] = useState<EntryPrice>();
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const planName = price?.variant === "test" ? "Pro+" : "Pro";
+  useProPlusEntryExposure(price?.variant, "composer");
 
   useEffect(() => {
     const controller = new AbortController();
@@ -47,9 +62,21 @@ function SubscriptionOffer({
       .then(async (response) => {
         if (!response.ok) throw new Error("Price unavailable");
         const value = await response.json();
+        const variant = value.variant;
+        if (variant !== undefined && !isProPlusEntryVariant(variant)) {
+          throw new Error("Invalid offer");
+        }
+        const priceLookupKey =
+          variant === "test"
+            ? PRO_PLUS_MONTHLY_LOOKUP_KEY
+            : PRO_MONTHLY_PRICE_LOOKUP_KEY;
+        const displayedAmountDollars =
+          variant === "test"
+            ? PRICING["pro-plus"].monthly
+            : PRICING.pro.monthly;
         if (
-          value.priceLookupKey !== PRO_MONTHLY_PRICE_LOOKUP_KEY ||
-          value.displayedAmountDollars !== PRICING.pro.monthly ||
+          value.priceLookupKey !== priceLookupKey ||
+          value.displayedAmountDollars !== displayedAmountDollars ||
           value.currency !== "usd" ||
           value.billingInterval !== "month" ||
           typeof value.stripePriceId !== "string" ||
@@ -58,11 +85,12 @@ function SubscriptionOffer({
           throw new Error("Invalid price");
         if (active)
           setPrice({
-            priceLookupKey: PRO_MONTHLY_PRICE_LOOKUP_KEY,
-            displayedAmountDollars: PRICING.pro.monthly,
+            priceLookupKey,
+            displayedAmountDollars,
             currency: "usd",
             billingInterval: "month",
             stripePriceId: value.stripePriceId,
+            variant,
           });
       })
       .catch(() => {
@@ -117,7 +145,7 @@ function SubscriptionOffer({
         <div aria-live="polite">
           {price ? (
             <>
-              <p className="text-sm font-medium">Pro</p>
+              <p className="text-sm font-medium">{planName}</p>
               <p>
                 <span className="text-3xl font-semibold">
                   ${price.displayedAmountDollars}
@@ -128,7 +156,10 @@ function SubscriptionOffer({
                 </span>
               </p>
               <p className="mt-1 text-xs text-muted-foreground">
-                Billed monthly. Renews until canceled. Usage limits apply.
+                Billed monthly. Renews until canceled.
+                {price.variant === "test"
+                  ? ` ${proPlusMonthlyIncludedUsage}.`
+                  : " Usage limits apply."}
               </p>
             </>
           ) : (
@@ -152,9 +183,10 @@ function SubscriptionOffer({
           ) : (
             <Button
               disabled={!price || upgradeLoading}
-              onClick={() =>
-                void handleUpgrade(
-                  "pro-monthly-plan",
+              onClick={async () => {
+                if (!price) return;
+                const result = await handleUpgrade(
+                  price.priceLookupKey,
                   undefined,
                   undefined,
                   "free",
@@ -163,10 +195,16 @@ function SubscriptionOffer({
                     surface: "composer",
                     reason: "subscription_required",
                   },
-                )
-              }
+                );
+                if (result === "pricing_offer_changed") {
+                  setPrice(undefined);
+                  setAttempt((value) => value + 1);
+                }
+              }}
             >
-              {upgradeLoading ? "Opening checkout…" : "Subscribe to Pro"}
+              {upgradeLoading
+                ? "Opening checkout…"
+                : `Subscribe to ${planName}`}
             </Button>
           )}
           <Button

@@ -2,7 +2,14 @@ import { runInNewContext } from "node:vm";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { BROWSER_DAEMON_PROGRAM } from "../daemon-program";
+import {
+  BROWSER_DAEMON_OPEN_DEFERRED,
+  BROWSER_DAEMON_PROGRAM,
+  BROWSER_DAEMON_PROGRESS_FRAMES,
+  BROWSER_DAEMON_PROGRESS_SEQUENCES,
+  BROWSER_DAEMON_SESSION_CLOSED,
+  BROWSER_DAEMON_WAIT_DEFERRED,
+} from "../daemon-program";
 
 const directory = "/dev/shm/hackerai-browser-0123456789abcdef";
 /** Preserve the old receipt budget and the existing full parser cap separately. */
@@ -15,6 +22,16 @@ function expectPacketBudgets(text: string) {
     dv: _daemonVersion,
     r1: _responseValidation,
     o1: _openInfo,
+    l1: _wrapperResult,
+    s1: _screenshotRefusal,
+    sd1: _socketDirectory,
+    q1: _listenerQueue,
+    ot1: _openWriteOrder,
+    ph1: _preconnectHeld,
+    e1: _activeEval,
+    cp1: _closeProof,
+    op1: _preSocketOpen,
+    c1: _closePublication,
     ...previousContext
   } = JSON.parse(text);
   expect(
@@ -36,6 +53,22 @@ type OwnedState = {
   fds?: Record<string, string>;
   fdError?: string;
   linkError?: string;
+  // Replaces the selected socket or the PID sidecar, or ends the started wrapper,
+  // once the connected helper's descriptor walk starts.
+  walkDrift?: "socket" | "pid" | "wrapper";
+  // Receipt contents once the connected helper's descriptor walk starts; an
+  // undefined value is missing.
+  afterWalk?: { receipt?: unknown; openReceipt?: unknown };
+  // The view before the helper connects, where it differs; afterWalk applies once
+  // that pre-connect descriptor walk starts.
+  beforeConnect?: {
+    pidFile?: string;
+    unix?: string;
+    fds?: Record<string, string>;
+    receipt?: unknown;
+    openReceipt?: unknown;
+    afterWalk?: { receipt?: unknown; openReceipt?: unknown };
+  };
 };
 /** Run the real daemon helper against controlled filesystem and socket boundaries. */
 function daemon(
@@ -95,6 +128,20 @@ function daemon(
     versionReadError?: boolean;
     // Charges extra bytes to every packet measurement to simulate a tighter cap.
     chargedBytes?: number;
+    // Monotonic nanoseconds for each process.hrtime.bigint() read.
+    clock?: () => bigint;
+    // Wall-clock milliseconds for each Date.now() read; the real clock otherwise.
+    now?: () => number;
+    // What descriptor 2 is (default a pipe), whether the helper's own
+    // nonblocking reopen of it fails, and whether every write to that reopened
+    // descriptor fails (EAGAIN is a full pipe).
+    stderrKind?: "fifo" | "tty" | "file";
+    stderrOpenError?: string;
+    stderrWriteError?: string;
+    // Receipt contents from each file's second read on; an undefined value is missing.
+    reread?: { receipt?: unknown; openReceipt?: unknown };
+    // The started wrapper's stat entry is gone after its first read.
+    wrapperExitsAfterFirstCheck?: boolean;
   } = {},
 ) {
   const socketPath = path.join(
@@ -117,8 +164,41 @@ function daemon(
     output.mockImplementation(() => {
       throw new Error("PRIVATE broken output");
     });
-  const fileReceipt = (open: boolean, close = false) =>
-    close ? options.closeReceipt : open ? options.openReceipt : options.receipt;
+  // Descriptor 2 and the helper's own reopened description of the same pipe.
+  const stderrStat = () => ({
+    dev: 13,
+    ino: 4400,
+    isFIFO: () => (options.stderrKind ?? "fifo") === "fifo",
+  });
+  const delivered: string[] = [];
+  const stderr = jest.fn((fd: number, text: string) => {
+    // Recorded before throwing, so a write to shared fd 2 is still visible.
+    if (fd !== 30) throw new Error("Unexpected descriptor write");
+    if (options.stderrWriteError)
+      throw Object.assign(new Error("PRIVATE stderr"), {
+        code: options.stderrWriteError,
+      });
+    delivered.push(text);
+  });
+  // The pre-connect overrides apply only until the helper's one connection.
+  const preconnect = () =>
+    connect.mock.calls.length === 0 ? options.owned?.beforeConnect : undefined;
+  const receiptReads = { receipt: 0, openReceipt: 0 };
+  let wrapperChecks = 0;
+  const fileReceipt = (open: boolean, close = false) => {
+    if (close) return options.closeReceipt;
+    const key = open ? "openReceipt" : "receipt";
+    if (options.reread && key in options.reread && receiptReads[key] > 0)
+      return options.reread[key];
+    const before = preconnect();
+    if (before) {
+      const after = before.afterWalk;
+      if (preWalked && after && key in after) return after[key];
+      if (key in before) return before[key];
+    }
+    const after = options.owned?.afterWalk;
+    return walked && after && key in after ? after[key] : options[key];
+  };
   const receiptStat = (open: boolean, close = false) => ({
     uid:
       (close
@@ -179,6 +259,20 @@ function daemon(
   });
   // procfs tables report size 0 and return at most a page per read.
   const tables = new Map<number, { text: Buffer; at: number }>();
+  // The connected helper's walk and, separately, any walk before it connects.
+  let walked = false;
+  let preWalked = false;
+  const view = <K extends "pidFile" | "unix" | "fds">(
+    key: K,
+    fallback: NonNullable<OwnedState["beforeConnect"]>[K],
+  ) => {
+    const before = preconnect();
+    return before && key in before ? before[key] : fallback;
+  };
+  // The recorded daemon PID, or the pre-connect sidecar's when it differs.
+  const knownPid = (pid: string | undefined) =>
+    pid === "314159" ||
+    (pid !== undefined && pid === owned.beforeConnect?.pidFile);
   const readReceipt = jest.fn(
     (fd: number, bytes: Buffer, offset = 0, length = bytes.length) => {
       const table = tables.get(fd);
@@ -198,7 +292,7 @@ function daemon(
   const readFile = (fd: number, bytes: Buffer) => {
     if (fd === 13 && options.versionReadError)
       throw new Error("PRIVATE version read");
-    return bytes.write(
+    const size = bytes.write(
       fd === 13
         ? options.versionFile!
         : fd === 12
@@ -206,15 +300,27 @@ function daemon(
           : fd === 11
             ? JSON.stringify(options.cliReceipt)
             : fd === 10
-              ? options.pidFile!
+              ? walked && owned.walkDrift === "pid"
+                ? "314160"
+                : view("pidFile", options.pidFile)!
               : JSON.stringify(fileReceipt(fd === 8, fd === 9)),
       "utf8",
     );
+    if (fd === 7) receiptReads.receipt++;
+    if (fd === 8) receiptReads.openReceipt++;
+    return size;
   };
   const closeReceipt = jest.fn();
   const openReceipt = jest.fn((file: string) => {
+    if (file === "/proc/self/fd/2") {
+      if (options.stderrOpenError)
+        throw Object.assign(new Error("PRIVATE reopen"), {
+          code: options.stderrOpenError,
+        });
+      return 30;
+    }
     if (file === "/proc/net/unix" || file === "/proc/net/tcp") {
-      const text = file.endsWith("unix") ? owned.unix : owned.tcp;
+      const text = file.endsWith("unix") ? view("unix", owned.unix) : owned.tcp;
       if (owned.tableError || text === undefined)
         throw Object.assign(new Error("PRIVATE table"), {
           code: owned.tableError ?? "ENOENT",
@@ -231,9 +337,13 @@ function daemon(
     if (file.startsWith("/proc/")) {
       if (file !== "/proc/271828/stat")
         throw new Error("Unexpected process path");
-      if (options.wrapperStatError)
+      if (
+        options.wrapperStatError ||
+        (walked && owned.walkDrift === "wrapper") ||
+        (options.wrapperExitsAfterFirstCheck && wrapperChecks++ > 0)
+      )
         throw Object.assign(new Error("PRIVATE process"), {
-          code: options.wrapperStatError,
+          code: options.wrapperStatError ?? "ENOENT",
         });
       return 12;
     }
@@ -263,6 +373,11 @@ function daemon(
   });
   const lstat = jest.fn((file: string) => {
     if (file.endsWith("/cli-at-prepare.json")) return cliStat();
+    // This harness models no close proof; closedDaemon below does.
+    if (file.endsWith("/closed-session"))
+      throw Object.assign(new Error("PRIVATE missing proof"), {
+        code: "ENOENT",
+      });
     if (file.endsWith(".stream")) {
       if (owned.stream === undefined)
         throw Object.assign(new Error("PRIVATE missing stream"), {
@@ -303,6 +418,9 @@ function daemon(
       });
     return {
       uid: file === options.unownedPath ? 0 : 1000,
+      dev: 64769,
+      ino:
+        file === socketPath && walked && owned.walkDrift === "socket" ? 78 : 77,
       mode:
         file.endsWith("/sockets") && options.socketsMode !== undefined
           ? options.socketsMode
@@ -316,28 +434,38 @@ function daemon(
   });
   const closeDescriptors = jest.fn();
   const openDescriptors = jest.fn((file: string) => {
-    if (file !== "/proc/314159/fd") throw new Error("Unexpected process path");
+    if (!knownPid(/^\/proc\/([0-9]+)\/fd$/.exec(file)?.[1]))
+      throw new Error("Unexpected process path");
     if (owned.fdError)
       throw Object.assign(new Error("PRIVATE descriptors"), {
         code: owned.fdError,
       });
-    const names = Object.keys(owned.fds ?? {});
+    const names = Object.keys(view("fds", owned.fds) ?? {});
     return {
       readSync: () => (names.length ? { name: names.shift() } : null),
       closeSync: closeDescriptors,
     };
   });
   const readLink = jest.fn((file: string) => {
-    const descriptor = /^\/proc\/314159\/fd\/([0-9]+)$/.exec(file)?.[1];
-    if (descriptor === undefined || owned.fds?.[descriptor] === undefined)
+    const [, pid, descriptor = ""] =
+      /^\/proc\/([0-9]+)\/fd\/([0-9]+)$/.exec(file) ?? [];
+    const fds = view("fds", owned.fds);
+    if (!knownPid(pid) || fds?.[descriptor] === undefined)
       throw new Error("Unexpected descriptor path");
+    if (connect.mock.calls.length > 0) walked = true;
+    else preWalked = true;
     if (owned.linkError)
       throw Object.assign(new Error("PRIVATE link"), {
         code: owned.linkError,
       });
-    return owned.fds[descriptor];
+    return fds[descriptor];
   });
   let deadline: (() => void) | undefined;
+  // The helper's one deadline timer and its requested delay.
+  const arm = jest.fn((callback: () => void, _ms: number) => {
+    deadline = callback;
+    return 1;
+  });
   runInNewContext(BROWSER_DAEMON_PROGRAM, {
     require: (name: string) => {
       if (name === "node:path") return path;
@@ -345,25 +473,32 @@ function daemon(
       if (name === "node:net") return { createConnection: connect };
       if (name === "node:fs")
         return {
-          constants: { O_RDONLY: 0, O_NOFOLLOW: 256, O_NONBLOCK: 2048 },
+          constants: {
+            O_RDONLY: 0,
+            O_WRONLY: 1,
+            O_NOFOLLOW: 256,
+            O_NONBLOCK: 2048,
+          },
           openSync: openReceipt,
           fstatSync: (fd: number) =>
-            fd === 15 || fd === 16
-              ? { isFile: () => true }
-              : fd === 14
-                ? streamStat()
-                : fd === 13
-                  ? versionStat()
-                  : fd === 12
-                    ? {
-                        uid: options.wrapperStatOwner ?? 1000,
-                        isFile: () => !options.wrapperStatFifo,
-                      }
-                    : fd === 11
-                      ? cliStat()
-                      : fd === 10
-                        ? pidStat()
-                        : receiptStat(fd === 8, fd === 9),
+            fd === 2 || fd === 30
+              ? stderrStat()
+              : fd === 15 || fd === 16
+                ? { isFile: () => true }
+                : fd === 14
+                  ? streamStat()
+                  : fd === 13
+                    ? versionStat()
+                    : fd === 12
+                      ? {
+                          uid: options.wrapperStatOwner ?? 1000,
+                          isFile: () => !options.wrapperStatFifo,
+                        }
+                      : fd === 11
+                        ? cliStat()
+                        : fd === 10
+                          ? pidStat()
+                          : receiptStat(fd === 8, fd === 9),
           statfsSync: (file: string) => {
             if (file !== "/proc") throw new Error("Unexpected filesystem");
             if (options.procUnavailable)
@@ -380,7 +515,7 @@ function daemon(
                 });
               return { isDirectory: () => true };
             }
-            if (file !== "/proc/314159")
+            if (!knownPid(/^\/proc\/([0-9]+)$/.exec(file)?.[1]))
               throw new Error("Unexpected process path");
             if (
               options.processVisibility === "missing" ||
@@ -395,6 +530,7 @@ function daemon(
             };
           },
           readSync: readReceipt,
+          writeSync: stderr,
           closeSync: closeReceipt,
           lstatSync: lstat,
           opendirSync: openDescriptors,
@@ -413,6 +549,7 @@ function daemon(
       ],
       getuid: () => 1000,
       platform: "linux",
+      hrtime: { bigint: options.clock ?? (() => BigInt(0)) },
       stdout: { write: output },
       exit,
     },
@@ -423,11 +560,9 @@ function daemon(
               Buffer.byteLength(text) + options.chargedBytes!,
           })
         : Buffer,
-    setTimeout: (callback: () => void) => {
-      deadline = callback;
-      return 1;
-    },
+    setTimeout: arm,
     clearTimeout: jest.fn(),
+    ...(options.now && { Date: { now: options.now } }),
   });
   const reply = (value: unknown) =>
     socket.emit("data", JSON.stringify(value) + "\n");
@@ -436,6 +571,9 @@ function daemon(
     connect,
     exit,
     output,
+    // Frames the stderr pipe accepted, in order, and every write attempt.
+    stderr: () => delivered.join(""),
+    stderrWrites: stderr,
     reply,
     readReceipt,
     closeReceipt,
@@ -444,6 +582,7 @@ function daemon(
     openDescriptors,
     closeDescriptors,
     readLink,
+    arm,
     timeout: () => deadline?.(),
   };
 }
@@ -1596,6 +1735,367 @@ it.each<[string, Record<string, unknown>, boolean]>([
   },
 );
 
+/** A status request whose selected socket is absent after a plain missing-socket OPEN. */
+const missingDirectory = (
+  open: Record<string, unknown> = {},
+  options: Parameters<typeof daemon>[0] = {},
+) =>
+  daemon({
+    ...missingSocket,
+    receipt: { ...receipt, action: "version", open_receipt_support: 1 },
+    openReceipt: { ...successfulOpen, os1: 2, o1: 0, sd1: 2, ...open },
+    ...options,
+  });
+
+it.each([0, 1, 2])(
+  "forwards the plain missing-socket OPEN's socket-directory code %s at a missing status socket",
+  (code) => {
+    const d = missingDirectory({ sd1: code });
+    expect(d.exit).toHaveBeenCalledWith(2);
+    expect(d.connect).not.toHaveBeenCalled();
+    const text = d.output.mock.calls[0][0];
+    const { sd1, ...existing } = JSON.parse(text);
+    expect(sd1).toBe(code);
+    // Identical to an older writer's packet apart from the one new code.
+    expect(existing).toEqual(
+      JSON.parse(missingDirectory({ sd1: undefined }).output.mock.calls[0][0]),
+    );
+    expect(existing).toMatchObject({
+      diagnostic_reason: "socket_stat",
+      diagnostic_error: "missing",
+      os1: 2,
+      o1: 0,
+    });
+    expectPacketBudgets(text);
+    expect(text).not.toMatch(/PRIVATE|\/dev\/shm|default|\.sock/);
+  },
+);
+
+it.each<[string, Record<string, unknown>, Parameters<typeof daemon>[0]]>([
+  ["an older writer", { sd1: undefined }, {}],
+  ["an out-of-range code", { sd1: 3 }, {}],
+  ["a negative code", { sd1: -1 }, {}],
+  ["a fractional code", { sd1: 0.5 }, {}],
+  ["a string code", { sd1: "0" }, {}],
+  ["null", { sd1: null }, {}],
+  ["a private value", { sd1: "/PRIVATE/sockets" }, {}],
+  ["an owned socket at return", { os1: 1 }, {}],
+  ["an unreadable socket at return", { os1: 4 }, {}],
+  ["help tokens", { o1: 1 }, {}],
+  ["an older informational writer", { o1: undefined }, {}],
+  ["a STARTED OPEN", { phase: "started", exit: null }, {}],
+  ["a failed OPEN", { exit: 37 }, {}],
+  ["another session's OPEN", { session_key: "a".repeat(64) }, {}],
+  ["a screenshot request", {}, { request: { action: "screenshot" } }],
+  ["a viewport request", {}, { action: "viewport" }],
+  ["an unreadable status socket", {}, { missingCode: "EACCES" }],
+  [
+    "a missing sockets directory",
+    {},
+    { missingPath: directory + "/sockets", missingCode: "ENOENT" },
+  ],
+])(
+  "omits the socket-directory code for %s without changing the failure",
+  (_case, open, options) => {
+    const d = missingDirectory(open, options);
+    expect(d.exit).toHaveBeenCalledWith(2);
+    expect(d.connect).not.toHaveBeenCalled();
+    const value = JSON.parse(d.output.mock.calls[0][0]);
+    expect(value).toHaveProperty("diagnostic_reason");
+    expect(value).not.toHaveProperty("sd1");
+    expect(JSON.stringify(value)).not.toContain("PRIVATE");
+  },
+);
+
+it("drops the socket-directory code first, before o1 or any existing field, at the544 cap", () => {
+  // Every other optional selected-OPEN code is present beside the new one.
+  const near = (sd1?: number, chargedBytes?: number) =>
+    missingDirectory(
+      { sd1, idle_env_version: 1, idle_env: "unparsed" },
+      {
+        chargedBytes,
+        pidFile: "314159",
+        processVisibility: "same_uid",
+        cliReceipt: [1, 1, 999999999],
+        versionFile: "999.999.999",
+      },
+    ).output.mock.calls[0][0] as string;
+  const complete = near(2);
+  expectPacketBudgets(complete);
+  expect(JSON.parse(complete)).toMatchObject({
+    sd1: 2,
+    os1: 2,
+    o1: 0,
+    dv: [1, 1, 999999999],
+  });
+  // One byte over the cap drops only sd1; every existing field remains.
+  const justOver = near(2, 545 - Buffer.byteLength(complete));
+  expect(JSON.parse(justOver)).toEqual(JSON.parse(near()));
+});
+
+it("drops the close-proof code before sd1 or any other helper field at the 544 cap", () => {
+  const near = (request: Record<string, unknown>, chargedBytes?: number) =>
+    missingDirectory(
+      { idle_env_version: 1, idle_env: "unparsed" },
+      {
+        request,
+        chargedBytes,
+        pidFile: "314159",
+        processVisibility: "same_uid",
+        cliReceipt: [1, 1, 999999999],
+        versionFile: "999.999.999",
+      },
+    ).output.mock.calls[0][0] as string;
+  const opted = { action: "stream_status", recognize_closed: true };
+  const complete = near(opted);
+  expectPacketBudgets(complete);
+  const { cp1, ...existing } = JSON.parse(complete);
+  // This harness has no proof file.
+  expect(cp1).toBe(0);
+  // Otherwise the same packet as a status that never opted in.
+  expect(existing).toEqual(JSON.parse(near({ action: "stream_status" })));
+  expect(existing).toMatchObject({ sd1: 2, os1: 2, o1: 0 });
+  const justOver = near(opted, 545 - Buffer.byteLength(complete));
+  expect(JSON.parse(justOver)).toEqual(existing);
+});
+
+// A selected CLOSE returned 0 after a matching OPEN, then the socket was missing.
+// No CLI-at-prepare receipt (cv [1, 0]); no PID or version sidecar.
+it.each([
+  ["lt5m", 4, 537, false],
+  ["lt60s", 4, 538, false],
+  // Below the cap, both the close proof code and the CLI observation remain.
+  ["lt60s", undefined, 531, true],
+])(
+  "keeps the close-proof code over an unavailable CLI observation at the 544 cap (open %s, k1 %s)",
+  (openAge, k1, strictBytes, keepsCli) => {
+    const run = (request: Record<string, unknown>, chargedBytes?: number) => {
+      const at = Date.now();
+      const d = daemon({
+        request,
+        chargedBytes,
+        missingPath: directory + "/sockets/default.sock",
+        receipt: {
+          ...receipt,
+          at,
+          exit: 0,
+          k1,
+          lr: [1, 0, 0],
+          history: [1, true, false],
+          open_receipt_support: 1,
+          close_receipt_support: 1,
+        },
+        openReceipt: {
+          ...receipt,
+          action: "open",
+          exit: 0,
+          at: at - (openAge === "lt5m" ? 120_000 : 30_000),
+          idle_env_version: 1,
+          idle_env: "15m",
+          os1: 1,
+          o1: 0,
+        },
+        closeReceipt: { ...receipt, at, exit: 0 },
+      });
+      expect(d.exit.mock.calls).toEqual([[2]]);
+      expect(d.connect).not.toHaveBeenCalled();
+      return d.output.mock.calls[0][0] as string;
+    };
+    const strict = run({ action: "stream_status" });
+    expect(Buffer.byteLength(strict)).toBe(strictBytes);
+    expect(JSON.parse(strict)).toMatchObject({
+      diagnostic_reason: "socket_stat",
+      diagnostic_error: "missing",
+      wrapper_action: "close",
+      wrapper_exit: 0,
+      wrapper_session_matches: true,
+      open_age: openAge,
+      open_idle: [1, "15m"],
+      close_receipt: [
+        1,
+        "recorded",
+        "completed",
+        0,
+        "selected_session",
+        "lt10s",
+        "after",
+      ],
+      l1: [1, 0, 0],
+      h1: 1,
+      p1: [1, 0, 0],
+      os1: 1,
+      o1: 0,
+      dv: [1, 2],
+      cv: [1, 0],
+    });
+    const text = run({ action: "stream_status", recognize_closed: true });
+    const { cp1, ...existing } = JSON.parse(text);
+    // This harness has no proof file.
+    expect(cp1).toBe(0);
+    const { cv, ...strictExisting } = JSON.parse(strict);
+    expect(existing).toEqual(
+      keepsCli ? { ...strictExisting, cv } : strictExisting,
+    );
+    expect(text).not.toMatch(/PRIVATE|default|session_key/);
+    expectPacketBudgets(text);
+    // Still over without cv: the old policy drops cp1 and keeps cv.
+    const { cv: _cli, ...withoutCli } = JSON.parse(text);
+    const charged = 545 - Buffer.byteLength(JSON.stringify(withoutCli));
+    const over = run(
+      { action: "stream_status", recognize_closed: true },
+      charged,
+    );
+    expect(JSON.parse(over)).toEqual(
+      JSON.parse(run({ action: "stream_status" }, charged)),
+    );
+    expect(JSON.parse(over)).toMatchObject({ cv: [1, 0] });
+  },
+);
+
+/**
+ * The selected session's latest wrapper is its own exit-0 CLOSE, recorded with a c1
+ * proof decision, and the selected socket is missing with no proof file.
+ */
+const closedWithoutProof = (
+  overrides: {
+    request?: Record<string, unknown>;
+    latest?: Record<string, unknown>;
+    close?: Record<string, unknown>;
+    missingPath?: string;
+    chargedBytes?: number;
+  } = {},
+) => {
+  const at = Date.now();
+  const d = daemon({
+    request: overrides.request ?? {
+      action: "stream_status",
+      recognize_closed: true,
+    },
+    chargedBytes: overrides.chargedBytes,
+    missingPath: overrides.missingPath ?? directory + "/sockets/default.sock",
+    receipt: {
+      ...receipt,
+      at,
+      exit: 0,
+      k1: 4,
+      lr: [1, 0, 0],
+      history: [1, true, false],
+      open_receipt_support: 1,
+      close_receipt_support: 1,
+      ...overrides.latest,
+    },
+    openReceipt: {
+      ...receipt,
+      action: "open",
+      exit: 0,
+      at: at - 30_000,
+      idle_env_version: 1,
+      idle_env: "15m",
+      os1: 1,
+      o1: 0,
+    },
+    closeReceipt: { ...receipt, at, exit: 0, c1: 4, ...overrides.close },
+  });
+  expect(d.exit.mock.calls).toEqual([[2]]);
+  expect(d.connect).not.toHaveBeenCalled();
+  return d.output.mock.calls[0][0] as string;
+};
+
+it.each([0, 1, 2, 3, 4, 5, 6, 7, 8])(
+  "appends the selected CLOSE's recorded proof decision %s last beside its absent proof",
+  (c1) => {
+    const text = closedWithoutProof({ close: { c1 } });
+    const value = JSON.parse(text);
+    expect(Object.keys(value).at(-1)).toBe("c1");
+    const { c1: code, ...existing } = value;
+    expect(code).toBe(c1);
+    // The same packet as before this code existed: an older CLOSE without it.
+    expect(existing).toEqual(
+      JSON.parse(closedWithoutProof({ close: { c1: undefined } })),
+    );
+    expect(existing).toMatchObject({
+      cp1: 0,
+      wrapper_action: "close",
+      wrapper_exit: 0,
+      close_receipt: [
+        1,
+        "recorded",
+        "completed",
+        0,
+        "selected_session",
+        "lt10s",
+        "after",
+      ],
+    });
+    expect(text).not.toMatch(/PRIVATE|default|session_key/);
+    expectPacketBudgets(text);
+  },
+);
+
+it.each<[string, Parameters<typeof closedWithoutProof>[0]]>([
+  [
+    "a status without the close opt-in",
+    { request: { action: "stream_status" } },
+  ],
+  [
+    "a screenshot",
+    {
+      request: {
+        action: "screenshot",
+        path: "/tmp/frame.jpeg",
+        recognize_closed: true,
+      },
+    },
+  ],
+  ["a missing sockets directory", { missingPath: directory + "/sockets" }],
+  ["a later latest wrapper", { latest: { at: Date.now() + 1 } }],
+  ["a latest version check", { latest: { action: "version", k1: 5 } }],
+  [
+    "a latest CLOSE still started",
+    { latest: { phase: "started", exit: null } },
+  ],
+  ["a latest failed CLOSE", { latest: { exit: 1 }, close: { exit: 1 } }],
+  [
+    "another session's CLOSE",
+    {
+      latest: { session_key: "a".repeat(64) },
+      close: { session_key: "a".repeat(64) },
+    },
+  ],
+  ["a close --all", { close: { close_all: true } }],
+  [
+    "an older CLOSE",
+    { latest: { at: Date.now() - 20_000 }, close: { at: Date.now() - 20_000 } },
+  ],
+  ["an unknown code", { close: { c1: 9 } }],
+  ["a negative code", { close: { c1: -1 } }],
+  ["a fractional code", { close: { c1: 1.5 } }],
+  ["a string code", { close: { c1: "8" } }],
+  ["a null code", { close: { c1: null } }],
+])("omits the close proof decision for %s", (_case, overrides) => {
+  const value = JSON.parse(closedWithoutProof(overrides));
+  expect(value).not.toHaveProperty("c1");
+  expect(value).toHaveProperty("diagnostic_reason");
+});
+
+it("adds the close proof decision only into room left after the existing cap policy", () => {
+  // Strict 538 bytes: cp1 alone exceeds 544, so the existing policy drops the
+  // unavailable CLI observation [1, 0]; c1 then fits in the bytes that remain.
+  const complete = closedWithoutProof({ close: { c1: 8 } });
+  expectPacketBudgets(complete);
+  const { c1, ...existing } = JSON.parse(complete);
+  expect(c1).toBe(8);
+  expect(existing).not.toHaveProperty("cv");
+  expect(existing).toHaveProperty("cp1", 0);
+  // One byte short of room for c1 leaves the existing packet byte for byte.
+  const charged = 545 - Buffer.byteLength(complete);
+  const over = closedWithoutProof({ close: { c1: 8 }, chargedBytes: charged });
+  expect(over).toBe(
+    closedWithoutProof({ close: { c1: undefined }, chargedBytes: charged }),
+  );
+  expect(JSON.parse(over)).toEqual(existing);
+});
+
 /** Maximal legacy context, optionally with a started wrapper's w1 and an os1 code. */
 const maximalOpenSocket = (started: boolean, os1?: number, exit = 999) => {
   const longest = { ...receipt, at: Date.now() + 60_000, exit };
@@ -2290,6 +2790,173 @@ it.each<Record<string, unknown>>([
   },
 );
 
+/** The selected session's still-running WAIT: the reproduced lock holder. */
+const activeWait = { ...startedWrapper, action: "other", k1: 0 };
+const deferRequest = { action: "stream_status", defer_wait: true };
+const waitDaemon = (options: DaemonOptions = {}, owned: OwnedState = {}) =>
+  ownedDaemon(
+    {
+      request: deferRequest,
+      receipt: activeWait,
+      wrapperStat: procStat(),
+      ...options,
+    },
+    owned,
+  );
+
+/** A fresh preview's screenshot after its status already answered. */
+const deferScreenshot = {
+  action: "screenshot",
+  path: directory + "/preview.jpg",
+  format: "jpeg",
+  quality: 65,
+  defer_wait: true,
+};
+
+it.each([
+  ["status request", deferRequest],
+  // The reproduced gap: a WAIT that started after status already answered.
+  ["screenshot", deferScreenshot],
+])(
+  "yields a fresh %s to a verified same-session WAIT with only the helper literal",
+  (_case, request) => {
+    const d = waitDaemon({ request });
+    expect(d.exit.mock.calls).toEqual([[0]]);
+    // Never queued behind the WAIT that holds the daemon state lock.
+    expect(d.connect).not.toHaveBeenCalled();
+    expect(d.output.mock.calls).toEqual([[BROWSER_DAEMON_WAIT_DEFERRED]]);
+    // Exact wrapper incarnation and the daemon's own listeners were both checked.
+    expect(d.openReceipt).toHaveBeenCalledWith("/proc/271828/stat", 256 | 2048);
+    expect(d.openDescriptors.mock.calls).toEqual([["/proc/314159/fd"]]);
+  },
+);
+
+const declinedWaitCases: [string, DaemonOptions, OwnedState][] = [
+  ["no wrapper receipt exists", { receipt: undefined }, {}],
+  [
+    "the WAIT belongs to another session",
+    { receipt: { ...activeWait, session_key: "a".repeat(64) } },
+    {},
+  ],
+  [
+    "the WAIT completed",
+    { receipt: { ...activeWait, phase: "completed", exit: 0 } },
+    {},
+  ],
+  [
+    "the latest command is not a WAIT",
+    { receipt: { ...activeWait, k1: 1 } },
+    {},
+  ],
+  [
+    "an older writer omitted the command class",
+    { receipt: { ...activeWait, k1: undefined } },
+    {},
+  ],
+  [
+    "the WAIT wrapper is a zombie",
+    { wrapperStat: procStat({ state: "Z" }) },
+    {},
+  ],
+  [
+    "the WAIT wrapper's PID was reused",
+    { wrapperStat: procStat({ ticks: "123457" }) },
+    {},
+  ],
+  ["the WAIT wrapper is gone", { wrapperStatError: "ENOENT" }, {}],
+  ["procfs is unavailable", { procUnavailable: true }, {}],
+  ["the stream sidecar is missing", {}, { stream: undefined }],
+  [
+    "another process holds the selected Unix listener",
+    {},
+    { fds: { "9": "socket:[5151]" } },
+  ],
+  ["the recorded port is stale", {}, { stream: "9225" }],
+  ["the opt-in is a string", { request: { defer_wait: "true" } }, {}],
+  ["the opt-in is numeric", { request: { defer_wait: 1 } }, {}],
+];
+
+it.each(declinedWaitCases)(
+  "sends the original strict request without the internal flag when %s",
+  (_case, options, owned) => {
+    const observe = (request: Record<string, unknown>) => {
+      const d = waitDaemon({ ...options, request }, owned);
+      expect(d.exit).not.toHaveBeenCalled();
+      expect(d.connect.mock.calls).toEqual([[selectedSocket]]);
+      d.socket.emit("connect");
+      d.timeout();
+      expect(d.exit.mock.calls).toEqual([[3]]);
+      return [d.socket.write.mock.calls, d.output.mock.calls[0][0]];
+    };
+
+    for (const request of [deferRequest, deferScreenshot]) {
+      const { defer_wait: _flag, ...unopted } = request;
+      const [wire, output] = observe({ ...request, ...options.request });
+      expect(wire).toEqual([
+        [JSON.stringify({ ...unopted, id: "hackerai-preview" }) + "\n"],
+      ]);
+      expect(output).toBe(observe(unopted)[1]);
+      expect(output).not.toContain("wait_deferred");
+    }
+  },
+);
+
+it("passes a strict daemon reply through unchanged after a declined deferral", () => {
+  const d = waitDaemon({ receipt: { ...activeWait, k1: 1 } });
+  d.socket.emit("connect");
+  const response = {
+    id: "hackerai-preview",
+    success: true,
+    data: { connected: true, port: 9223 },
+    wait_deferred: 1,
+  };
+  d.reply(response);
+  expect(d.exit.mock.calls).toEqual([[0]]);
+  const text = d.output.mock.calls[0][0];
+  // A daemon reply always carries its own id, so it can never equal the literal.
+  expect(text).not.toBe(BROWSER_DAEMON_WAIT_DEFERRED);
+  expect(JSON.parse(text)).toEqual(response);
+});
+
+const { defer_wait: _waitFlag, ...unoptedScreenshot } = deferScreenshot;
+
+it.each<Record<string, unknown>>([
+  { action: "stream_status", defer_wait: true, owned_port: true },
+  { ...deferScreenshot, owned_port: true },
+  unoptedScreenshot,
+  {
+    action: "viewport",
+    width: 390,
+    height: 844,
+    deviceScaleFactor: 1,
+    defer_wait: true,
+  },
+])(
+  "never defers outside an opted-in fresh status or screenshot: %j",
+  (request) => {
+    const d = waitDaemon({ request });
+    expect(d.output.mock.calls.flat()).not.toContain(
+      BROWSER_DAEMON_WAIT_DEFERRED,
+    );
+    // A status opt-in keeps its own listener shortcut; anything else is queued unchanged.
+    if (request.action === "stream_status") {
+      expect(d.exit.mock.calls).toEqual([[0]]);
+      expect(JSON.parse(d.output.mock.calls[0][0])).toEqual({
+        id: "hackerai-preview",
+        success: true,
+        data: { port: 9223 },
+      });
+    } else {
+      expect(d.exit).not.toHaveBeenCalled();
+      d.socket.emit("connect");
+      const { defer_wait: _flag, owned_port: _port, ...wire } = request;
+      expect(d.socket.write.mock.calls).toEqual([
+        [JSON.stringify({ ...wire, id: "hackerai-preview" }) + "\n"],
+      ]);
+    }
+  },
+);
+
 const screenshotRequest = {
   action: "screenshot",
   path: directory + "/preview-PRIVATE.jpg",
@@ -2333,7 +3000,7 @@ it.each(
   ),
 )(
   "keeps exit5 for %s at %s and records only its refusal code",
-  (_case, _action, line, refused, request) => {
+  (_case, action, line, refused, request) => {
     const d = daemon({ request });
     d.socket.emit("connect");
     d.socket.emit("data", line + "\n");
@@ -2348,7 +3015,12 @@ it.each(
     ]);
     expect(d.output.mock.calls).toHaveLength(1);
     const text = d.output.mock.calls[0][0];
-    expect(JSON.parse(text)).toEqual({ r1: [1, refused], cv: [1, 0] });
+    // Only a screenshot's explicit success false adds its unrecognized error class.
+    expect(JSON.parse(text)).toEqual({
+      r1: [1, refused],
+      ...(action === "screenshot" && refused === 3 && { s1: [1, 4] }),
+      cv: [1, 0],
+    });
     expect(text).not.toMatch(/PRIVATE|hackerai-preview|data|error|true/);
   },
 );
@@ -2372,9 +3044,16 @@ it("preserves exit5 when the refusal packet cannot be written", () => {
 });
 
 /** Every maximal optional context field beside a connected daemon response. */
-const maximalResponse = (line?: string, chargedBytes?: number, o1?: number) => {
+const maximalResponse = (
+  line?: string,
+  chargedBytes?: number,
+  o1?: number,
+  lr?: unknown,
+  request?: Record<string, unknown>,
+) => {
   const longest = { ...receipt, at: Date.now() + 60_000, exit: 999 };
   const d = daemon({
+    request,
     chargedBytes,
     pidFile: "314159",
     processVisibility: "same_uid",
@@ -2391,6 +3070,7 @@ const maximalResponse = (line?: string, chargedBytes?: number, o1?: number) => {
       close_receipt_support: 1,
       history: [1, true, true],
       k1: 6,
+      lr,
     },
     openReceipt: {
       ...longest,
@@ -2457,4 +3137,2352 @@ it("drops the OPEN informational-token code first, before the refusal code or an
   // One byte over the cap drops only o1; r1 and every existing field remain.
   const justOver = maximalResponse(line, 545 - Buffer.byteLength(complete), 3);
   expect(JSON.parse(justOver)).toEqual(JSON.parse(maximalResponse(line)));
+});
+
+it.each<[number[]]>([[[1, 0, 0]], [[1, 1, 3]], [[1, 2, 5]], [[1, 3, 0]]])(
+  "exports the selected wrapper's result tuple %j unchanged beside a COMPLETED or STARTED receipt",
+  (lr) => {
+    for (const phase of ["completed", "started"]) {
+      const d = daemon({
+        receipt: {
+          ...receipt,
+          action: "other",
+          phase,
+          exit: phase === "started" ? null : 0,
+          lr: [...lr],
+        },
+      });
+      d.socket.emit("connect");
+      d.timeout();
+      expect(d.exit).toHaveBeenCalledWith(3);
+      const text = d.output.mock.calls[0][0];
+      expect(JSON.parse(text)).toMatchObject({
+        deadline: [1, "awaiting_response"],
+        wrapper_phase: phase,
+        wrapper_session_matches: true,
+        l1: lr,
+      });
+      expectPacketBudgets(text);
+      expect(text).not.toMatch(/PRIVATE|"lr"/);
+    }
+  },
+);
+
+it.each<[string, Record<string, unknown>]>([
+  ["a legacy writer", {}],
+  ["another session", { session_key: "a".repeat(64), lr: [1, 0, 0] }],
+  ["an unknown result", { lr: [1, 4, 0] }],
+  ["an unknown elapsed bucket", { lr: [1, 0, 6] }],
+  ["a negative code", { lr: [1, 0, -1] }],
+  ["another version", { lr: [2, 0, 0] }],
+  ["a fractional code", { lr: [1, 0.5, 0] }],
+  ["a string code", { lr: [1, "0", 0] }],
+  ["a short tuple", { lr: [1, 0] }],
+  ["a long tuple", { lr: [1, 0, 0, 0] }],
+  ["an array-like object", { lr: { 0: 1, 1: 0, 2: 0, length: 3 } }],
+  ["a string", { lr: "PRIVATE" }],
+])(
+  "keeps the wrapper result unmeasured for %s without changing the failure",
+  (_case, override) => {
+    const d = daemon({
+      ...missingSocket,
+      receipt: { ...receipt, ...override },
+    });
+    expect(d.exit).toHaveBeenCalledWith(2);
+    expect(d.connect).not.toHaveBeenCalled();
+    const value = JSON.parse(d.output.mock.calls[0][0]);
+    expect(value).toMatchObject({
+      diagnostic_reason: "socket_stat",
+      wrapper_receipt_version: 1,
+    });
+    expect(value).not.toHaveProperty("l1");
+    expect(JSON.stringify(value)).not.toContain("PRIVATE");
+  },
+);
+
+it("neither reads receipts nor adds the wrapper result to a successful response", () => {
+  const d = daemon({ receipt: { ...receipt, lr: [1, 1, 3] } });
+  const response = { id: "hackerai-preview", success: true, data: {} };
+  d.reply(response);
+  expect(d.exit).toHaveBeenCalledWith(0);
+  expect(JSON.parse(d.output.mock.calls[0][0])).toEqual(response);
+  expect(d.readReceipt).not.toHaveBeenCalled();
+});
+
+it("drops the wrapper result first, before the declaration, refusal code or any existing field", () => {
+  const line = '{"id":"PRIVATE","success":true}';
+  const resultBytes = Buffer.byteLength(',"l1":[1,3,5]');
+  const withResult = maximalResponse(line, undefined, undefined, [1, 3, 5]);
+  expectPacketBudgets(withResult);
+  expect(JSON.parse(withResult)).toEqual({
+    ...JSON.parse(maximalResponse(line)),
+    l1: [1, 3, 5],
+  });
+  // One byte over the cap drops only l1; o1, r1 and every existing field remain.
+  const declared = maximalResponse(line, undefined, 3);
+  const justOver = maximalResponse(
+    line,
+    545 - Buffer.byteLength(declared) - resultBytes,
+    3,
+    [1, 3, 5],
+  );
+  expect(JSON.parse(justOver)).toEqual(JSON.parse(declared));
+  expect(JSON.parse(declared)).toMatchObject({ o1: 3, r1: [1, 2] });
+});
+
+it("drops the screenshot refusal class first, before the wrapper result or any existing field", () => {
+  const line =
+    '{"id":"hackerai-preview","success":false,"error":"Failed to save screenshot to /PRIVATE.jpg: PRIVATE"}';
+  const complete = maximalResponse(
+    line,
+    undefined,
+    undefined,
+    [1, 3, 5],
+    screenshotRequest,
+  );
+  expectPacketBudgets(complete);
+  const { s1, ...existing } = JSON.parse(complete);
+  expect(s1).toEqual([1, 3]);
+  expect(existing).toMatchObject({ r1: [1, 3], l1: [1, 3, 5] });
+  // One byte over the cap drops only s1; l1, r1 and every existing field remain.
+  const justOver = maximalResponse(
+    line,
+    545 - Buffer.byteLength(complete),
+    undefined,
+    [1, 3, 5],
+    screenshotRequest,
+  );
+  expect(JSON.parse(justOver)).toEqual(existing);
+  // With the OPEN declaration too, the full context already exceeds the cap.
+  const declared = JSON.parse(
+    maximalResponse(line, undefined, 3, [1, 3, 5], screenshotRequest),
+  );
+  expect(declared).not.toHaveProperty("s1");
+  expect(declared).toMatchObject({ r1: [1, 3], o1: 3, l1: [1, 3, 5] });
+  expect(complete).not.toMatch(/PRIVATE|Failed|error/);
+});
+
+/** A selected-path /proc/net/unix row: flags, type, state, then a %5lu inode. */
+const queueRow = (
+  state: string,
+  inode: number,
+  { flags = "00000000", type = "0001", address = selectedSocket } = {},
+) =>
+  `0000000000000000: 00000002 00000000 ${flags} ${type} ${state} ${String(inode).padStart(5)} ${address}`;
+// Calibrated on Linux: an unaccepted connection has state 02 and no inode; an
+// accepted one has state 03 and the daemon's descriptor, even after its client closed.
+const pendingRow = queueRow("02", 0);
+const heldRow = (inode: number) => queueRow("03", inode);
+/** The selected listener 4242 among other sockets, including an exact-path-only neighbour. */
+const queueTable = (...rows: string[]) =>
+  unixTable(
+    unixRow(4100),
+    unixRow(4242, selectedSocket),
+    queueRow("02", 0, { address: selectedSocket + ".old" }),
+    unixRow(4300, directory + "/sockets/other session.sock"),
+    ...rows,
+  );
+/** The daemon's descriptors: its selected listener 4242 plus these accepted inodes. */
+const queueFds = (...inodes: number[]) =>
+  Object.fromEntries(
+    [4242, ...inodes].map((inode, index) => [
+      String(index + 3),
+      `socket:[${inode}]`,
+    ]),
+  );
+/** After the selected session's successful OPEN; one pending and one held by default. */
+const queueDaemon = (options: DaemonOptions = {}, owned: OwnedState = {}) =>
+  daemon({
+    pidFile: "314159",
+    processVisibility: "same_uid",
+    receipt: { ...receipt, action: "other", open_receipt_support: 1 },
+    openReceipt: successfulOpen,
+    ...options,
+    owned: {
+      unix: queueTable(pendingRow, heldRow(4243)),
+      fds: queueFds(4243),
+      ...owned,
+    },
+  });
+/** Connect, then reach the unchanged original deadline once with no follow-up request. */
+const atDeadline = (d: ReturnType<typeof daemon>) => {
+  d.socket.emit("connect");
+  d.timeout();
+  expect(d.exit.mock.calls).toEqual([[3]]);
+  expect(d.connect).toHaveBeenCalledTimes(1);
+  expect(d.socket.write).toHaveBeenCalledTimes(1);
+  return d.output.mock.calls[0][0] as string;
+};
+const status = { action: "stream_status" };
+const twoPending = [pendingRow, pendingRow];
+const waitRows = [heldRow(4243), heldRow(4244)];
+const fifteen = Array.from({ length: 15 }, (_, index) => 5000 + index);
+const saturated = [...Array(16).fill(pendingRow), ...fifteen.map(heldRow)];
+
+it.each<[string, Record<string, unknown>, string[], number[], number[]]>([
+  // The two calibrated regimes: a stopped daemon and a serialized WAIT.
+  ["a stopped daemon's status", status, twoPending, [], [1, 2, 0]],
+  [
+    "a stopped daemon's screenshot",
+    screenshotRequest,
+    twoPending,
+    [],
+    [1, 2, 0],
+  ],
+  ["a serialized WAIT", status, waitRows, [4243, 4244], [1, 0, 2]],
+  [
+    "16 pending and 15 held, saturated",
+    status,
+    saturated,
+    fifteen,
+    [1, 15, 15],
+  ],
+])(
+  "reports visible connections for %s beside the selected daemon's own listener",
+  (_case, request, rows, held, expected) => {
+    const owned = { unix: queueTable(...rows), fds: queueFds(...held) };
+    const d = queueDaemon({ request }, owned);
+    const text = atDeadline(d);
+    const { q1, ...existing } = JSON.parse(text);
+    expect(q1).toEqual(expected);
+    // Every other field is the same deadline packet without a sample.
+    expect(existing).toEqual(
+      JSON.parse(atDeadline(queueDaemon({ request }, { unix: undefined }))),
+    );
+    expect(existing.deadline).toEqual([1, "awaiting_response"]);
+    expect(text).not.toMatch(
+      /PRIVATE|314159|424[0-9]|50[0-9]{2}|\/proc|\/dev\/shm|default|socket:/,
+    );
+    // Sampled before the helper closes its connection, from one fixed table
+    // and the recorded PID's descriptors; never a process scan.
+    expect(d.readLink.mock.invocationCallOrder.at(-1)).toBeLessThan(
+      d.socket.destroy.mock.invocationCallOrder[0],
+    );
+    expect(
+      d.openReceipt.mock.calls.filter(([file]) => file.startsWith("/proc/")),
+    ).toEqual([["/proc/net/unix", 256 | 2048]]);
+    expect(d.openDescriptors.mock.calls).toEqual([["/proc/314159/fd"]]);
+  },
+);
+
+const viewport = { action: "viewport", width: 390, height: 844 };
+const success = '{"id":"hackerai-preview","success":true}';
+it.each<[string, Record<string, unknown>, string[], number]>([
+  ["a viewport request", viewport, ["connect"], 3],
+  ["the connecting deadline", status, [], 3],
+  ["a partial-response deadline", status, ["connect", '{"PRIVATE":'], 3],
+  ["a daemon close", status, ["connect", "close"], 6],
+  ["a refused response", status, ["connect", "null\n"], 5],
+  ["a success", status, ["connect", success + "\n"], 0],
+])(
+  "neither samples nor reports the queue for %s",
+  (_case, request, events, code) => {
+    const d = queueDaemon({ request });
+    for (const event of events)
+      if (event === "connect" || event === "close") d.socket.emit(event);
+      else d.socket.emit("data", event);
+    // A later deadline callback cannot replace an earlier outcome.
+    d.timeout();
+    expect(d.exit.mock.calls).toEqual([[code]]);
+    const text = d.output.mock.calls[0][0];
+    expect(text).not.toMatch(/q1|PRIVATE/);
+    if (code === 0) expect(text).toBe(success);
+    expect(d.openDescriptors).not.toHaveBeenCalled();
+    expect(d.openReceipt.mock.calls.flat()).not.toContain("/proc/net/unix");
+  },
+);
+
+/** Each read advances 150 ms, so the 200 ms budget lapses during the walk. */
+const slowClock = () => {
+  let now = 0;
+  return () => BigInt((now += 150) * 1_000_000);
+};
+/** A table holding the selected listener plus one other selected-path row. */
+const withRow = (row: string, inode?: number): OwnedState => ({
+  unix: queueTable(row),
+  fds: inode ? queueFds(inode) : queueFds(),
+});
+const datagram = queueRow("03", 4248, { type: "0002" });
+const pastCap = descriptors(256, "socket:[4242]", "socket:[4243]");
+
+it.each<[string, DaemonOptions, OwnedState]>([
+  ["the PID sidecar is missing", { pidFile: undefined }, {}],
+  ["another user runs the PID", { processVisibility: "other_uid" }, {}],
+  ["/proc is not procfs", { procfsType: 0x01021994 }, {}],
+  ["the OPEN failed", { openReceipt: { ...successfulOpen, exit: 1 } }, {}],
+  ["another process holds the listener", {}, { fds: { "7": "socket:[4243]" } }],
+  ["another process holds a connection", {}, { fds: queueFds() }],
+  ["no listener has the path", {}, { unix: unixTable(pendingRow) }],
+  ["two listeners", {}, withRow(unixRow(4245, selectedSocket), 4245)],
+  ["a bound non-listener", {}, withRow(queueRow("01", 4246), 4246)],
+  ["a disconnecting connection", {}, withRow(queueRow("04", 0))],
+  ["an unaccepted row has an inode", {}, withRow(queueRow("02", 4247), 4247)],
+  ["a datagram socket", {}, withRow(datagram, 4248)],
+  ["the Unix table exceeds its bound", {}, { unix: queueTable(...unixFiller) }],
+  ["the listener lies past the descriptor cap", {}, { fds: pastCap }],
+  ["the socket is replaced mid-walk", {}, { walkDrift: "socket" }],
+  ["the PID sidecar changes mid-walk", {}, { walkDrift: "pid" }],
+  ["the sample outlasts its time budget", { clock: slowClock() }, {}],
+])(
+  "omits the queue and keeps the unchanged deadline failure when %s",
+  (_case, options, owned) => {
+    const text = atDeadline(queueDaemon(options, owned));
+    expect(JSON.parse(text).deadline).toEqual([1, "awaiting_response"]);
+    expect(text).not.toMatch(/"q1"|PRIVATE|31415|31416|424[0-9]|socket:/);
+  },
+);
+
+/** Near-cap deadline context with or without a sample; a recorded close makes it maximal. */
+const nearCap = (queue: boolean, close = false, chargedBytes?: number) => {
+  const longest = { ...receipt, at: Date.now() + 60_000, exit: 999 };
+  return atDeadline(
+    queueDaemon(
+      {
+        chargedBytes,
+        cliReceipt: [1, 1, 999999999],
+        wrapperStat: procStat(),
+        versionFile: "999.999.999",
+        receipt: {
+          ...longest,
+          action: "other",
+          phase: "started",
+          exit: null,
+          process: startedWrapper.process,
+          open_receipt_support: 1,
+          close_receipt_support: close ? 1 : undefined,
+          history: [1, true, true],
+          k1: 6,
+        },
+        openReceipt: {
+          ...longest,
+          action: "open",
+          exit: 0,
+          idle_env_version: 1,
+          idle_env: "unparsed",
+          os1: 4,
+        },
+        closeReceipt: { ...longest, action: "close", close_all: false },
+      },
+      queue ? {} : { unix: undefined },
+    ),
+  );
+};
+
+it("drops the queue tuple first and never displaces an existing field at the unchanged cap", () => {
+  const complete = nearCap(true);
+  expectPacketBudgets(complete);
+  const { q1, ...existing } = JSON.parse(complete);
+  expect(q1).toEqual([1, 1, 1]);
+  expect(existing).toEqual(JSON.parse(nearCap(false)));
+  // One byte over the cap drops only q1.
+  const over = nearCap(true, false, 545 - Buffer.byteLength(complete));
+  expect(JSON.parse(over)).toEqual(existing);
+  // A maximal packet has no room: identical to the same packet without a sample.
+  const maximal = nearCap(true, true);
+  expectPacketBudgets(maximal);
+  expect(JSON.parse(maximal)).toEqual(JSON.parse(nearCap(false, true)));
+  expect(complete + maximal).not.toMatch(/PRIVATE|314159|271828|424[0-9]/);
+});
+
+// One plain OPEN invocation still running: the wrapper writes both STARTED records
+// from the same value, so they share a timestamp; only the latest carries identity.
+const opening = {
+  ...receipt,
+  action: "open",
+  phase: "started",
+  exit: null,
+  open_receipt_support: 1,
+};
+const openingWrapper = { ...opening, process: startedWrapper.process, k1: 3 };
+const openingRecord = { ...opening, o1: 0 };
+const openingDaemon = (options: DaemonOptions = {}, owned: OwnedState = {}) =>
+  queueDaemon(
+    {
+      receipt: openingWrapper,
+      openReceipt: openingRecord,
+      wrapperStat: procStat(),
+      ...options,
+    },
+    owned,
+  );
+
+it.each([status, screenshotRequest])(
+  "reports the queue beside the selected plain OPEN still running at the deadline (%j)",
+  (request) => {
+    const d = openingDaemon({ request });
+    const text = atDeadline(d);
+    const { q1, ...existing } = JSON.parse(text);
+    expect(q1).toEqual([1, 1, 1]);
+    // The same deadline packet without a sample; no completed-OPEN context is added.
+    expect(existing).toEqual(
+      JSON.parse(atDeadline(openingDaemon({ request }, { unix: undefined }))),
+    );
+    expect(existing).toMatchObject({
+      wrapper_action: "open",
+      wrapper_phase: "started",
+      open_phase: "started",
+      w1: 3,
+    });
+    for (const field of ["p1", "os1", "o1", "sd1", "dv"])
+      expect(existing).not.toHaveProperty(field);
+    expect(text).not.toMatch(
+      /PRIVATE|314159|271828|123456|424[0-9]|\/proc|\/dev\/shm|default|socket:/,
+    );
+    // Both receipts are reread exactly once and the exact incarnation checked again
+    // after the sample, before the close.
+    const walkEnd = d.readLink.mock.invocationCallOrder.at(-1)!;
+    const close = d.socket.destroy.mock.invocationCallOrder[0];
+    for (const file of [
+      "/proc/271828/stat",
+      directory + "/wrapper-receipt.json",
+      directory + "/open-receipt.json",
+    ]) {
+      const opens = d.openReceipt.mock.invocationCallOrder.filter(
+        (_order, index) => d.openReceipt.mock.calls[index][0] === file,
+      );
+      expect(opens).toHaveLength(2);
+      expect(opens[0]).toBeLessThan(walkEnd);
+      expect(opens[1]).toBeGreaterThan(walkEnd);
+      expect(opens[1]).toBeLessThan(close);
+    }
+  },
+);
+
+it.each<[string, DaemonOptions, OwnedState]>([
+  ["the OPEN declared help", { openReceipt: { ...openingRecord, o1: 1 } }, {}],
+  [
+    "the OPEN declared version",
+    { openReceipt: { ...openingRecord, o1: 2 } },
+    {},
+  ],
+  ["the OPEN's plain declaration is unrecorded", { openReceipt: opening }, {}],
+  [
+    "the sticky OPEN is an earlier STARTED record",
+    { openReceipt: { ...openingRecord, at: opening.at - 1 } },
+    {},
+  ],
+  [
+    "the sticky OPEN is another session's",
+    { openReceipt: { ...openingRecord, session_key: "f".repeat(64) } },
+    {},
+  ],
+  [
+    "the latest wrapper is another session's",
+    { receipt: { ...openingWrapper, session_key: "f".repeat(64) } },
+    {},
+  ],
+  [
+    "the latest wrapper is another command",
+    { receipt: { ...openingWrapper, action: "other", k1: 0 } },
+    {},
+  ],
+  [
+    "the latest wrapper has no recorded identity",
+    { receipt: { ...openingWrapper, process: undefined } },
+    {},
+  ],
+  [
+    "the sticky OPEN is unsupported",
+    { receipt: { ...openingWrapper, open_receipt_support: undefined } },
+    {},
+  ],
+  ["the wrapper is gone", { wrapperStatError: "ENOENT" }, {}],
+  [
+    "the wrapper PID was reused",
+    { wrapperStat: procStat({ ticks: "123457" }) },
+    {},
+  ],
+  ["the wrapper is a zombie", { wrapperStat: procStat({ state: "Z" }) }, {}],
+  ["the wrapper exits during the sample", {}, { walkDrift: "wrapper" }],
+  ["another process holds a connection", {}, { fds: queueFds() }],
+])(
+  "omits the queue beside a still-running OPEN when %s",
+  (_case, options, owned) => {
+    const d = openingDaemon(options, owned);
+    const text = atDeadline(d);
+    expect(JSON.parse(text).deadline).toEqual([1, "awaiting_response"]);
+    expect(text).not.toMatch(/"q1"|PRIVATE|31415|271828|424[0-9]|socket:/);
+    // Only a fully scoped OPEN is sampled at all.
+    if (!("walkDrift" in owned) && !("fds" in owned))
+      expect(d.openDescriptors).not.toHaveBeenCalled();
+  },
+);
+
+// The wrapper records completion before its process exits, so its exact
+// incarnation stays live (the default procStat) while the receipts change.
+const completedOpening = {
+  ...opening,
+  phase: "completed",
+  exit: 0,
+  at: opening.at + 1,
+  lr: [1, 0, 1],
+};
+it.each<[string, NonNullable<OwnedState["afterWalk"]>]>([
+  [
+    "the OPEN completes during the sample",
+    {
+      receipt: { ...completedOpening, k1: 3 },
+      openReceipt: { ...completedOpening, o1: 0, os1: 1 },
+    },
+  ],
+  [
+    "only the latest wrapper completes",
+    { receipt: { ...completedOpening, k1: 3 } },
+  ],
+  [
+    "only the sticky OPEN completes",
+    { openReceipt: { ...completedOpening, o1: 0, os1: 1 } },
+  ],
+  [
+    "a later OPEN replaces both records",
+    {
+      receipt: { ...openingWrapper, at: opening.at + 1 },
+      openReceipt: { ...openingRecord, at: opening.at + 1 },
+    },
+  ],
+  [
+    "another incarnation replaces the wrapper at the same timestamp",
+    { receipt: { ...openingWrapper, process: [1, 271828, "123457"] } },
+  ],
+  [
+    "the wrapper identity is dropped",
+    { receipt: { ...openingWrapper, process: undefined } },
+  ],
+  [
+    "another command replaces the wrapper",
+    { receipt: { ...openingWrapper, action: "other", k1: 6 } },
+  ],
+  [
+    "the sticky OPEN loses its plain flag",
+    { openReceipt: { ...openingRecord, o1: undefined } },
+  ],
+  ["the wrapper receipt becomes unreadable", { receipt: undefined }],
+  ["the sticky OPEN becomes unreadable", { openReceipt: undefined }],
+  ["the wrapper receipt becomes invalid", { receipt: "PRIVATE" }],
+])(
+  "omits only the queue and keeps the original deadline context when %s",
+  (_case, afterWalk) => {
+    const d = openingDaemon({}, { afterWalk });
+    const text = atDeadline(d);
+    expect(JSON.parse(text)).toEqual(
+      JSON.parse(atDeadline(openingDaemon({}, { unix: undefined }))),
+    );
+    expect(JSON.parse(text)).toMatchObject({
+      deadline: [1, "awaiting_response"],
+      wrapper_phase: "started",
+      open_phase: "started",
+      w1: 3,
+    });
+    expect(text).not.toMatch(/"q1"|PRIVATE|31415|271828|424[0-9]|socket:/);
+    // The sample ran; only the reread refused it.
+    expect(d.openDescriptors).toHaveBeenCalledTimes(1);
+  },
+);
+
+// The Browser Preview GET's cached status lookup, beside the first plain OPEN still
+// running before its socket exists: version-only history, no close receipt or proof.
+const preSocketRequest = {
+  action: "stream_status",
+  owned_port: true,
+  recognize_closed: true,
+  observe_progress: true,
+};
+const preSocketWrapper = {
+  ...openingWrapper,
+  close_receipt_support: 1,
+  history: [1, false, false],
+  lr: [1, 0, 0],
+  idle_env_version: 1,
+  idle_env: "15m",
+};
+const preSocketRecord = {
+  ...openingRecord,
+  close_receipt_support: 1,
+  idle_env_version: 1,
+  idle_env: "15m",
+};
+const preSocketDaemon = (options: DaemonOptions = {}) =>
+  daemon({
+    ...missingSocket,
+    request: preSocketRequest,
+    receipt: preSocketWrapper,
+    openReceipt: preSocketRecord,
+    wrapperStat: procStat(),
+    cliReceipt: [1, 1, 999999999],
+    ...options,
+  });
+const preSocketPacket = (d: ReturnType<typeof daemon>) => {
+  expect(d.exit.mock.calls).toEqual([[2]]);
+  expect(d.connect).not.toHaveBeenCalled();
+  return d.output.mock.calls[0][0] as string;
+};
+
+it("proves the same plain OPEN still running beside an opted-in missing status socket", () => {
+  const d = preSocketDaemon();
+  const text = preSocketPacket(d);
+  const { op1, ...existing } = JSON.parse(text);
+  expect(op1).toBe(1);
+  // Otherwise the same packet as an older helper beside a replaced reread.
+  expect(existing).toEqual(
+    JSON.parse(
+      preSocketPacket(
+        preSocketDaemon({
+          reread: { receipt: { ...preSocketWrapper, at: opening.at + 1 } },
+        }),
+      ),
+    ),
+  );
+  expect(existing).toMatchObject({
+    diagnostic_reason: "socket_stat",
+    diagnostic_error: "missing",
+    wrapper_action: "open",
+    wrapper_phase: "started",
+    wrapper_age: "lt10s",
+    w1: 3,
+    open_receipt_status: "recorded",
+    open_phase: "started",
+    open_age: "lt10s",
+    close_receipt: [1, "not_observed"],
+    h1: 0,
+    cp1: 0,
+    cv: [1, 1, 999999999],
+  });
+  expectPacketBudgets(text);
+  expect(text).not.toMatch(
+    /PRIVATE|271828|123456|\/proc|\/dev\/shm|default|session_key/,
+  );
+  // Both receipts and the exact incarnation are checked once more, never the socket.
+  for (const file of [
+    "/proc/271828/stat",
+    directory + "/wrapper-receipt.json",
+    directory + "/open-receipt.json",
+  ])
+    expect(
+      d.openReceipt.mock.calls.filter(([name]) => name === file),
+    ).toHaveLength(2);
+  expect(d.openReceipt.mock.calls.flat()).not.toContain("/proc/net/unix");
+});
+
+it.each<[string, DaemonOptions]>([
+  // Scope and opt-in.
+  [
+    "the lookup never opted in",
+    { request: { action: "stream_status", owned_port: true } },
+  ],
+  [
+    "the status is a fresh lookup without the opt-in",
+    { request: { action: "stream_status" } },
+  ],
+  [
+    "the request is a screenshot",
+    {
+      request: {
+        action: "screenshot",
+        path: "/dev/shm/preview.jpg",
+        format: "jpeg",
+        quality: 65,
+        recognize_closed: true,
+      },
+    },
+  ],
+  ["the socket is unreadable, not missing", { missingCode: "EACCES" }],
+  // Latest wrapper.
+  [
+    "the latest wrapper is another session's",
+    { receipt: { ...preSocketWrapper, session_key: "f".repeat(64) } },
+  ],
+  [
+    "the latest wrapper is another command",
+    { receipt: { ...preSocketWrapper, action: "other", k1: 6 } },
+  ],
+  [
+    "the latest wrapper is a version check",
+    { receipt: { ...preSocketWrapper, action: "version", k1: 5 } },
+  ],
+  [
+    "the latest wrapper is a close",
+    { receipt: { ...preSocketWrapper, action: "close", k1: 4 } },
+  ],
+  [
+    "the OPEN completed",
+    {
+      receipt: { ...preSocketWrapper, phase: "completed", exit: 0 },
+      openReceipt: { ...preSocketRecord, phase: "completed", exit: 0 },
+    },
+  ],
+  [
+    "the latest wrapper has no identity",
+    { receipt: { ...preSocketWrapper, process: undefined } },
+  ],
+  [
+    "the sticky OPEN is unsupported",
+    { receipt: { ...preSocketWrapper, open_receipt_support: undefined } },
+  ],
+  // Sticky OPEN record.
+  [
+    "the sticky OPEN is another session's",
+    { openReceipt: { ...preSocketRecord, session_key: "f".repeat(64) } },
+  ],
+  [
+    "the sticky OPEN is an earlier invocation",
+    { openReceipt: { ...preSocketRecord, at: opening.at - 1 } },
+  ],
+  ["the OPEN declared help", { openReceipt: { ...preSocketRecord, o1: 1 } }],
+  ["the OPEN declared version", { openReceipt: { ...preSocketRecord, o1: 2 } }],
+  [
+    "the OPEN declared help and version",
+    { openReceipt: { ...preSocketRecord, o1: 3 } },
+  ],
+  [
+    "the plain declaration is unrecorded",
+    { openReceipt: { ...preSocketRecord, o1: undefined } },
+  ],
+  ["the sticky OPEN is missing", { openReceipt: undefined }],
+  // The wrapper process.
+  ["the wrapper is gone", { wrapperStatError: "ENOENT" }],
+  [
+    "the wrapper PID was reused",
+    { wrapperStat: procStat({ ticks: "123457" }) },
+  ],
+  ["the wrapper is a zombie", { wrapperStat: procStat({ state: "Z" }) }],
+  ["procfs is unavailable", { procfsType: 0x01021994 }],
+  // The reread.
+  [
+    "the wrapper exits before the reread",
+    { wrapperExitsAfterFirstCheck: true },
+  ],
+  [
+    "a later OPEN replaces both records",
+    {
+      reread: {
+        receipt: { ...preSocketWrapper, at: opening.at + 1 },
+        openReceipt: { ...preSocketRecord, at: opening.at + 1 },
+      },
+    },
+  ],
+  [
+    "the OPEN completes before the reread",
+    {
+      reread: {
+        receipt: { ...preSocketWrapper, phase: "completed", exit: 0 },
+        openReceipt: { ...preSocketRecord, phase: "completed", exit: 0 },
+      },
+    },
+  ],
+  [
+    "a close replaces the wrapper before the reread",
+    { reread: { receipt: { ...preSocketWrapper, action: "close", k1: 4 } } },
+  ],
+  [
+    "another incarnation replaces the wrapper",
+    {
+      reread: {
+        receipt: { ...preSocketWrapper, process: [1, 271828, "123457"] },
+      },
+    },
+  ],
+  [
+    "the sticky OPEN disappears before the reread",
+    { reread: { openReceipt: undefined } },
+  ],
+])("omits the pre-socket OPEN proof when %s", (_case, options) => {
+  const d = preSocketDaemon(options);
+  expect(d.exit.mock.calls).toEqual([[2]]);
+  const text = d.output.mock.calls[0][0] as string;
+  expect(JSON.parse(text)).not.toHaveProperty("op1");
+  expect(text).not.toMatch(/PRIVATE|271828|123456|default|session_key/);
+});
+
+it("drops the pre-socket OPEN proof before the close-proof code or any other field at the 544 cap", () => {
+  const complete = preSocketPacket(preSocketDaemon());
+  const { op1: _proof, ...existing } = JSON.parse(complete);
+  const justOver = preSocketPacket(
+    preSocketDaemon({ chargedBytes: 545 - Buffer.byteLength(complete) }),
+  );
+  expect(JSON.parse(justOver)).toEqual(existing);
+  expect(existing).toMatchObject({ cp1: 0, w1: 3, cv: [1, 1, 999999999] });
+});
+
+it("never samples beside a still-running OPEN outside the connected deadline", () => {
+  const d = openingDaemon();
+  d.socket.emit("connect");
+  d.socket.emit("close");
+  d.timeout();
+  expect(d.exit.mock.calls).toEqual([[6]]);
+  expect(d.output.mock.calls[0][0]).not.toMatch(/q1|PRIVATE/);
+  expect(d.openDescriptors).not.toHaveBeenCalled();
+  expect(d.openReceipt.mock.calls.flat()).not.toContain("/proc/net/unix");
+});
+
+it("drops the running-OPEN queue first, keeping the wrapper fields that scope it", () => {
+  const complete = atDeadline(openingDaemon());
+  const { q1, ...existing } = JSON.parse(complete);
+  expect(q1).toEqual([1, 1, 1]);
+  const over = atDeadline(
+    openingDaemon({ chargedBytes: 545 - Buffer.byteLength(complete) }),
+  );
+  expect(JSON.parse(over)).toEqual(existing);
+  expect(existing).toMatchObject({ w1: 3, wrapper_action: "open" });
+});
+
+// The fresh GET's screenshot: the only request whose write attempt is timed.
+const freshScreenshot = { ...screenshotRequest, recognize_closed: true };
+const screenshotWire = [
+  [JSON.stringify({ ...screenshotRequest, id: "hackerai-preview" }) + "\n"],
+];
+/** The running-OPEN deadline with the write attempt this many ms after OPEN started. */
+const writeOrderDeadline = (
+  writeAfterOpen: number,
+  request: Record<string, unknown> = freshScreenshot,
+  options: DaemonOptions = {},
+  owned: OwnedState = {},
+) => {
+  const d = openingDaemon(
+    { request, now: () => opening.at + writeAfterOpen, ...options },
+    owned,
+  );
+  return { d, text: atDeadline(d) };
+};
+
+it.each<[string, number, number]>([
+  ["before", 1, 1],
+  ["after", -1, 2],
+])(
+  "reports only whether the still-running OPEN started %s the screenshot's write attempt",
+  (_case, writeAfterOpen, code) => {
+    const { d, text } = writeOrderDeadline(writeAfterOpen);
+    const { ot1, ...existing } = JSON.parse(text);
+    expect(ot1).toBe(code);
+    // The same strict exit3 packet, queue included, as an unopted screenshot.
+    expect(existing).toEqual(
+      JSON.parse(writeOrderDeadline(writeAfterOpen, screenshotRequest).text),
+    );
+    expect(existing).toMatchObject({
+      deadline: [1, "awaiting_response"],
+      q1: [1, 1, 1],
+      open_phase: "started",
+    });
+    // One unchanged request without the opt-in, then the helper's own close.
+    expect(d.socket.write.mock.calls).toEqual(screenshotWire);
+    expect(d.socket.destroy).toHaveBeenCalledTimes(1);
+    expectPacketBudgets(text);
+    for (const at of [opening.at, opening.at + writeAfterOpen])
+      expect(text).not.toContain(String(at));
+    expect(text).not.toMatch(/PRIVATE|271828|314159/);
+  },
+);
+
+it.each<[string, number, Record<string, unknown>, DaemonOptions, OwnedState]>([
+  ["the times tie", 0, freshScreenshot, {}, {}],
+  ["the screenshot did not opt in", 1, screenshotRequest, {}, {}],
+  ["the request is a status", 1, { ...status, recognize_closed: true }, {}, {}],
+  [
+    "the OPEN completed successfully",
+    1,
+    freshScreenshot,
+    {
+      receipt: { ...completedOpening, k1: 3 },
+      openReceipt: { ...completedOpening, o1: 0, os1: 1 },
+    },
+    {},
+  ],
+  [
+    "the OPEN completes during the sample",
+    1,
+    freshScreenshot,
+    {},
+    { afterWalk: { receipt: { ...completedOpening, k1: 3 } } },
+  ],
+])(
+  "omits the write order when %s",
+  (_case, writeAfterOpen, request, options, owned) => {
+    const { text } = writeOrderDeadline(
+      writeAfterOpen,
+      request,
+      options,
+      owned,
+    );
+    expect(JSON.parse(text).deadline).toEqual([1, "awaiting_response"]);
+    expect(text).not.toContain('"ot1"');
+  },
+);
+
+it("drops the write order first, keeping the running-OPEN queue at the cap", () => {
+  const { text: complete } = writeOrderDeadline(1);
+  const { ot1, ...existing } = JSON.parse(complete);
+  expect(ot1).toBe(1);
+  const { text: over } = writeOrderDeadline(1, freshScreenshot, {
+    chargedBytes: 545 - Buffer.byteLength(complete),
+  });
+  expect(JSON.parse(over)).toEqual(existing);
+  expect(existing.q1).toEqual([1, 1, 1]);
+});
+
+// The reproduced production regime: a fresh status queued behind a second plain
+// OPEN, with the daemon holding another accepted connection besides this helper's.
+const openStatus = { action: "stream_status", defer_open: true };
+const heldBeyondHelper: OwnedState = {
+  unix: queueTable(heldRow(4243), heldRow(4244)),
+  fds: queueFds(4243, 4244),
+};
+/** Reach the unchanged connected deadline once; exit, wire and stdout. */
+const openDeadline = (
+  request: Record<string, unknown>,
+  options: DaemonOptions = {},
+  owned: OwnedState = {},
+) => {
+  const d = openingDaemon(
+    { ...options, request },
+    { ...heldBeyondHelper, ...owned },
+  );
+  d.socket.emit("connect");
+  d.timeout();
+  return {
+    d,
+    exit: d.exit.mock.calls,
+    wire: d.socket.write.mock.calls,
+    output: d.output.mock.calls.map(([text]) => text),
+  };
+};
+const plainStatusWire = [
+  [JSON.stringify({ action: "stream_status", id: "hackerai-preview" }) + "\n"],
+];
+/** The opted status's one pre-connect walk only, before its one connection. */
+function expectOnlyPreconnectWalk(d: ReturnType<typeof daemon>) {
+  expect(d.openDescriptors).toHaveBeenCalledTimes(1);
+  expect(d.openDescriptors.mock.invocationCallOrder[0]).toBeLessThan(
+    d.connect.mock.invocationCallOrder[0],
+  );
+}
+
+it.each<Record<string, unknown>>([
+  openStatus,
+  { ...openStatus, defer_wait: true, recognize_closed: true },
+])(
+  "reports only the helper OPEN literal at the unchanged deadline behind a still-running plain OPEN: %j",
+  (request) => {
+    const { d, exit, wire, output } = openDeadline(request);
+    expect(exit).toEqual([[0]]);
+    expect(output).toEqual([BROWSER_DAEMON_OPEN_DEFERRED]);
+    // One unchanged strict request without the internal flags, no retry.
+    expect(d.connect).toHaveBeenCalledTimes(1);
+    expect(wire).toEqual(plainStatusWire);
+    // The existing deadline sample and receipt reread decide it before the close;
+    // the one other walk is the pre-connect sample, which cannot change it.
+    expect(d.openDescriptors).toHaveBeenCalledTimes(2);
+    expect(d.openDescriptors.mock.invocationCallOrder[0]).toBeLessThan(
+      d.connect.mock.invocationCallOrder[0],
+    );
+    expect(d.readLink.mock.invocationCallOrder.at(-1)).toBeLessThan(
+      d.socket.destroy.mock.invocationCallOrder[0],
+    );
+    // Without the opt-in, the same observation keeps its strict exit3 packet.
+    const strict = openDeadline({ action: "stream_status" });
+    expect(strict.exit).toEqual([[3]]);
+    expect(JSON.parse(strict.output[0])).toMatchObject({
+      deadline: [1, "awaiting_response"],
+      q1: [1, 0, 2],
+    });
+  },
+);
+
+const completedPlainOpen = {
+  ...opening,
+  phase: "completed",
+  exit: 0,
+  lr: [1, 0, 1],
+};
+it.each<[string, Record<string, unknown>, DaemonOptions, OwnedState]>([
+  // One held beside a pending connection keeps exit3 unless the pre-connect
+  // comparison below proves it was already held.
+  [
+    "only this helper's own connection is held",
+    openStatus,
+    {},
+    { unix: queueTable(heldRow(4243)), fds: queueFds(4243) },
+  ],
+  [
+    "no connection is accepted",
+    openStatus,
+    {},
+    { unix: queueTable(pendingRow, pendingRow), fds: queueFds() },
+  ],
+  [
+    "another process holds a connection",
+    openStatus,
+    {},
+    { fds: queueFds(4243) },
+  ],
+  [
+    "the OPEN completed successfully",
+    openStatus,
+    {
+      receipt: { ...completedPlainOpen, k1: 3 },
+      openReceipt: { ...completedPlainOpen, o1: 0, os1: 1 },
+    },
+    {},
+  ],
+  [
+    "the OPEN failed",
+    openStatus,
+    {
+      receipt: { ...completedPlainOpen, exit: 1, lr: [1, 1, 1], k1: 3 },
+      openReceipt: { ...completedPlainOpen, exit: 1, o1: 0 },
+    },
+    {},
+  ],
+  [
+    "a newer different wrapper is latest",
+    openStatus,
+    { receipt: { ...openingWrapper, action: "other", k1: 6 } },
+    {},
+  ],
+  [
+    "the OPEN belongs to another session",
+    openStatus,
+    {
+      receipt: { ...openingWrapper, session_key: "f".repeat(64) },
+      openReceipt: { ...openingRecord, session_key: "f".repeat(64) },
+    },
+    {},
+  ],
+  [
+    "the OPEN declared help",
+    openStatus,
+    { openReceipt: { ...openingRecord, o1: 1 } },
+    {},
+  ],
+  ["the OPEN wrapper is gone", openStatus, { wrapperStatError: "ENOENT" }, {}],
+  [
+    "the OPEN completes during the sample",
+    openStatus,
+    {},
+    {
+      afterWalk: {
+        receipt: { ...completedPlainOpen, at: opening.at + 1, k1: 3 },
+        openReceipt: { ...completedPlainOpen, at: opening.at + 1, o1: 0 },
+      },
+    },
+  ],
+  ["the opt-in is a string", { ...openStatus, defer_open: "true" }, {}, {}],
+  [
+    "the status uses the owned-port shortcut",
+    { ...openStatus, owned_port: true },
+    {},
+    {},
+  ],
+  [
+    "the request is a fresh screenshot",
+    { ...screenshotRequest, defer_open: true },
+    {},
+    {},
+  ],
+])(
+  "keeps the original strict deadline packet when %s",
+  (_case, request, options, owned) => {
+    const opted = openDeadline(request, options, owned);
+    const {
+      defer_open: _open,
+      owned_port: _port,
+      ...unopted
+    } = request as Record<string, unknown>;
+    const strict = openDeadline(
+      request.owned_port === true ? { ...unopted, owned_port: true } : unopted,
+      options,
+      owned,
+    );
+    expect(opted.exit).toEqual([[3]]);
+    expect(opted.output).toEqual(strict.output);
+    expect(opted.wire).toEqual(strict.wire);
+    expect(opted.output.join("")).not.toContain("open_deferred");
+    expect(JSON.parse(opted.output[0]).deadline).toEqual([
+      1,
+      "awaiting_response",
+    ]);
+  },
+);
+
+it.each<[string, string[], string]>([
+  ["the connecting deadline", [], "connecting"],
+  [
+    "a partial-response deadline",
+    ["connect", '{"PRIVATE":'],
+    "partial_response",
+  ],
+])(
+  "keeps exit3 for %s even behind a still-running OPEN",
+  (_case, events, phase) => {
+    const d = openingDaemon({ request: openStatus }, heldBeyondHelper);
+    for (const event of events)
+      if (event === "connect") d.socket.emit(event);
+      else d.socket.emit("data", event);
+    d.timeout();
+    expect(d.exit.mock.calls).toEqual([[3]]);
+    const text = d.output.mock.calls[0][0];
+    expect(JSON.parse(text).deadline).toEqual([1, phase]);
+    expect(text).not.toMatch(/open_deferred|q1|ph1|PRIVATE/);
+    // Only the pre-connect sample; no deadline sample.
+    expectOnlyPreconnectWalk(d);
+  },
+);
+
+it("relays a daemon reply that answers before the deadline unchanged", () => {
+  const d = openingDaemon({ request: openStatus }, heldBeyondHelper);
+  d.socket.emit("connect");
+  const response = {
+    id: "hackerai-preview",
+    success: true,
+    data: { connected: true, port: 9223 },
+    open_deferred: 1,
+  };
+  d.reply(response);
+  d.timeout();
+  expect(d.exit.mock.calls).toEqual([[0]]);
+  const text = d.output.mock.calls[0][0];
+  expect(text).not.toBe(BROWSER_DAEMON_OPEN_DEFERRED);
+  expect(JSON.parse(text)).toEqual(response);
+  expectOnlyPreconnectWalk(d);
+});
+
+// The narrow production regime: one held beside a pending connection at the
+// deadline. Those counts cannot tell whether the daemon still holds a connection
+// accepted before this helper connected; only the pre-connect sample compares it.
+const oneHeldOnePending: OwnedState = {
+  unix: queueTable(pendingRow, heldRow(4243)),
+  fds: queueFds(4243),
+};
+const preconnectDeadline = (
+  request: Record<string, unknown> = openStatus,
+  options: DaemonOptions = {},
+  owned: OwnedState = {},
+) => openDeadline(request, options, { ...oneHeldOnePending, ...owned });
+
+/** The one pre-connect walk and the one deadline walk of the same recorded daemon PID,
+ * on one unchanged request at the unchanged 6 s deadline armed before both. */
+function expectPreconnectAndDeadlineWalks(
+  d: ReturnType<typeof daemon>,
+  wire: unknown[],
+) {
+  expect(d.connect).toHaveBeenCalledTimes(1);
+  expect(wire).toEqual(plainStatusWire);
+  expect(d.arm.mock.calls).toEqual([[expect.any(Function), 6000]]);
+  expect(d.openDescriptors.mock.calls).toEqual([
+    ["/proc/314159/fd"],
+    ["/proc/314159/fd"],
+  ]);
+  const [before, after] = d.openDescriptors.mock.invocationCallOrder;
+  expect(d.arm.mock.invocationCallOrder[0]).toBeLessThan(before);
+  expect(before).toBeLessThan(d.connect.mock.invocationCallOrder[0]);
+  expect(after).toBeLessThan(d.socket.destroy.mock.invocationCallOrder[0]);
+}
+
+// The first natural production positive: q1 [1, 1, 1] with the sole held connection
+// already accepted before the helper connected, so it is not the helper's own.
+it("reports only the helper OPEN literal when the sole held connection was already held before the helper connected", () => {
+  const { d, exit, wire, output } = preconnectDeadline();
+  expect(exit).toEqual([[0]]);
+  expect(output).toEqual([BROWSER_DAEMON_OPEN_DEFERRED]);
+  expectPreconnectAndDeadlineWalks(d, wire);
+  // Without the opt-in, the same observation keeps its strict exit3 packet.
+  const strict = preconnectDeadline(status);
+  expect(strict.exit).toEqual([[3]]);
+  expect(strict.wire).toEqual(plainStatusWire);
+  expect(JSON.parse(strict.output[0])).toMatchObject({
+    deadline: [1, "awaiting_response"],
+    q1: [1, 1, 1],
+    open_phase: "started",
+  });
+  expect(strict.output[0]).not.toMatch(/open_deferred|"ph1"/);
+});
+
+it.each<[string, OwnedState]>([
+  [
+    "not held before the helper connected",
+    { beforeConnect: { unix: queueTable(pendingRow), fds: queueFds() } },
+  ],
+  [
+    "not the connection held before the helper connected",
+    { beforeConnect: { unix: queueTable(heldRow(4250)), fds: queueFds(4250) } },
+  ],
+])(
+  "keeps exit3 with only the pre-connect code when the sole held connection was %s",
+  (_case, owned) => {
+    const { d, exit, wire, output } = preconnectDeadline(openStatus, {}, owned);
+    expect(exit).toEqual([[3]]);
+    expect(output[0]).not.toContain("open_deferred");
+    const { ph1, ...existing } = JSON.parse(output[0]);
+    expect(ph1).toBe(2);
+    // The identical strict packet: the same counts either way cannot classify it.
+    const strict = preconnectDeadline(status, {}, owned);
+    expect(strict.exit).toEqual([[3]]);
+    expect(existing).toEqual(JSON.parse(strict.output[0]));
+    expect(existing).toMatchObject({
+      deadline: [1, "awaiting_response"],
+      q1: [1, 1, 1],
+      open_phase: "started",
+      w1: 3,
+    });
+    expectPacketBudgets(output[0]);
+    expect(output[0]).not.toMatch(
+      /PRIVATE|314159|271828|123456|424[0-9]|4250|\/proc|\/dev\/shm|default|socket:/,
+    );
+    expectPreconnectAndDeadlineWalks(d, wire);
+    // The fixed Unix table once per sample; never the TCP table or a process scan.
+    expect(
+      d.openReceipt.mock.calls.filter(([file]) =>
+        file.startsWith("/proc/net/"),
+      ),
+    ).toEqual([
+      ["/proc/net/unix", 256 | 2048],
+      ["/proc/net/unix", 256 | 2048],
+    ]);
+  },
+);
+
+/** Each read advances 15 ms: past the 20 ms pre-connect budget, within the deadline's 200 ms. */
+const stepClock = () => {
+  let now = 0;
+  return () => BigInt((now += 15) * 1_000_000);
+};
+it.each<[string, () => DaemonOptions, OwnedState, number[] | undefined]>([
+  [
+    "the pre-connect table is unreadable",
+    () => ({}),
+    { beforeConnect: { unix: undefined } },
+    [1, 1, 1],
+  ],
+  [
+    "the pre-connect sample outlasts its budget",
+    () => ({ clock: stepClock() }),
+    {},
+    [1, 1, 1],
+  ],
+  [
+    "another process held a pre-connect connection",
+    () => ({}),
+    { beforeConnect: { fds: queueFds() } },
+    [1, 1, 1],
+  ],
+  [
+    "the daemon PID changed between the samples",
+    () => ({}),
+    { beforeConnect: { pidFile: "314158" } },
+    [1, 1, 1],
+  ],
+  [
+    "the listener changed between the samples",
+    () => ({}),
+    {
+      beforeConnect: {
+        unix: unixTable(
+          unixRow(4241, selectedSocket),
+          pendingRow,
+          heldRow(4243),
+        ),
+        fds: { "3": "socket:[4241]", "4": "socket:[4243]" },
+      },
+    },
+    [1, 1, 1],
+  ],
+  [
+    "a later OPEN replaced both records between the samples",
+    () => ({}),
+    {
+      beforeConnect: {
+        receipt: { ...openingWrapper, at: opening.at - 1 },
+        openReceipt: { ...openingRecord, at: opening.at - 1 },
+      },
+    },
+    [1, 1, 1],
+  ],
+  [
+    "the OPEN completes during the pre-connect sample",
+    () => ({}),
+    {
+      beforeConnect: {
+        afterWalk: { receipt: { ...completedPlainOpen, k1: 3 } },
+      },
+    },
+    [1, 1, 1],
+  ],
+  [
+    "no OPEN was running before the helper connected",
+    () => ({}),
+    {
+      beforeConnect: {
+        receipt: { ...receipt, action: "other", open_receipt_support: 1 },
+        openReceipt: successfulOpen,
+      },
+    },
+    [1, 1, 1],
+  ],
+  [
+    "the selected socket is replaced after connecting",
+    () => ({}),
+    { walkDrift: "socket" },
+    undefined,
+  ],
+  [
+    "the sole held connection has none pending beside it",
+    () => ({}),
+    { unix: queueTable(heldRow(4243)) },
+    [1, 0, 1],
+  ],
+])(
+  "keeps the strict exit3 packet without the pre-connect code when %s",
+  (_case, options, owned, queue) => {
+    const opted = preconnectDeadline(openStatus, options(), owned);
+    const strict = preconnectDeadline(status, options(), owned);
+    expect(opted.exit).toEqual([[3]]);
+    expect(opted.output).toEqual(strict.output);
+    expect(opted.wire).toEqual(strict.wire);
+    expect(opted.output[0]).not.toMatch(/"ph1"|PRIVATE|31415|424[0-9]/);
+    const packet = JSON.parse(opted.output[0]);
+    expect(packet.deadline).toEqual([1, "awaiting_response"]);
+    // The deadline sample still reports wherever only the earlier proof failed.
+    expect(packet.q1).toEqual(queue);
+  },
+);
+
+it.each<[string, Record<string, unknown>]>([
+  ["a strict status", status],
+  ["an owned-port status", { ...openStatus, owned_port: true }],
+  ["a fresh screenshot", { ...screenshotRequest, defer_open: true }],
+  ["a WAIT-only opt-in", { action: "stream_status", defer_wait: true }],
+])("never samples before connecting for %s", (_case, request) => {
+  const { d, output } = preconnectDeadline(request);
+  const connected = d.connect.mock.invocationCallOrder[0];
+  expect(d.openDescriptors).toHaveBeenCalledTimes(1);
+  expect(d.openDescriptors.mock.invocationCallOrder[0]).toBeGreaterThan(
+    connected,
+  );
+  expect(output[0]).not.toContain('"ph1"');
+});
+
+it("drops the pre-connect code first at the unchanged cap, keeping the queue that scopes it", () => {
+  const notHeldBefore: OwnedState = {
+    beforeConnect: { unix: queueTable(pendingRow), fds: queueFds() },
+  };
+  const complete = preconnectDeadline(openStatus, {}, notHeldBefore).output[0];
+  const { ph1, ...existing } = JSON.parse(complete);
+  expect(ph1).toBe(2);
+  const over = preconnectDeadline(
+    openStatus,
+    { chargedBytes: 545 - Buffer.byteLength(complete) },
+    notHeldBefore,
+  ).output[0];
+  expect(JSON.parse(over)).toEqual(existing);
+  expect(existing.q1).toEqual([1, 1, 1]);
+});
+
+// The reproduced production regime: after the selected session's successful OPEN, an
+// opted-in status reaches its deadline with none pending and three held while the
+// selected session's exact plain-eval wrapper is still STARTED and live.
+const activeEval = {
+  ...receipt,
+  action: "other",
+  phase: "started",
+  exit: null,
+  process: startedWrapper.process,
+  open_receipt_support: 1,
+  k1: 6,
+  e1: 1,
+};
+const threeHeld: OwnedState = {
+  unix: queueTable(heldRow(4243), heldRow(4244), heldRow(4245)),
+  fds: queueFds(4243, 4244, 4245),
+};
+/** That deadline, with these overrides; its unchanged exit3 packet and the daemon. */
+const evalDeadline = (
+  request: Record<string, unknown> = openStatus,
+  options: DaemonOptions = {},
+  owned: OwnedState = {},
+) => {
+  const d = queueDaemon(
+    { request, receipt: activeEval, wrapperStat: procStat(), ...options },
+    { ...threeHeld, ...owned },
+  );
+  return { d, text: atDeadline(d) };
+};
+const receiptOpens = (d: ReturnType<typeof daemon>) =>
+  d.openReceipt.mock.calls.filter(([file]) =>
+    file.endsWith("/wrapper-receipt.json"),
+  ).length;
+const wrapperStatOpens = (d: ReturnType<typeof daemon>) =>
+  d.openReceipt.mock.calls.filter(([file]) => file === "/proc/271828/stat")
+    .length;
+
+it("adds only the active plain-eval code at the opted-in status deadline after a successful OPEN", () => {
+  const { d, text } = evalDeadline();
+  const { e1, ...existing } = JSON.parse(text);
+  expect(e1).toBe(1);
+  // The same strict exit3 packet as an older writer's, and as a status without the opt-in.
+  const legacy = evalDeadline(openStatus, {
+    receipt: { ...activeEval, e1: undefined },
+  });
+  expect(existing).toEqual(JSON.parse(legacy.text));
+  expect(existing).toEqual(JSON.parse(evalDeadline(status).text));
+  expect(existing).toMatchObject({
+    deadline: [1, "awaiting_response"],
+    wrapper_action: "other",
+    wrapper_phase: "started",
+    wrapper_session_matches: true,
+    w1: 3,
+    k1: 6,
+    open_phase: "completed",
+    open_exit: 0,
+    q1: [1, 0, 3],
+  });
+  expect(text).not.toMatch(/open_deferred|"ph1"|"ot1"/);
+  expectPacketBudgets(text);
+  expect(text).not.toMatch(
+    /PRIVATE|314159|271828|123456|424[0-9]|\/proc|\/dev\/shm|default|socket:/,
+  );
+  // One unchanged strict request; exactly one more latest-receipt read and wrapper
+  // procfs read than the older writer, after the deadline sample and before the close.
+  expect(d.socket.write.mock.calls).toEqual(plainStatusWire);
+  expect(receiptOpens(d)).toBe(receiptOpens(legacy.d) + 1);
+  expect(wrapperStatOpens(d)).toBe(wrapperStatOpens(legacy.d) + 1);
+  const reread = d.openReceipt.mock.invocationCallOrder.filter(
+    (_, index) => d.openReceipt.mock.calls[index][0] === "/proc/271828/stat",
+  );
+  expect(d.readLink.mock.invocationCallOrder.at(-1)).toBeLessThan(
+    reread.at(-1)!,
+  );
+  expect(reread.at(-1)).toBeLessThan(
+    d.socket.destroy.mock.invocationCallOrder[0],
+  );
+});
+
+it.each<[string, Record<string, unknown>, DaemonOptions, OwnedState]>([
+  [
+    "an older writer",
+    openStatus,
+    { receipt: { ...activeEval, e1: undefined } },
+    {},
+  ],
+  ...[2, 0, "1", true, [1], null].map(
+    (e1) =>
+      [
+        `the malformed code ${JSON.stringify(e1)}`,
+        openStatus,
+        { receipt: { ...activeEval, e1 } },
+        {},
+      ] as [string, Record<string, unknown>, DaemonOptions, OwnedState],
+  ),
+  [
+    "another declared category",
+    openStatus,
+    { receipt: { ...activeEval, k1: 1 } },
+    {},
+  ],
+  [
+    "a completed eval wrapper",
+    openStatus,
+    { receipt: { ...activeEval, phase: "completed", exit: 0 } },
+    {},
+  ],
+  [
+    "another session's wrapper",
+    openStatus,
+    { receipt: { ...activeEval, session_key: "f".repeat(64) } },
+    {},
+  ],
+  ["the wrapper is not live", openStatus, { wrapperStatError: "ENOENT" }, {}],
+  [
+    "the wrapper completes during the sample",
+    openStatus,
+    {},
+    { afterWalk: { receipt: { ...activeEval, phase: "completed", exit: 0 } } },
+  ],
+  [
+    "a newer wrapper replaces it during the sample",
+    openStatus,
+    {},
+    { afterWalk: { receipt: { ...activeEval, at: activeEval.at + 1 } } },
+  ],
+  [
+    "another incarnation replaces it during the sample",
+    openStatus,
+    {},
+    {
+      afterWalk: {
+        receipt: { ...activeEval, process: [1, 271828, "123457"] },
+      },
+    },
+  ],
+  [
+    "another session's wrapper replaces it during the sample",
+    openStatus,
+    {},
+    {
+      afterWalk: {
+        receipt: { ...activeEval, session_key: "f".repeat(64) },
+      },
+    },
+  ],
+  [
+    "the reread drops the code",
+    openStatus,
+    {},
+    { afterWalk: { receipt: { ...activeEval, e1: undefined } } },
+  ],
+  [
+    "the wrapper exits during the sample",
+    openStatus,
+    {},
+    { walkDrift: "wrapper" },
+  ],
+  [
+    "a connection is pending",
+    openStatus,
+    {},
+    {
+      unix: queueTable(pendingRow, heldRow(4243), heldRow(4244)),
+      fds: queueFds(4243, 4244),
+    },
+  ],
+  [
+    "only one connection is held",
+    openStatus,
+    {},
+    { unix: queueTable(heldRow(4243)), fds: queueFds(4243) },
+  ],
+  ["no queue is verified", openStatus, {}, { unix: undefined }],
+  ["the status has no OPEN opt-in", status, {}, {}],
+  [
+    "the status uses the owned-port shortcut",
+    { ...openStatus, owned_port: true },
+    {},
+    {},
+  ],
+  [
+    "the request is a fresh screenshot",
+    { ...screenshotRequest, defer_open: true },
+    {},
+    {},
+  ],
+  [
+    "the OPEN failed",
+    openStatus,
+    { openReceipt: { ...successfulOpen, exit: 1 } },
+    {},
+  ],
+])(
+  "keeps the unchanged exit3 packet without the active-eval code when %s",
+  (_case, request, options, owned) => {
+    const { text } = evalDeadline(request, options, owned);
+    const packet = JSON.parse(text);
+    expect(packet).not.toHaveProperty("e1");
+    expect(packet.deadline).toEqual([1, "awaiting_response"]);
+    expect(text).not.toMatch(/open_deferred|PRIVATE|31415|271828|424[0-9]/);
+  },
+);
+
+it.each<[string, string[], string]>([
+  ["the connecting deadline", [], "connecting"],
+  [
+    "a partial-response deadline",
+    ["connect", '{"PRIVATE":'],
+    "partial_response",
+  ],
+])(
+  "never samples or adds the active-eval code at %s",
+  (_case, events, phase) => {
+    const d = queueDaemon(
+      { request: openStatus, receipt: activeEval, wrapperStat: procStat() },
+      threeHeld,
+    );
+    for (const event of events)
+      if (event === "connect") d.socket.emit(event);
+      else d.socket.emit("data", event);
+    d.timeout();
+    expect(d.exit.mock.calls).toEqual([[3]]);
+    const text = d.output.mock.calls[0][0];
+    expect(JSON.parse(text).deadline).toEqual([1, phase]);
+    expect(text).not.toMatch(/"e1"|"q1"|PRIVATE/);
+    expect(d.openDescriptors).not.toHaveBeenCalled();
+  },
+);
+
+it("drops the active-eval code first at the unchanged cap beside a measured CLI observation", () => {
+  const measured = { cliReceipt: [1, 1, 999999999] };
+  const complete = evalDeadline(openStatus, measured).text;
+  const { e1, ...existing } = JSON.parse(complete);
+  expect(e1).toBe(1);
+  const over = evalDeadline(openStatus, {
+    ...measured,
+    chargedBytes: 545 - Buffer.byteLength(complete),
+  }).text;
+  expect(JSON.parse(over)).toEqual(existing);
+  // Every older optional field that scopes it survives, and the measured CLI.
+  expect(existing).toMatchObject({
+    q1: [1, 0, 3],
+    w1: 3,
+    k1: 6,
+    cv: [1, 1, 999999999],
+  });
+});
+
+it("keeps the active-eval code over the unchecked CLI fallback only when that swap alone fits", () => {
+  const complete = evalDeadline().text;
+  const { cv, ...withoutCli } = JSON.parse(complete);
+  expect(cv).toEqual([1, 0]);
+  expect(withoutCli.e1).toBe(1);
+  const run = (chargedBytes: number, declaresEval: boolean) =>
+    JSON.parse(
+      evalDeadline(openStatus, {
+        chargedBytes,
+        receipt: { ...activeEval, e1: declaresEval ? 1 : undefined },
+      }).text,
+    );
+  // Exactly at the cap without the fallback: only cv leaves.
+  const fits = 544 - Buffer.byteLength(JSON.stringify(withoutCli));
+  expect(run(fits, true)).toEqual(withoutCli);
+  // One byte over even without it: the older writer's packet at that same
+  // charge, keeping the fallback, as before.
+  const over = run(fits + 1, true);
+  expect(over).toEqual(run(fits + 1, false));
+  expect(over).not.toHaveProperty("e1");
+  expect(over.cv).toEqual([1, 0]);
+});
+
+it.each([3, 4])(
+  "keeps the active-eval code in the crowded packet with %s held connections",
+  (held) => {
+    const request = {
+      action: "stream_status",
+      defer_wait: true,
+      defer_open: true,
+      recognize_closed: true,
+      observe_progress: true,
+    };
+    const at = Date.now();
+    const current = {
+      ...activeEval,
+      at: at - 20_000,
+      lr: [1, 0, 0],
+      history: [1, true, false],
+      close_receipt_support: 1,
+    };
+    const options = {
+      openReceipt: {
+        ...successfulOpen,
+        at: at - 120_000,
+        idle_env_version: 1,
+        idle_env: "15m",
+        os1: 1,
+        o1: 0,
+      },
+      closeReceipt: {
+        ...receipt,
+        session_key: "f".repeat(64),
+        at: at - 600_000,
+        exit: 0,
+      },
+      versionFile: "0.39.3",
+    };
+    const ids = [4243, 4244, 4245, 4246].slice(0, held);
+    const queue = {
+      unix: queueTable(...ids.map(heldRow)),
+      fds: queueFds(...ids),
+    };
+    const legacy = evalDeadline(
+      request,
+      { ...options, receipt: { ...current, e1: undefined } },
+      queue,
+    ).text;
+    const { d, text } = evalDeadline(
+      request,
+      { ...options, receipt: current },
+      queue,
+    );
+    const { cv, ...context } = JSON.parse(legacy);
+    expect(Buffer.byteLength(legacy)).toBe(541);
+    expect(cv).toEqual([1, 0]);
+    expect(Buffer.byteLength(text)).toBe(537);
+    expect(JSON.parse(text)).toEqual({ ...context, e1: 1 });
+    expect(context).toMatchObject({
+      deadline: [1, "awaiting_response"],
+      wrapper_session_matches: true,
+      w1: 3,
+      k1: 6,
+      open_exit: 0,
+      close_receipt: [
+        1,
+        "recorded",
+        "completed",
+        0,
+        "other_session",
+        "older",
+        "unavailable",
+      ],
+      q1: [1, 0, held],
+    });
+    expectPacketBudgets(text);
+    expect(d.socket.write.mock.calls).toEqual(plainStatusWire);
+  },
+);
+
+/** One filesystem entry; hard links share the same object and so its identity. */
+type FsNode = {
+  kind: "dir" | "file" | "socket" | "symlink";
+  ino: string; // Decimal inode number.
+  uid?: number;
+  mode?: number;
+  content?: string;
+};
+const proofPath = directory + "/closed-session";
+const activePath = directory + "/active-session";
+const closedSocketPath = directory + "/sockets/default.sock";
+// 2^60 + 1 and 2^60 + 2 collide as Numbers: identity must be compared as BigInt.
+const selection: FsNode = {
+  kind: "file",
+  ino: "1152921504606846977",
+  content: "default",
+};
+const closedRequest = { action: "stream_status", recognize_closed: true };
+/** The selection and its proof as one hard-linked entry. */
+const linked = (node: FsNode) => ({ [activePath]: node, [proofPath]: node });
+
+/** Run the real helper over an in-memory root whose proof links to the selection. */
+function closedDaemon(
+  options: {
+    request?: Record<string, unknown>;
+    files?: Record<string, FsNode | undefined>;
+    socketError?: string;
+    // Error codes for lstat of these paths; afterProofOpens can add more.
+    lstatErrors?: Record<string, string>;
+    // Reading the proof throws an error without a code.
+    proofReadThrows?: boolean;
+    afterProofOpens?: (
+      files: Map<string, FsNode>,
+      lstatErrors: Map<string, string>,
+    ) => void;
+  } = {},
+) {
+  const files = new Map<string, FsNode>();
+  const lstatErrors = new Map(Object.entries(options.lstatErrors ?? {}));
+  for (const [file, node] of Object.entries({
+    [directory]: { kind: "dir", ino: "1" },
+    [directory + "/sockets"]: { kind: "dir", ino: "2" },
+    ...linked(selection),
+    ...options.files,
+  } as Record<string, FsNode | undefined>))
+    if (node) files.set(file, node);
+  const stat = (node: FsNode, bigint: boolean) => {
+    const number = (value: bigint) => (bigint ? value : Number(value));
+    return {
+      dev: number(BigInt(64)),
+      ino: number(BigInt(node.ino)),
+      uid: number(BigInt(node.uid ?? 1000)),
+      mode: number(BigInt(node.mode ?? (node.kind === "dir" ? 0o700 : 0o600))),
+      size: number(BigInt(Buffer.byteLength(node.content ?? ""))),
+      isFile: () => node.kind === "file",
+      isDirectory: () => node.kind === "dir",
+      isSocket: () => node.kind === "socket",
+    };
+  };
+  const missing = (code = "ENOENT") =>
+    Object.assign(new Error("PRIVATE filesystem path"), { code });
+  const descriptors = new Map<number, FsNode>();
+  const opened: string[] = [];
+  const socket = Object.assign(new EventEmitter(), {
+    write: jest.fn(),
+    destroy: jest.fn(),
+    setEncoding: jest.fn(),
+  });
+  const connect = jest.fn(() => socket);
+  const exit = jest.fn();
+  const output = jest.fn();
+  runInNewContext(BROWSER_DAEMON_PROGRAM, {
+    require: (specifier: string) => {
+      if (specifier === "node:path") return path;
+      if (specifier === "node:crypto") return { createHash };
+      if (specifier === "node:net") return { createConnection: connect };
+      if (specifier === "node:fs")
+        return {
+          constants: { O_RDONLY: 0, O_NOFOLLOW: 256, O_NONBLOCK: 2048 },
+          lstatSync: (file: string, flags?: { bigint?: boolean }) => {
+            if (file === closedSocketPath && options.socketError)
+              throw missing(options.socketError);
+            if (lstatErrors.has(file)) throw missing(lstatErrors.get(file));
+            const node = files.get(file);
+            if (!node) throw missing();
+            return stat(node, flags?.bigint === true);
+          },
+          openSync: (file: string, flags: number) => {
+            const node = files.get(file);
+            if (!node) throw missing();
+            if (node.kind === "symlink" && flags & 256) throw missing("ELOOP");
+            opened.push(file);
+            const fd = 20 + descriptors.size;
+            descriptors.set(fd, node);
+            if (file === proofPath)
+              options.afterProofOpens?.(files, lstatErrors);
+            return fd;
+          },
+          fstatSync: (fd: number, flags?: { bigint?: boolean }) =>
+            stat(descriptors.get(fd)!, flags?.bigint === true),
+          readSync: (fd: number, bytes: Buffer) => {
+            if (options.proofReadThrows) throw new Error("PRIVATE read");
+            return bytes.write(descriptors.get(fd)!.content ?? "", "utf8");
+          },
+          closeSync: (fd: number) => descriptors.delete(fd),
+        };
+      throw new Error("Unexpected process or module access");
+    },
+    process: {
+      argv: [
+        "node",
+        directory,
+        "default",
+        JSON.stringify(options.request ?? closedRequest),
+      ],
+      getuid: () => 1000,
+      platform: "linux",
+      stdout: { write: output },
+      exit,
+    },
+    Buffer,
+    setTimeout: () => 1,
+    clearTimeout: jest.fn(),
+  });
+  return { socket, connect, exit, output, opened, descriptors, files };
+}
+
+const closedScreenshot = {
+  action: "screenshot",
+  path: directory + "/preview.jpg",
+  format: "jpeg",
+  quality: 65,
+  recognize_closed: true,
+};
+
+it.each<Record<string, unknown>>([
+  closedRequest,
+  { ...closedRequest, owned_port: true },
+  { ...closedRequest, defer_wait: true },
+  closedScreenshot,
+  { ...closedScreenshot, defer_wait: true },
+])(
+  "answers only the helper literal for a verified close of the absent selected socket: %j",
+  (request) => {
+    const d = closedDaemon({ request });
+    expect(d.exit.mock.calls).toEqual([[0]]);
+    expect(d.output.mock.calls).toEqual([[BROWSER_DAEMON_SESSION_CLOSED]]);
+    expect(d.connect).not.toHaveBeenCalled();
+    // The pinned proof descriptor is released.
+    expect(d.descriptors.size).toBe(0);
+  },
+);
+
+// The cp1 code names the first refusing check; undefined means the packet omits it.
+it.each<[string, Parameters<typeof closedDaemon>[0], number | undefined]>([
+  [
+    "no proof exists (an older wrapper)",
+    { files: { [proofPath]: undefined } },
+    0,
+  ],
+  [
+    "a later command published a new selection inode",
+    { files: { [activePath]: { ...selection, ino: "1152921504606846978" } } },
+    5,
+  ],
+  [
+    "the selection was removed",
+    { files: { [activePath]: undefined, [proofPath]: selection } },
+    4,
+  ],
+  [
+    "the proof names another selection",
+    { files: linked({ ...selection, content: "other" }) },
+    2,
+  ],
+  [
+    "the proof names the selection with extra bytes",
+    { files: linked({ ...selection, content: "default\n" }) },
+    2,
+  ],
+  [
+    "the proof is a symlink to the selection",
+    { files: { [proofPath]: { kind: "symlink", ino: "9" } } },
+    1,
+  ],
+  [
+    "the proof is readable by others",
+    { files: linked({ ...selection, mode: 0o640 }) },
+    1,
+  ],
+  [
+    "another user owns the proof",
+    { files: linked({ ...selection, uid: 0 }) },
+    1,
+  ],
+  ["the proof is empty", { files: linked({ ...selection, content: "" }) }, 1],
+  [
+    "the proof is oversized",
+    { files: linked({ ...selection, content: "x".repeat(513) }) },
+    1,
+  ],
+  [
+    "the proof cannot be examined",
+    { lstatErrors: { [proofPath]: "EACCES" } },
+    6,
+  ],
+  // An uncoded failure is no distinct fact.
+  [
+    "reading the proof fails without a code",
+    { proofReadThrows: true },
+    undefined,
+  ],
+  [
+    "the selection is a symlink",
+    { files: { [activePath]: { kind: "symlink", ino: selection.ino } } },
+    8,
+  ],
+  [
+    "the run root is not private",
+    { files: { [directory]: { kind: "dir", ino: "1", mode: 0o755 } } },
+    7,
+  ],
+  [
+    "the sockets directory is not private",
+    {
+      files: {
+        [directory + "/sockets"]: { kind: "dir", ino: "2", mode: 0o750 },
+      },
+    },
+    7,
+  ],
+  [
+    "another user owns the sockets directory",
+    { files: { [directory + "/sockets"]: { kind: "dir", ino: "2", uid: 0 } } },
+    7,
+  ],
+  [
+    "the socket reappears after the proof opens",
+    {
+      afterProofOpens: (files) =>
+        files.set(closedSocketPath, { kind: "socket", ino: "30" }),
+    },
+    3,
+  ],
+  [
+    "the socket becomes unreadable after the proof opens",
+    {
+      afterProofOpens: (_files, errors) =>
+        errors.set(closedSocketPath, "EACCES"),
+    },
+    6,
+  ],
+  [
+    "a stale proof is replaced by a matching one after it opens",
+    {
+      files: { [proofPath]: { ...selection, ino: "5" } },
+      // Rechecking the path instead of the pinned descriptor would accept.
+      afterProofOpens: (files) => files.set(proofPath, selection),
+    },
+    5,
+  ],
+  [
+    "the opt-in is a string",
+    { request: { ...closedRequest, recognize_closed: "true" } },
+    undefined,
+  ],
+  [
+    "the opt-in is numeric",
+    { request: { ...closedRequest, recognize_closed: 1 } },
+    undefined,
+  ],
+  // The cached GET's owned-port lookup exports its same verification's reason.
+  [
+    "the owned-port lookup has no proof",
+    {
+      request: { ...closedRequest, owned_port: true },
+      files: { [proofPath]: undefined },
+    },
+    0,
+  ],
+  [
+    "the owned-port lookup sees a later selection",
+    {
+      request: { ...closedRequest, owned_port: true },
+      files: { [activePath]: { ...selection, ino: "1152921504606846978" } },
+    },
+    5,
+  ],
+  // Without the opt-in an owned-port lookup checks no proof and exports nothing.
+  [
+    "the owned-port lookup never opted in",
+    {
+      request: { action: "stream_status", owned_port: true },
+      files: { [proofPath]: undefined },
+    },
+    undefined,
+  ],
+  [
+    "the request is neither status nor screenshot",
+    {
+      request: {
+        action: "viewport",
+        width: 390,
+        height: 844,
+        deviceScaleFactor: 1,
+        recognize_closed: true,
+      },
+    },
+    undefined,
+  ],
+  // A screenshot's exit2 never carries the status-only code.
+  [
+    "an opted-in screenshot has no proof",
+    { request: closedScreenshot, files: { [proofPath]: undefined } },
+    undefined,
+  ],
+  [
+    "the screenshot opt-in is a string",
+    { request: { ...closedScreenshot, recognize_closed: "true" } },
+    undefined,
+  ],
+])(
+  "keeps the unchanged missing-socket exit2 packet when %s",
+  (_case, options, reason) => {
+    const d = closedDaemon(options);
+    expect(d.exit.mock.calls).toEqual([[2]]);
+    expect(d.connect).not.toHaveBeenCalled();
+    const text = d.output.mock.calls[0][0];
+    const { cp1, ...existing } = JSON.parse(text);
+    expect(cp1).toBe(reason);
+    // Apart from that one code, byte-identical to a request that never opted in.
+    const strict = closedDaemon({
+      ...options,
+      request: { action: "stream_status" },
+    });
+    expect(strict.opened).toEqual([]);
+    expect(JSON.stringify(existing)).toBe(strict.output.mock.calls[0][0]);
+    expect(existing).toMatchObject({
+      diagnostic_reason: "socket_stat",
+      diagnostic_error: "missing",
+    });
+    expect(text).not.toMatch(/session_closed|PRIVATE|default|115292/);
+    expectPacketBudgets(text);
+    expect(d.descriptors.size).toBe(0);
+  },
+);
+
+it("never checks a proof unless the selected socket is exactly missing", () => {
+  const d = closedDaemon({ socketError: "EACCES" });
+  expect(d.exit.mock.calls).toEqual([[2]]);
+  expect(d.opened).toEqual([]);
+  const value = JSON.parse(d.output.mock.calls[0][0]);
+  expect(value).toMatchObject({
+    diagnostic_reason: "socket_stat",
+    diagnostic_error: "permission",
+  });
+  expect(value).not.toHaveProperty("cp1");
+});
+
+it("strips the opt-in before an existing daemon sees the request", () => {
+  const d = closedDaemon({
+    files: { [closedSocketPath]: { kind: "socket", ino: "30" } },
+  });
+  expect(d.connect.mock.calls).toEqual([[closedSocketPath]]);
+  d.socket.emit("connect");
+  expect(d.socket.write.mock.calls).toEqual([
+    ['{"action":"stream_status","id":"hackerai-preview"}\n'],
+  ]);
+  const response = {
+    id: "hackerai-preview",
+    success: true,
+    data: { connected: true, port: 9223 },
+  };
+  d.socket.emit("data", JSON.stringify(response) + "\n");
+  expect(d.exit.mock.calls).toEqual([[0]]);
+  expect(JSON.parse(d.output.mock.calls[0][0])).toEqual(response);
+  // A live socket never consults the close proof.
+  expect(d.opened).toEqual([]);
+});
+
+const { recognize_closed: _screenshotOptIn, ...strictScreenshot } =
+  closedScreenshot;
+describe.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+  ["screenshot", closedScreenshot, strictScreenshot],
+  // A status that selected the socket before a completed CLOSE removed it.
+  ["status", closedRequest, { action: "stream_status" }],
+])("a %s connection ending without a final reply", (_kind, opted, strict) => {
+  const liveSocket = { [closedSocketPath]: { kind: "socket", ino: "30" } };
+  type Ending = (d: ReturnType<typeof closedDaemon>) => void;
+  const socketError = (code: string) =>
+    Object.assign(new Error("PRIVATE"), { code });
+  const errorBeforeConnect: Ending = (d) =>
+    d.socket.emit("error", socketError("ENOENT"));
+  const resetAfterWrite: Ending = (d) => {
+    d.socket.emit("connect");
+    d.socket.emit("error", socketError("ECONNRESET"));
+    d.socket.emit("close");
+  };
+  const closeAfterPartialReply: Ending = (d) => {
+    d.socket.emit("connect");
+    d.socket.emit("data", '{"id":"hackerai-preview"');
+    d.socket.emit("close");
+  };
+  const endings: [string, Ending][] = [
+    ["the listener disappears before connect", errorBeforeConnect],
+    ["the written request's connection resets", resetAfterWrite],
+    ["the connection closes after a partial reply", closeAfterPartialReply],
+  ];
+  /** Start with the selected socket present; it disappears before the ending. */
+  const run = (
+    ending: Ending,
+    options: Parameters<typeof closedDaemon>[0] & {
+      socketRemains?: boolean;
+      replacement?: FsNode;
+    } = {},
+  ) => {
+    const d = closedDaemon({
+      request: opted,
+      ...options,
+      files: { ...liveSocket, ...options.files },
+    });
+    expect(d.connect.mock.calls).toEqual([[closedSocketPath]]);
+    if (!options.socketRemains) d.files.delete(closedSocketPath);
+    if (options.replacement) d.files.set(closedSocketPath, options.replacement);
+    ending(d);
+    return d;
+  };
+
+  it.each(endings)(
+    "answers the helper literal for a verified close when %s",
+    (_case, ending) => {
+      const d = run(ending);
+      expect(d.exit.mock.calls).toEqual([[0]]);
+      expect(d.output.mock.calls).toEqual([[BROWSER_DAEMON_SESSION_CLOSED]]);
+      expect(d.descriptors.size).toBe(0);
+      // The daemon never receives the internal opt-in.
+      for (const [line] of d.socket.write.mock.calls)
+        expect(JSON.parse(line)).toEqual({ ...strict, id: "hackerai-preview" });
+    },
+  );
+
+  it.each(
+    (
+      [
+        ["no proof exists", { files: { [proofPath]: undefined } }],
+        [
+          "a later command published a new selection inode",
+          {
+            files: {
+              [activePath]: { ...selection, ino: "1152921504606846978" },
+            },
+          },
+        ],
+        [
+          "the proof names another session",
+          { files: linked({ ...selection, content: "other" }) },
+        ],
+        ["the selected socket is still present", { socketRemains: true }],
+        [
+          "a replacement socket was published",
+          { replacement: { kind: "socket", ino: "31" } },
+        ],
+        ["the request did not opt in", { request: strict }],
+        [
+          "the opt-in is a string",
+          { request: { ...opted, recognize_closed: "true" } },
+        ],
+      ] as [string, Parameters<typeof run>[1]][]
+    ).flatMap(([name, options]) =>
+      endings.map(
+        ([ending, act]) => [`${name} and ${ending}`, act, options] as const,
+      ),
+    ),
+  )("keeps the unchanged exit6 when %s", (_case, ending, options) => {
+    const d = run(ending, options);
+    expect(d.exit.mock.calls).toEqual([[6]]);
+    // The status-only exit2 close-proof code never reaches exit6.
+    expect(d.output.mock.calls.map(([text]) => text).join("")).not.toMatch(
+      /session_closed|PRIVATE|default|115292|cp1/,
+    );
+    expect(d.descriptors.size).toBe(0);
+  });
+
+  it("never reads the proof when the request did not opt in", () => {
+    const d = run(resetAfterWrite, { request: strict });
+    expect(d.exit.mock.calls).toEqual([[6]]);
+    expect(d.opened).not.toContain(proofPath);
+  });
+
+  it("relays a final reply even when the connection then closes", () => {
+    const d = run((daemon) => {
+      daemon.socket.emit("connect");
+      daemon.socket.emit(
+        "data",
+        '{"id":"hackerai-preview","success":true,"data":{}}\n',
+      );
+      daemon.socket.emit("close");
+    });
+    expect(d.exit.mock.calls).toEqual([[0]]);
+    expect(JSON.parse(d.output.mock.calls[0][0])).toEqual({
+      id: "hackerai-preview",
+      success: true,
+      data: {},
+    });
+    expect(d.opened).not.toContain(proofPath);
+  });
+});
+
+describe("opt-in status progress frames", () => {
+  const frames = (letters: string) =>
+    [...letters].map((letter) => `hp1:${letter}\n`).join("");
+  const reply = {
+    id: "hackerai-preview",
+    success: true,
+    data: { connected: true, port: 9223 },
+  };
+  type Act = (d: ReturnType<typeof daemon>) => void;
+  const connected: Act = (d) => d.socket.emit("connect");
+  const status = { action: "stream_status" };
+
+  const replied: Act = (d) => {
+    connected(d);
+    d.reply(reply);
+  };
+  const expired: Act = (d) => {
+    connected(d);
+    d.timeout();
+  };
+
+  it.each<[string, DaemonOptions, Record<string, unknown>, Act, string]>([
+    // The socket path is initialized, with no disposition yet.
+    ["is still connecting", {}, status, () => {}, "ec"],
+    ["relays a daemon reply", {}, status, replied, "ecws"],
+    ["reaches its own deadline after the write", {}, status, expired, "ecwd"],
+    [
+      "reaches its own deadline while connecting",
+      {},
+      status,
+      (d) => d.timeout(),
+      "ecd",
+    ],
+    [
+      "refuses a mismatched reply",
+      {},
+      status,
+      (d) => {
+        connected(d);
+        d.reply({ ...reply, id: "PRIVATE" });
+      },
+      "ecwo",
+    ],
+    // Neither path initializes a socket.
+    [
+      "finds the selected socket missing",
+      missingSocket,
+      status,
+      () => {},
+      "eo",
+    ],
+    [
+      "answers from the owned listeners",
+      { pidFile: "314159", owned: ownedState },
+      ownedRequest,
+      () => {},
+      "es",
+    ],
+  ])(
+    "writes only constant ordered frames when the helper %s, with unchanged stdout, exit and daemon traffic",
+    (_case, options, request, act, letters) => {
+      const opted = daemon({
+        ...options,
+        request: { ...request, observe_progress: true },
+      });
+      act(opted);
+      const plain = daemon({ ...options, request });
+      act(plain);
+
+      expect(opted.stderr()).toBe(frames(letters));
+      // Only the helper's own nonblocking open of the stderr pipe, never a
+      // (blocking) write to shared descriptor 2.
+      expect(
+        opted.openReceipt.mock.calls.filter(([file]) =>
+          file.startsWith("/proc/self/"),
+        ),
+      ).toEqual([["/proc/self/fd/2", 1 | 2048]]);
+      expect(opted.stderrWrites.mock.calls.map(([fd]) => fd)).toEqual(
+        [...letters].map(() => 30),
+      );
+      // The consumer accepts exactly this producer sequence.
+      expect(BROWSER_DAEMON_PROGRESS_FRAMES.test(opted.stderr())).toBe(true);
+      expect(Object.keys(BROWSER_DAEMON_PROGRESS_SEQUENCES)).toContain(letters);
+      // The opt-in is stripped: identical daemon traffic, stdout and exit.
+      expect(plain.openReceipt).not.toHaveBeenCalledWith(
+        "/proc/self/fd/2",
+        expect.anything(),
+      );
+      expect(plain.stderrWrites).not.toHaveBeenCalled();
+      expect(opted.connect.mock.calls).toEqual(plain.connect.mock.calls);
+      expect(opted.socket.write.mock.calls).toEqual(
+        plain.socket.write.mock.calls,
+      );
+      expect(opted.output.mock.calls).toEqual(plain.output.mock.calls);
+      expect(opted.exit.mock.calls).toEqual(plain.exit.mock.calls);
+      for (const [text] of opted.socket.write.mock.calls)
+        expect(text).not.toContain("observe_progress");
+    },
+  );
+
+  it.each<Record<string, unknown>>([
+    status,
+    { ...status, observe_progress: "true" },
+    {
+      action: "screenshot",
+      path: directory + "/preview.jpg",
+      format: "jpeg",
+      quality: 65,
+      observe_progress: true,
+    },
+  ])("never touches stderr without the exact status opt-in: %j", (request) => {
+    const d = daemon({ request });
+    replied(d);
+    expect(d.openReceipt).not.toHaveBeenCalledWith(
+      "/proc/self/fd/2",
+      expect.anything(),
+    );
+    expect(d.stderrWrites).not.toHaveBeenCalled();
+    const { observe_progress: _flag, ...forwarded } = request;
+    expect(d.socket.write.mock.calls).toEqual([
+      [JSON.stringify({ ...forwarded, id: "hackerai-preview" }) + "\n"],
+    ]);
+  });
+
+  it.each<[string, DaemonOptions, number]>([
+    // Each six-byte write is whole or EAGAIN; the frame is dropped, not retried.
+    ["the stderr pipe is full", { stderrWriteError: "EAGAIN" }, 4],
+    // A nonblocking FIFO open without a reader fails instead of waiting.
+    ["the stderr pipe has no reader", { stderrOpenError: "ENXIO" }, 0],
+    // Never a synchronous TTY or regular-file write.
+    ["stderr is a terminal", { stderrKind: "tty" }, 0],
+    ["stderr is a regular file", { stderrKind: "file" }, 0],
+  ])(
+    "delivers no frames and keeps stdout, exit and the daemon request when %s",
+    (_case, options, attempts) => {
+      for (const act of [replied, expired]) {
+        const opted = daemon({
+          ...options,
+          request: { ...status, observe_progress: true },
+        });
+        act(opted);
+        const plain = daemon({ request: status });
+        act(plain);
+        expect(opted.stderr()).toBe("");
+        expect(opted.stderrWrites).toHaveBeenCalledTimes(attempts);
+        expect(opted.socket.write.mock.calls).toEqual(
+          plain.socket.write.mock.calls,
+        );
+        expect(opted.output.mock.calls).toEqual(plain.output.mock.calls);
+        expect(opted.exit.mock.calls).toEqual(plain.exit.mock.calls);
+      }
+    },
+  );
 });

@@ -1,0 +1,825 @@
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::authorization_connector_diagnostics::{
+    observe_connector_with_tcp_progress, observe_shared_send, shared_connector_layer,
+    ConnectorPhaseReport, ConnectorPhaseSnapshot,
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Operation {
+    Standard,
+    StreamCommand,
+}
+
+const STANDARD_DEADLINE: Duration = Duration::from_secs(8);
+const WINDOWS_STREAM_DEADLINE: Duration = Duration::from_secs(12);
+
+/// Windows streamed-command authorization reuses one client, so a POST can
+/// take an idle connection to the same endpoint instead of setting up a new
+/// one. The client is rebuilt this long after it was built, which bounds how
+/// long its proxy, resolver and TLS configuration can be reused.
+const SHARED_CLIENT_LIFETIME: Duration = Duration::from_secs(60);
+/// Idle connections kept for the shared client's one endpoint, and for how
+/// long. hyper re-sends only a request it never wrote, so a connection the
+/// server closes while idle cannot replay a delivered POST.
+const SHARED_MAX_IDLE: usize = 2;
+const SHARED_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+static SHARED: SharedClient = SharedClient::new();
+
+/// The client for one authorization POST to `endpoint`, already derived from
+/// the validated loaded origin, with the connector report for that POST
+/// alone. Run the send `within` the report's scope.
+pub(crate) fn client<H>(
+    operation: Operation,
+    endpoint: &str,
+    connector_observer: Option<H>,
+    tcp_progress: bool,
+) -> reqwest::Result<(reqwest::Client, Option<ConnectorPhaseReport<H>>)>
+where
+    H: FnOnce(ConnectorPhaseSnapshot),
+{
+    if cfg!(windows) && matches!(operation, Operation::StreamCommand) {
+        let client = SHARED.get(endpoint, Instant::now, || {
+            shared_builder(builder(operation)).build()
+        })?;
+        return Ok((
+            client,
+            observe_shared_send(connector_observer, tcp_progress),
+        ));
+    }
+    let (builder, report) =
+        observe_connector_with_tcp_progress(builder(operation), connector_observer, tcp_progress);
+    Ok((builder.build()?, report))
+}
+
+/// Only pool bounds and the per-send diagnostics layer are added; deadlines,
+/// redirects, proxies, resolver and TLS stay exactly as `base` sets them.
+fn shared_builder(base: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    shared_connector_layer(
+        base.pool_max_idle_per_host(SHARED_MAX_IDLE)
+            .pool_idle_timeout(SHARED_IDLE_TIMEOUT),
+    )
+}
+
+/// One slot: a different endpoint or an expired client replaces it. Only the
+/// client is kept; never a credential, approval or response.
+struct SharedClient(Mutex<Option<SharedSlot>>);
+
+struct SharedSlot {
+    endpoint: String,
+    built: Instant,
+    client: reqwest::Client,
+}
+
+impl SharedClient {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn get(
+        &self,
+        endpoint: &str,
+        clock: impl Fn() -> Instant,
+        build: impl FnOnce() -> reqwest::Result<reqwest::Client>,
+    ) -> reqwest::Result<reqwest::Client> {
+        let reusable = |slot: &SharedSlot, now: Instant| {
+            slot.endpoint == endpoint
+                && now.saturating_duration_since(slot.built) < SHARED_CLIENT_LIFETIME
+        };
+        if let Some(slot) = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|slot| reusable(slot, clock()))
+        {
+            return Ok(slot.client.clone());
+        }
+        // Reading the system proxy and setting up TLS can block. Build
+        // outside the lock so it cannot stop other sends from using the cache.
+        let client = build()?;
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let built = clock();
+        if let Some(slot) = slot.as_ref().filter(|slot| reusable(slot, built)) {
+            return Ok(slot.client.clone());
+        }
+        // A replaced client's idle connections close once its in-flight
+        // sends, which hold their own handle, finish.
+        *slot = Some(SharedSlot {
+            endpoint: endpoint.to_owned(),
+            built,
+            client: client.clone(),
+        });
+        Ok(client)
+    }
+}
+
+fn builder(operation: Operation) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if cfg!(windows) && matches!(operation, Operation::StreamCommand) {
+        // Slow Windows connections can leave too little time for the approval
+        // response. Allow up to eight seconds to connect and keep at least
+        // four seconds of the total budget for the same POST to finish.
+        builder
+            .connect_timeout(STANDARD_DEADLINE)
+            .timeout(WINDOWS_STREAM_DEADLINE)
+    } else {
+        builder.timeout(STANDARD_DEADLINE)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tower_layer::Layer;
+    use tower_service::Service;
+
+    #[derive(Clone)]
+    struct Delay(Duration);
+
+    impl<S> Layer<S> for Delay {
+        type Service = DelayedConnector<S>;
+
+        fn layer(&self, inner: S) -> Self::Service {
+            DelayedConnector {
+                inner,
+                delay: self.0,
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct DelayedConnector<S> {
+        inner: S,
+        delay: Duration,
+    }
+
+    impl<S, Request> Service<Request> for DelayedConnector<S>
+    where
+        S: Service<Request>,
+        S::Future: Send + 'static,
+    {
+        type Response = S::Response;
+        type Error = S::Error;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+        >;
+
+        fn poll_ready(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.inner.poll_ready(cx)
+        }
+
+        fn call(&mut self, request: Request) -> Self::Future {
+            let connecting = self.inner.call(request);
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                connecting.await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn authorization_windows_stream_leaves_time_to_read_a_late_connection() {
+        async fn post(
+            operation: Operation,
+            connector_delay: Duration,
+            response_delay: Duration,
+        ) -> (Result<serde_json::Value, reqwest::Error>, usize) {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let url = format!(
+                "http://{}/api/desktop/authorized-operation",
+                listener.local_addr().unwrap()
+            );
+            let received = std::sync::Arc::new(AtomicUsize::new(0));
+            let posts = received.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let posts = posts.clone();
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        let mut buffer = [0; 256];
+                        while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                            match socket.read(&mut buffer).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(count) => request.extend_from_slice(&buffer[..count]),
+                            }
+                        }
+                        if request.starts_with(b"POST /api/desktop/authorized-operation ") {
+                            posts.fetch_add(1, Ordering::Relaxed);
+                        }
+                        tokio::time::sleep(response_delay).await;
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"approved\":true}")
+                            .await;
+                    });
+                }
+            });
+            let response = builder(operation)
+                .no_proxy()
+                .connector_layer(Delay(connector_delay))
+                .build()
+                .unwrap()
+                .post(url)
+                .send()
+                .await;
+            // Consume the response while this case is still in flight. Other
+            // cases can take longer than this request's body deadline.
+            let result = match response {
+                Ok(response) => response.json().await,
+                Err(error) => Err(error),
+            };
+            server.abort();
+            (result, received.load(Ordering::Relaxed))
+        }
+
+        let delay = Duration::from_secs(6);
+        let late_headers = Duration::from_millis(4750);
+        let (
+            (standard, standard_posts),
+            (stream, stream_posts),
+            (stalled, stalled_posts),
+            (no_reply, no_reply_posts),
+        ) = tokio::join!(
+            post(Operation::Standard, delay, Duration::from_millis(2600)),
+            post(Operation::StreamCommand, delay, late_headers),
+            post(
+                Operation::StreamCommand,
+                Duration::from_secs(15),
+                late_headers
+            ),
+            post(
+                Operation::StreamCommand,
+                Duration::ZERO,
+                Duration::from_secs(30)
+            ),
+        );
+
+        assert!(standard.unwrap_err().is_timeout());
+        assert_eq!(standard_posts, 1);
+        assert_eq!(
+            stream.expect("stream authorization should receive approval after ten seconds"),
+            serde_json::json!({"approved": true})
+        );
+        assert_eq!(stream_posts, 1);
+        let error = stalled.unwrap_err();
+        assert!(error.is_timeout() && error.is_connect());
+        assert_eq!(stalled_posts, 0);
+        let error = no_reply.unwrap_err();
+        assert!(error.is_timeout() && !error.is_connect());
+        assert_eq!(no_reply_posts, 1);
+    }
+}
+
+/// The shared client against the pinned reqwest and hyper-util on loopback,
+/// composed as the native send composes it. Only proxies (disabled) and a
+/// test connector stall below the diagnostics layer differ.
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+    use crate::authorization_connector_diagnostics::{
+        observe_shared_send, within, ConnectorPhaseSnapshot,
+    };
+    use crate::authorization_response_diagnostics::{
+        observed_approval, ResponseHeadersClock, ResponseMitigationReceipt, ResponseReadSnapshot,
+        ResponseReadTiming, ResponseRejectionReceipt,
+    };
+    use crate::authorization_send_diagnostics::{
+        observed_send, OriginClass, SendFailureCause, SendFailureReceipt, SendTransportDetail,
+    };
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc;
+    use tower_layer::Layer;
+    use tower_service::Service;
+
+    /// A keep-alive endpoint. Each POST's reply is named by its id's prefix:
+    /// `approve`, `deny` (200 with `approved: false`), `forbid` (403), `hold`
+    /// (approve after 400 ms), `silent` (never answer) or `close` (read the
+    /// whole POST, then close without a response).
+    struct Server {
+        url: String,
+        connections: Arc<AtomicUsize>,
+        /// Every fully read POST: (connection number, id), in arrival order.
+        posts: Arc<Mutex<Vec<(usize, String)>>>,
+        arrived: mpsc::UnboundedReceiver<String>,
+    }
+
+    impl Server {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}/api/desktop/authorized-operation",
+                listener.local_addr().unwrap()
+            );
+            let connections = Arc::new(AtomicUsize::new(0));
+            let posts = Arc::new(Mutex::new(Vec::new()));
+            let (arrive, arrived) = mpsc::unbounded_channel();
+            let (counted, recorded) = (connections.clone(), posts.clone());
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let connection = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::spawn(serve(socket, connection, recorded.clone(), arrive.clone()));
+                }
+            });
+            Self {
+                url,
+                connections,
+                posts,
+                arrived,
+            }
+        }
+
+        /// Waits until the server has read this POST in full.
+        async fn received(&mut self, id: &str) {
+            loop {
+                let arrived = tokio::time::timeout(Duration::from_secs(5), self.arrived.recv())
+                    .await
+                    .expect("the POST arrives")
+                    .unwrap();
+                if arrived == id {
+                    return;
+                }
+            }
+        }
+
+        fn posts(&self) -> Vec<(usize, String)> {
+            self.posts.lock().unwrap().clone()
+        }
+
+        fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
+        }
+    }
+
+    async fn serve(
+        mut socket: TcpStream,
+        connection: usize,
+        posts: Arc<Mutex<Vec<(usize, String)>>>,
+        arrive: mpsc::UnboundedSender<String>,
+    ) {
+        let mut pending = Vec::new();
+        loop {
+            let head_end = loop {
+                if let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break end + 4;
+                }
+                let mut buffer = [0u8; 1024];
+                match socket.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => pending.extend_from_slice(&buffer[..n]),
+                }
+            };
+            let head = String::from_utf8_lossy(&pending[..head_end]).to_ascii_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse().unwrap())
+                .unwrap_or(0);
+            while pending.len() < head_end + length {
+                let mut buffer = [0u8; 1024];
+                match socket.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => pending.extend_from_slice(&buffer[..n]),
+                }
+            }
+            let body: Vec<u8> = pending.drain(..head_end + length).skip(head_end).collect();
+            let id = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            posts.lock().unwrap().push((connection, id.clone()));
+            let _ = arrive.send(id.clone());
+            let (status, json) = match id.split('-').next().unwrap() {
+                "approve" => ("200 OK", r#"{"approved":true}"#),
+                "deny" => ("200 OK", r#"{"approved":false}"#),
+                "forbid" => ("403 Forbidden", r#"{"error":"forbidden"}"#),
+                "hold" => {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    ("200 OK", r#"{"approved":true}"#)
+                }
+                "silent" => {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    return;
+                }
+                "close" => return,
+                other => panic!("unscripted reply {other}"),
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{json}",
+                json.len()
+            );
+            if socket.write_all(response.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Scripted below the diagnostics layer: each connector call either
+    /// connects or stalls before any TCP attempt, as the production timeouts
+    /// did, until the test ends.
+    #[derive(Clone)]
+    struct Stall(Arc<Mutex<VecDeque<bool>>>);
+
+    impl Stall {
+        fn connecting(script: impl IntoIterator<Item = bool>) -> Self {
+            Self(Arc::new(Mutex::new(script.into_iter().collect())))
+        }
+
+        fn unused_calls(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+    }
+
+    impl<S> Layer<S> for Stall {
+        type Service = StalledConnector<S>;
+
+        fn layer(&self, inner: S) -> Self::Service {
+            StalledConnector {
+                inner,
+                script: self.clone(),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct StalledConnector<S> {
+        inner: S,
+        script: Stall,
+    }
+
+    impl<S, Request> Service<Request> for StalledConnector<S>
+    where
+        S: Service<Request>,
+        S::Future: Send + 'static,
+        S::Response: Send + 'static,
+        S::Error: Send + 'static,
+    {
+        type Response = S::Response;
+        type Error = S::Error;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+        >;
+
+        fn poll_ready(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.inner.poll_ready(cx)
+        }
+
+        fn call(&mut self, request: Request) -> Self::Future {
+            let connect = self
+                .script
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("a scripted connector call");
+            if connect {
+                Box::pin(self.inner.call(request))
+            } else {
+                Box::pin(std::future::pending())
+            }
+        }
+    }
+
+    fn shared_client(server: &Server, stall: Stall) -> reqwest::Client {
+        SharedClient::new()
+            .get(&server.url, Instant::now, || {
+                shared_builder(
+                    builder(Operation::StreamCommand)
+                        .no_proxy()
+                        .connector_layer(stall),
+                )
+                .build()
+            })
+            .unwrap()
+    }
+
+    fn post(client: &reqwest::Client, server: &Server, id: &str) -> reqwest::RequestBuilder {
+        client
+            .post(&server.url)
+            .json(&serde_json::json!({ "id": id, "digest": "synthetic" }))
+    }
+
+    /// The approval decision, read as the native path reads it.
+    async fn decision(response: reqwest::Response) -> Result<(), String> {
+        observed_approval(
+            response,
+            OriginClass::Localhost,
+            None::<fn(ResponseRejectionReceipt, ResponseMitigationReceipt)>,
+            None::<fn(ResponseReadSnapshot)>,
+            None::<ResponseHeadersClock<fn(ResponseReadTiming)>>,
+        )
+        .await
+    }
+
+    /// An unobserved send's approval.
+    async fn approval(request: reqwest::RequestBuilder) -> Result<(), String> {
+        decision(request.send().await.map_err(|error| error.to_string())?).await
+    }
+
+    struct Observed {
+        result: reqwest::Result<reqwest::Response>,
+        send_failures: usize,
+        /// The send failure's connector snapshot, in its wire form.
+        snapshots: Vec<serde_json::Value>,
+        /// The same record as read at a response's headers.
+        at_headers: Option<serde_json::Value>,
+    }
+
+    /// One send with the connector channel and, as the native stream send
+    /// on Windows, the TCP progress opt-in (ignored elsewhere).
+    async fn observed(request: reqwest::RequestBuilder) -> Observed {
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let delivered = snapshots.clone();
+        let report = observe_shared_send(
+            Some(move |snapshot: ConnectorPhaseSnapshot| {
+                delivered
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::to_value(snapshot).unwrap())
+            }),
+            true,
+        )
+        .unwrap();
+        let (scope, probe) = (report.scope(), report.probe());
+        let failures = Arc::new(AtomicUsize::new(0));
+        let counted = failures.clone();
+        let send_observer = Some(
+            move |_: SendFailureReceipt, _: SendFailureCause, _: SendTransportDetail| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let started = Instant::now();
+        let result = within(
+            Some(scope),
+            observed_send(
+                request,
+                OriginClass::Localhost,
+                crate::authorization_connector_diagnostics::with_connector_phase(
+                    send_observer,
+                    Some(report),
+                ),
+            ),
+        )
+        .await;
+        let at_headers = result
+            .as_ref()
+            .ok()
+            .and_then(|_| probe.at_headers(started.elapsed()))
+            .map(|snapshot| serde_json::to_value(snapshot).unwrap());
+        let snapshots = snapshots.lock().unwrap().clone();
+        Observed {
+            result,
+            send_failures: failures.load(Ordering::SeqCst),
+            snapshots,
+            at_headers,
+        }
+    }
+
+    fn on(connection: usize, ids: &[&str]) -> Vec<(usize, String)> {
+        ids.iter().map(|id| (connection, id.to_string())).collect()
+    }
+
+    #[tokio::test]
+    async fn authorization_shared_client_delivers_a_second_post_on_a_warm_connection_while_a_new_one_stalls(
+    ) {
+        let mut server = Server::start().await;
+        // The warm connection's own call connects; the next call stalls.
+        let stall = Stall::connecting([true, false]);
+        let client = shared_client(&server, stall.clone());
+        let warm = observed(post(&client, &server, "approve-warm")).await;
+        assert_eq!(decision(warm.result.unwrap()).await, Ok(()));
+        // A shared send's own call that carried it keeps its headers phase.
+        let headers = warm.at_headers.expect("its own connection");
+        assert_eq!(
+            (headers["phase"].as_str(), headers["attempts"].as_u64()),
+            (Some("connected"), Some(1))
+        );
+
+        let busy = tokio::spawn(approval(post(&client, &server, "hold-busy")));
+        server.received("hold-busy").await;
+        // No idle connection: this POST starts a new connection, which
+        // stalls before TCP, and is then given the warm one when it frees.
+        let started = Instant::now();
+        let second = observed(post(&client, &server, "approve-second")).await;
+        let response = second.result.expect("the warm connection answers");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(decision(response).await, Ok(()));
+        assert_eq!(busy.await.unwrap(), Ok(()));
+        assert_eq!(stall.unused_calls(), 0, "the second POST's call started");
+        assert_eq!(server.connections(), 1);
+        // Each POST once, all on the one warm connection.
+        assert_eq!(
+            server.posts(),
+            on(1, &["approve-warm", "hold-busy", "approve-second"])
+        );
+        assert_eq!((second.send_failures, second.snapshots.len()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn authorization_shared_client_never_replays_a_consumed_post_on_a_reused_connection() {
+        let mut server = Server::start().await;
+        let client = shared_client(&server, Stall::connecting([true, true]));
+        assert_eq!(
+            approval(post(&client, &server, "approve-warm")).await,
+            Ok(())
+        );
+
+        // Read in full on the reused connection, which then closes unanswered.
+        let error = post(&client, &server, "close-consumed")
+            .send()
+            .await
+            .expect_err("a closed connection is not an answer");
+        assert!(!error.is_timeout(), "{error}");
+        server.received("close-consumed").await;
+        // Give an unexpected replay time to arrive before counting.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(server.posts(), on(1, &["approve-warm", "close-consumed"]));
+        assert_eq!(server.connections(), 1);
+
+        // The client still works, on a new connection.
+        assert_eq!(
+            approval(post(&client, &server, "approve-after")).await,
+            Ok(())
+        );
+        assert_eq!(server.posts()[2], (2, "approve-after".to_string()));
+    }
+
+    #[tokio::test]
+    async fn authorization_shared_client_still_fails_denied_approvals() {
+        let server = Server::start().await;
+        let client = shared_client(&server, Stall::connecting([true]));
+        let mut results = Vec::new();
+        for id in ["approve-1", "deny-2", "approve-3", "forbid-4", "approve-5"] {
+            results.push(approval(post(&client, &server, id)).await.is_ok());
+        }
+        assert_eq!(results, [true, false, true, false, true]);
+        // Every decision came from its own POST on the one reused connection.
+        assert_eq!(
+            server.posts(),
+            on(
+                1,
+                &["approve-1", "deny-2", "approve-3", "forbid-4", "approve-5"]
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn authorization_shared_sends_report_only_their_own_connector_calls() {
+        let mut server = Server::start().await;
+        // warm, stalled, second warm, stalled
+        let stall = Stall::connecting([true, false, true, false]);
+        let client = shared_client(&server, stall.clone());
+        assert_eq!(
+            approval(post(&client, &server, "approve-warm")).await,
+            Ok(())
+        );
+
+        // One send holds the warm connection while another stalls in its own
+        // new connection; both fail at their own deadlines.
+        let reused = tokio::spawn(observed(
+            post(&client, &server, "silent-reused").timeout(Duration::from_millis(1500)),
+        ));
+        server.received("silent-reused").await;
+        let stalled =
+            observed(post(&client, &server, "approve-stalled").timeout(Duration::from_millis(800)))
+                .await;
+        let reused = reused.await.unwrap();
+        assert!(stalled.result.unwrap_err().is_timeout());
+        assert!(reused.result.unwrap_err().is_timeout());
+        assert_eq!(stalled.snapshots.len(), 1);
+        let snapshot = &stalled.snapshots[0];
+        assert_eq!(
+            (snapshot["phase"].as_str(), snapshot["attempts"].as_u64()),
+            (Some("pending"), Some(1))
+        );
+        assert!(snapshot["elapsedMs"].as_u64().unwrap() >= 700, "{snapshot}");
+        // Stalled before any TCP attempt, as the production timeouts were.
+        if cfg!(windows) {
+            assert_eq!(
+                (&snapshot["version"], &snapshot["tcpProgress"]),
+                (
+                    &serde_json::json!(2),
+                    &serde_json::json!("no_tcp_attempt_observed")
+                )
+            );
+        } else {
+            assert_eq!(snapshot["version"], 1);
+        }
+        // The reused connection's send made no call, and never counts the
+        // concurrent send's stalled one.
+        assert_eq!(
+            reused.snapshots,
+            [serde_json::json!({
+                "version": 1, "phase": "not_started", "attempts": 0, "elapsedMs": null
+            })]
+        );
+
+        // A send whose own call stalls, then is carried by a freed warm
+        // connection and fails there: its call outlived it, so no phase.
+        assert_eq!(
+            approval(post(&client, &server, "approve-rewarm")).await,
+            Ok(())
+        );
+        let busy = tokio::spawn(approval(post(&client, &server, "hold-busy")));
+        server.received("hold-busy").await;
+        let carried =
+            observed(post(&client, &server, "silent-carried").timeout(Duration::from_millis(1500)))
+                .await;
+        assert_eq!(busy.await.unwrap(), Ok(()));
+        assert!(carried.result.unwrap_err().is_timeout());
+        assert_eq!((carried.send_failures, carried.snapshots.len()), (1, 0));
+        assert_eq!(stall.unused_calls(), 0);
+        assert_eq!(server.connections(), 2);
+        assert_eq!(
+            server.posts(),
+            [
+                on(1, &["approve-warm", "silent-reused"]),
+                on(2, &["approve-rewarm", "hold-busy", "silent-carried"]),
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn authorization_shared_client_is_reused_only_for_its_exact_endpoint_and_lifetime() {
+        let slot = SharedClient::new();
+        let builds = AtomicUsize::new(0);
+        let build = || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            reqwest::Client::builder().build()
+        };
+        let production = "https://hackerai.co/api/desktop/authorized-operation";
+        let local = "http://localhost:3000/api/desktop/authorized-operation";
+        let start = Instant::now();
+        let expiry = start + SHARED_CLIENT_LIFETIME;
+        let mut built = Vec::new();
+        for (endpoint, at) in [
+            (production, start),
+            (production, expiry - Duration::from_millis(1)),
+            (local, start),
+            (production, start),
+            (production, start + Duration::from_secs(1)),
+            (production, expiry),
+        ] {
+            slot.get(endpoint, || at, build).unwrap();
+            built.push(builds.load(Ordering::SeqCst));
+        }
+        // Reused within its lifetime; a different endpoint replaces the one
+        // slot; an expired client is rebuilt.
+        assert_eq!(built, [1, 1, 2, 3, 3, 4]);
+    }
+
+    #[test]
+    fn authorization_shared_client_rechecks_competing_slot_age_after_build() {
+        let endpoint = "http://localhost:3000/api/desktop/authorized-operation";
+        let start = Instant::now();
+        let competing_built = start + Duration::from_secs(1);
+        let expiry = competing_built + SHARED_CLIENT_LIFETIME;
+
+        for (finished, expected_built) in [
+            (expiry - Duration::from_millis(1), competing_built),
+            (expiry, expiry),
+        ] {
+            let cache = SharedClient::new();
+            let time = std::cell::Cell::new(start);
+            let build = || reqwest::Client::builder().no_proxy().build();
+            cache
+                .get(
+                    endpoint,
+                    || time.get(),
+                    || {
+                        // A competing caller fills the cache while this client builds.
+                        time.set(competing_built);
+                        cache.get(endpoint, || time.get(), build)?;
+                        time.set(finished);
+                        build()
+                    },
+                )
+                .unwrap();
+
+            assert_eq!(
+                cache.0.lock().unwrap().as_ref().unwrap().built,
+                expected_built
+            );
+        }
+    }
+}

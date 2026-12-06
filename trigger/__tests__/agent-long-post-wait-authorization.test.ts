@@ -165,10 +165,27 @@ describe("agent-long post-wait authorization contract", () => {
     );
   });
 
+  it("rechecks capacity through the allowance-aware check after every kind of wait", () => {
+    for (const name of [
+      "revalidateAfterApprovalSuspend",
+      "revalidateAfterUserWait",
+      "revalidateAfterAutoReview",
+    ]) {
+      const start = findRequiredSource(`const ${name} = async (`);
+      const end = taskSource.indexOf("\n            };\n", start);
+      const body = taskSource.slice(start, end);
+      expect(body).toContain("await assertResumedAgentRunCapacity({");
+      expect(body).toContain(
+        "admittedAllowanceReservation: paidDailyFreeAllowanceReservation",
+      );
+      expect(body).not.toMatch(/^\s{14}await checkRateLimitCapacity\(/m);
+    }
+  });
+
   it("excludes suspension time and rechecks cost capacity under reacquired free concurrency", () => {
     const beforeSuspend = taskSource.indexOf("await beforeSuspend()");
     const claimSlot = taskSource.indexOf(
-      "approvalPendingMarked = await claimApprovalSlot(",
+      "const slotClaim = await claimApprovalSlot(",
       beforeSuspend,
     );
     const pause = taskSource.indexOf(
@@ -195,6 +212,21 @@ describe("agent-long post-wait authorization contract", () => {
     expect(taskSource).toMatch(/beforeSuspend:[\s\S]*releaseFreeRunLockOnce/);
     expect(capacity).toBeGreaterThan(-1);
     expect(reacquire).toBeGreaterThan(capacity);
+    expect(cost).toBeGreaterThan(reacquire);
+  });
+
+  it("rechecks the free monthly cap when a free run takes its lock back without an approval", () => {
+    const keepLock = findRequiredSource("const keepFreeRunLock");
+    const callbackStart = findRequiredSource(
+      "reacquire: async () =>",
+      keepLock,
+    );
+    const callbackEnd = findRequiredSource("stopRun:", callbackStart);
+    const callback = taskSource.slice(callbackStart, callbackEnd);
+    const reacquire = callback.indexOf("await acquireFreeRunConcurrencyLock(");
+    const cost = callback.indexOf("await checkFreeMonthlyCostLimit(");
+
+    expect(reacquire).toBeGreaterThan(-1);
     expect(cost).toBeGreaterThan(reacquire);
   });
 
@@ -279,7 +311,7 @@ describe("agent-long post-wait authorization contract", () => {
       postCatchApproveCheck,
     );
     const markPending = findRequiredSource(
-      "approvalPendingMarked = await claimApprovalSlot(",
+      "const slotClaim = await claimApprovalSlot(",
       approvalSessionCheck,
     );
     const waitForApproval = findRequiredSource(

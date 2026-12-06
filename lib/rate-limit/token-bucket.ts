@@ -8,17 +8,13 @@ import {
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
-import {
-  ABLITERATION_MODEL_ID,
-  ABLITERATION_MODEL_KEY,
-  ABLITERATION_BASE_PRICING,
-  ABLITERATION_LARGE_V2_MODEL_ID,
-  ABLITERATION_LARGE_V2_MODEL_KEY,
-  ABLITERATION_LARGE_V2_PRICING,
-  ABLITERATION_LARGE_FLASH_MODEL_ID,
-  ABLITERATION_LARGE_FLASH_PRICING,
-} from "@/lib/ai/abliteration";
 import { randomUUID } from "node:crypto";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import {
+  ERGO_1_CANONICAL_SLUG,
+  ERGO_1_SLUG,
+  MAX_ERGO_MODEL_KEY,
+} from "@/lib/experiments/max-ergo-keys";
 import { limitPaidBucket } from "./paid-bucket";
 import { ChatSDKError } from "@/lib/errors";
 import type {
@@ -41,6 +37,7 @@ import {
 } from "@/lib/limit-pressure";
 import { isUserRateLimitKey } from "./key-cleanup";
 import {
+  MONTHLY_CREDITS,
   NORMAL_USAGE_MULTIPLIER,
   POINTS_PER_DOLLAR,
   includedPointsToExtraUsagePoints,
@@ -86,6 +83,14 @@ const GROK_4_6_LONG_CONTEXT_PRICING: ModelPricing = {
   cacheWrite: 4.0,
 };
 const GROK_4_6_LONG_CONTEXT_PROMPT_TOKENS = 200_000;
+// Amazon Bedrock US rate, the higher of Ergo's Bedrock endpoints, as a
+// ceiling. Provider-reported actual costs remain authoritative.
+const ERGO_1_PRICING: ModelPricing = {
+  input: 1.1,
+  output: 3.3,
+  cacheRead: 0.033,
+  cacheWrite: 1.1,
+};
 const DEEPSEEK_V4_FLASH_PRICING: ModelPricing = {
   input: 0.09,
   output: 0.18,
@@ -159,19 +164,15 @@ const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
   [DEEPSEEK_1017_CANONICAL_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
   [INFERENCE_CYBER_MODEL_ID]: INFERENCE_CYBER_PRICING,
   [INFERENCE_CYBER_MODEL_KEY]: INFERENCE_CYBER_PRICING,
-  [ABLITERATION_MODEL_KEY]: ABLITERATION_LARGE_FLASH_PRICING,
-  [ABLITERATION_MODEL_ID]: ABLITERATION_BASE_PRICING,
-  [ABLITERATION_LARGE_V2_MODEL_KEY]: ABLITERATION_LARGE_FLASH_PRICING,
-  [ABLITERATION_LARGE_V2_MODEL_ID]: ABLITERATION_LARGE_V2_PRICING,
-  [ABLITERATION_LARGE_FLASH_MODEL_ID]: ABLITERATION_LARGE_FLASH_PRICING,
   // Grok 4.6 shares the $2/$6 base rate, with a 2x tier from 200k prompt
   // tokens handled by getModelPricing when the input size is available.
   "model-grok-4.6": GROK_4_6_BASE_PRICING,
-  "model-grok-4.6-pro": GROK_4_6_BASE_PRICING,
+  [GROK_4_6_BEDROCK_MODEL_KEY]: GROK_4_6_BASE_PRICING,
+  [MAX_ERGO_MODEL_KEY]: ERGO_1_PRICING,
+  [ERGO_1_SLUG]: ERGO_1_PRICING,
+  [ERGO_1_CANONICAL_SLUG]: ERGO_1_PRICING,
   "model-grok-4.5": GROK_4_6_BASE_PRICING,
   "model-grok-4.5-pro": GROK_4_6_BASE_PRICING,
-  "ask-model": GROK_4_6_BASE_PRICING,
-  "agent-model": GROK_4_6_BASE_PRICING,
   "fallback-agent-model": GROK_4_6_BASE_PRICING,
   "fallback-ask-model": GROK_4_6_BASE_PRICING,
   // Ask allowance rescue and free Agent use V4.1. Historical provider
@@ -180,16 +181,10 @@ const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
   "ask-model-free-glm": GLM_5_3_FLASH_PRICING,
   "ask-model-free-deepseek-v41": DEEPSEEK_V4_1_FLASH_PRICING,
   "agent-model-free": DEEPSEEK_V4_1_FLASH_PRICING,
-  // Persisted registry alias now executes V4.1, including without response metadata.
-  "model-deepseek-v4-flash-0731": DEEPSEEK_V4_1_FLASH_PRICING,
-  "model-deepseek-v4-pro": DEEPSEEK_V4_PRO_PRICING,
   "model-deepseek-v4-pro-0813": DEEPSEEK_V4_PRO_PRICING,
   "model-deepseek-v4-flash-vision": DEEPSEEK_V4_1_FLASH_PRICING,
   "model-deepseek-v4-flash-vision-pro": DEEPSEEK_V4_1_FLASH_PRICING,
-  // Persisted Max compatibility key; the active provider route is Kimi K3.
-  "model-opus-4.6": KIMI_K3_PRICING,
   // Baseline OpenRouter rates: $0.76 in / $2.42 out per 1M tokens.
-  "model-glm-5.2": GLM_5_2_PRICING,
   // OpenRouter rates: $1.40 in / $4.40 out / $0.26 cached input per 1M tokens.
   "model-glm-5.3": GLM_5_3_PRICING,
   "model-glm-5.3-flash": GLM_5_3_FLASH_PRICING,
@@ -223,9 +218,7 @@ const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
 
 const GROK_4_6_MODEL_IDS = new Set([
   "model-grok-4.6",
-  "model-grok-4.6-pro",
-  "ask-model",
-  "agent-model",
+  GROK_4_6_BEDROCK_MODEL_KEY,
   "fallback-agent-model",
   "fallback-ask-model",
   "x-ai/grok-4.6",
@@ -619,15 +612,6 @@ export const calculateRawModelUsageCostDollars = ({
 // Budget Limits
 // =============================================================================
 
-/** Monthly credit amounts per tier. */
-const MONTHLY_CREDITS: Record<string, number> = {
-  free: 0,
-  pro: 250_000,
-  "pro-plus": 600_000, // $60
-  ultra: 2_000_000, // $200
-  team: 400_000, // $40
-};
-
 /**
  * Get monthly budget limit for a subscription tier (shared between agent and ask modes).
  * @returns { monthly: monthly budget in points }
@@ -856,6 +840,108 @@ return {
   recoveredFromPaymentFailure and 1 or 0,
   recoveredFromPaymentFailure and existingTransitionAtMs or 0
 }
+`;
+
+// Record the verified paid annual invoice as the bucket's latest paid
+// transition, so APPLY_PAID_BUCKET_RESET_SCRIPT and
+// FREEZE_DELINQUENT_BUCKET_SCRIPT reject older invoices and cannot install or
+// restore a monthly deadline. Holds, another subscription, newer evidence and
+// ties leave the bucket unchanged.
+//
+// - Missing bucket: create a marker-only hash. The paid limiter initializes it
+//   exactly like a missing bucket; its TTL equals a fresh bucket's first one.
+// - Timer-only bucket: add the marker, keeping balance and expiry.
+// - Monthly deadline: remove only that deadline. The first timer refill uses
+//   the bucket's own boundary. The deadline must equal the credited Stripe
+//   period, or belong to a completed tier-change migration whose receipt
+//   matches the invoice the credit reverses (KEYS[2]) and whose hash has
+//   the proration fields with no conflicting billing transition.
+//
+// Current balance, allocation and spend are preserved; the annual allocation
+// is scheduled for the first timer refill.
+const RESTORE_ANNUAL_ALLOWANCE_SCHEDULE_SCRIPT = `
+local bucketKey = KEYS[1]
+local migrationReceiptKey = KEYS[2]
+local subscriptionId = ARGV[1]
+local invoiceId = ARGV[2]
+local transitionAtMs = tonumber(ARGV[3])
+local replacedPeriodEndMs = tonumber(ARGV[4])
+local interval = tonumber(ARGV[5])
+local nextAllocation = tonumber(ARGV[6])
+local tierMax = tonumber(ARGV[7])
+
+local function recordPaidTransition()
+  redis.call(
+    "HSET",
+    bucketKey,
+    "billingTransitionType", "paid",
+    "billingTransitionAtMs", transitionAtMs,
+    "billingSubscriptionId", subscriptionId,
+    "billingInvoiceId", invoiceId
+  )
+end
+
+if redis.call("EXISTS", bucketKey) == 0 then
+  recordPaidTransition()
+  redis.call("PEXPIRE", bucketKey, 2 * interval)
+  return "recorded"
+end
+
+local periodEnd = tonumber(redis.call("HGET", bucketKey, "billingPeriodEndMs"))
+local transitionType = redis.call("HGET", bucketKey, "billingTransitionType")
+local existingSubscriptionId = redis.call("HGET", bucketKey, "billingSubscriptionId")
+local existingInvoiceId = redis.call("HGET", bucketKey, "billingInvoiceId")
+local existingTransitionAtMs = tonumber(redis.call("HGET", bucketKey, "billingTransitionAtMs"))
+
+if not periodEnd
+  and transitionType == "paid"
+  and existingSubscriptionId == subscriptionId
+  and existingInvoiceId == invoiceId then
+  return "already_applied"
+end
+if transitionType == "payment_failed" then
+  return "held"
+end
+if existingSubscriptionId and existingSubscriptionId ~= subscriptionId then
+  return "other_subscription"
+end
+if existingTransitionAtMs and existingTransitionAtMs >= transitionAtMs then
+  return "stale"
+end
+
+if not periodEnd then
+  recordPaidTransition()
+  redis.call("HSET", bucketKey, "nextCycleAllocation", nextAllocation)
+  return "recorded"
+end
+
+if periodEnd ~= replacedPeriodEndMs then
+  local startedAt = tonumber(redis.call("HGET", bucketKey, "cycleStartedAt"))
+  local migrated = migrationReceiptKey
+    and redis.call("EXISTS", migrationReceiptKey) == 1
+    and not transitionType
+    and not existingSubscriptionId
+    and not existingInvoiceId
+    and not existingTransitionAtMs
+    and redis.call("HEXISTS", bucketKey, "tierChangeConsumedOffset") == 1
+    and tonumber(redis.call("HGET", bucketKey, "cycleTierMax")) == tierMax
+    and startedAt
+    and startedAt <= transitionAtMs
+    and startedAt < periodEnd
+  if not migrated then
+    return "deadline_mismatch"
+  end
+end
+
+redis.call("HDEL", bucketKey, "billingPeriodEndMs")
+redis.call(
+  "HSET",
+  bucketKey,
+  "refilledAt", periodEnd - interval,
+  "nextCycleAllocation", nextAllocation
+)
+recordPaidTransition()
+return "applied"
 `;
 
 const enforceStoredCycleAllocation = async (
@@ -1817,6 +1903,94 @@ export const resetRateLimitBucketAfterPayment = async (
         paymentFailureAtMs: paymentFailureAtMsRaw,
       }),
   };
+};
+
+export type AnnualAllowanceScheduleOutcome =
+  | "applied"
+  | "recorded"
+  | "already_applied"
+  | "held"
+  | "other_subscription"
+  | "stale"
+  | "deadline_mismatch";
+
+const ANNUAL_ALLOWANCE_SCHEDULE_OUTCOMES = new Set<string>([
+  "applied",
+  "recorded",
+  "already_applied",
+  "held",
+  "other_subscription",
+  "stale",
+  "deadline_mismatch",
+]);
+
+/**
+ * Move a same-tier monthly bucket onto the annual 30-day refill schedule after
+ * a paid monthly-to-annual change, and record that invoice so older monthly
+ * invoices cannot install a deadline afterwards. Current usage and cap are
+ * preserved; the annual allocation takes effect at the first timer refill.
+ * "applied" and "recorded" change the bucket; other outcomes leave it as is.
+ */
+export const restoreAnnualAllowanceSchedule = async (
+  userId: string,
+  subscription: SubscriptionTier,
+  transition: BillingCreditTransitionIdentity & {
+    replacedPeriodEndMs: number;
+    /** Invoice whose debit the signed credit reverses, when Stripe names it. */
+    creditedInvoiceId?: string;
+    /** Price-specific annual allowance; defaults to the tier allowance. */
+    cycleAllocationPoints?: number;
+  },
+): Promise<AnnualAllowanceScheduleOutcome> => {
+  const redis = createRedisClient();
+  if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
+
+  const tierMax = MONTHLY_CREDITS[subscription] ?? 0;
+  if (tierMax <= 0) {
+    throw new Error(
+      `Cannot restore an annual allowance for tier "${subscription}"`,
+    );
+  }
+  const { occurredAtMs, replacedPeriodEndMs, creditedInvoiceId } = transition;
+  if (
+    !Number.isSafeInteger(replacedPeriodEndMs) ||
+    replacedPeriodEndMs <= 0 ||
+    !Number.isFinite(occurredAtMs) ||
+    occurredAtMs <= 0
+  ) {
+    throw new Error("Invalid annual allowance transition");
+  }
+
+  const outcome = await redis.eval<
+    [string, string, number, number, number, number, number],
+    string
+  >(
+    RESTORE_ANNUAL_ALLOWANCE_SCHEDULE_SCRIPT,
+    [
+      getMonthlyBucketKey(userId, subscription),
+      // A completed tier change records its receipt under the paid invoice.
+      ...(creditedInvoiceId
+        ? [
+            tierChangeCompletedKey(
+              tierChangeStashKey(userId, creditedInvoiceId),
+            ),
+          ]
+        : []),
+    ],
+    [
+      transition.subscriptionId,
+      transition.invoiceId,
+      Math.floor(occurredAtMs),
+      replacedPeriodEndMs,
+      THIRTY_DAYS_SECONDS * 1000,
+      normalizeCycleAllocation(tierMax, transition.cycleAllocationPoints),
+      tierMax,
+    ],
+  );
+  if (!ANNUAL_ALLOWANCE_SCHEDULE_OUTCOMES.has(outcome)) {
+    throw new Error("Unexpected annual allowance transition result");
+  }
+  return outcome as AnnualAllowanceScheduleOutcome;
 };
 
 export type CycleAllocationCapResult = {

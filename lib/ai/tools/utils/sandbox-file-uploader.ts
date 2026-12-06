@@ -59,6 +59,16 @@ export type GeneratedFileTransferAttemptFailure = ReturnType<
   sandbox_type: "cloud" | "desktop" | "remote-connection";
 };
 
+/** The fresh stat taken after every transfer attempt reported a signature
+ * rejection (HAC-147). Separates a file still changing from one whose stat and
+ * upload disagree while it stays the same size. */
+export type GeneratedFileSizeRefresh = {
+  sandbox_type: GeneratedFileTransferAttemptFailure["sandbox_type"];
+  size_refresh_result: "grew" | "shrank" | "unchanged" | "stat_failed";
+  /** Only after a changed size: whether the re-signed upload succeeded. */
+  size_refresh_retry?: "succeeded" | "failed";
+};
+
 /**
  * Mint a fresh, user-scoped download URL for a previously uploaded sandbox
  * file. Presigned S3 URLs are intentionally not persisted in tool output
@@ -67,6 +77,7 @@ export type GeneratedFileTransferAttemptFailure = ReturnType<
 export async function getSandboxUploadedFileUrl(args: {
   fileId: Id<"files">;
   userId: string;
+  signal?: AbortSignal;
 }): Promise<string | undefined> {
   if (!process.env.NEXT_PUBLIC_CONVEX_URL) {
     throw new Error(
@@ -81,7 +92,7 @@ export async function getSandboxUploadedFileUrl(args: {
     );
   }
 
-  const urls = await getConvexClient().action(
+  const urls = await getConvexClient(args.signal).action(
     api.s3Actions.getFileUrlsByFileIdsAction,
     {
       serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY,
@@ -442,11 +453,12 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
   fullPath: string;
   uploadUrl: string;
   mediaType: string;
+  signedContentLength: number;
   onFailure?: (
     failure: GeneratedFileTransferAttemptFailure,
   ) => void | Promise<void>;
 }): Promise<void> {
-  const { sandbox, fullPath, uploadUrl, mediaType } = args;
+  const { sandbox, fullPath, uploadUrl, mediaType, signedContentLength } = args;
   const fileName = getFileNameFromPath(sandbox, fullPath);
   const sandboxType = getSandboxLogFields(sandbox).sandbox_type;
   const reportFailure = (
@@ -497,7 +509,12 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
     typeof sandbox.files.uploadToUrl === "function"
   ) {
     try {
-      await sandbox.files.uploadToUrl(fullPath, uploadUrl, mediaType);
+      await sandbox.files.uploadToUrl(
+        fullPath,
+        uploadUrl,
+        mediaType,
+        signedContentLength,
+      );
       return;
     } catch (error) {
       reportFailure("native", error);
@@ -522,6 +539,7 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
     fullPath,
     uploadUrl,
     mediaType,
+    { signedContentLength },
   );
   try {
     result = await sandbox.commands.run(
@@ -575,10 +593,37 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
   }
 }
 
+/**
+ * Upload bytes already held by the server, so the stored object is exactly
+ * what the caller read and validated rather than the path's current content.
+ */
+async function uploadContentToUrl(args: {
+  content: Uint8Array<ArrayBuffer>;
+  uploadUrl: string;
+  mediaType: string;
+}): Promise<void> {
+  const response = await fetch(args.uploadUrl, {
+    method: "PUT",
+    headers: { "Content-Type": args.mediaType },
+    body: args.content,
+    signal: AbortSignal.timeout(SANDBOX_UPLOAD_TIMEOUT_MS),
+  });
+  // The URL is signed; keep it and the response body out of the error.
+  if (!response.ok) {
+    throw new Error(`Failed to upload file content: HTTP ${response.status}`);
+  }
+}
+
 export async function uploadSandboxFileToConvex(args: {
   sandbox: AnySandbox;
   userId: string;
   fullPath: string;
+  /**
+   * Exact bytes read from fullPath and validated by the caller. When present,
+   * the sandbox path is neither stated nor read again; fullPath only names
+   * the file.
+   */
+  content?: Uint8Array<ArrayBuffer>;
   mediaType?: string;
   name?: string;
   storageRegion?: S3StorageRegion;
@@ -589,6 +634,7 @@ export async function uploadSandboxFileToConvex(args: {
   onTransferAttemptFailure?: (
     failure: GeneratedFileTransferAttemptFailure,
   ) => void | Promise<void>;
+  onSizeRefresh?: (refresh: GeneratedFileSizeRefresh) => void | Promise<void>;
 }): Promise<UploadedFileInfo> {
   const recordPhase = (phase: GeneratedFileUploadPhase) => {
     try {
@@ -614,14 +660,12 @@ export async function uploadSandboxFileToConvex(args: {
     );
   }
 
-  const { sandbox, userId, fullPath } = args;
+  const { sandbox, userId, fullPath, content } = args;
   const mediaType = args.mediaType || DEFAULT_MEDIA_TYPE;
   recordPhase("file_metadata");
-  let fileSize = await getSandboxFileSize(
-    sandbox,
-    fullPath,
-    args.onNativeStatFailure,
-  );
+  let fileSize = content
+    ? content.byteLength
+    : await getSandboxFileSize(sandbox, fullPath, args.onNativeStatFailure);
   // Metadata discovery also resolves legacy relays that omit their platform.
   const name = args.name || getFileNameFromPath(sandbox, fullPath);
   if (fileSize > MAX_GENERATED_FILE_SIZE_BYTES) {
@@ -642,7 +686,24 @@ export async function uploadSandboxFileToConvex(args: {
   let uploadUrl: string;
   let s3Key: string;
   let storageLocation: S3StorageLocation;
+  const reportSizeRefresh = (
+    refresh: Omit<GeneratedFileSizeRefresh, "sandbox_type">,
+  ) => {
+    try {
+      if (args.onSizeRefresh) {
+        const sandbox_type = getSandboxLogFields(args.sandbox).sandbox_type;
+        void Promise.resolve(
+          args.onSizeRefresh({ sandbox_type, ...refresh }),
+        ).catch(() => {
+          // An async observer must not create an unhandled rejection either.
+        });
+      }
+    } catch {
+      // Optional diagnostics must not affect the upload or its original error.
+    }
+  };
   let refreshedSize = false;
+  let changedSizeRefresh: "grew" | "shrank" | undefined;
   while (true) {
     try {
       recordPhase("upload_url");
@@ -659,6 +720,12 @@ export async function uploadSandboxFileToConvex(args: {
       s3Key = generatedUrl.s3Key;
       storageLocation = generatedUrl.storageLocation;
     } catch (error) {
+      if (changedSizeRefresh) {
+        reportSizeRefresh({
+          size_refresh_result: changedSizeRefresh,
+          size_refresh_retry: "failed",
+        });
+      }
       logger.error(
         "sandbox_generated_file_upload_url_failed",
         error instanceof Error ? error : undefined,
@@ -680,18 +747,36 @@ export async function uploadSandboxFileToConvex(args: {
     const transferFailures: GeneratedFileTransferAttemptFailure[] = [];
     try {
       recordPhase("transfer");
-      await uploadGeneratedFileFromSandboxToUrl({
-        sandbox,
-        fullPath,
-        uploadUrl,
-        mediaType,
-        onFailure: (failure) => {
-          transferFailures.push(failure);
-          return args.onTransferAttemptFailure?.(failure);
-        },
-      });
+      if (content) {
+        await uploadContentToUrl({ content, uploadUrl, mediaType });
+      } else {
+        await uploadGeneratedFileFromSandboxToUrl({
+          sandbox,
+          fullPath,
+          uploadUrl,
+          mediaType,
+          signedContentLength: fileSize,
+          onFailure: (failure) => {
+            transferFailures.push(failure);
+            return args.onTransferAttemptFailure?.(failure);
+          },
+        });
+      }
+      if (changedSizeRefresh) {
+        reportSizeRefresh({
+          size_refresh_result: changedSizeRefresh,
+          size_refresh_retry: "succeeded",
+        });
+      }
       break;
     } catch (error) {
+      if (changedSizeRefresh) {
+        reportSizeRefresh({
+          size_refresh_result: changedSizeRefresh,
+          size_refresh_retry: "failed",
+        });
+        changedSizeRefresh = undefined;
+      }
       // Content-Length is signed before the sandbox reads the file. A growing
       // report can invalidate that signature. Re-sign only a confirmed rejection
       // with a changed size; a TLS/reset failure has an unknown upload outcome.
@@ -707,6 +792,11 @@ export async function uploadSandboxFileToConvex(args: {
         const latestSize = await getSandboxFileSize(sandbox, fullPath).catch(
           () => null,
         );
+        if (latestSize === null) {
+          reportSizeRefresh({ size_refresh_result: "stat_failed" });
+        } else if (latestSize === fileSize) {
+          reportSizeRefresh({ size_refresh_result: "unchanged" });
+        }
         if (latestSize !== null && latestSize !== fileSize) {
           recordPhase("file_metadata");
           if (latestSize > MAX_GENERATED_FILE_SIZE_BYTES) {
@@ -721,7 +811,14 @@ export async function uploadSandboxFileToConvex(args: {
               ...getSandboxLogFields(sandbox),
             });
           }
-          assertSandboxFileSizeAllowed(name, latestSize);
+          const direction = latestSize > fileSize ? "grew" : "shrank";
+          try {
+            assertSandboxFileSizeAllowed(name, latestSize);
+          } catch (sizeError) {
+            reportSizeRefresh({ size_refresh_result: direction });
+            throw sizeError;
+          }
+          changedSizeRefresh = direction;
           fileSize = latestSize;
           refreshedSize = true;
           continue;

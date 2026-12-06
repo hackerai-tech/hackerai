@@ -6,6 +6,8 @@ const mockRetrievePaymentIntent = jest.fn();
 const mockGetBillingStatusContext = jest.fn();
 const mockPostHogError = jest.fn();
 const mockCanceledRenewalAtRisk = jest.fn();
+const mockListInvoices = jest.fn();
+const mockListInvoicePayments = jest.fn();
 jest.mock("@/lib/billing/canceled-renewal-invoice", () => ({
   hasRecentCanceledRenewalAtRisk: mockCanceledRenewalAtRisk,
 }));
@@ -17,6 +19,8 @@ jest.mock("@/app/api/stripe", () => ({
     },
     prices: { retrieve: mockRetrievePrice },
     paymentIntents: { retrieve: mockRetrievePaymentIntent },
+    invoices: { list: mockListInvoices },
+    invoicePayments: { list: mockListInvoicePayments },
   },
 }));
 
@@ -149,6 +153,105 @@ describe("getSubscriptionCancellationStatusAction", () => {
         "data.latest_invoice.payments",
       ],
     });
+  });
+
+  it("exposes annual switching after a void attempt and preserves billing status if the check fails", async () => {
+    const parent = {
+      type: "subscription_details",
+      subscription_details: {
+        subscription: "sub_monthly",
+        metadata: {
+          checkoutType: "subscription_change",
+          checkoutSource: "annual_switch",
+        },
+      },
+    };
+    const invoice = {
+      customer: "cus_123",
+      currency: "usd",
+      livemode: false,
+      parent,
+    };
+    mockListSubscriptions.mockResolvedValue({
+      data: [
+        {
+          id: "sub_monthly",
+          status: "active",
+          customer: "cus_123",
+          livemode: false,
+          collection_method: "charge_automatically",
+          latest_invoice: {
+            ...invoice,
+            id: "in_void",
+            billing_reason: "subscription_update",
+            status: "void",
+            amount_paid: 0,
+          },
+          items: {
+            data: [
+              {
+                id: "si_monthly",
+                quantity: 1,
+                current_period_start: 1_790_000_000,
+                current_period_end: 1_792_592_000,
+                price: {
+                  id: "price_monthly",
+                  lookup_key: "ultra-monthly-plan",
+                  currency: "usd",
+                  recurring: {
+                    interval: "month",
+                    interval_count: 1,
+                    usage_type: "licensed",
+                  },
+                },
+              },
+            ],
+          },
+        },
+      ],
+      has_more: false,
+    } as never);
+    mockListInvoices
+      .mockResolvedValueOnce({
+        data: [
+          {
+            ...invoice,
+            status: "paid",
+            lines: {
+              has_more: false,
+              data: [
+                {
+                  parent: {
+                    type: "subscription_item_details",
+                    subscription_item_details: {
+                      subscription: "sub_monthly",
+                      subscription_item: "si_monthly",
+                      proration: false,
+                    },
+                  },
+                  pricing: { price_details: { price: "price_monthly" } },
+                  quantity: 1,
+                  period: { start: 1_790_000_000, end: 1_792_592_000 },
+                },
+              ],
+            },
+          },
+        ],
+      } as never)
+      .mockRejectedValueOnce(new Error("Invoice history unavailable") as never);
+    mockListInvoicePayments.mockResolvedValue({
+      data: [{ invoice: "in_void", status: "canceled" }],
+      has_more: false,
+    } as never);
+
+    const { default: getStatus } = await import("../subscription-status");
+    await expect(getStatus()).resolves.toMatchObject({
+      hasActiveSubscription: true,
+      canSwitchToAnnual: true,
+    });
+    const status = await getStatus();
+    expect(status.hasActiveSubscription).toBe(true);
+    expect(status.canSwitchToAnnual).toBeUndefined();
   });
 
   it("returns the Stripe status for a past-due subscription", async () => {
@@ -492,6 +595,63 @@ describe("blocked-chat renewal recovery eligibility", () => {
     expect(mockRetrievePaymentIntent).toHaveBeenCalledWith("pi_renewal");
     expect(status.renewalPaymentFailure).toBe("insufficient_funds");
     expect(JSON.stringify(status)).not.toContain("Private issuer detail");
+  });
+  const withPaymentIntent = (invoice: Record<string, unknown> = {}) => ({
+    ...subscription,
+    latest_invoice: {
+      ...subscription.latest_invoice,
+      ...invoice,
+      payments: {
+        data: [
+          {
+            is_default: true,
+            payment: { type: "payment_intent", payment_intent: "pi_renewal" },
+          },
+        ],
+      },
+    },
+  });
+  it("identifies an active bank verification even before Stripe records an error", async () => {
+    mockListSubscriptions.mockResolvedValue({
+      data: [withPaymentIntent()],
+    } as never);
+    mockRetrievePaymentIntent.mockResolvedValue({
+      id: "pi_renewal",
+      status: "requires_action",
+      last_payment_error: null,
+    } as never);
+    const { default: getStatus } = await import("../subscription-status");
+    expect((await getStatus()).renewalPaymentFailure).toBe(
+      "authentication_required",
+    );
+  });
+  it("exposes Stripe's next automatic retry only while it is in the future", async () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    mockRetrievePaymentIntent.mockResolvedValue({
+      id: "pi_renewal",
+      status: "requires_payment_method",
+      last_payment_error: {
+        code: "card_declined",
+        decline_code: "insufficient_funds",
+      },
+    } as never);
+    const { default: getStatus } = await import("../subscription-status");
+
+    const futureRetry = nowSeconds + 3 * 86_400;
+    mockListSubscriptions.mockResolvedValue({
+      data: [withPaymentIntent({ next_payment_attempt: futureRetry })],
+    } as never);
+    expect(await getStatus()).toMatchObject({
+      renewalPaymentFailure: "insufficient_funds",
+      renewalNextPaymentAttempt: futureRetry * 1000,
+    });
+
+    for (const next_payment_attempt of [nowSeconds - 60, null]) {
+      mockListSubscriptions.mockResolvedValue({
+        data: [withPaymentIntent({ next_payment_attempt })],
+      } as never);
+      expect(await getStatus()).not.toHaveProperty("renewalNextPaymentAttempt");
+    }
   });
   it("keeps the unpaid status when attempt details cannot be retrieved", async () => {
     mockListSubscriptions.mockResolvedValue({

@@ -44,6 +44,14 @@ afterEach(() => {
   process.env = { ...originalEnv };
 });
 
+function enableNotices() {
+  process.env.CLOUDFLARE_ACCOUNT_ID = "acct";
+  process.env.CLOUDFLARE_EMAIL_API_TOKEN = "token";
+}
+const lateRestriction = (ctx: any) =>
+  ctx.tables.user_suspensions.find(
+    (row: any) => row.source_id === `abuse-late:${reference}`,
+  );
 function context(user: string | null = "subject") {
   return {
     ...database(),
@@ -200,6 +208,7 @@ test("recorded account, chat and environment ownership are verified, and a chang
 });
 
 test("one reviewed action records evidence first, restricts only the verified account, revokes local access without returning the token, and keeps independent restrictions", async () => {
+  enableNotices();
   const ctx = context();
   await seed(ctx);
   const planned = await plan(ctx);
@@ -266,6 +275,14 @@ test("one reviewed action records evidence first, restricts only the verified ac
     retentionReviewDate: "2026-08-28",
   });
   expect(result.response.outstanding).toContain("process_stop_unconfirmed");
+  // Only the new restriction is emailed; older restrictions keep their state.
+  expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+  expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(0, expect.anything(), {
+    suspensionId: lateRestriction(ctx)._id,
+  });
+  expect(
+    ctx.tables.user_suspensions.map((row: any) => row.notice_status),
+  ).toEqual([undefined, undefined, "pending"]);
 
   // Revocation cannot be bypassed by reissuing a token or a new Desktop session.
   const revoked = code("LOCAL_SANDBOX_ACCESS_REVOKED");
@@ -337,7 +354,8 @@ test("Desktop sessions beyond the first disconnect batch cannot refresh or heart
   expect(ctx.tables.local_sandbox_heartbeats ?? []).toEqual([]);
 });
 
-test("an existing case-specific restriction is adopted without duplication; a resolved one fails closed", async () => {
+test("an existing case-specific restriction is adopted without duplication or a new email; a resolved one fails closed", async () => {
+  enableNotices();
   const ctx = context();
   await seed(ctx);
   const manual = await ctx.db.insert("user_suspensions", {
@@ -358,6 +376,8 @@ test("an existing case-specific restriction is adopted without duplication; a re
   expect(ctx.tables.user_suspensions).toHaveLength(3);
   expect(ctx.tables.abuse_responses[0].suspensionId).toBe(manual);
   expect((await ctx.db.get(manual)).created_at).toBe(1);
+  expect((await ctx.db.get(manual)).notice_status).toBeUndefined();
+  expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
 
   const resolved = context();
   await seed(resolved);
@@ -373,7 +393,8 @@ test("an existing case-specific restriction is adopted without duplication; a re
   );
 });
 
-test("a duplicate or lost apply response resumes the recorded response without duplicating evidence or restrictions", async () => {
+test("a duplicate or lost apply response resumes the recorded response without duplicating evidence, restrictions or email", async () => {
+  enableNotices();
   const ctx = context();
   await seed(ctx);
   const { planDigest } = await plan(ctx);
@@ -412,6 +433,10 @@ test("a duplicate or lost apply response resumes the recorded response without d
   });
   expect(ctx.tables.abuse_responses).toHaveLength(1);
   expect(ctx.tables.user_suspensions).toHaveLength(3);
+  expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+  expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(0, expect.anything(), {
+    suspensionId: lateRestriction(ctx)._id,
+  });
   expect(ctx.tables.abuse_events.map((row: any) => row.kind).sort()).toEqual([
     "containment_started",
     "containment_started",

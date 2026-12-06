@@ -3,6 +3,10 @@ import { validateFindingAssessment } from "../../findings/quality";
 import { tool } from "ai";
 import { z } from "zod";
 
+/** Cloud sandboxes have 4 vCPU / 4 GiB shared by every chat; keep services few.
+ * Defined here so this schema-only catalog stays free of runtime imports. */
+export const MAX_CLOUD_BACKGROUND_PROCESSES = 5;
+
 type ModelAwareToolSchemaOptions = {
   modelName?: string;
 };
@@ -30,17 +34,24 @@ export const RUN_TERMINAL_MAX_TIMEOUT_SECONDS = 600;
 export const createRunTerminalCmdToolSchema = ({
   approvalGated = false,
   modelName,
+  cloudBackgroundServices = false,
 }: {
   approvalGated?: boolean;
   modelName?: string;
+  /** Cloud sandboxes detach background commands with a log file. */
+  cloudBackgroundServices?: boolean;
 } = {}) => {
+  const longRunningGuidance = cloudBackgroundServices
+    ? `5. Start long-lived services (dev servers, databases, labs, listeners) with \`is_background\` true. The result returns a \`backgroundId\`, \`pid\`, and \`logPath\`; the service keeps running across turns while the cloud sandbox exists, and still-running ones are listed at the start of later turns. Check readiness in a separate call, read output from the log file with ordinary commands (e.g., \`tail -n 50 <logPath>\`), and stop a service with \`kill -- -<pid>\`. At most ${MAX_CLOUD_BACKGROUND_PROCESSES} background processes can run at once, so reuse a running service instead of starting a duplicate. Do not add \`nohup\` or a shell \`&\` yourself. For long-running commands whose completion you need (scans, builds, installs), keep \`is_background\` false; if the result says \`Process running with session ID X\`, continue it with \`interact_terminal_session\` using that exact session ID. Use \`interactive\` sessions only for programs that need keyboard input; terminal sessions end when the run ends.`
+    : `5. For long-running commands whose output or completion you need to monitor, keep \`is_background\` false. If the result says \`Process running with session ID X\`, continue it with \`interact_terminal_session\` using that exact session ID. For a service whose output or lifecycle you need (e.g., a dev server or database), start it with \`is_background\` false and a short initial \`timeout\` (e.g., 10 seconds), use the returned session to view logs or kill it, and check readiness in a separate call. Do not use \`nohup\` or a shell \`&\` when you need a reusable session. Use \`is_background\` true only for detached jobs whose output and completion you do not need to poll; a detached PID is not a reusable terminal session.`;
   const commandCompositionGuidance = approvalGated
     ? `1. Prefer one static command per tool call so a safe argv prefix can be approved and reused:
    - Do not chain commands or use shell operators such as \`&&\`, \`|\`, \`;\`, redirects, or substitutions
    - Use separate tool calls for multi-step workflows`
     : `1. Use command chaining and pipes for efficiency:
-   - Chain commands with \`&&\` to execute multiple commands together and handle errors cleanly (e.g., \`cd /app && npm install && npm start\`)
-   - Use pipes \`|\` to pass outputs between commands and simplify workflows (e.g., \`cat log.txt | grep error | wc -l\`)`;
+   - Chain commands with \`&&\` to execute multiple commands together and handle errors cleanly (e.g., \`cd /app && git status --short\`)
+   - Use pipes \`|\` to pass outputs between commands and simplify workflows (e.g., \`cat log.txt | grep error | wc -l\`)
+   - Use separate calls for critical install, database configuration, and service startup steps. After each, check \`result.status\` and \`result.exitCode\`, then verify the actual postcondition (e.g., the entry point exists or the configured database accepts a connection). The result reports only the outer shell's exit, usually its last operation, so \`;\`, pipes, or a final success message can mask an earlier failure`;
   const pagerGuidance = approvalGated
     ? "4. If the command would use a pager, pass the command's native non-pager flag."
     : "4. If the command would use a pager, append ` | cat` to the command.";
@@ -67,7 +78,7 @@ ${commandCompositionGuidance}
 2. NEVER run code directly via interpreter inline commands (like \`python3 -c "..."\` or \`node -e "..."\`). ALWAYS save code to a file first, then execute the file. If the file tool reports a transport failure, reconnect the Desktop app before retrying. Never substitute a terminal write to bypass a rejected file operation or project-root boundary. A timeout or lost response may hide a completed write: inspect the file before retrying, especially before append.
 3. For ANY commands that would require user interaction, ASSUME THE USER IS NOT AVAILABLE TO INTERACT and PASS THE NON-INTERACTIVE FLAGS (e.g. --yes for npx).
 ${pagerGuidance}
-5. For long-running commands whose output or completion you need to monitor, keep \`is_background\` false. If the result says \`Process running with session ID X\`, continue it with \`interact_terminal_session\` using that exact session ID. Use \`is_background\` true only for detached jobs whose output and completion you do not need to poll; a detached PID is not a reusable terminal session.
+${longRunningGuidance}
 6. Dont include any newlines in the command.
 ${largeOutputGuidance}
 8. Install missing tools when needed: Use \`apt install tool\` or \`pip install package\` (no sudo needed in container).
@@ -103,7 +114,9 @@ ${largeOutputGuidance}
         .optional()
         .default(false)
         .describe(
-          "Run the command as a detached background process. Only meaningful when interactive=false; ignored otherwise. Detached processes return a PID but no reusable terminal session, so never pass that PID to interact_terminal_session. Use FALSE if you need output or a resumable session; TRUE only for long-running processes whose output you do not need to poll.",
+          cloudBackgroundServices
+            ? "Run the command as a detached background process that outlives this run, with stdout and stderr written to the returned logPath. Only meaningful when interactive=false; ignored otherwise. Use TRUE for long-lived services (dev servers, databases, labs, listeners); FALSE for commands whose completion you need. The returned PID is not a terminal session, so never pass it to interact_terminal_session."
+            : "Run the command as a detached background process. Only meaningful when interactive=false; ignored otherwise. Detached processes return a PID but no reusable terminal session, so never pass that PID to interact_terminal_session. Use FALSE if you need output or a resumable session; TRUE only for long-running processes whose output you do not need to poll.",
         ),
       timeout: z
         .number()
@@ -976,12 +989,28 @@ export const getNoteTool = tool({
 
 export type GetNoteToolInput = z.infer<typeof getNoteToolInputSchema>;
 
+const findingNonEmptyText = (label: string) =>
+  z.string().trim().min(1, `${label} is required`);
+
 const findingRequiredText = (label: string, max: number) =>
-  z
-    .string()
-    .trim()
-    .min(1, `${label} is required`)
-    .max(max, `${label} must be ${max.toLocaleString()} characters or fewer`);
+  findingNonEmptyText(label).max(
+    max,
+    `${label} must be ${max.toLocaleString()} characters or fewer`,
+  );
+
+// Bedrock rejects maxLength values above 10,000 in tool schemas.
+const findingRequiredLongText = (label: string, max: number) =>
+  findingNonEmptyText(label).superRefine((value, ctx) => {
+    if (value.length > max) {
+      ctx.addIssue({
+        code: "too_big",
+        origin: "string",
+        maximum: max,
+        inclusive: true,
+        message: `${label} must be ${max.toLocaleString()} characters or fewer`,
+      });
+    }
+  });
 
 const findingOptionalText = (label: string, max: number) =>
   z
@@ -1110,16 +1139,21 @@ const findingReportToolFieldsSchema = z
       "Demonstrated impact and its exact security boundary. Label potential consequences and untested access as such; root inside a container does not establish underlying host compromise.",
     ),
     target: findingRequiredText("Target", 1_000),
-    technical_analysis: findingProseText("Technical analysis", 12_000).describe(
-      "Markdown analysis with actual line breaks. Put literal code and escaped strings in code spans or fenced blocks.",
-    ),
+    technical_analysis: findingRequiredLongText("Technical analysis", 12_000)
+      .refine(
+        (value) => !hasEscapedProseFormatting(value),
+        FINDING_PROSE_FORMAT_MESSAGE,
+      )
+      .describe(
+        "Markdown analysis up to 12,000 characters. Use actual line breaks and put literal code and escaped strings in code spans or fenced blocks.",
+      ),
     poc_description: findingProseText("PoC description", 8_000).describe(
       "Numbered Markdown reproduction steps separated by actual line breaks. Keep literal payload characters inside code spans.",
     ),
     poc_script_code: findingRequiredCodeText("PoC script/code", 32_000),
     remediation_steps: findingProseText("Remediation steps", 8_000),
-    evidence: findingRequiredText("Evidence", 16_000).describe(
-      "Literal plain-text observations and captures, displayed without Markdown interpretation. Preserve exact payloads and escapes. For HTTP, include the actual method, URL, relevant request headers/body, response status/headers/body, and capture time. Redact secrets consistently and label redactions and omitted data.",
+    evidence: findingRequiredLongText("Evidence", 16_000).describe(
+      "Literal plain-text observations and captures up to 16,000 characters, displayed without Markdown interpretation. Preserve exact payloads and escapes. For HTTP, include the actual method, URL, relevant request headers/body, response status/headers/body, and capture time. Redact secrets consistently and label redactions and omitted data.",
     ),
     evidence_refs: z.array(z.string().trim().min(1).max(500)).max(8).optional(),
     assumptions: findingProseText("Assumptions", 4_000),
@@ -1236,7 +1270,9 @@ Use this tool only after all of the following are true:
 - Populate code_locations whenever source code is available, after reading the actual file
 - Verify start_line and end_line instead of guessing; fix_before must be a verbatim copy of exactly that range and fix_after must be the complete replacement
 - Split non-contiguous changes into separate labeled code locations and do not duplicate the same change
-- Pass bare CVE/CWE identifiers only when certain; omit unknown identifiers instead of sending empty strings, and prefer the most specific applicable CWE
+- Pass bare CVE/CWE identifiers (CWE-89, not a name) only when certain; omit unknown identifiers instead of sending empty strings
+- Use the most specific applicable CWE. Never use broad parent CWEs such as CWE-20, CWE-74, CWE-200, CWE-284 or CWE-693; choose a specific child or omit the CWE
+- Common specific CWEs: CWE-79 XSS, CWE-89 SQL injection, CWE-78 OS command injection, CWE-94 code injection, CWE-22 path traversal, CWE-611 XXE, CWE-502 unsafe deserialization, CWE-918 SSRF, CWE-352 CSRF, CWE-601 open redirect, CWE-434 unrestricted file upload, CWE-287 improper authentication, CWE-306 missing authentication for a critical function, CWE-862 missing authorization, CWE-863 incorrect authorization, CWE-639 IDOR (authorization bypass through a user-controlled key), CWE-798 hard-coded credentials, CWE-327 broken or risky cryptography
 - CVSS 3.1 must include all eight base metrics; the server calculates the score and severity
 - Choose Base metrics from the exploitability and impact demonstrated by the evidence and working PoC, not a theoretical worst case
 - Score the privileges the attacker must already have before exploiting this vulnerability; do not treat credentials or access obtained through another vulnerability as free prerequisites
@@ -1312,7 +1348,7 @@ export type UpdateVulnerabilityReportToolInput = z.infer<
 
 export const updateVulnerabilityReportTool = tool({
   description: `Correct an existing confirmed vulnerability report in the current chat without creating a second finding. Read get_report first and supply its updated_at as expected_updated_at. Supply only changed report fields plus a concise reason. The server validates the complete merged report, recalculates CVSS/category, and rejects duplicates and stale writes. Original finding ID, source provenance, creation time, and closure state are preserved.
-Use the same proof, formatting, capture, impact, and CVSS requirements as create_vulnerability_report. Evidence remains literal plain text. Supply the full replacement evidence_refs array when changing captures; [] clears it. The existing sandbox checks new references without booting an environment; unavailable checks preserve the correction with an explicit warning. Optional endpoint/method/CVE/CWE/code locations may be cleared with null. Every corrected report must include confidence, counterevidence, severity-change conditions, and a confidence rationale when confidence is low or medium. Supply missing assessment fields when correcting a legacy report. CVSS changes must include all eight base metrics. If existing prose is malformed, correct its formatting too. If a result is uncertain or reports conflict, read again and reconcile before retrying. Never overwrite another edit blindly. This does not close, reopen, delete, or change the source of a finding.`,
+Use the same proof, formatting, capture, impact, CVE/CWE, and CVSS requirements as create_vulnerability_report; when setting a CWE, use a specific one and never a broad parent such as CWE-20, CWE-74, CWE-200, CWE-284 or CWE-693. Evidence remains literal plain text. Supply the full replacement evidence_refs array when changing captures; [] clears it. The existing sandbox checks new references without booting an environment; unavailable checks preserve the correction with an explicit warning. Optional endpoint/method/CVE/CWE/code locations may be cleared with null. Every corrected report must include confidence, counterevidence, severity-change conditions, and a confidence rationale when confidence is low or medium. Supply missing assessment fields when correcting a legacy report. CVSS changes must include all eight base metrics. If existing prose is malformed, correct its formatting too. If a result is uncertain or reports conflict, read again and reconcile before retrying. Never overwrite another edit blindly. This does not close, reopen, delete, or change the source of a finding.`,
   inputSchema: updateVulnerabilityReportToolInputSchema,
 });
 

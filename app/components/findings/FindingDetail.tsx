@@ -49,12 +49,17 @@ import type {
 import { cn } from "@/lib/utils";
 import { getSourceMessageHref } from "@/lib/findings/source-message";
 import { findingEvidenceLabel } from "@/lib/findings/evidence-status";
+import {
+  findingStatusLabel,
+  getFindingDisposition,
+} from "@/lib/findings/disposition";
 import { getFindingSeverityDotClasses } from "./FindingCard";
 import {
   FINDING_EVIDENCE_BASIS_NOTE,
   FindingEvidenceBadge,
 } from "./FindingEvidenceBadge";
 import { FindingFollowupActions } from "./FindingFollowupActions";
+import { FindingRetestReminder } from "./FindingRetestReminder";
 import {
   FindingAgentRetests,
   RETEST_OUTCOMES,
@@ -560,6 +565,8 @@ export function FindingDetail({
   const finding = localClosure
     ? { ...persistedFinding, ...localClosure }
     : persistedFinding;
+  // Recomputed so a closure saved from this view is labelled immediately.
+  const disposition = getFindingDisposition(finding);
 
   const handleCloseFinding = async () => {
     if (!closureContext.trim()) return;
@@ -667,9 +674,7 @@ export function FindingDetail({
                 </span>
               </span>
               {/* Each separator wraps with the value after it, never alone. */}
-              <MetaItem>
-                {finding.status === "active" ? "Active" : "Closed"}
-              </MetaItem>
+              <MetaItem>{findingStatusLabel(finding, disposition)}</MetaItem>
               <MetaItem>{FINDING_CATEGORY_LABELS[finding.category]}</MetaItem>
               <MetaItem title={FINDING_EVIDENCE_BASIS_NOTE}>
                 <span className="sr-only">Evidence basis: </span>
@@ -778,6 +783,30 @@ export function FindingDetail({
                 </p>
               </section>
             ) : null}
+            {disposition?.kind === "corrected" ? (
+              <section
+                className="border-l-2 border-muted-foreground/40 pl-4"
+                aria-labelledby={`${finding.finding_id}-correction-heading`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3
+                    id={`${finding.finding_id}-correction-heading`}
+                    className="text-sm font-semibold text-foreground"
+                  >
+                    Latest correction
+                  </h3>
+                  {disposition.decided_at ? (
+                    <span className="text-xs text-muted-foreground">
+                      Corrected{" "}
+                      <FindingDiscoveredAt timestamp={disposition.decided_at} />
+                    </span>
+                  ) : null}
+                </div>
+                <p className="mt-3 whitespace-pre-wrap break-words text-sm leading-6 text-foreground">
+                  {disposition.reason}
+                </p>
+              </section>
+            ) : null}
             <OverviewSection
               id={sectionId("overview")}
               title="Summary"
@@ -826,6 +855,13 @@ export function FindingDetail({
               value="retests"
               className="pt-6 focus-visible:outline-none"
             >
+              {retestState.reminder_arm ? (
+                <FindingRetestReminder
+                  arm={retestState.reminder_arm}
+                  finding={finding}
+                  chatTitle={retestState.chat_title}
+                />
+              ) : null}
               <FindingAgentRetests state={retestState} />
             </Tabs.Content>
           ) : null}
@@ -1367,7 +1403,7 @@ export function FindingDetail({
                   onValueChange={(value) =>
                     setClosureReason(value as FindingClosureReason)
                   }
-                  className="grid gap-2 sm:grid-cols-3"
+                  className="grid gap-2 sm:grid-cols-2"
                 >
                   {FINDING_CLOSURE_REASONS.map((reason) => (
                     <label

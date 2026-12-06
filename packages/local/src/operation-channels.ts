@@ -198,6 +198,7 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
   async dispatch(
     value: unknown,
     handle: (message: Message) => void,
+    canBufferControl: (message: Message) => boolean = () => true,
   ): Promise<void> {
     if (!value || typeof value !== "object") return;
     const message = value as Message;
@@ -332,7 +333,8 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
           : op.kind === "pty" && String(control.type).startsWith("pty_"))
       ) {
         if (started) handle(control);
-        else if (pendingControls.length < 32) pendingControls.push(control);
+        else if (pendingControls.length < 32 && canBufferControl(control))
+          pendingControls.push(control);
       }
     });
     subscription.on("error", () => {

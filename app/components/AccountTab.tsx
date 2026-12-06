@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { Button } from "@/components/ui/button";
 import { useGlobalState } from "@/app/contexts/GlobalState";
@@ -52,6 +52,13 @@ import type {
 import type { SubscriptionTier } from "@/types";
 import { BillingRecoveryPanel } from "./BillingRecoveryPanel";
 import { reloadWithEntitlementRefresh } from "@/lib/auth/entitlement-refresh-navigation";
+import {
+  clearResumePaymentMarker,
+  createResumePaymentMarker,
+  readResumePaymentMarker,
+  resumePaymentMarkerMatches,
+  storeResumePaymentMarker,
+} from "@/lib/auth/resume-payment-marker";
 
 type AccountCancellationStatus = SubscriptionCancellationStatus & {
   subscription: SubscriptionTier;
@@ -117,7 +124,11 @@ const AccountTab = () => {
   const [showDeleteAccount, setShowDeleteAccount] = useState(false);
   const [showCancelDialog, setShowCancelDialog] = useState(false);
   const [isKeepingPlan, setIsKeepingPlan] = useState(false);
-  const [isResumingPlan, setIsResumingPlan] = useState(false);
+  // The billing scope whose "Resume now" request is outstanding, so another
+  // account or organization never sees that button as pending.
+  const [resumingScope, setResumingScope] = useState<string | null>(null);
+  const isResumingPlan = resumingScope === billingScope;
+  const resumeRunRef = useRef<object | null>(null);
   const [isOpeningBillingPortal, setIsOpeningBillingPortal] = useState(false);
   // Paused plans drop to the free tier, so the pause record is the only
   // signal that a "Resume now" action applies.
@@ -345,12 +356,85 @@ const AccountTab = () => {
     }
   };
 
-  const handleResumePlan = async () => {
-    if (isResumingPlan) return;
+  // A "Resume now" request belongs to the account, organization and mounted
+  // view that started it. Ending any of those abandons it: its late result
+  // must not navigate, write or clear a payment marker, toast or reload.
+  // Layout timing invalidates it in the same commit that shows the new scope.
+  useLayoutEffect(
+    () => () => {
+      resumeRunRef.current = null;
+      setResumingScope(null);
+    },
+    [billingScope],
+  );
 
-    setIsResumingPlan(true);
+  // Returning from Stripe with the browser's back button can restore this page
+  // from the back/forward cache with the button still pending.
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      resumeRunRef.current = null;
+      setResumingScope(null);
+    };
+    window.addEventListener("pageshow", handlePageShow);
+    return () => window.removeEventListener("pageshow", handlePageShow);
+  }, []);
+
+  // After paying the restart invoice, the session still carries Free
+  // entitlements. Refresh once the pause record clears, which can happen after
+  // the return (remount or back/forward restore) while Stripe's webhook is
+  // still processing. The marker is consumed before reloading so the refreshed
+  // page cannot loop, and only by the check that removes it, so concurrent
+  // checks refresh at most once.
+  const userId = user?.id;
+  useEffect(() => {
+    if (!userId) return;
+    const marker = readResumePaymentMarker();
+    if (marker === null) return;
+    if (subscription !== "free") {
+      clearResumePaymentMarker();
+      return;
+    }
+    let current = true;
+    void resumePaymentMarkerMatches(marker, billingScope).then((matches) => {
+      // Another account seen in this tab ends that payment's refresh, even
+      // if this view has since changed.
+      if (!matches) {
+        clearResumePaymentMarker(marker);
+        return;
+      }
+      // undefined is still loading; a remaining pause means the invoice is
+      // unpaid or not yet processed. A newer check owns any later change.
+      if (!current || activePause !== null) return;
+      if (clearResumePaymentMarker(marker)) reloadWithEntitlementRefresh();
+    });
+    return () => {
+      current = false;
+    };
+  }, [userId, billingScope, subscription, activePause]);
+
+  const handleResumePlan = async () => {
+    if (resumeRunRef.current !== null) return;
+
+    const run = {};
+    const scope = billingScope;
+    const isCurrent = () => resumeRunRef.current === run;
+    resumeRunRef.current = run;
+    // Only this record may be cleared later, never one written after it.
+    const markerAtStart = readResumePaymentMarker();
+    setResumingScope(scope);
     try {
       const result = await resumeSubscription();
+      if (!isCurrent()) return;
+      if (!result.resumed) {
+        // Stripe's hosted invoice shows the price and handles bank approval
+        // or a different card. Access returns only once that invoice is paid.
+        const marker = userId ? await createResumePaymentMarker(scope) : null;
+        if (!isCurrent()) return;
+        if (marker) storeResumePaymentMarker(marker);
+        window.location.href = result.paymentUrl;
+        return;
+      }
       toast.success(
         result.alreadyActive
           ? "Your plan is already active. Refreshing your account..."
@@ -358,12 +442,15 @@ const AccountTab = () => {
       );
       // Entitlements come from the WorkOS session, so reload with the same
       // refresh hint the PentestGPT migration uses.
+      if (markerAtStart !== null) clearResumePaymentMarker(markerAtStart);
       reloadWithEntitlementRefresh();
     } catch (error) {
+      if (!isCurrent()) return;
+      resumeRunRef.current = null;
+      setResumingScope(null);
       toast.error(
         error instanceof Error ? error.message : "Failed to resume plan",
       );
-      setIsResumingPlan(false);
     }
   };
 
@@ -577,7 +664,7 @@ const AccountTab = () => {
         {pausedPlan && (
           <div
             role="status"
-            className="mt-3 flex flex-col gap-3 rounded-md border border-border bg-muted/40 px-3 py-3 text-sm sm:flex-row sm:items-center sm:justify-between"
+            className="mt-3 flex flex-col gap-3 rounded-md border border-border bg-muted/40 px-3 py-3 text-sm md:flex-row md:items-center md:justify-between"
           >
             <div className="flex min-w-0 items-start gap-3">
               <PauseCircle
@@ -589,7 +676,7 @@ const AccountTab = () => {
                   {`Your ${getPlanDisplayName(pausedPlan.subscriptionTier)} plan is paused.`}
                 </span>{" "}
                 {pausedPlan.status === "resume_failed"
-                  ? "We couldn't resume it automatically with your saved card. Update your payment method, then resume."
+                  ? "We couldn't restart it with your saved card. Resume to approve the payment or use a different card."
                   : pausedPlanResumeDate
                     ? `It resumes automatically on ${pausedPlanResumeDate}. Resume sooner anytime.`
                     : "It resumes automatically on the scheduled date. Resume sooner anytime."}
@@ -599,7 +686,7 @@ const AccountTab = () => {
               type="button"
               variant="outline"
               size="sm"
-              className="shrink-0"
+              className="ml-7 shrink-0 self-start md:ml-0 md:self-auto"
               disabled={isResumingPlan}
               onClick={() => void handleResumePlan()}
             >
@@ -609,7 +696,7 @@ const AccountTab = () => {
                     aria-hidden="true"
                     className="h-4 w-4 animate-spin"
                   />
-                  Resuming...
+                  Opening…
                 </>
               ) : (
                 <>

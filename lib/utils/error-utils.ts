@@ -2,7 +2,10 @@ import {
   getOpenRouterBodyFailureContext,
   getOpenRouterStreamErrorContext,
 } from "@/lib/utils/openrouter-stream-error-context";
-import { isBrowserHandoffReadError } from "@/lib/ai/browser-handoff/read-error";
+import {
+  isBrowserHandoffReadError,
+  isTrustedBrowserHandoffReadFailure,
+} from "@/lib/ai/browser-handoff/read-error";
 import { redactSensitiveErrorMessage } from "@/lib/utils/error-redaction";
 
 /** A canceled signal alone does not establish that an unrelated error is cancellation. */
@@ -417,6 +420,18 @@ export const extractErrorDetails = (
       openrouterStreamErrorGenerationId: streamContext.generationId,
       openrouterStreamErrorRequestId: streamContext.requestId,
     });
+    if (
+      streamContext.association === "same_call" &&
+      streamContext.bedrockRejection
+    ) {
+      const { parameter, rawFormat, marker } = streamContext.bedrockRejection;
+      Object.assign(details, {
+        openrouterBedrockStreamRejectionVersion: 1,
+        openrouterBedrockStreamRejectionParameter: parameter,
+        openrouterBedrockStreamRejectionRawFormat: rawFormat,
+        openrouterBedrockStreamRejectionMarker: marker,
+      });
+    }
   }
 
   const bodyContexts = new Set(
@@ -600,6 +615,9 @@ export const isProviderStreamTerminatedError = (error: unknown): boolean =>
 export const isRetriableProviderStreamDisconnectError = (
   error: unknown,
 ): boolean => {
+  // A failed local browser safety read is not a provider disconnect, whatever
+  // its category or any origin string says; callers still fence other branches.
+  if (isTrustedBrowserHandoffReadFailure(error)) return false;
   const details = extractErrorDetails(error);
   const category = getProviderErrorCategory(details);
   // SSE errors use `code`, while HTTP errors use `statusCode`. Preserve the
@@ -612,6 +630,31 @@ export const isRetriableProviderStreamDisconnectError = (
   return (
     category === "stream_terminated" &&
     PROVIDER_STREAM_DISCONNECT_PATTERN.test(getProviderMessageText(details))
+  );
+};
+
+const PROVIDER_REQUEST_REJECTION_STATUSES = new Set([400, 404, 422]);
+
+/**
+ * The provider refused the request itself, such as Amazon Bedrock rejecting a
+ * tool schema, rather than failing while generating. Another model route can
+ * accept the same request. Size, media, content, rate-limit, auth and local
+ * failures keep their own handling.
+ */
+export const isProviderRequestRejectionError = (error: unknown): boolean => {
+  if (
+    isTrustedBrowserHandoffReadFailure(error) ||
+    isLocalOpenRouterRequestSizeGuardError(error)
+  )
+    return false;
+  const details = extractErrorDetails(error);
+  if (details.errorOrigin !== undefined) return false;
+  const statusCode = getProviderStatusCode(details);
+  return (
+    getProviderErrorCategory(details) === "provider_4xx" &&
+    statusCode !== undefined &&
+    PROVIDER_REQUEST_REJECTION_STATUSES.has(statusCode) &&
+    classifyProviderOverflowError(error) === null
   );
 };
 

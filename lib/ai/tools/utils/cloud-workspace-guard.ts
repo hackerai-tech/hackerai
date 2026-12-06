@@ -53,6 +53,7 @@ const cleanupClaimFailureReasons = [
   "store_unavailable",
   "claim_conflict",
   "store_error",
+  "resume_failure_hold",
 ] as const;
 type CleanupClaimFailureReason = (typeof cleanupClaimFailureReasons)[number];
 type DiagnosticErrorKind = "timeout" | "abort" | "other";
@@ -523,6 +524,31 @@ export async function assertCloudWorkspaceAvailable(
   }
 }
 
+/**
+ * Read-only preflight for a customer's ordinary workspace reset. Any
+ * resume-failure record, including one that fails validation, retains the
+ * original workspace for recovery. The cleanup claim repeats this check
+ * atomically; this only avoids stopping runs for a reset that cannot proceed.
+ */
+export async function assertNoCloudResumeFailureHold(
+  userId: string,
+): Promise<void> {
+  const redis = createRedisClient();
+  if (!redis) {
+    if (process.env.NODE_ENV === "production")
+      throw new CloudWorkspaceUnavailableError("store_unavailable");
+    return;
+  }
+  let held: number;
+  try {
+    held = await redis.exists(cloudResumeFailureKey(userId));
+  } catch (error) {
+    throw new CloudWorkspaceUnavailableError("store_error", error);
+  }
+  if (held !== 0)
+    throw new CloudWorkspaceUnavailableError("resume_failure_hold");
+}
+
 /** Fence cleanup before enumerating E2B so another acquisition cannot race it. */
 export async function claimCloudWorkspaceCleanup(
   userId: string,
@@ -578,6 +604,9 @@ export async function claimCloudWorkspaceCleanup(
     ...(migration && { migration }),
   };
   const serialized = JSON.stringify(state);
+  // Account deletion and abuse containment proceed with their own guards. An
+  // ordinary customer reset never deletes a workspace held for recovery.
+  const holdOnResumeFailure = !permanent && !containment;
   // Resume-failure evidence pins routing to its sandbox. Only the record that
   // already named this cleanup's exact destination may be retired after
   // success; unreadable, unrelated or later-changed evidence is preserved.
@@ -604,6 +633,7 @@ export async function claimCloudWorkspaceCleanup(
         for k in pairs(b) do if a[k] == nil then return false end end
         return true
       end
+      if ARGV[3] == '1' and redis.call('EXISTS', KEYS[4]) == 1 then return 2 end
       local consentRaw = redis.call('GET', KEYS[2])
       if consentRaw then
         local ok, consent = pcall(cjson.decode, consentRaw)
@@ -626,12 +656,19 @@ export async function claimCloudWorkspaceCleanup(
         cloudWorkspaceStateKey(userId),
         cloudRecoveryConsentKey(userId),
         recoveryResultKeyFor(userId),
+        cloudResumeFailureKey(userId),
       ],
-      [observed ? JSON.stringify(observed) : "", serialized],
+      [
+        observed ? JSON.stringify(observed) : "",
+        serialized,
+        holdOnResumeFailure ? "1" : "",
+      ],
     );
   } catch {
     throw new CloudWorkspaceUnavailableError("store_error");
   }
+  if (claimed === 2)
+    throw new CloudWorkspaceUnavailableError("resume_failure_hold");
   if (claimed !== 1) throw new CloudWorkspaceUnavailableError("claim_conflict");
   return {
     migration: migration ?? null,

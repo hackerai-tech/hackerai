@@ -50,6 +50,7 @@ type SuspensionRow = {
   source_created_at?: number;
   resolved_at?: number;
   resolved_reason?: string;
+  notice_status?: string;
 };
 
 type TokenRow = {
@@ -143,13 +144,18 @@ function makeMockCtx(
       })),
       first: async () => filteredRows()[0] ?? null,
       take: async (count: number) => filteredRows().slice(0, count),
+      collect: async () => filteredRows(),
     };
     return result;
   };
 
   const ctx: any = {
     __withIndex: withIndex,
+    scheduler: { runAfter: jest.fn() },
     db: {
+      get: jest.fn(
+        async (id: string) => rows.find((r) => r._id === id) ?? null,
+      ),
       query: jest.fn((table: string) => ({
         withIndex: indexed(table),
       })),
@@ -217,6 +223,133 @@ describe("userSuspensions", () => {
       created_at: 10_000,
       updated_at: 10_000,
       source_created_at: 1_000,
+    });
+  });
+
+  describe("ban notice email", () => {
+    const original = { ...process.env };
+    beforeEach(() => {
+      process.env.CLOUDFLARE_ACCOUNT_ID = "acct";
+      process.env.CLOUDFLARE_EMAIL_API_TOKEN = "token";
+    });
+    afterEach(() => {
+      process.env = { ...original };
+    });
+
+    it("queues one email when a fraud ban starts, not on webhook retries", async () => {
+      const { ctx, rows } = makeMockCtx();
+      const { upsertActive } = await import("../userSuspensions");
+
+      await (upsertActive as any).handler(ctx, baseArgs);
+      await (upsertActive as any).handler(ctx, baseArgs);
+
+      expect(rows[0].notice_status).toBe("pending");
+      expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+      expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+        0,
+        expect.anything(),
+        {
+          suspensionId: rows[0]._id,
+        },
+      );
+    });
+
+    it("queues one email when support restricts an account for security abuse", async () => {
+      const { ctx, rows } = makeMockCtx();
+      const { upsertActive } = await import("../userSuspensions");
+      const args = {
+        ...baseArgs,
+        stripeCustomerId: undefined,
+        category: "security_abuse",
+        source: "support",
+        sourceId: "abuse_case_123",
+      };
+
+      await (upsertActive as any).handler(ctx, args);
+      await (upsertActive as any).handler(ctx, args);
+
+      expect(rows[0].notice_status).toBe("pending");
+      expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+      expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+        0,
+        expect.anything(),
+        { suspensionId: rows[0]._id },
+      );
+    });
+
+    it("emails once that the account is restored when its last emailed ban is lifted", async () => {
+      const { upsertActive, resolveBySource } =
+        await import("../userSuspensions");
+      const { ctx, rows } = makeMockCtx();
+      const first = {
+        ...baseArgs,
+        category: "support_confirmed_fraud",
+        source: "support",
+        sourceId: "support_case:1",
+      };
+      const second = { ...first, sourceId: "support_case:2" };
+      await (upsertActive as any).handler(ctx, first);
+      await (upsertActive as any).handler(ctx, second);
+      // Only the first ban's email went out; the second was a duplicate.
+      Object.assign(rows[0], {
+        notice_status: "sent",
+        notice_updated_at: 9_000,
+      });
+      ctx.scheduler.runAfter.mockClear();
+      const resolve = (sourceId: string) =>
+        (resolveBySource as any).handler(ctx, {
+          serviceKey: SERVICE_KEY,
+          userId: baseArgs.userId,
+          sourceId,
+        });
+
+      // Still banned by the second case: not restored yet.
+      await resolve(first.sourceId);
+      expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+
+      await resolve(second.sourceId);
+      await resolve(second.sourceId); // a support retry
+      expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+      expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+        0,
+        expect.anything(),
+        {
+          suspensionId: rows[1]._id,
+          kind: "restoration",
+        },
+      );
+      expect((rows[1] as any).restore_notice_status).toBe("pending");
+    });
+
+    it("sends no restored email to an account that was never emailed about the ban", async () => {
+      const { upsertActive, resolveBySource } =
+        await import("../userSuspensions");
+      const { ctx, rows } = makeMockCtx();
+      await (upsertActive as any).handler(ctx, baseArgs);
+      rows[0].notice_status = "failed";
+      ctx.scheduler.runAfter.mockClear();
+      await (resolveBySource as any).handler(ctx, {
+        serviceKey: SERVICE_KEY,
+        userId: baseArgs.userId,
+        sourceId: baseArgs.sourceId,
+      });
+      expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+    });
+
+    it("does not email billing holds or when sending is not configured", async () => {
+      const { upsertActive } = await import("../userSuspensions");
+      const hold = makeMockCtx();
+      await (upsertActive as any).handler(hold.ctx, {
+        ...baseArgs,
+        category: "early_fraud_warning",
+      });
+      expect(hold.ctx.scheduler.runAfter).not.toHaveBeenCalled();
+
+      delete process.env.CLOUDFLARE_EMAIL_API_TOKEN;
+      const unconfigured = makeMockCtx();
+      await (upsertActive as any).handler(unconfigured.ctx, baseArgs);
+      expect(unconfigured.rows[0].notice_status).toBeUndefined();
+      expect(unconfigured.ctx.scheduler.runAfter).not.toHaveBeenCalled();
     });
   });
 

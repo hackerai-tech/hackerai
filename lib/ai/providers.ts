@@ -8,22 +8,39 @@ import {
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
+import {
+  ERGO_1_SLUG,
+  MAX_ERGO_MODEL_KEY,
+} from "@/lib/experiments/max-ergo-keys";
 import { customProvider } from "ai";
 import { withOpenRouterStreamErrorContext } from "./openrouter-stream-error-context";
-import { createOpenRouterCompletionObserver } from "./openrouter-stream-completion";
+import {
+  AMAZON_BEDROCK_ONLY_ROUTING,
+  GROK_4_6_BEDROCK_MODEL_KEY,
+  OPENROUTER_US_BASE_URL,
+} from "./grok-bedrock";
+import {
+  createOpenRouterCompletionObserver,
+  type OpenRouterWireObserverEvent,
+} from "./openrouter-stream-completion";
+import {
+  claimGrokBedrockWireAttempt,
+  describeGrokBedrockRequest,
+  grokBedrockWireHooks,
+  type GrokBedrockRequestShape,
+  type GrokBedrockWireRequest,
+} from "./grok-bedrock-prompt-cap-diagnostic";
 import {
   recordOpenRouterBodyFailureContext,
   type OpenRouterBodyFailurePhase,
 } from "@/lib/utils/openrouter-stream-error-context";
-import {
-  abliteration,
-  ABLITERATION_LARGE_FLASH_MODEL_ID,
-  ABLITERATION_LARGE_V2_MODEL_KEY,
-  ABLITERATION_MODEL_KEY,
-} from "@/lib/ai/abliteration";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import type { SelectedModel } from "@/types/chat";
 import { openrouterAttributionHeaders } from "@/lib/ai/openrouter-attribution";
+import {
+  CLOUD_SANDBOX_UPLOAD_ROOT,
+  isCanonicalLocalStagedAttachmentPath,
+} from "@/lib/utils/sandbox-upload-paths";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null;
@@ -286,6 +303,27 @@ export const sanitizeOpenRouterEncryptedReasoning = (
   };
 };
 
+/**
+ * Every OpenRouter generation may use only zero-data-retention endpoints. It is
+ * enforced at this shared transport so no caller's routing options can drop it.
+ */
+export const requireOpenRouterZeroDataRetention = (
+  body: unknown,
+): { body: unknown; changed: boolean } => {
+  if (
+    !isRecord(body) ||
+    (body.model === undefined && body.models === undefined)
+  ) {
+    return { body, changed: false };
+  }
+  const provider = isRecord(body.provider) ? body.provider : {};
+  if (provider.zdr === true) return { body, changed: false };
+  return {
+    body: { ...body, provider: { ...provider, zdr: true } },
+    changed: true,
+  };
+};
+
 export const makeOpenRouterToolChoiceCompatibleWithXaiReasoning = (
   body: unknown,
 ): { body: unknown; changed: boolean } => {
@@ -472,17 +510,49 @@ const getAttributeFromAttachmentTag = (
 ): string | undefined =>
   new RegExp(`\\b${attribute}="([^"]+)"`, "i").exec(tag)?.[1];
 
+/**
+ * Which provider file parts an attachment annotation may replace:
+ * - `pdf_parser`: PDF parts annotated with a cloud or local staged path.
+ * - `generic_parser`: any cloud-annotated file part, or local-annotated PDFs.
+ * - `request_size`: any cloud-annotated file part only.
+ */
+type SandboxFileRecoveryScope =
+  "pdf_parser" | "generic_parser" | "request_size";
+
+/** Cloud annotations may replace any file part; local ones only PDFs. */
+type StagedAttachmentSource = "cloud" | "local";
+
+// Keep the local extension on the stager's exact annotation shape. The
+// existing cloud matcher still recognizes its historical annotations.
+const LOCAL_ATTACHMENT_TAG =
+  /^<attachment filename="[^"]+" local_path="[^"]+" staging="(?:requested_this_run|not_requested_this_run)"(?: legacy_fallback_path="[^"]+" use_legacy_fallback_only_if_primary_missing="true")? \/>$/;
+
 const collectSandboxAttachmentFilenames = (
   messages: unknown[],
-): Set<string> => {
-  const filenames = new Set<string>();
-  const collectFromText = (text: string) => {
+  scope: SandboxFileRecoveryScope,
+): Map<string, StagedAttachmentSource> => {
+  const filenames = new Map<string, StagedAttachmentSource>();
+  const collectFromText = (text: string, role: unknown) => {
     for (const match of text.matchAll(/<attachment\b[^>]*>/gi)) {
       const tag = match[0];
       const localPath = getAttributeFromAttachmentTag(tag, "local_path");
       const filename = getAttributeFromAttachmentTag(tag, "filename");
-      if (localPath?.startsWith("/home/user/upload/") && filename) {
-        filenames.add(filename);
+      if (!localPath || !filename) continue;
+      if (localPath.startsWith(`${CLOUD_SANDBOX_UPLOAD_ROOT}/`)) {
+        filenames.set(filename, "cloud");
+        continue;
+      }
+      // The local stager writes only to user messages with a known staging
+      // role. Matching the exact path shape keeps legacy, rewritten, and
+      // arbitrary local paths out of provider-part removal.
+      if (
+        scope !== "request_size" &&
+        role === "user" &&
+        LOCAL_ATTACHMENT_TAG.test(tag) &&
+        isCanonicalLocalStagedAttachmentPath(localPath, filename) &&
+        !filenames.has(filename)
+      ) {
+        filenames.set(filename, "local");
       }
     }
   };
@@ -490,7 +560,7 @@ const collectSandboxAttachmentFilenames = (
   messages.forEach((message) => {
     if (!isRecord(message)) return;
     if (typeof message.content === "string") {
-      collectFromText(message.content);
+      collectFromText(message.content, message.role);
       return;
     }
     if (!Array.isArray(message.content)) return;
@@ -500,7 +570,7 @@ const collectSandboxAttachmentFilenames = (
         part.type === "text" &&
         typeof part.text === "string"
       ) {
-        collectFromText(part.text);
+        collectFromText(part.text, message.role);
       }
     });
   });
@@ -682,7 +752,7 @@ type SandboxPdfRecoveryUnavailableReason =
 
 const createSandboxPdfRecoveryBody = (
   body: unknown,
-  removeAllFileParts = false,
+  scope: SandboxFileRecoveryScope,
 ): { body: unknown } & (
   | { changed: true }
   | { changed: false; unavailableReason: SandboxPdfRecoveryUnavailableReason }
@@ -694,7 +764,7 @@ const createSandboxPdfRecoveryBody = (
       unavailableReason: "unsupported_request_shape",
     };
   }
-  if (collectSandboxAttachmentFilenames(body.messages).size === 0) {
+  if (collectSandboxAttachmentFilenames(body.messages, scope).size === 0) {
     return { body, changed: false, unavailableReason: "no_staged_attachments" };
   }
 
@@ -707,9 +777,10 @@ const createSandboxPdfRecoveryBody = (
 
     // The provider file part does not retain a stable attachment ID. Limit a
     // filename match to the same message and reject duplicate names there.
-    const sandboxAttachmentFilenames = collectSandboxAttachmentFilenames([
-      message,
-    ]);
+    const sandboxAttachmentFilenames = collectSandboxAttachmentFilenames(
+      [message],
+      scope,
+    );
     const filePartFilenameCounts = new Map<string, number>();
     message.content.forEach((part) => {
       if (!isFileRequestPart(part)) return;
@@ -723,11 +794,17 @@ const createSandboxPdfRecoveryBody = (
 
     const content = message.content.filter((part) => {
       const filename = getFileRequestFilename(part);
+      const source =
+        filename === undefined
+          ? undefined
+          : sandboxAttachmentFilenames.get(filename);
       const shouldRemove =
         filename !== undefined &&
-        sandboxAttachmentFilenames.has(filename) &&
+        source !== undefined &&
         filePartFilenameCounts.get(filename) === 1 &&
-        (removeAllFileParts ? isFileRequestPart(part) : isPdfRequestPart(part));
+        (scope !== "pdf_parser" && source === "cloud"
+          ? isFileRequestPart(part)
+          : isPdfRequestPart(part));
       removedFilePart ||= shouldRemove;
       return !shouldRemove;
     });
@@ -751,9 +828,10 @@ const createSandboxPdfRecoveryBody = (
   if (!isRecord(lastUserMessage)) {
     return { body, changed: false, unavailableReason: "no_user_message" };
   }
-  const recoveryInstruction = removeAllFileParts
-    ? GENERIC_SANDBOX_ATTACHMENT_RECOVERY_INSTRUCTION
-    : SANDBOX_PDF_RECOVERY_INSTRUCTION;
+  const recoveryInstruction =
+    scope === "pdf_parser"
+      ? SANDBOX_PDF_RECOVERY_INSTRUCTION
+      : GENERIC_SANDBOX_ATTACHMENT_RECOVERY_INSTRUCTION;
   const existingContent = lastUserMessage.content;
   const content = Array.isArray(existingContent)
     ? [...existingContent, { type: "text", text: recoveryInstruction }]
@@ -918,14 +996,23 @@ const createOpenRouterRequestTooLargeResponse = (
 
 const enforceOpenRouterRequestSizeLimit = (
   init: RequestInit,
-): { init: RequestInit; rejection?: Response } => {
+): {
+  init: RequestInit;
+  rejection?: Response;
+  /** UTF-8 length of the returned string body, when that is what is sent. */
+  bodyBytes?: number;
+  /** The object serialized into the returned body when it was rewritten. */
+  rewrittenBody?: unknown;
+} => {
   if (typeof init.body !== "string") return { init };
 
   const requestBytesBefore = getUtf8ByteLength(init.body);
-  if (requestBytesBefore <= OPENROUTER_REQUEST_MAX_BYTES) return { init };
+  if (requestBytesBefore <= OPENROUTER_REQUEST_MAX_BYTES)
+    return { init, bodyBytes: requestBytesBefore };
 
   const requestId = globalThis.crypto.randomUUID();
   let fallbackBody: string | undefined;
+  let fallbackObject: unknown;
   let requestContext: { model?: string; userId?: string } = {};
   let diagnostics: OpenRouterRequestSizeDiagnostics = {
     messageCount: 0,
@@ -941,7 +1028,10 @@ const enforceOpenRouterRequestSizeLimit = (
     requestContext = getOpenRouterRequestLogContext(parsedBody);
     diagnostics = getOpenRouterRequestSizeDiagnostics(parsedBody);
 
-    const sandboxFallback = createSandboxPdfRecoveryBody(parsedBody, true);
+    const sandboxFallback = createSandboxPdfRecoveryBody(
+      parsedBody,
+      "request_size",
+    );
     let recoveryBody = sandboxFallback.changed
       ? sandboxFallback.body
       : parsedBody;
@@ -971,6 +1061,7 @@ const enforceOpenRouterRequestSizeLimit = (
 
     if (sandboxFallback.changed || removedToolMediaPartCount > 0) {
       fallbackBody = JSON.stringify(recoveryBody);
+      fallbackObject = recoveryBody;
     }
   } catch {
     // Only valid JSON request bodies can use the attachment fallback.
@@ -998,7 +1089,11 @@ const enforceOpenRouterRequestSizeLimit = (
     });
     const headers = new Headers(init.headers);
     headers.delete("content-length");
-    return { init: { ...init, headers, body: fallbackBody } };
+    return {
+      init: { ...init, headers, body: fallbackBody },
+      bodyBytes: requestBytesAfter,
+      rewrittenBody: fallbackObject,
+    };
   }
 
   logOpenRouterRequestSizeGuard({
@@ -1045,10 +1140,26 @@ export const enrichOpenRouterStreamError = (
 /** Retain response IDs when the response body fails after headers arrived. */
 export const attachOpenRouterStreamErrorMetadata = (
   response: Response,
-  options: { expectChatCompletion?: boolean; signal?: AbortSignal | null } = {},
+  options: {
+    expectChatCompletion?: boolean;
+    signal?: AbortSignal | null;
+    /** Observes this response's wire error terminal unless it was cancelled. */
+    onErrorTerminal?: (error: unknown) => void;
+    /** Diagnostic only: this response's observer states, never its frames. */
+    onObserverEvent?: (event: OpenRouterWireObserverEvent) => void;
+  } = {},
 ): Response => {
   if (!response.ok || !response.body) return response;
 
+  const { onErrorTerminal, onObserverEvent } = options;
+  const notify = (event: OpenRouterWireObserverEvent) => {
+    try {
+      onObserverEvent?.(event);
+    } catch {
+      // Diagnostics must not change terminal detection or the stream.
+    }
+  };
+  let cancelled = false;
   const observer =
     options.expectChatCompletion &&
     response.headers
@@ -1056,9 +1167,19 @@ export const attachOpenRouterStreamErrorMetadata = (
       ?.split(";", 1)[0]
       .trim()
       .toLowerCase() === "text/event-stream"
-      ? createOpenRouterCompletionObserver()
+      ? createOpenRouterCompletionObserver(
+          (onErrorTerminal || onObserverEvent) && {
+            onErrorTerminal: (error) => {
+              if (cancelled || options.signal?.aborted)
+                return notify("error_suppressed");
+              onErrorTerminal?.(error);
+              notify("error");
+            },
+            onFinishTerminal: () => notify("finish"),
+          },
+        )
       : undefined;
-  let cancelled = false;
+  if (observer) notify("attached");
   const reader = response.body.getReader();
   const responseHeaders = Object.fromEntries(response.headers.entries());
   const responseStatus = response.status;
@@ -1129,6 +1250,8 @@ export const attachOpenRouterStreamErrorMetadata = (
 export const createOpenRouterPatchFetch =
   (fetchImplementation: typeof fetch = globalThis.fetch): typeof fetch =>
   async (url, init) => {
+    // Bind before any await: only the opted-in SDK call's own scope is visible.
+    const wireAttempt = claimGrokBedrockWireAttempt();
     let nextInit: RequestInit = {
       ...init,
       headers: withOpenRouterMetadataHeader(init?.headers),
@@ -1148,16 +1271,21 @@ export const createOpenRouterPatchFetch =
           makeOpenRouterToolChoiceCompatibleWithXaiReasoning(
             reasoningPatched.body,
           );
-        parsedRequestBody = xaiCompatible.body;
+        // Recovery retries rebuild their bodies from this parsed request.
+        const zdrRequired = requireOpenRouterZeroDataRetention(
+          xaiCompatible.body,
+        );
+        parsedRequestBody = zdrRequired.body;
         if (
           kimiNormalized.changed ||
           kimiPatched.changed ||
           reasoningPatched.changed ||
-          xaiCompatible.changed
+          xaiCompatible.changed ||
+          zdrRequired.changed
         ) {
           nextInit = {
             ...nextInit,
-            body: JSON.stringify(xaiCompatible.body),
+            body: JSON.stringify(zdrRequired.body),
           };
         }
       } catch {
@@ -1165,28 +1293,71 @@ export const createOpenRouterPatchFetch =
       }
     }
 
-    const fetchWithinRequestLimit = async (
-      requestInit: RequestInit,
-    ): Promise<Response> => {
-      const guarded = enforceOpenRouterRequestSizeLimit(requestInit);
-      if (guarded.rejection) return guarded.rejection;
-      return fetchImplementation(url, guarded.init);
-    };
-
     const requestUrl = new URL(
       typeof url === "string" ? url : url instanceof URL ? url.href : url.url,
     );
-    const wrapResponse = (response: Response) =>
+
+    /**
+     * One actual fetch and the numeric shape of the exact body it sent. A
+     * local size-guard rejection never reached the provider and has no shape.
+     */
+    type Attempt = {
+      response: Response;
+      request: GrokBedrockWireRequest;
+      shape?: GrokBedrockRequestShape;
+    };
+    const fetchWithinRequestLimit = async (
+      requestInit: RequestInit,
+      requestBody: unknown,
+    ): Promise<Attempt> => {
+      const guarded = enforceOpenRouterRequestSizeLimit(requestInit);
+      if (guarded.rejection)
+        return { response: guarded.rejection, request: "size_guard_rejection" };
+      const sentBody = guarded.rewrittenBody ?? requestBody;
+      const shape = describeGrokBedrockRequest(
+        requestUrl,
+        sentBody,
+        guarded.bodyBytes,
+      );
+      return {
+        response: await fetchImplementation(url, guarded.init),
+        shape,
+        request: shape
+          ? "described"
+          : guarded.bodyBytes === undefined
+            ? "unmeasured_body"
+            : sentBody === undefined
+              ? "unparsed_body"
+              : "not_matched",
+      };
+    };
+    const withAttemptHeader = (
+      attempt: Attempt,
+      name: string,
+      value: string,
+    ): Attempt => ({
+      ...attempt,
+      response: withPrivateResponseHeader(attempt.response, name, value),
+    });
+
+    /** Only the selected attempt is observed and bound to the claimed call. */
+    const wrapResponse = ({ response, request, shape }: Attempt) =>
       attachOpenRouterStreamErrorMetadata(response, {
         expectChatCompletion:
           requestUrl.pathname.endsWith("/chat/completions") &&
           isRecord(parsedRequestBody) &&
           parsedRequestBody.stream === true,
         signal: nextInit.signal,
+        ...grokBedrockWireHooks(wireAttempt, request, shape),
       });
 
-    const initialResponse = await fetchWithinRequestLimit(nextInit);
-    const parserFailure = await classifyPdfParserFailure(initialResponse);
+    const initialResponse = await fetchWithinRequestLimit(
+      nextInit,
+      parsedRequestBody,
+    );
+    const parserFailure = await classifyPdfParserFailure(
+      initialResponse.response,
+    );
     if (!parserFailure) {
       return wrapResponse(initialResponse);
     }
@@ -1198,7 +1369,7 @@ export const createOpenRouterPatchFetch =
     ) {
       const sandboxBody = createSandboxPdfRecoveryBody(
         parsedRequestBody,
-        parserFailure === "generic_parse",
+        parserFailure === "generic_parse" ? "generic_parser" : "pdf_parser",
       );
       if (!sandboxBody.changed) {
         logPdfParserRecovery(
@@ -1211,12 +1382,12 @@ export const createOpenRouterPatchFetch =
       }
 
       logPdfParserRecovery("unknown", "sandbox", parserFailure);
-      const sandboxResponse = await fetchWithinRequestLimit({
-        ...nextInit,
-        body: JSON.stringify(sandboxBody.body),
-      });
+      const sandboxResponse = await fetchWithinRequestLimit(
+        { ...nextInit, body: JSON.stringify(sandboxBody.body) },
+        sandboxBody.body,
+      );
       return wrapResponse(
-        withPrivateResponseHeader(
+        withAttemptHeader(
           sandboxResponse,
           PDF_PARSER_RECOVERY_HEADER,
           "sandbox",
@@ -1225,7 +1396,10 @@ export const createOpenRouterPatchFetch =
     }
 
     if (requestUsesPdfParserEngine(parsedRequestBody, "cloudflare-ai")) {
-      const sandboxBody = createSandboxPdfRecoveryBody(parsedRequestBody);
+      const sandboxBody = createSandboxPdfRecoveryBody(
+        parsedRequestBody,
+        "pdf_parser",
+      );
       if (!sandboxBody.changed) {
         logPdfParserRecovery(
           "cloudflare-ai",
@@ -1237,12 +1411,12 @@ export const createOpenRouterPatchFetch =
       }
 
       logPdfParserRecovery("cloudflare-ai", "sandbox", parserFailure);
-      const sandboxResponse = await fetchWithinRequestLimit({
-        ...nextInit,
-        body: JSON.stringify(sandboxBody.body),
-      });
+      const sandboxResponse = await fetchWithinRequestLimit(
+        { ...nextInit, body: JSON.stringify(sandboxBody.body) },
+        sandboxBody.body,
+      );
       return wrapResponse(
-        withPrivateResponseHeader(
+        withAttemptHeader(
           sandboxResponse,
           PDF_PARSER_RECOVERY_HEADER,
           "sandbox",
@@ -1260,15 +1434,16 @@ export const createOpenRouterPatchFetch =
     }
 
     logPdfParserRecovery("mistral-ocr", "cloudflare-ai", parserFailure);
-    const cloudflareResponse = await fetchWithinRequestLimit({
-      ...nextInit,
-      body: JSON.stringify(cloudflareBody.body),
-    });
-    const cloudflareFailure =
-      await classifyPdfParserFailure(cloudflareResponse);
+    const cloudflareResponse = await fetchWithinRequestLimit(
+      { ...nextInit, body: JSON.stringify(cloudflareBody.body) },
+      cloudflareBody.body,
+    );
+    const cloudflareFailure = await classifyPdfParserFailure(
+      cloudflareResponse.response,
+    );
     if (!cloudflareFailure) {
       return wrapResponse(
-        withPrivateResponseHeader(
+        withAttemptHeader(
           cloudflareResponse,
           PDF_PARSER_ENGINE_HEADER,
           "cloudflare-ai",
@@ -1276,7 +1451,10 @@ export const createOpenRouterPatchFetch =
       );
     }
 
-    const sandboxBody = createSandboxPdfRecoveryBody(cloudflareBody.body);
+    const sandboxBody = createSandboxPdfRecoveryBody(
+      cloudflareBody.body,
+      "pdf_parser",
+    );
     if (!sandboxBody.changed) {
       logPdfParserRecovery(
         "cloudflare-ai",
@@ -1288,16 +1466,12 @@ export const createOpenRouterPatchFetch =
     }
 
     logPdfParserRecovery("cloudflare-ai", "sandbox", cloudflareFailure);
-    const sandboxResponse = await fetchWithinRequestLimit({
-      ...nextInit,
-      body: JSON.stringify(sandboxBody.body),
-    });
+    const sandboxResponse = await fetchWithinRequestLimit(
+      { ...nextInit, body: JSON.stringify(sandboxBody.body) },
+      sandboxBody.body,
+    );
     return wrapResponse(
-      withPrivateResponseHeader(
-        sandboxResponse,
-        PDF_PARSER_RECOVERY_HEADER,
-        "sandbox",
-      ),
+      withAttemptHeader(sandboxResponse, PDF_PARSER_RECOVERY_HEADER, "sandbox"),
     );
   };
 
@@ -1308,10 +1482,15 @@ const openrouter = createOpenRouter({
   headers: openrouterAttributionHeaders,
 });
 
+const openrouterUs = createOpenRouter({
+  baseURL: OPENROUTER_US_BASE_URL,
+  fetch: openrouterPatchFetch,
+  headers: openrouterAttributionHeaders,
+});
+
 type OpenRouterInstance = typeof openrouter;
 
 export const KIMI_K3_SLUG = "moonshotai/kimi-k3";
-export const GLM_5_2_SLUG = "z-ai/glm-5.2";
 export const GLM_5_3_SLUG = "z-ai/glm-5.3";
 export const GLM_5_3_FLASH_SLUG = "z-ai/glm-5.3-flash";
 export const GROK_4_5_SLUG = "x-ai/grok-4.5";
@@ -1323,18 +1502,24 @@ export const MINIMAX_M3_SLUG = "minimax/minimax-m3";
 // image turns route the original pixels through GLM Flash and then DeepSeek
 // Vision, so the lossy description hop is paid only when both direct routes fail.
 export const AUXILIARY_VISION_SLUG = MINIMAX_M3_SLUG;
-export const DEEPSEEK_V4_PRO_SLUG = "deepseek/deepseek-v4-pro";
 export const DEEPSEEK_V4_PRO_0813_SLUG = "deepseek/deepseek-v4-pro-0813";
-export const DEEPSEEK_V4_FLASH_PREVIOUS_SLUG = "deepseek/deepseek-v4-flash";
+// Internal classifier for the shadow new-payer abuse review; never a chat model.
+export const AMAZON_ERGO_1_SLUG = "amazon/ergo-1.0";
+export const ABUSE_REVIEW_MODEL_KEY = "abuse-review-model";
 
 export const getOpenRouterProviderRoutingForModel = (
   modelSlug: string,
+  modelName?: string,
 ):
-  | { ignore: string[] }
   | { sort: "latency"; data_collection: "deny" }
+  | typeof AMAZON_BEDROCK_ONLY_ROUTING
   | undefined => {
-  if (modelSlug === DEEPSEEK_V4_FLASH_PREVIOUS_SLUG) {
-    return { ignore: ["novita"] };
+  // Max pins both Grok and Ergo to Amazon Bedrock.
+  if (
+    modelName === GROK_4_6_BEDROCK_MODEL_KEY ||
+    modelName === MAX_ERGO_MODEL_KEY
+  ) {
+    return AMAZON_BEDROCK_ONLY_ROUTING;
   }
   if (modelSlug === GLM_5_3_FLASH_SLUG) {
     return { sort: "latency", data_collection: "deny" };
@@ -1353,26 +1538,16 @@ const buildProviderMap = (
     withOpenRouterStreamErrorContext(provider(id));
   return {
     [DEEPSEEK_1017_MODEL_KEY]: or(DEEPSEEK_1017_SLUG),
-    "ask-model": or(GROK_4_6_SLUG),
     "ask-model-free": or(freeAskModelSlug),
     "ask-model-free-glm": or(GLM_5_3_FLASH_SLUG),
     "ask-model-free-deepseek-v41": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
-    "agent-model": or(GROK_4_6_SLUG),
     "agent-model-free": or(freeAgentModelSlug),
     "model-grok-4.6": or(GROK_4_6_SLUG),
     // Separate internal keys use the same Grok 4.5 provider model while
     // provider reasoning options distinguish Standard from Pro vision.
     "model-grok-4.5": or(GROK_4_5_SLUG),
     "model-grok-4.5-pro": or(GROK_4_5_SLUG),
-    "model-grok-4.6-pro": or(GROK_4_6_SLUG),
-    // Redirect persisted legacy selections; never send new requests to 0731.
-    "model-deepseek-v4-flash-0731": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
-    "model-deepseek-v4-pro": or(DEEPSEEK_V4_PRO_SLUG),
     "model-deepseek-v4-pro-0813": or(DEEPSEEK_V4_PRO_0813_SLUG),
-    // Keep the persisted Max compatibility key while routing new requests to
-    // Kimi K3. Renaming the key would invalidate existing stored selections.
-    "model-opus-4.6": or(KIMI_K3_SLUG),
-    "model-glm-5.2": or(GLM_5_2_SLUG),
     "model-glm-5.3": or(GLM_5_3_SLUG),
     "model-glm-5.3-flash": or(GLM_5_3_FLASH_SLUG),
     "model-glm-5.3-flash-pro": or(GLM_5_3_FLASH_SLUG),
@@ -1380,6 +1555,8 @@ const buildProviderMap = (
     "model-deepseek-v4-flash-vision": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
     "model-deepseek-v4-flash-vision-pro": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
     "model-kimi-k3": or(KIMI_K3_SLUG),
+    // Text-only Max experiment arm; Bedrock routing is keyed by this name.
+    [MAX_ERGO_MODEL_KEY]: or(ERGO_1_SLUG),
     "fallback-agent-model": or(GROK_4_6_SLUG),
     "fallback-ask-model": or(GROK_4_6_SLUG),
     // GLM supports the title schema and requires reasoning to stay enabled.
@@ -1387,6 +1564,7 @@ const buildProviderMap = (
     // Image understanding for text-only routes. The resulting description is
     // injected as untrusted text; this model never becomes the active agent.
     "auxiliary-vision-model": or(AUXILIARY_VISION_SLUG),
+    [ABUSE_REVIEW_MODEL_KEY]: or(AMAZON_ERGO_1_SLUG),
   } as Record<string, any>;
 };
 
@@ -1394,9 +1572,12 @@ const baseProviders: ReturnType<typeof buildProviderMap> &
   Record<typeof INFERENCE_CYBER_MODEL_KEY, ReturnType<typeof inference>> = {
   [INFERENCE_CYBER_MODEL_KEY]: inference(INFERENCE_CYBER_MODEL_ID),
   ...buildProviderMap(openrouter),
-  [ABLITERATION_MODEL_KEY]: abliteration(ABLITERATION_LARGE_FLASH_MODEL_ID),
-  [ABLITERATION_LARGE_V2_MODEL_KEY]: abliteration(
-    ABLITERATION_LARGE_FLASH_MODEL_ID,
+  [GROK_4_6_BEDROCK_MODEL_KEY]: withOpenRouterStreamErrorContext(
+    openrouterUs(GROK_4_6_SLUG),
+    {
+      bedrockToolPairingDiagnostic: true,
+      bedrockStreamRejectionDiagnostic: true,
+    },
   ),
 };
 
@@ -1404,15 +1585,9 @@ export type ModelName = keyof typeof baseProviders;
 
 export const modelCutoffDates: Partial<Record<ModelName, string>> &
   Record<string, string | undefined> = {
-  "ask-model": "August 2026",
-  "agent-model": "August 2026",
   "model-grok-4.6": "August 2026",
-  "model-grok-4.6-pro": "August 2026",
-  "model-deepseek-v4-flash-0731": "August 2026",
-  "model-deepseek-v4-pro": "May 2025",
+  [GROK_4_6_BEDROCK_MODEL_KEY]: "August 2026",
   "model-deepseek-v4-pro-0813": "August 2026",
-  "model-opus-4.6": "July 2026",
-  "model-glm-5.2": "June 2026",
   "model-glm-5.3-flash": "August 2026",
   "model-glm-5.3-flash-pro": "August 2026",
   "model-glm-5.3-flash-agent": "August 2026",
@@ -1427,25 +1602,16 @@ export const modelCutoffDates: Partial<Record<ModelName, string>> &
 export const modelDisplayNames: Record<ModelName, string> &
   Record<string, string> = {
   [INFERENCE_CYBER_MODEL_KEY]: "Inference DeepSeek V4.1 Flash 1017 Cyber",
-  [ABLITERATION_MODEL_KEY]: "Abliteration abliterated-model-large-flash",
-  [ABLITERATION_LARGE_V2_MODEL_KEY]:
-    "Abliteration abliterated-model-large-flash",
-  "ask-model": "Auto, an intelligent model router built by HackerAI",
   "ask-model-free": "Auto, an intelligent model router built by HackerAI",
   "ask-model-free-glm": "Auto, an intelligent model router built by HackerAI",
   "ask-model-free-deepseek-v41":
     "Auto, an intelligent model router built by HackerAI",
-  "agent-model": "Auto, an intelligent model router built by HackerAI",
   "agent-model-free": "Auto, an intelligent model router built by HackerAI",
   "model-grok-4.6": "xAI Grok 4.6",
+  [GROK_4_6_BEDROCK_MODEL_KEY]: "xAI Grok 4.6",
   "model-grok-4.5": "xAI Grok 4.5",
   "model-grok-4.5-pro": "xAI Grok 4.5",
-  "model-grok-4.6-pro": "xAI Grok 4.6",
-  "model-deepseek-v4-flash-0731": "DeepSeek V4.1 Flash",
-  "model-deepseek-v4-pro": "DeepSeek V4 Pro",
   "model-deepseek-v4-pro-0813": "DeepSeek V4 Pro 0813",
-  "model-opus-4.6": "Moonshot Kimi K3",
-  "model-glm-5.2": "Z.ai GLM 5.2",
   "model-glm-5.3": "Z.ai GLM 5.3",
   "model-glm-5.3-flash": "Z.ai GLM 5.3 Flash",
   "model-glm-5.3-flash-pro": "Z.ai GLM 5.3 Flash",
@@ -1453,11 +1619,13 @@ export const modelDisplayNames: Record<ModelName, string> &
   "model-deepseek-v4-flash-vision": "DeepSeek V4.1 Flash",
   "model-deepseek-v4-flash-vision-pro": "DeepSeek V4.1 Flash",
   [DEEPSEEK_1017_MODEL_KEY]: "DeepSeek V4.1 Flash 1017",
+  [MAX_ERGO_MODEL_KEY]: "Amazon Ergo",
   "model-kimi-k3": "Moonshot Kimi K3",
   "fallback-agent-model": "Auto, an intelligent model router built by HackerAI",
   "fallback-ask-model": "Auto, an intelligent model router built by HackerAI",
   "title-generator-model": "GLM 5.3 Flash",
   "auxiliary-vision-model": "Auxiliary vision model",
+  [ABUSE_REVIEW_MODEL_KEY]: "Amazon Ergo 1.0",
 };
 
 export const getModelDisplayName = (modelName: ModelName): string => {
@@ -1482,10 +1650,8 @@ export function isDeepSeekModel(modelName: string): boolean {
     modelName === "ask-model-free" ||
     modelName === "ask-model-free-deepseek-v41" ||
     modelName === "agent-model-free" ||
-    modelName === "model-deepseek-v4-flash-0731" ||
     modelName === "model-deepseek-v4-flash-vision" ||
     modelName === "model-deepseek-v4-flash-vision-pro" ||
-    modelName === "model-deepseek-v4-pro" ||
     modelName === "model-deepseek-v4-pro-0813"
   );
 }
@@ -1493,23 +1659,19 @@ export function isDeepSeekModel(modelName: string): boolean {
 export function isKimiModel(modelName: string): boolean {
   const normalized = modelName.toLowerCase();
   return (
-    normalized === "model-kimi-k3" ||
-    normalized === "model-opus-4.6" ||
-    normalized.includes("moonshotai/kimi")
+    normalized === "model-kimi-k3" || normalized.includes("moonshotai/kimi")
   );
 }
 
 function isGrokModel(modelName: string): boolean {
   const normalized = modelName.toLowerCase();
   return (
-    normalized === "agent-model" ||
-    normalized === "ask-model" ||
     normalized === "fallback-agent-model" ||
     normalized === "fallback-ask-model" ||
     normalized === "model-grok-4.6" ||
+    normalized === GROK_4_6_BEDROCK_MODEL_KEY ||
     normalized === "model-grok-4.5" ||
     normalized === "model-grok-4.5-pro" ||
-    normalized === "model-grok-4.6-pro" ||
     normalized.includes("x-ai/") ||
     normalized === "grok-4.5" ||
     normalized === "grok-4.6"
@@ -1528,7 +1690,6 @@ export function supportsMultimodalToolResults(modelName?: string): boolean {
     normalized === "model-glm-5.3-flash" ||
     normalized === "ask-model-free-glm" ||
     normalized === "ask-model-free" ||
-    normalized === "model-deepseek-v4-flash-0731" ||
     normalized === "ask-model-free-deepseek-v41" ||
     normalized === "model-glm-5.3-flash-pro" ||
     normalized === "model-glm-5.3-flash-agent" ||
@@ -1570,7 +1731,7 @@ export function resolveAgentTierToProviderKey(
     case "hackerai-pro":
       return DEEPSEEK_1017_MODEL_KEY;
     case "hackerai-max":
-      return "model-grok-4.6";
+      return GROK_4_6_BEDROCK_MODEL_KEY;
   }
 }
 

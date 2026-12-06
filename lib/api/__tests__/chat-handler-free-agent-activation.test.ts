@@ -146,6 +146,11 @@ const send = (
     }),
   );
 
+const activationFlagEvaluations = () =>
+  mockGetFeatureFlagResult.mock.calls.filter(
+    ([key]) => key === "free_agent_activation_gate_v1",
+  );
+
 const expectNoQuotaOrModelWork = () => {
   expect(mockGetUserCustomization).not.toHaveBeenCalled();
   expect(mockGetMessagesByChatId).not.toHaveBeenCalled();
@@ -215,7 +220,7 @@ describe("chat handler free Agent activation admission", () => {
     await expect(response.json()).resolves.toMatchObject({
       metadata: { subscription_required: true },
     });
-    expect(mockGetFeatureFlagResult).not.toHaveBeenCalled();
+    expect(activationFlagEvaluations()).toHaveLength(0);
     expect(mockAcquireLock).not.toHaveBeenCalled();
   });
 
@@ -232,7 +237,7 @@ describe("chat handler free Agent activation admission", () => {
     await expect(response.json()).resolves.toMatchObject({
       metadata: { capReason: "free_concurrency" },
     });
-    expect(mockGetFeatureFlagResult).not.toHaveBeenCalled();
+    expect(activationFlagEvaluations()).toHaveLength(0);
   });
 
   it.each([

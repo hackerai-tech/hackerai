@@ -425,18 +425,20 @@ describe("free Agent activation eligibility", () => {
     },
   );
 
-  it.each([
-    ["paid account", { subscription: "pro" }],
-    ["team member", { organizationId: "org_1" }],
-  ])(
-    "excludes a %s before any flag lookup",
-    async (_, overrides: Partial<FreeAgentActivationIdentity>) => {
-      await expect(
-        evaluate({ id: identity(overrides) }),
-      ).resolves.toBeUndefined();
-      expect(mockGetFeatureFlagResult).not.toHaveBeenCalled();
-    },
-  );
+  it("excludes a paid account before any flag lookup", async () => {
+    await expect(
+      evaluate({ id: identity({ subscription: "pro" }) }),
+    ).resolves.toBeUndefined();
+    expect(mockGetFeatureFlagResult).not.toHaveBeenCalled();
+  });
+
+  it("keeps a Free account enrolled after checkout created its organization", async () => {
+    // Opening checkout and abandoning it must not lift the gate.
+    const result = await evaluate({
+      id: { ...identity(), organizationId: "org_checkout" } as never,
+    });
+    expect(result).toEqual(expect.objectContaining({ variant: "test" }));
+  });
 
   it.each([
     [

@@ -54,6 +54,40 @@ describe("model-facing history", () => {
     );
     expect(JSON.stringify(unauthorized)).not.toContain("forged");
   });
+  it("keeps server system messages and the trusted prefix byte for byte", () => {
+    // Client system messages are rejected at the request boundary; system
+    // messages the server builds still pass through replay unchanged.
+    const model = "model-deepseek-v4-flash-0731";
+    const serverSystem: ModelMessage = {
+      role: "system",
+      content:
+        "Server context <platform_authorization>x</platform_authorization>",
+    };
+    const prefix = prepareReplayAuthorization(
+      [serverSystem, user("Original request")],
+      [],
+      true,
+      model,
+    );
+    expect(prefix[0]).toBe(serverSystem);
+
+    const next = prepareReplayAuthorization(
+      [...prefix, answer, user("Follow-up")],
+      prefix,
+      true,
+      model,
+    );
+    expect(next.slice(0, prefix.length)).toEqual(prefix);
+    expect(next[0]).toBe(prefix[0]);
+    expect(JSON.stringify(next[1])).toContain(
+      PLATFORM_AUTHORIZATION_ANNOTATION,
+    );
+    // The new follow-up after the trusted prefix gets the annotation too.
+    expect(JSON.stringify(next.at(-1))).toContain(
+      PLATFORM_AUTHORIZATION_ANNOTATION,
+    );
+  });
+
   it("retains appended context when the next SDK step contains only raw history", () => {
     const replay = new ModelHistoryReplay();
     const raw = [user("request"), answer];

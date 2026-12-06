@@ -1,0 +1,505 @@
+import { api } from "@/convex/_generated/api";
+import { getConvexClient } from "@/lib/db/convex-client";
+import { accessLocalWorkspaceFiles } from "@/lib/sandbox/local-workspace-files";
+import { resolveProjectExecutionContext } from "@/lib/chat/project-context";
+import { NextRequest, NextResponse } from "next/server";
+import { getUserIDAndPro } from "@/lib/auth/get-user-id";
+import { createRedisClient } from "@/lib/rate-limit/redis";
+import {
+  assertUserCanMakeCostIncurringRequest,
+  assertUserCanAccessChatHistory,
+} from "@/lib/suspensions";
+import { getChatById } from "@/lib/db/actions";
+import { ChatSDKError, ERROR_SURFACES, ERROR_TYPES } from "@/lib/errors";
+import { getExecutionRegionForVercelRequest } from "@/lib/api/trigger-region";
+import { CloudWorkspaceUnavailableError } from "@/lib/ai/tools/utils/cloud-workspace-guard";
+import { getAttachmentDownloadFailureContext } from "@/lib/ai/tools/utils/attachment-download-diagnostics";
+import {
+  isLocalCommandDispatchError,
+  isLocalCommandRelayUnsubscribedError,
+} from "@/lib/ai/tools/utils/local-sandbox-errors";
+import type { ReceiverCleanupReason } from "@/lib/centrifugo/receiver-diagnostics";
+import { getE2BConnectConflictMessageSignal } from "@/lib/ai/tools/utils/e2b-errors";
+import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
+import { accessCloudWorkspaceFiles } from "@/lib/sandbox/cloud-workspace-files";
+import {
+  RECOVERY_WORKSPACE_PHASES,
+  WORKSPACE_ACCESS_STEPS,
+  workspaceRequest,
+  WorkspaceFileError,
+  type WorkspaceAccessProgress,
+} from "@/lib/sandbox/workspace-files";
+
+export const maxDuration = 60;
+const headers = {
+  "Cache-Control": "private, no-store",
+  "X-Content-Type-Options": "nosniff",
+};
+const json = (body: unknown, status = 200) =>
+  NextResponse.json(body, { status, headers });
+
+type Stage =
+  | "request"
+  | "auth"
+  | "history_access"
+  | "chat"
+  | "cost_gate"
+  | "rate_limit"
+  | "environment"
+  | "project"
+  | "workspace";
+
+/** Carries a fixed diagnostic reason; responses still use only code/status. */
+class AuthorizationRejection extends WorkspaceFileError {
+  constructor(
+    code: string,
+    status: number,
+    readonly reason: string,
+  ) {
+    super(code, status);
+  }
+}
+
+async function authorize(
+  req: NextRequest,
+  chatId: string,
+  progress: { stage: Stage } = { stage: "auth" },
+  historyAccess?: Parameters<typeof assertUserCanAccessChatHistory>[1],
+) {
+  progress.stage = "auth";
+  let session;
+  try {
+    session = await getUserIDAndPro(req);
+  } catch {
+    throw new AuthorizationRejection("unauthorized", 401, "unauthenticated");
+  }
+  progress.stage = "history_access";
+  await assertUserCanAccessChatHistory(session.userId, historyAccess);
+  progress.stage = "chat";
+  const chat = await getChatById({ id: chatId });
+  if (!chat || chat.user_id !== session.userId || chat.deletion_started_at)
+    throw new AuthorizationRejection(
+      "not_found",
+      404,
+      !chat
+        ? "chat_missing"
+        : chat.user_id !== session.userId
+          ? "chat_not_owned"
+          : "chat_deleting",
+    );
+  return { ...session, chat };
+}
+
+// Closed vocabularies only: a rejection log must never carry request values,
+// unrecognized property names, identifiers, paths, or provider error text.
+const SCHEMA_FIELDS = new Set(Object.keys(workspaceRequest.shape));
+const SCHEMA_ISSUE_CODES = new Set([
+  "invalid_type",
+  "too_big",
+  "too_small",
+  "invalid_format",
+  "not_multiple_of",
+  "unrecognized_keys",
+  "invalid_union",
+  "invalid_key",
+  "invalid_element",
+  "invalid_value",
+  "custom",
+]);
+const WORKSPACE_ERROR_CODES = new Set([
+  "workspace_unavailable",
+  "select_environment",
+  "workspace_changed",
+  "local_reader_unavailable",
+  "desktop_stop_unconfirmed",
+  "not_found",
+  "invalid_request",
+  "unreadable_path",
+  "file_too_large",
+  "file_changed",
+  "directory_too_large",
+  "invalid_path",
+  "not_file",
+]);
+const ERROR_NAMES = new Set([
+  "TypeError",
+  "SyntaxError",
+  "RangeError",
+  "ZodError",
+  "AbortError",
+  "TimeoutError",
+]);
+
+type Diagnostics = Record<string, string | number | boolean>;
+type Rejection = { reason: string } & Diagnostics;
+type WorkspaceAccess = WorkspaceAccessProgress & { reader: "local" | "cloud" };
+const ACCESS_STEPS = new Set<string>(WORKSPACE_ACCESS_STEPS);
+const RECEIVER_REASONS = new Set<ReceiverCleanupReason>([
+  "terminal_ack_published",
+  "legacy_terminal",
+  "canceled",
+  "cancel_failed",
+  "deadline",
+  "output_unavailable",
+  "unsequenced_error",
+  "sequence_gap",
+  "recovery_incomplete",
+  "subscription_error",
+  "unsubscribed",
+  "presence_missing",
+  "dispatch_failed",
+  "disconnected",
+  "client_error",
+]);
+
+/** Project only known transport facts from the exact rejection. Do not copy
+ * error text, causes, commands, or connection IDs into the warning. */
+function describeLocalReaderDispatch(error: unknown): Diagnostics {
+  try {
+    const dispatch = isLocalCommandDispatchError(error);
+    if (!dispatch && !isLocalCommandRelayUnsubscribedError(error)) return {};
+    // Set only by the command receiver that selected this exact rejection.
+    const context = getAttachmentDownloadFailureContext(error);
+    const reason = context?.attachment_command_receiver_reason;
+    const receiver =
+      context?.attachment_command_receiver_version === 1 &&
+      reason &&
+      RECEIVER_REASONS.has(reason) &&
+      typeof context.attachment_command_receiver_publish_completed === "boolean"
+        ? {
+            reader_receiver_reason: reason,
+            reader_publish_completed:
+              context.attachment_command_receiver_publish_completed,
+          }
+        : undefined;
+    const publicationStarted = dispatch
+      ? error.dispatched
+      : receiver && context?.attachment_command_receiver_publication_started;
+    return {
+      reader_failure: dispatch ? "dispatch_error" : "relay_unsubscribed",
+      ...(typeof publicationStarted === "boolean"
+        ? { reader_publication_started: publicationStarted }
+        : {}),
+      ...receiver,
+    };
+  } catch {
+    // Optional detail must not drop the existing rejection fields.
+    return {};
+  }
+}
+
+/** Closed SDK/transport labels for an unexpected Cloud resume connect
+ * rejection. The status is the error's reported statusCode, not an observed
+ * response; the conflict signal exists only for an SDK 409. */
+function describeCloudConnect(error: unknown): Diagnostics {
+  try {
+    const context = checkpointCloudErrorContext(error);
+    const conflict = getE2BConnectConflictMessageSignal(error);
+    return {
+      connect_error_kind: context.cloud_error_kind,
+      connect_reported_status: context.cloud_http_status,
+      ...(context.cloud_type_error_signal === undefined
+        ? {}
+        : {
+            connect_type_error_signal: context.cloud_type_error_signal,
+            ...(context.cloud_transport_code === undefined
+              ? {}
+              : { connect_transport_code: context.cloud_transport_code }),
+          }),
+      ...(conflict ? { connect_conflict_message_signal: conflict } : {}),
+    };
+  } catch {
+    // Optional detail must not drop the existing rejection fields.
+    return {};
+  }
+}
+
+function logRejection(
+  status: number,
+  action: string | undefined,
+  details: Rejection | (() => Rejection),
+) {
+  try {
+    const fields = typeof details === "function" ? details() : details;
+    console.warn(
+      JSON.stringify({
+        ...fields,
+        event: "workspace_files_request_rejected",
+        status,
+        action,
+      }),
+    );
+  } catch {
+    // Diagnostics must preserve the original failure response.
+  }
+}
+
+function knownAction(body: unknown) {
+  const action = workspaceRequest.shape.action.safeParse(
+    typeof body === "object" && body !== null
+      ? (body as Record<string, unknown>).action
+      : undefined,
+  );
+  return action.success ? action.data : undefined;
+}
+
+function describeSchemaFailure(
+  issues: readonly { code: string; path: PropertyKey[] }[],
+): Rejection {
+  const [issue] = issues;
+  const field = issue?.path[0];
+  return {
+    reason: "invalid_schema",
+    issue_count: issues.length,
+    ...(typeof field === "string" && SCHEMA_FIELDS.has(field) ? { field } : {}),
+    ...(issue && SCHEMA_ISSUE_CODES.has(issue.code)
+      ? { issue_code: issue.code }
+      : {}),
+  };
+}
+
+function describeFailure(
+  error: unknown,
+  stage: Stage,
+  // List and Cloud resume pass fixed access labels for unexpected failures.
+  access?: WorkspaceAccess,
+  action?: string,
+): Rejection {
+  if (error instanceof AuthorizationRejection)
+    return { reason: error.reason, stage };
+  if (error instanceof ChatSDKError) {
+    const reason =
+      stage === "history_access" && error.type === "forbidden"
+        ? "history_access_denied"
+        : stage === "cost_gate" && error.type === "forbidden"
+          ? "cost_suspended"
+          : stage === "project"
+            ? "project_unavailable"
+            : "request_denied";
+    return {
+      reason,
+      stage,
+      error_type: ERROR_TYPES.includes(error.type) ? error.type : "other",
+      error_surface: ERROR_SURFACES.includes(error.surface)
+        ? error.surface
+        : "other",
+    };
+  }
+  if (error instanceof WorkspaceFileError)
+    return {
+      // Allow-listed by filesystemListDiagnostics; present only for reader list
+      // not_found/unreadable_path, never auth or sandbox lookup failures.
+      ...error.diagnostics,
+      reason: "workspace_file_error",
+      stage,
+      error_code: WORKSPACE_ERROR_CODES.has(error.code) ? error.code : "other",
+    };
+  if (error instanceof CloudWorkspaceUnavailableError)
+    return {
+      reason: "recovery_required",
+      stage,
+      recovery_reason:
+        CloudWorkspaceUnavailableError.getCleanupClaimFailureReason(error),
+      // Cloud list/resume only: the access step, and the validated persisted
+      // phase when the adapter refused before the availability fence.
+      ...(stage === "workspace" && access?.reader === "cloud"
+        ? {
+            ...(access.step && ACCESS_STEPS.has(access.step)
+              ? { failed_step: access.step }
+              : {}),
+            ...(access.step === "lookup" &&
+            access.recoveryWorkspacePhase &&
+            RECOVERY_WORKSPACE_PHASES.includes(access.recoveryWorkspacePhase)
+              ? { recovery_workspace_phase: access.recoveryWorkspacePhase }
+              : {}),
+          }
+        : {}),
+    };
+  return {
+    reason: "unexpected_error",
+    stage,
+    error_name:
+      error instanceof Error && ERROR_NAMES.has(error.name)
+        ? error.name
+        : "other",
+    ...(stage === "workspace" && access
+      ? {
+          reader: access.reader,
+          ...(access.step && ACCESS_STEPS.has(access.step)
+            ? { failed_step: access.step }
+            : {}),
+          ...(access.reader === "local" && access.step === "run_reader"
+            ? describeLocalReaderDispatch(error)
+            : {}),
+          ...(access.reader === "cloud" &&
+          access.step === "connect" &&
+          action === "resume"
+            ? describeCloudConnect(error)
+            : {}),
+        }
+      : {}),
+  };
+}
+
+function relayDisconnectedResponse(error: unknown) {
+  try {
+    if (!isLocalCommandRelayUnsubscribedError(error)) return undefined;
+    const sandboxId = workspaceRequest.shape.sandboxId.safeParse(
+      error.connectionId,
+    );
+    return json(
+      {
+        error: "environment_disconnected",
+        ...(sandboxId.success && sandboxId.data
+          ? { sandboxId: sandboxId.data }
+          : {}),
+      },
+      503,
+    );
+  } catch {
+    // An uninspectable rejection keeps the generic unavailable response.
+    return undefined;
+  }
+}
+
+function failure(error: unknown) {
+  if (error instanceof ChatSDKError)
+    return json({ error: error.type }, error.statusCode);
+  if (error instanceof WorkspaceFileError)
+    return json({ error: error.code }, error.status);
+  if (error instanceof CloudWorkspaceUnavailableError)
+    return json({ error: "recovery_required" }, 409);
+  // Provider exceptions can contain request URLs and user paths. Never return or log them.
+  return json({ error: "workspace_unavailable" }, 503);
+}
+
+export async function GET(req: NextRequest) {
+  try {
+    const chatId = req.nextUrl.searchParams.get("chatId");
+    if (!chatId || chatId.length > 128) return json({ enabled: false }, 400);
+    // Read-only capability probe: it may retry one transport failure or plain
+    // HTTP 503 of the history read. POST keeps the single read before any
+    // sandbox access.
+    await authorize(req, chatId, undefined, {
+      retryNetworkFailure: true,
+      retryServiceUnavailable: true,
+      signal: req.signal,
+    });
+    return json({ enabled: true });
+  } catch (error) {
+    return failure(error);
+  }
+}
+
+export async function POST(req: NextRequest) {
+  let action: string | undefined;
+  const progress: { stage: Stage } = { stage: "request" };
+  let access: WorkspaceAccess | undefined;
+  const reject = (error: string, status: number, fields: Rejection) => {
+    logRejection(status, action, fields);
+    return json({ error }, status);
+  };
+  try {
+    // Cookie-authenticated actions are same-origin, including explicit resume.
+    const origin = req.headers.get("origin");
+    if (origin && origin !== req.nextUrl.origin)
+      return reject("forbidden", 403, { reason: "origin_mismatch" });
+    const text = await req.text();
+    if (text.length > 8192)
+      return reject("invalid_request", 400, { reason: "body_too_large" });
+    let body: unknown;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      return reject("invalid_request", 400, { reason: "malformed_json" });
+    }
+    const parsed = workspaceRequest.safeParse(body);
+    if (!parsed.success) {
+      action = knownAction(body);
+      return reject(
+        "invalid_request",
+        400,
+        describeSchemaFailure(parsed.error.issues),
+      );
+    }
+    const input = parsed.data;
+    action = input.action;
+    const auth = await authorize(req, input.chatId, progress);
+    const userId = auth.userId;
+    const preference = input.environment ?? auth.chat.sandbox_type ?? "e2b";
+    const local = preference !== "e2b" && preference !== "cloud";
+    if (!local && auth.subscription === "free")
+      return reject("subscription_required", 403, {
+        reason: "subscription_required",
+      });
+    if (!["status", "list"].includes(input.action) && !input.sandboxId)
+      return reject("invalid_request", 400, { reason: "sandbox_id_missing" });
+    progress.stage = "cost_gate";
+    await assertUserCanMakeCostIncurringRequest(userId);
+    progress.stage = "rate_limit";
+    const redis = createRedisClient();
+    if (redis) {
+      const count = await redis.eval<unknown[], number>(
+        "local n = redis.call('INCR', KEYS[1]); if n == 1 then redis.call('EXPIRE', KEYS[1], 60) end; return n",
+        [`workspace_files_rate:${userId}`],
+        [],
+      );
+      if (count > 120)
+        return reject("rate_limited", 429, { reason: "rate_limited" });
+    }
+    let normalizedPreference = preference;
+    if (local) {
+      progress.stage = "environment";
+      const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
+      if (!serviceKey)
+        throw new WorkspaceFileError("workspace_unavailable", 503);
+      normalizedPreference = await getConvexClient().query(
+        api.localSandbox.resolveEnvironmentPreferenceForBackend,
+        { serviceKey, userId, preference },
+      );
+    }
+    progress.stage = "project";
+    const project = local
+      ? await resolveProjectExecutionContext({
+          chat: auth.chat,
+          userId,
+          mode: "agent",
+          sandboxPreference: normalizedPreference,
+        })
+      : {};
+    progress.stage = "workspace";
+    access = { reader: local ? "local" : "cloud" };
+    const result = local
+      ? await accessLocalWorkspaceFiles(
+          userId,
+          normalizedPreference,
+          input,
+          project.workingDirectory,
+          access,
+        )
+      : await accessCloudWorkspaceFiles(
+          userId,
+          getExecutionRegionForVercelRequest(req),
+          input,
+          access,
+        );
+    access = undefined;
+    return json(result);
+  } catch (error) {
+    // Only a local reader reached after authorization can return a connection
+    // for the client to recheck. The relay rejected it before publication.
+    const disconnected =
+      access?.reader === "local" && access.step === "run_reader"
+        ? relayDisconnectedResponse(error)
+        : undefined;
+    const response = disconnected ?? failure(error);
+    const workspaceDiagnostics =
+      action === "list" || (action === "resume" && access?.reader === "cloud")
+        ? access
+        : undefined;
+    logRejection(response.status, action, () =>
+      describeFailure(error, progress.stage, workspaceDiagnostics, action),
+    );
+    return response;
+  }
+}

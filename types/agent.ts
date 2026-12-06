@@ -11,7 +11,10 @@ import type { CentrifugoSandbox } from "@/lib/ai/tools/utils/centrifugo-sandbox"
 import type { SandboxFallbackInfo } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
 import type { CloudSandboxProvider } from "@/lib/ai/tools/utils/cloud-sandbox-provider";
 import type { S3StorageRegion } from "@/lib/constants/s3";
-import type { LocalConnectionLostError } from "@/lib/chat/local-connection-stop";
+import type {
+  LocalConnectionLostError,
+  LocalRunRecoverySummary,
+} from "@/lib/chat/local-connection-stop";
 
 // Union type for cloud providers and local CentrifugoSandbox.
 export type AnySandbox = Sandbox | CentrifugoSandbox;
@@ -31,11 +34,25 @@ export interface SandboxInfo {
   sandboxVersion?: string;
 }
 
+/** Opaque ordering snapshot for one sandbox health check. */
+export type SandboxHealthCheckToken = {
+  readonly epoch: number;
+  readonly generation: number;
+};
+
 export interface SandboxManager {
   /** End this run when its local connection is lost; a successor requires a new run. */
   stopOnLocalDisconnect?(
     onLost: (error: LocalConnectionLostError) => void,
   ): () => void;
+  /**
+   * Before a run completes, freshly verify its watched local connection.
+   * Resolves when no connection is watched; rejects with the run's
+   * LocalConnectionLostError on loss, or with the signal's reason.
+   */
+  confirmLocalConnection?(signal?: AbortSignal): Promise<void>;
+  /** Content-free summary of the watched local host's recovered outages. */
+  getLocalRecoverySummary?(): LocalRunRecoverySummary | undefined;
   getSandbox(): Promise<{ sandbox: AnySandbox }>;
   setSandbox(sandbox: AnySandbox): void;
   resetSandbox?(reason?: string): Promise<void>;
@@ -59,10 +76,17 @@ export interface SandboxManager {
   getEffectivePreference(): string;
   /** Track consecutive sandbox health failures across all tools. Returns true if the limit has been exceeded. */
   recordHealthFailure(): boolean;
-  /** Reset the health failure counter (call on successful health check). */
-  resetHealthFailures(): void;
-  /** Check if the sandbox has been marked as permanently unavailable for this session. */
+  /** Snapshot taken before a health check wait; pass it to `resetHealthFailures`. */
+  beginHealthCheck?(): SandboxHealthCheckToken;
+  /**
+   * Reset the health failure counter (call on successful health check). With a
+   * token, a stale success cannot erase failures or a cooldown recorded since.
+   */
+  resetHealthFailures(token?: SandboxHealthCheckToken): void;
+  /** Whether sandbox tools must not run now: a cloud cooldown, a cloud failure that disables this run, or a lost local sandbox. */
   isSandboxUnavailable(): boolean;
+  /** Model-facing cloud reason while unavailable, including when tools will retry. Undefined for local sandboxes. */
+  getSandboxUnavailableMessage?(): string | undefined;
   /** Whether the effective sandbox can create interactive PTY sessions. */
   supportsInteractivePty?(): Promise<boolean>;
 }
@@ -198,6 +222,15 @@ export type ToolFailureLogEvent = {
 export type ToolFailureLogger = (
   event: ToolFailureLogEvent,
 ) => void | Promise<void>;
+
+/**
+ * Reports one Jina Reader request that was actually sent. `usageTokens` is the
+ * provider's `x-usage-tokens` count, or undefined when it was missing,
+ * unusable, or the request failed in transport. Measurement only; never billing.
+ */
+export type ReaderUsageReporter = (usage: {
+  usageTokens: number | undefined;
+}) => void;
 
 export type AgentToolApprovalGrant = "full_access" | "target_prefix";
 export type AgentToolApprovalGrantKind =
@@ -531,7 +564,8 @@ export type AgentToolApprovalOperation =
   | "terminal_interact"
   | "file_write"
   | "file_append"
-  | "file_edit";
+  | "file_edit"
+  | "file_read";
 
 const AGENT_TOOL_APPROVAL_OPERATIONS = [
   "terminal_execute",
@@ -539,6 +573,7 @@ const AGENT_TOOL_APPROVAL_OPERATIONS = [
   "file_write",
   "file_append",
   "file_edit",
+  "file_read",
 ] as const satisfies readonly AgentToolApprovalOperation[];
 
 export type AgentToolApprovalPromptKind = "terminal" | "file";
@@ -581,6 +616,9 @@ export const getAgentToolApprovalPromptTitle = ({
   if (operation === "file_edit") {
     return "Allow HackerAI to edit this file?";
   }
+  if (operation === "file_read") {
+    return "Allow HackerAI to read this file?";
+  }
   return fallback;
 };
 
@@ -591,6 +629,9 @@ export const getAgentToolApprovalPromptDetail = ({
   operation: AgentToolApprovalOperation | undefined;
   fallback?: string;
 }): string | undefined => {
+  if (operation === "file_read") {
+    return "Approve to continue, or deny to stop this file read.";
+  }
   const kind = getAgentToolApprovalPromptKind(operation);
   if (kind === "terminal") {
     return "Approve to continue, or deny to stop this command.";
@@ -611,6 +652,12 @@ export type AgentToolApprovalRequest = {
   prefixRule?: string[];
   /** Exact in-memory action context for the separate Auto review call. */
   autoReviewContext?: AgentAutoReviewActionContext;
+  /**
+   * Set when the host command guard flagged this action on a user's machine.
+   * The reason is shown to the user; saved grants and Auto review are skipped
+   * so only a person can approve it.
+   */
+  hostCommandGuard?: string;
 };
 
 export type AgentToolApprovalPendingRequest = {
@@ -728,8 +775,15 @@ export interface ToolContext {
   onToolCost?: (costDollars: number) => void;
   /** Callback to report handled provider/tool failures to the request's host runtime. */
   onToolFailure?: ToolFailureLogger;
+  /** Measurement-only hook for each Jina Reader request actually sent. */
+  onReaderUsage?: ReaderUsageReporter;
   /** Optional approval gate for mutating or command-executing agent tools. */
   requestToolApproval?: AgentToolApprovalRequester;
+  /**
+   * Human approval for host commands the guard flags. Present in every
+   * permission mode when the run has an approval session.
+   */
+  requestHostCommandApproval?: AgentToolApprovalRequester;
   /** Collect bounded read-only evidence for the separate automatic reviewer. */
   autoReviewEvidenceEnabled?: boolean;
   /** Aggregates active wall time for cost attribution in Trigger-hosted Agent runs. */

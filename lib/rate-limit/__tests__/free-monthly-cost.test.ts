@@ -165,4 +165,150 @@ describe("free monthly cost limit", () => {
       recordFreeMonthlyCost("user-123", 0.01),
     ).resolves.toBeUndefined();
   });
+
+  describe("weekly experiment arm", () => {
+    const week = {
+      period: "weekly" as const,
+      windowStartMs: Date.parse("2026-12-03T15:30:00.000Z"),
+      resetMs: Date.parse("2026-12-10T15:30:00.000Z"),
+    };
+    const weeklyKey = `free_weekly_cost:v1:quota-subject:${week.windowStartMs}`;
+
+    beforeEach(() => {
+      jest.useFakeTimers().setSystemTime(new Date("2026-12-06T12:00:00Z"));
+      mockCreateRedisClient.mockReturnValue({ get: mockGet, eval: mockEval });
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it("checks the frozen week and reports its reset for the warning and error UI", async () => {
+      mockGet.mockResolvedValue(1000);
+      const { checkFreeMonthlyCostLimit } = getIsolatedModule();
+
+      const snapshot = await checkFreeMonthlyCostLimit(
+        "quota-subject",
+        undefined,
+        week,
+      );
+
+      expect(mockGet).toHaveBeenCalledWith(weeklyKey);
+      expect(snapshot).toMatchObject({
+        allowancePeriod: "weekly",
+        monthlyLimitPoints: 2500,
+        monthlyRemainingAtStart: 1500,
+        monthlyResetTime: new Date(week.resetMs),
+      });
+    });
+
+    it("blocks an exhausted week with its reset and the existing cap reason", async () => {
+      mockGet.mockResolvedValue(2500);
+      const { checkFreeMonthlyCostLimit } = getIsolatedModule();
+
+      await expect(
+        checkFreeMonthlyCostLimit("quota-subject", undefined, week),
+      ).rejects.toMatchObject({
+        type: "rate_limit",
+        cause:
+          "You've used your free weekly usage. Free usage resets on Dec 10. Upgrade for higher limits and more features.",
+        metadata: expect.objectContaining({
+          resetTimestamp: week.resetMs,
+          capReason: "free_monthly_exhausted",
+          allowancePeriod: "weekly",
+        }),
+      });
+    });
+
+    it("blocks a run still alive after its frozen week's ledger expired", async () => {
+      // The ledger expires one week after the reset; an empty read there is
+      // not zero usage.
+      jest.setSystemTime(new Date("2026-12-17T15:30:00.000Z"));
+      mockGet.mockResolvedValue(null);
+      const { checkFreeMonthlyCostLimit } = getIsolatedModule();
+
+      await expect(
+        checkFreeMonthlyCostLimit("quota-subject", undefined, week),
+      ).rejects.toMatchObject({
+        type: "rate_limit",
+        metadata: expect.objectContaining({
+          capReason: "free_monthly_exhausted",
+        }),
+      });
+    });
+
+    it("keeps a restricted policy on the monthly allowance", async () => {
+      const { checkFreeMonthlyCostLimit } = getIsolatedModule();
+
+      const snapshot = await checkFreeMonthlyCostLimit(
+        "quota-subject",
+        { dailyRequests: 5, monthlyCostDollars: 0.1 },
+        week,
+      );
+
+      expect(mockGet).toHaveBeenCalledWith(
+        "free_monthly_cost:quota-subject:2026-12",
+      );
+      expect(snapshot.allowancePeriod).toBeUndefined();
+    });
+
+    it("shadows weekly cost into the exact monthly key a rollback checks", async () => {
+      const { checkFreeMonthlyCostLimit, recordFreeMonthlyCost } =
+        getIsolatedModule();
+
+      await recordFreeMonthlyCost("quota-subject", 0.0123, week);
+      // Switching the experiment off: the next check is monthly again.
+      await checkFreeMonthlyCostLimit("quota-subject");
+
+      expect(mockEval).toHaveBeenCalledTimes(1);
+      const [, keys, args] = mockEval.mock.calls[0] as [
+        string,
+        string[],
+        number[],
+      ];
+      expect(keys).toEqual([weeklyKey, mockGet.mock.calls[0][0]]);
+      // The week stays readable after its reset for runs that settle late.
+      expect(args).toEqual([
+        123,
+        week.resetMs + 7 * 24 * 60 * 60 * 1000,
+        expect.any(Number),
+      ]);
+    });
+
+    it("charges a child to its parent's week with the run checkpoint shared by both arms", async () => {
+      mockEval.mockResolvedValue(2600);
+      const { recordFreeMonthlyCost, recordFreeMonthlySubagentCost } =
+        getIsolatedModule();
+
+      await recordFreeMonthlyCost("quota-subject", 0.01, week);
+      await expect(
+        recordFreeMonthlySubagentCost(
+          "quota-subject",
+          "child-run",
+          0.02,
+          undefined,
+          week,
+        ),
+      ).resolves.toEqual({ usedPoints: 2600, limitPoints: 2500 });
+      await recordFreeMonthlySubagentCost("quota-subject", "child-run", 0.02);
+
+      const parentKeys = mockEval.mock.calls[0][1] as string[];
+      const weeklyChild = mockEval.mock.calls[1] as [
+        string,
+        string[],
+        number[],
+      ];
+      const monthlyChild = mockEval.mock.calls[2] as [
+        string,
+        string[],
+        number[],
+      ];
+      expect(weeklyChild[1]).toEqual([
+        ...parentKeys,
+        "free_monthly_subagent_cost:quota-subject:child-run",
+      ]);
+      // Cumulative, not incremental: a retry re-sends the same total.
+      expect(weeklyChild[2][0]).toBe(200);
+      expect(monthlyChild[1][1]).toBe(weeklyChild[1][2]);
+    });
+  });
 });

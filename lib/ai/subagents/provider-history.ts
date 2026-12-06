@@ -32,6 +32,14 @@ export function createSubagentProviderHistory(
       calls.push({ entry, callIndex: callCount, generationAttempt });
       if (calls.length > MAX_RETAINED_CALLS) calls.shift();
     },
+    /** Content-free counters for diagnostics; never retains the entry. */
+    inFlightSnapshot() {
+      const last = calls[calls.length - 1];
+      return {
+        callCount,
+        lastCallPending: !flushed && last?.entry.outcome === "pending",
+      };
+    },
     flush(
       aborted: boolean,
       reason: "run_exit" | "cancellation_hook" = "run_exit",

@@ -10,6 +10,7 @@ import { WorkOS } from "@workos-inc/node";
 import { convexLogger } from "./lib/logger";
 import { extraUsageDollarsToPoints } from "./lib/extraUsagePricing";
 import { BILLING_ERRORS } from "../lib/billing/billing-errors";
+import { getSuspensionMessage } from "../lib/suspensionMessage";
 
 // =============================================================================
 // SDK Initialization (lazy, cached)
@@ -353,6 +354,16 @@ export const createTeamPurchaseSession = action({
       }
 
       const stripe = getStripe();
+      // The fraud webhook blocks the org's customer but suspends only the
+      // members active at that moment, so a later member is not suspended.
+      const customer = await stripe.customers.retrieve(stripeCustomerId);
+      if (!customer.deleted && customer.metadata?.blocked === "true") {
+        return {
+          url: null,
+          error: getSuspensionMessage(customer.metadata.blocked_reason),
+        };
+      }
+
       const amountCents = args.amountDollars * 100;
 
       const session = await stripe.checkout.sessions.create({

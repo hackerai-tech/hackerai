@@ -6,6 +6,7 @@ import {
   agentFailureSignalContext,
   agentRunEventUuid,
   createAgentRunReporting,
+  modelRecoveryAnalyticsProperties,
 } from "../agent-run-reporting";
 
 function setup(
@@ -83,78 +84,25 @@ describe("Agent run reporting", () => {
     },
   );
 
-  it("attributes paid 480K assignment and later exposure to run and cost records", () => {
-    const { reporter } = setup();
-    const assignment: Parameters<typeof reporter.setPaidAgentContext>[0] = {
-      flagKey: "paid_agent_context_480k_v1",
-      variant: "test",
-      requestedSelection: "auto",
-    };
-    reporter.setPaidAgentContext(assignment);
-    // The runner records exposure on the same snapshot after assignment.
-    assignment!.exposure = {
-      modelId: "deepseek/deepseek-v4.1-flash-1017",
-      contextMaxTokens: 500_000,
-      compactionThresholdTokens: 480_000,
-      routeSupports480k: true,
-    };
+  it("passes run and cost records through without retired experiment fields", () => {
+    const { reporter, events } = setup();
     const terminal = jest.fn();
     const cost = jest.fn();
     reporter.captureTerminal(terminal, { outcome: "success" });
     reporter.captureCost(cost, { usage: "recorded" });
-    expect(terminal).toHaveBeenCalledWith({
-      outcome: "success",
-      paidAgentContext: assignment,
-    });
-    expect(cost).toHaveBeenCalledWith({
-      usage: "recorded",
-      paidAgentContext: assignment,
-    });
-  });
-
-  it.each([true, false])(
-    "keeps paid 480K attribution on fallback records for missing outcomes (exposed=%s)",
-    (exposed) => {
-      const { reporter, events } = setup();
-      reporter.setPaidAgentContext({
-        flagKey: "paid_agent_context_480k_v1",
-        variant: "control",
-        requestedSelection: "hackerai-standard",
-        ...(exposed && {
-          exposure: {
-            modelId: "deepseek/deepseek-v4.1-flash-1017",
-            contextMaxTokens: 276_000,
-            compactionThresholdTokens: 256_000,
-            routeSupports480k: true,
-          },
-        }),
-      });
-      reporter.fail(new Error("stream failed"));
-      reporter.finalize({ canceled: false });
-      expect(events().map((event) => event.event)).toEqual([
-        "hackerai-agent_run",
-        "hackerai-usage_cost",
-      ]);
-      for (const event of events()) {
-        expect(event.properties).toMatchObject({
-          "$feature/paid_agent_context_480k_v1": "control",
-          paid_agent_context_variant: "control",
-          paid_agent_context_exposed: exposed,
-        });
-        expect(event.properties.paid_agent_context_threshold_tokens).toBe(
-          exposed ? 256_000 : undefined,
-        );
-      }
-    },
-  );
-
-  it("adds no paid 480K fields to unassigned runs", () => {
-    const { reporter, events } = setup();
-    const terminal = jest.fn();
-    reporter.captureTerminal(terminal, { outcome: "success" });
     expect(terminal).toHaveBeenCalledWith({ outcome: "success" });
-    reporter.finalize({ canceled: false });
-    expect(JSON.stringify(events())).not.toContain("paid_agent_context");
+    expect(cost).toHaveBeenCalledWith({ usage: "recorded" });
+
+    const fallback = setup();
+    fallback.reporter.fail(new Error("stream failed"));
+    fallback.reporter.finalize({ canceled: false });
+    expect(fallback.events().map((event) => event.event)).toEqual([
+      "hackerai-agent_run",
+      "hackerai-usage_cost",
+    ]);
+    expect(JSON.stringify([...events(), ...fallback.events()])).not.toContain(
+      "paid_agent_context",
+    );
   });
 
   it("reports database setup failure once without pretending missing costs are zero", () => {
@@ -237,7 +185,7 @@ describe("Agent run reporting", () => {
     },
   );
 
-  it.each(["user_wait_timeout", "user_wait_failed"])(
+  it.each(["user_wait_timeout", "user_wait_failed", "approval_timeout"])(
     "retains %s when terminal capture fails before later cancellation",
     (abortSource) => {
       const { reporter, events } = setup();
@@ -279,6 +227,67 @@ describe("Agent run reporting", () => {
         step_limit_reached: true,
       });
       expect(JSON.stringify(events())).not.toContain("private arbitrary value");
+    },
+  );
+
+  it("adds recovered outages and the resumed stop to the fallback run event", () => {
+    const capture = jest.fn();
+    const reporter = createAgentRunReporting({
+      posthog: { capture } as unknown as PostHog,
+      runId: "run_resumed",
+      userId: "user_public",
+      chatId: "chat_1",
+      subscription: "pro",
+      endpoint: "/api/agent",
+      isAutoContinue: true,
+      resumeFromFinishReason: "local-connection-lost",
+    });
+    reporter.setLocalRecoverySource(() => ({
+      recoveredOutages: 1,
+      maxRecoveredOutageMs: 40_000,
+    }));
+    reporter.finalize({ canceled: false });
+    const run = capture.mock.calls
+      .map(([event]) => event)
+      .find((event) => event.event === "hackerai-agent_run");
+    expect(run.properties).toMatchObject({
+      resume_from_finish_reason: "local-connection-lost",
+      local_recovery_outcome: "recovered",
+      local_recovered_outages: 1,
+      local_recovered_max_outage_bucket: "30s_60s",
+    });
+  });
+
+  it("adds the task's project to the fallback run event", () => {
+    const { reporter, events } = setup();
+    reporter.setProjectId("project_1");
+    reporter.fail(new Error("stream failed"));
+    reporter.finalize({ canceled: false });
+    expect(
+      events().find((event) => event.event === "hackerai-agent_run").properties,
+    ).toMatchObject({ project_id: "project_1", outcome: "error" });
+  });
+
+  it.each([true, false])(
+    "marks general-delegation availability=%s on the fallback run event only",
+    (available) => {
+      const { reporter, events } = setup();
+      if (available) reporter.setGeneralDelegationAvailable();
+      reporter.fail(new Error("stream failed"));
+      reporter.finalize({ canceled: false });
+      const byName = (name: string) =>
+        events().find((event) => event.event === name).properties;
+      if (available)
+        expect(byName("hackerai-agent_run")).toMatchObject({
+          subagent_available: true,
+        });
+      else
+        expect(byName("hackerai-agent_run")).not.toHaveProperty(
+          "subagent_available",
+        );
+      expect(byName("hackerai-usage_cost")).not.toHaveProperty(
+        "subagent_available",
+      );
     },
   );
 
@@ -436,6 +445,7 @@ describe("Agent run reporting", () => {
           latest_trigger_cost_dollars: 0.375,
           unrecorded_trigger_cost_dollars: 0.375 - settled,
           trigger_cost_is_final: false,
+          telemetry_sample_rate: 0.1,
         },
       });
       expect(
@@ -443,6 +453,35 @@ describe("Agent run reporting", () => {
       ).toHaveLength(1);
     },
   );
+
+  it("records late Trigger compute for a stable tenth of runs only", () => {
+    const observed = (runId: string) => {
+      const capture = jest.fn();
+      const reporter = createAgentRunReporting({
+        posthog: { capture } as unknown as PostHog,
+        runId,
+        userId: "user_public",
+        chatId: "chat_1",
+        subscription: "free",
+        endpoint: "/api/agent",
+      });
+      reporter.captureCost(capture, { event: "hackerai-usage_cost" });
+      reporter.captureTerminal(capture, { event: "hackerai-agent_run" });
+      reporter.finalize({
+        canceled: false,
+        triggerCostDollars: 0.375,
+        usageMeasurement: { usage_trigger_run_cost_dollars: 0.25 },
+      });
+      const events = capture.mock.calls.map(([event]) => event.event);
+      expect(events.filter((e) => e === "hackerai-usage_cost")).toHaveLength(1);
+      return events.includes("hackerai-usage_cost_observation");
+    };
+    const runs = Array.from({ length: 2000 }, (_, index) => `run_${index}`);
+    const selected = runs.filter(observed);
+    expect(selected.length).toBeGreaterThan(150);
+    expect(selected.length).toBeLessThan(250);
+    expect(runs.filter(observed)).toEqual(selected);
+  });
 
   it("does not add an observation to an incomplete run's own Trigger cost", () => {
     const { reporter, events } = setup();
@@ -793,4 +832,209 @@ describe("first-failure signal attribution", () => {
       expect(JSON.stringify(events())).not.toContain("PRIVATE");
     },
   );
+});
+
+describe("run-scoped model recovery history", () => {
+  const DEEPSEEK = "model-deepseek-v4.1-flash-1017-pro";
+  const refusal = {
+    reason: "content_filter",
+    retryModel: DEEPSEEK,
+    failure: { category: "content_blocked", model: "x-ai/grok-4.6" },
+  };
+  function setupWithMetadata(
+    setRunMetadata: (key: string, value: unknown) => void = jest.fn(),
+  ) {
+    const capture = jest.fn();
+    const metadata = new Map<string, unknown>();
+    const reporter = createAgentRunReporting({
+      posthog: { capture } as unknown as PostHog,
+      runId: "run_recovery",
+      userId: "user_public",
+      chatId: "chat_1",
+      subscription: "ultra",
+      endpoint: "/api/agent",
+      setRunMetadata: (key, value) => {
+        setRunMetadata(key, value);
+        metadata.set(key, value);
+      },
+    });
+    const run = () =>
+      capture.mock.calls
+        .map(([event]) => event)
+        .find((event) => event.event === "hackerai-agent_run");
+    return { reporter, metadata, run };
+  }
+
+  it("keeps the first failure and every leg after later failures, within a bounded record", () => {
+    const { reporter, metadata, run } = setupWithMetadata();
+    reporter.recordModelRecovery(refusal);
+    reporter.recordModelRecovery({
+      reason: "provider_disconnect_continuation",
+      retryModel: DEEPSEEK,
+      failure: {
+        category: "stream_terminated",
+        model: "deepseek/deepseek-v4.1-flash-1017",
+        statusCode: 502,
+      },
+    });
+    reporter.recordModelRecovery({
+      reason: "grok_bedrock_context_continuation",
+      retryModel: DEEPSEEK,
+      failure: {
+        category: "provider_4xx",
+        model: "x-ai/grok-4.6",
+        statusCode: 400,
+      },
+    });
+    for (let i = 0; i < 3; i++)
+      reporter.recordModelRecovery({ ...refusal, failure: undefined });
+    reporter.finalize({ canceled: false });
+    expect(run().properties).toMatchObject({
+      model_recovery_version: 1,
+      model_recovery_attempts: 6,
+      model_recovery_models: [DEEPSEEK, DEEPSEEK, DEEPSEEK, DEEPSEEK],
+      model_recovery_reasons: [
+        "content_filter",
+        "provider_disconnect_continuation",
+        "grok_bedrock_context_continuation",
+        "content_filter",
+      ],
+      model_recovery_succeeded: false,
+      initial_provider_failure_category: "content_blocked",
+      initial_provider_failure_model: "x-ai/grok-4.6",
+    });
+    expect(run().properties).not.toHaveProperty(
+      "initial_provider_failure_status_code",
+    );
+    expect(Object.fromEntries(metadata)).toMatchObject({
+      agentRecoveryAttempts: 6,
+      agentRecoveryModel: DEEPSEEK,
+      agentProviderFailureCategory: "content_blocked",
+      agentProviderFailureModel: "x-ai/grok-4.6",
+    });
+  });
+
+  it("exports only allowlisted or validated primitives", () => {
+    const { reporter, metadata, run } = setupWithMetadata();
+    reporter.recordModelRecovery({
+      reason: "PRIVATE reason",
+      retryModel: "PRIVATE prompt with spaces",
+      failure: {
+        category: "PRIVATE",
+        model: "x-ai/grok-4.6",
+        statusCode: 503,
+        message: "PRIVATE provider text",
+      },
+    });
+    reporter.recordModelRecovery({
+      reason: "content_filter",
+      retryModel: DEEPSEEK,
+      failure: {
+        category: "provider_5xx",
+        model: "PRIVATE target https://example.test/x",
+        statusCode: 99_999,
+      },
+    });
+    reporter.finalize({ canceled: false });
+    expect(run().properties).toMatchObject({
+      model_recovery_models: ["unknown", DEEPSEEK],
+      model_recovery_reasons: ["other", "content_filter"],
+      // An invalid category cannot become the initial failure.
+      initial_provider_failure_category: "provider_5xx",
+    });
+    expect(run().properties).not.toHaveProperty(
+      "initial_provider_failure_model",
+    );
+    expect(run().properties).not.toHaveProperty(
+      "initial_provider_failure_status_code",
+    );
+    expect(JSON.stringify([run(), Object.fromEntries(metadata)])).not.toContain(
+      "PRIVATE",
+    );
+  });
+
+  it("marks a recovered completion successful and keeps the first outcome in metadata", () => {
+    const { reporter, metadata } = setupWithMetadata();
+    reporter.recordModelRecovery(refusal);
+    const capture = jest.fn();
+    reporter.captureTerminal(capture, {
+      outcome: "success",
+      finishReason: "stop",
+    });
+    const { modelRecoveryHistory } = capture.mock.calls[0][0];
+    expect(
+      modelRecoveryAnalyticsProperties(modelRecoveryHistory, "success"),
+    ).toMatchObject({
+      model_recovery_attempts: 1,
+      model_recovery_succeeded: true,
+      initial_provider_failure_category: "content_blocked",
+    });
+    // Later terminal reports and retries cannot rewrite the recorded outcome.
+    reporter.captureTerminal(jest.fn(), { outcome: "aborted" });
+    reporter.recordModelRecovery({ ...refusal, reason: "doom_loop" });
+    reporter.finalize({ canceled: true });
+    expect(Object.fromEntries(metadata)).toMatchObject({
+      agentOutcome: "success",
+      agentOutcomeSource: "completion",
+      agentFinishReason: "stop",
+      agentRecoverySucceeded: true,
+      agentRecoveryAttempts: 1,
+      agentRecoveryReason: "content_filter",
+    });
+    expect(metadata.has("agentAbortSource")).toBe(false);
+  });
+
+  it("writes run-finally outcome metadata for a cancellation with no recovery or analytics client", () => {
+    const metadata = new Map<string, unknown>();
+    const reporter = createAgentRunReporting({
+      posthog: null,
+      runId: "run_canceled",
+      userId: "user_public",
+      chatId: "chat_1",
+      subscription: "pro",
+      endpoint: "/api/agent",
+      setRunMetadata: (key, value) => metadata.set(key, value),
+    });
+    reporter.fail(new Error("PRIVATE"), "canceled");
+    reporter.finalize({ canceled: true });
+    expect(Object.fromEntries(metadata)).toEqual({
+      agentOutcome: "aborted",
+      agentOutcomeSource: "run_finally",
+      agentFinishReason: "unknown",
+      agentAbortSource: "request_cancel",
+    });
+  });
+
+  it("keeps outcome and analytics when the metadata sink fails", () => {
+    const { reporter, run } = setupWithMetadata(() => {
+      throw new Error("metadata unavailable");
+    });
+    expect(() => reporter.recordModelRecovery(refusal)).not.toThrow();
+    const capture = jest.fn();
+    expect(() =>
+      reporter.captureTerminal(capture, { outcome: "error" }),
+    ).not.toThrow();
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(() => reporter.finalize({ canceled: false })).not.toThrow();
+    // The normal capture succeeded, so the fallback is not repeated.
+    expect(run()).toBeUndefined();
+  });
+
+  it("produces no recovery fields without a recorded leg or for a forged history", () => {
+    const { reporter, metadata } = setupWithMetadata();
+    const capture = jest.fn();
+    reporter.captureTerminal(capture, { outcome: "success" });
+    expect(capture).toHaveBeenCalledWith({ outcome: "success" });
+    expect(metadata.has("agentRecoverySucceeded")).toBe(false);
+    expect(
+      modelRecoveryAnalyticsProperties(
+        Object.freeze({
+          attempts: 1,
+          models: ["PRIVATE"],
+          reasons: ["content_filter"],
+        }),
+        "success",
+      ),
+    ).toBeUndefined();
+  });
 });

@@ -89,7 +89,6 @@ type FreeAgentActivationAssessment =
 export type FreeAgentActivationIdentity = {
   userId: string;
   subscription: string;
-  organizationId?: string;
   accountCreatedAt?: string;
   freeQuotaSubject?: string;
   freeUsageQuotaSubject?: string;
@@ -200,12 +199,9 @@ async function assessFreeAgentActivation({
   identity,
   posthog = PostHogClient(),
 }: EvaluationArgs): Promise<FreeAgentActivationAssessment> {
-  if (
-    !identity.userId ||
-    identity.subscription !== "free" ||
-    identity.organizationId
-  )
-    return null;
+  // A Free account's WorkOS organization is created when checkout starts, so
+  // it is not a team signal; paid and team plans are excluded by tier.
+  if (!identity.userId || identity.subscription !== "free") return null;
   const accountCreatedAtMs = parseStrictTimestamp(identity.accountCreatedAt);
   if (accountCreatedAtMs === undefined) return null;
   if (!isSupportedDesktopBrowserRequest(request.headers)) return null;

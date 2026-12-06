@@ -489,6 +489,40 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
         last_heartbeat: 2,
       },
     ],
+    agent_local_auto_continues: [
+      {
+        _id: "auto-continue-user",
+        user_id: userId,
+        chat_id: "chat-user",
+        stopped_run_id: "run_user",
+        state: "awaiting_return",
+        stopped_at: 1,
+      },
+      {
+        _id: "auto-continue-other",
+        user_id: otherUserId,
+        chat_id: "chat-other",
+        stopped_run_id: "run_other",
+        state: "awaiting_return",
+        stopped_at: 1,
+      },
+    ],
+    agent_local_auto_continue_blocks: [
+      {
+        _id: "auto-continue-block-user",
+        user_id: userId,
+        chat_id: "chat-user",
+        reason: "user_stop",
+        blocked_at: 1,
+      },
+      {
+        _id: "auto-continue-block-other",
+        user_id: otherUserId,
+        chat_id: "chat-other",
+        reason: "user_stop",
+        blocked_at: 1,
+      },
+    ],
     local_sandbox_connections: [
       { _id: "connection-user", user_id: userId, connection_id: "conn-1" },
       {
@@ -664,6 +698,14 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
       { _id: "suspension-user", user_id: userId, updated_at: 1 },
       { _id: "suspension-other", user_id: otherUserId, updated_at: 1 },
     ],
+    new_payer_enforcements: [
+      { _id: "enforcement-user", user_id: userId },
+      { _id: "enforcement-other", user_id: otherUserId },
+    ],
+    new_payer_reviews: [
+      { _id: "review-receipt-user", user_id: userId },
+      { _id: "review-receipt-other", user_id: otherUserId },
+    ],
     revenue_events: [
       {
         _id: "revenue-user-entity",
@@ -783,6 +825,14 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
     paid_start_mix_daily: [
       { _id: "paid-mix", day: "2026-06-21", tier: "pro", plan: "pro" },
     ],
+    team_extra_usage_revenue_daily: [
+      {
+        _id: "team-revenue-day",
+        day: "2026-06-21",
+        net_revenue_dollars: 50,
+        revenue_event_count: 1,
+      },
+    ],
     billing_operations: [
       {
         _id: "billing-owner",
@@ -793,6 +843,10 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
     ],
     processed_webhooks: [{ _id: "webhook", event_id: "evt_1" }],
     processed_checkout_sessions: [{ _id: "checkout", session_key: "cs_1" }],
+    finding_report_schedules: [
+      { _id: "schedule-user", user_id: userId, runs: [] },
+      { _id: "schedule-other", user_id: otherUserId, runs: [] },
+    ],
     user_deletion_fences: [
       { _id: "fence-user", user_id: userId, started_at: 1 },
       { _id: "fence-other", user_id: otherUserId, started_at: 1 },
@@ -918,39 +972,6 @@ describe("userDeletion", () => {
       USER_DELETION_TABLE_POLICY,
     } = await import("../userDeletion");
     const tables = seedTables();
-    tables.captcha_attempts = [
-      {
-        _id: "captcha-user",
-        user_id: "user_123",
-        chat_id: "private-chat",
-        run_id: "private-run",
-        task_id: 123,
-        state: "processing",
-      },
-      {
-        _id: "captcha-other",
-        user_id: "user_other",
-        chat_id: "other-chat",
-        run_id: "other-run",
-        task_id: 456,
-        state: "ready",
-        cost_dollars: 0.003,
-      },
-    ];
-    tables.captcha_daily_limits = [
-      {
-        _id: "captcha-limit-user",
-        bucket: "user:user_123",
-        day: "2026-11-05",
-        attempts: 1,
-      },
-      {
-        _id: "captcha-limit-global",
-        bucket: "global",
-        day: "2026-11-05",
-        attempts: 2,
-      },
-    ];
     const { ctx, scheduler, deletedIds } = createMockCtx(tables);
 
     await deleteAllUserDataByService.handler(ctx as any, {
@@ -966,23 +987,9 @@ describe("userDeletion", () => {
       ).toBe(false);
     }
 
-    expect(row(tables, "captcha_attempts", "captcha-user")).toMatchObject({
-      user_id: DELETED_USER_ID,
-      chat_id: "",
-      run_id: "deleted:captcha-user",
-      task_id: 123,
-      state: "processing",
-    });
-    expect(row(tables, "captcha_attempts", "captcha-other")).toMatchObject({
-      user_id: "user_other",
-      cost_dollars: 0.003,
-    });
     expect(
-      row(tables, "captcha_daily_limits", "captcha-limit-user"),
-    ).toBeUndefined();
-    expect(
-      row(tables, "captcha_daily_limits", "captcha-limit-global"),
-    ).toMatchObject({ attempts: 2 });
+      row(tables, "finding_report_schedules", "schedule-other"),
+    ).toBeTruthy();
     expect(row(tables, "chats", "chat-other")).toBeTruthy();
     expect(
       row(tables, "finding_variant_hunts", "variant-hunt-user"),
@@ -997,6 +1004,26 @@ describe("userDeletion", () => {
       connection_id: "conn-2",
       last_heartbeat: 2,
     });
+    expect(
+      row(tables, "agent_local_auto_continues", "auto-continue-user"),
+    ).toBeUndefined();
+    expect(
+      row(
+        tables,
+        "agent_local_auto_continue_blocks",
+        "auto-continue-block-user",
+      ),
+    ).toBeUndefined();
+    expect(
+      row(tables, "agent_local_auto_continues", "auto-continue-other"),
+    ).toBeTruthy();
+    expect(
+      row(
+        tables,
+        "agent_local_auto_continue_blocks",
+        "auto-continue-block-other",
+      ),
+    ).toBeTruthy();
     expect(row(tables, "feedback", "feedback-other")).toBeTruthy();
     expect(row(tables, "files", "file-other")).toBeTruthy();
     expect(row(tables, "subscription_pauses", "pause-user")).toBeUndefined();
@@ -1100,6 +1127,18 @@ describe("userDeletion", () => {
     expect(row(tables, "user_suspensions", "suspension-user")).toMatchObject({
       user_id: DELETED_USER_ID,
     });
+    expect(
+      row(tables, "new_payer_enforcements", "enforcement-user"),
+    ).toBeUndefined();
+    expect(
+      row(tables, "new_payer_enforcements", "enforcement-other"),
+    ).toBeDefined();
+    expect(
+      row(tables, "new_payer_reviews", "review-receipt-user"),
+    ).toBeUndefined();
+    expect(
+      row(tables, "new_payer_reviews", "review-receipt-other"),
+    ).toBeDefined();
     expect(row(tables, "revenue_events", "revenue-user-entity")).toMatchObject({
       entity_id: DELETED_USER_ID,
     });
