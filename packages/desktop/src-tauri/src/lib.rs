@@ -1180,19 +1180,21 @@ where
     let endpoint = desktop_authorization_endpoint(&loaded_url)?;
     let origin_class = authorization_origin_class(&loaded_url);
 
-    // Without a connector observer the diagnostics leave the builder unlayered.
-    let (client_builder, connector_phase) =
-        authorization_connector_diagnostics::observe_connector_with_tcp_progress(
-            authorization_client::builder(operation),
-            connector_phase_observer,
-            include_connector_tcp_progress,
-        );
-    let client = client_builder
-        .build()
-        .map_err(|_| "Desktop authorization client unavailable".to_string())?;
+    // Without a connector observer a per-POST client stays unlayered.
+    let (client, connector_phase) = authorization_client::client(
+        operation,
+        &endpoint,
+        connector_phase_observer,
+        include_connector_tcp_progress,
+    )
+    .map_err(|_| "Desktop authorization client unavailable".to_string())?;
     let request = client
         .post(endpoint)
         .json(&serde_json::json!({ "id": authorization_id, "digest": digest }));
+    // This POST's own connector record, installed only while it is sent.
+    let send_scope = connector_phase
+        .as_ref()
+        .map(authorization_connector_diagnostics::ConnectorPhaseReport::scope);
     // The same connector record, read again only at the response headers.
     let read_timing_connector = connector_phase
         .as_ref()
@@ -1210,10 +1212,12 @@ where
         response_read_timing_observer,
     )
     .map(|clock| clock.with_connector(read_timing_connector));
-    let response =
-        authorization_send_diagnostics::observed_send(request, origin_class, send_failure_observer)
-            .await
-            .map_err(|_| "Desktop operation authorization unavailable".to_string())?;
+    let response = authorization_connector_diagnostics::within(
+        send_scope,
+        authorization_send_diagnostics::observed_send(request, origin_class, send_failure_observer),
+    )
+    .await
+    .map_err(|_| "Desktop operation authorization unavailable".to_string())?;
     // Only a successful send has headers to time; the connector record is
     // copied here, before the body is read or any observer runs.
     let read_timing = read_clock.map(ResponseReadClock::headers_received);

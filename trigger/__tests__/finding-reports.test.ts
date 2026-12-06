@@ -53,7 +53,7 @@ describe("due schedule dispatch", () => {
     mockQuery.mockResolvedValue([reminder]);
     mockReminders.mockResolvedValue(true);
     // A reminder is gated by its own check, not the report eligibility.
-    mockSchedules.mockResolvedValue(false);
+    mockSchedules.mockReturnValue(false);
     mockMutation.mockResolvedValue({ at: 50, posted: true });
 
     await run();
@@ -79,7 +79,7 @@ describe("due schedule dispatch", () => {
   it("skips due reminders once the experiment is turned off", async () => {
     mockQuery.mockResolvedValue([reminder]);
     mockReminders.mockResolvedValue(false);
-    mockSchedules.mockResolvedValue(true);
+    mockSchedules.mockReturnValue(true);
     mockMutation.mockResolvedValue({ at: 50, posted: false });
 
     await run();
@@ -103,12 +103,13 @@ describe("due schedule dispatch", () => {
 
   it("leaves report schedules on their own eligibility check", async () => {
     mockQuery.mockResolvedValue([report]);
-    mockSchedules.mockResolvedValue(true);
+    mockSchedules.mockReturnValue(true);
     mockMutation.mockResolvedValue(77);
 
     await run();
 
     expect(tickAccess()).toBe("eligible");
+    expect(mockSchedules).toHaveBeenCalledWith("pro");
     expect(mockReminders).not.toHaveBeenCalled();
     expect(events("finding_retest_reminder_posted")).toEqual([]);
     expect(events("schedule_operation")[0][1]).toMatchObject({

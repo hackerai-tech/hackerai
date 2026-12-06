@@ -374,6 +374,35 @@ describe("FindingDetail", () => {
     ).toBeNull();
   });
 
+  it("closes a valid finding the program excludes as Out of scope, not Dismissed", async () => {
+    const mutation = useMutation({} as any) as jest.Mock;
+    mutation.mockResolvedValue({ closed: true, closed_at: 2 });
+    render(<FindingDetail finding={finding} surface="findings_page" />);
+
+    await openMore();
+    await userEvent.click(
+      screen.getByRole("menuitem", { name: /Close finding/ }),
+    );
+    fireEvent.click(screen.getByLabelText("Out of scope"));
+    fireEvent.change(screen.getByLabelText(/Closure note/), {
+      target: { value: "Program policy excludes self-XSS." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Close finding" }));
+
+    await waitFor(() => {
+      expect(mutation).toHaveBeenCalledWith({
+        findingId: "finding-1",
+        reason: "out_of_scope",
+        context: "Program policy excludes self-XSS.",
+      });
+    });
+    // Header status and closure badge both keep the reason.
+    await waitFor(() =>
+      expect(screen.getAllByText("Out of scope")).toHaveLength(2),
+    );
+    expect(screen.queryByText("Dismissed")).toBeNull();
+  });
+
   it("dismisses closure and explains when the finding was deleted concurrently", async () => {
     const mutation = useMutation({} as any) as jest.Mock;
     mutation.mockResolvedValue({ closed: false, not_found: true });

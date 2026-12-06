@@ -22,6 +22,7 @@ import {
   type AgentContextPolicy,
 } from "@/lib/ai/agent-context-budget";
 import {
+  providerRecoverySourceDigests,
   restoreProviderRecoveryContext,
   type ProviderRecoveryContext,
 } from "@/lib/chat/provider-recovery-context";
@@ -2028,7 +2029,9 @@ export async function createAgentStream(
   // Capture source identities before applying the provider-only checkpoint.
   // Later retries serialize the canonical transcript, including completed tools.
   let initialSourceDigests =
-    ctx.mode === "agent" ? sourceMessageDigests(initialSerializedMessages) : [];
+    ctx.mode === "agent"
+      ? providerRecoverySourceDigests(initialSerializedMessages)
+      : [];
   const recoveredContext =
     ctx.mode === "agent"
       ? restoreProviderRecoveryContext(
@@ -2241,7 +2244,9 @@ export async function createAgentStream(
     state.providerRecoveryContext = {
       source: [
         ...initialSourceDigests,
-        ...sourceMessageDigests(raw.slice(initialModelMessages.length)),
+        ...providerRecoverySourceDigests(
+          raw.slice(initialModelMessages.length),
+        ),
       ],
       messages,
     };
@@ -2503,7 +2508,7 @@ export async function createAgentStream(
           state.finalMessages = pruneResult.messages;
           if (ctx.mode === "agent") {
             const previousSourceDigests = initialSourceDigests;
-            initialSourceDigests = sourceMessageDigests(
+            initialSourceDigests = providerRecoverySourceDigests(
               await convertToModelMessagesWithSteers(state.finalMessages, {
                 tools: promptSerializationTools,
               }),
@@ -2665,7 +2670,7 @@ export async function createAgentStream(
               }
               state.finalMessages = result.summarizedMessages;
               if (ctx.mode === "agent")
-                initialSourceDigests = sourceMessageDigests(
+                initialSourceDigests = providerRecoverySourceDigests(
                   await convertToModelMessagesWithSteers(state.finalMessages, {
                     tools: promptSerializationTools,
                   }),

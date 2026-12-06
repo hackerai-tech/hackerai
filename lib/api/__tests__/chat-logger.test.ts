@@ -760,6 +760,44 @@ describe("captureAgentRun", () => {
     );
   });
 
+  it("adds the task's project to the normal Agent run event only when it has one", () => {
+    const capture = jest.fn();
+    const posthog = { capture } as any;
+    const runEvent = (projectId?: string) => {
+      capture.mockClear();
+      const reporting = createAgentRunReporting({
+        posthog,
+        runId: `run_${projectId ?? "none"}`,
+        userId: "user_123",
+        chatId: "chat_123",
+        subscription: "pro",
+        endpoint: "/api/agent",
+      });
+      reporting.setProjectId(projectId);
+      reporting.captureTerminal(captureAgentCompletionAnalytics, {
+        posthog,
+        userId: "user_123",
+        chatId: "chat_123",
+        endpoint: "/api/agent",
+        mode: "agent",
+        subscription: "pro",
+        sandboxInfo: null,
+        outcome: "success",
+        hasResponseContent: true,
+        chatLogger: undefined,
+        selectedModel: "agent-model",
+        configuredModelId: "deepseek/deepseek-v4-pro",
+        abliteratedProviderSummary: undefined,
+      });
+      return capture.mock.calls
+        .map(([event]: any) => event)
+        .find((event: any) => event.event === "hackerai-agent_run");
+    };
+
+    expect(runEvent("project_1").properties.project_id).toBe("project_1");
+    expect(runEvent(undefined).properties).not.toHaveProperty("project_id");
+  });
+
   it("adds the first local stop cause to the normal terminal event once, with its run identity", () => {
     const capture = jest.fn();
     const posthog = { capture } as any;

@@ -1403,7 +1403,7 @@ export function FindingDetail({
                   onValueChange={(value) =>
                     setClosureReason(value as FindingClosureReason)
                   }
-                  className="grid gap-2 sm:grid-cols-3"
+                  className="grid gap-2 sm:grid-cols-2"
                 >
                   {FINDING_CLOSURE_REASONS.map((reason) => (
                     <label

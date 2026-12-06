@@ -3544,7 +3544,10 @@ describe("useChatHandlers steer todo handoff", () => {
         expect(mockAdmittedSend).toHaveBeenCalledWith(
           expect.anything(),
           expect.objectContaining({
-            body: expect.objectContaining({ mode: "agent" }),
+            body: expect.objectContaining({
+              mode: "agent",
+              retestReminder: true,
+            }),
           }),
           RETEST_WORDING,
         );
@@ -3572,6 +3575,25 @@ describe("useChatHandlers steer todo handoff", () => {
       );
     });
 
+    it("leaves the reminder retryable while a queued send is being admitted", async () => {
+      mockMessageQueue = [
+        {
+          id: "queued-message",
+          text: "Queued fixture",
+          files: [],
+          timestamp: 1,
+          dispatching: true,
+        },
+      ];
+      const { result } = renderReminder("needs_input");
+
+      expect(await sendReminder(result)).toBe(false);
+      expect(mockAdmittedSend).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(mockClearInput).not.toHaveBeenCalled();
+      expect(mockCaptureAuthenticatedEvent).not.toHaveBeenCalled();
+    });
+
     it("switches the task to Agent mode and sends in Agent mode from Ask", async () => {
       mockChatMode = "ask";
       const { result } = renderReminder("needs_input");
@@ -3582,7 +3604,10 @@ describe("useChatHandlers steer todo handoff", () => {
       expect(mockAdmittedSend).toHaveBeenCalledWith(
         expect.objectContaining({ text: RETEST }),
         expect.objectContaining({
-          body: expect.objectContaining({ mode: "agent" }),
+          body: expect.objectContaining({
+            mode: "agent",
+            retestReminder: true,
+          }),
         }),
         RETEST_WORDING,
       );

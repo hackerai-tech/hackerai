@@ -60,6 +60,7 @@ import {
 import { createSubagentProviderHistory } from "@/lib/ai/subagents/provider-history";
 import {
   createSubagentHardCapMarker,
+  type SubagentGenerationWaitPhase,
   type SubagentHardCapState,
 } from "@/lib/ai/subagents/hard-cap-diagnostics";
 import {
@@ -672,11 +673,15 @@ export const subagentTask = task({
       .set("activeModel", activeModelName);
     let hardCapLifecyclePhase: "runtime" | "cleanup" = "runtime";
     let hardCapCleanupStep: string | undefined;
+    // Labels the generation loop's pending outer await for the cap snapshot.
+    let generationWaitPhase: SubagentGenerationWaitPhase | undefined;
     readHardCapState = () => {
       const provider = providerHistory.inFlightSnapshot();
       return {
         lifecyclePhase: hardCapLifecyclePhase,
         runtimeStage,
+        generationWaitPhase,
+        resultAccepted: resultValue !== undefined,
         cleanupStep: hardCapCleanupStep,
         activeBudgetFiredAtMs,
         activeBudgetFiredStage,
@@ -1578,6 +1583,7 @@ export const subagentTask = task({
                   remainingSteps,
                 })
               ) {
+                generationWaitPhase = "result_recovery";
                 await beginStructuredResultRecovery("reserved_step_budget");
                 remainingSteps = SUBAGENT_MAX_STEPS - stepCount;
               }
@@ -1624,6 +1630,7 @@ export const subagentTask = task({
               let attemptError: unknown;
               let attemptResponseModel: string | undefined;
               let attemptUiMessages: UIMessage[] = [];
+              generationWaitPhase = "preparing_stream";
               const generation = streamText({
                 // Keep tool-loop step results without retaining every serialized prompt.
                 experimental_include: { requestBody: false },
@@ -1835,7 +1842,9 @@ export const subagentTask = task({
 
               if (structuredResultRecovery) {
                 try {
+                  generationWaitPhase = "structured_stream";
                   await generation.consumeStream();
+                  generationWaitPhase = "structured_output";
                   const recoveredResult = await generation.output;
                   if (recoveredResult) {
                     await acceptResult(recoveredResult);
@@ -1864,6 +1873,7 @@ export const subagentTask = task({
                     );
                   },
                 });
+                generationWaitPhase = "ui_stream";
                 try {
                   await pipeSubagentUiMessageStream(attemptStream, (chunk) =>
                     writer.write(chunk),
@@ -1873,6 +1883,7 @@ export const subagentTask = task({
                 }
               }
 
+              generationWaitPhase = "response";
               try {
                 const response = await generation.response;
                 modelContext.finishAttempt({
@@ -1880,6 +1891,7 @@ export const subagentTask = task({
                 });
               } catch (error) {
                 attemptError ??= error;
+                generationWaitPhase = "response_recovery";
                 const partialMessages = await convertToModelMessages(
                   attemptUiMessages,
                   {
@@ -1889,6 +1901,7 @@ export const subagentTask = task({
                 ).catch(() => []);
                 modelContext.finishAttempt({ partialMessages });
               }
+              generationWaitPhase = undefined;
 
               if (isHandledUserRateLimitError(attemptError)) throw attemptError;
               if (resultValue) break;
@@ -2035,6 +2048,7 @@ export const subagentTask = task({
                 continue;
               }
 
+              generationWaitPhase = "result_recovery";
               if (!(await beginStructuredResultRecovery("missing_result"))) {
                 break;
               }
@@ -2057,7 +2071,9 @@ export const subagentTask = task({
               });
               writer.write({ type: "text-end", id: warningId });
             }
+            generationWaitPhase = "stream_drain";
           } catch (error) {
+            generationWaitPhase = "stream_drain";
             runtimeFailure = error;
             runtimeFailureStage = runtimeStage;
             runtimeFailureCode ??=
@@ -2072,6 +2088,7 @@ export const subagentTask = task({
       });
 
       await waitForAgentUiStream(agentUiStream.pipe(sanitizeStream(uiStream)));
+      generationWaitPhase = undefined;
       runtimeStage = "result_finalization";
       await observeFinalization("stream_completion", Boolean(resultValue), () =>
         markSubagentFinalizing(row.subagent_id, ctx.run.id),
@@ -2296,6 +2313,7 @@ export const subagentTask = task({
       );
       return { subagentId: row.subagent_id, status: "completed" };
     } catch (error) {
+      generationWaitPhase = undefined;
       const handledRateLimitError = isHandledUserRateLimitError(error)
         ? error
         : null;

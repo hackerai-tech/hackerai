@@ -1,11 +1,8 @@
 /** @jest-environment node */
-import { beforeEach, describe, expect, it, jest } from "@jest/globals";
-
-const flag = jest.fn<any>();
+import { describe, expect, it, jest } from "@jest/globals";
 const variant = jest.fn<any>();
 const retests = jest.fn<any>();
 jest.mock("@/lib/posthog/server", () => ({
-  getPostHogFeatureFlagForUser: (...args: unknown[]) => flag(...args),
   getPostHogFeatureFlagVariantForUser: (...args: unknown[]) => variant(...args),
 }));
 jest.mock("@/lib/findings/retest-policy", () => ({
@@ -15,32 +12,32 @@ jest.mock("@/lib/findings/retest-policy", () => ({
 const {
   canAgentUseSchedules,
   canUseRetestReminders,
+  canUseSchedules,
   getRetestReminderArm,
-} = require("../access");
+} = require("../access") as typeof import("../access");
 
-describe("canAgentUseSchedules", () => {
-  beforeEach(() => {
-    jest.clearAllMocks();
-    flag.mockResolvedValue(true);
+describe("schedule access", () => {
+  it("is available on paid plans only", () => {
+    expect(canUseSchedules("pro")).toBe(true);
+    expect(canUseSchedules("free")).toBe(false);
   });
 
-  it("uses the resolved current plan", async () => {
-    await expect(
-      canAgentUseSchedules("user-1", Promise.resolve("pro")),
-    ).resolves.toBe(true);
-    await expect(
-      canAgentUseSchedules("user-1", Promise.resolve("free")),
-    ).resolves.toBe(false);
+  it("uses the resolved current plan for Agent calls", async () => {
+    await expect(canAgentUseSchedules(Promise.resolve("pro"))).resolves.toBe(
+      true,
+    );
+    await expect(canAgentUseSchedules(Promise.resolve("free"))).resolves.toBe(
+      false,
+    );
   });
 
-  it("fails closed when the plan lookup fails or the check hangs", async () => {
+  it("fails closed when the plan lookup fails or hangs", async () => {
     await expect(
-      canAgentUseSchedules("user-1", Promise.reject(new Error("down"))),
+      canAgentUseSchedules(Promise.reject(new Error("down"))),
     ).resolves.toBe(false);
     jest.useFakeTimers();
     try {
-      flag.mockReturnValue(new Promise(() => {}));
-      const pending = canAgentUseSchedules("user-1", "pro");
+      const pending = canAgentUseSchedules(new Promise(() => {}));
       await jest.advanceTimersByTimeAsync(2_000);
       await expect(pending).resolves.toBe(false);
     } finally {
@@ -52,7 +49,6 @@ describe("canAgentUseSchedules", () => {
 describe("canUseRetestReminders", () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    flag.mockResolvedValue(true);
     retests.mockResolvedValue(true);
     variant.mockResolvedValue("test");
   });
@@ -79,7 +75,7 @@ describe("canUseRetestReminders", () => {
     await expect(getRetestReminderArm("user-1", "pro")).resolves.toBeNull();
     variant.mockResolvedValue("holdout-2");
     await expect(getRetestReminderArm("user-1", "pro")).resolves.toBeNull();
-    // An arm without the two existing rollouts is not eligible either.
+    // The existing Agent retest rollout must also allow this user.
     variant.mockResolvedValue("control");
     retests.mockResolvedValue(false);
     await expect(getRetestReminderArm("user-1", "pro")).resolves.toBeNull();
@@ -93,7 +89,6 @@ describe("canUseRetestReminders", () => {
   it.each([
     ["the control arm", () => variant.mockResolvedValue("control")],
     ["an unassigned user", () => variant.mockResolvedValue(undefined)],
-    ["schedules being off", () => flag.mockResolvedValue(false)],
     ["Agent retests being off", () => retests.mockResolvedValue(false)],
     ["a failed flag read", () => variant.mockRejectedValue(new Error("down"))],
   ])("hides reminders for %s", async (_case, arrange) => {

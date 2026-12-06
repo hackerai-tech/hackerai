@@ -21,6 +21,7 @@ import { EVIDENCE_BASIS_FIELDS } from "../lib/findings/evidence-status";
 import { internalMutation, mutation, query } from "./lib/serviceFunctions";
 import type { QueryCtx } from "./lib/serviceFunctions";
 import { paginationOptsValidator } from "convex/server";
+import type { PaginationResult } from "convex/server";
 import { ConvexError, getConvexSize, v } from "convex/values";
 import { validateServiceKey } from "./lib/utils";
 import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
@@ -47,6 +48,21 @@ import type { Doc } from "./_generated/dataModel";
 
 const MAX_SEARCH_LENGTH = 200;
 const MAX_FINDING_SOURCE_CHATS = 500;
+// Count reads stay well inside one query's read budget. The row bound is also
+// below the search index's maximum result set.
+const MAX_FINDING_COUNT_ROWS = 1_000;
+const MAX_FINDING_COUNT_BYTES = 8_000_000;
+const SEVERITY_SORT_MAX_BYTES = 4_000_000;
+
+// Higher is more severe, so one descending index read lists critical first and
+// the newest finding first within a severity.
+const FINDING_SEVERITY_RANK: Record<Doc<"findings">["severity"], number> = {
+  info: 0,
+  low: 1,
+  medium: 2,
+  high: 3,
+  critical: 4,
+};
 
 const findingSeverityArgValidator = v.union(
   v.literal("critical"),
@@ -81,6 +97,7 @@ const findingClosureReasonArgValidator = v.union(
   v.literal("already_fixed"),
   v.literal("wont_fix"),
   v.literal("false_positive"),
+  v.literal("out_of_scope"),
 );
 
 type FindingReadCtx = Pick<QueryCtx, "db">;
@@ -329,6 +346,52 @@ const getFindingsByFacets = (
     .query("findings")
     .withIndex("by_user_and_created", (q) => q.eq("user_id", userId));
 };
+
+/**
+ * Severity order needs the rank ahead of created_at in the index. Two rank
+ * indexes cover every filter combination: the remaining facets are filtered
+ * while reading, so callers bound the bytes a selective filter may scan.
+ */
+const getFindingsBySeverityRank = (
+  ctx: FindingReadCtx,
+  userId: string,
+  { category, status, chatId, projectId }: FindingListFilters,
+) => {
+  let findings = projectId
+    ? ctx.db
+        .query("findings")
+        .withIndex("by_user_project_severity_rank_created", (q) =>
+          q.eq("user_id", userId).eq("project_id", projectId),
+        )
+    : ctx.db
+        .query("findings")
+        .withIndex("by_user_severity_rank_created", (q) =>
+          q.eq("user_id", userId),
+        );
+  if (status)
+    findings = findings.filter((q) => q.eq(q.field("status"), status));
+  if (category)
+    findings = findings.filter((q) => q.eq(q.field("category"), category));
+  if (chatId)
+    findings = findings.filter((q) => q.eq(q.field("chat_id"), chatId));
+  return findings;
+};
+
+const getFindingsBySearch = (
+  ctx: FindingReadCtx,
+  userId: string,
+  search: string,
+  { severity, category, status, chatId, projectId }: FindingListFilters,
+) =>
+  ctx.db.query("findings").withSearchIndex("search_findings", (q) => {
+    let builder = q.search("search_text", search).eq("user_id", userId);
+    if (projectId) builder = builder.eq("project_id", projectId);
+    if (status) builder = builder.eq("status", status);
+    if (category) builder = builder.eq("category", category);
+    if (severity) builder = builder.eq("severity", severity);
+    if (chatId) builder = builder.eq("chat_id", chatId);
+    return builder;
+  });
 
 const toFindingSummary = (finding: Doc<"findings">, chatTitle: string) => {
   const category =
@@ -728,6 +791,7 @@ export const createFindingForBackend = mutation({
       cvss_score: cvss.score,
       cvss_vector: cvss.vector,
       severity: cvss.severity,
+      severity_rank: FINDING_SEVERITY_RANK[cvss.severity],
       category,
       status: "active",
       ...(input.endpoint ? { endpoint: input.endpoint } : {}),
@@ -800,6 +864,8 @@ export const listFindings = query({
     status: v.optional(findingStatusArgValidator),
     chatId: v.optional(v.string()),
     projectId: v.optional(v.id("projects")),
+    // Search results stay in relevance order whatever the sort.
+    sort: v.optional(v.union(v.literal("newest"), v.literal("severity"))),
   },
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
@@ -823,43 +889,32 @@ export const listFindings = query({
         );
     }
     const search = args.search?.trim().slice(0, MAX_SEARCH_LENGTH);
-    let page: Doc<"findings">[];
-    let isDone: boolean;
-    let continueCursor: string;
+    let result: PaginationResult<Doc<"findings">>;
 
     if (search) {
-      const result = await ctx.db
-        .query("findings")
-        .withSearchIndex("search_findings", (q) => {
-          let builder = q
-            .search("search_text", search)
-            .eq("user_id", identity.subject);
-          if (args.projectId)
-            builder = builder.eq("project_id", args.projectId);
-          if (args.status) builder = builder.eq("status", args.status);
-          if (args.category) builder = builder.eq("category", args.category);
-          if (args.severity) builder = builder.eq("severity", args.severity);
-          if (args.chatId) builder = builder.eq("chat_id", args.chatId);
-          return builder;
-        })
-        .paginate(args.paginationOpts);
-
-      page = result.page;
-      isDone = result.isDone;
-      continueCursor = result.continueCursor;
+      result = await getFindingsBySearch(
+        ctx,
+        identity.subject,
+        search,
+        args,
+      ).paginate(args.paginationOpts);
+    } else if (args.sort === "severity" && !args.severity) {
+      // With a severity filter every row has one rank, so the newest-first
+      // facet indexes below already give this order.
+      result = await getFindingsBySeverityRank(ctx, identity.subject, args)
+        .order("desc")
+        .paginate({
+          ...args.paginationOpts,
+          maximumBytesRead: SEVERITY_SORT_MAX_BYTES,
+        });
     } else {
-      const findingsQuery = getFindingsByFacets(ctx, identity.subject, args);
-
-      const result = await findingsQuery
+      result = await getFindingsByFacets(ctx, identity.subject, args)
         .order("desc")
         .paginate(args.paginationOpts);
-      page = result.page;
-      isDone = result.isDone;
-      continueCursor = result.continueCursor;
     }
 
     const summaries = await Promise.all(
-      page.map(async (finding) => {
+      result.page.map(async (finding) => {
         const chat = await getChat(ctx, finding.chat_id);
         // Membership synchronization is batched. Never show a stale old-project
         // result while a move/detach is still catching up.
@@ -874,11 +929,86 @@ export const listFindings = query({
       }),
     );
 
-    return {
-      page: summaries.filter((row) => row !== null),
-      isDone,
-      continueCursor,
+    // Keep splitCursor and pageStatus with the cursors: usePaginatedQuery
+    // splits a page that outgrew its read budget only when it is told to.
+    return { ...result, page: summaries.filter((row) => row !== null) };
+  },
+});
+
+/**
+ * Totals for the filters listFindings takes, not for the pages a client has
+ * loaded. Convex has no count operator, so this reads the matching index
+ * range. The row and byte bounds keep an unusually large account inside one
+ * query's read budget; `truncated` then marks every number as a lower bound.
+ *
+ * A project total follows each finding's stored project_id, as the index
+ * does, and reads no chats. After a chat moves between projects it can differ
+ * from the list, which hides stale rows at once, until the membership sync
+ * has rewritten those findings.
+ */
+export const getFindingCounts = query({
+  args: {
+    search: v.optional(v.string()),
+    severity: v.optional(findingSeverityArgValidator),
+    category: v.optional(findingCategoryArgValidator),
+    status: v.optional(findingStatusArgValidator),
+    projectId: v.optional(v.id("projects")),
+  },
+  returns: v.object({
+    active: v.number(),
+    closed: v.number(),
+    active_by_severity: v.object({
+      critical: v.number(),
+      high: v.number(),
+      medium: v.number(),
+      low: v.number(),
+      info: v.number(),
+    }),
+    truncated: v.boolean(),
+  }),
+  handler: async (ctx, args) => {
+    const counts = {
+      active: 0,
+      closed: 0,
+      active_by_severity: { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
+      truncated: false,
     };
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return counts;
+    await assertUserCanAccessChatHistory(ctx, identity.subject);
+
+    if (args.projectId) {
+      const project = await ctx.db.get(args.projectId);
+      if (
+        !project ||
+        project.user_id !== identity.subject ||
+        project.deletion_started_at !== undefined
+      )
+        return counts;
+    }
+    const search = args.search?.trim().slice(0, MAX_SEARCH_LENGTH);
+    // The default list order (best matches for a search, otherwise newest
+    // first), so a truncated count covers the findings that list shows first.
+    const findings = search
+      ? getFindingsBySearch(ctx, identity.subject, search, args)
+      : getFindingsByFacets(ctx, identity.subject, args).order("desc");
+
+    let rows = 0;
+    let bytes = 0;
+    for await (const finding of findings) {
+      if (rows >= MAX_FINDING_COUNT_ROWS || bytes >= MAX_FINDING_COUNT_BYTES) {
+        counts.truncated = true;
+        break;
+      }
+      rows += 1;
+      bytes += getConvexSize(finding);
+      if (finding.status === "closed") counts.closed += 1;
+      else {
+        counts.active += 1;
+        counts.active_by_severity[finding.severity] += 1;
+      }
+    }
+    return counts;
   },
 });
 
@@ -1453,6 +1583,7 @@ export const updateFindingForBackend = mutation({
       cvss_score: cvss.score,
       cvss_vector: cvss.vector,
       severity: cvss.severity,
+      severity_rank: FINDING_SEVERITY_RANK[cvss.severity],
       category,
       dedupe_key: dedupeKey,
       search_text: createFindingSearchText(
@@ -1582,6 +1713,35 @@ export const backfillFindingProjects = internalMutation({
       await ctx.scheduler.runAfter(
         0,
         internal.findings.backfillFindingProjects,
+        { cursor: batch.continueCursor },
+      );
+    return null;
+  },
+});
+
+/** Give findings saved before the Severity sort their severity_rank.
+ * Run once with cursor:null after deploying the schema; each bounded batch
+ * schedules its continuation. A finding that already holds the rank for its
+ * severity is not written, so running it again changes nothing.
+ */
+export const backfillFindingSeverityRank = internalMutation({
+  args: { cursor: v.union(v.string(), v.null()) },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const batch = await ctx.db.query("findings").order("asc").paginate({
+      numItems: 20,
+      cursor: args.cursor,
+      maximumBytesRead: 1_000_000,
+    });
+    for (const finding of batch.page) {
+      const rank = FINDING_SEVERITY_RANK[finding.severity];
+      if (finding.severity_rank !== rank)
+        await ctx.db.patch(finding._id, { severity_rank: rank });
+    }
+    if (!batch.isDone)
+      await ctx.scheduler.runAfter(
+        0,
+        internal.findings.backfillFindingSeverityRank,
         { cursor: batch.continueCursor },
       );
     return null;

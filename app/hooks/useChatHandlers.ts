@@ -1295,8 +1295,19 @@ export const useChatHandlers = ({
     const serverSendingQueued = messageQueueRef.current.some(
       (queued) => queued.dispatching,
     );
+    // A reminder must reach the admission check as its own request. If work
+    // started during validation, keep the card available to retry.
+    if (
+      standalone &&
+      (statusRef.current !== "ready" || serverSendingQueued) &&
+      !stoppedGoalForMessage
+    ) {
+      toast.info(RETEST_ADMISSION_WORDING.busy);
+      return false;
+    }
     // While an Agent run is starting or streaming, honor the queue behavior.
     if (
+      !standalone &&
       !stoppedGoalForMessage &&
       (status === "streaming" || status === "submitted" || serverSendingQueued)
     ) {
@@ -1426,6 +1437,7 @@ export const useChatHandlers = ({
         agentPermissionMode: agentPermissionModeRef.current,
         selectedModel: requestSelectedModel,
         ...(goalCommand ? { goal: goalCommand } : {}),
+        ...(standalone ? { retestReminder: true } : {}),
         ...goalSettings,
       },
     };

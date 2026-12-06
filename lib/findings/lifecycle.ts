@@ -7,6 +7,7 @@ export const FINDING_CLOSURE_REASONS = [
   "already_fixed",
   "wont_fix",
   "false_positive",
+  "out_of_scope",
 ] as const;
 export type FindingClosureReason = (typeof FINDING_CLOSURE_REASONS)[number];
 
@@ -17,6 +18,7 @@ export const FINDING_CLOSURE_REASON_LABELS: Record<
   already_fixed: "Already fixed",
   wont_fix: "Won't fix",
   false_positive: "False positive",
+  out_of_scope: "Out of scope",
 };
 
 export const FINDING_CLOSURE_CONTEXT_MAX = 4_000;

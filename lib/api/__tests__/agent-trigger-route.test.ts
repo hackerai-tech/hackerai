@@ -6,6 +6,7 @@ import {
   it,
   jest,
 } from "@jest/globals";
+import { createHash } from "crypto";
 import { ConvexError } from "convex/values";
 import { ChatSDKError } from "@/lib/errors";
 
@@ -51,6 +52,13 @@ const mockHandleInitialChatAndUserMessage = jest.fn<any>();
 const mockCancelAgentTriggerRun = jest.fn<any>();
 const mockCloseAgentApprovalSession = jest.fn<any>();
 const mockGetUserIDAndPro = jest.fn<any>();
+const mockRetestReminderAccess = jest.fn<any>();
+jest.mock("@/lib/schedules/access", () => ({
+  ...jest.requireActual<typeof import("@/lib/schedules/access")>(
+    "@/lib/schedules/access",
+  ),
+  canUseRetestReminders: mockRetestReminderAccess,
+}));
 const mockGetFeatureFlagResult = jest.fn<any>();
 const mockTriggerTask = jest.fn<any>();
 const mockGoalMutation = jest.fn<any>();
@@ -220,6 +228,7 @@ describe("web request correlation at Agent dispatch", () => {
       userId: "user-1",
       subscription: "pro",
     });
+    mockRetestReminderAccess.mockReset().mockResolvedValue(false);
     usePersistedChats();
     getUserCustomization.mockResolvedValue(null);
     stripLocalDesktopSourcePaths.mockImplementation(
@@ -426,6 +435,33 @@ describe("web request correlation at Agent dispatch", () => {
       expect(sessions.start).not.toHaveBeenCalled();
     },
   );
+
+  it("refuses a reminder send when the flag is off before saving or dispatching", async () => {
+    const response = await start("/api/agent", "full_access", requestId, {
+      retestReminder: true,
+    });
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({
+      cause: "Retest reminders are currently disabled.",
+    });
+    expect(mockRetestReminderAccess).toHaveBeenCalledWith("user-1", "pro");
+    expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+    expect(mockTriggerTask).not.toHaveBeenCalled();
+    expect(sessions.start).not.toHaveBeenCalled();
+  });
+
+  it("admits a reminder send when the flag is on", async () => {
+    mockRetestReminderAccess.mockResolvedValue(true);
+
+    const response = await start("/api/agent", "full_access", requestId, {
+      retestReminder: true,
+    });
+
+    expect(response.status).toBe(200);
+    expect(mockRetestReminderAccess).toHaveBeenCalledWith("user-1", "pro");
+    expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+  });
 
   it("preserves valid history and empty parts arrays", async () => {
     const messages = [
@@ -2074,7 +2110,10 @@ describe("Agent trigger route lifecycle", () => {
       approvalSessionId: "new-session",
       previousOwner: { runId: "old-run", approvalSessionId: "old-session" },
     });
-    expect(mockCancelAgentTriggerRun).toHaveBeenCalledWith("old-run");
+    expect(mockCancelAgentTriggerRun).toHaveBeenCalledWith(
+      "old-run",
+      expect.any(Function),
+    );
     expect(mockCloseAgentApprovalSession).toHaveBeenCalledWith(
       "old-session",
       "agent-run-replaced",
@@ -2561,6 +2600,155 @@ describe("Agent trigger route lifecycle", () => {
       previousOwner: { runId: "run-1", approvalSessionId: "session-1" },
     });
     expect(mockCancelAgentTriggerRun).not.toHaveBeenCalled();
+  });
+
+  describe("replacement cancel response diagnostic", () => {
+    const previousRunId = "run_previous0000000000000000";
+    const candidateRunId = "run_candidate000000000000000";
+    const chatId = "11111111-2222-4333-8444-555555555555";
+    const sha256 = (value: string) =>
+      createHash("sha256").update(value).digest("hex");
+    // The real helper calls back only after runs.cancel itself resolved.
+    const cancelWithSdkResponse = async (
+      _runId: string,
+      onCancelResponse?: () => void,
+    ) => {
+      onCancelResponse?.();
+      return true;
+    };
+    const replacementEvents = (info: { mock: { calls: unknown[][] } }) =>
+      info.mock.calls
+        .map(([line]) => {
+          try {
+            return JSON.parse(String(line));
+          } catch {
+            return undefined;
+          }
+        })
+        .filter(
+          (entry) => entry?.event === "agent_run_replacement_cancel_response",
+        );
+    const replaceStart = (
+      overrides: Partial<{
+        previousRunId: string;
+        candidateRunId: string;
+        expectedRunId: string | null;
+      }> = {},
+    ) =>
+      finalize({
+        chatId,
+        runId: overrides.candidateRunId ?? candidateRunId,
+        approvalSessionId: undefined,
+        expectedRunId:
+          overrides.expectedRunId === undefined
+            ? (overrides.previousRunId ?? previousRunId)
+            : overrides.expectedRunId,
+        previousOwner: {
+          runId: overrides.previousRunId ?? previousRunId,
+          approvalSessionId: null,
+        },
+      });
+
+    it("records one hashed correlation when the previous run's cancel got a response", async () => {
+      mockCancelAgentTriggerRun.mockImplementationOnce(cancelWithSdkResponse);
+      const info = jest.spyOn(console, "info").mockImplementation(() => {});
+      try {
+        await expect(replaceStart()).resolves.toEqual({
+          publicAccessToken: "run-token",
+        });
+        const events = replacementEvents(info);
+        expect(events).toEqual([
+          {
+            level: "info",
+            event: "agent_run_replacement_cancel_response",
+            service: "hackerai-web",
+            timestamp: expect.any(String),
+            replacement_cancel_event_version: 1,
+            cancel_response: "fulfilled",
+            previous_trigger_run_id_sha256: sha256(previousRunId),
+            candidate_trigger_run_id_sha256: sha256(candidateRunId),
+          },
+        ]);
+        const logged = info.mock.calls.map(([line]) => String(line)).join("");
+        expect(logged).not.toContain(previousRunId);
+        expect(logged).not.toContain(candidateRunId);
+        expect(logged).not.toContain(chatId);
+        expect(logged).not.toContain("user-1");
+      } finally {
+        info.mockRestore();
+      }
+      expect(mockCancelAgentTriggerRun.mock.calls.map(([id]) => id)).toEqual([
+        previousRunId,
+      ]);
+      expect(mockReplaceActiveTriggerRun).toHaveBeenCalledTimes(1);
+      expect(mockReplaceActiveTriggerRun).toHaveBeenCalledWith(
+        {
+          chatId,
+          triggerRunId: candidateRunId,
+          approvalSessionId: null,
+          expectedRunId: previousRunId,
+          expectedApprovalSessionId: null,
+        },
+        expect.anything(),
+      );
+    });
+
+    it("stays silent when the helper tolerated an error or IDs are unbounded", async () => {
+      const info = jest.spyOn(console, "info").mockImplementation(() => {});
+      try {
+        // Resolving without the callback is how a tolerated 404/409 returns.
+        await replaceStart();
+        mockCancelAgentTriggerRun.mockImplementationOnce(cancelWithSdkResponse);
+        await replaceStart({ previousRunId: "old" });
+        mockCancelAgentTriggerRun.mockImplementationOnce(cancelWithSdkResponse);
+        await replaceStart({ candidateRunId: "new" });
+        expect(replacementEvents(info)).toEqual([]);
+      } finally {
+        info.mockRestore();
+      }
+      expect(mockCancelAgentTriggerRun.mock.calls.map(([id]) => id)).toEqual([
+        previousRunId,
+        "old",
+        previousRunId,
+      ]);
+      expect(mockReplaceActiveTriggerRun).toHaveBeenCalledTimes(3);
+    });
+
+    it("does not cancel or record an owner it did not expect", async () => {
+      mockCancelAgentTriggerRun.mockImplementation(cancelWithSdkResponse);
+      const info = jest.spyOn(console, "info").mockImplementation(() => {});
+      try {
+        await replaceStart({ expectedRunId: "run_other000000000000000000" });
+        expect(replacementEvents(info)).toEqual([]);
+      } finally {
+        info.mockRestore();
+      }
+      expect(mockCancelAgentTriggerRun).not.toHaveBeenCalled();
+      expect(mockReplaceActiveTriggerRun).toHaveBeenCalledWith(
+        expect.objectContaining({
+          expectedRunId: null,
+          expectedApprovalSessionId: null,
+        }),
+        expect.anything(),
+      );
+    });
+
+    it("keeps the start outcome when the log sink throws", async () => {
+      mockCancelAgentTriggerRun.mockImplementationOnce(cancelWithSdkResponse);
+      const info = jest.spyOn(console, "info").mockImplementation(() => {
+        throw new Error("log sink unavailable");
+      });
+      try {
+        await expect(replaceStart()).resolves.toEqual({
+          publicAccessToken: "run-token",
+        });
+        expect(info).toHaveBeenCalledTimes(1);
+      } finally {
+        info.mockRestore();
+      }
+      expect(mockReplaceActiveTriggerRun).toHaveBeenCalledTimes(1);
+      expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+    });
   });
 
   it("changes Session external identity with protocol or worker version", () => {

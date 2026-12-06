@@ -55,7 +55,7 @@ describe("manage_schedules", () => {
     jest.clearAllMocks();
     // Access follows the tier the tool passes, as the real check does.
     enabled.mockImplementation(
-      async (_userId: string, tier: unknown) => (await tier) !== "free",
+      async (plan: unknown) => (await plan) !== "free",
     );
     currentPlan.mockResolvedValue({ subscription: "pro" });
     query.mockResolvedValue([row()]);

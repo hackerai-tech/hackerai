@@ -4,17 +4,19 @@ import {
 } from "../lifecycle";
 
 describe("finding lifecycle validation", () => {
-  it.each(["already_fixed", "wont_fix", "false_positive"] as const)(
-    "accepts the %s closure reason",
-    (reason) => {
-      expect(
-        closeFindingInputSchema.parse({
-          reason,
-          context: "Confirmed in retest.",
-        }),
-      ).toEqual({ reason, context: "Confirmed in retest." });
-    },
-  );
+  it.each([
+    "already_fixed",
+    "wont_fix",
+    "false_positive",
+    "out_of_scope",
+  ] as const)("accepts the %s closure reason", (reason) => {
+    expect(
+      closeFindingInputSchema.parse({
+        reason,
+        context: "Confirmed in retest.",
+      }),
+    ).toEqual({ reason, context: "Confirmed in retest." });
+  });
 
   it("requires meaningful closure context", () => {
     expect(

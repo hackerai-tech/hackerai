@@ -291,6 +291,7 @@ export const createAgentPartialSavePost =
       stage = "history_access";
       await assertUserCanAccessChatHistory(userId, {
         retryNetworkFailure: true,
+        retryServiceUnavailable: true,
         signal: req.signal,
         attemptTimeoutMs: PARTIAL_SAVE_HISTORY_READ_ATTEMPT_TIMEOUT_MS,
       });

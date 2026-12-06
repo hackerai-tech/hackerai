@@ -5,6 +5,7 @@ import {
   verifyAndConsumeOAuthState,
 } from "@/lib/desktop-auth";
 import { workos } from "@/app/api/workos";
+import { recordDesktopSignInCallbackEntry } from "@/lib/auth/sign-in-diagnostic-context";
 
 const DESKTOP_AUTH_STATE_REGEX = /^[a-f0-9]{64}$/;
 
@@ -27,6 +28,7 @@ function escapeHtml(str: string): string {
 }
 
 export async function GET(request: NextRequest) {
+  recordDesktopSignInCallbackEntry(request.headers);
   const url = new URL(request.url);
   const code = url.searchParams.get("code");
   const error = url.searchParams.get("error");

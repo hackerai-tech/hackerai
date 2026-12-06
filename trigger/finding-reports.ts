@@ -75,16 +75,11 @@ export const dispatchFindingReports = schedules.task({
           try {
             const { subscription } =
               await getCurrentAgentEntitlementContext(row);
-            // A reminder also needs its experiment arm. With the flag off a
-            // due reminder is not posted: its run is recorded as skipped and
-            // the occurrence is spent, like a skipped report.
-            access = (await (
+            const eligible =
               row.findingId === undefined
-                ? canUseSchedules
-                : canUseRetestReminders
-            )(row.userId, subscription))
-              ? "eligible"
-              : "ineligible";
+                ? canUseSchedules(subscription)
+                : await canUseRetestReminders(row.userId, subscription);
+            access = eligible ? "eligible" : "ineligible";
           } catch {
             access = "unavailable";
           }

@@ -32,7 +32,7 @@ jest.mock("@/lib/posthog/server", () => ({
   },
 }));
 jest.mock("@/lib/schedules/access", () => ({
-  canUseSchedules: jest.fn(async () => true),
+  canUseSchedules: jest.fn(() => true),
   canUseRetestReminders: (...args: unknown[]) => mockReminders(...args),
 }));
 import { getFunctionName } from "convex/server";

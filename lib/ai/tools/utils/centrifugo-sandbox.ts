@@ -4015,8 +4015,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             const commandReceipt = this.commandReceipts.get(result);
             const runId = this.triggerRunId;
             if (
-              commandReceipt?.desktopNativeCommandTimedOut &&
-              this.isWindows() &&
+              this.connectionInfo.isDesktop === true &&
+              commandReceipt?.terminal.type === "error" &&
               typeof runId === "string" &&
               /^run_[a-z0-9]{20,40}$/.test(runId) &&
               /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(
@@ -4026,17 +4026,35 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               try {
                 // Join this exact command to native ACKs by digest only.
                 // Keep it out of the attachment error and its metadata.
-                phLogger.info(
-                  "windows_attachment_download_native_timeout_receipt",
-                  {
-                    diagnostic_version: 1,
-                    trigger_run_id: runId,
-                    command_sha256: createHash("sha256")
-                      .update(commandReceipt.commandId)
-                      .digest("hex"),
-                    http_client: httpClient,
-                  },
-                );
+                const receipt = {
+                  diagnostic_version: 1,
+                  trigger_run_id: runId,
+                  command_sha256: createHash("sha256")
+                    .update(commandReceipt.commandId)
+                    .digest("hex"),
+                  http_client: httpClient,
+                };
+                if (
+                  commandReceipt.desktopNativeCommandTimedOut &&
+                  this.isWindows()
+                ) {
+                  phLogger.info(
+                    "windows_attachment_download_native_timeout_receipt",
+                    receipt,
+                  );
+                } else {
+                  // Output-protocol facts only: neither says the terminal
+                  // ACK was delivered or that the HTTP request was authorized.
+                  phLogger.info(
+                    "desktop_attachment_download_terminal_error_receipt",
+                    {
+                      ...receipt,
+                      acknowledged_output: commandReceipt.acknowledgedOutput,
+                      terminal_ack_published:
+                        commandReceipt.terminalAckPublished,
+                    },
+                  );
+                }
               } catch {
                 // Correlation logging must not change the download failure.
               }

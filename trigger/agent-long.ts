@@ -4,14 +4,13 @@ import {
 } from "@/lib/ai/max-text-model";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import { clearFinishedAgentRun } from "@/lib/api/agent-run-cleanup";
-import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-messages";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import {
   getLatestUserTaskText,
   isNotesRelevantRecallEnabled,
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
-import { canAgentUseSchedules } from "@/lib/schedules/access";
+import { canUseSchedules } from "@/lib/schedules/access";
 import { captureGoalLifecycle } from "@/lib/goals/analytics";
 import { goalExecutionInstructions } from "@/lib/goals/commands";
 import { judgeGoalCompletion, retainGoalRunMessages } from "@/lib/goals/judge";
@@ -31,11 +30,10 @@ import { recordLocalAutoContinueStop } from "./agent-local-auto-continue";
 import { captureAgentFollowUp } from "@/lib/analytics/agent-follow-up";
 import { trace } from "@opentelemetry/api";
 import { getAgentRunClockContext } from "@/lib/chat/agent-run-clock";
-import { restoreProviderRecoveryContext } from "@/lib/chat/provider-recovery-context";
+import { serializeProviderRecoveryInput } from "@/lib/chat/provider-recovery-context";
 import { estimateSummaryInputTokens } from "@/lib/chat/summarization/helpers";
 import { estimateToolSchemaTokens } from "@/lib/chat/summarization/rolling-context";
 import { getSandboxBrowserGuidance } from "@/lib/ai/browser-guidance";
-import { createPromptSerializationTools } from "@/lib/ai/tools/prompt-serialization";
 import { resolvePaidProAutoModel } from "@/lib/ai/paid-model-routing";
 import {
   isExpandedAgentContextEligible,
@@ -2299,6 +2297,7 @@ export const agentLongTask = task({
             organizationId,
           }),
       ]);
+      runReporting.setProjectId(projectContext.projectId);
       const extraUsageAvailable = canUseExtraUsage(baseExtraUsageConfig);
       selectedModelOverride =
         normalizeMaxModelForSubscription(selectedModelOverride, subscription, {
@@ -2480,7 +2479,7 @@ export const agentLongTask = task({
         selectedModel = flashRoutingAssignment.modelKey;
       const findingRetestAssignment = isFindingRetestsEnabled(userId);
       const findingHuntAssignment = isFindingHuntsEnabled(userId);
-      const scheduleToolAssignment = canAgentUseSchedules(userId, subscription);
+      const scheduleToolsEnabled = canUseSchedules(subscription);
       const notesEnabled = userCustomization?.include_notes ?? true;
       // Evaluated once per task run and shared by the tools and recall.
       const notesRecallAssignment = notesEnabled
@@ -3361,7 +3360,7 @@ export const agentLongTask = task({
                 findingRetestToolsEnabled: await findingRetestAssignment,
                 notesRelevantRecallEnabled: await notesRecallAssignment,
                 findingHuntToolsEnabled: await findingHuntAssignment,
-                ...((await scheduleToolAssignment) && {
+                ...(scheduleToolsEnabled && {
                   scheduleTools: { organizationId },
                 }),
                 signal: userStopSignal.signal,
@@ -4717,14 +4716,11 @@ export const agentLongTask = task({
               includeCurrentToolOverhead = false,
             ): Promise<number | undefined> => {
               try {
-                const raw = await convertToModelMessagesWithSteers(messages, {
-                  tools: createPromptSerializationTools(tools),
-                });
-                const projected =
-                  restoreProviderRecoveryContext(
-                    state.providerRecoveryContext,
-                    raw,
-                  ) ?? raw;
+                const projected = await serializeProviderRecoveryInput(
+                  messages,
+                  tools,
+                  state.providerRecoveryContext,
+                );
                 const networkPrompt =
                   (await streamCtx.cloudNetworkPrompt?.()) ?? "";
                 const runtimePrompt = includeCurrentToolOverhead

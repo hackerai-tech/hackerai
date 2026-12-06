@@ -15,6 +15,35 @@ const SANDBOX_DELETION_REASON = "terminal-sandbox-deleted";
 const RECOVERY_HOLD_ERROR =
   "To protect files in a Cloud workspace that may need recovery, sandbox deletion is blocked. Please contact HackerAI Support for help.";
 
+// `resume_failure_hold` comes from either the preflight or the cleanup claim,
+// so a reason identifies the 409 source family, not the phase that produced it.
+type ResetConflictReason =
+  | "active_agent_runs_cap"
+  | "active_subagent_runs_cap"
+  | "resume_failure_hold"
+  | "recovery_pending";
+
+function conflictResponse(
+  reason: ResetConflictReason,
+  body: Record<string, string>,
+): Response {
+  // Vercel attaches console output to the routed request, so fixed fields are
+  // enough to attribute a 409. Diagnostics must never change the response.
+  try {
+    console.info(
+      JSON.stringify({
+        event: "cloud_workspace_reset_conflict",
+        version: 1,
+        reason,
+      }),
+    );
+  } catch {}
+  return new Response(JSON.stringify(body), {
+    status: 409,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
 export async function POST(req: NextRequest) {
   try {
     const { userId, subscription } = await getUserIDAndPro(req);
@@ -39,13 +68,10 @@ export async function POST(req: NextRequest) {
 
     const activeAgentResources = await getActiveTriggerRunsForUser({ userId });
     if (activeAgentResources.hasMore) {
-      return new Response(
-        JSON.stringify({
-          error:
-            "Too many active Agent runs to stop safely. Please retry deletion.",
-        }),
-        { status: 409, headers: { "Content-Type": "application/json" } },
-      );
+      return conflictResponse("active_agent_runs_cap", {
+        error:
+          "Too many active Agent runs to stop safely. Please retry deletion.",
+      });
     }
 
     const childCancellation = await cancelSubagentsForUserDeletion(
@@ -53,13 +79,10 @@ export async function POST(req: NextRequest) {
       SANDBOX_DELETION_REASON,
     );
     if (childCancellation.hasMore) {
-      return new Response(
-        JSON.stringify({
-          error:
-            "Too many active validation runs to stop safely. Please retry deletion.",
-        }),
-        { status: 409, headers: { "Content-Type": "application/json" } },
-      );
+      return conflictResponse("active_subagent_runs_cap", {
+        error:
+          "Too many active validation runs to stop safely. Please retry deletion.",
+      });
     }
 
     await closeAndCancelAgentResources(
@@ -82,17 +105,16 @@ export async function POST(req: NextRequest) {
     // completed without exposing internal sandbox topology.
     return new Response(null, { status: 204 });
   } catch (error) {
+    const cleanupFailure =
+      CloudWorkspaceUnavailableError.getCleanupClaimFailureReason(error);
     if (
-      CloudWorkspaceUnavailableError.getCleanupClaimFailureReason(error) ===
-      "resume_failure_hold"
+      cleanupFailure === "resume_failure_hold" ||
+      cleanupFailure === "recovery_pending"
     ) {
-      return new Response(
-        JSON.stringify({
-          code: "workspace_recovery_hold",
-          error: RECOVERY_HOLD_ERROR,
-        }),
-        { status: 409, headers: { "Content-Type": "application/json" } },
-      );
+      return conflictResponse(cleanupFailure, {
+        code: "workspace_recovery_hold",
+        error: RECOVERY_HOLD_ERROR,
+      });
     }
     console.error("Error deleting sandboxes:", error);
     return new Response(

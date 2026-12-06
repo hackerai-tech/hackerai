@@ -3,6 +3,7 @@ import type { ProviderModelHistoryEntry } from "@/lib/ai/provider-model-history"
 import {
   createSubagentHardCapMarker,
   SUBAGENT_HARD_CAP_MARKER_LEAD_MS,
+  type SubagentGenerationWaitPhase,
   type SubagentHardCapState,
 } from "../hard-cap-diagnostics";
 import { createSubagentProviderHistory } from "../provider-history";
@@ -30,6 +31,8 @@ function startSyntheticRun(options: { computeMs?: () => number } = {}) {
   let firedAt: number | undefined;
   let firedStage: string | undefined;
   let lifecycle: "runtime" | "cleanup" = "runtime";
+  let waitPhase: SubagentGenerationWaitPhase | undefined;
+  let resultAccepted = false;
   const budget = createActiveRuntimeBudget({
     maxDurationMs: ACTIVE_BUDGET_MS,
     onExceeded: () => {
@@ -60,6 +63,8 @@ function startSyntheticRun(options: { computeMs?: () => number } = {}) {
       return {
         lifecyclePhase: lifecycle,
         runtimeStage,
+        generationWaitPhase: waitPhase,
+        resultAccepted,
         activeBudgetFiredAtMs: firedAt,
         activeBudgetFiredStage: firedStage,
         activeElapsedMs: budget.getElapsedTimeMs(),
@@ -92,6 +97,13 @@ function startSyntheticRun(options: { computeMs?: () => number } = {}) {
     setStage: (stage: string) => {
       runtimeStage = stage;
     },
+    setWaitPhase: (phase: SubagentGenerationWaitPhase | undefined) => {
+      waitPhase = phase;
+    },
+    acceptResult: () => {
+      resultAccepted = true;
+      runtimeStage = "result_finalization";
+    },
     enterCleanup: () => {
       lifecycle = "cleanup";
     },
@@ -113,7 +125,9 @@ describe("createSubagentHardCapMarker", () => {
     run.enterRuntime();
     run.startProviderCall();
 
+    run.setWaitPhase("response");
     jest.advanceTimersByTime(ACTIVE_BUDGET_MS);
+    // A wait label left over from generation must not describe finalization.
     run.setStage("result_finalization");
     jest.advanceTimersByTime(MARKER_AT_MS - ACTIVE_BUDGET_MS - 1);
     expect(run.emit).not.toHaveBeenCalled();
@@ -155,6 +169,106 @@ describe("createSubagentHardCapMarker", () => {
 
     jest.advanceTimersByTime(HARD_CAP_MS);
     expect(run.emit).toHaveBeenCalledTimes(1);
+  });
+
+  it("names the outer generation wait a run is stuck in after its budget fired", () => {
+    // Shape of the first #2633 snapshot: local abort, no provider call pending.
+    const run = startSyntheticRun();
+    run.enterRuntime();
+    run.setWaitPhase("ui_stream");
+
+    jest.advanceTimersByTime(MARKER_AT_MS);
+    expect(run.emit).toHaveBeenCalledTimes(1);
+    expect(run.emit.mock.calls[0][0]).toMatchObject({
+      hard_cap_phase: "active_budget_fired",
+      lifecycle_phase: "runtime",
+      runtime_stage: "generation",
+      generation_wait_phase: "ui_stream",
+      active_abort_aborted: true,
+      provider_call_in_flight: false,
+    });
+  });
+
+  it.each([
+    "ui_stream",
+    "response",
+    "response_recovery",
+    "stream_drain",
+  ] as const)("reports a pending %s wait after accepting a result", (phase) => {
+    const run = startSyntheticRun();
+    run.enterRuntime();
+    run.setWaitPhase(phase);
+    run.acceptResult();
+
+    jest.advanceTimersByTime(MARKER_AT_MS);
+    expect(run.emit.mock.calls[0][0]).toMatchObject({
+      hard_cap_phase: "active_budget_fired",
+      active_budget_fired_stage: "result_finalization",
+      runtime_stage: "result_finalization",
+      generation_wait_phase: phase,
+    });
+  });
+
+  it.each([undefined, "structured_output"] as const)(
+    "omits the wait during finalization with an accepted result and label %s",
+    (phase) => {
+      const run = startSyntheticRun();
+      run.enterRuntime();
+      run.acceptResult();
+      run.setWaitPhase(phase);
+
+      jest.advanceTimersByTime(MARKER_AT_MS);
+      expect(run.emit.mock.calls[0][0]).toMatchObject({
+        runtime_stage: "result_finalization",
+      });
+      expect(run.emit.mock.calls[0][0]).not.toHaveProperty(
+        "generation_wait_phase",
+      );
+    },
+  );
+
+  it("omits the generation wait outside a fired generation stage or when unrecognized", () => {
+    const notFired = startSyntheticRun();
+    notFired.enterRuntime();
+    notFired.setWaitPhase("ui_stream");
+    jest.advanceTimersByTime(60_000);
+    notFired.budget.pause();
+    jest.advanceTimersByTime(MARKER_AT_MS - 60_000);
+    expect(notFired.emit.mock.calls[0][0]).toMatchObject({
+      hard_cap_phase: "active_budget_not_fired",
+      runtime_stage: "generation",
+    });
+    expect(notFired.emit.mock.calls[0][0]).not.toHaveProperty(
+      "generation_wait_phase",
+    );
+
+    const cleanup = startSyntheticRun();
+    cleanup.enterRuntime();
+    cleanup.setWaitPhase("stream_drain");
+    jest.advanceTimersByTime(ACTIVE_BUDGET_MS);
+    cleanup.enterCleanup();
+    jest.advanceTimersByTime(MARKER_AT_MS - ACTIVE_BUDGET_MS);
+    expect(cleanup.emit.mock.calls[0][0]).toMatchObject({
+      hard_cap_phase: "cleanup",
+      runtime_stage: "generation",
+    });
+    expect(cleanup.emit.mock.calls[0][0]).not.toHaveProperty(
+      "generation_wait_phase",
+    );
+
+    const unrecognized = startSyntheticRun();
+    unrecognized.enterRuntime();
+    unrecognized.setWaitPhase(
+      "private-operation-label" as SubagentGenerationWaitPhase,
+    );
+    jest.advanceTimersByTime(MARKER_AT_MS);
+    const fields = unrecognized.emit.mock.calls[0][0];
+    expect(fields).toMatchObject({
+      hard_cap_phase: "active_budget_fired",
+      runtime_stage: "generation",
+    });
+    expect(fields).not.toHaveProperty("generation_wait_phase");
+    expect(JSON.stringify(fields)).not.toContain("private-operation-label");
   });
 
   it("does not emit for a run that settles normally after its budget fires", () => {
