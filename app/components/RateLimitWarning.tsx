@@ -195,7 +195,7 @@ const getMessage = (data: RateLimitWarningData, timeString: string): string => {
     return `You've used $${usedDollars.toFixed(2)} of $${limitDollars.toFixed(2)} (${usedPercent}%). ${monthlyReset(`Resets ${timeString}.`)}`;
   }
 
-  return `You have ${data.remainingPercent}% of your monthly usage remaining. ${monthlyReset(`It resets ${timeString}.`)}`;
+  return `You have ${data.remainingPercent}% of your ${freePeriod} usage remaining. ${monthlyReset(`It resets ${timeString}.`)}`;
 };
 
 const getUpgradeCtaText = (

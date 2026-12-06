@@ -279,6 +279,9 @@ export async function recordFreeMonthlyCost(
   }
 
   const { bucket, ttlMs } = getCurrentUtcMonthWindow();
+  // Without an allowance (flag off, or a flag outage for an enrolled subject)
+  // spend lands only in the monthly ledger. The weekly window does not see it,
+  // so an outage can add at most one monthly allowance of overrun.
   if (allowance) {
     await redis.eval(
       RECORD_FREE_WEEKLY_COST_SCRIPT,
