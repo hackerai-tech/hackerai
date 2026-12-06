@@ -147,6 +147,26 @@ export const BROWSER_CLOSE_PROOF_FAILURES = [
   "selection_invalid",
 ] as const;
 
+// Wire code c1 is the index. Recorded by the wrapper only in an executed CLOSE's own
+// exit-0 completion: which existing close-proof decision ended it, from the same
+// pre-close checks and the single selected-socket lstat taken before that CLOSE ran
+// (arguments, namespace, managed routing, then that socket unmeasured, missing,
+// invalid or unreadable), else whether the existing proof replacement returned.
+// Exported only beside an opted-in status's missing selected socket and absent
+// proof, when the latest wrapper is that same completed exit-0 selected CLOSE.
+// Not a cause, the CLI's effect, or any argument, path, name or error.
+export const BROWSER_CLOSE_PROOF_PUBLICATIONS = [
+  "arguments_rejected",
+  "namespace_declared",
+  "routing_changed",
+  "socket_unmeasured",
+  "socket_missing",
+  "socket_invalid",
+  "socket_unreadable",
+  "publication_failed",
+  "published",
+] as const;
+
 export const BROWSER_DAEMON_DEADLINE_PHASES = [
   "connecting",
   "awaiting_response",
@@ -471,15 +491,20 @@ function wrapperReceipt() {
     // Compact internal tuple leaves room for the process/CLI failure context.
     // [version, status, phase, exit, scope, age, close/open timestamp order].
     result.close_receipt = [1, 'unavailable'];
+    let close;
+    let closeScope;
+    let closeAge;
     if (receipt.close_receipt_support === 1) {
       try {
-        const close = readReceipt('close-receipt.json');
-        if (!validReceipt(close) || close.action !== 'close' || typeof close.close_all !== 'boolean') throw new Error();
-        const scope = close.close_all ? 'all_sessions' : close.session_key === sessionKey ? 'selected_session' : 'other_session';
-        const order = open?.session_key === sessionKey && scope !== 'other_session' ?
+        const candidate = readReceipt('close-receipt.json');
+        if (!validReceipt(candidate) || candidate.action !== 'close' || typeof candidate.close_all !== 'boolean') throw new Error();
+        close = candidate;
+        closeScope = close.close_all ? 'all_sessions' : close.session_key === sessionKey ? 'selected_session' : 'other_session';
+        const order = open?.session_key === sessionKey && closeScope !== 'other_session' ?
           close.at > open.at ? 'after' : close.at < open.at ? 'before' : 'same_time' : 'unavailable';
+        closeAge = receiptAge(close.at);
         result.close_receipt = [1, 'recorded', close.phase, receiptExit(close),
-          scope, receiptAge(close.at), order];
+          closeScope, closeAge, order];
       } catch (error) {
         result.close_receipt = [1, error?.code === 'ENOENT' ? 'not_observed' : 'unreadable'];
       }
@@ -563,6 +588,15 @@ function wrapperReceipt() {
       // it will create or a cause; never the values.
       result.op1 = 1;
     }
+    // c1: an opted-in status whose selected socket had no entry and no close proof,
+    // beside the selected session's recent sticky CLOSE that completed with exit 0 and
+    // is the latest wrapper's same completed exit-0 CLOSE (session and timestamp). Its
+    // recorded proof-decision code only; never a value. finish() appends it last.
+    if (statusSocketMissing && closeProofFailure === 0 && closeScope === 'selected_session' &&
+        closeAge === 'lt10s' && close.phase === 'completed' && close.exit === 0 &&
+        receipt.action === 'close' && receipt.phase === 'completed' && receipt.exit === 0 &&
+        receipt.session_key === sessionKey && receipt.at === close.at &&
+        Number.isInteger(close.c1) && close.c1 >= 0 && close.c1 <= 8) result.c1 = close.c1;
     return result;
   } catch { return {}; }
 }
@@ -813,6 +847,10 @@ function finish(code, value) {
     if (receipt.wrapper_receipt_version === 1) value = { ...value, ...receipt };
     const cli = cliAtPrepare();
     if (cli) value = { ...value, cv: cli };
+    // c1 is lowest priority: held out of every existing drop below, so that packet is
+    // unchanged, then appended last only when it still fits; it never displaces a field.
+    const closePublication = value?.c1;
+    if (closePublication !== undefined) delete value.c1;
     // Drop optional codes newest first at the parser cap. The unchecked CLI
     // fallback [1, 0] yields to cp1 (exit2) or e1 (exit3) when that swap alone fits.
     if (value?.op1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.op1;
@@ -835,6 +873,9 @@ function finish(code, value) {
     if (value?.k1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.k1;
     if (value?.os1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.os1;
     if (value?.w1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.w1;
+    if (closePublication !== undefined &&
+        Buffer.byteLength(JSON.stringify({ ...value, c1: closePublication })) <= 544)
+      value = { ...value, c1: closePublication };
   }
   // Helper-selected disposition, not actual exit delivery; exit3 is only this
   // helper's own deadline.

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -146,10 +147,12 @@ export function verifyBrowserCloseProof() {
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 const dir = ${JSON.stringify(sockets)};
-if (args.includes('close') && fs.existsSync(dir))
-  for (const file of fs.readdirSync(dir))
-    if (file.endsWith('.sock') && (args.includes('--all') || file === args[1] + '.sock'))
-      fs.rmSync(dir + '/' + file);
+try {
+  if (args.includes('close') && fs.existsSync(dir))
+    for (const file of fs.readdirSync(dir))
+      if (file.endsWith('.sock') && (args.includes('--all') || file === args[1] + '.sock'))
+        fs.rmSync(dir + '/' + file);
+} catch {}
 process.exit(Number(process.env.FAKE_CLI_EXIT || 0));
 `,
     { mode: 0o700 },
@@ -212,6 +215,25 @@ process.exit(Number(process.env.FAKE_CLI_EXIT || 0));
     readdirSync(root).filter((file) =>
       /^\.(active|closed)-session-/.test(file),
     );
+  /** The latest sticky CLOSE record's proof decision; "none" when no CLOSE was recorded. */
+  const decision = () => {
+    const file = `${root}/close-receipt.json`;
+    if (!existsSync(file)) return "none";
+    const text = readFileSync(file, "utf8");
+    assert.ok(Buffer.byteLength(text) <= 512);
+    assert.doesNotMatch(text, /\/dev\/shm|\/tmp\/|sockets|other-/);
+    return JSON.parse(text).c1;
+  };
+  /** The opted-in status packet's projected decision, beside its absent proof only. */
+  const reported = (name = "default") => {
+    const result = helper(optIn, name);
+    assert.equal(result.status, 2, result.stderr);
+    assert.ok(Buffer.byteLength(result.stdout) <= 544);
+    assert.doesNotMatch(result.stdout, /\/dev\/shm|\/tmp\/|session_key/);
+    const packet = JSON.parse(result.stdout);
+    assert.equal(packet.diagnostic_reason, "socket_stat");
+    return [packet.cp1, packet.c1];
+  };
   try {
     lifecycle("prepare");
     // Every invocation publishes the same plain selection as a new private inode.
@@ -224,8 +246,10 @@ process.exit(Number(process.env.FAKE_CLI_EXIT || 0));
     assert.equal(proven(), false);
 
     // An exact close of the owned selected socket links the proof to that selection.
+    rmSync(`${root}/close-receipt.json`, { force: true });
     assert.equal(run(["close"]).status, 0);
     assert.equal(proven(), true);
+    assert.equal(decision(), 8);
     assert.equal(temporaries().length, 0);
     const closed = helper(optIn);
     assert.equal(closed.status, 0, closed.stderr);
@@ -243,33 +267,78 @@ process.exit(Number(process.env.FAKE_CLI_EXIT || 0));
     assert.equal(helper(optIn).status, 2);
     rmSync(`${root}/wrapper-receipt.json`, { recursive: true });
 
-    // No proof for a failed, prefixed, redirected or empty close.
-    const refused: [string[], Record<string, string | undefined>, boolean][] = [
-      [["close"], { FAKE_CLI_EXIT: "1" }, true],
-      [["--json", "close"], {}, true],
-      [["close", "--json"], {}, true],
-      [["close", "--help"], {}, true],
-      [["close"], { AGENT_BROWSER_NAMESPACE: "other" }, true],
-      [["close"], { AGENT_BROWSER_NAMESPACE: "" }, true],
-      [["close"], { AGENT_BROWSER_SOCKET_DIR: "/tmp/other-sockets" }, true],
-      [["close"], { AGENT_BROWSER_CONFIG: undefined }, true],
+    // No proof for a failed, prefixed, redirected or empty close. An executed
+    // exit-0 CLOSE records which check refused it (c1); other commands record none.
+    type Socket = "owned" | "missing" | "regular" | "unreadable";
+    const refused: [
+      string[],
+      Record<string, string | undefined>,
+      Socket,
+      number | "none" | undefined,
+    ][] = [
+      [["close"], { FAKE_CLI_EXIT: "1" }, "owned", undefined],
+      [["--json", "close"], {}, "owned", "none"],
+      [["close", "--json"], {}, "owned", 0],
+      [["close", "--help"], {}, "owned", "none"],
+      [["close"], { AGENT_BROWSER_NAMESPACE: "other" }, "owned", 1],
+      [["close"], { AGENT_BROWSER_NAMESPACE: "" }, "owned", 1],
+      [
+        ["close"],
+        { AGENT_BROWSER_SOCKET_DIR: "/tmp/other-sockets" },
+        "owned",
+        2,
+      ],
+      [["close"], { AGENT_BROWSER_CONFIG: undefined }, "owned", 2],
       // Closing nothing: the selected socket was already absent.
-      [["close"], {}, false],
+      [["close"], {}, "missing", 4],
+      [["close"], {}, "regular", 5],
+      [["close"], {}, "unreadable", 6],
     ];
-    for (const [args, overrides, socketBefore] of refused) {
-      if (socketBefore) listen("default");
-      else rmSync(`${sockets}/default.sock`, { force: true });
-      const result = run(args, overrides);
+    // No recorded OPEN in this root, so these packets have room for c1.
+    rmSync(`${root}/open-receipt.json`);
+    let verifiedRefusals = 0;
+    for (const [args, overrides, socket, code] of refused) {
+      const label = JSON.stringify([args, overrides, socket]);
+      rmSync(`${root}/close-receipt.json`, { force: true });
+      // An absent proof, as in a root where no close earned one.
+      rmSync(proof, { force: true });
+      if (socket === "missing")
+        rmSync(`${sockets}/default.sock`, { force: true });
+      else if (socket === "regular") {
+        rmSync(`${sockets}/default.sock`, { force: true });
+        writeFileSync(`${sockets}/default.sock`, "", { mode: 0o600 });
+      } else listen("default");
+      const restrictSearch = socket === "unreadable";
+      if (restrictSearch) chmodSync(sockets, 0o000);
+      let result: ReturnType<typeof run>;
+      try {
+        // Skip just this case when the runner can still search the directory.
+        if (restrictSearch && existsSync(`${sockets}/default.sock`)) continue;
+        result = run(args, overrides);
+      } finally {
+        if (restrictSearch) chmodSync(sockets, 0o700);
+      }
       assert.equal(result.status, Number(overrides.FAKE_CLI_EXIT ?? 0));
+      // The stand-in cannot remove what the wrapper refused for type or access.
+      rmSync(`${sockets}/default.sock`, { force: true });
       assert.equal(existsSync(`${sockets}/default.sock`), false);
-      assert.equal(proven(), false, JSON.stringify([args, overrides]));
-      assert.equal(helper(optIn).status, 2);
+      assert.equal(proven(), false, label);
+      assert.equal(decision(), code, label);
+      // Only beside the latest wrapper's own exit-0 CLOSE.
+      const latestClose = typeof code === "number";
+      assert.deepEqual(reported(), [0, latestClose ? code : undefined], label);
+      assert.equal(
+        helper({ action: "stream_status" }).stdout.includes('"c1"'),
+        false,
+      );
+      verifiedRefusals++;
     }
 
     // close --all also closes the selected session.
     listen("default");
     assert.equal(run(["close", "--all"]).status, 0);
     assert.equal(proven(), true);
+    assert.equal(decision(), 8);
     // Reopening supersedes it before any new socket exists.
     assert.equal(run(["open", "about:blank"]).status, 0);
     assert.equal(proven(), false);
@@ -282,7 +351,17 @@ process.exit(Number(process.env.FAKE_CLI_EXIT || 0));
     assert.equal(run(["close"]).status, 0);
     assert.equal(lstatSync(proof).isDirectory(), true);
     assert.equal(temporaries().length, 0);
-    assert.equal(helper(optIn).status, 2);
+    assert.equal(decision(), 7);
+    // Beside the recorded OPEN above, this packet is at its 544-byte cap (where the
+    // existing policy already drops cp1): c1 is omitted, never displacing a field.
+    rmSync(proof, { recursive: true });
+    assert.equal(reported()[1], undefined);
+    rmSync(`${root}/open-receipt.json`);
+    // With no recorded OPEN, that same failed publication reaches the status helper,
+    // but never beside an invalid (not absent) proof.
+    assert.deepEqual(reported(), [0, 7]);
+    mkdirSync(proof);
+    assert.deepEqual(reported(), [1, undefined]);
     rmSync(proof, { recursive: true });
 
     // A close in another session proves only that selection.
@@ -290,9 +369,13 @@ process.exit(Number(process.env.FAKE_CLI_EXIT || 0));
     assert.equal(run(["--session", "other", "close"]).status, 0);
     assert.equal(readFileSync(active, "utf8"), "other");
     assert.equal(proven(), true);
+    assert.equal(decision(), 8);
     assert.equal(helper(optIn, "other").stdout, BROWSER_DAEMON_SESSION_CLOSED);
-    assert.equal(helper(optIn, "default").status, 2);
-    return { refused: refused.length };
+    // Another session's latest CLOSE never reports a decision for this selection.
+    assert.deepEqual(reported("default"), [2, undefined]);
+    rmSync(proof);
+    assert.deepEqual(reported("default"), [0, undefined]);
+    return { refused: verifiedRefusals };
   } finally {
     lifecycle("cleanup");
     rmSync(bin, { recursive: true, force: true });

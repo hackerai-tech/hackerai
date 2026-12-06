@@ -3428,12 +3428,173 @@ it("never projects the pre-socket OPEN proof for a lookup without the closed opt
   expect(context).not.toHaveProperty("capture_open_pre_socket_v1");
 });
 
+/** That exit2 packet with no proof, beside the latest wrapper's own exit-0 selected CLOSE. */
+const closePublicationPacket = (override: Record<string, unknown> = {}) =>
+  closeProofPacket({
+    cp1: 0,
+    wrapper_receipt_version: 1,
+    wrapper_action: "close",
+    wrapper_phase: "completed",
+    wrapper_exit: 0,
+    wrapper_session_matches: true,
+    wrapper_age: "lt10s",
+    k1: 4,
+    l1: [1, 0, 0],
+    c1: 4,
+    ...override,
+  });
+
+it.each([
+  [0, "arguments_rejected", true],
+  [1, "namespace_declared", true],
+  [2, "routing_changed", true],
+  [3, "socket_unmeasured", true],
+  [4, "socket_missing", true],
+  [5, "socket_invalid", true],
+  [6, "socket_unreadable", true],
+  [7, "publication_failed", true],
+  [8, "published", true],
+  [4, "socket_missing", false],
+])(
+  "projects the selected CLOSE's proof decision %j (%s, fresh: %s) beside its absent proof",
+  async (c1, publication, requireFresh) => {
+    const context = await observeStatusExit(
+      2,
+      closePublicationPacket({ c1 }),
+      requireFresh,
+    );
+    const { capture_close_proof_publication_v1: projected, ...existing } =
+      context;
+    expect(projected).toBe(publication);
+    // Every existing field is unchanged beside the one new field.
+    expect(existing).toEqual(
+      await observeStatusExit(
+        2,
+        closePublicationPacket({ c1: undefined }),
+        requireFresh,
+      ),
+    );
+    expect(existing).toMatchObject({
+      capture_close_proof_failure_v1: "proof_absent",
+      capture_wrapper_action: "close",
+      capture_close_scope: "selected_session",
+      capture_close_age: "lt10s",
+    });
+    expect(JSON.stringify(context)).not.toContain("PRIVATE");
+  },
+);
+
+it.each<[string, Record<string, unknown>, number?]>([
+  ["an older writer", { c1: undefined }],
+  ["an out-of-range code", { c1: 9 }],
+  ["a negative code", { c1: -1 }],
+  ["a fractional code", { c1: 0.5 }],
+  ["a string code", { c1: "8" }],
+  ["a null code", { c1: null }],
+  ["an array code", { c1: [8] }],
+  ["a private value", { c1: "PRIVATE" }],
+  ["a close proof that names a later selection", { cp1: 5 }],
+  ["an unmeasured close proof", { cp1: undefined }],
+  ["another latest command", { wrapper_action: "other", k1: 6 }],
+  [
+    "a latest CLOSE still started",
+    { wrapper_phase: "started", wrapper_exit: "none" },
+  ],
+  ["a latest failed wrapper", { wrapper_exit: 1 }],
+  ["another session's latest wrapper", { wrapper_session_matches: false }],
+  [
+    "another session's CLOSE",
+    {
+      close_receipt: [
+        1,
+        "recorded",
+        "completed",
+        0,
+        "other_session",
+        "lt10s",
+        "unavailable",
+      ],
+    },
+  ],
+  [
+    "a close --all",
+    {
+      close_receipt: [
+        1,
+        "recorded",
+        "completed",
+        0,
+        "all_sessions",
+        "lt10s",
+        "after",
+      ],
+    },
+  ],
+  [
+    "an older CLOSE",
+    {
+      close_receipt: [
+        1,
+        "recorded",
+        "completed",
+        0,
+        "selected_session",
+        "lt60s",
+        "after",
+      ],
+    },
+  ],
+  [
+    "a failed CLOSE",
+    {
+      close_receipt: [
+        1,
+        "recorded",
+        "completed",
+        1,
+        "selected_session",
+        "lt10s",
+        "after",
+      ],
+    },
+  ],
+  ["an unreadable CLOSE record", { close_receipt: [1, "unreadable"] }],
+  ["an unreadable status socket", { diagnostic_error: "permission" }],
+  ["a deadline exit", { deadline: [1, "awaiting_response"] }, 3],
+])(
+  "omits the close proof decision for %s",
+  async (_case, override, exitCode = 2) => {
+    const context = await observeStatusExit(
+      exitCode,
+      closePublicationPacket(override),
+    );
+    expect(context.capture_command_exit_code).toBe(exitCode);
+    expect(context).not.toHaveProperty("capture_close_proof_publication_v1");
+    expect(JSON.stringify(context)).not.toContain("PRIVATE");
+  },
+);
+
+it("never projects a close proof decision for a lookup without the closed opt-in", async () => {
+  const context = await observeStatusExit(
+    2,
+    closePublicationPacket(),
+    true,
+    {},
+  );
+  expect(context).toMatchObject({
+    capture_precondition_reason: "socket_stat",
+    capture_wrapper_action: "close",
+    capture_close_scope: "selected_session",
+  });
+  expect(context).not.toHaveProperty("capture_close_proof_publication_v1");
+});
+
 it("never projects a close-proof code from the GET's fresh screenshot", async () => {
   const sandbox = fixture();
   const run = sandbox.commands.run.getMockImplementation()!;
   const error = new CommandExitError({
     exitCode: 2,
-    stdout: closeProofPacket(),
+    stdout: closePublicationPacket(),
     stderr: "PRIVATE",
   });
   sandbox.commands.run.mockImplementation(
@@ -3461,6 +3622,7 @@ it("never projects a close-proof code from the GET's fresh screenshot", async ()
     capture_precondition_reason: "socket_stat",
   });
   expect(context).not.toHaveProperty("capture_close_proof_failure_v1");
+  expect(context).not.toHaveProperty("capture_close_proof_publication_v1");
 });
 
 it.each([

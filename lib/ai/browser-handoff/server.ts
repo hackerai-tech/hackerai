@@ -39,6 +39,7 @@ import {
   BROWSER_WRAPPER_RESULT_ELAPSED,
   BROWSER_DAEMON_VERSION_FILE_STATUSES,
   BROWSER_CLOSE_PROOF_FAILURES,
+  BROWSER_CLOSE_PROOF_PUBLICATIONS,
   BROWSER_DAEMON_WAIT_DEFERRED,
   BROWSER_DAEMON_OPEN_DEFERRED,
   BROWSER_DAEMON_SESSION_CLOSED,
@@ -1082,6 +1083,13 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // that refused it. Proves neither that a close ran nor its absence, and is no cause.
   // Absent is unmeasured (older helper, budget or an unclassified error).
   capture_close_proof_failure_v1?: (typeof BROWSER_CLOSE_PROOF_FAILURES)[number];
+  // That same recognizeClosed status exit2 with no close proof only, beside the selected
+  // session's lt10s sticky CLOSE completed with exit 0 that the helper matched to the
+  // latest wrapper's same completed exit-0 CLOSE: the wrapper's own recorded proof
+  // decision for that CLOSE (a pre-close check that skipped publication, or whether the
+  // existing replacement returned). Not a cause or the CLI's effect. Absent is
+  // unmeasured (older writer, any other record or stage, or budget).
+  capture_close_proof_publication_v1?: (typeof BROWSER_CLOSE_PROOF_PUBLICATIONS)[number];
   // Same recognizeClosed status exit2 with no close proof only: the helper reread
   // the selected session's latest wrapper and sticky OPEN records once and both still
   // showed that same plain OPEN STARTED with its exact incarnation visible. Not daemon
@@ -1544,6 +1552,7 @@ export async function captureBrowserFrame(
         | "capture_close_age"
         | "capture_close_open_order"
         | "capture_close_proof_failure_v1"
+        | "capture_close_proof_publication_v1"
         | "capture_open_pre_socket_v1"
       > = {};
       try {
@@ -2025,6 +2034,32 @@ export async function captureBrowserFrame(
                   precondition.capture_close_open_order = order;
                 }
               }
+              // The helper also matches that CLOSE to the latest wrapper's record by
+              // session and timestamp; neither is exported, so recheck what is.
+              const closePublication = parsed?.c1;
+              if (
+                stage === "stream_status" &&
+                code === 2 &&
+                statusRecognizesClosed &&
+                precondition.capture_precondition_reason === "socket_stat" &&
+                precondition.capture_precondition_error === "missing" &&
+                precondition.capture_close_proof_failure_v1 ===
+                  "proof_absent" &&
+                precondition.capture_wrapper_action === "close" &&
+                precondition.capture_wrapper_phase === "completed" &&
+                precondition.capture_wrapper_exit_code === 0 &&
+                precondition.capture_wrapper_session_matches === true &&
+                precondition.capture_close_receipt_status === "recorded" &&
+                precondition.capture_close_phase === "completed" &&
+                precondition.capture_close_exit_code === 0 &&
+                precondition.capture_close_scope === "selected_session" &&
+                precondition.capture_close_age === "lt10s" &&
+                Number.isInteger(closePublication) &&
+                closePublication >= 0 &&
+                closePublication < BROWSER_CLOSE_PROOF_PUBLICATIONS.length
+              )
+                precondition.capture_close_proof_publication_v1 =
+                  BROWSER_CLOSE_PROOF_PUBLICATIONS[closePublication];
             }
           }
         } else

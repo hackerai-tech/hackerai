@@ -31,6 +31,7 @@ function expectPacketBudgets(text: string) {
     e1: _activeEval,
     cp1: _closeProof,
     op1: _preSocketOpen,
+    c1: _closePublication,
     ...previousContext
   } = JSON.parse(text);
   expect(
@@ -1950,6 +1951,150 @@ it.each([
     expect(JSON.parse(over)).toMatchObject({ cv: [1, 0] });
   },
 );
+
+/**
+ * The selected session's latest wrapper is its own exit-0 CLOSE, recorded with a c1
+ * proof decision, and the selected socket is missing with no proof file.
+ */
+const closedWithoutProof = (
+  overrides: {
+    request?: Record<string, unknown>;
+    latest?: Record<string, unknown>;
+    close?: Record<string, unknown>;
+    missingPath?: string;
+    chargedBytes?: number;
+  } = {},
+) => {
+  const at = Date.now();
+  const d = daemon({
+    request: overrides.request ?? {
+      action: "stream_status",
+      recognize_closed: true,
+    },
+    chargedBytes: overrides.chargedBytes,
+    missingPath: overrides.missingPath ?? directory + "/sockets/default.sock",
+    receipt: {
+      ...receipt,
+      at,
+      exit: 0,
+      k1: 4,
+      lr: [1, 0, 0],
+      history: [1, true, false],
+      open_receipt_support: 1,
+      close_receipt_support: 1,
+      ...overrides.latest,
+    },
+    openReceipt: {
+      ...receipt,
+      action: "open",
+      exit: 0,
+      at: at - 30_000,
+      idle_env_version: 1,
+      idle_env: "15m",
+      os1: 1,
+      o1: 0,
+    },
+    closeReceipt: { ...receipt, at, exit: 0, c1: 4, ...overrides.close },
+  });
+  expect(d.exit.mock.calls).toEqual([[2]]);
+  expect(d.connect).not.toHaveBeenCalled();
+  return d.output.mock.calls[0][0] as string;
+};
+
+it.each([0, 1, 2, 3, 4, 5, 6, 7, 8])(
+  "appends the selected CLOSE's recorded proof decision %s last beside its absent proof",
+  (c1) => {
+    const text = closedWithoutProof({ close: { c1 } });
+    const value = JSON.parse(text);
+    expect(Object.keys(value).at(-1)).toBe("c1");
+    const { c1: code, ...existing } = value;
+    expect(code).toBe(c1);
+    // The same packet as before this code existed: an older CLOSE without it.
+    expect(existing).toEqual(
+      JSON.parse(closedWithoutProof({ close: { c1: undefined } })),
+    );
+    expect(existing).toMatchObject({
+      cp1: 0,
+      wrapper_action: "close",
+      wrapper_exit: 0,
+      close_receipt: [
+        1,
+        "recorded",
+        "completed",
+        0,
+        "selected_session",
+        "lt10s",
+        "after",
+      ],
+    });
+    expect(text).not.toMatch(/PRIVATE|default|session_key/);
+    expectPacketBudgets(text);
+  },
+);
+
+it.each<[string, Parameters<typeof closedWithoutProof>[0]]>([
+  [
+    "a status without the close opt-in",
+    { request: { action: "stream_status" } },
+  ],
+  [
+    "a screenshot",
+    {
+      request: {
+        action: "screenshot",
+        path: "/tmp/frame.jpeg",
+        recognize_closed: true,
+      },
+    },
+  ],
+  ["a missing sockets directory", { missingPath: directory + "/sockets" }],
+  ["a later latest wrapper", { latest: { at: Date.now() + 1 } }],
+  ["a latest version check", { latest: { action: "version", k1: 5 } }],
+  [
+    "a latest CLOSE still started",
+    { latest: { phase: "started", exit: null } },
+  ],
+  ["a latest failed CLOSE", { latest: { exit: 1 }, close: { exit: 1 } }],
+  [
+    "another session's CLOSE",
+    {
+      latest: { session_key: "a".repeat(64) },
+      close: { session_key: "a".repeat(64) },
+    },
+  ],
+  ["a close --all", { close: { close_all: true } }],
+  [
+    "an older CLOSE",
+    { latest: { at: Date.now() - 20_000 }, close: { at: Date.now() - 20_000 } },
+  ],
+  ["an unknown code", { close: { c1: 9 } }],
+  ["a negative code", { close: { c1: -1 } }],
+  ["a fractional code", { close: { c1: 1.5 } }],
+  ["a string code", { close: { c1: "8" } }],
+  ["a null code", { close: { c1: null } }],
+])("omits the close proof decision for %s", (_case, overrides) => {
+  const value = JSON.parse(closedWithoutProof(overrides));
+  expect(value).not.toHaveProperty("c1");
+  expect(value).toHaveProperty("diagnostic_reason");
+});
+
+it("adds the close proof decision only into room left after the existing cap policy", () => {
+  // Strict 538 bytes: cp1 alone exceeds 544, so the existing policy drops the
+  // unavailable CLI observation [1, 0]; c1 then fits in the bytes that remain.
+  const complete = closedWithoutProof({ close: { c1: 8 } });
+  expectPacketBudgets(complete);
+  const { c1, ...existing } = JSON.parse(complete);
+  expect(c1).toBe(8);
+  expect(existing).not.toHaveProperty("cv");
+  expect(existing).toHaveProperty("cp1", 0);
+  // One byte short of room for c1 leaves the existing packet byte for byte.
+  const charged = 545 - Buffer.byteLength(complete);
+  const over = closedWithoutProof({ close: { c1: 8 }, chargedBytes: charged });
+  expect(over).toBe(
+    closedWithoutProof({ close: { c1: undefined }, chargedBytes: charged }),
+  );
+  expect(JSON.parse(over)).toEqual(existing);
+});
 
 /** Maximal legacy context, optionally with a started wrapper's w1 and an os1 code. */
 const maximalOpenSocket = (started: boolean, os1?: number, exit = 999) => {
