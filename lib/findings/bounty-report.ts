@@ -13,6 +13,7 @@ import {
   type Cvss40Breakdown,
   type Cvss40Metric,
 } from "./cvss40";
+import { codeBlock, longestBacktickRun } from "./markdown";
 import {
   collectCredentialValues,
   createValueMatcher,
@@ -327,19 +328,6 @@ export const renderRawHttpResponse = (response: BountyResponse): string => {
   return rawHttpResponse(response);
 };
 
-const fence = (language: string, body: string) => {
-  let longestRun = 0;
-  let run = 0;
-  for (const char of body) {
-    run = char === "`" ? run + 1 : 0;
-    if (run > longestRun) longestRun = run;
-  }
-  const marker = "`".repeat(Math.max(3, longestRun + 1));
-  // The closing fence supplies the final line break.
-  const content = body.endsWith("\n") ? body.slice(0, -1) : body;
-  return `${marker}${language}\n${content}\n${marker}`;
-};
-
 // CommonMark reads \r alone as a line break too. C1 controls include NEL and
 // the terminal CSI; NEL and the Unicode line and paragraph separators break
 // lines in some renderers.
@@ -389,13 +377,7 @@ const inline = (value: string) => {
 const codeSpan = (value: string) => {
   const text = plain(value);
   if (text.includes("|") || text.includes("\\")) return inline(text);
-  let longestRun = 0;
-  let run = 0;
-  for (const char of text) {
-    run = char === "`" ? run + 1 : 0;
-    if (run > longestRun) longestRun = run;
-  }
-  const ticks = "`".repeat(longestRun + 1);
+  const ticks = "`".repeat(longestBacktickRun(text) + 1);
   const pad = text.startsWith("`") || text.endsWith("`") ? " " : "";
   return `${ticks}${pad}${text}${pad}${ticks}`;
 };
@@ -669,12 +651,15 @@ const draftStep = (
       : request;
     parts.push(
       "**Request**",
-      fence("http", rawHttpRequest(raw)),
-      fence("bash", curlCommand(curl)),
+      codeBlock(rawHttpRequest(raw), "http"),
+      codeBlock(curlCommand(curl), "bash"),
     );
   }
   if (step.response) {
-    parts.push("**Response**", fence("http", rawHttpResponse(step.response)));
+    parts.push(
+      "**Response**",
+      codeBlock(rawHttpResponse(step.response), "http"),
+    );
   }
   return parts.join("\n\n");
 };

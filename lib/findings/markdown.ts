@@ -3,14 +3,26 @@ import { findingStatusLabel, getFindingDisposition } from "./disposition";
 import { FINDING_CLOSURE_REASON_LABELS } from "./lifecycle";
 import type { FindingDetailRecord } from "@/types/finding";
 
-// Keep embedded fences in PoCs and patches from closing the report's code block.
-const codeBlock = (code: string) => {
-  const longest = Math.max(
-    2,
-    ...(code.match(/`+/g) ?? []).map((s) => s.length),
-  );
-  const fence = "`".repeat(longest + 1);
-  return `${fence}\n${code}\n${fence}`;
+/** Longest run of backticks. A loop, not a spread, so huge input is safe. */
+export const longestBacktickRun = (text: string) => {
+  let longest = 0;
+  let run = 0;
+  for (const char of text) {
+    run = char === "`" ? run + 1 : 0;
+    if (run > longest) longest = run;
+  }
+  return longest;
+};
+
+/**
+ * A fenced code block whose fence is longer than any backtick run inside, so
+ * embedded fences in PoCs, patches and HTTP cannot close it early.
+ */
+export const codeBlock = (code: string, language = "") => {
+  const marker = "`".repeat(Math.max(3, longestBacktickRun(code) + 1));
+  // The closing fence supplies the final line break.
+  const content = code.endsWith("\n") ? code.slice(0, -1) : code;
+  return `${marker}${language}\n${content}\n${marker}`;
 };
 
 /** Export the saved finding without another model call or sandbox execution. */
