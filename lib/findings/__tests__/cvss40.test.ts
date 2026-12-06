@@ -300,6 +300,23 @@ describe("CVSS 4.0 metric basis at runtime", () => {
       message: "AV cites a step that does not exist: 9, 0.",
     });
   });
+
+  it("does not echo a step citation that is not a number", () => {
+    const issues = findCvss40BasisIssues(
+      metrics,
+      {
+        attack_vector: {
+          kind: "evidence",
+          steps: ["secret123456", 9] as unknown as number[],
+        },
+      },
+      2,
+    );
+    expect(issues[0]).toEqual({
+      metric: "attack_vector",
+      message: "AV cites an invalid step.",
+    });
+  });
 });
 
 describe("FIRST reference fixture", () => {

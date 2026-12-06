@@ -441,10 +441,49 @@ describe("secret detection bounds", () => {
   it("still finds every occurrence of values that share a prefix", () => {
     const values = ["abcdefgh1", "abcdefgh12", "bcdefgh123"];
     const matches = findSecrets("x abcdefgh123 abcdefgh1 y", values);
+    // "bcdefgh123" sticks out of "abcdefgh12" by one character, which gets a
+    // match of its own.
     expect(matches.map(({ start, value }) => [start, value])).toEqual([
       [2, "abcdefgh12"],
+      [12, "bcdefgh123"],
       [14, "abcdefgh1"],
     ]);
+  });
+
+  const redacted = (text: string, values: string[]) =>
+    redactSecrets(text, findSecrets(text, values), () => "#");
+
+  it("covers overlapping occurrences of one value", () => {
+    expect(redacted("x abcabcabc y", ["abcabc"])).toBe("x # y");
+  });
+
+  it("covers the union of overlapping values", () => {
+    const text = "x abcdef12 y";
+    const matches = findSecrets(text, ["abcdef", "cdef12"]);
+    expect(matches.map(({ start, end, value }) => [start, end, value])).toEqual(
+      [
+        [2, 8, "abcdef"],
+        [8, 10, "cdef12"],
+      ],
+    );
+    expect(redacted(text, ["abcdef", "cdef12"])).toBe("x ## y");
+  });
+
+  it("drops a value found inside another, and a value given twice", () => {
+    const matches = findSecrets("x abcdefgh y", [
+      "abcdefgh",
+      "cdefgh",
+      "abcdefgh",
+    ]);
+    expect(matches.map(({ start, value }) => [start, value])).toEqual([
+      [2, "abcdefgh"],
+    ]);
+  });
+
+  it("covers a credential that runs past a token format", () => {
+    const jwt = `eyJ${"a".repeat(10)}.eyJ${"b".repeat(10)}.${"c".repeat(10)}`;
+    const value = `${jwt}.tail99secret`;
+    expect(redacted(`x ${value} y`, [value])).toBe("x ## y");
   });
 
   it("fails closed, fast, when values repeat throughout the text", () => {

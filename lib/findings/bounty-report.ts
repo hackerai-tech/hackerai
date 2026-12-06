@@ -91,6 +91,12 @@ export class BountyReportError extends Error {}
  */
 export const MAX_REQUEST_BODY_BYTES = 100 * 1024;
 export const MAX_RESPONSE_BODY_CHARS = 2_000;
+/**
+ * A response body is shown up to MAX_RESPONSE_BODY_CHARS, but its credential
+ * values are collected from all of it, so a value echoed elsewhere is still
+ * found. Longer bodies are refused.
+ */
+const MAX_RESPONSE_BODY_SCAN_CHARS = 1024 * 1024;
 /** Longest secret a scan must see whole: the private key bound. */
 const SECRET_SPAN_CHARS = 32_768;
 const MAX_KNOWN_VALUES = 2_000;
@@ -202,6 +208,15 @@ const assertResponse = (response: BountyResponse, where?: string) => {
   assertHeaders(response.headers, where);
   if (response.body !== undefined && typeof response.body !== "string") {
     fail(where, "the response body must be text.");
+  }
+  if (
+    response.body !== undefined &&
+    response.body.length > MAX_RESPONSE_BODY_SCAN_CHARS
+  ) {
+    fail(
+      where,
+      `the response body is longer than ${MAX_RESPONSE_BODY_SCAN_CHARS / 1024} KiB; shorten it before exporting.`,
+    );
   }
 };
 
@@ -608,7 +623,20 @@ const draftSummary = (report: BountyReport): string => {
   return parts.join("\n\n");
 };
 
-const draftStep = (step: BountyStep, number: number): string => {
+const isContentLength = ([name]: BountyHeader) =>
+  name.toLowerCase() === "content-length";
+
+/**
+ * `resized` marks a request whose body redaction changed. The raw request
+ * then states the redacted body's length, and curl, which computes the
+ * length of what it sends, gets no Content-Length. A request left as
+ * recorded keeps its own, even a wrong one, as a smuggling proof needs.
+ */
+const draftStep = (
+  step: BountyStep,
+  number: number,
+  resized: boolean,
+): string => {
   const parts = [
     `### Step ${number}${KIND_LABELS[step.kind]}: ${inline(step.action)}`,
   ];
@@ -623,10 +651,26 @@ const draftStep = (step: BountyStep, number: number): string => {
   }
   if (notes.length > 0) parts.push(notes.join(" "));
   if (step.request) {
+    const { request } = step;
+    const length = String(new TextEncoder().encode(request.body ?? "").length);
+    const raw: BountyRequest = resized
+      ? {
+          ...request,
+          headers: request.headers.map((header) =>
+            isContentLength(header) ? ([header[0], length] as const) : header,
+          ),
+        }
+      : request;
+    const curl: BountyRequest = resized
+      ? {
+          ...request,
+          headers: request.headers.filter((header) => !isContentLength(header)),
+        }
+      : request;
     parts.push(
       "**Request**",
-      fence("http", rawHttpRequest(step.request)),
-      fence("bash", curlCommand(step.request)),
+      fence("http", rawHttpRequest(raw)),
+      fence("bash", curlCommand(curl)),
     );
   }
   if (step.response) {
@@ -648,10 +692,15 @@ const draftBasis = (report: BountyReport): string =>
   ].join("\n");
 
 /** Markdown for a report whose fields are already redacted and trimmed. */
-const draftMarkdown = (report: BountyReport): string =>
+const draftMarkdown = (
+  report: BountyReport,
+  resized: readonly boolean[],
+): string =>
   `${[
     draftSummary(report),
-    ...report.steps.map((step, index) => draftStep(step, index + 1)),
+    ...report.steps.map((step, index) =>
+      draftStep(step, index + 1, resized[index]),
+    ),
     draftBasis(report),
   ].join("\n\n")}\n`;
 
@@ -758,7 +807,8 @@ const mapReportText = (
 
 /**
  * The part of a response body a report can show, plus the margin a secret
- * crossing the cut can reach into. Nothing past it is scanned or rendered.
+ * crossing the cut can reach into. Only this part is scanned for the
+ * secrets to redact; credential values come from the whole body.
  */
 const responseWindow = (body: string) =>
   body.slice(0, MAX_RESPONSE_BODY_CHARS + SECRET_SPAN_CHARS);
@@ -768,7 +818,6 @@ const AUTH_SCHEME_SESSION =
 
 /** The text a credential detector reads for a field. */
 const detectorText = (text: string, context: FieldContext) => {
-  if (context.responseBody) return responseWindow(text);
   // Header and session values read as header lines, so a value counts as a
   // credential by the header that holds it.
   if (context.header !== undefined) return `${context.header}: ${text}`;
@@ -826,6 +875,39 @@ type ScannedField = {
   suffix: string;
 };
 
+const STRING_END = /["\r\n]/;
+
+/**
+ * Where to cut a body near `cut` without showing the start of a quoted
+ * value too long to be read as a credential: the opening quote of a string
+ * still open at `cut` that does not end within MAX_KNOWN_VALUE_CHARS
+ * characters, otherwise `cut` itself. Strings are JSON-style, so a
+ * backslash escapes the next character; a line break ends one, as stray
+ * quotes in other text do not pair across lines.
+ */
+const openStringStart = (text: string, cut: number): number => {
+  let open = -1;
+  let i = 0;
+  for (; i < cut; i++) {
+    const char = text[i];
+    if (open < 0) {
+      if (char === '"') open = i;
+    } else if (char === "\\") {
+      i++;
+    } else if (STRING_END.test(char)) {
+      open = -1;
+    }
+  }
+  if (open < 0) return cut;
+  const limit = Math.min(text.length, open + 1 + MAX_KNOWN_VALUE_CHARS + 1);
+  for (; i < limit; i++) {
+    const char = text[i];
+    if (char === "\\") i++;
+    else if (STRING_END.test(char)) return cut;
+  }
+  return open;
+};
+
 const scanField = (
   text: string,
   context: FieldContext,
@@ -839,7 +921,7 @@ const scanField = (
   // overlap, so at most one crosses the cut.
   const window = responseWindow(text);
   const matches = findSecrets(window, known);
-  let cut = MAX_RESPONSE_BODY_CHARS;
+  let cut = openStringStart(text, MAX_RESPONSE_BODY_CHARS);
   for (const match of matches) {
     if (match.start < cut && cut < match.end) cut = match.start;
   }
@@ -947,7 +1029,12 @@ export const renderBountyReportMarkdown = (
       ) + field.suffix
     );
   });
-  return draftMarkdown(redacted);
+  return draftMarkdown(
+    redacted,
+    redacted.steps.map(
+      (step, index) => step.request?.body !== report.steps[index].request?.body,
+    ),
+  );
 };
 
 export type BountyCheckId = "scope" | "steps" | "control" | "secrets" | "cvss";

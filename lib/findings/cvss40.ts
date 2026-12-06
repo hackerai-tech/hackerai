@@ -525,7 +525,14 @@ export const findCvss40BasisIssues = (
           ),
         ),
       ];
-      if (unknown.length > 0) {
+      // A citation that is not a step number could be any text, even a
+      // secret, so it is not repeated.
+      if (unknown.some((step) => !Number.isInteger(step))) {
+        issues.push({
+          metric,
+          message: `${abbreviation} cites an invalid step.`,
+        });
+      } else if (unknown.length > 0) {
         issues.push({
           metric,
           message: `${abbreviation} cites a step that does not exist: ${unknown.map(String).join(", ")}.`,

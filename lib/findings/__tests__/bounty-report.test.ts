@@ -661,14 +661,15 @@ describe("report size bounds", () => {
     expect(performance.now() - started).toBeLessThan(budgetMs);
   };
 
-  it("renders a multi-MB response with thousands of tokens from a bounded window", () => {
+  it("renders a 1 MiB response with thousands of tokens from a bounded window", () => {
     const report = draftsIdor();
     const read = report.steps[1];
     const body = Array.from(
-      { length: 60_000 },
-      (_, index) => `{"token":"tok${index}x${"Ab9".repeat(8)}"}`,
+      { length: 23_000 },
+      (_, index) => `{"token":"tok${index % 1_500}x${"Ab9".repeat(8)}"}`,
     ).join(",");
-    expect(body.length).toBeGreaterThan(2_000_000);
+    expect(body.length).toBeGreaterThan(1_000_000);
+    expect(body.length).toBeLessThanOrEqual(1024 * 1024);
     within(5_000, () => {
       const markdown = renderBountyReportMarkdown({
         ...report,
@@ -677,6 +678,41 @@ describe("report size bounds", () => {
       expect(markdown).not.toMatch(/tok\d+xAb9/);
       expect(markdown).toMatch(/more characters trimmed\]/);
     });
+  });
+
+  const withResponseBody = (body: string, requestBody?: string) => {
+    const report = draftsIdor();
+    const [setup, read] = report.steps;
+    return {
+      ...report,
+      steps: [
+        { ...setup, request: { ...setup.request!, body: requestBody } },
+        { ...read, response: { ...read.response!, body } },
+      ],
+    };
+  };
+
+  it("redacts a credential that only appears far past the response preview", () => {
+    const secret = "Pw9longsecret7";
+    const body = `${"x".repeat(40_000)}{"password":"${secret}"}`;
+    const markdown = renderBountyReportMarkdown(
+      withResponseBody(body, `note=${secret}`),
+    );
+    expect(markdown).not.toContain(secret);
+  });
+
+  it("refuses a response body over the cap with a clear error", () => {
+    expect(() =>
+      renderBountyReportMarkdown(withResponseBody("a".repeat(1024 * 1024 + 1))),
+    ).toThrow(/Step 2: the response body is longer than 1024 KiB/);
+  });
+
+  it("does not show part of a long quoted value cut by the preview", () => {
+    const body = `{"note":"${"a".repeat(1_970)}","password":"${"Zq9".repeat(20_000)}"}`;
+    expect(body.indexOf("Zq9")).toBeLessThan(2_000);
+    const markdown = renderBountyReportMarkdown(withResponseBody(body));
+    expect(markdown).not.toContain("Zq9");
+    expect(markdown).toMatch(/more characters trimmed\]/);
   });
 
   it("refuses a request body over the cap with a clear error", () => {
@@ -847,6 +883,31 @@ describe("credentials in quotes, sessions and encodings", () => {
     expect(markdown).not.toContain(secret);
   });
 
+  // The body holds a JSON escape; the response echoes the decoded value.
+  const backslash = "\\";
+  test.each<[string, string, string]>([
+    [
+      "a JSON field with a \\u escape",
+      `{"password":"sky${backslash}u0037blue"}`,
+      "sky7blue",
+    ],
+    [
+      "a JSON field with an escaped quote",
+      `{"password":"abc${backslash}"def123456"}`,
+      'abc"def123456',
+    ],
+    [
+      "a GraphQL argument with a \\u escape",
+      `mutation { login(password: "sky${backslash}u0037blue") { ok } }`,
+      "sky7blue",
+    ],
+  ])("redacts the decoded echo of %s", (_name, body, decoded) => {
+    const markdown = renderBountyReportMarkdown(
+      withRequest({ body }, `echo: ${decoded}`),
+    );
+    expect(markdown).not.toContain(decoded);
+  });
+
   test.each([
     'sid="MySecretCookie123"; HttpOnly; Secure',
     "sid=my'secret123456; HttpOnly",
@@ -928,6 +989,27 @@ describe("before you submit checks", () => {
       message:
         "No control step: show that the request fails for an account that should not have access.",
     });
+  });
+
+  it("does not echo a step citation that is not a number", () => {
+    const report = draftsIdor();
+    const checks = checkBountyReport({
+      ...report,
+      cvss40: {
+        ...report.cvss40,
+        basis: {
+          ...report.cvss40.basis,
+          attack_vector: {
+            kind: "evidence",
+            steps: ["secret123456"] as unknown as number[],
+          },
+        },
+      },
+    });
+    expect(JSON.stringify(checks)).not.toContain("secret123456");
+    expect(checks.find((check) => check.id === "cvss")?.message).toContain(
+      "AV cites an invalid step.",
+    );
   });
 
   it("blocks export on a likely secret until the user chooses, then honours Keep", () => {
@@ -1155,11 +1237,69 @@ describe("raw HTTP and curl", () => {
         expect(
           remaining.filter(([name]) => !CURL_DEFAULTS.has(name.toLowerCase())),
         ).toEqual([]);
+        // A repeated header keeps its order.
+        const valuesOf = (
+          headers: ReadonlyArray<readonly [string, string]>,
+          name: string,
+        ) =>
+          headers
+            .filter(([other]) => other.toLowerCase() === name)
+            .map(([, value]) => value);
+        for (const name of new Set(
+          expected.headers.map(([each]) => each.toLowerCase()),
+        )) {
+          expect([name, valuesOf(actual.headers, name)]).toEqual([
+            name,
+            valuesOf(expected.headers, name),
+          ]);
+        }
       } finally {
         await server.close();
       }
     },
   );
+
+  const requestBlocks = (body: string) => {
+    const report = draftsIdor();
+    const setup = report.steps[0];
+    const markdown = renderBountyReportMarkdown({
+      ...report,
+      steps: [
+        {
+          ...setup,
+          request: {
+            ...setup.request!,
+            headers: [...setup.request!.headers, ["Content-Length", "5"]],
+            body,
+          },
+        },
+      ],
+    });
+    const code = marked
+      .lexer(markdown)
+      .filter((token): token is Tokens.Code => token.type === "code");
+    return {
+      raw: code.find((token) => token.text.startsWith("POST "))!.text,
+      curl: code.find((token) => token.lang === "bash")!.text,
+    };
+  };
+
+  it("recomputes Content-Length when redaction changes the body", () => {
+    const { raw, curl } = requestBlocks("password=Zx9secretpw");
+    const body = raw.slice(raw.indexOf("\n\n") + 2);
+    expect(body).toBe("password=<REDACTED_CREDENTIAL_1>");
+    expect(raw).toContain(`\nContent-Length: ${Buffer.byteLength(body)}\n`);
+    expect(raw).not.toContain("Content-Length: 5");
+    // curl computes the length of what it sends.
+    expect(curl).not.toMatch(/content-length/i);
+    expect(curl).toContain(`--data-raw 'password=<REDACTED_CREDENTIAL_1>'`);
+  });
+
+  it("keeps a supplied Content-Length when nothing in the body is redacted", () => {
+    const { raw, curl } = requestBlocks("hello world");
+    expect(raw).toContain("\nContent-Length: 5\n");
+    expect(curl).toContain("-H 'Content-Length: 5'");
+  });
 
   it("uses a supplied Host header in both renderings", () => {
     const request: BountyRequest = {

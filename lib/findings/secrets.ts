@@ -341,7 +341,20 @@ export const collectCredentialValues = (text: string): string[] => {
       if (/^(?:proxy-)?authorization$/i.test(name)) continue;
       if (/^(?:set-)?cookie$/i.test(name)) continue;
       if (DESCRIPTIVE_NAME.test(name)) continue;
-      add(groups!.double ?? groups!.single ?? groups!.value);
+      const value = groups!.double ?? groups!.single ?? groups!.value;
+      add(value);
+      // A JSON string or GraphQL argument may hold escapes; a response
+      // echoes the decoded value.
+      if (
+        (pattern === JSON_FIELD || pattern === INLINE_ARGUMENT) &&
+        value.includes("\\")
+      ) {
+        try {
+          add(JSON.parse(`"${value}"`));
+        } catch {
+          // Not a valid JSON string: the value stands as written.
+        }
+      }
     }
   }
   for (const { groups } of text.matchAll(URL_USERINFO)) add(groups?.value);
@@ -362,7 +375,11 @@ const shannonEntropy = (value: string): number => {
   return entropy;
 };
 
-const HIGH_ENTROPY_CANDIDATE = /[A-Za-z0-9+/_=-]{32,}/g;
+const MIN_LIKELY_SECRET_CHARS = 32;
+const HIGH_ENTROPY_CANDIDATE = new RegExp(
+  `[A-Za-z0-9+/_=-]{${MIN_LIKELY_SECRET_CHARS},}`,
+  "g",
+);
 const MIN_ENTROPY_BITS_PER_CHAR = 4;
 
 const looksLikeOpaqueSecret = (value: string): boolean =>
@@ -394,8 +411,8 @@ export type ValueMatcher = {
   readonly values: readonly string[];
   has(value: string): boolean;
   /**
-   * Every occurrence of each value, in one pass over the text. Occurrences of
-   * one value do not overlap each other.
+   * Every occurrence of each value, overlapping ones included, in one pass
+   * over the text.
    */
   find(text: string, found: (start: number, value: string) => void): void;
 };
@@ -504,7 +521,6 @@ export const createValueMatcher = (input: readonly string[]): ValueMatcher => {
     has: (value) => lookup.has(value),
     find: (text, found) => {
       if (values.length === 0) return;
-      const nextFree = new Float64Array(values.length);
       let state = 0;
       let visited = 0;
       for (let i = 0; i < text.length; i++) {
@@ -526,11 +542,7 @@ export const createValueMatcher = (input: readonly string[]): ValueMatcher => {
             );
           }
           const index = output[node];
-          const start = i + 1 - lengths[index];
-          if (nextFree[index] <= start) {
-            nextFree[index] = i + 1;
-            found(start, values[index]);
-          }
+          found(i + 1 - lengths[index], values[index]);
         }
       }
     },
@@ -538,35 +550,73 @@ export const createValueMatcher = (input: readonly string[]): ValueMatcher => {
 };
 
 /**
- * Keep the candidates of each kind, in PRIORITY order, that overlap nothing
- * already kept. Within a kind the earliest start wins, then the longest.
- * Each pass is a linear sweep over two lists sorted by start.
+ * Disjoint matches that cover the union of the candidates. Kinds take turns
+ * in PRIORITY order: a kind keeps the parts of its candidates that nothing
+ * already kept covers. Within a kind the earliest start comes first, then
+ * the longest. A part keeps its candidate's whole value, so a secret reads
+ * as the same placeholder however it was split. A likely secret is only a
+ * guess about the whole string, so a part of one counts only if that part
+ * still looks like a secret on its own.
+ * Each pass is a linear sweep over lists sorted by start.
  */
-const selectNonOverlapping = (candidates: SecretMatch[]): SecretMatch[] => {
+const selectCovering = (
+  text: string,
+  candidates: SecretMatch[],
+): SecretMatch[] => {
   let accepted: SecretMatch[] = [];
   for (const kind of PRIORITY) {
     const group = candidates
       .filter((candidate) => candidate.kind === kind)
       .sort((a, b) => a.start - b.start || b.end - a.end);
-    const fresh: SecretMatch[] = [];
-    let pointer = 0;
-    let freshEnd = -1;
+    // This kind's union, split where the value changes.
+    const parts: SecretMatch[] = [];
+    let covered = -1;
     for (const candidate of group) {
-      while (
-        pointer < accepted.length &&
-        accepted[pointer].end <= candidate.start
+      if (candidate.end <= covered) continue;
+      const start = Math.max(candidate.start, covered);
+      const last = parts[parts.length - 1];
+      if (last && last.end === start && last.value === candidate.value) {
+        last.end = candidate.end;
+      } else {
+        parts.push({ ...candidate, start });
+      }
+      covered = candidate.end;
+    }
+    // Minus what higher-priority kinds already cover.
+    const fresh: SecretMatch[] = [];
+    const keep = (part: SecretMatch, start: number, end: number) => {
+      if (
+        kind !== "high_entropy" ||
+        (start === part.start && end === part.end)
       ) {
+        fresh.push({ ...part, start, end });
+        return;
+      }
+      const value = text.slice(start, end);
+      if (
+        value.length >= MIN_LIKELY_SECRET_CHARS &&
+        looksLikeOpaqueSecret(value)
+      ) {
+        fresh.push({ ...part, start, end, value });
+      }
+    };
+    let pointer = 0;
+    for (const part of parts) {
+      while (pointer < accepted.length && accepted[pointer].end <= part.start) {
         pointer++;
       }
-      if (
-        pointer < accepted.length &&
-        accepted[pointer].start < candidate.end
+      let from = part.start;
+      for (
+        let next = pointer;
+        next < accepted.length && accepted[next].start < part.end;
+        next++
       ) {
-        continue;
+        if (accepted[next].start > from) {
+          keep(part, from, accepted[next].start);
+        }
+        from = Math.max(from, accepted[next].end);
       }
-      if (candidate.start < freshEnd) continue;
-      fresh.push(candidate);
-      freshEnd = candidate.end;
+      if (from < part.end) keep(part, from, part.end);
     }
     const merged: SecretMatch[] = [];
     let a = 0;
@@ -588,6 +638,8 @@ const selectNonOverlapping = (candidates: SecretMatch[]): SecretMatch[] => {
 
 /**
  * Every likely secret in `text`, sorted by position, without overlaps.
+ * Where secrets overlap, the matches cover their union; a match then spans
+ * only part of its `value`.
  * `known` holds credential values collected elsewhere in the same report,
  * as a list or as a matcher built once for the whole report; each of their
  * occurrences is a high-confidence hit.
@@ -648,7 +700,7 @@ export const findSecrets = (
     }
   }
 
-  return selectNonOverlapping(candidates);
+  return selectCovering(text, candidates);
 };
 
 /** Replace each match, which must come from `findSecrets(text)`. */
