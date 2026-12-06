@@ -287,6 +287,20 @@ describe("QueuedMessagesPanel", () => {
       expect(directionOf(screen.getByText(text))).toBe("rtl");
     });
 
+    it("keeps prose after a fence that contains a shorter fence line", () => {
+      const text = "Explain\n````\n```\n````\nاشرح هذا الآن";
+      render(
+        <QueuedMessagesPanel
+          {...panelProps}
+          messages={[{ id: "message-fence", text, timestamp: 5 }]}
+        />,
+      );
+
+      // Text matching collapses the line breaks to spaces.
+      const preview = screen.getByText("Explain ```` ``` ```` اشرح هذا الآن");
+      expect(directionOf(preview)).toBe("rtl");
+    });
+
     it("keeps a right-to-left preview and its full-text tooltip right to left on hover devices", async () => {
       const { matchMedia, ResizeObserver } = window;
       window.matchMedia = (query: string) => ({

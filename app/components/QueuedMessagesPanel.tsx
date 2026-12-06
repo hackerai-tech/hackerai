@@ -128,7 +128,9 @@ const QueuedMessageRow = ({
   // right, so, as in replies, it does not count toward the direction.
   const dir =
     detectTextDirection(
-      message.text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, " "),
+      // A fence closes only on its own marker, so a shorter fence line
+      // inside a longer fence stays code.
+      message.text.replace(/(`{3,}|~{3,})[\s\S]*?(?:\1|$)|`[^`\n]*`/g, " "),
     ) ?? undefined;
 
   const startEditing = () => {
