@@ -682,6 +682,55 @@ it.each([
   },
 );
 
+// 58 filler fields leave room for both close fields; 59 only for the proof code.
+it.each([
+  [0, "proof_absent", true, true],
+  [58, "proof_absent", true, true],
+  [59, "proof_absent", true, false],
+  [60, "proof_absent", false, false],
+  [0, "selection_superseded", true, false],
+  [0, undefined, false, false],
+] as const)(
+  "logs the close proof decision last, in spare budget only (%s filler, proof %s)",
+  async (filler, closeProofFailure, keepsProof, keepsDecision) => {
+    mockState = "agent";
+    const captureFields = Object.fromEntries(
+      Array.from({ length: filler }, (_, i) => ["field_" + i, i]),
+    );
+    mockCapture.mockImplementationOnce(async (...args) => {
+      const report = args.at(-2) as (context: Record<string, unknown>) => void;
+      report({
+        ...captureFields,
+        capture_close_proof_failure_v1: closeProofFailure,
+        capture_close_proof_publication_v1: "socket_missing",
+      });
+      throw new Error("PRIVATE capture failure");
+    });
+
+    const response = await preview(true, undefined, "deferOpen=1");
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ state: "disconnected" });
+    expect(phLogger.info).toHaveBeenCalledTimes(1);
+    const fields = jest.mocked(phLogger.info).mock.calls[0][1] ?? {};
+    expect(fields).toMatchObject({
+      ...captureFields,
+      capture_negotiated_deferrals_v1: "open",
+      request_id: previewRequestId,
+    });
+    expect(Object.keys(fields).length).toBeLessThanOrEqual(72);
+    expect("capture_close_proof_failure_v1" in fields).toBe(keepsProof);
+    if (keepsDecision)
+      expect(Object.entries(fields).at(-1)).toEqual([
+        "capture_close_proof_publication_v1",
+        "socket_missing",
+      ]);
+    else
+      expect(fields).not.toHaveProperty("capture_close_proof_publication_v1");
+    expect(JSON.stringify(fields)).not.toContain("PRIVATE");
+  },
+);
+
 // Only a fresh GET on the active Agent browser skips the frame bridge; it
 // is display-only, and its deferrals still need their own valid negotiation.
 it.each([

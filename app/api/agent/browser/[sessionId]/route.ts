@@ -219,6 +219,7 @@ const unavailableGet = (
     const {
       capture_active_other_command_v1: activeOtherCommand,
       capture_close_proof_failure_v1: closeProofFailure,
+      capture_close_proof_publication_v1: closeProofPublication,
       capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
       // A route decision input, not part of the unavailable event.
       capture_open_pre_socket_v1: _preSocketOpen,
@@ -296,11 +297,23 @@ const unavailableGet = (
           : deliveredExitProgress !== undefined
             ? { capture_sdk_delivered_exit_progress_v1: deliveredExitProgress }
             : {};
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const eventFields = {
       ...logFields,
       ...(stage === "capture_frame" &&
         Object.keys(logFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS &&
         optionalCaptureField),
+    };
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...eventFields,
+      // Lowest priority: only beside that absent close proof, in a slot left after
+      // every other field, so it never displaces one.
+      ...(stage === "capture_frame" &&
+        closeProofFailure === "proof_absent" &&
+        closeProofPublication !== undefined &&
+        "capture_close_proof_failure_v1" in eventFields &&
+        Object.keys(eventFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_close_proof_publication_v1: closeProofPublication,
+        }),
     });
     after(async () => {
       try {

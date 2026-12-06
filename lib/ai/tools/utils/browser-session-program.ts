@@ -247,25 +247,34 @@ def open_socket_at_return():
         return 0
 
 def close_target():
-    """True only for an exact unprefixed close or close --all, in this root's own
+    """None only for an exact unprefixed close or close --all, in this root's own
     socket directory, config and default namespace, while the selected original
-    socket is owned. Closing nothing or another namespace never earns a proof."""
+    socket is owned. Closing nothing or another namespace never earns a proof.
+    Otherwise the first refusing check as a private c1 code (an index of
+    BROWSER_CLOSE_PROOF_PUBLICATIONS): 0 argument shape, 1 namespace declared,
+    2 managed routing changed, then that same socket lstat: 3 unmeasured,
+    4 missing, 5 invalid, 6 unreadable. Never the argument, a value or a cause."""
     try:
-        if sys.argv[3:] not in (['close'], ['close', '--all']) or 'AGENT_BROWSER_NAMESPACE' in os.environ:
-            return False
+        if sys.argv[3:] not in (['close'], ['close', '--all']):
+            return 0
+        if 'AGENT_BROWSER_NAMESPACE' in os.environ:
+            return 1
         if any(os.environ.get(key) != str(root / leaf)
                for key, leaf in (('AGENT_BROWSER_SOCKET_DIR', 'sockets'), ('AGENT_BROWSER_CONFIG', 'config.json'))):
-            return False
-        return open_socket_at_return() == 1
+            return 2
+        socket_code = open_socket_at_return()
+        return None if socket_code == 1 else {2: 4, 3: 5, 4: 6}.get(socket_code, 3)
     except Exception:
-        return False
+        return 3
 
 def publish_closed():
     """Optional private proof, under this lock after that exact close returned 0: a link
     to this invocation's own still-current selection inode, atomically replacing any
     older proof. Readers also require the socket to be absent. Failure never changes
-    the CLI result; a later invocation's required publication supersedes it."""
+    the CLI result; a later invocation's required publication supersedes it.
+    Returns only whether that replacement itself returned; never raises."""
     temporary = None
+    published = False
     try:
         temporary = root / ('.closed-session-' + os.urandom(12).hex())
         os.link(str(active), str(temporary), follow_symlinks=False)
@@ -274,11 +283,13 @@ def publish_closed():
             if (__import__('stat').S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
                     not info.st_mode & 0o077 and (info.st_dev, info.st_ino) == active_identity):
                 os.replace(str(temporary), str(root / 'closed-session'))
+                published = True
         finally:
             try: os.unlink(str(temporary))
             except OSError: pass
     except Exception:
         pass
+    return published
 
 def own_result(status, executed):
     """Private [1, result, elapsed bucket] of this wrapper's own return, timed only
@@ -295,7 +306,7 @@ def own_result(status, executed):
     except Exception:
         return None
 
-def record_wrapper(phase, status=None, executed=False):
+def record_wrapper(phase, status=None, executed=False, close_code=None):
     """Atomically record finite wrapper state without changing CLI admission or its result."""
     # Diagnostic only, in the existing private ephemeral root. Never store argv,
     # targets or output; the reader exports session equality, not its name.
@@ -418,7 +429,15 @@ def record_wrapper(phase, status=None, executed=False):
                     pass
             write_receipt('open-receipt.json', opened)
         elif action == 'close':
-            write_receipt('close-receipt.json', value)
+            closed = value
+            # c1: only this executed CLOSE's own exit-0 completion, the closed code of
+            # the proof decision above (7 publication failed, 8 published). Omitted
+            # rather than displacing any field at the reader's 512-byte cap.
+            if (phase == 'completed' and executed and type(status) is int and status == 0 and
+                    type(close_code) is int and 0 <= close_code <= 8 and
+                    len(json.dumps(dict(value, c1=close_code))) <= 512):
+                closed = dict(value, c1=close_code)
+            write_receipt('close-receipt.json', closed)
     except Exception:
         pass
 
@@ -460,9 +479,9 @@ result = __import__('subprocess').run([%r, *sys.argv[1:]], close_fds=True)
 if result.returncode == 0:
     environment_path.write_text(environment_digest)
     environment_path.chmod(0o600)
-    if closing:
-        publish_closed()
-record_wrapper('completed', result.returncode, True)
+    if closing is None:
+        closing = 8 if publish_closed() else 7
+record_wrapper('completed', result.returncode, True, closing)
 sys.exit(result.returncode)
 ''' % (str(root), real, real)
         path = gate_bin / 'agent-browser'
