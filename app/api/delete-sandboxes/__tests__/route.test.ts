@@ -67,6 +67,7 @@ const mockCloseAndCancelAgentResources =
 describe("POST /api/delete-sandboxes", () => {
   let debugSpy: jest.SpyInstance;
   let errorSpy: jest.SpyInstance;
+  let infoSpy: jest.SpyInstance;
 
   beforeAll(() => {
     global.Response = class TestResponse {
@@ -92,6 +93,7 @@ describe("POST /api/delete-sandboxes", () => {
     jest.clearAllMocks();
     debugSpy = jest.spyOn(console, "debug").mockImplementation(() => {});
     errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    infoSpy = jest.spyOn(console, "info").mockImplementation(() => {});
     mockGetUserIDAndPro.mockResolvedValue({
       userId: "user_123",
       subscription: "pro",
@@ -119,6 +121,7 @@ describe("POST /api/delete-sandboxes", () => {
   afterEach(() => {
     debugSpy.mockRestore();
     errorSpy.mockRestore();
+    infoSpy.mockRestore();
   });
 
   it.each([false, true])(
@@ -276,6 +279,156 @@ describe("POST /api/delete-sandboxes", () => {
     });
     expect(mockCloseAndCancelAgentResources).not.toHaveBeenCalled();
     expect(mockTerminateCloudSandboxesForUser).not.toHaveBeenCalled();
+  });
+
+  describe("reset conflict diagnostics", () => {
+    const agentCapBody = {
+      error:
+        "Too many active Agent runs to stop safely. Please retry deletion.",
+    };
+    const validationCapBody = {
+      error:
+        "Too many active validation runs to stop safely. Please retry deletion.",
+    };
+    // Each existing 409 source branch, with the fixed reason it should report.
+    const conflictCases = [
+      {
+        branch: "Agent run cap",
+        reason: "active_agent_runs_cap",
+        body: agentCapBody,
+        arrange: () =>
+          mockGetActiveTriggerRunsForUser.mockResolvedValueOnce({
+            runs: [],
+            hasMore: true,
+          }),
+      },
+      {
+        branch: "validation run cap",
+        reason: "active_subagent_runs_cap",
+        body: validationCapBody,
+        arrange: () =>
+          mockCancelSubagentsForUserDeletion.mockResolvedValueOnce({
+            triggerRunIds: ["run_child_secret"],
+            hasMore: true,
+          }),
+      },
+      {
+        branch: "preflight recovery hold",
+        reason: "resume_failure_hold",
+        body: recoveryHoldBody,
+        arrange: () =>
+          mockAssertNoCloudResumeFailureHold.mockRejectedValueOnce(
+            new CloudWorkspaceUnavailableError("resume_failure_hold"),
+          ),
+      },
+      {
+        branch: "cleanup claim recovery hold",
+        reason: "resume_failure_hold",
+        body: recoveryHoldBody,
+        arrange: () =>
+          mockTerminateCloudSandboxesForUser.mockRejectedValueOnce(
+            new CloudWorkspaceUnavailableError("resume_failure_hold"),
+          ),
+      },
+      {
+        branch: "cleanup claim recovery pending",
+        reason: "recovery_pending",
+        body: recoveryHoldBody,
+        arrange: () =>
+          mockTerminateCloudSandboxesForUser.mockRejectedValueOnce(
+            new CloudWorkspaceUnavailableError("recovery_pending"),
+          ),
+      },
+    ] as const;
+
+    it.each(conflictCases)(
+      "logs one fixed-field event for the $branch 409",
+      async ({ reason, body, arrange }) => {
+        arrange();
+
+        const response = await POST({} as any);
+
+        expect(response.status).toBe(409);
+        await expect(response.json()).resolves.toEqual(body);
+        expect(infoSpy).toHaveBeenCalledTimes(1);
+        // A single serialized argument with exactly these keys cannot carry the
+        // user ID, run IDs, provider errors, or request data.
+        expect(infoSpy.mock.calls[0]).toHaveLength(1);
+        expect(JSON.parse(infoSpy.mock.calls[0][0])).toEqual({
+          event: "cloud_workspace_reset_conflict",
+          version: 1,
+          reason,
+        });
+        expect(infoSpy.mock.calls[0][0]).not.toMatch(
+          /user_|run_|chat_|approval_/,
+        );
+      },
+    );
+
+    it.each(conflictCases)(
+      "returns the unchanged $branch 409 when logging throws",
+      async ({ body, arrange }) => {
+        arrange();
+        infoSpy.mockImplementation(() => {
+          throw new Error("log sink unavailable");
+        });
+
+        const response = await POST({} as any);
+
+        expect(response.status).toBe(409);
+        await expect(response.json()).resolves.toEqual(body);
+        expect(infoSpy).toHaveBeenCalledTimes(1);
+        expect(errorSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      { outcome: "successful deletion", status: 204, arrange: () => {} },
+      {
+        outcome: "unauthenticated request",
+        status: 401,
+        arrange: () =>
+          mockGetUserIDAndPro.mockResolvedValueOnce({
+            userId: null,
+            subscription: "free",
+          } as never),
+      },
+      {
+        outcome: "free user",
+        status: 403,
+        arrange: () =>
+          mockGetUserIDAndPro.mockResolvedValueOnce({
+            userId: "user_free",
+            subscription: "free",
+          } as never),
+      },
+      {
+        outcome: "claim conflict",
+        status: 500,
+        arrange: () =>
+          mockTerminateCloudSandboxesForUser.mockRejectedValueOnce(
+            new CloudWorkspaceUnavailableError("claim_conflict"),
+          ),
+      },
+      {
+        outcome: "preflight store error",
+        status: 500,
+        arrange: () =>
+          mockAssertNoCloudResumeFailureHold.mockRejectedValueOnce(
+            new CloudWorkspaceUnavailableError("store_error"),
+          ),
+      },
+    ])(
+      "does not log a reset conflict for $outcome ($status)",
+      async ({ status, arrange }) => {
+        arrange();
+
+        const response = await POST({} as any);
+
+        expect(response.status).toBe(status);
+        expect(infoSpy).not.toHaveBeenCalled();
+      },
+    );
   });
 
   it("does not query or terminate sandboxes for free users", async () => {
