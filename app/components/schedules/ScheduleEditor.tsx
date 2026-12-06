@@ -12,14 +12,35 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { cn } from "@/lib/utils";
 import type {
   ScheduleDefinition,
   ScheduleTiming,
 } from "@/lib/schedules/recurrence";
 
 const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const controlClass =
-  "h-9 w-full rounded-md border border-input bg-background px-3 text-sm";
+// Native date/time pickers draw their indicator icon from the color scheme.
+const nativePickerClass =
+  "dark:[color-scheme:dark] [&::-webkit-calendar-picker-indicator]:cursor-pointer [&::-webkit-calendar-picker-indicator]:opacity-60 [&::-webkit-calendar-picker-indicator:hover]:opacity-100";
+
+function timeZoneOptions(selected: string) {
+  const zones =
+    typeof Intl.supportedValuesOf === "function"
+      ? Intl.supportedValuesOf("timeZone")
+      : [];
+  // Chromium omits UTC from the enumeration, but schedules accept it.
+  const options = zones.includes("UTC") ? zones : ["UTC", ...zones];
+  return !selected || options.includes(selected)
+    ? options
+    : [selected, ...options];
+}
 
 function localDateTime(at: number) {
   const date = new Date(at);
@@ -59,6 +80,7 @@ export function ScheduleEditor({
   const [date, setDate] = useState(
     current?.type === "once" ? localDateTime(current.at) : "",
   );
+  const [zones] = useState(() => timeZoneOptions(zone));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
@@ -96,7 +118,7 @@ export function ScheduleEditor({
         if (!open && !saving) onClose();
       }}
     >
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
+      <DialogContent className="grid max-h-[90dvh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>
             {initial ? "Edit schedule" : "New schedule"}
@@ -118,30 +140,37 @@ export function ScheduleEditor({
           </div>
           <div className="space-y-2">
             <Label htmlFor="report-cadence">Repeat</Label>
-            <select
-              id="report-cadence"
+            <Select
               value={cadence}
-              onChange={(event) =>
-                setCadence(event.target.value as ScheduleTiming["type"])
+              onValueChange={(value) =>
+                setCadence(value as ScheduleTiming["type"])
               }
-              className={controlClass}
             >
-              <option value="weekly">Selected days</option>
-              <option value="interval">Every interval</option>
-              <option value="once">Once</option>
-            </select>
+              <SelectTrigger id="report-cadence">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="weekly">Selected days</SelectItem>
+                <SelectItem value="interval">Every interval</SelectItem>
+                <SelectItem value="once">Once</SelectItem>
+              </SelectContent>
+            </Select>
           </div>
           {cadence === "weekly" && (
             <>
               <fieldset className="space-y-2">
                 <legend className="mb-2 text-sm font-medium">Days</legend>
-                <div className="flex flex-wrap gap-1">
+                <div className="grid grid-cols-7 gap-1.5">
                   {weekdays.map((day, index) => (
                     <Button
                       key={day}
                       type="button"
                       size="sm"
-                      variant={days.includes(index) ? "secondary" : "outline"}
+                      variant={days.includes(index) ? "default" : "outline"}
+                      className={cn(
+                        "px-0",
+                        !days.includes(index) && "text-muted-foreground",
+                      )}
                       aria-pressed={days.includes(index)}
                       onClick={() =>
                         setDays((currentDays) =>
@@ -162,19 +191,26 @@ export function ScheduleEditor({
                   <Input
                     id="report-time"
                     type="time"
+                    className={nativePickerClass}
                     value={time}
                     onChange={(event) => setTime(event.target.value)}
                     required
                   />
                 </div>
-                <div className="space-y-2">
+                <div className="min-w-0 space-y-2">
                   <Label htmlFor="report-zone">Time zone</Label>
-                  <Input
-                    id="report-zone"
-                    value={zone}
-                    onChange={(event) => setZone(event.target.value)}
-                    required
-                  />
+                  <Select value={zone} onValueChange={setZone}>
+                    <SelectTrigger id="report-zone">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="max-h-72">
+                      {zones.map((option) => (
+                        <SelectItem key={option} value={option}>
+                          {option.replaceAll("_", " ")}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
               </div>
             </>
@@ -199,6 +235,7 @@ export function ScheduleEditor({
               <Input
                 id="report-date"
                 type="datetime-local"
+                className={nativePickerClass}
                 value={date}
                 onChange={(event) => setDate(event.target.value)}
                 required
@@ -219,7 +256,10 @@ export function ScheduleEditor({
             >
               Cancel
             </Button>
-            <Button type="submit" disabled={saving}>
+            <Button
+              type="submit"
+              disabled={saving || (cadence === "weekly" && !days.length)}
+            >
               {saving ? "Saving…" : "Save schedule"}
             </Button>
           </DialogFooter>
