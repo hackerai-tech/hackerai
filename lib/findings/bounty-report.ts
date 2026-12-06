@@ -15,12 +15,15 @@ import {
 } from "./cvss40";
 import {
   collectCredentialValues,
+  createValueMatcher,
   findSecrets,
+  MAX_KNOWN_VALUE_TOTAL_CHARS,
   redactSecrets,
   SecretScanLimitError,
   type SecretConfidence,
   type SecretKind,
   type SecretMatch,
+  type ValueMatcher,
 } from "./secrets";
 
 /** A header as sent, in order. Repeated names are allowed. */
@@ -82,7 +85,11 @@ export type BountyReport = {
  */
 export class BountyReportError extends Error {}
 
-export const MAX_REQUEST_BODY_CHARS = 512 * 1024;
+/**
+ * In UTF-8 bytes. curl gets the body as one --data-raw argument, and Linux
+ * limits one argument to 128 KiB; the rest is headroom.
+ */
+export const MAX_REQUEST_BODY_BYTES = 100 * 1024;
 export const MAX_RESPONSE_BODY_CHARS = 2_000;
 /** Longest secret a scan must see whole: the private key bound. */
 const SECRET_SPAN_CHARS = 32_768;
@@ -159,11 +166,20 @@ const assertRequest = (request: BountyRequest, where?: string) => {
     if (request.method === "HEAD") {
       fail(where, "a HEAD request cannot have a body.");
     }
-    if (request.body.length > MAX_REQUEST_BODY_CHARS) {
+    // Every character takes at least one byte, so the length check first
+    // bounds the encoding.
+    if (
+      request.body.length > MAX_REQUEST_BODY_BYTES ||
+      new TextEncoder().encode(request.body).length > MAX_REQUEST_BODY_BYTES
+    ) {
       fail(
         where,
-        `the request body is longer than ${MAX_REQUEST_BODY_CHARS / 1024} KiB; shorten it before exporting.`,
+        `the request body is longer than ${MAX_REQUEST_BODY_BYTES / 1024} KiB; shorten it before exporting.`,
       );
+    }
+    // A command-line argument ends at NUL, so curl could not send it.
+    if (request.body.includes("\0")) {
+      fail(where, "the request body has a NUL character.");
     }
   }
 };
@@ -309,10 +325,11 @@ const fence = (language: string, body: string) => {
   return `${marker}${language}\n${content}\n${marker}`;
 };
 
-// CommonMark reads \r alone as a line break too. NEL and the Unicode line
-// and paragraph separators break lines in some renderers.
-const LINE_SEPARATORS = String.fromCharCode(0x85, 0x2028, 0x2029);
-const CONTROL = new RegExp(`[\\x00-\\x1f\\x7f${LINE_SEPARATORS}]`, "g");
+// CommonMark reads \r alone as a line break too. C1 controls include NEL and
+// the terminal CSI; NEL and the Unicode line and paragraph separators break
+// lines in some renderers.
+const LINE_SEPARATORS = String.fromCharCode(0x2028, 0x2029);
+const CONTROL = new RegExp(`[\\x00-\\x1f\\x7f-\\x9f${LINE_SEPARATORS}]`, "g");
 /** One line of plain text: controls become spaces, runs of space collapse. */
 const plain = (value: string) =>
   value
@@ -422,18 +439,23 @@ const CVSS40_METRICS = Object.keys(
 const isText = (value: unknown): value is string => typeof value === "string";
 const isOneOf = (value: unknown, allowed: readonly string[]) =>
   isText(value) && allowed.includes(value);
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
  * Fail closed on values the types promise but runtime data may break, so
- * the Markdown never shows "undefined" or "NaN".
+ * the Markdown never shows "undefined" or "NaN" and nothing throws a
+ * TypeError on a null container.
  */
 const validateReport = (report: BountyReport) => {
+  if (!isRecord(report)) fail(undefined, "the report must be an object.");
   for (const field of ["title", "asset", "impact"] as const) {
     if (!isText(report[field])) fail(undefined, `the ${field} must be text.`);
   }
   if (
     report.cwe !== undefined &&
-    (!Number.isSafeInteger(report.cwe.id) ||
+    (!isRecord(report.cwe) ||
+      !Number.isSafeInteger(report.cwe.id) ||
       report.cwe.id < 1 ||
       !isText(report.cwe.name))
   ) {
@@ -442,6 +464,21 @@ const validateReport = (report: BountyReport) => {
   if (report.cve !== undefined && !isText(report.cve)) {
     fail(undefined, "the CVE must be text.");
   }
+  if (
+    !isRecord(report.cvss40) ||
+    !isRecord(report.cvss40.metrics) ||
+    !isRecord(report.cvss40.basis)
+  ) {
+    fail(undefined, "CVSS 4.0 needs its metrics and basis.");
+  }
+  if (report.cvss31 !== undefined && !isRecord(report.cvss31)) {
+    fail(undefined, "CVSS 3.1 must be a set of metrics.");
+  }
+  if (!Array.isArray(report.accounts)) {
+    fail(undefined, "the accounts must be a list.");
+  }
+  if (!Array.isArray(report.steps))
+    fail(undefined, "the steps must be a list.");
   for (const metric of CVSS40_METRICS) {
     if (
       !isOneOf(report.cvss40?.metrics?.[metric], CVSS40_METRIC_VALUES[metric])
@@ -461,6 +498,7 @@ const validateReport = (report: BountyReport) => {
   }
   report.accounts.forEach((account, index) => {
     if (
+      !isRecord(account) ||
       !isText(account.name) ||
       !isOneOf(account.role, Object.keys(ROLE_LABELS)) ||
       (account.session !== undefined && !isText(account.session))
@@ -473,6 +511,7 @@ const validateReport = (report: BountyReport) => {
   });
   report.steps.forEach((step, index) => {
     const where = `Step ${index + 1}`;
+    if (!isRecord(step)) fail(where, "the step must be an object.");
     if (!isOneOf(step.kind, Object.keys(KIND_LABELS))) {
       fail(where, "the step kind is invalid.");
     }
@@ -484,6 +523,11 @@ const validateReport = (report: BountyReport) => {
       (step.actor !== undefined && !isText(step.actor))
     ) {
       fail(where, "the action and actor must be text.");
+    }
+    for (const part of ["request", "response"] as const) {
+      if (step[part] !== undefined && !isRecord(step[part])) {
+        fail(where, `the ${part} must be an object.`);
+      }
     }
     if (step.request) assertRequest(step.request, where);
     if (step.response) assertResponse(step.response, where);
@@ -552,10 +596,11 @@ const draftSummary = (report: BountyReport): string => {
         "",
         "| Account | Role | Session |",
         "| --- | --- | --- |",
-        ...report.accounts.map(
-          (account) =>
-            `| ${inline(account.name)} | ${inline(ROLE_LABELS[account.role])} | ${account.session ? codeSpan(account.session) : "Not recorded"} |`,
-        ),
+        ...report.accounts.map((account) => {
+          const session =
+            account.session === undefined ? "" : plain(account.session);
+          return `| ${inline(account.name)} | ${inline(ROLE_LABELS[account.role])} | ${session ? codeSpan(session) : "Not recorded"} |`;
+        }),
       ].join("\n"),
     );
   }
@@ -718,15 +763,24 @@ const mapReportText = (
 const responseWindow = (body: string) =>
   body.slice(0, MAX_RESPONSE_BODY_CHARS + SECRET_SPAN_CHARS);
 
+const AUTH_SCHEME_SESSION =
+  /^(?:bearer|basic|token|digest|negotiate|ntlm|apikey)[ \t]+\S/i;
+
 /** The text a credential detector reads for a field. */
 const detectorText = (text: string, context: FieldContext) => {
   if (context.responseBody) return responseWindow(text);
   // Header and session values read as header lines, so a value counts as a
   // credential by the header that holds it.
   if (context.header !== undefined) return `${context.header}: ${text}`;
-  // A session field should hold a placeholder; a token-shaped value there is
-  // the session itself.
-  if (context.session && !/\s/.test(text)) return `Session: ${text}`;
+  if (context.session) {
+    // A session field should hold a placeholder. "Bearer <token>" reads as
+    // an Authorization value, so the token after the scheme counts; any
+    // other value without whitespace is the session itself.
+    const session = text.trim();
+    if (!session) return "";
+    if (AUTH_SCHEME_SESSION.test(session)) return `Authorization: ${session}`;
+    return /\s/.test(session) ? session : `Session: ${session}`;
+  }
   return text;
 };
 
@@ -745,6 +799,7 @@ const collectKnownValues = (report: BountyReport): string[] => {
       `the report holds more than ${MAX_KNOWN_VALUES} credential values; shorten the evidence.`,
     );
   }
+  let total = 0;
   for (const value of values) {
     if (value.length > MAX_KNOWN_VALUE_CHARS) {
       fail(
@@ -752,6 +807,13 @@ const collectKnownValues = (report: BountyReport): string[] => {
         `a credential value is longer than ${MAX_KNOWN_VALUE_CHARS / 1024} KiB; shorten the evidence.`,
       );
     }
+    total += value.length;
+  }
+  if (total > MAX_KNOWN_VALUE_TOTAL_CHARS) {
+    fail(
+      undefined,
+      `the credential values are longer than ${MAX_KNOWN_VALUE_TOTAL_CHARS / 1024} KiB in total; shorten the evidence.`,
+    );
   }
   return [...values];
 };
@@ -767,16 +829,16 @@ type ScannedField = {
 const scanField = (
   text: string,
   context: FieldContext,
-  knownValues: readonly string[],
+  known: ValueMatcher,
 ): ScannedField => {
   if (!context.responseBody || text.length <= MAX_RESPONSE_BODY_CHARS) {
-    return { text, matches: findSecrets(text, knownValues), suffix: "" };
+    return { text, matches: findSecrets(text, known), suffix: "" };
   }
   // Trim a long body, never cutting through a secret: a partial token would
   // escape detection and still leak most of its value. Matches do not
   // overlap, so at most one crosses the cut.
   const window = responseWindow(text);
-  const matches = findSecrets(window, knownValues);
+  const matches = findSecrets(window, known);
   let cut = MAX_RESPONSE_BODY_CHARS;
   for (const match of matches) {
     if (match.start < cut && cut < match.end) cut = match.start;
@@ -818,8 +880,10 @@ const analyze = (report: BountyReport) => {
   const perKind = new Map<SecretKind, number>();
   const fields: Array<ScannedField & { secrets: BountySecret[] }> = [];
   try {
+    // Built once, then reused for every field.
+    const known = createValueMatcher(knownValues);
     mapReportText(report, (text, context) => {
-      const field = scanField(text, context, knownValues);
+      const field = scanField(text, context, known);
       const fieldSecrets = field.matches.map((match) => {
         let secret = secrets.get(match.value);
         if (!secret) {

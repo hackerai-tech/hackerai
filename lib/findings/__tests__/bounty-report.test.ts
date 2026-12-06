@@ -630,10 +630,27 @@ describe("runtime validation", () => {
         steps: [{ ...report.steps[0], kind: "exploit-ish" }],
       }),
     ],
+    ["a null CWE", (report) => ({ ...report, cwe: null })],
+    ["a null CVSS 3.1", (report) => ({ ...report, cvss31: null })],
+    ["null accounts", (report) => ({ ...report, accounts: null })],
+    ["null steps", (report) => ({ ...report, steps: null })],
+    [
+      "a null CVSS 4.0 basis",
+      (report) => ({ ...report, cvss40: { ...report.cvss40, basis: null } }),
+    ],
   ])("fails closed on %s", (_name, mutate) => {
     const report = mutate(draftsIdor()) as BountyReport;
     expect(() => renderBountyReportMarkdown(report)).toThrow(BountyReportError);
     expect(() => checkBountyReport(report)).toThrow(BountyReportError);
+  });
+
+  it("turns C1 control characters into spaces", () => {
+    const markdown = renderBountyReportMarkdown({
+      ...draftsIdor(),
+      title: "Plain\u009b31mRed\u0080text",
+    });
+    expect(markdown).toContain("# Plain 31mRed text");
+    expect(markdown).not.toMatch(/[\u0080-\u009f]/);
   });
 });
 
@@ -675,18 +692,199 @@ describe("report size bounds", () => {
           },
         ],
       }),
-    ).toThrow(/Step 1: the request body is longer than 512 KiB/);
+    ).toThrow(/Step 1: the request body is longer than 100 KiB/);
   });
 
-  it("fences a body with 150k backtick runs without a RangeError", () => {
+  it("measures the request body cap in UTF-8 bytes", () => {
     const report = draftsIdor();
     const setup = report.steps[0];
-    const body = "`a".repeat(150_000);
+    // 60,000 characters, 120,000 bytes.
+    const body = "é".repeat(60_000);
+    expect(() =>
+      renderBountyReportMarkdown({
+        ...report,
+        steps: [{ ...setup, request: { ...setup.request!, body } }],
+      }),
+    ).toThrow(/Step 1: the request body is longer than 100 KiB/);
+  });
+
+  it("fences a request with 150k backtick runs without a RangeError", () => {
+    const report = draftsIdor();
+    const setup = report.steps[0];
+    const note = "`a".repeat(150_000);
     const markdown = renderBountyReportMarkdown({
       ...report,
-      steps: [{ ...setup, request: { ...setup.request!, body } }],
+      steps: [
+        {
+          ...setup,
+          request: {
+            ...setup.request!,
+            headers: [...setup.request!.headers, ["X-Note", note]],
+          },
+        },
+      ],
     });
     expect(markdown).toContain(`\`\`\`http\nPOST /api/v2/drafts HTTP/1.1`);
+  });
+
+  it("renders 2,000 values with one JWT prefix over a 512 KiB field", () => {
+    const report = draftsIdor();
+    const setup = report.steps[0];
+    const values = Array.from(
+      { length: 2_000 },
+      (_, index) =>
+        `eyJhbG${index.toString(36).padStart(3, "0")}${"Q7x".repeat(6)}`,
+    );
+    const body = values
+      .map((value, index) => `token${index}=${value}`)
+      .join("&");
+    const impact = "eyJhbG!".repeat(Math.ceil((512 * 1024) / 7));
+    within(200, () => {
+      const markdown = renderBountyReportMarkdown({
+        ...report,
+        impact,
+        steps: [{ ...setup, request: { ...setup.request!, body } }],
+      });
+      expect(markdown).not.toContain(values[0]);
+    });
+  });
+
+  it("refuses credential values too long in total with a clear error", () => {
+    const report = draftsIdor();
+    const setup = report.steps[0];
+    const headers = Array.from(
+      { length: 100 },
+      (_, index) =>
+        [`X-Api-Key-${index}`, `${"k".repeat(16_000)}${index}`] as const,
+    );
+    expect(() =>
+      renderBountyReportMarkdown({
+        ...report,
+        steps: [{ ...setup, request: { ...setup.request!, headers } }],
+      }),
+    ).toThrow(/credential values are longer than .* in total/);
+  });
+});
+
+describe("credentials in quotes, sessions and encodings", () => {
+  const withRequest = (
+    request: Partial<BountyRequest>,
+    responseBody: string,
+    responseHeaders: BountyReport["steps"][number]["response"] = undefined,
+  ): BountyReport => {
+    const report = draftsIdor();
+    const [setup, read] = report.steps;
+    return {
+      ...report,
+      steps: [
+        { ...setup, request: { ...setup.request!, ...request } },
+        {
+          ...read,
+          response: {
+            ...read.response!,
+            ...(responseHeaders ?? {}),
+            body: responseBody,
+          },
+        },
+      ],
+    };
+  };
+
+  test.each<[string, Partial<BountyRequest>, string]>([
+    [
+      "a quoted Cookie value",
+      { headers: [["Cookie", 'session="MySecretCookie123"']] },
+      "MySecretCookie123",
+    ],
+    [
+      "a double-quoted form value",
+      { body: 'api_key="MySecretKey12345"' },
+      "MySecretKey12345",
+    ],
+    [
+      "a form value ended by a semicolon",
+      { body: "user=alice;password=MySecretPass123;role=admin" },
+      "MySecretPass123",
+    ],
+    [
+      "a single-quoted form value",
+      { body: "password='MySecretPass123'" },
+      "MySecretPass123",
+    ],
+    [
+      "a percent-encoded query value",
+      { url: "https://app.example.test/api/v2/drafts?token=abc%2Fdef%2B123" },
+      "abc/def+123",
+    ],
+    [
+      "a token-like URL username",
+      { url: "https://my_secret_token_123@app.example.test/api/v2/drafts" },
+      "my_secret_token_123",
+    ],
+    [
+      "a GraphQL inline argument",
+      {
+        body: 'mutation { login(user: "alice", password: "MyGqlPass12345") { ok } }',
+      },
+      "MyGqlPass12345",
+    ],
+    [
+      "the password in Basic authorization",
+      {
+        headers: [
+          [
+            "Authorization",
+            `Basic ${Buffer.from("alice:S3cretPassw0rd!").toString("base64")}`,
+          ],
+        ],
+      },
+      "S3cretPassw0rd!",
+    ],
+  ])("redacts %s and its echo", (_name, request, secret) => {
+    const markdown = renderBountyReportMarkdown(
+      withRequest(request, `echo: ${secret}`),
+    );
+    expect(markdown).not.toContain(secret);
+  });
+
+  test.each([
+    'sid="MySecretCookie123"; HttpOnly; Secure',
+    "sid=my'secret123456; HttpOnly",
+  ])("redacts the Set-Cookie value in %j", (cookie) => {
+    const secret = cookie.match(/^sid="?([^";]+)/)![1];
+    const markdown = renderBountyReportMarkdown(
+      withRequest({}, "{}", {
+        status: 200,
+        headers: [["Set-Cookie", cookie]],
+      }),
+    );
+    expect(markdown).not.toContain(secret);
+  });
+
+  const accountsCell = (session: string) => {
+    const markdown = renderBountyReportMarkdown({
+      ...draftsIdor(),
+      accounts: [{ name: "User A", role: "attacker", session }],
+    });
+    const table = marked
+      .lexer(markdown)
+      .filter((token): token is Tokens.Table => token.type === "table")[1];
+    return { markdown, cell: table.rows[0][2] };
+  };
+
+  it("redacts the token after the scheme in a Bearer session", () => {
+    const { markdown, cell } = accountsCell("Bearer LiveSessTok123");
+    expect(markdown).not.toContain("LiveSessTok123");
+    expect(cell.tokens).toEqual([
+      expect.objectContaining({
+        type: "codespan",
+        text: "Bearer <REDACTED_CREDENTIAL_1>",
+      }),
+    ]);
+  });
+
+  it("shows a blank session as not recorded", () => {
+    expect(accountsCell("   ").cell.text).toBe("Not recorded");
   });
 });
 
@@ -924,7 +1122,8 @@ describe("raw HTTP and curl", () => {
         method: "POST",
         url: `${origin}/upload`,
         headers: [["Content-Type", "text/plain"]],
-        // Under the 128 KiB limit on one shell argument.
+        // Near the 100 KiB body cap, which keeps curl's --data-raw argument
+        // under Linux's 128 KiB limit on one argument.
         body: "x".repeat(100_000),
       }),
     ],
@@ -1057,6 +1256,16 @@ describe("raw HTTP and curl", () => {
           ["Host", "a.example.test"],
           ["Host", "b.example.test"],
         ],
+      },
+    ],
+    [
+      // execve cannot pass a NUL inside curl's --data-raw argument.
+      "a NUL in the body",
+      {
+        method: "POST",
+        url: "https://app.example.test/",
+        headers: [],
+        body: "a\0b",
       },
     ],
   ])("refuses %s", (_name, request) => {

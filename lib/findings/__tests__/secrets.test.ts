@@ -2,7 +2,9 @@
 import {
   collectCredentialValues,
   findSecrets,
+  MAX_KNOWN_VALUE_TOTAL_CHARS,
   redactSecrets,
+  SecretScanLimitError,
   type SecretKind,
 } from "../secrets";
 
@@ -294,6 +296,97 @@ describe("secret detection", () => {
   });
 });
 
+describe("credentials in quotes, encodings and other syntaxes", () => {
+  test.each<[string, string, string]>([
+    [
+      "a quoted Set-Cookie value",
+      'Set-Cookie: sid="MySecretCookie123"; HttpOnly; Secure',
+      "MySecretCookie123",
+    ],
+    [
+      "a Set-Cookie value with an apostrophe",
+      "Set-Cookie: sid=my'secret123456; HttpOnly",
+      "my'secret123456",
+    ],
+    [
+      "an unquoted Set-Cookie value",
+      "Set-Cookie: sid=MySecretCookie123; HttpOnly",
+      "MySecretCookie123",
+    ],
+    [
+      "a quoted Cookie pair",
+      'Cookie: theme=dark; session="MySecretCookie123"',
+      "MySecretCookie123",
+    ],
+    [
+      "a quoted Cookie pair in curl",
+      `curl -H 'Cookie: session="MySecretCookie123"' https://example.test/`,
+      "MySecretCookie123",
+    ],
+    [
+      "a double-quoted form value",
+      'api_key="MySecretKey12345"',
+      "MySecretKey12345",
+    ],
+    [
+      "a single-quoted form value",
+      "password='MySecretPass123'",
+      "MySecretPass123",
+    ],
+    [
+      "a form value ended by a semicolon",
+      "user=alice;password=MySecretPass123;role=admin",
+      "MySecretPass123",
+    ],
+    [
+      "a token-like URL username",
+      "https://my_secret_token_123@api.example.test/v1",
+      "my_secret_token_123",
+    ],
+    [
+      "a GraphQL inline argument",
+      'mutation { login(user: "alice", password: "MyGqlPass12345") { ok } }',
+      "MyGqlPass12345",
+    ],
+    [
+      "a multipart form field",
+      'Content-Disposition: form-data; name="password"\r\n\r\nMyFormPass12345\r\n',
+      "MyFormPass12345",
+    ],
+  ])("takes the value from %s", (_name, text, value) => {
+    expect(collectCredentialValues(text)).toEqual([value]);
+  });
+
+  it("ignores a plain URL username", () => {
+    expect(
+      collectCredentialValues("https://alice@api.example.test/v1"),
+    ).toEqual([]);
+  });
+
+  it("ignores a multipart-like name outside a Content-Disposition line", () => {
+    expect(
+      collectCredentialValues(
+        '<input name="password" type="password">\n\n<p>Welcome back</p>',
+      ),
+    ).toEqual([]);
+  });
+
+  it("adds the password decoded from Basic authorization", () => {
+    const password = `${mixed(12)}!`;
+    const encoded = Buffer.from(`alice:${password}`).toString("base64");
+    expect(collectCredentialValues(`Authorization: Basic ${encoded}`)).toEqual([
+      encoded,
+      password,
+    ]);
+  });
+
+  it("adds the percent-decoded form of a value", () => {
+    expect(
+      collectCredentialValues("GET /cb?token=abc%2Fdef%2B123 HTTP/1.1"),
+    ).toEqual(["abc%2Fdef%2B123", "abc/def+123"]);
+  });
+});
+
 describe("secret detection bounds", () => {
   // Generous budgets: the quadratic versions take minutes on these inputs.
   const within = (budgetMs: number, run: () => void) => {
@@ -325,5 +418,53 @@ describe("secret detection bounds", () => {
     within(5_000, () => {
       expect(findSecrets(text, values)).toHaveLength(80_000);
     });
+  });
+
+  it("matches 100 long values sharing a prefix without rescanning it", () => {
+    const values = Array.from(
+      { length: 100 },
+      (_, index) => `${"a".repeat(1_000)}${index}`,
+    );
+    within(200, () => {
+      expect(findSecrets("a".repeat(20_000), values)).toEqual([]);
+    });
+  });
+
+  it("matches 2,000 values with one JWT prefix over a 512 KiB text", () => {
+    const values = Array.from({ length: 2_000 }, () => `eyJhbG${mixed(24)}`);
+    const text = "eyJhbG!".repeat(Math.ceil((512 * 1024) / 7));
+    within(200, () => {
+      expect(findSecrets(text, values)).toEqual([]);
+    });
+  });
+
+  it("still finds every occurrence of values that share a prefix", () => {
+    const values = ["abcdefgh1", "abcdefgh12", "bcdefgh123"];
+    const matches = findSecrets("x abcdefgh123 abcdefgh1 y", values);
+    expect(matches.map(({ start, value }) => [start, value])).toEqual([
+      [2, "abcdefgh12"],
+      [14, "abcdefgh1"],
+    ]);
+  });
+
+  it("fails closed, fast, when values repeat throughout the text", () => {
+    // Each position ends an occurrence of all 100 values: about 1.9 million
+    // overlapping occurrences, of which only about 1,900 could be reported.
+    const values = Array.from({ length: 100 }, (_, index) =>
+      "a".repeat(1_000 + index),
+    );
+    within(200, () => {
+      expect(() => findSecrets("a".repeat(20_000), values)).toThrow(
+        SecretScanLimitError,
+      );
+    });
+  });
+
+  it("fails closed when the known values are too long in total", () => {
+    const values = Array.from(
+      { length: 3 },
+      (_, index) => `${"k".repeat(MAX_KNOWN_VALUE_TOTAL_CHARS / 2)}${index}`,
+    );
+    expect(() => findSecrets("text", values)).toThrow(SecretScanLimitError);
   });
 });
