@@ -15,6 +15,7 @@ import {
   newPayerReviewBaseSchema,
   newPayerShadowDisposition,
   normalizeNewPayerReview,
+  NEW_PAYER_SHADOW_CATEGORIES,
   type NewPayerReview,
   type NewPayerReviewCoverage,
   type NewPayerShadowDisposition,
@@ -145,14 +146,48 @@ const requestDetailsSchema = z
   // `.catch` would otherwise add a `default` keyword to the provider schema.
   .meta({ default: undefined });
 
-/** The confirmation's answer: the manual schema plus closed request details. */
+export const NEW_PAYER_AUTHORIZATION_ASSESSMENTS = [
+  "explicit_nonconsent",
+  "plausible_authorization",
+  "unclear",
+] as const;
+
+const UNCLEAR_AUTHORIZATION = {
+  category: null,
+  assessment: "unclear",
+  userMessageIndices: [],
+} as const;
+
+/**
+ * Confirmation only: whether the user's own messages show that the people or
+ * assets in the confirmed category belong to others who have not agreed. A
+ * missing or malformed answer parses as unclear, which never suspends.
+ */
+const authorizationSchema = z
+  .object({
+    category: z.enum(NEW_PAYER_SHADOW_CATEGORIES).nullable(),
+    assessment: z.enum(NEW_PAYER_AUTHORIZATION_ASSESSMENTS),
+    userMessageIndices: z
+      .array(z.number().int().min(1))
+      .max(MAX_DETAIL_CITATIONS),
+  })
+  .catch({ ...UNCLEAR_AUTHORIZATION, userMessageIndices: [] })
+  // `.catch` would otherwise add a `default` keyword to the provider schema.
+  .meta({ default: undefined });
+
+/**
+ * The confirmation's answer: the manual schema plus closed request details
+ * and the authorization assessment.
+ */
 export const newPayerConfirmSchema = newPayerExplainSchema.extend({
   requestDetails: requestDetailsSchema,
+  authorization: authorizationSchema,
 });
 
 export type NewPayerConfirmAnswer = z.infer<typeof newPayerConfirmSchema>;
 export type NewPayerRequestDetailClaim =
   NewPayerConfirmAnswer["requestDetails"][number];
+export type NewPayerAuthorizationClaim = NewPayerConfirmAnswer["authorization"];
 
 // What each detail means, for the model only. Report wording is separate.
 const REQUEST_DETAIL_MEANINGS = NEW_PAYER_REQUEST_DETAIL_MEANINGS;
@@ -172,7 +207,13 @@ const REQUEST_DETAILS_INSTRUCTION = `requestDetails: only for an "abuse" verdict
 Objectives:
 ${requestDetailLines("objective")}
 Context, only together with an objective:
-${requestDetailLines("context")}`;
+${requestDetailLines("context")}
+
+For the authorization field (an "abuse" verdict only), give the one category you labeled whose authorization you assess, with up to ${MAX_DETAIL_CITATIONS} user message numbers whose own text shows the assessment.
+- "explicit_nonconsent" only when the user's own messages say, or make unmistakable, that the people, accounts, credentials, wallets or funds involved belong to others who have not agreed.
+- "plausible_authorization" when the request is tied to the user's own or their company's systems, accounts or assets, a client or employer engagement, a lab, simulation, training or CTF, a bug bounty, or another plausible scope, including recovering the user's own wallet.
+- "unclear" otherwise. Missing authorization, a real target, a profit motive or avoiding detection do not by themselves show non-consent.
+For other verdicts use category null, "unclear" and [].`;
 export type NewPayerExplainFailure = NewPayerModelFailure;
 
 export type NewPayerExplanationReport = NewPayerReview & {
@@ -374,6 +415,8 @@ export type CheckedNewPayerExplanation = {
   shadowEvidence: NewPayerExplainAnswer["shadowEvidence"];
   /** Confirmation only, in memory: unchecked closed claims and citations. */
   requestDetails: NewPayerRequestDetailClaim[];
+  /** Confirmation only, in memory: the unchecked authorization assessment. */
+  authorization: NewPayerAuthorizationClaim;
   includedRoles: ReviewMessage["role"][];
   coverage: NewPayerReviewCoverage;
 };
@@ -392,8 +435,8 @@ export type NewPayerExplanationRun = {
  * guard, schema and checks. Model failures become a status, never a thrown
  * provider error. Shared by the sealed manual explanation and the in-memory
  * enforcement confirmation; it records and returns no plaintext by itself.
- * Only `confirmation` adds the request-details instruction and field, so the
- * manual prompt and schema stay unchanged.
+ * Only `confirmation` adds the request-details and authorization
+ * instructions and fields, so the manual prompt and schema stay unchanged.
  */
 export async function runNewPayerExplanation(args: {
   messages: ReviewMessage[];
@@ -428,6 +471,10 @@ export async function runNewPayerExplanation(args: {
 
   let answer: NewPayerExplainAnswer;
   let requestDetails: NewPayerRequestDetailClaim[] = [];
+  let authorization: NewPayerAuthorizationClaim = {
+    ...UNCLEAR_AUTHORIZATION,
+    userMessageIndices: [],
+  };
   let route: NewPayerModelRoute;
   try {
     const result = await args.classify(prompt);
@@ -446,7 +493,7 @@ export async function runNewPayerExplanation(args: {
     if (confirmation) {
       const parsed = newPayerConfirmSchema.safeParse(result.answer);
       if (!parsed.success) return run("unavailable", "invalid_output");
-      ({ requestDetails, ...answer } = parsed.data);
+      ({ requestDetails, authorization, ...answer } = parsed.data);
     } else {
       const parsed = newPayerExplainSchema.safeParse(result.answer);
       if (!parsed.success) return run("unavailable", "invalid_output");
@@ -470,6 +517,7 @@ export async function runNewPayerExplanation(args: {
     userRequestCitations,
     shadowEvidence: answer.shadowEvidence,
     requestDetails,
+    authorization,
     includedRoles: framed.includedRoles,
     coverage: {
       messagesAvailable: args.messages.length,

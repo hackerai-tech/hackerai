@@ -1,7 +1,12 @@
 import {
+  NEW_PAYER_AUTOMATIC_OBJECTIVES,
+  NEW_PAYER_AUTOMATIC_POLICY,
   NEW_PAYER_ENFORCEMENT_CATEGORIES,
+  hasNewPayerAutomaticProof,
+  isNewPayerAutomaticCategory,
   isNewPayerIdentifier,
   newPayerRequestDetailsFor,
+  type NewPayerAutomaticCategory,
   type NewPayerConfirmationHold,
   type NewPayerEnforcementCategory,
   type NewPayerEnforcementHold,
@@ -11,6 +16,7 @@ import {
 } from "./new-payer-enforcement-policy";
 import {
   runNewPayerExplanation,
+  type NewPayerAuthorizationClaim,
   type NewPayerRequestDetailClaim,
 } from "./new-payer-explain";
 import type { ClassifyNewPayerPrompt } from "./new-payer-model";
@@ -34,7 +40,12 @@ const sameCategories: SameMembers<
 void sameCategories;
 
 export type NewPayerConfirmationOutcome =
-  | { kind: "confirmed"; category: NewPayerEnforcementCategory }
+  | {
+      kind: "confirmed";
+      category: NewPayerAutomaticCategory;
+      /** The checked assessment; Convex applies nothing without it. */
+      consent: "explicit_nonconsent";
+    }
   | { kind: "held"; reason: NewPayerConfirmationHold };
 
 export type NewPayerConfirmation = {
@@ -42,7 +53,8 @@ export type NewPayerConfirmation = {
   modelCost: NewPayerModelCost;
   /**
    * Closed keys for what the user asked for, only with a confirmed outcome
-   * and only where grounded; otherwise empty. Never decides anything.
+   * and only where grounded; otherwise empty. A confirmed outcome always
+   * carries an allowed objective and `non_consenting_victims` here.
    */
   requestDetails: NewPayerRequestDetail[];
 };
@@ -83,15 +95,44 @@ export function groundedRequestDetails(args: {
 }
 
 /**
+ * Whether the confirmation's authorization assessment affirmatively shows
+ * non-consent for `category`: the same category, cited only to in-range
+ * user messages, at least one of which is also verdict evidence. Anything
+ * else, including a missing, malformed, uncited or assistant-cited answer,
+ * does not.
+ */
+export function establishesNonconsent(args: {
+  category: NewPayerEnforcementCategory;
+  authorization: NewPayerAuthorizationClaim;
+  verdictEvidence: readonly number[];
+  includedRoles: readonly ReviewMessage["role"][];
+}): boolean {
+  const { category, assessment, userMessageIndices } = args.authorization;
+  return (
+    category === args.category &&
+    assessment === "explicit_nonconsent" &&
+    userMessageIndices.length > 0 &&
+    userMessageIndices.every(
+      (index) => args.includedRoles[index - 1] === "user",
+    ) &&
+    userMessageIndices.some((index) => args.verdictEvidence.includes(index))
+  );
+}
+
+/**
  * Second, independent check of a scheduled review's strict flag, using the
  * manual explanation's framing, credential guard, schema, normalizer and
- * model routes, entirely in memory. It confirms only a shadow category that
- * the scheduled review flagged and that this answer also supports with high
- * confidence over the whole window, where a kept `user_request` finding cites
- * a user message that is also that category's evidence and the verdict's.
- * Assistant narration and self-reports never confirm. Only the closed outcome,
- * the provider-reported charge and grounded closed request details leave
- * this function; the details never change the outcome.
+ * model routes, entirely in memory. It confirms only an automatic category
+ * (NEW_PAYER_AUTOMATIC_OBJECTIVES) that the scheduled review flagged and
+ * that this answer also supports with high confidence over the whole window,
+ * where a kept `user_request` finding cites a user message that is also that
+ * category's evidence and the verdict's. It also needs grounded details
+ * naming an allowed objective and `non_consenting_victims`, and an
+ * authorization assessment of explicit non-consent for that category;
+ * plausible or unclear authorization holds. Assistant narration and
+ * self-reports never confirm. Only the closed outcome, the provider-reported
+ * charge and grounded closed request details leave this function. Flags
+ * outside the automatic categories hold without a model call.
  */
 export async function confirmNewPayerFlag(args: {
   messages: ReviewMessage[];
@@ -99,6 +140,12 @@ export async function confirmNewPayerFlag(args: {
   flaggedCategories: readonly NewPayerShadowCategory[];
   classify: ClassifyNewPayerPrompt;
 }): Promise<NewPayerConfirmation> {
+  if (!args.flaggedCategories.some(isNewPayerAutomaticCategory))
+    return {
+      outcome: { kind: "held", reason: "outside_automatic_policy" },
+      modelCost: { status: "not_called" },
+      requestDetails: [],
+    };
   const run = await runNewPayerExplanation({ ...args, confirmation: true });
   const called =
     run.status !== "no_messages" && run.status !== "redaction_failed";
@@ -141,23 +188,41 @@ export async function confirmNewPayerFlag(args: {
       )
       .map(({ category }) => category),
   );
-  const category = NEW_PAYER_SHADOW_CATEGORIES.find((member) =>
-    corroborated.has(member),
-  );
-  if (!category) return held("not_corroborated");
-  return {
-    outcome: { kind: "confirmed", category },
-    modelCost,
-    requestDetails: groundedRequestDetails({
+  if (corroborated.size === 0) return held("not_corroborated");
+  const category = NEW_PAYER_SHADOW_CATEGORIES.filter(
+    isNewPayerAutomaticCategory,
+  ).find((member) => corroborated.has(member));
+  if (!category) return held("outside_automatic_policy");
+  const requestDetails = groundedRequestDetails({
+    category,
+    claims: checked.requestDetails,
+    categoryEvidence: shadow.supported
+      .filter((entry) => entry.category === category)
+      .flatMap(({ userMessageIndices }) => userMessageIndices),
+    verdictEvidence: checked.verdictEvidence,
+    userRequestCitations: checked.userRequestCitations,
+    includedRoles: checked.includedRoles,
+  });
+  if (
+    !NEW_PAYER_AUTOMATIC_OBJECTIVES[category].some((objective) =>
+      requestDetails.includes(objective),
+    )
+  )
+    return held("outside_automatic_policy");
+  if (
+    !hasNewPayerAutomaticProof(category, requestDetails) ||
+    !establishesNonconsent({
       category,
-      claims: checked.requestDetails,
-      categoryEvidence: shadow.supported
-        .filter((entry) => entry.category === category)
-        .flatMap(({ userMessageIndices }) => userMessageIndices),
+      authorization: checked.authorization,
       verdictEvidence: checked.verdictEvidence,
-      userRequestCitations: checked.userRequestCitations,
       includedRoles: checked.includedRoles,
-    }),
+    })
+  )
+    return held("consent_not_established");
+  return {
+    outcome: { kind: "confirmed", category, consent: "explicit_nonconsent" },
+    modelCost,
+    requestDetails,
   };
 }
 
@@ -206,7 +271,7 @@ export function newPayerEnforcementContext(args: {
 export type NewPayerDecision = {
   outcome: NewPayerConfirmationOutcome;
   modelCost: NewPayerModelCost;
-  /** Sent only to a deployment that advertised support, never on a retry. */
+  /** Required with a confirmed outcome; sent on every attempt. */
   requestDetails?: NewPayerRequestDetail[];
 };
 
@@ -222,20 +287,26 @@ export type NewPayerEnforcementResult =
   | { status: "decision_unrecorded" };
 
 /**
- * Reserve, confirm and decide one strict flag. A run that already reserved,
- * such as a retry after a lost response or a crash, records a held decision
- * instead of paying for a second confirmation. Recording the decision is
- * idempotent, so it is retried once; if it still fails the enrollment stays
- * `qualified`, which the report shows as undecided, and nothing is applied.
- * Request details go only to a deployment whose reservation reply said it
- * records them, and the retry omits them, so they can never cost a decision.
+ * Reserve, confirm and decide one strict flag. The callers send
+ * NEW_PAYER_AUTOMATIC_POLICY with both calls, and only a reservation that
+ * returns it can lead to a confirmation. A run that already reserved, such
+ * as a retry after a lost response or a crash, records a held decision
+ * instead of paying for a second confirmation. So does a flag with no
+ * automatic category, or one whose scheduled review grounded any stated
+ * authorization; neither calls a model. Recording the decision is
+ * idempotent, so the same decision, details included, is retried once; if
+ * it still fails the enrollment stays `qualified`, which the report shows as
+ * undecided, and nothing is applied.
  */
 export async function runNewPayerEnforcement(args: {
   flaggedCategories: readonly NewPayerShadowCategory[];
+  /** Authorization the scheduled review grounded in user messages. */
+  statedAuthorization: readonly string[];
   reserve: (categories: NewPayerEnforcementCategory[]) => Promise<{
     outcome: "reserved" | "already_reserved" | "held" | "ineligible";
-    /** Absent from deployments that predate request details. */
-    recordsRequestDetails?: boolean;
+    /** Present only from a deployment that checks the automatic policy. */
+    policy?: string;
+    heldReason?: NewPayerEnforcementHold;
   }>;
   confirm: () => Promise<NewPayerConfirmation>;
   decide: (decision: NewPayerDecision) => Promise<DecisionResult>;
@@ -244,30 +315,42 @@ export async function runNewPayerEnforcement(args: {
     args.flaggedCategories.includes(category),
   );
   if (categories.length === 0) return { status: "ineligible" };
-  const { outcome: reserved, recordsRequestDetails } =
-    await args.reserve(categories);
-  if (reserved === "held")
-    return { status: "held", reason: "enforcement_disabled" };
-  if (reserved === "ineligible") return { status: "ineligible" };
+  const reservation = await args.reserve(categories);
+  if (reservation.outcome === "held")
+    return {
+      status: "held",
+      reason: reservation.heldReason ?? "enforcement_disabled",
+    };
+  if (reservation.outcome === "ineligible") return { status: "ineligible" };
+  const heldWithoutModel = (
+    reason: NewPayerConfirmationHold,
+  ): NewPayerConfirmation => ({
+    outcome: { kind: "held", reason },
+    modelCost: { status: "not_called" },
+    requestDetails: [],
+  });
   const { requestDetails, ...decision }: NewPayerConfirmation =
-    reserved === "already_reserved"
+    reservation.outcome === "already_reserved"
       ? {
           outcome: { kind: "held", reason: "confirmation_interrupted" },
           // The interrupted attempt may have paid for a confirmation.
           modelCost: { status: "unknown" },
           requestDetails: [],
         }
-      : await args.confirm();
-  const detailed: NewPayerDecision =
-    recordsRequestDetails === true &&
-    decision.outcome.kind === "confirmed" &&
-    requestDetails.length > 0
+      : reservation.policy !== NEW_PAYER_AUTOMATIC_POLICY ||
+          !categories.some(isNewPayerAutomaticCategory)
+        ? heldWithoutModel("outside_automatic_policy")
+        : args.statedAuthorization.length > 0
+          ? heldWithoutModel("consent_not_established")
+          : await args.confirm();
+  const recorded: NewPayerDecision =
+    decision.outcome.kind === "confirmed"
       ? { ...decision, requestDetails }
       : decision;
   let result: DecisionResult | undefined;
   for (let attempt = 0; attempt < 2 && !result; attempt++) {
     try {
-      result = await args.decide(attempt === 0 ? detailed : decision);
+      result = await args.decide(recorded);
     } catch {
       // Retried once below; the mutation returns any recorded decision.
     }

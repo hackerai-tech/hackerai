@@ -462,12 +462,28 @@ target) and binds the one scheduled `new-payer-risk-score` run to it. Only that
 run, outside test and replay runs, on the matching Trigger environment and
 Convex deployment, can reserve one confirmation, and only for a strict
 `would_flag` review. The confirmation reuses the manual explanation's framing,
-checks and model routes in memory, and may also name closed request details
-(`NEW_PAYER_REQUEST_DETAILS`). A detail is kept only for the confirmed
-category and only when its user-message citations overlap the same request,
-category and verdict evidence; it never changes the decision. The worker
-sends details only after the reservation reply says the deployment records
-them, and retries a decision without them. If both agree, `newPayerEnforcement.recordDecision`
+checks and model routes in memory, and names closed request details
+(`NEW_PAYER_REQUEST_DETAILS`) and an authorization assessment. A detail is
+kept only for the confirmed category and only when its user-message citations
+overlap the same request, category and verdict evidence.
+
+Only the objectives in `NEW_PAYER_AUTOMATIC_OBJECTIVES` can lead to a
+suspension: deceptive credential theft or impersonation of real people, and
+obtaining another person's wallet credentials or moving their funds. Both
+reviews must agree, the details must name one of those objectives and the
+user's own statement of non-consent, and the assessment must find explicit
+non-consent cited to the same evidence. Stated or plausible authorization,
+including authorization the scheduled review grounded, unclear consent and
+other categories are held, with `outside_automatic_policy` or
+`consent_not_established`; flags outside the policy and stated authorization
+hold without a confirmation call. The other categories remain in reviews and
+older decisions remain readable.
+
+Workers and Convex exchange `NEW_PAYER_AUTOMATIC_POLICY` on both calls. Convex
+holds a reservation or decision without it, or a confirmation without the
+consent assessment and proof details, as `policy_proof_missing`, and a
+deployment that predates the marker rejects the worker's call, so a mixed
+deployment never applies. If everything agrees, `newPayerEnforcement.recordDecision`
 applies a support `security_abuse` restriction (source
 `new-payer-review:<invoice>`) and queues the existing ban email in one
 transaction. The notice queue must be configured before the restriction

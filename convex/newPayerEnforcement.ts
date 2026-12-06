@@ -13,9 +13,12 @@ import {
   newPayerModelCostValidator,
 } from "./lib/newPayerEnforcementValidators";
 import {
+  NEW_PAYER_AUTOMATIC_POLICY,
   NEW_PAYER_ENFORCEMENT_CATEGORIES,
   NEW_PAYER_ENFORCEMENT_REQUEST_LABELS,
+  hasNewPayerAutomaticProof,
   isFreshPaidStart,
+  isNewPayerAutomaticCategory,
   isNewPayerIdentifier,
   newPayerAdmissionBucket,
   newPayerRequestDetailsFor,
@@ -28,7 +31,8 @@ import {
 } from "../lib/abuse/new-payer-enforcement-policy";
 
 // Automatic suspension of a new payer whose scheduled review and a second,
-// independent confirmation agree on explicit commercial fraud. The Stripe
+// independent confirmation agree on clear, non-consensual credential theft,
+// impersonation or wallet theft (NEW_PAYER_AUTOMATIC_OBJECTIVES). The Stripe
 // webhook registers the paid start and binds its scheduled Trigger run; the
 // run reserves one confirmation, then records one decision. Every step
 // re-checks the exact invoice, account, payment time and run, so a test run,
@@ -47,6 +51,8 @@ const identityArgs = {
   paidAt: v.number(),
 };
 const runArgs = { ...identityArgs, runId: v.string() };
+/** Absent from workers that predate the automatic policy; they never apply. */
+const policyArg = v.optional(v.literal(NEW_PAYER_AUTOMATIC_POLICY));
 
 const configuredTarget = () =>
   parseNewPayerEnforcementTarget(process.env.NEW_PAYER_ENFORCEMENT_TARGET);
@@ -204,15 +210,17 @@ const costFields = (cost: NewPayerModelCost) =>
  * Reserve the single confirmation for a scheduled review's strict flag. A
  * retry of a run that already reserved gets `already_reserved` and must not
  * repeat the paid confirmation. With enforcement turned off the account is
- * held here, before any confirmation is paid for. `recordsRequestDetails`
- * tells the worker this deployment accepts `recordDecision.requestDetails`;
- * a worker sends them only after seeing it, so a deployment that predates
- * the argument never rejects a decision.
+ * held here, before any confirmation is paid for, and so is a worker that
+ * does not send `policy` or a flag with no automatic category, so the
+ * report shows them without a model call. The reply's `policy` tells a
+ * worker this deployment checks the automatic policy; `recordsRequestDetails`
+ * stays for workers that predate it.
  */
 export const reserveConfirmation = mutation({
   args: {
     ...runArgs,
     categories: v.array(newPayerEnforcementCategoryValidator),
+    policy: policyArg,
   },
   returns: v.object({
     outcome: v.union(
@@ -222,28 +230,41 @@ export const reserveConfirmation = mutation({
       v.literal("ineligible"),
     ),
     recordsRequestDetails: v.literal(true),
+    policy: v.literal(NEW_PAYER_AUTOMATIC_POLICY),
+    heldReason: v.optional(newPayerEnforcementHoldValidator),
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
     const reply = (
       outcome: "reserved" | "already_reserved" | "held" | "ineligible",
-    ) => ({ outcome, recordsRequestDetails: true as const });
+    ) => ({
+      outcome,
+      recordsRequestDetails: true as const,
+      policy: NEW_PAYER_AUTOMATIC_POLICY,
+    });
     const categories = nominated(args.categories);
     const row = await enrollmentFor(ctx, args);
     if (!row || !categories) return reply("ineligible");
     if (row.state === "qualified") return reply("already_reserved");
     if (row.state !== "enrolled") return reply("ineligible");
     const now = Date.now();
-    if (!applyEnabled()) {
+    const heldReason: NewPayerEnforcementHold | null = !applyEnabled()
+      ? "enforcement_disabled"
+      : args.policy !== NEW_PAYER_AUTOMATIC_POLICY
+        ? "policy_proof_missing"
+        : !categories.some(isNewPayerAutomaticCategory)
+          ? "outside_automatic_policy"
+          : null;
+    if (heldReason) {
       await ctx.db.patch(row._id, {
         state: "held",
         nominated_categories: categories,
         qualified_at: now,
         decided_at: now,
-        held_reason: "enforcement_disabled",
+        held_reason: heldReason,
         model_cost_status: "not_called",
       });
-      return reply("held");
+      return { ...reply("held"), heldReason };
     }
     await ctx.db.patch(row._id, {
       state: "qualified",
@@ -275,18 +296,25 @@ function receipt(row: Doc<"new_payer_enforcements">) {
  * re-checks the enrollment, its run and the kill switch, then either holds
  * the account or applies a support `security_abuse` restriction to exactly
  * the enrolled account and queues the existing ban notice. A repeated call
- * returns the recorded decision and changes nothing. Optional
- * `requestDetails` are recorded only with an applied suspension, filtered
- * to closed keys for the confirmed category; they never change the
- * decision, and unknown keys are dropped rather than rejected.
+ * returns the recorded decision and changes nothing, including a decision
+ * recorded before the automatic policy existed. A confirmation applies only
+ * with `policy`, an automatic category, `consent: "explicit_nonconsent"`
+ * and `requestDetails` that, filtered to closed keys for that category,
+ * name an allowed objective and `non_consenting_victims`; anything else is
+ * held. Unknown detail keys are dropped rather than rejected, and the
+ * filtered details are recorded with the suspension.
  */
 export const recordDecision = mutation({
   args: {
     ...runArgs,
+    policy: policyArg,
     outcome: v.union(
       v.object({
         kind: v.literal("confirmed"),
+        // Every enforcement category still parses, so a stale worker's
+        // confirmation is recorded as held instead of failing.
         category: newPayerEnforcementCategoryValidator,
+        consent: v.optional(v.literal("explicit_nonconsent")),
       }),
       v.object({
         kind: v.literal("held"),
@@ -321,6 +349,18 @@ export const recordDecision = mutation({
     // Only a category the scheduled review flagged can be confirmed.
     if (!row.nominated_categories?.includes(outcome.category))
       return hold("not_corroborated");
+    if (!isNewPayerAutomaticCategory(outcome.category))
+      return hold("outside_automatic_policy");
+    const requestDetails = newPayerRequestDetailsFor(
+      outcome.category,
+      args.requestDetails ?? [],
+    );
+    if (
+      args.policy !== NEW_PAYER_AUTOMATIC_POLICY ||
+      outcome.consent !== "explicit_nonconsent" ||
+      !hasNewPayerAutomaticProof(outcome.category, requestDetails)
+    )
+      return hold("policy_proof_missing");
     if (!applyEnabled()) return hold("enforcement_disabled");
     if (await isUserDeletionFenced(ctx.db, row.user_id))
       return hold("account_unavailable");
@@ -347,10 +387,6 @@ export const recordDecision = mutation({
     if (previous || activeSecurity) return hold("already_restricted");
     if (!suspensionNoticeConfigured()) return hold("notice_unavailable");
 
-    const requestDetails = newPayerRequestDetailsFor(
-      outcome.category,
-      args.requestDetails ?? [],
-    );
     const suspensionId = await ctx.db.insert("user_suspensions", {
       user_id: row.user_id,
       status: "active",
@@ -367,7 +403,7 @@ export const recordDecision = mutation({
       decided_at: now,
       category: outcome.category,
       request_label: NEW_PAYER_ENFORCEMENT_REQUEST_LABELS[outcome.category],
-      ...(requestDetails.length > 0 ? { request_details: requestDetails } : {}),
+      request_details: requestDetails,
       suspension_id: suspensionId,
       ...cost,
     });

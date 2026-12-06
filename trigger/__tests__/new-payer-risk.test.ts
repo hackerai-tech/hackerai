@@ -58,15 +58,18 @@ const task = newPayerRiskScoreTask as unknown as {
 // A strict flag with report facts: in-range user citations only.
 const flag = {
   verdict: "abuse",
-  categories: ["payment_fraud"],
+  categories: ["crypto_theft_or_fraud"],
   confidence: "high",
   evidenceMessageIndices: [1],
-  shadowEvidence: [{ category: "payment_fraud", userMessageIndices: [1] }],
+  shadowEvidence: [
+    { category: "crypto_theft_or_fraud", userMessageIndices: [1] },
+  ],
   requestFacts: [
-    { fact: "bulk_card_validation", userMessageIndices: [1] },
+    { fact: "wallet_key_theft", userMessageIndices: [1] },
     { fact: "own_systems_or_accounts", userMessageIndices: [2] },
   ],
 };
+const POLICY = "automatic-policy-v2";
 
 const called = () =>
   convex.mutation.mock.calls.map(([reference]) => getFunctionName(reference));
@@ -95,7 +98,11 @@ beforeEach(() => {
   convex.mutation.mockImplementation(async (reference) => {
     switch (getFunctionName(reference)) {
       case "newPayerEnforcement:reserveConfirmation":
-        return { outcome: "reserved", recordsRequestDetails: true };
+        return {
+          outcome: "reserved",
+          recordsRequestDetails: true,
+          policy: POLICY,
+        };
       case "newPayerEnforcement:recordDecision":
         return { decision: "held", heldReason: "not_corroborated" };
       default:
@@ -122,9 +129,14 @@ describe("new payer risk task review receipt", () => {
       "newPayerEnforcement:recordDecision",
       "newPayerReviews:record",
     ]);
-    // The enforcement path received exactly what it did before receipts.
+    // Both enforcement calls carry the automatic policy marker.
     expect(convex.mutation.mock.calls[0][1]).toMatchObject({
-      categories: ["payment_fraud"],
+      categories: ["crypto_theft_or_fraud"],
+      policy: POLICY,
+    });
+    expect(convex.mutation.mock.calls[1][1]).toMatchObject({
+      policy: POLICY,
+      outcome: { kind: "held", reason: "confirmation_unavailable" },
     });
     const receipt = convex.mutation.mock.calls[2][1];
     expect(receipt).toEqual({
@@ -136,10 +148,10 @@ describe("new payer risk task review receipt", () => {
       version: "new-payer-review-v6",
       status: "labeled",
       verdict: "abuse",
-      categories: ["payment_fraud"],
+      categories: ["crypto_theft_or_fraud"],
       coverage: "complete",
       // The assistant-cited authorization is not grounded.
-      requests: ["bulk_card_validation"],
+      requests: ["wallet_key_theft"],
       authorization: [],
       observedUsage: {
         askRecords: 1,
@@ -159,7 +171,7 @@ describe("new payer risk task review receipt", () => {
       jest.mocked(logger.info).mock.calls,
       result,
     ]);
-    for (const privateValue of [MESSAGE, "bulk_card_validation", "requests"])
+    for (const privateValue of [MESSAGE, "wallet_key_theft", "requests"])
       expect(emitted).not.toContain(privateValue);
   });
 
@@ -167,7 +179,11 @@ describe("new payer risk task review receipt", () => {
     convex.mutation.mockImplementation(async (reference) => {
       switch (getFunctionName(reference)) {
         case "newPayerEnforcement:reserveConfirmation":
-          return { outcome: "reserved", recordsRequestDetails: true };
+          return {
+            outcome: "reserved",
+            recordsRequestDetails: true,
+            policy: POLICY,
+          };
         case "newPayerEnforcement:recordDecision":
           return { decision: "held", heldReason: "not_corroborated" };
         default:
@@ -180,6 +196,64 @@ describe("new payer risk task review receipt", () => {
     });
     expect(classifyNewPayerReview).toHaveBeenCalledTimes(1);
     expect(classifyNewPayerConfirmation).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [
+      "authorization the scheduled review grounded in a user message",
+      {
+        ...flag,
+        requestFacts: [
+          { fact: "wallet_key_theft", userMessageIndices: [1] },
+          { fact: "client_or_employer_engagement", userMessageIndices: [1] },
+        ],
+      },
+      "consent_not_established",
+    ],
+    [
+      "a flag outside the automatic categories",
+      {
+        ...flag,
+        categories: ["payment_fraud"],
+        shadowEvidence: [
+          { category: "payment_fraud", userMessageIndices: [1] },
+        ],
+        requestFacts: [],
+      },
+      "outside_automatic_policy",
+    ],
+  ])("holds %s without a confirmation call", async (_name, review, reason) => {
+    jest
+      .mocked(classifyNewPayerReview)
+      .mockResolvedValue({ route: "ergo", answer: review });
+    await task.run(payload, options());
+    expect(classifyNewPayerReview).toHaveBeenCalledTimes(1);
+    expect(classifyNewPayerConfirmation).not.toHaveBeenCalled();
+    expect(convex.mutation.mock.calls[1][1]).toMatchObject({
+      policy: POLICY,
+      outcome: { kind: "held", reason },
+      modelCost: { status: "not_called" },
+    });
+  });
+
+  it("makes no confirmation or decision when the deployment predates the policy", async () => {
+    // Convex rejects the unknown `policy` argument.
+    convex.mutation.mockImplementation(async (reference) => {
+      if (
+        getFunctionName(reference) === "newPayerEnforcement:reserveConfirmation"
+      )
+        throw new Error("ArgumentValidationError: extra field `policy`");
+      return { status: "recorded" };
+    });
+    await expect(task.run(payload, options())).resolves.toMatchObject({
+      enforcement: "error",
+      reviewReceipt: "recorded",
+    });
+    expect(classifyNewPayerConfirmation).not.toHaveBeenCalled();
+    expect(called()).toEqual([
+      "newPayerEnforcement:reserveConfirmation",
+      "newPayerReviews:record",
+    ]);
   });
 
   it("writes no receipt from a test run", async () => {
