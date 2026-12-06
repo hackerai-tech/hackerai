@@ -124,8 +124,12 @@ const QueuedMessageRow = ({
   const [editText, setEditText] = useState(message.text);
   const canHover = useMediaQuery("(hover: hover) and (pointer: fine)");
   // Lay out an Arabic or Hebrew prompt right to left, so truncation clips its
-  // end and punctuation stays on the correct side.
-  const dir = detectTextDirection(message.text) ?? undefined;
+  // end and punctuation stays on the correct side. Code always reads left to
+  // right, so, as in replies, it does not count toward the direction.
+  const dir =
+    detectTextDirection(
+      message.text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, " "),
+    ) ?? undefined;
 
   const startEditing = () => {
     setEditText(message.text);

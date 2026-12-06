@@ -275,6 +275,18 @@ describe("QueuedMessagesPanel", () => {
       expect(directionOf(screen.getByText("do ping now"))).toBe("ltr");
     });
 
+    it("leaves code out when choosing a preview's direction", () => {
+      const text = "اكتب دالة `function add(a, b) { return a + b; }`";
+      render(
+        <QueuedMessagesPanel
+          {...panelProps}
+          messages={[{ id: "message-code", text, timestamp: 4 }]}
+        />,
+      );
+
+      expect(directionOf(screen.getByText(text))).toBe("rtl");
+    });
+
     it("keeps a right-to-left preview and its full-text tooltip right to left on hover devices", async () => {
       const { matchMedia, ResizeObserver } = window;
       window.matchMedia = (query: string) => ({
