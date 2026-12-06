@@ -65,7 +65,6 @@ export class AbliteratedModelTelemetry {
     provider_duration_ms: 0,
     provider_tool_call_count: 0,
   };
-  private exposed = false;
   private annotatedAttempts = 0;
   private annotatedServed = 0;
   private pendingRecovery?: { model: string; kind: "error" | "output" };
@@ -152,7 +151,6 @@ export class AbliteratedModelTelemetry {
       telemetry_version: 2,
       $process_person_profile: false,
     };
-    this.capture("abliterated_model_eligible", {});
   }
 
   private capture(event: string, properties: Record<string, unknown>) {
@@ -174,7 +172,6 @@ export class AbliteratedModelTelemetry {
     if (this.properties.message_id === messageId) return;
     this.properties.message_id = messageId;
     this.successfulAbliterationGeneration = false;
-    this.capture("abliterated_model_message_linked", {});
   }
 
   getRoutingMarker(completedResponse: boolean): AbliterationRoutingMarker {
@@ -313,10 +310,13 @@ export class AbliteratedModelTelemetry {
           if (routing.visionRoute) this.routing.vision_route_attempt_count++;
           if (isInferenceCyberModel(model.modelId)) {
             this.totals.provider_inference_attempt_count++;
-            this.capture("inference_cyber_requested", {
-              requested_model: model.modelId,
-              generation_step: stepIndex + 1,
-            });
+            // Agent runs report this count on `hackerai-agent_run`; Ask
+            // responses have no per-response summary for paid plans yet.
+            if (this.properties.mode !== "agent")
+              this.capture("inference_cyber_requested", {
+                requested_model: model.modelId,
+                generation_step: stepIndex + 1,
+              });
           } else this.totals.provider_baseline_attempt_count++;
           const start = Date.now();
           let terminal = false;
@@ -405,9 +405,9 @@ export class AbliteratedModelTelemetry {
               isInferenceCyberModel(model.modelId)
             )
               this.successfulAbliterationGeneration = true;
-            // Keep first-step comparisons and every exceptional outcome. Normal
-            // continuation successes are represented by the final run summary.
-            if (stepIndex > 0 && outcome === "completed") return;
+            // The experiments ended, so only exceptional outcomes need a
+            // per-attempt event; successes are in the request summary totals.
+            if (outcome === "completed") return;
             this.capture("abliterated_model_provider_outcome", {
               ...common(),
               outcome,
@@ -424,13 +424,6 @@ export class AbliteratedModelTelemetry {
             firstContentMs ??= Date.now() - start;
             this.firstVisibleContentMs ??= Date.now() - this.startedAt;
             recordServedRouting();
-            if (this.exposed) return;
-            this.exposed = true;
-            this.capture("abliterated_model_exposed", {
-              ...common(),
-              time_to_exposure_ms: Date.now() - this.startedAt,
-              exposure_surface: "stream_content",
-            });
           };
           let result: StreamResult;
           try {

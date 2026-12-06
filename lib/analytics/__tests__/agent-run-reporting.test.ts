@@ -268,6 +268,29 @@ describe("Agent run reporting", () => {
     ).toMatchObject({ project_id: "project_1", outcome: "error" });
   });
 
+  it.each([true, false])(
+    "marks general-delegation availability=%s on the fallback run event only",
+    (available) => {
+      const { reporter, events } = setup();
+      if (available) reporter.setGeneralDelegationAvailable();
+      reporter.fail(new Error("stream failed"));
+      reporter.finalize({ canceled: false });
+      const byName = (name: string) =>
+        events().find((event) => event.event === name).properties;
+      if (available)
+        expect(byName("hackerai-agent_run")).toMatchObject({
+          subagent_available: true,
+        });
+      else
+        expect(byName("hackerai-agent_run")).not.toHaveProperty(
+          "subagent_available",
+        );
+      expect(byName("hackerai-usage_cost")).not.toHaveProperty(
+        "subagent_available",
+      );
+    },
+  );
+
   it("uses cancellation when no exception reached the outer catch", () => {
     const { reporter, events } = setup();
     reporter.finalize({ canceled: true });
@@ -422,6 +445,7 @@ describe("Agent run reporting", () => {
           latest_trigger_cost_dollars: 0.375,
           unrecorded_trigger_cost_dollars: 0.375 - settled,
           trigger_cost_is_final: false,
+          telemetry_sample_rate: 0.1,
         },
       });
       expect(
@@ -429,6 +453,35 @@ describe("Agent run reporting", () => {
       ).toHaveLength(1);
     },
   );
+
+  it("records late Trigger compute for a stable tenth of runs only", () => {
+    const observed = (runId: string) => {
+      const capture = jest.fn();
+      const reporter = createAgentRunReporting({
+        posthog: { capture } as unknown as PostHog,
+        runId,
+        userId: "user_public",
+        chatId: "chat_1",
+        subscription: "free",
+        endpoint: "/api/agent",
+      });
+      reporter.captureCost(capture, { event: "hackerai-usage_cost" });
+      reporter.captureTerminal(capture, { event: "hackerai-agent_run" });
+      reporter.finalize({
+        canceled: false,
+        triggerCostDollars: 0.375,
+        usageMeasurement: { usage_trigger_run_cost_dollars: 0.25 },
+      });
+      const events = capture.mock.calls.map(([event]) => event.event);
+      expect(events.filter((e) => e === "hackerai-usage_cost")).toHaveLength(1);
+      return events.includes("hackerai-usage_cost_observation");
+    };
+    const runs = Array.from({ length: 2000 }, (_, index) => `run_${index}`);
+    const selected = runs.filter(observed);
+    expect(selected.length).toBeGreaterThan(150);
+    expect(selected.length).toBeLessThan(250);
+    expect(runs.filter(observed)).toEqual(selected);
+  });
 
   it("does not add an observation to an incomplete run's own Trigger cost", () => {
     const { reporter, events } = setup();

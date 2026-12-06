@@ -275,14 +275,9 @@ async function handlePost(req: NextRequest, progress: { stage: PostStage }) {
       assignment: enabled ? "test" : "control",
       $process_person_profile: false,
     };
-    posthog.capture({
-      distinctId: userId,
-      event: "contextual_next_actions_eligible",
-      properties: {
-        ...properties,
-        $insert_id: `next-actions:${userId}:${messageId}:eligible`,
-      },
-    });
+    // The experiments ended and the flag serves one arm, so the former
+    // per-request eligibility event only duplicated `_generated`. A new
+    // randomized test must record assignment for both arms again.
     if (!enabled) return empty(200, "not_offered");
     const redis = createRedisClient();
     if (!redis) return empty(200, "reservation_unavailable");

@@ -5972,7 +5972,9 @@ describe("volume reduction and reliability counters", () => {
       settle(routine);
     }
     expect(capture).not.toHaveBeenCalled();
-    jest.advanceTimersByTime(60_000);
+    jest.advanceTimersByTime(5 * 60_000 - 1);
+    expect(capture).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
     expect(capture).toHaveBeenCalledTimes(1);
     expect(summaries()[0][0].properties).toMatchObject({
       schemaVersion: 2,
@@ -5985,7 +5987,7 @@ describe("volume reduction and reliability counters", () => {
       pendingAtEnd: 0,
       telemetry_sample_rate: 1,
     });
-    jest.advanceTimersByTime(120_000);
+    jest.advanceTimersByTime(10 * 60_000);
     expect(capture).toHaveBeenCalledTimes(1);
   });
 
@@ -6015,7 +6017,7 @@ describe("volume reduction and reliability counters", () => {
 
   it("keeps pending starts across windows without counting them as success", () => {
     const settle = start("long-running");
-    jest.advanceTimersByTime(60_000);
+    jest.advanceTimersByTime(5 * 60_000);
     settle(routine);
     telemetry.flush();
     expect(summaries().map(([{ properties }]) => properties)).toEqual([
@@ -6044,12 +6046,13 @@ describe("volume reduction and reliability counters", () => {
     { outcome: "incomplete", reason: "stopped" },
     { outcome: "canceled", reason: "canceled" },
     { terminalType: "error" },
-    { terminalExitCode: 1 },
+    { terminalExitCode: 127 },
+    { terminalExitCode: 130 },
+    { terminalExitCode: -1 },
     { terminalExitCode: null },
     { replayAttempts: 1 },
     { publishFailures: 1 },
     { resumeRequests: 1 },
-    { durationMs: 30_000 },
   ])("keeps unsampled diagnostic details: %p", (change) => {
     start("diagnostic")({ ...routine, ...change } as typeof result);
     const details = capture.mock.calls.filter(
@@ -6060,7 +6063,7 @@ describe("volume reduction and reliability counters", () => {
       ...change,
       telemetry_sampled: false,
       telemetry_sample_rate: 1,
-      telemetry_detail_sample_rate: 0.01,
+      telemetry_detail_sample_rate: 0.001,
     });
     expect(
       capture.mock.calls.some(
@@ -6069,7 +6072,27 @@ describe("volume reduction and reliability counters", () => {
     ).toBe(false);
   });
 
-  it("pairs a stable 1% start/final cohort by command key and keeps diagnostics outside it", () => {
+  it("leaves ordinary exits and slow successes to the summary counters", () => {
+    for (const [index, change] of [
+      { terminalExitCode: 1 },
+      { terminalExitCode: 2 },
+      { durationMs: 30_000 },
+      { terminalExitCode: 1, durationMs: 120_000 },
+    ].entries())
+      start(`ordinary-${index}`)({ ...routine, ...change });
+    expect(capture).not.toHaveBeenCalled();
+    telemetry.flush();
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(summaries()[0][0].properties).toMatchObject({
+      startedCount: 4,
+      settledCount: 4,
+      acknowledgedCount: 4,
+      nonzeroExitCount: 3,
+      slowCount: 2,
+    });
+  });
+
+  it("pairs a stable 0.1% start/final cohort by command key and keeps diagnostics outside it", () => {
     const { sampleDiagnosticOperation: hash } = jest.requireActual<
       typeof import("../diagnostic-sampling")
     >("../diagnostic-sampling");
@@ -6077,24 +6100,24 @@ describe("volume reduction and reliability counters", () => {
     const key = (commandId: string) =>
       JSON.stringify(["connection", commandId]);
     const ids = Array.from({ length: 2000 }, (_, index) => `command-${index}`);
-    const cohort = ids.find((id) => hash(key(id), 0.01))!;
-    const formerTenth = ids.find(
-      (id) => hash(key(id)) && !hash(key(id), 0.01),
+    const cohort = ids.find((id) => hash(key(id), 0.001))!;
+    const formerCohort = ids.find(
+      (id) => hash(key(id), 0.01) && !hash(key(id), 0.001),
     )!;
     const details = () =>
       capture.mock.calls
         .map(([event]) => event)
         .filter(({ event }) => event !== "desktop_ack_delivery_summary");
 
-    start(formerTenth)(routine);
+    start(formerCohort)(routine);
     expect(details()).toEqual([]);
 
     start(cohort)(routine);
     const cohortDetail = {
       commandId: cohort,
       telemetry_sampled: true,
-      telemetry_sample_rate: 0.01,
-      telemetry_detail_sample_rate: 0.01,
+      telemetry_sample_rate: 0.001,
+      telemetry_detail_sample_rate: 0.001,
     };
     expect(details()).toEqual([
       expect.objectContaining({
@@ -6110,17 +6133,17 @@ describe("volume reduction and reliability counters", () => {
     ]);
 
     capture.mockClear();
-    start(formerTenth)({ ...routine, terminalExitCode: 1 });
+    start(formerCohort)({ ...routine, terminalExitCode: 127 });
     start(`${cohort}-retry`);
     expect(details()).toEqual([
       expect.objectContaining({
         event: "desktop_ack_command_settled",
         properties: expect.objectContaining({
-          commandId: formerTenth,
-          terminalExitCode: 1,
+          commandId: formerCohort,
+          terminalExitCode: 127,
           telemetry_sampled: false,
           telemetry_sample_rate: 1,
-          telemetry_detail_sample_rate: 0.01,
+          telemetry_detail_sample_rate: 0.001,
         }),
       }),
     ]);

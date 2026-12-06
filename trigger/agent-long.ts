@@ -424,7 +424,6 @@ import {
 } from "@/lib/ai/subagents/parent-settlement";
 import {
   captureSubagentLifecycleEvent,
-  subagentAvailabilityEventUuid,
   subagentParentFinishBlockedEventUuid,
   subagentParentSettlementEventUuid,
   subagentResultDeliveredEventUuid,
@@ -3504,14 +3503,10 @@ export const agentLongTask = task({
               await stopE2BSandboxRunLeaseHeartbeat();
               await releaseE2BSandboxIdleLease();
             };
-            if (genericDelegationEnabled) {
-              captureSubagentLifecycleEvent("subagent_available", {
-                userId,
-                eventUuid: subagentAvailabilityEventUuid(ctx.run.id, "general"),
-                parentTriggerRunId: ctx.run.id,
-                profile: "general",
-              });
-            }
+            // Delegation tools are built; an adoption denominator on the
+            // run's own outcome event rather than a separate capture.
+            if (genericDelegationEnabled)
+              runReporting.setGeneralDelegationAvailable();
             cleanupBrowserSessions = cleanupToolBrowsers;
             approvalSandboxManager = sandboxManager;
             stopLocalConnectionWatch = sandboxManager.stopOnLocalDisconnect?.(

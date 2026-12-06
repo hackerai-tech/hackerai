@@ -8972,9 +8972,13 @@ it.each([false, true])(
   },
 );
 
-it.each([0, 2])(
+it.each([
+  [0, false],
+  [2, false],
+  [127, true],
+])(
   "preserves native ACK delivery while reducing routine telemetry (exit %i)",
-  async (exitCode) => {
+  async (exitCode, diagnostic) => {
     jest.useFakeTimers();
     jest.mocked(sampleDiagnosticOperation).mockReturnValue(false);
     const bridge = new DesktopSandboxBridge(buildConfig());
@@ -9037,8 +9041,8 @@ it.each([0, 2])(
       const finals = captures.filter(
         ([event]) => event.event === "desktop_ack_command_settled",
       );
-      expect(finals).toHaveLength(exitCode === 0 ? 0 : 1);
-      if (exitCode !== 0)
+      expect(finals).toHaveLength(diagnostic ? 1 : 0);
+      if (diagnostic)
         expect(finals[0][0].properties).toMatchObject({
           terminalExitCode: exitCode,
           telemetry_sampled: false,

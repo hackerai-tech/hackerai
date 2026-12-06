@@ -7,6 +7,7 @@ import type { PostHog } from "posthog-node";
 import { v5 as uuidv5 } from "uuid";
 import { selectedComputerFailureDiagnostics } from "@/lib/sandbox/selected-computer-diagnostics";
 import { knownIncurredCostLowerBound } from "@/lib/analytics/serving-cost";
+import { sampleDiagnosticOperation } from "@/lib/analytics/diagnostic-sampling";
 import {
   getLocalStopDiagnostic,
   LOCAL_CONNECTION_LOST_FINISH_REASON,
@@ -117,6 +118,9 @@ export function agentFailureSignalContext(
     return undefined;
   }
 }
+
+/** Inclusion probability of `hackerai-usage_cost_observation`, by run ID. */
+const COST_OBSERVATION_SAMPLE_RATE = 0.1;
 
 const knownAmount = (value: number | undefined) =>
   typeof value === "number" && Number.isFinite(value) && value >= 0
@@ -270,6 +274,7 @@ export function createAgentRunReporting(context: {
   let agentModelContextFlag: AgentModelContextFlag = AGENT_MODEL_CONTEXT_FLAG;
   let agentModelContextVariant: AgentModelContextVariant | undefined;
   let projectId: string | undefined;
+  let generalDelegationAvailable = false;
   let failure:
     { stage: FailureStage; kind: FailureKind; category: string } | undefined;
   let selectedComputerDiagnostics:
@@ -364,6 +369,10 @@ export function createAgentRunReporting(context: {
     /** The task's project, so run events can measure project adoption. */
     setProjectId(id: string | undefined) {
       projectId = id;
+    },
+    /** The run's general-delegation tools were built (subagent adoption). */
+    setGeneralDelegationAvailable() {
+      generalDelegationAvailable = true;
     },
     setStage(next: FailureStage) {
       stage = next;
@@ -501,6 +510,7 @@ export function createAgentRunReporting(context: {
         capture,
         agentModelContextVariant ||
           projectId ||
+          generalDelegationAvailable ||
           localStop ||
           modelRecoveryHistory ||
           localRecovery ||
@@ -512,6 +522,9 @@ export function createAgentRunReporting(context: {
                 agentModelContextFlag,
               }),
               ...(projectId && { projectId }),
+              ...(generalDelegationAvailable && {
+                generalDelegationAvailable,
+              }),
               ...(localStop && { localConnectionLostError: localStop }),
               ...(modelRecoveryHistory && { modelRecoveryHistory }),
               ...(localRecovery && { localRecoverySummary: localRecovery }),
@@ -581,7 +594,10 @@ export function createAgentRunReporting(context: {
       if (
         costRecorded &&
         latestTriggerCost !== null &&
-        settledTriggerCost !== null
+        settledTriggerCost !== null &&
+        // Late compute is a tiny, steady per-run delta; a stable 10% of runs
+        // estimates it. Weight by 1 / telemetry_sample_rate.
+        sampleDiagnosticOperation(context.runId, COST_OBSERVATION_SAMPLE_RATE)
       ) {
         // The recorded event carries the settlement-time Trigger snapshot.
         // Only this run's later compute is additive to it.
@@ -609,6 +625,7 @@ export function createAgentRunReporting(context: {
                   latestTriggerCost - settledTriggerCost,
                 ),
                 trigger_cost_is_final: false,
+                telemetry_sample_rate: COST_OBSERVATION_SAMPLE_RATE,
                 $process_person_profile: false,
               },
             }),
@@ -667,6 +684,9 @@ export function createAgentRunReporting(context: {
               properties: {
                 ...properties,
                 ...(event === "hackerai-agent_run" && {
+                  ...(generalDelegationAvailable && {
+                    subagent_available: true,
+                  }),
                   ...localStopAnalyticsProperties(localStop),
                   ...localRecoveryAnalyticsProperties(
                     localRecoverySummary(),

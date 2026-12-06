@@ -58,7 +58,6 @@ const serviceVersion = (): string =>
 
 export const captureSubagentLifecycleEvent = (
   event:
-    | "subagent_available"
     | "subagent_create_attempted"
     | "subagent_create_blocked"
     | "subagent_create_failed"
@@ -117,12 +116,6 @@ export const captureSubagentLifecycleEvent = (
     service_version: serviceVersion(),
   });
 };
-
-export const subagentAvailabilityEventUuid = (
-  parentTriggerRunId: string,
-  profile: SubagentProfile = "security_validation",
-): string =>
-  uuidv5(`subagent-available:${parentTriggerRunId}:${profile}`, uuidv5.URL);
 
 export const subagentCreateAttemptEventUuid = (
   parentTriggerRunId: string,
