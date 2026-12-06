@@ -9,6 +9,10 @@ import { ModelHistoryTimeoutError } from "@/lib/db/model-history";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
 import { createAgentRuntimeCheckpoint } from "@/lib/chat/agent-runtime-checkpoint";
 import { createAgentLimitWrapUp } from "@/lib/chat/agent-limit-wrapup";
+import {
+  AgentLongMemoryTelemetry,
+  type AgentMemoryActivity,
+} from "@/lib/chat/agent-long-memory-telemetry";
 const originalClone = globalThis.structuredClone;
 beforeAll(() => {
   globalThis.structuredClone = <T>(value: T): T =>
@@ -1862,6 +1866,205 @@ describe("createAgentStream repeated compaction", () => {
       }
     },
   );
+
+  describe("Inference request-size compaction memory state", () => {
+    const setup = (modelName: string) => {
+      const sdk = jest.requireActual("ai");
+      jest
+        .mocked(require("ai").wrapLanguageModel)
+        .mockImplementation(sdk.wrapLanguageModel);
+      mockGetProviderPromptPressure.mockReturnValue(null);
+      const emit = jest.fn();
+      const telemetry = new AgentLongMemoryTelemetry({
+        runId: "run_compaction",
+        chatId: "chat",
+        userId: "user",
+        emit,
+        readCgroupMemory: () => ({}),
+      });
+      // Read state through the worker's existing forced checkpoint export.
+      const sample = () => {
+        telemetry.checkpoint({ phase: "provider_request", force: true });
+        return (emit.mock.calls.at(-1)?.[0]
+          ?.inference_request_size_compaction ?? "absent") as
+          Record<string, unknown> | "absent";
+      };
+      const samples: Record<string, unknown> = {};
+      const rejected = Object.assign(
+        new Error("Content-Length exceeds 5242880 byte limit"),
+        { statusCode: 413 },
+      );
+      const doStream = jest
+        .fn()
+        .mockRejectedValueOnce(rejected)
+        .mockImplementation(async () => ({
+          stream: new ReadableStream({
+            start(controller) {
+              controller.close();
+            },
+          }),
+        }));
+      const model = {
+        specificationVersion: "v3",
+        provider: "test",
+        modelId: "test-model",
+        supportedUrls: {},
+        doGenerate: jest.fn(),
+        doStream,
+      };
+      const original = uiMessage("original", "old evidence ".repeat(1000));
+      const state = initAgentStreamState([original], {
+        usedTokens: 4000,
+        maxTokens: 128000,
+      });
+      const start = async () => {
+        const stream = (await createAgentStream(
+          modelName,
+          createTestStreamContext({
+            selectedModelOverride: "hackerai-max",
+            onMemoryActivity: (activity: AgentMemoryActivity) =>
+              telemetry.recordActivity(activity),
+            checkBudgetBeforeStep: async () => {
+              samples.budget ??= sample();
+            },
+            getBrowserHandoffNotes: async () => {
+              samples.handoff = sample();
+              return [];
+            },
+            trackedProvider: { languageModel: () => model },
+            usageTracker: { recordModelCall: jest.fn() },
+            summarizationTracker: {
+              hasSummarized: false,
+              summarizationCount: 0,
+              recordSummarization: jest.fn(),
+              recordSummarizationUsage: jest.fn(),
+            },
+          }) as any,
+          state,
+        )) as any;
+        const raw: ModelMessage[] = [
+          { role: "user", content: "old evidence ".repeat(1000) },
+        ];
+        const prepared = await stream.prepareStep({ steps: [], messages: raw });
+        // Budget checks from step preparation are not compaction samples.
+        delete samples.budget;
+        stream.experimental_onStepStart({
+          model: prepared.model ?? stream.model,
+        });
+        return (prepared.model ?? stream.model).doStream({
+          prompt: [
+            { role: "system", content: "system" },
+            { role: "user", content: [{ type: "text", text: raw[0].content }] },
+          ],
+        });
+      };
+      return { sample, samples, start, rejected };
+    };
+
+    afterEach(() => {
+      jest
+        .mocked(require("ai").wrapLanguageModel)
+        .mockImplementation(({ model }: any) => model);
+    });
+
+    it("distinguishes pending stages and receipts, then ignores a late transcript completion", async () => {
+      const { sample, samples, start } = setup("model-inference-cyber");
+      let completeTranscript: (() => void) | undefined;
+      mockCompactModelMessagesInRun.mockImplementationOnce(
+        async ({ onPhaseDuration }) => {
+          samples.outstanding = sample();
+          onPhaseDuration?.("summary_generation", 5);
+          samples.summaryObserved = sample();
+          completeTranscript = () => onPhaseDuration?.("transcript_saving", 9);
+          return {
+            summaryMessage: uiMessage(
+              "summary",
+              "<context_summary>Compacted</context_summary>",
+            ),
+            summarizationUsage: {},
+          };
+        },
+      );
+
+      await start();
+
+      const snapshot = (
+        stage: string,
+        summary: string,
+        transcript: string,
+      ) => ({
+        version: 1,
+        stage,
+        summary_generation_completion: summary,
+        transcript_saving_completion: transcript,
+      });
+      expect(samples).toEqual({
+        budget: snapshot("preparing_inputs", "not_observed", "not_observed"),
+        outstanding: snapshot(
+          "compaction_outstanding",
+          "not_observed",
+          "not_observed",
+        ),
+        summaryObserved: snapshot(
+          "compaction_outstanding",
+          "observed",
+          "not_observed",
+        ),
+        handoff: snapshot("handling_result", "observed", "not_observed"),
+      });
+      expect(sample()).toBe("absent");
+      // The background transcript save settles after the call returned.
+      completeTranscript!();
+      expect(sample()).toBe("absent");
+    });
+
+    it("clears on compaction failure and preserves the original error", async () => {
+      const { sample, samples, start } = setup("model-inference-cyber");
+      const failure = new Error("compaction failed");
+      mockCompactModelMessagesInRun.mockImplementationOnce(
+        async ({ onPhaseDuration }) => {
+          onPhaseDuration?.("transcript_saving", 3);
+          samples.transcriptObserved = sample();
+          onPhaseDuration?.("summary_generation", 5);
+          throw failure;
+        },
+      );
+
+      await expect(start()).rejects.toBe(failure);
+      expect(samples.transcriptObserved).toEqual({
+        version: 1,
+        stage: "compaction_outstanding",
+        summary_generation_completion: "not_observed",
+        transcript_saving_completion: "observed",
+      });
+      expect(sample()).toBe("absent");
+    });
+
+    it("adds nothing and passes no phase observer for other models", async () => {
+      const { sample, samples, start } = setup("test-model");
+      mockCompactModelMessagesInRun.mockImplementationOnce(async () => {
+        samples.outstanding = sample();
+        return {
+          summaryMessage: uiMessage(
+            "summary",
+            "<context_summary>Compacted</context_summary>",
+          ),
+          summarizationUsage: {},
+        };
+      });
+
+      await start();
+
+      expect(
+        mockCompactModelMessagesInRun.mock.calls[0]?.[0]?.onPhaseDuration,
+      ).toBeUndefined();
+      expect(samples).toEqual({
+        budget: "absent",
+        outstanding: "absent",
+        handoff: "absent",
+      });
+    });
+  });
 
   it.each(
     [

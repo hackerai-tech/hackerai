@@ -190,7 +190,10 @@ import {
 } from "@/lib/token-utils";
 import { isValidTokenCount } from "@/lib/token-usage";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
-import { compactModelMessagesInRun } from "@/lib/chat/summarization";
+import {
+  compactModelMessagesInRun,
+  type CompactModelMessagesInRunOptions,
+} from "@/lib/chat/summarization";
 import {
   boundModelMessagesForSummarization,
   compactModelMessagesForSummarization,
@@ -235,7 +238,10 @@ import {
   sanitizeToolResultAuthorization,
 } from "@/lib/chat/platform-authorization";
 import { createPromptSerializationTools } from "@/lib/ai/tools/prompt-serialization";
-import type { AgentMemoryActivity } from "@/lib/chat/agent-long-memory-telemetry";
+import type {
+  AgentMemoryActivity,
+  InferenceRequestSizeCompactionSnapshot,
+} from "@/lib/chat/agent-long-memory-telemetry";
 import {
   writeSummarizationCleared,
   writeSummarizationCompleted,
@@ -1788,88 +1794,137 @@ export async function createAgentStream(
     limitWrapUpNotice
       ? [{ id: AGENT_LIMIT_WRAPUP_NOTE_ID, text: limitWrapUpNotice }]
       : [];
+  // Bounded state for the worker's existing memory checkpoints while an
+  // Inference request-size compaction is pending. Phase receipts mean only that
+  // a completion callback ran; they do not prove success or explain growth.
+  const startInferenceCompactionDiagnostic = () => {
+    if (!ctx.onMemoryActivity || !isInferenceCyberModel(activeStepModelName))
+      return undefined;
+    let active = true;
+    const snapshot: InferenceRequestSizeCompactionSnapshot = {
+      stage: "preparing_inputs",
+      summaryGeneration: "not_observed",
+      transcriptSaving: "not_observed",
+    };
+    // The transcript save can settle after this call returns; once ended, a
+    // late receipt must not describe a later provider request.
+    const report = () => {
+      if (active)
+        reportMemoryActivity({
+          inferenceRequestSizeCompaction: { ...snapshot },
+        });
+    };
+    report();
+    return {
+      setStage: (stage: InferenceRequestSizeCompactionSnapshot["stage"]) => {
+        snapshot.stage = stage;
+        report();
+      },
+      onPhaseDuration: ((phase) => {
+        if (phase === "summary_generation")
+          snapshot.summaryGeneration = "observed";
+        else if (phase === "transcript_saving")
+          snapshot.transcriptSaving = "observed";
+        report();
+      }) satisfies CompactModelMessagesInRunOptions["onPhaseDuration"],
+      end: () => {
+        if (!active) return;
+        active = false;
+        reportMemoryActivity({ inferenceRequestSizeCompaction: null });
+      },
+    };
+  };
   const compactRejectedRequest = async (): Promise<string | undefined> => {
     if (!rejectedRequestSource || !canSummarizeAgain()) return undefined;
-    await ctx.checkBudgetBeforeStep?.();
-    abortSignal.throwIfAborted();
-    compactionAttempts.record();
-    const result = await compactModelMessagesInRun({
-      compactionPolicy,
-      // Use the existing bounded summary projection even for expanded Max.
-      // The transcript save still receives the complete original history.
-      modelMessages: boundModelMessagesForSummarization(
-        compactModelMessagesForSummarization(rejectedRequestSource.messages),
-      ),
-      transcriptModelMessages: rejectedRequestSource.rawMessages,
-      sourceUiMessages: state.sourceUiMessages ?? state.finalMessages,
-      subscription: ctx.subscription,
-      languageModel: ctx.trackedProvider.languageModel(activeStepModelName),
-      mode: ctx.mode,
-      writer: ctx.writer,
-      chatId: ctx.chatId,
-      todos: ctx.getTodoManager().getAllTodos(),
-      abortSignal,
-      ensureSandbox: ctx.ensureSandbox,
-      systemPromptTokens: ctx.systemPromptTokens + runtimePromptTokens,
-      chatSystemPrompt: ctx.currentSystemPrompt,
-      maxTokens: activeContextBudget,
-      providerPromptPressure: {
-        reason: "provider_request_rejected",
-        reasons: ["provider_request_rejected"],
-        toolResultCount: rejectedRequestSource.messages.reduce(
-          (count, message) =>
-            count +
-            (message.role === "tool"
-              ? message.content.filter((part) => part.type === "tool-result")
-                  .length
-              : 0),
-          0,
+    const diagnostic = startInferenceCompactionDiagnostic();
+    try {
+      await ctx.checkBudgetBeforeStep?.();
+      abortSignal.throwIfAborted();
+      compactionAttempts.record();
+      const compactionInput: CompactModelMessagesInRunOptions = {
+        compactionPolicy,
+        // Use the existing bounded summary projection even for expanded Max.
+        // The transcript save still receives the complete original history.
+        modelMessages: boundModelMessagesForSummarization(
+          compactModelMessagesForSummarization(rejectedRequestSource.messages),
         ),
-        messageCount: rejectedRequestSource.messages.length,
-        summarizationMaxTokensOverride: 128_000,
-      },
-      compactionIndex: ctx.summarizationTracker.summarizationCount + 1,
-      hasExistingSummary: ctx.summarizationTracker.hasSummarized,
-      registerBackgroundWork: ctx.registerBackgroundWork,
-    });
-    if (!result) return undefined;
-    // Bill the summary even if it is ineffective or the retry is rejected.
-    ctx.summarizationTracker.recordSummarizationUsage(
-      result.summarizationUsage,
-      ctx.usageTracker,
-    );
-    writeSummarizationCleared(
-      ctx.writer,
-      ctx.summarizationTracker.summarizationCount + 1,
-    );
-    const summaryText = result.summaryMessage.parts
-      .filter((part) => part.type === "text")
-      .map((part) => part.text)
-      .join("\n");
-    if (!summaryText.trim()) return undefined;
-    // This retry bypasses prepareStep and prepareProviderMessages. Re-read
-    // private handoff instructions after lossy summarization, then apply the
-    // same trusted annotation policy at the provider boundary.
-    const handoffNotes = [
-      ...((await ctx.getBrowserHandoffNotes?.()) ?? []),
-      ...(ctx.steerInbox?.delivered() ?? []),
-      ...limitWrapUpNotes(),
-    ];
-    rejectedRequestRecoveryMessages = projectHandoffNotes(
-      [
-        { role: "user", content: summaryText },
-        { role: "user", content: POST_SUMMARIZATION_CONTINUATION_PROMPT },
-      ],
-      handoffNotes,
-      1,
-    );
-    return preparePlatformAuthorizationForModel(
-      rejectedRequestRecoveryMessages,
-      hasPlatformAnnotationContext(),
-      activeStepModelName,
-    )
-      .map((message) => message.content)
-      .join("\n\n");
+        transcriptModelMessages: rejectedRequestSource.rawMessages,
+        sourceUiMessages: state.sourceUiMessages ?? state.finalMessages,
+        subscription: ctx.subscription,
+        languageModel: ctx.trackedProvider.languageModel(activeStepModelName),
+        mode: ctx.mode,
+        writer: ctx.writer,
+        chatId: ctx.chatId,
+        todos: ctx.getTodoManager().getAllTodos(),
+        abortSignal,
+        ensureSandbox: ctx.ensureSandbox,
+        systemPromptTokens: ctx.systemPromptTokens + runtimePromptTokens,
+        chatSystemPrompt: ctx.currentSystemPrompt,
+        maxTokens: activeContextBudget,
+        providerPromptPressure: {
+          reason: "provider_request_rejected",
+          reasons: ["provider_request_rejected"],
+          toolResultCount: rejectedRequestSource.messages.reduce(
+            (count, message) =>
+              count +
+              (message.role === "tool"
+                ? message.content.filter((part) => part.type === "tool-result")
+                    .length
+                : 0),
+            0,
+          ),
+          messageCount: rejectedRequestSource.messages.length,
+          summarizationMaxTokensOverride: 128_000,
+        },
+        compactionIndex: ctx.summarizationTracker.summarizationCount + 1,
+        hasExistingSummary: ctx.summarizationTracker.hasSummarized,
+        registerBackgroundWork: ctx.registerBackgroundWork,
+        onPhaseDuration: diagnostic?.onPhaseDuration,
+      };
+      diagnostic?.setStage("compaction_outstanding");
+      const result = await compactModelMessagesInRun(compactionInput);
+      diagnostic?.setStage("handling_result");
+      if (!result) return undefined;
+      // Bill the summary even if it is ineffective or the retry is rejected.
+      ctx.summarizationTracker.recordSummarizationUsage(
+        result.summarizationUsage,
+        ctx.usageTracker,
+      );
+      writeSummarizationCleared(
+        ctx.writer,
+        ctx.summarizationTracker.summarizationCount + 1,
+      );
+      const summaryText = result.summaryMessage.parts
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("\n");
+      if (!summaryText.trim()) return undefined;
+      // This retry bypasses prepareStep and prepareProviderMessages. Re-read
+      // private handoff instructions after lossy summarization, then apply the
+      // same trusted annotation policy at the provider boundary.
+      const handoffNotes = [
+        ...((await ctx.getBrowserHandoffNotes?.()) ?? []),
+        ...(ctx.steerInbox?.delivered() ?? []),
+        ...limitWrapUpNotes(),
+      ];
+      rejectedRequestRecoveryMessages = projectHandoffNotes(
+        [
+          { role: "user", content: summaryText },
+          { role: "user", content: POST_SUMMARIZATION_CONTINUATION_PROMPT },
+        ],
+        handoffNotes,
+        1,
+      );
+      return preparePlatformAuthorizationForModel(
+        rejectedRequestRecoveryMessages,
+        hasPlatformAnnotationContext(),
+        activeStepModelName,
+      )
+        .map((message) => message.content)
+        .join("\n\n");
+    } finally {
+      diagnostic?.end();
+    }
   };
   const commitRejectedRequestSummary = (
     summary: string,

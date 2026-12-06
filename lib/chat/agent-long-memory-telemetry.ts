@@ -44,9 +44,37 @@ type MemoryCheckpointPhase =
 type MemoryOperation =
   "prepare_step" | "provider_stream" | "tool_execution" | "step_finalize";
 
+const INFERENCE_COMPACTION_STAGES = [
+  "preparing_inputs",
+  "compaction_outstanding",
+  "handling_result",
+] as const;
+const COMPLETION_RECEIPTS = ["not_observed", "observed"] as const;
+
+/**
+ * Fixed-enum state of one active Inference request-size compaction. Receipts
+ * record that a phase completion callback ran (errors included), not success.
+ */
+export type InferenceRequestSizeCompactionSnapshot = {
+  stage: (typeof INFERENCE_COMPACTION_STAGES)[number];
+  summaryGeneration: (typeof COMPLETION_RECEIPTS)[number];
+  transcriptSaving: (typeof COMPLETION_RECEIPTS)[number];
+};
+
+type InferenceRequestSizeCompactionFields = {
+  version: 1;
+  stage: InferenceRequestSizeCompactionSnapshot["stage"];
+  summary_generation_completion: InferenceRequestSizeCompactionSnapshot["summaryGeneration"];
+  transcript_saving_completion: InferenceRequestSizeCompactionSnapshot["transcriptSaving"];
+};
+
 export type AgentMemoryActivity =
   | { operation: MemoryOperation }
-  | { delta: "text" | "reasoning" | "tool_input"; utf16Units: number };
+  | { delta: "text" | "reasoning" | "tool_input"; utf16Units: number }
+  /** null removes the snapshot from later checkpoints. */
+  | {
+      inferenceRequestSizeCompaction: InferenceRequestSizeCompactionSnapshot | null;
+    };
 
 type MemoryCheckpointInput = {
   phase: MemoryCheckpointPhase;
@@ -76,6 +104,7 @@ type MemoryCheckpointEvent = V8MemoryFields &
     stream_tool_input_utf16_units: number;
     stream_max_delta_utf16_units: number;
     stream_last_chunk_age_ms?: number;
+    inference_request_size_compaction?: InferenceRequestSizeCompactionFields;
     checkpoint_reason:
       | "initial"
       | "forced"
@@ -244,6 +273,7 @@ export class AgentLongMemoryTelemetry {
   private streamReasoningUnits = 0;
   private streamToolInputUnits = 0;
   private streamMaxDeltaUnits = 0;
+  private inferenceCompaction: InferenceRequestSizeCompactionFields | undefined;
 
   /** Bind local readers without changing checkpoint selection or sampling cadence. */
   constructor(private readonly options: AgentLongMemoryTelemetryOptions) {
@@ -275,6 +305,27 @@ export class AgentLongMemoryTelemetry {
 
   recordActivity(activity: AgentMemoryActivity): void {
     try {
+      if ("inferenceRequestSizeCompaction" in activity) {
+        const snapshot = activity.inferenceRequestSizeCompaction;
+        if (snapshot === null) {
+          this.inferenceCompaction = undefined;
+          return;
+        }
+        if (
+          !INFERENCE_COMPACTION_STAGES.includes(snapshot.stage) ||
+          !COMPLETION_RECEIPTS.includes(snapshot.summaryGeneration) ||
+          !COMPLETION_RECEIPTS.includes(snapshot.transcriptSaving)
+        )
+          return;
+        // Copy only the validated enums; never retain the caller's object.
+        this.inferenceCompaction = {
+          version: 1,
+          stage: snapshot.stage,
+          summary_generation_completion: snapshot.summaryGeneration,
+          transcript_saving_completion: snapshot.transcriptSaving,
+        };
+        return;
+      }
       const now = this.now();
       if ("operation" in activity) {
         if (
@@ -286,6 +337,9 @@ export class AgentLongMemoryTelemetry {
           ].includes(activity.operation)
         )
           return;
+        // Compaction runs inside one provider request. A later lifecycle
+        // boundary must not inherit its state if the runner never cleared it.
+        this.inferenceCompaction = undefined;
         this.activeOperation = activity.operation;
         this.operationStartedAt = now;
         return;
@@ -415,6 +469,11 @@ export class AgentLongMemoryTelemetry {
           this.lastChunkAt === undefined
             ? undefined
             : finiteNonNegative(now - this.lastChunkAt),
+        // Present only while an Inference request-size compaction is active.
+        // It cannot identify which pending work allocated memory.
+        ...(this.inferenceCompaction && {
+          inference_request_size_compaction: { ...this.inferenceCompaction },
+        }),
         checkpoint_reason: reason,
         // Time between successful in-process samples, not a physical OOM peak
         // or proof of why a callback/log export was absent before a kill.
