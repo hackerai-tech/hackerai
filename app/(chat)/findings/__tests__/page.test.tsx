@@ -1138,6 +1138,7 @@ describe("FindingsPage", () => {
       fireEvent.keyDown(detailDialog(), { key, ...init });
     const openRow = (title: string) =>
       fireEvent.click(screen.getByRole("link", { name: new RegExp(title) }));
+    const announcement = () => screen.getByTestId("finding-step-announcement");
 
     beforeEach(() => {
       mockUsePaginatedQuery.mockReturnValue({
@@ -1161,11 +1162,19 @@ describe("FindingsPage", () => {
       expect(push).toHaveBeenCalledTimes(1);
       expect(previousButton()).toBeEnabled();
       expect(nextButton()).toBeEnabled();
+      // Opening a row is announced by the dialog itself, not the live region.
+      expect(announcement()).toHaveAttribute("role", "status");
+      expect(announcement()).toHaveAttribute("aria-live", "polite");
+      expect(announcement()).toBeEmptyDOMElement();
 
       press("j");
       expect(window.location.search).toBe("?q=idor&finding=finding-c");
-      // The dialog is renamed for the finding it now shows.
+      // The dialog is renamed for the finding it now shows, and the step is
+      // announced, since a renamed dialog is not.
       expect(screen.getByRole("dialog", { name: "Charlie XSS" })).toBeVisible();
+      expect(announcement()).toHaveTextContent(
+        "Charlie XSS, finding 3 of 3 loaded",
+      );
       // The last loaded row: no Next, and no request for another page.
       expect(nextButton()).toBeDisabled();
       press("j");
@@ -1182,6 +1191,9 @@ describe("FindingsPage", () => {
 
       fireEvent.click(nextButton());
       expect(window.location.search).toBe("?q=idor&finding=finding-b");
+      expect(announcement()).toHaveTextContent(
+        "Bravo SSRF, finding 2 of 3 loaded",
+      );
       // Stepping replaced the opened entry instead of stacking new ones.
       expect(push).toHaveBeenCalledTimes(1);
       push.mockRestore();
@@ -1194,6 +1206,59 @@ describe("FindingsPage", () => {
         expect(window.location.search).toBe("?q=idor");
         expect(screen.getByRole("link", { name: /Bravo SSRF/ })).toHaveFocus();
       });
+    });
+
+    it("focuses the shown finding's heading when Next reaches the end", () => {
+      render(<Page />);
+      openRow("Bravo SSRF");
+      fireEvent.click(nextButton());
+      expect(nextButton()).toBeDisabled();
+      expect(
+        screen.getByRole("heading", { name: "Charlie XSS" }),
+      ).toHaveFocus();
+      expect(announcement()).toHaveTextContent(
+        "Charlie XSS, finding 3 of 3 loaded",
+      );
+    });
+
+    it("reopens the stepped-to finding with browser Forward after closing", async () => {
+      render(<Page />);
+      openRow("Alpha IDOR");
+      press("j");
+      fireEvent.click(screen.getByRole("button", { name: "Back to Findings" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+      window.history.forward();
+      await waitFor(() =>
+        expect(
+          screen.getByRole("dialog", { name: "Bravo SSRF" }),
+        ).toBeVisible(),
+      );
+      expect(window.location.search).toBe("?finding=finding-b");
+      // The re-entered entry is still owned: closing goes back to the list.
+      fireEvent.click(
+        screen.getByRole("button", { name: "Close vulnerability report" }),
+      );
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog")).toBeNull();
+        expect(window.location.search).toBe("");
+      });
+    });
+
+    it("disables both controls once the open row leaves the loaded list", () => {
+      const view = render(<Page />);
+      openRow("Bravo SSRF");
+      mockUsePaginatedQuery.mockReturnValue({
+        results: [rows[0], rows[2]],
+        status: "Exhausted",
+        loadMore: jest.fn(),
+      });
+      view.rerender(<Page />);
+      expect(screen.getByRole("dialog", { name: "Bravo SSRF" })).toBeVisible();
+      expect(previousButton()).toBeDisabled();
+      expect(nextButton()).toBeDisabled();
+      press("j");
+      expect(window.location.search).toBe("?finding=finding-b");
     });
 
     it("keeps browser Back closing the detail after stepping", async () => {
@@ -1217,11 +1282,18 @@ describe("FindingsPage", () => {
         key: "j",
       });
       const field = document.createElement("input");
+      const choice = document.createElement("select");
       const editor = document.createElement("div");
       editor.setAttribute("contenteditable", "true");
-      detailDialog().append(field, editor);
-      fireEvent.keyDown(field, { key: "j" });
-      fireEvent.keyDown(editor, { key: "k" });
+      const textbox = document.createElement("div");
+      textbox.setAttribute("role", "textbox");
+      const combobox = document.createElement("div");
+      combobox.setAttribute("role", "combobox");
+      detailDialog().append(field, choice, editor, textbox, combobox);
+      for (const target of [field, choice, editor, textbox, combobox]) {
+        fireEvent.keyDown(target, { key: "j" });
+      }
+      press("j", { isComposing: true });
       for (const modifier of ["ctrlKey", "metaKey", "altKey", "shiftKey"]) {
         press("j", { [modifier]: true });
       }
@@ -1283,15 +1355,18 @@ describe("FindingsPage", () => {
       expect(window.location.search).toBe("?finding=finding-a");
     });
 
-    it("names the dialog after the loaded finding, with a fallback until then", () => {
+    it("names the dialog after the loaded finding, with a fallback otherwise", () => {
       mockSearchParams.set("finding", "finding-b");
       window.history.replaceState({}, "", "/findings?finding=finding-b");
-      let loaded = false;
+      let state: "loading" | "failed" | "deleted" | "loaded" = "loading";
       mockUseQuery.mockImplementation((ref: unknown, args: any) =>
         args?.findingId
-          ? loaded
-            ? rows.find((row) => row.finding_id === args.findingId)
-            : undefined
+          ? {
+              loading: undefined,
+              failed: new Error("Function execution timed out"),
+              deleted: null,
+              loaded: rows.find((row) => row.finding_id === args.findingId),
+            }[state]
           : answerQuery(ref, args),
       );
       const view = render(<Page />);
@@ -1299,8 +1374,27 @@ describe("FindingsPage", () => {
       expect(
         screen.getByRole("dialog", { name: "Vulnerability Report" }),
       ).toBeVisible();
+      // The name comes from the dialog's own attributes; the title element
+      // Radix requires is not a second heading.
+      expect(
+        screen.queryByRole("heading", { name: "Vulnerability Report" }),
+      ).toBeNull();
 
-      loaded = true;
+      state = "failed";
+      view.rerender(<Page />);
+      expect(screen.getByText("Could not load finding")).toBeVisible();
+      expect(
+        screen.getByRole("dialog", { name: "Vulnerability Report" }),
+      ).toBeVisible();
+
+      state = "deleted";
+      view.rerender(<Page />);
+      expect(screen.getByText("Finding deleted")).toBeVisible();
+      expect(
+        screen.getByRole("dialog", { name: "Vulnerability Report" }),
+      ).toBeVisible();
+
+      state = "loaded";
       view.rerender(<Page />);
       expect(screen.getByRole("dialog", { name: "Bravo SSRF" })).toBeVisible();
     });

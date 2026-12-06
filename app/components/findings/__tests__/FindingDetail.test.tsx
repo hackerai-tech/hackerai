@@ -456,6 +456,9 @@ describe("FindingDetail", () => {
       expect(previous()).toHaveAttribute("title", "Previous finding (K)");
       expect(next()).toBeEnabled();
       expect(next()).toHaveAttribute("title", "Next finding (J)");
+      // Shortcut keys are the unshifted characters that trigger them.
+      expect(previous()).toHaveAttribute("aria-keyshortcuts", "k");
+      expect(next()).toHaveAttribute("aria-keyshortcuts", "j");
       // At least 44px to tap on narrow screens.
       expect(next()).toHaveClass("size-11", "sm:size-8");
       fireEvent.click(previous());
@@ -510,9 +513,103 @@ describe("FindingDetail", () => {
       fireEvent.click(next());
       rerender(show(third, false));
       expect(scrollArea.scrollTop).toBe(0);
-      // Next is now disabled, so focus moves to the detail itself.
+      // Next is now disabled, so focus moves to the finding's heading, which
+      // announces the title.
       expect(next()).toBeDisabled();
-      expect(scrollArea).toHaveFocus();
+      expect(screen.getByRole("heading", { name: "Third" })).toHaveFocus();
+    });
+
+    it("does not move focus later for a step that returned to the same finding", () => {
+      const show = (shown: FindingDetailRecord | undefined) => (
+        <FindingDetail
+          finding={shown}
+          surface="findings_page"
+          onRequestClose={jest.fn()}
+          navigation={navigationProps(true, true)}
+        />
+      );
+      const third = { ...finding, finding_id: "finding-3", title: "Third" };
+      const { rerender } = render(show(finding));
+      fireEvent.click(next());
+      // The step never landed: loading, then the same finding again.
+      rerender(show(undefined));
+      rerender(show(finding));
+      const overview = screen.getByRole("tab", { name: "Overview" });
+      overview.focus();
+      // A later change of finding without a button (J or K) leaves focus be.
+      rerender(show(third));
+      expect(overview).toHaveFocus();
+    });
+
+    it("keeps Previous and Next while the finding loads or is deleted", () => {
+      const steps = navigationProps(true, true);
+      const show = (shown: FindingDetailRecord | null | undefined) => (
+        <FindingDetail
+          finding={shown}
+          surface="findings_page"
+          onRequestClose={jest.fn()}
+          navigation={steps}
+        />
+      );
+      const { rerender } = render(show(undefined));
+      expect(screen.getByText("Loading finding…")).toBeVisible();
+      fireEvent.click(next());
+      expect(steps.onNext).toHaveBeenCalledTimes(1);
+
+      rerender(show(null));
+      expect(screen.getByText("Finding deleted")).toBeVisible();
+      fireEvent.click(previous());
+      expect(steps.onPrevious).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not carry a closure or closure draft to the next finding", async () => {
+      const mutation = useMutation({} as any) as jest.Mock;
+      mutation.mockResolvedValue({ closed: true, closed_at: 2 });
+      const show = (shown: FindingDetailRecord) => (
+        <FindingDetail
+          finding={shown}
+          surface="findings_page"
+          onRequestClose={jest.fn()}
+          navigation={navigationProps(true, true)}
+        />
+      );
+      const second = { ...finding, finding_id: "finding-2", title: "Second" };
+      const third = { ...finding, finding_id: "finding-3", title: "Third" };
+      const startClosing = async () => {
+        await openMore();
+        await userEvent.click(
+          screen.getByRole("menuitem", { name: /Close finding/ }),
+        );
+      };
+      const { rerender } = render(show(finding));
+
+      await startClosing();
+      fireEvent.change(screen.getByLabelText(/Closure note/), {
+        target: { value: "Fixed in release 42." },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Close finding" }));
+      await waitFor(() =>
+        expect(screen.getByText("Fixed in release 42.")).toBeVisible(),
+      );
+
+      rerender(show(second));
+      expect(screen.getByText("Unreviewed")).toBeVisible();
+      expect(screen.queryByText("Fixed in release 42.")).toBeNull();
+      expect(screen.queryByText("Already fixed")).toBeNull();
+
+      // An unsaved draft on the second finding stays with it.
+      await startClosing();
+      fireEvent.click(screen.getByLabelText("False positive"));
+      fireEvent.change(screen.getByLabelText(/Closure note/), {
+        target: { value: "Draft for the second finding" },
+      });
+      rerender(show(third));
+      expect(
+        screen.queryByRole("dialog", { name: "Close finding" }),
+      ).toBeNull();
+      await startClosing();
+      expect(screen.getByLabelText("Already fixed")).toBeChecked();
+      expect(screen.getByLabelText(/Closure note/)).toHaveValue("");
     });
   });
 });
@@ -886,5 +983,31 @@ describe("finding query recovery", () => {
     rerender(<FindingDetail findingId="finding-1" />);
     expect(screen.getByText("Confirmed IDOR")).toBeVisible();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("lets the findings page skip a finding that failed to load", () => {
+    setMockQueryResult(new Error("Function execution timed out"));
+    const onNext = jest.fn();
+    render(
+      <FindingDetail
+        findingId="finding-1"
+        surface="findings_page"
+        onRequestClose={jest.fn()}
+        navigation={{
+          hasPrevious: false,
+          hasNext: true,
+          onPrevious: jest.fn(),
+          onNext,
+        }}
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Could not load finding",
+    );
+    expect(
+      screen.getByRole("button", { name: "Previous finding (K)" }),
+    ).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Next finding (J)" }));
+    expect(onNext).toHaveBeenCalledTimes(1);
   });
 });
