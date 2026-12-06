@@ -296,6 +296,7 @@ process.exit(Number(process.env.FAKE_CLI_EXIT || 0));
     ];
     // No recorded OPEN in this root, so these packets have room for c1.
     rmSync(`${root}/open-receipt.json`);
+    let verifiedRefusals = 0;
     for (const [args, overrides, socket, code] of refused) {
       const label = JSON.stringify([args, overrides, socket]);
       rmSync(`${root}/close-receipt.json`, { force: true });
@@ -307,9 +308,16 @@ process.exit(Number(process.env.FAKE_CLI_EXIT || 0));
         rmSync(`${sockets}/default.sock`, { force: true });
         writeFileSync(`${sockets}/default.sock`, "", { mode: 0o600 });
       } else listen("default");
-      if (socket === "unreadable") chmodSync(sockets, 0o000);
-      const result = run(args, overrides);
-      if (socket === "unreadable") chmodSync(sockets, 0o700);
+      const restrictSearch = socket === "unreadable";
+      if (restrictSearch) chmodSync(sockets, 0o000);
+      let result: ReturnType<typeof run>;
+      try {
+        // Skip just this case when the runner can still search the directory.
+        if (restrictSearch && existsSync(`${sockets}/default.sock`)) continue;
+        result = run(args, overrides);
+      } finally {
+        if (restrictSearch) chmodSync(sockets, 0o700);
+      }
       assert.equal(result.status, Number(overrides.FAKE_CLI_EXIT ?? 0));
       // The stand-in cannot remove what the wrapper refused for type or access.
       rmSync(`${sockets}/default.sock`, { force: true });
@@ -323,6 +331,7 @@ process.exit(Number(process.env.FAKE_CLI_EXIT || 0));
         helper({ action: "stream_status" }).stdout.includes('"c1"'),
         false,
       );
+      verifiedRefusals++;
     }
 
     // close --all also closes the selected session.
@@ -366,7 +375,7 @@ process.exit(Number(process.env.FAKE_CLI_EXIT || 0));
     assert.deepEqual(reported("default"), [2, undefined]);
     rmSync(proof);
     assert.deepEqual(reported("default"), [0, undefined]);
-    return { refused: refused.length };
+    return { refused: verifiedRefusals };
   } finally {
     lifecycle("cleanup");
     rmSync(bin, { recursive: true, force: true });
