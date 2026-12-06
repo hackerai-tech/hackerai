@@ -113,9 +113,35 @@ export async function resolvePullRequests(api, repo, eventName, event) {
     else {
       if (!/^[a-f0-9]{40}$/.test(run.head_sha ?? ""))
         throw new Error("Invalid event commit");
-      candidates = (
-        await pages(api, `/repos/${repo}/commits/${run.head_sha}/pulls`)
-      ).map((pr) => pr.number);
+      const headRepository = run.head_repository;
+      if (
+        eventName === "workflow_run" &&
+        run.event === "pull_request" &&
+        Number.isSafeInteger(headRepository?.id) &&
+        headRepository.owner?.login &&
+        run.head_branch
+      ) {
+        // A fork run can have no PR association in either GitHub response.
+        const filters = new URLSearchParams({
+          state: "open",
+          base: "main",
+          head: `${headRepository.owner.login}:${run.head_branch}`,
+        });
+        candidates = (await pages(api, `/repos/${repo}/pulls?${filters}`))
+          .filter(
+            (pr) =>
+              pr.state === "open" &&
+              pr.base?.ref === "main" &&
+              pr.head?.repo?.id === headRepository.id &&
+              pr.head.ref === run.head_branch &&
+              pr.head.sha === run.head_sha,
+          )
+          .map((pr) => pr.number);
+      } else {
+        candidates = (
+          await pages(api, `/repos/${repo}/commits/${run.head_sha}/pulls`)
+        ).map((pr) => pr.number);
+      }
     }
   }
   if (candidates.some((number) => !validNumber(number)))
