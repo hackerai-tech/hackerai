@@ -247,9 +247,15 @@ describe("projects", () => {
           .mockResolvedValueOnce({ ...project, deletion_started_at: 10 }),
         patch,
         delete: deleteDocument,
-        query: jest.fn<any>().mockReturnValue({
-          withIndex,
-        }),
+        query: jest.fn<any>((table) =>
+          table === "saved_logins"
+            ? {
+                withIndex: jest.fn<any>().mockReturnValue({
+                  take: jest.fn<any>().mockResolvedValue([]),
+                }),
+              }
+            : { withIndex },
+        ),
       },
       scheduler: { runAfter: jest.fn() },
     };

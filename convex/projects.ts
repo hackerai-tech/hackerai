@@ -12,6 +12,7 @@ import { validateServiceKey } from "./lib/utils";
 import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
 import { resolveBranchedFromTitle } from "./lib/branchedChatTitle";
 import { getSidebarChatAttention } from "./lib/sidebarChatAttention";
+import { deleteProjectSavedLoginsBatch } from "./lib/savedLoginCascade";
 
 const MAX_PROJECT_NAME_LENGTH = 80;
 const MAX_FOLDER_PATH_LENGTH = 4096;
@@ -109,7 +110,12 @@ const detachNextProjectTasksBatch = async (
     });
   }
 
-  if (tasks.length > PROJECT_TASK_DETACH_BATCH_SIZE) {
+  if (
+    tasks.length > PROJECT_TASK_DETACH_BATCH_SIZE ||
+    // Saved logins hold ciphertext bound to this project: delete them before
+    // the project row so none outlives it.
+    (await deleteProjectSavedLoginsBatch(ctx, userId, projectId))
+  ) {
     await ctx.scheduler.runAfter(0, internal.projects.detachProjectTasksBatch, {
       projectId,
       userId,

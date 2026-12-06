@@ -706,6 +706,14 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
       { _id: "review-receipt-user", user_id: userId },
       { _id: "review-receipt-other", user_id: otherUserId },
     ],
+    saved_logins: [
+      { _id: "saved-login-user", user_id: userId, scope: "personal" },
+      { _id: "saved-login-other", user_id: otherUserId, scope: "personal" },
+    ],
+    browser_handoffs: [
+      { _id: "handoff-user", user_id: userId, chat_id: "chat-1" },
+      { _id: "handoff-other", user_id: otherUserId, chat_id: "chat-other-id" },
+    ],
     revenue_events: [
       {
         _id: "revenue-user-entity",
@@ -990,6 +998,10 @@ describe("userDeletion", () => {
     expect(
       row(tables, "finding_report_schedules", "schedule-other"),
     ).toBeTruthy();
+    expect(row(tables, "saved_logins", "saved-login-user")).toBeUndefined();
+    expect(row(tables, "saved_logins", "saved-login-other")).toBeTruthy();
+    expect(row(tables, "browser_handoffs", "handoff-user")).toBeUndefined();
+    expect(row(tables, "browser_handoffs", "handoff-other")).toBeTruthy();
     expect(row(tables, "chats", "chat-other")).toBeTruthy();
     expect(
       row(tables, "finding_variant_hunts", "variant-hunt-user"),

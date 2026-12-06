@@ -50,6 +50,8 @@ export const USER_DELETION_TABLE_POLICY = {
     "subagent_runs",
     "new_payer_enforcements",
     "new_payer_reviews",
+    "saved_logins",
+    "browser_handoffs",
   ],
   anonymize: [
     "usage_logs",
@@ -525,6 +527,18 @@ async function cleanupUserDataForUser(
   >(ctx, budget, "new_payer_reviews", "by_user", (q) =>
     q.eq("user_id", userId),
   );
+  const savedLoginsBatch = await collectByIndexBatch<Doc<"saved_logins">>(
+    ctx,
+    budget,
+    "saved_logins",
+    "by_user",
+    (q) => q.eq("user_id", userId),
+  );
+  const browserHandoffsBatch = await collectByIndexBatch<
+    Doc<"browser_handoffs">
+  >(ctx, budget, "browser_handoffs", "by_user_id", (q) =>
+    q.eq("user_id", userId),
+  );
   const localSandboxTokensBatch = await collectByIndexBatch<
     Doc<"local_sandbox_tokens">
   >(ctx, budget, "local_sandbox_tokens", "by_user_id", (q) =>
@@ -652,6 +666,8 @@ async function cleanupUserDataForUser(
     subagentRunsBatch,
     newPayerEnforcementBatch,
     newPayerReviewBatch,
+    savedLoginsBatch,
+    browserHandoffsBatch,
   ];
   stats.hasMore ||= deletionBatches.some((batch) => batch.hasMore);
 
@@ -889,6 +905,14 @@ async function cleanupUserDataForUser(
     stats,
     "research_user_profiles",
     researchUserProfiles,
+    mode,
+  );
+  await deleteDocs(ctx, stats, "saved_logins", savedLoginsBatch.docs, mode);
+  await deleteDocs(
+    ctx,
+    stats,
+    "browser_handoffs",
+    browserHandoffsBatch.docs,
     mode,
   );
 

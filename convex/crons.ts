@@ -3,6 +3,10 @@ import { internal } from "./_generated/api";
 import { internalAction } from "./lib/serviceFunctions";
 import { v } from "convex/values";
 import { NEW_PAYER_REVIEW_RETENTION_MS } from "./newPayerReviews";
+import {
+  SAVED_LOGIN_PURGE_BATCH_SIZE,
+  SAVED_LOGIN_STALE_TTL_MS,
+} from "./savedLogins";
 
 const FEEDBACK_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
 
@@ -147,6 +151,36 @@ export const runNewPayerReviewPurge = internalAction({
   },
 });
 
+/**
+ * Delete saved logins unused for SAVED_LOGIN_STALE_TTL_MS, with the same
+ * follow-up scheduling as the purges above.
+ */
+export const runStaleSavedLoginsPurge = internalAction({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    const cutoff = Date.now() - SAVED_LOGIN_STALE_TTL_MS;
+    const limit = SAVED_LOGIN_PURGE_BATCH_SIZE;
+    let lastDeletedCount = 0;
+    for (let i = 0; i < 10; i++) {
+      const { deletedCount } = await ctx.runMutation(
+        internal.savedLogins.purgeStale,
+        { cutoffTimeMs: cutoff, limit },
+      );
+      lastDeletedCount = deletedCount;
+      if (deletedCount < limit) break;
+    }
+    if (lastDeletedCount === limit) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.crons.runStaleSavedLoginsPurge,
+        {},
+      );
+    }
+    return null;
+  },
+});
+
 const crons = cronJobs();
 crons.interval(
   "maintain temporary abuse email queue",
@@ -187,6 +221,13 @@ crons.interval(
   "purge new payer review receipts older than 90d",
   { hours: 24 },
   internal.crons.runNewPayerReviewPurge,
+  {},
+);
+
+crons.interval(
+  "purge saved logins unused for 90d",
+  { hours: 24 },
+  internal.crons.runStaleSavedLoginsPurge,
   {},
 );
 

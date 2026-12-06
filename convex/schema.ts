@@ -527,7 +527,39 @@ export default defineSchema({
     updated_at: v.number(),
   })
     .index("by_session_id", ["session_id"])
-    .index("by_chat_and_agent", ["chat_id", "agent_id"]),
+    .index("by_chat_and_agent", ["chat_id", "agent_id"])
+    .index("by_user_id", ["user_id"]),
+
+  // Encrypted browser state for authorized test accounts. Only the Trigger
+  // worker holds SAVED_LOGIN_KEYS: Convex stores and deletes the envelope but
+  // never decrypts it and never returns it to a client.
+  saved_logins: defineTable({
+    user_id: v.string(),
+    scope: v.union(v.literal("project"), v.literal("personal")),
+    project_id: v.optional(v.id("projects")),
+    name: v.string(),
+    account_role: v.string(),
+    target_origin: v.string(),
+    envelope: v.string(),
+    key_version: v.string(),
+    check_path: v.optional(v.string()),
+    identity_marker: v.optional(v.string()),
+    status: v.union(
+      v.literal("verified"),
+      v.literal("logged_out"),
+      v.literal("unknown"),
+    ),
+    revision: v.number(),
+    last_verified_at: v.optional(v.number()),
+    last_used_at: v.optional(v.number()),
+    created_at: v.number(),
+    updated_at: v.number(),
+  })
+    .index("by_user", ["user_id"])
+    .index("by_user_and_scope", ["user_id", "scope"])
+    .index("by_user_and_project", ["user_id", "project_id"])
+    // updated_at is the purge fallback for rows that were never used.
+    .index("by_last_used", ["last_used_at", "updated_at"]),
 
   // Backend-only bounded replay state. Never copied into shared/branched chats.
   model_history: defineTable({
