@@ -1,0 +1,513 @@
+/** @jest-environment node */
+import { execFile } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage } from "node:http";
+import type { AddressInfo } from "node:net";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import {
+  BountyReportError,
+  canExportBountyReport,
+  checkBountyReport,
+  findBountyReportSecrets,
+  renderBountyReportMarkdown,
+  renderCurlCommand,
+  renderRawHttpRequest,
+  type BountyReport,
+  type BountyRequest,
+} from "../bounty-report";
+import { parseCvss40Vector, type Cvss40Basis } from "../cvss40";
+
+const cvss40 = (vector: string) => {
+  const result = parseCvss40Vector(vector);
+  if (!result.ok) throw new Error(result.error);
+  return result.metrics;
+};
+
+// Not a credential: a fixed, obviously synthetic value with the shape of an
+// opaque session token (mixed case, digits, 40 characters).
+const LEAKED_SESSION = "q7Rz2Lm9Xc4Vb8Nk1Ty6Hp3Wd5Fg0Js2Qa7Ue9Ko4";
+
+const evidence = (...steps: number[]) => ({ kind: "evidence" as const, steps });
+const assumption = (note: string) => ({ kind: "assumption" as const, note });
+
+const basis: Cvss40Basis = {
+  attack_vector: evidence(2),
+  attack_complexity: evidence(2),
+  attack_requirements: assumption("No precondition observed"),
+  privileges_required: evidence(2),
+  user_interaction: evidence(2),
+  vulnerable_confidentiality: evidence(2),
+  vulnerable_integrity: evidence(3, 4),
+  vulnerable_availability: assumption("Availability not tested"),
+  subsequent_confidentiality: assumption("Downstream not tested"),
+  subsequent_integrity: assumption("Downstream not tested"),
+  subsequent_availability: assumption("Downstream not tested"),
+};
+
+const draftsIdor = (): BountyReport => ({
+  title:
+    "IDOR in the drafts API lets any user read and overwrite another user's draft",
+  asset: "https://app.example.test",
+  cwe: { id: 639, name: "Authorization Bypass Through User-Controlled Key" },
+  cvss31: {
+    attack_vector: "N",
+    attack_complexity: "L",
+    privileges_required: "L",
+    user_interaction: "N",
+    scope: "U",
+    confidentiality: "L",
+    integrity: "L",
+    availability: "N",
+  },
+  cvss40: {
+    metrics: cvss40(
+      "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N",
+    ),
+    basis,
+  },
+  impact:
+    "Any signed-in user can read and replace the content of another user's unpublished draft.",
+  accounts: [
+    { name: "User A", role: "attacker", session: "<USER_A_SESSION>" },
+    { name: "User B", role: "victim", session: "<USER_B_SESSION>" },
+  ],
+  steps: [
+    {
+      kind: "setup",
+      actor: "User B",
+      action: "Create a draft and note its ID (10482).",
+      provenance: "reconstructed",
+      request: {
+        method: "POST",
+        url: "https://app.example.test/api/v2/drafts",
+        headers: [
+          ["Cookie", "session=<USER_B_SESSION>"],
+          ["Content-Type", "application/json"],
+        ],
+        body: '{"title":"Q3 plan","body":"Original text"}',
+      },
+      response: {
+        status: 201,
+        reason: "Created",
+        headers: [["Content-Type", "application/json"]],
+        body: '{"id":10482,"title":"Q3 plan"}',
+      },
+    },
+    {
+      kind: "exploit",
+      actor: "User A",
+      action: "Read User B's draft by its ID.",
+      provenance: "captured",
+      request: {
+        method: "GET",
+        url: "https://app.example.test/api/v2/drafts/10482",
+        headers: [["Cookie", "session=<USER_A_SESSION>"]],
+      },
+      response: {
+        status: 200,
+        reason: "OK",
+        headers: [["Content-Type", "application/json"]],
+        // The server echoes the owner's live session: it must not survive.
+        body: `{"id":10482,"owner":"user-b","title":"Q3 plan","body":"Original text","debug":{"owner_session":"${LEAKED_SESSION}"}}`,
+      },
+    },
+    {
+      kind: "exploit",
+      actor: "User A",
+      action: "Overwrite the draft.",
+      provenance: "captured",
+      request: {
+        method: "PUT",
+        url: "https://app.example.test/api/v2/drafts/10482",
+        headers: [
+          ["Cookie", "session=<USER_A_SESSION>"],
+          ["Content-Type", "application/json"],
+        ],
+        body: '{"body":"Replaced by User A"}',
+      },
+      response: { status: 204, reason: "No Content", headers: [] },
+    },
+    {
+      kind: "verify",
+      actor: "User B",
+      action: "Reload the draft and see User A's text.",
+      provenance: "captured",
+      request: {
+        method: "GET",
+        url: "https://app.example.test/api/v2/drafts/10482",
+        headers: [["Cookie", "session=<USER_B_SESSION>"]],
+      },
+      response: {
+        status: 200,
+        reason: "OK",
+        headers: [["Content-Type", "application/json"]],
+        body: '{"id":10482,"title":"Q3 plan","body":"Replaced by User A"}',
+      },
+    },
+    {
+      kind: "control",
+      actor: "User A",
+      action: "List drafts: User B's draft is not among User A's own.",
+      provenance: "captured",
+      request: {
+        method: "GET",
+        url: "https://app.example.test/api/v2/drafts",
+        headers: [["Cookie", "session=<USER_A_SESSION>"]],
+      },
+      response: {
+        status: 200,
+        reason: "OK",
+        headers: [["Content-Type", "application/json"]],
+        body: '{"drafts":[{"id":10477,"title":"Notes"}]}',
+      },
+    },
+  ],
+});
+
+/**
+ * Compare with a reviewed rendering in fixtures/bounty-report. After an
+ * intended change, rerun with UPDATE_BOUNTY_GOLDENS=1 and review the diff.
+ */
+const expectGolden = (name: string, markdown: string) => {
+  const path = join(__dirname, "fixtures", "bounty-report", name);
+  if (process.env.UPDATE_BOUNTY_GOLDENS === "1") {
+    writeFileSync(path, markdown);
+  }
+  expect(markdown).toBe(readFileSync(path, "utf8").replace(/\r\n/g, "\n"));
+};
+
+describe("bug bounty report Markdown", () => {
+  it("renders a full report with accounts, steps, a control and the CVSS basis", () => {
+    expectGolden("drafts-idor.md", renderBountyReportMarkdown(draftsIdor()));
+  });
+
+  it("renders a minimal report without optional sections", () => {
+    const report: BountyReport = {
+      title: "Stack trace on malformed export request",
+      asset: "https://api.example.test",
+      cvss40: {
+        metrics: cvss40(
+          "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N",
+        ),
+        basis: {},
+      },
+      impact: "The error page reveals internal file paths.",
+      accounts: [],
+      steps: [
+        {
+          kind: "exploit",
+          action: "Request an export with an unknown format.",
+          provenance: "reconstructed",
+          request: {
+            method: "GET",
+            url: "https://api.example.test/v1/export?format=%00",
+            headers: [],
+          },
+        },
+      ],
+    };
+    expectGolden("minimal.md", renderBountyReportMarkdown(report));
+  });
+
+  it("never lets a live session echoed in a response body into the report", () => {
+    const markdown = renderBountyReportMarkdown(draftsIdor(), {
+      "credential-1": "keep",
+    });
+    expect(markdown).not.toContain(LEAKED_SESSION);
+    expect(findBountyReportSecrets(draftsIdor())).toEqual([
+      {
+        id: "credential-1",
+        kind: "credential",
+        confidence: "high",
+        steps: [2],
+      },
+    ]);
+  });
+
+  it("does not cut a long response body through a secret", () => {
+    const report = draftsIdor();
+    const step = report.steps[1];
+    const padding = "x".repeat(1_990);
+    const body = `${padding}"${LEAKED_SESSION}"${"y".repeat(500)}`;
+    const markdown = renderBountyReportMarkdown({
+      ...report,
+      steps: [
+        report.steps[0],
+        {
+          ...step,
+          request: {
+            ...step.request!,
+            headers: [["Authorization", `Bearer ${LEAKED_SESSION}`]],
+          },
+          response: { ...step.response!, body },
+        },
+      ],
+    });
+    // Neither the token nor a recognisable prefix of it survives the trim.
+    expect(markdown).not.toContain(LEAKED_SESSION.slice(0, 8));
+    expect(markdown).toContain(
+      `${padding}"\n[... 542 more characters trimmed]`,
+    );
+  });
+});
+
+describe("before you submit checks", () => {
+  it("passes the secrets, control and CVSS checks, warning on scope and the reconstructed step", () => {
+    const checks = checkBountyReport(draftsIdor());
+    expect(checks).toEqual([
+      {
+        id: "scope",
+        status: "warn",
+        message:
+          "Scope not checked: confirm the asset is in the program's scope before submitting.",
+      },
+      {
+        id: "steps",
+        status: "warn",
+        message:
+          "Step 1 is reconstructed, not captured: check it against the target.",
+      },
+      { id: "control", status: "pass", message: "Negative control in step 5." },
+      { id: "secrets", status: "pass", message: "1 secret redacted." },
+      {
+        id: "cvss",
+        status: "pass",
+        message:
+          "Every CVSS 4.0 metric cites a step or is marked as an assumption.",
+      },
+    ]);
+    expect(canExportBountyReport(checks)).toBe(true);
+  });
+
+  it("warns when there is no control step", () => {
+    const report = draftsIdor();
+    const checks = checkBountyReport({
+      ...report,
+      steps: report.steps.slice(0, 4),
+    });
+    expect(checks.find((check) => check.id === "control")).toEqual({
+      id: "control",
+      status: "warn",
+      message:
+        "No control step: show that the request fails for an account that should not have access.",
+    });
+  });
+
+  it("blocks export on a likely secret until the user chooses, then honours Keep", () => {
+    // A long mixed-case value with no credential label: only a likely secret.
+    const unlabelled = "Zt4Kq9Lm2Np7Rs1Vx8Wb3Yc6Hd0Jf5Gk2Mn9Pq4";
+    const base = draftsIdor();
+    const report: BountyReport = {
+      ...base,
+      steps: base.steps.map((step, index) =>
+        index === 3
+          ? {
+              ...step,
+              response: {
+                ...step.response!,
+                body: `{"id":10482,"build":"${unlabelled}"}`,
+              },
+            }
+          : step,
+      ),
+    };
+    const secret = findBountyReportSecrets(report).find(
+      (candidate) => candidate.confidence === "low",
+    );
+    expect(secret).toEqual({
+      id: "high_entropy-1",
+      kind: "high_entropy",
+      confidence: "low",
+      steps: [4],
+    });
+
+    const undecided = checkBountyReport(report);
+    expect(undecided.find((check) => check.id === "secrets")).toEqual({
+      id: "secrets",
+      status: "block",
+      message: "Possible secret in step 4: choose Redact or Keep.",
+    });
+    expect(canExportBountyReport(undecided)).toBe(false);
+    // Undecided means redacted, never shown.
+    expect(renderBountyReportMarkdown(report)).toContain(
+      '"build":"<REDACTED_HIGH_ENTROPY_1>"',
+    );
+
+    const keep = { "high_entropy-1": "keep" } as const;
+    expect(canExportBountyReport(checkBountyReport(report, keep))).toBe(true);
+    expect(renderBountyReportMarkdown(report, keep)).toContain(unlabelled);
+  });
+
+  it("warns when an impact rated High has no cited step, and on a 3.1 mismatch", () => {
+    const report = draftsIdor();
+    const unsupported = checkBountyReport({
+      ...report,
+      cvss40: {
+        metrics: { ...report.cvss40.metrics, vulnerable_confidentiality: "H" },
+        basis: {
+          ...basis,
+          vulnerable_confidentiality: assumption("Probably every draft"),
+        },
+      },
+    });
+    expect(unsupported.find((check) => check.id === "cvss")).toEqual({
+      id: "cvss",
+      status: "warn",
+      message: "VC is rated High, so it must cite a step.",
+    });
+
+    const mismatch = checkBountyReport({
+      ...report,
+      cvss31: {
+        ...report.cvss31!,
+        confidentiality: "H",
+        user_interaction: "R",
+      },
+    });
+    expect(mismatch.find((check) => check.id === "cvss")?.message).toBe(
+      "CVSS 3.1 and 4.0 disagree on UI, C/VC.",
+    );
+  });
+});
+
+describe("raw HTTP and curl", () => {
+  const run = promisify(execFile);
+
+  type Received = {
+    method: string;
+    target: string;
+    headers: Array<[string, string]>;
+    body: string;
+  };
+
+  const startEchoServer = async () => {
+    const received: Received[] = [];
+    const server = createServer((request: IncomingMessage, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        const headers: Array<[string, string]> = [];
+        for (let i = 0; i < request.rawHeaders.length; i += 2) {
+          headers.push([request.rawHeaders[i], request.rawHeaders[i + 1]]);
+        }
+        received.push({
+          method: request.method ?? "",
+          target: request.url ?? "",
+          headers,
+          body: Buffer.concat(chunks).toString("utf8"),
+        });
+        response.writeHead(200, { "Content-Type": "text/plain" });
+        response.end("ok");
+      });
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const { port } = server.address() as AddressInfo;
+    return {
+      origin: `http://127.0.0.1:${port}`,
+      received,
+      close: () =>
+        new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  };
+
+  /** Parse the raw rendering the way a proxy would read it. */
+  const parseRaw = (raw: string): Received => {
+    const split = raw.indexOf("\n\n");
+    const [requestLine, ...headerLines] = raw.slice(0, split).split("\n");
+    const [method, target] = requestLine.split(" ");
+    return {
+      method,
+      target,
+      headers: headerLines.map((line) => {
+        const colon = line.indexOf(":");
+        return [line.slice(0, colon), line.slice(colon + 1).trim()];
+      }),
+      body: raw.slice(split + 2),
+    };
+  };
+
+  // curl adds these when the request does not set them.
+  const CURL_DEFAULTS = new Set(["user-agent", "accept", "content-length"]);
+
+  test.each<[string, (origin: string) => BountyRequest]>([
+    [
+      "a JSON PUT with quotes in the body and an empty header",
+      (origin) => ({
+        method: "PUT",
+        url: `${origin}/api/v2/drafts/10482?lang=en&q=a%20b`,
+        headers: [
+          ["Cookie", "session=<USER_A_SESSION>"],
+          ["Content-Type", "application/json"],
+          ["X-Empty", ""],
+          ["X-Request-Note", 'it\'s "quoted" $HOME `id`'],
+        ],
+        body: '{"body":"Replaced by User A\'s text","tags":["a","b"]}',
+      }),
+    ],
+    [
+      "a form POST without a Content-Type",
+      (origin) => ({
+        method: "POST",
+        url: `${origin}/login/../admin/[id]`,
+        headers: [["Accept", "text/html"]],
+        body: "user=alice&next=%2Fhome",
+      }),
+    ],
+    [
+      "a GET with a repeated header",
+      (origin) => ({
+        method: "GET",
+        url: `${origin}/api/v2/drafts`,
+        headers: [
+          ["X-Forwarded-For", "10.0.0.1"],
+          ["X-Forwarded-For", "10.0.0.2"],
+        ],
+      }),
+    ],
+  ])(
+    "curl sends the same request as the raw HTTP for %s",
+    async (_name, build) => {
+      const server = await startEchoServer();
+      try {
+        const request = build(server.origin);
+        const expected = parseRaw(renderRawHttpRequest(request));
+        await run("sh", ["-c", `${renderCurlCommand(request)} -o /dev/null`]);
+
+        expect(server.received).toHaveLength(1);
+        const [actual] = server.received;
+        expect(actual.method).toBe(expected.method);
+        expect(actual.target).toBe(expected.target);
+        expect(actual.body).toBe(expected.body);
+
+        const remaining = [...actual.headers];
+        for (const [name, value] of expected.headers) {
+          const index = remaining.findIndex(
+            ([otherName, otherValue]) =>
+              otherName.toLowerCase() === name.toLowerCase() &&
+              otherValue === value,
+          );
+          expect([name, index >= 0 ? value : undefined]).toEqual([name, value]);
+          remaining.splice(index, 1);
+        }
+        expect(
+          remaining.filter(([name]) => !CURL_DEFAULTS.has(name.toLowerCase())),
+        ).toEqual([]);
+      } finally {
+        await server.close();
+      }
+    },
+  );
+
+  it("refuses a header value that would split the request", () => {
+    expect(() =>
+      renderCurlCommand({
+        method: "GET",
+        url: "https://app.example.test/",
+        headers: [["X-Note", "a\r\nX-Injected: 1"]],
+      }),
+    ).toThrow(BountyReportError);
+  });
+});
