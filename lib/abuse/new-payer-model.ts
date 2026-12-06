@@ -31,7 +31,11 @@ export type NewPayerModelCompletion = {
   providerReportedUsd?: number;
 } & (
   | { route: NewPayerModelRoute; answer: unknown }
-  | { failure: NewPayerModelFailure }
+  | {
+      failure: NewPayerModelFailure;
+      /** The model whose attempt ended the request; absent when unknown. */
+      route?: NewPayerModelRoute;
+    }
 );
 
 export type ClassifyNewPayerPrompt = (
@@ -59,6 +63,7 @@ type ClassificationOptions = {
   maxOutputTokens: number;
   maxRetries: number;
   acceptParsedLength?: boolean;
+  abortSignal?: AbortSignal;
 };
 
 async function attempt(
@@ -84,6 +89,7 @@ async function attempt(
       experimental_telemetry: { isEnabled: false },
       maxOutputTokens: options.maxOutputTokens,
       maxRetries: options.maxRetries,
+      ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
       prompt,
       // A completed provider step can be billed even when its output fails
       // SDK parsing. Retain only its charge and closed finish reason.
@@ -166,7 +172,7 @@ function withRoute(
   const charge =
     providerReportedUsd !== undefined ? { providerReportedUsd } : {};
   return "failure" in result
-    ? { failure: result.failure, ...charge }
+    ? { failure: result.failure, route, ...charge }
     : { route, answer: result.answer, ...charge };
 }
 
@@ -178,6 +184,29 @@ export const classifyNewPayerReview: ClassifyNewPayerPrompt = (prompt) =>
     maxRetries: 1,
     acceptParsedLength: true,
   });
+
+/**
+ * Paired shadow comparison only: the scheduled review's prompt, schema and
+ * output limit sent once, directly, to DeepSeek V4.1 Flash with the
+ * fallback's zero-retention, structured-only routing. No SDK retries and no
+ * fallback; `abortSignal` bounds the one request. The answer never reaches
+ * enforcement; see new-payer-shadow-comparison.ts.
+ */
+export const createNewPayerShadowReviewClassifier =
+  (abortSignal: AbortSignal): ClassifyNewPayerPrompt =>
+  async (prompt) =>
+    withRoute(
+      await attempt(prompt, {
+        schema: newPayerReviewSchema,
+        maxOutputTokens: NEW_PAYER_REVIEW_MAX_OUTPUT_TOKENS,
+        maxRetries: 0,
+        acceptParsedLength: true,
+        abortSignal,
+        modelKey: DEEPSEEK_1017_MODEL_KEY,
+        providerOptions: NEW_PAYER_FALLBACK_PROVIDER_OPTIONS,
+      }),
+      "deepseek",
+    );
 
 // The manual prompt can cover more messages than the automatic review, and
 // these tokens are shared by reasoning and the longer structured answer.

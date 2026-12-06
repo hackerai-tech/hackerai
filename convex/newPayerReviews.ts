@@ -1,4 +1,5 @@
-import { v } from "convex/values";
+import { v, type Infer } from "convex/values";
+import type { Doc } from "./_generated/dataModel";
 import { internalMutation, mutation } from "./lib/serviceFunctions";
 import { validateServiceKey } from "./lib/utils";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
@@ -6,6 +7,7 @@ import {
   newPayerReviewStatusValidator,
   newPayerReviewVerdictValidator,
   newPayerReviewCoverageValidator,
+  newPayerShadowComparisonInputValidator,
 } from "./lib/newPayerEnforcementValidators";
 import { isNewPayerIdentifier } from "../lib/abuse/new-payer-enforcement-policy";
 import {
@@ -151,6 +153,137 @@ export const record = mutation({
           }
         : {}),
     });
+    return { status: "recorded" as const };
+  },
+});
+
+const COMPARISON_VERSION = /^new-payer-shadow-comparison-v[0-9]{1,4}$/;
+/** The comparison follows the receipt in the same five-minute run. */
+const MAX_COMPARISON_DELAY_MS = 15 * 60 * 1000;
+/** One bounded classification; a larger reported charge is not trusted. */
+const MAX_COMPARISON_CHARGE_USD = 10;
+
+type ShadowComparisonInput = Infer<
+  typeof newPayerShadowComparisonInputValidator
+>;
+
+/**
+ * The comparison exactly as stored, or null when its closed fields
+ * contradict each other or the receipt: a candidate sent only beside an
+ * Ergo-routed incumbent that sent a prompt, labels only on a labeled
+ * review, a charge only for a sent request, and a reason for every skip.
+ */
+function coherentShadowComparison(
+  receipt: Doc<"new_payer_reviews">,
+  input: ShadowComparisonInput,
+  comparedAt: number,
+) {
+  const skipped = input.candidateStatus === "skipped";
+  const candidateLabeled = input.candidateStatus === "labeled";
+  const incumbentSent =
+    receipt.status !== "no_messages" && receipt.status !== "redaction_failed";
+  const reason = input.reason;
+  if (
+    !COMPARISON_VERSION.test(input.version) ||
+    (receipt.status === "labeled") !==
+      (input.incumbentDisposition !== "none") ||
+    (receipt.status === "labeled" &&
+      input.excerptCoverage !== receipt.coverage) ||
+    (input.excerptCoverage !== "complete" &&
+      (input.incumbentDisposition === "would_flag" ||
+        input.candidateDisposition === "would_flag")) ||
+    candidateLabeled !== (input.candidateDisposition !== "none") ||
+    (!candidateLabeled && input.candidateVerdict !== "insufficient_evidence") ||
+    skipped !== (input.candidateCost.status === "not_called") ||
+    (skipped && (reason === undefined || reason === "timeout")) ||
+    (!skipped && reason !== undefined && reason !== "timeout") ||
+    (!skipped && (!incumbentSent || input.incumbentRoute !== "ergo")) ||
+    (candidateLabeled && reason !== undefined) ||
+    (!incumbentSent && reason !== receipt.status) ||
+    ((reason === "no_messages" || reason === "redaction_failed") &&
+      reason !== receipt.status) ||
+    (reason === "same_route" && input.incumbentRoute !== "deepseek")
+  )
+    return null;
+  const cost = input.candidateCost;
+  return {
+    version: input.version,
+    incumbentRoute: input.incumbentRoute,
+    incumbentDisposition: input.incumbentDisposition,
+    excerptCoverage: input.excerptCoverage,
+    candidateStatus: input.candidateStatus,
+    candidateVerdict: input.candidateVerdict,
+    candidateDisposition: input.candidateDisposition,
+    candidateCost:
+      cost.status !== "reported"
+        ? { status: cost.status }
+        : Number.isFinite(cost.usd) &&
+            cost.usd >= 0 &&
+            cost.usd <= MAX_COMPARISON_CHARGE_USD
+          ? { status: "reported" as const, usd: cost.usd }
+          : { status: "unknown" as const },
+    ...(reason !== undefined ? { reason } : {}),
+    comparedAt,
+  };
+}
+
+/**
+ * Append the paired shadow comparison to one review receipt, at most once.
+ * Only the scheduled worker calls this, with the service key, right after
+ * its own run recorded that receipt: the receipt must exist for this
+ * invoice, account, payment time and run, be recent, and belong to an
+ * account not being deleted. Closed fields only; it shares the receipt's
+ * deletion and retention and never feeds scoring or enforcement.
+ */
+export const recordShadowComparison = mutation({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    stripeInvoiceId: v.string(),
+    paidAt: v.number(),
+    runId: v.string(),
+    comparison: newPayerShadowComparisonInputValidator,
+  },
+  returns: v.object({
+    status: v.union(
+      v.literal("recorded"),
+      v.literal("existing"),
+      v.literal("ineligible"),
+    ),
+  }),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const now = Date.now();
+    const ineligible = { status: "ineligible" as const };
+    if (
+      !isNewPayerIdentifier("user", args.userId) ||
+      !isNewPayerIdentifier("invoice", args.stripeInvoiceId) ||
+      !isNewPayerIdentifier("run", args.runId)
+    )
+      return ineligible;
+    const receipt = await ctx.db
+      .query("new_payer_reviews")
+      .withIndex("by_invoice", (q) =>
+        q.eq("stripe_invoice_id", args.stripeInvoiceId),
+      )
+      .first();
+    if (
+      !receipt ||
+      receipt.user_id !== args.userId ||
+      receipt.paid_at !== args.paidAt ||
+      receipt.trigger_run_id !== args.runId
+    )
+      return ineligible;
+    if (receipt.shadow_comparison) return { status: "existing" as const };
+    if (
+      now < receipt.reviewed_at - CLOCK_SKEW_MS ||
+      now > receipt.reviewed_at + MAX_COMPARISON_DELAY_MS ||
+      (await isUserDeletionFenced(ctx.db, args.userId))
+    )
+      return ineligible;
+    const comparison = coherentShadowComparison(receipt, args.comparison, now);
+    if (!comparison) return ineligible;
+    await ctx.db.patch(receipt._id, { shadow_comparison: comparison });
     return { status: "recorded" as const };
   },
 });

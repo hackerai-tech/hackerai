@@ -523,6 +523,21 @@ Receipts are deleted with the account and expire after 90 days.
 `--include-reviews`) adds `reviews` and its own `reviewsTruncated` for
 receipts recorded in the window; without it the result is unchanged.
 
+#### Paired shadow comparison
+
+When the default-off boolean PostHog flag `new-payer-shadow-review-comparison`
+is true for the account (evaluated without exposure events; an unavailable
+decision is off), a run that has just recorded its own receipt sends the
+review's exact prompt once more, directly to DeepSeek V4.1 Flash with the
+fallback's zero-retention, structured-only routing, no retries and a short
+time budget (`lib/abuse/new-payer-shadow-comparison.ts`). It sends nothing
+when the incumbent sent nothing or its fallback already used DeepSeek, or
+when too little run time remains. `newPayerReviews.recordShadowComparison`
+appends closed labels, shared coverage, both dispositions, the candidate's
+reported charge and any skip reason to that receipt once; the report shows
+them as `shadowComparison`. It runs after enforcement, never changes a label
+or decision, and its failures never retry the task.
+
 ### Fraud review cohort and manual explanations
 
 `newPayerRisk.fraudReviewCohort` lets a service-authenticated operator page

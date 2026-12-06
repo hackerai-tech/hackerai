@@ -11,6 +11,7 @@ import {
   newPayerReviewRequestValidator,
   newPayerReviewStatusValidator,
   newPayerReviewVerdictValidator,
+  newPayerShadowComparisonValidator,
   newPayerStatedAuthorizationValidator,
 } from "./lib/newPayerEnforcementValidators";
 import { validateNewPayerReportKey } from "./lib/newPayerReportAuth";
@@ -49,6 +50,7 @@ const reviewRow = v.object({
     }),
     v.null(),
   ),
+  shadowComparison: v.optional(newPayerShadowComparisonValidator),
   execution: v.literal("unverified"),
 });
 
@@ -81,6 +83,9 @@ const noticeStatus = v.union(
  * `requests` and `authorization` are closed keys grounded in the user's own
  * messages; `observedUsage` counts server-written usage records. Neither
  * shows that a request was carried out, so `execution` stays `unverified`.
+ * `shadowComparison` appears only on receipts that recorded the paired
+ * shadow comparison: closed labels, coverage and the candidate's reported
+ * charge, beside the receipt's own incumbent status and verdict.
  * Without the flag the result is unchanged.
  */
 export const daily = query({
@@ -260,6 +265,9 @@ export const daily = query({
               truncated: usage.truncated,
             }
           : null,
+        ...(row.shadow_comparison
+          ? { shadowComparison: row.shadow_comparison }
+          : {}),
         execution: "unverified" as const,
       };
     });

@@ -41,6 +41,7 @@ import {
   newPayerReviewStatusValidator,
   newPayerReviewVerdictValidator,
   newPayerStatedAuthorizationValidator,
+  newPayerShadowComparisonValidator,
 } from "./lib/newPayerEnforcementValidators";
 import {
   abuseCaseFields,
@@ -1801,6 +1802,8 @@ export default defineSchema({
         truncated: v.boolean(),
       }),
     ),
+    // Paired shadow comparison, written at most once by the same run.
+    shadow_comparison: v.optional(newPayerShadowComparisonValidator),
   })
     .index("by_invoice", ["stripe_invoice_id"])
     .index("by_user", ["user_id"])
