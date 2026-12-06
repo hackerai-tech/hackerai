@@ -355,32 +355,26 @@ test("analytics flush failure after the response does not reject or lose the dra
 });
 
 test.each(["control", "test"])(
-  "records eligible experiment assignment for %s without conflating it with visible exposure",
+  "attributes the %s arm without a separate eligibility event or visible exposure",
   async (variant) => {
     jest.mocked(getPostHogFlagWithoutExposure).mockResolvedValue(variant);
     await POST(request());
-    expect(capture).toHaveBeenCalledWith(
-      expect.objectContaining({
-        event: "contextual_next_actions_eligible",
-        properties: expect.objectContaining({
-          assignment: variant,
-          "$feature/contextual-next-actions": variant,
-          experiment_version: "next-actions-v1",
-          account_metadata_version: 1,
-          account_cohort: "non_internal",
-        }),
-      }),
-    );
     expect(assertUserCanMakeCostIncurringRequest).toHaveBeenCalledTimes(1);
     expect(enforceRegionalSubscriptionFirst).toHaveBeenCalledTimes(1);
+    expect(capture.mock.calls.map(([entry]) => entry.event)).toEqual(
+      variant === "test" ? ["contextual_next_actions_generated"] : [],
+    );
+    if (variant === "test")
+      expect(capture.mock.calls[0][0].properties).toMatchObject({
+        assignment: variant,
+        "$feature/contextual-next-actions": variant,
+        experiment_version: "next-actions-v1",
+        account_metadata_version: 1,
+        account_cohort: "non_internal",
+      });
     expect(generateNextActions).toHaveBeenCalledTimes(
       variant === "test" ? 1 : 0,
     );
-    expect(
-      capture.mock.calls.some(
-        ([entry]) => entry.event === "contextual_next_actions_exposed",
-      ),
-    ).toBe(false);
   },
 );
 
@@ -561,10 +555,9 @@ test("adds closed generation diagnostics to the existing generated event only", 
     "prediction_empty",
   );
   expect(capture.mock.calls.map(([entry]) => entry.event)).toEqual([
-    "contextual_next_actions_eligible",
     "contextual_next_actions_generated",
   ]);
-  const generated = capture.mock.calls[1][0].properties;
+  const generated = capture.mock.calls[0][0].properties;
   expect(generated).toMatchObject({
     outcome: "empty",
     generation_diagnostic_version: 1,

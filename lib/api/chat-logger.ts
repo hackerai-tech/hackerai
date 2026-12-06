@@ -1568,6 +1568,8 @@ type AgentCompletionAnalyticsArgs = {
   resumeTrigger?: AgentResumeTrigger;
   /** Added by run reporting: the project the task belongs to, if any. */
   projectId?: string;
+  /** Added by run reporting: general-delegation tools were available. */
+  generalDelegationAvailable?: boolean;
 };
 
 export function captureAgentRun({
@@ -1635,6 +1637,7 @@ export function captureAgentRun({
   resumeFromFinishReason,
   resumeTrigger,
   projectId,
+  generalDelegationAvailable,
 }: Omit<
   AgentCompletionAnalyticsArgs,
   | "endpoint"
@@ -1802,6 +1805,7 @@ export function captureAgentRun({
       subscription_tier: subscription,
       chat_id: chatId,
       ...(projectId && { project_id: projectId }),
+      ...(generalDelegationAvailable && { subagent_available: true }),
       outcome,
       ...(outcome === "aborted" &&
         abortSource && { abort_source: abortSource }),
@@ -2191,6 +2195,7 @@ export function captureAgentCompletionAnalytics(
     resumeFromFinishReason: args.resumeFromFinishReason,
     resumeTrigger: args.resumeTrigger,
     projectId: args.projectId,
+    generalDelegationAvailable: args.generalDelegationAvailable,
   });
 }
 

@@ -28,3 +28,15 @@ it("selects a stable 1% nested inside the 10% selection of the same IDs", () => 
     selected,
   );
 });
+
+it("selects a stable 0.1% nested inside the 1% selection of the same IDs", () => {
+  const ids = Array.from({ length: 200_000 }, (_, index) =>
+    JSON.stringify(["connection", `command-${index}`]),
+  );
+  const selected = ids.filter((id) => sampleDiagnosticOperation(id, 0.001));
+  expect(selected.length).toBeGreaterThan(150);
+  expect(selected.length).toBeLessThan(250);
+  expect(selected.every((id) => sampleDiagnosticOperation(id, 0.01))).toBe(
+    true,
+  );
+});

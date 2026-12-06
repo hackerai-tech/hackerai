@@ -1,8 +1,37 @@
 # Analytics volume and measurement contracts
 
 Keep payment, usage-cost, request outcome and actual experiment exposure events
-unsampled. Apply reductions at the producer so the events never reach ingestion.
+unsampled. The one exception is `hackerai-usage_cost_observation` (below), which
+adds a small post-settlement estimate rather than a charge or primary cost.
+Apply reductions at the producer so the events never reach ingestion.
 Deleting reports or historical data does not replace stopping unnecessary capture.
+
+## Retired and sampled events
+
+These changes took effect with the same release. Saved queries that span it
+must combine the old source before the release with the replacement after it.
+
+- `contextual_next_actions_eligible` is no longer sent. Suggestions serves one
+  arm since its experiments ended, so it duplicated `contextual_next_actions_generated`,
+  which carries the same assignment properties. Budget or reservation denials
+  appear as `server_reason` on `contextual_next_actions_settled`. A new randomized test must
+  record assignment for both arms again.
+- `subagent_available` is no longer sent. `hackerai-agent_run` carries
+  `subagent_available=true` when the run built its general-delegation tools.
+  A run with no terminal event is no longer counted as available.
+- `abliterated_model_eligible`, `abliterated_model_exposed` and
+  `abliterated_model_message_linked` are no longer sent; no Abliteration
+  experiment is running and every request is in one routing arm.
+  `abliterated_model_provider_outcome` keeps only non-completed attempts.
+  Successful attempts remain in request totals on `hackerai-agent_run` (Agent)
+  and `abliterated_model_response_outcome` (Free); paid Ask has no success
+  total. `inference_cyber_requested` is sent only for Ask; Agent runs report
+  `provider_inference_attempt_count` on `hackerai-agent_run`.
+- `hackerai-usage_cost_observation` records a stable 10% of Agent runs, selected
+  by hashing the Trigger run ID, with `telemetry_sample_rate=0.1`. Weight each
+  row by `1 / coalesce(telemetry_sample_rate, 1)` for unrecorded Trigger cost
+  and observation counts; earlier rows have an implicit rate of 1. The estimate
+  is for reporting only and never changes a recorded charge.
 
 `x_referral_visit` records an actual browser arrival with a `t.co`, `x.com`, or
 `twitter.com` referrer, including their subdomains. It requires the existing
@@ -165,14 +194,23 @@ the same key selects the final. Sampled starts and finals carry
 `telemetry_sampled=true`. Every incomplete, canceled, error-frame,
 nonzero/unknown-exit, retry/resume/publish-failure or 30-second-plus
 settlement is retained, including unsampled commands; these extra finals carry
-`telemetry_sampled=false`. `telemetry_sample_rate` is the event's inclusion
+`telemetry_sampled=false` (see the build-specific routine exit codes below).
+`telemetry_sample_rate` is the event's inclusion
 probability: 1 for always-retained diagnostic finals (sampled or not) and the
 detail cohort rate for routine sampled starts and finals.
 
 Earlier version 2 builds sampled 10% and omit `telemetry_detail_sample_rate`.
-Current builds sample a 1% subset of those commands and add
-`telemetry_detail_sample_rate=0.01` to every start and final, including
-diagnostic finals. Treat a missing value as 0.1. For unbiased detailed coverage
+Later builds sampled a 1% subset of those commands with
+`telemetry_detail_sample_rate=0.01`. Current builds sample a 0.1% subset of
+the 1% cohort with `telemetry_detail_sample_rate=0.001`. Every start and final
+carries the rate, including diagnostic finals. Treat a missing value as 0.1.
+
+Builds with rate 0.001 also treat exit codes 0, 1 and 2 as routine at any
+duration: an ordinary command result is not delivery evidence. Every other
+exit code, a missing exit code, an error frame, a non-terminal-ACK outcome and
+any retry evidence remain diagnostic. Earlier builds also retained exit 1/2
+finals and 30-second-plus successes, so do not compare raw diagnostic-final
+counts across the rate change; use the summary counters instead. For unbiased detailed coverage
 and latency distributions, filter version 2 to `telemetry_sampled=true` on
 **both** sides, including diagnostic finals in that cohort, group or weight by
 the detail cohort rate, and never pool raw cohorts from mixed builds. Do not
@@ -180,8 +218,9 @@ divide all retained finals by sampled starts.
 
 `desktop_ack_delivery_summary` carries unsampled version 2 counters for every
 consent-eligible identified command, independently of detail sampling. One bridge
-keeps fixed-size counters and flushes after one minute of activity, on page hide,
-on visibility becoming hidden, and after settling streams on bridge shutdown.
+keeps fixed-size counters and flushes five minutes after activity starts a
+window (one minute in builds before detail rate 0.001), on page hide, on
+visibility becoming hidden, and after settling streams on bridge shutdown.
 Summaries include the connection and loaded frontend build, but no command,
 chat or run IDs. `telemetrySessionId` and `windowSequence` distinguish windows
 and let consumers detect missing windows. The authenticated queue also assigns
@@ -197,6 +236,8 @@ Use sums of summary counters for version 2 reliability metrics:
   `sum(retryEvidenceAcknowledgedCount) / sum(retryEvidenceCount)`.
 - Failure diagnostics: `terminalErrorCount`, `nonzeroExitCount`,
   `bufferLimitCount`, `deadlineExceededCount`, `ownershipLostCount`, `stoppedCount`.
+- Slow commands: `slowCount` counts settlements of 30 seconds or more, whatever
+  their outcome. It is absent from earlier builds.
   `publishFailureCount`, `replayCount` and `resumeCount` count attempts/requests,
   whereas `retryEvidenceCount` counts affected commands once.
 
@@ -211,7 +252,7 @@ version 2 detail events to summary counts.
 
 Analytics remains best effort through the existing bounded authenticated queue.
 Identity/consent changes discard pending counters and invalidate old settlements.
-App/process termination can lose the last unflushed minute or queued events;
+App/process termination can lose the last unflushed window or queued events;
 pagehide is not guaranteed on native quit. These counters are observed telemetry,
 not an execution ledger or a census of unidentified clients. Sampled start/final
 coverage and missing summary windows remain useful data-quality checks.

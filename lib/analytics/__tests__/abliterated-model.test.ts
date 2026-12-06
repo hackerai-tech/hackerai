@@ -69,6 +69,17 @@ async function consumeModel(source: LanguageModel, annotated = false) {
   }
   return output;
 }
+/** Serves text, then stops at the length limit: a retained `truncated` outcome. */
+function truncatedModel(modelId?: string): LanguageModel {
+  return model(
+    [
+      { type: "text-delta", id: "t", delta: "ok" },
+      { ...finishPart, finishReason: { unified: "length", raw: "length" } },
+    ],
+    false,
+    modelId,
+  );
+}
 async function consume(
   telemetry: AbliteratedModelTelemetry,
   source: LanguageModel,
@@ -114,18 +125,22 @@ describe("treatment stream telemetry", () => {
         subscription: "free",
         release: "qa-commit",
       });
-      expect(events("abliterated_model_eligible")).toHaveLength(1);
-      const eligible = events("abliterated_model_eligible")[0].properties;
-      expect(eligible.experiment_key).toBe(key);
+      expect(capture).not.toHaveBeenCalled();
+      await expect(consume(telemetry, model([], true), 0)).rejects.toThrow();
+      const failed = events("abliterated_model_provider_outcome")[0].properties;
+      expect(failed).toMatchObject({
+        outcome: "error",
+        experiment_key: key,
+        experiment_variant: variant,
+        experiment_request_id: "original",
+      });
       if (key === ABLITERATED_FREE_THREE_STEPS_DEFAULT_KEY) {
-        expect(eligible.routing_policy).toBe(key);
-        expect(eligible).not.toHaveProperty(`$feature/${key}`);
-        expect(eligible).not.toHaveProperty(
+        expect(failed.routing_policy).toBe(key);
+        expect(failed).not.toHaveProperty(`$feature/${key}`);
+        expect(failed).not.toHaveProperty(
           `$feature/${ABLITERATED_FREE_THREE_STEPS_KEY}`,
         );
       }
-      expect(events("abliterated_model_exposed")).toHaveLength(0);
-      await expect(consume(telemetry, model([], true), 0)).rejects.toThrow();
       await consume(
         telemetry,
         model(
@@ -184,10 +199,6 @@ describe("treatment stream telemetry", () => {
         "private unmatched",
       ])
         expect(encoded).not.toContain(value);
-      expect(events("abliterated_model_exposed")[0].properties).toMatchObject({
-        experiment_variant: variant,
-        experiment_request_id: "original",
-      });
     },
   );
   it.each(["control", "test"] as const)(
@@ -210,15 +221,22 @@ describe("treatment stream telemetry", () => {
         mode: "agent",
         subscription: "pro",
       });
-      expect(events("abliterated_model_eligible")).toHaveLength(1);
-      expect(events("abliterated_model_exposed")).toHaveLength(0);
       await expect(consume(telemetry, model([], true))).rejects.toThrow();
       telemetry.setMessageId("replacement");
       await consume(
         telemetry,
-        model(answer, false, "deepseek/deepseek-v4-flash-0731"),
+        truncatedModel("deepseek/deepseek-v4-flash-0731"),
       );
-      expect(events("abliterated_model_exposed")[0].properties).toMatchObject({
+      const [failed, fallback] = events(
+        "abliterated_model_provider_outcome",
+      ).map((event) => event.properties);
+      expect(failed).toMatchObject({
+        outcome: "error",
+        experiment_request_id: "original",
+        message_id: "original",
+      });
+      expect(fallback).toMatchObject({
+        outcome: "truncated",
         experiment_variant: variant,
         experiment_request_id: "original",
         message_id: "replacement",
@@ -229,7 +247,7 @@ describe("treatment stream telemetry", () => {
       expect(telemetry.getSummary()).toMatchObject({
         provider_attempt_count: 2,
         provider_error_count: 1,
-        provider_completed_count: 1,
+        provider_truncated_count: 1,
         provider_pending_count: 0,
       });
       expect(telemetry.getRoutingMarker(true).completed).toBe(false);
@@ -245,7 +263,7 @@ describe("treatment stream telemetry", () => {
     async (annotated) => {
       const telemetry = create();
       await consumeModel(
-        telemetry.wrap(model(answer, false, "deepseek/baseline"), 0),
+        telemetry.wrap(truncatedModel("deepseek/baseline"), 0),
         annotated,
       );
       expect(
@@ -421,44 +439,40 @@ describe("treatment stream telemetry", () => {
     );
     expect(other.getSummary().upstream_model_fallback_served).toBe(true);
   });
-  it("aggregates attempts while preserving eligibility and output without leaking content", async () => {
+  it("summarizes successful Ask attempts, sending only each Inference request", async () => {
     const telemetry = create();
-    expect(events("abliterated_model_exposed")).toHaveLength(0);
     const parts = [
       { type: "text-delta", id: "t", delta: "private answer" },
       finishPart,
     ];
     expect(await consume(telemetry, model(parts))).toEqual(parts);
     await consume(telemetry, model(parts), 1);
-    expect(events("abliterated_model_eligible")).toHaveLength(1);
-    expect(events("abliterated_model_eligible")[0].properties).toMatchObject({
+    telemetry.setMessageId("replacement");
+    // No eligibility, exposure, linkage or routine success events.
+    expect(capture.mock.calls.map(([event]) => event.event)).toEqual([
+      "inference_cyber_requested",
+      "inference_cyber_requested",
+    ]);
+    expect(events("inference_cyber_requested")[0].properties).toMatchObject({
+      mode: "ask",
+      generation_step: 1,
       assigned_platform_authorization_context: "not_appended",
       generation_step_limit: 1,
     });
-    expect(events("abliterated_model_provider_attempt")).toHaveLength(0);
-    expect(events("abliterated_model_provider_outcome")).toHaveLength(1);
     expect(telemetry.getSummary()).toMatchObject({
       telemetry_version: 2,
       provider_attempt_count: 2,
       provider_completed_count: 2,
       provider_pending_count: 0,
-    });
-    expect(events("abliterated_model_exposed")).toHaveLength(1);
-    expect(
-      events("abliterated_model_provider_outcome")[0].properties,
-    ).toMatchObject({
-      outcome: "completed",
-      input_tokens: 10,
-      output_tokens: 5,
-      cache_read_tokens: 2,
-      platform_authorization_context: "not_appended",
-      generation_step: 1,
-      within_abliteration_step_limit: true,
+      provider_inference_attempt_count: 2,
+      provider_input_tokens: 20,
+      provider_output_tokens: 10,
+      provider_cache_read_tokens: 4,
     });
     expect(JSON.stringify(capture.mock.calls)).not.toContain("private answer");
   });
   it.each(["test", "control"] as const)(
-    "keeps event volume constant across 500 successful steps for %s",
+    "sends no per-step Agent events across 500 successful steps for %s",
     async (variant) => {
       const telemetry = new AbliteratedModelTelemetry({ capture }, "user", {
         assignment: {
@@ -489,15 +503,9 @@ describe("treatment stream telemetry", () => {
         );
         expect(await consume(telemetry, source, step)).toEqual(parts);
       }
-      // Eligibility, exposure and first outcome, plus one Inference request.
-      expect(capture).toHaveBeenCalledTimes(variant === "test" ? 4 : 3);
-      expect(
-        events("abliterated_model_provider_outcome")[0].properties,
-      ).toMatchObject({
-        generation_step: 1,
-        experiment_variant: variant,
-        outcome: "completed",
-      });
+      // `hackerai-agent_run` carries these totals, including Inference
+      // requests, so a successful Agent response sends nothing per step.
+      expect(capture).not.toHaveBeenCalled();
       expect(telemetry.getSummary()).toMatchObject({
         provider_attempt_count: 500,
         provider_outcome_count: 500,
@@ -559,12 +567,11 @@ describe("treatment stream telemetry", () => {
     expect(events("abliterated_model_provider_outcome")).toHaveLength(1);
     expect(
       events("abliterated_model_provider_outcome")[0].properties,
-    ).toMatchObject({ generation_step: 5, outcome: "error" });
-    expect(
-      events("abliterated_model_message_linked")[0].properties,
     ).toMatchObject({
+      generation_step: 5,
+      outcome: "error",
       experiment_request_id: "message",
-      message_id: "fallback-message",
+      message_id: "message",
     });
     expect(telemetry.getSummary()).toMatchObject({
       provider_attempt_count: 2,
@@ -573,10 +580,9 @@ describe("treatment stream telemetry", () => {
       provider_usage_reported_count: 1,
     });
   });
-  it("retains failed attempts without inventing exposure, then records fallback exposure", async () => {
+  it("retains a failed attempt and leaves the served fallback to the summary", async () => {
     const telemetry = create();
     await expect(consume(telemetry, model([], true))).rejects.toThrow();
-    expect(events("abliterated_model_exposed")).toHaveLength(0);
     await consume(
       telemetry,
       model([
@@ -585,11 +591,16 @@ describe("treatment stream telemetry", () => {
         finishPart,
       ]),
     );
-    expect(events("abliterated_model_exposed")[0].properties).toMatchObject({
-      response_model: "fallback-model",
-      attempt: 2,
+    expect(
+      events("abliterated_model_provider_outcome").map(
+        (event) => event.properties,
+      ),
+    ).toEqual([expect.objectContaining({ outcome: "error", attempt: 1 })]);
+    expect(telemetry.getSummary()).toMatchObject({
+      provider_attempt_count: 2,
+      provider_error_count: 1,
+      provider_completed_count: 1,
     });
-    expect(events("abliterated_model_provider_outcome")).toHaveLength(2);
     expect(JSON.stringify(capture.mock.calls)).not.toContain(
       "private provider error",
     );
@@ -650,7 +661,6 @@ describe("treatment stream telemetry", () => {
         finishPart,
       ]),
     );
-    expect(events("abliterated_model_exposed")).toHaveLength(0);
     expect(
       events("abliterated_model_provider_outcome")[0].properties.outcome,
     ).toBe("empty");
@@ -698,8 +708,9 @@ describe("treatment stream telemetry", () => {
     });
   });
   it("tracks tool activity without recording tool inputs", async () => {
+    const telemetry = create();
     await consume(
-      create(),
+      telemetry,
       model([
         {
           type: "tool-call",
@@ -710,12 +721,13 @@ describe("treatment stream telemetry", () => {
         finishPart,
       ]),
     );
-    expect(events("abliterated_model_exposed")).toHaveLength(1);
+    expect(telemetry.getSummary()).toMatchObject({
+      provider_tool_call_count: 1,
+      provider_completed_count: 1,
+    });
     expect(
-      events("abliterated_model_provider_outcome")[0].properties
-        .tool_call_count,
-    ).toBe(1);
-    expect(JSON.stringify(capture.mock.calls)).not.toContain("private payload");
+      JSON.stringify([capture.mock.calls, telemetry.getSummary()]),
+    ).not.toContain("private payload");
   });
   it("leaves streams working when analytics fails", async () => {
     capture.mockImplementation(() => {
@@ -785,14 +797,17 @@ describe("treatment stream telemetry", () => {
       source: "history",
       completed: true,
     });
-    expect(events("abliterated_model_exposed")[0].properties).toMatchObject({
+    await consume(telemetry, truncatedModel(), 1);
+    expect(
+      events("abliterated_model_provider_outcome")[0].properties,
+    ).toMatchObject({
       selection_source: "history",
       moderation_eligible: false,
       independent_history_count: 2,
     });
   });
   it.each(["control", "test"] as const)(
-    "records %s step policy only on actual stream exposure",
+    "records %s step policy on retained attempt outcomes",
     async (variant) => {
       const generationStepLimit = variant === "test" ? 3 : 1;
       const telemetry = new AbliteratedModelTelemetry({ capture }, "user", {
@@ -809,16 +824,10 @@ describe("treatment stream telemetry", () => {
         mode: "agent",
         subscription: "pro",
       });
-      expect(events("abliterated_model_eligible")[0].properties).toMatchObject({
-        generation_step_limit: generationStepLimit,
-      });
-      expect(events("abliterated_model_exposed")).toHaveLength(0);
-      await consume(
-        telemetry,
-        model([{ type: "text-delta", id: "t", delta: "ok" }, finishPart]),
-        2,
-      );
-      expect(events("abliterated_model_exposed")[0].properties).toMatchObject({
+      await consume(telemetry, truncatedModel(), 2);
+      expect(
+        events("abliterated_model_provider_outcome")[0].properties,
+      ).toMatchObject({
         experiment_key: ABLITERATED_PAID_THREE_STEPS_KEY,
         [`$feature/${ABLITERATED_PAID_THREE_STEPS_KEY}`]: variant,
         generation_step_limit: generationStepLimit,
@@ -853,12 +862,10 @@ describe("treatment stream telemetry", () => {
         mode: "agent",
         subscription: "pro",
       });
-      expect(events("abliterated_model_exposed")).toHaveLength(0);
-      await consume(
-        telemetry,
-        model([{ type: "text-delta", id: "t", delta: "ok" }, finishPart]),
-      );
-      expect(events("abliterated_model_exposed")[0].properties).toMatchObject({
+      await consume(telemetry, truncatedModel());
+      expect(
+        events("abliterated_model_provider_outcome")[0].properties,
+      ).toMatchObject({
         experiment_key: key,
         generation_step_limit:
           key === ABLITERATED_PAID_MODERATED_THREE_STEPS_DEFAULT_KEY ? 3 : 1,
@@ -869,7 +876,7 @@ describe("treatment stream telemetry", () => {
       });
     },
   );
-  it("keeps paid first-step exposure distinct from moderation and history", async () => {
+  it("keeps paid first-step attribution distinct from moderation and history", async () => {
     const telemetry = new AbliteratedModelTelemetry({ capture }, "user", {
       assignment: {
         key: ABLITERATED_PAID_FIRST_STEP_KEY,
@@ -885,12 +892,19 @@ describe("treatment stream telemetry", () => {
       mode: "agent",
       subscription: "pro",
     });
-    expect(events("abliterated_model_exposed")).toHaveLength(0);
     await consume(
       telemetry,
       model([{ type: "text-delta", id: "t", delta: "ok" }, finishPart]),
     );
-    expect(events("abliterated_model_exposed")[0].properties).toMatchObject({
+    expect(telemetry.getRoutingMarker(true)).toEqual({
+      version: 1,
+      source: "paid_first_step",
+      completed: true,
+    });
+    await consume(telemetry, truncatedModel());
+    expect(
+      events("abliterated_model_provider_outcome")[0].properties,
+    ).toMatchObject({
       experiment_key: ABLITERATED_PAID_FIRST_STEP_KEY,
       selection_source: "paid_first_step",
       moderation_eligible: false,
@@ -898,11 +912,6 @@ describe("treatment stream telemetry", () => {
       generation_step: 1,
       requested_model: "deepseek-v4.1-flash-1017-cyber",
       response_model: "deepseek-v4.1-flash-1017-cyber",
-    });
-    expect(telemetry.getRoutingMarker(true)).toEqual({
-      version: 1,
-      source: "paid_first_step",
-      completed: true,
     });
   });
 });

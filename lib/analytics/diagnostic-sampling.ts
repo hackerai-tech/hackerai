@@ -1,5 +1,5 @@
 /** Rates share one hash, so each lower rate selects a subset of the 10% IDs. */
-const MODULUS = { 0.1: 10, 0.01: 100 } as const;
+const MODULUS = { 0.1: 10, 0.01: 100, 0.001: 1000 } as const;
 
 export type DiagnosticSampleRate = keyof typeof MODULUS;
 

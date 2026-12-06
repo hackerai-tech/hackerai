@@ -113,7 +113,13 @@ type DesktopAckSettlement = Readonly<AcknowledgedCommandSettlement> & {
 
 /** Start/final cohort rate. Diagnostic finals outside it are still emitted
  * with an inclusion probability of 1; summaries count every command. */
-const DETAIL_SAMPLE_RATE = 0.01;
+const DETAIL_SAMPLE_RATE = 0.001;
+/** Ordinary command results (success, no match, usage error). An exit code is
+ * not delivery evidence, so these stay routine at any duration; the summary
+ * still counts nonzero and slow commands. */
+const ROUTINE_EXIT_CODES: ReadonlySet<number> = new Set([0, 1, 2]);
+const SLOW_COMMAND_MS = 30_000;
+const SUMMARY_FLUSH_MS = 5 * 60_000;
 
 const emptyCounts = () => ({
   startedCount: 0,
@@ -123,6 +129,7 @@ const emptyCounts = () => ({
   incompleteCount: 0,
   terminalErrorCount: 0,
   nonzeroExitCount: 0,
+  slowCount: 0,
   retryEvidenceCount: 0,
   retryEvidenceAcknowledgedCount: 0,
   bufferLimitCount: 0,
@@ -164,7 +171,7 @@ export class DesktopAckTelemetry {
     this.timer = setTimeout(() => {
       this.timer = null;
       this.flush();
-    }, 60_000);
+    }, SUMMARY_FLUSH_MS);
   }
 
   private capture(
@@ -312,8 +319,8 @@ export class DesktopAckTelemetry {
         result.reason !== "terminal_ack" ||
         !result.terminalAcknowledged ||
         result.terminalType !== "exit" ||
-        result.terminalExitCode !== 0 ||
-        result.durationMs >= 30_000;
+        typeof result.terminalExitCode !== "number" ||
+        !ROUTINE_EXIT_CODES.has(result.terminalExitCode);
       this.markActivity();
       this.pending--;
       this.counts.settledCount++;
@@ -326,6 +333,7 @@ export class DesktopAckTelemetry {
         result.terminalExitCode !== 0
       )
         this.counts.nonzeroExitCount++;
+      if (result.durationMs >= SLOW_COMMAND_MS) this.counts.slowCount++;
       if (recovery) {
         this.counts.retryEvidenceCount++;
         if (result.outcome === "acknowledged")

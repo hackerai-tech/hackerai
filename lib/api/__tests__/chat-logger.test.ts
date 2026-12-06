@@ -798,6 +798,44 @@ describe("captureAgentRun", () => {
     expect(runEvent(undefined).properties).not.toHaveProperty("project_id");
   });
 
+  it("marks general-delegation availability on the normal Agent run event", () => {
+    const capture = jest.fn();
+    const posthog = { capture } as any;
+    const runProperties = (available: boolean) => {
+      capture.mockClear();
+      const reporting = createAgentRunReporting({
+        posthog,
+        runId: `run_delegation_${available}`,
+        userId: "user_123",
+        chatId: "chat_123",
+        subscription: "pro",
+        endpoint: "/api/agent",
+      });
+      if (available) reporting.setGeneralDelegationAvailable();
+      reporting.captureTerminal(captureAgentCompletionAnalytics, {
+        posthog,
+        userId: "user_123",
+        chatId: "chat_123",
+        endpoint: "/api/agent",
+        mode: "agent",
+        subscription: "pro",
+        sandboxInfo: null,
+        outcome: "success",
+        hasResponseContent: true,
+        chatLogger: undefined,
+        selectedModel: "agent-model",
+        configuredModelId: "deepseek/deepseek-v4-pro",
+        abliteratedProviderSummary: undefined,
+      });
+      return capture.mock.calls
+        .map(([event]: any) => event)
+        .find((event: any) => event.event === "hackerai-agent_run").properties;
+    };
+
+    expect(runProperties(true)).toMatchObject({ subagent_available: true });
+    expect(runProperties(false)).not.toHaveProperty("subagent_available");
+  });
+
   it("adds the first local stop cause to the normal terminal event once, with its run identity", () => {
     const capture = jest.fn();
     const posthog = { capture } as any;

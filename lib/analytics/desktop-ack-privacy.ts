@@ -140,6 +140,7 @@ const SUMMARY_PROPERTIES = new Set([
   "incompleteCount",
   "terminalErrorCount",
   "nonzeroExitCount",
+  "slowCount",
   "retryEvidenceCount",
   "retryEvidenceAcknowledgedCount",
   "bufferLimitCount",

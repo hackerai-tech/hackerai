@@ -8,7 +8,6 @@ jest.mock("@/lib/posthog/server", () => ({ phLogger: { event: mockEvent } }));
 const {
   captureSubagentLifecycleEvent,
   captureSubagentTerminalOutcome,
-  subagentAvailabilityEventUuid,
   subagentCreateAttemptEventUuid,
   subagentCreateFailureEventUuid,
   subagentModelPromotionEventUuid,
@@ -24,17 +23,17 @@ const {
 describe("subagent lifecycle analytics", () => {
   beforeEach(() => jest.clearAllMocks());
 
-  it("records availability once per parent run without user content", () => {
-    captureSubagentLifecycleEvent("subagent_available", {
+  it("records a lifecycle event with closed fields and no user content", () => {
+    captureSubagentLifecycleEvent("subagent_create_attempted", {
       userId: "user-1",
-      eventUuid: subagentAvailabilityEventUuid("parent-1"),
+      eventUuid: subagentCreateAttemptEventUuid("parent-1", "tool-1"),
       parentTriggerRunId: "parent-1",
       profile: "security_validation",
     });
 
-    expect(mockEvent).toHaveBeenCalledWith("subagent_available", {
+    expect(mockEvent).toHaveBeenCalledWith("subagent_create_attempted", {
       userId: "user-1",
-      eventUuid: subagentAvailabilityEventUuid("parent-1"),
+      eventUuid: subagentCreateAttemptEventUuid("parent-1", "tool-1"),
       subagent_id: undefined,
       parent_trigger_run_id: "parent-1",
       profile: "security_validation",
@@ -184,12 +183,6 @@ describe("subagent lifecycle analytics", () => {
     );
     expect(subagentParentFinishBlockedEventUuid("parent-1")).toBe(
       subagentParentFinishBlockedEventUuid("parent-1"),
-    );
-  });
-
-  it("keeps availability ids distinct by profile", () => {
-    expect(subagentAvailabilityEventUuid("parent-1", "security_task")).not.toBe(
-      subagentAvailabilityEventUuid("parent-1", "security_validation"),
     );
   });
 
