@@ -19,6 +19,7 @@ import {
   type ReactElement,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -507,39 +508,63 @@ export function FindingDetail({
   const navigatedWith = useRef<"previous" | "next" | null>(null);
   const lastShownFindingId = useRef<string | undefined>(undefined);
 
-  // Previous and Next replace the finding in place: start the new one at the
-  // top, and keep focus in the detail rather than on a control that was
-  // removed while loading or became disabled at the end of the list. The
-  // heading takes focus then, so the new finding's title is announced.
-  useEffect(() => {
-    if (!shownFindingId) return;
+  const stateMessage = useRef<HTMLDivElement>(null);
+  const viewState =
+    persistedFinding instanceof Error
+      ? "failed"
+      : persistedFinding === undefined
+        ? "loading"
+        : persistedFinding === null
+          ? "deleted"
+          : "loaded";
+  // Changes whenever another finding is requested or its state changes.
+  const viewKey = `${findingId ?? ""}:${viewState}:${shownFindingId ?? ""}`;
+
+  // Previous and Next replace the finding in place, and the controls are
+  // rendered again whenever the view switches between a loaded finding and a
+  // loading, failed or deleted one. After each such change, focus goes back
+  // to the control that was used, so Enter or Space steps again. If it is
+  // disabled there, focus goes to the loaded heading (which announces the new
+  // title) or to the state message. A layout effect does this before the
+  // dialog moves focus elsewhere. A loaded finding also starts at the top.
+  useLayoutEffect(() => {
+    const step = navigatedWith.current;
+    // A step lands once its finding resolves, fails or is gone, even the same
+    // finding again, so it cannot move focus later.
+    if (viewState !== "loading") navigatedWith.current = null;
     const lastShown = lastShownFindingId.current;
-    lastShownFindingId.current = shownFindingId;
-    // The next finding shown consumes a step, even the same one again (a step
-    // through a loading or failed row and back), so it cannot move focus later.
-    const used = navigatedWith.current;
-    navigatedWith.current = null;
-    if (!lastShown || lastShown === shownFindingId) return;
-    if (scrollArea.current) scrollArea.current.scrollTop = 0;
-    const control =
-      used === "previous"
-        ? previousButton.current
-        : used === "next"
-          ? nextButton.current
-          : null;
-    const active = document.activeElement;
-    if (control && !control.disabled) {
-      control.focus({ preventScroll: true });
-    } else if (
-      control ||
-      !active ||
-      active === document.body ||
-      !active.isConnected ||
-      (active as HTMLButtonElement).disabled
-    ) {
-      titleHeading.current?.focus({ preventScroll: true });
+    if (shownFindingId) lastShownFindingId.current = shownFindingId;
+    const changedFinding = Boolean(
+      shownFindingId && lastShown && lastShown !== shownFindingId,
+    );
+    if (changedFinding && scrollArea.current) {
+      scrollArea.current.scrollTop = 0;
     }
-  }, [shownFindingId]);
+    const fallback = shownFindingId
+      ? titleHeading.current
+      : stateMessage.current;
+    if (step) {
+      const control =
+        step === "previous" ? previousButton.current : nextButton.current;
+      if (control && !control.disabled) {
+        control.focus({ preventScroll: true });
+      } else {
+        fallback?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    // J, K or another change of finding: only recover focus that was lost.
+    const active = document.activeElement;
+    if (
+      changedFinding &&
+      (!active ||
+        active === document.body ||
+        !active.isConnected ||
+        (active as HTMLButtonElement).disabled)
+    ) {
+      fallback?.focus({ preventScroll: true });
+    }
+  }, [viewKey, viewState, shownFindingId]);
 
   // Exposure: once per finding encounter, only when the enabled controls are
   // actually shown in the header. Never from flag reads or hidden tabs.
@@ -648,8 +673,10 @@ export function FindingDetail({
   if (persistedFinding instanceof Error) {
     return withNavigation(
       <div
+        ref={stateMessage}
+        tabIndex={-1}
         role="alert"
-        className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center"
+        className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center outline-none"
       >
         <p className="font-medium">Could not load finding</p>
         <p className="text-sm text-muted-foreground">
@@ -667,7 +694,11 @@ export function FindingDetail({
 
   if (persistedFinding === undefined) {
     return withNavigation(
-      <div className="flex h-full items-center justify-center p-8 text-sm text-muted-foreground">
+      <div
+        ref={stateMessage}
+        tabIndex={-1}
+        className="flex h-full items-center justify-center p-8 text-sm text-muted-foreground outline-none"
+      >
         Loading finding…
       </div>,
     );
@@ -675,7 +706,11 @@ export function FindingDetail({
 
   if (!persistedFinding) {
     return withNavigation(
-      <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
+      <div
+        ref={stateMessage}
+        tabIndex={-1}
+        className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center outline-none"
+      >
         <ShieldAlert
           className="size-8 text-muted-foreground"
           aria-hidden="true"

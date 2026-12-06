@@ -8,6 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 
 const mockUseProjects = jest.fn();
 jest.mock("@/app/hooks/useProjects", () => ({
@@ -1216,6 +1217,27 @@ describe("FindingsPage", () => {
       expect(
         screen.getByRole("heading", { name: "Charlie XSS" }),
       ).toHaveFocus();
+      expect(announcement()).toHaveTextContent(
+        "Charlie XSS, finding 3 of 3 loaded",
+      );
+    });
+
+    it("keeps focus on Next across a deleted finding, so Enter steps on", async () => {
+      mockUseQuery.mockImplementation((ref: unknown, args: any) =>
+        args?.findingId
+          ? args.findingId === "finding-b"
+            ? null
+            : rows.find((row) => row.finding_id === args.findingId)
+          : answerQuery(ref, args),
+      );
+      render(<Page />);
+      openRow("Alpha IDOR");
+      await userEvent.click(nextButton());
+      expect(screen.getByText("Finding deleted")).toBeVisible();
+      expect(nextButton()).toHaveFocus();
+
+      await userEvent.keyboard("{Enter}");
+      expect(window.location.search).toBe("?finding=finding-c");
       expect(announcement()).toHaveTextContent(
         "Charlie XSS, finding 3 of 3 loaded",
       );

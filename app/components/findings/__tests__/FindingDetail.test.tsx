@@ -531,9 +531,10 @@ describe("FindingDetail", () => {
       const third = { ...finding, finding_id: "finding-3", title: "Third" };
       const { rerender } = render(show(finding));
       fireEvent.click(next());
-      // The step never landed: loading, then the same finding again.
+      // Loading, then the same finding again: the step lands there.
       rerender(show(undefined));
       rerender(show(finding));
+      expect(next()).toHaveFocus();
       const overview = screen.getByRole("tab", { name: "Overview" });
       overview.focus();
       // A later change of finding without a button (J or K) leaves focus be.
@@ -955,6 +956,93 @@ describe("Agent check rollouts", () => {
         ([event]) => event === "finding_hunt_section_viewed",
       ),
     ).toBe(false);
+  });
+});
+
+describe("focus after Previous or Next", () => {
+  afterEach(() => resetMockConvexQueries());
+
+  const stepsFrom = () => ({
+    hasPrevious: true,
+    hasNext: true,
+    onPrevious: jest.fn(),
+    onNext: jest.fn(),
+  });
+  const view = (
+    findingId: string,
+    steps: ReturnType<typeof stepsFrom>,
+    hasNext = true,
+  ) => (
+    <FindingDetail
+      findingId={findingId}
+      surface="findings_page"
+      onRequestClose={jest.fn()}
+      navigation={{ ...steps, hasNext }}
+    />
+  );
+  const previous = () =>
+    screen.getByRole("button", { name: "Previous finding (K)" });
+  const next = () => screen.getByRole("button", { name: "Next finding (J)" });
+  const second = { ...finding, finding_id: "finding-2", title: "Second" };
+
+  it.each([
+    ["resolves", second],
+    ["stays loading", undefined],
+    ["fails to load", new Error("Function execution timed out")],
+    ["was deleted", null],
+  ])(
+    "keeps focus on Next when the next finding %s, so Enter and Space step again",
+    async (_outcome, result) => {
+      setMockQueryResult(finding);
+      const steps = stepsFrom();
+      const { rerender } = render(view("finding-1", steps));
+      await userEvent.click(next());
+      expect(steps.onNext).toHaveBeenCalledTimes(1);
+
+      setMockQueryResult(result);
+      rerender(view("finding-2", steps));
+      expect(next()).toHaveFocus();
+      await userEvent.keyboard("{Enter}");
+      await userEvent.keyboard(" ");
+      expect(steps.onNext).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it("moves focus to the state message when Next is disabled there", async () => {
+    setMockQueryResult(finding);
+    const steps = stepsFrom();
+    const { rerender } = render(view("finding-1", steps));
+    await userEvent.click(next());
+
+    // The last row was deleted, so Next cannot hold focus.
+    setMockQueryResult(null);
+    rerender(view("finding-2", steps, false));
+    expect(next()).toBeDisabled();
+    // The state message is the fallback target, not the page body.
+    const message = screen
+      .getByText("Finding deleted")
+      .closest<HTMLElement>('[tabindex="-1"]');
+    expect(message).not.toBeNull();
+    expect(message).toHaveFocus();
+  });
+
+  it("keeps focus on Previous after stepping back onto the same finding", async () => {
+    setMockQueryResult(finding);
+    const steps = stepsFrom();
+    const { rerender } = render(view("finding-1", steps));
+    await userEvent.click(next());
+    setMockQueryResult(undefined);
+    rerender(view("finding-2", steps));
+
+    // Back before the next finding loaded, onto the one shown before.
+    await userEvent.click(previous());
+    rerender(view("finding-1", steps));
+    expect(previous()).toHaveFocus();
+    setMockQueryResult(finding);
+    rerender(view("finding-1", steps));
+    expect(previous()).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    expect(steps.onPrevious).toHaveBeenCalledTimes(2);
   });
 });
 
