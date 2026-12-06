@@ -538,6 +538,46 @@ test("event routing handles current and late provider/CI events but ignores unre
   );
 });
 
+test("CI completion wakes the exact open fork PR when GitHub omits its association", async () => {
+  const branch = "contributor/reminder";
+  const repository = { id: 123, owner: { login: "contributor" } };
+  const pull = {
+    number: 27,
+    state: "open",
+    base: { ref: "main" },
+    head: { ref: branch, sha: head, repo: repository },
+  };
+  const event = {
+    workflow_run: {
+      event: "pull_request",
+      path: ".github/workflows/test.yml",
+      pull_requests: [],
+      head_branch: branch,
+      head_repository: repository,
+      head_sha: head,
+    },
+  };
+  const api = async (path) => {
+    const url = new URL(path, "https://api.github.com");
+    if (url.pathname === `/repos/o/r/commits/${head}/pulls`) return [];
+    assert.equal(url.pathname, "/repos/o/r/pulls");
+    assert.equal(url.searchParams.get("head"), `contributor:${branch}`);
+    assert.equal(url.searchParams.get("base"), "main");
+    assert.equal(url.searchParams.get("state"), "open");
+    return [
+      pull,
+      { ...pull, number: 28, head: { ...pull.head, sha: base } },
+      { ...pull, number: 29, head: { ...pull.head, repo: { id: 124 } } },
+      { ...pull, number: 30, base: { ref: "release" } },
+      { ...pull, number: 31, state: "closed" },
+    ];
+  };
+  assert.deepEqual(
+    await resolvePullRequests(api, "o/r", "workflow_run", event),
+    [27],
+  );
+});
+
 test("collections are paginated; provider failures never echo credentials or response text", async () => {
   let calls = 0;
   const rows = await pages(
