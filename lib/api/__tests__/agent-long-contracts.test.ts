@@ -2700,12 +2700,13 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(taskSrc).toMatch(
       /acquireFreeRunConcurrencyLock\(\s*freeUsageSubject/,
     );
-    expect(taskSrc).toMatch(
+    // Every free gate checks the run's frozen allowance (monthly when absent).
+    const freeGate =
+      /checkFreeMonthlyCostLimit\(\s*freeUsageSubject,\s*undefined,\s*freeAllowance,?\s*\)/g;
+    expect(taskSrc).not.toMatch(
       /checkFreeMonthlyCostLimit\(\s*freeUsageSubject\s*\)/,
     );
-    expect(
-      taskSrc.match(/checkFreeMonthlyCostLimit\(\s*freeUsageSubject\s*\)/g),
-    ).toHaveLength(6); // Includes revalidation after wait_for_user resumes and after an approval wait that ends without an approval.
+    expect(taskSrc.match(freeGate)).toHaveLength(6); // Includes revalidation after wait_for_user resumes and after an approval wait that ends without an approval.
 
     expect(taskSrc).not.toMatch(
       /checkFreeMonthlyCostLimit\(freeUsageSubject,\s*userId/,

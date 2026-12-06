@@ -102,6 +102,8 @@ import {
   closeAgentApprovalSession,
 } from "@/lib/api/agent-approval-session";
 import { createAgentRunCorrelationToken } from "@/lib/api/agent-run-correlation";
+import { resolveFreeAllowanceResetAssignment } from "@/lib/experiments/free-allowance-reset";
+import PostHogClient from "@/app/posthog";
 import {
   buildAgentApprovalSessionId,
   buildAgentRunDedupeKeyParts,
@@ -536,8 +538,23 @@ export const createAgentTriggerPost = ({
         organizationId,
         freeQuotaSubject: legacyQuotaSubject,
         freeUsageQuotaSubject,
+        analyticsAccountCohort,
+        accountCreatedAt,
       } = await getUserIDAndPro(req);
       const freeQuotaSubject = freeUsageQuotaSubject ?? legacyQuotaSubject;
+      // Resolved once from this authenticated session; the worker records
+      // exposure at its first cost-cap check. Never rejects.
+      const freeAllowanceResetPromise =
+        subscription === "free"
+          ? resolveFreeAllowanceResetAssignment({
+              posthog: PostHogClient(),
+              userId,
+              subscription,
+              freeUsageSubject: freeQuotaSubject ?? userId,
+              accountCreatedAt,
+              analyticsAccountCohort,
+            })
+          : Promise.resolve(undefined);
       diagnosticContext.userId = userId.slice(0, 128);
       // An open reminder card can still reflect an earlier experiment result.
       // Recheck before the request can save a message or start a run.
@@ -1021,6 +1038,7 @@ export const createAgentTriggerPost = ({
       // Approval protocol rollout order is Convex -> Trigger worker -> Vercel.
       // The v2 worker must reject unsupported approvalProtocolVersion values;
       // old workers ignore this field, so the route that emits v2 deploys last.
+      const freeAllowanceReset = await freeAllowanceResetPromise;
       const agentPayload = {
         ...(reservedGoal ? { goalGeneration: reservedGoal.generation } : {}),
         chatId,
@@ -1028,6 +1046,7 @@ export const createAgentTriggerPost = ({
         subscription,
         organizationId,
         freeQuotaSubject,
+        ...(freeAllowanceReset && { freeAllowanceReset }),
         regionalSubscriptionCountry,
         messages: messagesForPayload,
         localDesktopAttachmentsPrepared,

@@ -5,6 +5,7 @@ import {
   type BudgetSnapshot,
 } from "../budget-monitor";
 import type { ExtraUsageConfig, RateLimitInfo } from "@/types";
+import { parseRateLimitWarning } from "@/lib/utils/parse-rate-limit-warning";
 
 const makeWriter = () =>
   ({
@@ -422,6 +423,41 @@ it("cuts off total serving cost at the remaining daily Free Agent budget", () =>
       }),
     }),
   );
+});
+
+it("cuts off a weekly Free response with the week's reset in old and new clients", () => {
+  const writer = makeWriter();
+  const weeklyReset = new Date("2026-12-10T15:30:00.000Z");
+  const monitor = new BudgetMonitor(
+    {
+      monthlyLimitPoints: 2500,
+      monthlyRemainingAtStart: 500,
+      monthlyResetTime: weeklyReset,
+      allowancePeriod: "weekly",
+      extraUsageEnabledAtStart: false,
+      extraUsageHasBalanceAtStart: false,
+      extraUsageBalanceAtStart: 0,
+      extraUsageAutoReload: false,
+    },
+    writer,
+    "free",
+  );
+
+  expect(monitor.checkAfterStep(0.06)).toMatchObject({
+    type: "abort",
+    details: { capReason: "free_monthly_exhausted" },
+  });
+  const data = writer.write.mock.lastCall[0].data;
+  // Clients without weekly support still accept a "monthly" bucket.
+  expect(data).toMatchObject({
+    bucketType: "monthly",
+    allowancePeriod: "weekly",
+    cutOff: true,
+    resetTime: weeklyReset.toISOString(),
+  });
+  expect(
+    parseRateLimitWarning(data, { hasUserDismissed: false }),
+  ).toMatchObject({ allowancePeriod: "weekly", resetTime: weeklyReset });
 });
 
 describe("BudgetMonitor stop headroom", () => {

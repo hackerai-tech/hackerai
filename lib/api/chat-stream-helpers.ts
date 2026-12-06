@@ -265,6 +265,8 @@ export function sendRateLimitWarnings(
  */
 export interface TokenBucketEmitContext {
   bucketType?: "daily" | "monthly";
+  /** Free weekly experiment arm. bucketType stays "monthly" for old clients. */
+  allowancePeriod?: "weekly";
   /** Used percentage (0–100+), pre-rounding. */
   usedPercent: number;
   /** Points consumed against the monthly bucket so far. */
@@ -294,6 +296,7 @@ export function emitTokenBucketThresholdWarning(
   writeRateLimitWarning(writer, {
     warningType: "token-bucket",
     bucketType: ctx.bucketType ?? "monthly",
+    ...(ctx.allowancePeriod ? { allowancePeriod: ctx.allowancePeriod } : {}),
     remainingPercent,
     resetTime: ctx.resetTime.toISOString(),
     subscription: ctx.subscription,
