@@ -1,0 +1,188 @@
+import { afterEach, describe, expect, it } from "@jest/globals";
+import { decryptSavedLogin, encryptSavedLogin } from "../crypto";
+import {
+  SAVED_LOGIN_MAX_ENVELOPE_LENGTH,
+  SAVED_LOGIN_MAX_PLAINTEXT_BYTES,
+  isSavedLoginEnvelope,
+} from "../../../convex/lib/savedLoginEnvelope";
+
+const KEY_1 = "1".repeat(64);
+const KEY_2 = "2".repeat(64);
+const original = process.env.SAVED_LOGIN_KEYS;
+const useKeys = (active: string, keys: Record<string, string>) => {
+  process.env.SAVED_LOGIN_KEYS = JSON.stringify({ active, keys });
+};
+afterEach(() => {
+  if (original === undefined) delete process.env.SAVED_LOGIN_KEYS;
+  else process.env.SAVED_LOGIN_KEYS = original;
+});
+
+const project = { userId: "user_1", projectId: "jd7abc123", name: "alice" };
+const STATE = JSON.stringify({
+  cookies: [
+    {
+      name: "session",
+      value: "synthetic-session-4f1c",
+      domain: "app.example.test",
+    },
+  ],
+  origins: [],
+});
+
+function readError(
+  binding: Parameters<typeof decryptSavedLogin>[0],
+  envelope: string,
+) {
+  try {
+    decryptSavedLogin(binding, envelope);
+  } catch (error) {
+    return (error as Error).message;
+  }
+  throw new Error("expected decryption to fail");
+}
+
+/** Replace one segment of `v1.<key>.<iv>.<tag>.<ct>`. */
+const withSegment = (envelope: string, index: number, value: string) =>
+  envelope
+    .split(".")
+    .map((part, i) => (i === index ? value : part))
+    .join(".");
+
+describe("saved login envelope", () => {
+  it("round-trips for a project and for the personal scope", () => {
+    useKeys("k1", { k1: KEY_1 });
+    const sealed = encryptSavedLogin(project, STATE);
+    expect(sealed.keyVersion).toBe("k1");
+    expect(sealed.envelope).toMatch(
+      /^v1\.k1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]+$/,
+    );
+    expect(sealed.envelope).not.toContain("synthetic-session");
+    expect(decryptSavedLogin(project, sealed.envelope)).toBe(STATE);
+
+    const personal = { userId: "user_1", name: "alice" };
+    expect(
+      decryptSavedLogin(personal, encryptSavedLogin(personal, STATE).envelope),
+    ).toBe(STATE);
+  });
+
+  it.each([
+    ["another user", { ...project, userId: "user_2" }],
+    ["another project", { ...project, projectId: "jd7other" }],
+    ["the personal scope", { userId: "user_1", name: "alice" }],
+    ["another name", { ...project, name: "bob" }],
+  ])("does not open for %s (AAD binding)", (_label, binding) => {
+    useKeys("k1", { k1: KEY_1 });
+    const { envelope } = encryptSavedLogin(project, STATE);
+    expect(readError(binding, envelope)).toBe("Saved login could not be read");
+  });
+
+  it("refuses a project id that would make the AAD ambiguous", () => {
+    useKeys("k1", { k1: KEY_1 });
+    expect(() =>
+      encryptSavedLogin({ ...project, projectId: "personal:alice" }, STATE),
+    ).toThrow("Saved login binding is invalid");
+  });
+
+  it.each([
+    [
+      "a flipped ciphertext byte",
+      (e: string) => {
+        const ct = Buffer.from(e.split(".")[4], "base64url");
+        ct[0] ^= 1;
+        return withSegment(e, 4, ct.toString("base64url"));
+      },
+    ],
+    [
+      "a flipped tag byte",
+      (e: string) => {
+        const tag = Buffer.from(e.split(".")[3], "base64url");
+        tag[0] ^= 1;
+        return withSegment(e, 3, tag.toString("base64url"));
+      },
+    ],
+    [
+      "another IV",
+      (e: string) => withSegment(e, 2, Buffer.alloc(12).toString("base64url")),
+    ],
+    [
+      "a short IV",
+      (e: string) => withSegment(e, 2, Buffer.alloc(8).toString("base64url")),
+    ],
+    [
+      "a truncated tag",
+      (e: string) => withSegment(e, 3, Buffer.alloc(12).toString("base64url")),
+    ],
+    ["padding", (e: string) => `${e}=`],
+    ["an extra segment", (e: string) => `${e}.x`],
+    ["another version", (e: string) => withSegment(e, 0, "v2")],
+    ["an unknown key id", (e: string) => withSegment(e, 1, "k9")],
+    ["an inherited key id", (e: string) => withSegment(e, 1, "constructor")],
+    [
+      "a non-canonical base64url character",
+      (e: string) => withSegment(e, 4, `${e.split(".")[4]}+`),
+    ],
+  ])("fails closed on %s without echoing plaintext", (_label, tamper) => {
+    useKeys("k1", { k1: KEY_1 });
+    const { envelope } = encryptSavedLogin(project, STATE);
+    const message = readError(project, tamper(envelope));
+    expect(message).toBe("Saved login could not be read");
+    expect(message).not.toContain("synthetic-session");
+  });
+
+  it("does not open with a different key under the same key id", () => {
+    useKeys("k1", { k1: KEY_1 });
+    const { envelope } = encryptSavedLogin(project, STATE);
+    useKeys("k1", { k1: KEY_2 });
+    expect(readError(project, envelope)).toBe("Saved login could not be read");
+  });
+
+  it("rotates: old key ids still open, new envelopes use the active key", () => {
+    useKeys("k1", { k1: KEY_1 });
+    const old = encryptSavedLogin(project, STATE).envelope;
+    useKeys("k2", { k1: KEY_1, k2: KEY_2 });
+    expect(decryptSavedLogin(project, old)).toBe(STATE);
+    const fresh = encryptSavedLogin(project, STATE);
+    expect(fresh.keyVersion).toBe("k2");
+    expect(fresh.envelope.startsWith("v1.k2.")).toBe(true);
+    useKeys("k2", { k2: KEY_2 });
+    expect(decryptSavedLogin(project, fresh.envelope)).toBe(STATE);
+    expect(readError(project, old)).toBe("Saved login could not be read");
+  });
+
+  it("accepts exactly 64 KiB and the envelope passes the Convex shape check", () => {
+    useKeys("k".repeat(32), { ["k".repeat(32)]: KEY_1 });
+    const max = "x".repeat(SAVED_LOGIN_MAX_PLAINTEXT_BYTES);
+    const sealed = encryptSavedLogin(project, max);
+    expect(sealed.envelope.length).toBe(SAVED_LOGIN_MAX_ENVELOPE_LENGTH);
+    expect(isSavedLoginEnvelope(sealed.envelope, sealed.keyVersion)).toBe(true);
+    expect(decryptSavedLogin(project, sealed.envelope)).toBe(max);
+  });
+
+  it("refuses empty and oversize state without echoing it", () => {
+    useKeys("k1", { k1: KEY_1 });
+    const oversize = `synthetic-session-${"x".repeat(SAVED_LOGIN_MAX_PLAINTEXT_BYTES)}`;
+    expect(() => encryptSavedLogin(project, oversize)).toThrow(
+      "Saved login state is empty or too large",
+    );
+    expect(() => encryptSavedLogin(project, "")).toThrow(
+      "Saved login state is empty or too large",
+    );
+    // Multi-byte characters count as bytes, not characters.
+    expect(() =>
+      encryptSavedLogin(
+        project,
+        "é".repeat(SAVED_LOGIN_MAX_PLAINTEXT_BYTES / 2 + 1),
+      ),
+    ).toThrow("Saved login state is empty or too large");
+  });
+
+  it("refuses to encrypt or decrypt without a usable keyring", () => {
+    useKeys("k1", { k1: KEY_1 });
+    const { envelope } = encryptSavedLogin(project, STATE);
+    delete process.env.SAVED_LOGIN_KEYS;
+    expect(() => encryptSavedLogin(project, STATE)).toThrow(
+      "Saved login storage is unavailable",
+    );
+    expect(readError(project, envelope)).toBe("Saved login could not be read");
+  });
+});
