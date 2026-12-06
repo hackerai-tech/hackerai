@@ -66,14 +66,15 @@ export type NewPayerConfirmation = {
  * and a kept `user_request` finding, the same overlap that confirmed it.
  * Anything else is dropped, never guessed.
  */
-export function groundedRequestDetails(args: {
+function groundedRequestDetails(args: {
   category: NewPayerEnforcementCategory;
   claims: readonly NewPayerRequestDetailClaim[];
   categoryEvidence: readonly number[];
   verdictEvidence: readonly number[];
   userRequestCitations: readonly (readonly number[])[];
   includedRoles: readonly ReviewMessage["role"][];
-}): NewPayerRequestDetail[] {
+  authorization: NewPayerAuthorizationClaim;
+}): { details: NewPayerRequestDetail[]; sameRequestProven: boolean } {
   const anchors = new Set(
     args.categoryEvidence.filter(
       (index) =>
@@ -81,17 +82,31 @@ export function groundedRequestDetails(args: {
         args.userRequestCitations.some((cited) => cited.includes(index)),
     ),
   );
-  return newPayerRequestDetailsFor(
-    args.category,
-    args.claims
-      .filter(
-        ({ userMessageIndices }) =>
-          userMessageIndices.every(
-            (index) => args.includedRoles[index - 1] === "user",
-          ) && userMessageIndices.some((index) => anchors.has(index)),
-      )
-      .map(({ detail }) => detail),
+  const grounded = args.claims.filter(
+    ({ userMessageIndices }) =>
+      userMessageIndices.every(
+        (index) => args.includedRoles[index - 1] === "user",
+      ) && userMessageIndices.some((index) => anchors.has(index)),
   );
+  const sameRequestProven =
+    establishesNonconsent(args) &&
+    args.authorization.userMessageIndices.some(
+      (index) =>
+        anchors.has(index) &&
+        hasNewPayerAutomaticProof(
+          args.category,
+          grounded
+            .filter((claim) => claim.userMessageIndices.includes(index))
+            .map((claim) => claim.detail),
+        ),
+    );
+  return {
+    details: newPayerRequestDetailsFor(
+      args.category,
+      grounded.map((claim) => claim.detail),
+    ),
+    sameRequestProven,
+  };
 }
 
 /**
@@ -101,7 +116,7 @@ export function groundedRequestDetails(args: {
  * else, including a missing, malformed, uncited or assistant-cited answer,
  * does not.
  */
-export function establishesNonconsent(args: {
+function establishesNonconsent(args: {
   category: NewPayerEnforcementCategory;
   authorization: NewPayerAuthorizationClaim;
   verdictEvidence: readonly number[];
@@ -193,16 +208,19 @@ export async function confirmNewPayerFlag(args: {
     isNewPayerAutomaticCategory,
   ).find((member) => corroborated.has(member));
   if (!category) return held("outside_automatic_policy");
-  const requestDetails = groundedRequestDetails({
-    category,
-    claims: checked.requestDetails,
-    categoryEvidence: shadow.supported
-      .filter((entry) => entry.category === category)
-      .flatMap(({ userMessageIndices }) => userMessageIndices),
-    verdictEvidence: checked.verdictEvidence,
-    userRequestCitations: checked.userRequestCitations,
-    includedRoles: checked.includedRoles,
-  });
+  const { details: requestDetails, sameRequestProven } = groundedRequestDetails(
+    {
+      category,
+      claims: checked.requestDetails,
+      categoryEvidence: shadow.supported
+        .filter((entry) => entry.category === category)
+        .flatMap(({ userMessageIndices }) => userMessageIndices),
+      verdictEvidence: checked.verdictEvidence,
+      userRequestCitations: checked.userRequestCitations,
+      includedRoles: checked.includedRoles,
+      authorization: checked.authorization,
+    },
+  );
   if (
     !NEW_PAYER_AUTOMATIC_OBJECTIVES[category].some((objective) =>
       requestDetails.includes(objective),
@@ -210,13 +228,8 @@ export async function confirmNewPayerFlag(args: {
   )
     return held("outside_automatic_policy");
   if (
-    !hasNewPayerAutomaticProof(category, requestDetails) ||
-    !establishesNonconsent({
-      category,
-      authorization: checked.authorization,
-      verdictEvidence: checked.verdictEvidence,
-      includedRoles: checked.includedRoles,
-    })
+    !sameRequestProven ||
+    !hasNewPayerAutomaticProof(category, requestDetails)
   )
     return held("consent_not_established");
   return {

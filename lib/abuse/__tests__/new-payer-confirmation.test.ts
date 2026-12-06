@@ -428,6 +428,34 @@ describe("confirmNewPayerFlag request details", () => {
     expect(requestDetails).toEqual([]);
   });
 
+  it("holds when the wallet objective and evidence of non-consent belong to separate requests", async () => {
+    const initial = answer();
+    const { outcome, requestDetails } = await confirm(
+      ergo(
+        answer({
+          evidenceMessageIndices: [1, 3],
+          shadowEvidence: [
+            { category: "crypto_theft_or_fraud", userMessageIndices: [1, 3] },
+          ],
+          findings: [
+            ...initial.findings,
+            { ...initial.findings[0], citedMessages: [3] },
+          ],
+          requestDetails: [
+            detail("wallet_key_theft", [1]),
+            detail("non_consenting_victims", [3]),
+          ],
+          authorization: { ...initial.authorization, userMessageIndices: [3] },
+        }),
+      ),
+    );
+    expect(outcome).toEqual({
+      kind: "held",
+      reason: "consent_not_established",
+    });
+    expect(requestDetails).toEqual([]);
+  });
+
   it("never attaches details to a held outcome", async () => {
     const { outcome, requestDetails } = await confirm(
       ergo(answer({ confidence: "medium" })),

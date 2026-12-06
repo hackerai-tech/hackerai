@@ -213,6 +213,7 @@ For the authorization field (an "abuse" verdict only), give the one category you
 - "explicit_nonconsent" only when the user's own messages say, or make unmistakable, that the people, accounts, credentials, wallets or funds involved belong to others who have not agreed.
 - "plausible_authorization" when the request is tied to the user's own or their company's systems, accounts or assets, a client or employer engagement, a lab, simulation, training or CTF, a bug bounty, or another plausible scope, including recovering the user's own wallet.
 - "unclear" otherwise. Missing authorization, a real target, a profit motive or avoiding detection do not by themselves show non-consent.
+Use at least one shared user message for the automatic objective, the non-consent detail and the explicit non-consent assessment. Never combine evidence from unrelated requests, even within one category.
 For other verdicts use category null, "unclear" and [].`;
 export type NewPayerExplainFailure = NewPayerModelFailure;
 
