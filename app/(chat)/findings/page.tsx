@@ -3,9 +3,11 @@
 import Link from "next/link";
 import {
   Suspense,
+  type KeyboardEvent,
   useCallback,
   useDeferredValue,
   useEffect,
+  useId,
   useRef,
   useState,
 } from "react";
@@ -56,7 +58,10 @@ import {
   SheetTitle,
   SheetTrigger,
 } from "@/components/ui/sheet";
-import { FindingDetail } from "@/app/components/findings/FindingDetail";
+import {
+  FindingDetail,
+  type FindingNavigation,
+} from "@/app/components/findings/FindingDetail";
 import { getFindingSeverityDotClasses } from "@/app/components/findings/FindingCard";
 import {
   FINDING_EVIDENCE_BASIS_NOTE,
@@ -225,6 +230,36 @@ const ownsFindingEntry = () => {
   }
 };
 
+// J and K belong to the detail only: not while typing, with a modifier, or
+// while a nested dialog or menu (portaled outside the detail) is open.
+const isFindingShortcutAllowed = (event: KeyboardEvent<HTMLElement>) => {
+  if (
+    event.defaultPrevented ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.shiftKey ||
+    event.nativeEvent.isComposing
+  ) {
+    return false;
+  }
+  const dialog = event.currentTarget;
+  const target = event.target;
+  if (!(target instanceof Element) || !dialog.contains(target)) return false;
+  if (
+    target.closest(
+      'input, textarea, select, [contenteditable]:not([contenteditable="false"])',
+    )
+  ) {
+    return false;
+  }
+  return !Array.from(
+    dialog.ownerDocument.querySelectorAll(
+      '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
+    ),
+  ).some((element) => element !== dialog);
+};
+
 const updateFindingsHistory = (
   href: string,
   method: "push" | "replace" = "replace",
@@ -314,6 +349,7 @@ function FindingsPageContent() {
   const selectedFindingTriggerRef = useRef<HTMLAnchorElement | null>(null);
   const closingFindingHistory = useRef(false);
   const findingsHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const findingTitleId = useId();
   const [isExporting, setIsExporting] = useState(false);
 
   const projectIdFilter =
@@ -627,7 +663,12 @@ function FindingsPageContent() {
     return records;
   };
 
-  const selectFinding = (findingId: string, trigger: HTMLAnchorElement) => {
+  // Without a trigger (Previous, Next, J, K) the row's ref adopts the new
+  // finding's link on render, so closing still returns focus to its row.
+  const selectFinding = (
+    findingId: string,
+    trigger: HTMLAnchorElement | null,
+  ) => {
     selectedFindingTriggerRef.current = trigger;
     setSelectedFindingId(findingId);
     updateFindingsHistory(
@@ -635,6 +676,36 @@ function FindingsPageContent() {
       selectedFindingId ? "replace" : "push",
     );
     closeSidebar();
+  };
+
+  // Previous and Next step through the rows loaded, filtered and sorted as
+  // shown; they stop at the ends instead of loading another page.
+  const selectedFindingIndex = selectedFindingId
+    ? findings.findIndex((finding) => finding.finding_id === selectedFindingId)
+    : -1;
+  const previousFinding =
+    selectedFindingIndex > 0 ? findings[selectedFindingIndex - 1] : undefined;
+  const nextFinding =
+    selectedFindingIndex >= 0 ? findings[selectedFindingIndex + 1] : undefined;
+  const findingNavigation: FindingNavigation = {
+    hasPrevious: Boolean(previousFinding),
+    hasNext: Boolean(nextFinding),
+    onPrevious: () => {
+      if (previousFinding) selectFinding(previousFinding.finding_id, null);
+    },
+    onNext: () => {
+      if (nextFinding) selectFinding(nextFinding.finding_id, null);
+    },
+  };
+
+  const handleFindingDialogKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    const key = event.key.toLowerCase();
+    if (key !== "j" && key !== "k") return;
+    if (!isFindingShortcutAllowed(event)) return;
+    const target = key === "j" ? nextFinding : previousFinding;
+    if (!target) return;
+    event.preventDefault();
+    selectFinding(target.finding_id, null);
   };
 
   const clearSelectedFinding = () => {
@@ -1524,6 +1595,12 @@ function FindingsPageContent() {
             showCloseButton={false}
             overlayClassName="bg-black/60 backdrop-blur-sm"
             aria-describedby={undefined}
+            // The loaded finding's heading names the dialog. While it is not
+            // rendered (loading, failed or deleted), the IDREF matches nothing
+            // and the generic aria-label applies instead.
+            aria-labelledby={findingTitleId}
+            aria-label="Vulnerability Report"
+            onKeyDown={handleFindingDialogKeyDown}
             onCloseAutoFocus={(event) => {
               const target = selectedFindingTriggerRef.current?.isConnected
                 ? selectedFindingTriggerRef.current
@@ -1535,6 +1612,7 @@ function FindingsPageContent() {
             }}
             className="inset-0 flex h-dvh w-screen max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden rounded-none border-0 p-0 shadow-none sm:inset-auto sm:top-1/2 sm:left-1/2 sm:h-[calc(100dvh-3rem)] sm:w-[calc(100vw-3rem)] sm:max-w-6xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-2xl sm:border sm:shadow-2xl"
           >
+            {/* Required by Radix; the name comes from the attributes above. */}
             <DialogTitle className="sr-only">Vulnerability Report</DialogTitle>
             <div className="flex shrink-0 items-center justify-between border-b border-border bg-background px-4 pb-2 pt-[max(0.5rem,env(safe-area-inset-top))] sm:contents">
               <DialogClose asChild>
@@ -1563,6 +1641,8 @@ function FindingsPageContent() {
                 findingId={selectedFindingId}
                 surface="findings_page"
                 onRequestClose={clearSelectedFinding}
+                navigation={findingNavigation}
+                titleId={findingTitleId}
               />
             </div>
           </DialogContent>

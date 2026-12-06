@@ -7,6 +7,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Copy,
   LockKeyhole,
@@ -402,6 +403,13 @@ const MetaItem = ({
   </span>
 );
 
+export type FindingNavigation = {
+  hasPrevious: boolean;
+  hasNext: boolean;
+  onPrevious: () => void;
+  onNext: () => void;
+};
+
 /** Content-free, best-effort exposure capture. */
 const captureExposure = (
   event: string,
@@ -420,12 +428,18 @@ export function FindingDetail({
   surface = "detail",
   className,
   onRequestClose,
+  navigation,
+  titleId,
 }: {
   findingId?: string;
   finding?: FindingDetailRecord | null;
   surface?: "computer_sidebar" | "findings_page" | "detail";
   className?: string;
   onRequestClose?: () => void;
+  /** Previous and Next over the list this detail was opened from. */
+  navigation?: FindingNavigation;
+  /** Id for the finding's heading, so a surrounding dialog can be named by it. */
+  titleId?: string;
 }) {
   // Keep the subscription request stable; useQueries returns failures as values.
   const skipQuery = suppliedFinding !== undefined || !findingId;
@@ -466,6 +480,43 @@ export function FindingDetail({
     tab: FindingTab;
   }>({ tab: "overview" });
   const tabList = useRef<HTMLDivElement>(null);
+  const scrollArea = useRef<HTMLDivElement>(null);
+  const previousButton = useRef<HTMLButtonElement>(null);
+  const nextButton = useRef<HTMLButtonElement>(null);
+  const navigatedWith = useRef<"previous" | "next" | null>(null);
+  const lastShownFindingId = useRef<string | undefined>(undefined);
+
+  // Previous and Next replace the finding in place: start the new one at the
+  // top, and keep focus in the detail rather than on a control that was
+  // removed while loading or became disabled at the end of the list.
+  useEffect(() => {
+    if (!shownFindingId) return;
+    const lastShown = lastShownFindingId.current;
+    lastShownFindingId.current = shownFindingId;
+    if (!lastShown || lastShown === shownFindingId) return;
+    const area = scrollArea.current;
+    if (!area) return;
+    area.scrollTop = 0;
+    const control =
+      navigatedWith.current === "previous"
+        ? previousButton.current
+        : navigatedWith.current === "next"
+          ? nextButton.current
+          : null;
+    navigatedWith.current = null;
+    const active = document.activeElement;
+    if (control && !control.disabled) {
+      control.focus({ preventScroll: true });
+    } else if (
+      control ||
+      !active ||
+      active === document.body ||
+      !active.isConnected ||
+      (active as HTMLButtonElement).disabled
+    ) {
+      area.focus({ preventScroll: true });
+    }
+  }, [shownFindingId]);
 
   // Exposure: once per finding encounter, only when the enabled controls are
   // actually shown in the header. Never from flag reads or hidden tabs.
@@ -638,24 +689,76 @@ export function FindingDetail({
 
   return (
     <div
+      ref={scrollArea}
+      // Focus target when Previous or Next leaves no control to stay on.
+      tabIndex={-1}
       className={cn(
-        "@container h-full overflow-x-hidden overflow-y-auto overscroll-contain",
+        "@container h-full overflow-x-hidden overflow-y-auto overscroll-contain outline-none",
         className,
       )}
     >
       <article className="mx-auto w-full max-w-3xl px-4 pt-[max(1.25rem,env(safe-area-inset-top))] pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-7 @min-[760px]:px-0 @min-[760px]:py-10">
         <header className="space-y-5">
-          {surface === "findings_page" && onRequestClose ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="-ml-3 hidden text-muted-foreground hover:text-foreground sm:inline-flex"
-              onClick={onRequestClose}
+          {(surface === "findings_page" && onRequestClose) || navigation ? (
+            <div
+              className={cn(
+                "items-center gap-1",
+                navigation ? "flex" : "hidden sm:flex",
+              )}
             >
-              <ArrowLeft className="size-4" aria-hidden="true" />
-              Back to Findings
-            </Button>
+              {surface === "findings_page" && onRequestClose ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="-ml-3 hidden text-muted-foreground hover:text-foreground sm:inline-flex"
+                  onClick={onRequestClose}
+                >
+                  <ArrowLeft className="size-4" aria-hidden="true" />
+                  Back to Findings
+                </Button>
+              ) : null}
+              {navigation ? (
+                // Back to Findings is hidden on narrow screens, so these
+                // become the first control and take its inset.
+                <div className="-ml-3 flex items-center gap-1 sm:ml-0">
+                  <Button
+                    ref={previousButton}
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="size-11 text-muted-foreground hover:text-foreground sm:size-8"
+                    aria-label="Previous finding (K)"
+                    title="Previous finding (K)"
+                    aria-keyshortcuts="K"
+                    disabled={!navigation.hasPrevious}
+                    onClick={() => {
+                      navigatedWith.current = "previous";
+                      navigation.onPrevious();
+                    }}
+                  >
+                    <ChevronLeft className="size-4" aria-hidden="true" />
+                  </Button>
+                  <Button
+                    ref={nextButton}
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="size-11 text-muted-foreground hover:text-foreground sm:size-8"
+                    aria-label="Next finding (J)"
+                    title="Next finding (J)"
+                    aria-keyshortcuts="J"
+                    disabled={!navigation.hasNext}
+                    onClick={() => {
+                      navigatedWith.current = "next";
+                      navigation.onNext();
+                    }}
+                  >
+                    <ChevronRight className="size-4" aria-hidden="true" />
+                  </Button>
+                </div>
+              ) : null}
+            </div>
           ) : null}
 
           <div className="min-w-0 space-y-2.5">
@@ -681,7 +784,10 @@ export function FindingDetail({
                 {findingEvidenceLabel(finding.evidence_status)}
               </MetaItem>
             </p>
-            <h2 className="text-balance text-2xl font-semibold leading-tight tracking-tight text-foreground @min-[760px]:text-[28px] @min-[760px]:leading-[34px]">
+            <h2
+              id={titleId}
+              className="text-balance text-2xl font-semibold leading-tight tracking-tight text-foreground @min-[760px]:text-[28px] @min-[760px]:leading-[34px]"
+            >
               {finding.title}
             </h2>
             <p

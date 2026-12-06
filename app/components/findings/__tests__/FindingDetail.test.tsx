@@ -430,6 +430,91 @@ describe("FindingDetail", () => {
     rerender(<FindingDetail finding={null} />);
     expect(screen.getByText("Finding deleted")).toBeVisible();
   });
+
+  describe("Previous and Next", () => {
+    const navigationProps = (hasPrevious: boolean, hasNext: boolean) => ({
+      hasPrevious,
+      hasNext,
+      onPrevious: jest.fn(),
+      onNext: jest.fn(),
+    });
+    const previous = () =>
+      screen.getByRole("button", { name: "Previous finding (K)" });
+    const next = () => screen.getByRole("button", { name: "Next finding (J)" });
+
+    it("renders from props, names the shortcuts and calls back on click", () => {
+      const first = navigationProps(false, true);
+      const { rerender } = render(
+        <FindingDetail
+          finding={finding}
+          surface="findings_page"
+          onRequestClose={jest.fn()}
+          navigation={first}
+        />,
+      );
+      expect(previous()).toBeDisabled();
+      expect(previous()).toHaveAttribute("title", "Previous finding (K)");
+      expect(next()).toBeEnabled();
+      expect(next()).toHaveAttribute("title", "Next finding (J)");
+      // At least 44px to tap on narrow screens.
+      expect(next()).toHaveClass("size-11", "sm:size-8");
+      fireEvent.click(previous());
+      expect(first.onPrevious).not.toHaveBeenCalled();
+      fireEvent.click(next());
+      expect(first.onNext).toHaveBeenCalledTimes(1);
+
+      const last = navigationProps(true, false);
+      rerender(
+        <FindingDetail
+          finding={finding}
+          surface="findings_page"
+          onRequestClose={jest.fn()}
+          navigation={last}
+        />,
+      );
+      expect(next()).toBeDisabled();
+      fireEvent.click(previous());
+      expect(last.onPrevious).toHaveBeenCalledTimes(1);
+      expect(last.onNext).not.toHaveBeenCalled();
+    });
+
+    it("is absent where the detail has no list to step through", () => {
+      render(<FindingDetail finding={finding} surface="computer_sidebar" />);
+      expect(
+        screen.queryByRole("button", { name: /Previous finding|Next finding/ }),
+      ).toBeNull();
+    });
+
+    it("starts the next finding at the top and keeps focus in the detail", () => {
+      const show = (shown: FindingDetailRecord, hasNext: boolean) => (
+        <FindingDetail
+          finding={shown}
+          surface="findings_page"
+          onRequestClose={jest.fn()}
+          navigation={navigationProps(true, hasNext)}
+        />
+      );
+      const second = { ...finding, finding_id: "finding-2", title: "Second" };
+      const third = { ...finding, finding_id: "finding-3", title: "Third" };
+      const { rerender } = render(show(finding, true));
+      const scrollArea = screen.getByRole("article").parentElement!;
+      scrollArea.scrollTop = 400;
+
+      next().focus();
+      fireEvent.click(next());
+      rerender(show(second, true));
+      expect(scrollArea.scrollTop).toBe(0);
+      expect(next()).toHaveFocus();
+
+      scrollArea.scrollTop = 400;
+      fireEvent.click(next());
+      rerender(show(third, false));
+      expect(scrollArea.scrollTop).toBe(0);
+      // Next is now disabled, so focus moves to the detail itself.
+      expect(next()).toBeDisabled();
+      expect(scrollArea).toHaveFocus();
+    });
+  });
 });
 
 it("downloads the saved report in the sidebar without another investigation", async () => {
