@@ -1270,7 +1270,9 @@ Use this tool only after all of the following are true:
 - Populate code_locations whenever source code is available, after reading the actual file
 - Verify start_line and end_line instead of guessing; fix_before must be a verbatim copy of exactly that range and fix_after must be the complete replacement
 - Split non-contiguous changes into separate labeled code locations and do not duplicate the same change
-- Pass bare CVE/CWE identifiers only when certain; omit unknown identifiers instead of sending empty strings, and prefer the most specific applicable CWE
+- Pass bare CVE/CWE identifiers (CWE-89, not a name) only when certain; omit unknown identifiers instead of sending empty strings
+- Use the most specific applicable CWE. Never use broad parent CWEs such as CWE-20, CWE-74, CWE-200, CWE-284 or CWE-693; choose a specific child or omit the CWE
+- Common specific CWEs: CWE-79 XSS, CWE-89 SQL injection, CWE-78 OS command injection, CWE-94 code injection, CWE-22 path traversal, CWE-611 XXE, CWE-502 unsafe deserialization, CWE-918 SSRF, CWE-352 CSRF, CWE-601 open redirect, CWE-434 unrestricted file upload, CWE-287 improper authentication, CWE-306 missing authentication for a critical function, CWE-862 missing authorization, CWE-863 incorrect authorization, CWE-639 IDOR (authorization bypass through a user-controlled key), CWE-798 hard-coded credentials, CWE-327 broken or risky cryptography
 - CVSS 3.1 must include all eight base metrics; the server calculates the score and severity
 - Choose Base metrics from the exploitability and impact demonstrated by the evidence and working PoC, not a theoretical worst case
 - Score the privileges the attacker must already have before exploiting this vulnerability; do not treat credentials or access obtained through another vulnerability as free prerequisites
