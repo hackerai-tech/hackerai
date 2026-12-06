@@ -2,6 +2,7 @@ import "@testing-library/jest-dom";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { getFunctionName } from "convex/server";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -1240,6 +1241,71 @@ describe("FindingsPage", () => {
       expect(window.location.search).toBe("?finding=finding-c");
       expect(announcement()).toHaveTextContent(
         "Charlie XSS, finding 3 of 3 loaded",
+      );
+    });
+
+    describe("when Next lands on a finding that was loading", () => {
+      let nextResult: unknown;
+      const stepIntoLoading = async () => {
+        nextResult = undefined;
+        mockUseQuery.mockImplementation((ref: unknown, args: any) =>
+          args?.findingId
+            ? args.findingId === "finding-b"
+              ? nextResult
+              : rows.find((row) => row.finding_id === args.findingId)
+            : answerQuery(ref, args),
+        );
+        const view = render(<Page />);
+        openRow("Alpha IDOR");
+        await userEvent.click(nextButton());
+        expect(screen.getByText("Loading finding…")).toBeVisible();
+        expect(nextButton()).toHaveFocus();
+        return view;
+      };
+      const outcomes = [
+        [
+          "fails",
+          new Error("Function execution timed out"),
+          "Could not load finding",
+        ],
+        ["is deleted", null, "Finding deleted"],
+      ] as const;
+
+      it.each(outcomes)(
+        "leaves focus on Close when it %s after the user moved there",
+        async (_outcome, result, message) => {
+          const view = await stepIntoLoading();
+          const close = screen.getByRole("button", {
+            name: "Close vulnerability report",
+          });
+          close.focus();
+
+          nextResult = result;
+          view.rerender(<Page />);
+          expect(screen.getByText(message)).toBeVisible();
+          expect(close).toHaveFocus();
+
+          // Enter closes the detail rather than stepping to the next finding.
+          await userEvent.keyboard("{Enter}");
+          await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+          expect(window.location.search).toBe("");
+        },
+      );
+
+      it.each(outcomes)(
+        "returns focus from the dialog itself to Next when it %s",
+        async (_outcome, result, message) => {
+          const view = await stepIntoLoading();
+          // Where the dialog puts focus when the focused element goes away.
+          act(() => screen.getByRole("dialog").focus());
+
+          nextResult = result;
+          view.rerender(<Page />);
+          expect(screen.getByText(message)).toBeVisible();
+          expect(nextButton()).toHaveFocus();
+          await userEvent.keyboard("{Enter}");
+          expect(window.location.search).toBe("?finding=finding-c");
+        },
       );
     });
 

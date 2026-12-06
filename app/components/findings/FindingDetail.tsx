@@ -506,6 +506,9 @@ export function FindingDetail({
   const previousButton = useRef<HTMLButtonElement>(null);
   const nextButton = useRef<HTMLButtonElement>(null);
   const navigatedWith = useRef<"previous" | "next" | null>(null);
+  // Where focus was when the step began. Not every browser focuses a clicked
+  // button, so focus left there still belongs to the step.
+  const focusAtStep = useRef<Element | null>(null);
   const lastShownFindingId = useRef<string | undefined>(undefined);
 
   const stateMessage = useRef<HTMLDivElement>(null);
@@ -543,10 +546,27 @@ export function FindingDetail({
     const fallback = shownFindingId
       ? titleHeading.current
       : stateMessage.current;
+    const active = document.activeElement;
     if (step) {
       const control =
         step === "previous" ? previousButton.current : nextButton.current;
-      if (control && !control.disabled) {
+      // Focus is still the step's own: where it was when the step began, on
+      // the used control or the fallback, or lost because the switch removed
+      // it (to the body, or to the dialog, where Radix puts it). Anything else
+      // the user chose while the finding loaded, such as Close, so the step
+      // ends without taking it.
+      const stillStepping =
+        !active ||
+        active === document.body ||
+        !active.isConnected ||
+        active === focusAtStep.current ||
+        active === control ||
+        active === fallback ||
+        (active.getAttribute("role") === "dialog" &&
+          Boolean(control && active.contains(control)));
+      if (!stillStepping) {
+        navigatedWith.current = null;
+      } else if (control && !control.disabled) {
         control.focus({ preventScroll: true });
       } else {
         fallback?.focus({ preventScroll: true });
@@ -554,7 +574,6 @@ export function FindingDetail({
       return;
     }
     // J, K or another change of finding: only recover focus that was lost.
-    const active = document.activeElement;
     if (
       changedFinding &&
       (!active ||
@@ -630,6 +649,7 @@ export function FindingDetail({
         disabled={!navigation.hasPrevious}
         onClick={() => {
           navigatedWith.current = "previous";
+          focusAtStep.current = document.activeElement;
           navigation.onPrevious();
         }}
       >
@@ -647,6 +667,7 @@ export function FindingDetail({
         disabled={!navigation.hasNext}
         onClick={() => {
           navigatedWith.current = "next";
+          focusAtStep.current = document.activeElement;
           navigation.onNext();
         }}
       >
