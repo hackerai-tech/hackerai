@@ -786,7 +786,7 @@ describe("passive fresh Agent GET screenshot", () => {
   );
 });
 
-describe("passive fresh FileNotFound close confirmation", () => {
+describe("Browser Preview FileNotFound close confirmation", () => {
   const fileNotFound = () => new FileNotFoundError("PRIVATE preview.jpg");
   const closedRow = (overrides = {}) =>
     sessionRow({ state: "closed", runActive: false, ...overrides });
@@ -861,45 +861,53 @@ describe("passive fresh FileNotFound close confirmation", () => {
     throw new FileNotFoundError("PRIVATE active-session");
   };
 
-  it("returns 410 when an active-session read loses its file to confirmed closure", async () => {
-    const { response, confirm, screenshots, bytesReads } = await freshGet({
-      activeName: missingActiveName,
-    });
+  it.each([true, false])(
+    "returns 410 when the initial selection disappears during confirmed closure (fresh=%s)",
+    async (fresh) => {
+      const { response, confirm, screenshots, bytesReads } = await freshGet({
+        fresh,
+        activeName: missingActiveName,
+      });
 
-    expect(response.status).toBe(410);
-    expect(await response.json()).toEqual({ state: "closed" });
-    expect(confirm).toHaveBeenCalledTimes(1);
-    expect(confirm).toHaveBeenCalledWith(
-      "getForBackend",
-      {
-        serviceKey: "test-only-service-key",
-        userId: "owner",
-        sessionId: SESSION_ID,
-        allowEnded: true,
-      },
-      expect.any(AbortSignal),
-    );
-    expect(screenshots()).toBe(0);
-    expect(bytesReads()).toBe(0);
-    expect(phLogger.info).not.toHaveBeenCalled();
-  });
+      expect(response.status).toBe(410);
+      expect(await response.json()).toEqual({ state: "closed" });
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(confirm).toHaveBeenCalledWith(
+        "getForBackend",
+        {
+          serviceKey: "test-only-service-key",
+          userId: "owner",
+          sessionId: SESSION_ID,
+          allowEnded: true,
+        },
+        expect.any(AbortSignal),
+      );
+      expect(screenshots()).toBe(0);
+      expect(bytesReads()).toBe(0);
+      expect(phLogger.info).not.toHaveBeenCalled();
+    },
+  );
 
-  it("keeps loading when the active-session file is gone before closure is visible", async () => {
-    const { response, confirm, screenshots } = await freshGet({
-      activeName: missingActiveName,
-      reread: async () => sessionRow({ state: "agent", runActive: true }),
-    });
+  it.each([true, false])(
+    "keeps loading when the selection is gone before closure is visible (fresh=%s)",
+    async (fresh) => {
+      const { response, confirm, screenshots } = await freshGet({
+        fresh,
+        activeName: missingActiveName,
+        reread: async () => sessionRow({ state: "agent", runActive: true }),
+      });
 
-    expect(response.status).toBe(503);
-    expect(await response.json()).toEqual({ state: "loading" });
-    expect(confirm).toHaveBeenCalledTimes(1);
-    expect(screenshots()).toBe(0);
-    expect(loggedEvent().fields).toMatchObject({
-      failure_stage: "read_active_session",
-      active_session_read_diagnostic_version: 1,
-      active_session_read_error_kind: "file_not_found",
-    });
-  });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ state: "loading" });
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(screenshots()).toBe(0);
+      expect(loggedEvent().fields).toMatchObject({
+        failure_stage: "read_active_session",
+        active_session_read_diagnostic_version: 1,
+        active_session_read_error_kind: "file_not_found",
+      });
+    },
+  );
 
   /**
    * The initial selection read succeeds and a genuine fresh frame is captured;
@@ -971,8 +979,22 @@ describe("passive fresh FileNotFound close confirmation", () => {
     expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|\/dev\/shm/);
   });
 
+  it("does not recheck closure during nonfresh post-capture verification", async () => {
+    const { activeName, activeNameReads } = missingAfterCapture();
+    const { response, confirm } = await freshGet({ fresh: false, activeName });
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ state: "loading" });
+    expect(activeNameReads()).toBe(2);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(loggedEvent().fields).toMatchObject({
+      failure_stage: "verify_active_session",
+      fresh_requested: false,
+      active_session_read_error_kind: "file_not_found",
+    });
+  });
+
   it.each<[string, Parameters<typeof freshGet>[0]]>([
-    ["a nonfresh request", { fresh: false, activeName: missingActiveName }],
     [
       "a human-controlled session",
       {
