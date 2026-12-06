@@ -3576,6 +3576,7 @@ describe("useChatHandlers steer todo handoff", () => {
     });
 
     it("leaves the reminder retryable while a queued send is being admitted", async () => {
+      mockChatMode = "ask";
       mockMessageQueue = [
         {
           id: "queued-message",
@@ -3588,6 +3589,7 @@ describe("useChatHandlers steer todo handoff", () => {
       const { result } = renderReminder("needs_input");
 
       expect(await sendReminder(result)).toBe(false);
+      expect(mockSetChatMode).not.toHaveBeenCalled();
       expect(mockAdmittedSend).not.toHaveBeenCalled();
       expect(mockSendMessage).not.toHaveBeenCalled();
       expect(mockClearInput).not.toHaveBeenCalled();

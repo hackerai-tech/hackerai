@@ -1091,7 +1091,8 @@ export const useChatHandlers = ({
     if (uploadedFiles.some((file) => file.uploading || file.error)) {
       return false;
     }
-    const currentChatMode = standalone ? "agent" : chatModeRef.current;
+    const startingChatMode = chatModeRef.current;
+    const currentChatMode = standalone ? "agent" : startingChatMode;
     const hasUnavailableLocalFiles = uploadedFiles.some(
       (file) =>
         file.storage === "local-desktop" &&
@@ -1469,6 +1470,12 @@ export const useChatHandlers = ({
       // Fail closed: the plain sender cannot tell a refused request from a
       // sent one, so it is never used here.
       if (!sendGoalMessage) throw new Error(RETEST_SEND_UNAVAILABLE);
+      // The transport reads the committed mode. Switch only after validation,
+      // and preserve a mode the user selected while validation was pending.
+      if (chatModeRef.current !== "agent") {
+        if (chatModeRef.current !== startingChatMode) return false;
+        flushSync(() => setChatMode("agent"));
+      }
       try {
         // Resolves at durable admission, so a refused request is never
         // reported, counted or cleared as sent. A server reason is rethrown
@@ -1540,8 +1547,6 @@ export const useChatHandlers = ({
       });
       return false;
     }
-    // Commit Agent mode first: the transport reads the mode from refs.
-    if (chatModeRef.current !== "agent") flushSync(() => setChatMode("agent"));
     return handleSubmitRef.current(
       { preventDefault: () => {} } as React.FormEvent,
       request,
