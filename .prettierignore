@@ -5,3 +5,5 @@
 .github/
 convex/_generated/
 third_party/strix-skills/
+# Byte-exact expected renderer output; formatting would change it.
+lib/findings/__tests__/fixtures/bounty-report/
