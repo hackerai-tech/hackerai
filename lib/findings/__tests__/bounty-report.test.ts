@@ -542,25 +542,45 @@ describe("Markdown safety", () => {
     expect(html).toContain("*em* _u_ `c` ~~s~~ a&amp;amp;b");
   });
 
-  test.each([
-    ["x` [link](https://evil.test)", "x` [link](https://evil.test)"],
-    ["<DOMAIN\\USER_SESSION>", "<DOMAIN\\USER_SESSION>"],
-    ["``", "``"],
-  ])("renders the session %j as one code span", (session, expected) => {
-    const report = draftsIdor();
+  const accountsTable = (session: string) => {
     const markdown = renderBountyReportMarkdown({
-      ...report,
+      ...draftsIdor(),
       accounts: [{ name: "DOMAIN\\user", role: "victim", session }],
     });
-    const table = marked
+    return marked
       .lexer(markdown)
       .filter((token): token is Tokens.Table => token.type === "table")[1];
-    const [name, , cell] = table.rows[0];
+  };
+
+  test.each([
+    ["x` [link](https://evil.test)", "x` [link](https://evil.test)"],
+    ["``", "``"],
+  ])("renders the session %j as one code span", (session, expected) => {
+    const [name, , cell] = accountsTable(session).rows[0];
     expect(cell.tokens).toEqual([
       expect.objectContaining({ type: "codespan", text: expected }),
     ]);
     expect(marked.parseInline(name.text)).toBe("DOMAIN\\user");
   });
+
+  it("renders a session with a backslash as text with one backslash", () => {
+    const [, , cell] = accountsTable("<DOMAIN\\USER_SESSION>").rows[0];
+    expect(allTokens(cell.tokens).map((token) => token.type)).not.toContain(
+      "codespan",
+    );
+    expect(marked.parseInline(cell.text)).toBe("&lt;DOMAIN\\USER_SESSION&gt;");
+  });
+
+  test.each(["a\\|b", "a\\\\|b", "a|b"])(
+    "keeps the session %j in one table cell",
+    (session) => {
+      const table = accountsTable(session);
+      expect(table.header).toHaveLength(3);
+      expect(table.rows).toHaveLength(1);
+      expect(table.rows[0]).toHaveLength(3);
+      expect(marked.parseInline(table.rows[0][2].text)).toBe(session);
+    },
+  );
 
   test.each<[string, Parameters<typeof renderRawHttpResponse>[0]]>([
     ["status 99", { status: 99, headers: [] }],

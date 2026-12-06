@@ -350,13 +350,13 @@ const inline = (value: string) => {
 
 /**
  * A code span for a table cell: its delimiter is longer than any backtick
- * run inside, and backslashes stay literal. A pipe must still be escaped in a
- * table; a backslash before a pipe cannot be written in a code span, so that
- * rare value falls back to escaped text.
+ * run inside. A table splits a row at a pipe even inside a code span, and a
+ * code span keeps backslashes literal, so a value with a pipe or a backslash
+ * falls back to escaped text instead.
  */
 const codeSpan = (value: string) => {
   const text = plain(value);
-  if (text.includes("\\|")) return inline(text);
+  if (text.includes("|") || text.includes("\\")) return inline(text);
   let longestRun = 0;
   let run = 0;
   for (const char of text) {
@@ -365,7 +365,7 @@ const codeSpan = (value: string) => {
   }
   const ticks = "`".repeat(longestRun + 1);
   const pad = text.startsWith("`") || text.endsWith("`") ? " " : "";
-  return `${ticks}${pad}${text.replace(/\|/g, "\\|")}${pad}${ticks}`;
+  return `${ticks}${pad}${text}${pad}${ticks}`;
 };
 
 const severityLabel = (severity: FindingSeverity) =>
