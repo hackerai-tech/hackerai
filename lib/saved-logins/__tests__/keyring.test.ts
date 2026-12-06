@@ -31,6 +31,10 @@ describe("saved login keyring", () => {
       JSON.stringify({ active: "k2", keys: { k1: KEY } }),
     ],
     [
+      "an active key name that is only inherited",
+      JSON.stringify({ active: "constructor", keys: { k1: KEY } }),
+    ],
+    [
       "more than five keys",
       JSON.stringify({
         active: "k1",

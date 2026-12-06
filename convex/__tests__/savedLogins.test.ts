@@ -304,15 +304,17 @@ describe("saved logins", () => {
       );
     });
 
-    it.each([["account"], ["//evil.test/account"], ["/a\nb"]])(
-      "refuses the check path %j",
-      async (checkPath) => {
-        const db = createDb({ projects: projects() });
-        await expect(create(db, { checkPath })).rejects.toThrow(
-          "Check path must be a path on the target origin",
-        );
-      },
-    );
+    it.each([
+      ["account"],
+      ["//evil.test/account"],
+      ["/\\evil.test/account"],
+      ["/a\nb"],
+    ])("refuses the check path %j", async (checkPath) => {
+      const db = createDb({ projects: projects() });
+      await expect(create(db, { checkPath })).rejects.toThrow(
+        "Check path must be a path on the target origin",
+      );
+    });
 
     it.each([
       ["plaintext JSON", '{"cookies":[]}'],

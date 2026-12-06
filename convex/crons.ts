@@ -3,7 +3,10 @@ import { internal } from "./_generated/api";
 import { internalAction } from "./lib/serviceFunctions";
 import { v } from "convex/values";
 import { NEW_PAYER_REVIEW_RETENTION_MS } from "./newPayerReviews";
-import { SAVED_LOGIN_STALE_TTL_MS } from "./savedLogins";
+import {
+  SAVED_LOGIN_PURGE_BATCH_SIZE,
+  SAVED_LOGIN_STALE_TTL_MS,
+} from "./savedLogins";
 
 const FEEDBACK_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
 
@@ -157,7 +160,7 @@ export const runStaleSavedLoginsPurge = internalAction({
   returns: v.null(),
   handler: async (ctx) => {
     const cutoff = Date.now() - SAVED_LOGIN_STALE_TTL_MS;
-    const limit = 100;
+    const limit = SAVED_LOGIN_PURGE_BATCH_SIZE;
     let lastDeletedCount = 0;
     for (let i = 0; i < 10; i++) {
       const { deletedCount } = await ctx.runMutation(

@@ -13,6 +13,9 @@ import { isSavedLoginEnvelope } from "./lib/savedLoginEnvelope";
 
 export const MAX_SAVED_LOGINS_PER_SCOPE = 5;
 export const SAVED_LOGIN_STALE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+// A delete reads its row again, so one batch reads each envelope twice. 50
+// rows at the maximum envelope size stay under the 16 MiB transaction limit.
+export const SAVED_LOGIN_PURGE_BATCH_SIZE = 50;
 const MAX_NAME_LENGTH = 60;
 const MAX_ROLE_LENGTH = 60;
 const MAX_ORIGIN_LENGTH = 2048;
@@ -127,6 +130,8 @@ function validateCheckPath(value: string | undefined) {
   if (
     !value.startsWith("/") ||
     value.startsWith("//") ||
+    // URL parsing reads a backslash as "/", so "/\host" would leave the origin.
+    value.includes("\\") ||
     value.length > MAX_CHECK_PATH_LENGTH ||
     CONTROL_CHARACTERS.test(value)
   ) {
@@ -395,7 +400,7 @@ export const purgeStale = internalMutation({
   args: { cutoffTimeMs: v.number(), limit: v.optional(v.number()) },
   returns: v.object({ deletedCount: v.number() }),
   handler: async (ctx, args) => {
-    const limit = args.limit ?? 100;
+    const limit = args.limit ?? SAVED_LOGIN_PURGE_BATCH_SIZE;
     const neverUsed = await ctx.db
       .query("saved_logins")
       .withIndex("by_last_used", (q) =>

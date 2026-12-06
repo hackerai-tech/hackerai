@@ -15,7 +15,10 @@ export function savedLoginKeyring() {
     const result = keyringSchema.parse(
       JSON.parse(process.env.SAVED_LOGIN_KEYS ?? ""),
     );
-    if (!result.keys[result.active] || Object.keys(result.keys).length > 5)
+    if (
+      !Object.hasOwn(result.keys, result.active) ||
+      Object.keys(result.keys).length > 5
+    )
       throw new Error();
     return result;
   } catch {
