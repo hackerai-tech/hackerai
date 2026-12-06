@@ -3,6 +3,7 @@ import { GET } from "../route";
 import {
   fetchWithRetry,
   isAuthorizedCronRequest,
+  logCostSync,
   replaceCostWindow,
 } from "@/lib/billing/platform-cost-sync";
 
@@ -61,6 +62,35 @@ test("partial provider response leaves persisted costs intact", async () => {
     );
   expect((await GET(new Request("https://example.test"))).status).toBe(500);
   expect(replaceCostWindow).not.toHaveBeenCalled();
+  expect(logCostSync).toHaveBeenCalledWith(
+    "error",
+    "platform_cost_sync_failed",
+    {
+      vendor: "posthog",
+      phase: "cost_read",
+    },
+  );
+});
+
+test("reports persistence failures without exposing the underlying error", async () => {
+  jest.mocked(fetchWithRetry).mockResolvedValueOnce([]);
+  jest
+    .mocked(replaceCostWindow)
+    .mockRejectedValueOnce(new Error("private persistence details"));
+
+  const response = await GET(new Request("https://example.test"));
+
+  expect(response.status).toBe(500);
+  expect(await response.json()).toEqual({ error: "Cost sync failed" });
+  expect(logCostSync).toHaveBeenCalledTimes(1);
+  expect(logCostSync).toHaveBeenCalledWith(
+    "error",
+    "platform_cost_sync_failed",
+    {
+      vendor: "posthog",
+      phase: "persist",
+    },
+  );
 });
 
 test("reconciles complete UTC days under the explicit organization and project scope", async () => {
@@ -127,5 +157,13 @@ test.each(["12,12", "0,34", "9007199254740992"])(
     expect((await GET(new Request("https://example.test"))).status).toBe(500);
     expect(fetchWithRetry).not.toHaveBeenCalled();
     expect(replaceCostWindow).not.toHaveBeenCalled();
+    expect(logCostSync).toHaveBeenCalledWith(
+      "error",
+      "platform_cost_sync_failed",
+      {
+        vendor: "posthog",
+        phase: "configuration",
+      },
+    );
   },
 );
