@@ -14,7 +14,7 @@ export const SUBAGENT_HARD_CAP_MARKER_LEAD_MS = 60_000;
 const MAX_RECHECKS = 32;
 const MIN_RECHECK_MS = 1_000;
 
-const RUNTIME_STAGES = new Set([
+const RUNTIME_STAGES: ReadonlySet<string> = new Set([
   "authorization",
   "billing_setup",
   "context_resolution",
@@ -50,13 +50,19 @@ const GENERATION_WAIT_PHASES: ReadonlySet<string> = new Set(
   SUBAGENT_GENERATION_WAIT_PHASES,
 );
 
-const CLEANUP_STEPS = new Set([
+const CLEANUP_STEPS: ReadonlySet<string> = new Set([
   "approval_waits",
   "provider_history",
   "pty_sessions",
   "browser_sessions",
   "analytics_flush",
 ]);
+
+// Closed label sets shared with the subagent memory checkpoints.
+export {
+  RUNTIME_STAGES as SUBAGENT_RUNTIME_STAGES,
+  CLEANUP_STEPS as SUBAGENT_CLEANUP_STEPS,
+};
 
 export type SubagentHardCapState =
   | { lifecyclePhase: "setup" }
@@ -85,7 +91,7 @@ type Context = {
   environment: string;
 };
 
-const closed = (value: string | undefined, allowed: Set<string>) =>
+const closed = (value: string | undefined, allowed: ReadonlySet<string>) =>
   value === undefined ? null : allowed.has(value) ? value : "other";
 
 const boundedMs = (value: number) =>
