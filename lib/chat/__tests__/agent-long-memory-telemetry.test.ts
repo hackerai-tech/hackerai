@@ -181,6 +181,79 @@ describe("AgentLongMemoryTelemetry", () => {
     }
   });
 
+  it("attaches only the active Inference compaction snapshot to existing checkpoints", () => {
+    const emit = jest.fn();
+    const telemetry = new AgentLongMemoryTelemetry({
+      runId: "run_compaction",
+      chatId: "chat_compaction",
+      userId: "user_compaction",
+      emit,
+    });
+    const snapshotAt = () => {
+      telemetry.checkpoint({ phase: "provider_request", force: true });
+      return emit.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    };
+    telemetry.recordActivity({ operation: "provider_stream" });
+    expect(snapshotAt()).not.toHaveProperty(
+      "inference_request_size_compaction",
+    );
+
+    const supplied = {
+      stage: "compaction_outstanding" as const,
+      summaryGeneration: "not_observed" as const,
+      transcriptSaving: "not_observed" as const,
+      privateContent: "never-retain-compaction-input",
+    };
+    telemetry.recordActivity({ inferenceRequestSizeCompaction: supplied });
+    supplied.stage = "handling_result" as never;
+    expect(snapshotAt()).toMatchObject({
+      active_operation: "provider_stream",
+      inference_request_size_compaction: {
+        version: 1,
+        stage: "compaction_outstanding",
+        summary_generation_completion: "not_observed",
+        transcript_saving_completion: "not_observed",
+      },
+    });
+
+    telemetry.recordActivity({
+      inferenceRequestSizeCompaction: {
+        stage: "compaction_outstanding",
+        summaryGeneration: "observed",
+        transcriptSaving: "not_observed",
+      },
+    });
+    // Unknown values cannot replace the last valid fixed-enum snapshot.
+    telemetry.recordActivity({
+      inferenceRequestSizeCompaction: {
+        stage: "private-stage-canary",
+        summaryGeneration: "observed",
+        transcriptSaving: "observed",
+      } as never,
+    });
+    expect(snapshotAt()).toMatchObject({
+      inference_request_size_compaction: {
+        summary_generation_completion: "observed",
+        transcript_saving_completion: "not_observed",
+      },
+    });
+
+    telemetry.recordActivity({ inferenceRequestSizeCompaction: null });
+    expect(snapshotAt()).not.toHaveProperty(
+      "inference_request_size_compaction",
+    );
+
+    // A later lifecycle boundary drops state the runner failed to clear.
+    telemetry.recordActivity({ inferenceRequestSizeCompaction: supplied });
+    telemetry.recordActivity({ operation: "prepare_step" });
+    expect(snapshotAt()).not.toHaveProperty(
+      "inference_request_size_compaction",
+    );
+    expect(JSON.stringify(emit.mock.calls)).not.toMatch(
+      /never-retain|private-stage/,
+    );
+  });
+
   it("keeps width counters finite without retaining supplied diagnostic objects", () => {
     const emit = jest.fn();
     const telemetry = new AgentLongMemoryTelemetry({
