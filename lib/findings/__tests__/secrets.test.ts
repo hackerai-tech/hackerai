@@ -192,4 +192,138 @@ describe("secret detection", () => {
   ])("ignores %s", (_name, text) => {
     expect(findSecrets(text)).toEqual([]);
   });
+
+  const alphaPassword = pick(LOWER, 10);
+  test.each([
+    [
+      "URL userinfo",
+      `https://alice:${fake.password}@app.example.test/`,
+      fake.password,
+    ],
+    [
+      "an OAuth fragment",
+      `https://app.example.test/cb#access_token=${fake.accessToken}&token_type=bearer`,
+      fake.accessToken,
+    ],
+    [
+      "a bearer token with a quote",
+      `Authorization: Bearer my'${fake.bearer}`,
+      `my'${fake.bearer}`,
+    ],
+    [
+      "an API key header with a quote",
+      `X-Api-Key: abc'${fake.apiKey}`,
+      `abc'${fake.apiKey}`,
+    ],
+    [
+      "an alphabetic JSON password",
+      `{"user":"alice","password":"${alphaPassword}"}`,
+      alphaPassword,
+    ],
+    [
+      "an alphabetic form password",
+      `user=alice&password=${alphaPassword}`,
+      alphaPassword,
+    ],
+    ["a pwd field", `{"pwd":"${fake.password}"}`, fake.password],
+    ["a pass field", `pass=${fake.password}`, fake.password],
+    ["a jwt field", `{"jwt":"${fake.opaque}"}`, fake.opaque],
+    ["a bearer field", `{"bearer":"${fake.opaque}"}`, fake.opaque],
+    ["a six-character cookie value", `Cookie: sid=${mixed(6)}`, undefined],
+  ])("takes the value from %s", (_name, text, secret) => {
+    const expected = secret ?? text.slice(text.indexOf("=") + 1);
+    expect(collectCredentialValues(text)).toEqual([expected]);
+    expect(redact(text)).not.toContain(expected);
+  });
+
+  it("takes the nonce and response from a Digest header", () => {
+    const nonce = pick(DIGITS + "abcdef", 32);
+    const response = pick(DIGITS + "abcdef", 32);
+    const text = `Authorization: Digest username="alice", realm="api", nonce="${nonce}", uri="/v1", response="${response}"`;
+    expect(collectCredentialValues(text).sort()).toEqual(
+      [nonce, response].sort(),
+    );
+    const redacted = redact(text);
+    expect(redacted).not.toContain(nonce);
+    expect(redacted).not.toContain(response);
+    expect(redacted).toContain('username="alice"');
+  });
+
+  test.each(["expired", "anonymous", "required", "redacted", "Bearer"])(
+    "does not treat the word %s as a credential",
+    (word) => {
+      expect(collectCredentialValues(`{"password":"${word}"}`)).toEqual([]);
+    },
+  );
+
+  it("redacts a PGP private key block", () => {
+    const block = [
+      "-----BEGIN PGP ",
+      "PRIVATE KEY BLOCK-----\n\n",
+      mixed(64),
+      "\n=",
+      mixed(4),
+      "\n-----END PGP ",
+      "PRIVATE KEY BLOCK-----",
+    ].join("");
+    expect(redact(`key:\n${block}\ndone`)).toBe("key:\n<PRIVATE_KEY>\ndone");
+  });
+
+  it("redacts a truncated private key without an END marker", () => {
+    const text = `${"-----BEGIN PRIVATE"} KEY-----\n${mixed(64)}\n${mixed(30)}`;
+    expect(redact(text)).toBe("<PRIVATE_KEY>");
+  });
+
+  it("finds a base64 secret that contains a slash", () => {
+    const value = `${mixed(20)}/${mixed(20)}`;
+    expect(findSecrets(`value ${value} end`)).toEqual([
+      expect.objectContaining({ kind: "high_entropy", value }),
+    ]);
+  });
+
+  it("ignores known values shorter than six characters", () => {
+    expect(findSecrets("id 12345 and abcde", ["12345", "abcde"])).toEqual([]);
+  });
+
+  it("lets a known credential win over a likely secret that contains it", () => {
+    const token = mixed(40);
+    const text = `blob ${mixed(10)}${token} end`;
+    expect(findSecrets(text, [token])).toEqual([
+      expect.objectContaining({ kind: "credential", value: token }),
+    ]);
+  });
+});
+
+describe("secret detection bounds", () => {
+  // Generous budgets: the quadratic versions take minutes on these inputs.
+  const within = (budgetMs: number, run: () => void) => {
+    const started = performance.now();
+    run();
+    expect(performance.now() - started).toBeLessThan(budgetMs);
+  };
+
+  it("scans 20k unterminated private key markers in linear time", () => {
+    const text = `${"-----BEGIN PRIVATE"} KEY-----\n`.repeat(20_000);
+    within(2_000, () => {
+      const matches = findSecrets(text);
+      expect(matches.length).toBeGreaterThan(0);
+      expect(matches.every((match) => match.kind === "private_key")).toBe(true);
+    });
+  });
+
+  it("scans 20k undelimited 'token' runs in linear time", () => {
+    within(2_000, () => {
+      expect(findSecrets("token".repeat(20_000))).toEqual([]);
+      expect(collectCredentialValues(`?${"token".repeat(20_000)}`)).toEqual([]);
+    });
+  });
+
+  it("matches thousands of known values over a large text in linear time", () => {
+    const values = Array.from({ length: 2_000 }, () => mixed(24));
+    // About 2.5 MB with 80,000 hits.
+    const text = `${values.join(" filler ")} `.repeat(40);
+    within(5_000, () => {
+      expect(findSecrets(text, values)).toHaveLength(80_000);
+    });
+  });
 });

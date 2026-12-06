@@ -39,6 +39,7 @@ curl -i -s -g --path-as-is \
   'https://app.example.test/api/v2/drafts' \
   -H 'Cookie: session=<USER_B_SESSION>' \
   -H 'Content-Type: application/json' \
+  -H 'Expect:' \
   --data-raw '{"title":"Q3 plan","body":"Original text"}'
 ```
 
@@ -101,6 +102,7 @@ curl -i -s -g --path-as-is \
   'https://app.example.test/api/v2/drafts/10482' \
   -H 'Cookie: session=<USER_A_SESSION>' \
   -H 'Content-Type: application/json' \
+  -H 'Expect:' \
   --data-raw '{"body":"Replaced by User A"}'
 ```
 

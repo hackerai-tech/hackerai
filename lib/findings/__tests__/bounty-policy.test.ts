@@ -29,6 +29,15 @@ describe("bug bounty report rollout", () => {
     expect(await isFindingBountyReportEnabled("user-1")).toBe(false);
   });
 
+  test.each(["", "   "])(
+    "returns false for the user id %j without asking PostHog",
+    async (userId) => {
+      mockDecision.mockResolvedValue(true);
+      expect(await isFindingBountyReportEnabled(userId)).toBe(false);
+      expect(mockDecision).not.toHaveBeenCalled();
+    },
+  );
+
   it("fails closed on errors", async () => {
     mockDecision.mockRejectedValue(new Error("down"));
     expect(await isFindingBountyReportEnabled("user-1")).toBe(false);

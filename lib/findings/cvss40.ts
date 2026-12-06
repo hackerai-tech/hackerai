@@ -502,26 +502,37 @@ export const findCvss40BasisIssues = (
   const issues: Cvss40BasisIssue[] = [];
   for (const metric of METRICS) {
     const abbreviation = CVSS40_METRIC_ABBREVIATIONS[metric];
-    const entry = basis[metric];
-    if (!entry) {
+    // Runtime data may not match the type: check every field before use.
+    const entry = basis[metric] as
+      { kind?: unknown; steps?: unknown; note?: unknown } | null | undefined;
+    if (!entry || typeof entry !== "object") {
       issues.push({ metric, message: `${abbreviation} has no basis.` });
       continue;
     }
     if (entry.kind === "evidence") {
-      if (entry.steps.length === 0) {
+      const steps: unknown[] = Array.isArray(entry.steps) ? entry.steps : [];
+      if (steps.length === 0) {
         issues.push({ metric, message: `${abbreviation} cites no step.` });
       }
-      const unknown = entry.steps.filter(
-        (step) => !Number.isInteger(step) || step < 1 || step > stepCount,
-      );
+      const unknown = [
+        ...new Set(
+          steps.filter(
+            (step) =>
+              typeof step !== "number" ||
+              !Number.isInteger(step) ||
+              step < 1 ||
+              step > stepCount,
+          ),
+        ),
+      ];
       if (unknown.length > 0) {
         issues.push({
           metric,
-          message: `${abbreviation} cites a step that does not exist: ${unknown.join(", ")}.`,
+          message: `${abbreviation} cites a step that does not exist: ${unknown.map(String).join(", ")}.`,
         });
       }
-    } else {
-      if (!entry.note.trim()) {
+    } else if (entry.kind === "assumption") {
+      if (typeof entry.note !== "string" || !entry.note.trim()) {
         issues.push({
           metric,
           message: `${abbreviation} is an assumption with no explanation.`,
@@ -536,6 +547,11 @@ export const findCvss40BasisIssues = (
           message: `${abbreviation} is rated High, so it must cite a step.`,
         });
       }
+    } else {
+      issues.push({
+        metric,
+        message: `${abbreviation} has an unknown basis kind.`,
+      });
     }
   }
   return issues;

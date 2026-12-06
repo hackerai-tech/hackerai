@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { marked, type Tokens } from "marked";
+import { marked, type Token, type Tokens } from "marked";
 import {
   BountyReportError,
   canExportBountyReport,
@@ -14,6 +14,7 @@ import {
   renderBountyReportMarkdown,
   renderCurlCommand,
   renderRawHttpRequest,
+  renderRawHttpResponse,
   type BountyReport,
   type BountyRequest,
 } from "../bounty-report";
@@ -284,6 +285,391 @@ describe("bug bounty report Markdown", () => {
   });
 });
 
+describe("redaction before rendering", () => {
+  const withSteps = (steps: BountyReport["steps"]): BountyReport => ({
+    ...draftsIdor(),
+    steps,
+  });
+
+  it("redacts a token with a quote in both raw HTTP and curl, and where a later step echoes it", () => {
+    const [setup, read] = draftsIdor().steps;
+    const token = "Sess'ion42xyz";
+    const markdown = renderBountyReportMarkdown(
+      withSteps([
+        {
+          ...setup,
+          request: {
+            ...setup.request!,
+            headers: [["Authorization", `Bearer ${token}`]],
+          },
+        },
+        {
+          ...read,
+          request: {
+            ...read.request!,
+            method: "POST",
+            body: `{"note":"${token}"}`,
+          },
+        },
+      ]),
+    );
+    // Covers the raw form and curl's shell-quoted form (Sess'\''ion42xyz).
+    expect(markdown).not.toContain("ion42xyz");
+    expect(markdown).toContain("Bearer <REDACTED_CREDENTIAL_1>");
+    expect(markdown).toContain(`{"note":"<REDACTED_CREDENTIAL_1>"}`);
+  });
+
+  it("redacts a password with a pipe and a backslash in the CVSS table", () => {
+    const report = draftsIdor();
+    const password = "pa|ss\\wd99x";
+    const markdown = renderBountyReportMarkdown({
+      ...report,
+      steps: [
+        {
+          ...report.steps[0],
+          request: {
+            ...report.steps[0].request!,
+            body: `user=alice&password=${password}`,
+          },
+        },
+        ...report.steps.slice(1),
+      ],
+      cvss40: {
+        ...report.cvss40,
+        basis: {
+          ...basis,
+          attack_requirements: assumption(`Signed in with ${password}`),
+        },
+      },
+    });
+    expect(markdown).not.toContain("wd99x");
+    expect(markdown).toContain(
+      "| Attack requirements (AT) | None | Assumption: Signed in with &lt;REDACTED_CREDENTIAL_1&gt; |",
+    );
+  });
+
+  it("redacts a key first seen in the asset or a CVSS note wherever a step echoes it", () => {
+    const report = draftsIdor();
+    const fromAsset = "Zk3yValue77x";
+    const fromNote = "Bk3yNote88xq";
+    const read = report.steps[1];
+    const markdown = renderBountyReportMarkdown({
+      ...report,
+      asset: `https://app.example.test/?api_key=${fromAsset}`,
+      steps: [
+        report.steps[0],
+        {
+          ...read,
+          response: {
+            ...read.response!,
+            body: `{"echo":"${fromAsset}","other":"${fromNote}"}`,
+          },
+        },
+        ...report.steps.slice(2),
+      ],
+      cvss40: {
+        ...report.cvss40,
+        basis: {
+          ...basis,
+          attack_requirements: assumption(`Sent {"api_key":"${fromNote}"}`),
+        },
+      },
+    });
+    expect(markdown).not.toContain(fromAsset);
+    expect(markdown).not.toContain(fromNote);
+  });
+
+  it("keeps a redacted URL parseable", () => {
+    const report = draftsIdor();
+    const password = "S3cr3tP4ss!";
+    const apiKey = "Qk3yUrl99xyz";
+    const markdown = renderBountyReportMarkdown({
+      ...report,
+      steps: [
+        {
+          ...report.steps[1],
+          request: {
+            method: "GET",
+            url: `https://alice:${password}@app.example.test/v1?api_key=${apiKey}`,
+            headers: [],
+          },
+        },
+      ],
+    });
+    expect(markdown).not.toContain(password);
+    expect(markdown).not.toContain(apiKey);
+    expect(markdown).toContain(
+      "GET /v1?api_key=<REDACTED_CREDENTIAL_2> HTTP/1.1\nHost: app.example.test",
+    );
+    expect(markdown).toContain(
+      "'https://alice:<REDACTED_CREDENTIAL_1>@app.example.test/v1?api_key=<REDACTED_CREDENTIAL_2>'",
+    );
+  });
+
+  it("never puts the URL or a header value in an error message", () => {
+    const secret = "K3yK3yK3y99";
+    const requests: BountyRequest[] = [
+      {
+        method: "GET",
+        url: `https://alice:${secret}@exa mple.test/?api_key=${secret}`,
+        headers: [],
+      },
+      { method: "GET", url: `not a url?api_key=${secret}`, headers: [] },
+      {
+        method: "GET",
+        url: "https://app.example.test/",
+        headers: [["X-Api-Key", `${secret}\r\nX-Injected: 1`]],
+      },
+      {
+        method: "GET",
+        url: "https://app.example.test/",
+        headers: [[`X-Key ${secret}`, "1"]],
+      },
+      {
+        method: `GET ${secret}`,
+        url: "https://app.example.test/",
+        headers: [],
+      },
+    ];
+    for (const request of requests) {
+      let message = "";
+      try {
+        renderCurlCommand(request);
+      } catch (error) {
+        expect(error).toBeInstanceOf(BountyReportError);
+        message = (error as Error).message;
+      }
+      expect(message).not.toBe("");
+      expect(message).not.toContain(secret);
+    }
+  });
+});
+
+/** Every token in a marked token tree, depth first. */
+const allTokens = (tokens: readonly Token[]): Token[] =>
+  tokens.flatMap((token) => {
+    const children: Token[] = [];
+    const node = token as Token & {
+      tokens?: Token[];
+      header?: Tokens.TableCell[];
+      rows?: Tokens.TableCell[][];
+      items?: Tokens.ListItem[];
+    };
+    if (node.tokens) children.push(...node.tokens);
+    for (const cell of node.header ?? []) children.push(...cell.tokens);
+    for (const row of node.rows ?? []) {
+      for (const cell of row) children.push(...cell.tokens);
+    }
+    for (const item of node.items ?? []) children.push(...item.tokens);
+    return [token, ...allTokens(children)];
+  });
+
+describe("Markdown safety", () => {
+  const hostile = (value: string): BountyReport => {
+    const report = draftsIdor();
+    return {
+      ...report,
+      title: value,
+      impact: value,
+      asset: value,
+      cwe: { id: 79, name: value },
+      cve: value,
+      accounts: [{ name: value, role: "attacker" }],
+      steps: report.steps.map((step) => ({
+        ...step,
+        action: value,
+        actor: value,
+      })),
+      cvss40: {
+        ...report.cvss40,
+        basis: { ...basis, attack_requirements: assumption(value) },
+      },
+    };
+  };
+
+  it("lets a bare carriage return inject no heading or table row", () => {
+    const tokens = marked.lexer(
+      renderBountyReportMarkdown(
+        hostile("Plain text\r# Injected\r| a | b | c |\r## Also injected"),
+      ),
+    );
+    const headings = tokens.filter(
+      (token): token is Tokens.Heading => token.type === "heading",
+    );
+    expect(headings.filter((heading) => heading.depth === 1)).toHaveLength(1);
+    expect(
+      headings.some((heading) => heading.text.startsWith("Injected")),
+    ).toBe(false);
+    expect(headings.some((heading) => heading.text.startsWith("Also"))).toBe(
+      false,
+    );
+    const tables = tokens.filter(
+      (token): token is Tokens.Table => token.type === "table",
+    );
+    expect(tables.map((table) => table.rows.length)).toEqual([5, 1, 11]);
+  });
+
+  it("keeps HTML, links and images literal in every non-fenced field", () => {
+    const value =
+      "<img src=x onerror=alert(1)> <script>alert(1)</script> [x](javascript:alert(1)) ![](https://evil.test/p.png) *em* _u_ `c` ~~s~~ a&amp;b";
+    const markdown = renderBountyReportMarkdown(hostile(value));
+    const tokens = allTokens(marked.lexer(markdown));
+    expect(tokens.filter((token) => token.type === "html")).toEqual([]);
+    expect(tokens.filter((token) => token.type === "image")).toEqual([]);
+    for (const type of ["em", "strong", "del", "codespan"]) {
+      expect(
+        tokens.filter(
+          (token) =>
+            token.type === type && (token as Tokens.Generic).text.length <= 2,
+        ),
+      ).toEqual([]);
+    }
+    // Only bare URLs may become links, and then the visible text is the URL.
+    for (const link of tokens.filter(
+      (token): token is Tokens.Link => token.type === "link",
+    )) {
+      expect(link.href).not.toMatch(/^javascript:/i);
+      expect(link.text).toBe(link.href);
+    }
+    const title = tokens.find(
+      (token): token is Tokens.Heading =>
+        token.type === "heading" && token.depth === 1,
+    )!;
+    const html = marked.parseInline(title.text) as string;
+    expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).toContain("[x](javascript:alert(1))");
+    expect(html).toContain("*em* _u_ `c` ~~s~~ a&amp;amp;b");
+  });
+
+  test.each([
+    ["x` [link](https://evil.test)", "x` [link](https://evil.test)"],
+    ["<DOMAIN\\USER_SESSION>", "<DOMAIN\\USER_SESSION>"],
+    ["``", "``"],
+  ])("renders the session %j as one code span", (session, expected) => {
+    const report = draftsIdor();
+    const markdown = renderBountyReportMarkdown({
+      ...report,
+      accounts: [{ name: "DOMAIN\\user", role: "victim", session }],
+    });
+    const table = marked
+      .lexer(markdown)
+      .filter((token): token is Tokens.Table => token.type === "table")[1];
+    const [name, , cell] = table.rows[0];
+    expect(cell.tokens).toEqual([
+      expect.objectContaining({ type: "codespan", text: expected }),
+    ]);
+    expect(marked.parseInline(name.text)).toBe("DOMAIN\\user");
+  });
+
+  test.each<[string, Parameters<typeof renderRawHttpResponse>[0]]>([
+    ["status 99", { status: 99, headers: [] }],
+    ["status 600", { status: 600, headers: [] }],
+    ["a fractional status", { status: 200.5, headers: [] }],
+    ["NaN", { status: Number.NaN, headers: [] }],
+    ["a reason with CRLF", { status: 200, reason: "OK\r\nX: 1", headers: [] }],
+    ["a reason with NUL", { status: 200, reason: "OK\0", headers: [] }],
+    ["a header value with LF", { status: 200, headers: [["X-A", "1\nX: 2"]] }],
+    ["an invalid header name", { status: 200, headers: [["X A", "1"]] }],
+  ])("refuses a response with %s", (_name, response) => {
+    expect(() => renderRawHttpResponse(response)).toThrow(BountyReportError);
+  });
+});
+
+describe("runtime validation", () => {
+  test.each<[string, (report: BountyReport) => unknown]>([
+    [
+      "an unknown CVSS 4.0 value",
+      (report) => ({
+        ...report,
+        cvss40: {
+          ...report.cvss40,
+          metrics: {
+            ...report.cvss40.metrics,
+            vulnerable_confidentiality: "X",
+          },
+        },
+      }),
+    ],
+    [
+      "an unknown CVSS 3.1 value",
+      (report) => ({ ...report, cvss31: { ...report.cvss31, scope: "Q" } }),
+    ],
+    [
+      "a CWE without a numeric id",
+      (report) => ({ ...report, cwe: { id: NaN, name: "x" } }),
+    ],
+    [
+      "an unknown account role",
+      (report) => ({ ...report, accounts: [{ name: "A", role: "admin" }] }),
+    ],
+    [
+      "an unknown step kind",
+      (report) => ({
+        ...report,
+        steps: [{ ...report.steps[0], kind: "exploit-ish" }],
+      }),
+    ],
+  ])("fails closed on %s", (_name, mutate) => {
+    const report = mutate(draftsIdor()) as BountyReport;
+    expect(() => renderBountyReportMarkdown(report)).toThrow(BountyReportError);
+    expect(() => checkBountyReport(report)).toThrow(BountyReportError);
+  });
+});
+
+describe("report size bounds", () => {
+  const within = (budgetMs: number, run: () => void) => {
+    const started = performance.now();
+    run();
+    expect(performance.now() - started).toBeLessThan(budgetMs);
+  };
+
+  it("renders a multi-MB response with thousands of tokens from a bounded window", () => {
+    const report = draftsIdor();
+    const read = report.steps[1];
+    const body = Array.from(
+      { length: 60_000 },
+      (_, index) => `{"token":"tok${index}x${"Ab9".repeat(8)}"}`,
+    ).join(",");
+    expect(body.length).toBeGreaterThan(2_000_000);
+    within(5_000, () => {
+      const markdown = renderBountyReportMarkdown({
+        ...report,
+        steps: [{ ...read, response: { ...read.response!, body } }],
+      });
+      expect(markdown).not.toMatch(/tok\d+xAb9/);
+      expect(markdown).toMatch(/more characters trimmed\]/);
+    });
+  });
+
+  it("refuses a request body over the cap with a clear error", () => {
+    const report = draftsIdor();
+    const setup = report.steps[0];
+    expect(() =>
+      renderBountyReportMarkdown({
+        ...report,
+        steps: [
+          {
+            ...setup,
+            request: { ...setup.request!, body: "a".repeat(3_000_000) },
+          },
+        ],
+      }),
+    ).toThrow(/Step 1: the request body is longer than 512 KiB/);
+  });
+
+  it("fences a body with 150k backtick runs without a RangeError", () => {
+    const report = draftsIdor();
+    const setup = report.steps[0];
+    const body = "`a".repeat(150_000);
+    const markdown = renderBountyReportMarkdown({
+      ...report,
+      steps: [{ ...setup, request: { ...setup.request!, body } }],
+    });
+    expect(markdown).toContain(`\`\`\`http\nPOST /api/v2/drafts HTTP/1.1`);
+  });
+});
+
 describe("before you submit checks", () => {
   it("passes the secrets, control and CVSS checks, warning on scope and the reconstructed step", () => {
     const checks = checkBountyReport(draftsIdor());
@@ -464,7 +850,11 @@ describe("raw HTTP and curl", () => {
   // curl adds these when the request does not set them.
   const CURL_DEFAULTS = new Set(["user-agent", "accept", "content-length"]);
 
-  test.each<[string, (origin: string) => BountyRequest]>([
+  // The command is POSIX shell syntax, run with sh; Windows has no sh, so
+  // this runs on Linux CI and macOS only.
+  const posixTest = process.platform === "win32" ? test.skip : test;
+
+  posixTest.each<[string, (origin: string) => BountyRequest]>([
     [
       "a JSON PUT with quotes in the body and an empty header",
       (origin) => ({
@@ -497,6 +887,25 @@ describe("raw HTTP and curl", () => {
           ["X-Forwarded-For", "10.0.0.1"],
           ["X-Forwarded-For", "10.0.0.2"],
         ],
+      }),
+    ],
+    [
+      "a supplied Host header",
+      (origin) => ({
+        method: "GET",
+        url: `${origin}/admin`,
+        headers: [["Host", "internal.example.test"]],
+      }),
+    ],
+    [
+      // Without -H 'Expect:', curl adds Expect: 100-continue to large bodies.
+      "a 100 kB body",
+      (origin) => ({
+        method: "POST",
+        url: `${origin}/upload`,
+        headers: [["Content-Type", "text/plain"]],
+        // Under the 128 KiB limit on one shell argument.
+        body: "x".repeat(100_000),
       }),
     ],
   ])(
@@ -533,13 +942,120 @@ describe("raw HTTP and curl", () => {
     },
   );
 
-  it("refuses a header value that would split the request", () => {
-    expect(() =>
+  it("uses a supplied Host header in both renderings", () => {
+    const request: BountyRequest = {
+      method: "GET",
+      url: "https://app.example.test/admin",
+      headers: [
+        ["Accept", "*/*"],
+        ["Host", "internal.example.test"],
+      ],
+    };
+    expect(renderRawHttpRequest(request)).toBe(
+      "GET /admin HTTP/1.1\nHost: internal.example.test\nAccept: */*\n\n",
+    );
+    expect(renderCurlCommand(request)).toContain(
+      "-H 'Host: internal.example.test'",
+    );
+  });
+
+  it("stops curl from adding Expect: 100-continue to a body", () => {
+    const request: BountyRequest = {
+      method: "POST",
+      url: "https://app.example.test/upload",
+      headers: [],
+      body: "a=1",
+    };
+    expect(renderCurlCommand(request)).toContain("-H 'Expect:'");
+    expect(
       renderCurlCommand({
+        ...request,
+        headers: [["Expect", "100-continue"]],
+      }),
+    ).not.toContain("-H 'Expect:'");
+  });
+
+  test.each<[string, BountyRequest]>([
+    [
+      "a header value that would split the request",
+      {
         method: "GET",
         url: "https://app.example.test/",
         headers: [["X-Note", "a\r\nX-Injected: 1"]],
+      },
+    ],
+    [
+      "a NUL in a header value",
+      {
+        method: "GET",
+        url: "https://app.example.test/",
+        headers: [["X-Note", "a\0b"]],
+      },
+    ],
+    [
+      "a C0 control in a header value",
+      {
+        method: "GET",
+        url: "https://app.example.test/",
+        headers: [["X-Note", "a\x1bb"]],
+      },
+    ],
+    [
+      // curl reads "Name:   " as "remove the header", so it would not be sent.
+      "a whitespace-only header value",
+      {
+        method: "GET",
+        url: "https://app.example.test/",
+        headers: [["X-Note", "   "]],
+      },
+    ],
+    [
+      // curl --head never sends a body.
+      "HEAD with a body",
+      {
+        method: "HEAD",
+        url: "https://app.example.test/",
+        headers: [],
+        body: "a=1",
+      },
+    ],
+    [
+      // URL parsers turn "\" into "/", curl sends it raw.
+      "a raw backslash in the URL",
+      {
+        method: "GET",
+        url: "https://app.example.test/a\\..\\admin",
+        headers: [],
+      },
+    ],
+    [
+      "two Host headers",
+      {
+        method: "GET",
+        url: "https://app.example.test/",
+        headers: [
+          ["Host", "a.example.test"],
+          ["Host", "b.example.test"],
+        ],
+      },
+    ],
+  ])("refuses %s", (_name, request) => {
+    expect(() => renderCurlCommand(request)).toThrow(BountyReportError);
+    expect(() => renderRawHttpRequest(request)).toThrow(BountyReportError);
+  });
+
+  it("still sends an empty header value, and a tab inside one", () => {
+    expect(
+      renderRawHttpRequest({
+        method: "GET",
+        url: "https://app.example.test/",
+        headers: [
+          ["X-Empty", ""],
+          ["X-Tab", "a\tb"],
+        ],
       }),
-    ).toThrow(BountyReportError);
+    ).toBe(
+      "GET / HTTP/1.1\nHost: app.example.test\nX-Empty: \nX-Tab: a\tb\n\n",
+    );
   });
 });

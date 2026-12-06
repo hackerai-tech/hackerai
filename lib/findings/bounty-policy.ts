@@ -11,6 +11,8 @@ const FLAG_TIMEOUT_MS = 1_000;
 export async function isFindingBountyReportEnabled(
   userId: string,
 ): Promise<boolean> {
+  // An empty id would evaluate the flag for a shared anonymous identity.
+  if (typeof userId !== "string" || !userId.trim()) return false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return (

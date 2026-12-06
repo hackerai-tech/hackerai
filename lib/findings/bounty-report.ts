@@ -1,11 +1,13 @@
 import {
   calculateCvss31,
+  CVSS31_METRIC_VALUES,
   type Cvss31Breakdown,
   type FindingSeverity,
 } from "./cvss31";
 import {
   calculateCvss40,
   CVSS40_METRIC_ABBREVIATIONS,
+  CVSS40_METRIC_VALUES,
   findCvss40BasisIssues,
   type Cvss40Basis,
   type Cvss40Breakdown,
@@ -15,6 +17,7 @@ import {
   collectCredentialValues,
   findSecrets,
   redactSecrets,
+  SecretScanLimitError,
   type SecretConfidence,
   type SecretKind,
   type SecretMatch,
@@ -73,34 +76,117 @@ export type BountyReport = {
   steps: readonly BountyStep[];
 };
 
+/**
+ * Messages never quote the URL, a header or a body: they can hold the very
+ * secrets the report redacts.
+ */
 export class BountyReportError extends Error {}
 
-const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+export const MAX_REQUEST_BODY_CHARS = 512 * 1024;
+export const MAX_RESPONSE_BODY_CHARS = 2_000;
+/** Longest secret a scan must see whole: the private key bound. */
+const SECRET_SPAN_CHARS = 32_768;
+const MAX_KNOWN_VALUES = 2_000;
+const MAX_KNOWN_VALUE_CHARS = 16_384;
 
-const assertRequest = (request: BountyRequest): URL => {
-  if (!TOKEN.test(request.method)) {
-    throw new BountyReportError(`Invalid HTTP method "${request.method}".`);
+const fail = (where: string | undefined, message: string): never => {
+  throw new BountyReportError(where ? `${where}: ${message}` : message);
+};
+
+const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+// Field values may hold HTAB; every other control would end or corrupt the
+// header line.
+const FIELD_VALUE_CONTROL = /[\x00-\x08\x0a-\x1f\x7f]/;
+
+const assertHeaders = (
+  headers: readonly BountyHeader[],
+  where: string | undefined,
+) => {
+  if (!Array.isArray(headers)) fail(where, "headers must be a list.");
+  headers.forEach((header, index) => {
+    const [name, value] = Array.isArray(header) ? header : [];
+    if (typeof name !== "string" || !TOKEN.test(name)) {
+      fail(where, `header ${index + 1} has an invalid name.`);
+    }
+    if (typeof value !== "string" || FIELD_VALUE_CONTROL.test(value)) {
+      fail(
+        where,
+        `header ${index + 1} has a line break or control character in its value.`,
+      );
+    }
+  });
+};
+
+const assertRequest = (request: BountyRequest, where?: string) => {
+  if (typeof request.method !== "string" || !TOKEN.test(request.method)) {
+    fail(where, "the HTTP method is not a valid token.");
   }
-  let url: URL;
+  if (typeof request.url !== "string") fail(where, "the URL is missing.");
+  // URL parsers read "\" as "/" but curl sends it as written, so the two
+  // renderings would disagree.
+  if (/[\s\x00-\x1f\x7f\\]/.test(request.url)) {
+    fail(
+      where,
+      "the request URL must be percent-encoded, without spaces, backslashes or control characters.",
+    );
+  }
+  let url: URL | undefined;
   try {
     url = new URL(request.url);
   } catch {
-    throw new BountyReportError(`Invalid request URL "${request.url}".`);
+    fail(where, "the request URL is not a valid absolute URL.");
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new BountyReportError("Request URLs must use http or https.");
+  if (url!.protocol !== "http:" && url!.protocol !== "https:") {
+    fail(where, "the request URL must use http or https.");
   }
-  if (/[\s\x00-\x1f\x7f]/.test(request.url)) {
-    throw new BountyReportError(
-      "Request URLs must be percent-encoded, without spaces or control characters.",
-    );
-  }
-  for (const [name, value] of request.headers) {
-    if (!TOKEN.test(name) || /[\r\n]/.test(value)) {
-      throw new BountyReportError(`Invalid header "${name}".`);
+  assertHeaders(request.headers, where);
+  let hosts = 0;
+  request.headers.forEach(([name, value], index) => {
+    // curl reads "Name:" followed only by whitespace as "remove the header".
+    if (value !== "" && value.trim() === "") {
+      fail(where, `header ${index + 1} has a value of only whitespace.`);
+    }
+    if (name.toLowerCase() === "host") {
+      hosts += 1;
+      if (value.trim() === "") fail(where, "the Host header is empty.");
+    }
+  });
+  if (hosts > 1) fail(where, "the request has more than one Host header.");
+  if (request.body !== undefined) {
+    if (typeof request.body !== "string") {
+      fail(where, "the request body must be text.");
+    }
+    if (request.method === "HEAD") {
+      fail(where, "a HEAD request cannot have a body.");
+    }
+    if (request.body.length > MAX_REQUEST_BODY_CHARS) {
+      fail(
+        where,
+        `the request body is longer than ${MAX_REQUEST_BODY_CHARS / 1024} KiB; shorten it before exporting.`,
+      );
     }
   }
-  return url;
+};
+
+const assertResponse = (response: BountyResponse, where?: string) => {
+  if (
+    !Number.isInteger(response.status) ||
+    response.status < 100 ||
+    response.status > 599
+  ) {
+    fail(where, "the response status must be an integer from 100 to 599.");
+  }
+  if (
+    response.reason !== undefined &&
+    (typeof response.reason !== "string" ||
+      FIELD_VALUE_CONTROL.test(response.reason))
+  ) {
+    fail(where, "the response reason has a line break or control character.");
+  }
+  assertHeaders(response.headers, where);
+  if (response.body !== undefined && typeof response.body !== "string") {
+    fail(where, "the response body must be text.");
+  }
 };
 
 const isHost = ([name]: BountyHeader) => name.toLowerCase() === "host";
@@ -110,19 +196,33 @@ const isHost = ([name]: BountyHeader) => name.toLowerCase() === "host";
  * segments, which is the payload in a path traversal finding; curl's
  * --path-as-is keeps them too.
  */
-const requestTarget = (url: string) =>
-  url.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "").replace(/#.*$/, "") || "/";
+const requestTarget = (url: string) => {
+  const target =
+    url.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "").replace(/#.*$/, "") ||
+    "/";
+  return target.startsWith("/") ? target : `/${target}`;
+};
 
 /**
- * The request as it goes on the wire, ready to paste into Burp Repeater.
- * Host comes from the URL; a Host header in `headers` is ignored.
+ * The URL's host and port as a client sends them. A redacted URL can carry a
+ * placeholder the parser rejects; then the authority is taken as written.
  */
-export const renderRawHttpRequest = (request: BountyRequest): string => {
-  const url = assertRequest(request);
-  const target = requestTarget(request.url);
+const urlHost = (url: string) => {
+  try {
+    return new URL(url).host;
+  } catch {
+    const authority = url
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+      .split(/[/?#]/, 1)[0];
+    return authority.slice(authority.lastIndexOf("@") + 1);
+  }
+};
+
+const rawHttpRequest = (request: BountyRequest): string => {
+  const host = request.headers.find(isHost)?.[1] ?? urlHost(request.url);
   const lines = [
-    `${request.method} ${target.startsWith("/") ? target : `/${target}`} HTTP/1.1`,
-    `Host: ${url.host}`,
+    `${request.method} ${requestTarget(request.url)} HTTP/1.1`,
+    `Host: ${host}`,
     ...request.headers
       .filter((header) => !isHost(header))
       .map(([name, value]) => `${name}: ${value}`),
@@ -131,22 +231,26 @@ export const renderRawHttpRequest = (request: BountyRequest): string => {
   return `${lines.join("\n")}\n\n${request.body ?? ""}`;
 };
 
+/**
+ * The request as it goes on the wire, ready to paste into Burp Repeater.
+ * Host comes from a Host header when there is one, otherwise from the URL.
+ */
+export const renderRawHttpRequest = (request: BountyRequest): string => {
+  assertRequest(request);
+  return rawHttpRequest(request);
+};
+
 const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
 
-/**
- * A POSIX shell curl command that sends the same request as
- * `renderRawHttpRequest`. curl adds User-Agent, Accept and Content-Length
- * unless given; its default form Content-Type is suppressed so a body is sent
- * exactly as recorded.
- */
-export const renderCurlCommand = (request: BountyRequest): string => {
-  assertRequest(request);
-  const headers = request.headers.filter((header) => !isHost(header));
+const hasHeader = (request: BountyRequest, name: string) =>
+  request.headers.some(([other]) => other.toLowerCase() === name);
+
+const curlCommand = (request: BountyRequest): string => {
   const args: string[] = [
     "curl -i -s -g --path-as-is",
     request.method === "HEAD" ? "--head" : `-X ${shellQuote(request.method)}`,
     shellQuote(request.url),
-    ...headers.map(([name, value]) =>
+    ...request.headers.map(([name, value]) =>
       // "Name:" would remove the header; "Name;" sends it empty.
       value === ""
         ? `-H ${shellQuote(`${name};`)}`
@@ -154,60 +258,116 @@ export const renderCurlCommand = (request: BountyRequest): string => {
     ),
   ];
   if (request.body !== undefined) {
-    if (!headers.some(([name]) => name.toLowerCase() === "content-type")) {
+    if (!hasHeader(request, "content-type")) {
       args.push(`-H ${shellQuote("Content-Type:")}`);
+    }
+    if (!hasHeader(request, "expect")) {
+      args.push(`-H ${shellQuote("Expect:")}`);
     }
     args.push(`--data-raw ${shellQuote(request.body)}`);
   }
   return args.join(" \\\n  ");
 };
 
-export const MAX_RESPONSE_BODY_CHARS = 2_000;
+/**
+ * A POSIX shell curl command that sends the same request as
+ * `renderRawHttpRequest`. curl adds User-Agent, Accept and Content-Length
+ * unless given; its default form Content-Type and its Expect: 100-continue
+ * are suppressed so a body is sent exactly as recorded.
+ */
+export const renderCurlCommand = (request: BountyRequest): string => {
+  assertRequest(request);
+  return curlCommand(request);
+};
 
-export const renderRawHttpResponse = (
-  response: BountyResponse,
-  body = response.body,
-): string => {
+const rawHttpResponse = (response: BountyResponse): string => {
   const status = `HTTP/1.1 ${response.status}${response.reason ? ` ${response.reason}` : ""}`;
   const head = [
     status,
     ...response.headers.map(([name, value]) => `${name}: ${value}`),
   ].join("\n");
-  return body === undefined || body === "" ? head : `${head}\n\n${body}`;
+  return response.body === undefined || response.body === ""
+    ? head
+    : `${head}\n\n${response.body}`;
 };
 
-/**
- * Trim a long body, never cutting through a secret: a partial token would
- * escape detection and still leak most of its value.
- */
-const trimBody = (body: string, knownValues: readonly string[]): string => {
-  if (body.length <= MAX_RESPONSE_BODY_CHARS) return body;
-  let cut = MAX_RESPONSE_BODY_CHARS;
-  for (const match of findSecrets(body, knownValues)) {
-    if (match.start < cut && cut < match.end) cut = match.start;
-  }
-  return `${body.slice(0, cut)}\n[... ${body.length - cut} more characters trimmed]`;
+export const renderRawHttpResponse = (response: BountyResponse): string => {
+  assertResponse(response);
+  return rawHttpResponse(response);
 };
 
 const fence = (language: string, body: string) => {
-  const longestRun = Math.max(
-    0,
-    ...[...body.matchAll(/`+/g)].map((run) => run[0].length),
-  );
+  let longestRun = 0;
+  let run = 0;
+  for (const char of body) {
+    run = char === "`" ? run + 1 : 0;
+    if (run > longestRun) longestRun = run;
+  }
   const marker = "`".repeat(Math.max(3, longestRun + 1));
   // The closing fence supplies the final line break.
   const content = body.endsWith("\n") ? body.slice(0, -1) : body;
   return `${marker}${language}\n${content}\n${marker}`;
 };
 
-// Escape backslashes first: otherwise "\|" in a value becomes "\\|", where
-// the pipe is no longer escaped and splits the table cell.
-const cell = (value: string) =>
+// CommonMark reads \r alone as a line break too. NEL and the Unicode line
+// and paragraph separators break lines in some renderers.
+const LINE_SEPARATORS = String.fromCharCode(0x85, 0x2028, 0x2029);
+const CONTROL = new RegExp(`[\\x00-\\x1f\\x7f${LINE_SEPARATORS}]`, "g");
+/** One line of plain text: controls become spaces, runs of space collapse. */
+const plain = (value: string) =>
   value
-    .replace(/\\/g, "\\\\")
-    .replace(/\|/g, "\\|")
-    .replace(/\s*\r?\n\s*/g, " ");
-const oneLine = (value: string) => value.replace(/\s*\r?\n\s*/g, " ").trim();
+    .replace(CONTROL, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+
+const isWordChar = (char: string | undefined) =>
+  char !== undefined && /[A-Za-z0-9]/.test(char);
+
+/**
+ * User text as literal Markdown on one line, safe inside a table cell: no
+ * HTML, entity, link, image, emphasis, code or heading syntax survives. An
+ * underscore between letters is left alone; it cannot start emphasis.
+ */
+const inline = (value: string) => {
+  const text = plain(value);
+  return text.replace(/[&<>\\`*_[\]#|~]/g, (char, offset: number) => {
+    switch (char) {
+      case "&":
+        return "&amp;";
+      case "<":
+        return "&lt;";
+      case ">":
+        return "&gt;";
+      case "_":
+        return isWordChar(text[offset - 1]) && isWordChar(text[offset + 1])
+          ? "_"
+          : "\\_";
+      default:
+        return `\\${char}`;
+    }
+  });
+};
+
+/**
+ * A code span for a table cell: its delimiter is longer than any backtick
+ * run inside, and backslashes stay literal. A pipe must still be escaped in a
+ * table; a backslash before a pipe cannot be written in a code span, so that
+ * rare value falls back to escaped text.
+ */
+const codeSpan = (value: string) => {
+  const text = plain(value);
+  if (text.includes("\\|")) return inline(text);
+  let longestRun = 0;
+  let run = 0;
+  for (const char of text) {
+    run = char === "`" ? run + 1 : 0;
+    if (run > longestRun) longestRun = run;
+  }
+  const ticks = "`".repeat(longestRun + 1);
+  const pad = text.startsWith("`") || text.endsWith("`") ? " " : "";
+  return `${ticks}${pad}${text.replace(/\|/g, "\\|")}${pad}${ticks}`;
+};
+
 const severityLabel = (severity: FindingSeverity) =>
   severity === "info"
     ? "None"
@@ -255,30 +415,115 @@ const KIND_LABELS: Record<BountyStepKind, string> = {
   control: " (negative control)",
 };
 
+const CVSS40_METRICS = Object.keys(
+  CVSS40_METRIC_ABBREVIATIONS,
+) as Cvss40Metric[];
+
+const isText = (value: unknown): value is string => typeof value === "string";
+const isOneOf = (value: unknown, allowed: readonly string[]) =>
+  isText(value) && allowed.includes(value);
+
+/**
+ * Fail closed on values the types promise but runtime data may break, so
+ * the Markdown never shows "undefined" or "NaN".
+ */
+const validateReport = (report: BountyReport) => {
+  for (const field of ["title", "asset", "impact"] as const) {
+    if (!isText(report[field])) fail(undefined, `the ${field} must be text.`);
+  }
+  if (
+    report.cwe !== undefined &&
+    (!Number.isSafeInteger(report.cwe.id) ||
+      report.cwe.id < 1 ||
+      !isText(report.cwe.name))
+  ) {
+    fail(undefined, "the CWE needs a positive whole id and a name.");
+  }
+  if (report.cve !== undefined && !isText(report.cve)) {
+    fail(undefined, "the CVE must be text.");
+  }
+  for (const metric of CVSS40_METRICS) {
+    if (
+      !isOneOf(report.cvss40?.metrics?.[metric], CVSS40_METRIC_VALUES[metric])
+    ) {
+      fail(
+        undefined,
+        `CVSS 4.0 ${CVSS40_METRIC_ABBREVIATIONS[metric]} has an invalid value.`,
+      );
+    }
+  }
+  if (report.cvss31 !== undefined) {
+    for (const [metric, allowed] of Object.entries(CVSS31_METRIC_VALUES)) {
+      if (!isOneOf(report.cvss31[metric as keyof Cvss31Breakdown], allowed)) {
+        fail(undefined, `CVSS 3.1 ${metric} has an invalid value.`);
+      }
+    }
+  }
+  report.accounts.forEach((account, index) => {
+    if (
+      !isText(account.name) ||
+      !isOneOf(account.role, Object.keys(ROLE_LABELS)) ||
+      (account.session !== undefined && !isText(account.session))
+    ) {
+      fail(
+        undefined,
+        `account ${index + 1} has an invalid name, role or session.`,
+      );
+    }
+  });
+  report.steps.forEach((step, index) => {
+    const where = `Step ${index + 1}`;
+    if (!isOneOf(step.kind, Object.keys(KIND_LABELS))) {
+      fail(where, "the step kind is invalid.");
+    }
+    if (!isOneOf(step.provenance, ["captured", "reconstructed"])) {
+      fail(where, "the provenance is invalid.");
+    }
+    if (
+      !isText(step.action) ||
+      (step.actor !== undefined && !isText(step.actor))
+    ) {
+      fail(where, "the action and actor must be text.");
+    }
+    if (step.request) assertRequest(step.request, where);
+    if (step.response) assertResponse(step.response, where);
+  });
+};
+
 const listSteps = (steps: readonly number[]) =>
   steps.length === 1
     ? `step ${steps[0]}`
     : `steps ${steps.slice(0, -1).join(", ")} and ${steps[steps.length - 1]}`;
 
-const formatBasis = (basis: Partial<Cvss40Basis>[Cvss40Metric]): string => {
-  if (!basis) return "Not stated";
-  if (basis.kind === "assumption") return `Assumption: ${basis.note}`;
-  const cited = `Evidence: ${listSteps(basis.steps)}`;
-  return basis.note ? `${cited} (${basis.note})` : cited;
+const formatBasis = (entry: unknown): string => {
+  if (!entry || typeof entry !== "object") return "Not stated";
+  const { kind, steps, note } = entry as Record<string, unknown>;
+  const explained = isText(note) && note.trim() ? inline(note) : "";
+  if (kind === "assumption") {
+    return explained ? `Assumption: ${explained}` : "Assumption, not explained";
+  }
+  if (kind === "evidence") {
+    const cited = Array.isArray(steps)
+      ? [...new Set(steps.filter((step) => Number.isSafeInteger(step)))]
+      : [];
+    const head =
+      cited.length > 0
+        ? `Evidence: ${listSteps(cited as number[])}`
+        : "Evidence, no step cited";
+    return explained ? `${head} (${explained})` : head;
+  }
+  return "Not stated";
 };
-
-/** A part of the report, located for the checklist. */
-type Section = { step?: number; text: string };
 
 const draftSummary = (report: BountyReport): string => {
   const cvss40 = calculateCvss40(report.cvss40.metrics);
   const rows: Array<[string, string]> = [
-    ["Asset", `${report.asset} (scope not checked)`],
+    ["Asset", `${inline(report.asset)} (scope not checked)`],
   ];
   if (report.cwe) {
-    rows.push(["Weakness", `CWE-${report.cwe.id}: ${report.cwe.name}`]);
+    rows.push(["Weakness", `CWE-${report.cwe.id}: ${inline(report.cwe.name)}`]);
   }
-  if (report.cve) rows.push(["CVE", report.cve]);
+  if (report.cve) rows.push(["CVE", inline(report.cve)]);
   rows.push([
     "CVSS 4.0",
     `${cvss40.score.toFixed(1)} ${severityLabel(cvss40.severity)} \`${cvss40.vector}\``,
@@ -292,13 +537,13 @@ const draftSummary = (report: BountyReport): string => {
   }
 
   const parts = [
-    `# ${oneLine(report.title)}`,
+    `# ${inline(report.title)}`,
     [
       "| Field | Value |",
       "| --- | --- |",
-      ...rows.map(([name, value]) => `| ${name} | ${cell(value)} |`),
+      ...rows.map(([name, value]) => `| ${name} | ${value} |`),
     ].join("\n"),
-    `**Impact:** ${oneLine(report.impact)}`,
+    `**Impact:** ${inline(report.impact)}`,
   ];
   if (report.accounts.length > 0) {
     parts.push(
@@ -309,7 +554,7 @@ const draftSummary = (report: BountyReport): string => {
         "| --- | --- | --- |",
         ...report.accounts.map(
           (account) =>
-            `| ${cell(account.name)} | ${ROLE_LABELS[account.role]} | ${account.session ? `\`${cell(account.session)}\`` : "Not recorded"} |`,
+            `| ${inline(account.name)} | ${inline(ROLE_LABELS[account.role])} | ${account.session ? codeSpan(account.session) : "Not recorded"} |`,
         ),
       ].join("\n"),
     );
@@ -318,16 +563,12 @@ const draftSummary = (report: BountyReport): string => {
   return parts.join("\n\n");
 };
 
-const draftStep = (
-  step: BountyStep,
-  number: number,
-  knownValues: readonly string[],
-): string => {
+const draftStep = (step: BountyStep, number: number): string => {
   const parts = [
-    `### Step ${number}${KIND_LABELS[step.kind]}: ${oneLine(step.action)}`,
+    `### Step ${number}${KIND_LABELS[step.kind]}: ${inline(step.action)}`,
   ];
   const notes: string[] = [];
-  if (step.actor) notes.push(`As ${oneLine(step.actor)}.`);
+  if (step.actor) notes.push(`As ${inline(step.actor)}.`);
   if (step.request) {
     notes.push(
       step.provenance === "captured"
@@ -339,19 +580,12 @@ const draftStep = (
   if (step.request) {
     parts.push(
       "**Request**",
-      fence("http", renderRawHttpRequest(step.request)),
-      fence("bash", renderCurlCommand(step.request)),
+      fence("http", rawHttpRequest(step.request)),
+      fence("bash", curlCommand(step.request)),
     );
   }
   if (step.response) {
-    const body =
-      step.response.body === undefined
-        ? undefined
-        : trimBody(step.response.body, knownValues);
-    parts.push(
-      "**Response**",
-      fence("http", renderRawHttpResponse(step.response, body)),
-    );
+    parts.push("**Response**", fence("http", rawHttpResponse(step.response)));
   }
   return parts.join("\n\n");
 };
@@ -362,24 +596,197 @@ const draftBasis = (report: BountyReport): string =>
     "",
     "| Metric | Value | Basis |",
     "| --- | --- | --- |",
-    ...(Object.keys(CVSS40_METRIC_ABBREVIATIONS) as Cvss40Metric[]).map(
+    ...CVSS40_METRICS.map(
       (metric) =>
-        `| ${CVSS40_METRIC_NAMES[metric]} (${CVSS40_METRIC_ABBREVIATIONS[metric]}) | ${CVSS40_VALUE_NAMES[metric][report.cvss40.metrics[metric]]} | ${cell(formatBasis(report.cvss40.basis[metric]))} |`,
+        `| ${CVSS40_METRIC_NAMES[metric]} (${CVSS40_METRIC_ABBREVIATIONS[metric]}) | ${CVSS40_VALUE_NAMES[metric][report.cvss40.metrics[metric]]} | ${formatBasis(report.cvss40.basis[metric])} |`,
     ),
   ].join("\n");
 
-/** Raw text of every part that can hold a credential, before trimming. */
-const rawTexts = (report: BountyReport): string[] => [
-  report.title,
-  report.impact,
-  ...report.steps.flatMap((step) => [
-    step.action,
-    ...(step.request
-      ? [renderRawHttpRequest(step.request), renderCurlCommand(step.request)]
-      : []),
-    ...(step.response ? [renderRawHttpResponse(step.response)] : []),
-  ]),
-];
+/** Markdown for a report whose fields are already redacted and trimmed. */
+const draftMarkdown = (report: BountyReport): string =>
+  `${[
+    draftSummary(report),
+    ...report.steps.map((step, index) => draftStep(step, index + 1)),
+    draftBasis(report),
+  ].join("\n\n")}\n`;
+
+/**
+ * Where a raw text field sits: `location` is its step number, or 0 for the
+ * summary and the CVSS basis. `header` names the header a value belongs to.
+ */
+type FieldContext = {
+  location: number;
+  header?: string;
+  session?: boolean;
+  responseBody?: boolean;
+};
+
+/**
+ * Rebuild the report with every free-text field passed through `visit`, in
+ * the order the Markdown shows them. This is the one list of raw fields that
+ * can hold a credential; detection and redaction both walk it.
+ */
+const mapReportText = (
+  report: BountyReport,
+  visit: (text: string, context: FieldContext) => string,
+): BountyReport => {
+  const text = (value: string, location: number) => visit(value, { location });
+  const optional = (value: string | undefined, location: number) =>
+    value === undefined ? undefined : text(value, location);
+  const headers = (list: readonly BountyHeader[], location: number) =>
+    list.map(([name, value]) => {
+      const visitedName = text(name, location);
+      return [visitedName, visit(value, { location, header: name })] as const;
+    });
+
+  const title = text(report.title, 0);
+  const asset = text(report.asset, 0);
+  const cwe = report.cwe && { ...report.cwe, name: text(report.cwe.name, 0) };
+  const cve = optional(report.cve, 0);
+  const impact = text(report.impact, 0);
+  const accounts = report.accounts.map((account) => {
+    const name = text(account.name, 0);
+    const session =
+      account.session === undefined
+        ? undefined
+        : visit(account.session, { location: 0, session: true });
+    return { ...account, name, session };
+  });
+  const steps = report.steps.map((step, index) => {
+    const location = index + 1;
+    const action = text(step.action, location);
+    const actor = optional(step.actor, location);
+    let request: BountyRequest | undefined;
+    if (step.request) {
+      const method = text(step.request.method, location);
+      const url = text(step.request.url, location);
+      const requestHeaders = headers(step.request.headers, location);
+      const body = optional(step.request.body, location);
+      request = { method, url, headers: requestHeaders, body };
+    }
+    let response: BountyResponse | undefined;
+    if (step.response) {
+      const reason = optional(step.response.reason, location);
+      const responseHeaders = headers(step.response.headers, location);
+      const body =
+        step.response.body === undefined
+          ? undefined
+          : visit(step.response.body, { location, responseBody: true });
+      response = {
+        status: step.response.status,
+        reason,
+        headers: responseHeaders,
+        body,
+      };
+    }
+    return { ...step, action, actor, request, response };
+  });
+  const basis: Partial<Cvss40Basis> = {};
+  for (const metric of CVSS40_METRICS) {
+    const entry = report.cvss40.basis[metric] as unknown;
+    if (
+      entry &&
+      typeof entry === "object" &&
+      isText((entry as Record<string, unknown>).note)
+    ) {
+      const note = (entry as { note: string }).note;
+      basis[metric] = {
+        ...(entry as Cvss40Basis[Cvss40Metric]),
+        note: text(note, 0),
+      };
+    } else if (entry !== undefined) {
+      basis[metric] = entry as Cvss40Basis[Cvss40Metric];
+    }
+  }
+  return {
+    ...report,
+    title,
+    asset,
+    cwe,
+    cve,
+    impact,
+    accounts,
+    steps,
+    cvss40: { ...report.cvss40, basis },
+  };
+};
+
+/**
+ * The part of a response body a report can show, plus the margin a secret
+ * crossing the cut can reach into. Nothing past it is scanned or rendered.
+ */
+const responseWindow = (body: string) =>
+  body.slice(0, MAX_RESPONSE_BODY_CHARS + SECRET_SPAN_CHARS);
+
+/** The text a credential detector reads for a field. */
+const detectorText = (text: string, context: FieldContext) => {
+  if (context.responseBody) return responseWindow(text);
+  // Header and session values read as header lines, so a value counts as a
+  // credential by the header that holds it.
+  if (context.header !== undefined) return `${context.header}: ${text}`;
+  // A session field should hold a placeholder; a token-shaped value there is
+  // the session itself.
+  if (context.session && !/\s/.test(text)) return `Session: ${text}`;
+  return text;
+};
+
+/** Credential values from every raw field, before anything is rendered. */
+const collectKnownValues = (report: BountyReport): string[] => {
+  const values = new Set<string>();
+  mapReportText(report, (text, context) => {
+    for (const value of collectCredentialValues(detectorText(text, context))) {
+      values.add(value);
+    }
+    return text;
+  });
+  if (values.size > MAX_KNOWN_VALUES) {
+    fail(
+      undefined,
+      `the report holds more than ${MAX_KNOWN_VALUES} credential values; shorten the evidence.`,
+    );
+  }
+  for (const value of values) {
+    if (value.length > MAX_KNOWN_VALUE_CHARS) {
+      fail(
+        undefined,
+        `a credential value is longer than ${MAX_KNOWN_VALUE_CHARS / 1024} KiB; shorten the evidence.`,
+      );
+    }
+  }
+  return [...values];
+};
+
+/** A raw field after detection: what is shown, and its secrets. */
+type ScannedField = {
+  text: string;
+  matches: SecretMatch[];
+  /** The trim note for a long response body. */
+  suffix: string;
+};
+
+const scanField = (
+  text: string,
+  context: FieldContext,
+  knownValues: readonly string[],
+): ScannedField => {
+  if (!context.responseBody || text.length <= MAX_RESPONSE_BODY_CHARS) {
+    return { text, matches: findSecrets(text, knownValues), suffix: "" };
+  }
+  // Trim a long body, never cutting through a secret: a partial token would
+  // escape detection and still leak most of its value. Matches do not
+  // overlap, so at most one crosses the cut.
+  const window = responseWindow(text);
+  const matches = findSecrets(window, knownValues);
+  let cut = MAX_RESPONSE_BODY_CHARS;
+  for (const match of matches) {
+    if (match.start < cut && cut < match.end) cut = match.start;
+  }
+  return {
+    text: text.slice(0, cut),
+    matches: matches.filter((match) => match.end <= cut),
+    suffix: `\n[... ${text.length - cut} more characters trimmed]`,
+  };
+};
 
 export type BountySecret = {
   /** Stable for the same report; used to record a Redact or Keep choice. */
@@ -396,46 +803,53 @@ export type BountySecret = {
  */
 export type BountySecretDecisions = Readonly<Record<string, "redact" | "keep">>;
 
+/**
+ * Validate, collect credential values from every raw field, then find the
+ * secrets of each field in display order. Rendering escapes and quotes
+ * values, so redaction has to happen on these raw fields, before rendering.
+ */
 const analyze = (report: BountyReport) => {
-  const knownValues = [
-    ...new Set(rawTexts(report).flatMap(collectCredentialValues)),
-  ];
-  const sections: Section[] = [
-    { text: draftSummary(report) },
-    ...report.steps.map((step, index) => ({
-      step: index + 1,
-      text: draftStep(step, index + 1, knownValues),
-    })),
-    { text: draftBasis(report) },
-  ];
+  validateReport(report);
+  const knownValues = collectKnownValues(report);
 
   // One id per distinct value, numbered per kind in order of appearance, so
   // the same token reads as the same placeholder everywhere.
   const secrets = new Map<string, BountySecret>();
   const perKind = new Map<SecretKind, number>();
-  const scanned = sections.map((section) => {
-    const matches = findSecrets(section.text, knownValues).map((match) => {
-      let secret = secrets.get(match.value);
-      if (!secret) {
-        const number = (perKind.get(match.kind) ?? 0) + 1;
-        perKind.set(match.kind, number);
-        secret = {
-          id: `${match.kind}-${number}`,
-          kind: match.kind,
-          confidence: match.confidence,
-          steps: [],
-        };
-        secrets.set(match.value, secret);
-      } else if (match.confidence === "high") {
-        secret.confidence = "high";
-      }
-      const location = section.step ?? 0;
-      if (!secret.steps.includes(location)) secret.steps.push(location);
-      return { match, secret };
+  const fields: Array<ScannedField & { secrets: BountySecret[] }> = [];
+  try {
+    mapReportText(report, (text, context) => {
+      const field = scanField(text, context, knownValues);
+      const fieldSecrets = field.matches.map((match) => {
+        let secret = secrets.get(match.value);
+        if (!secret) {
+          const number = (perKind.get(match.kind) ?? 0) + 1;
+          perKind.set(match.kind, number);
+          secret = {
+            id: `${match.kind}-${number}`,
+            kind: match.kind,
+            confidence: match.confidence,
+            steps: [],
+          };
+          secrets.set(match.value, secret);
+        } else if (match.confidence === "high") {
+          secret.confidence = "high";
+        }
+        if (!secret.steps.includes(context.location)) {
+          secret.steps.push(context.location);
+        }
+        return secret;
+      });
+      fields.push({ ...field, secrets: fieldSecrets });
+      return text;
     });
-    return { section, matches };
-  });
-  return { scanned, secrets: [...secrets.values()] };
+  } catch (error) {
+    if (error instanceof SecretScanLimitError) {
+      fail(undefined, "the report holds too many possible secrets to review.");
+    }
+    throw error;
+  }
+  return { fields, secrets: [...secrets.values()] };
 };
 
 const placeholderFor = (secret: BountySecret) =>
@@ -452,20 +866,24 @@ export const renderBountyReportMarkdown = (
   report: BountyReport,
   decisions: BountySecretDecisions = {},
 ): string => {
-  const { scanned } = analyze(report);
-  const sections = scanned.map(({ section, matches }) => {
-    const redacted = matches.filter(
-      ({ secret }) =>
-        secret.confidence === "high" || decisions[secret.id] !== "keep",
-    );
-    const bySpan = new Map<SecretMatch, BountySecret>(
-      redacted.map(({ match, secret }) => [match, secret]),
-    );
-    return redactSecrets(section.text, [...bySpan.keys()], (match) =>
-      placeholderFor(bySpan.get(match)!),
+  const { fields } = analyze(report);
+  let index = 0;
+  const redacted = mapReportText(report, () => {
+    const field = fields[index++];
+    const bySpan = new Map<SecretMatch, BountySecret>();
+    field.matches.forEach((match, position) => {
+      const secret = field.secrets[position];
+      if (secret.confidence === "high" || decisions[secret.id] !== "keep") {
+        bySpan.set(match, secret);
+      }
+    });
+    return (
+      redactSecrets(field.text, [...bySpan.keys()], (match) =>
+        placeholderFor(bySpan.get(match)!),
+      ) + field.suffix
     );
   });
-  return `${sections.join("\n\n")}\n`;
+  return draftMarkdown(redacted);
 };
 
 export type BountyCheckId = "scope" | "steps" | "control" | "secrets" | "cvss";
@@ -520,6 +938,7 @@ export const checkBountyReport = (
   report: BountyReport,
   decisions: BountySecretDecisions = {},
 ): BountyCheck[] => {
+  const secrets = findBountyReportSecrets(report);
   const checks: BountyCheck[] = [
     {
       id: "scope",
@@ -574,7 +993,6 @@ export const checkBountyReport = (
         },
   );
 
-  const secrets = findBountyReportSecrets(report);
   const undecided = secrets.filter(
     (secret) => secret.confidence === "low" && !decisions[secret.id],
   );

@@ -1,5 +1,7 @@
 /** @jest-environment node */
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   calculateCvss40,
   calculateCvss40BaseScore,
@@ -260,5 +262,60 @@ describe("CVSS 4.0 metric basis", () => {
       "attack_requirements",
       "vulnerable_integrity",
     ]);
+  });
+});
+
+describe("CVSS 4.0 metric basis at runtime", () => {
+  const metrics = parse(
+    "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N",
+  );
+
+  it("reports an unknown basis kind instead of throwing", () => {
+    const basis = {
+      attack_vector: { kind: "guess", note: "x" },
+      attack_complexity: { kind: "evidence", steps: "1" },
+      attack_requirements: { kind: "assumption", note: 7 },
+      privileges_required: null,
+    } as unknown as Partial<Cvss40Basis>;
+    const issues = findCvss40BasisIssues(metrics, basis, 2);
+    expect(issues.slice(0, 4)).toEqual([
+      { metric: "attack_vector", message: "AV has an unknown basis kind." },
+      { metric: "attack_complexity", message: "AC cites no step." },
+      {
+        metric: "attack_requirements",
+        message: "AT is an assumption with no explanation.",
+      },
+      { metric: "privileges_required", message: "PR has no basis." },
+    ]);
+  });
+
+  it("lists each missing step once", () => {
+    const issues = findCvss40BasisIssues(
+      metrics,
+      { attack_vector: { kind: "evidence", steps: [9, 9, 1, 0, 0] } },
+      2,
+    );
+    expect(issues[0]).toEqual({
+      metric: "attack_vector",
+      message: "AV cites a step that does not exist: 9, 0.",
+    });
+  });
+});
+
+describe("FIRST reference fixture", () => {
+  it("carries the full BSD-2-Clause notice", () => {
+    const source = readFileSync(
+      join(__dirname, "fixtures", "cvss40-first-reference.cjs"),
+      "utf8",
+    );
+    for (const clause of [
+      "Copyright FIRST, Red Hat, and contributors",
+      "Redistributions of source code must retain the above copyright notice",
+      "Redistributions in binary form must reproduce the above copyright notice",
+      'THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"',
+      "EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.",
+    ]) {
+      expect(source.replace(/\r?\n\/\/ ?/g, " ")).toContain(clause);
+    }
   });
 });
