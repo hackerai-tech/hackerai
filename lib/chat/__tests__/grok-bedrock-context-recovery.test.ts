@@ -7,9 +7,18 @@ import {
   stepCountIs,
   streamText,
   tool,
+  type ModelMessage,
   type UIMessage,
 } from "ai";
+import { MockLanguageModelV3 } from "ai/test";
 import { z } from "zod";
+import { createPromptSerializationTools } from "@/lib/ai/tools/prompt-serialization";
+import {
+  providerRecoverySourceDigests,
+  serializeProviderRecoveryInput,
+} from "@/lib/chat/provider-recovery-context";
+import { estimateSummaryInputTokens } from "@/lib/chat/summarization/helpers";
+import { formatToolStreamError } from "@/lib/chat/tool-stream-error";
 import { withOpenRouterStreamErrorContext } from "@/lib/ai/openrouter-stream-error-context";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import {
@@ -524,3 +533,218 @@ it("admits an empty checkpoint only when the leg produced no assistant work", as
       ?.reason,
   ).toBe("eligible");
 });
+
+type MockStreamPart =
+  Awaited<
+    ReturnType<MockLanguageModelV3["doStream"]>
+  >["stream"] extends ReadableStream<infer T>
+    ? T
+    : never;
+type MockToolCall = { id: string; tool: string; input: object };
+const mockUsage = {
+  inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 1, text: 1, reasoning: 0 },
+};
+// System prompt, runtime prompt and tool schemas: sized beside the messages.
+const REQUEST_OVERHEAD_TOKENS = 40_000;
+// Varied scan lines tokenize like real tool output, not like a repeated word.
+const scanOutput = (seed: number) =>
+  Array.from(
+    { length: 2_000 },
+    (_, line) =>
+      `10.${seed % 250}.${line % 250}.${(line * 7) % 250}:${1_000 + line} open ${(seed * 7_919 + line * 104_729).toString(36)}`,
+  ).join("\n");
+
+/**
+ * A Max leg shaped like a long production run: bulky completed tools, an
+ * in-run compaction checkpoint saved from the SDK's live history the way the
+ * stream saves it, then Grok rejecting the next step's prompt. Before the
+ * checkpoint, one tool failed and one file view attached an image: the live
+ * history keeps the raw error and the image, while the saved UI transcript
+ * keeps the masked stream error and replays the view as text.
+ */
+async function runCompactedMaxLeg({
+  bulkAfterCheckpoint,
+}: {
+  bulkAfterCheckpoint: boolean;
+}) {
+  const bulk: MockToolCall[][] = Array.from({ length: 6 }, (_, step) =>
+    Array.from({ length: 4 }, (_, call) => ({
+      id: `scan-${step}-${call}`,
+      tool: "scan",
+      input: { seed: step * 4 + call },
+    })),
+  );
+  const mixed: MockToolCall[] = [
+    { id: "probe-failed", tool: "probe", input: { target: "a" } },
+    {
+      id: "view-image",
+      tool: "file",
+      input: { action: "view", path: "/tmp/screen.png" },
+    },
+  ];
+  const small: MockToolCall[] = [
+    { id: "probe-after", tool: "probe", input: { target: "ok" } },
+  ];
+  const beforeCheckpoint = bulkAfterCheckpoint ? [mixed] : [mixed, ...bulk];
+  const afterCheckpoint = bulkAfterCheckpoint ? [...bulk, small] : [small];
+  const steps = [...beforeCheckpoint, ...afterCheckpoint];
+  let calls = 0;
+  const model = new MockLanguageModelV3({
+    supportedUrls: { "image/*": [/^https:\/\//] },
+    doStream: async () => {
+      const step = steps[calls++];
+      const parts: MockStreamPart[] = step
+        ? [
+            ...step.map((call) => ({
+              type: "tool-call" as const,
+              toolCallId: call.id,
+              toolName: call.tool,
+              input: JSON.stringify(call.input),
+            })),
+            {
+              type: "finish",
+              finishReason: { unified: "tool-calls", raw: "tool_calls" },
+              usage: mockUsage,
+            },
+          ]
+        : [{ type: "error", error: GROK_CONTEXT_REJECTION }];
+      return {
+        stream: new ReadableStream({
+          start(controller) {
+            parts.forEach((part) => controller.enqueue(part));
+            controller.close();
+          },
+        }),
+      };
+    },
+  });
+  const tools = {
+    scan: tool({
+      inputSchema: z.object({ seed: z.number() }),
+      execute: async ({ seed }) => scanOutput(seed),
+    }),
+    probe: tool({
+      inputSchema: z.object({ target: z.string() }),
+      execute: async ({ target }) => {
+        if (target === "a") throw new Error("connect ECONNREFUSED 10.0.0.1");
+        return "reachable";
+      },
+    }),
+    // The production file view's live output: its text plus the image.
+    file: tool({
+      inputSchema: z.object({ action: z.string(), path: z.string() }),
+      execute: async ({ action, path }) => ({
+        action,
+        kind: "image",
+        mediaType: "image/png",
+        path,
+        content: "Viewed /tmp/screen.png (image/png)",
+      }),
+      toModelOutput: ({ output }) => ({
+        type: "content",
+        value: [
+          { type: "text", text: output.content },
+          { type: "image-url", url: "https://files.invalid/screen.png" },
+        ],
+      }),
+    }),
+  };
+  const user: UIMessage = {
+    id: "user",
+    role: "user",
+    parts: [{ type: "text", text: "synthetic assessment" }],
+  };
+  const initial = await convertToModelMessages([user], {
+    tools: createPromptSerializationTools(tools),
+  });
+  let checkpoint: { source: string[]; messages: ModelMessage[] } | undefined;
+  const result = streamText({
+    model,
+    messages: initial,
+    tools,
+    stopWhen: stepCountIs(steps.length + 1),
+    maxRetries: 0,
+    onError: () => {},
+    prepareStep: ({ messages, stepNumber }) => {
+      if (stepNumber === beforeCheckpoint.length) {
+        checkpoint = {
+          source: [
+            ...providerRecoverySourceDigests(initial),
+            ...providerRecoverySourceDigests(messages.slice(initial.length)),
+          ],
+          messages: [
+            {
+              role: "user",
+              content:
+                "<context_summary>Scans and probes so far</context_summary>",
+            },
+          ],
+        };
+      }
+      return {};
+    },
+  });
+  let finished: UIMessage[] = [];
+  for await (const _ of result.toUIMessageStream({
+    onError: formatToolStreamError,
+    sendReasoning: true,
+    onFinish: ({ messages }) => {
+      finished = messages;
+    },
+  })) {
+    // Drain so onFinish observes the saved response shape.
+  }
+  expect(model.doStreamCalls).toHaveLength(steps.length + 1);
+  const sized: number[] = [];
+  const unrestored: number[] = [];
+  const decision = await prepareGrokBedrockContextRecovery({
+    rejection: { promptTokens: 624_194, maxTokens: 524_288 },
+    mode: "agent",
+    selectedModelOverride: "hackerai-max",
+    activeModelName: GROK_4_6_BEDROCK_MODEL_KEY,
+    cancelled: false,
+    alreadyRetried: false,
+    competingRecovery: false,
+    messages: finished,
+    buildRecoveryMessages: (continuation) => [
+      user,
+      ...continuation,
+      {
+        id: "prompt",
+        role: "user",
+        parts: [
+          { type: "text", text: PROVIDER_DISCONNECT_CONTINUATION_PROMPT },
+        ],
+      },
+    ],
+    estimateRequiredContextTokens: async (messages) => {
+      const size = async (restoreFrom?: typeof checkpoint) =>
+        estimateSummaryInputTokens(
+          await serializeProviderRecoveryInput(messages, tools, restoreFrom),
+        ) + REQUEST_OVERHEAD_TOKENS;
+      unrestored.push(await size());
+      const tokens = await size(checkpoint);
+      sized.push(tokens);
+      return tokens;
+    },
+    agentModelContextEnabled: true,
+    subscription: "ultra",
+  });
+  return { decision, sized, unrestored };
+}
+
+it("sizes a long run's continuation from its compaction checkpoint", async () => {
+  const fits = await runCompactedMaxLeg({ bulkAfterCheckpoint: false });
+  // The whole history is over DeepSeek's threshold; only the checkpoint and
+  // the tail after it would be sent.
+  expect(fits.unrestored[0]).toBeGreaterThan(DEEPSEEK_THRESHOLD);
+  expect(fits.decision?.reason).toBe("eligible");
+  expect(fits.sized).toHaveLength(1);
+  expect(fits.sized[0]).toBeLessThan(DEEPSEEK_THRESHOLD);
+
+  // The same bulk after the checkpoint is part of the request itself.
+  const tooLarge = await runCompactedMaxLeg({ bulkAfterCheckpoint: true });
+  expect(tooLarge.decision).toEqual({ reason: "oversize" });
+  expect(tooLarge.sized[0]).toBeGreaterThan(DEEPSEEK_THRESHOLD);
+}, 30_000);

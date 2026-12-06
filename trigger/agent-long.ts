@@ -4,7 +4,6 @@ import {
 } from "@/lib/ai/max-text-model";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import { clearFinishedAgentRun } from "@/lib/api/agent-run-cleanup";
-import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-messages";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import {
   getLatestUserTaskText,
@@ -31,11 +30,10 @@ import { recordLocalAutoContinueStop } from "./agent-local-auto-continue";
 import { captureAgentFollowUp } from "@/lib/analytics/agent-follow-up";
 import { trace } from "@opentelemetry/api";
 import { getAgentRunClockContext } from "@/lib/chat/agent-run-clock";
-import { restoreProviderRecoveryContext } from "@/lib/chat/provider-recovery-context";
+import { serializeProviderRecoveryInput } from "@/lib/chat/provider-recovery-context";
 import { estimateSummaryInputTokens } from "@/lib/chat/summarization/helpers";
 import { estimateToolSchemaTokens } from "@/lib/chat/summarization/rolling-context";
 import { getSandboxBrowserGuidance } from "@/lib/ai/browser-guidance";
-import { createPromptSerializationTools } from "@/lib/ai/tools/prompt-serialization";
 import { resolvePaidProAutoModel } from "@/lib/ai/paid-model-routing";
 import {
   isExpandedAgentContextEligible,
@@ -4718,14 +4716,11 @@ export const agentLongTask = task({
               includeCurrentToolOverhead = false,
             ): Promise<number | undefined> => {
               try {
-                const raw = await convertToModelMessagesWithSteers(messages, {
-                  tools: createPromptSerializationTools(tools),
-                });
-                const projected =
-                  restoreProviderRecoveryContext(
-                    state.providerRecoveryContext,
-                    raw,
-                  ) ?? raw;
+                const projected = await serializeProviderRecoveryInput(
+                  messages,
+                  tools,
+                  state.providerRecoveryContext,
+                );
                 const networkPrompt =
                   (await streamCtx.cloudNetworkPrompt?.()) ?? "";
                 const runtimePrompt = includeCurrentToolOverhead
