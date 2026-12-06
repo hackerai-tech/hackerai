@@ -299,6 +299,14 @@ describe("direct vision and summary recovery contracts", () => {
       expect(source).toMatch(
         /catch \(summaryError\) \{[^}]*?event:\s*"vision_summary_recovery_failed"/,
       );
+      // The nested-reason diagnostic is observational: it belongs to this one
+      // event and never feeds recovery, routing or the thrown error.
+      expect(source).toMatch(
+        /event:\s*"vision_summary_recovery_failed",[^}]*?\.\.\.extractErrorDetails\(summaryError\),\s*\.\.\.getAuxiliaryVisionRecoveryFailureDiagnostic\(\s*summaryError,?\s*\),\s*\}\);/,
+      );
+      expect(
+        source.match(/getAuxiliaryVisionRecoveryFailureDiagnostic\b/g),
+      ).toHaveLength(2);
       expect(source).toMatch(
         /get auxiliaryVisionEnabled\(\) \{\s*return visionSummaryRecovery\.isEnabled\(\);\s*\}/,
       );

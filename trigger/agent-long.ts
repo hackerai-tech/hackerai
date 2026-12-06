@@ -123,6 +123,7 @@ import {
   createVisionSummaryRecoveryController,
   describeImageAttachmentsWithAuxiliaryVision,
   describeImageWithAuxiliaryVision,
+  getAuxiliaryVisionRecoveryFailureDiagnostic,
 } from "@/lib/chat/auxiliary-vision";
 import { summarizeIncompleteToolParts } from "@/lib/chat/tool-abort-utils";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
@@ -5623,6 +5624,9 @@ export const agentLongTask = task({
                             subscription,
                             triggerRunId: ctx.run.id,
                             ...extractErrorDetails(summaryError),
+                            ...getAuxiliaryVisionRecoveryFailureDiagnostic(
+                              summaryError,
+                            ),
                           });
                         }
                       }
