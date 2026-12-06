@@ -63,6 +63,7 @@ export type NewPayerShadowComparisonStatus =
   | "receipt_not_recorded"
   | "disabled"
   | "flag_unavailable"
+  | "time_budget"
   | "recorded"
   | "existing"
   | "ineligible"
@@ -165,11 +166,11 @@ export async function compareNewPayerShadowReview(args: {
       { once: true },
     ),
   );
-  const candidate = args.createClassifier(controller.signal);
   let sent = false;
   let charge: number | undefined;
   let review;
   try {
+    const candidate = args.createClassifier(controller.signal);
     review = await reviewNewPayer({
       messages: args.messages,
       readLimitReached: args.readLimitReached,
@@ -248,6 +249,8 @@ export async function runNewPayerShadowComparison(args: {
   if (args.receipt !== "recorded") return "receipt_not_recorded";
   const now = args.now ?? Date.now;
   try {
+    if (args.deadlineAt - now() < FLAG_TIMEOUT_MS + RECORD_TIMEOUT_MS + 1_000)
+      return "time_budget";
     const enabled = await within(
       args.isEnabled().catch(() => null),
       FLAG_TIMEOUT_MS,

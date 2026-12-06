@@ -1102,6 +1102,20 @@ describe("new payer shadow comparisons", () => {
   it.each([
     ["an unknown version", {}, { version: "synthetic" }],
     [
+      "excerpt coverage contradicting the incumbent",
+      {},
+      { excerptCoverage: "partial" },
+    ],
+    [
+      "a strict flag with only partial coverage",
+      { coverage: "partial" },
+      {
+        excerptCoverage: "partial",
+        incumbentDisposition: "manual_review",
+        candidateDisposition: "would_flag",
+      },
+    ],
+    [
       "labels on an unlabeled candidate",
       {},
       { candidateStatus: "unavailable", candidateCost: { status: "unknown" } },

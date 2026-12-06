@@ -187,6 +187,11 @@ function coherentShadowComparison(
     !COMPARISON_VERSION.test(input.version) ||
     (receipt.status === "labeled") !==
       (input.incumbentDisposition !== "none") ||
+    (receipt.status === "labeled" &&
+      input.excerptCoverage !== receipt.coverage) ||
+    (input.excerptCoverage !== "complete" &&
+      (input.incumbentDisposition === "would_flag" ||
+        input.candidateDisposition === "would_flag")) ||
     candidateLabeled !== (input.candidateDisposition !== "none") ||
     (!candidateLabeled && input.candidateVerdict !== "insufficient_evidence") ||
     skipped !== (input.candidateCost.status === "not_called") ||

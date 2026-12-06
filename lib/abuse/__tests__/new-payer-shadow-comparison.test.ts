@@ -315,6 +315,14 @@ describe("new payer shadow comparison side path", () => {
     expect(deps.record).toHaveBeenCalledWith(comparison);
   });
 
+  it("leaves time for the incumbent task to finish when the receipt was written late", async () => {
+    const { deps, status } = side({ now: () => 293_000 });
+    await expect(status).resolves.toBe("time_budget");
+    expect(deps.isEnabled).not.toHaveBeenCalled();
+    expect(deps.compare).not.toHaveBeenCalled();
+    expect(deps.record).not.toHaveBeenCalled();
+  });
+
   it.each([
     "existing",
     "ineligible",
