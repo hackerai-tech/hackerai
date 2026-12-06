@@ -78,6 +78,7 @@ import {
   GOAL_ADMISSION_WORDING,
   GoalSubmissionUnconfirmedError,
   isGoalAdmissionRefused,
+  RetestReminderRefusedError,
   isGoalWorkspaceSelectionRefusal,
   type AdmissionWording,
 } from "@/lib/chat/goal-submission";
@@ -1677,9 +1678,14 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       options?: { body?: Record<string, unknown> },
       wording: AdmissionWording = GOAL_ADMISSION_WORDING,
     ) => {
-      const disabledReason = computerSendDisabledReasonRef.current;
-      if (disabledReason) throw new Error(disabledReason);
-      if (goalAdmissionRef.current) throw new Error(wording.busy);
+      const isRetestReminder = options?.body?.retestReminder === true;
+      const refusalReason =
+        computerSendDisabledReasonRef.current ||
+        (goalAdmissionRef.current ? wording.busy : undefined);
+      if (refusalReason) {
+        const error = new Error(refusalReason);
+        throw isRetestReminder ? new RetestReminderRefusedError(error) : error;
+      }
       const id = uuidv4();
       let accepted = false;
       let resolveAdmission!: () => void;
@@ -1765,6 +1771,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         }
         // A late acknowledgement may arrive while the lookup is in flight.
         if (accepted) return;
+        if (isRetestReminder && rejected)
+          throw new RetestReminderRefusedError(error);
         if (
           !stopped &&
           !rejected &&

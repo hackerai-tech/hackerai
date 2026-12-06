@@ -34,6 +34,14 @@ export const GOAL_ADMISSION_WORDING: AdmissionWording = {
   failed: "Goal could not start. Your draft is saved; try again.",
 };
 
+/** The reminder was definitively refused before an Agent run was admitted. */
+export class RetestReminderRefusedError extends Error {
+  constructor(readonly reason: unknown) {
+    super("The retest reminder was refused.", { cause: reason });
+    this.name = "RetestReminderRefusedError";
+  }
+}
+
 /** A saved/unknown turn is not proof that its durable Agent start failed. */
 export class GoalSubmissionUnconfirmedError extends Error {
   constructor(

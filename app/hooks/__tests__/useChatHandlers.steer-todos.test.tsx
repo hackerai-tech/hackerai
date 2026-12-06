@@ -7,11 +7,15 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import { useState } from "react";
 import type { ChatMessage, QueuedMessage, QueueBehavior, Todo } from "@/types";
 import { fetchAgentLongStream } from "@/lib/chat/agent-long-transport";
 import { toast } from "sonner";
 import { AgentReplyConflictError } from "@/lib/chat/agent-user-wait";
-import { GoalSubmissionUnconfirmedError } from "@/lib/chat/goal-submission";
+import {
+  GoalSubmissionUnconfirmedError,
+  RetestReminderRefusedError,
+} from "@/lib/chat/goal-submission";
 import { ConvexError } from "convex/values";
 
 jest.mock("@/lib/utils/client-token-validation", () => ({
@@ -3462,9 +3466,15 @@ describe("useChatHandlers steer todo handoff", () => {
       goalState: string,
       withAdmissionSender = true,
       agentComputerSendDisabledReason?: string,
+      trackMode = false,
     ) =>
-      renderHook(() =>
-        useChatHandlers({
+      renderHook(() => {
+        const [mode, setMode] = useState(mockChatMode);
+        if (trackMode) {
+          mockChatMode = mode;
+          mockSetChatMode.mockImplementation(setMode);
+        }
+        return useChatHandlers({
           chatId: "chat-1",
           messages,
           sendMessage: mockSendMessage,
@@ -3479,8 +3489,8 @@ describe("useChatHandlers steer todo handoff", () => {
           goalGeneration: 4,
           isSendingNowRef: { current: false },
           hasManuallyStoppedRef: { current: false },
-        }),
-      );
+        });
+      });
     const sentEvents = () =>
       mockCaptureCancellationEvent.mock.calls.filter(
         ([call]: any) => call?.event === "finding_retest_reminder_sent",
@@ -3614,6 +3624,54 @@ describe("useChatHandlers steer todo handoff", () => {
         RETEST_WORDING,
       );
     });
+
+    it.each(["refused", "uncertain", "mode changed"] as const)(
+      "restores Ask only when it still owns the switch and admission was refused (%s)",
+      async (outcome) => {
+        mockChatMode = "ask";
+        const { result } = renderReminder("needs_input", true, undefined, true);
+        let reject!: (error: Error) => void;
+        mockAdmittedSend.mockImplementationOnce(
+          () => new Promise<void>((_, fail) => (reject = fail)),
+        );
+        let attempt!: Promise<unknown>;
+        try {
+          act(() => {
+            attempt = result.current
+              .handleSendRetestReminder(RETEST)
+              .catch((error: unknown) => error);
+          });
+          await waitFor(() =>
+            expect(mockAdmittedSend).toHaveBeenCalledTimes(1),
+          );
+          expect(mockChatMode).toBe("agent");
+          if (outcome === "mode changed") {
+            act(() => mockSetChatMode("ask"));
+            act(() => mockSetChatMode("agent"));
+          }
+          const original = new Error("Reminder unavailable");
+          await act(async () => {
+            reject(
+              outcome === "uncertain"
+                ? new GoalSubmissionUnconfirmedError(undefined, "chat-1")
+                : new RetestReminderRefusedError(original),
+            );
+            await attempt;
+          });
+          expect(mockChatMode).toBe(outcome === "refused" ? "ask" : "agent");
+          if (outcome === "uncertain") {
+            expect(await attempt).toMatchObject({
+              message:
+                "The request may have been sent. Check this task before sending again.",
+            });
+          } else {
+            expect(await attempt).toBe(original);
+          }
+        } finally {
+          mockSetChatMode.mockReset();
+        }
+      },
+    );
 
     it.each([
       ["text", () => (mockInput = "My unsent draft")],

@@ -25,6 +25,7 @@ import { getPendingAgentLongRunStart } from "@/lib/chat/agent-long-transport";
 import {
   GoalSubmissionUnconfirmedError,
   isGoalWorkspaceSelectionRefusal,
+  RetestReminderRefusedError,
   type AdmissionWording,
 } from "@/lib/chat/goal-submission";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
@@ -253,6 +254,10 @@ export const useChatHandlers = ({
   // values.
   const requestSelectedModelRef = useCommittedRef(requestSelectedModel);
   const chatModeRef = useCommittedRef(chatMode);
+  const chatModeGenerationRef = useRef(0);
+  useLayoutEffect(() => {
+    chatModeGenerationRef.current += 1;
+  }, [chatMode]);
   const messageQueueRef = useLatestRef(messageQueue);
   const sandboxPreferenceRef = useCommittedRef(sandboxPreference);
   const desktopEnvironmentIdRef = useCommittedRef(desktopEnvironmentId);
@@ -1472,9 +1477,12 @@ export const useChatHandlers = ({
       if (!sendGoalMessage) throw new Error(RETEST_SEND_UNAVAILABLE);
       // The transport reads the committed mode. Switch only after validation,
       // and preserve a mode the user selected while validation was pending.
+      const modeSwitchVisit = chatVisitRef.current;
+      let switchedModeGeneration: number | undefined;
       if (chatModeRef.current !== "agent") {
         if (chatModeRef.current !== startingChatMode) return false;
         flushSync(() => setChatMode("agent"));
+        switchedModeGeneration = chatModeGenerationRef.current;
       }
       try {
         // Resolves at durable admission, so a refused request is never
@@ -1486,6 +1494,15 @@ export const useChatHandlers = ({
           RETEST_ADMISSION_WORDING,
         );
       } catch (error) {
+        if (error instanceof RetestReminderRefusedError) {
+          if (
+            chatVisitRef.current === modeSwitchVisit &&
+            switchedModeGeneration === chatModeGenerationRef.current
+          ) {
+            setChatMode(startingChatMode);
+          }
+          throw error.reason;
+        }
         if (error instanceof GoalSubmissionUnconfirmedError)
           throw new Error(RETEST_SEND_UNCONFIRMED);
         throw error;
