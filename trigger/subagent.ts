@@ -63,6 +63,7 @@ import {
   type SubagentGenerationWaitPhase,
   type SubagentHardCapState,
 } from "@/lib/ai/subagents/hard-cap-diagnostics";
+import { createSubagentMemoryCheckpoints } from "@/lib/ai/subagents/memory-checkpoints";
 import {
   SUBAGENT_MAX_ACTIVE_SECONDS,
   SUBAGENT_MAX_DURATION_SECONDS,
@@ -907,6 +908,20 @@ export const subagentTask = task({
       }
     };
 
+    // An OOM kill skips catch and finally, and the hard cap marker only fires
+    // near maxDuration. Leave a bounded memory trail from runtime start; the
+    // finally below stops it.
+    const memoryCheckpoints = createSubagentMemoryCheckpoints({
+      context: {
+        trigger_run_id: ctx.run.id,
+        environment: ctx.environment.type,
+        deployment_version: ctx.deployment?.version,
+      },
+      startedAtMs: startedAt,
+      readState: () => readHardCapState(),
+      emit: (fields) =>
+        triggerLogger.info("[subagent] memory checkpoint", fields),
+    });
     try {
       runtimeStage = "authorization";
       await assertRuntimeAuthorized();
@@ -2542,6 +2557,7 @@ export const subagentTask = task({
         await posthog?.shutdown().catch(() => undefined);
       } finally {
         hardCapMarker.dispose();
+        memoryCheckpoints.dispose();
       }
     }
   },

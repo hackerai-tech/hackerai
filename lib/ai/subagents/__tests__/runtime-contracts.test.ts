@@ -389,6 +389,24 @@ describe("security validation subagent runtime contracts", () => {
     );
   });
 
+  it("samples memory from runtime start until the runtime finally stops it", () => {
+    const source = read("trigger/subagent.ts");
+    // Created right before the runtime try, so its finally always disposes it.
+    expect(
+      /const memoryCheckpoints = createSubagentMemoryCheckpoints\(\{[\s\S]*?readState: \(\) => readHardCapState\(\),[\s\S]*?\}\);\s+try \{\s+runtimeStage = "authorization";/.test(
+        source,
+      ),
+    ).toBe(true);
+    expectMarkerOrder(
+      source,
+      "readHardCapState = () => {",
+      "const memoryCheckpoints = createSubagentMemoryCheckpoints({",
+    );
+    expect(source).toMatch(
+      /\} finally \{\s+hardCapMarker\.dispose\(\);\s+memoryCheckpoints\.dispose\(\);\s+\}/,
+    );
+  });
+
   it("labels each outer generation await where it starts and clears stale labels", () => {
     const source = read("trigger/subagent.ts");
     // The cap snapshot reports this label, so it must be assigned right before
