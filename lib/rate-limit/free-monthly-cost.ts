@@ -117,8 +117,10 @@ return ARGV[1]
 `;
 
 const SUBAGENT_COST_RECORD_TTL_MS = 32 * 24 * 60 * 60 * 1000;
-// Outlives every window and retained ledger it guards.
-const WEEKLY_SUBJECT_OWNER_TTL_MS = 35 * 24 * 60 * 60 * 1000;
+// Outlives enrollment plus the 30-day readout even for an idle subject, so a
+// returning account keeps its arm. Refreshed on use; flag removal (cleanup)
+// stops all reads, and QA subject cleanup deletes it with the other keys.
+const WEEKLY_SUBJECT_OWNER_TTL_MS = 180 * 24 * 60 * 60 * 1000;
 
 export interface FreeMonthlyCostSnapshot {
   capReasonOnExhaustion?: import("@/lib/limit-pressure").LimitCapReason;
@@ -214,16 +216,23 @@ export async function checkFreeMonthlyCostLimit(
     );
   }
 
-  const usedPoints = Math.max(
-    0,
-    Number(
-      (await redis.get(
-        weekly
-          ? freeWeeklyCostKey(quotaSubject, weekly)
-          : freeMonthlyCostKey(quotaSubject, bucket),
-      )) ?? 0,
-    ),
-  );
+  // A run's frozen week stays readable for one week after its reset. A run
+  // still alive past that would read an expired ledger as zero, so it fails
+  // closed rather than admitting spend beyond the weekly cap.
+  const frozenLedgerExpired =
+    weekly !== undefined && Date.now() >= weeklyLedgerExpireAt(weekly);
+  const usedPoints = frozenLedgerExpired
+    ? limitPoints
+    : Math.max(
+        0,
+        Number(
+          (await redis.get(
+            weekly
+              ? freeWeeklyCostKey(quotaSubject, weekly)
+              : freeMonthlyCostKey(quotaSubject, bucket),
+          )) ?? 0,
+        ),
+      );
   const remainingPoints = Math.max(0, limitPoints - usedPoints);
 
   if (remainingPoints <= 0) {

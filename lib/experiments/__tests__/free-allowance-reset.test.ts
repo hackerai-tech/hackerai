@@ -148,7 +148,7 @@ describe("free allowance reset assignment", () => {
         getFeatureFlagResult.mockResolvedValue({
           enabled: true,
           variant: "test",
-          payload: { version: 1, signupCutoff: "2026-12-03T15:30:00.001Z" },
+          payload: { version: 1, signupCutoff: "2026-12-03T15:30:01.000Z" },
         }),
     ],
     [

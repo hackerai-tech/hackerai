@@ -219,6 +219,23 @@ describe("free monthly cost limit", () => {
       });
     });
 
+    it("blocks a run still alive after its frozen week's ledger expired", async () => {
+      // The ledger expires one week after the reset; an empty read there is
+      // not zero usage.
+      jest.setSystemTime(new Date("2026-12-17T15:30:00.000Z"));
+      mockGet.mockResolvedValue(null);
+      const { checkFreeMonthlyCostLimit } = getIsolatedModule();
+
+      await expect(
+        checkFreeMonthlyCostLimit("quota-subject", undefined, week),
+      ).rejects.toMatchObject({
+        type: "rate_limit",
+        metadata: expect.objectContaining({
+          capReason: "free_monthly_exhausted",
+        }),
+      });
+    });
+
     it("keeps a restricted policy on the monthly allowance", async () => {
       const { checkFreeMonthlyCostLimit } = getIsolatedModule();
 
