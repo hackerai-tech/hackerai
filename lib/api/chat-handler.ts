@@ -98,6 +98,11 @@ import {
 } from "@/lib/token-utils";
 import { ChatSDKError } from "@/lib/errors";
 import PostHogClient from "@/app/posthog";
+import {
+  checkFreeCostCapWithExposure,
+  freeAllowancePolicyForAssignment,
+  resolveFreeAllowanceResetAssignment,
+} from "@/lib/experiments/free-allowance-reset";
 import { getRegionalExecutionContextForVercelRequest } from "@/lib/api/trigger-region";
 import {
   captureAgentBudgetAbort,
@@ -395,10 +400,26 @@ export const createChatHandler = () => {
         organizationId,
         freeQuotaSubject: legacyQuotaSubject,
         freeUsageQuotaSubject,
+        analyticsAccountCohort,
+        accountCreatedAt,
       } = await getUserIDAndPro(req);
       const freeQuotaSubject = freeUsageQuotaSubject ?? legacyQuotaSubject;
       paidDailyFreeAllowanceUserId = userId;
       const freeUsageSubject = freeQuotaSubject ?? userId;
+      // Never rejects; overlaps the remaining preflight and is awaited only
+      // at the cost-cap check, where exposure is recorded.
+      const freeAllowanceResetAssignmentPromise =
+        subscription === "free"
+          ? resolveFreeAllowanceResetAssignment({
+              posthog: (posthog ??= PostHogClient()),
+              userId,
+              subscription,
+              organizationId,
+              freeUsageSubject,
+              accountCreatedAt,
+              analyticsAccountCohort,
+            })
+          : Promise.resolve(undefined);
       let selectedModelOverride: SelectedModel | undefined =
         normalizeSelectedModelOverrideForSubscription(
           coerceSelectedModel(rawSelectedModel ?? null),
@@ -548,9 +569,30 @@ export const createChatHandler = () => {
         projectId: projectContext.projectId,
       });
 
+      // The weekly window is frozen for this request's check and settlement.
+      const freeAllowanceResetAssignment =
+        await freeAllowanceResetAssignmentPromise;
+      const freeAllowance = freeAllowancePolicyForAssignment(
+        freeAllowanceResetAssignment,
+      );
       const freeMonthlyBudgetSnapshot =
         subscription === "free"
-          ? await checkFreeMonthlyCostLimit(freeUsageSubject)
+          ? await checkFreeCostCapWithExposure(
+              () =>
+                checkFreeMonthlyCostLimit(
+                  freeUsageSubject,
+                  undefined,
+                  freeAllowance,
+                ),
+              {
+                posthog,
+                userId,
+                assignment: freeAllowanceResetAssignment,
+                surface: isAgentMode(mode) ? "agent" : "ask",
+                mode,
+                dedupeId: requestId,
+              },
+            )
           : null;
 
       // Free ask: pre-flight rate-limit before any token counting/model work.
@@ -1513,6 +1555,7 @@ export const createChatHandler = () => {
                       await recordFreeMonthlyCost(
                         freeUsageSubject,
                         usageCostRecord.costDollars,
+                        freeAllowance,
                       );
                     } else {
                       const deductionResult = await deductUsage(

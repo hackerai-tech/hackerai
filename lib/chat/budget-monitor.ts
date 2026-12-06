@@ -28,6 +28,8 @@ export const BUDGET_THRESHOLDS = [75, 90, 100] as const;
 
 export interface BudgetSnapshot {
   budgetPeriod?: "daily" | "monthly";
+  /** Free weekly experiment arm; the monthly* fields then describe that week. */
+  allowancePeriod?: "weekly";
   monthlyLimitPoints: number;
   monthlyRemainingAtStart: number;
   monthlyResetTime: Date;
@@ -405,6 +407,7 @@ export class BudgetMonitor {
     }
     const ctx: TokenBucketEmitContext = {
       bucketType: this.snapshot.budgetPeriod ?? "monthly",
+      allowancePeriod: this.snapshot.allowancePeriod,
       usedPercent: args.usedPercent,
       projectedUsedPoints: args.projectedUsedPoints,
       monthlyLimitPoints: this.snapshot.monthlyLimitPoints,

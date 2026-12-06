@@ -1397,6 +1397,7 @@ describe("Agent final usage settlement with an active goal", () => {
       subscription: "free",
       recordFreeMonthlyCost,
       freeUsageSubject: "user",
+      freeAllowance: undefined,
       resolveServedModelForCostAccounting: () => "model",
       runReporting: { captureCost: jest.fn() },
       captureUsageCost: noop,

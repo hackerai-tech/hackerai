@@ -225,6 +225,8 @@ export function parseRateLimitWarning(
       : undefined;
 
   const cutOff = rawData.cutOff === true;
+  const allowancePeriod =
+    rawData.allowancePeriod === "weekly" ? ("weekly" as const) : undefined;
 
   // Monthly info warnings retain their existing weekly cooldown. Daily
   // warnings must remain visible after each reset and cannot share that key.
@@ -254,6 +256,7 @@ export function parseRateLimitWarning(
   return {
     warningType: "token-bucket",
     bucketType,
+    ...(allowancePeriod && { allowancePeriod }),
     remainingPercent,
     resetTime,
     subscription,

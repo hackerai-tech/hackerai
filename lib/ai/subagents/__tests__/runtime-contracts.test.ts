@@ -96,6 +96,29 @@ describe("security validation subagent runtime contracts", () => {
     );
   });
 
+  it("charges free children to the parent run's frozen allowance window", () => {
+    const tools = read("lib/ai/tools/subagent-tools.ts");
+    const parent = read("trigger/agent-long.ts");
+    const child = read("trigger/subagent.ts");
+    // New and continued children both receive the parent's week.
+    expect(tools.match(/freeAllowance: config\.freeAllowance/g)).toHaveLength(
+      2,
+    );
+    expect(parent.match(/freeQuotaSubject,\s*freeAllowance,/g)).toHaveLength(2);
+    expect(child).toContain("parseFreeAllowancePolicy(payload.freeAllowance)");
+    // Every child gate and both cumulative settlements use that window.
+    expect(
+      child.match(
+        /freeQuotaSubject: row\.free_quota_subject,\s*freeAllowance,/g,
+      ),
+    ).toHaveLength(3);
+    expect(
+      child.match(
+        /recordFreeMonthlySubagentCost\([^)]*undefined,\s*freeAllowance,\s*\)/g,
+      ),
+    ).toHaveLength(2);
+  });
+
   it("starts asynchronously, waits durably, and scopes the browser token to the owned child run", () => {
     const tools = read("lib/ai/tools/subagent-tools.ts");
     const tokenRoute = read("app/api/subagents/[subagentId]/token/route.ts");

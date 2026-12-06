@@ -96,6 +96,12 @@ import {
   type TriggerRunRegion,
 } from "@/lib/api/trigger-region";
 import PostHogClient from "@/app/posthog";
+import {
+  checkFreeCostCapWithExposure,
+  freeAllowancePolicyForAssignment,
+  parseFreeAllowanceResetAssignment,
+  type FreeAllowanceResetAssignment,
+} from "@/lib/experiments/free-allowance-reset";
 import { recordGroupedSpikeAlert } from "@/lib/observability/grouped-spike-alert";
 
 import { systemPrompt } from "@/lib/system-prompt";
@@ -1631,6 +1637,8 @@ export type AgentLongPayload = {
   subscription: SubscriptionTier;
   organizationId?: string;
   freeQuotaSubject?: string;
+  /** Free allowance reset experiment arm. Absent (old payloads): monthly. */
+  freeAllowanceReset?: FreeAllowanceResetAssignment;
   regionalSubscriptionCountry?: string;
   messages: UIMessage[];
   localDesktopAttachmentsPrepared?: boolean;
@@ -1844,6 +1852,10 @@ export const agentLongTask = task({
     let selectedModelOverride = rawSelectedModelOverride;
     const endpoint = payloadEndpoint ?? LEGACY_AGENT_API_ENDPOINT;
     const freeUsageSubject = freeQuotaSubject ?? userId;
+    const freeAllowanceReset =
+      subscription === "free"
+        ? parseFreeAllowanceResetAssignment(payload.freeAllowanceReset)
+        : undefined;
 
     // Stable across retries so a failed-then-retried run upserts the same
     // message record rather than creating a duplicate.
@@ -1853,6 +1865,12 @@ export const agentLongTask = task({
     // Count setup toward the runtime cap using the same clock as the active budget.
     const taskStartMonotonicMs = performance.now();
     const taskStartTime = Date.now();
+    // Frozen for this run: every gate, settlement and delegated child uses the
+    // week in which the run started.
+    const freeAllowance = freeAllowancePolicyForAssignment(
+      freeAllowanceReset,
+      taskStartTime,
+    );
     const agentLongMaxDurationMs = getAgentLongMaxDurationMs(subscription);
     const runTimingTracker = new AgentRunTimingTracker();
     const backgroundRunWork = new Set<Promise<void>>();
@@ -2330,7 +2348,22 @@ export const agentLongTask = task({
           organizationId,
           freeQuotaSubject,
         );
-        await checkFreeMonthlyCostLimit(freeUsageSubject);
+        await checkFreeCostCapWithExposure(
+          () =>
+            checkFreeMonthlyCostLimit(
+              freeUsageSubject,
+              undefined,
+              freeAllowance,
+            ),
+          {
+            posthog,
+            userId,
+            assignment: freeAllowanceReset,
+            surface: "agent",
+            mode,
+            dedupeId: ctx.run.id,
+          },
+        );
       }
 
       const baseTodos: Todo[] = getBaseTodosForRequest(
@@ -2746,7 +2779,11 @@ export const agentLongTask = task({
 
             const freeMonthlyBudgetSnapshot =
               subscription === "free"
-                ? await checkFreeMonthlyCostLimit(freeUsageSubject)
+                ? await checkFreeMonthlyCostLimit(
+                    freeUsageSubject,
+                    undefined,
+                    freeAllowance,
+                  )
                 : null;
 
             try {
@@ -3043,7 +3080,11 @@ export const agentLongTask = task({
                   FREE_AGENT_LONG_RUN_LOCK_TTL_SECONDS,
                 );
                 releaseFreeRunLock = lock.release;
-                await checkFreeMonthlyCostLimit(freeUsageSubject);
+                await checkFreeMonthlyCostLimit(
+                  freeUsageSubject,
+                  undefined,
+                  freeAllowance,
+                );
               }
             };
             const revalidateAfterUserWait = async (toolCallId: string) => {
@@ -3118,7 +3159,11 @@ export const agentLongTask = task({
                 onAllowanceLost: logAllowanceLostAfterWait("user_wait"),
               });
               if (currentEntitlement.subscription === "free") {
-                await checkFreeMonthlyCostLimit(freeUsageSubject);
+                await checkFreeMonthlyCostLimit(
+                  freeUsageSubject,
+                  undefined,
+                  freeAllowance,
+                );
                 const lock = await acquireFreeRunConcurrencyLock(
                   freeUsageSubject,
                   FREE_AGENT_LONG_RUN_LOCK_TTL_SECONDS,
@@ -3211,7 +3256,11 @@ export const agentLongTask = task({
                 onAllowanceLost: logAllowanceLostAfterWait("auto_review"),
               });
               if (currentEntitlement.subscription === "free") {
-                await checkFreeMonthlyCostLimit(freeUsageSubject);
+                await checkFreeMonthlyCostLimit(
+                  freeUsageSubject,
+                  undefined,
+                  freeAllowance,
+                );
               }
             };
             let approvalSandboxManager: SandboxManager | undefined;
@@ -3293,7 +3342,11 @@ export const agentLongTask = task({
                   releaseFreeRunLock = lock.release;
                   // Another free run may have spent the rest of the monthly
                   // allowance during the wait.
-                  await checkFreeMonthlyCostLimit(freeUsageSubject);
+                  await checkFreeMonthlyCostLimit(
+                    freeUsageSubject,
+                    undefined,
+                    freeAllowance,
+                  );
                 },
                 stopRun: () =>
                   stopSignal.abort("post_wait_authorization_denied"),
@@ -3403,6 +3456,7 @@ export const agentLongTask = task({
                           subscription,
                           parentModel: selectedModel,
                           freeQuotaSubject,
+                          freeAllowance,
                           triggerRegion,
                           approvalSessionId,
                           autoReviewAssignment,
@@ -3421,6 +3475,7 @@ export const agentLongTask = task({
                           permissionMode: agentPermissionMode,
                           subscription,
                           freeQuotaSubject,
+                          freeAllowance,
                           triggerRegion,
                         }),
                         list_agents: createListAgentsTool(toolContext),
@@ -3984,6 +4039,7 @@ export const agentLongTask = task({
                   await recordFreeMonthlyCost(
                     freeUsageSubject,
                     usageCostRecord.costDollars,
+                    freeAllowance,
                   );
                 } else {
                   const deductionResult = await deductUsage(

@@ -1,4 +1,5 @@
 import type { FreeLimitPolicy } from "@/lib/rate-limit/free-config";
+import type { FreeAllowancePolicy } from "@/lib/rate-limit/free-allowance-period";
 import {
   checkFreeMonthlyCostLimit,
   checkRateLimitCapacity,
@@ -15,6 +16,8 @@ type SubagentBillingCapacityInput = {
   subscription: SubscriptionTier;
   freeQuotaSubject?: string;
   freeLimits?: FreeLimitPolicy;
+  /** The parent run's frozen weekly window, when it is in the weekly arm. */
+  freeAllowance?: FreeAllowancePolicy;
   extraUsageConfig?: ExtraUsageConfig;
   modelName: string;
 };
@@ -32,7 +35,8 @@ const defaultDependencies: SubagentBillingCapacityDependencies = {
 /**
  * Revalidate the cost capacity for a child without charging another user
  * request. A free child is part of the already-authorized parent Agent request,
- * so only its shared monthly cost budget needs another preflight check.
+ * so only its shared cost budget (the parent's month or frozen week) needs
+ * another preflight check.
  */
 export const checkSubagentBillingCapacity = async (
   input: SubagentBillingCapacityInput,
@@ -41,7 +45,8 @@ export const checkSubagentBillingCapacity = async (
   if (input.subscription === "free") {
     await dependencies.checkFreeMonthlyCostLimit(
       input.freeQuotaSubject ?? input.userId,
-      ...(input.freeLimits ? [input.freeLimits] : []),
+      input.freeLimits,
+      input.freeAllowance,
     );
     return undefined;
   }

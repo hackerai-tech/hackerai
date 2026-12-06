@@ -200,6 +200,8 @@ export type RateLimitWarningData =
       // Paid users: token bucket (remaining percentage)
       warningType: "token-bucket";
       bucketType: "monthly" | "daily";
+      // Free weekly experiment arm; older clients ignore it and keep the date.
+      allowancePeriod?: "weekly";
       remainingPercent: number;
       resetTime: string;
       subscription: SubscriptionTier;

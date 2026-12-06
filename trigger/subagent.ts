@@ -136,6 +136,10 @@ import {
   isHandledUserRateLimitError,
   recordFreeMonthlySubagentCost,
 } from "@/lib/rate-limit";
+import {
+  parseFreeAllowancePolicy,
+  type FreeAllowancePolicy,
+} from "@/lib/rate-limit/free-allowance-period";
 import { checkSubagentBillingCapacity } from "@/lib/ai/subagents/billing";
 import {
   finalizeHandledSubagentRateLimit,
@@ -209,6 +213,8 @@ type SubagentTaskPayload = {
   subagentId: string;
   convexUrl?: string;
   triggerRegion?: TriggerRunRegion;
+  /** The parent's frozen weekly Free window. Absent (old payloads): monthly. */
+  freeAllowance?: FreeAllowancePolicy;
 };
 
 type CancellationCleanup = {
@@ -466,6 +472,10 @@ export const subagentTask = task({
     }
     const row = await getSubagent(payload.subagentId);
     if (!row) throw new Error("Subagent reservation not found");
+    const freeAllowance =
+      row.subscription === "free"
+        ? parseFreeAllowancePolicy(payload.freeAllowance)
+        : undefined;
     if (SUBAGENT_TERMINAL_STATUSES.has(row.status)) {
       return await reusePersistedTerminalState(row, ctx.run.id, "pre_attach");
     }
@@ -803,6 +813,8 @@ export const subagentTask = task({
             row.free_quota_subject ?? row.user_id,
             ctx.run.id,
             costDollars,
+            undefined,
+            freeAllowance,
           );
         } catch (error) {
           freeMonthlyAccountingFailed = true;
@@ -891,6 +903,8 @@ export const subagentTask = task({
             row.free_quota_subject ?? row.user_id,
             ctx.run.id,
             currentCostDollars,
+            undefined,
+            freeAllowance,
           );
         } catch (error) {
           freeMonthlyAccountingFailed = true;
@@ -939,6 +953,7 @@ export const subagentTask = task({
         organizationId: row.organization_id,
         subscription: row.subscription,
         freeQuotaSubject: row.free_quota_subject,
+        freeAllowance,
         extraUsageConfig,
         modelName: selectedModel,
       });
@@ -1180,6 +1195,7 @@ export const subagentTask = task({
                 organizationId: currentEntitlement.organizationId,
                 subscription: currentEntitlement.subscription,
                 freeQuotaSubject: row.free_quota_subject,
+                freeAllowance,
                 extraUsageConfig: currentExtraUsageConfig,
                 modelName: selectedModel,
               });
@@ -1518,6 +1534,7 @@ export const subagentTask = task({
                     userId: row.user_id,
                     subscription: "free",
                     freeQuotaSubject: row.free_quota_subject,
+                    freeAllowance,
                     modelName: selectedModel,
                   });
                 } catch (error) {
@@ -2134,8 +2151,7 @@ export const subagentTask = task({
               ? {
                   status: "failed" as const,
                   code: "free_monthly_cost_cap",
-                  summary:
-                    "Subagent reached the shared free monthly usage limit.",
+                  summary: `Subagent reached the shared free ${freeAllowance ? "weekly" : "monthly"} usage limit.`,
                 }
               : freeMonthlyAccountingFailed
                 ? {
@@ -2366,8 +2382,7 @@ export const subagentTask = task({
               ? {
                   status: "failed" as const,
                   code: "free_monthly_cost_cap",
-                  summary:
-                    "Subagent reached the shared free monthly usage limit.",
+                  summary: `Subagent reached the shared free ${freeAllowance ? "weekly" : "monthly"} usage limit.`,
                 }
               : freeMonthlyAccountingFailed
                 ? {

@@ -82,6 +82,8 @@ export const getUserIDAndPro = async (
   organizationId?: string;
   freeQuotaSubject?: string;
   freeUsageQuotaSubject?: string;
+  /** Verified WorkOS account creation time from the sealed session. */
+  accountCreatedAt?: string;
 }> => {
   /** Observe progress without allowing diagnostics to alter authentication. */
   const reportPhase = (phase: AuthSessionPhase) => {
@@ -132,6 +134,7 @@ export const getUserIDAndPro = async (
               session.user.createdAt,
             )
           : undefined,
+      accountCreatedAt: session.user.createdAt,
     };
   } catch (error) {
     if (error instanceof ChatSDKError) {

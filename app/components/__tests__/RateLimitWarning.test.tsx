@@ -175,6 +175,29 @@ describe("RateLimitWarning", () => {
     ).toBeInTheDocument();
   });
 
+  it("names the weekly Free allowance when that week is exhausted", () => {
+    render(
+      <RateLimitWarning
+        data={{
+          warningType: "token-bucket",
+          bucketType: "monthly",
+          allowancePeriod: "weekly",
+          remainingPercent: 0,
+          // Half an hour of slack keeps the countdown at "3 days".
+          resetTime: new Date(Date.now() + (72 * 60 + 30) * 60 * 1000),
+          subscription: "free",
+          capReason: "free_monthly_exhausted",
+          cutOff: true,
+        }}
+        onDismiss={jest.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByText(/You've reached your free weekly usage limit/i),
+    ).toHaveTextContent("Resets in 3 days");
+  });
+
   it("keeps Agent-specific copy for exhausted Agent daily requests", () => {
     render(
       <RateLimitWarning
