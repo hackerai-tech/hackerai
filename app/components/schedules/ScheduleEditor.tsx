@@ -114,7 +114,7 @@ export function ScheduleEditor({
         if (!open && !saving) onClose();
       }}
     >
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
+      <DialogContent className="grid max-h-[90dvh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>
             {initial ? "Edit schedule" : "New schedule"}
