@@ -221,6 +221,7 @@ const unavailableGet = (
       capture_close_proof_failure_v1: closeProofFailure,
       capture_close_proof_publication_v1: closeProofPublication,
       capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
+      capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
       // A route decision input, not part of the unavailable event.
       capture_open_pre_socket_v1: _preSocketOpen,
       ...captureFields
@@ -303,7 +304,7 @@ const unavailableGet = (
         Object.keys(logFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS &&
         optionalCaptureField),
     };
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const closedFields = {
       ...eventFields,
       // Lowest priority: only beside that absent close proof, in a slot left after
       // every other field, so it never displaces one.
@@ -313,6 +314,17 @@ const unavailableGet = (
         "capture_close_proof_failure_v1" in eventFields &&
         Object.keys(eventFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
           capture_close_proof_publication_v1: closeProofPublication,
+        }),
+    };
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...closedFields,
+      // Last: only beside the wait marker it times, in a slot left after every
+      // other field, so it never displaces one.
+      ...(stage === "capture_frame" &&
+        writeProgressDelivery !== undefined &&
+        "capture_sdk_wait_progress_v1" in closedFields &&
+        Object.keys(closedFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
         }),
     });
     after(async () => {

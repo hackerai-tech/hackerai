@@ -490,6 +490,7 @@ type StatusCommandRejection = {
   progress?: StatusWaitProgress;
   timeoutOrigin?: StatusWaitTimeoutOrigin;
   deliveredExitProgress?: StatusProgressLabel;
+  writeProgressDelivery?: StatusDeliveryElapsedLabel;
 };
 
 /**
@@ -578,32 +579,117 @@ function readStatusProgressLabel(
 }
 
 /**
- * Progress delivered before wait rejected, with coarse elapsed time from the
- * start request. Absence does not tell us whether the helper wrote frames.
+ * Coarse monotonic elapsed time from before the status start request. Beside
+ * progress delivered before wait rejected, absence does not tell us whether
+ * the helper wrote frames.
  */
-function statusWaitProgress(
-  readStderr: () => unknown,
+function statusElapsedLabel(
   startedAt: number | undefined,
-  rejectedAt: number | undefined,
-): StatusWaitProgress {
-  const label = readStatusProgressLabel(readStderr);
+  at: number | undefined,
+): StatusElapsedLabel {
   const elapsed =
-    typeof startedAt === "number" && typeof rejectedAt === "number"
-      ? rejectedAt - startedAt
+    typeof startedAt === "number" && typeof at === "number"
+      ? at - startedAt
       : Number.NaN;
-  return `${label}:${
-    !Number.isFinite(elapsed) || elapsed < 0
-      ? "unmeasured"
-      : elapsed < 1_000
-        ? "lt1s"
-        : elapsed < 3_000
-          ? "lt3s"
-          : elapsed < 6_000
-            ? "lt6s"
-            : elapsed < 7_000
-              ? "lt7s"
-              : "gte7s"
-  }`;
+  return !Number.isFinite(elapsed) || elapsed < 0
+    ? "unmeasured"
+    : elapsed < 1_000
+      ? "lt1s"
+      : elapsed < 3_000
+        ? "lt3s"
+        : elapsed < 6_000
+          ? "lt6s"
+          : elapsed < 7_000
+            ? "lt7s"
+            : "gte7s";
+}
+
+type StatusDeliveryElapsedLabel = Exclude<StatusElapsedLabel, "unmeasured">;
+
+// The helper's exact frames for entry, socket path and its local write-attempt
+// boundary (sequence "ecw"), then at most one disposition frame.
+const STATUS_WRITE_PREFIX = "hp1:e\nhp1:c\nhp1:w\n";
+const STATUS_DISPOSITION_FRAME = "hp1:?\n";
+
+/**
+ * One opted-in status run's own SDK onStderr observer: when that callback first
+ * received the complete write-attempt prefix, by this server's monotonic clock.
+ * Not guest write, daemon receipt or transport latency. Frames may split across
+ * chunks or arrive before the start call resolves. Keeps only a count, one
+ * disposition letter and one time; never throws, awaits or retains content.
+ * A non-string, foreign, invalid or oversized chunk, or a failed clock read,
+ * closes it for this run.
+ */
+function statusWriteDeliveryObserver() {
+  // Matched characters of the frames above, or -1 once closed.
+  let matched = 0;
+  let disposition = "";
+  let deliveredAt: number | undefined;
+  return {
+    onStderr(data: unknown): void {
+      try {
+        if (matched < 0) return;
+        if (
+          typeof data !== "string" ||
+          data.length > STATUS_WRITE_PREFIX.length + 6 - matched
+        ) {
+          matched = -1;
+          return;
+        }
+        for (let index = 0; index < data.length; index++, matched++) {
+          const char = data[index];
+          const offset = matched - STATUS_WRITE_PREFIX.length;
+          const valid =
+            offset < 0
+              ? char === STATUS_WRITE_PREFIX[matched]
+              : offset === 4
+                ? char === "s" || char === "d" || char === "o"
+                : char === STATUS_DISPOSITION_FRAME[offset];
+          if (!valid) {
+            matched = -1;
+            return;
+          }
+          if (offset === 4) disposition = char;
+        }
+        if (
+          deliveredAt === undefined &&
+          matched >= STATUS_WRITE_PREFIX.length
+        ) {
+          const at = monotonicNow();
+          if (typeof at === "number" && Number.isFinite(at)) deliveredAt = at;
+          else matched = -1;
+        }
+      } catch {
+        matched = -1;
+      }
+    },
+    /**
+     * Only when this run's sampled marker is exactly the recognized sequence the
+     * callback received in full; read once, then closed.
+     */
+    elapsed(
+      label: StatusProgressLabel,
+      startedAt: number | undefined,
+    ): StatusDeliveryElapsedLabel | undefined {
+      const letters = `ecw${disposition}` as const;
+      const complete =
+        matched ===
+        (disposition
+          ? STATUS_WRITE_PREFIX.length + 6
+          : STATUS_WRITE_PREFIX.length);
+      matched = -1;
+      if (
+        !complete ||
+        !Object.hasOwn(BROWSER_DAEMON_PROGRESS_SEQUENCES, letters) ||
+        BROWSER_DAEMON_PROGRESS_SEQUENCES[
+          letters as keyof typeof BROWSER_DAEMON_PROGRESS_SEQUENCES
+        ] !== label
+      )
+        return undefined;
+      const bucket = statusElapsedLabel(startedAt, deliveredAt);
+      return bucket === "unmeasured" ? undefined : bucket;
+    },
+  };
 }
 
 /**
@@ -617,7 +703,9 @@ function statusWaitProgress(
  * then rejects with the existing closed state instead of the missing-socket exit.
  * Only that GET also passes observeProgress with onRejected: the helper then
  * writes fixed stderr progress frames. SDK-only wait rejections and delivered
- * helper deadline exits use separate bounded progress observations.
+ * helper deadline exits use separate bounded progress observations. That same
+ * run alone passes the SDK an onStderr observer that only times the first
+ * complete write-attempt prefix, for an rpc_deadline wait rejection.
  */
 export async function getPrivateStreamPort(
   sandbox: Sandbox,
@@ -661,12 +749,15 @@ export async function getPrivateStreamPort(
         /* Observers cannot replace the SDK rejection. */
       }
     };
+    // Only the opted-in GET's own run; nothing is observed otherwise.
+    const writeDelivery = observed ? statusWriteDeliveryObserver() : undefined;
     const startedAt = monotonicNow();
     let handle: CommandHandle;
     try {
       handle = await sandbox.commands.run(command, {
         ...options,
         background: true,
+        ...(writeDelivery && { onStderr: writeDelivery.onStderr }),
       });
     } catch (error) {
       report({ error, phase: "start" });
@@ -677,6 +768,7 @@ export async function getPrivateStreamPort(
       result = await handle.wait();
     } catch (error) {
       let progress: StatusWaitProgress | undefined;
+      let progressLabel: StatusProgressLabel | undefined;
       let deliveredExitProgress: StatusProgressLabel | undefined;
       try {
         if (observed) {
@@ -691,11 +783,9 @@ export async function getPrivateStreamPort(
                 deliveredExitProgress = label;
             }
           } else {
-            progress = statusWaitProgress(
-              () => handle.stderr,
-              startedAt,
-              monotonicNow(),
-            );
+            const rejectedAt = monotonicNow();
+            progressLabel = readStatusProgressLabel(() => handle.stderr);
+            progress = `${progressLabel}:${statusElapsedLabel(startedAt, rejectedAt)}`;
           }
         }
       } catch {
@@ -708,6 +798,17 @@ export async function getPrivateStreamPort(
       } catch {
         /* An unreadable value omits only this hint. */
       }
+      let writeProgressDelivery: StatusDeliveryElapsedLabel | undefined;
+      try {
+        // Only the SDK's own command deadline, beside a sampled marker.
+        if (timeoutOrigin === "rpc_deadline" && progressLabel !== undefined)
+          writeProgressDelivery = writeDelivery?.elapsed(
+            progressLabel,
+            startedAt,
+          );
+      } catch {
+        /* Optional timing cannot replace the SDK rejection. */
+      }
       report({
         error,
         phase: "wait",
@@ -718,6 +819,7 @@ export async function getPrivateStreamPort(
         ...(progress !== undefined && { progress }),
         ...(timeoutOrigin !== undefined && { timeoutOrigin }),
         ...(deliveredExitProgress !== undefined && { deliveredExitProgress }),
+        ...(writeProgressDelivery !== undefined && { writeProgressDelivery }),
       });
       throw error;
     }
@@ -1115,6 +1217,13 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // Opted-in status wait only, with a settled helper-deadline result (exit 3).
   // A recognized frame establishes delivery on this command.
   capture_sdk_delivered_exit_progress_v1?: StatusProgressLabel;
+  // Same opted-in GET wait rejection with the rpc_deadline origin only, beside
+  // a marker whose exact recognized sequence includes the local write-attempt
+  // frame: coarse time from before the start request until this run's own SDK
+  // stderr callback first received that complete prefix, by this server's
+  // monotonic clock. Not guest write, daemon receipt or transport latency, and
+  // not a cause. Absent is unmeasured, never "not delivered".
+  capture_sdk_write_progress_delivery_v1?: StatusDeliveryElapsedLabel;
   // Fresh_read only: the SDK read call or converting its result, with the SDK
   // projection only for sdk_read. Absent means unmeasured (other stages, older
   // builds, or a cleanup exception that replaced the failure), never none.
@@ -1249,7 +1358,9 @@ function screenshotJpegSize(bytes: Buffer) {
  * then rejects with the existing closed state.
  * With onFailure, only that GET opts into observeStatusProgress for its own
  * port lookup, adding one bounded progress field to an SDK wait rejection,
- * plus a closed origin hint when that rejection is an SDK TimeoutError.
+ * plus a closed origin hint when that rejection is an SDK TimeoutError, and
+ * for the rpc_deadline origin a coarse first-delivery time of the helper's
+ * write-attempt prefix.
  * Only that GET's passive fresh Agent refresh opts into freshScreenshotOnly for
  * its own port lookup: after status validates the selected session it skips the
  * frame bridge, whose image the fresh screenshot would replace anyway, and
@@ -2088,7 +2199,9 @@ export async function captureBrowserFrame(
       let sdkPhase: ReturnType<typeof statusSdkPhaseContext> = {};
       let sdkProgress: Pick<
         BrowserCaptureFailureContext,
-        "capture_sdk_wait_progress_v1" | "capture_sdk_wait_timeout_origin_v1"
+        | "capture_sdk_wait_progress_v1"
+        | "capture_sdk_wait_timeout_origin_v1"
+        | "capture_sdk_write_progress_delivery_v1"
       > = {};
       try {
         // Only this exact SDK rejection; an exit already proves a returned handle.
@@ -2099,7 +2212,8 @@ export async function captureBrowserFrame(
           !(error instanceof CommandExitError)
         ) {
           sdkPhase = statusSdkPhaseContext(statusRejection);
-          const { phase, progress, timeoutOrigin } = statusRejection;
+          const { phase, progress, timeoutOrigin, writeProgressDelivery } =
+            statusRejection;
           sdkProgress = {
             ...(progress !== undefined && {
               capture_sdk_wait_progress_v1: progress,
@@ -2107,6 +2221,12 @@ export async function captureBrowserFrame(
             ...(phase === "wait" &&
               timeoutOrigin !== undefined && {
                 capture_sdk_wait_timeout_origin_v1: timeoutOrigin,
+              }),
+            ...(phase === "wait" &&
+              progress !== undefined &&
+              timeoutOrigin === "rpc_deadline" &&
+              writeProgressDelivery !== undefined && {
+                capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
               }),
           };
         }
