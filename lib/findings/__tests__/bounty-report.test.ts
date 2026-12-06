@@ -5,6 +5,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { marked, type Tokens } from "marked";
 import {
   BountyReportError,
   canExportBountyReport,
@@ -208,6 +209,37 @@ describe("bug bounty report Markdown", () => {
       ],
     };
     expectGolden("minimal.md", renderBountyReportMarkdown(report));
+  });
+
+  it("keeps a backslash, a pipe and a newline inside one table cell", () => {
+    const report = draftsIdor();
+    const markdown = renderBountyReportMarkdown({
+      ...report,
+      cvss40: {
+        ...report.cvss40,
+        basis: {
+          ...basis,
+          // Runtime value: Filter a\|b, a line break, then "not tested".
+          attack_requirements: assumption("Filter a\\|b\nnot tested"),
+        },
+      },
+    });
+    expect(markdown).toContain(
+      "| Attack requirements (AT) | None | Assumption: Filter a\\\\\\|b not tested |",
+    );
+
+    // A GFM parser reads three cells and the original text, backslash kept.
+    const basisTable = marked
+      .lexer(markdown)
+      .filter((token): token is Tokens.Table => token.type === "table")
+      .at(-1)!;
+    const row = basisTable.rows.find((cells) =>
+      cells[0].text.startsWith("Attack requirements"),
+    )!;
+    expect(row).toHaveLength(3);
+    expect(marked.parseInline(row[2].text)).toBe(
+      "Assumption: Filter a\\|b not tested",
+    );
   });
 
   it("never lets a live session echoed in a response body into the report", () => {

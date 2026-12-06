@@ -200,8 +200,13 @@ const fence = (language: string, body: string) => {
   return `${marker}${language}\n${content}\n${marker}`;
 };
 
+// Escape backslashes first: otherwise "\|" in a value becomes "\\|", where
+// the pipe is no longer escaped and splits the table cell.
 const cell = (value: string) =>
-  value.replace(/\|/g, "\\|").replace(/\s*\r?\n\s*/g, " ");
+  value
+    .replace(/\\/g, "\\\\")
+    .replace(/\|/g, "\\|")
+    .replace(/\s*\r?\n\s*/g, " ");
 const oneLine = (value: string) => value.replace(/\s*\r?\n\s*/g, " ").trim();
 const severityLabel = (severity: FindingSeverity) =>
   severity === "info"
