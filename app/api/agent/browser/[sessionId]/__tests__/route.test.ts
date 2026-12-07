@@ -223,7 +223,11 @@ it.each([false, true])(
       fresh,
       undefined,
       expect.any(Function),
-      { recognizeClosed: true, observeStatusProgress: true },
+      {
+        recognizeClosed: true,
+        observeStatusProgress: true,
+        observeFreshStat: true,
+      },
     );
   },
 );
@@ -502,6 +506,7 @@ it("defers only a negotiated refresh on the active Agent browser", async () => {
     deferDuringWait: true,
     recognizeClosed: true,
     observeStatusProgress: true,
+    observeFreshStat: true,
     freshScreenshotOnly: true,
   });
   expect(getActiveBrowserSessionName).toHaveBeenCalledTimes(2);
@@ -539,6 +544,7 @@ it("identifies a negotiated OPEN deferral without changing WAIT responses", asyn
     deferDuringOpen: true,
     recognizeClosed: true,
     observeStatusProgress: true,
+    observeFreshStat: true,
     freshScreenshotOnly: true,
   });
   expect(phLogger.info).toHaveBeenCalledTimes(1);
@@ -824,6 +830,72 @@ it("logs the failed-OPEN queue state in the final spare slot only, displacing no
   }
 });
 
+/** A fresh GET capture's SDK stat rejection with its closed group. */
+const freshStatContext: Partial<BrowserCaptureFailureContext> = {
+  capture_stage: "fresh_stat",
+  capture_error_kind: "other_error",
+  capture_command_exit_code: "none",
+  capture_fresh_stat_v1: "sdk_rejected",
+  capture_fresh_stat_error_kind: "other_error",
+  capture_fresh_stat_http_status: "none",
+  capture_fresh_stat_type_error_signal: "fetch_failed",
+  capture_fresh_stat_transport_code: "ECONNRESET",
+};
+const freshStatGroup = Object.entries(freshStatContext).slice(3);
+
+it("logs the whole fresh_stat group last in spare budget only, displacing nothing", async () => {
+  const filler = (count: number) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+    );
+  const base = await failedOpenGet(freshStatContext);
+  expect(Object.entries(base).slice(-freshStatGroup.length)).toEqual(
+    freshStatGroup,
+  );
+  // Every other field, without the group, as the route logged it before.
+  const others = Object.keys(base).length - freshStatGroup.length;
+  for (const [count, keeps] of [
+    [72 - others - freshStatGroup.length, true],
+    [73 - others - freshStatGroup.length, false],
+  ] as const) {
+    jest.mocked(phLogger.info).mockClear();
+    const fields = await failedOpenGet({
+      ...filler(count),
+      ...freshStatContext,
+    });
+    expect(fields).toMatchObject({
+      ...filler(count),
+      capture_stage: "fresh_stat",
+      capture_negotiated_deferrals_v1: "both",
+      request_id: previewRequestId,
+    });
+    const group = Object.keys(fields).filter((key) =>
+      key.startsWith("capture_fresh_stat_"),
+    );
+    if (keeps) {
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(Object.entries(fields).slice(-freshStatGroup.length)).toEqual(
+        freshStatGroup,
+      );
+    } else {
+      expect(Object.keys(fields).length).toBeLessThan(72);
+      expect(group).toEqual([]);
+    }
+  }
+});
+
+it.each<[string, Record<string, unknown>]>([
+  ["another capture stage", { capture_stage: "fresh_read" }],
+  ["an unsupported outcome", { capture_fresh_stat_v1: "size_too_small" }],
+  ["a missing outcome", { capture_fresh_stat_v1: undefined }],
+])("omits the whole fresh_stat group for %s", async (_case, overrides) => {
+  const fields = await failedOpenGet({ ...freshStatContext, ...overrides });
+  expect(
+    Object.keys(fields).filter((key) => key.startsWith("capture_fresh_stat_")),
+  ).toEqual([]);
+  expect(fields).toHaveProperty("capture_error_kind", "other_error");
+});
+
 it.each<[string, Record<string, unknown>, string, boolean]>([
   ["a WAIT-only negotiation", {}, "deferWait=1", true],
   ["no negotiation", {}, "", true],
@@ -903,6 +975,7 @@ it.each([
     expect(mockCapture.mock.calls[0].at(-1)).toEqual({
       recognizeClosed: true,
       observeStatusProgress: true,
+      observeFreshStat: true,
       ...(screenshotOnly && { freshScreenshotOnly: true }),
     });
     expect(await response.json()).toMatchObject({ frame: { image: "fresh" } });

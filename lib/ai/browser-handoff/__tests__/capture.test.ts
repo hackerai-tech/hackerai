@@ -6063,6 +6063,266 @@ describe("fresh screenshot read phase", () => {
   });
 });
 
+describe("fresh screenshot stat outcome", () => {
+  const failure = (stage: string, kind: string, group = {}) => [
+    [
+      {
+        capture_stage: stage,
+        capture_error_kind: kind,
+        capture_command_exit_code: "none",
+        ...group,
+      },
+    ],
+  ];
+  const capture = (
+    sandbox: ReturnType<typeof fixture>,
+    observed: jest.Mock,
+    { requireFresh = true, optIn = true } = {},
+  ) =>
+    captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      requireFresh,
+      undefined,
+      observed,
+      optIn ? { observeFreshStat: true } : undefined,
+    );
+  const sdkUnavailable = () =>
+    Object.assign(new Error("PRIVATE /dev/shm/preview.jpg 1234 bytes"), {
+      name: "SandboxError",
+      statusCode: 502,
+      PRIVATE_PAYLOAD: "PRIVATE external body",
+    });
+  const fetchFailed = () =>
+    new TypeError("fetch failed", {
+      cause: Object.assign(new Error("PRIVATE socket"), { code: "ECONNRESET" }),
+    });
+  const statOptions = { user: "root", requestTimeoutMs: 4_000 };
+  const expectStatOnlyCleanup = (sandbox: ReturnType<typeof fixture>) => {
+    const [[path, options]] = sandbox.files.getInfo.mock.calls as unknown as [
+      [string, unknown],
+    ];
+    expect(options).toEqual(statOptions);
+    expect(sandbox.files.read).not.toHaveBeenCalled();
+    expect(sandbox.files.remove.mock.calls).toEqual([[path, statOptions]]);
+  };
+  const noPrivate = (observed: jest.Mock) =>
+    expect(JSON.stringify(observed.mock.calls)).not.toMatch(
+      /PRIVATE|\/dev\/shm|1234|675/,
+    );
+
+  it.each([
+    [
+      "an SDK service error",
+      sdkUnavailable(),
+      {
+        capture_fresh_stat_error_kind: "sandbox_error",
+        capture_fresh_stat_http_status: 502,
+      },
+    ],
+    [
+      "a transport failure",
+      fetchFailed(),
+      {
+        capture_fresh_stat_error_kind: "other_error",
+        capture_fresh_stat_http_status: "none",
+        capture_fresh_stat_type_error_signal: "fetch_failed",
+        capture_fresh_stat_transport_code: "ECONNRESET",
+      },
+    ],
+  ] as const)(
+    "attributes %s rejected by the SDK stat and keeps its rejection",
+    async (_case, error, sdk) => {
+      const sandbox = fixture();
+      sandbox.files.getInfo.mockRejectedValueOnce(error);
+      const observed = jest.fn();
+      await expect(capture(sandbox, observed)).rejects.toBe(error);
+      expect(observed.mock.calls).toEqual(
+        failure("fresh_stat", "other_error", {
+          capture_fresh_stat_v1: "sdk_rejected",
+          ...sdk,
+        }),
+      );
+      expectStatOnlyCleanup(sandbox);
+      noPrivate(observed);
+    },
+  );
+
+  it.each([0, 3, 675_001])(
+    "attributes the existing size bound refusing %s bytes",
+    async (size) => {
+      const sandbox = fixture();
+      sandbox.files.getInfo.mockResolvedValueOnce({ size });
+      const observed = jest.fn();
+      await expect(capture(sandbox, observed)).rejects.toThrow(
+        "Browser preview disconnected",
+      );
+      expect(observed.mock.calls).toEqual(
+        failure("fresh_stat", "preview_unavailable", {
+          capture_fresh_stat_v1: "size_rejected",
+        }),
+      );
+      expectStatOnlyCleanup(sandbox);
+      noPrivate(observed);
+    },
+  );
+
+  it.each([4, 675_000])(
+    "leaves the size bound unchanged at %s bytes",
+    async (size) => {
+      const sandbox = fixture();
+      sandbox.files.getInfo.mockResolvedValueOnce({ size });
+      const observed = jest.fn();
+      await expect(capture(sandbox, observed)).resolves.toMatchObject({
+        image: `data:image/jpeg;base64,${fresh.toString("base64")}`,
+      });
+      expect(observed).not.toHaveBeenCalled();
+    },
+  );
+
+  const statError = sdkUnavailable();
+  const cleanupError = new Error("PRIVATE cleanup");
+  const throwing = (thrown: unknown) => () => {
+    throw thrown;
+  };
+  // A non-promise result makes the existing .catch call throw a TypeError.
+  const nonPromise = () => undefined;
+  it.each([
+    ["an SDK rejection", "sdk", throwing(cleanupError), cleanupError],
+    ["an SDK rejection", "sdk", throwing(statError), statError],
+    ["an SDK rejection", "sdk", nonPromise, TypeError],
+    ["a size refusal", "size", throwing(cleanupError), cleanupError],
+    ["a size refusal", "size", nonPromise, TypeError],
+  ] as const)(
+    "classifies only a synchronous cleanup exception replacing %s (%#)",
+    async (_case, origin, cleanup, thrown) => {
+      const sandbox = fixture();
+      if (origin === "sdk")
+        sandbox.files.getInfo.mockRejectedValueOnce(statError);
+      else sandbox.files.getInfo.mockResolvedValueOnce({ size: 3 });
+      sandbox.files.remove.mockImplementationOnce(cleanup as never);
+      const observed = jest.fn();
+      const rejection = capture(sandbox, observed);
+      // The existing finally lets this cleanup exception replace the failure.
+      if (thrown === TypeError)
+        await expect(rejection).rejects.toThrow(TypeError);
+      else await expect(rejection).rejects.toBe(thrown);
+      expect(observed.mock.calls).toEqual(
+        failure("fresh_stat", "other_error", {
+          capture_fresh_stat_v1: "cleanup_replaced",
+        }),
+      );
+      expect(sandbox.files.read).not.toHaveBeenCalled();
+      expect(sandbox.files.remove).toHaveBeenCalledTimes(1);
+      noPrivate(observed);
+    },
+  );
+
+  it("keeps an asynchronous cleanup rejection swallowed and attributed to the stat", async () => {
+    const sandbox = fixture();
+    sandbox.files.getInfo.mockRejectedValueOnce(statError);
+    sandbox.files.remove.mockRejectedValueOnce(cleanupError);
+    const observed = jest.fn();
+    await expect(capture(sandbox, observed)).rejects.toBe(statError);
+    expect(observed.mock.calls[0][0]).toMatchObject({
+      capture_fresh_stat_v1: "sdk_rejected",
+    });
+  });
+
+  it("does not attribute a stat result the size guard cannot read", async () => {
+    const sandbox = fixture();
+    sandbox.files.getInfo.mockResolvedValueOnce(null as never);
+    const observed = jest.fn();
+    await expect(capture(sandbox, observed)).rejects.toThrow(TypeError);
+    expect(observed.mock.calls).toEqual(failure("fresh_stat", "other_error"));
+    expect(sandbox.files.remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not attribute a cleanup exception at another stage", async () => {
+    const sandbox = fixture(1);
+    sandbox.files.remove.mockImplementationOnce(throwing(cleanupError));
+    const observed = jest.fn();
+    await expect(capture(sandbox, observed)).rejects.toBe(cleanupError);
+    expect(observed.mock.calls).toEqual(
+      failure("fresh_screenshot", "other_error"),
+    );
+    expect(sandbox.files.getInfo).not.toHaveBeenCalled();
+  });
+
+  it("leaves fresh_read attribution unchanged after a successful stat", async () => {
+    const sandbox = fixture();
+    const error = sdkUnavailable();
+    sandbox.files.read.mockRejectedValueOnce(error);
+    const observed = jest.fn();
+    await expect(capture(sandbox, observed)).rejects.toBe(error);
+    expect(observed.mock.calls).toEqual(
+      failure("fresh_read", "other_error", {
+        capture_fresh_read_diagnostic_version: 1,
+        capture_fresh_read_phase: "sdk_read",
+        capture_fresh_read_error_kind: "sandbox_error",
+        capture_fresh_read_http_status: 502,
+      }),
+    );
+  });
+
+  it("omits the group without the opt-in and for a nonfresh capture", async () => {
+    const sandbox = fixture();
+    sandbox.files.getInfo.mockRejectedValueOnce(statError);
+    const observed = jest.fn();
+    await expect(capture(sandbox, observed, { optIn: false })).rejects.toBe(
+      statError,
+    );
+    expect(observed.mock.calls).toEqual(failure("fresh_stat", "other_error"));
+
+    const nonfresh = fixture();
+    const bridgeError = new Error("PRIVATE bridge");
+    nonfresh.commands.run.mockRejectedValueOnce(bridgeError);
+    const nonfreshObserved = jest.fn();
+    await expect(
+      captureBrowserFrame(
+        nonfresh as unknown as Sandbox,
+        location,
+        "default",
+        false,
+        1234,
+        nonfreshObserved,
+        { observeFreshStat: true },
+      ),
+    ).rejects.toBe(bridgeError);
+    expect(nonfreshObserved.mock.calls).toEqual(
+      failure("frame_bridge", "other_error"),
+    );
+    expect(nonfresh.files.getInfo).not.toHaveBeenCalled();
+  });
+
+  it("returns the fresh frame unchanged with the opt-in", async () => {
+    const sandbox = fixture();
+    const observed = jest.fn();
+    const optedIn = await capture(sandbox, observed);
+    const plain = await capture(fixture(), observed, { optIn: false });
+    expect({ ...optedIn, capturedAt: 0 }).toEqual({ ...plain, capturedAt: 0 });
+    expect(observed).not.toHaveBeenCalled();
+  });
+
+  it("keeps the stat rejection when no observer is attached", async () => {
+    const sandbox = fixture();
+    sandbox.files.getInfo.mockRejectedValueOnce(statError);
+    await expect(
+      captureBrowserFrame(
+        sandbox as unknown as Sandbox,
+        location,
+        "default",
+        true,
+        undefined,
+        undefined,
+        { observeFreshStat: true },
+      ),
+    ).rejects.toBe(statError);
+    expect(sandbox.files.remove).toHaveBeenCalledTimes(1);
+  });
+});
+
 it.each([false, true])(
   "projects a gate deadline from the exact failed pause command (SDK throws: %s)",
   async (fromSdk) => {

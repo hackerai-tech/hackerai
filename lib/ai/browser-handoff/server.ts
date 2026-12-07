@@ -1244,6 +1244,16 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   capture_fresh_read_type_error_signal?:
     "fetch_failed" | "other_type_error" | "unreadable";
   capture_fresh_read_transport_code?: string;
+  // Opted-in GET fresh_stat only: whether that exact SDK stat call failed, the
+  // existing size bound refused its result, or a synchronous cleanup exception
+  // replaced either failure. Only sdk_rejected carries the closed SDK labels.
+  // Never the path, size or message; absent is unmeasured, never "none".
+  capture_fresh_stat_v1?: "sdk_rejected" | "size_rejected" | "cleanup_replaced";
+  capture_fresh_stat_error_kind?: string;
+  capture_fresh_stat_http_status?: number | "none" | "other";
+  capture_fresh_stat_type_error_signal?:
+    "fetch_failed" | "other_type_error" | "unreadable";
+  capture_fresh_stat_transport_code?: string;
 };
 
 /** The whole version-1 group; only an SDK read carries the bounded SDK labels. */
@@ -1269,6 +1279,31 @@ function freshReadContext(
       : {
           capture_fresh_read_type_error_signal: cloud.cloud_type_error_signal,
           capture_fresh_read_transport_code: cloud.cloud_transport_code,
+        }),
+  };
+}
+
+type FreshStatContext = Pick<
+  BrowserCaptureFailureContext,
+  Extract<keyof BrowserCaptureFailureContext, `capture_fresh_stat_${string}`>
+>;
+
+/** The whole version-1 group; only an SDK stat carries the bounded SDK labels. */
+function freshStatContext(
+  outcome: NonNullable<BrowserCaptureFailureContext["capture_fresh_stat_v1"]>,
+  error: unknown,
+): FreshStatContext {
+  if (outcome !== "sdk_rejected") return { capture_fresh_stat_v1: outcome };
+  const cloud = checkpointCloudErrorContext(error);
+  return {
+    capture_fresh_stat_v1: outcome,
+    capture_fresh_stat_error_kind: cloud.cloud_error_kind,
+    capture_fresh_stat_http_status: cloud.cloud_http_status,
+    ...(cloud.cloud_type_error_signal === undefined
+      ? {}
+      : {
+          capture_fresh_stat_type_error_signal: cloud.cloud_type_error_signal,
+          capture_fresh_stat_transport_code: cloud.cloud_transport_code,
         }),
   };
 }
@@ -1376,6 +1411,8 @@ function screenshotJpegSize(bytes: Buffer) {
  * frame bridge, whose image the fresh screenshot would replace anyway, and
  * returns that screenshot with its own verified JPEG dimensions. Every other
  * caller keeps the bridge frame and its dimensions.
+ * With onFailure, only that GET opts into observeFreshStat, adding one closed
+ * fresh_stat outcome group without changing the stat, read or cleanup calls.
  */
 export async function captureBrowserFrame(
   sandbox: Sandbox,
@@ -1390,6 +1427,7 @@ export async function captureBrowserFrame(
     recognizeClosed?: boolean;
     observeStatusProgress?: boolean;
     freshScreenshotOnly?: boolean;
+    observeFreshStat?: boolean;
   },
 ) {
   let stage: BrowserCaptureFailureContext["capture_stage"] = "stream_status";
@@ -1397,6 +1435,10 @@ export async function captureBrowserFrame(
   let returnedBridgeFailure: unknown;
   let statusRejection: StatusCommandRejection | undefined;
   let freshReadPhase: "sdk_read" | "bytes_convert" | undefined;
+  // The exact fresh_stat failure this capture threw, for identity matching only.
+  let freshStatFailure:
+    { outcome: "sdk_rejected" | "size_rejected"; error: unknown } | undefined;
+  let freshStatCleanupReplaced = false;
   const deferDuringWait =
     requireFresh &&
     streamPort === undefined &&
@@ -1538,12 +1580,21 @@ export async function captureBrowserFrame(
           throw new BrowserPreviewRefreshDeferred();
         }
         stage = "fresh_stat";
-        const info = await sandbox.files.getInfo(path, {
-          user: "root",
-          requestTimeoutMs: 4_000,
-        });
-        if (info.size < 4 || info.size > 675_000)
-          throw new BrowserPreviewUnavailable("disconnected");
+        let info: Awaited<ReturnType<typeof sandbox.files.getInfo>>;
+        try {
+          info = await sandbox.files.getInfo(path, {
+            user: "root",
+            requestTimeoutMs: 4_000,
+          });
+        } catch (error) {
+          freshStatFailure = { outcome: "sdk_rejected", error };
+          throw error;
+        }
+        if (info.size < 4 || info.size > 675_000) {
+          const error = new BrowserPreviewUnavailable("disconnected");
+          freshStatFailure = { outcome: "size_rejected", error };
+          throw error;
+        }
         stage = "fresh_read";
         freshReadPhase = "sdk_read";
         const bytes = await sandbox.files.read(path, {
@@ -1577,6 +1628,8 @@ export async function captureBrowserFrame(
           } catch (error) {
             // This cleanup exception replaces any read failure; never attribute it.
             freshReadPhase = undefined;
+            // Nor a stat failure: it is classified only as that replacement.
+            freshStatCleanupReplaced = stage === "fresh_stat";
             throw error;
           }
         }
@@ -2291,6 +2344,17 @@ export async function captureBrowserFrame(
       } catch {
         /* An unreadable projection omits the group and keeps the rejection. */
       }
+      let freshStat: FreshStatContext = {};
+      try {
+        if (options?.observeFreshStat === true && stage === "fresh_stat")
+          freshStat = freshStatCleanupReplaced
+            ? freshStatContext("cleanup_replaced", error)
+            : freshStatFailure && freshStatFailure.error === error
+              ? freshStatContext(freshStatFailure.outcome, error)
+              : {};
+      } catch {
+        /* An unreadable projection omits the group and keeps the rejection. */
+      }
       try {
         onFailure({
           capture_stage: stage,
@@ -2305,6 +2369,7 @@ export async function captureBrowserFrame(
             capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
           }),
           ...freshRead,
+          ...freshStat,
         });
       } catch {
         /* Observers cannot change capture behavior. */

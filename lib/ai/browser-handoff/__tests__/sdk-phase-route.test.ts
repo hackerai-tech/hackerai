@@ -602,6 +602,172 @@ it.each([
   },
 );
 
+describe("fresh screenshot stat outcome", () => {
+  const freshStatFields = (fields: Record<string, unknown>) =>
+    Object.entries(fields).filter(([key]) =>
+      key.startsWith("capture_fresh_stat_"),
+    );
+  const sdkUnavailable = () =>
+    Object.assign(new Error("PRIVATE /dev/shm/preview.jpg 1234 bytes"), {
+      name: "SandboxError",
+      statusCode: 502,
+    });
+  const statFailure = () => {
+    throw new Error("unexpected bytes read");
+  };
+
+  it.each([
+    [
+      "an SDK stat rejection",
+      async () => {
+        throw sdkUnavailable();
+      },
+      undefined,
+      "other_error",
+      [
+        ["capture_fresh_stat_v1", "sdk_rejected"],
+        ["capture_fresh_stat_error_kind", "sandbox_error"],
+        ["capture_fresh_stat_http_status", 502],
+      ],
+    ],
+    [
+      "an out-of-range stat size",
+      async () => ({ size: 675_001 }),
+      undefined,
+      "preview_unavailable",
+      [["capture_fresh_stat_v1", "size_rejected"]],
+    ],
+    [
+      "a synchronous cleanup exception replacing an SDK stat rejection",
+      async () => {
+        throw sdkUnavailable();
+      },
+      jest.fn(() => {
+        throw new Error("PRIVATE cleanup");
+      }),
+      "other_error",
+      [["capture_fresh_stat_v1", "cleanup_replaced"]],
+    ],
+  ] as const)(
+    "appends the closed group last to the GET-unavailable event for %s",
+    async (_case, stat, remove, kind, group) => {
+      const sandbox = connectFreshRead({
+        stat,
+        bytes: statFailure,
+        ...(remove && { remove }),
+      });
+
+      const response = await get(freshRequest(), routeContext());
+
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ state: "disconnected" });
+      expect(sandbox.bytesReads()).toBe(0);
+      expect(sandbox.remove).toHaveBeenCalledTimes(1);
+      const { event, fields } = loggedEvent();
+      expect(event).toBe("agent_browser_preview_get_unavailable");
+      expect(fields).toMatchObject({
+        failure_stage: "capture_frame",
+        fresh_requested: true,
+        capture_stage: "fresh_stat",
+        capture_error_kind: kind,
+        capture_command_exit_code: "none",
+      });
+      expect(freshStatFields(fields)).toEqual(group);
+      expect(Object.entries(fields).slice(-group.length)).toEqual(group);
+      expect(Object.keys(fields).length).toBeLessThanOrEqual(72);
+      expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|\/dev\/shm|1234|675/);
+    },
+  );
+
+  it("does not attribute a later fresh_read failure", async () => {
+    connectFreshRead({
+      bytes: () => {
+        throw sdkUnavailable();
+      },
+    });
+    const response = await get(freshRequest(), routeContext());
+    expect(response.status).toBe(503);
+    const { fields } = loggedEvent();
+    expect(fields).toMatchObject({
+      capture_stage: "fresh_read",
+      capture_fresh_read_error_kind: "sandbox_error",
+    });
+    expect(freshStatFields(fields)).toEqual([]);
+  });
+
+  it("serves a successful fresh frame without any event", async () => {
+    connectFreshRead({
+      bytes: () => Buffer.from([0xff, 0xd8, 1, 2, 0xff, 0xd9]),
+    });
+    const response = await get(freshRequest(), routeContext());
+    expect(response.status).toBe(200);
+    expect(phLogger.info).not.toHaveBeenCalled();
+  });
+
+  it("leaves a POST resume stat rejection's existing event unchanged", async () => {
+    const getInfo = jest.fn(async () => {
+      throw sdkUnavailable();
+    });
+    const remove = jest.fn(async () => undefined);
+    const port = { exitCode: 0, stdout: JSON.stringify({ data: { port: 1 } }) };
+    const input = {
+      pid: 2,
+      sendStdin: jest.fn(async () => undefined),
+      closeStdin: jest.fn(async () => undefined),
+      wait: jest.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+    };
+    jest.mocked(Sandbox.getInfo).mockResolvedValue({
+      state: "running",
+      metadata: VALID,
+    } as never);
+    jest.mocked(Sandbox.connect).mockResolvedValue({
+      files: { read: async () => "default\n", getInfo, remove },
+      commands: {
+        run: async (command: string, options?: Record<string, unknown>) => {
+          if (command.includes("stream_status"))
+            return options?.background
+              ? { pid: 1, wait: async () => port }
+              : port;
+          if (options?.background) return input;
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64"),
+              width: 800,
+              height: 600,
+              capturedAt: 0,
+            }),
+            stderr: "",
+          };
+        },
+      },
+    } as never);
+
+    const response = await post(
+      postRequest({
+        action: "resume",
+        browserSessionName: "default",
+        requestId: "a".repeat(36),
+      }),
+      routeContext(),
+    );
+
+    expect(response.status).toBe(503);
+    expect(getInfo).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledTimes(1);
+    const { event, fields } = loggedEvent();
+    expect(event).toBe("agent_browser_preview_post_unavailable");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      post_capture_context_status: "recorded",
+      capture_stage: "fresh_stat",
+      capture_error_kind: "other_error",
+    });
+    expect(freshStatFields(fields)).toEqual([]);
+    expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|\/dev\/shm/);
+  });
+});
+
 /** A real encoder's JPEG, sized differently from the bridge's 800x600. */
 const generatedJpeg = (width: number, height: number) =>
   sharp({ create: { width, height, channels: 3, background: "#336699" } })
