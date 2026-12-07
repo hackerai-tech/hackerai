@@ -809,10 +809,14 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   const { queueBehavior, setQueueBehavior, agentSteeringEnabled } =
     useFollowUpBehavior(user?.id);
 
-  // Native draft files and local follow-ups can exist only in memory. Read
-  // both stores at the click so a reload never races a new attachment or turn.
+  // The server queue uses the sandbox preference below. Read its latest
+  // committed draft check when the user clicks Reconnect.
+  const hasPendingServerDrafts = useRef<(() => boolean) | null>(null);
   const hasPendingComposerWork = useCallback(
-    () => getUploadedFiles().length > 0 || queuesRef.current.size > 0,
+    () =>
+      getUploadedFiles().length > 0 ||
+      queuesRef.current.size > 0 ||
+      hasPendingServerDrafts.current?.() === true,
     [getUploadedFiles],
   );
 
@@ -2055,6 +2059,10 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     enabled: agentSteeringEnabled,
     settings: queueSettings,
   });
+  const hasPendingDrafts = serverQueue.hasPendingDrafts;
+  useLayoutEffect(() => {
+    hasPendingServerDrafts.current = hasPendingDrafts;
+  }, [hasPendingDrafts]);
   // Messages queued while the rollout was still loading move to the server
   // queue once steering turns on, so none are dropped by the switch.
   const adoptLocalMessages = serverQueue.adoptLocalMessages;

@@ -222,6 +222,25 @@ export function useServerMessageQueue({
   const key = JSON.stringify([userId ?? null, chatId]);
   const entriesRef = useRef(new Map<string, Map<string, LocalEntry>>());
   const [version, refresh] = useState(0);
+  const hasPendingDrafts = useCallback(() => {
+    if (!userId) return false;
+    // Read the latest entries from every chat before allowing a reload. A
+    // failed enqueue can leave the draft entirely in this tab.
+    for (const [queueKey, queueEntries] of entriesRef.current) {
+      const [ownerId] = JSON.parse(queueKey) as [string | null, string | null];
+      if (ownerId !== userId) continue;
+      for (const entry of queueEntries.values()) {
+        // Removing a draft during enqueue still needs the completion handler
+        // to remove the server copy if the write succeeds.
+        if (
+          entry.draft &&
+          (entry.removed || (!entry.stored && !entry.persisted))
+        )
+          return true;
+      }
+    }
+    return false;
+  }, [userId]);
   const entriesFor = useCallback((queueKey: string) => {
     let entries = entriesRef.current.get(queueKey);
     if (!entries) {
@@ -557,6 +576,7 @@ export function useServerMessageQueue({
 
   return {
     adoptLocalMessages,
+    hasPendingDrafts,
     messageQueue,
     queueMessage,
     updateQueuedMessage,

@@ -253,13 +253,19 @@ describe("useServerMessageQueue", () => {
 
   it("shows a message again when removing its stored copy fails", async () => {
     let finishStore!: () => void;
+    let rejectRemoval!: () => void;
     mockEnqueue.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
           finishStore = () => resolve(null);
         }),
     );
-    mockRemove.mockRejectedValueOnce(new Error("offline"));
+    mockRemove.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectRemoval = () => reject(new Error("offline"));
+        }),
+    );
     const { result } = render();
     let id: string | undefined;
     act(() => {
@@ -270,9 +276,12 @@ describe("useServerMessageQueue", () => {
     expect(result.current.messageQueue).toEqual([]);
     await act(async () => finishStore());
     await waitFor(() => expect(mockRemove).toHaveBeenCalled());
+    expect(result.current.hasPendingDrafts()).toBe(true);
+    await act(async () => rejectRemoval());
     await waitFor(() =>
       expect(result.current.messageQueue.map((item) => item.id)).toEqual([id]),
     );
+    expect(result.current.hasPendingDrafts()).toBe(false);
   });
 
   it("shows a server send, and stops showing it when its claim expires", () => {
