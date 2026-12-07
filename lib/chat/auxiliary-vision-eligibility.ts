@@ -8,7 +8,7 @@ export function usesGlmFlashForStandardVision(
     (subscription === "pro" || subscription === "pro-plus") &&
     (!selectedModel ||
       selectedModel === "auto" ||
-      selectedModel === "hackerai-standard")
+      selectedModel === "hackerai-fast")
   );
 }
 

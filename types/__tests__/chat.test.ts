@@ -1,11 +1,25 @@
 import {
   canUseExtraUsage,
   canUseMaxModel,
+  coerceSelectedModel,
+  isSelectedModel,
   normalizeMaxModelForSubscription,
   normalizeSelectedModelForSubscription,
   normalizeSelectedModelOverrideForSubscription,
   withExtraUsageBillingForModel,
 } from "../chat";
+
+describe("retired entry tier ids", () => {
+  // Routes, chat preferences, queued messages and the Agent worker all read
+  // stored selections through this coercion.
+  it.each(["hackerai-standard", "hackerai-lite"])(
+    "moves a stored %s selection to Fast instead of dropping it to Auto",
+    (retiredId) => {
+      expect(coerceSelectedModel(retiredId)).toBe("hackerai-fast");
+      expect(isSelectedModel(retiredId)).toBe(false);
+    },
+  );
+});
 
 describe("normalizeSelectedModelForSubscription", () => {
   it("forces free users to auto even when a paid model is stored", () => {

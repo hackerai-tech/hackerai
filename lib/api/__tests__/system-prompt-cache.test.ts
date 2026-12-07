@@ -44,7 +44,7 @@ const claudeRoute = "anthropic/claude-cache-test";
 
 it.each([
   ["auto", "Auto"],
-  ["hackerai-standard", "Standard"],
+  ["hackerai-fast", "Fast"],
   ["hackerai-pro", "Pro"],
   ["hackerai-max", "Max"],
 ] as const)(
@@ -93,21 +93,20 @@ const makePrompt = (
 
 it("shares the instruction prefix across product modes while sending the current identity exactly once", async () => {
   const prompts = await Promise.all(
-    (
-      ["auto", "hackerai-standard", "hackerai-pro", "hackerai-max"] as const
-    ).map((mode) =>
-      systemPrompt(
-        "user",
-        "agent",
-        "pro",
-        "model-deepseek-v4-flash-vision",
-        null,
-        null,
-        "ask_approval",
-        true,
-        undefined,
-        mode,
-      ),
+    (["auto", "hackerai-fast", "hackerai-pro", "hackerai-max"] as const).map(
+      (mode) =>
+        systemPrompt(
+          "user",
+          "agent",
+          "pro",
+          "model-deepseek-v4-flash-vision",
+          null,
+          null,
+          "ask_approval",
+          true,
+          undefined,
+          mode,
+        ),
     ),
   );
   const prefixes = prompts.map(
@@ -115,7 +114,7 @@ it("shares the instruction prefix across product modes while sending the current
   );
   expect(new Set(prefixes).size).toBe(1);
   expect(prefixes[0]).toContain("Agent tool approval mode: Ask for approval.");
-  for (const [index, label] of ["Auto", "Standard", "Pro", "Max"].entries()) {
+  for (const [index, label] of ["Auto", "Fast", "Pro", "Max"].entries()) {
     const prompt = prompts[index];
     expect(prompt.match(/The selected HackerAI model mode is /g)).toHaveLength(
       1,

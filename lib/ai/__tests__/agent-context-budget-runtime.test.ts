@@ -1,5 +1,5 @@
 /**
- * Runs the shared Agent stream runner for paid Auto/Standard runs and checks
+ * Runs the shared Agent stream runner for paid Auto/Fast runs and checks
  * that the initial request, prepareStep, compaction and retries all use the
  * default 480K policy, bounded by the actual route.
  */
@@ -134,7 +134,7 @@ const {
 }: typeof import("@/lib/api/agent-stream-runner") = require("@/lib/api/agent-stream-runner");
 
 const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
-// The real paid Auto/Standard text route: 1017 plus its transparent fallbacks.
+// The real paid Auto/Fast text route: 1017 plus its transparent fallbacks.
 const FULL_ROUTE = [
   "z-ai/glm-5.3-flash",
   "deepseek/deepseek-v4-pro-0813",
@@ -145,7 +145,7 @@ const PAID = ["pro", "pro-plus", "ultra", "team"] as const;
 const SELECTIONS = [
   undefined,
   "auto",
-  "hackerai-standard",
+  "hackerai-fast",
   "hackerai-pro",
   "hackerai-max",
 ] as const;
@@ -301,7 +301,7 @@ describe("paid 480K context through the shared Agent runner", () => {
 
   it.each(
     PAID.flatMap((subscription) =>
-      ([undefined, "auto", "hackerai-standard"] as const).map((selected) => ({
+      ([undefined, "auto", "hackerai-fast"] as const).map((selected) => ({
         subscription,
         selected,
       })),

@@ -82,7 +82,7 @@ export async function selectTaskOutcomeSurvey(args: {
       (args.assignment.variant === "control" ||
         args.assignment.variant === "test") &&
       ((args.assignment.key !== ABLITERATED_MAX_EXPERIMENT_KEY &&
-        (selector === "hackerai-standard" || selector === "auto")) ||
+        (selector === "hackerai-fast" || selector === "auto")) ||
         selector === "hackerai-pro" ||
         selector === "hackerai-max") &&
       ["pro", "pro-plus", "ultra", "team"].includes(args.subscription);
@@ -117,7 +117,7 @@ export async function selectTaskOutcomeSurvey(args: {
               // Abliteration telemetry uses the original assistant ID as request ID.
               experiment_request_id: args.messageId,
               selected_model_override: selector as
-                "auto" | "hackerai-standard" | "hackerai-pro" | "hackerai-max",
+                "auto" | "hackerai-fast" | "hackerai-pro" | "hackerai-max",
               assigned_model: assignment.modelKey,
               baseline_model: assignment.baselineModel,
               feedback_phase: feedbackPhase,

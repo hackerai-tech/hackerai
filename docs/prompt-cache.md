@@ -61,7 +61,7 @@ It checks that each model returns the latest synthetic tool-result marker.
 
 `pnpm benchmark:prompt-cache:live --scenario model-mode --provider together --pairs 2`
 compares the historical early identity line against the current application
-prompt. It alternates Standard/Pro on fresh-chat requests, beginning with a cold
+prompt. It alternates Fast/Pro on fresh-chat requests, beginning with a cold
 isolated prefix in each arm. Each answer must name the current system-selected
 mode. The provider restriction applies only to this benchmark and prevents a
 cheaper/different upstream from masquerading as a cache gain. This measures cold

@@ -584,7 +584,7 @@ describe("current experiment reservation", () => {
         experiment_key: key,
         feedback_phase: phase,
         experiment_variant: variant,
-        selected_model_override: "hackerai-standard",
+        selected_model_override: "hackerai-fast",
       };
       expect(await invoke(reserveExperiment, ctx, next)).toBeNull();
       jest
@@ -630,7 +630,7 @@ describe("current experiment reservation", () => {
   it.each([
     { experiment_key: "abliterated_paid_first_step_v2" },
     { feedback_phase: "abliterated_paid_first_step_feedback_v2" },
-    { selected_model_override: "hackerai-standard" },
+    { selected_model_override: "hackerai-fast" },
     {
       experiment_key: "abliterated_paid_moderated_default_v1",
       feedback_phase: "abliterated_paid_moderated_default_feedback_v1",

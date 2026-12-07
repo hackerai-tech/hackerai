@@ -1204,9 +1204,11 @@ export function buildProviderOptions(
           options.selectedModelOverride === "hackerai-max" ||
           options.selectedModelOverride === "hackerai-pro"
             ? "max"
-            : "high",
+            : options.selectedModelOverride === "hackerai-fast"
+              ? "low"
+              : "high",
       },
-    } as Record<"inference", { reasoningEffort: "max" | "high" }>;
+    } as Record<"inference", { reasoningEffort: "max" | "high" | "low" }>;
   }
   const modelId =
     options.requestedModelSlug ??
@@ -1222,7 +1224,8 @@ export function buildProviderOptions(
       modelName === "ask-model-free-deepseek-v41");
   const isGrok45 = modelId === GROK_4_5_SLUG;
   const isGrok46 = modelId === GROK_4_6_SLUG;
-  // Agent DeepSeek routes default to high; paid Auto opts into max below.
+  // Agent DeepSeek routes default to high; paid Auto opts into max below and
+  // explicit Fast uses low on the 1017 snapshot.
   const isAgentDeepSeekV4 = mode === "agent" && isDeepSeekV4;
   const usesMaxDeepSeekReasoning =
     isAgentDeepSeekV4 && options.isPaidAutoAgentRequest === true;
@@ -1255,7 +1258,7 @@ export function buildProviderOptions(
     modelName === DEEPSEEK_1017_MODEL_KEY &&
     (modelId === DEEPSEEK_1017_SLUG ||
       modelId === DEEPSEEK_1017_CANONICAL_SLUG) &&
-    (options.selectedModelOverride === "hackerai-standard" ||
+    (options.selectedModelOverride === "hackerai-fast" ||
       options.selectedModelOverride === "hackerai-pro");
   const baseProviderRouting = modelId
     ? getOpenRouterProviderRoutingForModel(modelId, modelName)
@@ -1279,7 +1282,7 @@ export function buildProviderOptions(
         ? {
             enabled: true,
             effort:
-              options.selectedModelOverride === "hackerai-pro" ? "max" : "high",
+              options.selectedModelOverride === "hackerai-pro" ? "max" : "low",
           }
         : modelName === DEEPSEEK_1017_MODEL_KEY
           ? {
@@ -1288,7 +1291,9 @@ export function buildProviderOptions(
                 mode === "agent" &&
                 options.selectedModelOverride === "hackerai-max"
                   ? "max"
-                  : "high",
+                  : options.selectedModelOverride === "hackerai-fast"
+                    ? "low"
+                    : "high",
             }
           : isTitleGeneration
             ? { enabled: true, effort: "low" }

@@ -159,7 +159,7 @@ jest.mock("@/app/contexts/GlobalState", () => ({
     agentSteeringEnabled: mockAgentSteeringEnabled,
     sandboxPreference: mockSandboxPreference,
     agentPermissionMode: mockAgentPermissionMode,
-    selectedModel: "hackerai-standard",
+    selectedModel: "hackerai-fast",
     sidebarOpen: false,
     sidebarContent: null,
     openSidebar: jest.fn(),
@@ -1203,7 +1203,7 @@ describe("useChatHandlers steer todo handoff", () => {
         settings: {
           agentPermissionMode: "full_access",
           sandboxPreference: "e2b",
-          selectedModel: "hackerai-standard",
+          selectedModel: "hackerai-fast",
         },
       });
       // The submission carries the steer's ID so its read can be joined.
@@ -3980,7 +3980,7 @@ describe("useChatHandlers steer todo handoff", () => {
           criteria: ["Verify the new file"],
           sandboxPreference: "e2b",
           permissionMode: "full_access",
-          selectedModel: "hackerai-standard",
+          selectedModel: "hackerai-fast",
         },
       }),
     } as Response);

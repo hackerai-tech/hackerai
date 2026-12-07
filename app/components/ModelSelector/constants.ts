@@ -12,10 +12,10 @@ export interface ModelOption {
 
 export const AGENT_MODEL_OPTIONS: ModelOption[] = [
   {
-    id: "hackerai-standard",
-    label: "HackerAI Standard",
-    description: "Reliable agent for everyday automation",
-    poweredBy: "DeepSeek V4.1 Flash 1017 · High reasoning",
+    id: "hackerai-fast",
+    label: "HackerAI Fast",
+    description: "Quick answers and everyday tasks",
+    poweredBy: "DeepSeek V4.1 Flash 1017 · Low reasoning",
     thinking: true,
   },
   {

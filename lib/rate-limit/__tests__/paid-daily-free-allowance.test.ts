@@ -265,7 +265,7 @@ describe("paid daily free allowance", () => {
     await expect(
       mod.reservePaidDailyFreeAllowanceRequest({
         ...agentContext,
-        selectedModel: "hackerai-standard",
+        selectedModel: "hackerai-fast",
       }),
     ).resolves.toMatchObject({
       allowed: false,

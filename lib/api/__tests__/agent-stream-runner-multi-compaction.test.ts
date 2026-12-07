@@ -260,7 +260,7 @@ describe("resolveAgentModelForImageToolResults", () => {
   );
 
   it.each(["pro", "pro-plus", "ultra", "team"] as const)(
-    "keeps paid %s Standard on native GLM through image tool results",
+    "keeps paid %s Fast on native GLM through image tool results",
     (subscription) => {
       for (const directGlmVisionEnabled of [false, true]) {
         expect(
@@ -268,7 +268,7 @@ describe("resolveAgentModelForImageToolResults", () => {
             "model-glm-5.3-flash-agent",
             "agent",
             true,
-            "hackerai-standard",
+            "hackerai-fast",
             false,
             directGlmVisionEnabled,
             subscription,
@@ -298,13 +298,9 @@ describe("resolveAgentModelForImageToolResults", () => {
   );
 
   it.each(["pro", "pro-plus"] as const)(
-    "uses GLM Flash for %s Standard and Auto image tool results",
+    "uses GLM Flash for %s Fast and Auto image tool results",
     (subscription) => {
-      for (const selection of [
-        undefined,
-        "auto",
-        "hackerai-standard",
-      ] as const) {
+      for (const selection of [undefined, "auto", "hackerai-fast"] as const) {
         for (const model of [
           "model-deepseek-v4-flash-0731",
           "model-deepseek-v4-pro-0813",
@@ -407,13 +403,13 @@ describe("resolveAgentModelForImageToolResults", () => {
     ).toBe("model-deepseek-v4-flash-vision-pro");
   });
 
-  it("uses DeepSeek Flash Vision for Standard image tool results", () => {
+  it("uses DeepSeek Flash Vision for Fast image tool results", () => {
     expect(
       resolveAgentModelForImageToolResults(
         "model-deepseek-v4-flash-0731",
         "agent",
         true,
-        "hackerai-standard",
+        "hackerai-fast",
       ),
     ).toBe("model-deepseek-v4-flash-vision");
   });
@@ -429,13 +425,13 @@ describe("resolveAgentModelForImageToolResults", () => {
     ).toBe("model-deepseek-v4-flash-vision-pro");
   });
 
-  it("uses DeepSeek Flash Vision for Standard image tool results", () => {
+  it("uses DeepSeek Flash Vision for Fast image tool results", () => {
     expect(
       resolveAgentModelForImageToolResults(
         "model-deepseek-v4-flash-0731",
         "agent",
         true,
-        "hackerai-standard",
+        "hackerai-fast",
         false,
         true,
       ),
@@ -476,7 +472,7 @@ describe("resolveAgentModelForImageToolResults", () => {
           modelName,
           "agent",
           true,
-          modelName.includes("pro") ? "hackerai-pro" : "hackerai-standard",
+          modelName.includes("pro") ? "hackerai-pro" : "hackerai-fast",
           true,
         ),
       ).toBe(modelName);
@@ -4714,7 +4710,7 @@ describe("createAgentStream repeated compaction", () => {
     ["agent", "ultra", "auto", true],
     ["agent", "free", "auto", false],
     ["ask", "pro", "auto", false],
-    ["agent", "pro", "hackerai-standard", false],
+    ["agent", "pro", "hackerai-fast", false],
     ["agent", "pro", "hackerai-pro", false],
     ["agent", "ultra", "hackerai-max", false],
   ])(

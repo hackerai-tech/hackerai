@@ -21,7 +21,7 @@ const mockToastInfo = jest.fn();
 const mockMutation = jest.fn(
   async (_args: Record<string, unknown>): Promise<unknown> => undefined,
 );
-let mockSelectedModel: SelectedModel = "hackerai-standard";
+let mockSelectedModel: SelectedModel = "hackerai-fast";
 let mockChatMode: ChatMode = "ask";
 let mockSandboxPreference: SandboxPreference = "e2b";
 let mockAgentPermissionMode: AgentPermissionMode = "ask_approval";
@@ -128,7 +128,7 @@ const messages = [
 describe("useChatHandlers regenerate model", () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    mockSelectedModel = "hackerai-standard";
+    mockSelectedModel = "hackerai-fast";
     mockChatMode = "ask";
   });
 
@@ -875,7 +875,7 @@ describe("replacement request ownership across awaited work", () => {
   type AwaitedStep = keyof typeof awaitedSteps;
 
   const resetSelection = () => {
-    mockSelectedModel = "hackerai-standard";
+    mockSelectedModel = "hackerai-fast";
     mockChatMode = "ask";
     mockSandboxPreference = "e2b";
     mockAgentPermissionMode = "ask_approval";

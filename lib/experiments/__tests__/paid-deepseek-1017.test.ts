@@ -191,7 +191,7 @@ describe("paid 1017 routing", () => {
     { userId: "" },
     { limitRescue: true },
     { modelPolicyActive: true },
-    { selectedModelOverride: "hackerai-standard" as const },
+    { selectedModelOverride: "hackerai-fast" as const },
     { selectedModelOverride: "hackerai-max" as const },
     { selectedModel: "model-glm-5.3" },
     { selectedModel: "model-inference-cyber" },

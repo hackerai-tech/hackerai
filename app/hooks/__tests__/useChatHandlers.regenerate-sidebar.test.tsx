@@ -34,7 +34,7 @@ jest.mock("@/app/contexts/GlobalState", () => ({
     queueBehavior: "queue",
     sandboxPreference: "e2b",
     agentPermissionMode: "full_access",
-    selectedModel: "hackerai-standard",
+    selectedModel: "hackerai-fast",
     sidebarOpen: mockSidebarOpen,
     sidebarContent: mockSidebarContent,
     openSidebar: mockOpenSidebar,

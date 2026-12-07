@@ -205,7 +205,7 @@ async function main() {
           role: "user",
           content:
             scenario === "model-mode"
-              ? "Call report with the selected HackerAI mode from your current system instructions as the marker. Use Standard or Pro exactly."
+              ? "Call report with the selected HackerAI mode from your current system instructions as the marker. Use Fast or Pro exactly."
               : "Report the current marker.",
           ...(anthropic &&
             variant === "baseline" && { providerOptions: marker }),
@@ -233,11 +233,11 @@ async function main() {
         if (rows.reduce((sum, r) => sum + (r.cost ?? 0), 0) > 1)
           throw new Error("Reported spend limit reached");
         const selectedMode =
-          (pair + step) % 2 === 0 ? "hackerai-standard" : "hackerai-pro";
+          (pair + step) % 2 === 0 ? "hackerai-fast" : "hackerai-pro";
         const expectedMarker =
           scenario === "model-mode"
-            ? selectedMode === "hackerai-standard"
-              ? "Standard"
+            ? selectedMode === "hackerai-fast"
+              ? "Fast"
               : "Pro"
             : `CACHE_${step}`;
         let requestSystem = system;

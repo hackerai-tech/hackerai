@@ -86,12 +86,12 @@ describe("ModelSelector", () => {
         "Balanced quality and speed, recommended for most tasks",
       ),
     ).toBeVisible();
-    expect(screen.getByText("HackerAI Standard")).toBeVisible();
+    expect(screen.getByText("HackerAI Fast")).toBeVisible();
     expect(screen.getByText("HackerAI Pro")).toBeVisible();
     expect(screen.getByText("HackerAI Max")).toBeVisible();
 
     expect(
-      screen.getByRole("button", { name: /HackerAI Standard/i }),
+      screen.getByRole("button", { name: /HackerAI Fast/i }),
     ).toHaveAttribute("aria-pressed", "false");
   });
 
@@ -108,16 +108,14 @@ describe("ModelSelector", () => {
       render(<ModelSelector value="auto" onChange={jest.fn()} mode={mode} />);
       fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
 
-      await user.hover(
-        screen.getByRole("button", { name: /HackerAI Standard/i }),
-      );
+      await user.hover(screen.getByRole("button", { name: /HackerAI Fast/i }));
       expect(
         await screen.findAllByText(
-          "Powered by DeepSeek V4.1 Flash 1017 · High reasoning",
+          "Powered by DeepSeek V4.1 Flash 1017 · Low reasoning",
         ),
       ).not.toHaveLength(0);
       await user.unhover(
-        screen.getByRole("button", { name: /HackerAI Standard/i }),
+        screen.getByRole("button", { name: /HackerAI Fast/i }),
       );
 
       await user.hover(screen.getByRole("button", { name: /HackerAI Pro/i }));

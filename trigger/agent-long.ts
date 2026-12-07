@@ -305,6 +305,7 @@ import type {
 import {
   AGENT_TOOL_APPROVAL_PROTOCOL_VERSION,
   canUseExtraUsage,
+  coerceSelectedModel,
   normalizeMaxModelForSubscription,
   serializeSandboxScopedAgentApprovalTargetPrefix,
   withExtraUsageBillingForModel,
@@ -1849,7 +1850,11 @@ export const agentLongTask = task({
     } = payload;
     const subagentsEnabled = genericDelegationEnabled;
 
-    let selectedModelOverride = rawSelectedModelOverride;
+    // Goal continuations and runs queued before a tier rename can still carry
+    // a legacy id; the routes coerce, but those payloads never pass back
+    // through them.
+    let selectedModelOverride =
+      coerceSelectedModel(rawSelectedModelOverride ?? null) ?? undefined;
     const endpoint = payloadEndpoint ?? LEGACY_AGENT_API_ENDPOINT;
     const freeUsageSubject = freeQuotaSubject ?? userId;
     const freeAllowanceReset =
