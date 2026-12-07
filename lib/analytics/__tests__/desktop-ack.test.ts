@@ -1580,6 +1580,80 @@ describe("native authorization send receipt", () => {
       ).toEqual({ terminalType: "error", ...group });
     });
 
+    it("keeps a pooled checkout only beside a validated Windows send timeout", () => {
+      const timeout = {
+        ...group,
+        native_platform: "windows",
+        native_authorization_send_timeout: true,
+      };
+      const pooled = {
+        native_authorization_connector_version: 3,
+        native_authorization_connector_phase: "not_started",
+        native_authorization_connector_attempts: 0,
+        native_authorization_connector_elapsed_ms: null,
+        native_authorization_connector_pool_checkout: "observed",
+      };
+      expect(
+        settle({
+          ...terminalError,
+          nativeAuthorization: timeout,
+          nativeAuthorizationConnector: pooled,
+        })?.properties,
+      ).toMatchObject({ ...timeout, ...pooled });
+      expect(
+        enrich({ terminalType: "error", ...timeout, ...pooled }).properties,
+      ).toEqual({ terminalType: "error", ...timeout, ...pooled });
+      for (const [diagnostic, snapshot] of [
+        // Not Windows, or not a timeout.
+        [{ ...timeout, native_platform: "linux" }, pooled],
+        [{ ...timeout, native_authorization_send_timeout: false }, pooled],
+        // Any other version, a call, or TCP progress beside it.
+        [timeout, { ...pooled, native_authorization_connector_version: 1 }],
+        [timeout, { ...pooled, native_authorization_connector_version: 2 }],
+        [
+          timeout,
+          {
+            ...pooled,
+            native_authorization_connector_phase: "pending",
+            native_authorization_connector_attempts: 1,
+            native_authorization_connector_elapsed_ms: 9,
+          },
+        ],
+        [
+          timeout,
+          {
+            ...pooled,
+            native_authorization_connector_tcp_progress:
+              "no_tcp_attempt_observed",
+          },
+        ],
+        [
+          timeout,
+          {
+            ...pooled,
+            native_authorization_connector_pool_checkout: "PRIVATE",
+          },
+        ],
+      ] as const) {
+        expect(
+          connectorKeys(
+            settle({
+              ...terminalError,
+              nativeAuthorization: diagnostic,
+              nativeAuthorizationConnector: snapshot,
+            })?.properties,
+          ),
+        ).toEqual([]);
+        const enriched = enrich({
+          terminalType: "error",
+          ...diagnostic,
+          ...snapshot,
+        });
+        expect(connectorKeys(enriched.properties)).toEqual([]);
+        expect(JSON.stringify(enriched)).not.toContain("PRIVATE");
+      }
+    });
+
     it("never admits Windows TCP progress from an accessor terminal type", () => {
       const terminalType = jest
         .fn()

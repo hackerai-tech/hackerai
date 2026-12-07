@@ -30,6 +30,15 @@
 //! outlived the send, or was polled or dropped outside it, omits the snapshot.
 //! A send that reused a pooled connection made no call and stays
 //! `not_started`.
+//!
+//! On Windows only, with a further literal opt-in for a shared send, every
+//! poll of that send also reads hyper-util's own pool reuse callsite (metadata
+//! only, never its fields, which hold the URI). A send failure that was
+//! reqwest's own timeout, with no connector call of its own, is then v3 with
+//! `poolCheckout: observed`, but only when that callsite fired while this send
+//! was polled. That proves a checkout of an idle pooled connection for this
+//! send, never that the request was written, sent or arrived. Without the
+//! observation the snapshot stays exactly as before.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -77,6 +86,11 @@ pub struct ConnectorPhaseSnapshot {
     #[cfg(windows)]
     #[serde(skip_serializing_if = "Option::is_none")]
     tcp_progress: Option<tcp_progress::TcpProgress>,
+    /// Only in v3, beside `not_started`: this send checked out a pooled
+    /// connection. Absent from v1 and v2.
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pool_checkout: Option<tcp_progress::PoolCheckout>,
 }
 
 fn bounded_elapsed_ms(elapsed: Duration) -> u64 {
@@ -108,6 +122,9 @@ struct TrackerState {
     /// Lock-free marks of the first call's TCP progress, when opted in.
     #[cfg(windows)]
     tcp: tcp_progress::TcpMarks,
+    /// A shared send's own pool checkout, when opted in.
+    #[cfg(windows)]
+    pool: tcp_progress::PoolMark,
 }
 
 /// Never waits on the connector path: a contended or poisoned record is marked
@@ -126,10 +143,11 @@ impl ConnectorPhaseTracker {
         }))
     }
 
-    /// An opted-in send's record. `tcp_progress` is honored only on Windows,
-    /// where the callsite reader is registered before the first poll, for
-    /// the life of the process.
-    fn for_send(tcp_progress: bool, shared: bool) -> Self {
+    /// An opted-in send's record. `tcp_progress` and `pool_checkout` are
+    /// honored only on Windows, where the callsite reader is registered before
+    /// the first poll, for the life of the process. `pool_checkout` is honored
+    /// only for a shared send.
+    fn for_send(tcp_progress: bool, pool_checkout: bool, shared: bool) -> Self {
         #[cfg(windows)]
         let tcp = if tcp_progress {
             tcp_progress::register();
@@ -137,12 +155,21 @@ impl ConnectorPhaseTracker {
         } else {
             tcp_progress::TcpMarks::default()
         };
+        #[cfg(windows)]
+        let pool = if pool_checkout && shared {
+            tcp_progress::register();
+            tcp_progress::PoolMark::requested()
+        } else {
+            tcp_progress::PoolMark::default()
+        };
         #[cfg(not(windows))]
-        let _ = tcp_progress;
+        let _ = (tcp_progress, pool_checkout);
         Self(Arc::new(TrackerState {
             shared,
             #[cfg(windows)]
             tcp,
+            #[cfg(windows)]
+            pool,
             ..TrackerState::default()
         }))
     }
@@ -230,6 +257,8 @@ impl ConnectorPhaseTracker {
                 elapsed_ms: elapsed_ms.map(bounded_elapsed_ms),
                 #[cfg(windows)]
                 tcp_progress: None,
+                #[cfg(windows)]
+                pool_checkout: None,
             })
         });
         // Read after the attempt: a failed snapshot also marks the record lost.
@@ -242,10 +271,26 @@ impl ConnectorPhaseTracker {
     /// opted in, and when that progress is trustworthy for the single call;
     /// otherwise exactly `snapshot`. The marks are read before the phase, so
     /// a connection returned in between is rejected rather than understated.
-    fn failure_snapshot(&self) -> Option<ConnectorPhaseSnapshot> {
+    /// v3 instead, only on Windows and when opted in, for reqwest's own
+    /// timeout of a send that made no connector call and was seen checking
+    /// out a pooled connection. The two never apply together: progress needs
+    /// one call.
+    fn failure_snapshot(&self, timeout: bool) -> Option<ConnectorPhaseSnapshot> {
         #[cfg(windows)]
         let marks = self.0.tcp.read();
+        #[cfg(windows)]
+        let pooled = timeout && self.0.pool.observed();
+        #[cfg(not(windows))]
+        let _ = timeout;
         let snapshot = self.snapshot()?;
+        #[cfg(windows)]
+        if pooled && snapshot.phase == ConnectorPhase::NotStarted {
+            return Some(ConnectorPhaseSnapshot {
+                version: 3,
+                pool_checkout: Some(tcp_progress::PoolCheckout::Observed),
+                ..snapshot
+            });
+        }
         #[cfg(windows)]
         let snapshot = match marks.and_then(|marks| tcp_progress::progress(marks, &snapshot)) {
             Some(progress) => ConnectorPhaseSnapshot {
@@ -409,6 +454,18 @@ impl ConnectorPhaseProbe {
     }
 }
 
+#[cfg(test)]
+impl ConnectorPhaseProbe {
+    /// Whether this send's own scope saw a pool checkout, whatever its
+    /// outcome. Always false off Windows.
+    pub fn pool_checkout_seen(&self) -> bool {
+        #[cfg(windows)]
+        return self.0 .0.pool.observed();
+        #[cfg(not(windows))]
+        false
+    }
+}
+
 /// Without an observer, returns `builder` untouched: reqwest keeps its
 /// unlayered connector. With one, wraps the existing connector in the
 /// pass-through layer; reqwest still builds the connector, resolver, proxies
@@ -438,7 +495,7 @@ where
     let Some(observer) = observer else {
         return (builder, None);
     };
-    let tracker = ConnectorPhaseTracker::for_send(tcp_progress, false);
+    let tracker = ConnectorPhaseTracker::for_send(tcp_progress, false, false);
     let builder = builder.connector_layer(ConnectorPhaseLayer(Some(tracker.clone())));
     (builder, Some(ConnectorPhaseReport { tracker, observer }))
 }
@@ -451,16 +508,18 @@ pub fn shared_connector_layer(builder: reqwest::ClientBuilder) -> reqwest::Clien
 
 /// As `observe_connector_with_tcp_progress`, for one send on a client built
 /// with `shared_connector_layer`. Its calls are recorded only while that send
-/// runs inside `within` its own `scope`.
+/// runs inside `within` its own `scope`. `pool_checkout`, honored only on
+/// Windows beside an observer, also reads that send's own pool checkout.
 pub fn observe_shared_send<H>(
     observer: Option<H>,
     tcp_progress: bool,
+    pool_checkout: bool,
 ) -> Option<ConnectorPhaseReport<H>>
 where
     H: FnOnce(ConnectorPhaseSnapshot),
 {
     observer.map(|observer| ConnectorPhaseReport {
-        tracker: ConnectorPhaseTracker::for_send(tcp_progress, true),
+        tracker: ConnectorPhaseTracker::for_send(tcp_progress, pool_checkout, true),
         observer,
     })
 }
@@ -469,12 +528,27 @@ where
 pub struct SendScope(ConnectorPhaseTracker);
 
 /// Runs `send` with its own record installed for every poll; without a scope
-/// the send runs unchanged. A client's own record ignores it.
+/// the send runs unchanged. A client's own record ignores it. With the pool
+/// checkout opt-in, each poll of this send alone also reads the pool callsite.
 pub async fn within<F: Future>(scope: Option<SendScope>, send: F) -> F::Output {
     match scope {
+        #[cfg(windows)]
+        Some(SendScope(tracker)) if tracker.0.pool.is_requested() => {
+            let mut send = std::pin::pin!(send);
+            let observer = tracker.clone();
+            let polled = std::future::poll_fn(move |cx| {
+                tcp_progress::observe_send(&observer, || send.as_mut().poll(cx))
+            });
+            SEND.scope(tracker, polled).await
+        }
         Some(SendScope(tracker)) => SEND.scope(tracker, send).await,
         None => send.await,
     }
+}
+
+/// Whether a send failure was reqwest's own deadline.
+pub trait SendFailureTimeout {
+    fn is_timeout(&self) -> bool;
 }
 
 /// Joins the snapshot to the send-failure observer, so it is taken only at the
@@ -489,12 +563,15 @@ pub fn with_connector_phase<F, H, A, B, C>(
 where
     F: FnOnce(A, B, C),
     H: FnOnce(ConnectorPhaseSnapshot),
+    A: SendFailureTimeout,
 {
     if send_failure_observer.is_none() && report.is_none() {
         return None;
     }
     Some(move |receipt: A, cause: B, detail: C| {
-        let snapshot = report.map(|report| (report.tracker.failure_snapshot(), report.observer));
+        let timeout = receipt.is_timeout();
+        let snapshot =
+            report.map(|report| (report.tracker.failure_snapshot(timeout), report.observer));
         if let Some(observer) = send_failure_observer {
             observer(receipt, cause, detail);
         }
@@ -505,7 +582,8 @@ where
 }
 
 /// Windows-only reader of hyper-util's own TCP connect callsites, scoped to
-/// one opted-in connector call's polls.
+/// one opted-in connector call's polls, and of its pool reuse callsite,
+/// scoped to one opted-in shared send's polls.
 #[cfg(windows)]
 mod tcp_progress {
     use super::{ConnectorPhase, ConnectorPhaseSnapshot, ConnectorPhaseTracker};
@@ -538,6 +616,56 @@ mod tcp_progress {
             Some(TCP_ATTEMPT_LINE) => Some(ATTEMPT),
             Some(TCP_CONNECTED_LINE) => Some(CONNECTED),
             _ => None,
+        }
+    }
+
+    /// `Pool::reuse` in the locked hyper-util 0.1.19: DEBUG "reuse idle
+    /// connection" when a checkout returns an idle connection, or one handed
+    /// to its waiter, before any request is dispatched on it. A lock change
+    /// that moves it fails the loopback test; at run time the opt-in then
+    /// only omits the observation.
+    const POOL_MODULE: &str = "hyper_util::client::legacy::pool";
+    const POOL_REUSE_LINE: u32 = 269;
+
+    /// Metadata only: the event's fields, including the pool key's URI, are
+    /// never visited.
+    pub(super) fn pool_reuse(meta: &Metadata<'_>) -> bool {
+        meta.is_event()
+            && *meta.level() == Level::DEBUG
+            && meta.module_path() == Some(POOL_MODULE)
+            && meta.line() == Some(POOL_REUSE_LINE)
+    }
+
+    /// The only v3 value: absence means no trustworthy observation, never
+    /// that no pooled connection was used.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum PoolCheckout {
+        /// This send's checkout returned a pooled connection. Not a written,
+        /// sent or delivered request.
+        Observed,
+    }
+
+    #[derive(Default)]
+    pub(super) struct PoolMark {
+        requested: bool,
+        pub(super) seen: AtomicBool,
+    }
+
+    impl PoolMark {
+        pub(super) fn requested() -> Self {
+            Self {
+                requested: true,
+                ..Self::default()
+            }
+        }
+
+        pub(super) fn is_requested(&self) -> bool {
+            self.requested
+        }
+
+        pub(super) fn observed(&self) -> bool {
+            self.requested && self.seen.load(Ordering::SeqCst)
         }
     }
 
@@ -604,13 +732,16 @@ mod tcp_progress {
     thread_local! {
         /// The tracker whose call this thread is polling, only during that poll.
         static CURRENT: RefCell<Option<ConnectorPhaseTracker>> = const { RefCell::new(None) };
+        /// The tracker whose shared send this thread is polling, only during
+        /// that poll. The innermost send polled is the one whose code runs.
+        static CHECKOUT: RefCell<Option<ConnectorPhaseTracker>> = const { RefCell::new(None) };
     }
 
     struct Callsites;
 
     impl Subscriber for Callsites {
         fn register_callsite(&self, meta: &'static Metadata<'static>) -> Interest {
-            if marker(meta).is_some() {
+            if marker(meta).is_some() || pool_reuse(meta) {
                 Interest::always()
             } else {
                 Interest::never()
@@ -618,7 +749,7 @@ mod tcp_progress {
         }
 
         fn enabled(&self, meta: &Metadata<'_>) -> bool {
-            marker(meta).is_some()
+            marker(meta).is_some() || pool_reuse(meta)
         }
 
         fn max_level_hint(&self) -> Option<LevelFilter> {
@@ -626,6 +757,16 @@ mod tcp_progress {
         }
 
         fn event(&self, event: &Event<'_>) {
+            if pool_reuse(event.metadata()) {
+                let _ = CHECKOUT.try_with(|current| {
+                    if let Ok(current) = current.try_borrow() {
+                        if let Some(tracker) = current.as_ref() {
+                            tracker.0.pool.seen.store(true, Ordering::SeqCst);
+                        }
+                    }
+                });
+                return;
+            }
             let Some(mark) = marker(event.metadata()) else {
                 return;
             };
@@ -667,15 +808,19 @@ mod tcp_progress {
     #[cfg(test)]
     pub(super) fn current_is_empty() -> bool {
         CURRENT.with(|current| current.borrow().is_none())
+            && CHECKOUT.with(|current| current.borrow().is_none())
     }
 
-    /// Restores the thread's previous tracker, also on unwind.
-    struct Restore(Option<ConnectorPhaseTracker>);
+    /// Restores the thread's previous tracker in `slot`, also on unwind.
+    struct Restore(
+        &'static std::thread::LocalKey<RefCell<Option<ConnectorPhaseTracker>>>,
+        Option<ConnectorPhaseTracker>,
+    );
 
     impl Drop for Restore {
         fn drop(&mut self) {
-            let previous = self.0.take();
-            let _ = CURRENT.try_with(|current| {
+            let previous = self.1.take();
+            let _ = self.0.try_with(|current| {
                 if let Ok(mut current) = current.try_borrow_mut() {
                     *current = previous;
                 }
@@ -683,20 +828,27 @@ mod tcp_progress {
         }
     }
 
+    fn debug_enabled() -> bool {
+        Level::DEBUG <= STATIC_MAX_LEVEL && Level::DEBUG <= LevelFilter::current()
+    }
+
     /// Runs one poll with this tracker's dispatch as the thread's scoped
     /// default. An existing dispatcher is never shadowed: that poll runs
-    /// unchanged and the call's progress is marked unobserved.
+    /// unchanged and the call's progress is marked unobserved. This module's
+    /// own dispatch, installed by the poll of the send that made this call,
+    /// is not another subscriber; a nested call is still never observed.
     pub(super) fn observe<T>(tracker: &ConnectorPhaseTracker, poll: impl FnOnce() -> T) -> T {
         let dispatch = register();
-        let in_scope = Level::DEBUG <= STATIC_MAX_LEVEL
-            && Level::DEBUG <= LevelFilter::current()
-            && dispatcher::get_default(|current| current.is::<NoSubscriber>());
+        let in_scope = debug_enabled()
+            && dispatcher::get_default(|current| {
+                current.is::<NoSubscriber>() || current.is::<Callsites>()
+            });
         // The thread's previous tracker, once this one is installed.
         let installed = if in_scope {
             CURRENT
                 .try_with(|current| {
                     let mut current = current.try_borrow_mut().ok()?;
-                    Some(current.replace(tracker.clone()))
+                    current.is_none().then(|| current.replace(tracker.clone()))
                 })
                 .ok()
                 .flatten()
@@ -707,8 +859,46 @@ mod tcp_progress {
             tracker.0.tcp.unobserved.store(true, Ordering::SeqCst);
             return poll();
         };
-        let _restore = Restore(previous);
+        let _restore = Restore(&CURRENT, previous);
         dispatcher::with_default(dispatch, poll)
+    }
+
+    /// Runs one poll of an opted-in shared send with its tracker as the
+    /// thread's checkout scope, under this module's dispatch. An existing
+    /// dispatcher is never shadowed: that poll runs unchanged, and only a
+    /// pool reuse seen in this send's own scope is ever recorded.
+    pub(super) fn observe_send<T>(tracker: &ConnectorPhaseTracker, poll: impl FnOnce() -> T) -> T {
+        let dispatch = register();
+        // Some(true) when this module's dispatch is already the default.
+        let own = dispatcher::get_default(|current| {
+            if current.is::<Callsites>() {
+                Some(true)
+            } else if current.is::<NoSubscriber>() {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .filter(|_| debug_enabled());
+        let Some(own) = own else {
+            return poll();
+        };
+        let installed = CHECKOUT
+            .try_with(|current| {
+                let mut current = current.try_borrow_mut().ok()?;
+                Some(current.replace(tracker.clone()))
+            })
+            .ok()
+            .flatten();
+        let Some(previous) = installed else {
+            return poll();
+        };
+        let _restore = Restore(&CHECKOUT, previous);
+        if own {
+            poll()
+        } else {
+            dispatcher::with_default(dispatch, poll)
+        }
     }
 }
 
@@ -723,6 +913,13 @@ mod tests {
     use std::task::Waker;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    /// The scripted receipts here are never a timeout.
+    impl SendFailureTimeout for u8 {
+        fn is_timeout(&self) -> bool {
+            false
+        }
+    }
 
     /// A connector stand-in with scripted readiness. It is not `Clone`, and it
     /// rejects a call on an instance that did not just report readiness.
@@ -1601,7 +1798,7 @@ mod tests {
     fn authorization_connector_tcp_progress_is_claimed_only_when_trustworthy() {
         use tcp_progress::{ATTEMPT, CONNECTED};
         let failure = |tracker: &ConnectorPhaseTracker| {
-            serde_json::to_value(tracker.failure_snapshot().expect("recorded")).unwrap()
+            serde_json::to_value(tracker.failure_snapshot(false).expect("recorded")).unwrap()
         };
         let mark = |tracker: &ConnectorPhaseTracker, marks: u8| {
             tracker.0.tcp.seen.store(marks, Ordering::SeqCst)

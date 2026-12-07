@@ -370,7 +370,7 @@ export class DesktopAckTelemetry {
       const nativeAuthorizationConnector = nativeAuthorization
         ? readNativeAuthorizationConnector(
             result.nativeAuthorizationConnector,
-            nativeAuthorization.native_platform,
+            nativeAuthorization,
           )
         : null;
       const nativeAuthorizationResponse =

@@ -37,6 +37,12 @@ enum Platform {
     Unknown,
 }
 
+impl crate::authorization_connector_diagnostics::SendFailureTimeout for SendFailureReceipt {
+    fn is_timeout(&self) -> bool {
+        self.timeout
+    }
+}
+
 impl Platform {
     fn from_target_os(os: &str) -> Self {
         match os {

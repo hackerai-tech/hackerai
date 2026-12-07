@@ -10793,6 +10793,101 @@ describe("native authorization send receipt", () => {
       expect(connectorKeys(finals()[0].properties)).toHaveLength(4);
     });
 
+    const pooledSnapshot = {
+      version: 3,
+      phase: "not_started",
+      attempts: 0,
+      elapsedMs: null,
+      poolCheckout: "observed",
+    };
+    const windowsTimeout = { ...timedOut, platform: "windows" };
+
+    it("offers and records a Windows send timeout's pooled checkout", async () => {
+      const { calls } = await run(
+        (call) => {
+          channels(call).receipt.onmessage!(windowsTimeout);
+          channels(call).connector.onmessage!(pooledSnapshot);
+          return reject(unavailable);
+        },
+        { nativeOs: "windows" },
+      );
+      expect(calls[0].includeConnectorPoolCheckout).toBe(true);
+      const expected = {
+        native_authorization_connector_version: 3,
+        native_authorization_connector_phase: "not_started",
+        native_authorization_connector_attempts: 0,
+        native_authorization_connector_elapsed_ms: null,
+        native_authorization_connector_pool_checkout: "observed",
+      };
+      const final = finals()[0];
+      expect(final.properties).toMatchObject(expected);
+      expect(connectorKeys(final.properties)).toHaveLength(5);
+      expect(sanitizeDesktopAckEvent(final).properties).toMatchObject(expected);
+    });
+
+    it.each<[string, string, Record<string, unknown>, () => unknown]>([
+      ["unsupported platform", "linux", timedOut, () => pooledSnapshot],
+      [
+        "a send that did not time out",
+        "windows",
+        { ...windowsTimeout, timeout: false },
+        () => pooledSnapshot,
+      ],
+      [
+        "v2",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, version: 2 }),
+      ],
+      [
+        "a connector call",
+        "windows",
+        windowsTimeout,
+        () => ({
+          ...pooledSnapshot,
+          phase: "pending",
+          attempts: 1,
+          elapsedMs: 9,
+        }),
+      ],
+      [
+        "TCP progress beside it",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, tcpProgress: "tcp_connected" }),
+      ],
+      [
+        "an unknown value",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, poolCheckout: "PRIVATE" }),
+      ],
+      [
+        "a negative value",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, poolCheckout: "not_observed" }),
+      ],
+    ])(
+      "drops a pooled checkout snapshot with %s",
+      async (_case, nativeOs, sendReceipt, snapshot) => {
+        const { calls } = await run(
+          (call) => {
+            channels(call).receipt.onmessage!(sendReceipt);
+            channels(call).connector.onmessage!(snapshot());
+            return reject(unavailable);
+          },
+          { nativeOs },
+        );
+        expect(calls[0].includeConnectorPoolCheckout).toBe(
+          nativeOs === "windows" ? true : undefined,
+        );
+        expect(connectorKeys(finals()[0].properties)).toEqual([]);
+        expect(nativeKeys(finals()[0].properties)).toHaveLength(8);
+        expect(JSON.stringify(finals())).not.toContain("PRIVATE");
+      },
+    );
+
     const tcpSnapshot = {
       ...connector,
       version: 2,
@@ -11129,6 +11224,7 @@ describe("native authorization send receipt", () => {
       expect(calls[0]).not.toHaveProperty("onAuthorizationDiagnostic");
       expect(calls[0]).not.toHaveProperty("onAuthorizationConnectorDiagnostic");
       expect(calls[0]).not.toHaveProperty("includeConnectorTcpProgress");
+      expect(calls[0]).not.toHaveProperty("includeConnectorPoolCheckout");
     });
   });
 
