@@ -13,18 +13,20 @@ jest.mock("@/lib/auth/get-user-id", () => ({
 const mockGetFeatureFlagResult = jest.fn();
 const mockCapture = jest.fn();
 const errorListeners = new Set<(error: unknown) => void>();
+const createPostHog = () => ({
+  getFeatureFlagResult: mockGetFeatureFlagResult,
+  capture: mockCapture,
+  on: (event: string, listener: (error: unknown) => void) => {
+    if (event !== "error") return () => {};
+    errorListeners.add(listener);
+    return () => errorListeners.delete(listener);
+  },
+  shutdown: jest.fn(async () => undefined),
+});
+const mockPostHogClient = jest.fn(createPostHog);
 jest.mock("@/app/posthog", () => ({
   __esModule: true,
-  default: () => ({
-    getFeatureFlagResult: mockGetFeatureFlagResult,
-    capture: mockCapture,
-    on: (event: string, listener: (error: unknown) => void) => {
-      if (event !== "error") return () => {};
-      errorListeners.add(listener);
-      return () => errorListeners.delete(listener);
-    },
-    shutdown: jest.fn(async () => undefined),
-  }),
+  default: () => mockPostHogClient(),
 }));
 
 const stored = new Map<string, number>();
@@ -37,8 +39,13 @@ const mockEval = jest.fn(
     return markers.get(key);
   },
 );
+const createRedis = () => ({ scard: mockScard, eval: mockEval });
+const mockCreateRedisClient = jest.fn<
+  ReturnType<typeof createRedis> | null,
+  []
+>(createRedis);
 jest.mock("@/lib/rate-limit/redis", () => ({
-  createRedisClient: () => ({ scard: mockScard, eval: mockEval }),
+  createRedisClient: () => mockCreateRedisClient(),
 }));
 
 const SUBJECT = "free_quota:v2:private-subject";
@@ -63,9 +70,34 @@ const request = () =>
     },
   );
 
+const DIAGNOSTIC_EVENT = "free_agent_activation_status_unavailable";
+/** Parsed status diagnostics; other console rows (storage warnings) are kept. */
+const statusDiagnostics = (warn: jest.SpyInstance) =>
+  warn.mock.calls.flatMap(([row]) => {
+    if (typeof row !== "string") return [];
+    try {
+      const parsed = JSON.parse(row);
+      return parsed?.event === DIAGNOSTIC_EVENT ? [parsed] : [];
+    } catch {
+      return [];
+    }
+  });
+const diagnostic = (cause: string, phase?: string) => ({
+  level: "warn",
+  event: DIAGNOSTIC_EVENT,
+  service: "free-agent-activation",
+  version: 1,
+  status: 503,
+  cause,
+  ...(phase ? { phase } : {}),
+});
+
 describe("GET /api/experiments/free-agent-activation", () => {
   beforeEach(() => {
+    jest.restoreAllMocks();
     jest.clearAllMocks();
+    mockPostHogClient.mockImplementation(createPostHog);
+    mockCreateRedisClient.mockImplementation(createRedis);
     stored.clear();
     markers.clear();
     errorListeners.clear();
@@ -190,5 +222,163 @@ describe("GET /api/experiments/free-agent-activation", () => {
     const response = await GET(request());
     expect(response.status).toBe(503);
     await expect(response.json()).resolves.toEqual({ status: null });
+  });
+
+  describe("503 cause diagnostic", () => {
+    const expectUnavailable = async (response: Response) => {
+      expect(response.status).toBe(503);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      await expect(response.json()).resolves.toEqual({ status: null });
+    };
+
+    it.each<[string, () => void, ReturnType<typeof diagnostic>, boolean]>([
+      [
+        "the flag service request fails",
+        () =>
+          mockGetFeatureFlagResult.mockImplementation(async () => {
+            for (const listener of errorListeners)
+              listener(new Error("network"));
+            return undefined;
+          }),
+        diagnostic("enrollment_unresolved"),
+        false,
+      ],
+      [
+        "the flag lookup rejects",
+        () => mockGetFeatureFlagResult.mockRejectedValue(new Error("network")),
+        diagnostic("enrollment_unresolved"),
+        false,
+      ],
+      [
+        "the stored count cannot be read",
+        () => mockScard.mockRejectedValueOnce(new Error("redis down")),
+        diagnostic("progress_unavailable"),
+        true,
+      ],
+      [
+        // No storage warning is logged on this path.
+        "progress storage is not configured",
+        () => mockCreateRedisClient.mockReturnValue(null),
+        diagnostic("progress_unavailable"),
+        false,
+      ],
+    ])(
+      "records one closed cause row when %s",
+      async (_, arrange, expected, storageWarning) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        arrange();
+
+        await expectUnavailable(await GET(request()));
+
+        expect(statusDiagnostics(warn)).toEqual([expected]);
+        // The existing storage warning is still the only storage signal.
+        const storageRows = warn.mock.calls.filter(
+          ([row]) =>
+            typeof row === "string" &&
+            row.includes("free_agent_activation_storage_unavailable"),
+        );
+        expect(storageRows).toHaveLength(storageWarning ? 1 : 0);
+        const logged = JSON.stringify(warn.mock.calls);
+        for (const secret of [
+          "user_private",
+          SUBJECT,
+          CUTOFF,
+          "network",
+          "redis down",
+        ]) {
+          expect(logged).not.toContain(secret);
+        }
+      },
+    );
+
+    it.each<[string, () => void, string]>([
+      [
+        "identity",
+        () => mockGetUserIDAndPro.mockRejectedValue(new Error("identity boom")),
+        "identity",
+      ],
+      [
+        "enrollment",
+        () =>
+          mockPostHogClient.mockImplementation(() => {
+            throw new Error("client boom");
+          }),
+        "enrollment",
+      ],
+      [
+        "progress",
+        () =>
+          mockCreateRedisClient.mockImplementation(() => {
+            throw new Error("storage boom");
+          }),
+        "progress",
+      ],
+    ])(
+      "records the %s phase of an unexpected failure without its message",
+      async (_, arrange, phase) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        arrange();
+
+        await expectUnavailable(await GET(request()));
+
+        expect(statusDiagnostics(warn)).toEqual([
+          diagnostic("unexpected_error", phase),
+        ]);
+        expect(JSON.stringify(warn.mock.calls)).not.toMatch(
+          /boom|user_private/,
+        );
+      },
+    );
+
+    it.each<[string, () => void, number]>([
+      ["an enrolled status", () => {}, 200],
+      [
+        "a known exclusion",
+        () =>
+          mockGetUserIDAndPro.mockResolvedValue({
+            ...eligibleIdentity,
+            subscription: "pro",
+          }),
+        200,
+      ],
+      [
+        "an authentication failure",
+        () =>
+          mockGetUserIDAndPro.mockRejectedValue(
+            new ChatSDKError("unauthorized:auth"),
+          ),
+        401,
+      ],
+    ])("records nothing for %s", async (_, arrange, status) => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      arrange();
+
+      expect((await GET(request())).status).toBe(status);
+
+      expect(statusDiagnostics(warn)).toEqual([]);
+    });
+
+    it.each<[string, () => void]>([
+      [
+        "a direct unavailable result",
+        () => mockGetFeatureFlagResult.mockRejectedValue(new Error("network")),
+      ],
+      [
+        "an unexpected failure",
+        () => mockGetUserIDAndPro.mockRejectedValue(new Error("boom")),
+      ],
+    ])(
+      "keeps the 503 response when the logger throws on %s",
+      async (_, arrange) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {
+          throw new Error("logger down");
+        });
+        arrange();
+
+        await expectUnavailable(await GET(request()));
+        // Logged once, then not retried through the unexpected-error path.
+        expect(warn).toHaveBeenCalledTimes(1);
+      },
+    );
   });
 });
