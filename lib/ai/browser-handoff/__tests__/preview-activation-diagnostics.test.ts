@@ -1297,6 +1297,11 @@ const STARTED_OPEN_CAPTURE_KEYS = [
 const COMPLETED_OPEN_OPTIONAL_KEYS = [
   "capture_active_other_command_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
+// This connected-deadline marker is exclusive to a failed OPEN (so no queue counts)
+// and is appended by the route last, only into a slot left after every other field.
+const FAILED_OPEN_OPTIONAL_KEYS = [
+  "capture_failed_open_listener_queue_v1",
+] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 const EXIT_3_OR_5_CAPTURE_KEYS: ReadonlyArray<string> = [
   "capture_deadline_diagnostic_version",
   "capture_deadline_phase",
@@ -1324,6 +1329,7 @@ type UnclassifiedCaptureKey = Exclude<
   | (typeof MISSING_SOCKET_CAPTURE_KEYS)[number]
   | (typeof STARTED_OPEN_CAPTURE_KEYS)[number]
   | (typeof COMPLETED_OPEN_OPTIONAL_KEYS)[number]
+  | (typeof FAILED_OPEN_OPTIONAL_KEYS)[number]
   | (typeof OTHER_STAGE_CAPTURE_KEYS)[number]
   | keyof BrowserBridgeFailureContext
 >;

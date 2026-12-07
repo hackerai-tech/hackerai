@@ -2377,3 +2377,164 @@ describe("GET status wait progress", () => {
     });
   });
 });
+
+describe("failed-OPEN listener queue at a delivered status deadline", () => {
+  const frames = (letters: string) =>
+    [...letters].map((letter) => `hp1:${letter}\n`).join("");
+  // The helper's production-shaped exit3 packet for the regime (daemon-program.test.ts):
+  // a sticky OPEN completed with exit 1 beside a live STARTED other wrapper.
+  const legacyPacket =
+    '{"deadline":[1,"awaiting_response"],"wrapper_receipt_version":1,"wrapper_action":"other","wrapper_phase":"started","wrapper_exit":"none","wrapper_session_matches":true,"wrapper_age":"lt10s","open_receipt_version":1,"open_receipt_status":"recorded","w1":3,"k1":6,"l1":[1,1,1],"h1":1,"open_phase":"completed","open_exit":1,"open_session_matches":true,"open_age":"lt60s","close_receipt":[1,"recorded","completed",0,"other_session","older","unavailable"],"open_idle":[1,"15m"],"cv":[1,1,39003]}';
+  const packet = legacyPacket.slice(0, -1) + ',"fq1":3}';
+  const Exit = CommandExitError as unknown as new (message: string) => Error;
+  const deadline = (stdout = packet) =>
+    Object.assign(new Exit("PRIVATE exit"), {
+      result: { exitCode: 3, stdout, stderr: frames("ecwd") },
+    });
+  /** One passive GET whose status wait rejects with this error; nothing else runs. */
+  async function deadlineGet({
+    query = "fresh=1&deferOpen=1&deferWait=1",
+    error = deadline(),
+  }: { query?: string; error?: unknown } = {}) {
+    jest.mocked(getConvexClient).mockImplementation(
+      () =>
+        ({
+          query: async () => sessionRow({ state: "agent" }),
+          mutation: async () => true,
+        }) as never,
+    );
+    const handle = {
+      pid: 1,
+      wait: jest.fn(async () => {
+        throw error;
+      }),
+      get stderr() {
+        return frames("ecwd");
+      },
+      kill: jest.fn(),
+      disconnect: jest.fn(),
+    };
+    const run = jest.fn(
+      async (_command: string, options?: Record<string, unknown>) =>
+        options?.background ? handle : { exitCode: 0, stdout: "" },
+    );
+    jest.mocked(Sandbox.getInfo).mockResolvedValue({
+      state: "running",
+      metadata: VALID,
+    } as never);
+    jest.mocked(Sandbox.connect).mockResolvedValue({
+      files: { read: async () => "default\n" },
+      commands: { run },
+    } as never);
+    const request = getRequest();
+    for (const [name, value] of new URLSearchParams(query))
+      request.nextUrl.searchParams.append(name, value);
+    const response = await get(request, routeContext());
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ state: "disconnected" });
+    return { run, fields: loggedEvent().fields };
+  }
+
+  it.each([
+    ["both deferrals", "fresh=1&deferOpen=1&deferWait=1", "both"],
+    ["only the OPEN deferral", "fresh=1&deferOpen=1", "open"],
+  ])(
+    "logs the closed queue state last for %s, after every unchanged field",
+    async (_case, query, negotiated) => {
+      const { run, fields } = await deadlineGet({ query });
+      const { fields: legacy } = await (async () => {
+        jest.mocked(phLogger.info).mockClear();
+        return deadlineGet({ query, error: deadline(legacyPacket) });
+      })();
+
+      // Only the one opted-in status run; no bridge, screenshot or retry.
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(Object.entries(fields).at(-1)).toEqual([
+        "capture_failed_open_listener_queue_v1",
+        "mixed",
+      ]);
+      const { capture_failed_open_listener_queue_v1: _queue, ...rest } = fields;
+      expect(rest).toEqual(legacy);
+      expect(rest).toMatchObject({
+        failure_stage: "capture_frame",
+        capture_stage: "stream_status",
+        capture_error_kind: "command_exit",
+        capture_command_exit_code: 3,
+        capture_deadline_phase: "awaiting_response",
+        capture_open_exit_code: 1,
+        capture_wrapper_action: "other",
+        capture_negotiated_deferrals_v1: negotiated,
+        capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      });
+      expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|hp1|fq1|\/dev\/shm/);
+    },
+  );
+
+  it.each([
+    ["a WAIT-only negotiation", { query: "fresh=1&deferWait=1" }],
+    ["no negotiation", { query: "fresh=1" }],
+    ["a nonfresh GET", { query: "deferOpen=1&deferWait=1" }],
+    [
+      "an SDK wait deadline",
+      { error: new TimeoutError("PRIVATE deadline_exceeded") },
+    ],
+  ])("omits the queue state for %s", async (_case, options) => {
+    const { fields } = await deadlineGet(options);
+    expect(fields).not.toHaveProperty("capture_failed_open_listener_queue_v1");
+    expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|hp1|fq1/);
+  });
+
+  it("leaves a POST status failure carrying the code unchanged", async () => {
+    connectPostStatus(deadline());
+    const response = await post(
+      postRequest({
+        action: "resume",
+        browserSessionName: "default",
+        requestId: "a".repeat(36),
+      }),
+      routeContext(),
+    );
+
+    expect(response.status).toBe(503);
+    const { event, fields } = loggedEvent();
+    expect(event).toBe("agent_browser_preview_post_unavailable");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_stage: "stream_status",
+      capture_command_exit_code: 3,
+      capture_open_exit_code: 1,
+    });
+    expect(fields).not.toHaveProperty("capture_failed_open_listener_queue_v1");
+  });
+
+  /** POST resume's input port lookup answers; its unopted capture status rejects. */
+  function connectPostStatus(error: unknown) {
+    let statusRuns = 0;
+    const input = {
+      pid: 2,
+      sendStdin: jest.fn(async () => undefined),
+      closeStdin: jest.fn(async () => undefined),
+      wait: jest.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+    };
+    jest.mocked(Sandbox.getInfo).mockResolvedValue({
+      state: "running",
+      metadata: VALID,
+    } as never);
+    jest.mocked(Sandbox.connect).mockResolvedValue({
+      files: { read: async () => "default\n" },
+      commands: {
+        run: async (command: string, options?: Record<string, unknown>) => {
+          if (command.includes("stream_status") && statusRuns++ > 0)
+            throw error;
+          if (command.includes("stream_status"))
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ data: { port: 1 } }),
+            };
+          if (options?.background) return input;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      },
+    } as never);
+  }
+});

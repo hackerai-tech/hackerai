@@ -32,6 +32,7 @@ function expectPacketBudgets(text: string) {
     cp1: _closeProof,
     op1: _preSocketOpen,
     c1: _closePublication,
+    fq1: _failedOpenQueue,
     ...previousContext
   } = JSON.parse(text);
   expect(
@@ -4823,6 +4824,528 @@ it.each([3, 4])(
     expect(d.socket.write.mock.calls).toEqual(plainStatusWire);
   },
 );
+
+// The production regime behind fq1: an opted-in fresh status reaches its original
+// deadline awaiting a reply after the selected session's sticky OPEN completed with
+// exit 1, beside that session's live STARTED other wrapper. q1 is ineligible there.
+const FAILED_OPEN_NOW = 1_800_000_000_000;
+// The production-shaped packet below, measured without the code.
+const PRODUCTION_LEGACY_BYTES = 490;
+const failedOpen = (openAge = 30_000, wrapperAge = 5_000): DaemonOptions => ({
+  now: () => FAILED_OPEN_NOW,
+  receipt: {
+    ...receipt,
+    action: "other",
+    phase: "started",
+    exit: null,
+    at: FAILED_OPEN_NOW - wrapperAge,
+    process: startedWrapper.process,
+    open_receipt_support: 1,
+    k1: 6,
+  },
+  openReceipt: { ...successfulOpen, exit: 1, at: FAILED_OPEN_NOW - openAge },
+  wrapperStat: procStat(),
+});
+const failedOpenWrapper = failedOpen().receipt as Record<string, unknown>;
+const failedOpenRecord = failedOpen().openReceipt as Record<string, unknown>;
+/** That deadline (one pending and one held by default); its exit3 packet and the daemon. */
+const failedOpenDeadline = (
+  request: Record<string, unknown> = openStatus,
+  options: DaemonOptions = {},
+  owned: OwnedState = {},
+) => {
+  const d = queueDaemon({ request, ...failedOpen(), ...options }, owned);
+  return { d, text: atDeadline(d) };
+};
+const openReceiptOpens = (d: ReturnType<typeof daemon>) =>
+  d.openReceipt.mock.calls.filter(([file]) =>
+    file.endsWith("/open-receipt.json"),
+  ).length;
+
+it.each<[string, number, number, string, string]>([
+  ["a lt10s OPEN beside a lt10s wrapper", 4_000, 2_000, "lt10s", "lt10s"],
+  ["a lt60s OPEN beside a lt60s wrapper", 45_000, 30_000, "lt60s", "lt60s"],
+])(
+  "adds only the failed-OPEN queue code at the opted-in status deadline after %s",
+  (_case, openAge, wrapperAge, openLabel, wrapperLabel) => {
+    const options = failedOpen(openAge, wrapperAge);
+    const { d, text } = failedOpenDeadline(openStatus, options);
+    const packet = JSON.parse(text);
+    const { fq1, ...existing } = packet;
+    // One pending (this helper's own connection may be either) and one held.
+    expect(fq1).toBe(3);
+    expect(Object.keys(packet).at(-1)).toBe("fq1");
+    // The same strict exit3 packet as a status without the opt-in.
+    const legacy = failedOpenDeadline(status, options);
+    expect(existing).toEqual(JSON.parse(legacy.text));
+    expect(existing).toMatchObject({
+      deadline: [1, "awaiting_response"],
+      wrapper_action: "other",
+      wrapper_phase: "started",
+      wrapper_session_matches: true,
+      wrapper_age: wrapperLabel,
+      w1: 3,
+      open_phase: "completed",
+      open_exit: 1,
+      open_session_matches: true,
+      open_age: openLabel,
+    });
+    for (const key of ["q1", "e1", "ph1", "ot1", "p1", "op1", "c1"])
+      expect(packet).not.toHaveProperty(key);
+    expect(text).not.toMatch(/open_deferred/);
+    expectPacketBudgets(text);
+    expect(text).not.toMatch(
+      /PRIVATE|314159|271828|123456|424[0-9]|\/proc|\/dev\/shm|default|socket:/,
+    );
+    // One unchanged strict request. Beside the same opt-in whose OPEN exited 2: one
+    // sample, one more read of each record and of the wrapper's procfs stat, after
+    // the walk and before this helper's close.
+    const ineligible = failedOpenDeadline(openStatus, {
+      ...options,
+      openReceipt: { ...(options.openReceipt as object), exit: 2 },
+    });
+    expect(d.socket.write.mock.calls).toEqual(plainStatusWire);
+    expect(legacy.d.openDescriptors).not.toHaveBeenCalled();
+    expect(ineligible.d.openDescriptors).not.toHaveBeenCalled();
+    expect(d.openDescriptors).toHaveBeenCalledTimes(1);
+    expect(receiptOpens(d)).toBe(receiptOpens(ineligible.d) + 1);
+    expect(openReceiptOpens(d)).toBe(openReceiptOpens(ineligible.d) + 1);
+    expect(wrapperStatOpens(d)).toBe(wrapperStatOpens(ineligible.d) + 1);
+    const reread = d.openReceipt.mock.invocationCallOrder.filter(
+      (_, index) => d.openReceipt.mock.calls[index][0] === "/proc/271828/stat",
+    );
+    expect(d.readLink.mock.invocationCallOrder.at(-1)).toBeLessThan(
+      reread.at(-1)!,
+    );
+    expect(reread.at(-1)).toBeLessThan(
+      d.socket.destroy.mock.invocationCallOrder[0],
+    );
+  },
+);
+
+it.each<[string, OwnedState, number]>([
+  ["no connection", { unix: queueTable(), fds: queueFds() }, 0],
+  [
+    "only pending connections",
+    { unix: queueTable(pendingRow, pendingRow), fds: queueFds() },
+    1,
+  ],
+  [
+    "only held connections",
+    { unix: queueTable(...waitRows), fds: queueFds(4243, 4244) },
+    2,
+  ],
+  [
+    "saturating pending and held connections",
+    { unix: queueTable(...saturated), fds: queueFds(...fifteen) },
+    3,
+  ],
+])("reports %s as its fq1 code without any count", (_case, owned, code) => {
+  const { text } = failedOpenDeadline(openStatus, {}, owned);
+  const { fq1, ...existing } = JSON.parse(text);
+  expect(fq1).toBe(code);
+  expect(existing).toEqual(
+    JSON.parse(failedOpenDeadline(status, {}, owned).text),
+  );
+  expect(text).not.toMatch(/"q1"|\b1[56]\b|500[0-9]/);
+});
+
+const failedOpenAt = (age: number) => FAILED_OPEN_NOW - age;
+it.each<[string, Record<string, unknown>, DaemonOptions, OwnedState]>([
+  ["the status has no OPEN opt-in", status, {}, {}],
+  ["a WAIT-only opt-in", { action: "stream_status", defer_wait: true }, {}, {}],
+  [
+    "the status uses the owned-port shortcut",
+    { ...openStatus, owned_port: true },
+    {},
+    {},
+  ],
+  [
+    "the request is a fresh screenshot",
+    { ...screenshotRequest, defer_open: true },
+    {},
+    {},
+  ],
+  [
+    "a successful OPEN",
+    openStatus,
+    { openReceipt: { ...failedOpenRecord, exit: 0 } },
+    {},
+  ],
+  ...[2, 255, -9, null].map(
+    (exit) =>
+      [
+        `an OPEN that completed with exit ${JSON.stringify(exit)}`,
+        openStatus,
+        { openReceipt: { ...failedOpenRecord, exit } },
+        {},
+      ] as [string, Record<string, unknown>, DaemonOptions, OwnedState],
+  ),
+  [
+    "a still-running OPEN",
+    openStatus,
+    { openReceipt: { ...failedOpenRecord, phase: "started", exit: null } },
+    {},
+  ],
+  [
+    "a lt5m OPEN",
+    openStatus,
+    { openReceipt: { ...failedOpenRecord, at: failedOpenAt(120_000) } },
+    {},
+  ],
+  [
+    "a future-dated OPEN",
+    openStatus,
+    { openReceipt: { ...failedOpenRecord, at: failedOpenAt(-1_000) } },
+    {},
+  ],
+  [
+    "a lt5m wrapper",
+    openStatus,
+    { receipt: { ...failedOpenWrapper, at: failedOpenAt(90_000) } },
+    {},
+  ],
+  [
+    "another session's OPEN",
+    openStatus,
+    { openReceipt: { ...failedOpenRecord, session_key: "f".repeat(64) } },
+    {},
+  ],
+  [
+    "another session's wrapper",
+    openStatus,
+    { receipt: { ...failedOpenWrapper, session_key: "f".repeat(64) } },
+    {},
+  ],
+  [
+    "a completed other wrapper",
+    openStatus,
+    { receipt: { ...failedOpenWrapper, phase: "completed", exit: 0 } },
+    {},
+  ],
+  [
+    "a STARTED OPEN wrapper",
+    openStatus,
+    { receipt: { ...failedOpenWrapper, action: "open" } },
+    {},
+  ],
+  [
+    "a STARTED CLOSE wrapper",
+    openStatus,
+    { receipt: { ...failedOpenWrapper, action: "close" } },
+    {},
+  ],
+  [
+    "an older writer without the sticky OPEN",
+    openStatus,
+    { receipt: { ...failedOpenWrapper, open_receipt_support: undefined } },
+    {},
+  ],
+  ["the wrapper is not live", openStatus, { wrapperStatError: "ENOENT" }, {}],
+  [
+    "the wrapper is a zombie",
+    openStatus,
+    { wrapperStat: procStat({ state: "Z" }) },
+    {},
+  ],
+  [
+    "another wrapper incarnation",
+    openStatus,
+    { wrapperStat: procStat({ ticks: "999" }) },
+    {},
+  ],
+  [
+    "the wrapper completes during the sample",
+    openStatus,
+    {},
+    { afterWalk: { receipt: { ...failedOpenWrapper, phase: "completed" } } },
+  ],
+  [
+    "a newer wrapper replaces it during the sample",
+    openStatus,
+    {},
+    {
+      afterWalk: {
+        receipt: { ...failedOpenWrapper, at: failedOpenAt(1_000) },
+      },
+    },
+  ],
+  [
+    "another incarnation replaces it during the sample",
+    openStatus,
+    {},
+    {
+      afterWalk: {
+        receipt: { ...failedOpenWrapper, process: [1, 271828, "123457"] },
+      },
+    },
+  ],
+  [
+    "another session's wrapper replaces it during the sample",
+    openStatus,
+    {},
+    {
+      afterWalk: {
+        receipt: { ...failedOpenWrapper, session_key: "f".repeat(64) },
+      },
+    },
+  ],
+  [
+    "a new OPEN starts during the sample",
+    openStatus,
+    {},
+    {
+      afterWalk: {
+        openReceipt: { ...failedOpenRecord, phase: "started", exit: null },
+      },
+    },
+  ],
+  [
+    "a successful OPEN replaces the sticky record during the sample",
+    openStatus,
+    {},
+    { afterWalk: { openReceipt: { ...failedOpenRecord, exit: 0 } } },
+  ],
+  [
+    "another failed OPEN replaces the sticky record during the sample",
+    openStatus,
+    {},
+    {
+      afterWalk: {
+        openReceipt: { ...failedOpenRecord, at: failedOpenAt(2_000) },
+      },
+    },
+  ],
+  [
+    "the sticky record disappears during the sample",
+    openStatus,
+    {},
+    { afterWalk: { openReceipt: undefined } },
+  ],
+  ["the socket is replaced", openStatus, {}, { walkDrift: "socket" }],
+  ["the PID sidecar is replaced", openStatus, {}, { walkDrift: "pid" }],
+  [
+    "the wrapper exits during the sample",
+    openStatus,
+    {},
+    { walkDrift: "wrapper" },
+  ],
+  ["no queue is verified", openStatus, {}, { unix: undefined }],
+  [
+    "a held connection the daemon does not own",
+    openStatus,
+    {},
+    { unix: queueTable(heldRow(4243)), fds: queueFds() },
+  ],
+  [
+    "the sample exceeds its 20 ms budget",
+    openStatus,
+    {
+      clock: (() => {
+        let ns = BigInt(0);
+        return () => (ns += BigInt(15_000_000));
+      })(),
+    },
+    {},
+  ],
+])(
+  "keeps the unchanged exit3 packet without the failed-OPEN queue code when %s",
+  (_case, request, options, owned) => {
+    const { text } = failedOpenDeadline(request, options, owned);
+    const packet = JSON.parse(text);
+    expect(packet).not.toHaveProperty("fq1");
+    expect(packet.deadline).toEqual([1, "awaiting_response"]);
+    expect(text).not.toMatch(/open_deferred|PRIVATE|31415|271828|424[0-9]/);
+  },
+);
+
+it.each<[string, Record<string, unknown>, DaemonOptions]>([
+  ["the status has no OPEN opt-in", status, {}],
+  [
+    "the request is a fresh screenshot",
+    { ...screenshotRequest, defer_open: true },
+    {},
+  ],
+  [
+    "an OPEN that exited 2",
+    openStatus,
+    { openReceipt: { ...failedOpenRecord, exit: 2 } },
+  ],
+  [
+    "a lt5m OPEN",
+    openStatus,
+    { openReceipt: { ...failedOpenRecord, at: failedOpenAt(120_000) } },
+  ],
+  [
+    "a lt5m wrapper",
+    openStatus,
+    { receipt: { ...failedOpenWrapper, at: failedOpenAt(90_000) } },
+  ],
+  [
+    "another session's OPEN",
+    openStatus,
+    { openReceipt: { ...failedOpenRecord, session_key: "f".repeat(64) } },
+  ],
+  [
+    "a completed other wrapper",
+    openStatus,
+    { receipt: { ...failedOpenWrapper, phase: "completed", exit: 0 } },
+  ],
+  ["the wrapper is not live", openStatus, { wrapperStatError: "ENOENT" }],
+  [
+    "the wrapper is a zombie",
+    openStatus,
+    { wrapperStat: procStat({ state: "Z" }) },
+  ],
+  [
+    "another wrapper incarnation",
+    openStatus,
+    { wrapperStat: procStat({ ticks: "999" }) },
+  ],
+])("takes no listener sample or reread when %s", (_case, request, options) => {
+  const { d, text } = failedOpenDeadline(request, options);
+  expect(JSON.parse(text)).not.toHaveProperty("fq1");
+  expect(d.openDescriptors).not.toHaveBeenCalled();
+  expect(d.openReceipt.mock.calls.map(([file]) => file)).not.toContain(
+    "/proc/net/unix",
+  );
+});
+
+it("omits the failed-OPEN queue code when both records age past a minute by the reread", () => {
+  let d: ReturnType<typeof daemon> | undefined;
+  // The guest clock advances 20 s once the one sample starts walking descriptors.
+  const now = () =>
+    FAILED_OPEN_NOW + (d?.openDescriptors.mock.calls.length ? 20_000 : 0);
+  d = queueDaemon({
+    request: openStatus,
+    ...failedOpen(45_000, 45_000),
+    now,
+  });
+  const packet = JSON.parse(atDeadline(d));
+  expect(d.openDescriptors).toHaveBeenCalledTimes(1);
+  expect(packet).toMatchObject({ open_age: "lt60s", wrapper_age: "lt60s" });
+  expect(packet).not.toHaveProperty("fq1");
+});
+
+it.each<[string, string[], string]>([
+  ["the connecting deadline", [], "connecting"],
+  [
+    "a partial-response deadline",
+    ["connect", '{"PRIVATE":'],
+    "partial_response",
+  ],
+])(
+  "never samples or adds the failed-OPEN queue code at %s",
+  (_case, events, phase) => {
+    const d = queueDaemon({ request: openStatus, ...failedOpen() });
+    for (const event of events)
+      if (event === "connect") d.socket.emit(event);
+      else d.socket.emit("data", event);
+    d.timeout();
+    expect(d.exit.mock.calls).toEqual([[3]]);
+    const text = d.output.mock.calls[0][0];
+    expect(JSON.parse(text).deadline).toEqual([1, phase]);
+    expect(text).not.toMatch(/"fq1"|"q1"|PRIVATE/);
+    expect(d.openDescriptors).not.toHaveBeenCalled();
+  },
+);
+
+it("appends the failed-OPEN queue code only into spare cap, displacing nothing", () => {
+  const complete = failedOpenDeadline().text;
+  const { fq1, ...existing } = JSON.parse(complete);
+  expect(fq1).toBe(3);
+  const charged = (chargedBytes: number, request = openStatus) =>
+    JSON.parse(failedOpenDeadline(request, { chargedBytes }).text);
+  // Exactly at the cap it stays, last.
+  const fits = 544 - Buffer.byteLength(complete);
+  expect(charged(fits)).toEqual({ ...existing, fq1 });
+  // One byte over: exactly the packet without it, as the status without the opt-in.
+  expect(charged(fits + 1)).toEqual(existing);
+  expect(charged(fits + 1, status)).toEqual(existing);
+  // Where the existing order already drops older fields, the packet is still exactly
+  // the one a status without the opt-in gets at that same charge.
+  const legacyText = failedOpenDeadline(status).text;
+  for (const over of [1, 12, 40]) {
+    const chargedBytes = 544 - Buffer.byteLength(legacyText) + over;
+    expect(charged(chargedBytes)).toEqual(charged(chargedBytes, status));
+    expect(charged(chargedBytes)).not.toHaveProperty("fq1");
+  }
+});
+
+it("keeps every existing field and appends the failed-OPEN queue code to a production-shaped packet", () => {
+  const request = {
+    action: "stream_status",
+    defer_wait: true,
+    defer_open: true,
+    recognize_closed: true,
+    observe_progress: true,
+  };
+  const current = {
+    ...failedOpenWrapper,
+    // The failed OPEN's own result, carried by the STARTED other wrapper.
+    lr: [1, 1, 1],
+    history: [1, true, false],
+    close_receipt_support: 1,
+  };
+  const options: DaemonOptions = {
+    receipt: current,
+    openReceipt: {
+      ...failedOpenRecord,
+      idle_env_version: 1,
+      idle_env: "15m",
+      o1: 0,
+    },
+    closeReceipt: {
+      ...receipt,
+      session_key: "f".repeat(64),
+      at: failedOpenAt(600_000),
+      exit: 0,
+    },
+    cliReceipt: [1, 1, 39003],
+  };
+  const legacy = failedOpenDeadline(
+    { ...request, defer_open: undefined },
+    options,
+  );
+  const { d, text } = failedOpenDeadline(request, options);
+  const packet = JSON.parse(text);
+  const { fq1, ...context } = packet;
+  expect(fq1).toBe(3);
+  // Every field the older packet carried, in the same order, then fq1 last.
+  expect(Object.keys(packet)).toEqual([
+    ...Object.keys(JSON.parse(legacy.text)),
+    "fq1",
+  ]);
+  expect(context).toEqual(JSON.parse(legacy.text));
+  expect(Buffer.byteLength(legacy.text)).toBe(PRODUCTION_LEGACY_BYTES);
+  expect(Buffer.byteLength(text)).toBe(PRODUCTION_LEGACY_BYTES + 8);
+  expect(context).toMatchObject({
+    deadline: [1, "awaiting_response"],
+    wrapper_action: "other",
+    wrapper_phase: "started",
+    w1: 3,
+    k1: 6,
+    l1: [1, 1, 1],
+    h1: 1,
+    open_exit: 1,
+    open_idle: [1, "15m"],
+    close_receipt: [
+      1,
+      "recorded",
+      "completed",
+      0,
+      "other_session",
+      "older",
+      "unavailable",
+    ],
+    cv: [1, 1, 39003],
+  });
+  expectPacketBudgets(text);
+  // One unchanged strict request and the unchanged progress frames.
+  expect(d.socket.write.mock.calls).toEqual(plainStatusWire);
+  expect(d.stderr()).toBe("hp1:e\nhp1:c\nhp1:w\nhp1:d\n");
+  expect(legacy.d.stderr()).toBe(d.stderr());
+});
 
 /** One filesystem entry; hard links share the same object and so its identity. */
 type FsNode = {

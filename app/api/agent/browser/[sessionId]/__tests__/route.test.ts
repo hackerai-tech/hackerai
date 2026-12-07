@@ -731,6 +731,155 @@ it.each([
   },
 );
 
+/** The helper's typed failed-OPEN status deadline, with its delivered progress. */
+const failedOpenContext: Partial<BrowserCaptureFailureContext> = {
+  capture_stage: "stream_status",
+  capture_error_kind: "command_exit",
+  capture_command_exit_code: 3,
+  capture_deadline_diagnostic_version: 1,
+  capture_deadline_phase: "awaiting_response",
+  capture_wrapper_receipt_version: 1,
+  capture_wrapper_action: "other",
+  capture_wrapper_phase: "started",
+  capture_wrapper_exit_code: "none",
+  capture_wrapper_session_matches: true,
+  capture_wrapper_age: "lt10s",
+  capture_wrapper_process_version: 1,
+  capture_wrapper_process_visibility: "same_incarnation_visible",
+  capture_open_receipt_version: 1,
+  capture_open_receipt_status: "recorded",
+  capture_open_phase: "completed",
+  capture_open_exit_code: 1,
+  capture_open_session_matches: true,
+  capture_open_age: "lt60s",
+  capture_sdk_delivered_exit_progress_v1: "write_deadline",
+  capture_failed_open_listener_queue_v1: "pending_only",
+};
+/** One fresh opted-in GET whose capture reports this context, then fails. */
+const failedOpenGet = async (
+  context: Record<string, unknown>,
+  query = "deferOpen=1&deferWait=1",
+  fresh = true,
+) => {
+  mockState = "agent";
+  mockCapture.mockImplementationOnce(async (...args) => {
+    const report = args.at(-2) as (context: Record<string, unknown>) => void;
+    report(context);
+    throw new Error("PRIVATE capture failure");
+  });
+  const response = await preview(fresh, undefined, query);
+  expect(response.status).toBe(503);
+  expect(await response.json()).toEqual({ state: "disconnected" });
+  expect(phLogger.info).toHaveBeenCalledTimes(1);
+  const [event, fields] = jest.mocked(phLogger.info).mock.calls[0];
+  expect(event).toBe("agent_browser_preview_get_unavailable");
+  expect(JSON.stringify(fields)).not.toContain("PRIVATE");
+  return fields ?? {};
+};
+
+it("logs the failed-OPEN queue state in the final spare slot only, displacing nothing", async () => {
+  const filler = (count: number) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+    );
+  const base = await failedOpenGet(failedOpenContext);
+  expect(Object.entries(base).at(-1)).toEqual([
+    "capture_failed_open_listener_queue_v1",
+    "pending_only",
+  ]);
+  expect(base).toMatchObject({
+    capture_negotiated_deferrals_v1: "both",
+    capture_sdk_delivered_exit_progress_v1: "write_deadline",
+  });
+  // Every other field, without the code, as the route logged it before.
+  const others = Object.keys(base).length - 1;
+  for (const [count, keeps] of [
+    [71 - others, true],
+    [72 - others, false],
+  ] as const) {
+    jest.mocked(phLogger.info).mockClear();
+    const fields = await failedOpenGet({
+      ...filler(count),
+      ...failedOpenContext,
+    });
+    expect(Object.keys(fields).length).toBeLessThanOrEqual(72);
+    expect(fields).toMatchObject({
+      ...filler(count),
+      capture_negotiated_deferrals_v1: "both",
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      request_id: previewRequestId,
+    });
+    if (keeps) {
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(Object.entries(fields).at(-1)).toEqual([
+        "capture_failed_open_listener_queue_v1",
+        "pending_only",
+      ]);
+    } else {
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(fields).not.toHaveProperty(
+        "capture_failed_open_listener_queue_v1",
+      );
+    }
+  }
+});
+
+it.each<[string, Record<string, unknown>, string, boolean]>([
+  ["a WAIT-only negotiation", {}, "deferWait=1", true],
+  ["no negotiation", {}, "", true],
+  ["a nonfresh GET", {}, "deferOpen=1&deferWait=1", false],
+  ["a successful OPEN", { capture_open_exit_code: 0 }, "deferOpen=1", true],
+  ["an OPEN that exited 2", { capture_open_exit_code: 2 }, "deferOpen=1", true],
+  ["a lt5m OPEN", { capture_open_age: "lt5m" }, "deferOpen=1", true],
+  ["a lt5m wrapper", { capture_wrapper_age: "lt5m" }, "deferOpen=1", true],
+  [
+    "another session's OPEN",
+    { capture_open_session_matches: false },
+    "deferOpen=1",
+    true,
+  ],
+  [
+    "a latest OPEN wrapper",
+    { capture_wrapper_action: "open" },
+    "deferOpen=1",
+    true,
+  ],
+  [
+    "a changed wrapper incarnation",
+    { capture_wrapper_process_visibility: "incarnation_changed" },
+    "deferOpen=1",
+    true,
+  ],
+  [
+    "a connecting deadline",
+    { capture_deadline_phase: "connecting" },
+    "deferOpen=1",
+    true,
+  ],
+  ["another exit", { capture_command_exit_code: 6 }, "deferOpen=1", true],
+  [
+    "the fresh screenshot",
+    { capture_stage: "fresh_screenshot" },
+    "deferOpen=1",
+    true,
+  ],
+])(
+  "omits the failed-OPEN queue state for %s, keeping the event otherwise unchanged",
+  async (_case, override, query, fresh) => {
+    const fields = await failedOpenGet(
+      { ...failedOpenContext, ...override },
+      query,
+      fresh,
+    );
+    expect(fields).not.toHaveProperty("capture_failed_open_listener_queue_v1");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      ...override,
+    });
+  },
+);
+
 // Only a fresh GET on the active Agent browser skips the frame bridge; it
 // is display-only, and its deferrals still need their own valid negotiation.
 it.each([
