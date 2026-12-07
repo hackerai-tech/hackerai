@@ -12,6 +12,7 @@ import { useAccessToken, useAuth } from "@workos-inc/authkit-nextjs/components";
 import { SHARED_TOKEN_KEY } from "@/lib/auth/shared-token";
 
 let mockDesktopBridgeActive = false;
+let mockHasPendingComposerWork: (() => boolean) | undefined;
 
 jest.mock("@/app/hooks/useSandboxPreference", () => {
   const setSandboxPreference = jest.fn();
@@ -19,15 +20,22 @@ jest.mock("@/app/hooks/useSandboxPreference", () => {
   const resetSandboxPreference = jest.fn();
 
   return {
-    useSandboxPreference: () => ({
-      sandboxPreference: "e2b",
-      hasExplicitSandboxPreference: false,
-      setSandboxPreference,
-      resetSandboxPreference,
-      desktopBridgeActive: mockDesktopBridgeActive,
-      desktopBridgeStatus: mockDesktopBridgeActive ? "connected" : "idle",
-      retryDesktopBridge,
-    }),
+    useSandboxPreference: (
+      _authenticated: boolean,
+      _ownerId: string | undefined,
+      hasPendingComposerWork?: () => boolean,
+    ) => {
+      mockHasPendingComposerWork = hasPendingComposerWork;
+      return {
+        sandboxPreference: "e2b",
+        hasExplicitSandboxPreference: false,
+        setSandboxPreference,
+        resetSandboxPreference,
+        desktopBridgeActive: mockDesktopBridgeActive,
+        desktopBridgeStatus: mockDesktopBridgeActive ? "connected" : "idle",
+        retryDesktopBridge,
+      };
+    },
   };
 });
 
@@ -161,6 +169,7 @@ describe("GlobalStateProvider agent defaults", () => {
     jest.clearAllMocks();
     jest.useRealTimers();
     mockDesktopBridgeActive = false;
+    mockHasPendingComposerWork = undefined;
     mockDetectedPlatform = { platform: "macos" };
     delete window.__TAURI_INTERNALS__;
     window.history.pushState({}, "", "/");
@@ -174,6 +183,52 @@ describe("GlobalStateProvider agent defaults", () => {
       Promise.resolve({ ok: false }),
     ) as unknown as typeof fetch;
     mockAuthUser([]);
+  });
+
+  it("prevents a reconnect reload while attachments or local follow-ups exist", async () => {
+    const observations: (boolean | undefined)[] = [];
+    const check = () => observations.push(mockHasPendingComposerWork?.());
+    function ComposerWorkProbe() {
+      const { setUploadedFiles, queueMessage, clearQueue } = useGlobalState();
+      return (
+        <button
+          onClick={() => {
+            check();
+            setUploadedFiles([
+              {
+                file: new File(["draft"], "draft.txt"),
+                storage: "local-desktop",
+                uploading: false,
+                uploaded: true,
+              },
+            ]);
+            check();
+            setUploadedFiles([]);
+            check();
+            queueMessage("A local follow-up");
+            check();
+            clearQueue();
+            check();
+          }}
+        >
+          Check composer work
+        </button>
+      );
+    }
+
+    await act(async () => {
+      render(
+        <GlobalStateProvider>
+          <ComposerWorkProbe />
+        </GlobalStateProvider>,
+      );
+    });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Check composer work" }),
+      );
+    });
+    expect(observations).toEqual([false, true, false, true, false]);
   });
 
   it("does not rerender an action-only consumer for unrelated state", () => {

@@ -78,7 +78,7 @@ function publishStaleTokenAction(state: ConvexAuthProviderState) {
 }
 
 jest.mock("sonner", () => ({
-  toast: { error: jest.fn() },
+  toast: { error: jest.fn(), info: jest.fn() },
 }));
 const { toast } = require("sonner") as typeof import("sonner");
 
@@ -327,10 +327,10 @@ describe("useSandboxPreference", () => {
       convexAuth = { isLoading, isAuthenticated };
     };
     type Props = { authenticated: boolean; ownerId?: string };
-    const mountConsumer = () =>
+    const mountConsumer = (hasPendingComposerWork?: () => boolean) =>
       renderHook(
         ({ authenticated, ownerId }: Props) =>
-          useSandboxPreference(authenticated, ownerId),
+          useSandboxPreference(authenticated, ownerId, hasPendingComposerWork),
         { initialProps: { authenticated: true, ownerId: "user-a" } as Props },
       );
     const flush = () => act(async () => {});
@@ -707,6 +707,32 @@ describe("useSandboxPreference", () => {
           await waitFor(() => expect(configs).toHaveLength(2));
           expect(mockReloadDocument).toHaveBeenCalledTimes(1);
           expect(view.result.current.desktopBridgeStatus).toBe("connecting");
+        } finally {
+          await signOut(view);
+        }
+      });
+
+      it("keeps Reconnect available while a reload would discard composer work", async () => {
+        setStaleProviderState("token_recovery");
+        let hasPendingComposerWork = true;
+        const view = mountConsumer(() => hasPendingComposerWork);
+        try {
+          await waitForParkedStart(view);
+          act(() => view.result.current.retryDesktopBridge());
+          await flush();
+          expect(configs).toHaveLength(1);
+          expect(mockReloadDocument).not.toHaveBeenCalled();
+          expect(toast.info).toHaveBeenCalledWith(
+            "Reconnect needs to reload the app",
+            expect.objectContaining({
+              description:
+                "Remove any attached files or queued messages, then try again.",
+            }),
+          );
+
+          hasPendingComposerWork = false;
+          act(() => view.result.current.retryDesktopBridge());
+          expect(mockReloadDocument).toHaveBeenCalledTimes(1);
         } finally {
           await signOut(view);
         }

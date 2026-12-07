@@ -809,6 +809,13 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   const { queueBehavior, setQueueBehavior, agentSteeringEnabled } =
     useFollowUpBehavior(user?.id);
 
+  // Native draft files and local follow-ups can exist only in memory. Read
+  // both stores at the click so a reload never races a new attachment or turn.
+  const hasPendingComposerWork = useCallback(
+    () => getUploadedFiles().length > 0 || queuesRef.current.size > 0,
+    [getUploadedFiles],
+  );
+
   // Tauri detection + sandbox preference (co-located in a custom hook)
   const {
     sandboxPreference,
@@ -818,7 +825,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     desktopBridgeStatus,
     desktopEnvironmentId,
     retryDesktopBridge,
-  } = useSandboxPreference(!!user, user?.id);
+  } = useSandboxPreference(!!user, user?.id, hasPendingComposerWork);
 
   const [agentPermissionMode, setAgentPermissionMode] =
     useState<AgentPermissionMode>(() => readAgentPermissionMode());

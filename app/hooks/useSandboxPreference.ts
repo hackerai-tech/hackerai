@@ -411,6 +411,7 @@ export function useSandboxPreference(
   // In memory only: distinguishes an account replacement that keeps
   // isAuthenticated true while registration waits.
   ownerId?: string,
+  hasPendingComposerWork?: () => boolean,
 ): SandboxPreferenceState {
   const [desktopBridgeActive, setDesktopBridgeActive] = useState(false);
   const [desktopBridgeStatus, setDesktopBridgeStatus] =
@@ -902,17 +903,32 @@ export function useSandboxPreference(
   // wait on that same auth. Automatic recovery only restarts the transport.
   const retryDesktopBridge = useCallback(() => {
     if (!isAuthenticated || !isTauriEnvironment()) return;
-    if (
-      shouldReloadForStaleAuthAction(committedOwnerId, authConsumer) &&
-      requestClientStalenessReload({
-        storage: readReloadStorage(),
-        reload: reloadDocument,
-        requirePersistedCooldown: true,
-      })
-    )
-      return;
+    if (shouldReloadForStaleAuthAction(committedOwnerId, authConsumer)) {
+      if (hasPendingComposerWork?.()) {
+        toast.info("Reconnect needs to reload the app", {
+          description:
+            "Remove any attached files or queued messages, then try again.",
+          id: "desktop-reconnect-pending-work",
+        });
+        return;
+      }
+      if (
+        requestClientStalenessReload({
+          storage: readReloadStorage(),
+          reload: reloadDocument,
+          requirePersistedCooldown: true,
+        })
+      )
+        return;
+    }
     restartDesktopBridge();
-  }, [isAuthenticated, committedOwnerId, authConsumer, restartDesktopBridge]);
+  }, [
+    isAuthenticated,
+    committedOwnerId,
+    authConsumer,
+    hasPendingComposerWork,
+    restartDesktopBridge,
+  ]);
 
   useEffect(() => {
     if (!isAuthenticated || !isTauriEnvironment()) return;
