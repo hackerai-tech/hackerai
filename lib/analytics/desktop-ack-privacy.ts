@@ -330,7 +330,7 @@ export function sanitizeDesktopAckEvent<
     const nativeAuthorizationConnector = nativeAuthorizationDiagnostic
       ? readNativeAuthorizationConnector(
           event.properties,
-          nativeAuthorizationDiagnostic.native_platform,
+          nativeAuthorizationDiagnostic,
         )
       : null;
     // The response group is validated on its own, as the same kind of data

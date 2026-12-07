@@ -1123,6 +1123,7 @@ async fn redeem_authorized_message<R: tauri::Runtime>(
         None::<fn(authorization_response_diagnostics::ResponseReadTiming)>,
         false,
         false,
+        false,
     )
     .await
 }
@@ -1131,6 +1132,8 @@ async fn redeem_authorized_message<R: tauri::Runtime>(
 /// timing only when the connector and timing observers also exist.
 /// `include_connector_tcp_progress` is honored only on Windows beside the
 /// connector observer, and only for the send failure's snapshot.
+/// `include_connector_pool_checkout` likewise, only for the shared Windows
+/// stream client.
 #[allow(clippy::too_many_arguments)]
 async fn redeem_authorized_message_observed<R: tauri::Runtime, F, G, H, I, J>(
     authorization_id: &str,
@@ -1144,6 +1147,7 @@ async fn redeem_authorized_message_observed<R: tauri::Runtime, F, G, H, I, J>(
     response_read_timing_observer: Option<J>,
     include_read_timing_connector: bool,
     include_connector_tcp_progress: bool,
+    include_connector_pool_checkout: bool,
 ) -> Result<serde_json::Value, String>
 where
     F: FnOnce(
@@ -1186,6 +1190,7 @@ where
         &endpoint,
         connector_phase_observer,
         include_connector_tcp_progress,
+        include_connector_pool_checkout,
     )
     .map_err(|_| "Desktop authorization client unavailable".to_string())?;
     let request = client
@@ -1475,6 +1480,11 @@ struct AuthorizedStreamRequest<R: tauri::Runtime> {
     // makes that channel's send failure snapshot v2 with the single call's
     // TCP progress when trustworthy. Anything else keeps the exact v1.
     include_connector_tcp_progress: Option<serde_json::Value>,
+    // Only literal `true`, beside the connector channel and only on Windows,
+    // makes that channel's snapshot of a send timeout with no connector call
+    // v3 when that send was seen checking out a pooled connection. Anything
+    // else keeps the exact v1 or v2.
+    include_connector_pool_checkout: Option<serde_json::Value>,
     // Only literal `true` opts in to the fence origin beside the exact fence
     // rejection; anything else keeps every rejection an exact string.
     include_stream_fence_origin: Option<serde_json::Value>,
@@ -1565,6 +1575,9 @@ impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
             ))?,
             include_connector_tcp_progress: CommandArg::from_command(item(
                 "includeConnectorTcpProgress",
+            ))?,
+            include_connector_pool_checkout: CommandArg::from_command(item(
+                "includeConnectorPoolCheckout",
             ))?,
             include_stream_fence_origin: CommandArg::from_command(item(
                 "includeStreamFenceOrigin",
@@ -1763,6 +1776,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         on_authorization_response_read_timing_diagnostic,
         include_response_read_timing_connector,
         include_connector_tcp_progress,
+        include_connector_pool_checkout,
         include_stream_fence_origin,
         include_stream_fence_cleanup,
         include_stream_fence_windows_taskkill,
@@ -1877,6 +1891,9 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_response_read_timing_connector == Some(serde_json::Value::Bool(true)),
         // Likewise the v1 connector snapshot; ignored off Windows.
         cfg!(windows) && include_connector_tcp_progress == Some(serde_json::Value::Bool(true)),
+        // Likewise; v3 only for a send timeout seen checking out a pooled
+        // connection.
+        cfg!(windows) && include_connector_pool_checkout == Some(serde_json::Value::Bool(true)),
     )
     .await?;
     authorized_operation_type(&message, &["command"])?;
@@ -3133,6 +3150,7 @@ mod tests {
                                 body["includeStreamFenceDarwinStop"] = value.clone();
                                 body["includeResponseReadTimingConnector"] = value.clone();
                                 body["includeConnectorTcpProgress"] = value.clone();
+                                body["includeConnectorPoolCheckout"] = value.clone();
                             }
                         }
                         let response = get_ipc_response(

@@ -30,12 +30,14 @@ static SHARED: SharedClient = SharedClient::new();
 
 /// The client for one authorization POST to `endpoint`, already derived from
 /// the validated loaded origin, with the connector report for that POST
-/// alone. Run the send `within` the report's scope.
+/// alone. Run the send `within` the report's scope. `pool_checkout` applies
+/// only to the shared Windows client.
 pub(crate) fn client<H>(
     operation: Operation,
     endpoint: &str,
     connector_observer: Option<H>,
     tcp_progress: bool,
+    pool_checkout: bool,
 ) -> reqwest::Result<(reqwest::Client, Option<ConnectorPhaseReport<H>>)>
 where
     H: FnOnce(ConnectorPhaseSnapshot),
@@ -46,7 +48,7 @@ where
         })?;
         return Ok((
             client,
-            observe_shared_send(connector_observer, tcp_progress),
+            observe_shared_send(connector_observer, tcp_progress, pool_checkout),
         ));
     }
     let (builder, report) =
@@ -538,11 +540,18 @@ mod shared_tests {
         snapshots: Vec<serde_json::Value>,
         /// The same record as read at a response's headers.
         at_headers: Option<serde_json::Value>,
+        /// Whether this send's own scope saw a pool checkout.
+        pool_seen: bool,
     }
 
     /// One send with the connector channel and, as the native stream send
     /// on Windows, the TCP progress opt-in (ignored elsewhere).
     async fn observed(request: reqwest::RequestBuilder) -> Observed {
+        observed_with(request, false).await
+    }
+
+    /// As `observed`, with or without the pool checkout opt-in.
+    async fn observed_with(request: reqwest::RequestBuilder, pool_checkout: bool) -> Observed {
         let snapshots = Arc::new(Mutex::new(Vec::new()));
         let delivered = snapshots.clone();
         let report = observe_shared_send(
@@ -553,6 +562,7 @@ mod shared_tests {
                     .push(serde_json::to_value(snapshot).unwrap())
             }),
             true,
+            pool_checkout,
         )
         .unwrap();
         let (scope, probe) = (report.scope(), report.probe());
@@ -587,6 +597,26 @@ mod shared_tests {
             send_failures: failures.load(Ordering::SeqCst),
             snapshots,
             at_headers,
+            pool_seen: probe.pool_checkout_seen(),
+        }
+    }
+
+    /// The exact legacy snapshot of a send that made no connector call.
+    fn not_started_v1() -> serde_json::Value {
+        serde_json::json!({
+            "version": 1, "phase": "not_started", "attempts": 0, "elapsedMs": null
+        })
+    }
+
+    /// The pooled snapshot on Windows; the exact legacy one elsewhere.
+    fn pooled_snapshot() -> serde_json::Value {
+        if cfg!(windows) {
+            serde_json::json!({
+                "version": 3, "phase": "not_started", "attempts": 0, "elapsedMs": null,
+                "poolCheckout": "observed"
+            })
+        } else {
+            not_started_v1()
         }
     }
 
@@ -757,6 +787,196 @@ mod shared_tests {
             ]
             .concat()
         );
+    }
+
+    #[tokio::test]
+    async fn authorization_shared_send_timeout_on_a_pooled_connection_reports_its_checkout() {
+        let mut server = Server::start().await;
+        // Only the cold, warm and rewarm sends may call the connector; any
+        // further call panics.
+        let stall = Stall::connecting([true, true, true]);
+        let client = shared_client(&server, stall.clone());
+        let short = Duration::from_millis(800);
+
+        // Cold: its own call connected, so no checkout is claimed, and the
+        // TCP progress opt-in still works inside the send's scope.
+        let cold = observed_with(post(&client, &server, "silent-cold").timeout(short), true).await;
+        assert!(cold.result.unwrap_err().is_timeout());
+        assert!(!cold.pool_seen);
+        assert_eq!(cold.snapshots.len(), 1);
+        let snapshot = &cold.snapshots[0];
+        assert_eq!(
+            (snapshot["phase"].as_str(), snapshot["attempts"].as_u64()),
+            (Some("connected"), Some(1))
+        );
+        assert!(snapshot.get("poolCheckout").is_none(), "{snapshot}");
+        if cfg!(windows) {
+            assert_eq!(snapshot["version"], 2);
+            assert_eq!(snapshot["tcpProgress"], "tcp_connected");
+        }
+
+        // A first POST is answered and leaves its connection idle; the second
+        // POST takes that connection and goes unanswered past its deadline.
+        let warm = observed_with(post(&client, &server, "approve-warm"), true).await;
+        assert_eq!(decision(warm.result.unwrap()).await, Ok(()));
+        assert!(warm.snapshots.is_empty());
+        let pooled =
+            observed_with(post(&client, &server, "silent-pooled").timeout(short), true).await;
+        let error = pooled.result.unwrap_err();
+        assert!(error.is_timeout() && !error.is_connect(), "{error}");
+        assert_eq!(pooled.send_failures, 1);
+        assert_eq!(pooled.pool_seen, cfg!(windows));
+        assert_eq!(pooled.snapshots, [pooled_snapshot()]);
+        assert!(!pooled.snapshots[0].to_string().contains("127.0.0.1"));
+
+        // A pooled send that fails other than by timeout keeps the exact
+        // legacy snapshot, though its checkout was seen.
+        assert_eq!(
+            approval(post(&client, &server, "approve-rewarm")).await,
+            Ok(())
+        );
+        let closed = observed_with(post(&client, &server, "close-pooled"), true).await;
+        assert!(!closed.result.unwrap_err().is_timeout());
+        server.received("close-pooled").await;
+        assert_eq!(closed.pool_seen, cfg!(windows));
+        assert_eq!(closed.snapshots, [not_started_v1()]);
+
+        // One POST each, the pooled ones on warm connections.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(stall.unused_calls(), 0);
+        assert_eq!(server.connections(), 3);
+        assert_eq!(
+            server.posts(),
+            [
+                on(1, &["silent-cold"]),
+                on(2, &["approve-warm", "silent-pooled"]),
+                on(3, &["approve-rewarm", "close-pooled"]),
+            ]
+            .concat()
+        );
+    }
+
+    #[tokio::test]
+    async fn authorization_shared_pool_checkout_is_attributed_only_to_the_send_polled() {
+        let server = Server::start().await;
+        // Two warm connections, then one stalled call for the other host.
+        let stall = Stall::connecting([true, true, false]);
+        let client = shared_client(&server, stall.clone());
+        let (first, second) = tokio::join!(
+            approval(post(&client, &server, "hold-w1")),
+            approval(post(&client, &server, "hold-w2")),
+        );
+        assert_eq!((first, second), (Ok(()), Ok(())));
+        assert_eq!(server.connections(), 2);
+
+        // Polled in this order on one task: the cold send to another host
+        // stalls in its own call, an unobserved send then takes one idle
+        // connection, and the pooled send the other.
+        let short = Duration::from_millis(800);
+        let other_host = server.url.replace("127.0.0.1", "localhost");
+        let (cold, unobserved, pooled) = tokio::join!(
+            observed_with(
+                client
+                    .post(&other_host)
+                    .json(&serde_json::json!({ "id": "approve-cold", "digest": "synthetic" }))
+                    .timeout(short),
+                true,
+            ),
+            approval(post(&client, &server, "approve-unobserved")),
+            observed_with(post(&client, &server, "silent-pooled").timeout(short), true),
+        );
+        assert_eq!(unobserved, Ok(()));
+        assert!(pooled.result.unwrap_err().is_timeout());
+        assert_eq!(pooled.snapshots, [pooled_snapshot()]);
+        // The unobserved reuse, polled between the cold send's polls, is not
+        // the cold send's.
+        assert!(cold.result.unwrap_err().is_timeout());
+        assert!(!cold.pool_seen);
+        assert_eq!(cold.snapshots.len(), 1);
+        let snapshot = &cold.snapshots[0];
+        assert_eq!(
+            (snapshot["phase"].as_str(), snapshot["attempts"].as_u64()),
+            (Some("pending"), Some(1))
+        );
+        assert!(snapshot.get("poolCheckout").is_none(), "{snapshot}");
+        if cfg!(windows) {
+            assert_eq!(
+                (&snapshot["version"], &snapshot["tcpProgress"]),
+                (
+                    &serde_json::json!(2),
+                    &serde_json::json!("no_tcp_attempt_observed")
+                )
+            );
+        }
+        assert_eq!(stall.unused_calls(), 0);
+        assert_eq!(server.connections(), 2);
+        let mut ids: Vec<_> = server.posts().into_iter().map(|(_, id)| id).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            ["approve-unobserved", "hold-w1", "hold-w2", "silent-pooled"]
+        );
+    }
+
+    /// An existing subscriber that counts hyper-util's pool events.
+    #[cfg(windows)]
+    #[derive(Clone, Default)]
+    struct PoolEvents(Arc<AtomicUsize>);
+
+    #[cfg(windows)]
+    impl tracing::Subscriber for PoolEvents {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            meta.module_path() == Some("hyper_util::client::legacy::pool")
+        }
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn authorization_shared_pool_checkout_never_shadows_an_existing_subscriber() {
+        use tracing::instrument::WithSubscriber;
+        let server = Server::start().await;
+        let stall = Stall::connecting([true, true]);
+        let client = shared_client(&server, stall.clone());
+        let short = Duration::from_millis(800);
+        assert_eq!(
+            approval(post(&client, &server, "approve-warm")).await,
+            Ok(())
+        );
+        let existing = PoolEvents::default();
+        let sent = observed_with(
+            post(&client, &server, "silent-existing").timeout(short),
+            true,
+        )
+        .with_subscriber(existing.clone())
+        .await;
+        assert!(sent.result.unwrap_err().is_timeout());
+        // The existing subscriber still received the reuse; this send's
+        // snapshot is the exact legacy one.
+        assert!(existing.0.load(Ordering::SeqCst) > 0);
+        assert!(!sent.pool_seen);
+        assert_eq!(sent.snapshots, [not_started_v1()]);
+
+        // A later pooled send outside that scope is observed again.
+        assert_eq!(
+            approval(post(&client, &server, "approve-rewarm")).await,
+            Ok(())
+        );
+        let sent = observed_with(post(&client, &server, "silent-after").timeout(short), true).await;
+        assert_eq!(sent.snapshots, [pooled_snapshot()]);
+        assert_eq!(stall.unused_calls(), 0);
+        assert!(tracing::dispatcher::get_default(|current| {
+            current.is::<tracing::subscriber::NoSubscriber>()
+        }));
     }
 
     #[test]
