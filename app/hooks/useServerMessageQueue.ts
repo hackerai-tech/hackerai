@@ -320,21 +320,26 @@ export function useServerMessageQueue({
           ? { dispatching: true }
           : {}),
         onServer: true,
-        ...(queuedHere.has(row.id) && !local?.removalFailed
+        ...(authReady && queuedHere.has(row.id) && !local?.removalFailed
           ? {}
           : { held: true }),
       });
     }
     for (const [id, local] of entries) {
       if (stored.has(id) || !local.draft || local.removed) continue;
-      // Stored once and now gone: it was sent or removed elsewhere.
-      if (local.persisted && rows && authReady) continue;
+      // Only an authenticated snapshot can tell whether a saved draft left
+      // the queue. Keep its local copy visible without auto-sending it while
+      // the server may already have claimed or consumed it.
+      const hasAuthenticatedSnapshot = authReady && rows !== undefined;
+      if (local.persisted && hasAuthenticatedSnapshot) continue;
+      const awaitingSnapshot =
+        !hasAuthenticatedSnapshot && (local.persisted || local.stored);
       queue.push({
         id,
         text: local.editedText ?? local.draft.text,
         files: local.files ?? local.draft.files,
         timestamp: local.draft.timestamp,
-        ...(local.removalFailed ? { held: true } : {}),
+        ...(local.removalFailed || awaitingSnapshot ? { held: true } : {}),
         ...(local.deliveryStatus
           ? {
               deliveryStatus: local.deliveryStatus,

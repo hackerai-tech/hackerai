@@ -155,6 +155,72 @@ describe("useServerMessageQueue", () => {
     expect(result.current.messageQueue).toEqual([]);
   });
 
+  it("holds a previously listed draft through auth recovery until the queue confirms its disposition", async () => {
+    const { result, rerender } = render();
+    act(() => result.current.queueMessage("Already queued"));
+    await act(async () => {});
+    const { id } = result.current.messageQueue[0];
+    const storedRows = [
+      { id, text: "Already queued", sentAt: 1, fromSteer: false },
+    ];
+    mockRows = storedRows;
+    rerender();
+    expect(result.current.messageQueue[0].held).toBeUndefined();
+
+    mockAuth = { ...settledAuth, isRefreshing: true };
+    mockRows = [];
+    rerender();
+    expect(result.current.messageQueue).toEqual([
+      expect.objectContaining({ id, held: true }),
+    ]);
+
+    // A cached row can outlive the server's claim while auth is recovering.
+    mockRows = storedRows;
+    rerender();
+    expect(result.current.messageQueue).toEqual([
+      expect.objectContaining({ id, held: true, onServer: true }),
+    ]);
+
+    // A reconnect can settle auth before the subscription returns a snapshot.
+    mockAuth = settledAuth;
+    mockRows = undefined;
+    rerender();
+    expect(result.current.messageQueue).toEqual([
+      expect.objectContaining({ id, held: true }),
+    ]);
+
+    mockRows = [];
+    rerender();
+    expect(result.current.messageQueue).toEqual([]);
+    expect(mockEnqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds an acknowledged enqueue that auth recovery has not listed yet", async () => {
+    const { result, rerender } = render();
+    act(() => result.current.queueMessage("Saved before the snapshot"));
+    await act(async () => {});
+    const { id, held } = result.current.messageQueue[0];
+    expect(held).toBeUndefined();
+    expect(mockEnqueue).toHaveBeenCalledTimes(1);
+
+    mockAuth = { ...settledAuth, isRefreshing: true };
+    rerender();
+    expect(result.current.messageQueue).toEqual([
+      expect.objectContaining({ id, held: true }),
+    ]);
+
+    mockAuth = settledAuth;
+    mockRows = [
+      { id, text: "Saved before the snapshot", sentAt: 1, fromSteer: false },
+    ];
+    rerender();
+    expect(result.current.messageQueue[0]).toMatchObject({
+      id,
+      onServer: true,
+    });
+    expect(result.current.messageQueue[0].held).toBeUndefined();
+  });
+
   it("hides a removed message at once and removes it on the server", () => {
     mockRows = [{ id: "a", text: "Remove me", sentAt: 1, fromSteer: true }];
     const { result } = render();
