@@ -22,6 +22,7 @@ import {
 } from "centrifuge";
 import WebSocket from "ws";
 import { spawn, ChildProcess } from "child_process";
+import { StringDecoder } from "string_decoder";
 import os from "os";
 import { getEnvironmentId } from "./environment-identity";
 import {
@@ -1051,9 +1052,13 @@ export class LocalSandboxClient {
       }
 
       let accumulatedStderr = "";
+      // Pipe reads can end inside a multibyte UTF-8 character; decode each
+      // stream incrementally so split characters are not replaced with U+FFFD.
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
 
-      proc.stdout?.on("data", (data: Buffer) => {
-        const chunk = data.toString();
+      const publishStdout = (chunk: string) => {
+        if (!chunk) return;
         this.publishToChannel({
           type: "stdout",
           commandId,
@@ -1066,10 +1071,10 @@ export class LocalSandboxClient {
             ),
           );
         });
-      });
+      };
 
-      proc.stderr?.on("data", (data: Buffer) => {
-        const chunk = data.toString();
+      const publishStderr = (chunk: string) => {
+        if (!chunk) return;
         // Retain only a bounded diagnostic tail for the local exit display.
         accumulatedStderr = (accumulatedStderr + chunk).slice(-64 * 1024);
         this.publishToChannel({
@@ -1084,11 +1089,20 @@ export class LocalSandboxClient {
             ),
           );
         });
-      });
+      };
+
+      proc.stdout?.on("data", (data: Buffer) =>
+        publishStdout(stdoutDecoder.write(data)),
+      );
+      proc.stderr?.on("data", (data: Buffer) =>
+        publishStderr(stderrDecoder.write(data)),
+      );
 
       proc.on("close", async (code, signal) => {
         if (timeoutId) clearTimeout(timeoutId);
         this.activeStreamCommands.delete(commandId);
+        publishStdout(stdoutDecoder.end());
+        publishStderr(stderrDecoder.end());
 
         const duration = Date.now() - startTime;
         const exitCode = killed ? 124 : (code ?? 1);

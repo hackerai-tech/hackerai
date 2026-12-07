@@ -294,6 +294,48 @@ describe("LocalSandboxClient cleanup", () => {
     },
   );
 
+  it.each(["stdout", "stderr"] as const)(
+    "keeps a multibyte character intact when %s splits it across reads",
+    async (stream) => {
+      const proc = Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+      });
+      mockSpawn.mockReturnValueOnce(proc);
+      const client = new LocalSandboxClient(config);
+      const publish = jest.fn().mockResolvedValue(undefined);
+      const privateClient = client as unknown as {
+        streamCommand: (
+          id: string,
+          command: string,
+          timeout: number,
+          show: boolean,
+          label: string,
+        ) => Promise<void>;
+        publishToChannel: typeof publish;
+      };
+      privateClient.publishToChannel = publish;
+      const running = privateClient.streamCommand(
+        "utf8-split",
+        "test-command",
+        0,
+        false,
+        "Test command",
+      );
+      // "日" is E6 97 A5 in UTF-8; a pipe read can end inside the character.
+      proc[stream].emit("data", Buffer.from([0xe6, 0x97]));
+      proc[stream].emit("data", Buffer.from([0xa5]));
+      proc.emit("close", 0, null);
+      await running;
+      const published = publish.mock.calls
+        .map(([message]) => message)
+        .filter((message) => message.type === stream)
+        .map((message) => message.data)
+        .join("");
+      expect(published).toBe("日");
+    },
+  );
+
   it("reports an injected exit handler without exiting the process", async () => {
     const onExitRequested = jest.fn();
     const exitSpy = jest
