@@ -11,6 +11,7 @@ import type { FileMessagePart } from "@/types/file";
 import {
   QUEUED_MESSAGE_DISPATCH_CLAIM_TTL_MS,
   QUEUED_MESSAGE_MAX_COUNT,
+  isUnavailableLocalAttachment,
   sanitizeQueuedFiles,
   type QueuedMessageSettings,
 } from "@/lib/chat/queued-message";
@@ -45,6 +46,7 @@ type LocalEntry = {
   /** Seen in a server snapshot; a later absence means it was sent or removed. */
   persisted?: boolean;
   removed?: boolean;
+  removalFailed?: boolean;
   storing?: boolean;
   /** The server accepted it; its snapshot may not list it yet. */
   stored?: boolean;
@@ -230,6 +232,15 @@ export function useServerMessageQueue({
       const [ownerId] = JSON.parse(queueKey) as [string | null, string | null];
       if (ownerId !== userId) continue;
       for (const entry of queueEntries.values()) {
+        // Convex omits local paths even when the queued message is saved.
+        if (
+          entry.files?.some(
+            (file) =>
+              file.storage === "local-desktop" &&
+              !isUnavailableLocalAttachment(file),
+          )
+        )
+          return true;
         // Removing a draft during enqueue still needs the completion handler
         // to remove the server copy if the write succeeds.
         if (
@@ -257,6 +268,20 @@ export function useServerMessageQueue({
       refresh((current) => current + 1);
     },
     [entriesFor],
+  );
+
+  const removeStoredMessage = useCallback(
+    (queueKey: string, chatId: string, id: string) => {
+      void remove({ chatId, id })
+        .then(() => patchEntry(queueKey, id, null))
+        .catch((error: unknown) => {
+          // Make a failed removal visible and let the user retry it. This
+          // tab only sends the held message after an explicit user action.
+          patchEntry(queueKey, id, { removed: false, removalFailed: true });
+          toast.error(errorMessage(error) ?? "Could not remove the message.");
+        });
+    },
+    [patchEntry, remove],
   );
 
   useEffect(() => {
@@ -295,18 +320,21 @@ export function useServerMessageQueue({
           ? { dispatching: true }
           : {}),
         onServer: true,
-        ...(queuedHere.has(row.id) ? {} : { held: true }),
+        ...(queuedHere.has(row.id) && !local?.removalFailed
+          ? {}
+          : { held: true }),
       });
     }
     for (const [id, local] of entries) {
       if (stored.has(id) || !local.draft || local.removed) continue;
       // Stored once and now gone: it was sent or removed elsewhere.
-      if (local.persisted && rows) continue;
+      if (local.persisted && rows && authReady) continue;
       queue.push({
         id,
         text: local.editedText ?? local.draft.text,
         files: local.files ?? local.draft.files,
         timestamp: local.draft.timestamp,
+        ...(local.removalFailed ? { held: true } : {}),
         ...(local.deliveryStatus
           ? {
               deliveryStatus: local.deliveryStatus,
@@ -318,7 +346,7 @@ export function useServerMessageQueue({
     return queue.sort((a, b) => a.timestamp - b.timestamp);
     // `entries` mutates in place; `version` changes with each update.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, rows, entries, version]);
+  }, [active, authReady, rows, entries, version]);
 
   // A send that died never writes its row again, so end "Sending…" when its
   // lease expires instead of waiting for another queue change. Deadlines come
@@ -346,7 +374,9 @@ export function useServerMessageQueue({
   // Track which of this tab's drafts the server has stored, and drop local
   // state for rows that left the queue.
   useEffect(() => {
-    if (!rows) return;
+    // An unauthenticated queue query can look empty while token recovery
+    // still owns the tab's drafts and their local file paths.
+    if (!rows || !authReady) return;
     const stored = new Set(rows.map((row) => row.id));
     let changed = false;
     for (const [id, local] of entries) {
@@ -368,7 +398,7 @@ export function useServerMessageQueue({
       }
     }
     if (changed) refresh((current) => current + 1);
-  }, [rows, entries]);
+  }, [authReady, rows, entries]);
 
   // Store drafts for every chat of this account, not only the open one, so a
   // reload cannot lose one adopted for another chat. The server refuses a
@@ -420,17 +450,21 @@ export function useServerMessageQueue({
             patchEntry(queueKey, id, { storing: false, stored: true });
             // Removed while it was being stored: remove the stored copy too.
             if (entriesFor(queueKey).get(id)?.removed)
-              void remove({ chatId: draftChatId, id })
-                .then(() => patchEntry(queueKey, id, null))
-                .catch((error: unknown) => {
-                  // Show it again rather than hide a row the server kept.
-                  patchEntry(queueKey, id, { removed: false });
-                  toast.error(
-                    errorMessage(error) ?? "Could not remove the message.",
-                  );
-                });
+              removeStoredMessage(queueKey, draftChatId, id);
           })
           .catch((error: unknown) => {
+            const current = entriesFor(queueKey).get(id);
+            if (current?.removed) {
+              if (error instanceof ConvexError && !current.persisted) {
+                patchEntry(queueKey, id, null);
+              } else {
+                // The write may have committed before the response was lost.
+                // Remove is idempotent even if the row was never created.
+                patchEntry(queueKey, id, { storing: false, storeFailed: true });
+                removeStoredMessage(queueKey, draftChatId, id);
+              }
+              return;
+            }
             const code =
               error instanceof ConvexError
                 ? (error.data as { code?: unknown })?.code
@@ -460,7 +494,7 @@ export function useServerMessageQueue({
     version,
     key,
     enqueue,
-    remove,
+    removeStoredMessage,
     entriesFor,
     patchEntry,
   ]);
@@ -508,7 +542,12 @@ export function useServerMessageQueue({
   const removeQueuedMessage = useCallback(
     (id: string) => {
       const local = entries.get(id);
-      const unstored = !!local?.draft && !local.persisted && !local.stored;
+      if (local?.removed) return;
+      const unstored =
+        !!local?.draft &&
+        !local.persisted &&
+        !local.stored &&
+        !local.removalFailed;
       // Never stored and not being stored: nothing to remove on the server.
       if (unstored && !local?.storing) {
         patchEntry(key, id, null);
@@ -517,16 +556,9 @@ export function useServerMessageQueue({
       patchEntry(key, id, { removed: true });
       // Still being stored: the store's completion removes the stored copy.
       if (!chatId || unstored) return;
-      void remove({ chatId, id })
-        .then(() => {
-          if (entriesFor(key).get(id)?.removed) patchEntry(key, id, null);
-        })
-        .catch((error: unknown) => {
-          patchEntry(key, id, { removed: false });
-          toast.error(errorMessage(error) ?? "Could not remove the message.");
-        });
+      removeStoredMessage(key, chatId, id);
     },
-    [chatId, entries, entriesFor, key, patchEntry, remove],
+    [chatId, entries, key, patchEntry, removeStoredMessage],
   );
 
   const setQueuedMessageDelivery = useCallback(

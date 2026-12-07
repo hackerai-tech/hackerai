@@ -36,6 +36,20 @@ const STORED_FILE_FIELDS = [
   "localAttachmentId",
 ] as const;
 
+export function isUnavailableLocalAttachment(
+  file: Pick<FileMessagePart, "storage" | "localAttachmentId" | "localPath"> & {
+    unavailable?: boolean;
+  },
+): boolean {
+  return (
+    file.storage === "local-desktop" &&
+    (file.unavailable === true || !file.localAttachmentId || !file.localPath)
+  );
+}
+
+export const QUEUED_LOCAL_ATTACHMENT_UNAVAILABLE =
+  "A queued local attachment is unavailable. Open the chat in the Desktop session that queued it, or remove the queued message and reattach the file.";
+
 /**
  * File parts as stored with a queued message. URLs expire and local paths
  * must never be persisted, so only the identifying fields are kept.

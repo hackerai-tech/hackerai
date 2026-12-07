@@ -12,6 +12,10 @@ import { cancelAgentRunWithRetry } from "@/app/services/agent-run-cancellation";
 import { isTauriEnvironment } from "@/app/hooks/useTauri";
 import { shouldUseAgentLongForAgent } from "@/lib/chat/agent-routing";
 import {
+  isUnavailableLocalAttachment,
+  QUEUED_LOCAL_ATTACHMENT_UNAVAILABLE,
+} from "@/lib/chat/queued-message";
+import {
   AGENT_CANCEL_ENDPOINT,
   AGENT_REPLY_ENDPOINT,
   AGENT_RESUME_ENDPOINT,
@@ -1143,9 +1147,7 @@ export const useChatHandlers = ({
     const startingChatMode = chatModeRef.current;
     const currentChatMode = standalone ? "agent" : startingChatMode;
     const hasUnavailableLocalFiles = uploadedFiles.some(
-      (file) =>
-        file.storage === "local-desktop" &&
-        (file.unavailable || !file.localAttachmentId || !file.localPath),
+      isUnavailableLocalAttachment,
     );
     if (hasUnavailableLocalFiles) {
       toast.error("Local attachment is unavailable", {
@@ -2443,6 +2445,14 @@ export const useChatHandlers = ({
     if (sendDisabledReasonRef.current) return;
     const message = messageQueue.find((m) => m.id === messageId);
     if (!message || message.deliveryStatus === "sending") return;
+    // Retries of a previous send can still reconnect to an admitted run.
+    if (
+      !(message.deliveryStatus && sendQueuedMessage) &&
+      message.files?.some(isUnavailableLocalAttachment)
+    ) {
+      toast.error(QUEUED_LOCAL_ATTACHMENT_UNAVAILABLE);
+      return;
+    }
     // The server is starting a queued message as the next turn. Nothing else
     // may start until its run is attached, or the queue would run out of order.
     if (messageQueue.some((queued) => queued.dispatching)) {

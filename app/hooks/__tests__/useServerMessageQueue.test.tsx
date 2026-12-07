@@ -251,6 +251,117 @@ describe("useServerMessageQueue", () => {
     expect(result.current.messageQueue).toEqual([]);
   });
 
+  it("protects the local file path after a queued Desktop attachment is saved", async () => {
+    const { result, rerender } = render();
+    const attachment = {
+      type: "file",
+      name: "example.txt",
+      size: 7,
+      mediaType: "text/plain",
+      storage: "local-desktop",
+      localAttachmentId: "native-file",
+    } as const;
+    const files = [{ ...attachment, localPath: "/tmp/example.txt" }];
+    act(() => result.current.queueMessage("Attached file", files));
+    await act(async () => {});
+    const { id } = result.current.messageQueue[0];
+    expect(mockEnqueue).toHaveBeenCalledWith(
+      expect.objectContaining({ files: [attachment] }),
+    );
+    const storedRows = [
+      {
+        id,
+        text: "Attached file",
+        files: [attachment],
+        sentAt: 1,
+        fromSteer: false,
+      },
+    ];
+    mockRows = storedRows;
+    rerender();
+    expect(result.current.messageQueue[0].files).toEqual(files);
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    // A stale session can briefly see an empty server queue.
+    mockAuth = { ...settledAuth, isLoading: true, isAuthenticated: false };
+    mockRows = [];
+    rerender();
+    expect(result.current.messageQueue[0].files).toEqual(files);
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    mockAuth = settledAuth;
+    mockRows = storedRows;
+    rerender();
+    await act(async () => result.current.removeQueuedMessage(id));
+    expect(result.current.hasPendingDrafts()).toBe(false);
+  });
+
+  it("releases the reload guard after a removed draft's enqueue is rejected by the server", async () => {
+    let rejectEnqueue!: (error: Error) => void;
+    mockEnqueue.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => (rejectEnqueue = reject)),
+    );
+    const { result } = render();
+    act(() => result.current.queueMessage("Discard this draft"));
+    const { id } = result.current.messageQueue[0];
+    act(() => result.current.removeQueuedMessage(id));
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    await act(async () => {
+      rejectEnqueue(
+        new ConvexError({ code: "ACCESS_DENIED", message: "Chat not found" }),
+      );
+    });
+    expect(result.current.messageQueue).toEqual([]);
+    expect(result.current.hasPendingDrafts()).toBe(false);
+    expect(mockRemove).not.toHaveBeenCalled();
+  });
+
+  it("reconciles an uncertain enqueue failure before releasing a removed draft", async () => {
+    let rejectEnqueue!: (error: Error) => void;
+    let finishRemoval!: () => void;
+    mockEnqueue.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => (rejectEnqueue = reject)),
+    );
+    mockRemove.mockImplementationOnce(
+      () => new Promise((resolve) => (finishRemoval = () => resolve(null))),
+    );
+    const { result } = render();
+    act(() => result.current.queueMessage("Discard this draft"));
+    const { id } = result.current.messageQueue[0];
+    act(() => result.current.removeQueuedMessage(id));
+    await act(async () => rejectEnqueue(new Error("Response lost")));
+    expect(mockRemove).toHaveBeenCalledWith({ chatId: "chat-1", id });
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    await act(async () => finishRemoval());
+    expect(result.current.messageQueue).toEqual([]);
+    expect(result.current.hasPendingDrafts()).toBe(false);
+  });
+
+  it("shows a failed removal as held and lets the user retry it", async () => {
+    let rejectEnqueue!: (error: Error) => void;
+    mockEnqueue.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => (rejectEnqueue = reject)),
+    );
+    mockRemove.mockRejectedValueOnce(new Error("offline"));
+    const { result } = render();
+    act(() => result.current.queueMessage("Discard this draft"));
+    const { id } = result.current.messageQueue[0];
+    act(() => result.current.removeQueuedMessage(id));
+    await act(async () => rejectEnqueue(new Error("Response lost")));
+    expect(result.current.messageQueue).toEqual([
+      expect.objectContaining({ id, held: true }),
+    ]);
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    await act(async () => result.current.removeQueuedMessage(id));
+    expect(mockRemove).toHaveBeenCalledTimes(2);
+    expect(mockEnqueue).toHaveBeenCalledTimes(1);
+    expect(result.current.messageQueue).toEqual([]);
+    expect(result.current.hasPendingDrafts()).toBe(false);
+  });
+
   it("shows a message again when removing its stored copy fails", async () => {
     let finishStore!: () => void;
     let rejectRemoval!: () => void;

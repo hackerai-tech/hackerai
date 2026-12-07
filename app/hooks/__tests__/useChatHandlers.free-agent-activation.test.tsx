@@ -282,6 +282,29 @@ describe.each([true, false])(
       mockMessageQueue.splice(0, mockMessageQueue.length);
     });
 
+    it("keeps a queued local attachment when Send now cannot access its path", async () => {
+      mockMessageQueue.splice(0, mockMessageQueue.length, {
+        id: "queued-1",
+        text: "Continue the scan",
+        files: [
+          {
+            ...queuedFile,
+            storage: "local-desktop",
+            localAttachmentId: "native-file",
+          },
+        ],
+        timestamp: 1,
+      });
+      const sendAdmittedMessage = jest.fn(async () => {});
+      const { result } = renderHandlers(sendAdmittedMessage);
+
+      await act(async () => result.current.handleSendNow("queued-1"));
+
+      expect(sendAdmittedMessage).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(mockRemoveQueuedMessage).not.toHaveBeenCalled();
+    });
+
     it("keeps the queued text and files when the gate refuses it", async () => {
       const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
       const sendAdmittedMessage = jest.fn(async () => {
