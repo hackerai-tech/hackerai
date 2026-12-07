@@ -43,7 +43,9 @@ export function isRetestReminderPart(
 
 /**
  * The reminder message: a note the reader and the model both see, and the
- * existing recorded retest request as a part only the chat UI renders.
+ * existing recorded retest request as a part only the chat UI renders. The
+ * finding ID stays in that owner-only part: the note is message text, which
+ * a shared link or fork of the chat copies.
  */
 export function retestReminderMessage(finding: {
   finding_id: string;
@@ -53,9 +55,8 @@ export function retestReminderMessage(finding: {
   text: string;
   parts: [{ type: "text"; text: string }, RetestReminderPart];
 } {
-  const link = `/findings?finding=${encodeURIComponent(finding.finding_id)}`;
   const text = [
-    `**Scheduled retest.** It is time to retest [${escapeMarkdown(finding.title)}](${link}). Nothing has been sent to the target. Send the prepared request below and Agent retests it with the access you have now.`,
+    `**Scheduled retest.** It is time to retest ${escapeMarkdown(finding.title)}. Nothing has been sent to the target. Send the prepared request below and Agent retests it with the access you have now.`,
     "[Manage schedules](/schedules)",
   ].join("\n\n");
   return {

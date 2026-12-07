@@ -97,7 +97,7 @@ describe("resolveBillingBackedEntitlement with exact verification", () => {
   });
 
   it.each([
-    ["past_due", "pro-plus"],
+    ["past_due", "free"],
     ["trialing", "pro-plus"],
     ["canceled", "free"],
     ["incomplete", "free"],

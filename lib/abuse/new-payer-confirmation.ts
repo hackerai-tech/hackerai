@@ -305,16 +305,16 @@ export type NewPayerEnforcementResult =
  * returns it can lead to a confirmation. A run that already reserved, such
  * as a retry after a lost response or a crash, records a held decision
  * instead of paying for a second confirmation. So does a flag with no
- * automatic category, or one whose scheduled review grounded any stated
- * authorization; neither calls a model. Recording the decision is
- * idempotent, so the same decision, details included, is retried once; if
- * it still fails the enrollment stays `qualified`, which the report shows as
- * undecided, and nothing is applied.
+ * automatic category; it calls no model. Authorization the user claimed
+ * never decides here, scoped to a request or not: only the independent
+ * confirmation, which re-reads the messages and holds unless the user's own
+ * words establish explicit non-consent, can confirm or hold such a flag.
+ * Recording the decision is idempotent, so the same decision, details
+ * included, is retried once; if it still fails the enrollment stays
+ * `qualified`, which the report shows as undecided, and nothing is applied.
  */
 export async function runNewPayerEnforcement(args: {
   flaggedCategories: readonly NewPayerShadowCategory[];
-  /** Authorization the scheduled review grounded in user messages. */
-  statedAuthorization: readonly string[];
   reserve: (categories: NewPayerEnforcementCategory[]) => Promise<{
     outcome: "reserved" | "already_reserved" | "held" | "ineligible";
     /** Present only from a deployment that checks the automatic policy. */
@@ -353,9 +353,7 @@ export async function runNewPayerEnforcement(args: {
       : reservation.policy !== NEW_PAYER_AUTOMATIC_POLICY ||
           !categories.some(isNewPayerAutomaticCategory)
         ? heldWithoutModel("outside_automatic_policy")
-        : args.statedAuthorization.length > 0
-          ? heldWithoutModel("consent_not_established")
-          : await args.confirm();
+        : await args.confirm();
   const recorded: NewPayerDecision =
     decision.outcome.kind === "confirmed"
       ? { ...decision, requestDetails }

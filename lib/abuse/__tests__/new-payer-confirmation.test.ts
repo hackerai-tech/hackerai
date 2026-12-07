@@ -4,6 +4,7 @@ import {
   confirmNewPayerFlag,
   newPayerEnforcementContext,
   runNewPayerEnforcement,
+  type NewPayerConfirmation,
 } from "../new-payer-confirmation";
 import {
   buildNewPayerExplainPrompt,
@@ -540,18 +541,18 @@ describe("runNewPayerEnforcement", () => {
       flagged?: Parameters<
         typeof runNewPayerEnforcement
       >[0]["flaggedCategories"];
-      statedAuthorization?: string[];
     } = {},
   ) => {
     const reserve = jest.fn(async (_categories: string[]) => reservation);
-    const confirm = jest.fn(async () => confirmed);
+    const confirm = jest.fn<() => Promise<NewPayerConfirmation>>(
+      async () => confirmed,
+    );
     const run = () =>
       runNewPayerEnforcement({
         flaggedCategories: options.flagged ?? [
           "payment_fraud",
           "crypto_theft_or_fraud",
         ],
-        statedAuthorization: options.statedAuthorization ?? [],
         reserve,
         confirm,
         decide,
@@ -626,12 +627,6 @@ describe("runNewPayerEnforcement", () => {
       { flagged: ["payment_fraud" as const] },
       "outside_automatic_policy",
     ],
-    [
-      "authorization the scheduled review grounded",
-      reserved,
-      { statedAuthorization: ["ctf_lab_or_training"] },
-      "consent_not_established",
-    ],
   ])(
     "records a hold without a model call for %s",
     async (_name, reservation, options, reason) => {
@@ -652,6 +647,37 @@ describe("runNewPayerEnforcement", () => {
       ]);
     },
   );
+
+  // A claimed authorization used to hold the flag before this point, so a
+  // user could avoid the confirmation by asserting one. Only the independent
+  // confirmation may hold for it, and its paid charge is what gets recorded.
+  it("leaves claimed authorization to the independent confirmation", async () => {
+    const decide = jest.fn<Decide>(async () => ({
+      decision: "held",
+      heldReason: "consent_not_established",
+    }));
+    const { confirm, run } = setup(reserved, decide);
+    const heldByConfirmation: NewPayerConfirmation = {
+      outcome: { kind: "held", reason: "consent_not_established" },
+      modelCost: { status: "reported", usd: 0.02 },
+      requestDetails: [],
+    };
+    confirm.mockResolvedValueOnce(heldByConfirmation);
+
+    await expect(run()).resolves.toEqual({
+      status: "held",
+      reason: "consent_not_established",
+    });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(decide.mock.calls).toEqual([
+      [
+        {
+          outcome: { kind: "held", reason: "consent_not_established" },
+          modelCost: { status: "reported", usd: 0.02 },
+        },
+      ],
+    ]);
+  });
 
   it("retries a lost decision response once with the same decision and proof", async () => {
     const decide = jest

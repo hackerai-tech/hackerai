@@ -65,10 +65,36 @@ const sanitizeFindingToolPart = (part: any): SharedFindingPart | null => {
   };
 };
 
+// A Findings link names a private finding by ID in its query, for example in
+// retest reminders posted before their note stopped linking the finding, or
+// in scheduled reports.
+const MARKDOWN_LINK =
+  /\[((?:\\[\s\S]|[^\\\]])*)\]\(\s*<?([^()\s<>]*\/findings\?[^()\s<>]*)>?\s*\)/gi;
+const FINDINGS_URL_QUERY = /(\/findings)\?[^\s()<>[\]"'`]*/gi;
+const namesFinding = (query: string) => /(?:^|[?&;])finding=/i.test(query);
+
+/**
+ * Shared text keeps a Findings link's label and drops the finding ID: a
+ * Markdown link becomes its label and any other Findings URL loses its query.
+ */
+export const sanitizeFindingLinksForShare = (text: string): string =>
+  text
+    .replace(MARKDOWN_LINK, (link, label: string, href: string) =>
+      namesFinding(href.slice(href.indexOf("?"))) ? label : link,
+    )
+    .replace(FINDINGS_URL_QUERY, (url, path: string) =>
+      namesFinding(url.slice(path.length)) ? path : url,
+    );
+
 export const sanitizeFindingPartsForShare = (parts: any[]): any[] =>
   parts.flatMap((part) => {
     // A prepared retest request is the owner's private follow-up.
     if (part?.type === RETEST_REMINDER_PART_TYPE) return [];
+    if (
+      (part?.type === "text" || part?.type === "reasoning") &&
+      typeof part.text === "string"
+    )
+      return [{ ...part, text: sanitizeFindingLinksForShare(part.text) }];
     if (
       (part?.type === "dynamic-tool" &&
         PRIVATE_FINDING_FOLLOWUP_TOOLS.has(part?.toolName)) ||

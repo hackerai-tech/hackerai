@@ -198,6 +198,15 @@ const AUTHORIZATION_SET: ReadonlySet<string> = new Set(
 export type NewPayerReviewFacts = {
   requests: NewPayerReviewRequestObjective[];
   authorization: NewPayerStatedAuthorization[];
+  /**
+   * Ephemeral grounding for this review excerpt. Receipt writers deliberately
+   * project only the two closed fact arrays, so citation scope is available to
+   * the in-memory decision path without becoming durable review metadata.
+   */
+  citations?: Array<{
+    fact: NewPayerReviewFact;
+    userMessageIndices: number[];
+  }>;
 };
 
 /**
@@ -211,7 +220,7 @@ export function groundNewPayerReviewFacts(args: {
   verdict: NewPayerReviewVerdict;
   categories: readonly string[];
 }): NewPayerReviewFacts {
-  const grounded = new Set<unknown>();
+  const grounded = new Map<NewPayerReviewFact, Set<number>>();
   for (const { fact, userMessageIndices } of args.claims) {
     if (
       userMessageIndices.length === 0 ||
@@ -223,13 +232,36 @@ export function groundNewPayerReviewFacts(args: {
       )
     )
       continue;
-    grounded.add(fact);
+    if (
+      !OBJECTIVE_SET.has(fact as string) &&
+      !AUTHORIZATION_SET.has(fact as string)
+    )
+      continue;
+    const key = fact as NewPayerReviewFact;
+    const citations = grounded.get(key) ?? new Set<number>();
+    for (const index of userMessageIndices) citations.add(index as number);
+    grounded.set(key, citations);
   }
-  return newPayerReviewFactsFrom(
-    [...grounded].filter((fact) => OBJECTIVE_SET.has(fact as string)),
-    [...grounded].filter((fact) => AUTHORIZATION_SET.has(fact as string)),
+  const facts = newPayerReviewFactsFrom(
+    [...grounded.keys()].filter((fact) => OBJECTIVE_SET.has(fact)),
+    [...grounded.keys()].filter((fact) => AUTHORIZATION_SET.has(fact)),
     args,
   );
+  const retained = new Set<NewPayerReviewFact>([
+    ...facts.requests,
+    ...facts.authorization,
+  ]);
+  return {
+    ...facts,
+    citations: NEW_PAYER_REVIEW_FACTS.filter((fact) => retained.has(fact)).map(
+      (fact) => ({
+        fact,
+        userMessageIndices: [...(grounded.get(fact) ?? [])].sort(
+          (a, b) => a - b,
+        ),
+      }),
+    ),
+  };
 }
 
 /**

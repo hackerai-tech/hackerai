@@ -7,6 +7,54 @@ import {
   TeamInvitationLockUnavailableError,
   type TeamInvitationLock,
 } from "@/lib/billing/team-invitation-lock";
+import { planLookupKeyToTier } from "@/lib/analytics/paid-funnel";
+import { isBillingEntitlementSubscriptionStatus } from "@/lib/auth/billing-backed-entitlements";
+
+const activeTeamSeatQuantity = async (
+  stripeCustomerId: string,
+): Promise<number | null> => {
+  let startingAfter: string | undefined;
+  let seats = 0;
+  let foundTeamSubscription = false;
+
+  do {
+    const page = await stripe.subscriptions.list({
+      customer: stripeCustomerId,
+      status: "all",
+      limit: 100,
+      ...(startingAfter ? { starting_after: startingAfter } : {}),
+    });
+    for (const subscription of page.data) {
+      if (!isBillingEntitlementSubscriptionStatus(subscription.status)) {
+        continue;
+      }
+      for (const item of subscription.items.data) {
+        if (
+          planLookupKeyToTier(item.price.lookup_key ?? undefined) !== "team"
+        ) {
+          continue;
+        }
+        if (
+          typeof item.quantity !== "number" ||
+          !Number.isSafeInteger(item.quantity) ||
+          item.quantity <= 0
+        ) {
+          return null;
+        }
+        foundTeamSubscription = true;
+        seats += item.quantity;
+      }
+    }
+    if (!page.has_more) break;
+    const lastSubscriptionId = page.data.at(-1)?.id;
+    if (!lastSubscriptionId || lastSubscriptionId === startingAfter) {
+      throw new Error("Stripe subscription pagination did not advance");
+    }
+    startingAfter = lastSubscriptionId;
+  } while (true);
+
+  return foundTeamSubscription && Number.isSafeInteger(seats) ? seats : null;
+};
 
 export const POST = async (req: NextRequest) => {
   let invitationLock: TeamInvitationLock | null = null;
@@ -37,48 +85,45 @@ export const POST = async (req: NextRequest) => {
     const organization =
       await workos.organizations.getOrganization(organizationId);
 
-    // Check seat limit from Stripe subscription
-    if (organization.stripeCustomerId) {
-      const subscriptions = await stripe.subscriptions.list({
-        customer: organization.stripeCustomerId,
-        status: "active",
-        limit: 1,
-      });
+    const quantity = organization.stripeCustomerId
+      ? await activeTeamSeatQuantity(organization.stripeCustomerId)
+      : null;
+    if (quantity === null) {
+      return NextResponse.json(
+        { error: "Active Team subscription required" },
+        { status: 403 },
+      );
+    }
 
-      if (subscriptions.data.length > 0) {
-        const subscription = subscriptions.data[0];
-        const quantity = subscription.items.data[0]?.quantity || 1;
+    // Count current members and pending invitations across every page only
+    // after billing has established an eligible Team seat allocation.
+    const [currentMembers, allInvitations] = await Promise.all([
+      workos.userManagement
+        .listOrganizationMemberships({
+          organizationId,
+        })
+        .then((page) => page.autoPagination()),
+      workos.userManagement
+        .listInvitations({
+          organizationId,
+        })
+        .then((page) => page.autoPagination()),
+    ]);
 
-        // Count current members and pending invitations across every page
-        const [currentMembers, allInvitations] = await Promise.all([
-          workos.userManagement
-            .listOrganizationMemberships({
-              organizationId,
-            })
-            .then((page) => page.autoPagination()),
-          workos.userManagement
-            .listInvitations({
-              organizationId,
-            })
-            .then((page) => page.autoPagination()),
-        ]);
+    const pendingInvitationsCount = allInvitations.filter(
+      (invitation) => invitation.state === "pending",
+    ).length;
 
-        const pendingInvitationsCount = allInvitations.filter(
-          (invitation) => invitation.state === "pending",
-        ).length;
+    const totalSeatsInUse = currentMembers.length + pendingInvitationsCount;
 
-        const totalSeatsInUse = currentMembers.length + pendingInvitationsCount;
-
-        if (totalSeatsInUse >= quantity) {
-          return NextResponse.json(
-            {
-              error: "Seat limit reached",
-              details: `You have ${currentMembers.length} members and ${pendingInvitationsCount} pending invitations (${totalSeatsInUse} total) with ${quantity} seats. Please upgrade to add more members.`,
-            },
-            { status: 400 },
-          );
-        }
-      }
+    if (totalSeatsInUse >= quantity) {
+      return NextResponse.json(
+        {
+          error: "Seat limit reached",
+          details: `You have ${currentMembers.length} members and ${pendingInvitationsCount} pending invitations (${totalSeatsInUse} total) with ${quantity} seats. Please upgrade to add more members.`,
+        },
+        { status: 400 },
+      );
     }
 
     // Check if user is already a member

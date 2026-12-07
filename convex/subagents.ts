@@ -77,6 +77,10 @@ const subscriptionValidator = v.union(
   v.literal("ultra"),
   v.literal("team"),
 );
+const billingPolicyValidator = v.union(
+  v.literal("included_or_extra"),
+  v.literal("extra_only"),
+);
 
 const agentAutoReviewAuthorizationContextValidator = v.object({
   text: v.string(),
@@ -309,6 +313,7 @@ export const reserveForBackend = mutation({
       agentAutoReviewConversationContextValidator,
     ),
     selectedModel: v.optional(v.string()),
+    billingPolicy: billingPolicyValidator,
     subscription: subscriptionValidator,
     freeQuotaSubject: v.optional(v.string()),
     userLocation: v.optional(v.any()),
@@ -461,6 +466,7 @@ export const reserveForBackend = mutation({
       auto_review_authorization_context: args.autoReviewAuthorizationContext,
       auto_review_conversation_context: args.autoReviewConversationContext,
       selected_model: args.selectedModel,
+      billing_policy: args.billingPolicy,
       subscription: args.subscription,
       free_quota_subject: args.freeQuotaSubject,
       user_location: args.userLocation,

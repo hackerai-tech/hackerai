@@ -1663,8 +1663,10 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(chatHandlerSrc).toMatch(
       /isAutomaticContinuation:\s*rawIsAutomaticContinuation/,
     );
+    // Continuation is Agent-only; the Ask behavior is covered end to end in
+    // chat-handler-free-agent-activation.test.ts.
     expect(chatHandlerSrc).toMatch(
-      /const isAutoContinue = rawIsAutoContinue === true/,
+      /const isAutoContinue =\s*isAgentMode\(mode\) && rawIsAutoContinue === true/,
     );
     expect(chatHandlerSrc).toMatch(
       /isAutoContinue && rawIsAutomaticContinuation === true/,

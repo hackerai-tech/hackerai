@@ -387,7 +387,10 @@ export const createChatHandler = () => {
         "projectId",
         rawProjectId,
       );
-      const isAutoContinue = rawIsAutoContinue === true;
+      // Only Agent turns continue automatically. On Ask the flag is just
+      // client input, which must not hide the user's turn or exempt the
+      // reply from free Ask accounting.
+      const isAutoContinue = isAgentMode(mode) && rawIsAutoContinue === true;
       const isAutomaticContinuation =
         isAutoContinue && rawIsAutomaticContinuation === true;
       outerChatId = chatId;
@@ -2952,7 +2955,6 @@ export const createChatHandler = () => {
                                   await persistThenRecordFreeAgentAskResponse({
                                     enrollment: freeAgentActivation,
                                     mode,
-                                    isAutoContinue: !!isAutoContinue,
                                     succeeded:
                                       outcome === "success" &&
                                       state.streamFinishReason !== "error" &&
@@ -3526,7 +3528,6 @@ export const createChatHandler = () => {
                       await persistThenRecordFreeAgentAskResponse({
                         enrollment: freeAgentActivation,
                         mode,
-                        isAutoContinue: !!isAutoContinue,
                         succeeded:
                           outcome === "success" &&
                           state.streamFinishReason !== "error" &&

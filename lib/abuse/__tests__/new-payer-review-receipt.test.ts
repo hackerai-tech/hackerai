@@ -23,6 +23,12 @@ const labeled = {
   facts: {
     requests: ["web_or_api_security_testing" as const],
     authorization: ["bug_bounty_scope" as const],
+    citations: [
+      {
+        fact: "bug_bounty_scope" as const,
+        userMessageIndices: [2],
+      },
+    ],
   },
 };
 const usage = {
@@ -77,6 +83,7 @@ describe("recordNewPayerReviewReceipt", () => {
         truncated: false,
       },
     });
+    expect(record.mock.calls[0][0]).not.toHaveProperty("citations");
   });
 
   it("reports an unlabeled review as insufficient evidence, and tolerates an older usage read", async () => {

@@ -192,7 +192,6 @@ const record = (
   persistThenRecordFreeAgentAskResponse({
     enrollment,
     mode: "ask",
-    isAutoContinue: false,
     succeeded: true,
     messages: assistant(responseId),
     responseId,
@@ -806,7 +805,6 @@ describe("recording persisted Ask responses", () => {
   it.each([
     ["an aborted, failed or empty outcome", { succeeded: false }],
     ["Agent mode", { mode: "agent" }],
-    ["an automatic continuation", { isAutoContinue: true }],
     ["no enrollment", { enrollment: undefined }],
     [
       "a reasoning-only reply",
@@ -911,7 +909,6 @@ describe("post-save hook (deferred regeneration cleanup)", () => {
         ] as UIMessage[],
       },
     ],
-    ["an automatic continuation", { isAutoContinue: true }],
   ])("never runs for %s", async (_, overrides) => {
     await record("r1", { onPersistedSuccess: hook, ...overrides });
     expect(hook).not.toHaveBeenCalled();

@@ -1,9 +1,52 @@
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 
 import {
+  applySubagentBillingPolicy,
   checkSubagentBillingCapacity,
+  subagentBillingPolicyFromParent,
   type SubagentBillingCapacityDependencies,
 } from "../billing";
+
+describe("subagent billing policy", () => {
+  it("freezes Max billing as extra-only for the child", () => {
+    expect(
+      subagentBillingPolicyFromParent({
+        enabled: true,
+        hasBalance: true,
+        chargeAllUsage: true,
+      }),
+    ).toBe("extra_only");
+
+    expect(
+      applySubagentBillingPolicy("extra_only", {
+        enabled: true,
+        hasBalance: true,
+      }),
+    ).toEqual({ enabled: true, hasBalance: true, chargeAllUsage: true });
+  });
+
+  it("keeps ordinary paid children on included credits before overflow", () => {
+    const config = { enabled: true, hasBalance: true };
+
+    expect(subagentBillingPolicyFromParent(config)).toBe("included_or_extra");
+    expect(applySubagentBillingPolicy("included_or_extra", config)).toBe(
+      config,
+    );
+  });
+
+  it("fails closed when an extra-only child no longer has Extra Usage", () => {
+    expect(() =>
+      applySubagentBillingPolicy("extra_only", {
+        enabled: true,
+        hasBalance: false,
+        autoReloadEnabled: false,
+      }),
+    ).toThrow("Extra Usage is required");
+    expect(() => applySubagentBillingPolicy("extra_only", undefined)).toThrow(
+      "Extra Usage is required",
+    );
+  });
+});
 
 describe("checkSubagentBillingCapacity", () => {
   const checkFreeMonthlyCostLimit =

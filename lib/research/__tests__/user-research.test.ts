@@ -296,6 +296,8 @@ ${"QUJD".repeat(16)}
   it("reports only the first matched closed category and keeps the guard error", () => {
     const cases = [
       ["OPENAI_API_KEY=synthetic-canary", "secret_assignment"],
+      ["tool --client-secret synthetic-canary", "secret_assignment"],
+      ["curl -u admin:synthetic-canary", "secret_assignment"],
       // The existing order checks assignments before bearer tokens.
       ["Authorization: Bearer synthetic-canary", "secret_assignment"],
       ["Bearer synthetic-canary", "bearer"],
@@ -670,5 +672,95 @@ describe("redactResearchSecrets", () => {
     for (const secret of secrets) expect(redacted).not.toContain(secret);
     expect(redacted).toBe(kept);
     expect(containsUnredactedResearchSecret(redacted)).toBe(false);
+  });
+
+  // Before the shared option policy, these values passed both redaction and
+  // the prompt guard, so they reached the abuse-review model verbatim.
+  it.each([
+    [
+      "a whitespace-separated token option",
+      "gh auth login --with-token synthetic-canary",
+      "gh auth login --with-token [secret omitted]",
+    ],
+    [
+      "an equals-separated token option",
+      "tool --token=synthetic-canary --verbose",
+      "tool --token=[secret omitted] --verbose",
+    ],
+    [
+      "a double-quoted password option",
+      'mysql --password "synthetic canary" -h db',
+      "mysql --password [secret omitted] -h db",
+    ],
+    [
+      "a single-quoted API key option",
+      "tool --api-key 'synthetic-canary' scan",
+      "tool --api-key [secret omitted] scan",
+    ],
+    [
+      "a client secret option",
+      "oauth-cli --client-secret synthetic-canary --client-id public-id",
+      "oauth-cli --client-secret [secret omitted] --client-id public-id",
+    ],
+    [
+      "a private key option",
+      "signer --private-key synthetic-canary payload",
+      "signer --private-key [secret omitted] payload",
+    ],
+    [
+      "an OAuth bearer option",
+      "curl --oauth2-bearer synthetic-canary https://api.example/v1",
+      "curl --oauth2-bearer [secret omitted] https://api.example/v1",
+    ],
+    [
+      "a quoted argument list",
+      'args: "--token", "synthetic-canary"',
+      'args: "--token", [secret omitted]',
+    ],
+    [
+      "curl's -u form",
+      "curl -u admin:synthetic-canary https://api.example/v1",
+      "curl -u [secret omitted] https://api.example/v1",
+    ],
+    [
+      "curl's attached -u form",
+      "curl -uadmin:synthetic-canary https://api.example/v1",
+      "curl -u[secret omitted] https://api.example/v1",
+    ],
+    [
+      "curl's --user= form",
+      "curl --user=admin:synthetic-canary https://api.example/v1",
+      "curl --user=[secret omitted] https://api.example/v1",
+    ],
+    [
+      "curl's quoted --proxy-user form",
+      "curl --proxy-user 'admin:synthetic canary' https://api.example/v1",
+      "curl --proxy-user [secret omitted] https://api.example/v1",
+    ],
+  ])(
+    "the guard rejects %s and redaction removes exactly that value",
+    (_label, value, kept) => {
+      expect(containsUnredactedResearchSecret(value)).toBe(true);
+      const redacted = redactResearchSecrets(value);
+      expect(redacted).toBe(kept);
+      expect(redacted).not.toMatch(/synthetic.canary/);
+      expect(containsUnredactedResearchSecret(redacted)).toBe(false);
+      // Research evidence uses the same option policy.
+      const sanitized = sanitizeResearchText(value);
+      expect(sanitized).not.toMatch(/synthetic.canary/);
+      expect(containsUnredactedResearchSecret(sanitized)).toBe(false);
+    },
+  );
+
+  it.each([
+    "ffuf -u https://target.example/FUZZ -w words",
+    "ffuf -u target.example:8080/FUZZ -w words",
+    "nuclei -u localhost:3000",
+    "sudo -u root id",
+    "tool --token-file ./token.txt --password-stdin",
+    "tool --token --verbose",
+  ])("keeps non-credential option values: %s", (value) => {
+    expect(containsUnredactedResearchSecret(value)).toBe(false);
+    expect(redactResearchSecrets(value)).toBe(value);
   });
 });

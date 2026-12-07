@@ -73,6 +73,7 @@ import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import type { FreeAllowancePolicy } from "@/lib/rate-limit/free-allowance-period";
 import { phLogger } from "@/lib/posthog/server";
 import type { AgentAutoReviewAssignment } from "@/lib/experiments/agent-auto-review";
+import type { SubagentBillingPolicy } from "@/lib/ai/subagents/billing";
 
 export type SubagentToolsRuntimeConfig = {
   organizationId?: string;
@@ -81,6 +82,8 @@ export type SubagentToolsRuntimeConfig = {
   subscription: SubscriptionTier;
   /** The parent run's resolved model; new children run on it. */
   parentModel?: string;
+  /** Immutable billing classification resolved by the parent at admission. */
+  billingPolicy: SubagentBillingPolicy;
   freeQuotaSubject?: string;
   /** The parent run's frozen weekly window; children charge the same week. */
   freeAllowance?: FreeAllowancePolicy;
@@ -256,6 +259,7 @@ export const createDelegateTaskTool = (
           parentModel: config.parentModel,
           subscription: config.subscription,
         }),
+        billingPolicy: config.billingPolicy,
         subscription: config.subscription,
         freeQuotaSubject: config.freeQuotaSubject,
         userLocation: context.userLocation,

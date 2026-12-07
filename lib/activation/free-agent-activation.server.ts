@@ -494,8 +494,9 @@ export function isFinalAssistantSaveReceipt(
 /**
  * Runs `persist` (the save loop) and qualifies the reply as a persisted Ask
  * success only when `persist` returns a durable receipt for the final
- * assistant message, the outcome succeeded, it is not a continuation, and the
- * reply has visible text. A rejected save propagates and qualifies nothing.
+ * assistant message, the outcome succeeded, and the reply has visible text.
+ * A rejected save propagates and qualifies nothing. Ask never continues
+ * automatically, so no request flag can exempt an Ask reply.
  *
  * For a qualified success, an enrolled user's response is counted first
  * (retries of the same ID count once), then `onPersistedSuccess` runs, with
@@ -505,7 +506,6 @@ export function isFinalAssistantSaveReceipt(
 export async function persistThenRecordFreeAgentAskResponse({
   enrollment,
   mode,
-  isAutoContinue,
   succeeded,
   messages,
   responseId,
@@ -514,7 +514,6 @@ export async function persistThenRecordFreeAgentAskResponse({
 }: {
   enrollment: FreeAgentActivationEnrollment | undefined;
   mode: string;
-  isAutoContinue: boolean;
   succeeded: boolean;
   messages: UIMessage[];
   responseId: string;
@@ -527,7 +526,6 @@ export async function persistThenRecordFreeAgentAskResponse({
   const qualified =
     finalAssistantSaved === true &&
     mode === "ask" &&
-    !isAutoContinue &&
     succeeded &&
     responseId.length > 0 &&
     responseId.length <= MAX_RESPONSE_ID_LENGTH &&

@@ -62,6 +62,21 @@ describe("retest reminder message", () => {
     expect(isRetestReminderPart(parts[1])).toBe(true);
   });
 
+  // Shares and forks copy the note's text; only the owner-only part, which
+  // they drop, may name the finding.
+  it("keeps the finding ID out of the visible note", () => {
+    const { text } = retestReminderMessage({
+      finding_id: "private-finding-id",
+      title: "IDOR on [invoices]",
+      updated_at: 7,
+    });
+    expect(text).not.toContain("private-finding-id");
+    expect(text).not.toContain("/findings?");
+    expect(text).toContain(
+      "It is time to retest IDOR on \\[invoices\\]. Nothing has been sent",
+    );
+  });
+
   it("rejects malformed parts instead of rendering a Send button for them", () => {
     const type = "data-finding-retest-reminder";
     expect(isRetestReminderPart({ type, data: { findingId: "f" } })).toBe(

@@ -120,7 +120,21 @@ describe("POST /api/team/invite", () => {
       stripeCustomerId: "cus-123",
     } as never);
     mockListSubscriptions.mockResolvedValue({
-      data: [{ items: { data: [{ quantity: 2 }] } }],
+      data: [
+        {
+          id: "sub-team",
+          status: "active",
+          items: {
+            data: [
+              {
+                quantity: 2,
+                price: { lookup_key: "team-monthly-plan" },
+              },
+            ],
+          },
+        },
+      ],
+      has_more: false,
     } as never);
     mockListMemberships.mockImplementation(
       workosList([[member("m1")]]) as never,
@@ -189,6 +203,51 @@ describe("POST /api/team/invite", () => {
     expect(release).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["past_due", "unpaid", "canceled"])(
+    "does not restore Team invitations for a %s subscription",
+    async (status) => {
+      mockListSubscriptions.mockResolvedValue({
+        data: [
+          {
+            id: "sub-team",
+            status,
+            items: {
+              data: [
+                {
+                  quantity: 10,
+                  price: { lookup_key: "team-monthly-plan" },
+                },
+              ],
+            },
+          },
+        ],
+        has_more: false,
+      } as never);
+
+      const response = await POST(request());
+
+      expect(response.status).toBe(403);
+      await expect(response.json()).resolves.toEqual({
+        error: "Active Team subscription required",
+      });
+      expect(mockSendInvitation).not.toHaveBeenCalled();
+      expect(release).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("fails closed when the organization has no linked Stripe customer", async () => {
+    mockGetOrganization.mockResolvedValue({
+      id: "org-123",
+      stripeCustomerId: null,
+    } as never);
+
+    const response = await POST(request());
+
+    expect(response.status).toBe(403);
+    expect(mockListSubscriptions).not.toHaveBeenCalled();
+    expect(mockSendInvitation).not.toHaveBeenCalled();
+  });
+
   it.each([
     {
       reachedBy: "members on a later page",
@@ -211,7 +270,21 @@ describe("POST /api/team/invite", () => {
     "rejects an invitation when capacity is reached by $reachedBy",
     async ({ members, invitations, details }) => {
       mockListSubscriptions.mockResolvedValue({
-        data: [{ items: { data: [{ quantity: 4 }] } }],
+        data: [
+          {
+            id: "sub-team",
+            status: "trialing",
+            items: {
+              data: [
+                {
+                  quantity: 4,
+                  price: { lookup_key: "team-monthly-plan" },
+                },
+              ],
+            },
+          },
+        ],
+        has_more: false,
       } as never);
       mockListMemberships.mockImplementation(workosList(members) as never);
       mockListInvitations.mockImplementation(workosList(invitations) as never);
@@ -230,7 +303,21 @@ describe("POST /api/team/invite", () => {
 
   it("does not count non-pending invitations on later pages toward seats", async () => {
     mockListSubscriptions.mockResolvedValue({
-      data: [{ items: { data: [{ quantity: 4 }] } }],
+      data: [
+        {
+          id: "sub-team",
+          status: "active",
+          items: {
+            data: [
+              {
+                quantity: 4,
+                price: { lookup_key: "team-monthly-plan" },
+              },
+            ],
+          },
+        },
+      ],
+      has_more: false,
     } as never);
     mockListMemberships.mockImplementation(
       workosList([[member("m1")], [member("m2")]]) as never,

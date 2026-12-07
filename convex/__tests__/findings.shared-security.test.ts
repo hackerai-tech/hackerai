@@ -109,7 +109,10 @@ const sourceMessage = {
   update_time: 1_000,
 };
 
-function createSharedCtx({ authenticated = false } = {}) {
+function createSharedCtx({
+  authenticated = false,
+  messages = [sourceMessage] as unknown[],
+} = {}) {
   const insert = jest.fn<any>().mockResolvedValue("inserted-doc");
   const query = jest.fn((table: string) => ({
     withIndex: jest.fn(() => {
@@ -119,7 +122,7 @@ function createSharedCtx({ authenticated = false } = {}) {
       if (table === "messages") {
         return {
           order: jest.fn(() => ({
-            collect: jest.fn<any>().mockResolvedValue([sourceMessage]),
+            collect: jest.fn<any>().mockResolvedValue(messages),
           })),
         };
       }
@@ -174,6 +177,63 @@ describe("shared finding security boundary", () => {
     expect(messageInsert).toBeDefined();
     expect(messageInsert?.[1]).toEqual(
       expect.objectContaining({ parts: [safeFindingPart] }),
+    );
+    expectNoPrivateFindingData(messageInsert?.[1]);
+  });
+
+  // Posted before the reminder note stopped linking its finding: the ID sat
+  // in the text part, the plain-text copy and the owner-only request part.
+  const legacyReminderNote =
+    "**Scheduled retest.** It is time to retest [Confirmed IDOR](/findings?finding=finding-secret). Nothing has been sent to the target.\n\n[Manage schedules](/schedules)";
+  const legacyReminder = {
+    ...sourceMessage,
+    id: "reminder-1",
+    parts: [
+      { type: "text", text: legacyReminderNote },
+      {
+        type: "data-finding-retest-reminder",
+        data: { findingId: "finding-secret", request: "Retest finding-secret" },
+      },
+    ],
+    content: legacyReminderNote,
+  };
+  const sharedNote =
+    "**Scheduled retest.** It is time to retest Confirmed IDOR. Nothing has been sent to the target.\n\n[Manage schedules](/schedules)";
+
+  it("keeps a legacy retest reminder's finding ID out of public shared reads", async () => {
+    const { getSharedMessages } = await import("../messages");
+    const { ctx } = createSharedCtx({ messages: [legacyReminder] });
+
+    const result = await getSharedMessages.handler(ctx, {
+      shareId: sourceChat.share_id,
+    });
+
+    expect(result).toEqual([
+      expect.objectContaining({
+        parts: [{ type: "text", text: sharedNote }],
+        content: sharedNote,
+      }),
+    ]);
+    expectNoPrivateFindingData(result);
+  });
+
+  it("keeps a legacy retest reminder's finding ID out of forks", async () => {
+    const { forkSharedChat } = await import("../sharedChats");
+    const { ctx, insert } = createSharedCtx({
+      authenticated: true,
+      messages: [legacyReminder],
+    });
+
+    await forkSharedChat.handler(ctx, { shareId: SHARE_ID });
+
+    const messageInsert = insert.mock.calls.find(
+      ([table]: [string]) => table === "messages",
+    );
+    expect(messageInsert?.[1]).toEqual(
+      expect.objectContaining({
+        parts: [{ type: "text", text: sharedNote }],
+        content: sharedNote,
+      }),
     );
     expectNoPrivateFindingData(messageInsert?.[1]);
   });

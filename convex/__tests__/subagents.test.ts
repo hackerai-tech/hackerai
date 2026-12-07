@@ -152,6 +152,7 @@ const args = {
     truncatedEntryCount: 1,
   },
   selectedModel: "agent-model",
+  billingPolicy: "extra_only" as const,
   subscription: "pro" as const,
 };
 
@@ -537,6 +538,7 @@ describe("subagent reservation", () => {
           omittedEntryCount: 1,
           truncatedEntryCount: 1,
         },
+        billing_policy: "extra_only",
         cost_limit_dollars: 1,
       }),
     );

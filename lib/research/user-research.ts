@@ -526,7 +526,7 @@ const quotedSecretPropertyPattern = new RegExp(
   "gi",
 );
 const omittedSecretProperty = '"[secret property omitted]":null';
-const bearerPattern = /\bbearer\s+[a-z0-9._~+/=-]+/gi;
+const bearerPattern = /(?<![\w-])bearer\s+[a-z0-9._~+/=-]+/gi;
 const jwtPattern = /\beyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b/g;
 const privateKeyBlockPattern =
   /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----[\s\S]*?-----END(?: [A-Z0-9]+)* PRIVATE KEY-----/gi;
@@ -534,17 +534,60 @@ const privateKeyMarkerPattern = /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----/i;
 const unterminatedPrivateKeyPattern =
   /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----[\s\S]*/gi;
 /**
- * `secretAssignmentPattern` for redaction: the value is the whole shell
- * argument, any run of quoted parts, escaped characters and other non-space
- * characters, so nothing the shell would pass as part of it is left behind.
- * Inside single quotes, `\'` is literal in a shell but an escaped quote in
- * most other languages; it is read as an escape only when another quote
- * follows, so neither reading leaves part of the value behind.
+ * A redacted value is the whole shell argument, any run of quoted parts,
+ * escaped characters and other non-space characters, so nothing the shell
+ * would pass as part of it is left behind. Inside single quotes, `\'` is
+ * literal in a shell but an escaped quote in most other languages; it is
+ * read as an escape only when another quote follows, so neither reading
+ * leaves part of the value behind.
  */
+const shellArgumentValue = String.raw`(?:"(?:\\[\s\S]|[^"\\])*"?|'(?:\\'(?=[^']*')|[^'])*'?|\\[\s\S]|[^\s"'\\])+`;
+/** `secretAssignmentPattern` for redaction, over the whole shell argument. */
 const secretAssignmentRedactionPattern = new RegExp(
-  String.raw`\b${credentialName}\b\s*[:=]\s*(?:"(?:\\[\s\S]|[^"\\])*"?|'(?:\\'(?=[^']*')|[^'])*'?|\\[\s\S]|[^\s"'\\])+`,
+  String.raw`\b${credentialName}\b\s*[:=]\s*${shellArgumentValue}`,
   "gi",
 );
+/** A value redaction already replaced; never a credential itself. */
+const redactedPlaceholder = String.raw`\[(?:secret|token) omitted\]`;
+const credentialOptionName =
+  /(?:[a-z0-9]+[_-])*(?:token|password|passwd|passphrase|api[_-]?key|private[_-]?key|secret|secret[_-]?access[_-]?key|authorization|oauth2[_-]?bearer)/
+    .source;
+/**
+ * A credential-valued command option and its value: `--token VALUE`,
+ * `--password=VALUE`, `--api-key "VALUE"`, `--client-secret 'VALUE'`, or a
+ * quoted argument list such as `"--token", "VALUE"`. A separated value never
+ * starts with `-`, so a following flag is not mistaken for it. Groups: the
+ * option (with any quotes), its quote, the separator.
+ */
+const credentialOptionPattern = new RegExp(
+  String.raw`(?<![\w-])((["']?)--?${credentialOptionName}\2)([ \t]*=[ \t]*|(?:(?<=["'])[ \t]*,[ \t]*|(?:[ \t]|\\\r?\n)+)(?!-))(?!${redactedPlaceholder})${shellArgumentValue}`,
+  "gi",
+);
+/**
+ * curl's `-u`/`--user`/`--proxy-user` (`-U`) with a `name:secret` value, in
+ * any separator form including `-uname:secret`. Other tools' `-u TARGET`
+ * keeps its target: a URL, or a dotted host or localhost with a port, is not
+ * a credential. The policy reads one option at a time, never surrounding
+ * command context, so the guard's view of a whole prompt and redaction's
+ * view of one message always agree. Groups: the option, the separator.
+ */
+const curlUserOptionPattern = new RegExp(
+  String.raw`(?<![\w-])(--(?:proxy-)?user|-u)([ \t]*=[ \t]*|(?:[ \t]|\\\r?\n)+|(?<=-u))(?!${redactedPlaceholder})(?!["']?(?:[^\s"':/]*\.[^\s"':/]*|localhost):\d+(?![^\s"'/]))(?:"[^"\s:]*:(?!//)[^"]*"|'[^'\s:]*:(?!//)[^']*'|[^\s"':]*:(?!//)\S*)`,
+  "gi",
+);
+/**
+ * One policy for credential-valued options: the prompt guard rejects any
+ * match of these patterns and both redactors replace every match, keeping
+ * the option name, so redaction removes exactly what the guard enforces.
+ */
+const credentialOptionPatterns = [
+  credentialOptionPattern,
+  curlUserOptionPattern,
+] as const;
+const redactCredentialOptions = (value: string): string =>
+  value
+    .replace(credentialOptionPattern, "$1$3[secret omitted]")
+    .replace(curlUserOptionPattern, "$1$2[secret omitted]");
 const doubleQuotedAuthorization =
   /"(?:proxy-)?authorization\s*[:=](?:\\[^\r\n]|[^"\\\r\n])*"/.source;
 // A JSON value ends at its closing quote. Only shell arguments continue
@@ -615,7 +658,8 @@ const findUnredactedResearchSecretCategory = (
   if (
     patternMatches(secretAssignmentPattern, value) ||
     patternMatches(quotedSecretPropertyPattern, value) ||
-    patternMatches(quotedAuthorizationArgumentPattern, value)
+    patternMatches(quotedAuthorizationArgumentPattern, value) ||
+    credentialOptionPatterns.some((pattern) => patternMatches(pattern, value))
   ) {
     return "secret_assignment";
   }
@@ -659,22 +703,23 @@ export const assertResearchPromptIsSafe = (
  */
 export const redactResearchSecrets = (value: string): string =>
   redactStandaloneSecrets(
-    value
-      .replace(privateKeyBlockPattern, "[secret omitted]")
-      // A key without its END marker: everything after BEGIN is key material.
-      .replace(unterminatedPrivateKeyPattern, "[secret omitted]")
-      .replace(urlPattern, (url) =>
-        url
-          .replace(urlUserInfoPattern, "$1[secret omitted]@")
-          .replace(urlCredentialParamPattern, "$1[secret omitted]"),
-      )
-      // An Authorization value is a scheme and its credentials.
-      .replace(quotedAuthorizationArgumentPattern, omittedAuthorization)
-      .replace(quotedSecretPropertyPattern, omittedSecretProperty)
-      .replace(authorizationHeaderRedactionPattern, "[secret omitted]")
-      .replace(bearerPattern, "Bearer [secret omitted]")
-      .replace(secretAssignmentRedactionPattern, "[secret omitted]")
-      .replace(jwtPattern, "[token omitted]"),
+    redactCredentialOptions(
+      value
+        .replace(privateKeyBlockPattern, "[secret omitted]")
+        // A key without its END marker: everything after BEGIN is key material.
+        .replace(unterminatedPrivateKeyPattern, "[secret omitted]")
+        .replace(urlPattern, (url) =>
+          url
+            .replace(urlUserInfoPattern, "$1[secret omitted]@")
+            .replace(urlCredentialParamPattern, "$1[secret omitted]"),
+        )
+        // An Authorization value is a scheme and its credentials.
+        .replace(quotedAuthorizationArgumentPattern, omittedAuthorization)
+        .replace(quotedSecretPropertyPattern, omittedSecretProperty)
+        .replace(authorizationHeaderRedactionPattern, "[secret omitted]")
+        .replace(bearerPattern, "Bearer [secret omitted]")
+        .replace(secretAssignmentRedactionPattern, "[secret omitted]"),
+    ).replace(jwtPattern, "[token omitted]"),
   );
 
 /**
@@ -683,14 +728,15 @@ export const redactResearchSecrets = (value: string): string =>
  */
 export const sanitizeResearchText = (value: string): string =>
   redactStandaloneSecrets(
-    value
-      .replace(fencedCodePattern, "[code omitted]")
-      .replace(privateKeyBlockPattern, "[secret omitted]")
-      .replace(quotedAuthorizationArgumentPattern, omittedAuthorization)
-      .replace(quotedSecretPropertyPattern, omittedSecretProperty)
-      .replace(bearerPattern, "Bearer [secret omitted]")
-      .replace(secretAssignmentPattern, "[secret omitted]")
-      .replace(jwtPattern, "[token omitted]"),
+    redactCredentialOptions(
+      value
+        .replace(fencedCodePattern, "[code omitted]")
+        .replace(privateKeyBlockPattern, "[secret omitted]")
+        .replace(quotedAuthorizationArgumentPattern, omittedAuthorization)
+        .replace(quotedSecretPropertyPattern, omittedSecretProperty)
+        .replace(bearerPattern, "Bearer [secret omitted]")
+        .replace(secretAssignmentPattern, "[secret omitted]"),
+    ).replace(jwtPattern, "[token omitted]"),
   )
     .replace(emailPattern, "[email omitted]")
     .replace(urlPattern, "[url omitted]")
