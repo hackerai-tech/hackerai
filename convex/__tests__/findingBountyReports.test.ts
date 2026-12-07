@@ -133,6 +133,7 @@ const lowSecret = (overrides: Record<string, unknown> = {}) => ({
   kind: "high_entropy",
   confidence: "low" as const,
   steps: [1],
+  at: [{ field: 0, offset: 4 }],
   value_sha256: HASH_A,
   restore: pointer,
   ...overrides,
@@ -142,6 +143,7 @@ const highSecret = {
   kind: "credential",
   confidence: "high" as const,
   steps: [2],
+  at: [{ field: 3, offset: 0 }],
 };
 
 const compose = (overrides: Record<string, unknown> = {}) => ({
@@ -265,6 +267,8 @@ describe("Finding bug bounty report versions", () => {
       [lowSecret({ value_sha256: "not-a-hash" })],
       [lowSecret({ restore: { ...pointer, length: 0 } })],
       [lowSecret(), lowSecret()],
+      [lowSecret({ at: [] })],
+      [lowSecret({ at: [{ field: 0, offset: -1 }] })],
     ])
       expect(await composeReport({ secrets })).toMatchObject({
         error: "invalid",

@@ -20,15 +20,17 @@ export const bountyDecisionValidator = v.union(
 );
 
 /**
- * One secret found in a stored report. Only low-confidence hits carry a
- * decision, the SHA-256 of their value and, when the value is in the
- * finding itself, where to read it again. No value is ever stored.
+ * One secret found in a stored report, with where redaction wrote its
+ * placeholders (`at`). Only low-confidence hits carry a decision, the
+ * SHA-256 of their value and, when the value is in the finding itself,
+ * where to read it again. No value is ever stored.
  */
 export const bountyStoredSecretValidator = v.object({
   id: v.string(),
   kind: v.string(),
   confidence: v.union(v.literal("high"), v.literal("low")),
   steps: v.array(v.number()),
+  at: v.array(v.object({ field: v.number(), offset: v.number() })),
   decision: v.optional(bountyDecisionValidator),
   value_sha256: v.optional(v.string()),
   restore: v.optional(

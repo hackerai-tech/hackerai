@@ -165,7 +165,15 @@ describe("compose_bounty_report", () => {
     const result = await run(input());
     expect(result).toMatchObject({ success: false, error: "general" });
     expect(JSON.stringify(result)).not.toContain(SECRET);
-    expect(JSON.stringify(logError.mock.calls)).not.toContain(SECRET);
+    expect(logError).toHaveBeenCalledTimes(1);
+    const [message, fields] = logError.mock.calls[0] as [
+      string,
+      { error: Error },
+    ];
+    expect(message).not.toContain(SECRET);
+    expect(fields.error).toBeInstanceOf(Error);
+    expect(fields.error.message).not.toContain(SECRET);
+    expect(fields.error.stack ?? "").not.toContain(SECRET);
   });
 
   it("bounds the input and requires a placeholder session and all CVSS 4.0 metrics", async () => {

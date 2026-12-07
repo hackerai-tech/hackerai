@@ -17,6 +17,7 @@ import {
   type BountyReport,
   type BountySecret,
   type BountySecretDecisions,
+  type RedactedBountySecret,
   type BountyStep,
 } from "./bounty-report";
 import type { Cvss40Basis, Cvss40Breakdown } from "./cvss40";
@@ -92,7 +93,7 @@ export const deriveBountyChecks = (
   );
   const checks = checkBountyReportWith(
     report,
-    secrets as BountySecret[],
+    secrets as readonly BountySecret[],
     decisions,
   );
   return { checks, canExport: canExportBountyReport(checks) };
@@ -222,8 +223,14 @@ export async function composeBountyReport({
     );
 
   let redacted;
+  let markdown;
   try {
-    redacted = redactBountyReport(buildBountyReport(finding, input));
+    // The finding's own labelled credentials are redacted wherever the
+    // report repeats them; the finding's text is not copied into the report.
+    redacted = redactBountyReport(buildBountyReport(finding, input), {
+      sourceTexts: BOUNTY_RESTORE_FIELDS.map((field) => finding[field]),
+    });
+    markdown = renderRedactedBountyReportMarkdown(redacted);
   } catch (error) {
     if (error instanceof BountyReportError)
       return failure("invalid", error.message);
@@ -233,11 +240,12 @@ export async function composeBountyReport({
   const stored = secrets.map((secret) => {
     const value = lowConfidenceValues.get(secret.id);
     if (secret.confidence !== "low" || value === undefined)
-      return { ...secret, steps: [...secret.steps] };
+      return { ...secret, steps: [...secret.steps], at: [...secret.at] };
     const restore = locate(finding, value);
     return {
       ...secret,
       steps: [...secret.steps],
+      at: [...secret.at],
       value_sha256: sha256(value),
       ...(restore && { restore }),
     };
@@ -254,7 +262,7 @@ export async function composeBountyReport({
       ...(triggerRunId !== undefined && { triggerRunId }),
       expectedUpdatedAt,
       report: JSON.stringify(report),
-      markdown: renderRedactedBountyReportMarkdown({ report, secrets }),
+      markdown,
       secrets: stored,
     },
   );
@@ -415,12 +423,18 @@ export async function renderBountyReportDownload({
         : [],
     ),
   );
-  return {
-    success: true as const,
-    version: row.version,
-    markdown: renderRedactedBountyReportMarkdown(
-      { report: row.parsed, secrets: row.secrets as BountySecret[] },
+  // A restored value changes the request's size, so the caps are checked
+  // again on what is downloaded.
+  let markdown;
+  try {
+    markdown = renderRedactedBountyReportMarkdown(
+      { report: row.parsed, secrets: row.secrets as RedactedBountySecret[] },
       values,
-    ),
-  };
+    );
+  } catch (error) {
+    if (error instanceof BountyReportError)
+      return failure("invalid", error.message);
+    throw error;
+  }
+  return { success: true as const, version: row.version, markdown };
 }

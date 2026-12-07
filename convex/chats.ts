@@ -256,7 +256,6 @@ async function publishDeletionCancellation(ctx: MutationCtx, chatId: string) {
 }
 
 async function prepareChatForDeletion(ctx: MutationCtx, chat: Doc<"chats">) {
-  await deleteModelHistory(ctx, chat.id);
   if (
     chat.active_stream_id === undefined &&
     chat.active_trigger_run_id === undefined &&
@@ -414,23 +413,37 @@ async function deleteSubagentDataForChat(
   return false;
 }
 
-async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
-  await prepareChatForDeletion(ctx, chat);
+/**
+ * Delete the chat's own state rows: model history, goal, steers and queued
+ * messages. True when it deleted any row. The caller then ends the
+ * transaction, so the finding batches that follow, bug bounty reports first
+ * (rows can be near 1 MiB), always start in a transaction that has deleted
+ * nothing yet.
+ */
+async function deleteChatStateBatch(ctx: MutationCtx, chatId: string) {
+  const deletedHistory = await deleteModelHistory(ctx, chatId);
   const goal = await ctx.db
     .query("agent_goals")
-    .withIndex("by_chatId", (q) => q.eq("chatId", chat.id))
+    .withIndex("by_chatId", (q) => q.eq("chatId", chatId))
     .unique();
   if (goal) await ctx.db.delete(goal._id);
-  if (
-    (await deleteAgentSteersForChat(ctx, chat.id)) ||
-    (await deleteQueuedMessagesForChat(ctx, chat.id))
-  ) {
+  return (
+    (await deleteAgentSteersForChat(ctx, chatId)) ||
+    (await deleteQueuedMessagesForChat(ctx, chatId)) ||
+    deletedHistory ||
+    goal !== null
+  );
+}
+
+async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
+  await prepareChatForDeletion(ctx, chat);
+  if (await deleteChatStateBatch(ctx, chat.id)) {
     await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
     return;
   }
 
   if (
-    // First, and alone in its transaction: report rows can be near 1 MiB.
+    // First, in a transaction that has deleted nothing else.
     (await deleteFindingBountyReportsForChatBatch(
       ctx,
       chat.user_id,
@@ -517,21 +530,13 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
   }
 
   await prepareChatForDeletion(ctx, chat);
-  const goal = await ctx.db
-    .query("agent_goals")
-    .withIndex("by_chatId", (q) => q.eq("chatId", chat.id))
-    .unique();
-  if (goal) await ctx.db.delete(goal._id);
-  if (
-    (await deleteAgentSteersForChat(ctx, chat.id)) ||
-    (await deleteQueuedMessagesForChat(ctx, chat.id))
-  ) {
+  if (await deleteChatStateBatch(ctx, chat.id)) {
     await scheduleDeleteAllChatsBatch(ctx, userId);
     return true;
   }
 
   if (
-    // First, and alone in its transaction: report rows can be near 1 MiB.
+    // First, in a transaction that has deleted nothing else.
     (await deleteFindingBountyReportsForChatBatch(
       ctx,
       chat.user_id,

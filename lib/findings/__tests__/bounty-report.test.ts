@@ -555,6 +555,83 @@ describe("redacted reports", () => {
     expect(markdown).not.toContain(LEAKED_SESSION);
   });
 
+  const occurrences = (text: string, value: string) =>
+    text.split(value).length - 1;
+
+  it("restores only the placeholders redaction wrote, never literal look-alikes", () => {
+    const keepAll = (report: BountyReport) => {
+      const { lowConfidenceValues, ...redacted } = redactBountyReport(report);
+      return renderRedactedBountyReportMarkdown(redacted, lowConfidenceValues);
+    };
+    const expected = occurrences(keepAll(withLikelySecret()), unlabelled);
+    expect(expected).toBeGreaterThan(0);
+    // The impact already reads like the hit's placeholder.
+    const literal = {
+      ...withLikelySecret(),
+      impact: "Literal text <REDACTED_HIGH_ENTROPY_1> stays as written.",
+    };
+    const markdown = keepAll(literal);
+    expect(occurrences(markdown, unlabelled)).toBe(expected);
+    expect(markdown).toContain("REDACTED_HIGH_ENTROPY_1");
+  });
+
+  it("keeps the recorded Content-Length for a body with only a literal look-alike", () => {
+    // The leaked session in step 2 is credential-1; this body only quotes
+    // its placeholder's text.
+    const report = draftsIdor();
+    const [setup, ...rest] = report.steps;
+    const body = '{"note":"<REDACTED_CREDENTIAL_1>"}';
+    const length = Buffer.byteLength(body);
+    const markdown = renderBountyReportMarkdown({
+      ...report,
+      steps: [
+        {
+          ...setup,
+          request: {
+            ...setup.request!,
+            headers: [
+              ...setup.request!.headers,
+              ["Content-Length", String(length)],
+            ],
+            body,
+          },
+        },
+        ...rest,
+      ],
+    });
+    expect(markdown).toContain("<REDACTED_CREDENTIAL_1>");
+    expect(markdown).toContain(`-H 'Content-Length: ${length}'`);
+  });
+
+  it("redacts a credential the source labels wherever the report repeats it", () => {
+    const short = "tk9Q2wPz";
+    const report = draftsIdor();
+    const [setup, ...rest] = report.steps;
+    const repeated = {
+      ...report,
+      steps: [
+        {
+          ...setup,
+          response: {
+            ...setup.response!,
+            body: `{"id":10482,"ref":"${short}"}`,
+          },
+        },
+        ...rest,
+      ],
+    };
+    const source = `Replayed with:\nAuthorization: Bearer ${short}`;
+    // Without the source, nothing marks the value as a credential.
+    expect(JSON.stringify(redactBountyReport(repeated))).toContain(short);
+    const redacted = redactBountyReport(repeated, { sourceTexts: [source] });
+    expect(JSON.stringify(redacted)).not.toContain(short);
+    expect(JSON.stringify(redacted)).not.toContain("Replayed with");
+    expect(redacted.secrets).toContainEqual(
+      expect.objectContaining({ kind: "credential", confidence: "high" }),
+    );
+    expect(renderRedactedBountyReportMarkdown(redacted)).not.toContain(short);
+  });
+
   test.each<[string, Record<string, "keep" | "redact">]>([
     ["undecided", {}],
     ["kept", { "high_entropy-1": "keep" }],
@@ -869,6 +946,8 @@ describe("report size bounds", () => {
       ],
     });
     expect(markdown).toContain(`\`\`\`http\nPOST /api/v2/drafts HTTP/1.1`);
+    const response = markdown.slice(markdown.indexOf("**Response**"));
+    expect(response).toContain(`X-Note: ${note}`);
   });
 
   it("renders 2,000 values with one JWT prefix over a 512 KiB field", () => {
@@ -891,6 +970,78 @@ describe("report size bounds", () => {
       });
       expect(markdown).not.toContain(values[0]);
     });
+  });
+
+  // A short labelled credential whose placeholder is about three times its
+  // length.
+  const SHORT = "ab12cd34";
+  const withSetupRequest = (request: Partial<BountyRequest>) => {
+    const report = draftsIdor();
+    const setup = report.steps[0];
+    return {
+      ...report,
+      steps: [
+        { ...setup, request: { ...setup.request!, ...request } },
+        report.steps[1],
+      ],
+    };
+  };
+
+  it("refuses a body that redaction grows past the cap", () => {
+    const body = `${SHORT},`.repeat(Math.floor(MAX_REQUEST_BODY_BYTES / 9));
+    expect(Buffer.byteLength(body)).toBeLessThanOrEqual(MAX_REQUEST_BODY_BYTES);
+    const report = withSetupRequest({
+      headers: [["Authorization", `Bearer ${SHORT}`]],
+      body,
+    });
+    expect(() => renderBountyReportMarkdown(report)).toThrow(
+      /Step 1: the request body is longer than 100 KiB/,
+    );
+    expect(() =>
+      renderRedactedBountyReportMarkdown(redactBountyReport(report)),
+    ).toThrow(/Step 1: the request body is longer than 100 KiB/);
+  });
+
+  it("refuses a URL and headers that redaction grows past the cap", () => {
+    const url = "https://app.example.test/api/v2/drafts";
+    const auth = `Authorization: Bearer ${SHORT}`;
+    const fill =
+      MAX_REQUEST_HEAD_BYTES -
+      Buffer.byteLength(url) -
+      Buffer.byteLength(auth) -
+      "X-Fill: ".length;
+    const report = withSetupRequest({
+      url,
+      headers: [
+        ["Authorization", `Bearer ${SHORT}`],
+        ["X-Fill", "f".repeat(fill)],
+      ],
+      body: undefined,
+    });
+    // Exactly at the cap as written.
+    expect(() =>
+      renderRawHttpRequest(report.steps[0].request as BountyRequest),
+    ).not.toThrow();
+    expect(() => renderBountyReportMarkdown(report)).toThrow(
+      /Step 1: the URL and headers are longer than 64 KiB together/,
+    );
+  });
+
+  it("refuses a download whose kept value grows the body past the cap", () => {
+    const likely = "Zt4Kq9Lm2Np7Rs1Vx8Wb3Yc6Hd0Jf5Gk2Mn9Pq4";
+    // 97,000 bytes as written; 81,200 with every hit redacted; 112,000 with
+    // the likely secret kept and the credential still redacted.
+    const body = `${SHORT},`.repeat(1_000) + `${likely},`.repeat(2_200);
+    const report = withSetupRequest({
+      headers: [["Authorization", `Bearer ${SHORT}`]],
+      body,
+    });
+    const { lowConfidenceValues, ...redacted } = redactBountyReport(report);
+    expect(lowConfidenceValues.get("high_entropy-1")).toBe(likely);
+    expect(() => renderRedactedBountyReportMarkdown(redacted)).not.toThrow();
+    expect(() =>
+      renderRedactedBountyReportMarkdown(redacted, lowConfidenceValues),
+    ).toThrow(/Step 1: the request body is longer than 100 KiB/);
   });
 
   it("refuses credential values too long in total with a clear error", () => {

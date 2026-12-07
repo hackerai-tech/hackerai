@@ -58,9 +58,19 @@ const ownedBy = (
 ): row is Report =>
   row !== null && row.user_id === userId && row.chat_id === chatId;
 
-/** Only a low-confidence hit has a hash, a decision or a restore pointer. */
+const isIndex = (value: number) => Number.isInteger(value) && value >= 0;
+
+/**
+ * Every secret has at least one placeholder position. Only a low-confidence
+ * hit has a hash, a decision or a restore pointer.
+ */
 const isValidSecret = (secret: StoredSecret) => {
   if (!secret.id || secret.id.length > MAX_ID_LENGTH) return false;
+  if (
+    secret.at.length === 0 ||
+    !secret.at.every(({ field, offset }) => isIndex(field) && isIndex(offset))
+  )
+    return false;
   if (secret.confidence === "high")
     return (
       secret.value_sha256 === undefined &&

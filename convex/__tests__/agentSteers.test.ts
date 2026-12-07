@@ -356,7 +356,7 @@ describe("agent steers", () => {
     );
   });
 
-  it("reports a full deletion batch so the chat is deleted only after its steers", async () => {
+  it("reports every deletion batch that deleted steers, so the chat is deleted only after them", async () => {
     const { create, ctx, rows } = fixture();
     for (let index = 0; index < 100; index++)
       rows.agent_steers.push({
@@ -370,6 +370,8 @@ describe("agent steers", () => {
         settled_at: Date.now(),
       });
     await create("last");
+    expect(await deleteAgentSteersForChat(ctx as never, "chat")).toBe(true);
+    expect(rows.agent_steers).toHaveLength(1);
     expect(await deleteAgentSteersForChat(ctx as never, "chat")).toBe(true);
     expect(await deleteAgentSteersForChat(ctx as never, "chat")).toBe(false);
     expect(rows.agent_steers).toEqual([]);

@@ -103,6 +103,7 @@ const BUILD_VALUE = "Zt4Kq9Lm2Np7Rs1Vx8Wb3Yc6Hd0Jf5Gk2Mn9Pq4";
 const OTHER_BUILD_VALUE = "Hc3Wq8Ln5Rv2Kx7Tb4Ym9Pd6Js1Fg0Za5Ue8Mo3";
 
 let tables: Tables;
+let ctx: any;
 let finding: Record<string, any>;
 const mockClient = {
   query: async (ref: any, args: any) => {
@@ -123,7 +124,7 @@ const dispatch = (name: string, args: unknown) => {
   ];
   if (!name.startsWith("findingBountyReports:") || !handler)
     throw new Error(`unexpected ${name}`);
-  return handler.handler(createCtx(tables), args);
+  return handler.handler(ctx, args);
 };
 
 const evidence = (...steps: number[]) => ({ kind: "evidence" as const, steps });
@@ -266,6 +267,8 @@ beforeEach(() => {
     user_deletion_fences: [],
     finding_bounty_reports: [],
   };
+  // One context per test, so document ids stay unique across requests.
+  ctx = createCtx(tables);
 });
 
 /** The report the Agent described, rendered from scratch with no storage. */
@@ -340,6 +343,36 @@ describe("composing a bug bounty report", () => {
       }),
     ).toMatchObject({ success: false, error: "conflict" });
     expect(tables.finding_bounty_reports).toHaveLength(0);
+  });
+
+  it("redacts a credential the finding labels wherever a step repeats it", async () => {
+    const short = "tk9Q2wPz";
+    finding.evidence += `\nReplayed with:\nAuthorization: Bearer ${short}`;
+    const base = input();
+    const [setup, exploit] = base.steps;
+    const result = await composeBountyReport({
+      ...ids,
+      expectedUpdatedAt: finding.updated_at,
+      input: {
+        ...base,
+        steps: [
+          setup,
+          {
+            ...exploit,
+            response: {
+              ...exploit.response!,
+              body: `{"id":10482,"ref":"${short}"}`,
+            },
+          },
+        ],
+      },
+    });
+    expect(result).toMatchObject({ success: true });
+    const [row] = tables.finding_bounty_reports;
+    expect(JSON.stringify(row)).not.toContain(short);
+    // The finding's own text is not copied into the report.
+    expect(JSON.stringify(row)).not.toContain("Replayed with");
+    expect(row.markdown).toContain("<REDACTED_CREDENTIAL_");
   });
 
   it("does not offer Keep for a value that is not in the finding", async () => {
@@ -425,11 +458,77 @@ describe("the checks lifecycle", () => {
     });
     expect(download.success && download.markdown).toContain(BUILD_VALUE);
     expect(download.success && download.markdown).not.toContain(LEAKED_SESSION);
+    const view = await getBountyReportView(read);
+    expect(view.success && view.markdown).toContain(
+      "<REDACTED_HIGH_ENTROPY_1>",
+    );
+    expect(view.success && view.markdown).not.toContain(BUILD_VALUE);
     // Only the decision changed; no value was written.
     const after = JSON.parse(JSON.stringify(tables.finding_bounty_reports));
     expect(after[0].secrets[0].decision).toBe("keep");
     delete after[0].secrets[0].decision;
     expect(after).toEqual(JSON.parse(before));
+  });
+
+  it("records a decision on its own version only", async () => {
+    await compose();
+    await compose();
+    expect(
+      await setBountySecretDecision({
+        ...read,
+        version: 2,
+        secretId: "high_entropy-1",
+        decision: "keep",
+      }),
+    ).toMatchObject({ success: true });
+    const byVersion = new Map(
+      tables.finding_bounty_reports.map((row) => [row.version, row]),
+    );
+    expect(byVersion.get(1)!.secrets[0].decision).toBeUndefined();
+    expect(byVersion.get(2)!.secrets[0].decision).toBe("keep");
+  });
+
+  it("refuses a download that a kept value grows past the body cap", async () => {
+    const short = "ab12cd34";
+    const base = input();
+    const [setup, exploit] = base.steps;
+    // 97,000 bytes as written; 112,000 with the build value kept and the
+    // credential still redacted.
+    const body = `${short},`.repeat(1_000) + `${BUILD_VALUE},`.repeat(2_200);
+    const composed = await composeBountyReport({
+      ...ids,
+      expectedUpdatedAt: finding.updated_at,
+      input: {
+        ...base,
+        steps: [
+          {
+            ...setup,
+            request: {
+              ...setup.request!,
+              headers: [["Authorization", `Bearer ${short}`]],
+              body,
+            },
+          },
+          exploit,
+        ],
+      },
+    });
+    expect(composed).toMatchObject({ success: true });
+    expect(
+      await setBountySecretDecision({
+        ...read,
+        version: 1,
+        secretId: "high_entropy-1",
+        decision: "keep",
+      }),
+    ).toMatchObject({ success: true, canExport: true });
+    expect(await renderBountyReportDownload(read)).toEqual({
+      success: false,
+      error: "invalid",
+      message: expect.stringMatching(
+        /Step 1: the request body is longer than 100 KiB/,
+      ),
+    });
   });
 
   it("refuses a Keep after the finding's value changed and stores nothing", async () => {
