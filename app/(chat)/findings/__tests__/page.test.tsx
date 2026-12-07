@@ -1246,7 +1246,11 @@ describe("FindingsPage", () => {
 
     describe("when Next lands on a finding that was loading", () => {
       let nextResult: unknown;
-      const stepIntoLoading = async () => {
+      const closeButton = () =>
+        screen.getByRole("button", { name: "Close vulnerability report" });
+      // Some browsers, Safari among them, do not focus a clicked button, so
+      // focus stays where it was, here on Close.
+      const stepIntoLoading = async ({ clickFocusesNext = true } = {}) => {
         nextResult = undefined;
         mockUseQuery.mockImplementation((ref: unknown, args: any) =>
           args?.findingId
@@ -1257,7 +1261,12 @@ describe("FindingsPage", () => {
         );
         const view = render(<Page />);
         openRow("Alpha IDOR");
-        await userEvent.click(nextButton());
+        if (clickFocusesNext) {
+          await userEvent.click(nextButton());
+        } else {
+          closeButton().focus();
+          fireEvent.click(nextButton());
+        }
         expect(screen.getByText("Loading finding…")).toBeVisible();
         expect(nextButton()).toHaveFocus();
         return view;
@@ -1266,23 +1275,26 @@ describe("FindingsPage", () => {
         [
           "fails",
           new Error("Function execution timed out"),
-          "Could not load finding",
+          () => screen.getByText("Could not load finding"),
         ],
-        ["is deleted", null, "Finding deleted"],
+        ["is deleted", null, () => screen.getByText("Finding deleted")],
+        [
+          "resolves",
+          rows[1],
+          () => screen.getByRole("heading", { name: "Bravo SSRF" }),
+        ],
       ] as const;
 
       it.each(outcomes)(
         "leaves focus on Close when it %s after the user moved there",
-        async (_outcome, result, message) => {
+        async (_outcome, result, shown) => {
           const view = await stepIntoLoading();
-          const close = screen.getByRole("button", {
-            name: "Close vulnerability report",
-          });
+          const close = closeButton();
           close.focus();
 
           nextResult = result;
           view.rerender(<Page />);
-          expect(screen.getByText(message)).toBeVisible();
+          expect(shown()).toBeVisible();
           expect(close).toHaveFocus();
 
           // Enter closes the detail rather than stepping to the next finding.
@@ -1293,15 +1305,36 @@ describe("FindingsPage", () => {
       );
 
       it.each(outcomes)(
-        "returns focus from the dialog itself to Next when it %s",
-        async (_outcome, result, message) => {
-          const view = await stepIntoLoading();
-          // Where the dialog puts focus when the focused element goes away.
-          act(() => screen.getByRole("dialog").focus());
+        "leaves focus on Close when it %s after a click that did not focus Next and a return to Close",
+        async (_outcome, result, shown) => {
+          const view = await stepIntoLoading({ clickFocusesNext: false });
+          // Away from Close and back while the finding loads.
+          previousButton().focus();
+          const close = closeButton();
+          close.focus();
 
           nextResult = result;
           view.rerender(<Page />);
-          expect(screen.getByText(message)).toBeVisible();
+          expect(shown()).toBeVisible();
+          expect(close).toHaveFocus();
+
+          await userEvent.keyboard("{Enter}");
+          await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+          expect(window.location.search).toBe("");
+        },
+      );
+
+      it.each(outcomes)(
+        "returns focus from the dialog itself to Next when it %s",
+        async (_outcome, result, shown) => {
+          const view = await stepIntoLoading();
+          // Where the dialog puts focus when the focused element goes away.
+          act(() => screen.getByRole("dialog").focus());
+          expect(screen.getByRole("dialog")).toHaveFocus();
+
+          nextResult = result;
+          view.rerender(<Page />);
+          expect(shown()).toBeVisible();
           expect(nextButton()).toHaveFocus();
           await userEvent.keyboard("{Enter}");
           expect(window.location.search).toBe("?finding=finding-c");

@@ -507,7 +507,9 @@ export function FindingDetail({
   const nextButton = useRef<HTMLButtonElement>(null);
   const navigatedWith = useRef<"previous" | "next" | null>(null);
   // Where focus was when the step began. Not every browser focuses a clicked
-  // button, so focus left there still belongs to the step.
+  // button, so focus left there still belongs to the step, but only until
+  // the step first places focus. After that, only focus actually present
+  // counts, so the user can leave and come back to an element and keep it.
   const focusAtStep = useRef<Element | null>(null);
   const lastShownFindingId = useRef<string | undefined>(undefined);
 
@@ -550,11 +552,11 @@ export function FindingDetail({
     if (step) {
       const control =
         step === "previous" ? previousButton.current : nextButton.current;
-      // Focus is still the step's own: where it was when the step began, on
-      // the used control or the fallback, or lost because the switch removed
-      // it (to the body, or to the dialog, where Radix puts it). Anything else
-      // the user chose while the finding loaded, such as Close, so the step
-      // ends without taking it.
+      // Focus is still the step's own: where it was when the step began (first
+      // placement only), on the used control or the fallback, or lost because
+      // the switch removed it (to the body, or to the dialog, where Radix puts
+      // it). Anything else the user chose while the finding loaded, such as
+      // Close, so the step ends without taking it.
       const stillStepping =
         !active ||
         active === document.body ||
@@ -564,6 +566,7 @@ export function FindingDetail({
         active === fallback ||
         (active.getAttribute("role") === "dialog" &&
           Boolean(control && active.contains(control)));
+      focusAtStep.current = null;
       if (!stillStepping) {
         navigatedWith.current = null;
       } else if (control && !control.disabled) {
