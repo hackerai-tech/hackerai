@@ -32,6 +32,15 @@ const requestSchema = z
 
 const responseSchema = z
   .object({
+    http_version: z
+      .enum(["HTTP/1.0", "HTTP/1.1"], {
+        error:
+          "Only HTTP/1.0 and HTTP/1.1 responses are accepted: the raw request needs an HTTP/1.1 capture. Capture the exchange again over HTTP/1.1, for example with curl --http1.1.",
+      })
+      .optional()
+      .describe(
+        "The version on the status line you saw. Defaults to HTTP/1.1.",
+      ),
     status: z.number().int().min(100).max(599),
     reason: z.string().trim().max(200).optional(),
     headers: headersSchema,
@@ -141,7 +150,7 @@ type ComposeBountyReportInput = z.infer<typeof composeBountyReportInputSchema>;
 const composeBountyReportTool = tool({
   description: `Save a bug bounty report draft for a saved finding, for the user to review, download and submit themselves. Call get_report first and pass its updated_at as expected_updated_at. This tool sends no traffic.
 The title, impact, asset, CWE id, CVE and CVSS 3.1 come from the saved finding. You supply the accounts, the ordered steps and CVSS 4.0.
-- Steps: build them only from the finding's evidence and what you observed earlier in this chat. At least one exploit step. Include the exact request when you have it; include a response only if you observed it. Never invent a response.
+- Steps: build them only from the finding's evidence and what you observed earlier in this chat. At least one exploit step. Include the exact request when you have it; include a response only if you observed it. Never invent a response. Give the response's http_version as you saw it on the status line; an HTTP/2 exchange must be captured again over HTTP/1.1.
 - Control: add a control step showing the request failing for an account that should not have access. If you have none, tell the user the exact control request to run.
 - Credentials: write every cookie, token, API key and password as a placeholder such as <USER_A_SESSION>, never the value. The server still redacts every secret it finds.
 - CVSS 4.0: score all 11 base metrics. Each basis cites step numbers as evidence or states an assumption; a High impact metric must cite a step.

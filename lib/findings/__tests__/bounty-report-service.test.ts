@@ -453,6 +453,7 @@ describe("composing a bug bounty report", () => {
     expect(result.success && result.secrets[0]).toMatchObject({
       confidence: "low",
       keepAvailable: false,
+      keepUnavailable: "not_in_finding",
     });
     expect(tables.finding_bounty_reports[0].secrets[0].restore).toBeUndefined();
   });
@@ -667,7 +668,11 @@ describe("the checks lifecycle", () => {
       success: true,
       canExport: false,
       secrets: [
-        expect.objectContaining({ id: "high_entropy-1", keepAvailable: false }),
+        expect.objectContaining({
+          id: "high_entropy-1",
+          keepAvailable: false,
+          keepUnavailable: "finding_changed",
+        }),
         expect.objectContaining({ id: "credential-1" }),
       ],
     });

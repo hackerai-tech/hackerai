@@ -66,10 +66,55 @@ const STATUS_ORDER = { block: 0, warn: 1, pass: 2 } as const;
 const findingHref = (findingId: string) =>
   `/findings?finding=${encodeURIComponent(findingId)}`;
 
-const stepList = (steps: number[]) =>
-  steps.length === 0
-    ? "the report"
-    : `${steps.length === 1 ? "step" : "steps"} ${steps.join(", ")}`;
+const SECRET_KIND_LABELS: Record<string, string> = {
+  private_key: "Private key",
+  jwt: "JWT",
+  aws_access_key: "AWS access key",
+  github_token: "GitHub token",
+  gitlab_token: "GitLab token",
+  slack_token: "Slack token",
+  stripe_key: "Stripe key",
+  google_api_key: "Google API key",
+  sk_api_key: "API key",
+  credential: "Credential",
+  high_entropy: "Random-looking value",
+};
+
+const kindLabel = (kind: string) => {
+  const label = SECRET_KIND_LABELS[kind] ?? kind.replace(/_/g, " ");
+  return label.charAt(0).toUpperCase() + label.slice(1);
+};
+
+// Location 0 is the summary: the title, impact, accounts or CVSS basis.
+const locationList = (steps: number[]) => {
+  const numbered = steps.filter((step) => step > 0);
+  const parts = steps.includes(0) ? ["the summary"] : [];
+  if (numbered.length > 0)
+    parts.push(
+      `${numbered.length === 1 ? "step" : "steps"} ${numbered.join(", ")}`,
+    );
+  return parts.length > 0 ? parts.join(" and ") : "the report";
+};
+
+const secretLabel = (secret: BountySecretView) =>
+  `${kindLabel(secret.kind)} in ${locationList(secret.steps)}`;
+
+const KEEP_UNAVAILABLE = {
+  finding_changed:
+    "Keep is unavailable: the finding no longer holds this value. Compose the report again to keep it.",
+  not_in_finding:
+    "Keep is unavailable: this value is not in the finding, so the download cannot restore it. Add it to the finding and compose the report again to keep it.",
+} as const;
+
+/** Why Keep is off for a hit, beside its buttons. */
+function KeepUnavailable({ secret }: { secret: BountySecretView }) {
+  if (secret.keepAvailable || !secret.keepUnavailable) return null;
+  return (
+    <p className="text-xs text-muted-foreground">
+      {KEEP_UNAVAILABLE[secret.keepUnavailable]}
+    </p>
+  );
+}
 
 const joinTitles = (titles: string[]) =>
   titles.length <= 1
@@ -192,16 +237,17 @@ function PendingSecret({
   return (
     <li className="space-y-2 py-2">
       <div>
-        <p className="font-medium break-words">
-          {secret.kind} in {stepList(secret.steps)}
-        </p>
+        <p className="font-medium break-words">{secretLabel(secret)}</p>
         <p className="text-muted-foreground">
           {lostKeep(secret)
             ? "Kept value changed: the finding no longer holds it, so it can only be redacted."
-            : "Choose Redact or Keep to enable Copy and Download."}
+            : secret.keepAvailable
+              ? "Choose Redact or Keep to enable Copy and Download."
+              : "Choose Redact to enable Copy and Download."}
         </p>
       </div>
       <DecisionButtons secret={secret} pending={pending} onDecide={onDecide} />
+      <KeepUnavailable secret={secret} />
     </li>
   );
 }
@@ -219,14 +265,13 @@ function DecidedSecret({
   return (
     <li className="space-y-1.5 py-2">
       <p className="flex flex-wrap items-baseline justify-between gap-x-2">
-        <span className="min-w-0 break-words">
-          {secret.kind} in {stepList(secret.steps)}
-        </span>
+        <span className="min-w-0 break-words">{secretLabel(secret)}</span>
         <span className="text-xs text-muted-foreground">
           {secret.decision ? DECISION_LABELS[secret.decision] : null}
         </span>
       </p>
       <DecisionButtons secret={secret} pending={pending} onDecide={onDecide} />
+      <KeepUnavailable secret={secret} />
     </li>
   );
 }
@@ -351,17 +396,24 @@ function ChecksPanel({
       {passing.length > 0 ? (
         <div className="border-t border-border px-4 py-3">
           <div className="flex items-center gap-2.5 text-sm lg:hidden">
-            <Check
-              className="size-4 shrink-0 text-emerald-600 dark:text-[#51DA4C]"
-              aria-hidden="true"
-            />
-            <span className="min-w-0 flex-1 font-medium">
-              {joinTitles(passing.map(checkTitle))}
-            </span>
+            {showPassing ? null : (
+              <>
+                <Check
+                  className="size-4 shrink-0 text-emerald-600 dark:text-[#51DA4C]"
+                  aria-hidden="true"
+                />
+                <span
+                  data-testid="bounty-passing-summary"
+                  className="min-w-0 flex-1 font-medium"
+                >
+                  {joinTitles(passing.map(checkTitle))}
+                </span>
+              </>
+            )}
             <button
               type="button"
               aria-expanded={showPassing}
-              className="text-xs text-muted-foreground hover:text-foreground"
+              className="ml-auto text-xs text-muted-foreground hover:text-foreground"
               onClick={() => setShowPassing((shown) => !shown)}
             >
               {showPassing ? "Hide" : "Show"}

@@ -544,6 +544,57 @@ it("lays out a report with sections as the preview, not as Markdown", async () =
   expect(writeText).toHaveBeenLastCalledWith(sections.steps[0].request!.curl);
 });
 
+it("marks the Agent's own placeholders and shows backtick spans as code", async () => {
+  const withProse: BountyReportSections = {
+    ...sections,
+    title: "IDOR in `GET /api/v2/drafts/{id}` as <ALICE_SESSION>",
+    impact: "Reads drafts with <ALICE_SESSION>; ``x`` and `odd stay literal.",
+    steps: [
+      {
+        ...sections.steps[0],
+        action: "Send `X-Build: <REDACTED_HIGH_ENTROPY_1>` as <ALICE_SESSION>.",
+        response: "HTTP/1.1 200 OK\n\n<HTML><BODY>ok</BODY></HTML>",
+      },
+      sections.steps[1],
+    ],
+  };
+  server.latest = () => reply(200, exportable(2, { sections: withProse }));
+  renderReport();
+
+  const report = await screen.findByRole("article", {
+    name: "Bug bounty report, version 2",
+  });
+  const heading = within(report).getByRole("heading", { level: 2 });
+  expect(heading.querySelector("code")).toHaveTextContent(
+    "GET /api/v2/drafts/{id}",
+  );
+  const marks = [...report.querySelectorAll("mark")].map((mark) => [
+    mark.textContent,
+    mark.getAttribute("title"),
+  ]);
+  // Title, impact and action each name <ALICE_SESSION>; the action's code
+  // span keeps its redaction mark; the account card has its own placeholder.
+  expect(marks.filter(([text]) => text === "<ALICE_SESSION>")).toEqual(
+    Array(3).fill(["<ALICE_SESSION>", "Placeholder"]),
+  );
+  expect(marks).toContainEqual([
+    "<REDACTED_HIGH_ENTROPY_1>",
+    "Redaction placeholder",
+  ]);
+  expect(marks).toContainEqual(["<USER_A_SESSION>", "Placeholder"]);
+  // HTML in a response body is not taken for a placeholder.
+  expect(marks.map(([text]) => text)).not.toContain("<HTML>");
+  const step = within(
+    within(report).getByRole("list", { name: "Steps to reproduce" }),
+  ).getAllByRole("listitem")[0];
+  const code = step.querySelector("p code")!;
+  expect(code).toHaveTextContent("X-Build: <REDACTED_HIGH_ENTROPY_1>");
+  expect(code.querySelector("mark")).not.toBeNull();
+  // A doubled or unmatched backtick stays literal.
+  expect(report).toHaveTextContent("``x`` and `odd stay literal.");
+  expect(report.querySelectorAll("dd code")).toHaveLength(0);
+});
+
 it("puts a blocking hit first, then warnings, then passing checks", async () => {
   renderReport();
   const panel = await screen.findByRole("region", {
@@ -562,7 +613,7 @@ it("puts a blocking hit first, then warnings, then passing checks", async () => 
   // Below the wide layout the passing checks fold into one row.
   const toggle = within(panel).getByRole("button", { name: "Show" });
   expect(toggle).toHaveAttribute("aria-expanded", "false");
-  expect(panel).toHaveTextContent(
+  expect(within(panel).getByTestId("bounty-passing-summary")).toHaveTextContent(
     "Control step included and CVSS basis complete",
   );
   await userEvent.click(toggle);
@@ -570,6 +621,83 @@ it("puts a blocking hit first, then warnings, then passing checks", async () => 
     "aria-expanded",
     "true",
   );
+  // Expanded, the list replaces the folded summary.
+  expect(within(panel).queryByTestId("bounty-passing-summary")).toBeNull();
+});
+
+it("names a hit's kind in words and calls location 0 the summary", async () => {
+  server.latest = () =>
+    reply(
+      200,
+      view(2, {
+        secrets: [
+          {
+            id: "high_entropy-1",
+            kind: "high_entropy",
+            confidence: "low",
+            steps: [0, 2],
+            keepAvailable: true,
+          },
+          {
+            id: "credential-1",
+            kind: "credential",
+            confidence: "low",
+            steps: [0],
+            keepAvailable: true,
+            decision: "redact",
+          },
+        ],
+      }),
+    );
+  renderReport();
+
+  const panel = await screen.findByRole("region", {
+    name: "Before you submit",
+  });
+  expect(
+    within(panel).getByText("Random-looking value in the summary and step 2"),
+  ).toBeVisible();
+  expect(within(panel).getByText("Credential in the summary")).toBeVisible();
+  expect(panel).not.toHaveTextContent("high_entropy");
+  expect(panel).not.toHaveTextContent("step 0");
+});
+
+it("says why Keep is unavailable on a hit", async () => {
+  server.latest = () =>
+    reply(
+      200,
+      view(2, {
+        secrets: [
+          {
+            ...token,
+            keepAvailable: false,
+            keepUnavailable: "finding_changed",
+          },
+          {
+            ...token,
+            id: "secret-3",
+            steps: [3],
+            decision: "redact",
+            keepAvailable: false,
+            keepUnavailable: "not_in_finding",
+          },
+        ],
+      }),
+    );
+  renderReport();
+
+  const panel = await screen.findByRole("region", {
+    name: "Before you submit",
+  });
+  expect(panel).toHaveTextContent(
+    "Keep is unavailable: the finding no longer holds this value. Compose the report again to keep it.",
+  );
+  expect(panel).toHaveTextContent(
+    "Keep is unavailable: this value is not in the finding, so the download cannot restore it. Add it to the finding and compose the report again to keep it.",
+  );
+  expect(panel).toHaveTextContent("Choose Redact to enable Copy and Download.");
+  for (const keep of within(panel).getAllByRole("button", { name: "Keep" }))
+    expect(keep).toBeDisabled();
 });
 
 it("keeps decided hits and the blocking reason visible while another hit is undecided", async () => {

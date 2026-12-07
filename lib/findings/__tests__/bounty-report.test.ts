@@ -748,7 +748,7 @@ describe("Markdown safety", () => {
     const tokens = allTokens(marked.lexer(markdown));
     expect(tokens.filter((token) => token.type === "html")).toEqual([]);
     expect(tokens.filter((token) => token.type === "image")).toEqual([]);
-    for (const type of ["em", "strong", "del", "codespan"]) {
+    for (const type of ["em", "strong", "del"]) {
       expect(
         tokens.filter(
           (token) =>
@@ -771,7 +771,38 @@ describe("Markdown safety", () => {
     expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).toContain("[x](javascript:alert(1))");
-    expect(html).toContain("*em* _u_ `c` ~~s~~ a&amp;amp;b");
+    expect(html).toContain("*em* _u_ <code>c</code> ~~s~~ a&amp;amp;b");
+    // Besides the CVSS vectors, only the prose fields' own `c` span becomes code.
+    expect(
+      new Set(
+        tokens
+          .filter((token) => token.type === "codespan")
+          .map((token) => (token as Tokens.Codespan).text)
+          .filter((text) => !text.startsWith("CVSS:")),
+      ),
+    ).toEqual(new Set(["c"]));
+  });
+
+  it("shows well-formed backtick spans in prose as code and leaves the rest literal", () => {
+    const value = "Send `GET /api/<id>?a=1&b=2` then `a|b` and ``x`` with `odd";
+    const markdown = renderBountyReportMarkdown(hostile(value));
+    const title = marked
+      .lexer(markdown)
+      .find(
+        (token): token is Tokens.Heading =>
+          token.type === "heading" && token.depth === 1,
+      )!;
+    expect(marked.parseInline(title.text)).toBe(
+      "Send <code>GET /api/&lt;id&gt;?a=1&amp;b=2</code> then `a|b` and ``x`` with `odd",
+    );
+    expect(markdown).toContain(
+      "**Impact:** Send `GET /api/<id>?a=1&b=2` then \\`a\\|b\\` and",
+    );
+    expect(markdown).toContain("### Step 2: Send `GET /api/<id>?a=1&b=2` then");
+    // Identifiers stay plain text: their backticks are escaped.
+    expect(markdown).toContain(
+      "| Asset | Send \\`GET /api/&lt;id&gt;?a=1&amp;b=2\\` then",
+    );
   });
 
   const accountsTable = (session: string) => {
@@ -825,6 +856,40 @@ describe("Markdown safety", () => {
     ["an invalid header name", { status: 200, headers: [["X A", "1"]] }],
   ])("refuses a response with %s", (_name, response) => {
     expect(() => renderRawHttpResponse(response)).toThrow(BountyReportError);
+  });
+
+  it("writes the response's HTTP version, HTTP/1.1 when it is absent", () => {
+    const response = { status: 200, reason: "OK", headers: [] };
+    expect(renderRawHttpResponse(response)).toBe("HTTP/1.1 200 OK");
+    expect(
+      renderRawHttpResponse({ ...response, http_version: "HTTP/1.0" }),
+    ).toBe("HTTP/1.0 200 OK");
+  });
+
+  it("refuses an HTTP/2 response and asks for an HTTP/1.1 capture", () => {
+    expect(() =>
+      renderRawHttpResponse({
+        http_version: "HTTP/2" as "HTTP/1.1",
+        status: 200,
+        headers: [],
+      }),
+    ).toThrow(/HTTP\/1\.0 or HTTP\/1\.1.*needs an HTTP\/1\.1 capture/);
+  });
+
+  it("keeps the HTTP version through redaction into the Markdown and the view", () => {
+    const report = draftsIdor();
+    report.steps[1] = {
+      ...report.steps[1],
+      response: { ...report.steps[1].response!, http_version: "HTTP/1.0" },
+    };
+    const { lowConfidenceValues: _values, ...redacted } =
+      redactBountyReport(report);
+    expect(renderRedactedBountyReportMarkdown(redacted)).toContain(
+      "HTTP/1.0 200 OK",
+    );
+    const sections = bountyReportSections(redacted);
+    expect(sections.steps[1].response).toMatch(/^HTTP\/1\.0 200 OK\n/);
+    expect(sections.steps[0].response).toMatch(/^HTTP\/1\.1 201 Created\n/);
   });
 });
 
@@ -1367,7 +1432,43 @@ describe("before you submit checks", () => {
 
     const keep = { "high_entropy-1": "keep" } as const;
     expect(canExportBountyReport(checkBountyReport(report, keep))).toBe(true);
+    // A Keep is not "no secrets": the check says what stays in.
+    expect(
+      checkBountyReport(report, keep).find((check) => check.id === "secrets"),
+    ).toEqual({
+      id: "secrets",
+      status: "pass",
+      message: "1 secret redacted, 1 kept.",
+    });
     expect(renderBountyReportMarkdown(report, keep)).toContain(unlabelled);
+  });
+
+  it("states what is kept when nothing is redacted", () => {
+    // The build id is a possible secret; the leaked owner session is removed.
+    const unlabelled = "Zt4Kq9Lm2Np7Rs1Vx8Wb3Yc6Hd0Jf5Gk2Mn9Pq4";
+    const base = draftsIdor();
+    const report: BountyReport = {
+      ...base,
+      steps: base.steps.map((step, index) =>
+        index === 1 || index === 3
+          ? {
+              ...step,
+              response: {
+                ...step.response!,
+                body: index === 3 ? `{"build":"${unlabelled}"}` : "{}",
+              },
+            }
+          : step,
+      ),
+    };
+    const message = (decisions: Record<string, "redact" | "keep">) =>
+      checkBountyReport(report, decisions).find(
+        (check) => check.id === "secrets",
+      )?.message;
+    expect(message({ "high_entropy-1": "keep" })).toBe(
+      "1 secret kept, none redacted.",
+    );
+    expect(message({ "high_entropy-1": "redact" })).toBe("1 secret redacted.");
   });
 
   it("warns when an impact rated High has no cited step, and on a 3.1 mismatch", () => {

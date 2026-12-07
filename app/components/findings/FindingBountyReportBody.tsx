@@ -11,26 +11,66 @@ import type {
   BountySectionStep,
 } from "@/lib/findings/bounty-report";
 
-const PLACEHOLDER = /(<REDACTED_[A-Z0-9_]+>)/;
+const REDACTION_PLACEHOLDER = /(<REDACTED_[A-Z0-9_]+>)/;
+// The shape the Agent is told to write credentials in, such as <USER_A_SESSION>.
+const ANY_PLACEHOLDER = /(<[A-Z][A-Z0-9_]{0,63}>)/;
 
-/** Text with each redaction placeholder marked, so a reader sees what was removed. */
-function Redactable({ text }: { text: string }) {
-  return text.split(PLACEHOLDER).map((part, index) =>
-    index % 2 === 1 ? (
-      <mark
-        key={index}
-        className="rounded-sm bg-transparent text-amber-600 dark:text-amber-400"
-      >
-        {part}
-      </mark>
+/**
+ * Text with each placeholder marked, so a reader sees what was removed or
+ * stands in for a value. Code blocks mark only redaction placeholders: a
+ * response body can hold upper-case HTML tags.
+ */
+function Redactable({
+  text,
+  agentPlaceholders = false,
+}: {
+  text: string;
+  agentPlaceholders?: boolean;
+}) {
+  return text
+    .split(agentPlaceholders ? ANY_PLACEHOLDER : REDACTION_PLACEHOLDER)
+    .map((part, index) => {
+      if (index % 2 === 0) return part;
+      const label = part.startsWith("<REDACTED_")
+        ? "Redaction placeholder"
+        : "Placeholder";
+      return (
+        <mark
+          key={index}
+          title={label}
+          className="rounded-sm bg-transparent text-amber-600 dark:text-amber-400"
+        >
+          {part}
+        </mark>
+      );
+    });
+}
+
+// Must match the Markdown's CODE_SPAN in lib/findings/bounty-report.ts.
+const CODE_SPAN = /(?<!`)`([^`]+)`(?!`)/;
+
+/**
+ * Free text with each well-formed single-backtick span shown as inline code
+ * and every placeholder marked. A lone or doubled backtick stays literal.
+ */
+function Prose({ text }: { text: string }) {
+  return text.split(CODE_SPAN).map((part, index) =>
+    index % 2 === 0 ? (
+      <Redactable key={index} text={part} agentPlaceholders />
     ) : (
-      part
+      <code
+        key={index}
+        className="rounded bg-muted px-1 py-px font-mono text-[0.9em] break-words"
+      >
+        <Redactable text={part} agentPlaceholders />
+      </code>
     ),
   );
 }
 
+// Tokens stay whole: a long line scrolls sideways instead of wrapping.
 const Code = ({ text }: { text: string }) => (
-  <pre className="overflow-x-auto px-3.5 py-3 font-mono text-xs leading-5 whitespace-pre-wrap break-all">
+  <pre className="overflow-x-auto px-3.5 py-3 font-mono text-xs leading-5 whitespace-pre">
     <Redactable text={text} />
   </pre>
 );
@@ -79,9 +119,11 @@ function BasisTable({ rows }: { rows: BountyBasisRow[] }) {
                   : "Not stated"}
             </td>
             <td className="py-1 text-muted-foreground">
-              {row.kind === "evidence" && row.steps.length > 0
-                ? stepsLabel(row.steps)
-                : (row.note ?? "")}
+              {row.kind === "evidence" && row.steps.length > 0 ? (
+                stepsLabel(row.steps)
+              ) : (
+                <Prose text={row.note ?? ""} />
+              )}
             </td>
           </tr>
         ))}
@@ -187,34 +229,44 @@ function Step({ step }: { step: BountySectionStep }) {
   const kind = KIND_CHIPS[step.kind];
   return (
     <li className="space-y-2.5">
-      <div className="flex items-start gap-3">
+      <div className="flex flex-col gap-1.5 sm:flex-row sm:items-start sm:gap-3">
         <span
           className="flex size-6 shrink-0 items-center justify-center rounded-full bg-muted text-xs font-semibold"
           aria-hidden="true"
         >
           {step.number}
         </span>
-        <div className="flex min-w-0 flex-1 flex-wrap items-start gap-x-2 gap-y-1 pt-0.5">
+        <div className="flex min-w-0 flex-1 flex-col gap-1.5 sm:flex-row sm:flex-wrap sm:items-start sm:gap-x-2 sm:gap-y-1 sm:pt-0.5">
           {kind ? (
-            <span className={cn(chip, "border-border text-muted-foreground")}>
+            <span
+              className={cn(
+                chip,
+                "self-start border-border text-muted-foreground",
+              )}
+            >
               {kind}
             </span>
           ) : null}
-          <p className="min-w-0 flex-1 text-sm">
+          <p className="min-w-0 text-sm break-words sm:flex-1">
             <span className="sr-only">Step {step.number}: </span>
             {step.actor ? `As ${step.actor}: ` : null}
-            <Redactable text={step.action} />
+            <Prose text={step.action} />
           </p>
           {step.request ? (
             step.provenance === "captured" ? (
-              <span className={cn(chip, "border-border text-muted-foreground")}>
+              <span
+                className={cn(
+                  chip,
+                  "self-start border-border text-muted-foreground",
+                )}
+              >
                 Capture file saved
               </span>
             ) : (
               <span
                 className={cn(
                   chip,
-                  "border-amber-500/50 text-amber-600 dark:text-amber-400",
+                  "self-start border-amber-500/50 text-amber-600 dark:text-amber-400",
                 )}
               >
                 Reconstructed
@@ -262,7 +314,7 @@ export function BountyReportBody({
           Report preview
         </p>
         <h2 className="text-2xl font-semibold tracking-tight break-words">
-          <Redactable text={sections.title} />
+          <Prose text={sections.title} />
         </h2>
       </header>
 
@@ -270,7 +322,7 @@ export function BountyReportBody({
         <Row label="Asset">
           <span className="flex flex-wrap items-center gap-2">
             <span className="font-mono break-all">
-              <Redactable text={sections.asset} />
+              <Redactable text={sections.asset} agentPlaceholders />
             </span>
             <span className="rounded border border-border px-1.5 text-xs text-muted-foreground">
               Scope not checked
@@ -306,7 +358,7 @@ export function BountyReportBody({
           </div>
         </div>
         <Row label="Impact">
-          <Redactable text={sections.impact} />
+          <Prose text={sections.impact} />
         </Row>
       </dl>
 
@@ -327,7 +379,7 @@ export function BountyReportBody({
                 </p>
                 <p className="font-mono text-xs break-all text-muted-foreground">
                   {account.session ? (
-                    <Redactable text={account.session} />
+                    <Redactable text={account.session} agentPlaceholders />
                   ) : (
                     "Session not recorded"
                   )}

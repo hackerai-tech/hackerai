@@ -213,6 +213,45 @@ describe("compose_bounty_report", () => {
     expect(schema.safeParse(input({ steps: [] })).success).toBe(false);
   });
 
+  it("takes the response's HTTP version and refuses HTTP/2 with a reason", async () => {
+    const { createComposeBountyReport } = await tools();
+    const schema = (createComposeBountyReport(context) as any)
+      .inputSchema as z.ZodType;
+    const withVersion = (http_version: string) =>
+      input({
+        steps: [
+          {
+            ...input().steps[0],
+            response: { http_version, status: 200, headers: [] },
+          },
+        ],
+      });
+    expect(schema.safeParse(withVersion("HTTP/1.0")).success).toBe(true);
+    const refused = schema.safeParse(withVersion("HTTP/2"));
+    expect(refused.success).toBe(false);
+    expect(refused.error?.issues[0].message).toMatch(
+      /raw request needs an HTTP\/1\.1 capture/,
+    );
+
+    compose.mockResolvedValue({
+      success: false,
+      error: "conflict",
+      message: "x",
+    });
+    await run(withVersion("HTTP/1.0"));
+    expect(compose).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: expect.objectContaining({
+          steps: [
+            expect.objectContaining({
+              response: expect.objectContaining({ http_version: "HTTP/1.0" }),
+            }),
+          ],
+        }),
+      }),
+    );
+  });
+
   it("keeps the prompt the Agent sees", async () => {
     const { createComposeBountyReport } = await tools();
     const created = createComposeBountyReport(context) as any;

@@ -36,7 +36,12 @@ export type BountyRequest = {
   body?: string;
 };
 
+/** HTTP/2 and later have no text form a raw request block can show. */
+export type BountyHttpVersion = "HTTP/1.0" | "HTTP/1.1";
+
 export type BountyResponse = {
+  /** The version on the captured status line. Absent means HTTP/1.1. */
+  http_version?: BountyHttpVersion;
   status: number;
   reason?: string;
   headers: readonly BountyHeader[];
@@ -242,6 +247,13 @@ const assertRequestSize = (request: BountyRequest, where?: string) => {
 
 const assertResponse = (response: BountyResponse, where?: string) => {
   if (
+    response.http_version !== undefined &&
+    response.http_version !== "HTTP/1.0" &&
+    response.http_version !== "HTTP/1.1"
+  ) {
+    fail(where, HTTP_VERSION_MESSAGE);
+  }
+  if (
     !Number.isInteger(response.status) ||
     response.status < 100 ||
     response.status > 599
@@ -269,6 +281,9 @@ const assertResponse = (response: BountyResponse, where?: string) => {
     );
   }
 };
+
+export const HTTP_VERSION_MESSAGE =
+  "the response must be HTTP/1.0 or HTTP/1.1. The raw request block needs an HTTP/1.1 capture; capture the exchange again over HTTP/1.1, for example with curl --http1.1.";
 
 const isHost = ([name]: BountyHeader) => name.toLowerCase() === "host";
 
@@ -362,7 +377,7 @@ export const renderCurlCommand = (request: BountyRequest): string => {
 };
 
 const rawHttpResponse = (response: BountyResponse): string => {
-  const status = `HTTP/1.1 ${response.status}${response.reason ? ` ${response.reason}` : ""}`;
+  const status = `${response.http_version ?? "HTTP/1.1"} ${response.status}${response.reason ? ` ${response.reason}` : ""}`;
   const head = [
     status,
     ...response.headers.map(([name, value]) => `${name}: ${value}`),
@@ -392,14 +407,8 @@ const plain = (value: string) =>
 const isWordChar = (char: string | undefined) =>
   char !== undefined && /[A-Za-z0-9]/.test(char);
 
-/**
- * User text as literal Markdown on one line, safe inside a table cell: no
- * HTML, entity, link, image, emphasis, code or heading syntax survives. An
- * underscore between letters is left alone; it cannot start emphasis.
- */
-const inline = (value: string) => {
-  const text = plain(value);
-  return text.replace(/[&<>\\`*_[\]#|~]/g, (char, offset: number) => {
+const escapeInline = (text: string) =>
+  text.replace(/[&<>\\`*_[\]#|~]/g, (char, offset: number) => {
     switch (char) {
       case "&":
         return "&amp;";
@@ -415,7 +424,37 @@ const inline = (value: string) => {
         return `\\${char}`;
     }
   });
-};
+
+/**
+ * User text as literal Markdown on one line, safe inside a table cell: no
+ * HTML, entity, link, image, emphasis, code or heading syntax survives. An
+ * underscore between letters is left alone; it cannot start emphasis.
+ */
+const inline = (value: string) => escapeInline(plain(value));
+
+/**
+ * A well-formed single-backtick span: one backtick on each side, neither part
+ * of a longer backtick run. The report view splits prose the same way.
+ */
+const CODE_SPAN = /(?<!`)`([^`]+)`(?!`)/;
+
+/**
+ * Prose as `inline` text, except that each well-formed single-backtick span
+ * stays a code span, whose content Markdown shows literally. A span holding a
+ * pipe or a backslash would break a table cell, so it stays escaped text, as
+ * does any backtick outside a well-formed span.
+ */
+const prose = (value: string) =>
+  plain(value)
+    .split(CODE_SPAN)
+    .map((part, index) => {
+      if (index % 2 === 0) return escapeInline(part);
+      const span = `\`${part}\``;
+      return part.includes("|") || part.includes("\\")
+        ? escapeInline(span)
+        : span;
+    })
+    .join("");
 
 /**
  * A code span for a table cell: its delimiter is longer than any backtick
@@ -588,7 +627,7 @@ const listSteps = (steps: readonly number[]) =>
 const formatBasis = (entry: unknown): string => {
   if (!entry || typeof entry !== "object") return "Not stated";
   const { kind, steps, note } = entry as Record<string, unknown>;
-  const explained = isText(note) && note.trim() ? inline(note) : "";
+  const explained = isText(note) && note.trim() ? prose(note) : "";
   if (kind === "assumption") {
     return explained ? `Assumption: ${explained}` : "Assumption, not explained";
   }
@@ -627,13 +666,13 @@ const draftSummary = (report: BountyReport): string => {
   }
 
   const parts = [
-    `# ${inline(report.title)}`,
+    `# ${prose(report.title)}`,
     [
       "| Field | Value |",
       "| --- | --- |",
       ...rows.map(([name, value]) => `| ${name} | ${value} |`),
     ].join("\n"),
-    `**Impact:** ${inline(report.impact)}`,
+    `**Impact:** ${prose(report.impact)}`,
   ];
   if (report.accounts.length > 0) {
     parts.push(
@@ -696,7 +735,7 @@ const draftStep = (
   resized: boolean,
 ): string => {
   const parts = [
-    `### Step ${number}${KIND_LABELS[step.kind]}: ${inline(step.action)}`,
+    `### Step ${number}${KIND_LABELS[step.kind]}: ${prose(step.action)}`,
   ];
   const notes: string[] = [];
   if (step.actor) notes.push(`As ${inline(step.actor)}.`);
@@ -813,6 +852,9 @@ const mapReportText = (
           ? undefined
           : visit(step.response.body, { location, responseBody: true });
       response = {
+        ...(step.response.http_version && {
+          http_version: step.response.http_version,
+        }),
         status: step.response.status,
         reason,
         headers: responseHeaders,
@@ -1449,9 +1491,11 @@ export const checkBountyReportWith = (
   const undecided = secrets.filter(
     (secret) => secret.confidence === "low" && !decisions[secret.id],
   );
-  const redacted = secrets.filter(
-    (secret) => secret.confidence === "high" || decisions[secret.id] !== "keep",
-  );
+  const kept = secrets.filter(
+    (secret) => secret.confidence === "low" && decisions[secret.id] === "keep",
+  ).length;
+  const redacted = secrets.length - kept;
+  const count = (n: number) => `${n} ${n === 1 ? "secret" : "secrets"}`;
   checks.push(
     undecided.length > 0
       ? {
@@ -1463,9 +1507,13 @@ export const checkBountyReportWith = (
           id: "secrets",
           status: "pass",
           message:
-            redacted.length === 0
-              ? "No secrets found."
-              : `${redacted.length} ${redacted.length === 1 ? "secret" : "secrets"} redacted.`,
+            kept === 0
+              ? redacted === 0
+                ? "No secrets found."
+                : `${count(redacted)} redacted.`
+              : redacted === 0
+                ? `${count(kept)} kept, none redacted.`
+                : `${count(redacted)} redacted, ${kept} kept.`,
         },
   );
 

@@ -59,6 +59,11 @@ export type BountySecretView = {
   steps: number[];
   decision?: "redact" | "keep";
   keepAvailable: boolean;
+  /**
+   * Why a possible secret cannot be kept: its value was never in the finding,
+   * or the finding has changed since the report was composed.
+   */
+  keepUnavailable?: "not_in_finding" | "finding_changed";
 };
 
 const failure = (
@@ -209,6 +214,12 @@ const toSecretViews = (
     steps: secret.steps,
     ...(secret.decision && { decision: secret.decision }),
     keepAvailable: keepable.has(secret.id),
+    ...(secret.confidence === "low" &&
+      !keepable.has(secret.id) && {
+        keepUnavailable: secret.restore
+          ? ("finding_changed" as const)
+          : ("not_in_finding" as const),
+      }),
   }));
 
 const readFinding = async (
