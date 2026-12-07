@@ -261,6 +261,79 @@ describe("useServerMessageQueue", () => {
     expect(result.current.messageQueue[0].text).toBe("New");
   });
 
+  it("keeps a saved message's edit behind the reload guard until its write settles", async () => {
+    let finishEdit!: () => void;
+    mockUpdate.mockImplementationOnce(
+      () => new Promise((resolve) => (finishEdit = () => resolve(null))),
+    );
+    mockRows = [{ id: "a", text: "Old", sentAt: 1, fromSteer: false }];
+    const { result, rerender } = renderHook(
+      ({ chatId }: { chatId: string }) =>
+        useServerMessageQueue({ userId: "user-1", chatId, enabled: true }),
+      { initialProps: { chatId: "chat-1" } },
+    );
+    expect(result.current.hasPendingDrafts()).toBe(false);
+
+    mockAuth = { ...settledAuth, isRefreshing: true };
+    rerender({ chatId: "chat-1" });
+    act(() => result.current.updateQueuedMessage("a", "New"));
+    expect(result.current.messageQueue[0].text).toBe("New");
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    mockAuth = settledAuth;
+    mockRows = [{ id: "a", text: "New", sentAt: 1, fromSteer: false }];
+    rerender({ chatId: "chat-1" });
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    mockRows = [];
+    rerender({ chatId: "chat-2" });
+    expect(result.current.hasPendingDrafts()).toBe(true);
+    await act(async () => finishEdit());
+    expect(result.current.hasPendingDrafts()).toBe(false);
+
+    mockRows = [{ id: "a", text: "New", sentAt: 1, fromSteer: false }];
+    rerender({ chatId: "chat-1" });
+    mockRows = [
+      {
+        id: "a",
+        text: "Later edit on another device",
+        sentAt: 1,
+        fromSteer: false,
+      },
+    ];
+    rerender({ chatId: "chat-1" });
+    expect(result.current.messageQueue[0].text).toBe(
+      "Later edit on another device",
+    );
+  });
+
+  it("keeps the latest queued edit when an earlier write fails and releases the guard on rejection", async () => {
+    let rejectEarlier!: (error: Error) => void;
+    let rejectLatest!: (error: Error) => void;
+    mockUpdate
+      .mockImplementationOnce(
+        () => new Promise((_resolve, reject) => (rejectEarlier = reject)),
+      )
+      .mockImplementationOnce(
+        () => new Promise((_resolve, reject) => (rejectLatest = reject)),
+      );
+    mockRows = [{ id: "a", text: "Old", sentAt: 1, fromSteer: false }];
+    const { result } = render();
+    act(() => result.current.updateQueuedMessage("a", "Earlier edit"));
+    act(() => result.current.updateQueuedMessage("a", "Latest edit"));
+    const rejection = new ConvexError({
+      code: "QUEUED_MESSAGE_SENDING",
+      message: "This message is already being sent.",
+    });
+    await act(async () => rejectEarlier(rejection));
+    expect(result.current.messageQueue[0].text).toBe("Latest edit");
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    await act(async () => rejectLatest(rejection));
+    expect(result.current.messageQueue[0].text).toBe("Old");
+    expect(result.current.hasPendingDrafts()).toBe(false);
+  });
+
   it("removes a stored message on the server even before a snapshot lists it", async () => {
     const { result } = render();
     let id: string | undefined;

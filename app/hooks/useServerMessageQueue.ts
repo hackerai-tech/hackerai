@@ -41,8 +41,8 @@ type LocalEntry = {
   };
   /** Full parts, including local desktop paths that are never stored. */
   files?: FileMessagePart[];
-  /** An edit not yet reflected in a server snapshot. */
-  editedText?: string;
+  /** The latest edit, kept visible until a server snapshot reflects it. */
+  edit?: { text: string; pending: boolean };
   /** Seen in a server snapshot; a later absence means it was sent or removed. */
   persisted?: boolean;
   removed?: boolean;
@@ -232,6 +232,7 @@ export function useServerMessageQueue({
       const [ownerId] = JSON.parse(queueKey) as [string | null, string | null];
       if (ownerId !== userId) continue;
       for (const entry of queueEntries.values()) {
+        if (entry.edit?.pending) return true;
         // Convex omits local paths even when the queued message is saved.
         if (
           entry.files?.some(
@@ -303,7 +304,7 @@ export function useServerMessageQueue({
       if (local?.removed) continue;
       queue.push({
         id: row.id,
-        text: local?.editedText ?? row.text,
+        text: local?.edit?.text ?? row.text,
         files: local?.files ?? (row.files as FileMessagePart[] | undefined),
         timestamp: row.sentAt,
         ...(local?.deliveryStatus
@@ -336,7 +337,7 @@ export function useServerMessageQueue({
         !hasAuthenticatedSnapshot && (local.persisted || local.stored);
       queue.push({
         id,
-        text: local.editedText ?? local.draft.text,
+        text: local.edit?.text ?? local.draft.text,
         files: local.files ?? local.draft.files,
         timestamp: local.draft.timestamp,
         ...(local.removalFailed || awaitingSnapshot ? { held: true } : {}),
@@ -388,12 +389,12 @@ export function useServerMessageQueue({
       if (stored.has(id)) {
         const row = rows.find((candidate) => candidate.id === id);
         const editSaved =
-          local.editedText !== undefined && row?.text === local.editedText;
+          local.edit?.pending === false && row?.text === local.edit.text;
         if (!local.persisted || editSaved) {
           entries.set(id, {
             ...local,
             persisted: true,
-            ...(editSaved ? { editedText: undefined } : {}),
+            ...(editSaved ? { edit: undefined } : {}),
           });
           changed = true;
         }
@@ -403,7 +404,7 @@ export function useServerMessageQueue({
       }
     }
     if (changed) refresh((current) => current + 1);
-  }, [authReady, rows, entries]);
+  }, [authReady, rows, entries, version]);
 
   // Store drafts for every chat of this account, not only the open one, so a
   // reload cannot lose one adopted for another chat. The server refuses a
@@ -528,18 +529,26 @@ export function useServerMessageQueue({
   const updateQueuedMessage = useCallback(
     (id: string, text: string) => {
       const local = entries.get(id);
-      if (local?.deliveryStatus) return;
+      if (!chatId || local?.deliveryStatus) return;
       if (local?.draft && !local.persisted && !local.stored) {
         patchEntry(key, id, { draft: { ...local.draft, text } });
         // Not stored yet: the pending store sends the edited text.
         if (!local.storing) return;
       }
-      patchEntry(key, id, { editedText: text });
-      if (!chatId) return;
-      void update({ chatId, id, text }).catch((error: unknown) => {
-        patchEntry(key, id, { editedText: undefined });
-        toast.error(errorMessage(error) ?? "Could not edit the message.");
-      });
+      const edit = { text, pending: true };
+      patchEntry(key, id, { edit });
+      void update({ chatId, id, text }).then(
+        () => {
+          // Convex acknowledges the committed write even after a chat switch.
+          if (entries.get(id)?.edit === edit)
+            patchEntry(key, id, { edit: { ...edit, pending: false } });
+        },
+        (error: unknown) => {
+          if (entries.get(id)?.edit !== edit) return;
+          patchEntry(key, id, { edit: undefined });
+          toast.error(errorMessage(error) ?? "Could not edit the message.");
+        },
+      );
     },
     [chatId, entries, key, patchEntry, update],
   );
