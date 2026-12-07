@@ -217,6 +217,36 @@ function isFailedOpenStatusDeadline(context?: BrowserCaptureFailureContext) {
   );
 }
 
+const FRESH_STAT_OUTCOMES = new Set([
+  "sdk_rejected",
+  "size_rejected",
+  "cleanup_replaced",
+]);
+
+/**
+ * The fresh_stat group, whole or empty: only beside that stage and a supported
+ * outcome, with only the SDK labels the capture recorded for an SDK rejection.
+ */
+function freshStatFields(context?: BrowserCaptureFailureContext) {
+  if (
+    context?.capture_stage !== "fresh_stat" ||
+    !FRESH_STAT_OUTCOMES.has(context.capture_fresh_stat_v1 ?? "")
+  )
+    return {};
+  const fields: Record<string, unknown> = {
+    capture_fresh_stat_v1: context.capture_fresh_stat_v1,
+  };
+  if (context.capture_fresh_stat_v1 === "sdk_rejected")
+    for (const key of [
+      "capture_fresh_stat_error_kind",
+      "capture_fresh_stat_http_status",
+      "capture_fresh_stat_type_error_signal",
+      "capture_fresh_stat_transport_code",
+    ] as const)
+      if (context[key] !== undefined) fields[key] = context[key];
+  return fields;
+}
+
 type PreviewGetStage =
   | "resolve_session"
   | "connect_sandbox"
@@ -252,6 +282,12 @@ const unavailableGet = (
       capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
       // A route decision input, not part of the unavailable event.
       capture_open_pre_socket_v1: _preSocketOpen,
+      // Appended last below, whole or not at all.
+      capture_fresh_stat_v1: _freshStat,
+      capture_fresh_stat_error_kind: _freshStatErrorKind,
+      capture_fresh_stat_http_status: _freshStatHttpStatus,
+      capture_fresh_stat_type_error_signal: _freshStatTypeErrorSignal,
+      capture_fresh_stat_transport_code: _freshStatTransportCode,
       ...captureFields
     } = captureContext ?? {};
     const fields = {
@@ -355,9 +391,9 @@ const unavailableGet = (
           capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
         }),
     };
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const queuedFields = {
       ...timedFields,
-      // Last: only for a negotiated OPEN deferral's failed-OPEN status deadline,
+      // Only for a negotiated OPEN deferral's failed-OPEN status deadline,
       // in a slot left after every other field, so it never displaces one.
       ...(stage === "capture_frame" &&
         failedOpenListenerQueue !== undefined &&
@@ -366,6 +402,14 @@ const unavailableGet = (
         Object.keys(timedFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
           capture_failed_open_listener_queue_v1: failedOpenListenerQueue,
         }),
+    };
+    const freshStat =
+      stage === "capture_frame" ? freshStatFields(captureContext) : {};
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...queuedFields,
+      // Last and whole: only in slots left after every other field.
+      ...(Object.keys(queuedFields).length + Object.keys(freshStat).length <=
+        MAX_BROWSER_PREVIEW_LOG_FIELDS && freshStat),
     });
     after(async () => {
       try {
@@ -640,6 +684,7 @@ export const GET = withServiceQueryRecovery(async function GET(
         {
           recognizeClosed: true,
           observeStatusProgress: true,
+          observeFreshStat: true,
           ...(deferDuringWait && { deferDuringWait: true }),
           ...(deferDuringOpen && { deferDuringOpen: true }),
           // Display-only: input always installs a separate POST take frame first.
