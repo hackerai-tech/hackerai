@@ -9,6 +9,33 @@ import type {
   RateLimitInfo,
   SubscriptionTier,
 } from "@/types";
+import { canUseExtraUsage } from "@/types";
+
+export type SubagentBillingPolicy = "included_or_extra" | "extra_only";
+
+/** Freeze the parent's resolved billing classification before delegation. */
+export const subagentBillingPolicyFromParent = (
+  extraUsageConfig: ExtraUsageConfig | undefined,
+): SubagentBillingPolicy =>
+  extraUsageConfig?.chargeAllUsage ? "extra_only" : "included_or_extra";
+
+/**
+ * Reapply the immutable parent classification to freshly loaded balance state.
+ * An extra-only child cannot fall back to included credits if Extra Usage is
+ * disabled, exhausted, or otherwise unavailable after it was delegated.
+ */
+export const applySubagentBillingPolicy = (
+  policy: SubagentBillingPolicy,
+  extraUsageConfig: ExtraUsageConfig | undefined,
+): ExtraUsageConfig | undefined => {
+  if (policy === "included_or_extra") return extraUsageConfig;
+  if (!extraUsageConfig || !canUseExtraUsage(extraUsageConfig)) {
+    throw new Error(
+      "Extra Usage is required for this delegated Max task but is no longer available.",
+    );
+  }
+  return { ...extraUsageConfig, chargeAllUsage: true };
+};
 
 type SubagentBillingCapacityInput = {
   userId: string;

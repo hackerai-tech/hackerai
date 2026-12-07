@@ -287,6 +287,98 @@ describe("chat handler free Agent activation admission", () => {
   });
 });
 
+/**
+ * An admitted free Ask that runs every preflight step and then stops at the
+ * provider boundary, recording the order of quota, preparation and setup.
+ */
+function arrangeAdmittedFreeAsk() {
+  jest.clearAllMocks();
+  stored.clear();
+  callOrder.length = 0;
+  jest.spyOn(console, "error").mockImplementation(() => {});
+  jest.spyOn(console, "info").mockImplementation(() => {});
+  jest.spyOn(console, "log").mockImplementation(() => {});
+  jest.spyOn(console, "warn").mockImplementation(() => {});
+  mockGetUserIDAndPro.mockResolvedValue(freeIdentity);
+  mockEnforceRegional.mockResolvedValue(undefined);
+  mockAcquireLock.mockResolvedValue({ release: mockReleaseLock });
+  // Only this experiment is assigned; other server experiments stay off.
+  mockGetFeatureFlagResult.mockImplementation(async (key: string) =>
+    key === "free_agent_activation_gate_v1"
+      ? {
+          key,
+          enabled: true,
+          variant: "test",
+          payload: { new_users_from: "2026-11-15T00:00:00.000Z" },
+        }
+      : undefined,
+  );
+  mockGetUserCustomization.mockResolvedValue(null);
+  mockGetMessagesByChatId.mockResolvedValue({
+    chat: { id: CHAT_ID, user_id: freeIdentity.userId, todos: [] },
+    isNewChat: false,
+    fileTokens: {},
+    truncatedMessages: [USER_MESSAGE],
+  });
+  mockHandleInitialChat.mockResolvedValue(undefined);
+  mockCheckFreeMonthlyCostLimit.mockResolvedValue(null);
+  mockCheckRateLimit.mockImplementation(async () => {
+    callOrder.push("quota");
+    return { remaining: 9, pointsDeducted: 0 };
+  });
+  mockValidateRegenerateChain.mockImplementation(async () => {
+    callOrder.push("validate_chain");
+  });
+  mockCommitRegenerateChain.mockImplementation(async () => {
+    callOrder.push("commit_chain");
+  });
+  mockProcessChatMessages.mockImplementation(async () => {
+    callOrder.push("model_preparation");
+    return {
+      processedMessages: [USER_MESSAGE],
+      selectedModel: selectModel("ask", "free"),
+      sandboxFiles: [],
+      platformAuthorized: false,
+      moderationChecked: false,
+      allowsFreeAbliteration: false,
+    };
+  });
+  mockCreateCancellationSubscriber.mockImplementation(async () => {
+    callOrder.push("provider_boundary");
+    throw PROVIDER_NOT_STARTED;
+  });
+}
+
+describe("client continuation flags on the Ask route", () => {
+  beforeEach(arrangeAdmittedFreeAsk);
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  // Automatic continuation is Agent-only. A client that marked an Ask turn
+  // as one previously had its message saved hidden and its reply skipped by
+  // free Ask accounting.
+  it("treats an Ask request marked as a continuation as an ordinary turn", async () => {
+    await send("ask", { isAutoContinue: true, isAutomaticContinuation: true });
+
+    expect(mockHandleInitialChat).toHaveBeenCalledTimes(1);
+    expect(mockHandleInitialChat.mock.calls[0][0]).toMatchObject({
+      chatId: CHAT_ID,
+    });
+    expect(
+      (mockHandleInitialChat.mock.calls[0][0] as { isHidden?: boolean })
+        .isHidden,
+    ).toBeUndefined();
+    // The ordinary free Ask path still ran its quota check before the model.
+    expect(callOrder).toEqual([
+      "quota",
+      "model_preparation",
+      "provider_boundary",
+    ]);
+  });
+});
+
 describe("deferred free Ask regeneration", () => {
   const todos = [{ id: "t1", content: "Retest", status: "pending" }];
   const regenerateBody = {
@@ -295,63 +387,7 @@ describe("deferred free Ask regeneration", () => {
     todos,
   };
 
-  beforeEach(() => {
-    jest.clearAllMocks();
-    stored.clear();
-    callOrder.length = 0;
-    jest.spyOn(console, "error").mockImplementation(() => {});
-    jest.spyOn(console, "info").mockImplementation(() => {});
-    jest.spyOn(console, "log").mockImplementation(() => {});
-    jest.spyOn(console, "warn").mockImplementation(() => {});
-    mockGetUserIDAndPro.mockResolvedValue(freeIdentity);
-    mockEnforceRegional.mockResolvedValue(undefined);
-    mockAcquireLock.mockResolvedValue({ release: mockReleaseLock });
-    // Only this experiment is assigned; other server experiments stay off.
-    mockGetFeatureFlagResult.mockImplementation(async (key: string) =>
-      key === "free_agent_activation_gate_v1"
-        ? {
-            key,
-            enabled: true,
-            variant: "test",
-            payload: { new_users_from: "2026-11-15T00:00:00.000Z" },
-          }
-        : undefined,
-    );
-    mockGetUserCustomization.mockResolvedValue(null);
-    mockGetMessagesByChatId.mockResolvedValue({
-      chat: { id: CHAT_ID, user_id: freeIdentity.userId, todos: [] },
-      isNewChat: false,
-      fileTokens: {},
-      truncatedMessages: [USER_MESSAGE],
-    });
-    mockHandleInitialChat.mockResolvedValue(undefined);
-    mockCheckFreeMonthlyCostLimit.mockResolvedValue(null);
-    mockCheckRateLimit.mockImplementation(async () => {
-      callOrder.push("quota");
-      return { remaining: 9, pointsDeducted: 0 };
-    });
-    mockValidateRegenerateChain.mockImplementation(async () => {
-      callOrder.push("validate_chain");
-    });
-    mockCommitRegenerateChain.mockImplementation(async () => {
-      callOrder.push("commit_chain");
-    });
-    mockProcessChatMessages.mockImplementation(async () => {
-      callOrder.push("model_preparation");
-      return {
-        processedMessages: [USER_MESSAGE],
-        selectedModel: selectModel("ask", "free"),
-        sandboxFiles: [],
-        platformAuthorized: false,
-        moderationChecked: false,
-        allowsFreeAbliteration: false,
-      };
-    });
-    mockCreateCancellationSubscriber.mockImplementation(async () => {
-      callOrder.push("provider_boundary");
-      throw PROVIDER_NOT_STARTED;
-    });
-  });
+  beforeEach(arrangeAdmittedFreeAsk);
 
   afterEach(() => {
     jest.restoreAllMocks();

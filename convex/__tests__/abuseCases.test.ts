@@ -325,6 +325,111 @@ test("containment reuses the case's active restriction without a second notice",
   expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
 });
 
+// A ban email sent while a requested snapshot is still pending tells the
+// account holder to clean the workspace before it is preserved.
+describe("ban email for a containment that preserves a snapshot", () => {
+  const cloudBegin = {
+    ...operator,
+    expectedRevision: 1,
+    userId: "subject",
+    chatId: "chat",
+    runId: "run_root",
+    transport: "cloud",
+    sandboxId: "sandbox",
+    region: "us-east-1",
+    preserveSnapshot: true,
+    decision: ciphertext,
+    operationToken: "owner",
+  };
+  const record = (ctx: any, containment: any, finished: boolean) =>
+    invoke("recordContainment", ctx, {
+      ...operator,
+      operationToken: "owner",
+      containment,
+      finished,
+    });
+  const noticeQueuedOnce = (ctx: any) => {
+    const [restriction] = ctx.tables.user_suspensions;
+    expect(restriction).toMatchObject({
+      status: "active",
+      notice_status: "pending",
+    });
+    expect(ctx.scheduler.runAfter.mock.calls).toEqual([
+      [0, expect.anything(), { suspensionId: restriction._id }],
+    ]);
+  };
+  beforeEach(() => {
+    process.env.CLOUDFLARE_ACCOUNT_ID = "acct";
+    process.env.CLOUDFLARE_EMAIL_API_TOKEN = "token";
+  });
+
+  test("waits for the recorded snapshot, then queues once across retries", async () => {
+    const ctx = database();
+    await caseWithReview(ctx);
+    const row = await invoke("beginContainment", ctx, cloudBegin);
+    const scope = { ...row.containment };
+
+    // Restricted at once; only the email waits.
+    expect(ctx.tables.user_suspensions).toEqual([
+      expect.objectContaining({ status: "active" }),
+    ]);
+    expect(ctx.tables.user_suspensions[0].notice_status).toBeUndefined();
+    await record(ctx, { ...scope, triggerState: "stopped" }, false);
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+
+    const preserved = {
+      ...scope,
+      triggerState: "stopped",
+      snapshotId: "snapshot",
+      snapshotReviewPending: false,
+    };
+    await record(ctx, preserved, false);
+    noticeQueuedOnce(ctx);
+
+    // A retried or finishing record of the same snapshot adds nothing.
+    await record(ctx, preserved, false);
+    await record(ctx, preserved, true);
+    noticeQueuedOnce(ctx);
+  });
+
+  test("queues immediately when an operator explicitly waives the snapshot", async () => {
+    const ctx = database();
+    await caseWithReview(ctx);
+    const row = await invoke("beginContainment", ctx, cloudBegin);
+    await record(ctx, { ...row.containment }, true);
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+
+    await invoke("retryContainment", ctx, {
+      ...operator,
+      expectedRevision: 3,
+      operationToken: "waiver",
+      emergencyDecision: ciphertext,
+    });
+
+    noticeQueuedOnce(ctx);
+  });
+
+  test("keeps waiting when reconciliation finds no snapshot, and queues when it finds one", async () => {
+    const ctx = database();
+    await caseWithReview(ctx);
+    const row = await invoke("beginContainment", ctx, cloudBegin);
+    await record(ctx, { ...row.containment }, true);
+
+    await invoke("reconcileSnapshot", ctx, {
+      ...operator,
+      expectedRevision: 3,
+    });
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+
+    await invoke("reconcileSnapshot", ctx, {
+      ...operator,
+      expectedRevision: 4,
+      snapshotId: "snapshot",
+    });
+    noticeQueuedOnce(ctx);
+  });
+});
+
 test("resolving a case emails that the account is restored after its ban email", async () => {
   process.env.CLOUDFLARE_ACCOUNT_ID = "acct";
   process.env.CLOUDFLARE_EMAIL_API_TOKEN = "token";

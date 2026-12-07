@@ -196,7 +196,6 @@ export const newPayerRiskScoreTask = schemaTask({
           enforcement = (
             await runNewPayerEnforcement({
               flaggedCategories,
-              statedAuthorization: review.facts?.authorization ?? [],
               reserve: (categories) =>
                 convex.mutation(api.newPayerEnforcement.reserveConfirmation, {
                   serviceKey,

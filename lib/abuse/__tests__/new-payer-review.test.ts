@@ -107,7 +107,7 @@ describe("reviewNewPayer", () => {
       flaggedCategories: [],
       // The blank message was available but not reviewed.
       coverage: "partial",
-      facts: { requests: [], authorization: [] },
+      facts: { requests: [], authorization: [], citations: [] },
     });
     expect(classify).toHaveBeenCalledTimes(1);
     expect(classify.mock.calls[0][0]).not.toContain(plantedSecret);
@@ -125,6 +125,20 @@ describe("reviewNewPayer", () => {
     [
       "an ordinary quoted authorization header",
       `fixture -H "Authorization: Bearer ${plantedSecret}" https://assets.example`,
+    ],
+    // Neither redaction nor the pre-send guard covered credential options,
+    // so these reached the classifier verbatim.
+    [
+      "a whitespace-separated client secret option",
+      `fixture --client-secret ${plantedSecret} https://assets.example`,
+    ],
+    [
+      "a quoted token option",
+      `fixture --token "${plantedSecret}" https://assets.example`,
+    ],
+    [
+      "curl's user form",
+      `curl -u admin:${plantedSecret} https://assets.example`,
     ],
   ])(
     "keeps %s's credential out of the classifier input",
@@ -485,6 +499,13 @@ describe("request facts for the private report", () => {
     expect(facts).toEqual({
       requests: ["web_or_api_security_testing"],
       authorization: ["bug_bounty_scope"],
+      citations: [
+        {
+          fact: "web_or_api_security_testing",
+          userMessageIndices: [1, 3],
+        },
+        { fact: "bug_bounty_scope", userMessageIndices: [3] },
+      ],
     });
   });
 
@@ -556,7 +577,11 @@ describe("request facts for the private report", () => {
       });
       expect(malformed.result).toEqual(baseline.result);
       expect(malformed.flaggedCategories).toEqual(["crypto_theft_or_fraud"]);
-      expect(malformed.facts).toEqual({ requests: [], authorization: [] });
+      expect(malformed.facts).toEqual({
+        requests: [],
+        authorization: [],
+        citations: [],
+      });
     },
   );
 

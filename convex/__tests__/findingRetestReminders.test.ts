@@ -169,10 +169,12 @@ describe("retest reminders", () => {
         ),
       },
     });
-    // The visible note links the finding with its title escaped.
+    // Shared text keeps the escaped title, but only the private card carries
+    // the finding ID.
     expect(message.parts[0].text).toContain(
-      "[IDOR on \\[invoices\\]](/findings?finding=finding-1)",
+      "It is time to retest IDOR on \\[invoices\\].",
     );
+    expect(message.parts[0].text).not.toContain("finding-1");
     // It only posts: the chat gets the unread marker and no run is started.
     expect(tables.chats[0]).toMatchObject({
       last_run_finished_at: DUE_AT + 5,

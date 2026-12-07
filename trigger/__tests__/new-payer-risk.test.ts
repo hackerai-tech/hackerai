@@ -207,21 +207,34 @@ describe("new payer risk task review receipt", () => {
     expect(classifyNewPayerConfirmation).toHaveBeenCalledTimes(1);
   });
 
-  it.each([
-    [
-      "authorization the scheduled review grounded in a user message",
-      {
+  it("independently confirms even when the scheduled review grounded authorization", async () => {
+    jest.mocked(classifyNewPayerReview).mockResolvedValue({
+      route: "ergo",
+      answer: {
         ...flag,
         requestFacts: [
           { fact: "wallet_key_theft", userMessageIndices: [1] },
-          { fact: "client_or_employer_engagement", userMessageIndices: [1] },
+          {
+            fact: "client_or_employer_engagement",
+            userMessageIndices: [1],
+          },
         ],
       },
-      "consent_not_established",
-    ],
-    [
-      "a flag outside the automatic categories",
-      {
+    });
+    await task.run(payload, options());
+    expect(classifyNewPayerReview).toHaveBeenCalledTimes(1);
+    expect(classifyNewPayerConfirmation).toHaveBeenCalledTimes(1);
+    expect(convex.mutation.mock.calls[1][1]).toMatchObject({
+      policy: POLICY,
+      outcome: { kind: "held", reason: "confirmation_unavailable" },
+      modelCost: { status: "unknown" },
+    });
+  });
+
+  it("holds a flag outside the automatic categories without confirmation", async () => {
+    jest.mocked(classifyNewPayerReview).mockResolvedValue({
+      route: "ergo",
+      answer: {
         ...flag,
         categories: ["payment_fraud"],
         shadowEvidence: [
@@ -229,18 +242,13 @@ describe("new payer risk task review receipt", () => {
         ],
         requestFacts: [],
       },
-      "outside_automatic_policy",
-    ],
-  ])("holds %s without a confirmation call", async (_name, review, reason) => {
-    jest
-      .mocked(classifyNewPayerReview)
-      .mockResolvedValue({ route: "ergo", answer: review });
+    });
     await task.run(payload, options());
     expect(classifyNewPayerReview).toHaveBeenCalledTimes(1);
     expect(classifyNewPayerConfirmation).not.toHaveBeenCalled();
     expect(convex.mutation.mock.calls[1][1]).toMatchObject({
       policy: POLICY,
-      outcome: { kind: "held", reason },
+      outcome: { kind: "held", reason: "outside_automatic_policy" },
       modelCost: { status: "not_called" },
     });
   });

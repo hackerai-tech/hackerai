@@ -3,12 +3,11 @@ import { HACKERAI_PRO_20_MONTHLY_PRICE_ID } from "@/lib/billing/included-usage";
 import type { SubscriptionTier } from "@/types";
 
 // A canceled-at-period-end subscription stays "active" until the paid period
-// ends, so it keeps access. past_due keeps access during Stripe's retry window.
-const ELIGIBLE_SUBSCRIPTION_STATUSES = new Set([
-  "active",
-  "trialing",
-  "past_due",
-]);
+// ends, so it keeps access. Delinquent statuses do not restore paid resources;
+// the webhook's credit hold and every downstream gate use the same boundary.
+export const isBillingEntitlementSubscriptionStatus = (
+  status: string,
+): boolean => status === "active" || status === "trialing";
 
 // Legacy annual Pro prices have no lookup key. Their Stripe product still
 // identifies the tier; never infer paid access from an arbitrary product name.
@@ -187,7 +186,7 @@ export async function resolveBillingBackedEntitlement(
       ...(startingAfter ? { starting_after: startingAfter } : {}),
     });
     for (const candidate of page.data) {
-      if (!ELIGIBLE_SUBSCRIPTION_STATUSES.has(candidate.status)) continue;
+      if (!isBillingEntitlementSubscriptionStatus(candidate.status)) continue;
       if (
         !belongsToOrganizationCustomer(
           candidate,

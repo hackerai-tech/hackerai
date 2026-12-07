@@ -1,4 +1,7 @@
-import { sanitizeFindingPartsForShare } from "../../lib/findings/share-sanitizer";
+import {
+  sanitizeFindingLinksForShare,
+  sanitizeFindingPartsForShare,
+} from "../../lib/findings/share-sanitizer";
 import type { GenericDatabaseReader } from "convex/server";
 import { v } from "convex/values";
 
@@ -69,6 +72,14 @@ export const serializeSharedChat = (chat: VisibleSharedChat) => ({
   update_time: chat.update_time,
 });
 
+/**
+ * A message's plain-text copy, as shared links and forks expose it. Its
+ * parts go through sanitizeFindingPartsForShare; the copy needs the same
+ * finding-link scrub, which also covers messages saved before it existed.
+ */
+export const sharedMessageContent = (content: string | undefined) =>
+  content === undefined ? undefined : sanitizeFindingLinksForShare(content);
+
 export const listVisibleSharedMessages = async (
   ctx: SharedChatReaderCtx,
   chat: VisibleSharedChat,
@@ -93,7 +104,7 @@ export const listVisibleSharedMessages = async (
     .map((message) => ({
       id: message.id,
       role: message.role,
-      content: message.content,
+      content: sharedMessageContent(message.content),
       update_time: message.update_time,
       parts: sanitizeFindingPartsForShare(
         stripOpenRouterReasoningMetadataFromParts(message.parts),

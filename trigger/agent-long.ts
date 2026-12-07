@@ -1,3 +1,4 @@
+import { subagentBillingPolicyFromParent } from "@/lib/ai/subagents/billing";
 import {
   messagesNeedMaxVisionModel,
   resolveMaxAgentTextModel,
@@ -3454,6 +3455,8 @@ export const agentLongTask = task({
                           permissionMode: agentPermissionMode,
                           subscription,
                           parentModel: selectedModel,
+                          billingPolicy:
+                            subagentBillingPolicyFromParent(extraUsageConfig),
                           freeQuotaSubject,
                           freeAllowance,
                           triggerRegion,
@@ -3473,6 +3476,8 @@ export const agentLongTask = task({
                           sandboxPreference,
                           permissionMode: agentPermissionMode,
                           subscription,
+                          billingPolicy:
+                            subagentBillingPolicyFromParent(extraUsageConfig),
                           freeQuotaSubject,
                           freeAllowance,
                           triggerRegion,

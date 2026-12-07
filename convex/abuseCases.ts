@@ -346,10 +346,49 @@ export const beginContainment = mutation({
       revision: row.revision + 1,
       updatedAt: now,
     });
-    if (newlyRestricted) await queueSuspensionNotice(ctx, suspensionId);
+    // A ban email warns the account holder, who could then destroy workspace
+    // evidence. A requested snapshot is preserved first; see
+    // queueNoticeAfterPreservation.
+    if (newlyRestricted && !containment.snapshotRequested)
+      await queueSuspensionNotice(ctx, suspensionId);
     return (await ctx.db.get(row._id))!;
   },
 });
+
+/**
+ * Queue the ban email that beginContainment deferred, once its requested
+ * snapshot is durable or an operator explicitly waived it. A late-report
+ * response on the case (which must precede containment) owned the account's
+ * notice, so containment never adds one. queueSuspensionNotice keeps at most
+ * one notice per restriction, so retries and repeated records schedule
+ * nothing new.
+ */
+async function queueNoticeAfterPreservation(
+  ctx: MutationCtx,
+  row: Doc<"abuse_cases">,
+  containment: Doc<"abuse_cases">["containment"],
+) {
+  if (!containment) return;
+  if (containment.snapshotRequested && !containment.snapshotId) return;
+  const response = await ctx.db
+    .query("abuse_responses")
+    .withIndex("by_caseId", (q) => q.eq("caseId", row._id))
+    .unique();
+  if (response) return;
+  const { userId } = containment;
+  const restriction = await ctx.db
+    .query("user_suspensions")
+    .withIndex("by_user_and_source", (q) =>
+      q.eq("user_id", userId).eq("source_id", `abuse:${row.reference}`),
+    )
+    .unique();
+  if (
+    restriction?.category !== "security_abuse" ||
+    restriction.source !== "support"
+  )
+    return;
+  await queueSuspensionNotice(ctx, restriction._id);
+}
 
 /** Every durable step precedes the next provider mutation; retry never loses a snapshot. */
 export const recordContainment = mutation({
@@ -404,6 +443,9 @@ export const recordContainment = mutation({
       updatedAt: Date.now(),
     });
     await event(ctx, row, args.actor, "containment_updated");
+    // The verified snapshot ID is now durable in this same transaction.
+    if (next.snapshotRequested && next.snapshotId)
+      await queueNoticeAfterPreservation(ctx, row, next);
     return null;
   },
 });
@@ -543,17 +585,21 @@ export const retryContainment = mutation({
         );
       await event(ctx, row, args.actor, "decision", args.emergencyDecision);
     }
+    const containment = args.emergencyDecision
+      ? { ...row.containment, snapshotRequested: false }
+      : row.containment;
     await ctx.db.patch(row._id, {
       status: "containing",
-      ...(args.emergencyDecision
-        ? { containment: { ...row.containment, snapshotRequested: false } }
-        : {}),
+      ...(args.emergencyDecision ? { containment } : {}),
       operationToken: args.operationToken,
       operationExpiresAt: Date.now() + OPERATION_LEASE_MS,
       revision: row.revision + 1,
       updatedAt: Date.now(),
     });
     await event(ctx, row, args.actor, "containment_started");
+    // An explicit waiver ends the wait for preservation.
+    if (args.emergencyDecision)
+      await queueNoticeAfterPreservation(ctx, row, containment);
     return (await ctx.db.get(row._id))!;
   },
 });
@@ -636,16 +682,20 @@ export const reconcileSnapshot = mutation({
         row.containment.snapshotId !== args.snapshotId)
     )
       throw new Error("Snapshot reconciliation unavailable");
+    const containment = {
+      ...row.containment,
+      snapshotId: args.snapshotId,
+      snapshotReviewPending: false,
+    };
     await ctx.db.patch(row._id, {
-      containment: {
-        ...row.containment,
-        snapshotId: args.snapshotId,
-        snapshotReviewPending: false,
-      },
+      containment,
       revision: row.revision + 1,
       updatedAt: Date.now(),
     });
     await event(ctx, row, args.actor, "containment_updated");
+    // A reconciled absence keeps waiting: a retry can still preserve it.
+    if (containment.snapshotId)
+      await queueNoticeAfterPreservation(ctx, row, containment);
     return null;
   },
 });

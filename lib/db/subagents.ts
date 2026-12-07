@@ -21,6 +21,7 @@ import type {
   AgentAutoReviewAuthorizationContext,
   AgentAutoReviewConversationContext,
 } from "@/lib/chat/agent-auto-review";
+import type { SubagentBillingPolicy } from "@/lib/ai/subagents/billing";
 
 const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY!;
 
@@ -58,6 +59,7 @@ export type PersistedSubagent = {
   auto_review_authorization_context?: AgentAutoReviewAuthorizationContext;
   auto_review_conversation_context?: AgentAutoReviewConversationContext;
   selected_model?: string;
+  billing_policy?: SubagentBillingPolicy;
   subscription: SubscriptionTier;
   free_quota_subject?: string;
   user_location?: unknown;
@@ -114,6 +116,7 @@ export const reserveSubagent = async (args: {
   autoReviewAuthorizationContext?: AgentAutoReviewAuthorizationContext;
   autoReviewConversationContext?: AgentAutoReviewConversationContext;
   selectedModel?: string;
+  billingPolicy: SubagentBillingPolicy;
   subscription: SubscriptionTier;
   freeQuotaSubject?: string;
   userLocation?: unknown;

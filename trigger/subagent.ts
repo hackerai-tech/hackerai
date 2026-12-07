@@ -140,7 +140,10 @@ import {
   parseFreeAllowancePolicy,
   type FreeAllowancePolicy,
 } from "@/lib/rate-limit/free-allowance-period";
-import { checkSubagentBillingCapacity } from "@/lib/ai/subagents/billing";
+import {
+  applySubagentBillingPolicy,
+  checkSubagentBillingCapacity,
+} from "@/lib/ai/subagents/billing";
 import {
   finalizeHandledSubagentRateLimit,
   type SubagentTerminalOutput as SubagentTaskOutput,
@@ -940,14 +943,23 @@ export const subagentTask = task({
       runtimeStage = "authorization";
       await assertRuntimeAuthorized();
       runtimeStage = "billing_setup";
+      const billingPolicy = row.billing_policy;
+      if (!billingPolicy) {
+        throw new Error(
+          "The delegated task has no trusted billing classification.",
+        );
+      }
       const customization = await getUserCustomization({ userId: row.user_id });
-      extraUsageConfig = await buildExtraUsageConfig({
-        userId: row.user_id,
-        subscription: row.subscription,
-        userCustomization: customization,
-        organizationId: row.organization_id,
-        failClosedOnLookupError: true,
-      });
+      extraUsageConfig = applySubagentBillingPolicy(
+        billingPolicy,
+        await buildExtraUsageConfig({
+          userId: row.user_id,
+          subscription: row.subscription,
+          userCustomization: customization,
+          organizationId: row.organization_id,
+          failClosedOnLookupError: true,
+        }),
+      );
       rateLimitInfo = await checkSubagentBillingCapacity({
         userId: row.user_id,
         organizationId: row.organization_id,
@@ -1183,13 +1195,16 @@ export const subagentTask = task({
               const currentCustomization = await getUserCustomization({
                 userId: row.user_id,
               });
-              const currentExtraUsageConfig = await buildExtraUsageConfig({
-                userId: row.user_id,
-                subscription: currentEntitlement.subscription,
-                userCustomization: currentCustomization,
-                organizationId: currentEntitlement.organizationId,
-                failClosedOnLookupError: true,
-              });
+              const currentExtraUsageConfig = applySubagentBillingPolicy(
+                billingPolicy,
+                await buildExtraUsageConfig({
+                  userId: row.user_id,
+                  subscription: currentEntitlement.subscription,
+                  userCustomization: currentCustomization,
+                  organizationId: currentEntitlement.organizationId,
+                  failClosedOnLookupError: true,
+                }),
+              );
               await checkSubagentBillingCapacity({
                 userId: row.user_id,
                 organizationId: currentEntitlement.organizationId,

@@ -197,6 +197,11 @@ describe("security validation subagent runtime contracts", () => {
     expect(read("trigger/agent-long.ts")).toContain(
       "parentModel: selectedModel,",
     );
+    expect(tools).toContain("billingPolicy: config.billingPolicy");
+    expect(read("trigger/agent-long.ts")).toMatch(
+      /billingPolicy:\s*subagentBillingPolicyFromParent\(extraUsageConfig\)/,
+    );
+    expect(child).toMatch(/applySubagentBillingPolicy\(\s*billingPolicy,/);
     expect(child).toContain("toolResultsContainImageViewResult");
     expect(child).toContain("resolveSubagentModelForImageToolResults");
     expect(child).toContain("getGuardedLanguageModel(");
