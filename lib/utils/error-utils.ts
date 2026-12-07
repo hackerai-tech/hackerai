@@ -46,8 +46,11 @@ export const getErrorMessage = (err: unknown): string => {
   }
 };
 
+// Drop a trailing high surrogate so the cut never leaves half an emoji.
 const truncate = (str: string, max: number): string => {
-  return str.length > max ? str.slice(0, max) + "…" : str;
+  return str.length > max
+    ? str.slice(0, max).replace(/[\uD800-\uDBFF]$/, "") + "…"
+    : str;
 };
 
 const OPENROUTER_DETAIL_MAX_LENGTH = 500;
