@@ -1217,8 +1217,9 @@ async function recordInvoluntaryChurnEvent(args: {
 /**
  * Give a renewal that was recovered late a full billing period from the
  * recovery time, then move the already-refilled allowance to the new deadline.
- * Paid access is restored before this runs; only a failed deadline write
- * propagates, so Stripe redelivers and the duplicate reset repairs it.
+ * Paid access and recovery bookkeeping are complete before this runs. An
+ * unknown restart outcome or a failed deadline write propagates so Stripe
+ * redelivers, and the redelivery converges on the live period.
  */
 async function restartLateRenewalPeriod(args: {
   subscription: Stripe.Subscription;
@@ -1237,8 +1238,17 @@ async function restartLateRenewalPeriod(args: {
   };
   includedUsagePoints?: number;
 }): Promise<void> {
-  const payerUserId = args.userIds[0];
-  if (!payerUserId || !(await isLateRenewalRestartEnabled(payerUserId))) return;
+  // Team customers resolve to members in no particular order, so the flag
+  // could not be evaluated for the purchaser. Personal plans have one user.
+  const [payerUserId, ...otherUserIds] = args.userIds;
+  if (
+    !payerUserId ||
+    otherUserIds.length > 0 ||
+    args.tier === "team" ||
+    !(await isLateRenewalRestartEnabled(payerUserId))
+  ) {
+    return;
+  }
 
   const result = await restartPeriodAfterLateRenewal(stripe, {
     subscription: args.subscription,
@@ -1252,7 +1262,6 @@ async function restartLateRenewalPeriod(args: {
   });
   const properties = {
     userId: payerUserId,
-    user_ids: args.userIds,
     org_id: args.orgId,
     subscription_tier: args.tier,
     stripe_customer_id: args.customerId,
@@ -1265,8 +1274,11 @@ async function restartLateRenewalPeriod(args: {
       ...properties,
       failure_reason: result.reason,
       credit_outstanding: result.creditOutstanding,
-      requires_manual_reconciliation: result.creditOutstanding,
+      will_retry: result.retry,
+      requires_manual_reconciliation: result.creditOutstanding && !result.retry,
     });
+    // An unknown outcome converges on redelivery; access is already restored.
+    if (result.retry) throw new Error("Late renewal period restart incomplete");
     return;
   }
   if (result.kind === "skipped") {
@@ -1279,13 +1291,13 @@ async function restartLateRenewalPeriod(args: {
     }
     return;
   }
-  if (result.kind !== "restarted") return;
 
+  // Restarted here or by another delivery: either way the allowance follows
+  // the live period, which also repairs a deadline written from a stale read.
   const restartedPeriodEnd = monthlyUsagePeriodEndSeconds(result.subscription);
-  for (const userId of args.userIds) {
+  if (result.kind === "restarted") {
     phLogger.event("billing_late_renewal_period_restarted", {
       ...properties,
-      userId,
       billing_mode: result.billingMode,
       late_days: Math.floor(result.lateSeconds / 86_400),
       credit_dollars: centsToDollars(result.creditCents),
@@ -1293,7 +1305,7 @@ async function restartLateRenewalPeriod(args: {
       billing_period_end: restartedPeriodEnd
         ? new Date(restartedPeriodEnd * 1000).toISOString()
         : undefined,
-      $insert_id: `billing_late_renewal_period_restarted:${args.invoice.id}:${userId}`,
+      $insert_id: `billing_late_renewal_period_restarted:${args.invoice.id}:${payerUserId}`,
     });
   }
   if (
@@ -1303,16 +1315,12 @@ async function restartLateRenewalPeriod(args: {
     return;
   }
   // The same paid invoice only moves the bucket's deadline; it cannot refill.
-  await Promise.all(
-    args.userIds.map((userId) =>
-      resetRateLimitBucketAfterPayment(
-        userId,
-        args.tier,
-        args.creditIdentity,
-        restartedPeriodEnd,
-        args.includedUsagePoints,
-      ),
-    ),
+  await resetRateLimitBucketAfterPayment(
+    payerUserId,
+    args.tier,
+    args.creditIdentity,
+    restartedPeriodEnd,
+    args.includedUsagePoints,
   );
 }
 
@@ -1702,26 +1710,6 @@ async function handleInvoicePaid(
     });
   }
 
-  if (resetMode.reason === "subscription_cycle") {
-    await restartLateRenewalPeriod({
-      subscription,
-      invoice,
-      customerId,
-      userIds,
-      orgId: orgId ?? undefined,
-      tier,
-      periodStartMs: invoiceBillingDetails.periodStart,
-      periodEndMs: invoiceBillingDetails.periodEnd,
-      previousUsagePeriodEnd: usagePeriodEnd,
-      creditIdentity: {
-        subscriptionId,
-        invoiceId: invoice.id,
-        occurredAtMs: paidTransitionAtMs,
-      },
-      includedUsagePoints,
-    });
-  }
-
   const recoveryPrice = invoicePrice;
   const isRecoveredReset = (
     result: (typeof resetResults)[number] | undefined,
@@ -1790,6 +1778,26 @@ async function handleInvoicePaid(
         $insert_id: billingPaymentRecoveryInsertId(stripeEventId, uid),
       }),
     );
+  }
+
+  if (resetMode.reason === "subscription_cycle") {
+    await restartLateRenewalPeriod({
+      subscription,
+      invoice,
+      customerId,
+      userIds,
+      orgId: orgId ?? undefined,
+      tier,
+      periodStartMs: invoiceBillingDetails.periodStart,
+      periodEndMs: invoiceBillingDetails.periodEnd,
+      previousUsagePeriodEnd: usagePeriodEnd,
+      creditIdentity: {
+        subscriptionId,
+        invoiceId: invoice.id,
+        occurredAtMs: paidTransitionAtMs,
+      },
+      includedUsagePoints,
+    });
   }
 
   if (resetMode.reason === "subscription_create") {

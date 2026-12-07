@@ -11,8 +11,9 @@ import { stripeObjectId } from "./subscription-payment-failure";
  * Stripe cannot move a billing date without invoicing. Resetting the anchor
  * bills the blocked days a second time: immediately as a proration in classic
  * billing mode, or as an extra line on the next renewal in flexible mode. A
- * customer balance credit of exactly that amount is created first, so the
- * customer pays nothing now and the regular price at the new renewal date.
+ * negative pending invoice item on the subscription cancels exactly that
+ * amount on the invoice that bills it, so the customer pays nothing now and
+ * the regular price at the new renewal date.
  * See docs/payment-method-recovery.md.
  */
 export const LATE_RENEWAL_RESTART_FLAG = "late-renewal-period-restart";
@@ -27,10 +28,12 @@ const MAX_RESTART_LAG_AFTER_PAYMENT_SECONDS = 6 * 60 * 60;
 const RESTART_MARKER_REDELIVERY_WINDOW_SECONDS = 3 * 24 * 60 * 60;
 
 const SOURCE_INVOICE_KEY = "hackeraiLateRenewalRestartInvoice";
-const RESTARTED_AT_KEY = "hackeraiLateRenewalRestartedAt";
+const SOURCE_PAID_AT_KEY = "hackeraiLateRenewalRestartPaidAt";
 
 const CREDIT_TOLERANCE_CENTS = 5;
 const CREDIT_TOLERANCE_RATIO = 0.01;
+/** Preview and reset prorate at their own request time, at most a cent apart. */
+const APPLIED_CREDIT_TOLERANCE_CENTS = 1;
 
 export type LateRenewalRestartPlan =
   | {
@@ -49,9 +52,17 @@ export type LateRenewalRestartResult =
       lateSeconds: number;
       creditCents: number;
     }
-  | { kind: "already_restarted" }
+  /** An earlier or concurrent delivery restarted the period. */
+  | { kind: "already_restarted"; subscription: Stripe.Subscription }
   | { kind: "skipped"; reason: string }
-  | { kind: "failed"; reason: string; creditOutstanding: boolean };
+  | {
+      kind: "failed";
+      reason: string;
+      /** The credit item may still be pending without a restarted period. */
+      creditOutstanding: boolean;
+      /** The outcome is unknown or transient; a redelivery converges. */
+      retry: boolean;
+    };
 
 type RestartInput = {
   subscription: Stripe.Subscription;
@@ -80,13 +91,19 @@ export function wasRecentlyRestartedFromInvoice(
   nowSeconds: number,
 ): boolean {
   if (restartSourceInvoiceId(subscription) !== invoiceId) return false;
-  const restartedAt = Number(subscription.metadata?.[RESTARTED_AT_KEY]);
+  const paidAt = Number(subscription.metadata?.[SOURCE_PAID_AT_KEY]);
   return (
-    Number.isFinite(restartedAt) &&
-    restartedAt > 0 &&
-    nowSeconds - restartedAt <= RESTART_MARKER_REDELIVERY_WINDOW_SECONDS
+    Number.isFinite(paidAt) &&
+    paidAt > 0 &&
+    nowSeconds - paidAt <= RESTART_MARKER_REDELIVERY_WINDOW_SECONDS
   );
 }
+
+/** Amount before tax, so a credit of it also removes the tax on it. */
+const amountExcludingTax = (invoice: {
+  total: number;
+  total_excluding_tax?: number | null;
+}): number => invoice.total_excluding_tax ?? invoice.total;
 
 /** Decide from Stripe facts alone whether this paid renewal qualifies. */
 export function planLateRenewalRestart({
@@ -113,17 +130,17 @@ export function planLateRenewalRestart({
   ) {
     return skip("invoice_period_unknown");
   }
-  const lateSeconds = nowSeconds - periodStart;
-  if (lateSeconds < LATE_RENEWAL_RESTART_MIN_DELAY_SECONDS) {
+  // Lateness is when Stripe collected the payment, not when the webhook ran.
+  const paidAt = invoice.status_transitions?.paid_at;
+  if (
+    typeof paidAt !== "number" ||
+    paidAt - periodStart < LATE_RENEWAL_RESTART_MIN_DELAY_SECONDS
+  ) {
     return skip("not_late");
   }
   // Everything below is a late renewal that is deliberately left alone.
   if (nowSeconds >= periodEnd) return skip("period_already_over");
-  const paidAt = invoice.status_transitions?.paid_at;
-  if (
-    typeof paidAt !== "number" ||
-    nowSeconds - paidAt > MAX_RESTART_LAG_AFTER_PAYMENT_SECONDS
-  ) {
+  if (nowSeconds - paidAt > MAX_RESTART_LAG_AFTER_PAYMENT_SECONDS) {
     return skip("stale_delivery");
   }
   if (invoice.status !== "paid" || invoice.total <= 0) {
@@ -177,180 +194,239 @@ export function planLateRenewalRestart({
       : undefined;
   if (!billingMode) return skip("billing_mode_unknown");
 
+  const lateSeconds = nowSeconds - periodStart;
   return {
     kind: "restart",
     billingMode,
     lateSeconds,
     expectedCreditCents: Math.round(
-      (invoice.total * lateSeconds) / (periodEnd - periodStart),
+      (amountExcludingTax(invoice) * lateSeconds) / (periodEnd - periodStart),
     ),
   };
 }
 
-const withinTolerance = (actual: number, expected: number): boolean =>
-  Math.abs(actual - expected) <=
-  Math.max(CREDIT_TOLERANCE_CENTS, expected * CREDIT_TOLERANCE_RATIO);
-
 const errorReason = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
+
+/** Only a definitive Stripe rejection proves the request did not apply. */
+const isDefinitiveRejection = (error: unknown): boolean => {
+  const status = (error as { statusCode?: number } | null)?.statusCode;
+  return (
+    typeof status === "number" &&
+    status >= 400 &&
+    status < 500 &&
+    status !== 409
+  );
+};
+
+/** Skips decided by the paid invoice alone, so no attempt ever got further. */
+const NEVER_CREDITED_SKIPS = new Set([
+  "not_a_renewal",
+  "invoice_period_unknown",
+  "not_late",
+]);
 
 /**
  * Restart the billing period of a renewal that was recovered late.
  *
- * Never throws: the caller has already restored paid access, and a failed
- * restart only leaves the customer on the old billing date.
+ * Every step converges when repeated, so concurrent or repeated deliveries of
+ * the same paid event end in one credit item and one anchor reset. Never
+ * throws: the caller has already restored paid access. `retry` asks the caller
+ * to let Stripe redeliver when an outcome is unknown.
  */
 export async function restartPeriodAfterLateRenewal(
   stripe: Stripe,
   input: RestartInput,
 ): Promise<LateRenewalRestartResult> {
-  const { subscription, invoice, customerId } = input;
-  if (restartSourceInvoiceId(subscription) === invoice.id) {
-    return { kind: "already_restarted" };
-  }
-  const plan = planLateRenewalRestart(input);
-  if (plan.kind === "skip") return { kind: "skipped", reason: plan.reason };
+  const { invoice, customerId } = input;
+  const fail = (
+    reason: string,
+    creditOutstanding: boolean,
+    retry: boolean,
+  ): LateRenewalRestartResult => ({
+    kind: "failed",
+    reason,
+    creditOutstanding,
+    retry,
+  });
 
-  let creditCents: number;
-  let attempt: number;
-  let creditStanding: boolean;
+  // The caller's snapshot predates its own credit reset; a concurrent
+  // delivery may have restarted the period since.
+  let subscription: Stripe.Subscription;
   try {
-    const preview = await stripe.invoices.createPreview({
+    subscription = await stripe.subscriptions.retrieve(input.subscription.id);
+  } catch (error) {
+    return fail(`read: ${errorReason(error)}`, false, true);
+  }
+  if (restartSourceInvoiceId(subscription) === invoice.id) {
+    return { kind: "already_restarted", subscription };
+  }
+  const anchorReset = {
+    billing_cycle_anchor: "now",
+    proration_behavior: "create_prorations",
+  } as const;
+  const previewReset = () =>
+    stripe.invoices.createPreview({
       customer: customerId,
       subscription: subscription.id,
-      subscription_details: {
-        billing_cycle_anchor: "now",
-        proration_behavior: "create_prorations",
-      },
+      subscription_details: anchorReset,
     });
+  const ownPendingItems = async () =>
+    (
+      await stripe.invoiceItems.list({
+        customer: customerId,
+        pending: true,
+        limit: 100,
+      })
+    ).data.filter((item) => item.metadata?.[SOURCE_INVOICE_KEY] === invoice.id);
+  const removeCredit = async (): Promise<boolean> => {
+    try {
+      for (const item of await ownPendingItems()) {
+        await stripe.invoiceItems.del(item.id);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // A redelivery can stop qualifying after an earlier attempt left its
+  // credit, which the next renewal would then consume without a restart.
+  const skipWithoutCredit = async (
+    reason: string,
+  ): Promise<LateRenewalRestartResult> => {
+    // A concurrent delivery's reset also changes what this attempt sees. Its
+    // credit pays for that reset and must stay.
+    try {
+      const live = await stripe.subscriptions.retrieve(subscription.id);
+      if (restartSourceInvoiceId(live) === invoice.id) {
+        return { kind: "already_restarted", subscription: live };
+      }
+    } catch {
+      return fail(`cleanup: ${reason}`, true, true);
+    }
+    return (await removeCredit())
+      ? { kind: "skipped", reason }
+      : fail(`cleanup: ${reason}`, true, true);
+  };
+
+  const plan = planLateRenewalRestart({ ...input, subscription });
+  if (plan.kind === "skip") {
+    return NEVER_CREDITED_SKIPS.has(plan.reason)
+      ? { kind: "skipped", reason: plan.reason }
+      : skipWithoutCredit(plan.reason);
+  }
+
+  // Classic mode invoices the reset now, so the credited invoice is due
+  // nothing. Flexible mode bills the blocked days with the next renewal, which
+  // must come to the regular price.
+  const regularCents = plan.billingMode === "flexible" ? invoice.total : 0;
+  let creditCents: number;
+  try {
+    const existing = await ownPendingItems();
+    const standingCents = -existing.reduce(
+      (total, item) => total + item.amount,
+      0,
+    );
+    const preview = await previewReset();
     if (preview.currency !== invoice.currency) {
-      return { kind: "skipped", reason: "currency_mismatch" };
+      return await skipWithoutCredit("currency_mismatch");
     }
     // A customer who already owes a balance would be charged it by the reset.
     if (preview.starting_balance > 0) {
-      return { kind: "skipped", reason: "customer_owes_balance" };
+      return await skipWithoutCredit("customer_owes_balance");
     }
-    // Classic mode invoices the proration now. Flexible mode adds the blocked
-    // days to the next renewal, on top of that period's regular charge.
+    // The preview already includes a credit left by an earlier attempt.
     creditCents =
-      plan.billingMode === "flexible"
-        ? preview.total - invoice.total
-        : preview.total;
+      amountExcludingTax(preview) +
+      standingCents -
+      (plan.billingMode === "flexible" ? amountExcludingTax(invoice) : 0);
     if (
       creditCents <= 0 ||
-      creditCents >= invoice.total ||
-      !withinTolerance(creditCents, plan.expectedCreditCents)
+      creditCents >= amountExcludingTax(invoice) ||
+      Math.abs(creditCents - plan.expectedCreditCents) >
+        Math.max(
+          CREDIT_TOLERANCE_CENTS,
+          plan.expectedCreditCents * CREDIT_TOLERANCE_RATIO,
+        )
     ) {
-      return { kind: "skipped", reason: "unexpected_proration" };
+      return await skipWithoutCredit("unexpected_proration");
     }
 
-    // Stripe replays the cached response of a reused idempotency key, so a
-    // retry after a reversed credit must use a new key. Live transactions for
-    // this invoice give every attempt a key that concurrent deliveries share.
-    const transactions = await stripe.customers.listBalanceTransactions(
-      customerId,
-      { limit: 100 },
-    );
-    const own = transactions.data.filter(
-      (transaction) =>
-        transaction.metadata?.[SOURCE_INVOICE_KEY] === invoice.id,
-    );
-    attempt = own.length;
-    const standingCents = -own.reduce(
-      (total, transaction) => total + transaction.amount,
-      0,
-    );
-    creditStanding = standingCents !== 0;
-    if (creditStanding && !withinTolerance(standingCents, creditCents)) {
-      return {
-        kind: "failed",
-        reason: "unexpected_existing_credit",
-        creditOutstanding: true,
-      };
-    }
-    if (creditStanding) creditCents = standingCents;
-  } catch (error) {
-    return {
-      kind: "failed",
-      reason: `prepare: ${errorReason(error)}`,
-      creditOutstanding: false,
-    };
-  }
-
-  const metadata = {
-    [SOURCE_INVOICE_KEY]: invoice.id,
-    stripeSubscriptionId: subscription.id,
-  };
-  if (!creditStanding) {
-    try {
-      await stripe.customers.createBalanceTransaction(
-        customerId,
+    const [current, ...extra] = existing;
+    for (const item of extra) await stripe.invoiceItems.del(item.id);
+    if (!current) {
+      // One key for every delivery of this invoice: concurrent attempts
+      // create a single item.
+      await stripe.invoiceItems.create(
         {
+          customer: customerId,
+          subscription: subscription.id,
           amount: -creditCents,
           currency: invoice.currency,
           description: "Billing period restarted after a late renewal payment",
-          metadata,
+          metadata: { [SOURCE_INVOICE_KEY]: invoice.id },
         },
-        {
-          idempotencyKey: `late-renewal-restart:${invoice.id}:credit:${attempt}`,
-        },
+        { idempotencyKey: `late-renewal-restart:${invoice.id}:credit` },
       );
-    } catch (error) {
-      return {
-        kind: "failed",
-        reason: `credit: ${errorReason(error)}`,
-        creditOutstanding: false,
-      };
+    } else if (current.amount !== -creditCents) {
+      await stripe.invoiceItems.update(current.id, { amount: -creditCents });
     }
+
+    // Prove the credit is in place before the reset can bill anything. This
+    // also catches a replayed create response for an item deleted earlier.
+    const credited = await previewReset();
+    if (
+      Math.abs(credited.total - regularCents) > APPLIED_CREDIT_TOLERANCE_CENTS
+    ) {
+      return await skipWithoutCredit("credit_not_applied");
+    }
+  } catch (error) {
+    // The credit write may have landed; a redelivery reuses or removes it.
+    return fail(`prepare: ${errorReason(error)}`, true, true);
   }
 
+  const restarted = (
+    updated: Stripe.Subscription,
+  ): LateRenewalRestartResult => ({
+    kind: "restarted",
+    subscription: updated,
+    billingMode: plan.billingMode,
+    lateSeconds: plan.lateSeconds,
+    creditCents,
+  });
   try {
-    const updated = await stripe.subscriptions.update(
-      subscription.id,
-      {
-        billing_cycle_anchor: "now",
-        proration_behavior: "create_prorations",
-        metadata: {
-          [SOURCE_INVOICE_KEY]: invoice.id,
-          [RESTARTED_AT_KEY]: String(input.nowSeconds),
+    return restarted(
+      await stripe.subscriptions.update(
+        subscription.id,
+        {
+          ...anchorReset,
+          // Stable across deliveries so they can share the idempotency key.
+          metadata: {
+            [SOURCE_INVOICE_KEY]: invoice.id,
+            [SOURCE_PAID_AT_KEY]: String(invoice.status_transitions?.paid_at),
+          },
         },
-      },
-      {
-        idempotencyKey: `late-renewal-restart:${invoice.id}:update:${attempt}`,
-      },
+        { idempotencyKey: `late-renewal-restart:${invoice.id}:update` },
+      ),
     );
-    return {
-      kind: "restarted",
-      subscription: updated,
-      billingMode: plan.billingMode,
-      lateSeconds: plan.lateSeconds,
-      creditCents,
-    };
   } catch (error) {
-    // Without the reset the credit would be a discount on the next renewal.
-    let creditOutstanding = true;
+    // A lost response or a concurrent delivery may have committed the reset.
+    // Removing the credit then would bill the blocked days.
     try {
-      await stripe.customers.createBalanceTransaction(
-        customerId,
-        {
-          amount: creditCents,
-          currency: invoice.currency,
-          description: "Reversal: billing period restart did not complete",
-          metadata,
-        },
-        {
-          idempotencyKey: `late-renewal-restart:${invoice.id}:reverse:${attempt}`,
-        },
-      );
-      creditOutstanding = false;
+      const live = await stripe.subscriptions.retrieve(subscription.id);
+      if (restartSourceInvoiceId(live) === invoice.id) return restarted(live);
     } catch {
-      // Reported through creditOutstanding for manual reconciliation.
+      return fail(`update: ${errorReason(error)}`, true, true);
     }
-    return {
-      kind: "failed",
-      reason: `update: ${errorReason(error)}`,
-      creditOutstanding,
-    };
+    if (!isDefinitiveRejection(error)) {
+      return fail(`update: ${errorReason(error)}`, true, true);
+    }
+    return fail(
+      `update: ${errorReason(error)}`,
+      !(await removeCredit()),
+      false,
+    );
   }
 }
 

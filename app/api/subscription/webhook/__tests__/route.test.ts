@@ -2097,13 +2097,14 @@ describe("POST /api/subscription/webhook", () => {
       );
     });
 
-    it("keeps paid access and flags an outstanding credit when the restart fails", async () => {
+    it("keeps paid access and flags an outstanding credit when the restart fails for good", async () => {
       arrangeRecoveredRenewal();
       mockIsLateRenewalRestartEnabled.mockResolvedValue(true);
       mockRestartPeriodAfterLateRenewal.mockResolvedValue({
         kind: "failed",
-        reason: "update: stripe unavailable",
+        reason: "update: rejected",
         creditOutstanding: true,
+        retry: false,
       });
 
       const { POST } = await import("../route");
@@ -2118,6 +2119,76 @@ describe("POST /api/subscription/webhook", () => {
           requires_manual_reconciliation: true,
         }),
       );
+    });
+
+    it("asks Stripe to redeliver when the restart outcome is unknown, after restoring access", async () => {
+      arrangeRecoveredRenewal();
+      mockIsLateRenewalRestartEnabled.mockResolvedValue(true);
+      mockRestartPeriodAfterLateRenewal.mockResolvedValue({
+        kind: "failed",
+        reason: "update: stripe unavailable",
+        creditOutstanding: true,
+        retry: true,
+      });
+
+      const { POST } = await import("../route");
+      // Unprocessed, so Stripe redelivers: a credit without its anchor reset
+      // must converge instead of waiting for a human.
+      await expect(POST(makeWebhookRequest())).rejects.toThrow(
+        "Late renewal period restart incomplete",
+      );
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledTimes(1);
+      expect(mockPostHogError).toHaveBeenCalledWith(
+        "billing_late_renewal_period_restart_failed",
+        expect.objectContaining({
+          will_retry: true,
+          requires_manual_reconciliation: false,
+        }),
+      );
+    });
+
+    it("repairs the deadline when another delivery already restarted the period", async () => {
+      arrangeRecoveredRenewal();
+      mockIsLateRenewalRestartEnabled.mockResolvedValue(true);
+      mockRestartPeriodAfterLateRenewal.mockResolvedValue({
+        kind: "already_restarted",
+        subscription: subscriptionEndingAt(restartedPeriodEnd),
+      });
+
+      const { POST } = await import("../route");
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      // This delivery read the subscription before the other one restarted it.
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenLastCalledWith(
+        "user_pro_20",
+        "pro",
+        creditIdentity,
+        restartedPeriodEnd,
+        200_000,
+      );
+      expect(mockPostHogEvent).not.toHaveBeenCalledWith(
+        "billing_late_renewal_period_restarted",
+        expect.anything(),
+      );
+    });
+
+    it("leaves shared subscriptions alone, where the payer cannot be identified", async () => {
+      arrangeRecoveredRenewal();
+      mockIsLateRenewalRestartEnabled.mockResolvedValue(true);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([
+            { userId: "user_pro_20" },
+            { userId: "user_other" },
+          ]),
+      } as never);
+
+      const { POST } = await import("../route");
+      await POST(makeWebhookRequest());
+
+      expect(mockRestartPeriodAfterLateRenewal).not.toHaveBeenCalled();
     });
 
     it("still restores credits when Stripe redelivers the renewal after a classic-mode restart", async () => {

@@ -16,24 +16,33 @@ const PERIOD_END = PERIOD_START + 30 * DAY;
 // Recovered 14 days into a 30-day period: 14/30 of 6000 is 2800.
 const NOW = PERIOD_START + 14 * DAY;
 const SOURCE_KEY = "hackeraiLateRenewalRestartInvoice";
+const PAID_AT_KEY = "hackeraiLateRenewalRestartPaidAt";
 
-type BalanceTransaction = { amount: number; metadata: Record<string, string> };
+type PendingItem = {
+  id: string;
+  amount: number;
+  metadata: Record<string, string>;
+};
 
+/**
+ * A fake Stripe whose anchor-reset preview bills the blocked days (plus the
+ * next period in flexible mode) and subtracts whatever credit is pending.
+ */
 function fixture({
   billingMode = "classic",
-  previewTotal = 2800,
+  prorationCents = 2800,
   startingBalance = 0,
   subscription: subscriptionOverrides = {},
   invoice: invoiceOverrides = {},
-  transactions = [],
+  pending = [],
   now = NOW,
 }: {
   billingMode?: string;
-  previewTotal?: number;
+  prorationCents?: number;
   startingBalance?: number;
   subscription?: Record<string, unknown>;
   invoice?: Record<string, unknown>;
-  transactions?: BalanceTransaction[];
+  pending?: PendingItem[];
   now?: number;
 } = {}) {
   const invoice = {
@@ -74,37 +83,58 @@ function fixture({
   } as unknown as Stripe.Subscription;
 
   const calls: string[] = [];
-  const ledger = [...transactions];
-  const createPreview = jest.fn(async () => {
-    calls.push("preview");
-    return {
-      total: previewTotal,
-      currency: "usd",
-      starting_balance: startingBalance,
-    };
-  });
-  const listBalanceTransactions = jest.fn(async () => ({ data: ledger }));
-  const createBalanceTransaction = jest.fn(
-    async (_customer: string, params: BalanceTransaction) => {
-      calls.push(params.amount < 0 ? "credit" : "reverse");
-      ledger.push({ amount: params.amount, metadata: params.metadata });
+  let live = subscription;
+  let items = [...pending];
+  const retrieve = jest.fn(async () => live);
+  const createPreview = jest.fn(async () => ({
+    total:
+      prorationCents +
+      (billingMode === "flexible" ? 6000 : 0) +
+      items.reduce((total, item) => total + item.amount, 0),
+    currency: "usd",
+    starting_balance: startingBalance,
+  }));
+  const list = jest.fn(async () => ({ data: items }));
+  const create = jest.fn(
+    async (params: { amount: number; metadata: Record<string, string> }) => {
+      calls.push("credit");
+      items.push({ id: "ii_new", ...params });
       return params;
     },
   );
-  const update = jest.fn(async (_id: string, params: object) => {
-    calls.push("update");
-    return { ...subscription, id: "sub_late", restarted: true, params };
+  const updateItem = jest.fn(async (id: string, params: { amount: number }) => {
+    calls.push("adjust");
+    items = items.map((item) =>
+      item.id === id ? { ...item, amount: params.amount } : item,
+    );
   });
+  const del = jest.fn(async (id: string) => {
+    calls.push("remove");
+    items = items.filter((item) => item.id !== id);
+  });
+  const update = jest.fn(
+    async (_id: string, params: { metadata: Record<string, string> }) => {
+      calls.push("reset");
+      live = { ...live, metadata: params.metadata } as Stripe.Subscription;
+      return live;
+    },
+  );
   const stripe = {
     invoices: { createPreview },
-    customers: { listBalanceTransactions, createBalanceTransaction },
-    subscriptions: { update },
+    invoiceItems: { list, create, update: updateItem, del },
+    subscriptions: { retrieve, update },
   } as unknown as Stripe;
 
   return {
     calls,
-    createBalanceTransaction,
+    subscription,
+    create,
+    retrieve,
     update,
+    pendingAmounts: () => items.map((item) => item.amount),
+    setLive: (next: Record<string, unknown>) => {
+      live = { ...live, ...next } as Stripe.Subscription;
+    },
     run: () =>
       restartPeriodAfterLateRenewal(stripe, {
         subscription,
@@ -116,30 +146,36 @@ function fixture({
   };
 }
 
+const rejection = (statusCode?: number) =>
+  Object.assign(new Error("stripe said no"), { statusCode });
+
 describe("late renewal period restart", () => {
-  it("credits the classic-mode proration before resetting the anchor", async () => {
+  it("credits the classic-mode proration on the subscription before resetting the anchor", async () => {
     const f = fixture();
 
     const result = await f.run();
 
     // A reset before the credit would charge the blocked days a second time.
-    expect(f.calls).toEqual(["preview", "credit", "update"]);
-    expect(f.createBalanceTransaction).toHaveBeenCalledWith(
-      "cus_late",
-      expect.objectContaining({ amount: -2800, currency: "usd" }),
-      { idempotencyKey: "late-renewal-restart:in_late:credit:0" },
+    expect(f.calls).toEqual(["credit", "reset"]);
+    expect(f.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        customer: "cus_late",
+        // Scoped to the subscription so no other invoice can consume it.
+        subscription: "sub_late",
+        amount: -2800,
+        currency: "usd",
+        metadata: { [SOURCE_KEY]: "in_late" },
+      }),
+      { idempotencyKey: "late-renewal-restart:in_late:credit" },
     );
     expect(f.update).toHaveBeenCalledWith(
       "sub_late",
       {
         billing_cycle_anchor: "now",
         proration_behavior: "create_prorations",
-        metadata: {
-          [SOURCE_KEY]: "in_late",
-          hackeraiLateRenewalRestartedAt: String(NOW),
-        },
+        metadata: { [SOURCE_KEY]: "in_late", [PAID_AT_KEY]: String(NOW - 60) },
       },
-      { idempotencyKey: "late-renewal-restart:in_late:update:0" },
+      { idempotencyKey: "late-renewal-restart:in_late:update" },
     );
     expect(result).toMatchObject({
       kind: "restarted",
@@ -150,17 +186,26 @@ describe("late renewal period restart", () => {
   });
 
   it("credits only the blocked days when flexible mode bills them with the next renewal", async () => {
-    // Flexible mode previews the next renewal: blocked days plus a full period.
-    const f = fixture({ billingMode: "flexible", previewTotal: 8800 });
+    const f = fixture({ billingMode: "flexible" });
 
     const result = await f.run();
 
-    expect(f.createBalanceTransaction).toHaveBeenCalledWith(
-      "cus_late",
-      expect.objectContaining({ amount: -2800 }),
-      expect.anything(),
-    );
+    expect(f.pendingAmounts()).toEqual([-2800]);
     expect(result).toMatchObject({ kind: "restarted", creditCents: 2800 });
+  });
+
+  it("measures lateness when Stripe collected the payment, not when the webhook ran", async () => {
+    // Paid 71 hours in, delivered at 74 hours: still an ordinary retry delay.
+    const now = PERIOD_START + 74 * 3600;
+    const f = fixture({
+      now,
+      invoice: { status_transitions: { paid_at: PERIOD_START + 71 * 3600 } },
+    });
+
+    await expect(f.run()).resolves.toEqual({
+      kind: "skipped",
+      reason: "not_late",
+    });
   });
 
   it.each([
@@ -204,12 +249,12 @@ describe("late renewal period restart", () => {
   it.each([
     [
       "a proration far from the blocked share",
-      { previewTotal: 4500 },
+      { prorationCents: 4500 },
       "unexpected_proration",
     ],
     [
       "a proration of the whole price",
-      { previewTotal: 6000 },
+      { prorationCents: 6000 },
       "unexpected_proration",
     ],
     [
@@ -221,92 +266,133 @@ describe("late renewal period restart", () => {
     const f = fixture(overrides);
 
     await expect(f.run()).resolves.toEqual({ kind: "skipped", reason });
-    expect(f.calls).toEqual(["preview"]);
+    expect(f.calls).toEqual([]);
   });
 
-  it("reverses the credit when the anchor reset fails", async () => {
+  it("uses the live subscription, so a concurrent delivery's restart is not repeated", async () => {
     const f = fixture();
-    f.update.mockRejectedValueOnce(new Error("stripe unavailable"));
+    f.setLive({ metadata: { [SOURCE_KEY]: "in_late" } });
 
     const result = await f.run();
 
-    expect(f.calls).toEqual(["preview", "credit", "reverse"]);
-    expect(f.createBalanceTransaction).toHaveBeenLastCalledWith(
-      "cus_late",
-      expect.objectContaining({ amount: 2800 }),
-      { idempotencyKey: "late-renewal-restart:in_late:reverse:0" },
-    );
-    expect(result).toEqual({
+    expect(result).toMatchObject({ kind: "already_restarted" });
+    expect(f.calls).toEqual([]);
+  });
+
+  it("reuses a credit left by an earlier attempt and corrects its amount", async () => {
+    const f = fixture({
+      pending: [
+        { id: "ii_old", amount: -2799, metadata: { [SOURCE_KEY]: "in_late" } },
+        { id: "ii_dup", amount: -2799, metadata: { [SOURCE_KEY]: "in_late" } },
+      ],
+    });
+
+    const result = await f.run();
+
+    // Two retries must not leave the customer credited twice.
+    expect(f.calls).toEqual(["remove", "adjust", "reset"]);
+    expect(f.pendingAmounts()).toEqual([-2800]);
+    expect(result).toMatchObject({ kind: "restarted", creditCents: 2800 });
+  });
+
+  it("removes a credit left by an earlier attempt once the renewal no longer qualifies", async () => {
+    // Otherwise the next renewal would be discounted without a restart.
+    const f = fixture({
+      subscription: { cancel_at_period_end: true },
+      pending: [
+        { id: "ii_old", amount: -2800, metadata: { [SOURCE_KEY]: "in_late" } },
+        {
+          id: "ii_other",
+          amount: -900,
+          metadata: { [SOURCE_KEY]: "in_other" },
+        },
+      ],
+    });
+
+    await expect(f.run()).resolves.toEqual({
+      kind: "skipped",
+      reason: "cancellation_scheduled",
+    });
+    expect(f.pendingAmounts()).toEqual([-900]);
+  });
+
+  it("keeps the credit of a concurrent delivery whose reset landed mid-attempt", async () => {
+    // After that reset a second one would bill nothing, which reads as a skip;
+    // deleting the credit here would bill the blocked days at the next renewal.
+    const f = fixture({
+      billingMode: "flexible",
+      prorationCents: 0,
+      pending: [
+        { id: "ii_a", amount: -2800, metadata: { [SOURCE_KEY]: "in_late" } },
+      ],
+    });
+    f.setLive({ metadata: { [SOURCE_KEY]: "in_late" } });
+    f.retrieve.mockResolvedValueOnce(f.subscription);
+
+    const result = await f.run();
+
+    expect(result).toMatchObject({ kind: "already_restarted" });
+    expect(f.pendingAmounts()).toEqual([-2800]);
+  });
+
+  it("does not reset the anchor when the credit is not in the preview", async () => {
+    // A replayed create response for an item that no longer exists.
+    const f = fixture();
+    f.create.mockImplementationOnce(async (params) => params);
+
+    await expect(f.run()).resolves.toEqual({
+      kind: "skipped",
+      reason: "credit_not_applied",
+    });
+    expect(f.update).not.toHaveBeenCalled();
+  });
+
+  it("removes the credit when Stripe definitively rejects the anchor reset", async () => {
+    const f = fixture();
+    f.update.mockRejectedValueOnce(rejection(400));
+
+    const result = await f.run();
+
+    expect(f.calls).toEqual(["credit", "remove"]);
+    expect(f.pendingAmounts()).toEqual([]);
+    expect(result).toMatchObject({
       kind: "failed",
-      reason: "update: stripe unavailable",
       creditOutstanding: false,
+      retry: false,
     });
   });
 
-  it("reports an outstanding credit when the reversal also fails", async () => {
+  it("keeps the credit and asks for a retry when the reset outcome is unknown", async () => {
+    // Removing the credit after a reset that did commit would bill the days.
     const f = fixture();
-    f.update.mockRejectedValueOnce(new Error("stripe unavailable"));
-    f.createBalanceTransaction
-      .mockImplementationOnce(async (_customer, params) => params)
-      .mockRejectedValueOnce(new Error("still unavailable"));
+    f.update.mockRejectedValueOnce(rejection());
 
-    await expect(f.run()).resolves.toMatchObject({
+    const result = await f.run();
+
+    expect(f.pendingAmounts()).toEqual([-2800]);
+    expect(result).toMatchObject({
       kind: "failed",
       creditOutstanding: true,
+      retry: true,
     });
   });
 
-  it("uses fresh idempotency keys after an earlier attempt was reversed", async () => {
-    // Reusing the first key would replay its cached response without crediting.
-    const metadata = { [SOURCE_KEY]: "in_late" };
-    const f = fixture({
-      transactions: [
-        { amount: -2800, metadata },
-        { amount: 2800, metadata },
-      ],
-    });
-
-    await f.run();
-
-    expect(f.createBalanceTransaction).toHaveBeenCalledWith(
-      "cus_late",
-      expect.objectContaining({ amount: -2800 }),
-      { idempotencyKey: "late-renewal-restart:in_late:credit:2" },
-    );
-    expect(f.update).toHaveBeenCalledWith("sub_late", expect.anything(), {
-      idempotencyKey: "late-renewal-restart:in_late:update:2",
-    });
-  });
-
-  it("does not credit twice when an earlier credit is still standing", async () => {
-    const f = fixture({
-      transactions: [
-        { amount: -2799, metadata: { [SOURCE_KEY]: "in_late" } },
-        { amount: -900, metadata: { [SOURCE_KEY]: "in_other" } },
-      ],
+  it("treats a reset whose response was lost as restarted", async () => {
+    const f = fixture();
+    f.update.mockImplementationOnce(async () => {
+      f.setLive({ metadata: { [SOURCE_KEY]: "in_late" } });
+      throw rejection();
     });
 
     const result = await f.run();
 
-    expect(f.calls).toEqual(["preview", "update"]);
-    expect(result).toMatchObject({ kind: "restarted", creditCents: 2799 });
-  });
-
-  it("does nothing when this invoice already restarted the period", async () => {
-    const f = fixture({
-      subscription: { metadata: { [SOURCE_KEY]: "in_late" } },
-    });
-
-    await expect(f.run()).resolves.toEqual({ kind: "already_restarted" });
-    expect(f.calls).toEqual([]);
+    expect(f.pendingAmounts()).toEqual([-2800]);
+    expect(result).toMatchObject({ kind: "restarted", creditCents: 2800 });
   });
 
   it("recognises the recovered invoice only while Stripe may redeliver it", () => {
     const subscription = {
-      metadata: {
-        [SOURCE_KEY]: "in_late",
-        hackeraiLateRenewalRestartedAt: String(NOW),
-      },
+      metadata: { [SOURCE_KEY]: "in_late", [PAID_AT_KEY]: String(NOW) },
     } as unknown as Stripe.Subscription;
 
     expect(

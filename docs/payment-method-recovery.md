@@ -185,21 +185,38 @@ recovery time (`lib/billing/late-renewal-period-restart.ts`).
 
 Stripe cannot move a billing date without invoicing. Resetting the anchor bills
 the blocked days again: at once as a proration invoice in classic billing mode,
-or as an extra line on the next renewal in flexible mode. The restart first
-grants a customer balance credit of exactly that amount, then resets the
-anchor. The customer pays nothing at the restart and the regular price one
-period after the recovery. A trial end would also move the date, but makes plan
-changes free until it ends, so it is not used.
+or as an extra line on the next renewal in flexible mode. The restart first adds
+a negative pending invoice item of exactly that amount to the subscription, then
+resets the anchor. The item is scoped to the subscription, so only the invoice
+that bills the blocked days can consume it. The customer pays nothing at the
+restart and the regular price one period after the recovery. A trial end would
+also move the date, but makes plan changes free until it ends, so it is not
+used. Stripe rejects `proration_date` together with `billing_cycle_anchor=now`;
+a preview taken after the credit is written must net to zero (one cent of drift
+allowed) before the anchor is reset.
 
-- The paid webhook restores access and the allowance on the old deadline before
-  the restart, then moves the allowance deadline. A failed restart leaves the
-  customer on the old date and never blocks restored access.
+- Only personal subscriptions restart. A team customer resolves to its members
+  in no fixed order, so the flag cannot be evaluated for the purchaser.
+- Lateness is measured at the time Stripe collected the payment, not when the
+  webhook ran.
+- The paid webhook restores access and the allowance on the old deadline and
+  finishes its recovery bookkeeping before the restart, then moves the allowance
+  deadline. A failed restart leaves the customer on the old date and never
+  blocks restored access.
+- Every step reads live Stripe state and converges: one credit item per
+  recovered invoice, a marker on the subscription once the anchor is reset.
+  Concurrent or repeated deliveries find the marker and only repair the
+  allowance deadline.
 - Subscriptions with a scheduled cancellation, a schedule, paused collection, a
   pending update, a trial, several items, a non-monthly price, or a customer who
   owes a balance are skipped and logged with the reason.
-- If the anchor reset fails, the credit is reversed.
-  `billing_late_renewal_period_restart_failed` with `credit_outstanding: true`
-  needs manual reconciliation of the customer balance.
+- A definite Stripe rejection of the anchor reset removes the credit item. When
+  the outcome is unknown the credit stays and the webhook fails so that Stripe
+  redelivers; removing it after a reset that did commit would bill the blocked
+  days. `billing_late_renewal_period_restart_failed` with
+  `requires_manual_reconciliation: true` means a pending invoice item with
+  metadata `hackeraiLateRenewalRestartInvoice` is left on a subscription that
+  was not restarted and must be deleted by hand.
 - Rollback is the flag. Subscriptions already restarted keep their new date.
 
 ## Release requirements
