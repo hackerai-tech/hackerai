@@ -200,7 +200,8 @@ async function failureEvidence(
     refused && (await guestUnresponsiveRecoveryEnabled(userId));
   if (failures.attempts.length < (refusalEnabled ? 1 : 2))
     return "insufficient_failures";
-  // A refusal recorded before its rollout was disabled is support-only again.
+  // With its rollout disabled a refusal counts like any other failure: one is
+  // an ordinary retry, and repeated ones are support-only as the 409 always was.
   if (refused && !refusalEnabled) return "refusal_rollout_disabled";
   if (failures.uncertain && failures.timeoutOnly !== true)
     return "uncertain_outcome";
@@ -213,6 +214,21 @@ function sameTarget(a: ResumeFailures, b: ResumeFailures) {
     a.template === b.template &&
     a.sandboxVersion === b.sandboxVersion
   );
+}
+/**
+ * The reason of the evidence that currently permits an offer. A consent keeps
+ * the failures it was issued for, and a later refusal of the same workspace
+ * replaces them as the evidence eligibility checks.
+ */
+function currentFailureReason(
+  consent: RecoveryConsent | null,
+  failures: ResumeFailures | null,
+) {
+  const evidence =
+    failures && (!consent || sameTarget(failures, consent.target))
+      ? failures
+      : consent?.target;
+  return evidence?.reason;
 }
 type RecoveryStage =
   | "dispatch"
@@ -505,9 +521,17 @@ export async function recoveryView(userId: string): Promise<RecoveryView> {
     await currentRecoveryView(userId);
   // A hidden view without recorded failures is the ordinary case: no reads.
   if (view.status === "hidden" && !reason) return view;
-  const consent = await readConsent(userId);
-  const failures = consent ? null : await readFailures(userId);
-  const failureReason = (consent?.target ?? failures)?.reason;
+  let consent: RecoveryConsent | null;
+  let failures: ResumeFailures | null;
+  try {
+    consent = await readConsent(userId);
+    failures = await readFailures(userId);
+  } catch (error) {
+    // These reads only label the view; a hidden one needs neither.
+    if (view.status === "hidden") return view;
+    throw error;
+  }
+  const failureReason = currentFailureReason(consent, failures);
   await reportRecoveryView(userId, {
     recovery_view_status: view.status === "hidden" ? "not_needed" : view.status,
     recovery_view_reason: reason,
@@ -582,6 +606,10 @@ export async function executeCustomerRecovery(
   if (!consent || consent.token !== token || consent.status !== "confirmed")
     throw new RecoveryUnavailable();
   let stage: RecoveryStage = "dispatch";
+  const failureReason = currentFailureReason(
+    consent,
+    await readFailures(userId).catch(() => null),
+  );
   try {
     // Settle only this still-confirmed receipt. A duplicate worker must never
     // release an executing recovery's fence, even if the rollout was disabled.
@@ -613,14 +641,14 @@ export async function executeCustomerRecovery(
     phLogger.event("cloud_workspace_customer_recovery_completed", {
       userId,
       outcome: "verified",
-      recovery_failure_reason: consent.target.reason ?? "other",
+      recovery_failure_reason: failureReason ?? "other",
     });
   } catch (error) {
     await failConsent(userId, token).catch(() => {});
     phLogger.event("cloud_workspace_customer_recovery_completed", {
       userId,
       outcome: "support_required",
-      recovery_failure_reason: consent.target.reason ?? "other",
+      recovery_failure_reason: failureReason ?? "other",
       recovery_stage: stage,
       recovery_reason:
         error instanceof RecoveryBusy

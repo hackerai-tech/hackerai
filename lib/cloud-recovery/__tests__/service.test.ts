@@ -1387,6 +1387,32 @@ describe("recovery status analytics", () => {
     },
   );
 
+  it("labels an existing offer with the refusal that now permits it", async () => {
+    // The consent still holds the ordinary failures it was issued for.
+    jest.mocked(readConsent).mockResolvedValue(consent);
+    jest.mocked(readFailures).mockResolvedValue({
+      ...target,
+      reason: "guest_agent_unresponsive",
+    });
+    expect(await recoveryView("owner")).toMatchObject({
+      status: "offered",
+      failureReason: "guest_agent_unresponsive",
+    });
+    expect(reported()).toEqual([
+      expect.objectContaining({
+        recovery_failure_reason: "guest_agent_unresponsive",
+      }),
+    ]);
+  });
+
+  it("keeps a hidden view when the reads that only label it fail", async () => {
+    jest
+      .mocked(readFailures)
+      .mockResolvedValueOnce({ ...target, attempts: [token] })
+      .mockRejectedValue(new Error("store unavailable"));
+    expect(await recoveryView("owner")).toEqual({ status: "hidden" });
+  });
+
   it("reports nothing when no failure is recorded", async () => {
     jest.mocked(readFailures).mockResolvedValue(null);
     expect(await recoveryView("owner")).toEqual({ status: "hidden" });

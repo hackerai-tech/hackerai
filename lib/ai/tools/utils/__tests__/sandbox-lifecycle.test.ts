@@ -1978,6 +1978,51 @@ describe("E2B sandbox lease lifecycle", () => {
     }
   });
 
+  it("records the refusal once when the workspace paused after the lookup saw it running", async () => {
+    process.env.E2B_TEMPLATE = "terminal-agent-sandbox";
+    const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+    sandboxApi.getInfo.mockResolvedValue({
+      sandboxId: "private-workspace-id",
+      state: "running",
+      metadata: {
+        userID: "user-1",
+        sandboxVersion: "v12",
+        template: "terminal-agent-sandbox",
+        e2bCluster: "us",
+      },
+    });
+    sandboxApi.connect.mockRejectedValue(
+      Object.assign(
+        new SandboxError(
+          "409: snapshot was taken while the sandbox guest agent was not responding",
+        ),
+        { statusCode: 409 },
+      ),
+    );
+    try {
+      await ensureSandboxConnection(
+        { userID: "user-1", setSandbox: jest.fn() },
+        {
+          destinationId: "private-workspace-id",
+          acquisitionId: "7ad19af5-4d14-4d4b-aab7-90734610a6da",
+          triggerRegion: "us-east-1",
+        },
+      ).catch((error) => error);
+      // Without the record, recovery is never offered for this refusal.
+      expect(recordResumeFailure).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sandboxId: "private-workspace-id",
+          reason: "guest_agent_unresponsive",
+          uncertain: false,
+        }),
+      );
+      // Every retry would send another resume request for the same refusal.
+      expect(sandboxApi.connect).toHaveBeenCalledTimes(1);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
   it("records a canceled acquisition as uncertain even when the refusal arrived", async () => {
     process.env.E2B_TEMPLATE = "terminal-agent-sandbox";
     const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
