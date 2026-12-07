@@ -1,10 +1,12 @@
 name: Request Desktop Build
 
 on:
+  # A change to only the Desktop README does not request a candidate build.
   push:
     branches: [main]
     paths:
       - "packages/desktop/**"
+      - "!packages/desktop/README.md"
       - ".github/workflows/desktop-build.yml"
       - ".github/workflows/desktop-build-request.yml"
       - ".github/scripts/prepare-desktop-release.sh"

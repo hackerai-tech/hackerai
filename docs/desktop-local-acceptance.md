@@ -133,7 +133,11 @@ frontend origin before building with
 ([origin doctor](desktop-qa-tooling.md#check-the-frontend-origin-before-building)).
 Choose another port or correct the Development callback and upload
 registrations if it reports BLOCKED; resolve UNVERIFIED items before relying
-on sign-in or uploads.
+on sign-in or uploads. Store the plan and each list's source and readback time
+with this worktree's QA evidence, and reuse them only under the conditions in
+the [origin doctor](desktop-qa-tooling.md#check-the-frontend-origin-before-building)
+section. Record a source you cannot verify as a BLOCKED step, and keep the
+native sign-in and upload checks below.
 
 From the repository root, run either the native development process or build:
 
@@ -278,5 +282,5 @@ merging, publishing, or releasing.
 Restore temporary source/configuration changes and verify the original
 selections. Stop only task-owned services that are no longer needed; report any
 intentionally retained processes, containers, credentials, test files, or local
-state. Keep this runbook outside `packages/desktop/`: that directory's workflow
-path filter triggers a signed native build on main even for README changes.
+state. Keep this runbook in `docs/` to avoid triggering Desktop packaging on
+changes to this document.

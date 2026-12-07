@@ -8,10 +8,12 @@ on:
     types: [checks_requested]
   # The release build starts through workflow_run, which cannot write caches.
   # Main pushes rebuild here so PR and release builds restore a warm cache.
+  # The Desktop README does not affect packages; PR detection also excludes it.
   push:
     branches: [main]
     paths:
       - "packages/desktop/**"
+      - "!packages/desktop/README.md"
       - ".github/workflows/desktop-pr-build.yml"
   workflow_dispatch:
 
@@ -45,7 +47,8 @@ jobs:
             echo 'desktop=true' >> "$GITHUB_OUTPUT"
           else
             git diff --name-only "$BASE_SHA...$HEAD_SHA" -- \
-            packages/desktop ':(glob)packages/*/package.json' \
+            packages/desktop ':(exclude)packages/desktop/README.md' \
+            ':(glob)packages/*/package.json' \
             package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc \
             '.github/workflows/desktop-*.yml' \
             .github/scripts/prepare-desktop-release.sh \
