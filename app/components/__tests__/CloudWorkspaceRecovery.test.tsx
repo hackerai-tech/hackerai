@@ -6,6 +6,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { CloudWorkspaceRecovery } from "../CloudWorkspaceRecovery";
+import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: jest.fn(),
 }));
@@ -294,6 +295,40 @@ it("renders informed consent without submitting or replaying a task", async () =
   ).toBeEnabled();
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
+it.each([
+  [{ failureReason: "guest_agent_unresponsive" }, "guest_agent_unresponsive"],
+  [{}, undefined],
+])(
+  "records one exposure for a displayed offer, attributed to its rollout: %j",
+  async (offer, failureReason) => {
+    jest.useFakeTimers();
+    try {
+      fetchMock.mockResolvedValue(
+        respond({ status: "offered", token, ...offer }),
+      );
+      render(<CloudWorkspaceRecovery />);
+      await act(async () => {});
+      expect(
+        screen.getByRole("button", { name: "Recover workspace" }),
+      ).toBeEnabled();
+      // Later status polls of the same offer are not new exposures.
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(11000);
+      });
+      expect(fetchMock.mock.calls.length).toBeGreaterThan(1);
+      expect(captureAuthenticatedEvent).toHaveBeenCalledTimes(1);
+      const [event, properties] = jest.mocked(captureAuthenticatedEvent).mock
+        .calls[0];
+      expect(event).toBe("cloud_workspace_customer_recovery_exposed");
+      expect(properties).toEqual({
+        surface: "cloud_connection_error",
+        ...(failureReason && { failure_reason: failureReason }),
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+  },
+);
 it("submits explicit consent once, then renders progress and verified completion", async () => {
   jest.useFakeTimers();
   fetchMock

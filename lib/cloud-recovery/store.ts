@@ -10,11 +10,37 @@ import { z } from "zod";
 import { getPostHogBooleanFlagDecisionForUser } from "@/lib/posthog/server";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
-import { failureSchema, type ResumeFailures } from "./failure";
+import {
+  failureSchema,
+  type ResumeFailureReason,
+  type ResumeFailures,
+} from "./failure";
 
-export { failureSchema, type ResumeFailures } from "./failure";
+export {
+  failureSchema,
+  type ResumeFailureReason,
+  type ResumeFailures,
+} from "./failure";
 
 export const RECOVERY_FLAG = "cloud-workspace-customer-recovery";
+/**
+ * Separate rollout for offering recovery after E2B refuses a memory restore
+ * because the snapshot captured an unresponsive guest agent. It only widens
+ * what RECOVERY_FLAG users may be offered; a missing flag or failed evaluation
+ * is off.
+ */
+export const GUEST_UNRESPONSIVE_RECOVERY_FLAG =
+  "cloud-workspace-guest-unresponsive-recovery";
+export async function guestUnresponsiveRecoveryEnabled(userId: string) {
+  return (
+    (await getPostHogBooleanFlagDecisionForUser(
+      GUEST_UNRESPONSIVE_RECOVERY_FLAG,
+      userId,
+      undefined,
+      { sendFeatureFlagEvents: false },
+    )) === true
+  );
+}
 export const failureKey = cloudResumeFailureKey;
 export const consentKey = cloudRecoveryConsentKey;
 export const consentSchema = z.object({
@@ -52,6 +78,7 @@ export async function recordResumeFailure(args: {
   acquisitionId: string;
   uncertain: boolean;
   timeoutOnly?: boolean;
+  reason?: ResumeFailureReason;
 }) {
   // No new runtime writes until the environment has an explicit recovery target.
   if (!process.env.CLOUD_DISK_RECOVERY_TARGETS) return;
@@ -64,8 +91,17 @@ export async function recordResumeFailure(args: {
     )) !== true
   )
     return;
+  // A reason marks a definite refusal. Outside its rollout the same refusal
+  // keeps the earlier classification: uncertain, for support to reconcile.
+  const classification =
+    args.reason === undefined
+      ? {}
+      : (await guestUnresponsiveRecoveryEnabled(args.userId))
+        ? { uncertain: false, timeoutOnly: undefined }
+        : { reason: undefined, uncertain: true, timeoutOnly: false };
   const next = failureSchema.parse({
     ...args,
+    ...classification,
     attempts: [args.acquisitionId],
     lastFailedAt: Date.now(),
   });
@@ -80,11 +116,18 @@ export async function recordResumeFailure(args: {
        local prior = cjson.decode(raw)
        if prior.sandboxId == next.sandboxId and prior.region == next.region and prior.template == next.template and prior.sandboxVersion == next.sandboxVersion then
          next.attempts = prior.attempts
-         next.timeoutOnly = (not prior.uncertain or prior.timeoutOnly == true) and (not next.uncertain or next.timeoutOnly == true)
-         next.uncertain = prior.uncertain or next.uncertain
+         -- A provider refusal recorded with a reason is definite and replaces
+         -- earlier uncertainty: it answers for the paused snapshot itself.
+         -- It stays definite only while it is the latest evidence. Any other
+         -- failure after it is merged as if the refusal had been uncertain.
+         if next.reason == nil then
+           local priorUncertain = prior.uncertain or prior.reason ~= nil
+           next.timeoutOnly = (not priorUncertain or prior.timeoutOnly == true) and (not next.uncertain or next.timeoutOnly == true)
+           next.uncertain = priorUncertain or next.uncertain
+         end
          for _, id in ipairs(next.attempts) do
            if id == ARGV[2] then
-             if next.uncertain ~= prior.uncertain or (next.uncertain and next.timeoutOnly ~= prior.timeoutOnly) then
+             if next.reason ~= prior.reason or next.uncertain ~= prior.uncertain or (next.uncertain and next.timeoutOnly ~= prior.timeoutOnly) then
                redis.call('SET', KEYS[1], cjson.encode(next), 'EX', 86400)
              end
              return 0
@@ -96,6 +139,20 @@ export async function recordResumeFailure(args: {
      redis.call('SET', KEYS[1], cjson.encode(next), 'EX', 86400); return 1`,
     [failureKey(args.userId), cloudWorkspaceStateKey(args.userId)],
     [JSON.stringify(next), args.acquisitionId],
+  );
+}
+/**
+ * True when this recovery state has not been reported for the user in the last
+ * day. The key holds closed analytics labels only and expires on its own.
+ */
+export async function claimRecoveryViewEvent(userId: string, state: string) {
+  return (
+    (await recoveryRedis().eval(
+      `if redis.call('GET', KEYS[1]) == ARGV[1] then return 0 end
+       redis.call('SET', KEYS[1], ARGV[1], 'EX', 86400); return 1`,
+      [`cloud_recovery_view_event:v1:${userId}`],
+      [state],
+    )) === 1
   );
 }
 export async function clearResumeFailures(userId: string, sandboxId: string) {

@@ -9,6 +9,7 @@ import {
 } from "@/lib/cloud-recovery/service";
 import { failConsent } from "@/lib/cloud-recovery/store";
 import { ChatSDKError } from "@/lib/errors";
+import { phLogger } from "@/lib/posthog/server";
 jest.mock("@trigger.dev/sdk", () => ({ tasks: { trigger: jest.fn() } }));
 jest.mock("@/lib/auth/get-user-id", () => ({ getUserIDAndPro: jest.fn() }));
 jest.mock("@/lib/suspensions", () => ({
@@ -20,7 +21,13 @@ jest.mock("@/lib/cloud-recovery/service", () => ({
   reopenRecovery: jest.fn(),
 }));
 jest.mock("@/lib/cloud-recovery/store", () => ({ failConsent: jest.fn() }));
+jest.mock("@/lib/posthog/server", () => ({ phLogger: { flush: jest.fn() } }));
+// Work scheduled for after the response; the test runs it explicitly.
+const mockAfterResponse: Array<() => unknown> = [];
 jest.mock("next/server", () => ({
+  after: (callback: () => unknown) => {
+    mockAfterResponse.push(callback);
+  },
   NextResponse: {
     json: (body: unknown, init?: { status?: number }) => ({
       status: init?.status ?? 200,
@@ -46,6 +53,7 @@ const request = (body: unknown, origin = "https://preview.example.test") =>
   }) as NextRequest;
 beforeEach(() => {
   jest.resetAllMocks();
+  mockAfterResponse.length = 0;
   jest.mocked(getUserIDAndPro).mockResolvedValue({
     userId: "session-owner",
     organizationId: "session-org",
@@ -54,6 +62,14 @@ beforeEach(() => {
   });
   jest.mocked(recoveryView).mockResolvedValue({ status: "recovering" });
   jest.mocked(failConsent).mockResolvedValue(undefined);
+});
+it("delivers the buffered status event only after responding", async () => {
+  // A status read emits fewer events than the batch threshold, so without
+  // this flush a short-lived function would drop them.
+  expect((await GET(request({}))).status).toBe(200);
+  expect(phLogger.flush).not.toHaveBeenCalled();
+  await Promise.all(mockAfterResponse.map((run) => run()));
+  expect(phLogger.flush).toHaveBeenCalledTimes(1);
 });
 it("requires authentication and a cloud-enabled plan", async () => {
   jest

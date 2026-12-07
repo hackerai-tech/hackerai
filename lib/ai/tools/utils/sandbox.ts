@@ -41,6 +41,7 @@ import {
   getE2BConnectConflictMessageSignal,
   getE2BErrorKind,
   getUserFacingE2BErrorMessage,
+  isE2BPermanentError,
 } from "./e2b-errors";
 import { retryWithBackoff } from "./retry-with-backoff";
 import { checkpointCloudErrorContext } from "./persistence-failure";
@@ -53,6 +54,7 @@ import {
 } from "./e2b-cluster";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import { BASH_SANDBOX_AUTOPAUSE_TIMEOUT } from "./e2b-lease";
+import { CLOUD_WORKSPACE_MEMORY_RESTORE_REFUSED_MESSAGE } from "./cloud-unavailability-message";
 export {
   BASH_SANDBOX_AUTOPAUSE_TIMEOUT,
   E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS,
@@ -124,6 +126,15 @@ export class E2BAcquisitionError extends Error {
 const MAX_DISCOVERY_RETRIES = 3;
 const MAX_CONNECT_RETRIES = 3;
 
+/**
+ * E2B's refusal to restore a hung guest agent repeats on every attempt, and
+ * each retry sends another resume request. Decided from the error because the
+ * workspace can pause after a lookup that still saw it running.
+ */
+const isPermanentConnectError = (error: unknown): boolean =>
+  isE2BPermanentError(error) ||
+  getE2BConnectConflictMessageSignal(error) === "guest_agent_unresponsive";
+
 // Used to prefer a compatible workspace; version changes never authorize deletion.
 const SANDBOX_VERSION = CURRENT_E2B_SANDBOX_VERSION;
 
@@ -189,6 +200,9 @@ export const ensureSandboxConnection = async (
   };
   let failedTarget:
     { sandboxId: string; template: string; sandboxVersion: string } | undefined;
+  // The same identity whatever state the lookup saw: a workspace can pause
+  // between the lookup and the connect, and E2B then refuses the restore.
+  let refusalTarget: typeof failedTarget;
   let connectGatewayTimeout: SandboxError | undefined;
   let connectRejection: unknown;
   // Diagnostic only: boxed so a thrown undefined differs from no rejection, and
@@ -246,16 +260,14 @@ export const ensureSandboxConnection = async (
       )
         throw new Error("Pinned E2B workspace identity mismatch");
       identityOperation = undefined;
-      if (
-        info.state === "paused" &&
-        info.metadata?.template &&
-        info.metadata?.sandboxVersion
-      )
-        failedTarget = {
+      if (info.metadata?.template && info.metadata?.sandboxVersion) {
+        refusalTarget = {
           sandboxId: info.sandboxId,
           template: info.metadata.template,
           sandboxVersion: info.metadata.sandboxVersion,
         };
+        if (info.state === "paused") failedTarget = refusalTarget;
+      }
       const resumingPausedWorkspace = info.state === "paused";
       connectSandboxId = options.destinationId;
       connectCluster = createCluster.cluster;
@@ -280,6 +292,7 @@ export const ensureSandboxConnection = async (
           // A failed restore can have an uncertain provider-side outcome.
           // Do not issue another resume automatically within this acquisition.
           maxRetries: resumingPausedWorkspace ? 1 : MAX_CONNECT_RETRIES,
+          isPermanentError: isPermanentConnectError,
           baseDelayMs: 400,
           jitterMs: 40,
         },
@@ -381,19 +394,21 @@ export const ensureSandboxConnection = async (
       }
 
       if (
-        existingSandboxInfo.state === "paused" &&
         existingSandboxInfo.metadata?.template === createCluster.template &&
         isRecoverableE2BSandboxVersion(
           existingSandboxInfo.metadata?.sandboxVersion,
         ) &&
         existingSandboxInfo.metadata?.e2bCluster === createCluster.cluster &&
         existingCluster.cluster === createCluster.cluster
-      )
-        failedTarget = {
+      ) {
+        refusalTarget = {
           sandboxId: existingSandboxInfo.sandboxId,
           template: existingSandboxInfo.metadata.template,
           sandboxVersion: existingSandboxInfo.metadata.sandboxVersion,
         };
+        if (existingSandboxInfo.state === "paused")
+          failedTarget = refusalTarget;
+      }
       // Step 3: Try to reuse existing sandbox (works for both running and paused states)
       // With auto-pause, we don't need to manually pause before resuming
       // Sandbox.connect() handles both running and paused sandboxes automatically
@@ -425,6 +440,7 @@ export const ensureSandboxConnection = async (
           {
             signal,
             maxRetries: resumingPausedWorkspace ? 1 : MAX_CONNECT_RETRIES,
+            isPermanentError: isPermanentConnectError,
             baseDelayMs: 400,
             jitterMs: 40,
           },
@@ -531,7 +547,20 @@ export const ensureSandboxConnection = async (
             context: checkpointCloudErrorContext(error),
           }
         : undefined;
-    if (failedTarget && options.acquisitionId && options.triggerRegion) {
+    // Only the original connect rejection is eligible. The closed signal
+    // describes its message text, not provider state or the customer's cause.
+    const connectConflictSignal =
+      phase === "connect" && error === connectRejection
+        ? getE2BConnectConflictMessageSignal(error)
+        : undefined;
+    // E2B refuses to restore memory captured while the guest agent was hung.
+    // The refusal starts nothing and repeats on every later memory restore, so
+    // unlike other 409s it is a definite failure of this paused workspace.
+    const memoryRestoreRefused =
+      connectConflictSignal === "guest_agent_unresponsive";
+    const recordedTarget =
+      failedTarget ?? (memoryRestoreRefused ? refusalTarget : undefined);
+    if (recordedTarget && options.acquisitionId && options.triggerRegion) {
       const status =
         error && typeof error === "object"
           ? ((error as { statusCode?: number; status?: number }).statusCode ??
@@ -539,11 +568,19 @@ export const ensureSandboxConnection = async (
           : undefined;
       await recordResumeFailure({
         userId: userID,
-        ...failedTarget,
+        ...recordedTarget,
         region: options.triggerRegion,
         acquisitionId: options.acquisitionId,
-        uncertain:
-          signal?.aborted === true || !status || ![400, 422].includes(status),
+        // A canceled connect never reaches here as the refusal: the retry
+        // helper replaces its rejection with the abort reason.
+        ...(memoryRestoreRefused
+          ? { reason: "guest_agent_unresponsive" as const, uncertain: false }
+          : {
+              uncertain:
+                signal?.aborted === true ||
+                !status ||
+                ![400, 422].includes(status),
+            }),
         // E2B reports its own gateway timeout as SandboxError, not TimeoutError.
         // This is still uncertain: only the consent-gated customer path may
         // reconcile exact paused identity after the complete idle window.
@@ -559,7 +596,13 @@ export const ensureSandboxConnection = async (
                 error === connectGatewayTimeout),
       }).catch(() => {});
     }
-    signal?.throwIfAborted();
+    // The refusal arrived inside the deadline. Recording it must not turn it
+    // into a timeout, which would cool down and send another restore request.
+    if (!(
+      memoryRestoreRefused &&
+      signal?.reason instanceof CloudAcquisitionTimeoutError
+    ))
+      signal?.throwIfAborted();
     const candidate =
       error && typeof error === "object"
         ? (error as { code?: unknown; status?: unknown; statusCode?: unknown })
@@ -589,12 +632,6 @@ export const ensureSandboxConnection = async (
         ? { e2b_http_status: status }
         : {}),
     };
-    // Only the original connect rejection is eligible. The closed signal
-    // describes its message text, not provider state or the customer's cause.
-    const connectConflictSignal =
-      phase === "connect" && error === connectRejection
-        ? getE2BConnectConflictMessageSignal(error)
-        : undefined;
     if (connectConflictSignal) {
       diagnostics.e2b_connect_conflict_message_signal_version = 1;
       diagnostics.e2b_connect_conflict_message_signal = connectConflictSignal;
@@ -673,6 +710,13 @@ export const ensureSandboxConnection = async (
     if (userMessage) {
       throw new E2BAcquisitionError(userMessage, diagnostics, errorKind);
     }
+    // Retrying cannot help and the workspace is not "temporarily" unavailable.
+    if (memoryRestoreRefused)
+      throw new E2BAcquisitionError(
+        CLOUD_WORKSPACE_MEMORY_RESTORE_REFUSED_MESSAGE,
+        diagnostics,
+        errorKind,
+      );
 
     throw new E2BAcquisitionError(
       "Cloud sandbox is temporarily unavailable. Please retry shortly.",

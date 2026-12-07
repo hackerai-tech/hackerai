@@ -27,6 +27,8 @@ import {
   DiskRecoveryError,
 } from "@/lib/ai/tools/utils/e2b-disk-recovery";
 import {
+  GUEST_UNRESPONSIVE_RECOVERY_FLAG,
+  claimRecoveryViewEvent,
   readConsent,
   readFailures,
   recoveryRedis,
@@ -76,6 +78,7 @@ jest.mock("@/lib/ai/tools/utils/e2b-disk-recovery", () => ({
 jest.mock("../completed", () => ({ reconcileCompletedRecovery: jest.fn() }));
 jest.mock("../store", () => ({
   ...jest.requireActual("../store"),
+  claimRecoveryViewEvent: jest.fn(),
   readConsent: jest.fn(),
   readFailures: jest.fn(),
   recoveryRedis: jest.fn(),
@@ -146,6 +149,7 @@ beforeEach(() => {
     },
   });
   jest.mocked(getPostHogBooleanFlagDecisionForUser).mockResolvedValue(true);
+  jest.mocked(claimRecoveryViewEvent).mockResolvedValue(true);
   jest.mocked(readConsent).mockResolvedValue(null);
   jest.mocked(readFailures).mockResolvedValue(target);
   jest.mocked(readCloudWorkspaceState).mockResolvedValue(null);
@@ -923,6 +927,7 @@ it.each(["activity", "active_runs"])(
       {
         userId: "owner",
         outcome: "support_required",
+        recovery_failure_reason: "other",
         recovery_stage: stage,
         recovery_reason: "busy",
       },
@@ -950,6 +955,7 @@ it.each(["reboot", "capability", "preservation", "private-stage"])(
       {
         userId: "owner",
         outcome: "support_required",
+        recovery_failure_reason: "other",
         recovery_stage: "disk_recovery",
         recovery_reason: "operation_failed",
         ...(stage !== "private-stage" ? { disk_recovery_stage: stage } : {}),
@@ -1134,4 +1140,330 @@ it("automatically reoffers an expired unclaimed dispatch after fresh checks with
   expect(failConsent).toHaveBeenCalledWith("owner", token, expect.any(Number));
   expect(recoverE2BDiskOnly).not.toHaveBeenCalled();
   expect(decideConsent).not.toHaveBeenCalled();
+});
+
+describe("workspaces created with a creation token", () => {
+  // Every workspace HackerAI creates carries this key; it is not a hold.
+  const created = {
+    ...info,
+    metadata: {
+      ...info.metadata,
+      secure: "true",
+      workspaceCreationToken: "5ad19af5-4d14-4d4b-aab7-90734610a6da",
+    },
+  };
+  it("are eligible for the consented recovery", async () => {
+    jest.mocked(Sandbox.getInfo).mockResolvedValue(created as never);
+    jest.mocked(Sandbox.list).mockReturnValue({
+      hasNext: false,
+      nextItems: async () => [created],
+    } as never);
+    expect(await recoveryView("owner")).toMatchObject({ status: "offered" });
+  });
+  it("still need operator review when other metadata is present", async () => {
+    jest.mocked(Sandbox.getInfo).mockResolvedValue({
+      ...created,
+      metadata: { ...created.metadata, preservationHold: "true" },
+    } as never);
+    expect(await recoveryView("owner")).toMatchObject({ status: "support" });
+    expect(offerConsent).not.toHaveBeenCalled();
+  });
+});
+
+describe("E2B refuses to restore memory captured with a hung guest agent", () => {
+  // One refusal is definite: the provider repeats it until a reboot.
+  const refused = {
+    ...target,
+    attempts: [token],
+    uncertain: false,
+    reason: "guest_agent_unresponsive" as const,
+  };
+  const refusalRollout = (enabled: boolean | null) =>
+    jest
+      .mocked(getPostHogBooleanFlagDecisionForUser)
+      .mockImplementation(async (flag) =>
+        flag === GUEST_UNRESPONSIVE_RECOVERY_FLAG ? enabled : true,
+      );
+  beforeEach(() => {
+    jest.mocked(readFailures).mockResolvedValue(refused);
+  });
+
+  it("offers the consented recovery after a single refusal, without rebooting", async () => {
+    refusalRollout(true);
+    expect(await recoveryView("owner")).toEqual({
+      status: "offered",
+      token,
+      reference: "CR-7ad19af5",
+      failureReason: "guest_agent_unresponsive",
+    });
+    expect(offerConsent).toHaveBeenCalledWith("owner", refused);
+    expect(recoverE2BDiskOnly).not.toHaveBeenCalled();
+  });
+
+  it.each([false, null])(
+    "changes nothing while its rollout is off or unavailable (%s)",
+    async (decision) => {
+      refusalRollout(decision);
+      // One failed acquisition stays an ordinary retry, as before.
+      expect(await recoveryView("owner")).toEqual({ status: "hidden" });
+      // Repeated refusals stay with support, as the 409 always did.
+      jest.mocked(readFailures).mockResolvedValue({
+        ...refused,
+        attempts: target.attempts,
+      });
+      expect(await recoveryView("owner")).toEqual({
+        status: "support",
+        reference: "CR-7ad19af5",
+      });
+      expect(offerConsent).not.toHaveBeenCalled();
+      expect(Sandbox.getInfo).not.toHaveBeenCalled();
+    },
+  );
+
+  it("runs the one confirmed recovery and labels its outcome for the rollout readout", async () => {
+    refusalRollout(true);
+    jest
+      .mocked(readConsent)
+      .mockResolvedValue({ ...consent, target: refused, status: "confirmed" });
+    await expect(
+      executeCustomerRecovery("owner", token, "us-east-1"),
+    ).resolves.toEqual({ status: "verified" });
+    expect(recoverE2BDiskOnly).toHaveBeenCalledTimes(1);
+    expect(phLogger.event).toHaveBeenCalledWith(
+      "cloud_workspace_customer_recovery_completed",
+      {
+        userId: "owner",
+        outcome: "verified",
+        recovery_failure_reason: "guest_agent_unresponsive",
+      },
+    );
+  });
+
+  it("cannot confirm or execute an earlier offer after the rollout is disabled", async () => {
+    refusalRollout(false);
+    const offer = { ...consent, target: refused };
+    jest.mocked(readConsent).mockResolvedValue(offer);
+    expect(await recoveryView("owner")).toMatchObject({ status: "support" });
+    await expect(
+      confirmRecovery("owner", token, true, "org-owner"),
+    ).rejects.toThrow();
+    expect(decideConsent).not.toHaveBeenCalled();
+    jest
+      .mocked(readConsent)
+      .mockResolvedValue({ ...offer, status: "confirmed" });
+    await expect(
+      executeCustomerRecovery("owner", token, "us-east-1"),
+    ).rejects.toThrow("support reconciliation");
+    expect(recoverE2BDiskOnly).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a running workspace", { state: "running" }],
+    ["an unverified lifecycle", { lifecycle: { onTimeout: "kill" } }],
+  ])("keeps every provider safeguard: %s", async (_label, change) => {
+    refusalRollout(true);
+    jest
+      .mocked(Sandbox.getInfo)
+      .mockResolvedValue({ ...info, ...change } as never);
+    expect(await recoveryView("owner")).toMatchObject({ status: "support" });
+    expect(offerConsent).not.toHaveBeenCalled();
+  });
+
+  it("waits for recent activity to drain before offering", async () => {
+    refusalRollout(true);
+    exists.mockResolvedValue(1);
+    expect(await recoveryView("owner")).toMatchObject({ status: "waiting" });
+    expect(offerConsent).not.toHaveBeenCalled();
+  });
+
+  it("does not treat a later uncertain failure as the refusal", async () => {
+    refusalRollout(true);
+    // The store drops the reason when any other failure follows it.
+    jest.mocked(readFailures).mockResolvedValue({
+      ...target,
+      uncertain: true,
+      timeoutOnly: false,
+    });
+    expect(await recoveryView("owner")).toMatchObject({ status: "support" });
+    expect(offerConsent).not.toHaveBeenCalled();
+  });
+});
+
+describe("recovery status analytics", () => {
+  const reported = () =>
+    jest
+      .mocked(phLogger.event)
+      .mock.calls.filter(
+        ([name]) => name === "cloud_workspace_recovery_view_resolved",
+      )
+      .map(([, fields]) => fields);
+
+  it.each([
+    [
+      "an offer",
+      () => {},
+      { recovery_view_status: "offered", recovery_failure_reason: "other" },
+    ],
+    [
+      "a support-only uncertain outcome",
+      () =>
+        jest
+          .mocked(readFailures)
+          .mockResolvedValue({ ...target, uncertain: true }),
+      {
+        recovery_view_status: "support",
+        recovery_view_reason: "uncertain_outcome",
+      },
+    ],
+    [
+      "a refusal outside its rollout",
+      () => {
+        jest
+          .mocked(getPostHogBooleanFlagDecisionForUser)
+          .mockImplementation(
+            async (flag) => flag !== GUEST_UNRESPONSIVE_RECOVERY_FLAG,
+          );
+        jest.mocked(readFailures).mockResolvedValue({
+          ...target,
+          reason: "guest_agent_unresponsive",
+        });
+      },
+      {
+        recovery_view_status: "support",
+        recovery_view_reason: "refusal_rollout_disabled",
+        recovery_failure_reason: "guest_agent_unresponsive",
+      },
+    ],
+    [
+      "the eligibility check that refused",
+      () =>
+        jest.mocked(Sandbox.getInfo).mockResolvedValue({
+          ...info,
+          metadata: { ...info.metadata, preservationHold: "true" },
+        } as never),
+      {
+        recovery_view_status: "support",
+        recovery_view_reason: "ineligible",
+        recovery_eligibility_stage: "provider_identity",
+      },
+    ],
+    [
+      "a single ordinary failure that needs no recovery",
+      () =>
+        jest
+          .mocked(readFailures)
+          .mockResolvedValue({ ...target, attempts: [token] }),
+      {
+        recovery_view_status: "not_needed",
+        recovery_view_reason: "insufficient_failures",
+      },
+    ],
+  ])(
+    "reports %s with closed labels only",
+    async (_label, arrange, expected) => {
+      arrange();
+      await recoveryView("owner");
+      expect(reported()).toEqual([expect.objectContaining(expected)]);
+      const [fields] = reported();
+      // The person is identified only by the event's distinct id.
+      expect(Object.keys(fields ?? {}).sort()).toEqual(
+        [
+          "userId",
+          "cloud_workspace_recovery_view_event_version",
+          "recovery_view_status",
+          "recovery_view_reason",
+          "recovery_eligibility_stage",
+          "recovery_failure_reason",
+        ].sort(),
+      );
+      const serialized = JSON.stringify({ ...fields, userId: undefined });
+      for (const identifier of [
+        target.sandboxId,
+        token,
+        "CR-",
+        target.template,
+      ])
+        expect(serialized).not.toContain(identifier);
+    },
+  );
+
+  it("labels an existing offer with the refusal that now permits it", async () => {
+    // The consent still holds the ordinary failures it was issued for.
+    jest.mocked(readConsent).mockResolvedValue(consent);
+    jest.mocked(readFailures).mockResolvedValue({
+      ...target,
+      reason: "guest_agent_unresponsive",
+    });
+    expect(await recoveryView("owner")).toMatchObject({
+      status: "offered",
+      failureReason: "guest_agent_unresponsive",
+    });
+    expect(reported()).toEqual([
+      expect.objectContaining({
+        recovery_failure_reason: "guest_agent_unresponsive",
+      }),
+    ]);
+  });
+
+  it("keeps an in-progress recovery visible when the labelling read fails", async () => {
+    // An executing consent resolves its view without reading failures.
+    jest
+      .mocked(readConsent)
+      .mockResolvedValue({ ...consent, status: "executing" });
+    jest.mocked(readFailures).mockRejectedValue(new Error("store unavailable"));
+    expect(await recoveryView("owner")).toMatchObject({ status: "recovering" });
+  });
+
+  it("keeps a hidden view when the reads that only label it fail", async () => {
+    jest
+      .mocked(readFailures)
+      .mockResolvedValueOnce({ ...target, attempts: [token] })
+      .mockRejectedValue(new Error("store unavailable"));
+    expect(await recoveryView("owner")).toEqual({ status: "hidden" });
+  });
+
+  it("reports nothing when no failure is recorded", async () => {
+    jest.mocked(readFailures).mockResolvedValue(null);
+    expect(await recoveryView("owner")).toEqual({ status: "hidden" });
+    expect(claimRecoveryViewEvent).not.toHaveBeenCalled();
+    expect(reported()).toEqual([]);
+  });
+
+  it("does not repeat an unchanged status while the page polls", async () => {
+    jest
+      .mocked(claimRecoveryViewEvent)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValue(false);
+    await recoveryView("owner");
+    await recoveryView("owner");
+    expect(reported()).toHaveLength(1);
+    const states = jest
+      .mocked(claimRecoveryViewEvent)
+      .mock.calls.map(([, state]) => state);
+    expect(states[0]).toBe(states[1]);
+  });
+
+  it.each([
+    [
+      "the deduplication store",
+      () =>
+        jest
+          .mocked(claimRecoveryViewEvent)
+          .mockRejectedValue(new Error("store unavailable")),
+    ],
+    [
+      "event capture",
+      () =>
+        jest.mocked(phLogger.event).mockImplementation(() => {
+          throw new Error("analytics unavailable");
+        }),
+    ],
+  ])("still shows the offer when %s fails", async (_label, arrange) => {
+    arrange();
+    expect(await recoveryView("owner")).toEqual({
+      status: "offered",
+      token,
+      reference: "CR-7ad19af5",
+    });
+  });
 });

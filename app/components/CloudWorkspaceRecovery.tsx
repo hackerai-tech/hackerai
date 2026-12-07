@@ -181,6 +181,7 @@ export function CloudWorkspaceRecovery({
       exposed.current = view.token;
       captureAuthenticatedEvent("cloud_workspace_customer_recovery_exposed", {
         surface,
+        ...(view.failureReason && { failure_reason: view.failureReason }),
       });
     }
   }, [view, surface]);

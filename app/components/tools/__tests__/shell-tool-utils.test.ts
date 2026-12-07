@@ -8,7 +8,10 @@ import {
   type ShellToolOutput,
 } from "../shell-tool-utils";
 import { extractAllSidebarContent } from "@/lib/utils/sidebar-utils";
-import { describeCloudUnavailability } from "@/lib/ai/tools/utils/cloud-unavailability-message";
+import {
+  CLOUD_WORKSPACE_MEMORY_RESTORE_REFUSED_MESSAGE,
+  describeCloudUnavailability,
+} from "@/lib/ai/tools/utils/cloud-unavailability-message";
 import type { SidebarTerminal } from "@/types";
 
 describe("terminal shell tool display helpers", () => {
@@ -232,6 +235,10 @@ describe("terminal shell tool display helpers", () => {
         reason: "workspace_recovery_required",
       }),
       "Your cloud workspace needs recovery before it can be used, so cloud tools are unavailable for the rest of this request. Your workspace is preserved.",
+    ],
+    [
+      CLOUD_WORKSPACE_MEMORY_RESTORE_REFUSED_MESSAGE,
+      "Your cloud workspace could not resume from its saved state and needs recovery before it can be used. Files already saved to its disk are preserved.",
     ],
     [
       "Sandbox recreation failed. The sandbox environment is not responding. Another attempt may be made but the sandbox will be marked unavailable after repeated failures.",

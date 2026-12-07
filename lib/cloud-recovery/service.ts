@@ -27,12 +27,15 @@ import {
 import {
   recoverE2BDiskOnly,
   DiskRecoveryError,
+  hasUnrecognizedWorkspaceMetadata,
   validateDiskRecoveryAuthorization,
   type DiskRecoveryAuthorization,
 } from "@/lib/ai/tools/utils/e2b-disk-recovery";
 import {
   RECOVERY_FLAG,
+  claimRecoveryViewEvent,
   consentKey,
+  guestUnresponsiveRecoveryEnabled,
   readConsent,
   readFailures,
   recoveryRedis,
@@ -42,6 +45,7 @@ import {
   renewConsent,
   retryPreflightConsent,
   type RecoveryConsent,
+  type ResumeFailureReason,
   type ResumeFailures,
 } from "./store";
 
@@ -70,9 +74,28 @@ export type RecoveryView = {
   token?: string;
   step?: string;
   reference?: string;
+  // Closed label on an offer, so its exposure can be attributed to a rollout.
+  failureReason?: ResumeFailureReason;
 };
 export class RecoveryUnavailable extends Error {}
 class RecoveryBusy extends RecoveryUnavailable {}
+// Closed explanations for a status read. They feed analytics only and are
+// never returned to the browser.
+type RecoveryViewReason =
+  | "insufficient_failures"
+  | "uncertain_outcome"
+  | "refusal_rollout_disabled"
+  | "ineligible"
+  | "consent_conflict"
+  | "rollout_disabled"
+  | "recovery_failed"
+  | "recovery_stalled"
+  | "target_changed"
+  | "failure_after_recovery";
+type ResolvedRecoveryView = RecoveryView & {
+  reason?: RecoveryViewReason;
+  eligibilityStage?: RecoveryStage;
+};
 function eligibilityFailureStatus(error: unknown): "waiting" | "support" {
   // Only retry status reads. Consent and recovery mutations still fail closed.
   // The SDK's REST request deadline rejects with a DOM TimeoutError.
@@ -156,6 +179,34 @@ export async function assertNoActiveWork(userId: string) {
   )
     throw new RecoveryBusy();
 }
+/**
+ * Whether recorded failures can justify an offer. E2B's guest-agent refusal is
+ * permanent for that snapshot, so one is enough inside its rollout. Any other
+ * failure can be transient and needs a second distinct acquisition.
+ */
+async function failureEvidence(
+  userId: string,
+  failures: ResumeFailures,
+): Promise<
+  | "recoverable"
+  | Extract<
+      RecoveryViewReason,
+      "insufficient_failures" | "uncertain_outcome" | "refusal_rollout_disabled"
+    >
+> {
+  const refused =
+    failures.reason === "guest_agent_unresponsive" && !failures.uncertain;
+  const refusalEnabled =
+    refused && (await guestUnresponsiveRecoveryEnabled(userId));
+  if (failures.attempts.length < (refusalEnabled ? 1 : 2))
+    return "insufficient_failures";
+  // With its rollout disabled a refusal counts like any other failure: one is
+  // an ordinary retry, and repeated ones are support-only as the 409 always was.
+  if (refused && !refusalEnabled) return "refusal_rollout_disabled";
+  if (failures.uncertain && failures.timeoutOnly !== true)
+    return "uncertain_outcome";
+  return "recoverable";
+}
 function sameTarget(a: ResumeFailures, b: ResumeFailures) {
   return (
     a.sandboxId === b.sandboxId &&
@@ -163,6 +214,21 @@ function sameTarget(a: ResumeFailures, b: ResumeFailures) {
     a.template === b.template &&
     a.sandboxVersion === b.sandboxVersion
   );
+}
+/**
+ * The reason of the evidence that currently permits an offer. A consent keeps
+ * the failures it was issued for, and a later refusal of the same workspace
+ * replaces them as the evidence eligibility checks.
+ */
+function currentFailureReason(
+  consent: RecoveryConsent | null,
+  failures: ResumeFailures | null,
+) {
+  const evidence =
+    failures && (!consent || sameTarget(failures, consent.target))
+      ? failures
+      : consent?.target;
+  return evidence?.reason;
 }
 type RecoveryStage =
   | "dispatch"
@@ -209,8 +275,7 @@ async function assertEligible(
   if (
     !failures ||
     !sameTarget(failures, consent.target) ||
-    failures.attempts.length < 2 ||
-    (failures.uncertain && failures.timeoutOnly !== true) ||
+    (await failureEvidence(userId, failures)) !== "recoverable" ||
     Date.now() - failures.lastFailedAt > 86400000
   )
     throw new RecoveryUnavailable();
@@ -262,16 +327,7 @@ async function assertEligible(
     info.metadata?.sandboxVersion !== auth.expectedSandboxVersion ||
     typeof info.lifecycle?.autoResume !== "boolean" ||
     info.lifecycle?.onTimeout !== "pause" ||
-    Object.keys(info.metadata ?? {}).some(
-      (key) =>
-        ![
-          "userID",
-          "e2bCluster",
-          "template",
-          "sandboxVersion",
-          "secure",
-        ].includes(key),
-    )
+    hasUnrecognizedWorkspaceMetadata(info.metadata)
   )
     throw new RecoveryUnavailable();
   reportStage("provider_inventory");
@@ -302,10 +358,29 @@ async function assertEligible(
   if (items.some((item) => item.state !== "paused")) throw new RecoveryBusy();
   return auth;
 }
+/** Runs every eligibility check and names the stage that refused, if any. */
+async function eligibilityRefusal(
+  userId: string,
+  consent: RecoveryConsent,
+): Promise<ResolvedRecoveryView | null> {
+  let eligibilityStage: RecoveryStage = "manifest";
+  try {
+    await assertEligible(userId, consent, (stage) => {
+      eligibilityStage = stage;
+    });
+    return null;
+  } catch (error) {
+    return {
+      status: eligibilityFailureStatus(error),
+      reason: "ineligible",
+      eligibilityStage,
+    };
+  }
+}
 async function currentRecoveryView(
   userId: string,
   reconciled = false,
-): Promise<RecoveryView> {
+): Promise<ResolvedRecoveryView> {
   if (!process.env.CLOUD_DISK_RECOVERY_TARGETS) return { status: "hidden" };
   const active = await enabled(userId);
   let consent = await readConsent(userId);
@@ -344,17 +419,14 @@ async function currentRecoveryView(
         if (await recoveryRedis().exists(activityKeyFor(userId)))
           return { status: "waiting" };
       }
-      return {
-        status:
-          Number.isFinite(completedAt) &&
-          (!failures || failures.lastFailedAt <= completedAt)
-            ? "recovered"
-            : "support",
-      };
+      return Number.isFinite(completedAt) &&
+        (!failures || failures.lastFailedAt <= completedAt)
+        ? { status: "recovered" }
+        : { status: "support", reason: "failure_after_recovery" };
     }
     // Turning off a rollout prevents new action, but must not hide an incident
     // that already consumed consent or strand the customer without support.
-    if (!active) return { status: "support" };
+    if (!active) return { status: "support", reason: "rollout_disabled" };
     if (
       !reconciled &&
       consent.status === "confirmed" &&
@@ -367,17 +439,15 @@ async function currentRecoveryView(
     }
     if (consent.status === "failed") {
       if (consent.failurePhase !== "before_reboot")
-        return { status: "support" };
+        return { status: "support", reason: "recovery_failed" };
       const failures = await readFailures(userId);
       // Expired incident evidence is not a permanent failed approval. Normal
       // acquisition can establish fresh failures; never manufacture timestamps.
       if (!failures) return { status: "hidden" };
-      if (!sameTarget(failures, consent.target)) return { status: "support" };
-      try {
-        await assertEligible(userId, consent);
-      } catch (error) {
-        return { status: eligibilityFailureStatus(error) };
-      }
+      if (!sameTarget(failures, consent.target))
+        return { status: "support", reason: "target_changed" };
+      const refusal = await eligibilityRefusal(userId, consent);
+      if (refusal) return refusal;
       const renewed = await retryPreflightConsent(userId, consent, failures);
       return renewed
         ? { status: "offered", token: renewed.token }
@@ -392,13 +462,13 @@ async function currentRecoveryView(
           ? Date.parse(workspace.startedAt)
           : (consent.confirmedAt ?? consent.issuedAt);
       // Interrupted/expired work remains fenced and is never retried by the UI.
+      const stalled =
+        (workspace?.phase === "recovery" &&
+          workspace.step === "support_required") ||
+        Date.now() - started > 25 * 60000;
       return {
-        status:
-          (workspace?.phase === "recovery" &&
-            workspace.step === "support_required") ||
-          Date.now() - started > 25 * 60000
-            ? "support"
-            : "recovering",
+        status: stalled ? "support" : "recovering",
+        ...(stalled && { reason: "recovery_stalled" as const }),
         step: workspace?.phase === "recovery" ? workspace.step : "queued",
       };
     }
@@ -419,40 +489,85 @@ async function currentRecoveryView(
       if (!renewed) return { status: "waiting" };
       consent = renewed;
     }
-    try {
-      await assertEligible(userId, consent);
-      return { status: "offered", token: consent.token };
-    } catch (error) {
-      return { status: eligibilityFailureStatus(error) };
-    }
+    return (
+      (await eligibilityRefusal(userId, consent)) ?? {
+        status: "offered",
+        token: consent.token,
+      }
+    );
   }
   const failures = await readFailures(userId);
-  if (!failures || failures.attempts.length < 2) return { status: "hidden" };
-  if (failures.uncertain && failures.timeoutOnly !== true)
-    return { status: "support" };
+  if (!failures) return { status: "hidden" };
+  const evidence = await failureEvidence(userId, failures);
+  if (evidence === "insufficient_failures")
+    return { status: "hidden", reason: evidence };
+  if (evidence !== "recoverable")
+    return { status: "support", reason: evidence };
   const candidate: RecoveryConsent = {
     token: crypto.randomUUID(),
     target: failures,
     status: "offered",
     issuedAt: Date.now(),
   };
-  try {
-    await assertEligible(userId, candidate);
-  } catch (error) {
-    return { status: eligibilityFailureStatus(error) };
-  }
+  const refusal = await eligibilityRefusal(userId, candidate);
+  if (refusal) return refusal;
   const offered = await offerConsent(userId, failures);
   return offered.status === "offered"
     ? { status: "offered", token: offered.token }
-    : { status: "support" };
+    : { status: "support", reason: "consent_conflict" };
 }
 export async function recoveryView(userId: string): Promise<RecoveryView> {
-  const view = await currentRecoveryView(userId);
+  const { reason, eligibilityStage, ...view } =
+    await currentRecoveryView(userId);
+  // A hidden view without recorded failures is the ordinary case: no reads.
+  if (view.status === "hidden" && !reason) return view;
+  let consent: RecoveryConsent | null = null;
+  let failures: ResumeFailures | null = null;
+  try {
+    consent = await readConsent(userId);
+    failures = await readFailures(userId);
+  } catch (error) {
+    // These reads only label the view. A hidden view needs neither, and a
+    // consent already carries the reason it was issued for.
+    if (view.status === "hidden") return view;
+    if (!consent) throw error;
+  }
+  const failureReason = currentFailureReason(consent, failures);
+  await reportRecoveryView(userId, {
+    recovery_view_status: view.status === "hidden" ? "not_needed" : view.status,
+    recovery_view_reason: reason,
+    recovery_eligibility_stage: eligibilityStage,
+    recovery_failure_reason: failureReason ?? "other",
+  });
   if (view.status === "hidden") return view;
-  const consent = await readConsent(userId);
-  const failures = consent ? null : await readFailures(userId);
   const incident = consent?.token ?? failures?.attempts[0];
-  return incident ? { ...view, reference: `CR-${incident.slice(0, 8)}` } : view;
+  return {
+    ...view,
+    ...(incident && { reference: `CR-${incident.slice(0, 8)}` }),
+    ...(view.status === "offered" && failureReason && { failureReason }),
+  };
+}
+
+/**
+ * Counts customers by recovery state, for example those only support can help.
+ * Closed labels only: no workspace, chat, token or provider text. Status is
+ * polled, so an unchanged state is reported at most once a day. The caller
+ * flushes: a status read emits fewer events than the batch threshold.
+ */
+async function reportRecoveryView(
+  userId: string,
+  fields: Record<string, string | undefined>,
+) {
+  try {
+    if (!(await claimRecoveryViewEvent(userId, JSON.stringify(fields)))) return;
+    phLogger.event("cloud_workspace_recovery_view_resolved", {
+      userId,
+      ...fields,
+      cloud_workspace_recovery_view_event_version: 1,
+    });
+  } catch {
+    /* Analytics must never change what the customer is shown. */
+  }
 }
 
 export async function reopenRecovery(userId: string, token: string) {
@@ -492,6 +607,10 @@ export async function executeCustomerRecovery(
   if (!consent || consent.token !== token || consent.status !== "confirmed")
     throw new RecoveryUnavailable();
   let stage: RecoveryStage = "dispatch";
+  const failureReason = currentFailureReason(
+    consent,
+    await readFailures(userId).catch(() => null),
+  );
   try {
     // Settle only this still-confirmed receipt. A duplicate worker must never
     // release an executing recovery's fence, even if the rollout was disabled.
@@ -523,12 +642,14 @@ export async function executeCustomerRecovery(
     phLogger.event("cloud_workspace_customer_recovery_completed", {
       userId,
       outcome: "verified",
+      recovery_failure_reason: failureReason ?? "other",
     });
   } catch (error) {
     await failConsent(userId, token).catch(() => {});
     phLogger.event("cloud_workspace_customer_recovery_completed", {
       userId,
       outcome: "support_required",
+      recovery_failure_reason: failureReason ?? "other",
       recovery_stage: stage,
       recovery_reason:
         error instanceof RecoveryBusy

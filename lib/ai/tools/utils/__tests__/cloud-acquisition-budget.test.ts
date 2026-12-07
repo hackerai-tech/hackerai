@@ -425,6 +425,35 @@ describe("cloud acquisition cooldown", () => {
     expect(events("cloud_sandbox_cooldown_entered")).toEqual([]);
   });
 
+  it("stops probing a workspace whose saved memory E2B refuses to restore", async () => {
+    const budget = new CloudAcquisitionBudget();
+    const refusedRestore = e2bFailure("sandbox", {
+      e2b_http_status: 409,
+      e2b_connect_conflict_message_signal: "guest_agent_unresponsive",
+    });
+    const acquire = jest.fn(async () => {
+      throw refusedRestore;
+    });
+    await expect(budget.run(acquire, context)).rejects.toBe(refusedRestore);
+    // No cooldown would ever end this: every later restore is refused too.
+    await jest.advanceTimersByTimeAsync(60 * 60_000);
+    const blocked = await budget.run(acquire, context).catch((error) => error);
+    expect(blocked.disabledReason).toBe("workspace_recovery_required");
+    expect(blocked.message).toContain("needs recovery");
+    expect(blocked.message).toContain("workspace recovery prompt");
+    expect(blocked.message).not.toMatch(
+      /temporarily unavailable|try to reconnect automatically|will try again/,
+    );
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(events("cloud_sandbox_cooldown_entered")).toEqual([]);
+    expect(events("cloud_sandbox_reprobe_completed")).toEqual([]);
+    expect(events("cloud_sandbox_disabled_for_run")).toEqual([
+      expect.objectContaining({
+        disabled_reason: "workspace_recovery_required",
+      }),
+    ]);
+  });
+
   it.each([
     ["E2B authentication", e2bFailure("authentication"), "authorization"],
     [
@@ -437,6 +466,23 @@ describe("cloud acquisition cooldown", () => {
       "missing pinned workspace",
       e2bFailure("not_found", { e2b_workspace_identity_operation: "get_info" }),
       "workspace_recovery_required",
+    ],
+    [
+      "E2B refusing to restore hung memory",
+      e2bFailure("sandbox", {
+        e2b_http_status: 409,
+        e2b_connect_conflict_message_signal: "guest_agent_unresponsive",
+      }),
+      "workspace_recovery_required",
+    ],
+    [
+      // Other conflicts describe an operation in progress and can clear.
+      "a workspace that is still being paused",
+      e2bFailure("sandbox", {
+        e2b_http_status: 409,
+        e2b_connect_conflict_message_signal: "pausing",
+      }),
+      undefined,
     ],
     [
       "account suspension",

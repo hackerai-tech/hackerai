@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { tasks } from "@trigger.dev/sdk";
 import { z } from "zod";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
@@ -11,6 +11,7 @@ import {
   reopenRecovery,
 } from "@/lib/cloud-recovery/service";
 import { failConsent } from "@/lib/cloud-recovery/store";
+import { phLogger } from "@/lib/posthog/server";
 import type { cloudWorkspaceRecoveryTask } from "@/trigger/cloud-workspace-recovery";
 export const maxDuration = 60;
 export const runtime = "nodejs";
@@ -30,6 +31,15 @@ async function owner(request: NextRequest) {
   await assertUserCanMakeCostIncurringRequest(userId);
   return { userId, organizationId };
 }
+/** Reads the status and delivers its analytics event after the response. */
+async function currentView(userId: string) {
+  try {
+    after(() => phLogger.flush());
+  } catch {
+    // Analytics delivery must never fail a status read.
+  }
+  return recoveryView(userId);
+}
 function json(body: unknown, status = 200) {
   return NextResponse.json(body, {
     status,
@@ -48,7 +58,7 @@ function failure(error: unknown) {
 }
 export const GET = withServiceQueryRecovery(async (request: NextRequest) => {
   try {
-    return json(await recoveryView((await owner(request)).userId));
+    return json(await currentView((await owner(request)).userId));
   } catch (error) {
     return failure(error);
   }
@@ -63,7 +73,7 @@ export async function POST(request: NextRequest) {
       return json({ error: "Invalid recovery confirmation" }, 400);
     if ("reopen" in parsed.data) {
       await reopenRecovery(userId, parsed.data.token);
-      return json(await recoveryView(userId));
+      return json(await currentView(userId));
     }
     const consent = await confirmRecovery(
       userId,
@@ -88,10 +98,10 @@ export async function POST(request: NextRequest) {
         await failConsent(userId, consent.token).catch(() => {});
         // Atomic settlement revokes an unclaimed token even if dispatch was
         // accepted. Only the resulting verified state may offer fresh approval.
-        return json(await recoveryView(userId), 202);
+        return json(await currentView(userId), 202);
       }
     }
-    return json(await recoveryView(userId), 202);
+    return json(await currentView(userId), 202);
   } catch (error) {
     return failure(error);
   }
