@@ -2,7 +2,6 @@
 
 import { useEffect } from "react";
 import Link from "next/link";
-import { FileCheck2 } from "lucide-react";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 
 /** Where the export menu sends a finding's bug bounty report. */
@@ -20,7 +19,7 @@ const Label = () => (
   <span className="flex min-w-0 flex-col gap-0.5">
     <span className="flex items-center gap-2 font-medium text-foreground">
       Bug bounty report
-      <span className="rounded-full border px-1.5 text-[11px] leading-4 font-medium text-muted-foreground">
+      <span className="rounded border border-emerald-500/40 px-1.5 text-[11px] leading-4 font-medium text-emerald-600 dark:text-[#51DA4C]">
         New
       </span>
     </span>
@@ -37,9 +36,8 @@ export function BountyReportMenuItem({ entry }: { entry: BountyReportEntry }) {
     onShown();
   }, [onShown]);
   return (
-    <DropdownMenuItem asChild className="items-start">
+    <DropdownMenuItem asChild>
       <Link href={entry.href}>
-        <FileCheck2 className="mt-0.5 size-4" aria-hidden="true" />
         <Label />
       </Link>
     </DropdownMenuItem>
@@ -59,9 +57,8 @@ export function BountyReportDialogLink({
   return (
     <Link
       href={entry.href}
-      className="flex min-h-11 w-full items-start gap-2 rounded-md px-2 py-2.5 text-left text-sm hover:bg-accent focus-visible:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+      className="flex min-h-11 w-full items-start rounded-md px-2 py-2.5 text-left text-sm hover:bg-accent focus-visible:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
     >
-      <FileCheck2 className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
       <Label />
     </Link>
   );

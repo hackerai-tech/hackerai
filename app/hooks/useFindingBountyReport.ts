@@ -1,6 +1,9 @@
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import useSWR from "swr";
-import type { BountyCheck } from "@/lib/findings/bounty-report";
+import type {
+  BountyCheck,
+  BountyReportSections,
+} from "@/lib/findings/bounty-report";
 import type { BountySecretView } from "@/lib/findings/bounty-report-service";
 
 const ROUTE = "/api/finding-bounty-reports";
@@ -12,6 +15,8 @@ export type BountyReportView = {
   versions: number[];
   createdAt: number;
   markdown: string;
+  /** The report's parts for the structured view; absent if it no longer renders. */
+  sections?: BountyReportSections;
   checks: BountyCheck[];
   canExport: boolean;
   secrets: BountySecretView[];

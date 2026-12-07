@@ -536,6 +536,11 @@ describe("the checks lifecycle", () => {
       "<REDACTED_HIGH_ENTROPY_1>",
     );
     expect(view.success && view.markdown).not.toContain(BUILD_VALUE);
+    // The structured view shows the same placeholders, never the kept value.
+    const sections = JSON.stringify(view.success && view.sections);
+    expect(sections).toContain("<REDACTED_HIGH_ENTROPY_1>");
+    expect(sections).not.toContain(BUILD_VALUE);
+    expect(sections).not.toContain(LEAKED_SESSION);
     // Only the decision changed; no value was written.
     const after = JSON.parse(JSON.stringify(tables.finding_bounty_reports));
     expect(after[0].secrets[0].decision).toBe("keep");

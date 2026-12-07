@@ -5,8 +5,6 @@ import Link from "next/link";
 import {
   ArrowLeft,
   Check,
-  Copy,
-  Download,
   Minus,
   RefreshCw,
   TriangleAlert,
@@ -14,6 +12,7 @@ import {
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { MemoizedMarkdown } from "@/app/components/MemoizedMarkdown";
+import { BountyReportBody } from "./FindingBountyReportBody";
 import { downloadFile } from "@/lib/utils/file-download";
 import { cn } from "@/lib/utils";
 import type { BountyCheck, BountyCheckId } from "@/lib/findings/bounty-report";
@@ -26,13 +25,40 @@ import {
   type BountyReportView,
 } from "@/app/hooks/useFindingBountyReport";
 
-const CHECK_TITLES: Record<BountyCheckId, string> = {
-  scope: "Scope",
-  steps: "Reproduction",
-  control: "Negative control",
-  secrets: "Secrets",
-  cvss: "CVSS",
+const CHECK_TITLES: Record<
+  BountyCheckId,
+  Record<BountyCheck["status"], string>
+> = {
+  scope: {
+    pass: "Scope checked",
+    warn: "Scope not checked",
+    block: "Scope not checked",
+  },
+  steps: {
+    pass: "Requests captured",
+    warn: "Requests to check",
+    block: "Requests to check",
+  },
+  control: {
+    pass: "Control step included",
+    warn: "No control step",
+    block: "No control step",
+  },
+  secrets: {
+    pass: "Secrets handled",
+    warn: "Secrets to review",
+    block: "Secrets to review",
+  },
+  cvss: {
+    pass: "CVSS basis complete",
+    warn: "CVSS basis to review",
+    block: "CVSS basis to review",
+  },
 };
+
+const checkTitle = (check: BountyCheck) => CHECK_TITLES[check.id][check.status];
+
+const STATUS_ORDER = { block: 0, warn: 1, pass: 2 } as const;
 
 const findingHref = (findingId: string) =>
   `/findings?finding=${encodeURIComponent(findingId)}`;
@@ -41,6 +67,11 @@ const stepList = (steps: number[]) =>
   steps.length === 0
     ? "the report"
     : `${steps.length === 1 ? "step" : "steps"} ${steps.join(", ")}`;
+
+const joinTitles = (titles: string[]) =>
+  titles.length <= 1
+    ? (titles[0] ?? "")
+    : `${titles.slice(0, -1).join(", ")} and ${titles[titles.length - 1]}`;
 
 const errorMessage = (error: unknown) =>
   error instanceof BountyReportRequestError
@@ -94,7 +125,14 @@ const DECISION_LABELS = {
   keep: "Kept",
 } as const;
 
-function SecretRow({
+// A Keep whose value left the finding is not honored: it counts as undecided.
+const lostKeep = (secret: BountySecretView) =>
+  secret.decision === "keep" && !secret.keepAvailable;
+
+const needsDecision = (secret: BountySecretView) =>
+  !secret.decision || lostKeep(secret);
+
+function DecisionButtons({
   secret,
   pending,
   onDecide,
@@ -103,53 +141,114 @@ function SecretRow({
   pending: boolean;
   onDecide: (decision: "redact" | "keep") => void;
 }) {
-  // A Keep whose value left the finding is not honored: it counts as undecided.
-  const lostKeep = secret.decision === "keep" && !secret.keepAvailable;
-  const status = lostKeep
-    ? "Kept value changed"
-    : secret.decision
-      ? DECISION_LABELS[secret.decision]
-      : "Undecided";
+  const kept = secret.decision === "keep" && !lostKeep(secret);
   return (
-    <li className="space-y-2 py-2">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-2">
-        <span className="min-w-0 break-words font-medium">
-          {secret.kind}{" "}
-          <span className="font-normal text-muted-foreground">
-            in {stepList(secret.steps)}
-          </span>
+    <div className="flex gap-2">
+      <Button
+        type="button"
+        size="sm"
+        variant={secret.decision === "redact" ? "default" : "outline"}
+        aria-pressed={secret.decision === "redact"}
+        disabled={pending}
+        onClick={() => onDecide("redact")}
+      >
+        Redact
+      </Button>
+      <Button
+        type="button"
+        size="sm"
+        variant={kept ? "default" : "outline"}
+        aria-pressed={kept}
+        disabled={pending || !secret.keepAvailable}
+        onClick={() => onDecide("keep")}
+      >
+        Keep
+      </Button>
+    </div>
+  );
+}
+
+/** A hit still waiting for Redact or Keep, as the blocking band shows it. */
+function PendingSecret({
+  secret,
+  pending,
+  onDecide,
+}: {
+  secret: BountySecretView;
+  pending: boolean;
+  onDecide: (decision: "redact" | "keep") => void;
+}) {
+  return (
+    <li className="flex gap-2.5 px-4 py-3 text-sm">
+      <TriangleAlert
+        className="mt-0.5 size-4 shrink-0 text-amber-500"
+        aria-hidden="true"
+      />
+      <div className="min-w-0 flex-1 space-y-2">
+        <div>
+          <p className="font-medium break-words">
+            {secret.kind} in {stepList(secret.steps)}
+          </p>
+          <p className="text-muted-foreground">
+            {lostKeep(secret)
+              ? "Kept value changed: the finding no longer holds it, so it can only be redacted."
+              : "Choose Redact or Keep to enable Copy and Download."}
+          </p>
+        </div>
+        <DecisionButtons
+          secret={secret}
+          pending={pending}
+          onDecide={onDecide}
+        />
+      </div>
+    </li>
+  );
+}
+
+/** A decided hit, listed under the secrets check so it can be changed. */
+function DecidedSecret({
+  secret,
+  pending,
+  onDecide,
+}: {
+  secret: BountySecretView;
+  pending: boolean;
+  onDecide: (decision: "redact" | "keep") => void;
+}) {
+  return (
+    <li className="space-y-1.5 py-2">
+      <p className="flex flex-wrap items-baseline justify-between gap-x-2">
+        <span className="min-w-0 break-words">
+          {secret.kind} in {stepList(secret.steps)}
         </span>
-        <span className="text-xs text-muted-foreground">{status}</span>
-      </div>
-      <div className="flex gap-2">
-        <Button
-          type="button"
-          size="sm"
-          variant={secret.decision === "redact" ? "default" : "outline"}
-          aria-pressed={secret.decision === "redact"}
-          disabled={pending}
-          onClick={() => onDecide("redact")}
-        >
-          Redact
-        </Button>
-        <Button
-          type="button"
-          size="sm"
-          variant={
-            secret.decision === "keep" && !lostKeep ? "default" : "outline"
-          }
-          aria-pressed={secret.decision === "keep" && !lostKeep}
-          disabled={pending || !secret.keepAvailable}
-          onClick={() => onDecide("keep")}
-        >
-          Keep
-        </Button>
-      </div>
-      {!secret.keepAvailable ? (
-        <p className="text-xs text-muted-foreground">
-          The finding no longer holds this value, so it can only be redacted.
+        <span className="text-xs text-muted-foreground">
+          {secret.decision ? DECISION_LABELS[secret.decision] : null}
+        </span>
+      </p>
+      <DecisionButtons secret={secret} pending={pending} onDecide={onDecide} />
+    </li>
+  );
+}
+
+function CheckRow({
+  check,
+  children,
+}: {
+  check: BountyCheck;
+  children?: React.ReactNode;
+}) {
+  return (
+    <li data-status={check.status} className="flex gap-2.5 text-sm">
+      <span className="mt-0.5 shrink-0">
+        <CheckIcon check={check} />
+      </span>
+      <div className="min-w-0 flex-1">
+        <p className="font-medium">{checkTitle(check)}</p>
+        <p className="text-xs break-words text-muted-foreground">
+          {check.message}
         </p>
-      ) : null}
+        {children}
+      </div>
     </li>
   );
 }
@@ -163,63 +262,121 @@ function ChecksPanel({
   pendingSecret: string | null;
   onDecide: (secretId: string, decision: "redact" | "keep") => void;
 }) {
-  const passing = report.checks.filter((check) => check.status === "pass");
+  const [showPassing, setShowPassing] = useState(false);
+  const sorted = [...report.checks].sort(
+    (a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status],
+  );
+  const blocking = sorted.filter((check) => check.status === "block");
+  const warnings = sorted.filter((check) => check.status === "warn");
+  const passing = sorted.filter((check) => check.status === "pass");
   const lowConfidence = report.secrets.filter(
     (secret) => secret.confidence === "low",
   );
+  const undecided = lowConfidence.filter(needsDecision);
+  const decided = lowConfidence.filter((secret) => !needsDecision(secret));
+  const pending = pendingSecret !== null;
+  const decide = (secret: BountySecretView) => (decision: "redact" | "keep") =>
+    onDecide(secret.id, decision);
+  const decidedList =
+    decided.length > 0 ? (
+      <ul className="mt-1 divide-y divide-border">
+        {decided.map((secret) => (
+          <DecidedSecret
+            key={secret.id}
+            secret={secret}
+            pending={pending}
+            onDecide={decide(secret)}
+          />
+        ))}
+      </ul>
+    ) : null;
+  const row = (check: BountyCheck) => (
+    <CheckRow key={check.id} check={check}>
+      {check.id === "secrets" ? decidedList : null}
+    </CheckRow>
+  );
+
   return (
     <section
       aria-labelledby="bounty-checks-title"
-      className="rounded-xl border border-border p-4"
+      className="overflow-hidden rounded-xl border border-border"
     >
-      <h2 id="bounty-checks-title" className="text-sm font-semibold">
-        Before you submit
-      </h2>
-      <p className="mt-0.5 text-xs text-muted-foreground">
-        {passing.length} of {report.checks.length} checks pass
-      </p>
-      <ul className="mt-3 space-y-3">
-        {report.checks.map((check) => (
-          <li
-            key={check.id}
-            data-status={check.status}
+      <div className="px-4 pt-4 pb-3">
+        <h2 id="bounty-checks-title" className="text-sm font-semibold">
+          Before you submit
+        </h2>
+        <p className="mt-0.5 text-xs text-muted-foreground">
+          {passing.length} of {report.checks.length} checks pass
+        </p>
+      </div>
+      {blocking.length > 0 ? (
+        <ul className="border-y border-amber-500/30 bg-amber-500/10">
+          {blocking.map((check) =>
+            check.id === "secrets" && undecided.length > 0 ? (
+              undecided.map((secret) => (
+                <PendingSecret
+                  key={secret.id}
+                  secret={secret}
+                  pending={pending}
+                  onDecide={decide(secret)}
+                />
+              ))
+            ) : (
+              <li
+                key={check.id}
+                data-status="block"
+                className="flex gap-2.5 px-4 py-3 text-sm"
+              >
+                <TriangleAlert
+                  className="mt-0.5 size-4 shrink-0 text-amber-500"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0 flex-1 space-y-2">
+                  <div>
+                    <p className="font-medium">{checkTitle(check)}</p>
+                    <p className="break-words text-muted-foreground">
+                      {check.message}
+                    </p>
+                  </div>
+                  {check.id === "secrets" ? decidedList : null}
+                </div>
+              </li>
+            ),
+          )}
+        </ul>
+      ) : null}
+      {warnings.length > 0 ? (
+        <ul className="space-y-3 px-4 py-3">{warnings.map(row)}</ul>
+      ) : null}
+      {passing.length > 0 ? (
+        <div className="border-t border-border px-4 py-3">
+          <div className="flex items-center gap-2.5 text-sm lg:hidden">
+            <Check
+              className="size-4 shrink-0 text-emerald-600 dark:text-[#51DA4C]"
+              aria-hidden="true"
+            />
+            <span className="min-w-0 flex-1 font-medium">
+              {joinTitles(passing.map(checkTitle))}
+            </span>
+            <button
+              type="button"
+              aria-expanded={showPassing}
+              className="text-xs text-muted-foreground hover:text-foreground"
+              onClick={() => setShowPassing((shown) => !shown)}
+            >
+              {showPassing ? "Hide" : "Show"}
+            </button>
+          </div>
+          <ul
             className={cn(
-              "flex gap-2.5 text-sm",
-              check.status === "block" &&
-                "-mx-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-2",
+              "space-y-3",
+              showPassing ? "mt-3 lg:mt-0" : "hidden lg:block",
             )}
           >
-            <span className="mt-0.5 shrink-0">
-              <CheckIcon check={check} />
-            </span>
-            <div className="min-w-0 flex-1">
-              <p className="font-medium">{CHECK_TITLES[check.id]}</p>
-              <p className="break-words text-muted-foreground">
-                {check.message}
-              </p>
-              {check.id === "secrets" && lowConfidence.length > 0 ? (
-                <ul className="mt-1 divide-y divide-border">
-                  {lowConfidence.map((secret) => (
-                    <SecretRow
-                      key={secret.id}
-                      secret={secret}
-                      pending={pendingSecret !== null}
-                      onDecide={(decision) => onDecide(secret.id, decision)}
-                    />
-                  ))}
-                </ul>
-              ) : null}
-              {check.status === "block" ? (
-                <p className="mt-2 text-xs font-medium text-amber-600 dark:text-amber-400">
-                  {check.id === "secrets"
-                    ? "Choose Redact or Keep to enable Copy and Download."
-                    : "Resolve this check to enable Copy and Download."}
-                </p>
-              ) : null}
-            </div>
-          </li>
-        ))}
-      </ul>
+            {passing.map(row)}
+          </ul>
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -422,7 +579,7 @@ export function FindingBountyReport({
             </Button>
           </div>
         ) : null}
-        <div className="mx-auto flex w-full max-w-[1140px] flex-col gap-4 p-4 lg:flex-row-reverse lg:items-start lg:gap-6 lg:p-6">
+        <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-6 p-4 lg:flex-row-reverse lg:items-start lg:gap-8 lg:py-8">
           <aside className="lg:sticky lg:top-6 lg:w-[340px] lg:shrink-0">
             <ChecksPanel
               report={report}
@@ -432,9 +589,16 @@ export function FindingBountyReport({
           </aside>
           <article
             aria-label={`Bug bounty report, version ${report.version}`}
-            className="min-w-0 flex-1 rounded-xl border border-border p-4 lg:p-6"
+            className={cn(
+              "min-w-0 flex-1",
+              !report.sections && "rounded-xl border border-border p-4 lg:p-6",
+            )}
           >
-            <MemoizedMarkdown content={report.markdown} />
+            {report.sections ? (
+              <BountyReportBody sections={report.sections} />
+            ) : (
+              <MemoizedMarkdown content={report.markdown} />
+            )}
           </article>
         </div>
       </>
@@ -451,11 +615,6 @@ export function FindingBountyReport({
         />
         <h1 className="min-w-0 flex-1 truncate text-sm font-semibold">
           Bug bounty report
-          {report ? (
-            <span className="ml-2 font-normal text-muted-foreground">
-              Version {report.version}
-            </span>
-          ) : null}
         </h1>
         {report ? (
           <div className="flex w-full gap-2 sm:w-auto">
@@ -466,7 +625,6 @@ export function FindingBountyReport({
               disabled={!canExport}
               onClick={() => void copy()}
             >
-              <Copy className="size-4" aria-hidden="true" />
               {busy === "copy" ? "Copying…" : "Copy Markdown"}
             </Button>
             <Button
@@ -475,7 +633,6 @@ export function FindingBountyReport({
               disabled={!canExport}
               onClick={() => void download()}
             >
-              <Download className="size-4" aria-hidden="true" />
               {busy === "download" ? "Downloading…" : "Download .md"}
             </Button>
           </div>

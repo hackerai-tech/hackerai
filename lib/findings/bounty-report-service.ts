@@ -9,6 +9,7 @@ import {
 import { getConvexClient } from "@/lib/db/convex-client";
 import {
   BountyReportError,
+  bountyReportSections,
   canExportBountyReport,
   checkBountyReportWith,
   redactBountyReport,
@@ -380,6 +381,26 @@ const loadCheckedReport = async (
   };
 };
 
+/**
+ * The stored report in the parts the report view lays out, with no value
+ * restored. A row that no longer renders gives none; the view then shows
+ * its stored Markdown, and the download refuses it as it did before.
+ */
+const sectionsOf = (row: {
+  parsed: BountyReport;
+  secrets: readonly StoredSecret[];
+}) => {
+  try {
+    return bountyReportSections({
+      report: row.parsed,
+      secrets: row.secrets as RedactedBountySecret[],
+    });
+  } catch (error) {
+    if (error instanceof BountyReportError) return undefined;
+    throw error;
+  }
+};
+
 /** The owner's report for the browser: redacted, with derived checks. */
 export async function getBountyReportView({
   userId,
@@ -399,6 +420,7 @@ export async function getBountyReportView({
     versions: row.versions,
     createdAt: row.created_at,
     markdown: row.markdown,
+    sections: sectionsOf(row),
     checks,
     canExport,
     secrets: toSecretViews(row.secrets, keptValues),

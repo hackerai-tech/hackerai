@@ -663,6 +663,33 @@ const isContentLength = ([name]: BountyHeader) =>
  * length of what it sends, gets no Content-Length. A request left as
  * recorded keeps its own, even a wrong one, as a smuggling proof needs.
  */
+const stepRequest = (
+  request: BountyRequest,
+  number: number,
+  resized: boolean,
+) => {
+  const length = String(new TextEncoder().encode(request.body ?? "").length);
+  const raw: BountyRequest = resized
+    ? {
+        ...request,
+        headers: request.headers.map((header) =>
+          isContentLength(header) ? ([header[0], length] as const) : header,
+        ),
+      }
+    : request;
+  const curl: BountyRequest = resized
+    ? {
+        ...request,
+        headers: request.headers.filter((header) => !isContentLength(header)),
+      }
+    : request;
+  // What is shown, placeholders or restored values included, must still
+  // fit the caps the input was checked against.
+  assertRequestSize(raw, `Step ${number}`);
+  assertRequestSize(curl, `Step ${number}`);
+  return { raw: rawHttpRequest(raw), curl: curlCommand(curl) };
+};
+
 const draftStep = (
   step: BountyStep,
   number: number,
@@ -682,31 +709,8 @@ const draftStep = (
   }
   if (notes.length > 0) parts.push(notes.join(" "));
   if (step.request) {
-    const { request } = step;
-    const length = String(new TextEncoder().encode(request.body ?? "").length);
-    const raw: BountyRequest = resized
-      ? {
-          ...request,
-          headers: request.headers.map((header) =>
-            isContentLength(header) ? ([header[0], length] as const) : header,
-          ),
-        }
-      : request;
-    const curl: BountyRequest = resized
-      ? {
-          ...request,
-          headers: request.headers.filter((header) => !isContentLength(header)),
-        }
-      : request;
-    // What is shown, placeholders or restored values included, must still
-    // fit the caps the input was checked against.
-    assertRequestSize(raw, `Step ${number}`);
-    assertRequestSize(curl, `Step ${number}`);
-    parts.push(
-      "**Request**",
-      codeBlock(rawHttpRequest(raw), "http"),
-      codeBlock(curlCommand(curl), "bash"),
-    );
+    const { raw, curl } = stepRequest(step.request, number, resized);
+    parts.push("**Request**", codeBlock(raw, "http"), codeBlock(curl, "bash"));
   }
   if (step.response) {
     parts.push(
@@ -1141,10 +1145,10 @@ export const redactBountyReport = (
  * placeholders redaction wrote for it, and nothing else. High-confidence
  * secrets always stay redacted.
  */
-export const renderRedactedBountyReportMarkdown = (
+const resolvePlaceholders = (
   { report, secrets }: RedactedBountyReport,
-  kept: ReadonlyMap<string, string> = new Map(),
-): string => {
+  kept: ReadonlyMap<string, string>,
+) => {
   const byField = new Map<
     number,
     Array<{ offset: number; secret: RedactedBountySecret }>
@@ -1185,7 +1189,128 @@ export const renderRedactedBountyReportMarkdown = (
     }
     return result + text.slice(cursor);
   });
+  return { shown, resized };
+};
+
+export const renderRedactedBountyReportMarkdown = (
+  redacted: RedactedBountyReport,
+  kept: ReadonlyMap<string, string> = new Map(),
+): string => {
+  const { shown, resized } = resolvePlaceholders(redacted, kept);
   return draftMarkdown(shown, resized);
+};
+
+export type BountyScore = { score: number; severity: string; vector: string };
+
+export type BountyBasisRow = {
+  metric: string;
+  value: string;
+  kind: "evidence" | "assumption" | "missing";
+  steps: number[];
+  note?: string;
+};
+
+/** One step as the report shows it, with its request already rendered. */
+export type BountySectionStep = {
+  number: number;
+  kind: BountyStepKind;
+  action: string;
+  actor?: string;
+  provenance: BountyStep["provenance"];
+  request?: { raw: string; curl: string };
+  response?: string;
+};
+
+/**
+ * The redacted report in the parts the report view lays out: the same text
+ * the Markdown shows, placeholders included, with each request rendered as
+ * the Markdown renders it. Single-line fields are plain text.
+ */
+export type BountyReportSections = {
+  title: string;
+  asset: string;
+  cwe?: { id: number; name: string };
+  cve?: string;
+  cvss40: BountyScore;
+  cvss31?: BountyScore;
+  basis: BountyBasisRow[];
+  impact: string;
+  accounts: Array<{ name: string; role: string; session?: string }>;
+  steps: BountySectionStep[];
+};
+
+const basisRow = (
+  metric: Cvss40Metric,
+  report: BountyReport,
+): BountyBasisRow => {
+  const entry = report.cvss40.basis[metric] as unknown;
+  const row = {
+    metric: CVSS40_METRIC_ABBREVIATIONS[metric],
+    value: CVSS40_VALUE_NAMES[metric][report.cvss40.metrics[metric]],
+  };
+  if (!isRecord(entry)) return { ...row, kind: "missing", steps: [] };
+  const note = isText(entry.note) && entry.note.trim() ? plain(entry.note) : "";
+  const steps = Array.isArray(entry.steps)
+    ? [...new Set(entry.steps.filter((step) => Number.isSafeInteger(step)))]
+    : [];
+  const kind =
+    entry.kind === "evidence" || entry.kind === "assumption"
+      ? entry.kind
+      : "missing";
+  return {
+    ...row,
+    kind,
+    steps: kind === "evidence" ? steps : [],
+    ...(note && { note }),
+  };
+};
+
+/** The sections of a stored redacted report, with no value restored. */
+export const bountyReportSections = (
+  redacted: RedactedBountyReport,
+): BountyReportSections => {
+  const { shown: report, resized } = resolvePlaceholders(redacted, new Map());
+  const cvss40 = calculateCvss40(report.cvss40.metrics);
+  const cvss31 = report.cvss31 && calculateCvss31(report.cvss31);
+  return {
+    title: plain(report.title),
+    asset: plain(report.asset),
+    ...(report.cwe && {
+      cwe: { id: report.cwe.id, name: plain(report.cwe.name) },
+    }),
+    ...(report.cve && { cve: plain(report.cve) }),
+    cvss40: {
+      score: cvss40.score,
+      severity: severityLabel(cvss40.severity),
+      vector: cvss40.vector,
+    },
+    ...(cvss31 && {
+      cvss31: {
+        score: cvss31.score,
+        severity: severityLabel(cvss31.severity),
+        vector: cvss31.vector,
+      },
+    }),
+    basis: CVSS40_METRICS.map((metric) => basisRow(metric, report)),
+    impact: plain(report.impact),
+    accounts: report.accounts.map((account) => ({
+      name: plain(account.name),
+      role: ROLE_LABELS[account.role],
+      ...(account.session !== undefined &&
+        plain(account.session) && { session: plain(account.session) }),
+    })),
+    steps: report.steps.map((step, index) => ({
+      number: index + 1,
+      kind: step.kind,
+      action: plain(step.action),
+      ...(step.actor && { actor: plain(step.actor) }),
+      provenance: step.provenance,
+      ...(step.request && {
+        request: stepRequest(step.request, index + 1, resized[index]),
+      }),
+      ...(step.response && { response: rawHttpResponse(step.response) }),
+    })),
+  };
 };
 
 /**

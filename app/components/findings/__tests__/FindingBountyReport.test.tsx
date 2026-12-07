@@ -5,7 +5,10 @@ import { SWRConfig } from "swr";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { toast } from "sonner";
 import { downloadFile } from "@/lib/utils/file-download";
-import type { BountyCheck } from "@/lib/findings/bounty-report";
+import type {
+  BountyCheck,
+  BountyReportSections,
+} from "@/lib/findings/bounty-report";
 import { FindingBountyReport } from "../FindingBountyReport";
 
 jest.mock("sonner", () => ({
@@ -162,7 +165,7 @@ it("shows the stored report and blocks export until each low-confidence hit is d
     "Choose Redact or Keep to enable Copy and Download.",
   );
   // Only the low-confidence hit asks for a decision.
-  expect(within(panel).getByText("Bearer token")).toBeVisible();
+  expect(within(panel).getByText("Bearer token in step 2")).toBeVisible();
   expect(within(panel).queryByText("Password")).toBeNull();
   expect(copyButton()).toBeDisabled();
   expect(downloadButton()).toBeDisabled();
@@ -384,4 +387,152 @@ it("says so when an old version asked for is no longer kept", async () => {
   expect(
     await screen.findByText("# IDOR on invoices, version 2"),
   ).toBeVisible();
+});
+
+const sections: BountyReportSections = {
+  title: "IDOR in draft API lets any user read another user's draft",
+  asset: "https://app.example.com/api/v2/drafts/{id}",
+  cwe: { id: 639, name: "Authorization Bypass Through User-Controlled Key" },
+  cvss40: {
+    score: 5.3,
+    severity: "Medium",
+    vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N",
+  },
+  cvss31: {
+    score: 5.4,
+    severity: "Medium",
+    vector: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:L/A:N",
+  },
+  basis: [
+    { metric: "AV", value: "Network", kind: "evidence", steps: [2] },
+    {
+      metric: "AT",
+      value: "None",
+      kind: "assumption",
+      steps: [],
+      note: "No precondition observed",
+    },
+  ],
+  impact: "Any logged-in user can read any other user's draft.",
+  accounts: [
+    { name: "User A", role: "Attacker", session: "<USER_A_SESSION>" },
+    { name: "User B", role: "Owns the data" },
+  ],
+  steps: [
+    {
+      number: 1,
+      kind: "exploit",
+      action: "Read User B's draft.",
+      actor: "User A",
+      provenance: "reconstructed",
+      request: {
+        raw: "GET /api/v2/drafts/10482 HTTP/1.1\nHost: app.example.com\nX-Build: <REDACTED_HIGH_ENTROPY_1>\n\n",
+        curl: "curl -i -s -g --path-as-is -X 'GET' 'https://app.example.com/api/v2/drafts/10482'",
+      },
+      response: 'HTTP/1.1 200 OK\n\n{"owner":"userB"}',
+    },
+    {
+      number: 2,
+      kind: "control",
+      action: "List User A's own drafts.",
+      provenance: "captured",
+      request: {
+        raw: "GET /api/v2/drafts HTTP/1.1\nHost: app.example.com\n\n",
+        curl: "curl -i -s -g --path-as-is -X 'GET' 'https://app.example.com/api/v2/drafts'",
+      },
+    },
+  ],
+};
+
+it("lays out a report with sections as the preview, not as Markdown", async () => {
+  server.latest = () => reply(200, exportable(2, { sections }));
+  const writeText = jest.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  renderReport();
+
+  const report = await screen.findByRole("article", {
+    name: "Bug bounty report, version 2",
+  });
+  expect(
+    within(report).getByRole("heading", { name: sections.title }),
+  ).toBeVisible();
+  expect(within(report).queryByText(/^# IDOR/)).toBeNull();
+  expect(report).toHaveTextContent(
+    "CWE-639 · Authorization Bypass Through User-Controlled Key",
+  );
+  expect(report).toHaveTextContent(sections.cvss40.vector);
+  expect(report).toHaveTextContent(sections.cvss31!.vector);
+  expect(report).toHaveTextContent("Scope not checked");
+  // The basis states evidence by step and an assumption by its reason.
+  const basis = within(report).getAllByRole("table");
+  expect(basis[0]).toHaveTextContent("AVNetworkEvidenceStep 2");
+  expect(basis[1]).toHaveTextContent(
+    "ATNoneAssumptionNo precondition observed",
+  );
+  expect(report).toHaveTextContent("User A · Attacker<USER_A_SESSION>");
+  expect(report).toHaveTextContent(
+    "User B · Owns the dataSession not recorded",
+  );
+
+  const steps = within(
+    within(report).getByRole("list", { name: "Steps to reproduce" }),
+  ).getAllByRole("listitem");
+  expect(steps).toHaveLength(2);
+  expect(steps[0]).toHaveTextContent("Reconstructed");
+  expect(steps[0]).toHaveTextContent("As User A: Read User B's draft.");
+  expect(steps[0]).toHaveTextContent(
+    "not captured: check it before submitting",
+  );
+  expect(steps[1]).toHaveTextContent("Control");
+  expect(steps[1]).toHaveTextContent("Capture file saved");
+  // Placeholders are marked so a reader sees what was removed.
+  expect(within(report).getByText("<REDACTED_HIGH_ENTROPY_1>").tagName).toBe(
+    "MARK",
+  );
+
+  const [firstTabs] = within(report).getAllByRole("tablist");
+  const panel = () =>
+    within(steps[0]).getAllByRole("tabpanel")[0] as HTMLElement;
+  expect(panel()).toHaveTextContent("GET /api/v2/drafts/10482 HTTP/1.1");
+  await userEvent.click(
+    within(steps[0]).getByRole("button", { name: "Copy for Burp" }),
+  );
+  expect(writeText).toHaveBeenCalledWith(sections.steps[0].request!.raw);
+  await userEvent.click(within(firstTabs).getByRole("tab", { name: "curl" }));
+  expect(panel()).toHaveTextContent("curl -i -s -g --path-as-is");
+  await userEvent.click(
+    within(steps[0]).getByRole("button", { name: "Copy curl" }),
+  );
+  expect(writeText).toHaveBeenLastCalledWith(sections.steps[0].request!.curl);
+});
+
+it("puts a blocking hit first, then warnings, then passing checks", async () => {
+  renderReport();
+  const panel = await screen.findByRole("region", {
+    name: "Before you submit",
+  });
+  const text = panel.textContent ?? "";
+  const order = [
+    "Bearer token in step 2",
+    "Scope not checked",
+    "Requests to check",
+    "Control step included",
+    "CVSS basis complete",
+  ].map((title) => text.indexOf(title));
+  expect(order.every((index) => index >= 0)).toBe(true);
+  expect([...order].sort((a, b) => a - b)).toEqual(order);
+  // Below the wide layout the passing checks fold into one row.
+  const toggle = within(panel).getByRole("button", { name: "Show" });
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  expect(panel).toHaveTextContent(
+    "Control step included and CVSS basis complete",
+  );
+  await userEvent.click(toggle);
+  expect(within(panel).getByRole("button", { name: "Hide" })).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
 });

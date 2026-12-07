@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { marked, type Token, type Tokens } from "marked";
 import {
   BountyReportError,
+  bountyReportSections,
   canExportBountyReport,
   checkBountyReport,
   checkBountyReportWith,
@@ -530,6 +531,53 @@ describe("redacted reports", () => {
       );
     },
   );
+
+  it("lays out the same redacted text as the Markdown, request by request", () => {
+    const report = withLikelySecret();
+    const { lowConfidenceValues: _values, ...redacted } =
+      redactBountyReport(report);
+    const sections = bountyReportSections(redacted);
+    const markdown = renderRedactedBountyReportMarkdown(redacted);
+    const serialized = JSON.stringify(sections);
+    expect(serialized).not.toContain(unlabelled);
+    expect(serialized).not.toContain(LEAKED_SESSION);
+    expect(sections.steps.map((step) => step.number)).toEqual(
+      report.steps.map((_step, index) => index + 1),
+    );
+    for (const step of sections.steps) {
+      if (step.request) {
+        expect(markdown).toContain(step.request.raw);
+        expect(markdown).toContain(step.request.curl);
+      }
+      if (step.response) expect(markdown).toContain(step.response);
+    }
+    // The redacted body states its own length; curl computes it.
+    const first = sections.steps[0].request!;
+    expect(first.raw).toContain("<REDACTED_HIGH_ENTROPY_1>");
+    expect(first.curl).not.toMatch(/Content-Length/i);
+    expect(sections.title).toBe(report.title);
+    expect(sections.cvss40.vector.startsWith("CVSS:4.0/")).toBe(true);
+    expect(markdown).toContain(sections.cvss40.vector);
+    expect(sections.basis).toHaveLength(11);
+    expect(sections.basis.map((row) => row.kind)).not.toContain("missing");
+  });
+
+  it("refuses to lay out a stored report that does not match its secret list", () => {
+    const { lowConfidenceValues: _values, ...redacted } =
+      redactBountyReport(withLikelySecret());
+    const [first, ...rest] = redacted.secrets;
+    const shifted = {
+      ...redacted,
+      secrets: [
+        {
+          ...first,
+          at: first.at.map((at) => ({ ...at, offset: at.offset + 1 })),
+        },
+        ...rest,
+      ],
+    };
+    expect(() => bountyReportSections(shifted)).toThrow(BountyReportError);
+  });
 
   it("restores a kept value with the Content-Length it was sent with", () => {
     const report = withLikelySecret();
