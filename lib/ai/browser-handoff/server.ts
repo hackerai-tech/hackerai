@@ -40,6 +40,7 @@ import {
   BROWSER_DAEMON_VERSION_FILE_STATUSES,
   BROWSER_CLOSE_PROOF_FAILURES,
   BROWSER_CLOSE_PROOF_PUBLICATIONS,
+  BROWSER_FAILED_OPEN_LISTENER_QUEUES,
   BROWSER_DAEMON_WAIT_DEFERRED,
   BROWSER_DAEMON_OPEN_DEFERRED,
   BROWSER_DAEMON_SESSION_CLOSED,
@@ -1172,6 +1173,15 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // A declaration, not the daemon's active command, its progress or a cause. Absent is
   // unmeasured (older writer or helper, any other argv, count or stage, or budget).
   capture_active_other_command_v1?: "eval";
+  // Opted-in passive status only, a delivered exit3 awaiting_response beside the
+  // selected session's recent sticky OPEN that completed with exit 1 (so no queue
+  // counts above) and its recent live STARTED other wrapper, both matched again
+  // after one sample of the selected daemon's own listener: which connection kinds
+  // were visible (pending not yet accepted, held accepted by that daemon PID). They
+  // may include the helper's own connection. Not which client, command or lock
+  // owner, request acceptance or a cause. Absent is unmeasured (older helper, any
+  // unverified sample or record, budget, cap or any other stage or exit).
+  capture_failed_open_listener_queue_v1?: (typeof BROWSER_FAILED_OPEN_LISTENER_QUEUES)[number];
   capture_close_receipt_version?: 1;
   capture_close_receipt_status?:
     "unavailable" | "not_observed" | "unreadable" | "recorded";
@@ -1655,6 +1665,7 @@ export async function captureBrowserFrame(
         | "capture_open_start_write_order_v1"
         | "capture_open_preconnect_held_v1"
         | "capture_active_other_command_v1"
+        | "capture_failed_open_listener_queue_v1"
         | "capture_close_receipt_version"
         | "capture_close_receipt_status"
         | "capture_close_phase"
@@ -2091,6 +2102,40 @@ export async function captureBrowserFrame(
                 )
                   precondition.capture_active_other_command_v1 = "eval";
               }
+              // Only this request's own OPEN opt-in, at its status lookup's delivered
+              // exit3 (never an SDK wait origin), beside the same published records the
+              // helper rechecked; its OPEN failed, so the queue counts above are absent.
+              const failedOpenQueue = parsed?.fq1;
+              if (
+                stage === "stream_status" &&
+                code === 3 &&
+                deferDuringOpen &&
+                statusRejection?.error === error &&
+                statusRejection.phase === "wait" &&
+                statusRejection.timeoutOrigin === undefined &&
+                precondition.capture_deadline_phase === "awaiting_response" &&
+                // The helper never sends both codes; either beside the other is malformed.
+                parsed?.q1 === undefined &&
+                precondition.capture_open_receipt_status === "recorded" &&
+                precondition.capture_open_phase === "completed" &&
+                precondition.capture_open_exit_code === 1 &&
+                precondition.capture_open_session_matches === true &&
+                (precondition.capture_open_age === "lt10s" ||
+                  precondition.capture_open_age === "lt60s") &&
+                precondition.capture_wrapper_action === "other" &&
+                precondition.capture_wrapper_phase === "started" &&
+                precondition.capture_wrapper_session_matches === true &&
+                precondition.capture_wrapper_process_visibility ===
+                  "same_incarnation_visible" &&
+                (precondition.capture_wrapper_age === "lt10s" ||
+                  precondition.capture_wrapper_age === "lt60s") &&
+                Number.isInteger(failedOpenQueue) &&
+                failedOpenQueue >= 0 &&
+                failedOpenQueue < BROWSER_FAILED_OPEN_LISTENER_QUEUES.length &&
+                Buffer.byteLength(stdout, "utf8") <= 544
+              )
+                precondition.capture_failed_open_listener_queue_v1 =
+                  BROWSER_FAILED_OPEN_LISTENER_QUEUES[failedOpenQueue];
               const openIdle = parsed?.open_idle;
               if (
                 precondition.capture_open_receipt_status === "recorded" &&

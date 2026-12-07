@@ -167,6 +167,19 @@ export const BROWSER_CLOSE_PROOF_PUBLICATIONS = [
   "published",
 ] as const;
 
+// Wire code fq1 is the index (bit1 pending, bit2 held), each at least one. Only an
+// opted-in fresh status's awaiting_response deadline beside the selected session's
+// recent sticky OPEN that completed with exit 1 and its recent live STARTED other
+// wrapper, both matched again on one reread after a single sample of the selected
+// daemon's own listener. The counts may include this helper's own connection. Not
+// which client, command or lock owner, request acceptance or a cause; never a count.
+export const BROWSER_FAILED_OPEN_LISTENER_QUEUES = [
+  "empty",
+  "pending_only",
+  "held_only",
+  "mixed",
+] as const;
+
 export const BROWSER_DAEMON_DEADLINE_PHASES = [
   "connecting",
   "awaiting_response",
@@ -435,6 +448,26 @@ function openStillStarted(before, sessionKey) {
       wrapperProcess(identity) === 3;
   } catch { return false; }
 }
+const recent = at => ['lt10s', 'lt60s'].includes(receiptAge(at));
+/** After the fq1 sample, reread each bounded receipt once. True only when both still show
+ * the same selected STARTED other wrapper (timestamp and PID/start identity) and the same
+ * sticky OPEN completed with exit 1, both still recent, with that exact wrapper incarnation
+ * still visible. Consistent observations, not a cause. Any doubt is false.
+ */
+function failedOpenStillBeside(before, open, sessionKey) {
+  try {
+    const latest = readReceipt('wrapper-receipt.json');
+    const sticky = readReceipt('open-receipt.json');
+    const identity = latest?.process;
+    return validReceipt(latest) && latest.action === 'other' && latest.phase === 'started' &&
+      latest.session_key === sessionKey && latest.at === before.at && recent(latest.at) &&
+      Array.isArray(identity) && Array.isArray(before.process) && identity.length === 3 &&
+      before.process.length === 3 && identity.every((value, index) => value === before.process[index]) &&
+      validReceipt(sticky) && sticky.action === 'open' && sticky.phase === 'completed' &&
+      sticky.exit === 1 && sticky.session_key === sessionKey && sticky.at === open.at &&
+      recent(sticky.at) && wrapperProcess(identity) === 3;
+  } catch { return false; }
+}
 /** Return finite observations only; session keys and private paths stay local. */
 function wrapperReceipt() {
   try {
@@ -588,6 +621,18 @@ function wrapperReceipt() {
       // it will create or a cause; never the values.
       result.op1 = 1;
     }
+    // fq1: an opted-in status's own deadline beside the selected session's recent sticky
+    // OPEN that completed with exit 1 (so no q1) and its recent live STARTED other wrapper.
+    // One sample with the existing scanner and its 20 ms budget, before this helper closes
+    // its connection, then one reread of both records. A diagnostic only; finish() never
+    // decides with it and appends it last.
+    if (deferOpen && queueSnapshot && open?.session_key === sessionKey && open.phase === 'completed' &&
+        open.exit === 1 && recent(open.at) && receipt.action === 'other' && receipt.phase === 'started' &&
+        receipt.session_key === sessionKey && result.w1 === 3 && recent(receipt.at)) {
+      const queue = listenerQueue(20000000n);
+      if (queue && failedOpenStillBeside(receipt, open, sessionKey))
+        result.fq1 = (queue.pending > 0 ? 1 : 0) + (queue.held.size > 0 ? 2 : 0);
+    }
     // c1: an opted-in status whose selected socket had no entry and no close proof,
     // beside the selected session's recent sticky CLOSE that completed with exit 0 and
     // is the latest wrapper's same completed exit-0 CLOSE (session and timestamp). Its
@@ -688,7 +733,8 @@ function ownedStreamPort(root, sockets, address) {
  * lock holder, Chromium state or a cause. Requires the same daemon PID to hold the
  * one selected listener; a bound, other-state, unowned, truncated, slow or drifting
  * view returns undefined. Returns the local PID, listener inode, pending count and held
- * inode set; only queueTuple's counts leave. Paths, PIDs, inodes and rows stay local.
+ * inode set; only queueTuple's counts leave (or fq1's presence bits). Paths, PIDs, inodes
+ * and rows stay local.
  */
 function listenerQueue(budget = 200000000n) {
   try {
@@ -851,6 +897,9 @@ function finish(code, value) {
     // unchanged, then appended last only when it still fits; it never displaces a field.
     const closePublication = value?.c1;
     if (closePublication !== undefined) delete value.c1;
+    // fq1 likewise, appended after it (the two never share an exit).
+    const failedOpenQueue = value?.fq1;
+    if (failedOpenQueue !== undefined) delete value.fq1;
     // Drop optional codes newest first at the parser cap. The unchecked CLI
     // fallback [1, 0] yields to cp1 (exit2) or e1 (exit3) when that swap alone fits.
     if (value?.op1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.op1;
@@ -876,6 +925,9 @@ function finish(code, value) {
     if (closePublication !== undefined &&
         Buffer.byteLength(JSON.stringify({ ...value, c1: closePublication })) <= 544)
       value = { ...value, c1: closePublication };
+    if (failedOpenQueue !== undefined &&
+        Buffer.byteLength(JSON.stringify({ ...value, fq1: failedOpenQueue })) <= 544)
+      value = { ...value, fq1: failedOpenQueue };
   }
   // Helper-selected disposition, not actual exit delivery; exit3 is only this
   // helper's own deadline.
@@ -1058,7 +1110,8 @@ type BrowserDaemonRequest =
     }
   // defer_wait lets a fresh passive preview yield to a verified active WAIT;
   // defer_open lets its deadline report a verified still-running plain OPEN,
-  // and adds one local pre-connect queue sample beside it for an exit3 code.
+  // and adds one local pre-connect queue sample beside it for an exit3 code,
+  // or one deadline sample beside a recent failed OPEN for fq1.
   // The helper strips both and sends this same strict request otherwise.
   | {
       action: "stream_status";

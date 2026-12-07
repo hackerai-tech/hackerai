@@ -6111,3 +6111,234 @@ it("requires the fixed pause exception line and preserves the SDK timeout classi
     pause_http_status: "none",
   });
 });
+
+/** The failed-OPEN regime: a delivered status deadline after the selected session's sticky
+ * OPEN completed with exit 1 (no q1), beside its live STARTED other wrapper. */
+const failedOpenPacket = (override: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    deadline: [1, "awaiting_response"],
+    ...startedSelectedWrapper,
+    wrapper_action: "other",
+    w1: 3,
+    k1: 6,
+    l1: [1, 1, 1],
+    ...successfulSelectedOpen,
+    open_exit: 1,
+    close_receipt: [1, "not_observed"],
+    cv: [1, 0],
+    fq1: 3,
+    private: "PRIVATE",
+    ...override,
+  });
+
+it.each<[number, string, string, string]>([
+  [0, "empty", "lt10s", "lt10s"],
+  [1, "pending_only", "lt60s", "lt60s"],
+  [2, "held_only", "lt10s", "lt60s"],
+  [3, "mixed", "lt60s", "lt10s"],
+])(
+  "projects only the failed-OPEN listener queue %i as %s at the opted-in status deadline",
+  async (fq1, label, openAge, wrapperAge) => {
+    const ages = { open_age: openAge, wrapper_age: wrapperAge };
+    const { context, requests } = await observeOpenGetFailure(
+      failedOpenPacket({ ...ages, fq1 }),
+    );
+    const { capture_failed_open_listener_queue_v1: projected, ...rest } =
+      context;
+    expect(projected).toBe(label);
+    // The same strict rejection and context as an older helper's packet.
+    expect(rest).toEqual(
+      (
+        await observeOpenGetFailure(
+          failedOpenPacket({ ...ages, fq1: undefined }),
+        )
+      ).context,
+    );
+    expect(rest).toMatchObject({
+      capture_stage: "stream_status",
+      capture_error_kind: "command_exit",
+      capture_command_exit_code: 3,
+      capture_deadline_phase: "awaiting_response",
+      capture_wrapper_action: "other",
+      capture_wrapper_phase: "started",
+      capture_wrapper_age: wrapperAge,
+      capture_wrapper_process_visibility: "same_incarnation_visible",
+      capture_open_phase: "completed",
+      capture_open_exit_code: 1,
+      capture_open_age: openAge,
+    });
+    expect(rest).not.toHaveProperty("capture_daemon_socket_queue_version");
+    expect(rest).not.toHaveProperty("capture_active_other_command_v1");
+    // One unchanged opted-in status request; no bridge, screenshot or retry.
+    expect(requests).toEqual([
+      {
+        action: "stream_status",
+        defer_wait: true,
+        defer_open: true,
+        recognize_closed: true,
+        observe_progress: true,
+      },
+    ]);
+    expect(JSON.stringify(context)).not.toContain("PRIVATE");
+  },
+);
+
+it.each([4, -1, 1.5, "1", true, [1], [1, 3], null, {}])(
+  "keeps every prior field and omits the failed-OPEN queue label for the malformed code %j",
+  async (fq1) => {
+    const { context } = await observeOpenGetFailure(failedOpenPacket({ fq1 }));
+    expect(context).toEqual(
+      (await observeOpenGetFailure(failedOpenPacket({ fq1: undefined })))
+        .context,
+    );
+    expect(context).not.toHaveProperty("capture_failed_open_listener_queue_v1");
+  },
+);
+
+it.each<[string, ObservedOpenGet]>([
+  [
+    "an older helper",
+    () => observeOpenGetFailure(failedOpenPacket({ fq1: undefined })),
+  ],
+  ...(
+    [
+      ["a successful OPEN", { open_exit: 0 }],
+      ["an OPEN that exited 2", { open_exit: 2 }],
+      ["an unclassified OPEN exit", { open_exit: "other" }],
+      ["a still-running OPEN", { open_phase: "started", open_exit: "none" }],
+      ["a lt5m OPEN", { open_age: "lt5m" }],
+      ["an older OPEN", { open_age: "older" }],
+      ["an unknown OPEN age", { open_age: "unknown" }],
+      ["another session's OPEN", { open_session_matches: false }],
+      [
+        "an unrecorded OPEN",
+        {
+          open_receipt_status: "not_observed",
+          open_phase: undefined,
+          open_exit: undefined,
+          open_session_matches: undefined,
+          open_age: undefined,
+        },
+      ],
+      ["a lt5m wrapper", { wrapper_age: "lt5m" }],
+      [
+        "a completed latest wrapper",
+        { wrapper_phase: "completed", wrapper_exit: 0 },
+      ],
+      ["another session's wrapper", { wrapper_session_matches: false }],
+      ["a changed wrapper incarnation", { w1: 2 }],
+      ["unmeasured wrapper visibility", { w1: undefined }],
+      ["a latest OPEN wrapper", { wrapper_action: "open" }],
+      ["a latest CLOSE wrapper", { wrapper_action: "close" }],
+      ["a connecting deadline", { deadline: [1, "connecting"] }],
+      ["a partial-response deadline", { deadline: [1, "partial_response"] }],
+      ["a verified queue count", { q1: [1, 1, 1] }],
+    ] as Array<[string, Record<string, unknown>]>
+  ).map(
+    ([name, override]) =>
+      [name, () => observeOpenGetFailure(failedOpenPacket(override))] as [
+        string,
+        ObservedOpenGet,
+      ],
+  ),
+  ...[2, 4, 5, 6].map(
+    (exitCode) =>
+      [
+        `a delivered exit ${exitCode}`,
+        () => observeOpenGetFailure(failedOpenPacket(), { exitCode }),
+      ] as [string, ObservedOpenGet],
+  ),
+  [
+    "a status without the OPEN opt-in",
+    () =>
+      observeOpenGetFailure(failedOpenPacket(), {
+        options: { ...openGetOptions, deferDuringOpen: false },
+      }),
+  ],
+  [
+    "the owned-port lookup",
+    async () => ({
+      context: await observeDaemonFailure(3, failedOpenPacket()),
+    }),
+  ],
+  [
+    "the fresh screenshot",
+    () => observeOpenGetFailure(failedOpenPacket(), { action: "screenshot" }),
+  ],
+])("omits the failed-OPEN queue label for %s", async (_case, observe) => {
+  const { context } = await observe();
+  expect(context).not.toHaveProperty("capture_failed_open_listener_queue_v1");
+  expect(JSON.stringify(context)).not.toContain("PRIVATE");
+});
+
+it("omits the failed-OPEN queue label when the start request itself rejects with the packet", async () => {
+  const sandbox = fixture();
+  const error = new CommandExitError({
+    exitCode: 3,
+    stderr: "PRIVATE",
+    stdout: failedOpenPacket(),
+  });
+  // No handle is returned, so no delivered helper exit is observed.
+  sandbox.commands.run.mockRejectedValue(error);
+  const observe = jest.fn();
+  await expect(
+    captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      true,
+      undefined,
+      observe,
+      openGetOptions,
+    ),
+  ).rejects.toBe(error);
+  const context = observe.mock.calls[0][0];
+  expect(context).toMatchObject({
+    capture_stage: "stream_status",
+    capture_command_exit_code: 3,
+    capture_open_exit_code: 1,
+  });
+  expect(context).not.toHaveProperty("capture_failed_open_listener_queue_v1");
+});
+
+it.each([544, 545])(
+  "keeps the unchanged parser cap for a %s-byte packet carrying the failed-OPEN queue code",
+  async (bytes) => {
+    const packet = failedOpenPacket();
+    expect(packet.length).toBeLessThan(544);
+    const { context } = await observeOpenGetFailure(
+      packet + " ".repeat(bytes - packet.length),
+    );
+    if (bytes === 544)
+      expect(context.capture_failed_open_listener_queue_v1).toBe("mixed");
+    // Over the cap the whole packet stays unparsed, exactly as before.
+    else
+      expect(context).toEqual({
+        capture_stage: "stream_status",
+        capture_error_kind: "command_exit",
+        capture_command_exit_code: 3,
+      });
+  },
+);
+
+it.each<[number, string | undefined]>([
+  [544, "mixed"],
+  [545, undefined],
+])(
+  "applies the UTF-8 byte cap only to the failed-OPEN queue code in a %i-byte packet",
+  async (bytes, label) => {
+    const padding = bytes - Buffer.byteLength(failedOpenPacket({ pad: "é" }));
+    const packet = failedOpenPacket({ pad: "é" + " ".repeat(padding) });
+    expect(Buffer.byteLength(packet)).toBe(bytes);
+    expect(packet.length).toBe(bytes - 1);
+
+    const { context } = await observeOpenGetFailure(packet);
+    const { capture_failed_open_listener_queue_v1: projected, ...priorFields } =
+      context;
+    expect(projected).toBe(label);
+    expect(priorFields).toEqual(
+      (await observeOpenGetFailure(failedOpenPacket({ fq1: undefined })))
+        .context,
+    );
+  },
+);
