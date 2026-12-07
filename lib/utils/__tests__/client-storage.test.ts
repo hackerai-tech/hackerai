@@ -80,6 +80,21 @@ describe("client-storage selected model", () => {
       },
     );
 
+    it("keeps the migrated tier when the store rejects the rewrite", () => {
+      window.localStorage.setItem(STORAGE_KEY, "hackerai-standard");
+      // A full or blocked store used to turn the saved choice into Auto.
+      const setItem = jest
+        .spyOn(Storage.prototype, "setItem")
+        .mockImplementation(() => {
+          throw new Error("QuotaExceededError");
+        });
+      try {
+        expect(readSelectedModel()).toBe("hackerai-fast");
+      } finally {
+        setItem.mockRestore();
+      }
+    });
+
     it("migrates removed Grok ids to hackerai-fast", () => {
       window.localStorage.setItem(STORAGE_KEY, "grok-4.1");
       expect(readSelectedModel()).toBe("hackerai-fast");

@@ -484,7 +484,11 @@ export const readSelectedModel = (): SelectedModel | null => {
     if (coerced) {
       // If the stored value was a legacy underlying-model id, rewrite it.
       if (raw !== coerced) {
-        window.localStorage.setItem(SELECTED_MODEL_STORAGE_KEY, coerced);
+        try {
+          window.localStorage.setItem(SELECTED_MODEL_STORAGE_KEY, coerced);
+        } catch {
+          // A full or blocked store must not drop the migrated selection.
+        }
       }
       return coerced;
     }
