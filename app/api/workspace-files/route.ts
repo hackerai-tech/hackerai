@@ -188,10 +188,30 @@ function describeLocalReaderDispatch(error: unknown): Diagnostics {
   }
 }
 
+const TARGET_FINGERPRINT = /^[a-f0-9]{64}$/;
+
+/** Hash of the validated, fenced sandbox the adapter passed to connect. A
+ * reader failure or unexpected value drops only this field. */
+function describeConnectTarget(access: WorkspaceAccess): Diagnostics {
+  try {
+    const fingerprint = access.connectTargetFingerprint?.();
+    return typeof fingerprint === "string" &&
+      TARGET_FINGERPRINT.test(fingerprint)
+      ? { connect_target_fingerprint: fingerprint }
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 /** Closed SDK/transport labels for an unexpected Cloud resume connect
  * rejection. The status is the error's reported statusCode, not an observed
- * response; the conflict signal exists only for an SDK 409. */
-function describeCloudConnect(error: unknown): Diagnostics {
+ * response; the conflict signal exists only for an SDK 409. Only an SDK 409
+ * guest-agent conflict includes a fingerprint for correlation with Agent connects. */
+function describeCloudConnect(
+  error: unknown,
+  access: WorkspaceAccess,
+): Diagnostics {
   try {
     const context = checkpointCloudErrorContext(error);
     const conflict = getE2BConnectConflictMessageSignal(error);
@@ -207,6 +227,9 @@ function describeCloudConnect(error: unknown): Diagnostics {
               : { connect_transport_code: context.cloud_transport_code }),
           }),
       ...(conflict ? { connect_conflict_message_signal: conflict } : {}),
+      ...(conflict === "guest_agent_unresponsive"
+        ? describeConnectTarget(access)
+        : {}),
     };
   } catch {
     // Optional detail must not drop the existing rejection fields.
@@ -334,7 +357,7 @@ function describeFailure(
           ...(access.reader === "cloud" &&
           access.step === "connect" &&
           action === "resume"
-            ? describeCloudConnect(error)
+            ? describeCloudConnect(error, access)
             : {}),
         }
       : {}),

@@ -2,6 +2,7 @@ import { Sandbox } from "@e2b/code-interpreter";
 import { NotFoundError } from "e2b";
 import { z } from "zod";
 import { getE2BClusterRouting } from "@/lib/ai/tools/utils/e2b-cluster";
+import { fingerprintE2BTarget } from "@/lib/ai/tools/utils/e2b-target-fingerprint";
 import {
   readCloudWorkspaceState,
   assertCloudWorkspaceAvailable,
@@ -105,7 +106,18 @@ export async function accessCloudWorkspaceFiles(
     return { state: "missing" as const };
   // Reading files must not shorten a concurrently running Agent's sandbox lease.
   progress.step = "connect";
-  const sandbox = await Sandbox.connect(sandboxId, options);
+  const connectId = sandboxId;
+  let sandbox: Sandbox;
+  try {
+    sandbox = await Sandbox.connect(connectId, options);
+  } catch (error) {
+    if (input.action === "resume") {
+      // The route reads this only for its qualifying connect failure.
+      progress.connectTargetFingerprint = () =>
+        fingerprintE2BTarget(cluster.cluster, connectId);
+    }
+    throw error;
+  }
   progress.step = "fence";
   await assertCloudWorkspaceAvailable(userId, sandboxId);
   const request =

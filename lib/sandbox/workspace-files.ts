@@ -123,6 +123,10 @@ export const RECOVERY_WORKSPACE_PHASES = [
 export type WorkspaceAccessProgress = {
   step?: (typeof WORKSPACE_ACCESS_STEPS)[number];
   recoveryWorkspacePhase?: (typeof RECOVERY_WORKSPACE_PHASES)[number];
+  /** Cloud only: lazily hashes the cluster and sandbox ID passed to connect,
+   * set after owner/template validation and the availability fence. Call it
+   * only for a qualifying connect failure; the raw ID never leaves the adapter. */
+  connectTargetFingerprint?: () => string | null;
 };
 
 export class WorkspaceFileError extends Error {

@@ -1,7 +1,10 @@
 import { Sandbox } from "@e2b/code-interpreter";
 import { NotFoundError } from "e2b";
 import { accessCloudWorkspaceFiles } from "../cloud-workspace-files";
-import { workspaceRequest } from "../workspace-files";
+import {
+  workspaceRequest,
+  type WorkspaceAccessProgress,
+} from "../workspace-files";
 import {
   assertCloudWorkspaceAvailable,
   readCloudWorkspaceState,
@@ -171,6 +174,46 @@ it.each([
       ),
     ).rejects.toBe(failure);
     expect(progress).toEqual({ step });
+  },
+);
+it.each([
+  // SHA-256 of "e2b-connect:v1:<cluster>:sandbox", the Agent worker's domain.
+  [
+    "us",
+    "us-east-1",
+    "8d4da71ba7e364a143197488d6337964d111f0b73e1780471e78cbc3b01f267b",
+  ],
+  [
+    "eu",
+    "eu-central-1",
+    "5bc26c5bc59101dee88f5aad1999e9230e0a0d9456c2c318b70c1e45b6e1907d",
+  ],
+] as const)(
+  "fingerprints the %s cluster sandbox passed to a failed resume connect",
+  async (_cluster, region, expected) => {
+    const saved = { ...process.env };
+    process.env.E2B_EU_API_KEY = "test-eu-key";
+    delete process.env.E2B_EU_TEMPLATE;
+    try {
+      const failure = new Error("provider detail");
+      jest.mocked(Sandbox.connect).mockRejectedValueOnce(failure);
+      const progress: WorkspaceAccessProgress = {};
+      await expect(
+        accessCloudWorkspaceFiles(
+          "owner",
+          region,
+          input({ action: "resume", sandboxId: "sandbox" }),
+          progress,
+        ),
+      ).rejects.toBe(failure);
+      expect(jest.mocked(Sandbox.connect).mock.calls[0][0]).toBe("sandbox");
+      expect(progress.step).toBe("connect");
+      expect(progress.connectTargetFingerprint?.()).toBe(expected);
+      // Only the hash is readable; the progress record carries no raw target.
+      expect(JSON.stringify(progress)).toBe('{"step":"connect"}');
+    } finally {
+      process.env = saved;
+    }
   },
 );
 it("reads without changing a running Agent's sandbox timeout", async () => {

@@ -602,11 +602,20 @@ describe("POST rejection diagnostics", () => {
   });
 
   describe("Cloud resume connect failures", () => {
-    const failCloudAt = (step: string, error: unknown) =>
+    const TARGET =
+      "8d4da71ba7e364a143197488d6337964d111f0b73e1780471e78cbc3b01f267b";
+    // Every case installs the adapter's target reader, so the cases without a
+    // fingerprint below are controls rather than missing fixtures.
+    const failCloudAt = (
+      step: string,
+      error: unknown,
+      fingerprint: () => string | null = () => TARGET,
+    ) =>
       jest
         .mocked(accessCloudWorkspaceFiles)
         .mockImplementation(async (_userId, _region, _input, progress = {}) => {
           (progress as { step?: string }).step = step;
+          progress.connectTargetFingerprint = fingerprint;
           throw error;
         });
     const resume = () =>
@@ -623,6 +632,21 @@ describe("POST rejection diagnostics", () => {
         new SandboxError(`409: Sandbox sbx-${MARKER} is in pausing state`),
         { statusCode: 409 },
       );
+    const guestAgent = () =>
+      Object.assign(
+        new SandboxError(
+          `409: Sandbox sbx-${MARKER} guest agent was not responding`,
+        ),
+        { statusCode: 409 },
+      );
+    const guestAgentFields = {
+      ...unexpected,
+      error_name: "other",
+      failed_step: "connect",
+      connect_error_kind: "sandbox_error",
+      connect_reported_status: 409,
+      connect_conflict_message_signal: "guest_agent_unresponsive",
+    };
     const fetchFailed = () =>
       new TypeError("fetch failed", {
         cause: Object.assign(new Error(`read ECONNRESET ${MARKER}.e2b.app`), {
@@ -670,7 +694,64 @@ describe("POST rejection diagnostics", () => {
       });
     });
 
+    it("names the connect target only for an SDK 409 guest-agent conflict", async () => {
+      failCloudAt("connect", guestAgent());
+      await expectRejection(POST(resume()), 503, "workspace_unavailable", {
+        ...guestAgentFields,
+        connect_target_fingerprint: TARGET,
+      });
+      // The same text outside the SDK's conflict class is not a trusted signal.
+      failCloudAt(
+        "connect",
+        Object.assign(new Error("409: guest agent was not responding"), {
+          statusCode: 409,
+        }),
+      );
+      await expectRejection(POST(resume()), 503, "workspace_unavailable", {
+        ...unexpected,
+        error_name: "other",
+        failed_step: "connect",
+        connect_error_kind: "other_error",
+        connect_reported_status: 409,
+      });
+    });
+
+    it.each([
+      [
+        "throws",
+        () => {
+          throw new Error(MARKER);
+        },
+      ],
+      ["has no valid target", () => null],
+      ["returns a raw identifier", () => `sbx-${MARKER}`],
+    ])(
+      "keeps the existing guest-agent fields when the target reader %s",
+      async (_label, fingerprint) => {
+        failCloudAt("connect", guestAgent(), fingerprint);
+        await expectRejection(
+          POST(resume()),
+          503,
+          "workspace_unavailable",
+          guestAgentFields,
+        );
+      },
+    );
+
     it("keeps list connect and resume fence failures to the existing fields", async () => {
+      failCloudAt("connect", guestAgent());
+      await expectRejection(POST(sensitive()), 503, "workspace_unavailable", {
+        ...unexpected,
+        action: "list",
+        error_name: "other",
+        failed_step: "connect",
+      });
+      failCloudAt("fence", guestAgent());
+      await expectRejection(POST(resume()), 503, "workspace_unavailable", {
+        ...unexpected,
+        error_name: "other",
+        failed_step: "fence",
+      });
       failCloudAt("connect", conflict());
       await expectRejection(POST(sensitive()), 503, "workspace_unavailable", {
         ...unexpected,
