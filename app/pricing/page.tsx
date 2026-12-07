@@ -35,8 +35,7 @@ export const metadata: Metadata = {
   },
 };
 
-// Signed-in users need their account's pricing offer on this public route.
-export const dynamic = "force-dynamic";
+export const dynamic = "force-static";
 
 const externalLinkClassName =
   "inline-flex items-center gap-2 rounded-sm text-sm font-medium text-foreground underline underline-offset-4 hover:text-foreground/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
