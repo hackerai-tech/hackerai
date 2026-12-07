@@ -165,6 +165,8 @@ export function planLateRenewalRestart({
   if (subscription.pause_collection) return skip("collection_paused");
   if (subscription.schedule) return skip("subscription_schedule");
   if (subscription.pending_update) return skip("pending_update");
+  // Stripe refuses negative invoice items on automatic-tax invoices.
+  if (subscription.automatic_tax?.enabled) return skip("automatic_tax");
   if (subscription.trial_end && subscription.trial_end > nowSeconds) {
     return skip("trialing");
   }
@@ -215,7 +217,8 @@ const isDefinitiveRejection = (error: unknown): boolean => {
     typeof status === "number" &&
     status >= 400 &&
     status < 500 &&
-    status !== 409
+    status !== 409 &&
+    status !== 429
   );
 };
 
@@ -225,6 +228,13 @@ const NEVER_CREDITED_SKIPS = new Set([
   "invoice_period_unknown",
   "not_late",
 ]);
+
+/**
+ * Longer than one delivery can run. A younger credit may belong to a
+ * concurrent delivery that is about to reset the anchor, so only a later
+ * redelivery may remove it.
+ */
+const IN_FLIGHT_CREDIT_SECONDS = 15 * 60;
 
 /**
  * Restart the billing period of a renewal that was recovered late.
@@ -238,7 +248,7 @@ export async function restartPeriodAfterLateRenewal(
   stripe: Stripe,
   input: RestartInput,
 ): Promise<LateRenewalRestartResult> {
-  const { invoice, customerId } = input;
+  const { invoice, customerId, nowSeconds } = input;
   const fail = (
     reason: string,
     creditOutstanding: boolean,
@@ -249,6 +259,15 @@ export async function restartPeriodAfterLateRenewal(
     creditOutstanding,
     retry,
   });
+
+  // On-time renewals are the common case and cost no Stripe calls.
+  const invoicePlan = planLateRenewalRestart(input);
+  if (
+    invoicePlan.kind === "skip" &&
+    NEVER_CREDITED_SKIPS.has(invoicePlan.reason)
+  ) {
+    return { kind: "skipped", reason: invoicePlan.reason };
+  }
 
   // The caller's snapshot predates its own credit reset; a concurrent
   // delivery may have restarted the period since.
@@ -271,22 +290,36 @@ export async function restartPeriodAfterLateRenewal(
       subscription: subscription.id,
       subscription_details: anchorReset,
     });
-  const ownPendingItems = async () =>
-    (
-      await stripe.invoiceItems.list({
-        customer: customerId,
-        pending: true,
-        limit: 100,
-      })
-    ).data.filter((item) => item.metadata?.[SOURCE_INVOICE_KEY] === invoice.id);
-  const removeCredit = async (): Promise<boolean> => {
+  const pendingItems = async () => {
+    const page = await stripe.invoiceItems.list({
+      customer: customerId,
+      pending: true,
+      limit: 100,
+    });
+    const own = page.data.filter(
+      (item) => item.metadata?.[SOURCE_INVOICE_KEY] === invoice.id,
+    );
+    return {
+      own,
+      // Anything else pending would be netted into the previewed amount.
+      foreign: page.has_more || own.length !== page.data.length,
+    };
+  };
+  const removeCredit = async (
+    force = false,
+  ): Promise<"removed" | "in_flight" | "failed"> => {
     try {
-      for (const item of await ownPendingItems()) {
-        await stripe.invoiceItems.del(item.id);
+      const { own } = await pendingItems();
+      if (
+        !force &&
+        own.some((item) => nowSeconds - item.date < IN_FLIGHT_CREDIT_SECONDS)
+      ) {
+        return "in_flight";
       }
-      return true;
+      for (const item of own) await stripe.invoiceItems.del(item.id);
+      return "removed";
     } catch {
-      return false;
+      return "failed";
     }
   };
 
@@ -305,9 +338,10 @@ export async function restartPeriodAfterLateRenewal(
     } catch {
       return fail(`cleanup: ${reason}`, true, true);
     }
-    return (await removeCredit())
+    const removal = await removeCredit();
+    return removal === "removed"
       ? { kind: "skipped", reason }
-      : fail(`cleanup: ${reason}`, true, true);
+      : fail(`cleanup_${removal}: ${reason}`, true, true);
   };
 
   const plan = planLateRenewalRestart({ ...input, subscription });
@@ -323,7 +357,10 @@ export async function restartPeriodAfterLateRenewal(
   const regularCents = plan.billingMode === "flexible" ? invoice.total : 0;
   let creditCents: number;
   try {
-    const existing = await ownPendingItems();
+    const { own: existing, foreign } = await pendingItems();
+    // The credit is sized from the preview total, so an unrelated pending
+    // charge would be waived along with the blocked days.
+    if (foreign) return await skipWithoutCredit("other_pending_items");
     const standingCents = -existing.reduce(
       (total, item) => total + item.amount,
       0,
@@ -382,6 +419,15 @@ export async function restartPeriodAfterLateRenewal(
       return await skipWithoutCredit("credit_not_applied");
     }
   } catch (error) {
+    if (isDefinitiveRejection(error)) {
+      // A missing key permission or a refused credit: redelivery cannot help.
+      const removal = await removeCredit();
+      return fail(
+        `prepare: ${errorReason(error)}`,
+        removal !== "removed",
+        removal === "in_flight",
+      );
+    }
     // The credit write may have landed; a redelivery reuses or removes it.
     return fail(`prepare: ${errorReason(error)}`, true, true);
   }
@@ -422,9 +468,11 @@ export async function restartPeriodAfterLateRenewal(
     if (!isDefinitiveRejection(error)) {
       return fail(`update: ${errorReason(error)}`, true, true);
     }
+    // Every delivery shares the update's idempotency key, so none of them can
+    // still commit the reset this credit was written for.
     return fail(
       `update: ${errorReason(error)}`,
-      !(await removeCredit()),
+      (await removeCredit(true)) !== "removed",
       false,
     );
   }

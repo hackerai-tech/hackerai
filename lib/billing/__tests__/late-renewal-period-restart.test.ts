@@ -22,6 +22,8 @@ type PendingItem = {
   id: string;
   amount: number;
   metadata: Record<string, string>;
+  /** Creation time; older than any delivery still in flight by default. */
+  date?: number;
 };
 
 /**
@@ -84,7 +86,7 @@ function fixture({
 
   const calls: string[] = [];
   let live = subscription;
-  let items = [...pending];
+  let items = pending.map((item) => ({ date: now - 3600, ...item }));
   const retrieve = jest.fn(async () => live);
   const createPreview = jest.fn(async () => ({
     total:
@@ -94,11 +96,11 @@ function fixture({
     currency: "usd",
     starting_balance: startingBalance,
   }));
-  const list = jest.fn(async () => ({ data: items }));
+  const list = jest.fn(async () => ({ data: items, has_more: false }));
   const create = jest.fn(
     async (params: { amount: number; metadata: Record<string, string> }) => {
       calls.push("credit");
-      items.push({ id: "ii_new", ...params });
+      items.push({ id: "ii_new", date: now, ...params });
       return params;
     },
   );
@@ -129,6 +131,7 @@ function fixture({
     calls,
     subscription,
     create,
+    list,
     retrieve,
     update,
     pendingAmounts: () => items.map((item) => item.amount),
@@ -206,6 +209,8 @@ describe("late renewal period restart", () => {
       kind: "skipped",
       reason: "not_late",
     });
+    // On-time renewals are the common case and cost no Stripe calls.
+    expect(f.retrieve).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -222,6 +227,7 @@ describe("late renewal period restart", () => {
     ["subscription_schedule", { subscription: { schedule: "sub_sched_1" } }],
     ["collection_paused", { subscription: { pause_collection: {} } }],
     ["billing_mode_unknown", { billingMode: "other" }],
+    ["automatic_tax", { subscription: { automatic_tax: { enabled: true } } }],
     [
       "not_monthly",
       {
@@ -316,6 +322,54 @@ describe("late renewal period restart", () => {
     expect(f.pendingAmounts()).toEqual([-900]);
   });
 
+  it("leaves a fresh credit to the delivery that may still reset the anchor", async () => {
+    // A concurrent delivery wrote it seconds ago and has not marked the
+    // subscription yet; deleting it would let that reset bill the blocked days.
+    const f = fixture({
+      subscription: { cancel_at_period_end: true },
+      pending: [
+        {
+          id: "ii_fresh",
+          amount: -2800,
+          date: NOW - 5,
+          metadata: { [SOURCE_KEY]: "in_late" },
+        },
+      ],
+    });
+
+    const result = await f.run();
+
+    expect(f.pendingAmounts()).toEqual([-2800]);
+    expect(result).toMatchObject({
+      kind: "failed",
+      creditOutstanding: true,
+      retry: true,
+    });
+  });
+
+  it("does not waive an unrelated pending charge along with the blocked days", async () => {
+    const f = fixture({
+      pending: [{ id: "ii_usage", amount: 25, metadata: {} }],
+    });
+
+    await expect(f.run()).resolves.toEqual({
+      kind: "skipped",
+      reason: "other_pending_items",
+    });
+    expect(f.calls).toEqual([]);
+  });
+
+  it("does not ask for redelivery when Stripe refuses the credit outright", async () => {
+    // A key without the permission would otherwise fail every redelivery.
+    const f = fixture();
+    f.list.mockRejectedValue(rejection(403));
+
+    const result = await f.run();
+
+    expect(result).toMatchObject({ kind: "failed", retry: false });
+    expect(f.update).not.toHaveBeenCalled();
+  });
+
   it("keeps the credit of a concurrent delivery whose reset landed mid-attempt", async () => {
     // After that reset a second one would bill nothing, which reads as a skip;
     // deleting the credit here would bill the blocked days at the next renewal.
@@ -362,20 +416,27 @@ describe("late renewal period restart", () => {
     });
   });
 
-  it("keeps the credit and asks for a retry when the reset outcome is unknown", async () => {
-    // Removing the credit after a reset that did commit would bill the days.
-    const f = fixture();
-    f.update.mockRejectedValueOnce(rejection());
+  it.each([
+    ["a lost connection", undefined],
+    ["a rate limit", 429],
+    ["a conflicting request", 409],
+  ])(
+    "keeps the credit and asks for a retry after %s on the reset",
+    async (_name, statusCode) => {
+      // Removing the credit after a reset that did commit would bill the days.
+      const f = fixture();
+      f.update.mockRejectedValueOnce(rejection(statusCode));
 
-    const result = await f.run();
+      const result = await f.run();
 
-    expect(f.pendingAmounts()).toEqual([-2800]);
-    expect(result).toMatchObject({
-      kind: "failed",
-      creditOutstanding: true,
-      retry: true,
-    });
-  });
+      expect(f.pendingAmounts()).toEqual([-2800]);
+      expect(result).toMatchObject({
+        kind: "failed",
+        creditOutstanding: true,
+        retry: true,
+      });
+    },
+  );
 
   it("treats a reset whose response was lost as restarted", async () => {
     const f = fixture();

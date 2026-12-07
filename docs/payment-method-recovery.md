@@ -191,9 +191,10 @@ resets the anchor. The item is scoped to the subscription, so only the invoice
 that bills the blocked days can consume it. The customer pays nothing at the
 restart and the regular price one period after the recovery. A trial end would
 also move the date, but makes plan changes free until it ends, so it is not
-used. Stripe rejects `proration_date` together with `billing_cycle_anchor=now`;
-a preview taken after the credit is written must net to zero (one cent of drift
-allowed) before the anchor is reset.
+used. Stripe rejects `proration_date` together with `billing_cycle_anchor=now`,
+so a preview taken after the credit is written must come within one cent of its
+target before the anchor is reset: zero in classic mode, and the recovered
+invoice's total in flexible mode, where the preview is the next renewal.
 
 - Only personal subscriptions restart. A team customer resolves to its members
   in no fixed order, so the flag cannot be evaluated for the purchaser.
@@ -208,15 +209,24 @@ allowed) before the anchor is reset.
   Concurrent or repeated deliveries find the marker and only repair the
   allowance deadline.
 - Subscriptions with a scheduled cancellation, a schedule, paused collection, a
-  pending update, a trial, several items, a non-monthly price, or a customer who
-  owes a balance are skipped and logged with the reason.
+  pending update, a trial, automatic tax, several items, a non-monthly price,
+  other pending invoice items, or a customer who owes a balance are skipped and
+  logged with the reason.
 - A definite Stripe rejection of the anchor reset removes the credit item. When
-  the outcome is unknown the credit stays and the webhook fails so that Stripe
-  redelivers; removing it after a reset that did commit would bill the blocked
-  days. `billing_late_renewal_period_restart_failed` with
+  the outcome is unknown, or Stripe rate-limits the reset, the credit stays and
+  the webhook fails so that Stripe redelivers; removing it after a reset that
+  did commit would bill the blocked days. A credit younger than fifteen minutes
+  may belong to a concurrent delivery and is only removed by a later redelivery.
+- `billing_late_renewal_period_restart_failed` with
   `requires_manual_reconciliation: true` means a pending invoice item with
-  metadata `hackeraiLateRenewalRestartInvoice` is left on a subscription that
-  was not restarted and must be deleted by hand.
+  metadata `hackeraiLateRenewalRestartInvoice` may be left on a subscription
+  that was not restarted and must be deleted by hand. Check the same way when
+  an event with `will_retry: true` is not followed by a restart or a skip for
+  that invoice: the flag is not re-evaluated for cleanup, so turning it off, or
+  a newer invoice, while an attempt is unresolved leaves its credit in place.
+- The webhook's Stripe key needs invoice item read and write, upcoming invoice
+  preview, and subscription write access. A missing permission fails the
+  restart without redelivery and leaves the customer on the old date.
 - Rollback is the flag. Subscriptions already restarted keep their new date.
 
 ## Release requirements
