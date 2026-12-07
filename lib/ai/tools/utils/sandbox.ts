@@ -28,7 +28,6 @@ import {
   type ReportCloudAcquisitionStage,
 } from "./cloud-acquisition-budget";
 import { Sandbox, Template } from "@e2b/code-interpreter";
-import { createHash } from "node:crypto";
 import {
   CURRENT_E2B_SANDBOX_VERSION,
   isRecoverableE2BSandboxVersion,
@@ -45,6 +44,7 @@ import {
 } from "./e2b-errors";
 import { retryWithBackoff } from "./retry-with-backoff";
 import { checkpointCloudErrorContext } from "./persistence-failure";
+import { fingerprintE2BTarget } from "./e2b-target-fingerprint";
 import {
   E2BRegionUnavailableError,
   getE2BClusterRouting,
@@ -123,30 +123,6 @@ export class E2BAcquisitionError extends Error {
 
 const MAX_DISCOVERY_RETRIES = 3;
 const MAX_CONNECT_RETRIES = 3;
-
-/** Preserve the existing cluster/target hash domain for cross-phase correlation.
- * Invalid inputs or hashing failures yield null; matching hashes do not validate identity.
- */
-function fingerprintE2BTarget(
-  cluster: E2BCluster | null,
-  sandboxId: string | null | undefined,
-): string | null {
-  if (
-    !cluster ||
-    typeof sandboxId !== "string" ||
-    !/^[a-z0-9][a-z0-9-]{0,127}$/i.test(sandboxId)
-  )
-    return null;
-  try {
-    // Preserve the existing connect namespace so requested and validated
-    // observations can be correlated; equality alone does not validate identity.
-    return createHash("sha256")
-      .update(`e2b-connect:v1:${cluster}:${sandboxId}`)
-      .digest("hex");
-  } catch {
-    return null;
-  }
-}
 
 // Used to prefer a compatible workspace; version changes never authorize deletion.
 const SANDBOX_VERSION = CURRENT_E2B_SANDBOX_VERSION;
