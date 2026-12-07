@@ -2,19 +2,31 @@ import "@testing-library/jest-dom";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { getFunctionName } from "convex/server";
 import {
+  act,
   fireEvent,
   render,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 
 const mockUseProjects = jest.fn();
 jest.mock("@/app/hooks/useProjects", () => ({
   useProjects: () => mockUseProjects(),
 }));
+// Keeps only the path into the real nested Close finding dialog.
 jest.mock("@/app/components/findings/FindingFollowupActions", () => ({
-  FindingFollowupActions: () => null,
+  FindingFollowupActions: ({
+    onCloseFinding,
+  }: {
+    onCloseFinding?: () => void;
+  }) =>
+    onCloseFinding ? (
+      <button type="button" onClick={onCloseFinding}>
+        Start closing finding
+      </button>
+    ) : null,
 }));
 const mockUsePaginatedQuery = jest.fn();
 // What the server reports for the current filters; undefined while loading.
@@ -135,6 +147,16 @@ const mockFinding = {
     availability: "N",
   },
 };
+
+// Radix radio groups in the nested Close finding dialog measure themselves.
+Object.defineProperty(global, "ResizeObserver", {
+  configurable: true,
+  value: class ResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  },
+});
 
 const Page = require("../page").default as typeof import("../page").default;
 
@@ -997,9 +1019,8 @@ describe("FindingsPage", () => {
     });
     expect(findingRow).toHaveAttribute("href", "/findings?finding=finding-1");
     fireEvent.click(findingRow);
-    const dialog = screen.getByRole("dialog", {
-      name: "Vulnerability Report",
-    });
+    // The loaded finding's title names the dialog.
+    const dialog = screen.getByRole("dialog", { name: mockFinding.title });
     expect(dialog).toBeVisible();
     expect(dialog).toHaveClass("sm:max-w-6xl", "sm:rounded-2xl");
     expect(document.querySelector('[data-slot="dialog-overlay"]')).toHaveClass(
@@ -1082,9 +1103,10 @@ describe("FindingsPage", () => {
     findingRow.focus();
     fireEvent.click(findingRow);
 
-    expect(
-      screen.getByRole("dialog", { name: "Vulnerability Report" }),
-    ).toHaveClass("h-dvh", "w-screen");
+    expect(screen.getByRole("dialog", { name: mockFinding.title })).toHaveClass(
+      "h-dvh",
+      "w-screen",
+    );
     expect(
       screen.getByRole("button", { name: "Back to Findings" }),
     ).toBeVisible();
@@ -1093,9 +1115,430 @@ describe("FindingsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back to Findings" }));
     await waitFor(() => {
       expect(
-        screen.queryByRole("dialog", { name: "Vulnerability Report" }),
+        screen.queryByRole("dialog", { name: mockFinding.title }),
       ).toBeNull();
       expect(findingRow).toHaveFocus();
+    });
+  });
+
+  describe("Previous and Next in the detail", () => {
+    // The order the list shows, which may differ from creation order.
+    const rows = [
+      { ...mockFinding, finding_id: "finding-a", title: "Alpha IDOR" },
+      { ...mockFinding, finding_id: "finding-b", title: "Bravo SSRF" },
+      { ...mockFinding, finding_id: "finding-c", title: "Charlie XSS" },
+    ];
+    const previousButton = () =>
+      screen.getByRole("button", { name: "Previous finding (K)" });
+    const nextButton = () =>
+      screen.getByRole("button", { name: "Next finding (J)" });
+    const detailDialog = () =>
+      screen.getByRole("dialog", {
+        name: new RegExp(rows.map((row) => row.title).join("|")),
+      });
+    const press = (key: string, init: Partial<KeyboardEventInit> = {}) =>
+      fireEvent.keyDown(detailDialog(), { key, ...init });
+    const openRow = (title: string) =>
+      fireEvent.click(screen.getByRole("link", { name: new RegExp(title) }));
+    const announcement = () => screen.getByTestId("finding-step-announcement");
+
+    beforeEach(() => {
+      mockUsePaginatedQuery.mockReturnValue({
+        results: rows,
+        status: "CanLoadMore",
+        loadMore: jest.fn(),
+      });
+      mockUseQuery.mockImplementation((ref: unknown, args: any) =>
+        args?.findingId
+          ? rows.find((row) => row.finding_id === args.findingId)
+          : answerQuery(ref, args),
+      );
+    });
+
+    it("moves with J and K and the buttons, replacing the opened entry", async () => {
+      window.history.replaceState({}, "", "/findings?q=idor");
+      mockSearchParams.set("q", "idor");
+      render(<Page />);
+      const push = jest.spyOn(window.history, "pushState");
+      openRow("Bravo SSRF");
+      expect(push).toHaveBeenCalledTimes(1);
+      expect(previousButton()).toBeEnabled();
+      expect(nextButton()).toBeEnabled();
+      // Opening a row is announced by the dialog itself, not the live region.
+      expect(announcement()).toHaveAttribute("role", "status");
+      expect(announcement()).toHaveAttribute("aria-live", "polite");
+      expect(announcement()).toBeEmptyDOMElement();
+
+      press("j");
+      expect(window.location.search).toBe("?q=idor&finding=finding-c");
+      // The dialog is renamed for the finding it now shows, and the step is
+      // announced, since a renamed dialog is not.
+      expect(screen.getByRole("dialog", { name: "Charlie XSS" })).toBeVisible();
+      expect(announcement()).toHaveTextContent(
+        "Charlie XSS, finding 3 of 3 loaded",
+      );
+      // The last loaded row: no Next, and no request for another page.
+      expect(nextButton()).toBeDisabled();
+      press("j");
+      expect(window.location.search).toBe("?q=idor&finding=finding-c");
+      expect(
+        mockUsePaginatedQuery.mock.results.at(-1)?.value.loadMore,
+      ).not.toHaveBeenCalled();
+
+      press("K");
+      press("k");
+      expect(window.location.search).toBe("?q=idor&finding=finding-a");
+      expect(previousButton()).toBeDisabled();
+      expect(nextButton()).toBeEnabled();
+
+      fireEvent.click(nextButton());
+      expect(window.location.search).toBe("?q=idor&finding=finding-b");
+      expect(announcement()).toHaveTextContent(
+        "Bravo SSRF, finding 2 of 3 loaded",
+      );
+      // Stepping replaced the opened entry instead of stacking new ones.
+      expect(push).toHaveBeenCalledTimes(1);
+      push.mockRestore();
+
+      // Back to Findings still consumes that one entry and focuses the row
+      // of the finding shown last, not the one first opened.
+      fireEvent.click(screen.getByRole("button", { name: "Back to Findings" }));
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog")).toBeNull();
+        expect(window.location.search).toBe("?q=idor");
+        expect(screen.getByRole("link", { name: /Bravo SSRF/ })).toHaveFocus();
+      });
+    });
+
+    it("focuses the shown finding's heading when Next reaches the end", () => {
+      render(<Page />);
+      openRow("Bravo SSRF");
+      fireEvent.click(nextButton());
+      expect(nextButton()).toBeDisabled();
+      expect(
+        screen.getByRole("heading", { name: "Charlie XSS" }),
+      ).toHaveFocus();
+      expect(announcement()).toHaveTextContent(
+        "Charlie XSS, finding 3 of 3 loaded",
+      );
+    });
+
+    it("keeps focus on Next across a deleted finding, so Enter steps on", async () => {
+      mockUseQuery.mockImplementation((ref: unknown, args: any) =>
+        args?.findingId
+          ? args.findingId === "finding-b"
+            ? null
+            : rows.find((row) => row.finding_id === args.findingId)
+          : answerQuery(ref, args),
+      );
+      render(<Page />);
+      openRow("Alpha IDOR");
+      await userEvent.click(nextButton());
+      expect(screen.getByText("Finding deleted")).toBeVisible();
+      expect(nextButton()).toHaveFocus();
+
+      await userEvent.keyboard("{Enter}");
+      expect(window.location.search).toBe("?finding=finding-c");
+      expect(announcement()).toHaveTextContent(
+        "Charlie XSS, finding 3 of 3 loaded",
+      );
+    });
+
+    describe("when Next lands on a finding that was loading", () => {
+      let nextResult: unknown;
+      const closeButton = () =>
+        screen.getByRole("button", { name: "Close vulnerability report" });
+      // Some browsers, Safari among them, do not focus a clicked button, so
+      // focus stays where it was, here on Close.
+      const stepIntoLoading = async ({ clickFocusesNext = true } = {}) => {
+        nextResult = undefined;
+        mockUseQuery.mockImplementation((ref: unknown, args: any) =>
+          args?.findingId
+            ? args.findingId === "finding-b"
+              ? nextResult
+              : rows.find((row) => row.finding_id === args.findingId)
+            : answerQuery(ref, args),
+        );
+        const view = render(<Page />);
+        openRow("Alpha IDOR");
+        if (clickFocusesNext) {
+          await userEvent.click(nextButton());
+        } else {
+          closeButton().focus();
+          fireEvent.click(nextButton());
+        }
+        expect(screen.getByText("Loading finding…")).toBeVisible();
+        expect(nextButton()).toHaveFocus();
+        return view;
+      };
+      const outcomes = [
+        [
+          "fails",
+          new Error("Function execution timed out"),
+          () => screen.getByText("Could not load finding"),
+        ],
+        ["is deleted", null, () => screen.getByText("Finding deleted")],
+        [
+          "resolves",
+          rows[1],
+          () => screen.getByRole("heading", { name: "Bravo SSRF" }),
+        ],
+      ] as const;
+
+      it.each(outcomes)(
+        "leaves focus on Close when it %s after the user moved there",
+        async (_outcome, result, shown) => {
+          const view = await stepIntoLoading();
+          const close = closeButton();
+          close.focus();
+
+          nextResult = result;
+          view.rerender(<Page />);
+          expect(shown()).toBeVisible();
+          expect(close).toHaveFocus();
+
+          // Enter closes the detail rather than stepping to the next finding.
+          await userEvent.keyboard("{Enter}");
+          await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+          expect(window.location.search).toBe("");
+        },
+      );
+
+      it.each(outcomes)(
+        "leaves focus on Close when it %s after a click that did not focus Next and a return to Close",
+        async (_outcome, result, shown) => {
+          const view = await stepIntoLoading({ clickFocusesNext: false });
+          // Away from Close and back while the finding loads.
+          previousButton().focus();
+          const close = closeButton();
+          close.focus();
+
+          nextResult = result;
+          view.rerender(<Page />);
+          expect(shown()).toBeVisible();
+          expect(close).toHaveFocus();
+
+          await userEvent.keyboard("{Enter}");
+          await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+          expect(window.location.search).toBe("");
+        },
+      );
+
+      it.each(outcomes)(
+        "returns focus from the dialog itself to Next when it %s",
+        async (_outcome, result, shown) => {
+          const view = await stepIntoLoading();
+          // Where the dialog puts focus when the focused element goes away.
+          act(() => screen.getByRole("dialog").focus());
+          expect(screen.getByRole("dialog")).toHaveFocus();
+
+          nextResult = result;
+          view.rerender(<Page />);
+          expect(shown()).toBeVisible();
+          expect(nextButton()).toHaveFocus();
+          await userEvent.keyboard("{Enter}");
+          expect(window.location.search).toBe("?finding=finding-c");
+        },
+      );
+    });
+
+    it("reopens the stepped-to finding with browser Forward after closing", async () => {
+      render(<Page />);
+      openRow("Alpha IDOR");
+      press("j");
+      fireEvent.click(screen.getByRole("button", { name: "Back to Findings" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+      window.history.forward();
+      await waitFor(() =>
+        expect(
+          screen.getByRole("dialog", { name: "Bravo SSRF" }),
+        ).toBeVisible(),
+      );
+      expect(window.location.search).toBe("?finding=finding-b");
+      // The re-entered entry is still owned: closing goes back to the list.
+      fireEvent.click(
+        screen.getByRole("button", { name: "Close vulnerability report" }),
+      );
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog")).toBeNull();
+        expect(window.location.search).toBe("");
+      });
+    });
+
+    it("disables both controls once the open row leaves the loaded list", () => {
+      const view = render(<Page />);
+      openRow("Bravo SSRF");
+      mockUsePaginatedQuery.mockReturnValue({
+        results: [rows[0], rows[2]],
+        status: "Exhausted",
+        loadMore: jest.fn(),
+      });
+      view.rerender(<Page />);
+      expect(screen.getByRole("dialog", { name: "Bravo SSRF" })).toBeVisible();
+      expect(previousButton()).toBeDisabled();
+      expect(nextButton()).toBeDisabled();
+      press("j");
+      expect(window.location.search).toBe("?finding=finding-b");
+    });
+
+    it("keeps browser Back closing the detail after stepping", async () => {
+      render(<Page />);
+      openRow("Alpha IDOR");
+      press("j");
+      expect(window.location.search).toBe("?finding=finding-b");
+      window.history.back();
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog")).toBeNull();
+        expect(window.location.search).toBe("");
+      });
+    });
+
+    it("ignores J and K while typing, with a modifier, or once handled", () => {
+      render(<Page />);
+      openRow("Bravo SSRF");
+      const opened = "?finding=finding-b";
+
+      fireEvent.keyDown(screen.getByLabelText("Search findings"), {
+        key: "j",
+      });
+      const field = document.createElement("input");
+      const choice = document.createElement("select");
+      const editor = document.createElement("div");
+      editor.setAttribute("contenteditable", "true");
+      const textbox = document.createElement("div");
+      textbox.setAttribute("role", "textbox");
+      const combobox = document.createElement("div");
+      combobox.setAttribute("role", "combobox");
+      detailDialog().append(field, choice, editor, textbox, combobox);
+      for (const target of [field, choice, editor, textbox, combobox]) {
+        fireEvent.keyDown(target, { key: "j" });
+      }
+      press("j", { isComposing: true });
+      for (const modifier of ["ctrlKey", "metaKey", "altKey", "shiftKey"]) {
+        press("j", { [modifier]: true });
+      }
+      const handled = new KeyboardEvent("keydown", {
+        key: "j",
+        bubbles: true,
+        cancelable: true,
+      });
+      handled.preventDefault();
+      detailDialog().dispatchEvent(handled);
+
+      expect(window.location.search).toBe(opened);
+      expect(nextButton()).toBeEnabled();
+      press("j");
+      expect(window.location.search).toBe("?finding=finding-c");
+    });
+
+    it("ignores J and K while a nested dialog or a menu is open", async () => {
+      render(<Page />);
+      openRow("Bravo SSRF");
+      // Taken now: the nested dialog hides it from role queries.
+      const detail = detailDialog();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Start closing finding" }),
+      );
+      const closeDialog = await screen.findByRole("dialog", {
+        name: "Close finding",
+      });
+      // Inside the nested dialog, and on the detail behind it.
+      fireEvent.keyDown(
+        within(closeDialog).getByRole("textbox", { name: /Closure note/ }),
+        { key: "j" },
+      );
+      fireEvent.keyDown(within(closeDialog).getAllByRole("radio")[0], {
+        key: "j",
+      });
+      fireEvent.keyDown(detail, { key: "j" });
+      expect(window.location.search).toBe("?finding=finding-b");
+
+      fireEvent.keyDown(closeDialog, { key: "Escape" });
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("dialog", { name: "Close finding" }),
+        ).toBeNull(),
+      );
+
+      // An open menu is portaled to the body, outside the detail.
+      const menu = document.createElement("div");
+      menu.setAttribute("role", "menu");
+      document.body.append(menu);
+      try {
+        press("k");
+        expect(window.location.search).toBe("?finding=finding-b");
+      } finally {
+        menu.remove();
+      }
+      press("k");
+      expect(window.location.search).toBe("?finding=finding-a");
+    });
+
+    it("names the dialog after the loaded finding, with a fallback otherwise", () => {
+      mockSearchParams.set("finding", "finding-b");
+      window.history.replaceState({}, "", "/findings?finding=finding-b");
+      let state: "loading" | "failed" | "deleted" | "loaded" = "loading";
+      mockUseQuery.mockImplementation((ref: unknown, args: any) =>
+        args?.findingId
+          ? {
+              loading: undefined,
+              failed: new Error("Function execution timed out"),
+              deleted: null,
+              loaded: rows.find((row) => row.finding_id === args.findingId),
+            }[state]
+          : answerQuery(ref, args),
+      );
+      const view = render(<Page />);
+      expect(screen.getByText("Loading finding…")).toBeVisible();
+      expect(
+        screen.getByRole("dialog", { name: "Vulnerability Report" }),
+      ).toBeVisible();
+      // The name comes from the dialog's own attributes; the title element
+      // Radix requires is not a second heading.
+      expect(
+        screen.queryByRole("heading", { name: "Vulnerability Report" }),
+      ).toBeNull();
+
+      state = "failed";
+      view.rerender(<Page />);
+      expect(screen.getByText("Could not load finding")).toBeVisible();
+      expect(
+        screen.getByRole("dialog", { name: "Vulnerability Report" }),
+      ).toBeVisible();
+
+      state = "deleted";
+      view.rerender(<Page />);
+      expect(screen.getByText("Finding deleted")).toBeVisible();
+      expect(
+        screen.getByRole("dialog", { name: "Vulnerability Report" }),
+      ).toBeVisible();
+
+      state = "loaded";
+      view.rerender(<Page />);
+      expect(screen.getByRole("dialog", { name: "Bravo SSRF" })).toBeVisible();
+    });
+
+    it("disables both controls when the open finding is not a loaded row", () => {
+      mockSearchParams.set("finding", "finding-elsewhere");
+      window.history.replaceState(
+        {},
+        "",
+        "/findings?finding=finding-elsewhere",
+      );
+      mockUseQuery.mockImplementation((ref: unknown, args: any) =>
+        args?.findingId
+          ? { ...mockFinding, finding_id: "finding-elsewhere" }
+          : answerQuery(ref, args),
+      );
+      render(<Page />);
+      // A deep link outside the loaded rows is still named by its title.
+      const dialog = screen.getByRole("dialog", { name: mockFinding.title });
+      expect(previousButton()).toBeDisabled();
+      expect(nextButton()).toBeDisabled();
+      fireEvent.keyDown(dialog, { key: "j" });
+      expect(window.location.search).toBe("?finding=finding-elsewhere");
     });
   });
 });
