@@ -180,6 +180,23 @@ async function observeWorkspace(
   };
 }
 
+// Every key HackerAI writes when it creates a workspace. Anything else can
+// encode a preservation hold or provider action and needs operator review.
+const CUSTOMER_RECOVERY_METADATA_KEYS: readonly string[] = [
+  "userID",
+  "e2bCluster",
+  "template",
+  "sandboxVersion",
+  "secure",
+  "workspaceCreationToken",
+];
+export const hasUnrecognizedWorkspaceMetadata = (
+  metadata: Record<string, unknown> | undefined,
+): boolean =>
+  Object.keys(metadata ?? {}).some(
+    (key) => !CUSTOMER_RECOVERY_METADATA_KEYS.includes(key),
+  );
+
 export async function recoverE2BDiskOnly(
   auth: DiskRecoveryAuthorization,
   customer?: { consentKey: string; assertIdle: () => Promise<void> },
@@ -242,20 +259,7 @@ export async function recoverE2BDiskOnly(
         "traffic",
         "Workspace lifecycle is unverified",
       );
-    // Unknown extra metadata can encode a preservation hold or provider action.
-    if (
-      customer &&
-      Object.keys(info.metadata ?? {}).some(
-        (key) =>
-          ![
-            "userID",
-            "e2bCluster",
-            "template",
-            "sandboxVersion",
-            "secure",
-          ].includes(key),
-      )
-    )
+    if (customer && hasUnrecognizedWorkspaceMetadata(info.metadata))
       throw new DiskRecoveryError(
         "preservation",
         "Workspace requires operator review",

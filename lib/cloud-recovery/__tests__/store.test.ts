@@ -1,5 +1,7 @@
 import { getPostHogBooleanFlagDecisionForUser } from "@/lib/posthog/server";
 import {
+  GUEST_UNRESPONSIVE_RECOVERY_FLAG,
+  RECOVERY_FLAG,
   decideConsent,
   recordResumeFailure,
   renewConsent,
@@ -46,6 +48,59 @@ it.each([false, null])(
     expect(mockEval).not.toHaveBeenCalled();
   },
 );
+describe("E2B's refusal to restore memory captured with a hung guest agent", () => {
+  const record = () =>
+    recordResumeFailure({
+      userId: "owner",
+      ...target,
+      acquisitionId: token,
+      reason: "guest_agent_unresponsive",
+      uncertain: false,
+      timeoutOnly: false,
+    });
+  const rollout = (refusal: boolean | null) =>
+    jest
+      .mocked(getPostHogBooleanFlagDecisionForUser)
+      .mockImplementation(async (flag) =>
+        flag === RECOVERY_FLAG
+          ? true
+          : flag === GUEST_UNRESPONSIVE_RECOVERY_FLAG
+            ? refusal
+            : null,
+      );
+  const saved = () => JSON.parse(mockEval.mock.calls[0][2][0]);
+
+  it("is stored as a definite failure inside its rollout", async () => {
+    rollout(true);
+    await record();
+    expect(saved()).toMatchObject({
+      reason: "guest_agent_unresponsive",
+      uncertain: false,
+      attempts: [token],
+    });
+    expect(saved()).not.toHaveProperty("timeoutOnly");
+  });
+
+  // Merging must not make these workspaces recoverable before the rollout:
+  // the same refusal used to be recorded as an uncertain 409.
+  it.each([false, null])(
+    "stays an uncertain, support-only failure while the rollout is %s",
+    async (decision) => {
+      rollout(decision);
+      await record();
+      expect(saved()).toMatchObject({ uncertain: true, timeoutOnly: false });
+      expect(saved()).not.toHaveProperty("reason");
+    },
+  );
+
+  it("is never evaluated without exposing the customer to the rollout", async () => {
+    rollout(true);
+    await record();
+    for (const call of jest.mocked(getPostHogBooleanFlagDecisionForUser).mock
+      .calls)
+      expect(call[3]).toEqual({ sendFeatureFlagEvents: false });
+  });
+});
 it("records the confirmation timestamp, and no confirmation timestamp for decline", async () => {
   const consent = {
     token,

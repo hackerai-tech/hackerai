@@ -533,6 +533,38 @@ it("retains a wrapped E2B 504 after the acquisition budget is spent", async () =
   );
 });
 
+it.each(["the refusing acquisition", "a later blocked acquisition"])(
+  "does not promise a retry when E2B refuses to restore hung memory: %s",
+  async (label) => {
+    const { CloudAcquisitionBudgetExhaustedError } =
+      await import("@/lib/ai/tools/utils/cloud-acquisition-budget");
+    const refused = Object.assign(new Error("needs recovery"), {
+      name: "E2BAcquisitionError",
+      diagnostics: {
+        e2b_phase: "connect",
+        e2b_error_category: "transient",
+        e2b_http_status: 409,
+        e2b_connect_conflict_message_signal: "guest_agent_unresponsive",
+      },
+    });
+    const ensure = jest.fn().mockRejectedValue(
+      label === "the refusing acquisition"
+        ? refused
+        : new CloudAcquisitionBudgetExhaustedError(refused, {
+            kind: "disabled",
+            reason: "workspace_recovery_required",
+          }),
+    );
+    const result = await uploadSandboxFiles(files, ensure, {
+      retryAfterReconnectOnTransientFailure: true,
+    });
+    const message = getSandboxUploadUserMessage(result);
+    expect(message).toContain("needs recovery");
+    expect(message).toContain("workspace recovery prompt");
+    expect(message).not.toMatch(/try again shortly|please try again/i);
+  },
+);
+
 const timeoutError = (message: string) =>
   Object.assign(new Error(message), { name: "TimeoutError" });
 

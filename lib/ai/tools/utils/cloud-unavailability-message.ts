@@ -38,7 +38,7 @@ const DISABLED_MESSAGES: Record<
   workspace_recovery_required: {
     user: "Your cloud workspace needs recovery before it can be used, so cloud tools are unavailable for the rest of this request. Your workspace is preserved.",
     agent:
-      " Do not retry cloud tools in this run; tell the user to confirm the workspace recovery prompt in the chat if one is shown, or to contact HackerAI support.",
+      " Do not retry cloud tools in this run, and do not tell the user to retry later: retrying cannot fix this. Tell the user to confirm the workspace recovery prompt in the chat if one is shown, or to contact HackerAI support.",
   },
   reprobe_limit: {
     user: "The cloud workspace could not be reached after repeated automatic retries, so cloud tools are paused for the rest of this request. Your workspace is preserved.",
@@ -46,6 +46,14 @@ const DISABLED_MESSAGES: Record<
       " Do not retry cloud tools in this run; tell the user that sending a new message later will try again, and to contact HackerAI support if this continues.",
   },
 };
+
+/**
+ * First failure of a run whose paused workspace cannot resume from its saved
+ * memory. Later tool calls in the run get `workspace_recovery_required`.
+ */
+export const CLOUD_WORKSPACE_MEMORY_RESTORE_REFUSED_MESSAGE =
+  "Your cloud workspace could not resume from its saved state and needs recovery before it can be used. Files already saved to its disk are preserved." +
+  DISABLED_MESSAGES.workspace_recovery_required.agent;
 
 /** Model-only suffixes that the Computer sidebar removes before display. */
 export const CLOUD_UNAVAILABLE_AGENT_GUIDANCE: readonly string[] = [

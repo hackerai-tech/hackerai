@@ -194,7 +194,9 @@ test against a customer's workspace.
 The chat error surface can offer one disk-only recovery confirmation for an
 owned workspace after two **distinct ordinary acquisitions** fail to resume the
 same paused sandbox. SDK retries share an acquisition ID. A single failure
-leaves normal retry behavior intact. Successful acquisition clears the failure
+leaves normal retry behavior intact, except for the provider refusal described
+[below](#memory-restore-refused-for-an-unresponsive-guest-agent). Successful
+acquisition clears the failure
 record. New failure records are limited to users assigned the recovery flag and
 identities compatible with the pinned retry path. Existing pins remain intact
 when the rollout is disabled; disabling a feature never authorizes replacement.
@@ -206,8 +208,9 @@ The customer path is deliberately narrower than the operator CLI. It requires:
   and a server-owned target manifest matching the web and worker environments.
 - Exact user, sandbox, cluster, template and supported version identity; a complete regional
   inventory containing that exact workspace (legacy unpinned incidents still
-  require a single workspace); only recognized metadata (extra metadata
-  may represent a preservation hold).
+  require a single workspace); only the metadata HackerAI writes when it creates
+  a workspace, including its creation token (any other key may represent a
+  preservation hold).
 - No active parent/child Agent resources, recent workspace activity, migration,
   cleanup, unresolved recovery or uncertain provider action. Cloud Agent admission,
   acquisition, cached-client lease refresh and cleanup share the durable fence.
@@ -233,9 +236,54 @@ These timeouts remain uncertain, including a gateway timeout before the client
 deadline: wait the full fifteen-minute idle window after the last
 failure, check leases and active work, then independently verify exact paused
 identity and regional inventory. E2B must refuse the single reboot request if an
-old restore is still starting. Cancellation, 409s, other 5xx responses and unknown
-outcomes remain support-only. Uncertainty from one of those failures cannot be
-erased by a later known timeout or definite failure.
+old restore is still starting. Cancellation, other 409s, other 5xx responses and
+unknown outcomes remain support-only. Uncertainty from one of those failures
+cannot be erased by a later known timeout or definite 400/422 failure.
+
+### Memory restore refused for an unresponsive guest agent
+
+E2B pauses a sandbox whose guest agent stopped answering and marks the snapshot.
+Every later memory restore is
+[refused with HTTP 409](https://docs.e2b.dev/sandbox/persistence#when-a-resume-is-refused):
+nothing starts, the sandbox stays paused with its disk intact, and only a reboot
+resumes it. Retrying never helps. The Agent run therefore stops probing after
+the first refusal and tells the customer that the workspace needs recovery and
+that saved files are preserved, instead of promising a later retry. This part is
+not flagged. Nothing reboots, replaces or deletes the workspace automatically.
+
+The customer path for this refusal has its own flag,
+`cloud-workspace-guest-unresponsive-recovery`, evaluated on the server for
+customers already assigned `cloud-workspace-customer-recovery`. A missing flag
+or failed evaluation is off. While it is off the refusal is recorded as before:
+an uncertain failure that only support can reconcile through the operator path
+above. While it is on:
+
+- The refusal is recorded as a definite failure with a closed reason. It
+  replaces earlier uncertainty for the same workspace, because the provider is
+  answering for the paused snapshot itself.
+- It stays definite only while it is the latest evidence. Any other failure
+  after it is merged as an uncertain 409 always was, until the provider refuses
+  again.
+- One refusal is enough to offer recovery; a second acquisition would be refused
+  the same way.
+- Every other requirement in this section still applies: the same consent text,
+  entitlement, exact paused identity and inventory, lifecycle readback, no
+  active work, and the activity key that every acquisition sets for fifteen
+  minutes. The worker runs the same fenced reboot, backup and verification.
+
+Disabling the flag blocks new offers, confirmations and executions for this
+refusal. Records already written expire within 24 hours and existing recovery
+fences remain. The refusal is recognized from the provider's documented message
+on the original connect rejection, because the pinned SDK predates the typed
+`GuestUnresponsiveError` and the `envdUnresponsiveAtPause` field of `getInfo()`.
+Adopt both when the SDK is upgraded.
+
+A status read with recorded failures reports
+`cloud_workspace_recovery_view_resolved` with closed labels only: the status,
+why support is required, the eligibility check that refused, and whether the
+failure was this refusal. An unchanged state is reported at most once a day, so
+customers who stay with support can be counted without workspace, chat or
+provider details.
 
 Consent is a user-scoped receipt with a random UUID and server-selected target.
 Unconsumed offers expire for confirmation after ten minutes and can be refreshed.
@@ -287,9 +335,12 @@ visible reference remain available if Messenger is blocked.
 
 [HAC-188](https://linear.app/hackerai/issue/HAC-188/customer-confirmed-disk-recovery-for-repeatedly-failing-cloud)
 owns the hypothesis, guardrails, staged rollout, review date and cleanup plan.
-The flag key is `cloud-workspace-customer-recovery`. No flag or runtime
-configuration is enabled by this code change. Missing configuration, a missing
-flag or unavailable evaluation fails closed.
+The flag key is `cloud-workspace-customer-recovery`.
+[HAC-204](https://linear.app/hackerai/issue/HAC-204) owns the same plan for
+`cloud-workspace-guest-unresponsive-recovery`, which only widens what customers
+in the first rollout may be offered. No flag or runtime configuration is enabled
+by a code change. Missing configuration, a missing flag or unavailable
+evaluation fails closed.
 
 Before any enablement, independently verify Preview (`hackerai-dev`, project 401167) and Production (144137), plus their Vercel, Trigger and designated Convex
 account/deployment selections. Preview should use 100% of the eligible internal
@@ -334,6 +385,13 @@ trigger duplicate work. Confirm once and observe backup/verification progress,
 then issue a new bounded command/file request without reloading, in the original
 workspace. Check terminal and known synthetic file bytes across another normal
 pause/resume. Confirm old actions/jobs were not replayed.
+
+For the guest-agent refusal, stop the guest agent in a disposable sandbox and let
+it auto-pause so the provider marks the snapshot. With the second flag off, the
+Agent must report that the workspace needs recovery and stop probing for the
+run, and no restart may be offered. With it on, one refusal must show the
+warning after the activity window, and confirmed recovery must return a marker
+file written and flushed before the pause.
 
 Also rehearse known connection deadlines before/after the idle window, unknown
 resume outcomes, unknown lifecycle, inbound auto-resume conflicts, active work,

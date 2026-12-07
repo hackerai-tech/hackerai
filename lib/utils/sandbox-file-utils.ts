@@ -15,6 +15,7 @@ import {
 import {
   CloudAcquisitionBudgetExhaustedError,
   CloudAcquisitionTimeoutError,
+  classifyPermanentCloudFailure,
   isCloudAcquisitionBudgetSpent,
   parseCloudAcquisitionStage,
   type CloudAcquisitionStage,
@@ -181,6 +182,8 @@ type SandboxUploadFailureDetail = {
   sandboxProvider?: "e2b";
   errorName?: string;
   acquisitionStage?: CloudAcquisitionStage;
+  /** Retrying cannot connect this workspace; it needs the recovery flow. */
+  workspaceRecoveryRequired?: true;
   errorCode?: string;
   errorHttpStatus?: number;
   errorRequestId?: string;
@@ -1630,6 +1633,12 @@ const summarizeSandboxUploadFailure = (
       errorName,
     }),
     ...(acquisitionStage && { acquisitionStage }),
+    // A blocked later acquisition carries the original failure as its cause.
+    ...(phase === "acquisition" &&
+      classifyPermanentCloudFailure(acquisitionError) ===
+        "workspace_recovery_required" && {
+        workspaceRecoveryRequired: true as const,
+      }),
   };
 
   if (file.kind === "url") {
@@ -2040,6 +2049,9 @@ export const getSandboxUploadUserMessage = (
   ) {
     return "The local connector could not start the attachment command. Check that its shell is installed, restart the connector from an existing folder, and try the attachment again.";
   }
+  // No file claim here: the same state covers a pinned workspace that is gone.
+  if (primaryFailure?.workspaceRecoveryRequired)
+    return "Your cloud workspace needs recovery before attachments can be prepared, and trying again will not help. Use the workspace recovery prompt if one is shown, or contact HackerAI support.";
   // Only a few E2B URL failures can probe disk space. Another file in the
   // same batch can confirm disk exhaustion even when the first write could not.
   const reason =

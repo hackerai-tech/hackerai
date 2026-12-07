@@ -1915,6 +1915,112 @@ describe("E2B sandbox lease lifecycle", () => {
     }
   });
 
+  it("records E2B's refusal to restore hung memory as a definite failure that retrying cannot fix", async () => {
+    process.env.E2B_TEMPLATE = "terminal-agent-sandbox";
+    const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+    const setSandbox = jest.fn();
+    sandboxApi.getInfo.mockResolvedValue({
+      sandboxId: "private-workspace-id",
+      state: "paused",
+      metadata: {
+        userID: "user-1",
+        sandboxVersion: "v12",
+        template: "terminal-agent-sandbox",
+        e2bCluster: "us",
+      },
+    });
+    // The provider's documented refusal for a snapshot of a hung guest agent.
+    sandboxApi.connect.mockRejectedValue(
+      Object.assign(
+        new SandboxError(
+          "409: Sandbox 'private-workspace-id' cannot be resumed with its memory: its snapshot was taken while the sandbox guest agent was not responding, and resuming the memory would bring that back. Resume it without memory (memory: false) to cold-boot it from its disk",
+        ),
+        { statusCode: 409 },
+      ),
+    );
+    try {
+      const failure = await ensureSandboxConnection(
+        { userID: "user-1", setSandbox },
+        {
+          destinationId: "private-workspace-id",
+          acquisitionId: "7ad19af5-4d14-4d4b-aab7-90734610a6da",
+          triggerRegion: "us-east-1",
+        },
+      ).catch((error) => error);
+      expect(recordResumeFailure).toHaveBeenCalledTimes(1);
+      expect(recordResumeFailure).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sandboxId: "private-workspace-id",
+          reason: "guest_agent_unresponsive",
+          uncertain: false,
+        }),
+      );
+      expect(failure.diagnostics).toMatchObject({
+        e2b_http_status: 409,
+        e2b_connect_conflict_message_signal: "guest_agent_unresponsive",
+      });
+      // The customer is told what is true: recovery, not a short retry.
+      expect(failure.message).toContain("needs recovery");
+      expect(failure.message).toContain("saved to its disk are preserved");
+      expect(failure.message).not.toMatch(/temporarily|retry shortly/i);
+      expect(failure.message).not.toContain("private-workspace-id");
+      // Nothing may restart, replace or remove the workspace automatically.
+      expect(sandboxApi.connect).toHaveBeenCalledTimes(1);
+      expect(sandboxApi.connect.mock.calls[0][1]).not.toHaveProperty(
+        "onResume",
+      );
+      expect(setSandbox).not.toHaveBeenCalled();
+      expect(sandboxApi.list).not.toHaveBeenCalled();
+      expect(sandboxApi.create).not.toHaveBeenCalled();
+      expect(sandboxApi.kill).not.toHaveBeenCalled();
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it("records a canceled acquisition as uncertain even when the refusal arrived", async () => {
+    process.env.E2B_TEMPLATE = "terminal-agent-sandbox";
+    const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+    const controller = new AbortController();
+    sandboxApi.getInfo.mockResolvedValue({
+      sandboxId: "private-workspace-id",
+      state: "paused",
+      metadata: {
+        userID: "user-1",
+        sandboxVersion: "v12",
+        template: "terminal-agent-sandbox",
+        e2bCluster: "us",
+      },
+    });
+    sandboxApi.connect.mockImplementation(async () => {
+      controller.abort(new Error("canceled"));
+      throw Object.assign(
+        new SandboxError(
+          "409: snapshot was taken while the sandbox guest agent was not responding",
+        ),
+        { statusCode: 409 },
+      );
+    });
+    try {
+      await expect(
+        ensureSandboxConnection(
+          { userID: "user-1", setSandbox: jest.fn() },
+          {
+            signal: controller.signal,
+            destinationId: "private-workspace-id",
+            acquisitionId: "7ad19af5-4d14-4d4b-aab7-90734610a6da",
+            triggerRegion: "us-east-1",
+          },
+        ),
+      ).rejects.toThrow("canceled");
+      const [recorded] = jest.mocked(recordResumeFailure).mock.calls[0];
+      expect(recorded).toMatchObject({ uncertain: true });
+      expect(recorded).not.toHaveProperty("reason");
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
   const conflict = () =>
     Object.assign(new SandboxError("409: Sandbox is being killed"), {
       statusCode: 409,
