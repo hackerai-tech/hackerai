@@ -59,6 +59,11 @@ import {
 import { voidUnpaidCanceledRenewalInvoice } from "@/lib/billing/canceled-renewal-invoice";
 import { requireLatePaymentReview } from "@/lib/billing/late-payment-review";
 import {
+  isLateRenewalRestartEnabled,
+  restartPeriodAfterLateRenewal,
+  wasRecentlyRestartedFromInvoice,
+} from "@/lib/billing/late-renewal-period-restart";
+import {
   LATE_SUBSCRIPTION_PAYMENT_REFUND_REASON,
   reconcileLateSubscriptionPayment,
 } from "@/lib/billing/late-subscription-payment";
@@ -1209,6 +1214,116 @@ async function recordInvoluntaryChurnEvent(args: {
 // =============================================================================
 
 /** Handle invoice.paid — reset rate limit buckets on subscription payment. */
+/**
+ * Give a renewal that was recovered late a full billing period from the
+ * recovery time, then move the already-refilled allowance to the new deadline.
+ * Paid access and recovery bookkeeping are complete before this runs. An
+ * unknown restart outcome or a failed deadline write propagates so Stripe
+ * redelivers, and the redelivery converges on the live period.
+ */
+async function restartLateRenewalPeriod(args: {
+  subscription: Stripe.Subscription;
+  invoice: Stripe.Invoice;
+  customerId: string;
+  userIds: string[];
+  orgId?: string;
+  tier: SubscriptionTier;
+  periodStartMs?: number;
+  periodEndMs?: number;
+  previousUsagePeriodEnd?: number;
+  creditIdentity: {
+    subscriptionId: string;
+    invoiceId: string;
+    occurredAtMs: number;
+  };
+  includedUsagePoints?: number;
+}): Promise<void> {
+  // Team customers resolve to members in no particular order, so the flag
+  // could not be evaluated for the purchaser. Personal plans have one user.
+  const [payerUserId, ...otherUserIds] = args.userIds;
+  if (
+    !payerUserId ||
+    otherUserIds.length > 0 ||
+    args.tier === "team" ||
+    !(await isLateRenewalRestartEnabled(payerUserId))
+  ) {
+    return;
+  }
+
+  const result = await restartPeriodAfterLateRenewal(stripe, {
+    subscription: args.subscription,
+    invoice: args.invoice,
+    customerId: args.customerId,
+    invoicePeriod: {
+      ...(args.periodStartMs && { startSeconds: args.periodStartMs / 1000 }),
+      ...(args.periodEndMs && { endSeconds: args.periodEndMs / 1000 }),
+    },
+    nowSeconds: Math.floor(Date.now() / 1000),
+  });
+  const properties = {
+    userId: payerUserId,
+    org_id: args.orgId,
+    subscription_tier: args.tier,
+    stripe_customer_id: args.customerId,
+    stripe_subscription_id: args.subscription.id,
+    stripe_invoice_id: args.invoice.id,
+    attempt_count: args.invoice.attempt_count,
+  };
+  if (result.kind === "failed") {
+    phLogger.error("billing_late_renewal_period_restart_failed", {
+      ...properties,
+      failure_reason: result.reason,
+      credit_outstanding: result.creditOutstanding,
+      will_retry: result.retry,
+      requires_manual_reconciliation: result.creditOutstanding && !result.retry,
+    });
+    // An unknown outcome converges on redelivery; access is already restored.
+    if (result.retry) throw new Error("Late renewal period restart incomplete");
+    return;
+  }
+  if (result.kind === "skipped") {
+    // On-time renewals are the normal case and are not worth an event.
+    if (result.reason !== "not_late") {
+      phLogger.info("billing_late_renewal_period_restart_skipped", {
+        ...properties,
+        skip_reason: result.reason,
+      });
+    }
+    return;
+  }
+
+  // Restarted here or by another delivery: either way the allowance follows
+  // the live period, which also repairs a deadline written from a stale read.
+  const restartedPeriodEnd = monthlyUsagePeriodEndSeconds(result.subscription);
+  if (result.kind === "restarted") {
+    phLogger.event("billing_late_renewal_period_restarted", {
+      ...properties,
+      billing_mode: result.billingMode,
+      late_days: Math.floor(result.lateSeconds / 86_400),
+      credit_dollars: centsToDollars(result.creditCents),
+      currency: args.invoice.currency,
+      billing_period_end: restartedPeriodEnd
+        ? new Date(restartedPeriodEnd * 1000).toISOString()
+        : undefined,
+      $insert_id: `billing_late_renewal_period_restarted:${args.invoice.id}:${payerUserId}`,
+    });
+  }
+  if (
+    !restartedPeriodEnd ||
+    restartedPeriodEnd === args.previousUsagePeriodEnd
+  ) {
+    return;
+  }
+  // The same paid invoice only moves the bucket's deadline; it cannot refill.
+  await resetRateLimitBucketAfterPayment(
+    payerUserId,
+    args.tier,
+    args.creditIdentity,
+    restartedPeriodEnd,
+    args.includedUsagePoints,
+  );
+}
+
 async function handleInvoicePaid(
   invoice: Stripe.Invoice,
   stripeEventId: string,
@@ -1323,7 +1438,15 @@ async function handleInvoicePaid(
   const isEntitledSubscription = ENTITLED_SUBSCRIPTION_STATUSES.has(
     subscription.status,
   );
-  const isCurrentInvoice = latestInvoiceId === invoice.id;
+  // A classic-mode period restart invoices its proration, so the recovered
+  // renewal stops being the latest invoice while Stripe may still redeliver it.
+  const isCurrentInvoice =
+    latestInvoiceId === invoice.id ||
+    wasRecentlyRestartedFromInvoice(
+      subscription,
+      invoice.id,
+      Math.floor(Date.now() / 1000),
+    );
   // The first invoice settles the pause even when a later billing period has
   // started. Entitlements and credits below still require the current invoice.
   if (
@@ -1655,6 +1778,26 @@ async function handleInvoicePaid(
         $insert_id: billingPaymentRecoveryInsertId(stripeEventId, uid),
       }),
     );
+  }
+
+  if (resetMode.reason === "subscription_cycle") {
+    await restartLateRenewalPeriod({
+      subscription,
+      invoice,
+      customerId,
+      userIds,
+      orgId: orgId ?? undefined,
+      tier,
+      periodStartMs: invoiceBillingDetails.periodStart,
+      periodEndMs: invoiceBillingDetails.periodEnd,
+      previousUsagePeriodEnd: usagePeriodEnd,
+      creditIdentity: {
+        subscriptionId,
+        invoiceId: invoice.id,
+        occurredAtMs: paidTransitionAtMs,
+      },
+      includedUsagePoints,
+    });
   }
 
   if (resetMode.reason === "subscription_create") {

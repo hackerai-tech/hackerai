@@ -175,6 +175,14 @@ jest.mock("@/lib/suspensions", () => ({
 
 const mockNewPayerRiskScoringEnabled = jest.fn(() => false);
 const mockQueueNewPayerRiskScore = jest.fn(() => Promise.resolve("queued"));
+const mockIsLateRenewalRestartEnabled = jest.fn();
+const mockRestartPeriodAfterLateRenewal = jest.fn();
+const mockWasRecentlyRestartedFromInvoice = jest.fn();
+jest.mock("@/lib/billing/late-renewal-period-restart", () => ({
+  isLateRenewalRestartEnabled: mockIsLateRenewalRestartEnabled,
+  restartPeriodAfterLateRenewal: mockRestartPeriodAfterLateRenewal,
+  wasRecentlyRestartedFromInvoice: mockWasRecentlyRestartedFromInvoice,
+}));
 jest.mock("@/lib/billing/new-payer-risk-intake", () => ({
   newPayerRiskScoringEnabled: mockNewPayerRiskScoringEnabled,
   queueNewPayerRiskScore: mockQueueNewPayerRiskScore,
@@ -535,6 +543,9 @@ describe("POST /api/subscription/webhook", () => {
       remainingPoints: 100_000,
       previousAllocationPoints: 250_000,
     } as never);
+    mockIsLateRenewalRestartEnabled.mockReset().mockResolvedValue(false);
+    mockRestartPeriodAfterLateRenewal.mockReset();
+    mockWasRecentlyRestartedFromInvoice.mockReset().mockReturnValue(false);
     mockResetRateLimitBucketAfterPayment.mockResolvedValue({
       outcome: "applied",
       recoveredFromPaymentFailure: false,
@@ -1962,6 +1973,241 @@ describe("POST /api/subscription/webhook", () => {
       "unitEconomics.recordRevenueEvent",
       expect.anything(),
     );
+  });
+
+  describe("late renewal period restart", () => {
+    const oldPeriodEnd = 1_785_000_000;
+    const restartedPeriodEnd = 1_786_200_000;
+    const creditIdentity = {
+      subscriptionId: "sub_pro_20",
+      invoiceId: "in_pro_20",
+      occurredAtMs: 1_782_000_000_000,
+    };
+    const subscriptionEndingAt = (
+      periodEnd: number,
+      latestInvoice = "in_pro_20",
+    ) => ({
+      id: "sub_pro_20",
+      status: "active",
+      latest_invoice: latestInvoice,
+      metadata: {},
+      items: {
+        data: [
+          {
+            quantity: 1,
+            current_period_end: periodEnd,
+            price: {
+              id: HACKERAI_PRO_20_MONTHLY_PRICE_ID,
+              lookup_key: null,
+              recurring: { interval: "month", interval_count: 1 },
+              product: {
+                id: "prod_hackerai_pro",
+                name: "HackerAI Pro",
+                metadata: {},
+              },
+            },
+          },
+        ],
+      },
+    });
+
+    function arrangeRecoveredRenewal(latestInvoice?: string) {
+      mockConstructEvent.mockReturnValue({
+        id: "evt_invoice_paid_late",
+        type: "invoice.paid",
+        data: {
+          object: {
+            id: "in_pro_20",
+            customer: "cus_pro_20",
+            amount_paid: 2000,
+            currency: "usd",
+            billing_reason: "subscription_cycle",
+            attempt_count: 6,
+            parent: {
+              subscription_details: { subscription: "sub_pro_20" },
+            },
+            lines: {
+              data: [
+                subscriptionInvoiceLine(
+                  "sub_pro_20",
+                  HACKERAI_PRO_20_MONTHLY_PRICE_ID,
+                  2000,
+                ),
+              ],
+            },
+            status_transitions: { paid_at: 1_782_000_000 },
+          },
+        },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_pro_20",
+        metadata: { workOSOrganizationId: "org_pro_20" },
+      } as never);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([{ userId: "user_pro_20" }]),
+      } as never);
+      mockRetrieveSubscription.mockResolvedValue(
+        subscriptionEndingAt(oldPeriodEnd, latestInvoice) as never,
+      );
+    }
+
+    it("leaves the billing date alone while the flag is off", async () => {
+      arrangeRecoveredRenewal();
+
+      const { POST } = await import("../route");
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      expect(mockRestartPeriodAfterLateRenewal).not.toHaveBeenCalled();
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledTimes(1);
+    });
+
+    it("moves the refilled allowance to the restarted period's deadline", async () => {
+      arrangeRecoveredRenewal();
+      mockIsLateRenewalRestartEnabled.mockResolvedValue(true);
+      mockRestartPeriodAfterLateRenewal.mockResolvedValue({
+        kind: "restarted",
+        subscription: subscriptionEndingAt(restartedPeriodEnd),
+        billingMode: "flexible",
+        lateSeconds: 14 * 86_400,
+        creditCents: 933,
+      });
+
+      const { POST } = await import("../route");
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      // Access is restored on the old deadline first; the same paid invoice
+      // then only moves the deadline, so the allowance cannot refill twice.
+      expect(mockResetRateLimitBucketAfterPayment.mock.calls).toEqual([
+        ["user_pro_20", "pro", creditIdentity, oldPeriodEnd, 200_000],
+        ["user_pro_20", "pro", creditIdentity, restartedPeriodEnd, 200_000],
+      ]);
+      expect(mockPostHogEvent).toHaveBeenCalledWith(
+        "billing_late_renewal_period_restarted",
+        expect.objectContaining({
+          userId: "user_pro_20",
+          late_days: 14,
+          credit_dollars: 9.33,
+          billing_mode: "flexible",
+        }),
+      );
+    });
+
+    it("keeps paid access and flags an outstanding credit when the restart fails for good", async () => {
+      arrangeRecoveredRenewal();
+      mockIsLateRenewalRestartEnabled.mockResolvedValue(true);
+      mockRestartPeriodAfterLateRenewal.mockResolvedValue({
+        kind: "failed",
+        reason: "update: rejected",
+        creditOutstanding: true,
+        retry: false,
+      });
+
+      const { POST } = await import("../route");
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledTimes(1);
+      expect(mockPostHogError).toHaveBeenCalledWith(
+        "billing_late_renewal_period_restart_failed",
+        expect.objectContaining({
+          credit_outstanding: true,
+          requires_manual_reconciliation: true,
+        }),
+      );
+    });
+
+    it("asks Stripe to redeliver when the restart outcome is unknown, after restoring access", async () => {
+      arrangeRecoveredRenewal();
+      mockIsLateRenewalRestartEnabled.mockResolvedValue(true);
+      mockRestartPeriodAfterLateRenewal.mockResolvedValue({
+        kind: "failed",
+        reason: "update: stripe unavailable",
+        creditOutstanding: true,
+        retry: true,
+      });
+
+      const { POST } = await import("../route");
+      // Unprocessed, so Stripe redelivers: a credit without its anchor reset
+      // must converge instead of waiting for a human.
+      await expect(POST(makeWebhookRequest())).rejects.toThrow(
+        "Late renewal period restart incomplete",
+      );
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledTimes(1);
+      expect(mockPostHogError).toHaveBeenCalledWith(
+        "billing_late_renewal_period_restart_failed",
+        expect.objectContaining({
+          will_retry: true,
+          requires_manual_reconciliation: false,
+        }),
+      );
+    });
+
+    it("repairs the deadline when another delivery already restarted the period", async () => {
+      arrangeRecoveredRenewal();
+      mockIsLateRenewalRestartEnabled.mockResolvedValue(true);
+      mockRestartPeriodAfterLateRenewal.mockResolvedValue({
+        kind: "already_restarted",
+        subscription: subscriptionEndingAt(restartedPeriodEnd),
+      });
+
+      const { POST } = await import("../route");
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      // This delivery read the subscription before the other one restarted it.
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenLastCalledWith(
+        "user_pro_20",
+        "pro",
+        creditIdentity,
+        restartedPeriodEnd,
+        200_000,
+      );
+      expect(mockPostHogEvent).not.toHaveBeenCalledWith(
+        "billing_late_renewal_period_restarted",
+        expect.anything(),
+      );
+    });
+
+    it("leaves shared subscriptions alone, where the payer cannot be identified", async () => {
+      arrangeRecoveredRenewal();
+      mockIsLateRenewalRestartEnabled.mockResolvedValue(true);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([
+            { userId: "user_pro_20" },
+            { userId: "user_other" },
+          ]),
+      } as never);
+
+      const { POST } = await import("../route");
+      await POST(makeWebhookRequest());
+
+      expect(mockRestartPeriodAfterLateRenewal).not.toHaveBeenCalled();
+    });
+
+    it("still restores credits when Stripe redelivers the renewal after a classic-mode restart", async () => {
+      // The restart's proration invoice is now the subscription's latest.
+      arrangeRecoveredRenewal("in_restart_proration");
+      mockWasRecentlyRestartedFromInvoice.mockReturnValue(true);
+
+      const { POST } = await import("../route");
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledWith(
+        "user_pro_20",
+        "pro",
+        creditIdentity,
+        oldPeriodEnd,
+        200_000,
+      );
+    });
   });
 
   it("resets recovered credits and emits a payment recovery event", async () => {
