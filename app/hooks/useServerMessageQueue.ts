@@ -41,8 +41,8 @@ type LocalEntry = {
   };
   /** Full parts, including local desktop paths that are never stored. */
   files?: FileMessagePart[];
-  /** The latest edit, kept visible until a server snapshot reflects it. */
-  edit?: { text: string; pending: boolean };
+  /** The latest edit awaiting a response from Convex. */
+  pendingEdit?: { text: string };
   /** Seen in a server snapshot; a later absence means it was sent or removed. */
   persisted?: boolean;
   removed?: boolean;
@@ -232,7 +232,7 @@ export function useServerMessageQueue({
       const [ownerId] = JSON.parse(queueKey) as [string | null, string | null];
       if (ownerId !== userId) continue;
       for (const entry of queueEntries.values()) {
-        if (entry.edit?.pending) return true;
+        if (entry.pendingEdit) return true;
         // Convex omits local paths even when the queued message is saved.
         if (
           entry.files?.some(
@@ -304,7 +304,7 @@ export function useServerMessageQueue({
       if (local?.removed) continue;
       queue.push({
         id: row.id,
-        text: local?.edit?.text ?? row.text,
+        text: local?.pendingEdit?.text ?? row.text,
         files: local?.files ?? (row.files as FileMessagePart[] | undefined),
         timestamp: row.sentAt,
         ...(local?.deliveryStatus
@@ -337,7 +337,7 @@ export function useServerMessageQueue({
         !hasAuthenticatedSnapshot && (local.persisted || local.stored);
       queue.push({
         id,
-        text: local.edit?.text ?? local.draft.text,
+        text: local.pendingEdit?.text ?? local.draft.text,
         files: local.files ?? local.draft.files,
         timestamp: local.draft.timestamp,
         ...(local.removalFailed || awaitingSnapshot ? { held: true } : {}),
@@ -387,15 +387,8 @@ export function useServerMessageQueue({
     let changed = false;
     for (const [id, local] of entries) {
       if (stored.has(id)) {
-        const row = rows.find((candidate) => candidate.id === id);
-        const editSaved =
-          local.edit?.pending === false && row?.text === local.edit.text;
-        if (!local.persisted || editSaved) {
-          entries.set(id, {
-            ...local,
-            persisted: true,
-            ...(editSaved ? { edit: undefined } : {}),
-          });
+        if (!local.persisted) {
+          entries.set(id, { ...local, persisted: true });
           changed = true;
         }
       } else if (local.persisted || (local.removed && !local.draft)) {
@@ -404,7 +397,7 @@ export function useServerMessageQueue({
       }
     }
     if (changed) refresh((current) => current + 1);
-  }, [authReady, rows, entries, version]);
+  }, [authReady, rows, entries]);
 
   // Store drafts for every chat of this account, not only the open one, so a
   // reload cannot lose one adopted for another chat. The server refuses a
@@ -535,17 +528,23 @@ export function useServerMessageQueue({
         // Not stored yet: the pending store sends the edited text.
         if (!local.storing) return;
       }
-      const edit = { text, pending: true };
-      patchEntry(key, id, { edit });
+      const pendingEdit = { text };
+      patchEntry(key, id, { pendingEdit });
       void update({ chatId, id, text }).then(
         () => {
-          // Convex acknowledges the committed write even after a chat switch.
-          if (entries.get(id)?.edit === edit)
-            patchEntry(key, id, { edit: { ...edit, pending: false } });
+          const current = entries.get(id);
+          if (current?.pendingEdit !== pendingEdit) return;
+          // Convex resolves after applying the mutation's transition. The
+          // server row may already include another edit. Only update the
+          // draft used when that row is temporarily unavailable.
+          patchEntry(key, id, {
+            pendingEdit: undefined,
+            draft: current.draft && { ...current.draft, text },
+          });
         },
         (error: unknown) => {
-          if (entries.get(id)?.edit !== edit) return;
-          patchEntry(key, id, { edit: undefined });
+          if (entries.get(id)?.pendingEdit !== pendingEdit) return;
+          patchEntry(key, id, { pendingEdit: undefined });
           toast.error(errorMessage(error) ?? "Could not edit the message.");
         },
       );

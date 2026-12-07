@@ -307,6 +307,47 @@ describe("useServerMessageQueue", () => {
     );
   });
 
+  it("shows a newer server edit as soon as the local edit is acknowledged", async () => {
+    let finishEdit!: () => void;
+    mockUpdate.mockImplementationOnce(
+      () => new Promise((resolve) => (finishEdit = () => resolve(null))),
+    );
+    mockRows = [{ id: "a", text: "Original", sentAt: 1, fromSteer: false }];
+    const { result, rerender } = render();
+    act(() => result.current.updateQueuedMessage("a", "My edit"));
+
+    // Convex can deliver a snapshot after both writes, then acknowledge ours.
+    mockRows = [{ id: "a", text: "Other device", sentAt: 1, fromSteer: false }];
+    rerender();
+    expect(result.current.messageQueue[0].text).toBe("My edit");
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    await act(async () => finishEdit());
+    expect(result.current.messageQueue[0].text).toBe("Other device");
+    expect(result.current.hasPendingDrafts()).toBe(false);
+  });
+
+  it("keeps an acknowledged edit in the draft shown while auth obscures its server row", async () => {
+    const { result, rerender } = render();
+    act(() => result.current.queueMessage("Original draft"));
+    await act(async () => {});
+    const { id } = result.current.messageQueue[0];
+    mockRows = [{ id, text: "Original draft", sentAt: 1, fromSteer: false }];
+    rerender();
+
+    mockAuth = { ...settledAuth, isRefreshing: true };
+    mockRows = [];
+    rerender();
+    await act(async () => result.current.updateQueuedMessage(id, "Saved edit"));
+
+    expect(result.current.messageQueue[0]).toMatchObject({
+      id,
+      text: "Saved edit",
+      held: true,
+    });
+    expect(result.current.hasPendingDrafts()).toBe(false);
+  });
+
   it("keeps the latest queued edit when an earlier write fails and releases the guard on rejection", async () => {
     let rejectEarlier!: (error: Error) => void;
     let rejectLatest!: (error: Error) => void;
