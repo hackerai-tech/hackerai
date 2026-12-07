@@ -10,6 +10,8 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useSWRConfig } from "swr";
+import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { Button } from "@/components/ui/button";
 import { MemoizedMarkdown } from "@/app/components/MemoizedMarkdown";
 import { BountyReportBody } from "./FindingBountyReportBody";
@@ -19,6 +21,7 @@ import type { BountyCheck, BountyCheckId } from "@/lib/findings/bounty-report";
 import type { BountySecretView } from "@/lib/findings/bounty-report-service";
 import {
   BountyReportRequestError,
+  bountyReportKey,
   decideBountySecret,
   loadBountyReportMarkdown,
   useFindingBountyReport,
@@ -85,22 +88,30 @@ async function copyText(load: () => Promise<string>) {
     failure = error;
     throw error;
   });
+  const settled = text.then(
+    () => undefined,
+    () => undefined,
+  );
   try {
     if (
       typeof ClipboardItem !== "undefined" &&
       typeof navigator.clipboard?.write === "function"
     ) {
+      const blob = text.then(
+        (value) => new Blob([value], { type: "text/plain" }),
+      );
+      // A failed load is reported below, not left to the clipboard.
+      blob.catch(() => {});
       await navigator.clipboard.write([
-        new ClipboardItem({
-          "text/plain": text.then(
-            (value) => new Blob([value], { type: "text/plain" }),
-          ),
-        }),
+        new ClipboardItem({ "text/plain": blob }),
       ]);
     } else {
       await navigator.clipboard.writeText(await text);
     }
   } catch (error) {
+    // The clipboard can refuse before the load ends: report the load's own
+    // failure, such as a blocked export, when there is one.
+    await settled;
     throw failure ?? error;
   }
 }
@@ -179,28 +190,18 @@ function PendingSecret({
   onDecide: (decision: "redact" | "keep") => void;
 }) {
   return (
-    <li className="flex gap-2.5 px-4 py-3 text-sm">
-      <TriangleAlert
-        className="mt-0.5 size-4 shrink-0 text-amber-500"
-        aria-hidden="true"
-      />
-      <div className="min-w-0 flex-1 space-y-2">
-        <div>
-          <p className="font-medium break-words">
-            {secret.kind} in {stepList(secret.steps)}
-          </p>
-          <p className="text-muted-foreground">
-            {lostKeep(secret)
-              ? "Kept value changed: the finding no longer holds it, so it can only be redacted."
-              : "Choose Redact or Keep to enable Copy and Download."}
-          </p>
-        </div>
-        <DecisionButtons
-          secret={secret}
-          pending={pending}
-          onDecide={onDecide}
-        />
+    <li className="space-y-2 py-2">
+      <div>
+        <p className="font-medium break-words">
+          {secret.kind} in {stepList(secret.steps)}
+        </p>
+        <p className="text-muted-foreground">
+          {lostKeep(secret)
+            ? "Kept value changed: the finding no longer holds it, so it can only be redacted."
+            : "Choose Redact or Keep to enable Copy and Download."}
+        </p>
       </div>
+      <DecisionButtons secret={secret} pending={pending} onDecide={onDecide} />
     </li>
   );
 }
@@ -311,38 +312,37 @@ function ChecksPanel({
       </div>
       {blocking.length > 0 ? (
         <ul className="border-y border-amber-500/30 bg-amber-500/10">
-          {blocking.map((check) =>
-            check.id === "secrets" && undecided.length > 0 ? (
-              undecided.map((secret) => (
-                <PendingSecret
-                  key={secret.id}
-                  secret={secret}
-                  pending={pending}
-                  onDecide={decide(secret)}
-                />
-              ))
-            ) : (
-              <li
-                key={check.id}
-                data-status="block"
-                className="flex gap-2.5 px-4 py-3 text-sm"
-              >
-                <TriangleAlert
-                  className="mt-0.5 size-4 shrink-0 text-amber-500"
-                  aria-hidden="true"
-                />
-                <div className="min-w-0 flex-1 space-y-2">
-                  <div>
-                    <p className="font-medium">{checkTitle(check)}</p>
-                    <p className="break-words text-muted-foreground">
-                      {check.message}
-                    </p>
-                  </div>
-                  {check.id === "secrets" ? decidedList : null}
-                </div>
-              </li>
-            ),
-          )}
+          {blocking.map((check) => (
+            <li
+              key={check.id}
+              data-status="block"
+              className="flex gap-2.5 px-4 py-3 text-sm"
+            >
+              <TriangleAlert
+                className="mt-0.5 size-4 shrink-0 text-amber-500"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex-1">
+                <p className="font-medium">{checkTitle(check)}</p>
+                <p className="break-words text-muted-foreground">
+                  {check.message}
+                </p>
+                {check.id === "secrets" && undecided.length > 0 ? (
+                  <ul className="mt-1 divide-y divide-amber-500/30">
+                    {undecided.map((secret) => (
+                      <PendingSecret
+                        key={secret.id}
+                        secret={secret}
+                        pending={pending}
+                        onDecide={decide(secret)}
+                      />
+                    ))}
+                  </ul>
+                ) : null}
+                {check.id === "secrets" ? decidedList : null}
+              </div>
+            </li>
+          ))}
         </ul>
       ) : null}
       {warnings.length > 0 ? (
@@ -414,7 +414,15 @@ export function FindingBountyReport({
   version?: number;
 }) {
   const latest = useFindingBountyReport(findingId);
+  const { user } = useAuth();
+  const { mutate: mutateCache } = useSWRConfig();
   const [pinned, setPinned] = useState(requestedVersion);
+  // A new ?version= for the same finding pins that version again.
+  const [requested, setRequested] = useState(requestedVersion);
+  if (requested !== requestedVersion) {
+    setRequested(requestedVersion);
+    setPinned(requestedVersion);
+  }
   const latestReport =
     latest.data?.enabled === true ? latest.data.report : null;
   if (pinned === undefined && latestReport) setPinned(latestReport.version);
@@ -433,38 +441,57 @@ export function FindingBountyReport({
     const fresh = await latest.mutate();
     setPinned(fresh?.enabled ? fresh.report?.version : undefined);
   };
-  const replace = (view: BountyReportView) =>
-    shown.mutate({ enabled: true, report: view }, { revalidate: false });
+  // A view is stored under its own version, and as the latest only while
+  // the latest is still that version: a newer compose that arrived during
+  // a request is never overwritten by an older version.
+  const store = (view: BountyReportView) => {
+    const state = { enabled: true as const, report: view };
+    if (user)
+      void mutateCache(
+        bountyReportKey(user.id, findingId, view.version),
+        state,
+        { revalidate: false },
+      );
+    void latest.mutate(
+      (current) =>
+        current?.enabled && current.report?.version === view.version
+          ? state
+          : current,
+      { revalidate: false },
+    );
+  };
+  // Read a version again from the server, wherever it is cached.
+  const refresh = (version: number) => {
+    if (user) void mutateCache(bountyReportKey(user.id, findingId, version));
+    void latest.mutate();
+  };
 
-  // A refusal that carries the server's checks updates the panel with them.
-  const refused = (error: unknown) => {
+  // A refusal that carries the server's checks shows them at once, then the
+  // version is read again so every control, Keep included, matches it.
+  const refused = (error: unknown, version: number) => {
     if (error instanceof BountyReportRequestError) {
       if (error.code === "not_found") {
         toast.error("This version was replaced. Showing the latest one.");
         void viewLatest();
         return;
       }
-      if (error.checks && report)
-        void replace({ ...report, checks: error.checks, canExport: false });
-      else if (error.code === "conflict") void shown.mutate();
+      if (error.checks && report?.version === version)
+        store({ ...report, checks: error.checks, canExport: false });
+      if (error.checks || error.code === "conflict") refresh(version);
     }
     toast.error(errorMessage(error));
   };
 
   const decide = async (secretId: string, decision: "redact" | "keep") => {
     if (!report) return;
+    const { version } = report;
     setPendingSecret(secretId);
     try {
-      await replace(
-        await decideBountySecret({
-          findingId,
-          version: report.version,
-          secretId,
-          decision,
-        }),
+      store(
+        await decideBountySecret({ findingId, version, secretId, decision }),
       );
     } catch (error) {
-      refused(error);
+      refused(error, version);
     } finally {
       setPendingSecret(null);
     }
@@ -477,7 +504,8 @@ export function FindingBountyReport({
       await copyText(() => loadBountyReportMarkdown(findingId, report.version));
       toast.success("Report copied as Markdown.");
     } catch (error) {
-      if (error instanceof BountyReportRequestError) refused(error);
+      if (error instanceof BountyReportRequestError)
+        refused(error, report.version);
       else toast.error("Could not copy the report.");
     } finally {
       setBusy(null);
@@ -494,7 +522,7 @@ export function FindingBountyReport({
         mimeType: "text/markdown",
       });
     } catch (error) {
-      refused(error);
+      refused(error, report.version);
     } finally {
       setBusy(null);
     }

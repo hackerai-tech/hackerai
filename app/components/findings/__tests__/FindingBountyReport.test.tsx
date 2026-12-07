@@ -80,8 +80,8 @@ const exportable = (version: number, overrides: Record<string, unknown> = {}) =>
 let server: {
   latest: () => Reply;
   version: (n: number) => Reply;
-  markdown: () => Reply;
-  decide: (body: Record<string, unknown>) => Reply;
+  markdown: () => Reply | Promise<Reply>;
+  decide: (body: Record<string, unknown>) => Reply | Promise<Reply>;
 };
 const requests: Array<{ url: string; init?: RequestInit }> = [];
 
@@ -100,14 +100,13 @@ beforeEach(() => {
       const url = String(input);
       requests.push({ url, init });
       const params = new URL(url, "http://localhost").searchParams;
-      const answer =
-        init?.method === "POST"
-          ? server.decide(JSON.parse(String(init.body)))
-          : params.get("format") === "markdown"
-            ? server.markdown()
-            : params.has("version")
-              ? server.version(Number(params.get("version")))
-              : server.latest();
+      const answer = await (init?.method === "POST"
+        ? server.decide(JSON.parse(String(init.body)))
+        : params.get("format") === "markdown"
+          ? server.markdown()
+          : params.has("version")
+            ? server.version(Number(params.get("version")))
+            : server.latest());
       return {
         ok: answer.status < 300,
         status: answer.status,
@@ -116,6 +115,22 @@ beforeEach(() => {
       } as Response;
     },
   ) as typeof fetch;
+});
+
+const tree = (version?: number) => (
+  <SWRConfig
+    value={{
+      provider: () => cache,
+      dedupingInterval: 0,
+      focusThrottleInterval: 0,
+    }}
+  >
+    <FindingBountyReport findingId="finding-1" version={version} />
+  </SWRConfig>
+);
+let cache = new Map();
+beforeEach(() => {
+  cache = new Map();
 });
 
 const renderReport = (version?: number) =>
@@ -265,14 +280,30 @@ it("copies and downloads the server's export, with kept values restored", async 
   for (const { url } of exports) expect(url).toContain("version=2");
 });
 
-it("shows the server's checks when a download is refused as blocked", async () => {
-  server.latest = () => reply(200, exportable(2));
-  server.markdown = () =>
-    reply(409, {
+it("reads the version again after a blocked download, so Keep matches the server", async () => {
+  // Kept, and exportable when the page loaded; the finding changes after.
+  server.latest = () =>
+    reply(
+      200,
+      exportable(2, { secrets: [{ ...token, decision: "keep" }, password] }),
+    );
+  server.markdown = () => {
+    server.latest = () =>
+      reply(
+        200,
+        view(2, {
+          secrets: [
+            { ...token, decision: "keep", keepAvailable: false },
+            password,
+          ],
+        }),
+      );
+    return reply(409, {
       error: "blocked",
       message: "Resolve the blocking checks first.",
       checks: checks(undecided),
     });
+  };
   jest.mocked(downloadFile).mockImplementation(async ({ content }) => {
     if (typeof content === "function") await content();
     return { outcome: "success" };
@@ -286,7 +317,11 @@ it("shows the server's checks when a download is refused as blocked", async () =
   expect(toast.error).toHaveBeenCalledWith(
     "Resolve the blocking checks first.",
   );
-  expect(checksPanel()).toHaveTextContent(undecided.message);
+  const panel = checksPanel();
+  expect(panel).toHaveTextContent(undecided.message);
+  await waitFor(() => expect(panel).toHaveTextContent("Kept value changed"));
+  expect(within(panel).getByRole("button", { name: "Keep" })).toBeDisabled();
+  expect(downloadButton()).toBeDisabled();
 });
 
 it("explains a missing report, the rollout being off, and a failed read", async () => {
@@ -534,5 +569,145 @@ it("puts a blocking hit first, then warnings, then passing checks", async () => 
   expect(within(panel).getByRole("button", { name: "Hide" })).toHaveAttribute(
     "aria-expanded",
     "true",
+  );
+});
+
+it("keeps decided hits and the blocking reason visible while another hit is undecided", async () => {
+  const apiKey = {
+    id: "secret-3",
+    kind: "API key",
+    confidence: "low",
+    steps: [3],
+    keepAvailable: true,
+    decision: "keep",
+  };
+  const unexportable: BountyCheck = {
+    id: "secrets",
+    status: "block",
+    message:
+      "The kept values cannot be exported: the report is too large. Choose Redact for a kept value.",
+  };
+  server.latest = () =>
+    reply(
+      200,
+      view(2, {
+        checks: checks(unexportable),
+        secrets: [token, apiKey, password],
+      }),
+    );
+  renderReport();
+
+  const panel = await screen.findByRole("region", {
+    name: "Before you submit",
+  });
+  expect(panel).toHaveTextContent(unexportable.message);
+  expect(within(panel).getByText("Bearer token in step 2")).toBeVisible();
+  expect(within(panel).getByText("API key in step 3")).toBeVisible();
+  expect(panel).toHaveTextContent("API key in step 3Kept");
+  expect(within(panel).getAllByRole("button", { name: "Redact" })).toHaveLength(
+    2,
+  );
+});
+
+it("reports a blocked copy, with no unhandled rejection, when the clipboard refuses first", async () => {
+  const unhandled = jest.fn();
+  process.on("unhandledRejection", unhandled);
+  class TestClipboardItem {
+    constructor(readonly items: Record<string, Promise<Blob>>) {}
+  }
+  const originalItem = (globalThis as { ClipboardItem?: unknown })
+    .ClipboardItem;
+  (globalThis as { ClipboardItem?: unknown }).ClipboardItem = TestClipboardItem;
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      write: jest.fn(async () => {
+        throw new DOMException("Document is not focused.", "NotAllowedError");
+      }),
+    },
+  });
+  server.latest = () => reply(200, exportable(2));
+  server.markdown = () =>
+    new Promise((resolve) =>
+      setTimeout(
+        () =>
+          resolve(
+            reply(409, {
+              error: "blocked",
+              message: "Resolve the blocking checks first.",
+              checks: checks(undecided),
+            }),
+          ),
+        20,
+      ),
+    );
+  try {
+    renderReport();
+    await waitFor(() => expect(copyButton()).toBeEnabled());
+    await userEvent.click(copyButton());
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Resolve the blocking checks first.",
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(unhandled).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalledWith("Could not copy the report.");
+  } finally {
+    process.off("unhandledRejection", unhandled);
+    (globalThis as { ClipboardItem?: unknown }).ClipboardItem = originalItem;
+  }
+});
+
+it("pins the version again when ?version= changes for the same finding", async () => {
+  server.latest = () => reply(200, view(3));
+  const { rerender } = render(tree(2));
+  expect(
+    await screen.findByText("# IDOR on invoices, version 2"),
+  ).toBeVisible();
+
+  rerender(tree(1));
+  expect(
+    await screen.findByText("# IDOR on invoices, version 1"),
+  ).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "A newer version (version 3) exists",
+  );
+});
+
+it("never stores a decision on an older version as the latest one", async () => {
+  let finish!: (value: Reply) => void;
+  server.decide = () =>
+    new Promise((resolve) => {
+      finish = resolve;
+    });
+  renderReport();
+  const panel = await screen.findByRole("region", {
+    name: "Before you submit",
+  });
+  await userEvent.click(within(panel).getByRole("button", { name: "Keep" }));
+
+  // A newer version is saved while the decision on version 2 is in flight.
+  server.latest = () => reply(200, view(3));
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(
+    await screen.findByText(/A newer version \(version 3\) exists/),
+  ).toBeVisible();
+
+  await act(async () =>
+    finish(
+      reply(
+        200,
+        exportable(2, { secrets: [{ ...token, decision: "keep" }, password] }),
+      ),
+    ),
+  );
+  await waitFor(() => expect(downloadButton()).toBeEnabled());
+  expect(screen.getByText("# IDOR on invoices, version 2")).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "A newer version (version 3) exists",
   );
 });

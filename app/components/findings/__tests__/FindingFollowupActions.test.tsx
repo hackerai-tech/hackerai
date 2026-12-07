@@ -351,3 +351,15 @@ it.each([
     expect(mockCapture).not.toHaveBeenCalled();
   },
 );
+
+it("focuses the bug bounty report first in the narrow export dialog", async () => {
+  renderActions({ bountyState: { enabled: true, report: null } });
+  await userEvent.click(screen.getByRole("button", { name: "More actions" }));
+  await userEvent.click(screen.getByRole("menuitem", { name: "Export…" }));
+  const dialog = screen.getByRole("dialog", { name: "Export report" });
+  await waitFor(() =>
+    expect(
+      within(dialog).getByRole("link", { name: /Bug bounty report/ }),
+    ).toHaveFocus(),
+  );
+});

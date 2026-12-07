@@ -169,7 +169,7 @@ export function FindingExportDialog({
   /** Offered first, as a link to the finding's bug bounty report. */
   bountyReport?: BountyReportEntry;
 }) {
-  const firstFormat = useRef<HTMLButtonElement>(null);
+  const items = useRef<HTMLUListElement>(null);
   const { isBusy } = exporter;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -177,7 +177,7 @@ export function FindingExportDialog({
         className="max-h-[calc(100dvh-2rem)] gap-4 overflow-y-auto overscroll-contain sm:max-w-sm"
         onOpenAutoFocus={(event) => {
           event.preventDefault();
-          firstFormat.current?.focus();
+          items.current?.querySelector<HTMLElement>("a, button")?.focus();
         }}
         onCloseAutoFocus={(event) => {
           if (!returnFocusTo?.current) return;
@@ -189,17 +189,16 @@ export function FindingExportDialog({
           <DialogTitle>Export report</DialogTitle>
           <DialogDescription>Download this finding as:</DialogDescription>
         </DialogHeader>
-        <ul className="-mx-2">
+        <ul ref={items} className="-mx-2">
           {bountyReport ? (
             <li className="mb-1 border-b pb-1">
               <BountyReportDialogLink entry={bountyReport} />
             </li>
           ) : null}
-          {EXPORT_FORMATS.map((item, index) => (
+          {EXPORT_FORMATS.map((item) => (
             <li key={item.format}>
               {/* aria-disabled keeps focus on the row while an export runs. */}
               <button
-                ref={index === 0 ? firstFormat : undefined}
                 type="button"
                 aria-disabled={isBusy || undefined}
                 onClick={() => {
