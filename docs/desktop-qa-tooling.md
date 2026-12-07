@@ -28,6 +28,9 @@ Preview acceptance, follow the [isolated-build runbook](desktop-local-acceptance
 The required **Desktop PR builds** check reports on every PR targeting `main`. Unrelated PRs skip
 platform builds while still completing the gate; a failed applicable package
 blocks the gate. **Run workflow** can build any branch manually as well.
+A change limited to `packages/desktop/README.md` skips PR packaging and, on
+`main`, the packaging and candidate build requests. Any other Desktop file in
+the same change still builds.
 
 ## Check the frontend origin before building
 
@@ -66,6 +69,27 @@ BLOCKED (any negative status) or UNVERIFIED, and `1` for invalid input, which is
 never echoed. Membership is only as current as the lists you supplied, and port
 availability is point-in-time. `localhost`, `127.0.0.1` and `[::1]` are distinct
 origins; build, serve and register the same one.
+
+Keep the plan with the worktree's QA evidence, plus a note beside it such as
+`.artifacts/desktop-qa/origin-evidence.md`. The plan accepts only the fields
+above, so the note records where each list came from:
+
+- the designated Development backend account, project and deployment;
+- for `developmentCallbackUrls`, the redirect URI list in the WorkOS Development
+  environment used by the QA frontend;
+- for `developmentUploadOrigins`, the CORS allowed origins of the Development
+  storage bucket used by the upload flow;
+- for each list, the source's non-secret name and a UTC readback time.
+
+Do not copy credentials, keys or other configuration values into the note.
+Reuse the lists without another readback only for the same checkout,
+Development target, exact loopback origin and unchanged evidence. Read a source
+again when its registration, the backend or the origin changes. Rerun the
+doctor before each build; it is local and port status does not persist.
+
+If you cannot verify a source, omit its list and record that source as a BLOCKED
+acceptance step. Resolve the missing evidence before relying on another preflight.
+A READY result still requires the native sign-in and upload checks.
 
 ## Prepare a launch record
 
