@@ -175,6 +175,33 @@ allowance separately against the verified production Redis database, preserving
 extra-usage balances and using the new subscription's period end. Verify a bounded
 chat after the customer refreshes their entitlement session.
 
+## Late renewal period restart
+
+Stripe keeps the original billing date when a failed renewal is paid late, so a
+customer who was blocked for two weeks used to pay the full price for the
+remaining two. Behind the server flag `late-renewal-period-restart`, a monthly
+renewal recovered three or more days late restarts its billing period at the
+recovery time (`lib/billing/late-renewal-period-restart.ts`).
+
+Stripe cannot move a billing date without invoicing. Resetting the anchor bills
+the blocked days again: at once as a proration invoice in classic billing mode,
+or as an extra line on the next renewal in flexible mode. The restart first
+grants a customer balance credit of exactly that amount, then resets the
+anchor. The customer pays nothing at the restart and the regular price one
+period after the recovery. A trial end would also move the date, but makes plan
+changes free until it ends, so it is not used.
+
+- The paid webhook restores access and the allowance on the old deadline before
+  the restart, then moves the allowance deadline. A failed restart leaves the
+  customer on the old date and never blocks restored access.
+- Subscriptions with a scheduled cancellation, a schedule, paused collection, a
+  pending update, a trial, several items, a non-monthly price, or a customer who
+  owes a balance are skipped and logged with the reason.
+- If the anchor reset fails, the credit is reversed.
+  `billing_late_renewal_period_restart_failed` with `credit_outstanding: true`
+  needs manual reconciliation of the customer balance.
+- Rollback is the flag. Subscriptions already restarted keep their new date.
+
 ## Release requirements
 
 1. Verify the intended account, deployment, custom domain, and environment before
