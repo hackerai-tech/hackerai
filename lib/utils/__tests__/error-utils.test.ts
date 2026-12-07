@@ -783,6 +783,25 @@ describe("provider error classification", () => {
   });
 });
 
+describe("provider error details shown in chat", () => {
+  const detailFor = (message: string) =>
+    getUserFriendlyProviderError(
+      apiCallError({ statusCode: 502, data: { error: { message } } }),
+    ).split("Details: HTTP 502 — ")[1];
+
+  it("drops an emoji that straddles the length cap instead of leaving half of it", () => {
+    const detail = detailFor(`${"a".repeat(299)}😀 rest of provider error`);
+
+    expect(detail).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(detail).toBe(`${"a".repeat(299)}…`);
+  });
+
+  it("still cuts plain text exactly at the length cap", () => {
+    expect(detailFor("b".repeat(300))).toBe("b".repeat(300));
+    expect(detailFor("b".repeat(301))).toBe(`${"b".repeat(300)}…`);
+  });
+});
+
 describe("SSE upstream abort recovery", () => {
   it.each([502, 503, 504, "504"])(
     "recovers code=%s even with aborted wording",
