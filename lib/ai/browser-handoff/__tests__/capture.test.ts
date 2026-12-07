@@ -6320,3 +6320,25 @@ it.each([544, 545])(
       });
   },
 );
+
+it.each<[number, string | undefined]>([
+  [544, "mixed"],
+  [545, undefined],
+])(
+  "applies the UTF-8 byte cap only to the failed-OPEN queue code in a %i-byte packet",
+  async (bytes, label) => {
+    const padding = bytes - Buffer.byteLength(failedOpenPacket({ pad: "é" }));
+    const packet = failedOpenPacket({ pad: "é" + " ".repeat(padding) });
+    expect(Buffer.byteLength(packet)).toBe(bytes);
+    expect(packet.length).toBe(bytes - 1);
+
+    const { context } = await observeOpenGetFailure(packet);
+    const { capture_failed_open_listener_queue_v1: projected, ...priorFields } =
+      context;
+    expect(projected).toBe(label);
+    expect(priorFields).toEqual(
+      (await observeOpenGetFailure(failedOpenPacket({ fq1: undefined })))
+        .context,
+    );
+  },
+);

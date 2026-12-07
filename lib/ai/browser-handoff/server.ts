@@ -2131,7 +2131,8 @@ export async function captureBrowserFrame(
                   precondition.capture_wrapper_age === "lt60s") &&
                 Number.isInteger(failedOpenQueue) &&
                 failedOpenQueue >= 0 &&
-                failedOpenQueue < BROWSER_FAILED_OPEN_LISTENER_QUEUES.length
+                failedOpenQueue < BROWSER_FAILED_OPEN_LISTENER_QUEUES.length &&
+                Buffer.byteLength(stdout, "utf8") <= 544
               )
                 precondition.capture_failed_open_listener_queue_v1 =
                   BROWSER_FAILED_OPEN_LISTENER_QUEUES[failedOpenQueue];

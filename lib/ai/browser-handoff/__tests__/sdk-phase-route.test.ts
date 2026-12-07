@@ -2485,7 +2485,7 @@ describe("failed-OPEN listener queue at a delivered status deadline", () => {
   });
 
   it("leaves a POST status failure carrying the code unchanged", async () => {
-    connectPostStatus(deadline());
+    const waitForStatus = connectPostStatus(deadline());
     const response = await post(
       postRequest({
         action: "resume",
@@ -2496,6 +2496,7 @@ describe("failed-OPEN listener queue at a delivered status deadline", () => {
     );
 
     expect(response.status).toBe(503);
+    expect(waitForStatus).toHaveBeenCalledTimes(1);
     const { event, fields } = loggedEvent();
     expect(event).toBe("agent_browser_preview_post_unavailable");
     expect(fields).toMatchObject({
@@ -2510,6 +2511,9 @@ describe("failed-OPEN listener queue at a delivered status deadline", () => {
   /** POST resume's input port lookup answers; its unopted capture status rejects. */
   function connectPostStatus(error: unknown) {
     let statusRuns = 0;
+    const waitForStatus = jest.fn(async () => {
+      throw error;
+    });
     const input = {
       pid: 2,
       sendStdin: jest.fn(async () => undefined),
@@ -2524,17 +2528,19 @@ describe("failed-OPEN listener queue at a delivered status deadline", () => {
       files: { read: async () => "default\n" },
       commands: {
         run: async (command: string, options?: Record<string, unknown>) => {
-          if (command.includes("stream_status") && statusRuns++ > 0)
-            throw error;
-          if (command.includes("stream_status"))
+          if (command.includes("stream_status")) {
+            if (statusRuns++ > 0 && options?.background)
+              return { pid: 1, wait: waitForStatus };
             return {
               exitCode: 0,
               stdout: JSON.stringify({ data: { port: 1 } }),
             };
+          }
           if (options?.background) return input;
           return { exitCode: 0, stdout: "", stderr: "" };
         },
       },
     } as never);
+    return waitForStatus;
   }
 });
