@@ -43,7 +43,7 @@ export const getMaxStepsForUser = (mode: ChatMode): number => {
  * @param hasImageAttachment - Whether any message has an image attachment.
  * @param hasPdfAttachment - Whether any message has a PDF attachment.
  *   Every paid Auto route (Pro, Pro Plus, Ultra, Team) and Agent Pro use
- *   DeepSeek V4.1 Flash. Paid Standard uses the same snapshot with high
+ *   DeepSeek V4.1 Flash. Paid Fast uses the same snapshot with low
  *   reasoning; explicit Pro uses max reasoning, including images.
  *   Entitled Max requests use Grok 4.6 for text, PDFs and native images.
  *   Pro/Pro+ Auto image turns also use GLM 5.3 Flash; other eligible
@@ -69,9 +69,9 @@ export function selectModel(
     subscription,
     options,
   );
-  // Resolve explicit Standard before legacy media promotions so text, images
+  // Resolve explicit Fast before legacy media promotions so text, images
   // and PDFs retain the same native DeepSeek snapshot on every paid plan.
-  if (subscription !== "free" && allowedSelectedModel === "hackerai-standard") {
+  if (subscription !== "free" && allowedSelectedModel === "hackerai-fast") {
     return resolveAgentTierToProviderKey(allowedSelectedModel);
   }
   // Pro/Pro+ Auto uses GLM Flash for lower-cost direct vision.

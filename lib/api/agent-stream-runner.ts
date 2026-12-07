@@ -397,7 +397,7 @@ export const resolveAgentModelForImageToolResults = (
     if (modelName === MAX_ERGO_MODEL_KEY) return GROK_4_6_BEDROCK_MODEL_KEY;
     return modelName === "model-glm-5.3" ? DEEPSEEK_1017_MODEL_KEY : modelName;
   }
-  // Native Standard and Pro vision need no promotion. The dedicated Standard
+  // Native Fast and Pro vision need no promotion. The dedicated Standard vision
   // alias also stays on GLM after compaction removes images from the context.
   if (
     modelName === DEEPSEEK_1017_MODEL_KEY ||

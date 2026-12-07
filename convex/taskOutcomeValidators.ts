@@ -59,8 +59,11 @@ export const experimentTaskOutcomeContext = {
   ),
   experiment_variant: v.union(v.literal("control"), v.literal("test")),
   experiment_request_id: v.string(),
+  // `hackerai-standard` is retained for surveys reserved before the entry
+  // tier became `hackerai-fast`.
   selected_model_override: v.union(
     v.literal("auto"),
+    v.literal("hackerai-fast"),
     v.literal("hackerai-standard"),
     v.literal("hackerai-pro"),
     v.literal("hackerai-max"),

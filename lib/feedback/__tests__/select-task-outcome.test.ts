@@ -206,7 +206,7 @@ describe("current Pro/Max experiment feedback", () => {
         for (const selectedModelOverride of [
           undefined,
           "auto",
-          "hackerai-standard",
+          "hackerai-fast",
           "hackerai-pro",
           "hackerai-max",
         ]) {
@@ -264,7 +264,7 @@ describe("current Pro/Max experiment feedback", () => {
       await selectTaskOutcomeSurvey({
         ...base,
         posthog,
-        selectedModelOverride: "hackerai-standard",
+        selectedModelOverride: "hackerai-fast",
         assignment: { ...assignment, ...overrides },
       });
       expect(mutation).not.toHaveBeenCalled();
@@ -341,7 +341,7 @@ describe("current Pro/Max experiment feedback", () => {
   );
   it.each([
     { subscription: "free" },
-    { selectedModelOverride: "hackerai-standard" },
+    { selectedModelOverride: "hackerai-fast" },
     {
       assignment: {
         ...assignment,

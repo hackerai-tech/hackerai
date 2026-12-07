@@ -63,31 +63,32 @@ describe("client-storage selected model", () => {
       expect(window.localStorage.getItem(STORAGE_KEY)).toBe("hackerai-max");
     });
 
-    it("maps legacy gemini-3-flash and kimi-k2.6 both to hackerai-standard", () => {
+    it("maps legacy gemini-3-flash and kimi-k2.6 both to hackerai-fast", () => {
       window.localStorage.setItem(STORAGE_KEY, "gemini-3-flash");
-      expect(readSelectedModel()).toBe("hackerai-standard");
+      expect(readSelectedModel()).toBe("hackerai-fast");
 
       window.localStorage.setItem(STORAGE_KEY, "kimi-k2.6");
-      expect(readSelectedModel()).toBe("hackerai-standard");
+      expect(readSelectedModel()).toBe("hackerai-fast");
     });
 
-    it("migrates the short-lived hackerai-lite tier id to hackerai-standard", () => {
-      window.localStorage.setItem(STORAGE_KEY, "hackerai-lite");
-      expect(readSelectedModel()).toBe("hackerai-standard");
-      expect(window.localStorage.getItem(STORAGE_KEY)).toBe(
-        "hackerai-standard",
-      );
-    });
+    it.each(["hackerai-lite", "hackerai-standard"])(
+      "migrates the retired entry tier id %s to hackerai-fast",
+      (retiredId) => {
+        window.localStorage.setItem(STORAGE_KEY, retiredId);
+        expect(readSelectedModel()).toBe("hackerai-fast");
+        expect(window.localStorage.getItem(STORAGE_KEY)).toBe("hackerai-fast");
+      },
+    );
 
-    it("migrates removed Grok ids to hackerai-standard", () => {
+    it("migrates removed Grok ids to hackerai-fast", () => {
       window.localStorage.setItem(STORAGE_KEY, "grok-4.1");
-      expect(readSelectedModel()).toBe("hackerai-standard");
+      expect(readSelectedModel()).toBe("hackerai-fast");
 
       window.localStorage.setItem(STORAGE_KEY, "grok-4.3");
-      expect(readSelectedModel()).toBe("hackerai-standard");
+      expect(readSelectedModel()).toBe("hackerai-fast");
 
       window.localStorage.setItem(STORAGE_KEY, "grok-4.5");
-      expect(readSelectedModel()).toBe("hackerai-standard");
+      expect(readSelectedModel()).toBe("hackerai-fast");
     });
 
     it("does not match inherited Object.prototype keys via the legacy map", () => {
@@ -116,10 +117,8 @@ describe("client-storage selected model", () => {
     it("falls back to legacy selected_model_agent key when ask is missing", () => {
       window.localStorage.setItem(LEGACY_AGENT_KEY, "kimi-k2.6");
 
-      expect(readSelectedModel()).toBe("hackerai-standard");
-      expect(window.localStorage.getItem(STORAGE_KEY)).toBe(
-        "hackerai-standard",
-      );
+      expect(readSelectedModel()).toBe("hackerai-fast");
+      expect(window.localStorage.getItem(STORAGE_KEY)).toBe("hackerai-fast");
       expect(window.localStorage.getItem(LEGACY_AGENT_KEY)).toBeNull();
     });
 

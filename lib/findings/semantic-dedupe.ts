@@ -11,7 +11,9 @@ import {
   type FindingDedupeContext,
 } from "./dedupe-context";
 
-const MODEL = resolveAgentTierToProviderKey("hackerai-standard");
+// Uses the entry tier's model key only. No selector is passed to the provider
+// options, so the comparison keeps the route's default high reasoning.
+const MODEL = resolveAgentTierToProviderKey("hackerai-fast");
 const decisionSchema = z.object({
   duplicate_id: z.string().nullable(),
   confidence: z.enum(["high", "uncertain"]),

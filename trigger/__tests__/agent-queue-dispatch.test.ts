@@ -261,6 +261,24 @@ describe("server dispatch of queued follow-ups", () => {
     );
   });
 
+  it("starts a message queued under the retired Standard tier on Fast", async () => {
+    mockQuery.mockResolvedValue({
+      id: "queued-1",
+      text: "also check X",
+      settings: {
+        agentPermissionMode: "full_access",
+        sandboxPreference: "e2b",
+        selectedModel: "hackerai-standard",
+      },
+    });
+    await dispatch({
+      ...finishedRun,
+      agentPermissionMode: "full_access",
+    } as AgentLongPayload);
+    const [, payload] = (tasks.trigger as jest.Mock).mock.calls[0];
+    expect(payload.selectedModel).toBe("hackerai-fast");
+  });
+
   it("does nothing when the message was already sent or removed", async () => {
     mockQuery.mockResolvedValue(null);
     await expect(dispatch()).resolves.toEqual({ outcome: "not_queued" });

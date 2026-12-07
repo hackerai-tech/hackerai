@@ -9,7 +9,7 @@ type CostTier = "low" | "medium" | "high" | "very-high";
 // Relative cost tiers for the paid Agent model choices.
 export function getCostTier(modelId: string): CostTier {
   switch (modelId) {
-    case "hackerai-standard":
+    case "hackerai-fast":
       return "low";
     case "hackerai-pro":
       return "medium";

@@ -106,7 +106,7 @@ describe("paid moderation-gated three-step Inference route", () => {
         for (const selectedModelOverride of [
           undefined,
           "auto",
-          "hackerai-standard",
+          "hackerai-fast",
           "hackerai-pro",
           "hackerai-max",
         ] as const) {
@@ -132,7 +132,7 @@ describe("paid moderation-gated three-step Inference route", () => {
       for (const selectedModelOverride of [
         undefined,
         "auto",
-        "hackerai-standard",
+        "hackerai-fast",
         "hackerai-pro",
         "hackerai-max",
       ] as const) {

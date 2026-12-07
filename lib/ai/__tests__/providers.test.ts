@@ -310,8 +310,8 @@ describe("provider registry", () => {
     expect(supportsMultimodalToolResults(key)).toBe(true);
   });
 
-  it("resolves Standard to the exact native multimodal Flash snapshot", () => {
-    const key = resolveAgentTierToProviderKey("hackerai-standard");
+  it("resolves Fast to the exact native multimodal Flash snapshot", () => {
+    const key = resolveAgentTierToProviderKey("hackerai-fast");
     expect(myProvider.languageModel(key).modelId).toBe(
       "deepseek/deepseek-v4.1-flash-1017",
     );

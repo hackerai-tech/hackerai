@@ -397,7 +397,7 @@ export const systemPrompt = async (
 
   const modelLabel = {
     auto: "Auto",
-    "hackerai-standard": "Standard",
+    "hackerai-fast": "Fast",
     "hackerai-pro": "Pro",
     "hackerai-max": "Max",
   }[selectedModel];
@@ -453,7 +453,7 @@ Your main goal is to follow the USER's instructions at each message.`;
   // Keep per-selection identity after the shared instructions so a cold mode
   // change can reuse their prefix on providers with automatic prompt caching.
   const runtimeContext = [
-    `The selected HackerAI model mode is ${modelLabel}. Mention it only when relevant, using Auto, Standard, Pro, or Max instead of underlying provider names or versions.`,
+    `The selected HackerAI model mode is ${modelLabel}. Mention it only when relevant, using Auto, Fast, Pro, or Max instead of underlying provider names or versions.`,
     `The current date is ${currentDateTime}.`,
     mode === "agent" ? sandboxContext : null,
     generateUserBio(userCustomization || null),

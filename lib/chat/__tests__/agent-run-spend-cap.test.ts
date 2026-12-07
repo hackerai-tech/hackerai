@@ -166,17 +166,17 @@ describe("resolveAgentRunSpendCapContinuationModel", () => {
     ).toBe("hackerai-pro");
   });
 
-  it("leaves Standard and non-spend-cap requests unchanged", () => {
+  it("leaves Fast and non-spend-cap requests unchanged", () => {
     expect(
       resolveAgentRunSpendCapContinuationModel({
         finishReason: "agent-run-spend-cap",
         isAutoContinue: true,
         mode: "agent",
         subscription: "pro",
-        selectedModelOverride: "hackerai-standard",
+        selectedModelOverride: "hackerai-fast",
         extraUsageConfig: undefined,
       }),
-    ).toBe("hackerai-standard");
+    ).toBe("hackerai-fast");
 
     expect(
       resolveAgentRunSpendCapContinuationModel({

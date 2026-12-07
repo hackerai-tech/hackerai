@@ -262,7 +262,7 @@ describe("compaction model assignment and telemetry", () => {
       for (const selectedModel of [
         undefined,
         "auto",
-        "hackerai-standard",
+        "hackerai-fast",
       ] as const) {
         const policy = new CompactionModelPolicy({
           ...context,

@@ -160,7 +160,7 @@ describe("selectModel", () => {
   const selections = [
     undefined,
     "auto",
-    "hackerai-standard",
+    "hackerai-fast",
     "hackerai-pro",
     "hackerai-max",
   ] as const;
@@ -217,7 +217,7 @@ describe("selectModel", () => {
   );
 
   describe.each(paidPlans)("%s Agent routing", (subscription) => {
-    it("uses native DeepSeek Flash for Standard and Pro with all attachments", () => {
+    it("uses native DeepSeek Flash for Fast and Pro with all attachments", () => {
       for (const [hasImage, hasPdf] of attachments) {
         for (const options of [
           {},
@@ -228,7 +228,7 @@ describe("selectModel", () => {
             selectModel(
               "agent",
               subscription,
-              "hackerai-standard",
+              "hackerai-fast",
               hasImage,
               hasPdf,
               options,

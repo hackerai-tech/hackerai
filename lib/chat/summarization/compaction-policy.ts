@@ -31,7 +31,7 @@ export const INFERENCE_MAX_CONTEXT_COMPACTION_POLICY_VERSION =
   "max_inference_context_v1";
 export const INFERENCE_PRO_CONTEXT_COMPACTION_POLICY_VERSION =
   "pro_inference_context_v1";
-// Paid Auto/Standard 480K context shares the expanded summary input policy,
+// Paid Auto/Fast 480K context shares the expanded summary input policy,
 // under its own labels so its compactions never mix with Pro/Max. Saved data
 // references these identifiers; keep them stable.
 export const PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION =

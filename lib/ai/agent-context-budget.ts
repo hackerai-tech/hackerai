@@ -10,7 +10,7 @@ import type { ChatMode, SelectedModel, SubscriptionTier } from "@/types";
  *
  * - `baseline`: the subscription budget (276K paid, 256K before compaction).
  * - `expanded`: permanent explicit Pro/Max policy (route half-window).
- * - `paid_480k`: paid Auto/Standard policy (480K compaction trigger).
+ * - `paid_480k`: paid Auto/Fast policy (480K compaction trigger).
  */
 export type AgentContextPolicy = "baseline" | "expanded" | "paid_480k";
 
@@ -39,7 +39,7 @@ export function getAgentContextPolicy({
     isPaidSubscription(subscription) &&
     (selectedModelOverride === undefined ||
       selectedModelOverride === "auto" ||
-      selectedModelOverride === "hackerai-standard")
+      selectedModelOverride === "hackerai-fast")
     ? "paid_480k"
     : "baseline";
 }
@@ -51,7 +51,7 @@ export const MAX_AGENT_CONTEXT_TOKENS = Math.floor(
   (1_048_576 - MAX_OUTPUT_TOKENS) * 0.5,
 );
 
-// Paid Auto/Standard target: compaction triggers at exactly 480K after the existing 20K
+// Paid Auto/Fast target: compaction triggers at exactly 480K after the existing 20K
 // reserve. It is capped by verified route capacity minus the output reserve and
 // deliberately does not use the half-window heuristic above.
 export const PAID_AGENT_CONTEXT_MAX_TOKENS = 500_000;

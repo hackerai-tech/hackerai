@@ -1,7 +1,10 @@
 import { v, type Infer } from "convex/values";
 
+// `hackerai-standard` is no longer written; it stays so rows recorded before
+// the entry tier became `hackerai-fast` still validate.
 export const usageSelectedModelValidator = v.union(
   v.literal("auto"),
+  v.literal("hackerai-fast"),
   v.literal("hackerai-standard"),
   v.literal("hackerai-pro"),
   v.literal("hackerai-max"),
@@ -23,6 +26,7 @@ export type UsageModelSelection = Infer<typeof usageModelSelectionValidator>;
 
 const SELECTED_MODEL_LABELS: Record<UsageModelSelection["selected"], string> = {
   auto: "Auto",
+  "hackerai-fast": "Fast",
   "hackerai-standard": "Standard",
   "hackerai-pro": "Pro",
   "hackerai-max": "Max",

@@ -1726,7 +1726,7 @@ export function resolveAgentTierToProviderKey(
   switch (tier) {
     case "auto":
       return null;
-    case "hackerai-standard":
+    case "hackerai-fast":
       return DEEPSEEK_1017_MODEL_KEY;
     case "hackerai-pro":
       return DEEPSEEK_1017_MODEL_KEY;

@@ -36,7 +36,7 @@ it.each(expandedModels)("keeps Free context unchanged for %s", (model) => {
 
 it.each(
   paidTiers.flatMap((subscription) =>
-    [undefined, "auto", "hackerai-standard"].map((model) => ({
+    [undefined, "auto", "hackerai-fast"].map((model) => ({
       subscription,
       model,
     })),

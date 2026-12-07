@@ -35,11 +35,11 @@ export function coerceAgentPermissionMode(value: unknown): AgentPermissionMode {
 }
 
 export type SelectedModel =
-  "auto" | "hackerai-standard" | "hackerai-pro" | "hackerai-max";
+  "auto" | "hackerai-fast" | "hackerai-pro" | "hackerai-max";
 
 export const SELECTABLE_MODELS: readonly SelectedModel[] = [
   "auto",
-  "hackerai-standard",
+  "hackerai-fast",
   "hackerai-pro",
   "hackerai-max",
 ];
@@ -48,8 +48,9 @@ export const SELECTABLE_MODELS: readonly SelectedModel[] = [
  * Map of legacy ids to the current `SelectedModel` union. Covers two prior
  * shapes:
  *   1. Underlying-model ids from before the HackerAI tier rebrand.
- *   2. `hackerai-lite` from the short-lived first naming of the entry tier
- *      (renamed to `hackerai-standard` because Lite mis-described the entry tier).
+ *   2. Earlier names of the entry tier: `hackerai-lite`, then
+ *      `hackerai-standard` (high reasoning). The entry tier is now
+ *      `hackerai-fast`, the same model at low reasoning.
  * Used by `coerceSelectedModel` to migrate values on read.
  */
 export const LEGACY_MODEL_ID_MAP: Record<string, SelectedModel> = {
@@ -57,15 +58,18 @@ export const LEGACY_MODEL_ID_MAP: Record<string, SelectedModel> = {
   // resolves to HackerAI Pro's current provider route.
   "sonnet-4.6": "hackerai-pro",
   "opus-4.6": "hackerai-max",
-  "gemini-3-flash": "hackerai-standard",
-  "kimi-k2.6": "hackerai-standard",
+  "gemini-3-flash": "hackerai-fast",
+  "kimi-k2.6": "hackerai-fast",
   // Grok was removed from the picker before the tier rebrand. These variants
   // were entry-level alternatives to the auto router,
-  // so map them to Standard rather than dropping the user's preference.
-  "grok-4.1": "hackerai-standard",
-  "grok-4.3": "hackerai-standard",
-  "grok-4.5": "hackerai-standard",
-  "hackerai-lite": "hackerai-standard",
+  // so map them to the entry tier rather than dropping the user's preference.
+  "grok-4.1": "hackerai-fast",
+  "grok-4.3": "hackerai-fast",
+  "grok-4.5": "hackerai-fast",
+  "hackerai-lite": "hackerai-fast",
+  // Stored selections, queued messages, goals and in-flight runs created
+  // before the rename keep working on the entry tier.
+  "hackerai-standard": "hackerai-fast",
 };
 
 /**

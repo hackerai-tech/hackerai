@@ -155,7 +155,7 @@ describe("paid 480K treatment budget", () => {
   });
 });
 
-describe("paid 480K treatment on real Auto and Standard routes", () => {
+describe("paid 480K treatment on real Auto and Fast routes", () => {
   const routeBudget = (modelName: string, selected?: SelectedModel) => {
     const modelId = myProvider.languageModel(modelName).modelId;
     const fallbackModelIds = getFallbackSlugs(modelName, "agent", {
@@ -190,8 +190,8 @@ describe("paid 480K treatment on real Auto and Standard routes", () => {
   it.each([
     [undefined, "pro"],
     ["auto", "ultra"],
-    ["hackerai-standard", "team"],
-    ["hackerai-standard", "pro-plus"],
+    ["hackerai-fast", "team"],
+    ["hackerai-fast", "pro-plus"],
   ] as const)(
     "reaches the exact 480K trigger for %s text on %s",
     (selected, subscription) => {

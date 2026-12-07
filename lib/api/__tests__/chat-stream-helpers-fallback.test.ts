@@ -122,7 +122,7 @@ describe("Inference reasoning by selected tier", () => {
   it.each([
     ["hackerai-max", "max"],
     ["hackerai-pro", "max"],
-    ["hackerai-standard", "high"],
+    ["hackerai-fast", "low"],
     [undefined, "high"],
   ] as const)(
     "serializes %s selection as reasoning_effort=%s through the installed SDK",
@@ -295,7 +295,7 @@ describe("buildProviderOptions fallback chain", () => {
     expect(
       isAutoModelSelectionForRetry({
         selectedModel,
-        selectedModelOverride: "hackerai-standard",
+        selectedModelOverride: "hackerai-fast",
       }),
     ).toBe(true);
     expect(
@@ -331,7 +331,7 @@ describe("buildProviderOptions fallback chain", () => {
     expect(
       isAutoModelSelectionForRetry({
         selectedModel: "ask-model-free-glm",
-        selectedModelOverride: "hackerai-standard",
+        selectedModelOverride: "hackerai-fast",
       }),
     ).toBe(true);
     expect(
@@ -923,11 +923,11 @@ describe("isAutoModelSelectionForRetry", () => {
     ).toBe(true);
   });
 
-  it("does not treat an explicit paid Standard selection as Auto", () => {
+  it("does not treat an explicit paid Fast selection as Auto", () => {
     expect(
       isAutoModelSelectionForRetry({
         selectedModel: "model-deepseek-v4-pro-0813",
-        selectedModelOverride: "hackerai-standard",
+        selectedModelOverride: "hackerai-fast",
       }),
     ).toBe(false);
   });
@@ -945,7 +945,7 @@ describe("isAutoModelSelectionForRetry", () => {
     expect(
       isAutoModelSelectionForRetry({
         selectedModel: "ask-model-free",
-        selectedModelOverride: "hackerai-standard",
+        selectedModelOverride: "hackerai-fast",
       }),
     ).toBe(true);
   });
@@ -1031,7 +1031,7 @@ describe("isExplicitDeepSeekProSelectionForRetry", () => {
     },
     {
       selectedModel: "model-deepseek-v4-pro-0813",
-      selectedModelOverride: "hackerai-standard" as const,
+      selectedModelOverride: "hackerai-fast" as const,
     },
     {
       selectedModel: "model-grok-4.5-pro",
@@ -1506,13 +1506,13 @@ describe("explicit paid Flash tier reasoning", () => {
     "uses the explicit tier rather than shared alias %s",
     (model) => {
       for (const [selection, effort] of [
-        ["hackerai-standard", "high"],
+        ["hackerai-fast", "low"],
         ["hackerai-pro", "max"],
       ] as const) {
         const options = buildProviderOptions(true, "user", model, "agent", {
           selectedModelOverride: selection,
-          // A stale lower override must not silently erase the selected tier.
-          reasoningOverride: { enabled: true, effort: "low" },
+          // A stale override must not silently replace the selected tier.
+          reasoningOverride: { enabled: true, effort: "medium" },
           ignoredProviderSlugs: ["together"],
           hasPdfAttachments: true,
         }).openrouter;
@@ -1532,6 +1532,22 @@ describe("explicit paid Flash tier reasoning", () => {
       }
     },
   );
+
+  it("keeps Fast low when the snapshot runs outside the explicit Agent policy", () => {
+    // Ask and non-snapshot slugs skip the explicit-tier branch; they must not
+    // fall back to the route's default high reasoning.
+    for (const [mode, requestedModelSlug] of [
+      ["ask", undefined],
+      ["agent", "deepseek/deepseek-v4.1-flash-1017:nitro"],
+    ] as const) {
+      expect(
+        buildProviderOptions(true, "user", DEEPSEEK_1017_MODEL_KEY, mode, {
+          selectedModelOverride: "hackerai-fast",
+          requestedModelSlug,
+        }).openrouter.reasoning,
+      ).toEqual({ enabled: true, effort: "low" });
+    }
+  });
 
   it.each([undefined, "auto"] as const)(
     "preserves Auto %s on the shared Pro alias",
@@ -1587,7 +1603,7 @@ describe("explicit paid Flash tier reasoning", () => {
 it.each([
   ["hackerai-max", "max"],
   ["hackerai-pro", "max"],
-  ["hackerai-standard", "high"],
+  ["hackerai-fast", "low"],
   ["auto", "high"],
   [undefined, "high"],
 ] as const)(
