@@ -7,7 +7,9 @@ import {
   publishConvexAuthProviderState,
   readClosedConvexAuthTokenDecision,
   readConvexAuthProviderState,
+  readConvexAuthStaleServerAction,
   readConvexAuthTokenDecision,
+  setConvexAuthStaleServerAction,
 } from "../convex-auth-diagnostics";
 
 // Only the closed fields that may reach analytics.
@@ -243,6 +245,29 @@ describe("Convex auth token decision diagnostics", () => {
       context: "unavailable",
       attempt: null,
     });
+  });
+
+  it("keeps stale Server Action evidence to the context its call began in", () => {
+    const owner = createConvexAuthTokenDecisionOwner();
+    const clear = publishConvexAuthProviderState("token_recovery", owner);
+    try {
+      const first = owner.context;
+      setConvexAuthStaleServerAction(owner, first, true);
+      expect(readConvexAuthStaleServerAction()).toBe(true);
+
+      advanceConvexAuthTokenDecisionContext(owner);
+      expect(readConvexAuthStaleServerAction()).toBe(false);
+      setConvexAuthStaleServerAction(owner, first, true);
+      expect(readConvexAuthStaleServerAction()).toBe(false);
+
+      // A late success from the replaced context cannot clear the current one.
+      setConvexAuthStaleServerAction(owner, owner.context, true);
+      setConvexAuthStaleServerAction(owner, first, false);
+      expect(readConvexAuthStaleServerAction()).toBe(true);
+    } finally {
+      clear();
+    }
+    expect(readConvexAuthStaleServerAction()).toBe(false);
   });
 
   it("never invokes a getter on the read value", () => {

@@ -95,26 +95,32 @@ function notifyDecision(
   }
 }
 
-export function maybeRecoverFromClientStalenessFailure(
-  error: unknown,
-  {
-    storage,
-    reload,
-    now = Date.now(),
-    cooldownMs = CHUNK_LOAD_RELOAD_COOLDOWN_MS,
-    onDecision,
-  }: {
-    storage: StorageLike;
-    reload: () => void;
-    now?: number;
-    cooldownMs?: number;
-    onDecision?: (decision: RecoveryDecision) => void;
-  },
-): boolean {
-  if (!isRecoverableClientStalenessFailure(error)) return false;
+type ClientStalenessReloadOptions = {
+  // null when the browser denies session storage.
+  storage: StorageLike | null;
+  reload: () => void;
+  now?: number;
+  cooldownMs?: number;
+  onDecision?: (decision: RecoveryDecision) => void;
+  requirePersistedCooldown?: boolean;
+};
 
+/**
+ * The one per-tab reload budget for a document whose build is known to be
+ * stale. Callers establish that evidence; this decides whether to reload now.
+ */
+export function requestClientStalenessReload({
+  storage,
+  reload,
+  now = Date.now(),
+  cooldownMs = CHUNK_LOAD_RELOAD_COOLDOWN_MS,
+  onDecision,
+  requirePersistedCooldown = false,
+}: ClientStalenessReloadOptions): boolean {
+  if (requirePersistedCooldown && !storage) return false;
   try {
-    const storedReloadedAt = storage.getItem(CHUNK_LOAD_RELOAD_STORAGE_KEY);
+    const storedReloadedAt =
+      storage?.getItem(CHUNK_LOAD_RELOAD_STORAGE_KEY) ?? null;
     const lastReloadedAt =
       storedReloadedAt === null ? undefined : Number(storedReloadedAt);
     if (
@@ -126,14 +132,36 @@ export function maybeRecoverFromClientStalenessFailure(
       return false;
     }
 
-    storage.setItem(CHUNK_LOAD_RELOAD_STORAGE_KEY, String(now));
+    storage?.setItem(CHUNK_LOAD_RELOAD_STORAGE_KEY, String(now));
   } catch {
-    // Storage can be unavailable in restricted browser modes; still recover.
+    if (requirePersistedCooldown) return false;
+    // The existing global recovery can still reload without session storage.
   }
 
   notifyDecision(onDecision, "reload_requested");
   reload();
   return true;
+}
+
+export function maybeRecoverFromClientStalenessFailure(
+  error: unknown,
+  options: ClientStalenessReloadOptions & { storage: StorageLike },
+): boolean {
+  if (!isRecoverableClientStalenessFailure(error)) return false;
+  return requestClientStalenessReload(options);
+}
+
+/** The tab's session storage, or null where the browser denies access. */
+export function readReloadStorage(): StorageLike | null {
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function reloadDocument(): void {
+  window.location.reload();
 }
 
 export const maybeRecoverFromChunkLoadFailure =
@@ -147,7 +175,7 @@ export function ChunkLoadRecovery() {
     ) =>
       maybeRecoverFromClientStalenessFailure(error, {
         storage: window.sessionStorage,
-        reload: () => window.location.reload(),
+        reload: reloadDocument,
         onDecision: (decision) =>
           recordGlobalServerActionDecision(caller, error, decision),
       });

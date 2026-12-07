@@ -36,8 +36,14 @@ import {
 } from "@/app/services/local-auto-continue-client";
 import {
   readConvexAuthProviderState,
+  readConvexAuthStaleServerAction,
   type ConvexAuthProviderState,
 } from "@/lib/auth/convex-auth-diagnostics";
+import {
+  readReloadStorage,
+  reloadDocument,
+  requestClientStalenessReload,
+} from "@/app/components/ChunkLoadRecovery";
 import { LOCAL_SANDBOX_PRESENCE_GRACE_MS } from "@/lib/centrifugo/presence";
 
 export type DesktopBridgeStatus =
@@ -152,6 +158,9 @@ const SETTLED_REGISTRATION_AUTH_STATES = new Set<NativeAuthFrontendState>([
 // removed; a wait never outlives the commit, cancellation or stop that ends it.
 // Registration and held heartbeats share these waiters.
 const registrationAuthWaiters = new Set<() => void>();
+// Generations whose start passed the registration gate and has not settled:
+// a registration may be in flight, so this page must not unload under it.
+const releasedRegistrationGenerations = new Set<number>();
 
 function notifyRegistrationAuthWaiters(): void {
   for (const wake of [...registrationAuthWaiters]) wake();
@@ -273,6 +282,7 @@ function createRegistrationAuthGate(
       (!waitingForConvex ||
         (snapshot && SETTLED_REGISTRATION_AUTH_STATES.has(snapshot.state)))
     ) {
+      releasedRegistrationGenerations.add(generation);
       return true;
     }
     return new Promise<void>((resolve) => {
@@ -345,6 +355,32 @@ function createHeartbeatAuthGate(
       signal.addEventListener("abort", wake, { once: true });
     });
   };
+}
+
+/**
+ * Whether an explicit Reconnect should reload this document instead of
+ * restarting the transport. Only when this consumer's committed owner is held
+ * in token recovery after the current auth context's AuthKit token call was
+ * rejected as a stale Server Action, which no retry from this document can
+ * fix. Never while a live connection or an in-flight registration would be
+ * cut off by the unload.
+ */
+function shouldReloadForStaleAuthAction(
+  ownerId: string | undefined,
+  consumer: symbol,
+): boolean {
+  const snapshot = nativeAuthFrontendSnapshot;
+  return (
+    !!ownerId &&
+    snapshot?.consumer === consumer &&
+    snapshot.ownerId === ownerId &&
+    snapshot.state === "owner_present_convex_loading" &&
+    REGISTRATION_AUTH_WAIT_PROVIDER_STATES.has(readConvexAuthProviderState()) &&
+    readConvexAuthStaleServerAction() &&
+    !activeBridge?.getConnectionId() &&
+    releasedRegistrationGenerations.size === 0 &&
+    navigator.onLine !== false
+  );
 }
 
 function clearBridgeRecovery(resetAttempt: boolean): void {
@@ -745,6 +781,7 @@ export function useSandboxPreference(
               },
             )
             .finally(() => {
+              releasedRegistrationGenerations.delete(generation);
               if (bridgeStartPromise === startPromise) {
                 bridgeStartPromise = null;
               }
@@ -844,7 +881,7 @@ export function useSandboxPreference(
     setSandboxPreferenceState(newChatPreferenceRef.current);
   }, []);
 
-  const retryDesktopBridge = useCallback(() => {
+  const restartDesktopBridge = useCallback(() => {
     if (!isAuthenticated || !isTauriEnvironment()) return;
     // A live bridge owns its bounded transport recovery. Keep its callbacks
     // valid (and any running commands intact) when Retry is clicked mid-reconnect.
@@ -858,6 +895,24 @@ export function useSandboxPreference(
     publishBridgeState(false, "connecting");
     setDesktopBridgeRetryAttempt((attempt) => attempt + 1);
   }, [isAuthenticated]);
+
+  // The user's Reconnect/Retry. A document whose token calls reference a
+  // Server Action the deployment no longer serves reloads once (within the
+  // shared per-tab reload budget) instead of restarting a transport that would
+  // wait on that same auth. Automatic recovery only restarts the transport.
+  const retryDesktopBridge = useCallback(() => {
+    if (!isAuthenticated || !isTauriEnvironment()) return;
+    if (
+      shouldReloadForStaleAuthAction(committedOwnerId, authConsumer) &&
+      requestClientStalenessReload({
+        storage: readReloadStorage(),
+        reload: reloadDocument,
+        requirePersistedCooldown: true,
+      })
+    )
+      return;
+    restartDesktopBridge();
+  }, [isAuthenticated, committedOwnerId, authConsumer, restartDesktopBridge]);
 
   useEffect(() => {
     if (!isAuthenticated || !isTauriEnvironment()) return;
@@ -877,7 +932,7 @@ export function useSandboxPreference(
         advanceBridgeGeneration();
         setDesktopBridgeRetryAttempt((attempt) => attempt + 1);
       } else {
-        retryDesktopBridge();
+        restartDesktopBridge();
       }
     };
     window.addEventListener("online", resumeRecovery);
@@ -888,7 +943,7 @@ export function useSandboxPreference(
       window.removeEventListener("focus", resumeRecovery);
       document.removeEventListener("visibilitychange", resumeRecovery);
     };
-  }, [isAuthenticated, retryDesktopBridge]);
+  }, [isAuthenticated, restartDesktopBridge]);
 
   return {
     sandboxPreference:
