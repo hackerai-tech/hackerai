@@ -521,15 +521,16 @@ export async function recoveryView(userId: string): Promise<RecoveryView> {
     await currentRecoveryView(userId);
   // A hidden view without recorded failures is the ordinary case: no reads.
   if (view.status === "hidden" && !reason) return view;
-  let consent: RecoveryConsent | null;
-  let failures: ResumeFailures | null;
+  let consent: RecoveryConsent | null = null;
+  let failures: ResumeFailures | null = null;
   try {
     consent = await readConsent(userId);
     failures = await readFailures(userId);
   } catch (error) {
-    // These reads only label the view; a hidden one needs neither.
+    // These reads only label the view. A hidden view needs neither, and a
+    // consent already carries the reason it was issued for.
     if (view.status === "hidden") return view;
-    throw error;
+    if (!consent) throw error;
   }
   const failureReason = currentFailureReason(consent, failures);
   await reportRecoveryView(userId, {

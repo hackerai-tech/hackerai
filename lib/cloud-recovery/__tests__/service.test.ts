@@ -1405,6 +1405,15 @@ describe("recovery status analytics", () => {
     ]);
   });
 
+  it("keeps an in-progress recovery visible when the labelling read fails", async () => {
+    // An executing consent resolves its view without reading failures.
+    jest
+      .mocked(readConsent)
+      .mockResolvedValue({ ...consent, status: "executing" });
+    jest.mocked(readFailures).mockRejectedValue(new Error("store unavailable"));
+    expect(await recoveryView("owner")).toMatchObject({ status: "recovering" });
+  });
+
   it("keeps a hidden view when the reads that only label it fail", async () => {
     jest
       .mocked(readFailures)

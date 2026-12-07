@@ -596,7 +596,13 @@ export const ensureSandboxConnection = async (
                 error === connectGatewayTimeout),
       }).catch(() => {});
     }
-    signal?.throwIfAborted();
+    // The refusal arrived inside the deadline. Recording it must not turn it
+    // into a timeout, which would cool down and send another restore request.
+    if (!(
+      memoryRestoreRefused &&
+      signal?.reason instanceof CloudAcquisitionTimeoutError
+    ))
+      signal?.throwIfAborted();
     const candidate =
       error && typeof error === "object"
         ? (error as { code?: unknown; status?: unknown; statusCode?: unknown })

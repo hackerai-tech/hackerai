@@ -85,7 +85,10 @@ import {
   startE2BSandboxLeaseHeartbeat,
   withE2BSandboxLeaseHeartbeat,
 } from "../sandbox";
-import { CloudAcquisitionBudget } from "../cloud-acquisition-budget";
+import {
+  CloudAcquisitionBudget,
+  CloudAcquisitionTimeoutError,
+} from "../cloud-acquisition-budget";
 import { DefaultSandboxManager } from "../sandbox-manager";
 import { E2BRegionUnavailableError } from "../e2b-cluster";
 
@@ -2018,6 +2021,49 @@ describe("E2B sandbox lease lifecycle", () => {
       );
       // Every retry would send another resume request for the same refusal.
       expect(sandboxApi.connect).toHaveBeenCalledTimes(1);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it("keeps the refusal when recording it outlasts the acquisition deadline", async () => {
+    process.env.E2B_TEMPLATE = "terminal-agent-sandbox";
+    const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+    const controller = new AbortController();
+    sandboxApi.getInfo.mockResolvedValue({
+      sandboxId: "private-workspace-id",
+      state: "running",
+      metadata: {
+        userID: "user-1",
+        sandboxVersion: "v12",
+        template: "terminal-agent-sandbox",
+        e2bCluster: "us",
+      },
+    });
+    sandboxApi.connect.mockRejectedValue(
+      Object.assign(
+        new SandboxError(
+          "409: snapshot was taken while the sandbox guest agent was not responding",
+        ),
+        { statusCode: 409 },
+      ),
+    );
+    jest.mocked(recordResumeFailure).mockImplementationOnce(async () => {
+      controller.abort(new CloudAcquisitionTimeoutError("connect"));
+    });
+    try {
+      const failure = await ensureSandboxConnection(
+        { userID: "user-1", setSandbox: jest.fn() },
+        {
+          signal: controller.signal,
+          destinationId: "private-workspace-id",
+          acquisitionId: "7ad19af5-4d14-4d4b-aab7-90734610a6da",
+          triggerRegion: "us-east-1",
+        },
+      ).catch((error) => error);
+      // A timeout here would cool down and send another restore request.
+      expect(failure).not.toBeInstanceOf(CloudAcquisitionTimeoutError);
+      expect(failure.message).toContain("needs recovery");
     } finally {
       errorLog.mockRestore();
     }
