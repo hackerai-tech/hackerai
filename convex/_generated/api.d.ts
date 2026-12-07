@@ -40,6 +40,8 @@ import type * as fileAggregate from "../fileAggregate.js";
 import type * as fileStorage from "../fileStorage.js";
 import type * as findingAgentRetestValidators from "../findingAgentRetestValidators.js";
 import type * as findingAgentRetests from "../findingAgentRetests.js";
+import type * as findingBountyReportValidators from "../findingBountyReportValidators.js";
+import type * as findingBountyReports from "../findingBountyReports.js";
 import type * as findingHuntValidators from "../findingHuntValidators.js";
 import type * as findingHunts from "../findingHunts.js";
 import type * as findingRetestValidators from "../findingRetestValidators.js";
@@ -174,6 +176,8 @@ declare const fullApi: ApiFromModules<{
   fileStorage: typeof fileStorage;
   findingAgentRetestValidators: typeof findingAgentRetestValidators;
   findingAgentRetests: typeof findingAgentRetests;
+  findingBountyReportValidators: typeof findingBountyReportValidators;
+  findingBountyReports: typeof findingBountyReports;
   findingHuntValidators: typeof findingHuntValidators;
   findingHunts: typeof findingHunts;
   findingRetestValidators: typeof findingRetestValidators;

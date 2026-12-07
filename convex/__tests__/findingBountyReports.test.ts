@@ -1,0 +1,369 @@
+/** @jest-environment node */
+import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+
+jest.mock("../lib/serviceFunctions", () => ({
+  mutation: jest.fn((config: any) => config),
+  internalMutation: jest.fn((config: any) => config),
+  query: jest.fn((config: any) => config),
+}));
+jest.mock("../lib/utils", () => ({ validateServiceKey: jest.fn() }));
+jest.mock("../lib/suspensionGuards", () => ({
+  assertUserCanAccessChatHistory: jest.fn(async () => undefined),
+}));
+jest.mock("../_generated/api", () => ({
+  internal: {
+    findingBountyReports: { deleteForFinding: "deleteForFinding" },
+  },
+}));
+
+type Row = { _id: string; [key: string]: any };
+type Tables = Record<string, Row[]>;
+
+/** Minimal in-memory Convex reader/writer for index equality/range reads. */
+function createCtx(tables: Tables) {
+  let nextId = 1;
+  const query = (table: string) => ({
+    withIndex: (index: string, build?: (q: any) => any) => {
+      const filters: Array<(row: Row) => boolean> = [];
+      const q: any = {
+        eq: (field: string, value: unknown) => {
+          filters.push((row) => row[field] === value);
+          return q;
+        },
+        lte: (field: string, value: number) => {
+          filters.push((row) => row[field] <= value);
+          return q;
+        },
+      };
+      build?.(q);
+      let direction: "asc" | "desc" = "asc";
+      const rows = () => {
+        const matched = (tables[table] ?? []).filter((row) =>
+          filters.every((filter) => filter(row)),
+        );
+        if (index === "by_finding_and_version")
+          matched.sort((a, b) => a.version - b.version);
+        return direction === "desc" ? [...matched].reverse() : matched;
+      };
+      const result: any = {
+        order: (d: "asc" | "desc") => {
+          direction = d;
+          return result;
+        },
+        first: async () => rows()[0] ?? null,
+        unique: async () => {
+          const all = rows();
+          if (all.length > 1) throw new Error("not unique");
+          return all[0] ?? null;
+        },
+        take: async (n: number) => rows().slice(0, n),
+      };
+      return result;
+    },
+  });
+  const find = (id: string) =>
+    Object.values(tables)
+      .flat()
+      .find((row) => row._id === id) ?? null;
+  return {
+    db: {
+      query,
+      get: async (id: string) => find(id),
+      insert: async (table: string, value: Record<string, unknown>) => {
+        const row = { _id: `${table}:${nextId++}`, ...value };
+        (tables[table] ??= []).push(row);
+        return row._id;
+      },
+      patch: async (id: string, value: Record<string, unknown>) => {
+        Object.assign(find(id)!, value);
+      },
+      delete: async (id: string) => {
+        for (const [table, rows] of Object.entries(tables))
+          tables[table] = rows.filter((row) => row._id !== id);
+      },
+    },
+    scheduler: { runAfter: jest.fn() },
+  } as any;
+}
+
+const seed = (): Tables => ({
+  findings: [
+    {
+      _id: "f1",
+      finding_id: "finding-1",
+      user_id: "user-1",
+      chat_id: "chat-1",
+      updated_at: 100,
+    },
+    {
+      _id: "f2",
+      finding_id: "finding-other",
+      user_id: "user-2",
+      chat_id: "chat-2",
+      updated_at: 100,
+    },
+  ],
+  chats: [
+    { _id: "c1", id: "chat-1", user_id: "user-1", title: "Invoices" },
+    { _id: "c2", id: "chat-2", user_id: "user-2", title: "Other" },
+  ],
+  user_deletion_fences: [],
+  finding_bounty_reports: [],
+});
+
+const HASH_A = "a".repeat(64);
+const HASH_B = "b".repeat(64);
+const pointer = { field: "evidence" as const, offset: 10, length: 40 };
+
+const lowSecret = (overrides: Record<string, unknown> = {}) => ({
+  id: "high_entropy-1",
+  kind: "high_entropy",
+  confidence: "low" as const,
+  steps: [1],
+  value_sha256: HASH_A,
+  restore: pointer,
+  ...overrides,
+});
+const highSecret = {
+  id: "credential-1",
+  kind: "credential",
+  confidence: "high" as const,
+  steps: [2],
+};
+
+const compose = (overrides: Record<string, unknown> = {}) => ({
+  serviceKey: "k",
+  userId: "user-1",
+  chatId: "chat-1",
+  findingId: "finding-1",
+  assistantMessageId: "message-1",
+  triggerRunId: "run_1",
+  expectedUpdatedAt: 100,
+  report: JSON.stringify({ title: "IDOR <REDACTED_HIGH_ENTROPY_1>" }),
+  markdown: "# IDOR <REDACTED_HIGH_ENTROPY_1>\n",
+  secrets: [lowSecret(), highSecret],
+  ...overrides,
+});
+
+describe("Finding bug bounty report versions", () => {
+  let tables: Tables;
+  let ctx: any;
+  let mod: any;
+
+  beforeEach(async () => {
+    jest.resetModules();
+    tables = seed();
+    ctx = createCtx(tables);
+    mod = await import("../findingBountyReports");
+  });
+
+  const composeReport = (overrides: Record<string, unknown> = {}) =>
+    mod.composeForBackend.handler(ctx, compose(overrides));
+  const decide = (secretId: string, decision: string, version = 1) =>
+    mod.setDecisionForBackend.handler(ctx, {
+      serviceKey: "k",
+      userId: "user-1",
+      findingId: "finding-1",
+      version,
+      secretId,
+      decision,
+    });
+  const read = (version?: number, userId = "user-1") =>
+    mod.getForBackend.handler(ctx, {
+      serviceKey: "k",
+      userId,
+      findingId: "finding-1",
+      ...(version !== undefined && { version }),
+    });
+
+  it("composes only the owner's finding in its source chat at the read revision", async () => {
+    expect(await composeReport({ chatId: "chat-2" })).toMatchObject({
+      error: "not_found",
+    });
+    expect(await composeReport({ userId: "user-2" })).toMatchObject({
+      error: "not_found",
+    });
+    expect(await composeReport({ expectedUpdatedAt: 99 })).toMatchObject({
+      error: "conflict",
+    });
+    expect(tables.finding_bounty_reports).toHaveLength(0);
+
+    expect(await composeReport()).toMatchObject({ success: true, version: 1 });
+    expect(tables.finding_bounty_reports[0]).toMatchObject({
+      user_id: "user-1",
+      chat_id: "chat-1",
+      finding_id: "finding-1",
+      assistant_message_id: "message-1",
+      trigger_run_id: "run_1",
+      version: 1,
+      finding_updated_at: 100,
+      schema_version: 1,
+    });
+  });
+
+  it("numbers each compose n+1 and keeps the five newest versions", async () => {
+    for (let n = 1; n <= 6; n++)
+      expect(await composeReport()).toMatchObject({ version: n });
+    expect(
+      tables.finding_bounty_reports.map((row) => row.version).sort(),
+    ).toEqual([2, 3, 4, 5, 6]);
+    expect(await read()).toMatchObject({
+      versions: [6, 5, 4, 3, 2],
+      report: { version: 6 },
+    });
+    expect(await read(1)).toEqual({ available: false });
+    expect(await read(3)).toMatchObject({ report: { version: 3 } });
+  });
+
+  it("ignores caller decisions and carries earlier ones forward by value hash", async () => {
+    // A decision in the compose input is never trusted.
+    const first = await composeReport({
+      secrets: [lowSecret({ decision: "keep" }), highSecret],
+    });
+    expect(first.secrets[0].decision).toBeUndefined();
+
+    await decide("high_entropy-1", "keep");
+    const kept = await composeReport();
+    expect(kept.secrets[0]).toMatchObject({ decision: "keep" });
+
+    // The same value without a restore pointer can't stay kept.
+    const unplaced = await composeReport({
+      secrets: [lowSecret({ restore: undefined }), highSecret],
+    });
+    expect(unplaced.secrets[0].decision).toBeUndefined();
+
+    await decide("high_entropy-1", "redact", 3);
+    const redacted = await composeReport({
+      secrets: [
+        lowSecret({ restore: undefined }),
+        lowSecret({ id: "high_entropy-2", value_sha256: HASH_B }),
+      ],
+    });
+    expect(redacted.secrets.map((secret: any) => secret.decision)).toEqual([
+      "redact",
+      undefined,
+    ]);
+  });
+
+  it("refuses a malformed secret list or a report too large to store", async () => {
+    for (const secrets of [
+      [{ ...highSecret, value_sha256: HASH_A }],
+      [lowSecret({ value_sha256: undefined })],
+      [lowSecret({ value_sha256: "not-a-hash" })],
+      [lowSecret({ restore: { ...pointer, length: 0 } })],
+      [lowSecret(), lowSecret()],
+    ])
+      expect(await composeReport({ secrets })).toMatchObject({
+        error: "invalid",
+      });
+
+    expect(
+      await composeReport({
+        markdown: "x".repeat(mod.MAX_STORED_BOUNTY_REPORT_BYTES),
+      }),
+    ).toMatchObject({ error: "too_large" });
+    expect(tables.finding_bounty_reports).toHaveLength(0);
+  });
+
+  it("changes only the decision of a possible secret", async () => {
+    await composeReport();
+    const before = structuredClone(tables.finding_bounty_reports[0]);
+
+    expect(await decide("credential-1", "keep")).toMatchObject({
+      error: "invalid",
+    });
+    expect(await decide("missing", "redact")).toMatchObject({
+      error: "invalid",
+    });
+    expect(await decide("high_entropy-1", "keep", 2)).toMatchObject({
+      error: "not_found",
+    });
+
+    expect(await decide("high_entropy-1", "keep")).toMatchObject({
+      success: true,
+    });
+    const after = tables.finding_bounty_reports[0];
+    expect(after.secrets[0].decision).toBe("keep");
+    expect({
+      ...after,
+      secrets: after.secrets.map(({ decision: _d, ...rest }: any) => rest),
+    }).toEqual(before);
+  });
+
+  it("refuses Keep for a value that is not in the finding", async () => {
+    await composeReport({
+      secrets: [lowSecret({ restore: undefined })],
+    });
+    expect(await decide("high_entropy-1", "keep")).toMatchObject({
+      error: "invalid",
+    });
+    expect(await decide("high_entropy-1", "redact")).toMatchObject({
+      success: true,
+    });
+  });
+
+  it("serves reports to their owner only", async () => {
+    await composeReport();
+    expect(await read(undefined, "user-2")).toEqual({ available: false });
+    expect(
+      await mod.setDecisionForBackend.handler(ctx, {
+        serviceKey: "k",
+        userId: "user-2",
+        findingId: "finding-1",
+        version: 1,
+        secretId: "high_entropy-1",
+        decision: "redact",
+      }),
+    ).toMatchObject({ error: "not_found" });
+
+    tables.chats[0].deletion_started_at = 1;
+    expect(await read()).toEqual({ available: false });
+  });
+
+  it("deletes a chat's reports in batches without touching other users", async () => {
+    tables.finding_bounty_reports = [
+      ...Array.from({ length: 51 }, (_, index) => ({
+        _id: `r${index}`,
+        user_id: "user-1",
+        chat_id: "chat-1",
+        finding_id: "finding-1",
+        version: index + 1,
+      })),
+      {
+        _id: "other",
+        user_id: "user-2",
+        chat_id: "chat-1",
+        finding_id: "finding-other",
+        version: 1,
+      },
+    ];
+    expect(
+      await mod.deleteFindingBountyReportsForChatBatch(ctx, "user-1", "chat-1"),
+    ).toBe(true);
+    expect(
+      await mod.deleteFindingBountyReportsForChatBatch(ctx, "user-1", "chat-1"),
+    ).toBe(false);
+    expect(tables.finding_bounty_reports.map((row) => row._id)).toEqual([
+      "other",
+    ]);
+  });
+
+  it("continues deleting a removed finding's reports in scheduled batches", async () => {
+    tables.finding_bounty_reports = Array.from({ length: 51 }, (_, index) => ({
+      _id: `r${index}`,
+      user_id: "user-1",
+      chat_id: "chat-1",
+      finding_id: "finding-1",
+      version: index + 1,
+    }));
+    const args = { findingId: "finding-1", userId: "user-1" };
+    await mod.deleteForFinding.handler(ctx, args);
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      "deleteForFinding",
+      args,
+    );
+    await mod.deleteForFinding.handler(ctx, args);
+    expect(tables.finding_bounty_reports).toHaveLength(0);
+  });
+});

@@ -1,0 +1,908 @@
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`compose_bounty_report keeps the prompt the Agent sees: description 1`] = `
+"Save a bug bounty report draft for a saved finding, for the user to review, download and submit themselves. Call get_report first and pass its updated_at as expected_updated_at. This tool sends no traffic.
+The title, impact, asset, CWE id, CVE and CVSS 3.1 come from the saved finding. You supply the accounts, the ordered steps and CVSS 4.0.
+- Steps: build them only from the finding's evidence and what you observed earlier in this chat. At least one exploit step. Include the exact request when you have it; include a response only if you observed it. Never invent a response.
+- Control: add a control step showing the request failing for an account that should not have access. If you have none, tell the user the exact control request to run.
+- Credentials: write every cookie, token, API key and password as a placeholder such as <USER_A_SESSION>, never the value. The server still redacts every secret it finds.
+- CVSS 4.0: score all 11 base metrics. Each basis cites step numbers as evidence or states an assumption; a High impact metric must cite a step.
+The result lists each secret's id, kind and confidence, never its value. A possible secret (low confidence) blocks the download until the user chooses Redact or Keep; say so. Each call saves a new version. Do not paste the report into chat."
+`;
+
+exports[`compose_bounty_report keeps the prompt the Agent sees: input schema 1`] = `
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "accounts": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string",
+          },
+          "role": {
+            "enum": [
+              "attacker",
+              "victim",
+              "other",
+            ],
+            "type": "string",
+          },
+          "session": {
+            "pattern": "^<[A-Z][A-Z0-9_]{0,63}>$",
+            "type": "string",
+          },
+        },
+        "required": [
+          "name",
+          "role",
+        ],
+        "type": "object",
+      },
+      "maxItems": 10,
+      "type": "array",
+    },
+    "asset": {
+      "description": "The affected asset as the program names it. Defaults to the finding's target.",
+      "maxLength": 500,
+      "minLength": 1,
+      "type": "string",
+    },
+    "cvss40": {
+      "additionalProperties": false,
+      "properties": {
+        "basis": {
+          "additionalProperties": false,
+          "properties": {
+            "attack_complexity": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "evidence",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "type": "string",
+                    },
+                    "steps": {
+                      "items": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer",
+                      },
+                      "maxItems": 30,
+                      "minItems": 1,
+                      "type": "array",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "steps",
+                  ],
+                  "type": "object",
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "assumption",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "note",
+                  ],
+                  "type": "object",
+                },
+              ],
+            },
+            "attack_requirements": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "evidence",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "type": "string",
+                    },
+                    "steps": {
+                      "items": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer",
+                      },
+                      "maxItems": 30,
+                      "minItems": 1,
+                      "type": "array",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "steps",
+                  ],
+                  "type": "object",
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "assumption",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "note",
+                  ],
+                  "type": "object",
+                },
+              ],
+            },
+            "attack_vector": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "evidence",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "type": "string",
+                    },
+                    "steps": {
+                      "items": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer",
+                      },
+                      "maxItems": 30,
+                      "minItems": 1,
+                      "type": "array",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "steps",
+                  ],
+                  "type": "object",
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "assumption",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "note",
+                  ],
+                  "type": "object",
+                },
+              ],
+            },
+            "privileges_required": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "evidence",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "type": "string",
+                    },
+                    "steps": {
+                      "items": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer",
+                      },
+                      "maxItems": 30,
+                      "minItems": 1,
+                      "type": "array",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "steps",
+                  ],
+                  "type": "object",
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "assumption",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "note",
+                  ],
+                  "type": "object",
+                },
+              ],
+            },
+            "subsequent_availability": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "evidence",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "type": "string",
+                    },
+                    "steps": {
+                      "items": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer",
+                      },
+                      "maxItems": 30,
+                      "minItems": 1,
+                      "type": "array",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "steps",
+                  ],
+                  "type": "object",
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "assumption",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "note",
+                  ],
+                  "type": "object",
+                },
+              ],
+            },
+            "subsequent_confidentiality": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "evidence",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "type": "string",
+                    },
+                    "steps": {
+                      "items": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer",
+                      },
+                      "maxItems": 30,
+                      "minItems": 1,
+                      "type": "array",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "steps",
+                  ],
+                  "type": "object",
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "assumption",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "note",
+                  ],
+                  "type": "object",
+                },
+              ],
+            },
+            "subsequent_integrity": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "evidence",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "type": "string",
+                    },
+                    "steps": {
+                      "items": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer",
+                      },
+                      "maxItems": 30,
+                      "minItems": 1,
+                      "type": "array",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "steps",
+                  ],
+                  "type": "object",
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "assumption",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "note",
+                  ],
+                  "type": "object",
+                },
+              ],
+            },
+            "user_interaction": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "evidence",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "type": "string",
+                    },
+                    "steps": {
+                      "items": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer",
+                      },
+                      "maxItems": 30,
+                      "minItems": 1,
+                      "type": "array",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "steps",
+                  ],
+                  "type": "object",
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "assumption",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "note",
+                  ],
+                  "type": "object",
+                },
+              ],
+            },
+            "vulnerable_availability": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "evidence",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "type": "string",
+                    },
+                    "steps": {
+                      "items": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer",
+                      },
+                      "maxItems": 30,
+                      "minItems": 1,
+                      "type": "array",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "steps",
+                  ],
+                  "type": "object",
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "assumption",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "note",
+                  ],
+                  "type": "object",
+                },
+              ],
+            },
+            "vulnerable_confidentiality": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "evidence",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "type": "string",
+                    },
+                    "steps": {
+                      "items": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer",
+                      },
+                      "maxItems": 30,
+                      "minItems": 1,
+                      "type": "array",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "steps",
+                  ],
+                  "type": "object",
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "assumption",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "note",
+                  ],
+                  "type": "object",
+                },
+              ],
+            },
+            "vulnerable_integrity": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "evidence",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "type": "string",
+                    },
+                    "steps": {
+                      "items": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer",
+                      },
+                      "maxItems": 30,
+                      "minItems": 1,
+                      "type": "array",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "steps",
+                  ],
+                  "type": "object",
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "assumption",
+                      "type": "string",
+                    },
+                    "note": {
+                      "maxLength": 500,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "kind",
+                    "note",
+                  ],
+                  "type": "object",
+                },
+              ],
+            },
+          },
+          "required": [
+            "attack_vector",
+            "attack_complexity",
+            "attack_requirements",
+            "privileges_required",
+            "user_interaction",
+            "vulnerable_confidentiality",
+            "vulnerable_integrity",
+            "vulnerable_availability",
+            "subsequent_confidentiality",
+            "subsequent_integrity",
+            "subsequent_availability",
+          ],
+          "type": "object",
+        },
+        "metrics": {
+          "additionalProperties": false,
+          "properties": {
+            "attack_complexity": {
+              "enum": [
+                "L",
+                "H",
+              ],
+              "type": "string",
+            },
+            "attack_requirements": {
+              "enum": [
+                "N",
+                "P",
+              ],
+              "type": "string",
+            },
+            "attack_vector": {
+              "enum": [
+                "N",
+                "A",
+                "L",
+                "P",
+              ],
+              "type": "string",
+            },
+            "privileges_required": {
+              "enum": [
+                "N",
+                "L",
+                "H",
+              ],
+              "type": "string",
+            },
+            "subsequent_availability": {
+              "enum": [
+                "H",
+                "L",
+                "N",
+              ],
+              "type": "string",
+            },
+            "subsequent_confidentiality": {
+              "enum": [
+                "H",
+                "L",
+                "N",
+              ],
+              "type": "string",
+            },
+            "subsequent_integrity": {
+              "enum": [
+                "H",
+                "L",
+                "N",
+              ],
+              "type": "string",
+            },
+            "user_interaction": {
+              "enum": [
+                "N",
+                "P",
+                "A",
+              ],
+              "type": "string",
+            },
+            "vulnerable_availability": {
+              "enum": [
+                "H",
+                "L",
+                "N",
+              ],
+              "type": "string",
+            },
+            "vulnerable_confidentiality": {
+              "enum": [
+                "H",
+                "L",
+                "N",
+              ],
+              "type": "string",
+            },
+            "vulnerable_integrity": {
+              "enum": [
+                "H",
+                "L",
+                "N",
+              ],
+              "type": "string",
+            },
+          },
+          "required": [
+            "attack_vector",
+            "attack_complexity",
+            "attack_requirements",
+            "privileges_required",
+            "user_interaction",
+            "vulnerable_confidentiality",
+            "vulnerable_integrity",
+            "vulnerable_availability",
+            "subsequent_confidentiality",
+            "subsequent_integrity",
+            "subsequent_availability",
+          ],
+          "type": "object",
+        },
+      },
+      "required": [
+        "metrics",
+        "basis",
+      ],
+      "type": "object",
+    },
+    "cwe_name": {
+      "description": "The CWE name for the finding's CWE id, e.g. 'Authorization Bypass Through User-Controlled Key'. Required when the finding has a CWE.",
+      "maxLength": 200,
+      "minLength": 1,
+      "type": "string",
+    },
+    "expected_updated_at": {
+      "description": "updated_at from the get_report call made for this report",
+      "maximum": 9007199254740991,
+      "minimum": -9007199254740991,
+      "type": "integer",
+    },
+    "finding_id": {
+      "maxLength": 100,
+      "minLength": 1,
+      "type": "string",
+    },
+    "steps": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string",
+          },
+          "actor": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string",
+          },
+          "kind": {
+            "enum": [
+              "setup",
+              "exploit",
+              "verify",
+              "control",
+            ],
+            "type": "string",
+          },
+          "request": {
+            "additionalProperties": false,
+            "description": "The exact request, when you have it. Omit rather than guess.",
+            "properties": {
+              "body": {
+                "maxLength": 102400,
+                "type": "string",
+              },
+              "headers": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                    "value": {
+                      "maxLength": 102400,
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "name",
+                    "value",
+                  ],
+                  "type": "object",
+                },
+                "maxItems": 100,
+                "type": "array",
+              },
+              "method": {
+                "maxLength": 20,
+                "minLength": 1,
+                "type": "string",
+              },
+              "url": {
+                "maxLength": 65536,
+                "minLength": 1,
+                "type": "string",
+              },
+            },
+            "required": [
+              "method",
+              "url",
+              "headers",
+            ],
+            "type": "object",
+          },
+          "response": {
+            "additionalProperties": false,
+            "description": "Only a response you actually observed earlier in this chat. Never invent one.",
+            "properties": {
+              "body": {
+                "maxLength": 1048576,
+                "type": "string",
+              },
+              "headers": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                    "value": {
+                      "maxLength": 102400,
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "name",
+                    "value",
+                  ],
+                  "type": "object",
+                },
+                "maxItems": 100,
+                "type": "array",
+              },
+              "reason": {
+                "maxLength": 200,
+                "type": "string",
+              },
+              "status": {
+                "maximum": 599,
+                "minimum": 100,
+                "type": "integer",
+              },
+            },
+            "required": [
+              "status",
+              "headers",
+            ],
+            "type": "object",
+          },
+        },
+        "required": [
+          "kind",
+          "action",
+        ],
+        "type": "object",
+      },
+      "maxItems": 30,
+      "minItems": 1,
+      "type": "array",
+    },
+  },
+  "required": [
+    "finding_id",
+    "expected_updated_at",
+    "accounts",
+    "steps",
+    "cvss40",
+  ],
+  "type": "object",
+}
+`;

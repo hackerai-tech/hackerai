@@ -418,7 +418,7 @@ describe("Agent approval lifecycle guards", () => {
     expect(patch).not.toHaveBeenCalled();
   });
 
-  it("deletes all child records before deleting a chat", async () => {
+  it("deletes all child records, bug bounty reports included, before deleting a chat", async () => {
     const tables: Record<string, Array<Record<string, any>>> = {
       chats: [
         {
@@ -454,6 +454,24 @@ describe("Agent approval lifecycle guards", () => {
         {
           _id: "subagent-work-1",
           subagent_id: "sa-1",
+        },
+      ],
+      // Reports are deleted with their chat, not with a project: deleting a
+      // project detaches its chats and keeps them.
+      finding_bounty_reports: [
+        {
+          _id: "bounty-report-1",
+          user_id: "user-1",
+          chat_id: "chat-1",
+          finding_id: "finding-1",
+          version: 1,
+        },
+        {
+          _id: "bounty-report-other-chat",
+          user_id: "user-1",
+          chat_id: "chat-2",
+          finding_id: "finding-2",
+          version: 1,
         },
       ],
     };
@@ -509,6 +527,12 @@ describe("Agent approval lifecycle guards", () => {
     expect(tables.subagent_work_items).toHaveLength(0);
     expect(tables.subagent_runs).toHaveLength(0);
     expect(tables.chats).toHaveLength(0);
+    expect(tables.finding_bounty_reports.map((row) => row._id)).toEqual([
+      "bounty-report-other-chat",
+    ]);
+    expect(deletedIds.indexOf("bounty-report-1")).toBeLessThan(
+      deletedIds.indexOf("chat-doc-1"),
+    );
     expect(deletedIds.indexOf("subagent-event-1")).toBeLessThan(
       deletedIds.indexOf("subagent-run-1"),
     );

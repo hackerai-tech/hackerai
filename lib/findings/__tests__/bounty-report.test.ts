@@ -1,8 +1,9 @@
 /** @jest-environment node */
 import { execFile } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { marked, type Token, type Tokens } from "marked";
@@ -10,8 +11,14 @@ import {
   BountyReportError,
   canExportBountyReport,
   checkBountyReport,
+  checkBountyReportWith,
   findBountyReportSecrets,
+  MAX_CURL_ARGUMENT_BYTES,
+  MAX_REQUEST_BODY_BYTES,
+  MAX_REQUEST_HEAD_BYTES,
+  redactBountyReport,
   renderBountyReportMarkdown,
+  renderRedactedBountyReportMarkdown,
   renderCurlCommand,
   renderRawHttpRequest,
   renderRawHttpResponse,
@@ -390,7 +397,7 @@ describe("redaction before rendering", () => {
           ...report.steps[1],
           request: {
             method: "GET",
-            url: `https://alice:${password}@app.example.test/v1?api_key=${apiKey}`,
+            url: `https://app.example.test/v1?api_key=${apiKey}&password=${password}`,
             headers: [],
           },
         },
@@ -399,10 +406,10 @@ describe("redaction before rendering", () => {
     expect(markdown).not.toContain(password);
     expect(markdown).not.toContain(apiKey);
     expect(markdown).toContain(
-      "GET /v1?api_key=<REDACTED_CREDENTIAL_2> HTTP/1.1\nHost: app.example.test",
+      "GET /v1?api_key=<REDACTED_CREDENTIAL_1>&password=<REDACTED_CREDENTIAL_2> HTTP/1.1\nHost: app.example.test",
     );
     expect(markdown).toContain(
-      "'https://alice:<REDACTED_CREDENTIAL_1>@app.example.test/v1?api_key=<REDACTED_CREDENTIAL_2>'",
+      "'https://app.example.test/v1?api_key=<REDACTED_CREDENTIAL_1>&password=<REDACTED_CREDENTIAL_2>'",
     );
   });
 
@@ -463,6 +470,106 @@ const allTokens = (tokens: readonly Token[]): Token[] =>
     for (const item of node.items ?? []) children.push(...item.tokens);
     return [token, ...allTokens(children)];
   });
+
+describe("redacted reports", () => {
+  // A likely secret in a request body that has a Content-Length, and the
+  // owner's session leaked in a response.
+  const unlabelled = "Zt4Kq9Lm2Np7Rs1Vx8Wb3Yc6Hd0Jf5Gk2Mn9Pq4";
+  const withLikelySecret = (): BountyReport => {
+    const report = draftsIdor();
+    const [setup, ...rest] = report.steps;
+    const body = `{"title":"Q3 plan","build":"${unlabelled}"}`;
+    return {
+      ...report,
+      steps: [
+        {
+          ...setup,
+          request: {
+            ...setup.request!,
+            headers: [
+              ...setup.request!.headers,
+              ["Content-Length", String(Buffer.byteLength(body))],
+            ],
+            body,
+          },
+        },
+        ...rest,
+      ],
+    };
+  };
+
+  it("holds no secret value of either confidence", () => {
+    const { lowConfidenceValues, ...redacted } =
+      redactBountyReport(withLikelySecret());
+    const stored = JSON.stringify(redacted);
+    expect(stored).not.toContain(LEAKED_SESSION);
+    expect(stored).not.toContain(unlabelled);
+    expect(
+      redacted.secrets.map(({ id, confidence }) => [id, confidence]),
+    ).toEqual([
+      ["high_entropy-1", "low"],
+      ["credential-1", "high"],
+    ]);
+    expect([...lowConfidenceValues]).toEqual([["high_entropy-1", unlabelled]]);
+  });
+
+  test.each<[string, Record<string, "keep" | "redact">]>([
+    ["undecided", {}],
+    ["redacted", { "high_entropy-1": "redact" }],
+    ["kept", { "high_entropy-1": "keep" }],
+  ])(
+    "renders the same Markdown from the redacted report when %s",
+    (_name, decisions) => {
+      const report = withLikelySecret();
+      const { lowConfidenceValues, ...redacted } = redactBountyReport(report);
+      const kept = new Map(
+        [...lowConfidenceValues].filter(([id]) => decisions[id] === "keep"),
+      );
+      expect(renderRedactedBountyReportMarkdown(redacted, kept)).toBe(
+        renderBountyReportMarkdown(report, decisions),
+      );
+    },
+  );
+
+  it("restores a kept value with the Content-Length it was sent with", () => {
+    const report = withLikelySecret();
+    const { lowConfidenceValues, ...redacted } = redactBountyReport(report);
+    const kept = renderRedactedBountyReportMarkdown(
+      redacted,
+      lowConfidenceValues,
+    );
+    const length = Buffer.byteLength(report.steps[0].request!.body!);
+    expect(kept).toContain(unlabelled);
+    expect(kept).toContain(`-H 'Content-Length: ${length}'`);
+    const shown = renderRedactedBountyReportMarkdown(redacted);
+    expect(shown).not.toContain(unlabelled);
+    expect(shown).not.toContain(`-H 'Content-Length: ${length}'`);
+  });
+
+  it("never restores a high-confidence secret", () => {
+    const { ...redacted } = redactBountyReport(withLikelySecret());
+    const markdown = renderRedactedBountyReportMarkdown(
+      redacted,
+      new Map([["credential-1", LEAKED_SESSION]]),
+    );
+    expect(markdown).not.toContain(LEAKED_SESSION);
+  });
+
+  test.each<[string, Record<string, "keep" | "redact">]>([
+    ["undecided", {}],
+    ["kept", { "high_entropy-1": "keep" }],
+    ["redacted", { "high_entropy-1": "redact" }],
+  ])(
+    "checks the redacted report like the raw one when %s",
+    (_name, decisions) => {
+      const report = withLikelySecret();
+      const redacted = redactBountyReport(report);
+      expect(
+        checkBountyReportWith(redacted.report, redacted.secrets, decisions),
+      ).toEqual(checkBountyReport(report, decisions));
+    },
+  );
+});
 
 describe("Markdown safety", () => {
   const hostile = (value: string): BountyReport => {
@@ -748,14 +855,15 @@ describe("report size bounds", () => {
     const report = draftsIdor();
     const setup = report.steps[0];
     const note = "`a".repeat(150_000);
+    // A response header: request headers are capped for curl.
     const markdown = renderBountyReportMarkdown({
       ...report,
       steps: [
         {
           ...setup,
-          request: {
-            ...setup.request!,
-            headers: [...setup.request!.headers, ["X-Note", note]],
+          response: {
+            ...setup.response!,
+            headers: [...setup.response!.headers, ["X-Note", note]],
           },
         },
       ],
@@ -793,10 +901,11 @@ describe("report size bounds", () => {
       (_, index) =>
         [`X-Api-Key-${index}`, `${"k".repeat(16_000)}${index}`] as const,
     );
+    // Response headers: request headers are capped for curl.
     expect(() =>
       renderBountyReportMarkdown({
         ...report,
-        steps: [{ ...setup, request: { ...setup.request!, headers } }],
+        steps: [{ ...setup, response: { ...setup.response!, headers } }],
       }),
     ).toThrow(/credential values are longer than .* in total/);
   });
@@ -853,11 +962,6 @@ describe("credentials in quotes, sessions and encodings", () => {
       "abc/def+123",
     ],
     [
-      "a token-like URL username",
-      { url: "https://my_secret_token_123@app.example.test/api/v2/drafts" },
-      "my_secret_token_123",
-    ],
-    [
       "a GraphQL inline argument",
       {
         body: 'mutation { login(user: "alice", password: "MyGqlPass12345") { ok } }',
@@ -881,6 +985,16 @@ describe("credentials in quotes, sessions and encodings", () => {
       withRequest(request, `echo: ${secret}`),
     );
     expect(markdown).not.toContain(secret);
+  });
+
+  it("redacts a token-like URL username in prose and its echo", () => {
+    const report = withRequest({}, "echo: my_secret_token_123");
+    const markdown = renderBountyReportMarkdown({
+      ...report,
+      impact:
+        "The key leaks as https://my_secret_token_123@app.example.test/api.",
+    });
+    expect(markdown).not.toContain("my_secret_token_123");
   });
 
   // The body holds a JSON escape; the response echoes the decoded value.
@@ -1101,24 +1215,29 @@ describe("raw HTTP and curl", () => {
 
   const startEchoServer = async () => {
     const received: Received[] = [];
-    const server = createServer((request: IncomingMessage, response) => {
-      const chunks: Buffer[] = [];
-      request.on("data", (chunk: Buffer) => chunks.push(chunk));
-      request.on("end", () => {
-        const headers: Array<[string, string]> = [];
-        for (let i = 0; i < request.rawHeaders.length; i += 2) {
-          headers.push([request.rawHeaders[i], request.rawHeaders[i + 1]]);
-        }
-        received.push({
-          method: request.method ?? "",
-          target: request.url ?? "",
-          headers,
-          body: Buffer.concat(chunks).toString("utf8"),
+    // Room for headers up to the request head cap; Node's default is 16 KiB.
+    const options = { maxHeaderSize: 128 * 1024 };
+    const server = createServer(
+      options,
+      (request: IncomingMessage, response) => {
+        const chunks: Buffer[] = [];
+        request.on("data", (chunk: Buffer) => chunks.push(chunk));
+        request.on("end", () => {
+          const headers: Array<[string, string]> = [];
+          for (let i = 0; i < request.rawHeaders.length; i += 2) {
+            headers.push([request.rawHeaders[i], request.rawHeaders[i + 1]]);
+          }
+          received.push({
+            method: request.method ?? "",
+            target: request.url ?? "",
+            headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+          response.writeHead(200, { "Content-Type": "text/plain" });
+          response.end("ok");
         });
-        response.writeHead(200, { "Content-Type": "text/plain" });
-        response.end("ok");
-      });
-    });
+      },
+    );
     await new Promise<void>((resolve) =>
       server.listen(0, "127.0.0.1", resolve),
     );
@@ -1299,6 +1418,105 @@ describe("raw HTTP and curl", () => {
     const { raw, curl } = requestBlocks("hello world");
     expect(raw).toContain("\nContent-Length: 5\n");
     expect(curl).toContain("-H 'Content-Length: 5'");
+  });
+
+  posixTest(
+    "curl sends a request at the header and body limits intact",
+    async () => {
+      const server = await startEchoServer();
+      const dir = mkdtempSync(join(tmpdir(), "bounty-curl-"));
+      try {
+        // Two headers that, with the URL, fill the 64 KiB head cap.
+        const url = `${server.origin}/limits`;
+        const fill =
+          (MAX_REQUEST_HEAD_BYTES - Buffer.byteLength(url)) / 2 -
+          "X-Fill-0: ".length;
+        const request: BountyRequest = {
+          method: "POST",
+          url,
+          headers: [
+            ["X-Fill-1", "a".repeat(Math.floor(fill))],
+            ["X-Fill-2", "b".repeat(Math.floor(fill))],
+          ],
+          body: "c".repeat(MAX_REQUEST_BODY_BYTES),
+        };
+        const expected = parseRaw(renderRawHttpRequest(request));
+        // A script file, not sh -c: the command is not one argument, so
+        // each curl argument meets the per-argument limit on its own.
+        const script = join(dir, "request.sh");
+        writeFileSync(script, `${renderCurlCommand(request)} -o /dev/null\n`);
+        await run("sh", [script]);
+
+        expect(server.received).toHaveLength(1);
+        const [actual] = server.received;
+        expect(actual.body).toBe(expected.body);
+        for (const name of ["X-Fill-1", "X-Fill-2"]) {
+          expect(actual.headers.find(([other]) => other === name)?.[1]).toBe(
+            expected.headers.find(([other]) => other === name)?.[1],
+          );
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+        await server.close();
+      }
+    },
+  );
+
+  test.each([
+    "https://alice:pw123456@app.example.test/",
+    "https://my_secret_token_123@app.example.test/",
+    "https://:pw123456@app.example.test/",
+  ])("refuses the URL userinfo in %s in every rendering", (url) => {
+    const request: BountyRequest = { method: "GET", url, headers: [] };
+    const message =
+      /the request URL has a user name or password; send credentials in an Authorization header instead/;
+    expect(() => renderRawHttpRequest(request)).toThrow(message);
+    expect(() => renderCurlCommand(request)).toThrow(message);
+    const report = draftsIdor();
+    expect(() =>
+      renderBountyReportMarkdown({
+        ...report,
+        steps: [{ ...report.steps[1], request }],
+      }),
+    ).toThrow(message);
+  });
+
+  it("refuses a header longer than one curl argument may be", () => {
+    const request: BountyRequest = {
+      method: "GET",
+      url: "https://app.example.test/",
+      headers: [
+        ["Accept", "*/*"],
+        ["X-Big", "a".repeat(MAX_CURL_ARGUMENT_BYTES - "X-Big: ".length + 1)],
+      ],
+    };
+    expect(() => renderCurlCommand(request)).toThrow(
+      /header 2 is longer than 100 KiB/,
+    );
+    // Exactly at the limit, the head cap applies instead.
+    request.headers = [
+      ["X-Big", "a".repeat(MAX_CURL_ARGUMENT_BYTES - "X-Big: ".length)],
+    ];
+    expect(() => renderCurlCommand(request)).toThrow(
+      /the URL and headers are longer than 64 KiB together/,
+    );
+  });
+
+  it("refuses headers longer than the head cap together, by UTF-8 bytes", () => {
+    // 40,000 characters, 80,000 bytes, over two headers.
+    const request: BountyRequest = {
+      method: "GET",
+      url: "https://app.example.test/",
+      headers: [
+        ["X-One", "é".repeat(20_000)],
+        ["X-Two", "é".repeat(20_000)],
+      ],
+    };
+    expect(() => renderRawHttpRequest(request)).toThrow(
+      /the URL and headers are longer than 64 KiB together/,
+    );
+    request.headers = [["X-One", "é".repeat(15_000)]];
+    expect(() => renderRawHttpRequest(request)).not.toThrow();
   });
 
   it("uses a supplied Host header in both renderings", () => {

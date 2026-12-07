@@ -3,6 +3,7 @@ jest.mock("../_generated/api", () => ({
     findingRetests: { deleteForFinding: "deleteFindingRetests" },
     findingAgentRetests: { deleteForFinding: "deleteFindingAgentRetests" },
     findingHunts: { deleteForFinding: "deleteFindingHunts" },
+    findingBountyReports: { deleteForFinding: "deleteFindingBountyReports" },
     findings: {
       backfillFindingProjects: "backfillFindingProjects",
       backfillFindingSeverityRank: "backfillFindingSeverityRank",
@@ -380,6 +381,11 @@ describe("findings Convex lifecycle", () => {
     expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
       0,
       "deleteFindingHunts",
+      { findingId: result.finding_id, userId: expect.any(String) },
+    );
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      "deleteFindingBountyReports",
       { findingId: result.finding_id, userId: expect.any(String) },
     );
   });

@@ -13,6 +13,7 @@ import { deleteModelHistory } from "./modelHistory";
 import { deleteFindingRetestsForChatBatch } from "./findingRetests";
 import { deleteFindingAgentRetestsForChatBatch } from "./findingAgentRetests";
 import { deleteFindingHuntsForChatBatch } from "./findingHunts";
+import { deleteFindingBountyReportsForChatBatch } from "./findingBountyReports";
 import { query, mutation, internalMutation } from "./lib/serviceFunctions";
 import type { MutationCtx } from "./lib/serviceFunctions";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -430,6 +431,11 @@ async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
 
   if (
     (await deleteFindingHuntsForChatBatch(ctx, chat.user_id, chat.id)) ||
+    (await deleteFindingBountyReportsForChatBatch(
+      ctx,
+      chat.user_id,
+      chat.id,
+    )) ||
     (await deleteFindingAgentRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingsForChatBatch(ctx, chat))
@@ -525,6 +531,11 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
 
   if (
     (await deleteFindingHuntsForChatBatch(ctx, chat.user_id, chat.id)) ||
+    (await deleteFindingBountyReportsForChatBatch(
+      ctx,
+      chat.user_id,
+      chat.id,
+    )) ||
     (await deleteFindingAgentRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingsForChatBatch(ctx, chat))
