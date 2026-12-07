@@ -1466,6 +1466,9 @@ describe("raw HTTP and curl", () => {
     "https://alice:pw123456@app.example.test/",
     "https://my_secret_token_123@app.example.test/",
     "https://:pw123456@app.example.test/",
+    // Empty userinfo: the URL parser drops it, curl still sends Basic auth.
+    "https://:@example.com",
+    "https://@example.com",
   ])("refuses the URL userinfo in %s in every rendering", (url) => {
     const request: BountyRequest = { method: "GET", url, headers: [] };
     const message =
@@ -1479,6 +1482,17 @@ describe("raw HTTP and curl", () => {
         steps: [{ ...report.steps[1], request }],
       }),
     ).toThrow(message);
+  });
+
+  it("allows an @ after the authority", () => {
+    const request: BountyRequest = {
+      method: "GET",
+      url: "https://app.example.test/users/@alice?cc=a@b.test#@top",
+      headers: [],
+    };
+    expect(renderRawHttpRequest(request)).toContain(
+      "GET /users/@alice?cc=a@b.test HTTP/1.1",
+    );
   });
 
   it("refuses a header longer than one curl argument may be", () => {

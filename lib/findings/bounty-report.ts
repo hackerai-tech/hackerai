@@ -161,8 +161,14 @@ const assertRequest = (request: BountyRequest, where?: string) => {
     fail(where, "the request URL must use http or https.");
   }
   // curl sends userinfo as an Authorization header the raw request would not
-  // show, so the two renderings would disagree.
-  if (url!.username || url!.password) {
+  // show, so the two renderings would disagree. The parser drops an empty
+  // userinfo ("https://:@host"), but curl still sends it, so look for the
+  // "@" delimiter in the authority as written.
+  const authority = request.url
+    .slice(url!.protocol.length)
+    .replace(/^\/*/, "")
+    .split(/[/?#]/, 1)[0];
+  if (url!.username || url!.password || authority.includes("@")) {
     fail(
       where,
       "the request URL has a user name or password; send credentials in an Authorization header instead.",

@@ -15,6 +15,7 @@ jest.mock("@/lib/db/convex-client", () => ({
 }));
 
 import * as reports from "@/convex/findingBountyReports";
+import { BOUNTY_RESTORE_FIELDS } from "@/convex/findingBountyReportValidators";
 import {
   renderBountyReportMarkdown,
   type BountyReport,
@@ -244,16 +245,22 @@ beforeEach(() => {
     evidence: `POST /api/v2/drafts with build ${BUILD_VALUE} returned 201.`,
   };
   tables = {
+    // The stored finding is the same finding the backend detail returns.
     findings: [
-      {
-        _id: "f1",
-        finding_id: "finding-1",
-        user_id: "user-1",
-        chat_id: "chat-1",
-        get updated_at() {
-          return finding.updated_at;
+      Object.defineProperties(
+        {
+          _id: "f1",
+          finding_id: "finding-1",
+          user_id: "user-1",
+          chat_id: "chat-1",
         },
-      },
+        Object.fromEntries(
+          ["updated_at", ...BOUNTY_RESTORE_FIELDS].map((field) => [
+            field,
+            { get: () => finding[field], enumerable: true },
+          ]),
+        ),
+      ),
     ],
     chats: [{ _id: "c1", id: "chat-1", user_id: "user-1", title: "Drafts" }],
     user_deletion_fences: [],
@@ -425,25 +432,58 @@ describe("the checks lifecycle", () => {
     expect(after).toEqual(JSON.parse(before));
   });
 
-  it("fails closed when a kept value changed in the finding", async () => {
+  it("refuses a Keep after the finding's value changed and stores nothing", async () => {
     await compose();
-    await setBountySecretDecision({
+    finding.evidence = finding.evidence.replace(BUILD_VALUE, OTHER_BUILD_VALUE);
+    const before = JSON.stringify(tables.finding_bounty_reports);
+
+    expect(
+      await setBountySecretDecision({
+        ...read,
+        version: 1,
+        secretId: "high_entropy-1",
+        decision: "keep",
+      }),
+    ).toMatchObject({ success: false, error: "conflict" });
+    expect(JSON.stringify(tables.finding_bounty_reports)).toBe(before);
+    expect(await getBountyReportView(read)).toMatchObject({ canExport: false });
+  });
+
+  it("blocks the view and the download identically once a stored Keep is stale", async () => {
+    await compose();
+    const kept = await setBountySecretDecision({
       ...read,
       version: 1,
       secretId: "high_entropy-1",
       decision: "keep",
     });
+    expect(kept).toMatchObject({ success: true, canExport: true });
     finding.evidence = finding.evidence.replace(BUILD_VALUE, OTHER_BUILD_VALUE);
 
-    expect(await renderBountyReportDownload(read)).toMatchObject({
-      success: false,
-      error: "conflict",
-    });
-    expect(await getBountyReportView(read)).toMatchObject({
+    const view = await getBountyReportView(read);
+    expect(view).toMatchObject({
+      success: true,
+      canExport: false,
       secrets: [
         expect.objectContaining({ id: "high_entropy-1", keepAvailable: false }),
         expect.objectContaining({ id: "credential-1" }),
       ],
+    });
+    expect(secretsCheck(view as any)).toBe("block");
+    const download = await renderBountyReportDownload(read);
+    expect(download).toEqual({
+      success: false,
+      error: "blocked",
+      message: "Resolve the checklist before downloading the report.",
+      checks: (view as any).checks,
+    });
+
+    // The value back where it was: the same Keep downloads again.
+    finding.evidence = finding.evidence.replace(OTHER_BUILD_VALUE, BUILD_VALUE);
+    expect(await getBountyReportView(read)).toMatchObject({ canExport: true });
+    expect(await renderBountyReportDownload(read)).toMatchObject({
+      success: true,
+      markdown: freshRender({ "high_entropy-1": "keep" }),
     });
   });
 });

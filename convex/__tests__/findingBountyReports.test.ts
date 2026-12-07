@@ -1,4 +1,5 @@
 /** @jest-environment node */
+import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 
 jest.mock("../lib/serviceFunctions", () => ({
@@ -22,6 +23,13 @@ type Tables = Record<string, Row[]>;
 /** Minimal in-memory Convex reader/writer for index equality/range reads. */
 function createCtx(tables: Tables) {
   let nextId = 1;
+  // Bytes of documents returned to the transaction, as Convex counts reads.
+  const reads = { bytes: 0 };
+  const counted = <T>(value: T): T => {
+    for (const row of [value].flat())
+      if (row) reads.bytes += Buffer.byteLength(JSON.stringify(row));
+    return value;
+  };
   const query = (table: string) => ({
     withIndex: (index: string, build?: (q: any) => any) => {
       const filters: Array<(row: Row) => boolean> = [];
@@ -50,13 +58,13 @@ function createCtx(tables: Tables) {
           direction = d;
           return result;
         },
-        first: async () => rows()[0] ?? null,
+        first: async () => counted(rows()[0] ?? null),
         unique: async () => {
           const all = rows();
           if (all.length > 1) throw new Error("not unique");
-          return all[0] ?? null;
+          return counted(all[0] ?? null);
         },
-        take: async (n: number) => rows().slice(0, n),
+        take: async (n: number) => counted(rows().slice(0, n)),
       };
       return result;
     },
@@ -68,7 +76,7 @@ function createCtx(tables: Tables) {
   return {
     db: {
       query,
-      get: async (id: string) => find(id),
+      get: async (id: string) => counted(find(id)),
       insert: async (table: string, value: Record<string, unknown>) => {
         const row = { _id: `${table}:${nextId++}`, ...value };
         (tables[table] ??= []).push(row);
@@ -83,8 +91,12 @@ function createCtx(tables: Tables) {
       },
     },
     scheduler: { runAfter: jest.fn() },
+    reads,
   } as any;
 }
+
+// The possible secret sits in the finding's evidence at offset 10.
+const KEPT_VALUE = "Zt4Kq9Lm2Np7Rs1Vx8Wb3Yc6Hd0Jf5Gk2Mn9Pq4X";
 
 const seed = (): Tables => ({
   findings: [
@@ -94,6 +106,7 @@ const seed = (): Tables => ({
       user_id: "user-1",
       chat_id: "chat-1",
       updated_at: 100,
+      evidence: `build was ${KEPT_VALUE} at deploy.`,
     },
     {
       _id: "f2",
@@ -111,7 +124,7 @@ const seed = (): Tables => ({
   finding_bounty_reports: [],
 });
 
-const HASH_A = "a".repeat(64);
+const HASH_A = createHash("sha256").update(KEPT_VALUE).digest("hex");
 const HASH_B = "b".repeat(64);
 const pointer = { field: "evidence" as const, offset: 10, length: 40 };
 
@@ -302,6 +315,24 @@ describe("Finding bug bounty report versions", () => {
     });
   });
 
+  it("refuses Keep and stores nothing once the finding's value changed", async () => {
+    await composeReport();
+    tables.findings[0].evidence = tables.findings[0].evidence.replace(
+      KEPT_VALUE,
+      "Hc3Wq8Ln5Rv2Kx7Tb4Ym9Pd6Js1Fg0Za5Ue8Mo3",
+    );
+    const before = structuredClone(tables.finding_bounty_reports);
+    expect(await decide("high_entropy-1", "keep")).toMatchObject({
+      success: false,
+      error: "conflict",
+    });
+    expect(tables.finding_bounty_reports).toEqual(before);
+    // Redact needs no value, so it is still recorded.
+    expect(await decide("high_entropy-1", "redact")).toMatchObject({
+      success: true,
+    });
+  });
+
   it("serves reports to their owner only", async () => {
     await composeReport();
     expect(await read(undefined, "user-2")).toEqual({ available: false });
@@ -320,50 +351,91 @@ describe("Finding bug bounty report versions", () => {
     expect(await read()).toEqual({ available: false });
   });
 
-  it("deletes a chat's reports in batches without touching other users", async () => {
+  /** The user deletion byte budget, well inside one transaction's reads. */
+  const READ_BUDGET = 4 * 1024 * 1024;
+  /** A stored row at the largest size compose accepts. */
+  const maxSizeRow = (
+    index: number,
+    overrides: Record<string, unknown> = {},
+  ) => ({
+    _id: `r${index}`,
+    user_id: "user-1",
+    chat_id: "chat-1",
+    finding_id: "finding-1",
+    version: index + 1,
+    report: "{}",
+    markdown: "x".repeat(mod.MAX_STORED_BOUNTY_REPORT_BYTES - 2),
+    secrets: [],
+    ...overrides,
+  });
+
+  it("deletes a chat's maximum-size reports in batches that fit the read budget", async () => {
     tables.finding_bounty_reports = [
-      ...Array.from({ length: 51 }, (_, index) => ({
-        _id: `r${index}`,
-        user_id: "user-1",
-        chat_id: "chat-1",
-        finding_id: "finding-1",
-        version: index + 1,
-      })),
-      {
-        _id: "other",
-        user_id: "user-2",
-        chat_id: "chat-1",
-        finding_id: "finding-other",
-        version: 1,
-      },
+      ...Array.from({ length: 21 }, (_, index) => maxSizeRow(index)),
+      maxSizeRow(99, { _id: "other", user_id: "user-2" }),
     ];
-    expect(
-      await mod.deleteFindingBountyReportsForChatBatch(ctx, "user-1", "chat-1"),
-    ).toBe(true);
-    expect(
-      await mod.deleteFindingBountyReportsForChatBatch(ctx, "user-1", "chat-1"),
-    ).toBe(false);
+    let batches = 0;
+    for (;;) {
+      const before = tables.finding_bounty_reports.length;
+      ctx.reads.bytes = 0;
+      const more = await mod.deleteFindingBountyReportsForChatBatch(
+        ctx,
+        "user-1",
+        "chat-1",
+      );
+      expect(ctx.reads.bytes).toBeLessThanOrEqual(READ_BUDGET);
+      if (!more) {
+        // The last batch found nothing, so nothing reschedules.
+        expect(tables.finding_bounty_reports.length).toBe(before);
+        break;
+      }
+      expect(tables.finding_bounty_reports.length).toBeLessThan(before);
+      expect(++batches).toBeLessThan(21);
+    }
     expect(tables.finding_bounty_reports.map((row) => row._id)).toEqual([
       "other",
     ]);
   });
 
-  it("continues deleting a removed finding's reports in scheduled batches", async () => {
-    tables.finding_bounty_reports = Array.from({ length: 51 }, (_, index) => ({
-      _id: `r${index}`,
-      user_id: "user-1",
-      chat_id: "chat-1",
+  it("continues deleting a removed finding's maximum-size reports, each batch in budget", async () => {
+    tables.finding_bounty_reports = Array.from({ length: 20 }, (_, index) =>
+      maxSizeRow(index),
+    );
+    const args = { findingId: "finding-1", userId: "user-1" };
+    let runs = 0;
+    do {
+      const before = tables.finding_bounty_reports.length;
+      ctx.scheduler.runAfter.mockClear();
+      ctx.reads.bytes = 0;
+      await mod.deleteForFinding.handler(ctx, args);
+      expect(ctx.reads.bytes).toBeLessThanOrEqual(READ_BUDGET);
+      if (ctx.scheduler.runAfter.mock.calls.length > 0) {
+        expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+          0,
+          "deleteForFinding",
+          args,
+        );
+        expect(tables.finding_bounty_reports.length).toBeLessThan(before);
+      }
+      expect(++runs).toBeLessThan(20);
+    } while (ctx.scheduler.runAfter.mock.calls.length > 0);
+    expect(runs).toBeGreaterThan(1);
+    expect(tables.finding_bounty_reports).toHaveLength(0);
+  });
+
+  it("does not reschedule a finding cleanup batch that deleted nothing", async () => {
+    tables.finding_bounty_reports = Array.from({ length: 60 }, (_, index) => ({
+      _id: `foreign${index}`,
+      user_id: "user-2",
+      chat_id: "chat-2",
       finding_id: "finding-1",
       version: index + 1,
     }));
-    const args = { findingId: "finding-1", userId: "user-1" };
-    await mod.deleteForFinding.handler(ctx, args);
-    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
-      0,
-      "deleteForFinding",
-      args,
-    );
-    await mod.deleteForFinding.handler(ctx, args);
-    expect(tables.finding_bounty_reports).toHaveLength(0);
+    await mod.deleteForFinding.handler(ctx, {
+      findingId: "finding-1",
+      userId: "user-1",
+    });
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+    expect(tables.finding_bounty_reports).toHaveLength(60);
   });
 });

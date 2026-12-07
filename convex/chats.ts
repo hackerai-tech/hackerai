@@ -430,12 +430,13 @@ async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
   }
 
   if (
-    (await deleteFindingHuntsForChatBatch(ctx, chat.user_id, chat.id)) ||
+    // First, and alone in its transaction: report rows can be near 1 MiB.
     (await deleteFindingBountyReportsForChatBatch(
       ctx,
       chat.user_id,
       chat.id,
     )) ||
+    (await deleteFindingHuntsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingAgentRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingsForChatBatch(ctx, chat))
@@ -530,12 +531,13 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
   }
 
   if (
-    (await deleteFindingHuntsForChatBatch(ctx, chat.user_id, chat.id)) ||
+    // First, and alone in its transaction: report rows can be near 1 MiB.
     (await deleteFindingBountyReportsForChatBatch(
       ctx,
       chat.user_id,
       chat.id,
     )) ||
+    (await deleteFindingHuntsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingAgentRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingsForChatBatch(ctx, chat))

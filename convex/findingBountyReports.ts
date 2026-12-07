@@ -14,7 +14,12 @@ import {
 export const BOUNTY_REPORT_VERSIONS_KEPT = 5;
 /** Report, Markdown and secrets together, below Convex's 1 MiB document. */
 export const MAX_STORED_BOUNTY_REPORT_BYTES = 900 * 1024;
-const DELETE_BATCH_SIZE = 50;
+/**
+ * A row can be close to Convex's 1 MiB document limit, so one deletion batch
+ * reads at most this many rows: about 4 MiB, the user deletion byte budget,
+ * well inside what one transaction may read.
+ */
+export const BOUNTY_REPORT_DELETE_BATCH_ROWS = 4;
 const MAX_ID_LENGTH = 128;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
@@ -215,7 +220,7 @@ export const composeForBackend = mutation({
           .eq("finding_id", args.findingId)
           .lte("version", version - BOUNTY_REPORT_VERSIONS_KEPT),
       )
-      .take(DELETE_BATCH_SIZE);
+      .take(BOUNTY_REPORT_DELETE_BATCH_ROWS);
     for (const row of expired) await ctx.db.delete(row._id);
 
     return { success: true as const, version, secrets };
@@ -264,7 +269,18 @@ export const getForBackend = query({
   },
 });
 
-/** Record Redact or Keep for one low-confidence hit. Nothing else changes. */
+const sha256Hex = async (value: string) =>
+  Array.from(
+    new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)),
+    ),
+    (byte) => byte.toString(16).padStart(2, "0"),
+  ).join("");
+
+/**
+ * Record Redact or Keep for one low-confidence hit. Nothing else changes.
+ * Keep is refused unless the finding still holds the value at its pointer.
+ */
 export const setDecisionForBackend = mutation({
   args: {
     serviceKey: v.string(),
@@ -281,7 +297,11 @@ export const setDecisionForBackend = mutation({
     }),
     v.object({
       success: v.literal(false),
-      error: v.union(v.literal("not_found"), v.literal("invalid")),
+      error: v.union(
+        v.literal("not_found"),
+        v.literal("invalid"),
+        v.literal("conflict"),
+      ),
       message: v.string(),
     }),
   ),
@@ -300,6 +320,15 @@ export const setDecisionForBackend = mutation({
         "invalid",
         "This value can't be kept: it is not in the finding itself.",
       );
+    if (args.decision === "keep") {
+      const { field, offset, length } = secret.restore!;
+      const value = access.finding[field].slice(offset, offset + length);
+      if ((await sha256Hex(value)) !== secret.value_sha256)
+        return failure(
+          "conflict",
+          "This value changed in the finding. Compose the report again.",
+        );
+    }
     const secrets = row.secrets.map((entry) =>
       entry.id === args.secretId
         ? { ...entry, decision: args.decision }
@@ -311,8 +340,9 @@ export const setDecisionForBackend = mutation({
 });
 
 /**
- * Delete one batch of report rows for a chat. Returns true while rows
- * remain, so chat deletion can reschedule before removing the chat itself.
+ * Delete one bounded batch of report rows for a chat. Returns true when it
+ * deleted any, so chat deletion reschedules before reading anything else in
+ * the same transaction; a batch that finds nothing returns false.
  */
 export async function deleteFindingBountyReportsForChatBatch(
   ctx: MutationCtx,
@@ -324,10 +354,9 @@ export async function deleteFindingBountyReportsForChatBatch(
     .withIndex("by_user_and_chat", (q) =>
       q.eq("user_id", userId).eq("chat_id", chatId),
     )
-    .take(DELETE_BATCH_SIZE + 1);
-  for (const row of rows.slice(0, DELETE_BATCH_SIZE))
-    await ctx.db.delete(row._id);
-  return rows.length > DELETE_BATCH_SIZE;
+    .take(BOUNTY_REPORT_DELETE_BATCH_ROWS);
+  for (const row of rows) await ctx.db.delete(row._id);
+  return rows.length > 0;
 }
 
 /** Continue cleanup of an individual deleted finding in bounded batches. */
@@ -340,10 +369,12 @@ export const deleteForFinding = internalMutation({
       .withIndex("by_finding_and_version", (q) =>
         q.eq("finding_id", args.findingId),
       )
-      .take(DELETE_BATCH_SIZE + 1);
-    for (const row of rows.slice(0, DELETE_BATCH_SIZE))
-      if (row.user_id === args.userId) await ctx.db.delete(row._id);
-    if (rows.length > DELETE_BATCH_SIZE)
+      .take(BOUNTY_REPORT_DELETE_BATCH_ROWS);
+    const owned = rows.filter((row) => row.user_id === args.userId);
+    for (const row of owned) await ctx.db.delete(row._id);
+    // Continue only after progress: a batch that deleted nothing would read
+    // the same rows again.
+    if (owned.length > 0 && rows.length === BOUNTY_REPORT_DELETE_BATCH_ROWS)
       await ctx.scheduler.runAfter(
         0,
         internal.findingBountyReports.deleteForFinding,

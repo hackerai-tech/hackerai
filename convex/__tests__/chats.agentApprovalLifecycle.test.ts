@@ -36,7 +36,10 @@ jest.mock("convex/server", () => ({
 
 jest.mock("../_generated/api", () => ({
   internal: {
-    chats: { deleteAllChatsBatch: "internal.chats.deleteAllChatsBatch" },
+    chats: {
+      deleteAllChatsBatch: "internal.chats.deleteAllChatsBatch",
+      deleteChatForBackendBatch: "internal.chats.deleteChatForBackendBatch",
+    },
     redisPubsub: {},
     s3Cleanup: {},
   },
@@ -60,6 +63,7 @@ jest.mock("../lib/suspensionGuards", () => ({
 
 const {
   deleteChatForBackend,
+  deleteChatForBackendBatch,
   deleteAllChatsForUser,
   fenceChatsForDeletion,
   getActiveTriggerRunsForUser,
@@ -521,6 +525,16 @@ describe("Agent approval lifecycle guards", () => {
         expectedApprovalSessionId: null,
       }),
     ).resolves.toBe("deleted");
+    // Deleting the report ends its transaction; the scheduled batch finishes.
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      "internal.chats.deleteChatForBackendBatch",
+      { chatId: "chat-1", userId: "user-1" },
+    );
+    await deleteChatForBackendBatch.handler(ctx, {
+      chatId: "chat-1",
+      userId: "user-1",
+    });
 
     expect(tables.subagent_messages).toHaveLength(0);
     expect(tables.subagent_events).toHaveLength(0);
@@ -542,6 +556,107 @@ describe("Agent approval lifecycle guards", () => {
     expect(deletedIds.indexOf("subagent-run-1")).toBeLessThan(
       deletedIds.indexOf("chat-doc-1"),
     );
+  });
+
+  it("deletes maximum-size bug bounty reports in transactions that fit the read budget", async () => {
+    // The user deletion byte budget; a stored report can be up to 900 KiB.
+    const READ_BUDGET = 4 * 1024 * 1024;
+    const tables: Record<string, Array<Record<string, any>>> = {
+      chats: [
+        { _id: "chat-doc-1", id: "chat-1", user_id: "user-1", canceled_at: 1 },
+      ],
+      messages: [{ _id: "message-1", id: "m-1", chat_id: "chat-1" }],
+      finding_bounty_reports: Array.from({ length: 10 }, (_, index) => ({
+        _id: `bounty-report-${index}`,
+        user_id: "user-1",
+        chat_id: "chat-1",
+        finding_id: "finding-1",
+        version: index + 1,
+        report: "{}",
+        markdown: "x".repeat(900 * 1024 - 2),
+        secrets: [],
+      })),
+    };
+    let readBytes = 0;
+    const counted = <T>(value: T): T => {
+      for (const row of [value].flat())
+        if (row) readBytes += Buffer.byteLength(JSON.stringify(row));
+      return value;
+    };
+    const query = jest.fn((table: string) => ({
+      withIndex: jest.fn((_index: string, build: (q: any) => unknown) => {
+        const filters: Array<[string, unknown]> = [];
+        const q = {
+          eq: (field: string, value: unknown) => {
+            filters.push([field, value]);
+            return q;
+          },
+        };
+        build(q);
+        const rows = () =>
+          (tables[table] ?? []).filter((candidate) =>
+            filters.every(([field, value]) => candidate[field] === value),
+          );
+        return {
+          first: jest.fn(async () => counted(rows()[0] ?? null)),
+          unique: jest.fn(async () => counted(rows()[0] ?? null)),
+          take: jest.fn(async (limit: number) =>
+            counted(rows().slice(0, limit)),
+          ),
+        };
+      }),
+    }));
+    const ctx = {
+      db: {
+        query,
+        get: jest.fn(async () => null),
+        patch: jest.fn<any>().mockResolvedValue(undefined),
+        delete: jest.fn(async (id: string) => {
+          for (const [table, rows] of Object.entries(tables)) {
+            tables[table] = rows.filter((candidate) => candidate._id !== id);
+          }
+        }),
+      },
+      scheduler: { runAfter: jest.fn<any>().mockResolvedValue(undefined) },
+    } as any;
+    const scheduled = () =>
+      ctx.scheduler.runAfter.mock.calls.filter(
+        ([, fn]: unknown[]) =>
+          fn === "internal.chats.deleteChatForBackendBatch",
+      ).length;
+
+    await expect(
+      deleteChatForBackend.handler(ctx, {
+        serviceKey: "service-key",
+        chatId: "chat-1",
+        userId: "user-1",
+        expectedTriggerRunId: null,
+        expectedApprovalSessionId: null,
+      }),
+    ).resolves.toBe("deleted");
+    expect(readBytes).toBeLessThanOrEqual(READ_BUDGET);
+    expect(tables.finding_bounty_reports).toHaveLength(6);
+    expect(tables.chats).toHaveLength(1);
+    expect(scheduled()).toBe(1);
+
+    let transactions = 1;
+    while (tables.chats.length > 0) {
+      const before = tables.finding_bounty_reports.length;
+      const queued = scheduled();
+      readBytes = 0;
+      await deleteChatForBackendBatch.handler(ctx, {
+        chatId: "chat-1",
+        userId: "user-1",
+      });
+      expect(readBytes).toBeLessThanOrEqual(READ_BUDGET);
+      // Each transaction deletes reports or finishes the chat; one that
+      // reschedules always made progress.
+      if (scheduled() > queued)
+        expect(tables.finding_bounty_reports.length).toBeLessThan(before);
+      expect(++transactions).toBeLessThan(10);
+    }
+    expect(tables.finding_bounty_reports).toHaveLength(0);
+    expect(tables.messages).toHaveLength(0);
   });
 
   it("does not attach a new run after chat deletion starts", async () => {

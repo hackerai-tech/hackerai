@@ -72,22 +72,28 @@ const failure = (
 const sha256 = (value: string) =>
   createHash("sha256").update(value, "utf8").digest("hex");
 
-const decisionsOf = (secrets: readonly StoredSecret[]): BountySecretDecisions =>
-  Object.fromEntries(
-    secrets.flatMap((secret) =>
-      secret.decision ? [[secret.id, secret.decision]] : [],
-    ),
-  );
-
-/** The checklist and export gate, always derived from the stored row. */
+/**
+ * The checklist and export gate, always derived from the stored row. A
+ * stored Keep counts only while the finding still holds its value
+ * (`keptValues`, from `readKeptValues`); otherwise the hit is unresolved.
+ */
 export const deriveBountyChecks = (
   report: BountyReport,
   secrets: readonly StoredSecret[],
+  keptValues: ReadonlyMap<string, string>,
 ) => {
+  const decisions: BountySecretDecisions = Object.fromEntries(
+    secrets.flatMap((secret) =>
+      secret.decision === "redact" ||
+      (secret.decision === "keep" && keptValues.has(secret.id))
+        ? [[secret.id, secret.decision]]
+        : [],
+    ),
+  );
   const checks = checkBountyReportWith(
     report,
     secrets as BountySecret[],
-    decisionsOf(secrets),
+    decisions,
   );
   return { checks, canExport: canExportBountyReport(checks) };
 };
@@ -254,17 +260,19 @@ export async function composeBountyReport({
   );
   if (!saved.success) return failure(saved.error, saved.message);
 
-  const { checks, canExport } = deriveBountyChecks(report, saved.secrets);
+  const keptValues = readKeptValues(finding, saved.secrets);
+  const { checks, canExport } = deriveBountyChecks(
+    report,
+    saved.secrets,
+    keptValues,
+  );
   return {
     success: true as const,
     reportId: `${findingId}@${saved.version}`,
     version: saved.version,
     checks,
     canExport,
-    secrets: toSecretViews(
-      saved.secrets,
-      readKeptValues(finding, saved.secrets),
-    ),
+    secrets: toSecretViews(saved.secrets, keptValues),
     // Credentials the Agent wrote out in steps instead of using placeholders.
     rawCredentialsInSteps: secrets.filter(
       (secret) =>
@@ -298,6 +306,28 @@ const loadReport = async (
 const needsFinding = (secrets: readonly StoredSecret[]) =>
   secrets.some((secret) => secret.confidence === "low" && secret.restore);
 
+/**
+ * A stored version with its checks, derived from the finding as it is now.
+ * The view and the download both use this, so they always agree.
+ */
+const loadCheckedReport = async (
+  userId: string,
+  findingId: string,
+  version?: number,
+) => {
+  const row = await loadReport(userId, findingId, version);
+  if (!row) return null;
+  const finding = needsFinding(row.secrets)
+    ? await readFinding(userId, row.chat_id, findingId)
+    : null;
+  const keptValues = readKeptValues(finding, row.secrets);
+  return {
+    row,
+    keptValues,
+    ...deriveBountyChecks(row.parsed, row.secrets, keptValues),
+  };
+};
+
 /** The owner's report for the browser: redacted, with derived checks. */
 export async function getBountyReportView({
   userId,
@@ -308,12 +338,9 @@ export async function getBountyReportView({
   findingId: string;
   version?: number;
 }) {
-  const row = await loadReport(userId, findingId, version);
-  if (!row) return failure("not_found", "The report is not available.");
-  const finding = needsFinding(row.secrets)
-    ? await readFinding(userId, row.chat_id, findingId)
-    : null;
-  const { checks, canExport } = deriveBountyChecks(row.parsed, row.secrets);
+  const loaded = await loadCheckedReport(userId, findingId, version);
+  if (!loaded) return failure("not_found", "The report is not available.");
+  const { row, keptValues, checks, canExport } = loaded;
   return {
     success: true as const,
     version: row.version,
@@ -322,7 +349,7 @@ export async function getBountyReportView({
     markdown: row.markdown,
     checks,
     canExport,
-    secrets: toSecretViews(row.secrets, readKeptValues(finding, row.secrets)),
+    secrets: toSecretViews(row.secrets, keptValues),
   };
 }
 
@@ -356,9 +383,10 @@ export async function setBountySecretDecision({
 }
 
 /**
- * The Markdown to download. Refused while a check blocks export. Kept values
- * are read again from the finding and restored in memory only; if one no
- * longer matches its hash, the download fails closed.
+ * The Markdown to download. Refused while a check blocks export, with the
+ * same checks the view shows. Kept values are read again from the finding
+ * and restored in memory only; a Keep whose value no longer matches its hash
+ * is unresolved, so it blocks the download.
  */
 export async function renderBountyReportDownload({
   userId,
@@ -369,9 +397,9 @@ export async function renderBountyReportDownload({
   findingId: string;
   version?: number;
 }) {
-  const row = await loadReport(userId, findingId, version);
-  if (!row) return failure("not_found", "The report is not available.");
-  const { checks, canExport } = deriveBountyChecks(row.parsed, row.secrets);
+  const loaded = await loadCheckedReport(userId, findingId, version);
+  if (!loaded) return failure("not_found", "The report is not available.");
+  const { row, keptValues, checks, canExport } = loaded;
   if (!canExport)
     return failure(
       "blocked",
@@ -379,17 +407,14 @@ export async function renderBountyReportDownload({
       checks,
     );
 
-  const kept = row.secrets.filter(
-    (secret) => secret.confidence === "low" && secret.decision === "keep",
+  // Restore only values the owner kept; every one of them was verified.
+  const values = new Map(
+    row.secrets.flatMap((secret) =>
+      secret.decision === "keep" && keptValues.has(secret.id)
+        ? [[secret.id, keptValues.get(secret.id)!] as const]
+        : [],
+    ),
   );
-  const finding =
-    kept.length > 0 ? await readFinding(userId, row.chat_id, findingId) : null;
-  const values = readKeptValues(finding, kept);
-  if (values.size !== kept.length)
-    return failure(
-      "conflict",
-      "A kept value changed in the finding. Compose the report again.",
-    );
   return {
     success: true as const,
     version: row.version,
