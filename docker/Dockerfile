@@ -263,6 +263,11 @@ RUN set -eux; \
     if [ -f /opt/jwt_tool/jwt_tool.py ]; then chmod +x /opt/jwt_tool/jwt_tool.py; fi && \
     # Git repository dumper
     git clone https://github.com/internetwache/GitTools.git /opt/gittools && \
+    # A dumped .git/config is target-controlled and git acts on its settings.
+    # Keep it as evidence beside the repo instead of leaving it live. The grep
+    # fails the build if upstream changes the patched line.
+    sed -i 's|^    local target="\$BASEGITDIR\$objname"$|&\n    [ "$objname" = "config" ] \&\& target="${target}.untrusted"|' /opt/gittools/Dumper/gitdumper.sh && \
+    grep -q 'target="${target}.untrusted"' /opt/gittools/Dumper/gitdumper.sh && \
     chmod +x /opt/gittools/Dumper/gitdumper.sh /opt/gittools/Extractor/extractor.sh && \
     ln -sf /opt/gittools/Dumper/gitdumper.sh /usr/local/bin/gitdumper && \
     ln -sf /opt/gittools/Extractor/extractor.sh /usr/local/bin/gitextractor
