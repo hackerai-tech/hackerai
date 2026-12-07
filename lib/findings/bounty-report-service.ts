@@ -3,6 +3,7 @@ import type { FunctionReturnType } from "convex/server";
 import { api } from "@/convex/_generated/api";
 import {
   BOUNTY_RESTORE_FIELDS,
+  MAX_CONVEX_ARRAY_LENGTH,
   type BountyRestoreField,
 } from "@/convex/findingBountyReportValidators";
 import { getConvexClient } from "@/lib/db/convex-client";
@@ -77,6 +78,10 @@ const sha256 = (value: string) =>
  * The checklist and export gate, always derived from the stored row. A
  * stored Keep counts only while the finding still holds its value
  * (`keptValues`, from `readKeptValues`); otherwise the hit is unresolved.
+ * With kept values, the report is rendered with them restored, as the
+ * download is; a rendering the size caps refuse blocks the secrets check,
+ * so the view and the download never disagree. `restored` is that
+ * rendering.
  */
 export const deriveBountyChecks = (
   report: BountyReport,
@@ -96,7 +101,32 @@ export const deriveBountyChecks = (
     secrets as readonly BountySecret[],
     decisions,
   );
-  return { checks, canExport: canExportBountyReport(checks) };
+  // Restore only values the owner kept; every one of them was verified.
+  const values = new Map(
+    secrets.flatMap((secret) =>
+      decisions[secret.id] === "keep"
+        ? [[secret.id, keptValues.get(secret.id)!] as const]
+        : [],
+    ),
+  );
+  let restored: string | undefined;
+  if (values.size > 0) {
+    try {
+      restored = renderRedactedBountyReportMarkdown(
+        { report, secrets: secrets as RedactedBountySecret[] },
+        values,
+      );
+    } catch (error) {
+      if (!(error instanceof BountyReportError)) throw error;
+      const index = checks.findIndex((check) => check.id === "secrets");
+      checks[index] = {
+        id: "secrets",
+        status: "block",
+        message: `The kept values cannot be exported: ${error.message} Choose Redact for a kept value.`,
+      };
+    }
+  }
+  return { checks, canExport: canExportBountyReport(checks), restored };
 };
 
 const CWE = /^CWE-(\d+)$/;
@@ -204,6 +234,7 @@ export async function composeBountyReport({
   triggerRunId,
   expectedUpdatedAt,
   input,
+  abortSignal,
 }: {
   userId: string;
   chatId: string;
@@ -212,8 +243,10 @@ export async function composeBountyReport({
   triggerRunId?: string;
   expectedUpdatedAt: number;
   input: BountyReportAgentInput;
+  abortSignal?: AbortSignal;
 }) {
   const finding = await readFinding(userId, chatId, findingId);
+  abortSignal?.throwIfAborted();
   if (!finding)
     return failure("not_found", "The report is not available in this chat.");
   if (finding.updated_at !== expectedUpdatedAt)
@@ -250,7 +283,18 @@ export async function composeBountyReport({
       ...(restore && { restore }),
     };
   });
+  // Convex refuses a longer array before the mutation runs.
+  if (
+    stored.length > MAX_CONVEX_ARRAY_LENGTH ||
+    stored.some((secret) => secret.at.length > MAX_CONVEX_ARRAY_LENGTH)
+  )
+    return failure(
+      "too_large",
+      `The report holds more than ${MAX_CONVEX_ARRAY_LENGTH.toLocaleString("en-US")} redacted values, or repeats one more often than that; shorten the steps.`,
+    );
 
+  // A stopped run saves nothing.
+  abortSignal?.throwIfAborted();
   const saved = await getConvexClient().mutation(
     api.findingBountyReports.composeForBackend,
     {
@@ -407,30 +451,22 @@ export async function renderBountyReportDownload({
 }) {
   const loaded = await loadCheckedReport(userId, findingId, version);
   if (!loaded) return failure("not_found", "The report is not available.");
-  const { row, keptValues, checks, canExport } = loaded;
+  const { row, checks, canExport, restored } = loaded;
   if (!canExport)
     return failure(
       "blocked",
       "Resolve the checklist before downloading the report.",
       checks,
     );
-
-  // Restore only values the owner kept; every one of them was verified.
-  const values = new Map(
-    row.secrets.flatMap((secret) =>
-      secret.decision === "keep" && keptValues.has(secret.id)
-        ? [[secret.id, keptValues.get(secret.id)!] as const]
-        : [],
-    ),
-  );
-  // A restored value changes the request's size, so the caps are checked
-  // again on what is downloaded.
+  // With kept values, the rendering the checks were derived from.
+  if (restored !== undefined)
+    return { success: true as const, version: row.version, markdown: restored };
   let markdown;
   try {
-    markdown = renderRedactedBountyReportMarkdown(
-      { report: row.parsed, secrets: row.secrets as RedactedBountySecret[] },
-      values,
-    );
+    markdown = renderRedactedBountyReportMarkdown({
+      report: row.parsed,
+      secrets: row.secrets as RedactedBountySecret[],
+    });
   } catch (error) {
     if (error instanceof BountyReportError)
       return failure("invalid", error.message);

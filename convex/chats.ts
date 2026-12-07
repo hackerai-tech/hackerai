@@ -263,6 +263,9 @@ async function prepareChatForDeletion(ctx: MutationCtx, chat: Doc<"chats">) {
     chat.active_agent_approval_request === undefined &&
     chat.canceled_at !== undefined
   ) {
+    // A stopped chat is fenced too, before any pass can end the transaction.
+    if (chat.deletion_started_at === undefined)
+      await ctx.db.patch(chat._id, { deletion_started_at: Date.now() });
     return;
   }
 

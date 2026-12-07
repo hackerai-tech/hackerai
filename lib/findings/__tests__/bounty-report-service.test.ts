@@ -375,6 +375,79 @@ describe("composing a bug bounty report", () => {
     expect(row.markdown).toContain("<REDACTED_CREDENTIAL_");
   });
 
+  it("refuses a value repeated past Convex's array limit before saving", async () => {
+    const short = "ab12cd34";
+    const base = input();
+    const exploit = base.steps[1];
+    // Three steps that repeat the labelled credential; each redacted body
+    // stays under the 100 KiB cap.
+    const composeRepeating = (perStep: number) =>
+      composeBountyReport({
+        ...ids,
+        expectedUpdatedAt: finding.updated_at,
+        input: {
+          ...base,
+          steps: [
+            ...[1, 2, 3].map((n) => ({
+              kind: "setup" as const,
+              actor: "User B",
+              action: `Create draft ${n}.`,
+              request: {
+                method: "POST",
+                url: "https://app.example.test/api/v2/drafts",
+                headers: [["Authorization", `Bearer ${short}`] as const],
+                body: `${short},`.repeat(perStep),
+              },
+            })),
+            exploit,
+          ],
+        },
+      });
+    const mutation = jest.spyOn(mockClient, "mutation");
+
+    // 7,803 placeholders fit, so the report itself is within every cap.
+    expect(await composeRepeating(2_600)).toMatchObject({ success: true });
+    const [row] = tables.finding_bounty_reports;
+    expect(
+      row.secrets.find((secret: any) => secret.kind === "credential").at,
+    ).toHaveLength(7_803);
+    expect(mutation).toHaveBeenCalledTimes(1);
+
+    // 8,403 do not: a typed failure, and the mutation is never called.
+    expect(await composeRepeating(2_800)).toEqual({
+      success: false,
+      error: "too_large",
+      message: expect.stringContaining("more than 8,192 redacted values"),
+    });
+    expect(mutation).toHaveBeenCalledTimes(1);
+    expect(tables.finding_bounty_reports).toHaveLength(1);
+    mutation.mockRestore();
+  });
+
+  it("saves nothing when the run is stopped while the finding is read", async () => {
+    const controller = new AbortController();
+    const query = mockClient.query;
+    mockClient.query = async (ref: any, args: any) => {
+      const result = await query(ref, args);
+      if (getFunctionName(ref) === "findings:getReportForBackend")
+        controller.abort();
+      return result;
+    };
+    try {
+      await expect(
+        composeBountyReport({
+          ...ids,
+          expectedUpdatedAt: finding.updated_at,
+          input: input(),
+          abortSignal: controller.signal,
+        }),
+      ).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      mockClient.query = query;
+    }
+    expect(tables.finding_bounty_reports).toHaveLength(0);
+  });
+
   it("does not offer Keep for a value that is not in the finding", async () => {
     const result = await compose({ build: OTHER_BUILD_VALUE });
     expect(result.success && result.secrets[0]).toMatchObject({
@@ -488,7 +561,7 @@ describe("the checks lifecycle", () => {
     expect(byVersion.get(2)!.secrets[0].decision).toBe("keep");
   });
 
-  it("refuses a download that a kept value grows past the body cap", async () => {
+  it("blocks the view and the download alike when a kept value grows a request past the cap", async () => {
     const short = "ab12cd34";
     const base = input();
     const [setup, exploit] = base.steps;
@@ -514,20 +587,45 @@ describe("the checks lifecycle", () => {
       },
     });
     expect(composed).toMatchObject({ success: true });
+    const kept = await setBountySecretDecision({
+      ...read,
+      version: 1,
+      secretId: "high_entropy-1",
+      decision: "keep",
+    });
+    expect(kept).toMatchObject({ success: true, canExport: false });
+    const check = (kept as any).checks.find(
+      ({ id }: { id: string }) => id === "secrets",
+    );
+    expect(check).toEqual({
+      id: "secrets",
+      status: "block",
+      message: expect.stringMatching(
+        /Step 1: the request body is longer than 100 KiB.*Choose Redact/,
+      ),
+    });
+    expect(await getBountyReportView(read)).toMatchObject({
+      canExport: false,
+      checks: (kept as any).checks,
+    });
+    expect(await renderBountyReportDownload(read)).toEqual({
+      success: false,
+      error: "blocked",
+      message: "Resolve the checklist before downloading the report.",
+      checks: (kept as any).checks,
+    });
+
+    // Redact instead: the report fits again and downloads.
     expect(
       await setBountySecretDecision({
         ...read,
         version: 1,
         secretId: "high_entropy-1",
-        decision: "keep",
+        decision: "redact",
       }),
     ).toMatchObject({ success: true, canExport: true });
-    expect(await renderBountyReportDownload(read)).toEqual({
-      success: false,
-      error: "invalid",
-      message: expect.stringMatching(
-        /Step 1: the request body is longer than 100 KiB/,
-      ),
+    expect(await renderBountyReportDownload(read)).toMatchObject({
+      success: true,
     });
   });
 

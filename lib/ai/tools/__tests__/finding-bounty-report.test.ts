@@ -119,6 +119,22 @@ describe("compose_bounty_report", () => {
     });
   });
 
+  it("passes the run's abort signal to the compose, so Stop reaches the save", async () => {
+    compose.mockResolvedValue({
+      success: false,
+      error: "conflict",
+      message: "x",
+    });
+    const { createComposeBountyReport } = await tools();
+    const controller = new AbortController();
+    await (createComposeBountyReport(context) as any).execute(input(), {
+      abortSignal: controller.signal,
+    });
+    expect(compose).toHaveBeenCalledWith(
+      expect.objectContaining({ abortSignal: controller.signal }),
+    );
+  });
+
   it("returns ids, kinds, confidence and checks, never hashes or pointers", async () => {
     compose.mockResolvedValue({
       success: true,

@@ -1,5 +1,8 @@
 import { v } from "convex/values";
 
+/** Convex refuses an array with more elements, before a mutation runs. */
+export const MAX_CONVEX_ARRAY_LENGTH = 8_192;
+
 /** Finding fields a kept value may be restored from at download time. */
 export const BOUNTY_RESTORE_FIELDS = [
   "title",

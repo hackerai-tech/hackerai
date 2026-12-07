@@ -101,6 +101,46 @@ const makeCtx = (
   return { ctx: { db: { query, patch } } as any, patch };
 };
 
+const { enqueue } =
+  require("../queuedMessages") as typeof import("../queuedMessages");
+
+/** Deletion continuations, by the target the handlers schedule. */
+const scheduledDeletions: Record<
+  string,
+  { handler: (ctx: any, args: any) => Promise<unknown> }
+> = {
+  "internal.chats.deleteAllChatsBatch": deleteAllChatsBatch as any,
+  "internal.chats.deleteChatForBackendBatch": deleteChatForBackendBatch as any,
+};
+
+/**
+ * Runs the one continuation the last pass scheduled, with the target and
+ * arguments it recorded, so a wrong target or user fails the test.
+ */
+const runScheduledDeletion = async (ctx: any) => {
+  const calls = ctx.scheduler.runAfter.mock.calls as unknown[][];
+  expect(calls).toHaveLength(1);
+  const [, target, args] = calls[0];
+  ctx.scheduler.runAfter.mockClear();
+  const next = scheduledDeletions[target as string];
+  expect(next).toBeDefined();
+  return next.handler(ctx, args);
+};
+
+const startChatDeletion = (path: "one chat" | "all chats", ctx: any) =>
+  path === "all chats"
+    ? deleteAllChatsForUser.handler(ctx, {
+        serviceKey: "service-key",
+        userId: "user-1",
+      })
+    : deleteChatForBackend.handler(ctx, {
+        serviceKey: "service-key",
+        chatId: "chat-1",
+        userId: "user-1",
+        expectedTriggerRunId: null,
+        expectedApprovalSessionId: null,
+      });
+
 describe("Agent approval lifecycle guards", () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -643,32 +683,13 @@ describe("Agent approval lifecycle guards", () => {
         },
         scheduler: { runAfter: jest.fn<any>().mockResolvedValue(undefined) },
       } as any;
-      const runPass = async (first: boolean) => {
-        if (path === "all chats")
-          return first
-            ? deleteAllChatsForUser.handler(ctx, {
-                serviceKey: "service-key",
-                userId: "user-1",
-              })
-            : deleteAllChatsBatch.handler(ctx, { userId: "user-1" });
-        return first
-          ? deleteChatForBackend.handler(ctx, {
-              serviceKey: "service-key",
-              chatId: "chat-1",
-              userId: "user-1",
-              expectedTriggerRunId: null,
-              expectedApprovalSessionId: null,
-            })
-          : deleteChatForBackendBatch.handler(ctx, {
-              chatId: "chat-1",
-              userId: "user-1",
-            });
-      };
-
       let passes = 0;
       while (tables.chats.length > 0) {
         tx = { bytes: 0, deleted: [] };
-        await runPass(passes === 0);
+        // After the first pass, run what the previous pass scheduled.
+        await (passes === 0
+          ? startChatDeletion(path, ctx)
+          : runScheduledDeletion(ctx));
         expect(tx.bytes).toBeLessThanOrEqual(READ_LIMIT);
         // Every pass makes progress.
         expect(tx.deleted.length).toBeGreaterThan(0);
@@ -690,6 +711,88 @@ describe("Agent approval lifecycle guards", () => {
         expect(tables[table]).toEqual([]);
     },
   );
+
+  it.each(["one chat", "all chats"] as const)(
+    "fences a stopped chat on its first deletion pass, so nothing is queued before the next (%s)",
+    async (path) => {
+      const tables: Record<string, Array<Record<string, any>>> = {
+        chats: [
+          {
+            _id: "chat-doc-1",
+            id: "chat-1",
+            user_id: "user-1",
+            canceled_at: 1,
+          },
+        ],
+        model_history: [{ _id: "history-1", chat_id: "chat-1" }],
+        queued_messages: [],
+      };
+      const find = (id: string) =>
+        Object.values(tables)
+          .flat()
+          .find((row) => row._id === id);
+      const ctx = {
+        auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
+        db: {
+          query: jest.fn((table: string) => ({
+            withIndex: jest.fn((_index: string, build: (q: any) => unknown) => {
+              const filters: Array<[string, unknown]> = [];
+              const q = {
+                eq: (field: string, value: unknown) => {
+                  filters.push([field, value]);
+                  return q;
+                },
+              };
+              build(q);
+              const rows = () =>
+                (tables[table] ?? []).filter((row) =>
+                  filters.every(([field, value]) => row[field] === value),
+                );
+              return {
+                first: jest.fn(async () => rows()[0] ?? null),
+                unique: jest.fn(async () => rows()[0] ?? null),
+                take: jest.fn(async (limit: number) => rows().slice(0, limit)),
+              };
+            }),
+          })),
+          get: jest.fn(async () => null),
+          insert: jest.fn(async (table: string, value: any) => {
+            tables[table].push({ _id: `${table}-new`, ...value });
+          }),
+          patch: jest.fn(async (id: string, value: Record<string, unknown>) => {
+            Object.assign(find(id)!, value);
+          }),
+          delete: jest.fn(async (id: string) => {
+            for (const table of Object.keys(tables))
+              tables[table] = tables[table].filter((row) => row._id !== id);
+          }),
+        },
+        scheduler: { runAfter: jest.fn<any>().mockResolvedValue(undefined) },
+      } as any;
+
+      // Deleting the model history ends the first pass with the chat kept.
+      await startChatDeletion(path, ctx);
+      expect(tables.model_history).toEqual([]);
+      expect(tables.chats).toEqual([
+        expect.objectContaining({ deletion_started_at: expect.any(Number) }),
+      ]);
+      await expect(
+        enqueue.handler(ctx, {
+          chatId: "chat-1",
+          id: "late-message",
+          text: "Sent during deletion",
+          sentAt: 2,
+        }),
+      ).rejects.toMatchObject({ data: { code: "ACCESS_DENIED" } });
+      expect(tables.queued_messages).toEqual([]);
+
+      for (let passes = 0; tables.chats.length > 0; passes++) {
+        expect(passes).toBeLessThan(10);
+        await runScheduledDeletion(ctx);
+      }
+    },
+  );
+
   it("does not attach a new run after chat deletion starts", async () => {
     const { ctx, patch } = makeCtx({
       _id: "chat-doc-1",
@@ -1063,13 +1166,7 @@ describe("Agent approval lifecycle guards", () => {
         ).resolves.toBe("deleted");
       }
       // Deleting the goal ends its transaction; the scheduled pass continues.
-      expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
-      if (bulk) await deleteAllChatsBatch.handler(ctx, { userId: "user-1" });
-      else
-        await deleteChatForBackendBatch.handler(ctx, {
-          chatId: "chat-1",
-          userId: "user-1",
-        });
+      await runScheduledDeletion(ctx);
       expect(tables.agent_goals).toEqual([
         { _id: "other-goal", chatId: "other-chat" },
       ]);

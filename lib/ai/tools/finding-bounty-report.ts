@@ -215,6 +215,7 @@ export const createComposeBountyReport = (context: ToolContext) =>
           assistantMessageId: context.assistantMessageId,
           ...(context.triggerRunId && { triggerRunId: context.triggerRunId }),
           expectedUpdatedAt: expected_updated_at,
+          ...(abortSignal && { abortSignal }),
           input: {
             ...(asset && { asset }),
             ...(cwe_name && { cweName: cwe_name }),
