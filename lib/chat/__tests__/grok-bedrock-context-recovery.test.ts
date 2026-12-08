@@ -281,7 +281,7 @@ it("continues a Grok Bedrock prompt rejection once on DeepSeek from the saved to
   // That DeepSeek attempt is the only one: a later disconnect is terminal,
   // although the same failure after an ordinary first recovery would retry.
   const nextAttempt = {
-    originalModel: GROK_4_6_BEDROCK_MODEL_KEY,
+    recoveryLeg: 1,
     failedModel: DEEPSEEK_1017_MODEL_KEY,
     completedRetryCount: 1,
     selectedModelOverride: "hackerai-max",

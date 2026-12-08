@@ -215,22 +215,34 @@ describe("paid 480K treatment on real Auto and Fast routes", () => {
     expectEveryMemberFits(members, budget);
   });
 
-  it("keeps every DeepSeek Pro disconnect recovery model within capacity", () => {
-    const original = "model-deepseek-v4-pro-0813";
-    const first = getNextProviderDisconnectRetryModel({
-      originalModel: original,
-      failedModel: original,
-      completedRetryCount: 0,
-    });
-    const second = getNextProviderDisconnectRetryModel({
-      originalModel: original,
-      failedModel: first!,
-      completedRetryCount: 1,
-    });
-    for (const modelName of [original, first!, second!]) {
-      const { budget, members } = routeBudget(modelName, "auto");
-      expect(budget).toBeGreaterThan(276_000);
-      expectEveryMemberFits(members, budget);
-    }
-  });
+  it.each([false, true])(
+    "keeps every paid DeepSeek recovery model within capacity (media %s)",
+    (needsVision) => {
+      const chain = [selectModel("agent", "pro", "auto")];
+      for (;;) {
+        const next = getNextProviderDisconnectRetryModel({
+          failedModel: chain.at(-1)!,
+          completedRetryCount: chain.length,
+          recoveryLeg: chain.length,
+          subscription: "pro",
+          paidDeepSeekRecovery: {
+            providerSkipAvailable: false,
+            needsVision,
+            fits: () => true,
+          },
+        });
+        if (!next) break;
+        chain.push(next);
+      }
+      expect(chain.slice(1)).toEqual([
+        needsVision ? "model-grok-4.6-bedrock" : "model-ergo-1.0-bedrock",
+        "model-kimi-k3",
+      ]);
+      for (const modelName of chain) {
+        const { budget, members } = routeBudget(modelName, "auto");
+        expect(budget).toBeGreaterThan(276_000);
+        expectEveryMemberFits(members, budget);
+      }
+    },
+  );
 });

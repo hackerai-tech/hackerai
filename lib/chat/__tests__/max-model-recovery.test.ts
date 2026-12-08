@@ -32,7 +32,7 @@ describe("Max model recovery policy", () => {
       [true, image],
     ] as const) {
       const recovery = {
-        originalModel: "model-grok-4.6",
+        recoveryLeg: 1,
         failedModel,
         hasImageInputs,
         completedRetryCount: 1,

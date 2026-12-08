@@ -93,6 +93,13 @@ import {
   type ContextPressureSnapshot,
 } from "@/lib/chat/context-pressure";
 import { AGENT_LONG_HEARTBEAT_PART_TYPE } from "@/lib/chat/agent-long-heartbeat";
+import {
+  GLM_RECOVERY_MODEL_KEYS,
+  PAID_KIMI_RECOVERY_MODEL,
+  getPaidModelSwitchRecoveryModel,
+  isPaidDeepSeekRecoveryModel,
+  usesPaidRecoveryPolicy,
+} from "@/lib/chat/paid-deepseek-recovery";
 
 /**
  * Check if messages contain file attachments
@@ -782,7 +789,8 @@ export function createAgentCompactionReporter({
  * model's rate (response.modelId reflects what actually ran).
  *
  * DeepSeek Flash routes try GLM 5.3 Flash before the established recovery
- * models. V4 Pro 0813 remains only as a recovery model.
+ * models. V4 Pro 0813 remains only as a recovery model. Paid routes drop GLM
+ * from every chain (see lib/chat/paid-deepseek-recovery.ts).
  *
  * Keys and values are registry names (see lib/ai/providers.ts) — the actual
  * OpenRouter slugs are resolved at request-build time so this stays in sync
@@ -927,6 +935,8 @@ type FallbackOptions = {
   requestedModelSlug?: string;
   /** Stable OpenRouter sticky-routing key for cache-capable model requests. */
   cacheSessionId?: string;
+  /** Paid routes never fall back to GLM; free routes keep their chains. */
+  subscription?: SubscriptionTier;
 };
 
 export type ProviderReasoningOverride = {
@@ -952,15 +962,49 @@ const getFallbackKeys = (
   return MODEL_FALLBACK_CHAIN[modelName as ModelName];
 };
 
+/** The route's fallback chain without GLM when the route is paid. */
+const getRecoveryFallbackKeys = (
+  modelName?: string,
+  subscription?: SubscriptionTier,
+): readonly ModelName[] | undefined => {
+  const keys = getFallbackKeys(modelName);
+  return keys && modelName && usesPaidRecoveryPolicy(modelName, subscription)
+    ? keys.filter((key) => !GLM_RECOVERY_MODEL_KEYS.has(key))
+    : keys;
+};
+
 /**
  * Returns the first app-side retry model for a failed provider route.
- * `_media` is accepted for existing callers; it no longer changes any route.
+ * Paid DeepSeek routes switch to Bedrock (Ergo for text, Grok 4.6 with
+ * images or PDFs), and no paid route falls back to GLM.
  */
 export function getRetryFallbackModel(
   modelName: ModelName,
   mode: ChatMode,
   selectedModelOverride?: SelectedModel,
-  _media: { hasImageInputs?: boolean } = {},
+  options: { hasImageInputs?: boolean; subscription?: SubscriptionTier } = {},
+): ModelName {
+  const fallback = getRouteRetryFallbackModel(
+    modelName,
+    mode,
+    selectedModelOverride,
+  );
+  if (!usesPaidRecoveryPolicy(modelName, options.subscription)) return fallback;
+  if (
+    isPaidDeepSeekRecoveryModel(modelName, options.subscription) &&
+    fallback !== DEEPSEEK_1017_MODEL_KEY
+  ) {
+    return getPaidModelSwitchRecoveryModel(options.hasImageInputs === true);
+  }
+  return GLM_RECOVERY_MODEL_KEYS.has(fallback)
+    ? PAID_KIMI_RECOVERY_MODEL
+    : fallback;
+}
+
+function getRouteRetryFallbackModel(
+  modelName: ModelName,
+  mode: ChatMode,
+  selectedModelOverride?: SelectedModel,
 ): ModelName {
   // Text-only Max Ergo keeps Grok 4.6 on Bedrock as its fallback.
   if (modelName === MAX_ERGO_MODEL_KEY) return GROK_4_6_BEDROCK_MODEL_KEY;
@@ -1042,12 +1086,18 @@ export function getContentFilterRetryModel(
   mode: ChatMode,
   servedModel?: string,
   preferredFallbackOverride?: ModelName,
+  options: { subscription?: SubscriptionTier; hasImageInputs?: boolean } = {},
 ): ModelName {
   const preferredFallback =
-    preferredFallbackOverride ?? getRetryFallbackModel(modelName, mode);
+    preferredFallbackOverride ??
+    getRetryFallbackModel(modelName, mode, undefined, options);
   if (!servedModel) return preferredFallback;
 
-  const route = [modelName, ...(getFallbackKeys(modelName) ?? [])];
+  const paid = usesPaidRecoveryPolicy(modelName, options.subscription);
+  const route = [
+    modelName,
+    ...(getRecoveryFallbackKeys(modelName, options.subscription) ?? []),
+  ];
   const servedIndex = route.findIndex((candidate) => {
     const candidateSlug = resolveSlug(candidate);
     return (
@@ -1061,6 +1111,7 @@ export function getContentFilterRetryModel(
     ...CONTENT_FILTER_RETRY_CANDIDATES,
   ];
   const retryModel = candidates.find((candidate) => {
+    if (paid && GLM_RECOVERY_MODEL_KEYS.has(candidate)) return false;
     const candidateSlug = resolveSlug(candidate);
     return (
       candidateSlug !== undefined &&
@@ -1099,11 +1150,22 @@ export function getFallbackSlugs(
   mode?: ChatMode,
   options: FallbackOptions = {},
 ): string[] {
+  return resolveFallbackSlugs(
+    getRecoveryFallbackKeys(modelName, options.subscription),
+    mode,
+    options,
+  );
+}
+
+function resolveFallbackSlugs(
+  fallbackKeys: readonly ModelName[] | undefined,
+  mode: ChatMode | undefined,
+  options: FallbackOptions,
+): string[] {
   // Transparent fallbacks share reasoning options and can lower context capacity.
   // Max instead uses bounded, context-checked app-side recovery attempts.
   if (mode === "agent" && options.selectedModelOverride === "hackerai-max")
     return [];
-  const fallbackKeys = getFallbackKeys(modelName);
   const excludedModelSlugs = options.excludedModelSlugs ?? [];
   return (
     fallbackKeys
@@ -1230,12 +1292,13 @@ export function buildProviderOptions(
   const usesMaxDeepSeekReasoning =
     isAgentDeepSeekV4 && options.isPaidAutoAgentRequest === true;
   const fallbackSlugs = getFallbackSlugs(modelName, mode, options);
-  const reasoningFallbackSlugs = options.excludedModelSlugs?.length
-    ? getFallbackSlugs(modelName, mode, {
-        ...options,
-        excludedModelSlugs: undefined,
-      })
-    : fallbackSlugs;
+  // Reasoning follows the route's full chain, so excluded models and the
+  // paid GLM filter do not change the primary model's reasoning effort.
+  const reasoningFallbackSlugs = resolveFallbackSlugs(
+    getFallbackKeys(modelName),
+    mode,
+    { ...options, excludedModelSlugs: undefined },
+  );
   // OpenRouter applies one reasoning configuration to both the primary model
   // and every provider fallback. Ask GLM vision uses high, legacy Standard Grok
   // vision uses medium, and Pro/full reasoning routes remain high. Agent GLM

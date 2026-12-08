@@ -1,0 +1,152 @@
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import {
+  ERGO_1_CANONICAL_SLUG,
+  ERGO_1_SLUG,
+  MAX_ERGO_MODEL_KEY,
+} from "@/lib/experiments/max-ergo-keys";
+import type { SelectedModel, SubscriptionTier } from "@/types";
+
+/**
+ * Paid recovery policy. A paid, non-Max Agent route served by DeepSeek
+ * through OpenRouter recovers from an upstream failure in this order:
+ *
+ * 1. the same model, skipping the upstream that failed (or on a fresh
+ *    OpenRouter session when the upstream is unknown);
+ * 2. Ergo on Bedrock for text, or Grok 4.6 on Bedrock when the request has
+ *    images or PDFs (the Max text/vision split);
+ * 3. Kimi K3.
+ *
+ * Paid recovery never uses GLM 5.3 or GLM 5.3 Flash; free recovery keeps its
+ * chains. A paid, non-Max run pays at most DeepSeek 1017's rates for a
+ * Bedrock or Kimi recovery step it did not pick.
+ */
+
+/** Keys that only paid routes select. */
+const PAID_ONLY_DEEPSEEK_MODEL_KEYS: ReadonlySet<string> = new Set([
+  DEEPSEEK_1017_MODEL_KEY,
+  "model-deepseek-v4-flash-vision-pro",
+]);
+
+/** DeepSeek keys that free routes can also select. */
+const SHARED_DEEPSEEK_MODEL_KEYS: ReadonlySet<string> = new Set([
+  "model-deepseek-v4-flash-vision",
+  "model-deepseek-v4-pro-0813",
+]);
+
+export const GLM_RECOVERY_MODEL_KEYS: ReadonlySet<string> = new Set([
+  "model-glm-5.3",
+  "model-glm-5.3-flash",
+  "model-glm-5.3-flash-pro",
+  "model-glm-5.3-flash-agent",
+]);
+
+export const PAID_KIMI_RECOVERY_MODEL = "model-kimi-k3";
+
+/**
+ * Recovery models priced above DeepSeek 1017, by registry key and by the
+ * OpenRouter id a subagent step records.
+ */
+const PAID_RATE_CAPPED_RECOVERY_MODEL_IDS: ReadonlySet<string> = new Set([
+  MAX_ERGO_MODEL_KEY,
+  ERGO_1_SLUG,
+  ERGO_1_CANONICAL_SLUG,
+  GROK_4_6_BEDROCK_MODEL_KEY,
+  "model-grok-4.6",
+  "x-ai/grok-4.6",
+  PAID_KIMI_RECOVERY_MODEL,
+  "moonshotai/kimi-k3",
+  "moonshotai/kimi-k3-20260715",
+]);
+
+/**
+ * Whether recovery for this route follows the paid policy. Without a known
+ * subscription, only a paid-only key is treated as paid.
+ */
+export const usesPaidRecoveryPolicy = (
+  modelName: string,
+  subscription?: SubscriptionTier,
+): boolean =>
+  subscription === undefined
+    ? PAID_ONLY_DEEPSEEK_MODEL_KEYS.has(modelName)
+    : subscription !== "free";
+
+/** A DeepSeek route that recovers through the paid chain. */
+export const isPaidDeepSeekRecoveryModel = (
+  modelName: string,
+  subscription?: SubscriptionTier,
+): boolean =>
+  (PAID_ONLY_DEEPSEEK_MODEL_KEYS.has(modelName) ||
+    SHARED_DEEPSEEK_MODEL_KEYS.has(modelName)) &&
+  usesPaidRecoveryPolicy(modelName, subscription);
+
+/** Step 2: Ergo cannot read images or PDFs, so media requests use Grok. */
+export const getPaidModelSwitchRecoveryModel = (
+  needsVision: boolean,
+): typeof MAX_ERGO_MODEL_KEY | typeof GROK_4_6_BEDROCK_MODEL_KEY =>
+  needsVision ? GROK_4_6_BEDROCK_MODEL_KEY : MAX_ERGO_MODEL_KEY;
+
+/**
+ * The next leg after a failed leg of a paid DeepSeek route. A failed DeepSeek
+ * leg retries the same model while its provider skip is unused. A model that
+ * cannot hold the continuation is skipped; the chain ends after Kimi K3.
+ */
+export const getNextPaidDeepSeekRecoveryModel = ({
+  failedModel,
+  providerSkipAvailable,
+  needsVision,
+  fits,
+}: {
+  failedModel: string;
+  /** The failed leg was a transport failure and no skip leg has run yet. */
+  providerSkipAvailable: boolean;
+  needsVision: boolean;
+  /** Whether the continuation fits the model; an unknown size does not. */
+  fits: (modelName: string) => boolean;
+}): string | undefined => {
+  if (
+    PAID_ONLY_DEEPSEEK_MODEL_KEYS.has(failedModel) ||
+    SHARED_DEEPSEEK_MODEL_KEYS.has(failedModel)
+  ) {
+    if (providerSkipAvailable) return failedModel;
+    const switched = getPaidModelSwitchRecoveryModel(needsVision);
+    if (fits(switched)) return switched;
+  } else if (
+    failedModel !== MAX_ERGO_MODEL_KEY &&
+    failedModel !== GROK_4_6_BEDROCK_MODEL_KEY
+  ) {
+    return undefined;
+  }
+  return fits(PAID_KIMI_RECOVERY_MODEL) ? PAID_KIMI_RECOVERY_MODEL : undefined;
+};
+
+export type ModelBillingRateCap = {
+  /** Billed steps cost at most the same tokens at this model's rates. */
+  rateModel: string;
+  /** Step models (registry keys or OpenRouter ids) the cap applies to. */
+  appliesTo: ReadonlySet<string>;
+};
+
+/**
+ * A paid, non-Max run pays at most DeepSeek 1017's rates for a recovery step
+ * served by Bedrock, Grok 4.6 or Kimi K3, unless that model is the route the
+ * run selected.
+ */
+export const getPaidRecoveryBillingRateCap = ({
+  routeModel,
+  subscription,
+  selectedModelOverride,
+}: {
+  routeModel: string;
+  subscription?: SubscriptionTier;
+  selectedModelOverride?: SelectedModel | null;
+}): ModelBillingRateCap | undefined =>
+  subscription !== undefined &&
+  subscription !== "free" &&
+  selectedModelOverride !== "hackerai-max" &&
+  !PAID_RATE_CAPPED_RECOVERY_MODEL_IDS.has(routeModel)
+    ? {
+        rateModel: DEEPSEEK_1017_MODEL_KEY,
+        appliesTo: PAID_RATE_CAPPED_RECOVERY_MODEL_IDS,
+      }
+    : undefined;
