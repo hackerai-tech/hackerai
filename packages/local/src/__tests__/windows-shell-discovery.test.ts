@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
-import { execFileSync } from "child_process";
+import { execFileSync, spawnSync } from "child_process";
 import {
   existsSync,
   mkdirSync,
@@ -10,7 +10,12 @@ import {
 } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { buildShellSpawn, findGitBash } from "../utils";
+import {
+  buildShellSpawn,
+  findGitBash,
+  windowsSystemExecutable,
+} from "../utils";
+import { commandInWorkingDirectory } from "../working-directory";
 
 const integrationBash =
   process.platform === "win32" ? findGitBash() : "/bin/bash";
@@ -175,6 +180,77 @@ describe("Windows shell discovery", () => {
           delete process.env.HACKERAI_BASH_PATH;
         else process.env.HACKERAI_BASH_PATH = oldBashOverride;
         process.chdir(oldCwd);
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  testWithBash(
+    "parses a Git Bash cd when the directory has spaces, an apostrophe, and a trailing backslash",
+    () => {
+      const command = commandInWorkingDirectory(
+        "C:\\Git\\bin\\bash.exe",
+        "C:\\A & B's files\\",
+        `echo "hello world" && echo ran`,
+      );
+      const spec = buildShellSpawn("C:\\Git\\bin\\bash.exe", "-c", command);
+      execFileSync(integrationBash!, ["-n", ...spec.args], { timeout: 5000 });
+    },
+  );
+
+  windowsIt(
+    "runs a quoted && command from Git Bash when the directory path has spaces and a trailing backslash",
+    () => {
+      const root = mkdtempSync(join(tmpdir(), "hackerai-quote-"));
+      const directory = join(root, "A & B's files");
+      const bash = findGitBash();
+      try {
+        expect(bash).toBeTruthy();
+        mkdirSync(directory);
+        writeFileSync(join(directory, "note.txt"), "owned-content");
+        const command = commandInWorkingDirectory(
+          bash!,
+          `${directory}\\`,
+          `echo "hello world" && cat "note.txt"`,
+        );
+        const spec = buildShellSpawn(bash!, "-c", command);
+        const result = spawnSync(bash!, spec.args, {
+          ...spec.options,
+          encoding: "utf8",
+          timeout: 8000,
+        });
+        expect(result.status).toBe(0);
+        expect(result.stdout).toContain("hello world");
+        expect(result.stdout).toContain("owned-content");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  windowsIt(
+    "runs a quoted && command from cmd.exe when the directory path has spaces and a trailing backslash",
+    () => {
+      const root = mkdtempSync(join(tmpdir(), "hackerai-quote-"));
+      const directory = join(root, "A & B's files");
+      const shell = windowsSystemExecutable("cmd.exe");
+      try {
+        mkdirSync(directory);
+        writeFileSync(join(directory, "note.txt"), "owned-content");
+        const command = commandInWorkingDirectory(
+          shell,
+          `${directory}\\`,
+          `echo "hello world" && type "note.txt"`,
+        );
+        const spec = buildShellSpawn(shell, "/C", command);
+        const result = spawnSync(shell, spec.args, {
+          ...spec.options,
+          encoding: "utf8",
+          timeout: 8000,
+        });
+        expect(result.status).toBe(0);
+        expect(result.stdout).toContain("owned-content");
+      } finally {
         rmSync(root, { recursive: true, force: true });
       }
     },

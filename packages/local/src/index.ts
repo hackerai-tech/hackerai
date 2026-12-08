@@ -32,6 +32,7 @@ import {
   buildShellSpawn,
   windowsSystemExecutable,
 } from "./utils";
+import { commandInWorkingDirectory } from "./working-directory";
 import {
   ProcessRunner,
   ProcessRunOptions,
@@ -857,9 +858,11 @@ export class LocalSandboxClient {
       const useCmd = shellBase === "cmd" || shellBase === "cmd.exe";
 
       if (cwd && cwd.trim() !== "") {
-        fullCommand = useCmd
-          ? `cd /d "${cwd}" && ${fullCommand}`
-          : `cd "${cwd}" 2>/dev/null && ${fullCommand}`;
+        fullCommand = commandInWorkingDirectory(
+          DEFAULT_SHELL.shell,
+          cwd,
+          fullCommand,
+        );
       }
 
       if (env) {
