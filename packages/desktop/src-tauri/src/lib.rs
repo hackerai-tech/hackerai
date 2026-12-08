@@ -1185,7 +1185,7 @@ where
     let origin_class = authorization_origin_class(&loaded_url);
 
     // Without a connector observer a per-POST client stays unlayered.
-    let (client, connector_phase) = authorization_client::client(
+    let (client, connector_phase, shared_lease) = authorization_client::client(
         operation,
         &endpoint,
         connector_phase_observer,
@@ -1221,8 +1221,12 @@ where
         send_scope,
         authorization_send_diagnostics::observed_send(request, origin_class, send_failure_observer),
     )
-    .await
-    .map_err(|_| "Desktop operation authorization unavailable".to_string())?;
+    .await;
+    if let Some(lease) = shared_lease {
+        lease.after_send(&response);
+    }
+    let response =
+        response.map_err(|_| "Desktop operation authorization unavailable".to_string())?;
     // Only a successful send has headers to time; the connector record is
     // copied here, before the body is read or any observer runs.
     let read_timing = read_clock.map(ResponseReadClock::headers_received);
