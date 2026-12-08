@@ -449,6 +449,22 @@ RUN set -eux; \
     echo "=== All critical tools validated successfully ==="
 
 # ============================================================================
+# Temporary Storage
+# ============================================================================
+# systemd mounts /tmp and /dev/shm as RAM-backed filesystems of half the memory
+# each. Their files are memory no process owns, so the kernel cannot free it by
+# killing anything: filling both leaves the guest agent unresponsive and the
+# workspace resumable only through a cold reboot. Keep /tmp on the root disk
+# and bound /dev/shm. Both apply where systemd boots the image (E2B); a plain
+# Docker container ignores them. /dev/shm must stay memory-backed: the managed
+# browser keeps its private session files there.
+RUN set -eux; \
+    mkdir -p /etc/systemd/system; \
+    ln -sf /dev/null /etc/systemd/system/tmp.mount; \
+    echo 'tmpfs /dev/shm tmpfs rw,nosuid,nodev,size=512M 0 0' >> /etc/fstab; \
+    test "$(stat -c %a /tmp)" = 1777
+
+# ============================================================================
 # Final Cleanup & Permissions
 # ============================================================================
 COPY verify_trust.py test_go_trust.py verify_trust_go_test.go /usr/local/lib/hackerai/
