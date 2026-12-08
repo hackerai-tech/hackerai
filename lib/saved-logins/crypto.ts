@@ -1,32 +1,65 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { SAVED_LOGIN_MAX_PLAINTEXT_BYTES } from "../../convex/lib/savedLoginEnvelope";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+} from "node:crypto";
+import {
+  SAVED_LOGIN_ENVELOPE_VERSION,
+  SAVED_LOGIN_MAX_PLAINTEXT_BYTES,
+} from "../../convex/lib/savedLoginEnvelope";
 import { savedLoginKeyring } from "./keyring";
 
 /**
- * Where a saved login belongs. The AAD binds all three, so an envelope copied
- * to another user, project, the personal scope or another name fails to open.
+ * Where a saved login belongs and where it may be used. The AAD binds all of
+ * it, so an envelope copied to another user, project, the personal scope,
+ * another name or another origin list fails to open.
  */
 export type SavedLoginBinding = {
   userId: string;
   /** Omit for the personal scope. */
   projectId?: string;
   name: string;
+  /** Exact http(s) origins. Order does not matter to the binding. */
+  origins: string[];
 };
 
-// IDs are bound before the free-text name, so they must not contain ":".
+// IDs are bound as plain fields, so they must not contain ":". The name and
+// origins are hashed, so their free text cannot shift into another field.
 const BINDING_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
-function additionalData({ userId, projectId, name }: SavedLoginBinding) {
+const sha256 = (value: string) =>
+  createHash("sha256").update(value, "utf8").digest("hex");
+
+function isOrigin(value: string) {
+  try {
+    return new URL(value).origin === value && /^https?:/.test(value);
+  } catch {
+    return false;
+  }
+}
+
+function additionalData({
+  userId,
+  projectId,
+  name,
+  origins,
+}: SavedLoginBinding) {
   if (
     !BINDING_ID.test(userId) ||
     (projectId !== undefined && !BINDING_ID.test(projectId)) ||
-    !name
+    !name ||
+    origins.length === 0 ||
+    new Set(origins).size !== origins.length ||
+    !origins.every(isOrigin)
   ) {
     throw new Error("Saved login binding is invalid");
   }
+  // Origins cannot contain a newline, so the join is unambiguous.
+  const originsHash = sha256([...origins].sort().join("\n"));
   return Buffer.from(
-    `saved-login:v1:${userId}:${projectId ?? "personal"}:${name}`,
+    `saved-login:${SAVED_LOGIN_ENVELOPE_VERSION}:${userId}:${projectId ?? "personal"}:${sha256(name)}:${originsHash}`,
     "utf8",
   );
 }
@@ -45,7 +78,7 @@ function decodeBase64Url(value: string, expectedBytes?: number) {
 export function encryptSavedLogin(
   binding: SavedLoginBinding,
   plaintext: string,
-): { envelope: string; keyVersion: string } {
+): string {
   const data = Buffer.from(plaintext, "utf8");
   if (data.length === 0 || data.length > SAVED_LOGIN_MAX_PLAINTEXT_BYTES) {
     throw new Error("Saved login state is empty or too large");
@@ -60,16 +93,13 @@ export function encryptSavedLogin(
   );
   cipher.setAAD(aad);
   const ciphertext = Buffer.concat([cipher.update(data), cipher.final()]);
-  return {
-    envelope: [
-      "v1",
-      config.active,
-      iv.toString("base64url"),
-      cipher.getAuthTag().toString("base64url"),
-      ciphertext.toString("base64url"),
-    ].join("."),
-    keyVersion: config.active,
-  };
+  return [
+    SAVED_LOGIN_ENVELOPE_VERSION,
+    config.active,
+    iv.toString("base64url"),
+    cipher.getAuthTag().toString("base64url"),
+    ciphertext.toString("base64url"),
+  ].join(".");
 }
 
 /** Decrypts with the envelope's own key id, so rotated keys still open. */
@@ -82,7 +112,10 @@ export function decryptSavedLogin(
     if (parts.length !== 5) throw new Error();
     const [version, keyId, iv, tag, ciphertext] = parts;
     const config = savedLoginKeyring();
-    if (version !== "v1" || !Object.hasOwn(config.keys, keyId))
+    if (
+      version !== SAVED_LOGIN_ENVELOPE_VERSION ||
+      !Object.hasOwn(config.keys, keyId)
+    )
       throw new Error();
     const data = decodeBase64Url(ciphertext);
     if (data.length > SAVED_LOGIN_MAX_PLAINTEXT_BYTES) throw new Error();

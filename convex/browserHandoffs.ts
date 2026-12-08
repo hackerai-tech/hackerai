@@ -16,6 +16,17 @@ import {
   effectiveBrowserHandoffState,
 } from "./lib/browserHandoffState";
 import { syncGoalInputTiming } from "./lib/goalInputTiming";
+import {
+  browserLoginSaveRequestValidator,
+  invalid,
+  loginSaveFailureCodeValidator,
+  normalizeAccountRole,
+  normalizeIdentityMarker,
+  savedLoginScopeValidator,
+  validateCheckPath,
+  validateSavedLoginName,
+  validateSavedLoginOrigins,
+} from "./lib/savedLoginFields";
 
 async function syncParentGoalTiming(
   ctx: MutationCtx,
@@ -50,6 +61,17 @@ const publicSession = v.object({
   grantExpiresAt: v.union(v.number(), v.null()),
   expiresAt: v.number(),
   updatedAt: v.number(),
+  // The takeover exit's "Save this login" outcome, for the dialog.
+  loginSave: v.optional(
+    v.object({
+      status: v.union(
+        v.literal("pending"),
+        v.literal("saved"),
+        v.literal("failed"),
+      ),
+      code: v.optional(loginSaveFailureCodeValidator),
+    }),
+  ),
 });
 const privateSession = v.object({
   runActive: v.boolean(),
@@ -77,6 +99,8 @@ const serviceSessionArgs = {
 };
 const GRANT_MS = 30_000;
 const CLAIM_MS = 15_000;
+// A worker save that has not finished by then is presumed lost and retaken.
+const LOGIN_SAVE_CLAIM_MS = 2 * 60_000;
 
 async function ownsActiveRun(
   ctx: QueryCtx | MutationCtx,
@@ -142,7 +166,18 @@ async function getSession(
   return latest?._id === row._id ? row : null;
 }
 
+function loginSaveView(row: Doc<"browser_handoffs">) {
+  if (row.login_save_request) return { status: "pending" as const };
+  const result = row.login_save_result;
+  if (!result) return undefined;
+  return {
+    status: result.status,
+    ...(result.code ? { code: result.code } : {}),
+  };
+}
+
 function publicView(row: Doc<"browser_handoffs">) {
+  const loginSave = loginSaveView(row);
   return {
     sessionId: row.session_id,
     runId: row.run_id,
@@ -151,6 +186,7 @@ function publicView(row: Doc<"browser_handoffs">) {
     grantExpiresAt: row.grant_expires_at ?? null,
     expiresAt: row.expires_at,
     updatedAt: row.updated_at,
+    ...(loginSave && { loginSave }),
   };
 }
 
@@ -723,5 +759,128 @@ export const getExitNotesForBackend = query({
         ? [{ id: message.id, text: message.content }]
         : [],
     );
+  },
+});
+
+/**
+ * Records "Save this login" from the takeover exit, while the user still
+ * holds control. Only the authenticated owner's live grant can create it, so
+ * no Agent tool can. The worker takes it at its next tool call.
+ */
+export const requestLoginSaveForBackend = mutation({
+  args: {
+    ...serviceSessionArgs,
+    grant: v.string(),
+    name: v.string(),
+    accountRole: v.string(),
+    origins: v.array(v.string()),
+    checkPath: v.optional(v.string()),
+    identityMarker: v.optional(v.string()),
+    scope: savedLoginScopeValidator,
+    replaceSavedLoginId: v.optional(v.id("saved_logins")),
+  },
+  returns: v.union(
+    v.literal("requested"),
+    v.literal("pending"),
+    v.literal("unavailable"),
+  ),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const name = validateSavedLoginName(args.name);
+    const accountRole = normalizeAccountRole(args.accountRole);
+    const origins = validateSavedLoginOrigins(args.origins);
+    const checkPath = validateCheckPath(args.checkPath);
+    const identityMarker = normalizeIdentityMarker(args.identityMarker);
+    const row = await getSession(ctx, args.sessionId, args.userId);
+    if (
+      !row ||
+      row.state !== "human" ||
+      row.grant !== args.grant ||
+      (row.grant_expires_at ?? 0) <= Date.now() ||
+      !row.controlled_session_name
+    )
+      return "unavailable";
+    if (row.login_save_request) return "pending";
+    let projectId: Doc<"chats">["project_id"];
+    if (args.scope === "project") {
+      const chat = await ctx.db
+        .query("chats")
+        .withIndex("by_chat_id", (q) => q.eq("id", row.chat_id))
+        .first();
+      projectId = chat?.project_id;
+      if (!projectId) invalid("This chat is not in a project");
+    }
+    await ctx.db.patch(row._id, {
+      login_save_request: {
+        session_name: row.controlled_session_name,
+        name,
+        account_role: accountRole,
+        origins,
+        ...(checkPath ? { check_path: checkPath } : {}),
+        ...(identityMarker ? { identity_marker: identityMarker } : {}),
+        scope: args.scope,
+        ...(projectId ? { project_id: projectId } : {}),
+        ...(args.replaceSavedLoginId
+          ? { replace_saved_login_id: args.replaceSavedLoginId }
+          : {}),
+        requested_at: Date.now(),
+      },
+      login_save_claimed_at: undefined,
+      login_save_result: undefined,
+    });
+    return "requested";
+  },
+});
+
+/** The pending save for the running worker, claimed so only one pass runs it. */
+export const takeLoginSaveForWorker = mutation({
+  args: serviceSessionArgs,
+  returns: v.union(browserLoginSaveRequestValidator, v.null()),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const row = await getSession(ctx, args.sessionId, args.userId);
+    if (
+      !row?.login_save_request ||
+      (row.login_save_claimed_at ?? 0) + LOGIN_SAVE_CLAIM_MS > Date.now()
+    )
+      return null;
+    await ctx.db.patch(row._id, { login_save_claimed_at: Date.now() });
+    return row.login_save_request;
+  },
+});
+
+export const finishLoginSaveForWorker = mutation({
+  args: {
+    ...serviceSessionArgs,
+    result: v.union(
+      v.object({
+        status: v.literal("saved"),
+        savedLoginId: v.id("saved_logins"),
+      }),
+      v.object({
+        status: v.literal("failed"),
+        code: loginSaveFailureCodeValidator,
+      }),
+    ),
+  },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const row = await getSession(ctx, args.sessionId, args.userId);
+    if (!row?.login_save_request || row.login_save_claimed_at === undefined)
+      return false;
+    const { result } = args;
+    await ctx.db.patch(row._id, {
+      login_save_request: undefined,
+      login_save_claimed_at: undefined,
+      login_save_result: {
+        status: result.status,
+        ...(result.status === "saved"
+          ? { saved_login_id: result.savedLoginId }
+          : { code: result.code }),
+        finished_at: Date.now(),
+      },
+    });
+    return true;
   },
 });

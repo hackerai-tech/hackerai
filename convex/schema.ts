@@ -29,6 +29,10 @@ import {
 } from "./influencerValidators";
 import { v } from "convex/values";
 import {
+  browserLoginSaveRequestValidator,
+  browserLoginSaveResultValidator,
+} from "./lib/savedLoginFields";
+import {
   newPayerEnforcementCategoryValidator,
   newPayerEnforcementHoldValidator,
   newPayerEnforcementRequestLabelValidator,
@@ -435,6 +439,8 @@ export default defineSchema({
     agent_approval_grants: v.optional(
       v.array(agentApprovalTargetGrantValidator),
     ),
+    // Up to 2 saved logins the worker loads for this chat's runs.
+    saved_login_ids: v.optional(v.array(v.id("saved_logins"))),
     canceled_at: v.optional(v.number()),
     deletion_started_at: v.optional(v.number()),
     default_model_slug: v.optional(
@@ -520,6 +526,10 @@ export default defineSchema({
     input_id: v.optional(v.string()),
     input_expires_at: v.optional(v.number()),
     exit_note_ids: v.optional(v.array(v.string())),
+    // A "Save this login" request from the takeover exit, taken by the worker.
+    login_save_request: v.optional(browserLoginSaveRequestValidator),
+    login_save_claimed_at: v.optional(v.number()),
+    login_save_result: v.optional(browserLoginSaveResultValidator),
     exposed_at: v.optional(v.number()),
     // Receipt that the owning parent run stopped for an abandoned handoff.
     abandoned_at: v.optional(v.number()),
@@ -532,16 +542,17 @@ export default defineSchema({
 
   // Encrypted browser state for authorized test accounts. Only the Trigger
   // worker holds SAVED_LOGIN_KEYS: Convex stores and deletes the envelope but
-  // never decrypts it and never returns it to a client.
+  // never decrypts it and never returns it to a client. Metadata and envelope
+  // live in separate tables so the reactive list never reads ciphertext.
   saved_logins: defineTable({
     user_id: v.string(),
     scope: v.union(v.literal("project"), v.literal("personal")),
     project_id: v.optional(v.id("projects")),
     name: v.string(),
     account_role: v.string(),
-    target_origin: v.string(),
-    envelope: v.string(),
-    key_version: v.string(),
+    // 1 to 5 exact origins, bound in the envelope's AAD. The first one is
+    // where the check path resolves.
+    origins: v.array(v.string()),
     check_path: v.optional(v.string()),
     identity_marker: v.optional(v.string()),
     status: v.union(
@@ -549,17 +560,27 @@ export default defineSchema({
       v.literal("logged_out"),
       v.literal("unknown"),
     ),
-    revision: v.number(),
+    // Sizes measured by the worker after filtering; domains only, no values.
+    cookie_count: v.number(),
+    storage_origin_count: v.number(),
+    state_bytes: v.number(),
+    dropped_cookie_domains: v.optional(v.array(v.string())),
     last_verified_at: v.optional(v.number()),
     last_used_at: v.optional(v.number()),
     created_at: v.number(),
     updated_at: v.number(),
   })
-    .index("by_user", ["user_id"])
-    .index("by_user_and_scope", ["user_id", "scope"])
+    // project_id undefined selects the personal rows; a user_id prefix
+    // selects every row of the user.
     .index("by_user_and_project", ["user_id", "project_id"])
     // updated_at is the purge fallback for rows that were never used.
     .index("by_last_used", ["last_used_at", "updated_at"]),
+
+  saved_login_envelopes: defineTable({
+    user_id: v.string(),
+    saved_login_id: v.id("saved_logins"),
+    envelope: v.string(),
+  }).index("by_user_and_saved_login", ["user_id", "saved_login_id"]),
 
   // Backend-only bounded replay state. Never copied into shared/branched chats.
   model_history: defineTable({

@@ -15,6 +15,11 @@ jest.mock("../lib/serviceFunctions", () => ({
 }));
 jest.mock("convex/values", () => ({
   v: new Proxy({}, { get: () => () => ({}) }),
+  ConvexError: class ConvexError extends Error {
+    constructor(readonly data: { message: string }) {
+      super(data.message);
+    }
+  },
 }));
 jest.mock("../lib/utils", () => ({ validateServiceKey: () => undefined }));
 
@@ -927,5 +932,164 @@ describe("Goal time during human browser input", () => {
     } finally {
       now.mockRestore();
     }
+  });
+});
+
+describe("saving a login after takeover", () => {
+  const grant = "g".repeat(43);
+  const fields = {
+    name: "alice",
+    accountRole: "attacker",
+    origins: ["https://app.example.test"],
+    checkPath: "/account",
+    scope: "personal" as const,
+  };
+  async function takeOver() {
+    const setup = fixture();
+    // A one-hour session, so a stale save claim can expire inside it.
+    await setup.register(
+      "parent",
+      "run-parent",
+      setup.scope.sessionId,
+      3_600_000,
+    );
+    await browser.beginTakeoverForBackend.handler(setup.ctx as never, {
+      ...setup.scope,
+      grant,
+    });
+    await browser.finishTakeoverForBackend.handler(setup.ctx as never, {
+      ...setup.scope,
+      grant,
+      browserSessionName: "shop",
+    });
+    const request = (overrides: Record<string, unknown> = {}) =>
+      browser.requestLoginSaveForBackend.handler(
+        setup.ctx as never,
+        {
+          ...setup.scope,
+          grant,
+          ...fields,
+          ...overrides,
+        } as never,
+      );
+    const take = () =>
+      browser.takeLoginSaveForWorker.handler(setup.ctx as never, setup.scope);
+    const finish = (result: Record<string, unknown>) =>
+      browser.finishLoginSaveForWorker.handler(
+        setup.ctx as never,
+        {
+          ...setup.scope,
+          result,
+        } as never,
+      );
+    const publicState = () =>
+      browser.getForUser.handler(setup.ctx as never, {
+        chatId: "chat",
+        agentId: "parent",
+      });
+    return {
+      ...setup,
+      row: setup.rows.browser_handoffs[0],
+      request,
+      take,
+      finish,
+      publicState,
+    };
+  }
+
+  afterEach(() => jest.useRealTimers());
+
+  it("records a request with the controlled session, which survives resume", async () => {
+    const { row, request, scope, ctx, publicState } = await takeOver();
+    expect(await request()).toBe("requested");
+    expect(row.login_save_request).toMatchObject({
+      session_name: "shop",
+      name: "alice",
+      account_role: "attacker",
+      origins: ["https://app.example.test"],
+      check_path: "/account",
+      scope: "personal",
+    });
+    expect(
+      await browser.beginResumeForBackend.handler(ctx as never, {
+        ...scope,
+        grant,
+      }),
+    ).toBe(true);
+    expect(row.controlled_session_name).toBeUndefined();
+    expect(row.login_save_request).toMatchObject({ session_name: "shop" });
+    expect((await publicState())?.loginSave).toEqual({ status: "pending" });
+  });
+
+  it("takes the chat's project for project scope and refuses it in a personal chat", async () => {
+    const personalChat = await takeOver();
+    await expect(personalChat.request({ scope: "project" })).rejects.toThrow(
+      "This chat is not in a project",
+    );
+    const projectChat = await takeOver();
+    projectChat.rows.chats[0].project_id = "projects:a";
+    expect(await projectChat.request({ scope: "project" })).toBe("requested");
+    expect(projectChat.row.login_save_request).toMatchObject({
+      scope: "project",
+      project_id: "projects:a",
+    });
+  });
+
+  it("refuses without the live grant, outside human control, or for another user", async () => {
+    const { request, row } = await takeOver();
+    expect(await request({ grant: "x".repeat(43) })).toBe("unavailable");
+    expect(await request({ userId: "intruder" })).toBe("unavailable");
+    jest.useFakeTimers({ now: Date.now() + 60_000 });
+    expect(await request()).toBe("unavailable");
+    jest.useRealTimers();
+    expect(row.login_save_request).toBeUndefined();
+    const released = await takeOver();
+    await browser.releaseForBackend.handler(released.ctx as never, {
+      ...released.scope,
+      grant,
+    });
+    expect(await released.request()).toBe("unavailable");
+  });
+
+  it("validates the fields with the saved login rules", async () => {
+    const { request, row } = await takeOver();
+    await expect(
+      request({ origins: ["https://app.example.test/login"] }),
+    ).rejects.toThrow("Origins must be 1 to 5 distinct http(s) origins");
+    await expect(request({ name: " alice" })).rejects.toThrow(
+      "Saved login name is invalid",
+    );
+    expect(row.login_save_request).toBeUndefined();
+  });
+
+  it("hands the request to the worker once and records the result", async () => {
+    const { request, take, finish, publicState, row } = await takeOver();
+    expect(await take()).toBeNull();
+    await request();
+    expect(await request()).toBe("pending");
+    expect(await take()).toMatchObject({ session_name: "shop", name: "alice" });
+    // A second worker pass while the first save runs gets nothing.
+    expect(await take()).toBeNull();
+    expect(
+      await finish({ status: "saved", savedLoginId: "saved_logins:1" }),
+    ).toBe(true);
+    expect(row.login_save_request).toBeUndefined();
+    expect((await publicState())?.loginSave).toEqual({ status: "saved" });
+    expect(await finish({ status: "failed", code: "too_large" })).toBe(false);
+  });
+
+  it("lets a later pass retake a request whose claim went stale", async () => {
+    const { request, take, finish, publicState } = await takeOver();
+    await request();
+    await take();
+    jest.useFakeTimers({ now: Date.now() + 3 * 60_000 });
+    expect(await take()).toMatchObject({ name: "alice" });
+    expect(await finish({ status: "failed", code: "nothing_to_save" })).toBe(
+      true,
+    );
+    expect((await publicState())?.loginSave).toEqual({
+      status: "failed",
+      code: "nothing_to_save",
+    });
   });
 });

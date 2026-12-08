@@ -107,6 +107,7 @@ const detachNextProjectTasksBatch = async (
     await ctx.db.patch(task._id, {
       project_id: undefined,
       agent_approval_grants: undefined,
+      saved_login_ids: undefined,
     });
   }
 

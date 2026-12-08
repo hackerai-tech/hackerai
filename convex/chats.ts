@@ -635,6 +635,7 @@ export const getChatByIdFromClient = query({
       sandbox_type: v.optional(v.string()),
       selected_model: v.optional(v.string()),
       project_id: v.optional(v.id("projects")),
+      saved_login_ids: v.optional(v.array(v.id("saved_logins"))),
     }),
     v.null(),
   ),
@@ -776,6 +777,7 @@ export const getChatById = query({
       sandbox_type: v.optional(v.string()),
       selected_model: v.optional(v.string()),
       project_id: v.optional(v.id("projects")),
+      saved_login_ids: v.optional(v.array(v.id("saved_logins"))),
     }),
     v.null(),
   ),
@@ -1614,6 +1616,8 @@ export const moveChatToProject = mutation({
       await ctx.db.patch(chat._id, {
         project_id: undefined,
         agent_approval_grants: undefined,
+        // Project logins in the selection belong to the old project.
+        saved_login_ids: undefined,
         update_time: Date.now(),
       });
       return true;
@@ -1642,6 +1646,8 @@ export const moveChatToProject = mutation({
       ctx.db.patch(chat._id, {
         project_id: args.projectId,
         agent_approval_grants: undefined,
+        // Project logins in the selection belong to the old project.
+        saved_login_ids: undefined,
         update_time: now,
       }),
       ctx.db.patch(args.projectId, { updated_at: now }),
