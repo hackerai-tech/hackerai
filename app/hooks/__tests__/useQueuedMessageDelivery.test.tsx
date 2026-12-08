@@ -80,6 +80,24 @@ beforeEach(() => {
   global.fetch = fetchMock;
 });
 
+it("holds a queued Desktop attachment whose local path was lost", async () => {
+  const queued = {
+    ...message,
+    files: [
+      {
+        ...message.files![0],
+        storage: "local-desktop",
+        localAttachmentId: "native-file",
+      },
+    ],
+  } satisfies QueuedMessage;
+  const { result } = setup({ message: queued });
+  await act(() => result.current.send(queued.id, {}));
+  expect(sendMessage).not.toHaveBeenCalled();
+  expect(result.current.queue[0].files).toEqual(queued.files);
+  expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("reattach"));
+});
+
 it("retains text and attachments after a rejected send and holds automatic delivery", async () => {
   sendMessage.mockRejectedValueOnce(new Error("offline"));
   const { result } = setup();

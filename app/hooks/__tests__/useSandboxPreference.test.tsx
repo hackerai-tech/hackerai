@@ -10,7 +10,9 @@ import {
 } from "@jest/globals";
 import { DesktopFileBridgeError } from "@/lib/centrifugo/desktop-file-errors";
 import {
+  createConvexAuthTokenDecisionOwner,
   publishConvexAuthProviderState,
+  setConvexAuthStaleServerAction,
   type ConvexAuthProviderState,
 } from "@/lib/auth/convex-auth-diagnostics";
 import { LOCAL_SANDBOX_PRESENCE_GRACE_MS } from "@/lib/centrifugo/presence";
@@ -60,8 +62,23 @@ jest.mock("@/lib/analytics/client", () => ({
   subscribeAuthenticatedAnalytics: mockSubscribeAuthenticatedAnalytics,
 }));
 
+// The real per-tab reload budget; only the navigation itself is replaced.
+const mockReloadDocument = jest.fn();
+jest.mock("@/app/components/ChunkLoadRecovery", () => ({
+  ...jest.requireActual<object>("@/app/components/ChunkLoadRecovery"),
+  reloadDocument: mockReloadDocument,
+}));
+
+// The committed provider after an AuthKit token call in its current auth
+// context was rejected as a stale Server Action.
+function publishStaleTokenAction(state: ConvexAuthProviderState) {
+  const owner = createConvexAuthTokenDecisionOwner();
+  setConvexAuthStaleServerAction(owner, owner.context, true);
+  return publishConvexAuthProviderState(state, owner);
+}
+
 jest.mock("sonner", () => ({
-  toast: { error: jest.fn() },
+  toast: { error: jest.fn(), info: jest.fn() },
 }));
 const { toast } = require("sonner") as typeof import("sonner");
 
@@ -93,6 +110,7 @@ describe("useSandboxPreference", () => {
     jest.clearAllMocks();
     mockIsTauriEnvironment.mockReturnValue(true);
     window.localStorage.clear();
+    window.sessionStorage.clear();
     mockResolvedPreferences.clear();
     mockConvexAuth = signedInConvexAuth;
   });
@@ -309,10 +327,10 @@ describe("useSandboxPreference", () => {
       convexAuth = { isLoading, isAuthenticated };
     };
     type Props = { authenticated: boolean; ownerId?: string };
-    const mountConsumer = () =>
+    const mountConsumer = (hasPendingComposerWork?: () => boolean) =>
       renderHook(
         ({ authenticated, ownerId }: Props) =>
-          useSandboxPreference(authenticated, ownerId),
+          useSandboxPreference(authenticated, ownerId, hasPendingComposerWork),
         { initialProps: { authenticated: true, ownerId: "user-a" } as Props },
       );
     const flush = () => act(async () => {});
@@ -485,11 +503,16 @@ describe("useSandboxPreference", () => {
     );
 
     it("asks again at dispatch when auth returns to loading after a wake", async () => {
+      // This test answers the gate itself; settle the start it released.
+      let settleStart!: () => void;
+      const started = new Promise<void>((resolve) => {
+        settleStart = resolve;
+      });
       (DesktopSandboxBridge as jest.Mock).mockImplementation(
         (config: GateConfig) => {
           configs.push(config);
           return {
-            start: jest.fn(() => new Promise(() => {})),
+            start: jest.fn(() => started),
             stop: jest.fn().mockResolvedValue(undefined),
             getConnectionId: () => null,
           };
@@ -518,6 +541,7 @@ describe("useSandboxPreference", () => {
         expect(gate(signal)).toBe(true);
       } finally {
         await signOut(view);
+        await act(async () => settleStart());
       }
     });
 
@@ -652,6 +676,211 @@ describe("useSandboxPreference", () => {
       } finally {
         await signOut(view);
       }
+    });
+
+    describe("explicit Retry after a stale token Server Action", () => {
+      const setStaleProviderState = (state: ConvexAuthProviderState) => {
+        clearProviderState?.();
+        clearProviderState = publishStaleTokenAction(state);
+      };
+      const waitForParkedStart = (view: ReturnType<typeof mountConsumer>) =>
+        waitFor(() =>
+          expect(view.result.current.desktopEnvironmentId).toBe(
+            "native-environment",
+          ),
+        );
+
+      it("reloads once instead of restarting a start that waits on the same auth", async () => {
+        setStaleProviderState("token_recovery");
+        const view = mountConsumer();
+        try {
+          await waitForParkedStart(view);
+          act(() => view.result.current.retryDesktopBridge());
+          await flush();
+          expect(mockReloadDocument).toHaveBeenCalledTimes(1);
+          // No replacement start races the unload.
+          expect(configs).toHaveLength(1);
+          expect(registrations).toEqual([]);
+
+          // Inside the shared reload cooldown, Retry keeps its transport path.
+          act(() => view.result.current.retryDesktopBridge());
+          await waitFor(() => expect(configs).toHaveLength(2));
+          expect(mockReloadDocument).toHaveBeenCalledTimes(1);
+          expect(view.result.current.desktopBridgeStatus).toBe("connecting");
+        } finally {
+          await signOut(view);
+        }
+      });
+
+      it("keeps Reconnect available while a reload would discard composer work", async () => {
+        setStaleProviderState("token_recovery");
+        let hasPendingComposerWork = true;
+        const view = mountConsumer(() => hasPendingComposerWork);
+        try {
+          await waitForParkedStart(view);
+          act(() => view.result.current.retryDesktopBridge());
+          await flush();
+          expect(configs).toHaveLength(1);
+          expect(mockReloadDocument).not.toHaveBeenCalled();
+          expect(toast.info).toHaveBeenCalledWith(
+            "Reconnect needs to reload the app",
+            expect.objectContaining({
+              description:
+                "Remove any attached files or queued messages, then try again.",
+            }),
+          );
+
+          hasPendingComposerWork = false;
+          act(() => view.result.current.retryDesktopBridge());
+          expect(mockReloadDocument).toHaveBeenCalledTimes(1);
+        } finally {
+          await signOut(view);
+        }
+      });
+
+      it.each<[string, () => void]>([
+        ["no stale evidence", () => setProviderState("token_recovery")],
+        [
+          "AuthKit loading without token recovery",
+          () => setStaleProviderState("authkit_loading"),
+        ],
+      ])(
+        "restarts the transport without reloading for %s",
+        async (_name, arrange) => {
+          arrange();
+          (DesktopSandboxBridge as jest.Mock).mockImplementation(
+            (config: GateConfig) => {
+              configs.push(config);
+              return {
+                start: jest.fn(() => new Promise(() => {})),
+                stop: jest.fn().mockResolvedValue(undefined),
+                getConnectionId: () => null,
+              };
+            },
+          );
+          const view = mountConsumer();
+          try {
+            await waitFor(() => expect(configs).toHaveLength(1));
+            act(() => view.result.current.retryDesktopBridge());
+            await waitFor(() => expect(configs).toHaveLength(2));
+            expect(mockReloadDocument).not.toHaveBeenCalled();
+          } finally {
+            await signOut(view);
+          }
+        },
+      );
+
+      it("does not reload under a live connection held in token recovery", async () => {
+        setProviderState("ready");
+        setConvexAuth(false, true);
+        const view = mountConsumer();
+        try {
+          await waitFor(() =>
+            expect(view.result.current.desktopBridgeStatus).toBe("connected"),
+          );
+          setStaleProviderState("token_recovery");
+          setConvexAuth(true, false);
+          view.rerender({ authenticated: true, ownerId: "user-a" });
+          act(() => view.result.current.retryDesktopBridge());
+          await flush();
+          expect(mockReloadDocument).not.toHaveBeenCalled();
+          expect(configs).toHaveLength(1);
+          expect(view.result.current.desktopBridgeStatus).toBe("connected");
+        } finally {
+          await signOut(view);
+        }
+      });
+
+      it("does not reload while a released registration is in flight", async () => {
+        let finishRegistration = () => {};
+        setProviderState("ready");
+        setConvexAuth(false, true);
+        (DesktopSandboxBridge as jest.Mock).mockImplementation(
+          (config: GateConfig) => {
+            configs.push(config);
+            return {
+              start: jest.fn(async () => {
+                await startThroughGate(config, new AbortController().signal);
+                // The backend has not answered the registration yet.
+                await new Promise<void>((resolve) => {
+                  finishRegistration = resolve;
+                });
+              }),
+              stop: jest.fn().mockResolvedValue(undefined),
+              getConnectionId: () => null,
+              getEnvironmentId: () => "native-environment",
+            };
+          },
+        );
+        const view = mountConsumer();
+        try {
+          await waitFor(() => expect(registrations).toHaveLength(1));
+          setStaleProviderState("token_recovery");
+          setConvexAuth(true, false);
+          view.rerender({ authenticated: true, ownerId: "user-a" });
+          act(() => view.result.current.retryDesktopBridge());
+          await waitFor(() => expect(configs).toHaveLength(2));
+          expect(mockReloadDocument).not.toHaveBeenCalled();
+        } finally {
+          await act(async () => finishRegistration());
+          await signOut(view);
+        }
+      });
+
+      it("keeps the transport retry when storage cannot record the reload cooldown", async () => {
+        setStaleProviderState("token_recovery");
+        const view = mountConsumer();
+        const setItem = Storage.prototype.setItem;
+        const save = jest.spyOn(Storage.prototype, "setItem");
+        try {
+          await waitForParkedStart(view);
+          save.mockImplementation(function (this: Storage, key, value) {
+            if (this === window.sessionStorage) {
+              throw new DOMException("Storage is full", "QuotaExceededError");
+            }
+            setItem.call(this, key, value);
+          });
+          act(() => view.result.current.retryDesktopBridge());
+          await waitFor(() => expect(configs).toHaveLength(2));
+          expect(mockReloadDocument).not.toHaveBeenCalled();
+        } finally {
+          save.mockRestore();
+          await signOut(view);
+        }
+      });
+
+      it("does not reload for a replaced owner's Retry", async () => {
+        setStaleProviderState("token_recovery");
+        const view = mountConsumer();
+        try {
+          await waitForParkedStart(view);
+          const previousOwnerRetry = view.result.current.retryDesktopBridge;
+          view.rerender({ authenticated: true, ownerId: "user-b" });
+          await waitFor(() => expect(configs).toHaveLength(2));
+          act(() => previousOwnerRetry());
+          await flush();
+          expect(mockReloadDocument).not.toHaveBeenCalled();
+        } finally {
+          await signOut(view);
+        }
+      });
+
+      it("does not reload while offline", async () => {
+        setStaleProviderState("token_recovery");
+        const view = mountConsumer();
+        const online = jest.spyOn(navigator, "onLine", "get");
+        try {
+          await waitForParkedStart(view);
+          online.mockReturnValue(false);
+          act(() => view.result.current.retryDesktopBridge());
+          await flush();
+          expect(mockReloadDocument).not.toHaveBeenCalled();
+          expect(view.result.current.desktopBridgeStatus).toBe("connecting");
+        } finally {
+          online.mockRestore();
+          await signOut(view);
+        }
+      });
     });
   });
 
@@ -1576,6 +1805,48 @@ describe("useSandboxPreference", () => {
         await jest.advanceTimersByTimeAsync(0);
       });
       jest.useRealTimers();
+      warn.mockRestore();
+      error.mockRestore();
+    }
+  });
+
+  it("resumes exhausted recovery automatically without reloading for a stale token Server Action", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const error = jest.spyOn(console, "error").mockImplementation(() => {});
+    mockConvexAuth = () => ({ isLoading: true, isAuthenticated: false });
+    const clearProviderState = publishStaleTokenAction("token_recovery");
+    (DesktopSandboxBridge as jest.Mock).mockImplementation(() => ({
+      start: jest.fn().mockRejectedValue(new Error("relay unavailable")),
+      stop: jest.fn().mockResolvedValue(undefined),
+      getConnectionId: jest.fn().mockReturnValue(null),
+    }));
+    jest.useFakeTimers();
+    const view = renderHook(
+      ({ authenticated }) => useSandboxPreference(authenticated, "user-a"),
+      { initialProps: { authenticated: true } },
+    );
+    try {
+      for (const delay of [0, 1_000, 3_000, 8_000, 16_000, 30_000, 60_000]) {
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(delay);
+        });
+      }
+      expect(view.result.current.desktopBridgeStatus).toBe("failed");
+      expect(DesktopSandboxBridge).toHaveBeenCalledTimes(7);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(60_000);
+        window.dispatchEvent(new Event("focus"));
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(DesktopSandboxBridge).toHaveBeenCalledTimes(8);
+      expect(mockReloadDocument).not.toHaveBeenCalled();
+    } finally {
+      act(() => view.rerender({ authenticated: false }));
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      jest.useRealTimers();
+      clearProviderState();
       warn.mockRestore();
       error.mockRestore();
     }

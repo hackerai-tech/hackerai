@@ -126,10 +126,14 @@ type TokenDecisionAttempt = {
 export type ConvexAuthTokenDecisionOwner = {
   latest: TokenDecisionAttempt | null;
   context: object;
+  // The auth context in which an actual AuthKit token call was rejected as
+  // a Server Action this document's build no longer has. Not diagnostics:
+  // the explicit Desktop Reconnect reads it to decide on one reload.
+  staleServerActionContext: object | null;
 };
 
 export function createConvexAuthTokenDecisionOwner(): ConvexAuthTokenDecisionOwner {
-  return { latest: null, context: {} };
+  return { latest: null, context: {}, staleServerActionContext: null };
 }
 
 /** Call when the provider commits a new auth context. */
@@ -137,6 +141,21 @@ export function advanceConvexAuthTokenDecisionContext(
   owner: ConvexAuthTokenDecisionOwner,
 ): void {
   owner.context = {};
+  owner.staleServerActionContext = null;
+}
+
+/**
+ * Record or clear stale Server Action evidence for the auth context a token
+ * call began in. A completion for a context the owner has since left is
+ * ignored, so it can neither mark nor clear the current context.
+ */
+export function setConvexAuthStaleServerAction(
+  owner: ConvexAuthTokenDecisionOwner,
+  context: object,
+  stale: boolean,
+): void {
+  if (owner.context !== context) return;
+  owner.staleServerActionContext = stale ? context : null;
 }
 
 const NOOP_SETTLE = () => {};
@@ -251,6 +270,19 @@ export function readConvexAuthTokenDecision():
     context: attempt.context === owner.context ? "same" : "superseded",
     attempt,
   };
+}
+
+/**
+ * Whether the committed provider's current auth context has seen an AuthKit
+ * token call rejected as an unrecognized Server Action of this document.
+ */
+export function readConvexAuthStaleServerAction(): boolean {
+  const owner = committedSnapshot?.tokenDecisions;
+  return (
+    !!owner &&
+    owner.staleServerActionContext !== null &&
+    owner.staleServerActionContext === owner.context
+  );
 }
 
 export type ClosedConvexAuthTokenDecision = {

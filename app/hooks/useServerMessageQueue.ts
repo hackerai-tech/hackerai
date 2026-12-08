@@ -11,6 +11,7 @@ import type { FileMessagePart } from "@/types/file";
 import {
   QUEUED_MESSAGE_DISPATCH_CLAIM_TTL_MS,
   QUEUED_MESSAGE_MAX_COUNT,
+  isUnavailableLocalAttachment,
   sanitizeQueuedFiles,
   type QueuedMessageSettings,
 } from "@/lib/chat/queued-message";
@@ -40,11 +41,12 @@ type LocalEntry = {
   };
   /** Full parts, including local desktop paths that are never stored. */
   files?: FileMessagePart[];
-  /** An edit not yet reflected in a server snapshot. */
-  editedText?: string;
+  /** The latest edit awaiting a response from Convex. */
+  pendingEdit?: { text: string };
   /** Seen in a server snapshot; a later absence means it was sent or removed. */
   persisted?: boolean;
   removed?: boolean;
+  removalFailed?: boolean;
   storing?: boolean;
   /** The server accepted it; its snapshot may not list it yet. */
   stored?: boolean;
@@ -222,6 +224,35 @@ export function useServerMessageQueue({
   const key = JSON.stringify([userId ?? null, chatId]);
   const entriesRef = useRef(new Map<string, Map<string, LocalEntry>>());
   const [version, refresh] = useState(0);
+  const hasPendingDrafts = useCallback(() => {
+    if (!userId) return false;
+    // Read the latest entries from every chat before allowing a reload. A
+    // failed enqueue can leave the draft entirely in this tab.
+    for (const [queueKey, queueEntries] of entriesRef.current) {
+      const [ownerId] = JSON.parse(queueKey) as [string | null, string | null];
+      if (ownerId !== userId) continue;
+      for (const entry of queueEntries.values()) {
+        if (entry.pendingEdit) return true;
+        // Convex omits local paths even when the queued message is saved.
+        if (
+          entry.files?.some(
+            (file) =>
+              file.storage === "local-desktop" &&
+              !isUnavailableLocalAttachment(file),
+          )
+        )
+          return true;
+        // Removing a draft during enqueue still needs the completion handler
+        // to remove the server copy if the write succeeds.
+        if (
+          entry.draft &&
+          (entry.removed || (!entry.stored && !entry.persisted))
+        )
+          return true;
+      }
+    }
+    return false;
+  }, [userId]);
   const entriesFor = useCallback((queueKey: string) => {
     let entries = entriesRef.current.get(queueKey);
     if (!entries) {
@@ -238,6 +269,20 @@ export function useServerMessageQueue({
       refresh((current) => current + 1);
     },
     [entriesFor],
+  );
+
+  const removeStoredMessage = useCallback(
+    (queueKey: string, chatId: string, id: string) => {
+      void remove({ chatId, id })
+        .then(() => patchEntry(queueKey, id, null))
+        .catch((error: unknown) => {
+          // Make a failed removal visible and let the user retry it. This
+          // tab only sends the held message after an explicit user action.
+          patchEntry(queueKey, id, { removed: false, removalFailed: true });
+          toast.error(errorMessage(error) ?? "Could not remove the message.");
+        });
+    },
+    [patchEntry, remove],
   );
 
   useEffect(() => {
@@ -259,7 +304,7 @@ export function useServerMessageQueue({
       if (local?.removed) continue;
       queue.push({
         id: row.id,
-        text: local?.editedText ?? row.text,
+        text: local?.pendingEdit?.text ?? row.text,
         files: local?.files ?? (row.files as FileMessagePart[] | undefined),
         timestamp: row.sentAt,
         ...(local?.deliveryStatus
@@ -276,18 +321,26 @@ export function useServerMessageQueue({
           ? { dispatching: true }
           : {}),
         onServer: true,
-        ...(queuedHere.has(row.id) ? {} : { held: true }),
+        ...(authReady && queuedHere.has(row.id) && !local?.removalFailed
+          ? {}
+          : { held: true }),
       });
     }
     for (const [id, local] of entries) {
       if (stored.has(id) || !local.draft || local.removed) continue;
-      // Stored once and now gone: it was sent or removed elsewhere.
-      if (local.persisted && rows) continue;
+      // Only an authenticated snapshot can tell whether a saved draft left
+      // the queue. Keep its local copy visible without auto-sending it while
+      // the server may already have claimed or consumed it.
+      const hasAuthenticatedSnapshot = authReady && rows !== undefined;
+      if (local.persisted && hasAuthenticatedSnapshot) continue;
+      const awaitingSnapshot =
+        !hasAuthenticatedSnapshot && (local.persisted || local.stored);
       queue.push({
         id,
-        text: local.editedText ?? local.draft.text,
+        text: local.pendingEdit?.text ?? local.draft.text,
         files: local.files ?? local.draft.files,
         timestamp: local.draft.timestamp,
+        ...(local.removalFailed || awaitingSnapshot ? { held: true } : {}),
         ...(local.deliveryStatus
           ? {
               deliveryStatus: local.deliveryStatus,
@@ -299,7 +352,7 @@ export function useServerMessageQueue({
     return queue.sort((a, b) => a.timestamp - b.timestamp);
     // `entries` mutates in place; `version` changes with each update.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, rows, entries, version]);
+  }, [active, authReady, rows, entries, version]);
 
   // A send that died never writes its row again, so end "Sending…" when its
   // lease expires instead of waiting for another queue change. Deadlines come
@@ -327,20 +380,15 @@ export function useServerMessageQueue({
   // Track which of this tab's drafts the server has stored, and drop local
   // state for rows that left the queue.
   useEffect(() => {
-    if (!rows) return;
+    // An unauthenticated queue query can look empty while token recovery
+    // still owns the tab's drafts and their local file paths.
+    if (!rows || !authReady) return;
     const stored = new Set(rows.map((row) => row.id));
     let changed = false;
     for (const [id, local] of entries) {
       if (stored.has(id)) {
-        const row = rows.find((candidate) => candidate.id === id);
-        const editSaved =
-          local.editedText !== undefined && row?.text === local.editedText;
-        if (!local.persisted || editSaved) {
-          entries.set(id, {
-            ...local,
-            persisted: true,
-            ...(editSaved ? { editedText: undefined } : {}),
-          });
+        if (!local.persisted) {
+          entries.set(id, { ...local, persisted: true });
           changed = true;
         }
       } else if (local.persisted || (local.removed && !local.draft)) {
@@ -349,7 +397,7 @@ export function useServerMessageQueue({
       }
     }
     if (changed) refresh((current) => current + 1);
-  }, [rows, entries]);
+  }, [authReady, rows, entries]);
 
   // Store drafts for every chat of this account, not only the open one, so a
   // reload cannot lose one adopted for another chat. The server refuses a
@@ -401,17 +449,21 @@ export function useServerMessageQueue({
             patchEntry(queueKey, id, { storing: false, stored: true });
             // Removed while it was being stored: remove the stored copy too.
             if (entriesFor(queueKey).get(id)?.removed)
-              void remove({ chatId: draftChatId, id })
-                .then(() => patchEntry(queueKey, id, null))
-                .catch((error: unknown) => {
-                  // Show it again rather than hide a row the server kept.
-                  patchEntry(queueKey, id, { removed: false });
-                  toast.error(
-                    errorMessage(error) ?? "Could not remove the message.",
-                  );
-                });
+              removeStoredMessage(queueKey, draftChatId, id);
           })
           .catch((error: unknown) => {
+            const current = entriesFor(queueKey).get(id);
+            if (current?.removed) {
+              if (error instanceof ConvexError && !current.persisted) {
+                patchEntry(queueKey, id, null);
+              } else {
+                // The write may have committed before the response was lost.
+                // Remove is idempotent even if the row was never created.
+                patchEntry(queueKey, id, { storing: false, storeFailed: true });
+                removeStoredMessage(queueKey, draftChatId, id);
+              }
+              return;
+            }
             const code =
               error instanceof ConvexError
                 ? (error.data as { code?: unknown })?.code
@@ -441,7 +493,7 @@ export function useServerMessageQueue({
     version,
     key,
     enqueue,
-    remove,
+    removeStoredMessage,
     entriesFor,
     patchEntry,
   ]);
@@ -470,18 +522,32 @@ export function useServerMessageQueue({
   const updateQueuedMessage = useCallback(
     (id: string, text: string) => {
       const local = entries.get(id);
-      if (local?.deliveryStatus) return;
+      if (!chatId || local?.deliveryStatus) return;
       if (local?.draft && !local.persisted && !local.stored) {
         patchEntry(key, id, { draft: { ...local.draft, text } });
         // Not stored yet: the pending store sends the edited text.
         if (!local.storing) return;
       }
-      patchEntry(key, id, { editedText: text });
-      if (!chatId) return;
-      void update({ chatId, id, text }).catch((error: unknown) => {
-        patchEntry(key, id, { editedText: undefined });
-        toast.error(errorMessage(error) ?? "Could not edit the message.");
-      });
+      const pendingEdit = { text };
+      patchEntry(key, id, { pendingEdit });
+      void update({ chatId, id, text }).then(
+        () => {
+          const current = entries.get(id);
+          if (current?.pendingEdit !== pendingEdit) return;
+          // Convex resolves after applying the mutation's transition. The
+          // server row may already include another edit. Only update the
+          // draft used when that row is temporarily unavailable.
+          patchEntry(key, id, {
+            pendingEdit: undefined,
+            draft: current.draft && { ...current.draft, text },
+          });
+        },
+        (error: unknown) => {
+          if (entries.get(id)?.pendingEdit !== pendingEdit) return;
+          patchEntry(key, id, { pendingEdit: undefined });
+          toast.error(errorMessage(error) ?? "Could not edit the message.");
+        },
+      );
     },
     [chatId, entries, key, patchEntry, update],
   );
@@ -489,7 +555,12 @@ export function useServerMessageQueue({
   const removeQueuedMessage = useCallback(
     (id: string) => {
       const local = entries.get(id);
-      const unstored = !!local?.draft && !local.persisted && !local.stored;
+      if (local?.removed) return;
+      const unstored =
+        !!local?.draft &&
+        !local.persisted &&
+        !local.stored &&
+        !local.removalFailed;
       // Never stored and not being stored: nothing to remove on the server.
       if (unstored && !local?.storing) {
         patchEntry(key, id, null);
@@ -498,16 +569,9 @@ export function useServerMessageQueue({
       patchEntry(key, id, { removed: true });
       // Still being stored: the store's completion removes the stored copy.
       if (!chatId || unstored) return;
-      void remove({ chatId, id })
-        .then(() => {
-          if (entriesFor(key).get(id)?.removed) patchEntry(key, id, null);
-        })
-        .catch((error: unknown) => {
-          patchEntry(key, id, { removed: false });
-          toast.error(errorMessage(error) ?? "Could not remove the message.");
-        });
+      removeStoredMessage(key, chatId, id);
     },
-    [chatId, entries, entriesFor, key, patchEntry, remove],
+    [chatId, entries, key, patchEntry, removeStoredMessage],
   );
 
   const setQueuedMessageDelivery = useCallback(
@@ -557,6 +621,7 @@ export function useServerMessageQueue({
 
   return {
     adoptLocalMessages,
+    hasPendingDrafts,
     messageQueue,
     queueMessage,
     updateQueuedMessage,

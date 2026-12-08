@@ -9,9 +9,12 @@ import {
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { useAccessToken, useAuth } from "@workos-inc/authkit-nextjs/components";
+import { useMutation } from "convex/react";
+import { api } from "@/convex/_generated/api";
 import { SHARED_TOKEN_KEY } from "@/lib/auth/shared-token";
 
 let mockDesktopBridgeActive = false;
+let mockHasPendingComposerWork: (() => boolean) | undefined;
 
 jest.mock("@/app/hooks/useSandboxPreference", () => {
   const setSandboxPreference = jest.fn();
@@ -19,15 +22,22 @@ jest.mock("@/app/hooks/useSandboxPreference", () => {
   const resetSandboxPreference = jest.fn();
 
   return {
-    useSandboxPreference: () => ({
-      sandboxPreference: "e2b",
-      hasExplicitSandboxPreference: false,
-      setSandboxPreference,
-      resetSandboxPreference,
-      desktopBridgeActive: mockDesktopBridgeActive,
-      desktopBridgeStatus: mockDesktopBridgeActive ? "connected" : "idle",
-      retryDesktopBridge,
-    }),
+    useSandboxPreference: (
+      _authenticated: boolean,
+      _ownerId: string | undefined,
+      hasPendingComposerWork?: () => boolean,
+    ) => {
+      mockHasPendingComposerWork = hasPendingComposerWork;
+      return {
+        sandboxPreference: "e2b",
+        hasExplicitSandboxPreference: false,
+        setSandboxPreference,
+        resetSandboxPreference,
+        desktopBridgeActive: mockDesktopBridgeActive,
+        desktopBridgeStatus: mockDesktopBridgeActive ? "connected" : "idle",
+        retryDesktopBridge,
+      };
+    },
   };
 });
 
@@ -161,6 +171,7 @@ describe("GlobalStateProvider agent defaults", () => {
     jest.clearAllMocks();
     jest.useRealTimers();
     mockDesktopBridgeActive = false;
+    mockHasPendingComposerWork = undefined;
     mockDetectedPlatform = { platform: "macos" };
     delete window.__TAURI_INTERNALS__;
     window.history.pushState({}, "", "/");
@@ -175,6 +186,124 @@ describe("GlobalStateProvider agent defaults", () => {
     ) as unknown as typeof fetch;
     mockAuthUser([]);
   });
+
+  it("prevents a reconnect reload while attachments or local follow-ups exist", async () => {
+    const observations: (boolean | undefined)[] = [];
+    const check = () => observations.push(mockHasPendingComposerWork?.());
+    function ComposerWorkProbe() {
+      const { setUploadedFiles, queueMessage, clearQueue } = useGlobalState();
+      return (
+        <button
+          onClick={() => {
+            check();
+            setUploadedFiles([
+              {
+                file: new File(["draft"], "draft.txt"),
+                storage: "local-desktop",
+                uploading: false,
+                uploaded: true,
+              },
+            ]);
+            check();
+            setUploadedFiles([]);
+            check();
+            queueMessage("A local follow-up");
+            check();
+            clearQueue();
+            check();
+          }}
+        >
+          Check composer work
+        </button>
+      );
+    }
+
+    await act(async () => {
+      render(
+        <GlobalStateProvider>
+          <ComposerWorkProbe />
+        </GlobalStateProvider>,
+      );
+    });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Check composer work" }),
+      );
+    });
+    expect(observations).toEqual([false, true, false, true, false]);
+  });
+
+  it.each(["succeeds", "fails"] as const)(
+    "protects a follow-up adopted from another chat when its write %s",
+    async (outcome) => {
+      let enableSteering!: (response: Response) => void;
+      global.fetch = jest.fn((input) =>
+        String(input) === "/api/experiments/agent-steering"
+          ? new Promise<Response>((resolve) => (enableSteering = resolve))
+          : Promise.resolve({ ok: false }),
+      ) as unknown as typeof fetch;
+
+      let finishWrite!: () => void;
+      const enqueue = jest.mocked(useMutation(api.queuedMessages.enqueue));
+      enqueue.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            finishWrite = () =>
+              outcome === "succeeds"
+                ? resolve(null)
+                : reject(new Error("offline"));
+          }),
+      );
+
+      function QueueProbe() {
+        const { queueMessage, selectMessageQueue } = useGlobalState();
+        useEffect(
+          () => selectMessageQueue("original-chat"),
+          [selectMessageQueue],
+        );
+        return (
+          <>
+            <button onClick={() => queueMessage("A follow-up before rollout")}>
+              Queue follow-up
+            </button>
+            <button onClick={() => selectMessageQueue("other-chat")}>
+              Open another chat
+            </button>
+          </>
+        );
+      }
+
+      await act(async () => {
+        render(
+          <GlobalStateProvider>
+            <QueueProbe />
+          </GlobalStateProvider>,
+        );
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Queue follow-up" }));
+      fireEvent.click(
+        screen.getByRole("button", { name: "Open another chat" }),
+      );
+      expect(mockHasPendingComposerWork?.()).toBe(true);
+
+      await act(async () => {
+        enableSteering({
+          ok: true,
+          json: async () => ({ enabled: true }),
+        } as Response);
+      });
+      expect(enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({
+          chatId: "original-chat",
+          text: "A follow-up before rollout",
+        }),
+      );
+      expect(mockHasPendingComposerWork?.()).toBe(true);
+
+      await act(async () => finishWrite());
+      expect(mockHasPendingComposerWork?.()).toBe(outcome === "fails");
+    },
+  );
 
   it("does not rerender an action-only consumer for unrelated state", () => {
     const onRender = jest.fn();

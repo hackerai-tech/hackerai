@@ -10,6 +10,7 @@ import {
 } from "react";
 import { useAuth, useAccessToken } from "@workos-inc/authkit-nextjs/components";
 import { beginServerActionDiagnostic } from "@/lib/analytics/server-action-diagnostics";
+import { classifyServerActionUnavailable } from "@/lib/analytics/server-action-privacy";
 import { CrossTabMutex } from "@/lib/auth/cross-tab-mutex";
 import {
   clearExpiredSharedToken,
@@ -24,6 +25,7 @@ import {
   createConvexAuthTokenDecisionOwner,
   deriveConvexAuthProviderState,
   publishConvexAuthProviderState,
+  setConvexAuthStaleServerAction,
 } from "@/lib/auth/convex-auth-diagnostics";
 
 // Singleton mutex shared across all hook instances in this tab
@@ -36,20 +38,37 @@ const refreshMutex = new CrossTabMutex({
 const REFRESH_COOLDOWN_MS = 10_000;
 
 /**
- * Diagnostics only: classify each actual AuthKit token call with the shared
- * Server Action observer. The settlement handlers attach to the call's own
- * promise before the caller awaits it, so a recognized missing-action
- * rejection is recorded before any fallback handles it, and the caller still
- * receives the identical promise, value and rejection.
+ * Next's client rejection of a Server Action reference this document's build
+ * still sends but the deployment no longer serves. Only this exact shape shows
+ * that another token attempt from the same document cannot succeed.
+ */
+function isStaleServerActionRejection(error: unknown): boolean {
+  const match = classifyServerActionUnavailable(error);
+  return (
+    match?.matched_pattern === "next_unrecognized_action_message" &&
+    match.reference_shape === "hex42"
+  );
+}
+
+/**
+ * Observe each actual AuthKit token call: classify it with the shared Server
+ * Action diagnostic, and report a stale-action rejection to `onStale`. The
+ * settlement handlers attach to the call's own promise before the caller
+ * awaits it, so a recognized rejection is recorded before any fallback
+ * handles it, and the caller still receives the identical promise, value and
+ * rejection.
  */
 function observeAuthKitTokenCall<T>(
   call: () => Promise<T>,
   isCurrent: () => boolean,
+  onStale: () => void,
 ): Promise<T> {
   if (!isCurrent()) return call();
   const settleDiagnostic = beginServerActionDiagnostic("convex_auth_token");
   const settle = (error?: unknown) => {
-    if (isCurrent()) settleDiagnostic(error);
+    if (!isCurrent()) return;
+    settleDiagnostic(error);
+    if (isStaleServerActionRejection(error)) onStale();
   };
   let pending: Promise<T>;
   try {
@@ -259,6 +278,8 @@ export function useAuthFromAuthKit(
         authContextRef.current === recovery?.context,
       );
       const requestContext = tokenDecisions.context;
+      const setStale = (stale: boolean) =>
+        setConvexAuthStaleServerAction(tokenDecisions, requestContext, stale);
       try {
         // AuthKit checks JWT expiry and deduplicates concurrent wake refreshes.
         // The SDK can keep returning an unexpired token after a failed refresh.
@@ -270,6 +291,7 @@ export function useAuthFromAuthKit(
             !cancelled &&
             authContextRef.current === recovery?.context &&
             tokenDecisions.context === requestContext,
+          () => setStale(true),
         );
         if (cancelled || authContextRef.current !== recovery?.context) {
           settle("context_superseded");
@@ -286,6 +308,7 @@ export function useAuthFromAuthKit(
         }
         if (token) {
           settle("token");
+          setStale(false);
           accessTokenRef.current = token;
           lastRefreshErrorAt.current = 0;
           setRecovery(null);
@@ -360,14 +383,20 @@ export function useAuthFromAuthKit(
       const isCurrentRequest = () =>
         authContextRef.current === authContext &&
         tokenDecisions.context === requestContext;
+      const setStale = (stale: boolean) =>
+        setConvexAuthStaleServerAction(tokenDecisions, requestContext, stale);
       const getObservedAccessToken = () =>
-        observeAuthKitTokenCall(getAccessToken, isCurrentRequest);
+        observeAuthKitTokenCall(getAccessToken, isCurrentRequest, () =>
+          setStale(true),
+        );
       try {
         let token: string | null | undefined;
         let refreshed = false;
         const refreshOnce = () => {
           refreshed = true;
-          return observeAuthKitTokenCall(refresh, isCurrentRequest);
+          return observeAuthKitTokenCall(refresh, isCurrentRequest, () =>
+            setStale(true),
+          );
         };
         if (forceRefreshToken) {
           // Cooldown: skip refresh if we recently hit an error (e.g., rate limit)
@@ -451,6 +480,7 @@ export function useAuthFromAuthKit(
         } else {
           accessTokenRef.current = token;
           sessionRecoveryRef.current = null;
+          setStale(false);
         }
         const returned = token ?? null;
         settle(token ? "token" : "null", !!returned);

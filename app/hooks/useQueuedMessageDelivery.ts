@@ -4,6 +4,10 @@ import type { ChatMessage, QueuedMessage } from "@/types/chat";
 import { useCommittedRef } from "./useLatestRef";
 import { AGENT_RESUME_ENDPOINT } from "@/lib/api/agent-endpoints";
 import { getPendingAgentLongRunStart } from "@/lib/chat/agent-long-transport";
+import {
+  isUnavailableLocalAttachment,
+  QUEUED_LOCAL_ATTACHMENT_UNAVAILABLE,
+} from "@/lib/chat/queued-message";
 import { toast } from "sonner";
 
 // Explicit retries stay well inside the Agent route's six-hour dedupe TTL.
@@ -126,6 +130,8 @@ export function useQueuedMessageDelivery(props: Props) {
           current.current.getRequestGeneration?.() !== requestGeneration
         )
           return;
+        if (message.files?.some(isUnavailableLocalAttachment))
+          throw new Error(QUEUED_LOCAL_ATTACHMENT_UNAVAILABLE);
         const messages = current.current.messages;
         const existingIndex = messages.findIndex((item) => item.id === id);
         if (

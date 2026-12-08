@@ -30,7 +30,12 @@ const { CrossTabMutex } =
   require("../cross-tab-mutex") as typeof import("../cross-tab-mutex");
 const { SHARED_TOKEN_KEY } =
   require("../shared-token") as typeof import("../shared-token");
-const { readClosedConvexAuthTokenDecision, readConvexAuthTokenDecision } =
+const {
+  readClosedConvexAuthTokenDecision,
+  readConvexAuthProviderState,
+  readConvexAuthStaleServerAction,
+  readConvexAuthTokenDecision,
+} =
   require("../convex-auth-diagnostics") as typeof import("../convex-auth-diagnostics");
 
 type AuthKitDeps = import("../use-auth-from-authkit").AuthKitDeps;
@@ -338,5 +343,94 @@ describe("useAuthFromAuthKit Server Action diagnostics", () => {
       await result.current.fetchAccessToken();
     });
     expect(contexts()).toEqual([expectedContext(1)]);
+  });
+  describe("stale Server Action evidence for explicit Desktop Retry", () => {
+    const fetch = async (
+      result: {
+        current: {
+          fetchAccessToken: (args?: {
+            forceRefreshToken?: boolean;
+          }) => Promise<string | null>;
+        };
+      },
+      args?: { forceRefreshToken?: boolean },
+    ) => {
+      let returned: string | null = "unset";
+      await act(async () => {
+        returned = await result.current.fetchAccessToken(args);
+      });
+      return returned;
+    };
+
+    it("holds through cached fallbacks and clears once a usable token recovers", async () => {
+      // Evidence does not depend on analytics consent or identity.
+      identify(null);
+      getAccessToken.mockRejectedValueOnce(missingAction());
+      const { result } = renderHook(() => useAuthFromAuthKit(deps));
+      expect(await fetch(result)).toBe("current-token");
+      expect(readConvexAuthProviderState()).toBe("token_recovery");
+      expect(readConvexAuthStaleServerAction()).toBe(true);
+
+      // The cooldown skips AuthKit and returns the cached token.
+      expect(await fetch(result, { forceRefreshToken: true })).toBe(
+        "current-token",
+      );
+      expect(
+        readClosedConvexAuthTokenDecision(readConvexAuthTokenDecision).outcome,
+      ).toBe("cooldown_fallback");
+      expect(readConvexAuthStaleServerAction()).toBe(true);
+
+      getAccessToken.mockResolvedValueOnce("current-token");
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(10_000);
+      });
+      expect(result.current.isLoading).toBe(false);
+      expect(readConvexAuthStaleServerAction()).toBe(false);
+    });
+
+    it("never marks a replaced auth context, and clears at the replacement", async () => {
+      getAccessToken.mockRejectedValueOnce(missingAction());
+      const { result, rerender } = renderHook(() => useAuthFromAuthKit(deps));
+      await fetch(result);
+      expect(readConvexAuthStaleServerAction()).toBe(true);
+
+      let reject!: (error: unknown) => void;
+      getAccessToken.mockReturnValueOnce(
+        new Promise((_resolve, rejectCall) => {
+          reject = rejectCall;
+        }),
+      );
+      const pending = result.current.fetchAccessToken();
+      sessionId = "session-b";
+      rerender();
+      expect(readConvexAuthStaleServerAction()).toBe(false);
+      await act(async () => {
+        reject(missingAction());
+        await pending;
+      });
+      expect(readConvexAuthStaleServerAction()).toBe(false);
+    });
+
+    it.each<[string, unknown]>([
+      [
+        "the server's missing-action message",
+        new Error(
+          `Failed to find Server Action "${REFERENCE}". This request might be from an older or newer deployment.`,
+        ),
+      ],
+      [
+        "a non-hex42 reference",
+        new Error('Server Action "abc" was not found on the server.'),
+      ],
+      ["a rate limit", new Error("Too Many Requests (429)")],
+      ["a network failure", new TypeError("Failed to fetch")],
+    ])("does not record %s", async (_name, rejection) => {
+      getAccessToken.mockRejectedValueOnce(rejection);
+      const { result } = renderHook(() => useAuthFromAuthKit(deps));
+      expect(await fetch(result)).toBe("current-token");
+      // The same token recovery the stale shape would have produced.
+      expect(readConvexAuthProviderState()).toBe("token_recovery");
+      expect(readConvexAuthStaleServerAction()).toBe(false);
+    });
   });
 });
