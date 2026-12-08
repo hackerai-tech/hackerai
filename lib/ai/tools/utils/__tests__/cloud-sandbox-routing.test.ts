@@ -20,7 +20,7 @@ jest.mock("@/lib/cloud-network/service", () => ({
 }));
 import { ensureCloudNetwork } from "@/lib/cloud-network/service";
 import { CloudAcquisitionBudget } from "../cloud-acquisition-budget";
-import type { Sandbox } from "@e2b/code-interpreter";
+import { Sandbox } from "@e2b/code-interpreter";
 import { ensureCloudSandboxConnection } from "../cloud-sandbox";
 import { ensureSandboxConnection, E2BAcquisitionError } from "../sandbox";
 import { phLogger } from "@/lib/posthog/server";
@@ -31,7 +31,7 @@ import {
 } from "../cloud-workspace-guard";
 
 jest.mock("@e2b/code-interpreter", () => ({
-  Sandbox: { list: jest.fn(), kill: jest.fn() },
+  Sandbox: { list: jest.fn(), kill: jest.fn(), getInfo: jest.fn() },
 }));
 jest.mock("../sandbox", () => ({
   ensureSandboxConnection: jest.fn(),
@@ -1066,8 +1066,14 @@ describe("a workspace whose last two resumes timed out", () => {
     } as never);
   });
 
+  const providerState = (state: string, sandboxId = "hung-paused") =>
+    jest
+      .mocked(Sandbox.getInfo)
+      .mockResolvedValue({ sandboxId, state } as never);
+
   it("sends no resume and routes the run to recovery", async () => {
     jest.mocked(resumeTimeoutHoldActive).mockResolvedValue(true);
+    providerState("paused");
     const publish = jest.fn();
     const failure = await ensureCloudSandboxConnection({
       userId: "user-1",
@@ -1095,6 +1101,32 @@ describe("a workspace whose last two resumes timed out", () => {
       }),
     ]);
   });
+
+  it.each([
+    ["E2B reports it running", () => providerState("running")],
+    ["E2B reports another sandbox", () => providerState("paused", "other")],
+    [
+      "the state cannot be read",
+      () =>
+        jest.mocked(Sandbox.getInfo).mockRejectedValue(new Error("timeout")),
+    ],
+  ])(
+    "connects normally when %s, since a timed-out resume can still finish",
+    async (_label, arrange) => {
+      jest.mocked(resumeTimeoutHoldActive).mockResolvedValue(true);
+      arrange();
+      ensure.mockRejectedValueOnce(new Error("stop after hold check"));
+      await expect(
+        ensureCloudSandboxConnection({
+          userId: "user-1",
+          setSandbox: jest.fn(),
+          context: { triggerRegion: "us-east-1" },
+        }),
+      ).rejects.toThrow("stop after hold check");
+      expect(available).toHaveBeenCalledWith("user-1", "hung-paused");
+      expect(ensure).toHaveBeenCalled();
+    },
+  );
 
   it("resumes as before when the hold does not apply", async () => {
     jest.mocked(resumeTimeoutHoldActive).mockResolvedValue(false);
@@ -1124,5 +1156,6 @@ describe("a workspace whose last two resumes timed out", () => {
       }),
     ).rejects.toThrow("stop after routing");
     expect(jest.mocked(resumeTimeoutHoldActive)).not.toHaveBeenCalled();
+    expect(jest.mocked(Sandbox.getInfo)).not.toHaveBeenCalled();
   });
 });

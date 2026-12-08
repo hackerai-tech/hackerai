@@ -211,10 +211,20 @@ export async function ensureCloudSandboxConnection(options: {
     )
       throw new CloudWorkspaceUnavailableError();
     // Checked before activity is registered: recovery needs 15 quiet minutes.
+    // A timed-out resume can still finish at E2B, so hold only while the
+    // workspace is verifiably paused; a read failure resumes normally.
     if (
       failed &&
       destinationId === failed.sandboxId &&
-      (await resumeTimeoutHoldActive(options.userId, failed, destinationId))
+      (await resumeTimeoutHoldActive(options.userId, failed, destinationId)) &&
+      (await Sandbox.getInfo(destinationId, {
+        ...getE2BClusterRouting(workspaceRegion).createCluster
+          .connectionOptions,
+        requestTimeoutMs: 10_000,
+      }).then(
+        (info) => info.sandboxId === destinationId && info.state === "paused",
+        () => false,
+      ))
     ) {
       options.signal?.throwIfAborted();
       throw new E2BAcquisitionError(

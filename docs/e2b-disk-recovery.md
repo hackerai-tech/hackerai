@@ -252,7 +252,9 @@ recovery.
 When the recorded failures for the pinned workspace are two distinct
 acquisitions in a row that ended only in resume timeouts (504 or a connection
 deadline, no success between them, no other failure kind merged in), and the
-latest is less than two hours old, acquisition sends no resume. It stops
+latest is less than two hours old, and E2B still reports that exact workspace
+as paused (a timed-out resume can finish later; a running workspace or a failed
+state read connects normally), acquisition sends no resume. It stops
 before registering activity and fails the run with
 `workspace_recovery_required`: the Agent, sidebar and attachments say the
 workspace needs recovery, and the existing consent-gated recovery can be
