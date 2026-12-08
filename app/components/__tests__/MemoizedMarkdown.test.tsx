@@ -11,26 +11,37 @@ const mockComponentMaps: { a: MockLink }[] = [];
 const mockRehypePluginLists: unknown[][] = [];
 const mockIsTauri = jest.fn(() => false);
 
+// Stands in for Streamdown's default splitter, which renders each paragraph
+// as its own block. A footnote resolves only within one block.
+const mockDefaultBlocks = (markdown: string) => markdown.split(/(?<=\n\n)/);
+
 jest.mock("streamdown", () => ({
   defaultRemarkPlugins: {},
   // Stands in for Streamdown's raw HTML, sanitize and harden plugins.
   defaultRehypePlugins: { sanitize: "default-sanitize" },
+  parseMarkdownIntoBlocks: (markdown: string) => mockDefaultBlocks(markdown),
   Streamdown: ({
     children,
     components,
     isAnimating,
+    parseMarkdownIntoBlocksFn = mockDefaultBlocks,
     rehypePlugins,
   }: {
     children: string;
     components: { a: MockLink };
     isAnimating: boolean;
+    parseMarkdownIntoBlocksFn?: (markdown: string) => string[];
     rehypePlugins: unknown[];
   }) => {
     mockComponentMaps.push(components);
     mockRehypePluginLists.push(rehypePlugins);
     return (
       <div data-animating={String(isAnimating)} data-testid="streamdown">
-        {children}
+        {parseMarkdownIntoBlocksFn(children).map((block, index) => (
+          <div data-testid="markdown-block" key={index}>
+            {block}
+          </div>
+        ))}
       </div>
     );
   },
@@ -109,6 +120,34 @@ describe("MemoizedMarkdown", () => {
         (plugins) => plugins === mockRehypePluginLists[0],
       ),
     ).toBe(true);
+  });
+
+  // Streamdown keeps a footnote document whole only for ASCII word labels.
+  // Split, the citation renders as literal `[^é]` and the definition is lost.
+  it("keeps footnotes with accented, CJK or dotted labels in one block", () => {
+    for (const label of ["é", "注", "note.1"]) {
+      const { unmount } = render(
+        <MemoizedMarkdown
+          content={`Claim[^${label}].\n\nSecond paragraph.\n\n[^${label}]: The source.`}
+        />,
+      );
+      expect(screen.getByTestId("markdown-block")).toHaveTextContent(
+        `Claim[^${label}]. Second paragraph. [^${label}]: The source.`,
+      );
+      unmount();
+    }
+  });
+
+  // Regex classes in code are not footnotes; forcing one block would re-render
+  // every finished code block on each streamed token.
+  it("keeps the default block splitter for code without footnote definitions", () => {
+    render(
+      <MemoizedMarkdown
+        content={'Run this:\n\n```js\nconst value = /"[^"]*"/;\n```\n\nDone.'}
+      />,
+    );
+
+    expect(screen.getAllByTestId("markdown-block")).toHaveLength(3);
   });
 
   // A URL or path that is not isolated loses its leading/trailing slash to
