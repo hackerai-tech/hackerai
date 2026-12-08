@@ -106,8 +106,12 @@ function createHarness() {
       );
       assert.equal(made.status, 0, made.stderr);
     },
+    // Array.from builds the array in the test's realm: under Jest, node:fs
+    // returns arrays from another realm, which deepEqual tells apart from [].
     transferDirectories: () =>
-      readdirSync(root).filter((entry) => entry.startsWith(".saved-login-")),
+      Array.from(readdirSync(root)).filter((entry) =>
+        entry.startsWith(".saved-login-"),
+      ),
     protectedSessions: () =>
       existsSync(`${root}/protected-sessions`)
         ? readFileSync(`${root}/protected-sessions`, "utf8").trim().split("\n")
