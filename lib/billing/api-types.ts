@@ -4,6 +4,7 @@ import type {
 } from "@/lib/billing/cancellation-reasons";
 import type {
   DowngradeOfferIneligibilityReason,
+  DowngradeOfferTiming,
   PauseDurationMonths,
   PauseOfferIneligibilityReason,
 } from "@/lib/billing/retention-offers";
@@ -118,7 +119,16 @@ export type RetentionDowngradeOffer =
       targetAmountDollars?: number;
       currentAmountDollars?: number;
       currency?: string;
-      /** When the cheaper plan takes effect: the current paid-through date (ms). */
+      /**
+       * `period_end`: keep the current plan, then renew at the cheaper price.
+       * `now`: the renewal payment failed, so accepting cancels the unpaid
+       * plan and the cheaper plan starts through checkout.
+       */
+      timing: DowngradeOfferTiming;
+      /**
+       * When a scheduled switch takes effect: the current paid-through date
+       * (ms). Absent for `now`.
+       */
       effectiveAt?: number;
       /**
        * Stripe's preview of the first invoice on the cheaper plan, present
@@ -152,16 +162,35 @@ export type DowngradeSubscriptionInput = {
   offerImpressionId?: string;
 };
 
-export type DowngradeSubscriptionResult = {
-  scheduled: true;
-  /** When the cheaper plan takes effect (ms). */
-  effectiveAt: number;
+type DowngradeSubscriptionTarget = {
   fromTier?: SubscriptionTier;
   toTier: SubscriptionTier;
   toPlan: string;
   targetAmountDollars?: number;
   currency?: string;
 };
+
+export type ScheduledDowngradeSubscriptionResult =
+  DowngradeSubscriptionTarget & {
+    scheduled: true;
+    timing: "period_end";
+    /** When the cheaper plan takes effect (ms). */
+    effectiveAt: number;
+  };
+
+export type ImmediateDowngradeSubscriptionResult =
+  DowngradeSubscriptionTarget & {
+    /**
+     * The unpaid plan is canceled. The cheaper plan starts only once the
+     * customer completes checkout for `toPlan`.
+     */
+    scheduled: false;
+    timing: "now";
+    checkoutRequired: true;
+  };
+
+export type DowngradeSubscriptionResult =
+  ScheduledDowngradeSubscriptionResult | ImmediateDowngradeSubscriptionResult;
 
 /** A plan change already scheduled on the subscription. */
 export type SubscriptionPendingPlanChange = {

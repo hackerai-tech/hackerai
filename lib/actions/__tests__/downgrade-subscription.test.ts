@@ -23,6 +23,7 @@ const mockPauseFlag = jest.fn();
 const mockDowngradePolicy = jest.fn();
 const mockPostHogEvent = jest.fn();
 const mockPostHogWarn = jest.fn();
+const mockCancelSubscriptionAction = jest.fn();
 
 jest.mock("@/app/api/stripe", () => ({
   stripe: {
@@ -42,6 +43,11 @@ jest.mock("@/app/api/stripe", () => ({
 
 jest.mock("@/lib/actions/billing-context", () => ({
   getBillingActionContext: mockGetBillingActionContext,
+}));
+
+jest.mock("@/lib/actions/cancel-subscription", () => ({
+  __esModule: true,
+  default: mockCancelSubscriptionAction,
 }));
 
 jest.mock("@/lib/db/convex-client", () => ({
@@ -197,6 +203,7 @@ describe("downgradeSubscriptionAction", () => {
       }),
     ).resolves.toEqual({
       scheduled: true,
+      timing: "period_end",
       effectiveAt: PERIOD_END_SECONDS * 1000,
       fromTier: "pro-plus",
       toTier: "pro",
@@ -274,6 +281,82 @@ describe("downgradeSubscriptionAction", () => {
     // Attribution stays out of Stripe; it is analytics only.
     expect(JSON.stringify(mockUpdateSchedule.mock.calls)).not.toContain(
       OFFER_IMPRESSION_ID,
+    );
+    expect(mockCancelSubscriptionAction).not.toHaveBeenCalled();
+  });
+
+  it("cancels a failed renewal and hands the cheaper plan to checkout", async () => {
+    mockListSubscriptions.mockResolvedValue({
+      data: [proPlusSubscription({ status: "past_due" })],
+    } as never);
+    mockCancelSubscriptionAction.mockResolvedValue({
+      canceled: true,
+      cancelAtPeriodEnd: false,
+      alreadyScheduled: false,
+    } as never);
+    const { default: downgradeSubscriptionAction } =
+      await import("../downgrade-subscription");
+
+    await expect(
+      downgradeSubscriptionAction({
+        ...validInput,
+        offerImpressionId: OFFER_IMPRESSION_ID,
+      }),
+    ).resolves.toEqual({
+      scheduled: false,
+      timing: "now",
+      checkoutRequired: true,
+      fromTier: "pro-plus",
+      toTier: "pro",
+      toPlan: "pro-monthly-plan",
+      targetAmountDollars: 25,
+      currency: "usd",
+    });
+
+    // The plain cancellation stops retries, voids the renewal invoice, and
+    // records the reason; it must refuse anything but an immediate cancel.
+    expect(mockCancelSubscriptionAction).toHaveBeenCalledWith(
+      { cancellationReason: validInput.cancellationReason },
+      { immediateRetentionDowngrade: true },
+    );
+    // Nothing is scheduled, and the reason is not marked as retained: the
+    // cheaper plan exists only once checkout completes.
+    expect(mockCreateSchedule).not.toHaveBeenCalled();
+    expect(mockCreateInvoicePreview).not.toHaveBeenCalled();
+    expect(mockConvexMutation).not.toHaveBeenCalled();
+    expect(mockPostHogEvent).toHaveBeenCalledWith(
+      PAID_FUNNEL_EVENTS.retentionOfferAccepted,
+      expect.objectContaining({
+        retention_offer: "downgrade",
+        downgrade_offer_timing: "now",
+        subscription_status: "past_due",
+        to_plan: "pro-monthly-plan",
+        downgrade_offer_impression_id: OFFER_IMPRESSION_ID,
+        $insert_id: `${PAID_FUNNEL_EVENTS.retentionOfferAccepted}:downgrade:now:sub_pp`,
+      }),
+    );
+    expect(mockPostHogEvent).not.toHaveBeenCalledWith(
+      PAID_FUNNEL_EVENTS.retentionDowngradeScheduled,
+      expect.anything(),
+    );
+  });
+
+  it("reports no acceptance when the failed renewal cannot be canceled", async () => {
+    mockListSubscriptions.mockResolvedValue({
+      data: [proPlusSubscription({ status: "unpaid" })],
+    } as never);
+    mockCancelSubscriptionAction.mockRejectedValue(
+      new Error(BILLING_ERRORS.retentionOfferUnavailable) as never,
+    );
+    const { default: downgradeSubscriptionAction } =
+      await import("../downgrade-subscription");
+
+    await expect(downgradeSubscriptionAction(validInput)).rejects.toThrow(
+      BILLING_ERRORS.retentionOfferUnavailable,
+    );
+    expect(mockPostHogEvent).not.toHaveBeenCalledWith(
+      PAID_FUNNEL_EVENTS.retentionOfferAccepted,
+      expect.anything(),
     );
   });
 

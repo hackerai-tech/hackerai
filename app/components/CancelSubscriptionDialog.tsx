@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useUpgrade } from "@/app/hooks/useUpgrade";
 import {
   cancelSubscription,
   downgradeSubscription,
@@ -23,6 +24,7 @@ import type {
   DowngradeSubscriptionResult,
   PauseSubscriptionResult,
   RetentionOffers,
+  ScheduledDowngradeSubscriptionResult,
 } from "@/lib/billing/api-types";
 import { toast } from "sonner";
 import {
@@ -50,6 +52,7 @@ import {
 } from "@/lib/billing/cancellation-reasons";
 import {
   PAUSE_DURATION_MONTH_OPTIONS,
+  RETENTION_DOWNGRADE_CHECKOUT_SOURCE,
   type PauseDurationMonths,
   type RetentionOfferType,
 } from "@/lib/billing/retention-offers";
@@ -57,6 +60,7 @@ import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 import {
   PAID_FUNNEL_EVENTS,
   paidFunnelProperties,
+  type PaidFunnelPlan,
 } from "@/lib/analytics/paid-funnel";
 import { cn } from "@/lib/utils";
 
@@ -65,7 +69,7 @@ type CancelSubscriptionDialogProps = {
   onOpenChange: (open: boolean) => void;
   onCancellationCompleted?: (result: CancellationResult) => void;
   onPauseScheduled?: (result: PauseSubscriptionResult) => void;
-  onDowngradeApplied?: (result: DowngradeSubscriptionResult) => void;
+  onDowngradeApplied?: (result: ScheduledDowngradeSubscriptionResult) => void;
 };
 
 type CancellationResult = {
@@ -152,6 +156,13 @@ function shownOfferTypes(offers: RetentionOffers): RetentionOfferType[] {
   return types;
 }
 
+/** Cheaper plans the retention offer can send someone to checkout for. */
+function downgradeCheckoutPlan(plan: string): PaidFunnelPlan | undefined {
+  return plan === "pro-monthly-plan" || plan === "pro-plus-monthly-plan"
+    ? plan
+    : undefined;
+}
+
 /** One opaque id per downgrade offer impression, joined to the server event. */
 function createOfferImpressionId(): string | undefined {
   return globalThis.crypto?.randomUUID?.();
@@ -178,6 +189,7 @@ export const CancelSubscriptionDialog = ({
   onDowngradeApplied,
 }: CancelSubscriptionDialogProps) => {
   const { subscription } = useGlobalState();
+  const { handleUpgrade, upgradeLoading } = useUpgrade();
   const [isProcessing, setIsProcessing] = useState(false);
   const [isLoadingOffers, setIsLoadingOffers] = useState(false);
   const [reasonCategory, setReasonCategory] = useState<
@@ -323,10 +335,15 @@ export const CancelSubscriptionDialog = ({
             ? nextOffers.downgrade.targetTier
             : undefined,
           downgrade_offer_impression_id: impressionId,
+          downgrade_offer_timing: nextOffers.downgrade.eligible
+            ? nextOffers.downgrade.timing
+            : undefined,
           downgrade_charge_display: nextOffers.downgrade.eligible
-            ? nextOffers.downgrade.renewalCharge
-              ? "stripe_invoice_preview"
-              : "regular_rate"
+            ? nextOffers.downgrade.timing === "now"
+              ? "checkout"
+              : nextOffers.downgrade.renewalCharge
+                ? "stripe_invoice_preview"
+                : "regular_rate"
             : undefined,
           pause_effective_at: nextOffers.pause.pauseEffectiveAt
             ? new Date(nextOffers.pause.pauseEffectiveAt).toISOString()
@@ -413,6 +430,25 @@ export const CancelSubscriptionDialog = ({
     selectedPauseMonths,
   ]);
 
+  // The unpaid plan is already canceled. Checkout starts the cheaper plan
+  // with a payment method that works; a failed or abandoned checkout leaves
+  // the customer on Free with a button to try again.
+  const startDowngradeCheckout = useCallback(
+    async (toPlan: string) => {
+      const plan = downgradeCheckoutPlan(toPlan);
+      if (!plan) {
+        toast.error("Choose a plan from the pricing page to continue");
+        return;
+      }
+      await handleUpgrade(plan, undefined, undefined, "free", {
+        source: RETENTION_DOWNGRADE_CHECKOUT_SOURCE,
+        surface: OFFER_ANALYTICS_CONTEXT.surface,
+        ...(reasonCategory && { reason: reasonCategory }),
+      });
+    },
+    [handleUpgrade, reasonCategory],
+  );
+
   const handleAcceptDowngrade = useCallback(async () => {
     const trimmedReasonDetails = reasonDetails.trim();
     if (!reasonCategory || !reasonSubcategory || !trimmedReasonDetails) {
@@ -439,8 +475,15 @@ export const CancelSubscriptionDialog = ({
         return;
       }
       setOfferResult({ type: "downgrade", result });
-      onDowngradeApplied?.(result);
-      toast.success(`Switch to ${getPlanDisplayName(result.toTier)} scheduled`);
+      if (result.scheduled) {
+        onDowngradeApplied?.(result);
+        toast.success(
+          `Switch to ${getPlanDisplayName(result.toTier)} scheduled`,
+        );
+      } else {
+        onCancellationCompleted?.({ cancelAtPeriodEnd: false });
+        void startDowngradeCheckout(result.toPlan);
+      }
     } catch (error) {
       if (!openRef.current || requestIdRef.current !== requestId) {
         return;
@@ -455,10 +498,12 @@ export const CancelSubscriptionDialog = ({
     }
   }, [
     downgradeImpressionId,
+    onCancellationCompleted,
     onDowngradeApplied,
     reasonCategory,
     reasonDetails,
     reasonSubcategory,
+    startDowngradeCheckout,
   ]);
 
   const handleAcceptSelectedOffer = useCallback(() => {
@@ -612,6 +657,10 @@ export const CancelSubscriptionDialog = ({
   const subcategoryMissing = showValidation && !reasonSubcategory;
   const periodEndDate = formatLongDate(cancellationResult?.currentPeriodEnd);
   const canceledImmediately = cancellationResult?.cancelAtPeriodEnd === false;
+  const downgradeCheckoutResult =
+    offerResult?.type === "downgrade" && !offerResult.result.scheduled
+      ? offerResult.result
+      : null;
   const isConfirmStep = step === "confirm";
   const isDetailsStep = step === "details";
   const isOfferStep = step === "offer";
@@ -628,7 +677,9 @@ export const CancelSubscriptionDialog = ({
     : offerResult
       ? offerResult.type === "pause"
         ? "Pause scheduled"
-        : "Switch scheduled"
+        : downgradeCheckoutResult
+          ? "Finish your switch"
+          : "Switch scheduled"
       : isConfirmStep
         ? "Final confirmation"
         : isOfferStep
@@ -677,12 +728,15 @@ export const CancelSubscriptionDialog = ({
   );
   const downgradeChargeDate =
     formatLongDate(downgradeRenewalCharge?.chargeAt) ?? downgradeEffectiveDate;
+  const downgradeStartsNow = downgradeOffer?.timing === "now";
   const isLowRecurringUse =
     reasonSubcategory === "too_expensive_low_frequency" ||
     reasonCategory === "not_using_enough";
   const primaryOfferLabel =
     selectedOffer === "downgrade" && downgradeTargetName
-      ? `Switch to ${downgradeTargetName}`
+      ? downgradeStartsNow
+        ? `Continue to ${downgradeTargetName} checkout`
+        : `Switch to ${downgradeTargetName}`
       : `Pause for ${pluralizeMonths(selectedPauseMonths)}`;
 
   return (
@@ -709,7 +763,55 @@ export const CancelSubscriptionDialog = ({
           </button>
         </div>
 
-        {offerResult ? (
+        {downgradeCheckoutResult ? (
+          <>
+            <div className="min-h-0 flex-1 overflow-y-auto px-6 py-7 sm:px-8">
+              <DialogHeader className="gap-3 text-left sm:text-left">
+                <DialogTitle className="text-3xl leading-tight font-semibold sm:text-4xl">
+                  {`Start ${getPlanDisplayName(downgradeCheckoutResult.toTier)} at checkout`}
+                </DialogTitle>
+                <DialogDescription className="text-base leading-7">
+                  {`Your ${planName} subscription is canceled and we won't retry the failed renewal payment. ${getPlanDisplayName(
+                    downgradeCheckoutResult.toTier,
+                  )}${
+                    formatMoney(
+                      downgradeCheckoutResult.targetAmountDollars,
+                      downgradeCheckoutResult.currency,
+                    )
+                      ? ` (${formatMoney(
+                          downgradeCheckoutResult.targetAmountDollars,
+                          downgradeCheckoutResult.currency,
+                        )}/month)`
+                      : ""
+                  } starts as soon as you complete checkout. If checkout didn't open, continue below.`}
+                </DialogDescription>
+              </DialogHeader>
+            </div>
+            <DialogFooter className="gap-2 border-t border-border px-6 py-5 sm:px-8">
+              <Button
+                variant="ghost"
+                className="h-11 w-full sm:w-auto"
+                onClick={handleOfferResultDone}
+                disabled={upgradeLoading}
+              >
+                Not now
+              </Button>
+              <Button
+                className="h-11 w-full sm:w-56"
+                onClick={() =>
+                  void startDowngradeCheckout(downgradeCheckoutResult.toPlan)
+                }
+                disabled={upgradeLoading}
+              >
+                {upgradeLoading ? (
+                  <Loader2 className="size-4 animate-spin" />
+                ) : (
+                  "Continue to checkout"
+                )}
+              </Button>
+            </DialogFooter>
+          </>
+        ) : offerResult ? (
           <>
             <div className="min-h-0 flex-1 overflow-y-auto px-6 py-7 sm:px-8">
               <DialogHeader className="gap-3 text-left sm:text-left">
@@ -730,8 +832,11 @@ export const CancelSubscriptionDialog = ({
                         "the resume date"
                       }. You can resume sooner or cancel the pause from Account settings.`
                     : `You keep ${planName} until ${
-                        formatLongDate(offerResult.result.effectiveAt) ??
-                        "the end of your current billing period"
+                        formatLongDate(
+                          offerResult.result.scheduled
+                            ? offerResult.result.effectiveAt
+                            : undefined,
+                        ) ?? "the end of your current billing period"
                       }. From then your plan is ${getPlanDisplayName(
                         offerResult.result.toTier,
                       )}${
@@ -799,7 +904,9 @@ export const CancelSubscriptionDialog = ({
                   {downgradeOffer && pauseOffer
                     ? "Pick an option. Your chats, files, and settings stay as they are."
                     : downgradeOffer
-                      ? "Nothing changes until your renewal. Your chats, files, and settings stay as they are."
+                      ? downgradeStartsNow
+                        ? `Your ${planName} renewal payment didn't go through. Your chats, files, and settings stay as they are.`
+                        : "Nothing changes until your renewal. Your chats, files, and settings stay as they are."
                       : "No charges while paused. Your plan comes back automatically with the same price and your saved card."}
                 </DialogDescription>
               </DialogHeader>
@@ -834,9 +941,11 @@ export const CancelSubscriptionDialog = ({
                         {isLowRecurringUse
                           ? "A lighter plan for the months you use it less. "
                           : ""}
-                        {downgradeEffectiveDate
-                          ? `Keep ${planName} until ${downgradeEffectiveDate}, then renew as ${downgradeTargetName}. Nothing changes today.`
-                          : `Keep ${planName} until your renewal, then switch to ${downgradeTargetName}. Nothing changes today.`}
+                        {downgradeStartsNow
+                          ? `Start ${downgradeTargetName} today instead. We cancel the unpaid ${planName} renewal so it isn't charged, and you pay for ${downgradeTargetName} at checkout.`
+                          : downgradeEffectiveDate
+                            ? `Keep ${planName} until ${downgradeEffectiveDate}, then renew as ${downgradeTargetName}. Nothing changes today.`
+                            : `Keep ${planName} until your renewal, then switch to ${downgradeTargetName}. Nothing changes today.`}
                       </span>
                       {downgradeChargeAmount || downgradeTargetPrice ? (
                         <span
@@ -860,7 +969,7 @@ export const CancelSubscriptionDialog = ({
                               )}
                             </span>
                           </span>
-                          {downgradeChargeDate ? (
+                          {downgradeStartsNow || downgradeChargeDate ? (
                             <span className="shrink-0 text-right">
                               <span className="block text-xs text-muted-foreground">
                                 {downgradeChargeAmount
@@ -868,7 +977,9 @@ export const CancelSubscriptionDialog = ({
                                   : "Starts"}
                               </span>
                               <span className="block text-sm font-medium text-foreground">
-                                {downgradeChargeDate}
+                                {downgradeStartsNow
+                                  ? "Today"
+                                  : downgradeChargeDate}
                               </span>
                             </span>
                           ) : null}
@@ -882,7 +993,9 @@ export const CancelSubscriptionDialog = ({
                                   ? ` ${downgradeTargetName} is ${downgradeTargetPrice}/month.`
                                   : ""
                               }`
-                            : "Regular monthly rate, before any tax, discounts, or account credit. Your invoice shows the exact charge."}
+                            : downgradeStartsNow
+                              ? "Regular monthly rate, before any tax or discounts. Checkout shows the exact charge."
+                              : "Regular monthly rate, before any tax, discounts, or account credit. Your invoice shows the exact charge."}
                         </span>
                       ) : null}
                     </span>

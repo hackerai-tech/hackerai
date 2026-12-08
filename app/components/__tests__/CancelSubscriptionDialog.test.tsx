@@ -11,6 +11,7 @@ const mockDowngradeSubscription = jest.fn();
 const mockReloadWithEntitlementRefresh = jest.fn();
 const mockCaptureAuthenticatedEvent = jest.fn();
 const mockToastSuccess = jest.fn();
+const mockHandleUpgrade = jest.fn();
 
 jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({
@@ -23,6 +24,13 @@ jest.mock("@/lib/billing/client", () => ({
   getRetentionOffers: mockGetRetentionOffers,
   pauseSubscription: mockPauseSubscription,
   downgradeSubscription: mockDowngradeSubscription,
+}));
+
+jest.mock("@/app/hooks/useUpgrade", () => ({
+  useUpgrade: () => ({
+    handleUpgrade: mockHandleUpgrade,
+    upgradeLoading: false,
+  }),
 }));
 
 jest.mock("@/lib/auth/entitlement-refresh-navigation", () => ({
@@ -66,6 +74,7 @@ function retentionOffers(
     pause?: boolean;
     downgrade?: boolean;
     renewalCharge?: boolean;
+    downgradeNow?: boolean;
   } = {},
 ) {
   const pause = overrides.pause ?? true;
@@ -79,7 +88,8 @@ function retentionOffers(
           targetAmountDollars: 25,
           currentAmountDollars: 60,
           currency: "usd",
-          effectiveAt: PAUSE_EFFECTIVE_AT,
+          timing: overrides.downgradeNow ? "now" : "period_end",
+          ...(!overrides.downgradeNow && { effectiveAt: PAUSE_EFFECTIVE_AT }),
           ...(overrides.renewalCharge && {
             renewalCharge: {
               amountDollars: 27.5,
@@ -321,6 +331,7 @@ describe("CancelSubscriptionDialog", () => {
     );
     mockDowngradeSubscription.mockResolvedValue({
       scheduled: true,
+      timing: "period_end",
       effectiveAt: PAUSE_EFFECTIVE_AT,
       fromTier: "pro-plus",
       toTier: "pro",
@@ -394,6 +405,106 @@ describe("CancelSubscriptionDialog", () => {
 
     await user.click(screen.getByRole("button", { name: "Done" }));
     expect(mockReloadWithEntitlementRefresh).not.toHaveBeenCalled();
+    expect(mockHandleUpgrade).not.toHaveBeenCalled();
+  });
+
+  it("offers a failed renewal the cheaper plan today through checkout", async () => {
+    mockGetRetentionOffers.mockResolvedValue(
+      retentionOffers({
+        pause: false,
+        downgrade: true,
+        downgradeNow: true,
+      }) as never,
+    );
+    mockDowngradeSubscription.mockResolvedValue({
+      scheduled: false,
+      timing: "now",
+      checkoutRequired: true,
+      fromTier: "pro-plus",
+      toTier: "pro",
+      toPlan: "pro-monthly-plan",
+      targetAmountDollars: 25,
+      currency: "usd",
+    } as never);
+    const onDowngradeApplied = jest.fn();
+    const onCancellationCompleted = jest.fn();
+    const user = userEvent.setup();
+
+    render(
+      <CancelSubscriptionDialog
+        open={true}
+        onOpenChange={jest.fn()}
+        onDowngradeApplied={onDowngradeApplied}
+        onCancellationCompleted={onCancellationCompleted}
+      />,
+    );
+
+    await completeSurvey(user);
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Switch to a cheaper plan instead?",
+      }),
+    ).toBeVisible();
+    expect(screen.getByText(/renewal payment didn't go through/)).toBeVisible();
+    // No promise that nothing changes today: the unpaid plan is canceled.
+    expect(screen.queryByText(/Nothing changes today/)).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/We cancel the unpaid Pro renewal so it isn't charged/),
+    ).toBeVisible();
+    const summary = screen.getByTestId("downgrade-renewal-summary");
+    expect(summary).toHaveTextContent("$25/month");
+    expect(summary).toHaveTextContent("StartsToday");
+    expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+      PAID_FUNNEL_EVENTS.retentionOfferImpressed,
+      expect.objectContaining({
+        downgrade_offer_timing: "now",
+        downgrade_charge_display: "checkout",
+      }),
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "Continue to Pro checkout" }),
+    );
+
+    expect(mockDowngradeSubscription).toHaveBeenCalledWith({
+      cancellationReason: {
+        reasonCategory: "not_using_enough",
+        reasonSubcategory: "too_expensive_low_frequency",
+        reasonDetails: "Busy with a contract for a while",
+      },
+      offerImpressionId: OFFER_IMPRESSION_ID,
+    });
+    // The account shows the canceled plan, not a scheduled switch.
+    expect(onCancellationCompleted).toHaveBeenCalledWith({
+      cancelAtPeriodEnd: false,
+    });
+    expect(onDowngradeApplied).not.toHaveBeenCalled();
+    const checkoutArgs = [
+      "pro-monthly-plan",
+      undefined,
+      undefined,
+      "free",
+      {
+        source: "retention_downgrade",
+        surface: "cancel_subscription_dialog",
+        reason: "not_using_enough",
+      },
+    ];
+    expect(mockHandleUpgrade).toHaveBeenCalledWith(...checkoutArgs);
+
+    // If checkout does not open, the customer can retry from the dialog.
+    expect(
+      await screen.findByRole("heading", { name: "Start Pro at checkout" }),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/We won't retry the failed renewal payment/i),
+    ).toBeVisible();
+    await user.click(
+      screen.getByRole("button", { name: "Continue to checkout" }),
+    );
+    expect(mockHandleUpgrade).toHaveBeenCalledTimes(2);
+    expect(mockHandleUpgrade).toHaveBeenLastCalledWith(...checkoutArgs);
   });
 
   it("shows the regular rate without a preview and keeps every cancel exit", async () => {

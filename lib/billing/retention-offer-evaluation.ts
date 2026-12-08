@@ -380,10 +380,13 @@ export function buildRetentionOffers(
             ...(downgradeTarget.currency && {
               currency: downgradeTarget.currency,
             }),
-            ...(periodEndMs && { effectiveAt: periodEndMs }),
-            ...(renewalPreview?.status === "verified" && {
-              renewalCharge: renewalPreview.charge,
-            }),
+            timing: downgrade.timing,
+            ...(downgrade.timing === "period_end" &&
+              periodEndMs && { effectiveAt: periodEndMs }),
+            ...(downgrade.timing === "period_end" &&
+              renewalPreview?.status === "verified" && {
+                renewalCharge: renewalPreview.charge,
+              }),
           }
         : {
             eligible: false,
@@ -421,6 +424,7 @@ export function retentionOfferEvaluationProperties(
         : "no_downgrade_target"
       : downgrade.reason,
     downgrade_target_plan: downgradeTarget?.lookupKey,
+    downgrade_offer_timing: downgrade.eligible ? downgrade.timing : undefined,
     stripe_subscription_id: subscription.id,
     stripe_price_id: subscription.priceId,
   };
