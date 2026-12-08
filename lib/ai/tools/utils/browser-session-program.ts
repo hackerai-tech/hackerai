@@ -88,6 +88,55 @@ def cleanup(report=False):
             if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid():
                 shutil.rmtree(shim_root)
 
+def session_name(value):
+    if not value or len(value) > 80 or any(c in value for c in '/\x00\r\n'):
+        raise RuntimeError('Invalid browser session name')
+    return value
+
+def real_cli():
+    """The real CLI, never this root's gate wrapper: worker commands bypass the pause."""
+    for entry in os.environ.get('PATH', '').split(os.pathsep):
+        candidate = pathlib.Path(entry or '.') / 'agent-browser'
+        if shim_root in candidate.parents:
+            continue
+        if candidate.is_file() and os.access(str(candidate), os.X_OK):
+            return str(candidate)
+    raise RuntimeError('agent-browser unavailable')
+
+def cli(name, *args, timeout=30, capture=False):
+    env = dict(os.environ, AGENT_BROWSER_SOCKET_DIR=str(root / 'sockets'),
+               AGENT_BROWSER_CONFIG=str(root / 'config.json'), AGENT_BROWSER_RESTORE_SAVE='never')
+    for key in ('AGENT_BROWSER_SESSION', 'AGENT_BROWSER_SESSION_NAME', 'AGENT_BROWSER_PROFILE',
+                'AGENT_BROWSER_STATE', 'AGENT_BROWSER_RESTORE', 'AGENT_BROWSER_NAMESPACE',
+                'AGENT_BROWSER_CDP', 'AGENT_BROWSER_AUTO_CONNECT', 'AGENT_BROWSER_PROVIDER',
+                'HACKERAI_SAVED_LOGIN_STATE'):
+        env.pop(key, None)
+    return subprocess.run([real_cli(), '--session', name, *args], env=env,
+                          stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                          timeout=timeout, check=True)
+
+def protect(name):
+    """Mark a session as holding a saved login; the gate wrapper reads this."""
+    path = root / 'protected-sessions'
+    names = set(path.read_text().split('\n')) if path.exists() else set()
+    names.discard('')
+    names.add(name)
+    temporary = root / ('.protected-sessions-' + os.urandom(12).hex())
+    fd = os.open(str(temporary), os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as output:
+        output.write('\n'.join(sorted(names)) + '\n')
+    os.replace(str(temporary), str(path))
+
+def transfer_directory():
+    """A fresh private directory for one state file; the caller removes it in finally.
+    The daemon writes 0644 files, so only this 0700 directory keeps them private
+    (the Agent runs as the same user, so the file must also be short-lived)."""
+    os.umask(0o077)
+    directory = root / ('.saved-login-' + os.urandom(12).hex())
+    directory.mkdir(mode=0o700)
+    return directory
+
 if action == 'prepare':
     os.umask(0o077)
     root.mkdir(mode=0o700)
@@ -133,6 +182,19 @@ for arg in sys.argv[1:]:
         args.append(arg)
 if skip_next or not name or len(name) > 80 or any(c in name for c in '/\\x00\\r\\n'):
     raise RuntimeError('Invalid browser session name')
+protected = root / 'protected-sessions'
+if protected.exists() and name in protected.read_text().split('\\n'):
+    # A saved login lives in this session. Refuse every command, flag and
+    # variable that prints or exports its values or hands out the raw browser,
+    # wherever the token appears (option values are not parsed).
+    flags = ('--state', '--profile', '--restore', '--restore-save', '--session-name',
+             '--cdp', '--auto-connect', '--provider', '-p')
+    if (any(arg in ('state', 'cookies', 'storage', 'auth', 'connect', 'cdp-url', 'har', 'requests', 'request')
+            or arg in flags or arg.startswith(tuple(flag + '=' for flag in flags)) for arg in args)
+            or any(os.environ.get(key) for key in ('AGENT_BROWSER_STATE', 'AGENT_BROWSER_PROFILE', 'AGENT_BROWSER_RESTORE',
+                   'AGENT_BROWSER_SESSION_NAME', 'AGENT_BROWSER_CDP', 'AGENT_BROWSER_AUTO_CONNECT', 'AGENT_BROWSER_PROVIDER'))):
+        print('This browser session holds a saved login, so this command was not executed. Commands that read or export its cookies, storage, saved state or request headers, or attach another browser, are refused. Use the page itself: open, snapshot, click, fill, get text.', file=sys.stderr)
+        sys.exit(75)
 if verify.exists() and active.read_text().strip() != name:
     raise RuntimeError('Snapshot the current browser before changing sessions')
 sys.argv = [sys.argv[0], '--session', name, *args]
@@ -583,6 +645,77 @@ elif action in ('pause', 'resume'):
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+elif action == 'save-login':
+    # Worker only: export the live session the user signed in to. The daemon
+    # seals the file with its own run key; the bytes go to this command's
+    # stdout, which only the worker reads.
+    validate()
+    name = session_name(sys.argv[3])
+    protect(name)
+    socket_path = root / 'sockets' / (name + '.sock')
+    try:
+        info = socket_path.lstat()
+    except FileNotFoundError:
+        sys.exit(3)
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        sys.exit(3)
+    directory = transfer_directory()
+    try:
+        cli(name, 'state', 'save', str(directory / 'state.json'))
+        sealed = directory / 'state.json.enc'
+        # A daemon started without a key writes plaintext; never export that.
+        if (directory / 'state.json').exists() or not sealed.exists():
+            sys.exit(4)
+        info = sealed.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4194304:
+            sys.exit(4)
+        print(__import__('base64').b64encode(sealed.read_bytes()).decode())
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+elif action == 'load-login':
+    # Worker only: the state arrives sealed with the run key in this process's
+    # environment and exists on disk only for the load call.
+    validate()
+    name = session_name(sys.argv[3])
+    sealed = __import__('base64').b64decode(os.environ['HACKERAI_SAVED_LOGIN_STATE'], validate=True)
+    protect(name)
+    directory = transfer_directory()
+    try:
+        path = directory / 'state.json.enc'
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as output:
+            output.write(sealed)
+        cli(name, 'state', 'load', str(path))
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+elif action == 'check-login':
+    # Worker only: open the check page and report where it landed (origin and
+    # path, never the query) and whether the identity marker appeared.
+    validate()
+    name = session_name(sys.argv[3])
+    url, marker = sys.argv[4], (sys.argv[5] if len(sys.argv) > 5 else '')
+    parse = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit
+    landed, found = None, None
+    try:
+        cli(name, 'open', url)
+        deadline = time.monotonic() + 5
+        while True:
+            current = cli(name, 'get', 'url', capture=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
+            parts = parse(current)
+            landed = parts.scheme + '://' + parts.netloc + parts.path
+            if not marker:
+                break
+            text = cli(name, 'get', 'text', 'body', capture=True, timeout=10).stdout.decode('utf-8', 'replace')
+            found = marker in text
+            if found or time.monotonic() >= deadline:
+                break
+            time.sleep(1)
+    except Exception:
+        pass  # Reported as unmeasured; the worker treats it as unknown.
+    print(json.dumps({'url': landed, 'marker': found}))
+elif action == 'close-login':
+    validate()
+    cli(session_name(sys.argv[3]), 'close', timeout=15)
 else:
     raise RuntimeError('Unknown browser session action')
 `;
@@ -601,5 +734,22 @@ export function browserSessionCommand(
     args.push(String(expiresAt / 1000), BROWSER_SESSION_PROGRAM);
     args.push(gate ? "gate" : "");
   }
+  return `python3 -c ${args.map(quote).join(" ")}`;
+}
+
+/**
+ * Worker-only saved login commands. Arguments are a session name, a check URL
+ * and a marker, never a value: load-login reads its sealed state from the
+ * HACKERAI_SAVED_LOGIN_STATE environment variable.
+ */
+export function savedLoginCommand(
+  action: "save-login" | "load-login" | "check-login" | "close-login",
+  directory: string,
+  sessionName: string,
+  check?: { url: string; marker?: string },
+): string {
+  const args = [BROWSER_SESSION_PROGRAM, action, directory, sessionName];
+  if (action === "check-login" && check)
+    args.push(check.url, ...(check.marker ? [check.marker] : []));
   return `python3 -c ${args.map(quote).join(" ")}`;
 }

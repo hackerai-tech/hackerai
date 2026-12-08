@@ -89,6 +89,8 @@ const privateSession = v.object({
   controlledSessionName: v.union(v.string(), v.null()),
   // Parent runs only: when an uncontrolled handoff may be closed as abandoned.
   abandonAfter: v.optional(v.number()),
+  // A "Save this login" request waits for the worker (taken with its claim).
+  loginSavePending: v.optional(v.boolean()),
   expiresAt: v.number(),
   updatedAt: v.number(),
 });
@@ -329,6 +331,7 @@ export const getForBackend = query({
       state: publicView(row).state,
       grantExpiresAt: row.grant_expires_at ?? null,
       controlledSessionName: row.controlled_session_name ?? null,
+      ...(row.login_save_request && { loginSavePending: true }),
       expiresAt: row.expires_at,
       updatedAt: row.updated_at,
     };

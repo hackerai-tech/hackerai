@@ -1,5 +1,7 @@
 import { createCloudNetworkPrompt } from "@/lib/cloud-network/prompt";
 import { BrowserSessions } from "./utils/browser-sessions";
+import { guardSavedLoginOutput } from "@/lib/saved-logins/shared/output-guard";
+import type { SavedLoginRunHooks } from "@/lib/saved-logins/shared/run-hooks";
 import { createBrowserHandoff } from "./browser-handoff";
 import { DefaultSandboxManager } from "./utils/sandbox-manager";
 import {
@@ -133,6 +135,9 @@ export type CreateToolsRuntimePolicy = {
   /** With `renewFileViewPreviewUrls`: the user image URLs this run's
    * `processMessageFiles` call obtained from the owner-checked lookup. */
   ownerCheckedUserImageUrls?: readonly OwnerCheckedUserImageUrl[];
+  /** Durable parent Agent runs with saved logins enabled for this user:
+   * saving from a takeover, loading the chat's logins, and redaction. */
+  savedLogins?: SavedLoginRunHooks<AnySandbox>;
 };
 
 export type SandboxSessionUsage = {
@@ -331,10 +336,19 @@ export const createTools = (
         runtimePolicy.onBrowserHandoffAbandoned,
       )
     : undefined;
+  const savedLogins = browserSessions ? runtimePolicy.savedLogins : undefined;
+  const savedLoginOutput = savedLogins
+    ? guardSavedLoginOutput(writer, savedLogins.redactor)
+    : undefined;
+  if (savedLogins && browserSessions) {
+    browserSessions.setLoginSaveHandler((sessionId, exportState) =>
+      savedLogins.saveFromHandoff(sessionId, exportState),
+    );
+  }
   const context: ToolContext = {
     browserSessions,
     sandboxManager,
-    writer,
+    writer: savedLoginOutput?.writer ?? writer,
     userLocation,
     todoManager,
     userID,
@@ -463,9 +477,12 @@ export const createTools = (
       ...(runtimePolicy.additionalTools?.(context) ?? {}),
     };
 
-    const guardedTools = browserSessions
+    const browserGuardedTools = browserSessions
       ? browserSessions.guardTools(allTools, runtimePolicy.signal)
       : allTools;
+    const guardedTools = savedLoginOutput
+      ? savedLoginOutput.guardTools(browserGuardedTools)
+      : browserGuardedTools;
 
     if (runtimePolicy.allowedToolNames) {
       const allowed = new Set(runtimePolicy.allowedToolNames);
@@ -606,6 +623,14 @@ export const createTools = (
       Promise.resolve([]),
     cleanupBrowserSessions: () =>
       browserSessions?.cleanup() ?? Promise.resolve(),
+    /** Loads the chat's selected logins in a Cloud sandbox; returns run context. */
+    loadSavedLogins: async (): Promise<string | undefined> => {
+      if (!savedLogins || !browserSessions) return undefined;
+      const current = await ensureSandbox();
+      if (!isE2BSandbox(current))
+        return "The saved logins selected for this chat were not loaded: they work in Cloud runs only.";
+      return savedLogins.load(browserSessions, current);
+    },
     getSandbox,
     ensureSandbox,
     getTodoManager,

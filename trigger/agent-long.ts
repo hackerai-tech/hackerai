@@ -6,6 +6,8 @@ import {
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import { clearFinishedAgentRun } from "@/lib/api/agent-run-cleanup";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
+import { SavedLoginRun } from "@/lib/saved-logins/runtime";
+import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
 import {
   getLatestUserTaskText,
   isNotesRelevantRecallEnabled,
@@ -301,6 +303,7 @@ import type {
   SandboxManager,
   LimitRescueRequest,
   ToolFailureLogEvent,
+  AnySandbox,
 } from "@/types";
 import {
   AGENT_TOOL_APPROVAL_PROTOCOL_VERSION,
@@ -2518,6 +2521,7 @@ export const agentLongTask = task({
         selectedModel = flashRoutingAssignment.modelKey;
       const findingRetestAssignment = isFindingRetestsEnabled(userId);
       const findingHuntAssignment = isFindingHuntsEnabled(userId);
+      const savedLoginAssignment = isSavedTestLoginsEnabled(userId);
       const scheduleToolsEnabled = canUseSchedules(subscription);
       const notesEnabled = userCustomization?.include_notes ?? true;
       // Evaluated once per task run and shared by the tools and recall.
@@ -3374,6 +3378,7 @@ export const agentLongTask = task({
               releaseE2BSandboxIdleLease,
               stopE2BSandboxRunLeaseHeartbeat,
               cleanupBrowserSessions: cleanupToolBrowsers,
+              loadSavedLogins,
               setCurrentModelName,
               getToolsForModel: getBaseToolsForModel,
               getBrowserHandoffNotes,
@@ -3419,6 +3424,17 @@ export const agentLongTask = task({
                 findingRetestToolsEnabled: await findingRetestAssignment,
                 notesRelevantRecallEnabled: await notesRecallAssignment,
                 findingHuntToolsEnabled: await findingHuntAssignment,
+                ...((await savedLoginAssignment) &&
+                  process.env.CONVEX_SERVICE_ROLE_KEY && {
+                    savedLogins: new SavedLoginRun<AnySandbox>({
+                      userId,
+                      serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY,
+                      savedLoginIds: chat?.saved_login_ids ?? [],
+                      ...(chat?.project_id && {
+                        chatProjectId: chat.project_id,
+                      }),
+                    }),
+                  }),
                 ...(scheduleToolsEnabled && {
                   scheduleTools: { organizationId },
                 }),
@@ -3690,6 +3706,21 @@ export const agentLongTask = task({
               : Promise.resolve(undefined);
 
             let finalMessages = processedMessages;
+
+            // Before the first model step, so the model starts signed in.
+            // A failure skips the logins; it never fails the run.
+            const savedLoginContext = chat?.saved_login_ids?.length
+              ? await loadSavedLogins().catch(() => {
+                  console.warn("[saved-logins] load unavailable");
+                  return undefined;
+                })
+              : undefined;
+            if (savedLoginContext) {
+              finalMessages = appendSystemReminderToLastUserMessage(
+                finalMessages,
+                savedLoginContext,
+              );
+            }
 
             if (sandboxFallbackReminder) {
               finalMessages = appendSystemReminderToLastUserMessage(

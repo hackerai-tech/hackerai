@@ -1021,6 +1021,21 @@ describe("saving a login after takeover", () => {
     expect((await publicState())?.loginSave).toEqual({ status: "pending" });
   });
 
+  it("tells the worker a save is pending until it finishes", async () => {
+    const { request, take, finish, scope, ctx } = await takeOver();
+    const pending = async () =>
+      (await browser.getForBackend.handler(ctx as never, scope))
+        ?.loginSavePending;
+    expect(await pending()).toBeUndefined();
+    expect(await request()).toBe("requested");
+    expect(await pending()).toBe(true);
+    expect(await take()).toMatchObject({ session_name: "shop" });
+    expect(await finish({ status: "failed", code: "nothing_to_save" })).toBe(
+      true,
+    );
+    expect(await pending()).toBeUndefined();
+  });
+
   it("takes the chat's project for project scope and refuses it in a personal chat", async () => {
     const personalChat = await takeOver();
     await expect(personalChat.request({ scope: "project" })).rejects.toThrow(

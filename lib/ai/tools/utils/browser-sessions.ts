@@ -11,8 +11,20 @@ import { buildSandboxCommandOptions } from "./sandbox-command-options";
 import {
   BROWSER_SESSION_ROOT_REMOVED,
   browserSessionCommand,
+  savedLoginCommand,
 } from "./browser-session-program";
+import { AGENT_BROWSER_IDLE_TIMEOUT_MS } from "./agent-browser-runtime";
 import { phLogger } from "@/lib/posthog/server";
+import {
+  SavedLoginStateError,
+  openAgentBrowserState,
+  sealAgentBrowserState,
+  type BrowserState,
+} from "@/lib/saved-logins/browser-state";
+import type {
+  SavedLoginBrowser,
+  SavedLoginCheckResult,
+} from "@/lib/saved-logins/shared/run-hooks";
 
 import { BROWSER_SESSION_MAX_LIFETIME_MS } from "@/lib/ai/browser-handoff/constants";
 export { BROWSER_SESSION_MAX_LIFETIME_MS } from "@/lib/ai/browser-handoff/constants";
@@ -43,6 +55,21 @@ const ABANDON_ATTEMPT_TIMEOUT_MS = 10_000;
 const ABANDON_RECHECK_MS = 5_000;
 
 type AbandonResult = "abandoned" | "not_due" | null | "unknown";
+
+type LoginSaveHandler = (
+  sessionId: string,
+  exportState: (sessionName: string) => Promise<unknown>,
+) => Promise<void>;
+
+/** The nonzero exit code of a failed sandbox command, read without getters. */
+function commandExitCode(error: unknown): number | undefined {
+  try {
+    const value = Object.getOwnPropertyDescriptor(error, "exitCode")?.value;
+    return typeof value === "number" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 type BrowserPreparationReason =
   "gate_only" | "recognized_browser_command" | "interactive_shell" | "internal";
@@ -122,7 +149,7 @@ function withCancellation<T>(
 }
 
 /** One owner per tool factory, never shared between a parent and its children. */
-export class BrowserSessions {
+export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   private readonly encryptionKey = randomBytes(32).toString("hex");
   private readonly expiresAt = Date.now() + BROWSER_SESSION_MAX_LIFETIME_MS;
   private readonly sessions = new Map<string, BrowserSession>();
@@ -140,6 +167,8 @@ export class BrowserSessions {
   private abandonCandidate?: BrowserSession;
   private abandonment?: Promise<AbandonResult>;
   private abandonNotBefore = 0;
+  private loginSaveHandler?: LoginSaveHandler;
+  private loginSave?: Promise<void>;
 
   /**
    * `onHandoffAbandoned` opts a parent run into the backend abandonment
@@ -687,6 +716,135 @@ export class BrowserSessions {
     await this.waitForAgentControl(signal);
   }
 
+  /** Set by the Trigger worker when saved logins are enabled for the run. */
+  setLoginSaveHandler(handler: LoginSaveHandler) {
+    this.loginSaveHandler = handler;
+  }
+
+  /**
+   * Run a pending "Save this login" before admitting the next action. One at
+   * a time; the handler reports its own result and never throws.
+   */
+  private async runPendingLoginSaves(sessions: BrowserSession[]) {
+    const handler = this.loginSaveHandler;
+    if (!handler) return;
+    for (const session of sessions) {
+      this.loginSave ??= handler(session.sessionId, (name) =>
+        this.exportSessionState(session, name),
+      ).finally(() => {
+        this.loginSave = undefined;
+      });
+      await this.loginSave;
+    }
+  }
+
+  /** The live session's state, decrypted in worker memory only. */
+  private async exportSessionState(
+    session: BrowserSession,
+    sessionName: string,
+  ): Promise<unknown> {
+    let stdout: string;
+    try {
+      const result = await session.sandbox.commands.run(
+        savedLoginCommand("save-login", session.directory, sessionName),
+        { ...buildSandboxCommandOptions(session.sandbox), timeoutMs: 30_000 },
+      );
+      if (result.exitCode !== 0) throw result;
+      stdout = result.stdout;
+    } catch (error) {
+      // Exit 3: no live browser for that session. Never read command output.
+      throw new SavedLoginStateError(
+        commandExitCode(error) === 3 ? "unavailable" : "failed",
+      );
+    }
+    return openAgentBrowserState(
+      Buffer.from(stdout.trim(), "base64"),
+      this.encryptionKey,
+    );
+  }
+
+  /** The environment the Agent's own browser commands get, without the gate PATH. */
+  private async savedLoginEnv(sandbox: AnySandbox) {
+    const { PATH: _gatePath, ...env } = await this.prepare(sandbox, "internal");
+    const session = isE2BSandbox(sandbox)
+      ? this.sessions.get(sandbox.sandboxId)
+      : undefined;
+    if (!session || !env.AGENT_BROWSER_SOCKET_DIR)
+      throw new SavedLoginStateError("unavailable");
+    return {
+      session,
+      env: {
+        AGENT_BROWSER_IDLE_TIMEOUT_MS: String(AGENT_BROWSER_IDLE_TIMEOUT_MS),
+        ...env,
+      },
+    };
+  }
+
+  /** Load a saved state into its own session; the file lives only for the call. */
+  async loadSessionState(
+    sandbox: AnySandbox,
+    sessionName: string,
+    state: object,
+  ): Promise<void> {
+    const { session, env } = await this.savedLoginEnv(sandbox);
+    try {
+      await sandbox.commands.run(
+        savedLoginCommand("load-login", session.directory, sessionName),
+        {
+          ...buildSandboxCommandOptions(sandbox, undefined, {
+            ...env,
+            HACKERAI_SAVED_LOGIN_STATE: sealAgentBrowserState(
+              state as BrowserState,
+              this.encryptionKey,
+            ).toString("base64"),
+          }),
+          timeoutMs: 60_000,
+        },
+      );
+    } catch {
+      throw new SavedLoginStateError("failed");
+    }
+  }
+
+  async checkSession(
+    sandbox: AnySandbox,
+    sessionName: string,
+    url: string,
+    marker?: string,
+  ): Promise<SavedLoginCheckResult> {
+    try {
+      const { session, env } = await this.savedLoginEnv(sandbox);
+      const result = await sandbox.commands.run(
+        savedLoginCommand("check-login", session.directory, sessionName, {
+          url,
+          marker,
+        }),
+        {
+          ...buildSandboxCommandOptions(sandbox, undefined, env),
+          timeoutMs: 60_000,
+        },
+      );
+      const parsed = JSON.parse(result.stdout);
+      return {
+        url: typeof parsed?.url === "string" ? parsed.url : null,
+        marker: typeof parsed?.marker === "boolean" ? parsed.marker : null,
+      };
+    } catch {
+      return { url: null, marker: null };
+    }
+  }
+
+  async closeSession(sandbox: AnySandbox, sessionName: string): Promise<void> {
+    const { session, env } = await this.savedLoginEnv(sandbox);
+    await sandbox.commands.run(
+      savedLoginCommand("close-login", session.directory, sessionName),
+      {
+        ...buildSandboxCommandOptions(sandbox, undefined, env),
+        timeoutMs: 20_000,
+      },
+    );
+  }
+
   /** Hold the owning Agent at model, tool and normal-completion boundaries. */
   async waitForAgentControl(signal?: AbortSignal): Promise<boolean> {
     let waited = false;
@@ -743,6 +901,14 @@ export class BrowserSessions {
         signal?.throwIfAborted();
         throw new Error("Browser session ownership has ended.");
       }
+      await withCancellation(
+        this.runPendingLoginSaves(
+          current.flatMap(({ session, state }) =>
+            state.loginSavePending ? [session] : [],
+          ),
+        ),
+        signal,
+      );
       if (current.every(({ state }) => state.state === "agent")) return waited;
       // Expired grants become recovery, which still requires an explicit resume.
       waited = true;

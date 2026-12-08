@@ -79,4 +79,37 @@ describe("saved login key custody", () => {
       .map((file) => relative(ROOT, file));
     expect(bad).toEqual([]);
   });
+
+  // The modules that read SAVED_LOGIN_KEYS or call the worker functions.
+  const KEY_HOLDERS = /saved-logins\/(?:keyring|crypto|runtime)(?:\.ts)?$/;
+  const WORKER_FUNCTIONS =
+    /savedLogins\.(?:createForWorker|getForWorker|recordUseForWorker)/;
+  const outsideWorker = () =>
+    ["lib", "components", "hooks"]
+      .flatMap((directory) => sourceFiles(join(ROOT, directory)))
+      .filter(
+        (file) =>
+          !relative(ROOT, file).startsWith(join("lib", "saved-logins")) &&
+          !file.includes("__tests__"),
+      );
+
+  it("only trigger/ and lib/saved-logins/ reach the keys", () => {
+    expect(KEY_HOLDERS.test("@/lib/saved-logins/runtime")).toBe(true);
+    expect(KEY_HOLDERS.test("@/lib/saved-logins/browser-state")).toBe(false);
+    const bad = outsideWorker()
+      .filter((file) =>
+        savedLoginImports(readFileSync(file, "utf8")).some((specifier) =>
+          KEY_HOLDERS.test(specifier),
+        ),
+      )
+      .map((file) => relative(ROOT, file));
+    expect(bad).toEqual([]);
+  });
+
+  it("only trigger/ and lib/saved-logins/ call the saved login worker functions", () => {
+    const bad = [...outsideWorker(), ...sourceFiles(join(ROOT, "app"))]
+      .filter((file) => WORKER_FUNCTIONS.test(readFileSync(file, "utf8")))
+      .map((file) => relative(ROOT, file));
+    expect(bad).toEqual([]);
+  });
 });
