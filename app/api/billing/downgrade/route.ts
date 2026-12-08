@@ -30,6 +30,7 @@ function parseDowngradeSubscriptionInput(
       reasonDetails: body.cancellationReason.reasonDetails,
     },
     offerImpressionId: body.offerImpressionId,
+    offerTiming: body.offerTiming,
   };
 }
 

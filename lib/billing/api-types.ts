@@ -160,6 +160,12 @@ export type DowngradeSubscriptionInput = {
   cancellationReason: CancellationReasonInput;
   /** Opaque UUID of the offer impression being accepted. Analytics only. */
   offerImpressionId?: string;
+  /**
+   * The timing of the offer the customer accepted. The server refuses the
+   * switch if the subscription now calls for the other timing. Omitted means
+   * `period_end`, the only timing older clients show.
+   */
+  offerTiming?: DowngradeOfferTiming;
 };
 
 type DowngradeSubscriptionTarget = {

@@ -24,6 +24,9 @@ const mockDowngradePolicy = jest.fn();
 const mockPostHogEvent = jest.fn();
 const mockPostHogWarn = jest.fn();
 const mockCancelSubscriptionAction = jest.fn();
+const mockRetrieveInvoice = jest.fn();
+const mockListInvoicePayments = jest.fn();
+const mockRetrievePaymentIntent = jest.fn();
 
 jest.mock("@/app/api/stripe", () => ({
   stripe: {
@@ -32,7 +35,12 @@ jest.mock("@/app/api/stripe", () => ({
       update: mockUpdateSubscription,
     },
     prices: { list: mockListPrices },
-    invoices: { createPreview: mockCreateInvoicePreview },
+    invoices: {
+      createPreview: mockCreateInvoicePreview,
+      retrieve: mockRetrieveInvoice,
+    },
+    invoicePayments: { list: mockListInvoicePayments },
+    paymentIntents: { retrieve: mockRetrievePaymentIntent },
     subscriptionSchedules: {
       create: mockCreateSchedule,
       update: mockUpdateSchedule,
@@ -112,6 +120,56 @@ function proPlusSubscription(overrides: Record<string, unknown> = {}) {
     },
     ...overrides,
   };
+}
+
+/** A renewal that failed on Pro+, with its declined payment attempt. */
+function failedRenewal(intentStatus = "requires_payment_method") {
+  mockRetrieveInvoice.mockResolvedValue({
+    id: "in_renewal",
+    customer: "cus_123",
+    parent: { subscription_details: { subscription: "sub_pp" } },
+    billing_reason: "subscription_cycle",
+    collection_method: "charge_automatically",
+    status: "open",
+    amount_remaining: 6000,
+    amount_paid: 0,
+    lines: {
+      has_more: false,
+      data: [
+        {
+          quantity: 1,
+          pricing: { price_details: { price: "price_pro_plus" } },
+          parent: {
+            type: "subscription_item_details",
+            subscription_item_details: {
+              subscription: "sub_pp",
+              subscription_item: "si_pp",
+              proration: false,
+            },
+          },
+        },
+      ],
+    },
+  } as never);
+  mockListInvoicePayments.mockResolvedValue({
+    has_more: false,
+    data: [
+      {
+        status: "open",
+        is_default: true,
+        invoice: "in_renewal",
+        payment: { type: "payment_intent", payment_intent: "pi_renewal" },
+      },
+    ],
+  } as never);
+  mockRetrievePaymentIntent.mockResolvedValue({
+    status: intentStatus,
+  } as never);
+  return proPlusSubscription({
+    status: "past_due",
+    customer: "cus_123",
+    latest_invoice: "in_renewal",
+  });
 }
 
 const OFFER_IMPRESSION_ID = "3f1c2b9a-6d4e-4a7b-9c2d-1e0f5a6b7c8d";
@@ -287,7 +345,7 @@ describe("downgradeSubscriptionAction", () => {
 
   it("cancels a failed renewal and hands the cheaper plan to checkout", async () => {
     mockListSubscriptions.mockResolvedValue({
-      data: [proPlusSubscription({ status: "past_due" })],
+      data: [failedRenewal()],
     } as never);
     mockCancelSubscriptionAction.mockResolvedValue({
       canceled: true,
@@ -301,6 +359,7 @@ describe("downgradeSubscriptionAction", () => {
       downgradeSubscriptionAction({
         ...validInput,
         offerImpressionId: OFFER_IMPRESSION_ID,
+        offerTiming: "now",
       }),
     ).resolves.toEqual({
       scheduled: false,
@@ -343,7 +402,7 @@ describe("downgradeSubscriptionAction", () => {
 
   it("reports no acceptance when the failed renewal cannot be canceled", async () => {
     mockListSubscriptions.mockResolvedValue({
-      data: [proPlusSubscription({ status: "unpaid" })],
+      data: [{ ...failedRenewal(), status: "unpaid" }],
     } as never);
     mockCancelSubscriptionAction.mockRejectedValue(
       new Error(BILLING_ERRORS.retentionOfferUnavailable) as never,
@@ -351,14 +410,66 @@ describe("downgradeSubscriptionAction", () => {
     const { default: downgradeSubscriptionAction } =
       await import("../downgrade-subscription");
 
-    await expect(downgradeSubscriptionAction(validInput)).rejects.toThrow(
-      BILLING_ERRORS.retentionOfferUnavailable,
-    );
+    await expect(
+      downgradeSubscriptionAction({ ...validInput, offerTiming: "now" }),
+    ).rejects.toThrow(BILLING_ERRORS.retentionOfferUnavailable);
     expect(mockPostHogEvent).not.toHaveBeenCalledWith(
       PAID_FUNNEL_EVENTS.retentionOfferAccepted,
       expect.anything(),
     );
   });
+
+  it("keeps a renewal awaiting authentication out of the immediate switch", async () => {
+    // A requested cancellation leaves this renewal open, which would block the
+    // cheaper plan's checkout and leave the customer with no plan.
+    mockListSubscriptions.mockResolvedValue({
+      data: [failedRenewal("requires_action")],
+    } as never);
+    const { default: downgradeSubscriptionAction } =
+      await import("../downgrade-subscription");
+
+    await expect(
+      downgradeSubscriptionAction({ ...validInput, offerTiming: "now" }),
+    ).rejects.toThrow(BILLING_ERRORS.retentionOfferUnavailable);
+    expect(mockPostHogWarn).toHaveBeenCalledWith(
+      "retention_downgrade_rejected",
+      expect.objectContaining({ reason: "unpaid_renewal_unresolved" }),
+    );
+    expect(mockCancelSubscriptionAction).not.toHaveBeenCalled();
+    expect(mockCreateSchedule).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a period-end offer after the renewal failed", "past_due", undefined],
+    ["an immediate offer after the renewal was paid", "active", "now"],
+  ] as const)(
+    "refuses %s instead of changing what was accepted",
+    async (_case, status, offerTiming) => {
+      mockListSubscriptions.mockResolvedValue({
+        data: [
+          status === "past_due"
+            ? failedRenewal()
+            : proPlusSubscription({ status }),
+        ],
+      } as never);
+      const { default: downgradeSubscriptionAction } =
+        await import("../downgrade-subscription");
+
+      await expect(
+        downgradeSubscriptionAction({
+          ...validInput,
+          ...(offerTiming && { offerTiming }),
+        }),
+      ).rejects.toThrow(BILLING_ERRORS.retentionOfferUnavailable);
+      expect(mockPostHogWarn).toHaveBeenCalledWith(
+        "retention_downgrade_rejected",
+        expect.objectContaining({ reason: "offer_timing_changed" }),
+      );
+      expect(mockCancelSubscriptionAction).not.toHaveBeenCalled();
+      expect(mockCreateSchedule).not.toHaveBeenCalled();
+      expect(mockConvexMutation).not.toHaveBeenCalled();
+    },
+  );
 
   it("drops a malformed impression id without blocking the switch", async () => {
     const { default: downgradeSubscriptionAction } =

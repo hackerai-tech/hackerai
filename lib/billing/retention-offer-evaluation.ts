@@ -10,6 +10,7 @@ import type {
   CancellationReasonCategory,
   CancellationReasonSubcategory,
 } from "@/lib/billing/cancellation-reasons";
+import { canRetireRenewalOnRequestedCancellation } from "@/lib/billing/canceled-renewal-invoice";
 import {
   getCurrentSubscriptionContext,
   type CurrentSubscriptionContext,
@@ -120,6 +121,29 @@ export async function resolveDowngradeTargetPrice(args: {
   };
 }
 
+/**
+ * The immediate switch cancels the unpaid plan and then needs a new checkout.
+ * Offer it only when that cancellation will retire the failed renewal;
+ * otherwise checkout stays blocked and the customer is left without a plan.
+ * Fails closed: an unknown renewal state hides only this offer.
+ */
+async function unpaidRenewalRetirable(
+  subscription: CurrentSubscriptionContext,
+): Promise<boolean> {
+  try {
+    return await canRetireRenewalOnRequestedCancellation(
+      stripe,
+      subscription.subscription,
+    );
+  } catch (error) {
+    phLogger.warn("retention_downgrade_unpaid_renewal_check_failed", {
+      stripe_subscription_id: subscription.id,
+      error,
+    });
+    return false;
+  }
+}
+
 /** Shared server-side eligibility check for previewing and accepting offers. */
 export async function evaluateRetentionOffersForUser(args: {
   userId: string;
@@ -169,6 +193,11 @@ export async function evaluateRetentionOffersForUser(args: {
         lookupKey: downgrade.target.lookupKey,
       })
     : undefined;
+  const unpaidRenewalBlocksSwitch =
+    downgrade.eligible &&
+    downgrade.timing === "now" &&
+    downgradeTarget !== undefined &&
+    !(await unpaidRenewalRetirable(subscription));
 
   return {
     offersEnabled,
@@ -179,8 +208,10 @@ export async function evaluateRetentionOffersForUser(args: {
     downgrade:
       downgrade.eligible && !downgradeTarget
         ? { eligible: false, reason: "no_downgrade_target" }
-        : downgrade,
-    downgradeTarget,
+        : unpaidRenewalBlocksSwitch
+          ? { eligible: false, reason: "unpaid_renewal_unresolved" }
+          : downgrade,
+    downgradeTarget: unpaidRenewalBlocksSwitch ? undefined : downgradeTarget,
     subscription,
     lastPauseRequestedAtMs,
   };

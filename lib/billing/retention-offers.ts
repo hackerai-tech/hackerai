@@ -109,7 +109,13 @@ export type DowngradeOfferIneligibilityReason =
   | "insufficient_included_usage"
   | "multi_seat"
   | "downgrade_already_scheduled"
-  | "missing_period_end";
+  | "missing_period_end"
+  /**
+   * The failed renewal cannot be retired by a requested cancellation (for
+   * example a payment awaiting authentication), so a new checkout would be
+   * blocked until it is reconciled.
+   */
+  | "unpaid_renewal_unresolved";
 
 export type DowngradeOfferEligibilityInput = {
   offersEnabled: boolean;

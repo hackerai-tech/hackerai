@@ -472,4 +472,60 @@ describe("useUpgrade checkout attempts", () => {
       expect.objectContaining({ stripe_price_id: "price_pro_29" }),
     );
   });
+
+  it("releases the submit lock when the page comes back from the back/forward cache", async () => {
+    global.fetch = jest.fn().mockResolvedValue(
+      response({
+        ok: true,
+        status: 200,
+        body: { url: `${window.location.origin}/#checkout-restored` },
+      }),
+    );
+    mockNewCheckoutAttemptId.mockReturnValue("ca_restored");
+    const { result } = renderHook(() => useUpgrade());
+    // Start from a restored page, whatever earlier tests left in the
+    // module-level lock.
+    act(() => {
+      window.dispatchEvent(
+        new PageTransitionEvent("pageshow", { persisted: true }),
+      );
+    });
+
+    await act(async () => {
+      await result.current.handleUpgrade(
+        "pro-plus-monthly-plan",
+        undefined,
+        undefined,
+        "free",
+      );
+    });
+    expect(result.current.upgradeLoading).toBe(true);
+
+    // An ordinary page show is not a restore: the lock stays.
+    act(() => {
+      window.dispatchEvent(
+        new PageTransitionEvent("pageshow", { persisted: false }),
+      );
+    });
+    expect(result.current.upgradeLoading).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(
+        new PageTransitionEvent("pageshow", { persisted: true }),
+      );
+    });
+    expect(result.current.upgradeLoading).toBe(false);
+
+    // Once the recent-navigation window has passed, a retry reaches checkout.
+    window.sessionStorage.clear();
+    await act(async () => {
+      await result.current.handleUpgrade(
+        "pro-plus-monthly-plan",
+        undefined,
+        undefined,
+        "free",
+      );
+    });
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
 });

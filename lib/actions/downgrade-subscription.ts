@@ -29,6 +29,8 @@ type DowngradeSubscriptionInput = {
   cancellationReason?: CancellationReasonInputLike;
   /** Client UUID of the accepted offer impression. Analytics only. */
   offerImpressionId?: unknown;
+  /** Timing of the offer the customer saw; anything but "now" is period end. */
+  offerTiming?: unknown;
 };
 
 function parseCreatedAtMs(value: unknown): number | undefined {
@@ -65,6 +67,7 @@ export default async function downgradeSubscriptionAction(
   const offerImpressionId = parseRetentionOfferImpressionId(
     input.offerImpressionId,
   );
+  const acceptedTiming = input.offerTiming === "now" ? "now" : "period_end";
   const { organizationId, user, stripeCustomerId } =
     await getBillingActionContext();
   const evaluation = await evaluateRetentionOffersForUser({
@@ -91,6 +94,17 @@ export default async function downgradeSubscriptionAction(
       reason: downgrade.eligible
         ? "missing_subscription_details"
         : downgrade.reason,
+    });
+    throw new Error(BILLING_ERRORS.retentionOfferUnavailable);
+  }
+  // The renewal was paid, or failed, after the offer was shown. Never turn
+  // "nothing changes today" into an immediate cancellation, or the reverse.
+  if (downgrade.timing !== acceptedTiming) {
+    phLogger.warn("retention_downgrade_rejected", {
+      ...billingFields,
+      reason: "offer_timing_changed",
+      accepted_timing: acceptedTiming,
+      current_timing: downgrade.timing,
     });
     throw new Error(BILLING_ERRORS.retentionOfferUnavailable);
   }

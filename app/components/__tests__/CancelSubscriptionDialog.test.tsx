@@ -393,6 +393,7 @@ describe("CancelSubscriptionDialog", () => {
         reasonDetails: "Busy with a contract for a while",
       },
       offerImpressionId: OFFER_IMPRESSION_ID,
+      offerTiming: "period_end",
     });
     expect(mockPauseSubscription).not.toHaveBeenCalled();
     expect(
@@ -467,6 +468,7 @@ describe("CancelSubscriptionDialog", () => {
       screen.getByRole("button", { name: "Continue to Pro checkout" }),
     );
 
+    // The server refuses the switch if the renewal state changed since.
     expect(mockDowngradeSubscription).toHaveBeenCalledWith({
       cancellationReason: {
         reasonCategory: "not_using_enough",
@@ -474,6 +476,7 @@ describe("CancelSubscriptionDialog", () => {
         reasonDetails: "Busy with a contract for a while",
       },
       offerImpressionId: OFFER_IMPRESSION_ID,
+      offerTiming: "now",
     });
     // The account shows the canceled plan, not a scheduled switch.
     expect(onCancellationCompleted).toHaveBeenCalledWith({

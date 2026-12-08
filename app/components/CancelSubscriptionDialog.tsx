@@ -470,6 +470,9 @@ export const CancelSubscriptionDialog = ({
         ...(downgradeImpressionId && {
           offerImpressionId: downgradeImpressionId,
         }),
+        ...(offers?.downgrade.eligible && {
+          offerTiming: offers.downgrade.timing,
+        }),
       });
       if (!openRef.current || requestIdRef.current !== requestId) {
         return;
@@ -498,6 +501,7 @@ export const CancelSubscriptionDialog = ({
     }
   }, [
     downgradeImpressionId,
+    offers,
     onCancellationCompleted,
     onDowngradeApplied,
     reasonCategory,
