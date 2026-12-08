@@ -571,9 +571,6 @@ importers:
       centrifuge:
         specifier: ^5.7.0
         version: 5.7.0
-      convex:
-        specifier: 1.42.0
-        version: 1.42.0(react@19.3.1)
       ws:
         specifier: ^8.23.1
         version: 8.23.1
@@ -584,6 +581,12 @@ importers:
       '@types/ws':
         specifier: ^8.18.1
         version: 8.18.1
+      convex:
+        specifier: 1.42.0
+        version: 1.42.0(react@19.3.1)
+      esbuild:
+        specifier: 0.27.0
+        version: 0.27.0
       typescript:
         specifier: ^6.0.3
         version: 6.0.3
