@@ -68,7 +68,12 @@ cannot be reclaimed by killing a process: filling them left the guest agent
 unresponsive and the workspace resumable only by cold reboot. `/tmp` now
 survives a cold reboot and counts against disk space; systemd removes files
 unused for 10 days. A workspace created from an earlier build keeps its
-memory-backed `/tmp`, because a rebuild changes new workspaces only.
+memory-backed `/tmp`, because a rebuild changes new workspaces only. With the
+`cloud-workspace-temp-storage-guard` flag on, connecting to such a workspace
+shrinks its `/tmp` to 1 GiB and `/dev/shm` to 512 MiB, or to current usage
+plus 128 MiB, without removing files. It also prepares the workspace so the
+next cold reboot keeps `/tmp` on disk. A full mount then reports "No space
+left on device" instead of freezing the workspace.
 
 ## Upgrading envd and existing workspaces
 

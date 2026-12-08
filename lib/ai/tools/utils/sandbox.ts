@@ -54,6 +54,7 @@ import {
 } from "./e2b-cluster";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import { BASH_SANDBOX_AUTOPAUSE_TIMEOUT } from "./e2b-lease";
+import { guardWorkspaceTempStorage } from "./e2b-temp-storage-guard";
 import { CLOUD_WORKSPACE_MEMORY_RESTORE_REFUSED_MESSAGE } from "./cloud-unavailability-message";
 export {
   BASH_SANDBOX_AUTOPAUSE_TIMEOUT,
@@ -303,6 +304,7 @@ export const ensureSandboxConnection = async (
       await clearResumeFailures(userID, sandbox.sandboxId).catch(() => {});
       signal?.throwIfAborted();
       rememberE2BSandboxVersion(sandbox, info.metadata?.sandboxVersion);
+      void guardWorkspaceTempStorage(userID, sandbox);
       setSandbox(sandbox);
       reportBoot("reuse_existing", 0);
       return { sandbox };
@@ -454,6 +456,8 @@ export const ensureSandboxConnection = async (
           sandbox,
           existingSandboxInfo.metadata?.sandboxVersion,
         );
+        // Existing workspaces may predate the image's disk-backed /tmp.
+        void guardWorkspaceTempStorage(userID, sandbox);
         setSandbox(sandbox);
         reportBoot("reuse_existing", 0);
         return { sandbox };
