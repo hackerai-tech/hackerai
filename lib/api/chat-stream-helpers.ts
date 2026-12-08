@@ -975,8 +975,8 @@ const getRecoveryFallbackKeys = (
 
 /**
  * Returns the first app-side retry model for a failed provider route.
- * Paid DeepSeek routes switch to Bedrock (Ergo for text, Grok 4.6 with
- * images or PDFs), and no paid route falls back to GLM.
+ * Paid DeepSeek routes switch to Ergo for text, or Grok 4.6 on Bedrock with
+ * images or PDFs, and no paid route falls back to GLM.
  */
 export function getRetryFallbackModel(
   modelName: ModelName,

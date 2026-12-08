@@ -1139,7 +1139,7 @@ describe("getRetryFallbackModel", () => {
     ).toBe("model-glm-5.3-flash");
   });
 
-  // Paid DeepSeek switches to Bedrock: Ergo for text, Grok 4.6 with media.
+  // Paid DeepSeek switches to Ergo for text, Grok 4.6 on Bedrock with media.
   it.each([
     [DEEPSEEK_1017_MODEL_KEY, undefined],
     ["model-deepseek-v4-flash-vision-pro", undefined],

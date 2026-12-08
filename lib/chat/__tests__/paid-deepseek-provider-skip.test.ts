@@ -176,7 +176,7 @@ describe("Agent recovery leg routing", () => {
     sources.Agent,
     "setRecoveryLegProviderRouting",
   );
-  const setup = () => {
+  const setup = (paidDeepSeekRoute = true) => {
     const state: { providerError?: unknown; providerErrorMetadata?: object } =
       {};
     const streamCtx: {
@@ -185,8 +185,8 @@ describe("Agent recovery leg routing", () => {
     } = {};
     const ignored = new Set<string>();
     const route = compileHelper({
-      transportIgnoredSlugs: [],
-      paidProviderSkipUsed: false,
+      recoveryIgnoredSlugs: [],
+      paidDeepSeekRoute,
       providerRecoverySessionReset: false,
       providerRecoveryIgnoredProviders: ignored,
       getProviderDisconnectIgnoredSlugs,
@@ -198,7 +198,8 @@ describe("Agent recovery leg routing", () => {
     return { state, streamCtx, ignored, route };
   };
 
-  it("skips only the failed upstream on the same-model leg", () => {
+  // Ergo and Kimi share OpenRouter upstreams with DeepSeek.
+  it("keeps every failed upstream ignored for the rest of a paid recovery", () => {
     const { state, streamCtx, ignored, route } = setup();
     state.providerError = inferenceNet502;
     route({ transportFailure: true, providerSkip: true });
@@ -207,16 +208,29 @@ describe("Agent recovery leg routing", () => {
       cacheSessionRecoveryKey: undefined,
     });
 
-    // The Bedrock leg serves another model; it keeps only Together avoidance.
+    state.providerError = Object.assign(new Error("Upstream failure"), {
+      code: 502,
+    });
+    state.providerErrorMetadata = { provider_name: "Chutes" };
+    route({ transportFailure: true, providerSkip: false });
+    expect(streamCtx).toEqual({
+      ignoredProviderSlugs: ["inference-net", "chutes"],
+      cacheSessionRecoveryKey: undefined,
+    });
+    expect([...ignored]).toEqual(["inference-net", "chutes"]);
+  });
+
+  it("keeps only Together avoidance outside a paid DeepSeek route", () => {
+    const { state, streamCtx, route } = setup(false);
+    state.providerError = inferenceNet502;
+    route({ transportFailure: true, providerSkip: false });
+    expect(streamCtx.ignoredProviderSlugs).toEqual([]);
     state.providerError = Object.assign(new TypeError("terminated"), {
       cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }),
     });
     state.providerErrorMetadata = { provider_name: "Together" };
     route({ transportFailure: true, providerSkip: false });
     expect(streamCtx.ignoredProviderSlugs).toEqual(["together"]);
-    route({ transportFailure: true, providerSkip: false });
-    expect(streamCtx.ignoredProviderSlugs).toEqual(["together"]);
-    expect([...ignored]).toEqual(["inference-net", "together"]);
   });
 
   it("leaves an unidentified upstream through a fresh session", () => {
