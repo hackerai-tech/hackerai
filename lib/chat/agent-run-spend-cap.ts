@@ -10,7 +10,11 @@ import {
 export const AGENT_RUN_SPEND_CAP_REASON = "agent_run_spend_cap" as const;
 export const AGENT_RUN_SPEND_CAP_FINISH_REASON = "agent-run-spend-cap" as const;
 
-export const AGENT_RUN_SPEND_CAP_BASES = ["fixed_5_dollars"] as const;
+export const AGENT_RUN_SPEND_CAP_BASES = [
+  "fixed_5_dollars",
+  // A run a schedule started; see SCHEDULED_RUN_CAP_DOLLARS.
+  "scheduled_run",
+] as const;
 
 export type AgentRunSpendCapBasis = (typeof AGENT_RUN_SPEND_CAP_BASES)[number];
 

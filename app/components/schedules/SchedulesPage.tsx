@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { CalendarClock, ChevronDown, MoreHorizontal, Plus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -28,17 +29,14 @@ import {
   SCHEDULE_EVENT,
   scheduleEventProperties,
 } from "@/lib/schedules/telemetry";
-import {
-  describeTiming,
-  formatNextRun,
-  type ScheduleDefinition,
-} from "@/lib/schedules/recurrence";
+import { describeTiming, formatNextRun } from "@/lib/schedules/recurrence";
 import {
   useFindingReports,
   useFindingReportRun,
   updateFindingReport,
   type ReportSchedule,
   type ReportRun,
+  type ScheduleDraft,
 } from "@/app/hooks/useFindingReports";
 import { ScheduleEditor } from "./ScheduleEditor";
 
@@ -141,6 +139,12 @@ function ScheduleRow({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 space-y-1">
           <h2 className="break-words text-sm font-semibold">{schedule.name}</h2>
+          {schedule.prompt !== undefined && (
+            <p className="line-clamp-2 break-words text-xs text-muted-foreground">
+              <span className="font-medium text-foreground">Agent task</span> ·{" "}
+              {schedule.prompt}
+            </p>
+          )}
           <p className="text-xs text-muted-foreground">
             {archived
               ? "Archived"
@@ -216,7 +220,8 @@ function ScheduleRow({
           {schedule.runs.map((run) => (
             <div key={run.at}>
               {run.status === "completed" &&
-              schedule.findingId === undefined ? (
+              schedule.findingId === undefined &&
+              schedule.prompt === undefined ? (
                 <>
                   <button
                     className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 py-2 text-left text-xs"
@@ -242,9 +247,13 @@ function ScheduleRow({
                 <p className="py-2 text-xs text-muted-foreground">
                   {formatNextRun(run.at, { timeZone: timezone })} ·{" "}
                   {run.status === "completed"
-                    ? "Reminder posted"
+                    ? schedule.prompt !== undefined
+                      ? "Run started"
+                      : "Reminder posted"
                     : run.status === "failed"
-                      ? "Could not generate"
+                      ? schedule.prompt !== undefined
+                        ? "Could not start"
+                        : "Could not generate"
                       : "Skipped"}
                 </p>
               )}
@@ -263,6 +272,7 @@ export function SchedulesPage() {
   const [openReport, setOpenReport] = useState<{ id: string; at: number }>();
   const [confirmDelete, setConfirmDelete] = useState<ReportSchedule>();
   const viewed = useRef(false);
+  const router = useRouter();
 
   // Exposure: the sidebar also loads this data, so count only this page.
   useEffect(() => {
@@ -276,6 +286,7 @@ export function SchedulesPage() {
         outcome: "success",
         enabled: data.enabled,
         schedule_count: data.schedules.length,
+        agent_enabled: data.agentEnabled === true,
       }),
       dedupeKey: uuidv4(),
     });
@@ -302,6 +313,14 @@ export function SchedulesPage() {
       const result = await updateFindingReport(kind, schedule.id);
       await mutate();
       if (result.at) setOpenReport({ id: schedule.id, at: result.at });
+      const chatId = result.chatId;
+      if (chatId)
+        toast.success("Run started", {
+          action: {
+            label: "Open chat",
+            onClick: () => router.push(`/c/${encodeURIComponent(chatId)}`),
+          },
+        });
       if (result.posted === false)
         toast.info("This reminder's finding or task is no longer available.");
     } catch (issue) {
@@ -315,7 +334,7 @@ export function SchedulesPage() {
     }
   }
 
-  async function save(definition: ScheduleDefinition) {
+  async function save(definition: ScheduleDraft) {
     await updateFindingReport(
       "save",
       editor === "new" ? undefined : editor?.id,
@@ -331,7 +350,9 @@ export function SchedulesPage() {
           <div>
             <h1 className="text-xl font-semibold">Schedules</h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              Reports from your saved{" "}
+              {data?.agentEnabled
+                ? "Agent tasks that run on their own, and reports from your saved "
+                : "Reports from your saved "}
               <Link href="/findings" className="underline underline-offset-2">
                 Findings
               </Link>
@@ -360,6 +381,13 @@ export function SchedulesPage() {
                 ? "No schedules yet"
                 : "Schedules are unavailable for this account."}
             </p>
+            {data.agentEnabled && (
+              <p className="max-w-md text-xs text-muted-foreground">
+                Create one here, or ask the Agent in any chat: &ldquo;Every
+                Monday at 9, re-run recon on example.com and tell me what&apos;s
+                new.&rdquo;
+              </p>
+            )}
           </div>
         )}
         {data?.schedules.map((schedule) => (
@@ -385,6 +413,7 @@ export function SchedulesPage() {
       {editor && (
         <ScheduleEditor
           initial={editor === "new" ? undefined : editor}
+          agentEnabled={data?.agentEnabled === true}
           onClose={() => setEditor(undefined)}
           onSave={save}
         />

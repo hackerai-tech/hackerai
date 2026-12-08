@@ -145,6 +145,8 @@ const getMessage = (data: RateLimitWarningData, timeString: string): string => {
   }
 
   if (data.warningType === "agent-run-spend-cap") {
+    if (data.capBasis === "scheduled_run")
+      return `This scheduled run paused after using $${data.runCostDollars.toFixed(2)} of its $${data.runCapDollars.toFixed(2)} per-run budget. Continue to keep working.`;
     return `This Pro Agent run paused after using $${data.runCostDollars.toFixed(2)} of the $${data.runCapDollars.toFixed(2)} legacy per-run safety cap. Continue to keep working.`;
   }
 

@@ -22,6 +22,14 @@ export const reportStatus = v.union(
   v.literal("failed"),
 );
 
+/** See `ScheduledAgentRunTemplate`: placement and model captured on save. */
+export const agentRunTemplate = v.object({
+  model: v.optional(v.string()),
+  region: v.optional(v.string()),
+  region_class: v.optional(v.string()),
+  country: v.optional(v.string()),
+});
+
 export const reportRun = v.object({
   at: v.number(),
   entries: v.array(reportEntry),

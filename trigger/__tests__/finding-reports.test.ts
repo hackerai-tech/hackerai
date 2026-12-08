@@ -6,6 +6,8 @@ const mockMutation = jest.fn<any>();
 const mockSchedules = jest.fn<any>();
 const mockReminders = jest.fn<any>();
 const mockEvent = jest.fn<any>();
+const mockAgentRuns = jest.fn<any>();
+const mockEnqueue = jest.fn<any>();
 
 jest.mock("@trigger.dev/sdk", () => ({
   schedules: { task: (config: unknown) => config },
@@ -23,6 +25,10 @@ jest.mock("@/lib/db/actions", () => ({
 jest.mock("@/lib/schedules/access", () => ({
   canUseSchedules: (...args: unknown[]) => mockSchedules(...args),
   canUseRetestReminders: (...args: unknown[]) => mockReminders(...args),
+  canUseScheduledAgentRuns: (...args: unknown[]) => mockAgentRuns(...args),
+}));
+jest.mock("@/lib/schedules/agent-run-dispatch", () => ({
+  enqueueScheduledAgentRun: (...args: unknown[]) => mockEnqueue(...args),
 }));
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: {
@@ -42,6 +48,13 @@ const reminder = {
   findingId: "finding-1",
 };
 const report = { id: "report", userId: "owner", dueAt: 1, revision: 0 };
+const agentTask = {
+  id: "agent",
+  userId: "owner",
+  dueAt: 1,
+  revision: 0,
+  agent: true,
+};
 const tickAccess = () => mockMutation.mock.calls[0][1].tick.access;
 const events = (name: string) =>
   mockEvent.mock.calls.filter(([event]) => event === name);
@@ -114,6 +127,44 @@ describe("due schedule dispatch", () => {
     expect(events("finding_retest_reminder_posted")).toEqual([]);
     expect(events("schedule_operation")[0][1]).toMatchObject({
       run_status: "completed",
+    });
+  });
+
+  it("hands a due Agent task's recorded run to the start task", async () => {
+    mockQuery.mockResolvedValue([agentTask]);
+    mockAgentRuns.mockResolvedValue(true);
+    // Agent tasks are gated by the scheduled-runs flag, not report access.
+    mockSchedules.mockReturnValue(false);
+    mockMutation.mockResolvedValue({ at: 60, agentChatId: "chat-1" });
+
+    await run();
+
+    expect(tickAccess()).toBe("eligible");
+    expect(mockAgentRuns).toHaveBeenCalledWith("owner", "pro");
+    expect(mockEnqueue).toHaveBeenCalledWith({
+      scheduleId: "agent",
+      userId: "owner",
+      at: 60,
+      trigger: "scheduled",
+    });
+    expect(events("schedule_operation")[0][1]).toMatchObject({
+      kind: "agent",
+      run_status: "completed",
+    });
+  });
+
+  it("starts nothing for a due Agent task once the flag is off", async () => {
+    mockQuery.mockResolvedValue([agentTask]);
+    mockAgentRuns.mockResolvedValue(false);
+    mockMutation.mockResolvedValue({ at: 60, agentChatId: null });
+
+    await run();
+
+    expect(tickAccess()).toBe("ineligible");
+    expect(mockEnqueue).not.toHaveBeenCalled();
+    expect(events("schedule_operation")[0][1]).toMatchObject({
+      kind: "agent",
+      run_status: "skipped",
     });
   });
 });

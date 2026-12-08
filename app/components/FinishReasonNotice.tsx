@@ -227,7 +227,7 @@ export const FinishReasonNotice = ({
     }
 
     if (finishReason === AGENT_RUN_SPEND_CAP_FINISH_REASON) {
-      return <>Paused at a legacy Pro Agent per-run safety cap.</>;
+      return <>Paused at a per-run spending cap.</>;
     }
 
     return null;
