@@ -60,6 +60,16 @@ Existing workspaces retain their identity, generation and files. Both `v12`
 and `v13` remain eligible for guarded recovery, and Agent browser guidance
 follows the attached workspace rather than the latest template.
 
+## Temporary storage
+
+The image keeps `/tmp` on the root disk and limits `/dev/shm` to 512 MiB. By
+default systemd backs both with memory, half of RAM each, and that memory
+cannot be reclaimed by killing a process: filling them left the guest agent
+unresponsive and the workspace resumable only by cold reboot. `/tmp` now
+survives a cold reboot and counts against disk space; systemd removes files
+unused for 10 days. A workspace created from an earlier build keeps its
+memory-backed `/tmp`, because a rebuild changes new workspaces only.
+
 ## Upgrading envd and existing workspaces
 
 E2B provisions the guest agent, envd, during a template rebuild. The installed
