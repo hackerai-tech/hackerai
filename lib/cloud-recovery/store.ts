@@ -12,6 +12,7 @@ import { createRedisClient } from "@/lib/rate-limit/redis";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import {
   failureSchema,
+  isRepeatedResumeTimeout,
   type ResumeFailureReason,
   type ResumeFailures,
 } from "./failure";
@@ -62,6 +63,49 @@ export function recoveryRedis() {
 export async function readFailures(userId: string) {
   const raw = await recoveryRedis().get(failureKey(userId));
   return raw === null ? null : failureSchema.parse(raw);
+}
+/** Customer-confirmed recovery is configured here and rolled out to the user. */
+export async function customerRecoveryEnabled(userId: string) {
+  if (!process.env.CLOUD_DISK_RECOVERY_TARGETS) return false;
+  return (
+    (await getPostHogBooleanFlagDecisionForUser(
+      RECOVERY_FLAG,
+      userId,
+      undefined,
+      { sendFeatureFlagEvents: false },
+    )) === true
+  );
+}
+/**
+ * Whether to stop sending resume requests to a workspace whose last two
+ * resumes timed out, and send the customer to recovery instead. Each further
+ * request waits ~70 s for the same hung guest and resets the idle window that
+ * recovery needs, so retrying keeps the customer stuck. Only while recovery is
+ * available to them, and never after a recovery that completed since those
+ * failures. Any read failure keeps today's behaviour: resume normally.
+ */
+export async function resumeTimeoutHoldActive(
+  userId: string,
+  failures: ResumeFailures,
+  sandboxId: string,
+): Promise<boolean> {
+  try {
+    if (!isRepeatedResumeTimeout(failures, sandboxId)) return false;
+    if (!(await customerRecoveryEnabled(userId))) return false;
+    const result = (await recoveryRedis().get(
+      recoveryResultKeyFor(userId),
+    )) as { sandboxId?: unknown; completedAt?: unknown } | null;
+    if (
+      result &&
+      result.sandboxId === failures.sandboxId &&
+      typeof result.completedAt === "string" &&
+      Date.parse(result.completedAt) >= failures.lastFailedAt
+    )
+      return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 export async function readConsent(userId: string) {
   const raw = await recoveryRedis().get(consentKey(userId));

@@ -116,6 +116,10 @@ export function classifyPermanentCloudFailure(
     "guest_agent_unresponsive"
   )
     return "workspace_recovery_required";
+  // Repeated resume timeouts of this workspace: further resumes are held and
+  // the customer is sent to the same consent-gated recovery.
+  if (diagnostics?.cloud_resume_timeout_hold === true)
+    return "workspace_recovery_required";
   if (
     errorKind === "template" ||
     errorKind === "invalid_argument" ||

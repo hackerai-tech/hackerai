@@ -476,6 +476,17 @@ describe("cloud acquisition cooldown", () => {
       "workspace_recovery_required",
     ],
     [
+      "repeated resume timeouts held before any resume",
+      e2bFailure("other_error", { cloud_resume_timeout_hold: true }),
+      "workspace_recovery_required",
+    ],
+    [
+      // One timeout alone can be transient; only the held repeat is permanent.
+      "a single resume gateway timeout",
+      e2bFailure("sandbox", { e2b_http_status: 504 }),
+      undefined,
+    ],
+    [
       // Other conflicts describe an operation in progress and can clear.
       "a workspace that is still being paused",
       e2bFailure("sandbox", {
