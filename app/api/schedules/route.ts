@@ -292,6 +292,9 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
           userId,
           at: result.at,
           trigger: "manual",
+          ...(process.env.NEXT_PUBLIC_CONVEX_URL && {
+            convexUrl: process.env.NEXT_PUBLIC_CONVEX_URL,
+          }),
         });
         return NextResponse.json({ chatId: result.agentChatId });
       }

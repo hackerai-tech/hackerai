@@ -2,7 +2,7 @@ import { task } from "@trigger.dev/sdk";
 import type { UIMessage } from "ai";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
-import { getConvexClient } from "@/lib/db/convex-client";
+import { getConvexClient, setConvexUrl } from "@/lib/db/convex-client";
 import {
   getChatById,
   getCurrentAgentEntitlementContext,
@@ -72,7 +72,9 @@ export const scheduledAgentRun = task({
     userId,
     at,
     trigger,
+    convexUrl,
   }: ScheduledAgentRunPayload) => {
+    if (convexUrl) setConvexUrl(convexUrl);
     const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY!;
     const db = getConvexClient();
     const owner = {
@@ -218,6 +220,7 @@ export const scheduledAgentRun = task({
         genericDelegationEnabled: true,
         requestTiming: { routeStartedAt: now, triggerRequestedAt: now },
         scheduledRun: { capDollars: SCHEDULED_RUN_CAP_DOLLARS },
+        ...(convexUrl && { convexUrl }),
       };
       const handle = await triggerServerAgentRun({
         payload,

@@ -247,12 +247,14 @@ describe("POST /api/schedules Agent tasks", () => {
     const response = await post({ action: "run", id: "task-1" });
 
     expect(mockMutation.mock.calls[0][1]).toMatchObject({ agentAccess: true });
-    expect(mockEnqueue).toHaveBeenCalledWith({
-      scheduleId: "task-1",
-      userId: "owner",
-      at: 70,
-      trigger: "manual",
-    });
+    expect(mockEnqueue).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scheduleId: "task-1",
+        userId: "owner",
+        at: 70,
+        trigger: "manual",
+      }),
+    );
     expect(await response.json()).toEqual({ chatId: "chat-1" });
   });
 

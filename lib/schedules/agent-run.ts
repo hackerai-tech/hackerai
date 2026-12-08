@@ -83,4 +83,9 @@ export type ScheduledAgentRunPayload = {
   /** The recorded run this start belongs to. */
   at: number;
   trigger: "manual" | "scheduled";
+  /**
+   * The starting app's Convex deployment. A Preview branch's worker may
+   * default to another one; the clock dispatcher omits it and uses its own.
+   */
+  convexUrl?: string;
 };

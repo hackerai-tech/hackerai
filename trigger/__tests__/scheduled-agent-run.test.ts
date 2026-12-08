@@ -12,6 +12,7 @@ const mockTrigger = jest.fn<any>();
 const mockFinalize = jest.fn<any>();
 const mockWorkspace = jest.fn<any>();
 const mockEvent = jest.fn<any>();
+const mockSetConvexUrl = jest.fn<any>();
 
 jest.mock("@trigger.dev/sdk", () => ({
   task: (config: unknown) => config,
@@ -30,6 +31,7 @@ jest.mock("@/lib/db/convex-client", () => ({
     query: (...args: unknown[]) => mockQuery(...args),
     mutation: (...args: unknown[]) => mockMutation(...args),
   }),
+  setConvexUrl: (...args: unknown[]) => mockSetConvexUrl(...args),
 }));
 jest.mock("@/lib/db/actions", () => ({
   getChatById: (...args: unknown[]) => mockGetChat(...args),
@@ -157,6 +159,23 @@ describe("scheduled Agent run start", () => {
     expect(JSON.stringify(mockEvent.mock.calls)).not.toMatch(
       /example\.com|chat-1/,
     );
+  });
+
+  it("uses the starting app's Convex deployment for the start and the run", async () => {
+    await scheduledAgentRun.run({
+      scheduleId: "task",
+      userId: "owner",
+      at: 60,
+      trigger: "manual",
+      convexUrl: "https://branch.convex.cloud",
+    });
+
+    expect(mockSetConvexUrl).toHaveBeenCalledWith(
+      "https://branch.convex.cloud",
+    );
+    expect(mockTrigger.mock.calls[0][1]).toMatchObject({
+      convexUrl: "https://branch.convex.cloud",
+    });
   });
 
   it("creates the chat on a page-made task's first run", async () => {
