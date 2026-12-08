@@ -1096,7 +1096,9 @@ describe("host command guard approvals", () => {
       mockSetActiveAgentApprovalPending.mock.calls
         .map(([input]) => input as { pending: boolean; request?: unknown })
         .filter((input) => input.pending)
-        .at(-1) as { request: { justification?: string } }
+        .at(-1) as {
+        request: { justification?: string; runPermissionMode?: string };
+      }
     ).request;
 
   it("gives Full access a human-only requester for flagged host commands", async () => {
@@ -1112,6 +1114,9 @@ describe("host command guard approvals", () => {
     expect(pendingRequest().justification).toBe(
       "Safety check: this command involves access to SSH keys and config (~/.ssh).\n\nAgent's stated purpose: Read the key to configure deployment.",
     );
+    // The guard-only requester asks like Ask for approval, but the run itself
+    // is still Full access; the card compares this with the selector.
+    expect(pendingRequest().runPermissionMode).toBe("full_access");
     mockSessionWaits[0].resolve({
       ok: true,
       output: signedDecision(pendingApprovalId(), "deny"),
@@ -1139,6 +1144,20 @@ describe("host command guard approvals", () => {
       requesters.requestToolApproval,
     );
   });
+
+  it.each(["ask_approval", "auto_review"] as const)(
+    "records the run's %s mode on its pending approval",
+    async (agentPermissionMode) => {
+      const { requestToolApproval } = buildAgentApprovalRequesters(
+        requesterOptions({ agentPermissionMode }),
+      );
+
+      track(requestToolApproval!(request));
+      await flush();
+
+      expect(pendingRequest().runPermissionMode).toBe(agentPermissionMode);
+    },
+  );
 
   it("asks again for a flagged host command that a saved grant covers", async () => {
     const { requestToolApproval } = buildAgentApprovalRequesters(

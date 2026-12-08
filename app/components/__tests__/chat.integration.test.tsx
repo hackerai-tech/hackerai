@@ -1383,6 +1383,23 @@ describe("Chat Component Integration", () => {
         })?.autoReview,
       ).toBeUndefined();
     });
+
+    it("keeps the run's recorded permission mode and drops an unknown one", () => {
+      const storedRunMode = (runPermissionMode: unknown) =>
+        getStoredAgentApprovalRequest({
+          active_agent_approval_pending: true,
+          active_agent_approval_request: {
+            approvalId: "approval-1",
+            toolCallId: "tool-1",
+            operation: "terminal_execute",
+            runPermissionMode,
+          },
+        })?.runPermissionMode;
+
+      // The approval card compares this with the selector's next-message mode.
+      expect(storedRunMode("ask_approval")).toBe("ask_approval");
+      expect(storedRunMode("bypass_everything")).toBeUndefined();
+    });
   });
 
   it.each([true, false])(

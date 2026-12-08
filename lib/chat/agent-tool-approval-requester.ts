@@ -160,11 +160,13 @@ const buildPendingApprovalRequest = ({
   request,
   autoReview,
   source,
+  runPermissionMode,
 }: {
   approvalId: string;
   request: AgentToolApprovalRequest;
   autoReview?: AgentAutoReviewDecisionWithPhase;
   source: AgentApprovalRequesterSource;
+  runPermissionMode: AgentPermissionMode;
 }): AgentToolApprovalPendingRequest => {
   const autoReviewSummary: AgentAutoReviewSummary | undefined =
     autoReview?.rolloutPhase === "enforce"
@@ -190,6 +192,7 @@ const buildPendingApprovalRequest = ({
         : {}),
     ...(request.prefixRule ? { prefixRule: request.prefixRule } : {}),
     ...(autoReviewSummary ? { autoReview: autoReviewSummary } : {}),
+    runPermissionMode,
     createdAt: Date.now(),
   };
 };
@@ -215,6 +218,7 @@ const restoreSandboxScopedAgentApprovalTargetGrant = (
 
 export const buildAgentToolApprovalRequester = ({
   agentPermissionMode,
+  runPermissionMode = agentPermissionMode,
   approvalSessionId,
   approvalSessionWaits,
   writer,
@@ -241,6 +245,12 @@ export const buildAgentToolApprovalRequester = ({
   onApprovalWait,
 }: {
   agentPermissionMode: AgentPermissionMode;
+  /**
+   * The mode the run started with, shown on its pending approvals. Differs
+   * from `agentPermissionMode` only for Full access's host-guard requester,
+   * which asks like Ask for approval. Display only; it changes no decision.
+   */
+  runPermissionMode?: AgentPermissionMode;
   approvalSessionId?: string;
   /** Task-owned waits; the task awaits `finish()` before it returns. */
   approvalSessionWaits: AgentApprovalSessionWaits;
@@ -780,6 +790,7 @@ export const buildAgentToolApprovalRequester = ({
           request,
           autoReview: autoReviewDecision,
           source,
+          runPermissionMode,
         }),
         approvalDeadline,
       );
@@ -1143,6 +1154,7 @@ export const buildAgentApprovalRequesters = (
         ? buildAgentToolApprovalRequester({
             ...options,
             agentPermissionMode: "ask_approval",
+            runPermissionMode: options.agentPermissionMode,
           })
         : undefined),
   };

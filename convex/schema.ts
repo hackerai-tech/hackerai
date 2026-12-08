@@ -140,6 +140,13 @@ const activeAgentApprovalRequestValidator = v.object({
       ),
     }),
   ),
+  runPermissionMode: v.optional(
+    v.union(
+      v.literal("ask_approval"),
+      v.literal("auto_review"),
+      v.literal("full_access"),
+    ),
+  ),
 });
 
 const agentApprovalTargetGrantValidator = v.union(

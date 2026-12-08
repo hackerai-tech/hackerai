@@ -1,15 +1,17 @@
 "use client";
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useId, useRef, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
   Hand,
+  Info,
   LoaderCircle,
   ShieldCheck,
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { AGENT_PERMISSION_MODE_LABELS } from "@/app/components/AgentPermissionSelector";
 import {
   type ActiveAgentToolApprovalRequest,
   useAgentApproval,
@@ -31,9 +33,12 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { deriveAgentApprovalTargetGrant } from "@/lib/chat/agent-approval-grants";
+import type { AgentPermissionMode } from "@/types";
 
 type AgentApprovalPromptProps = {
   request: ActiveAgentToolApprovalRequest;
+  /** The composer selector's mode, which applies to the next message. */
+  selectedPermissionMode?: AgentPermissionMode;
   hasConnectionError?: boolean;
   onRetryConnection?: () => void;
   onStop: () => void;
@@ -146,6 +151,7 @@ export const getApprovalPurpose = (
 
 export function AgentApprovalPrompt({
   request,
+  selectedPermissionMode,
   hasConnectionError = false,
   onRetryConnection,
   onStop,
@@ -182,6 +188,18 @@ export function AgentApprovalPrompt({
   const optionsRef = useRef<HTMLButtonElement>(null);
   const approvalTarget = request.target?.trim() ?? "";
   const purpose = getApprovalPurpose(request);
+  // A run keeps the mode it started with; the selector only affects the next
+  // message. Older approvals without a recorded run mode show no notice.
+  const runModeMismatch =
+    request.runPermissionMode &&
+    selectedPermissionMode &&
+    request.runPermissionMode !== selectedPermissionMode
+      ? {
+          runLabel: AGENT_PERMISSION_MODE_LABELS[request.runPermissionMode],
+          selectedLabel: AGENT_PERMISSION_MODE_LABELS[selectedPermissionMode],
+        }
+      : null;
+  const runModeNoticeTitleId = useId();
 
   const submitApproval = useCallback(
     async (reuseForConversation: boolean) => {
@@ -301,6 +319,43 @@ export function AgentApprovalPrompt({
             <div className="mt-1 text-xs capitalize text-muted-foreground/80">
               Risk: {formatRiskCategory(request.autoReview.riskCategory)}
             </div>
+          </div>
+        ) : null}
+
+        {runModeMismatch ? (
+          <div
+            role="note"
+            aria-labelledby={runModeNoticeTitleId}
+            className="flex flex-col gap-2.5 rounded-2xl border border-black/8 bg-black/[0.025] px-4 py-3 dark:border-white/10 dark:bg-white/[0.03] sm:flex-row sm:items-center sm:gap-3 sm:pr-3"
+            data-testid="agent-approval-run-mode-notice"
+          >
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              <Info className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <div className="min-w-0">
+                <p
+                  id={runModeNoticeTitleId}
+                  className="text-sm font-medium leading-5 text-foreground"
+                >
+                  This run is using {runModeMismatch.runLabel}
+                </p>
+                <p className="text-pretty text-sm leading-5 text-muted-foreground">
+                  {runModeMismatch.selectedLabel} applies to new messages. Stop
+                  the agent and resend to use it.
+                </p>
+              </div>
+            </div>
+            {/* The composer and its stop control are hidden while this card
+                is shown. Without credentials the row below already has Stop. */}
+            {hasSessionCredentials ? (
+              <Button
+                type="button"
+                variant="outline"
+                className="h-10 w-full rounded-full bg-transparent shadow-none sm:h-8 sm:w-auto"
+                onClick={onStop}
+              >
+                Stop agent
+              </Button>
+            ) : null}
           </div>
         ) : null}
 

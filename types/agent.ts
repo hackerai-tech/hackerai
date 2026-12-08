@@ -6,7 +6,7 @@ import type { FileAccumulator } from "@/lib/ai/tools/utils/file-accumulator";
 import type { BackgroundProcessTracker } from "@/lib/ai/tools/utils/background-process-tracker";
 import type { PtySessionManager } from "@/lib/ai/tools/utils/pty-session-manager";
 import type { PtyParserLogBudget } from "@/lib/ai/tools/utils/pty-output-formatter";
-import type { ChatMode, SubscriptionTier } from "./chat";
+import type { AgentPermissionMode, ChatMode, SubscriptionTier } from "./chat";
 import type { CentrifugoSandbox } from "@/lib/ai/tools/utils/centrifugo-sandbox";
 import type { SandboxFallbackInfo } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
 import type { CloudSandboxProvider } from "@/lib/ai/tools/utils/cloud-sandbox-provider";
@@ -675,6 +675,12 @@ export type AgentToolApprovalPendingRequest = {
   kind?: AgentToolApprovalPromptKind;
   createdAt?: number;
   autoReview?: AgentAutoReviewSummary;
+  /**
+   * The mode the requesting run started with. It cannot change mid-run, so the
+   * composer's selector (which applies to the next message) may differ.
+   * Absent on approvals saved before this field existed.
+   */
+  runPermissionMode?: AgentPermissionMode;
 };
 
 export type AgentToolApprovalPromptRequest = AgentToolApprovalPendingRequest & {
