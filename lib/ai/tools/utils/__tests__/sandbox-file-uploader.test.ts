@@ -752,15 +752,18 @@ describe("uploadSandboxFileToConvex", () => {
     },
   );
 
-  test("re-signs the live path when the snapshot copy cannot be made", async () => {
+  test("re-signs the live path and removes the named copy when the copy result is lost", async () => {
     const sandbox = makeSandbox(10, true);
     let statCalls = 0;
     let uploads = 0;
     sandbox.commands.run.mockImplementation(async (command: string) => {
       if (command.includes("stat -Lc%s"))
         return { stdout: statCalls++ ? "20" : "10", stderr: "", exitCode: 0 };
-      if (command.includes("mktemp -d"))
-        return { stdout: "", stderr: "No space left on device", exitCode: 1 };
+      // The relay dropped the reply: the host may or may not have copied.
+      if (command.includes("mkdir -m 700"))
+        throw new Error("sandbox connection lost");
+      if (command.includes("rm -rf"))
+        return { stdout: "", stderr: "", exitCode: 0 };
       if (command.includes("curl -fsSL -X PUT")) {
         if (uploads++) return { stdout: "", stderr: "", exitCode: 0 };
         return {
@@ -781,10 +784,13 @@ describe("uploadSandboxFileToConvex", () => {
         refreshes.push(refresh);
       },
     });
+    const commands = sandbox.commands.run.mock.calls.map(
+      ([command]) => command as string,
+    );
     // Without a copy, delivery is no worse than the previous size refresh.
-    const uploadCommands = sandbox.commands.run.mock.calls
-      .map(([command]) => command as string)
-      .filter((command) => command.includes("curl -fsSL -X PUT"));
+    const uploadCommands = commands.filter((command) =>
+      command.includes("curl -fsSL -X PUT"),
+    );
     expect(uploadCommands).toHaveLength(2);
     expect(uploadCommands[1]).toContain("'/home/user/report.txt'");
     expect(mockGenerateS3UploadUrl.mock.calls.map((call) => call[3])).toEqual([
@@ -798,11 +804,15 @@ describe("uploadSandboxFileToConvex", () => {
         size_refresh_snapshot: "failed",
       }),
     ]);
-    expect(
-      sandbox.commands.run.mock.calls.some(([command]) =>
-        (command as string).startsWith("rm -rf"),
-      ),
-    ).toBe(false);
+    // Whatever the lost command created is removed by its server-chosen name.
+    const named = commands
+      .find((command) => command.includes("mkdir -m 700"))!
+      .match(/hackerai-upload-snapshot\.[0-9a-f]{32}/)![0];
+    const removals = commands.filter(
+      (command) => command.includes("rm -rf") && !command.includes("mkdir"),
+    );
+    expect(removals).toHaveLength(1);
+    expect(removals[0]).toContain(`"$snapshot_root"/${named}`);
   });
 
   test.each([false, true])(

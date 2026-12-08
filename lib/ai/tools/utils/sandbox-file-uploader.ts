@@ -1,5 +1,7 @@
 import "server-only";
 
+import { randomBytes } from "node:crypto";
+
 import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
 import { Id } from "@/convex/_generated/dataModel";
@@ -40,8 +42,13 @@ const UPLOAD_SNAPSHOT_SETTLE_MAX_CHECKS = 4;
 const UPLOAD_SNAPSHOT_MARKER = "__HACKERAI_UPLOAD_SNAPSHOT__:";
 const UPLOAD_SNAPSHOT_DIRECTORY_PREFIX = "hackerai-upload-snapshot.";
 const UPLOAD_SNAPSHOT_RESULT = new RegExp(
-  `(?:^|\\n)${UPLOAD_SNAPSHOT_MARKER} *(\\d+) (/[^\\n]*/${UPLOAD_SNAPSHOT_DIRECTORY_PREFIX.replace(".", "\\.")}[A-Za-z0-9]+)(?:\\n|$)`,
+  `(?:^|\\n)${UPLOAD_SNAPSHOT_MARKER} *(\\d+) (/[^\\n]*)(?:\\n|$)`,
 );
+// Bounds removal of a copy whose upload already finished or failed.
+const UPLOAD_SNAPSHOT_CLEANUP_TIMEOUT_MS = 30_000;
+// Only an absolute TMPDIR yields a path the server can verify; both the copy
+// and its removal resolve the root this way so removal never needs the output.
+const UPLOAD_SNAPSHOT_ROOT_SHELL = `case "\${TMPDIR:-}" in /*) snapshot_root=$TMPDIR ;; *) snapshot_root=/tmp ;; esac`;
 
 export type UploadedFileInfo = {
   url: string;
@@ -89,7 +96,7 @@ type ChangedSizeRefresh = Omit<
   "sandbox_type" | "size_refresh_retry"
 > & { size_refresh_result: "grew" | "shrank" };
 
-type UploadSnapshot = { directory: string; path: string; size: number };
+type UploadSnapshot = { directoryName: string; path: string; size: number };
 
 /**
  * Mint a fresh, user-scoped download URL for a previously uploaded sandbox
@@ -694,7 +701,8 @@ function canCreateUploadSnapshot(sandbox: AnySandbox): boolean {
  * Copy a changing file into a new private temporary directory, keeping its
  * name for the transfer's display, and report the copy's size. Signing and
  * sending that copy keeps the signed length equal to the bytes sent even while
- * the source keeps changing (HAC-147). Returns null if the copy is unavailable.
+ * the source keeps changing (HAC-147). Returns null if the copy is unavailable,
+ * after removing anything a lost or failed command may have left behind.
  */
 async function createUploadSnapshot(
   sandbox: AnySandbox,
@@ -705,15 +713,20 @@ async function createUploadSnapshot(
     baseName === "" || baseName === "." || baseName === ".."
       ? "file"
       : baseName.replace(/[/\0]/g, "_");
-  // Only an absolute directory yields a path the caller can verify and remove.
+  // Named before dispatch, so a lost result can still be removed by name.
+  const directoryName = `${UPLOAD_SNAPSHOT_DIRECTORY_PREFIX}${randomBytes(16).toString("hex")}`;
+  // One byte past the limit is enough for the size check to reject a file
+  // that grew too large, without copying all of it.
   const command = [
-    `case "\${TMPDIR:-}" in /*) snapshot_root=$TMPDIR ;; *) snapshot_root=/tmp ;; esac`,
-    `snapshot_dir=$(mktemp -d "$snapshot_root/${UPLOAD_SNAPSHOT_DIRECTORY_PREFIX}XXXXXXXX") || exit 1`,
+    UPLOAD_SNAPSHOT_ROOT_SHELL,
+    `snapshot_dir="$snapshot_root"/${directoryName}`,
+    `mkdir -m 700 -- "$snapshot_dir" || exit 1`,
     `snapshot_path="$snapshot_dir"/${shellQuote(snapshotName)}`,
-    `if ! cp -- ${shellQuote(fullPath)} "$snapshot_path" || ! snapshot_size=$(wc -c < "$snapshot_path"); then rm -rf -- "$snapshot_dir"; exit 1; fi`,
+    `if ! head -c ${MAX_GENERATED_FILE_SIZE_BYTES + 1} < ${shellQuote(fullPath)} > "$snapshot_path" || ! snapshot_size=$(wc -c < "$snapshot_path"); then rm -rf -- "$snapshot_dir"; exit 1; fi`,
     `printf '${UPLOAD_SNAPSHOT_MARKER}%s %s\\n' "$snapshot_size" "$snapshot_dir"`,
   ].join("\n");
-  let result: SandboxCommandResult;
+  let result: SandboxCommandResult | null = null;
+  let failure: unknown;
   try {
     result = await sandbox.commands.run(command, {
       ...buildSandboxCommandOptions(sandbox),
@@ -722,50 +735,48 @@ async function createUploadSnapshot(
       displayName?: string;
     });
   } catch (error) {
-    const commandResult = commandErrorToResult(error);
-    if (!commandResult) {
-      logger.warn("sandbox_generated_file_snapshot_failed", {
-        event: "sandbox_generated_file_snapshot_failed",
-        service: "chat-handler",
-        ...getSandboxLogFields(sandbox),
-        file_name: baseName,
-        error: errorToLog(error),
-      });
-      return null;
-    }
-    result = commandResult;
+    result = commandErrorToResult(error);
+    if (!result) failure = error;
   }
   const match =
-    result.exitCode === 0 ? result.stdout.match(UPLOAD_SNAPSHOT_RESULT) : null;
+    result?.exitCode === 0 ? result.stdout.match(UPLOAD_SNAPSHOT_RESULT) : null;
   const size = match ? Number(match[1]) : NaN;
-  if (!match || !Number.isSafeInteger(size)) {
+  const directory = match?.[2];
+  if (
+    !directory?.endsWith(`/${directoryName}`) ||
+    !Number.isSafeInteger(size)
+  ) {
     logger.warn("sandbox_generated_file_snapshot_failed", {
       event: "sandbox_generated_file_snapshot_failed",
       service: "chat-handler",
       ...getSandboxLogFields(sandbox),
       file_name: baseName,
-      exit_code: result.exitCode,
-      stderr: result.stderr?.slice(0, 500),
+      ...(result && {
+        exit_code: result.exitCode,
+        stderr: result.stderr?.slice(0, 500),
+      }),
+      ...(failure !== undefined && { error: errorToLog(failure) }),
     });
+    await removeUploadSnapshot(sandbox, directoryName);
     return null;
   }
-  const directory = match[2];
-  return { directory, path: `${directory}/${snapshotName}`, size };
+  return { directoryName, path: `${directory}/${snapshotName}`, size };
 }
 
 /** Best effort: a leftover private copy must not change the delivery result. */
 async function removeUploadSnapshot(
   sandbox: AnySandbox,
-  snapshot: UploadSnapshot,
+  directoryName: string,
 ): Promise<void> {
   let exitCode: number | null = null;
   let failure: unknown;
   try {
-    // The directory matched the mktemp prefix; never remove anything else.
+    // Only the directory this upload named; never anything else.
     const result = await sandbox.commands.run(
-      `rm -rf -- ${shellQuote(snapshot.directory)}`,
+      `${UPLOAD_SNAPSHOT_ROOT_SHELL}\nrm -rf -- "$snapshot_root"/${directoryName}`,
       {
         ...buildSandboxCommandOptions(sandbox),
+        timeoutMs: UPLOAD_SNAPSHOT_CLEANUP_TIMEOUT_MS,
         displayName: "",
       } as ReturnType<typeof buildSandboxCommandOptions> & {
         displayName?: string;
@@ -1034,7 +1045,7 @@ export async function uploadSandboxFileToConvex(args: {
       }
     }
   } finally {
-    if (snapshot) await removeUploadSnapshot(sandbox, snapshot);
+    if (snapshot) await removeUploadSnapshot(sandbox, snapshot.directoryName);
   }
 
   try {

@@ -400,6 +400,51 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
       );
     });
 
+    it("copies a source that never settles and delivers that copy", async () => {
+      const path = join(directory, "stream.log");
+      writeFileSync(path, "start\n");
+      const sign = jest.mocked(generateS3UploadUrl).getMockImplementation()!;
+      jest
+        .mocked(generateS3UploadUrl)
+        .mockImplementationOnce(async (...args) => {
+          const result = await sign(...args);
+          appendFileSync(path, "growth\n");
+          return result;
+        });
+      const sandbox = adapter();
+      const stat = jest.mocked(sandbox.files.stat).getMockImplementation()!;
+      let stats = 0;
+      // A continuous writer: every metadata read after the rejection sees
+      // more bytes, so the settle wait runs out.
+      jest.mocked(sandbox.files.stat).mockImplementation(async (...args) => {
+        if (stats++ >= 1) appendFileSync(path, "tick\n");
+        return stat(...args);
+      });
+      const refreshes: unknown[] = [];
+      const saved = await uploadSandboxFileToConvex({
+        sandbox,
+        userId: "fixture",
+        fullPath: path,
+        onSizeRefresh: (refresh) => {
+          refreshes.push(refresh);
+        },
+      });
+      expect(refreshes).toEqual([
+        expect.objectContaining({
+          size_refresh_result: "grew",
+          size_refresh_retry: "succeeded",
+          size_refresh_settled: false,
+          size_refresh_snapshot: "created",
+        }),
+      ]);
+      // The copy was taken after the last check: every byte up to then.
+      const delivered = readFileSync(path).subarray(0, saved.sizeBytes);
+      expect(statuses).toEqual([403, 403, 200]);
+      expect(accepted).toEqual([delivered]);
+      expect(delivered.toString()).toBe(`start\ngrowth\n${"tick\n".repeat(5)}`);
+      expect(readdirSync(temporaryDirectory)).toEqual([]);
+    });
+
     it("re-signs after a proven length mismatch even when the fallback fails without a response", async () => {
       const path = join(directory, "report.txt");
       writeFileSync(path, "before");
