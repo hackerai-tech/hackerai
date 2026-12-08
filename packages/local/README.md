@@ -45,7 +45,9 @@ From 0.9.0, a short network or relay interruption no longer ends the Agent run
 using this computer. The client reconnects on its own, the run waits up to two
 minutes for it, and output produced meanwhile is delivered once it is back.
 Commands are never run a second time. Stopping the client on purpose (Ctrl+C or
-closing its terminal) ends a waiting run immediately. Details:
+closing its terminal) ends a waiting run immediately when the client is online.
+If it is stopped while offline it cannot say so, and the run ends when its wait
+runs out. Details:
 [command output recovery](../../docs/desktop-command-recovery.md#cli-hosts).
 
 ## Private terminal output storage
