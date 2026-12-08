@@ -11,9 +11,9 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/bundle-convex-http-client.cjs",
     "dev": "tsc --watch",
-    "prepublishOnly": "npm run build"
+    "prepack": "npm run build"
   },
   "keywords": [
     "hackerai",
@@ -34,8 +34,7 @@
   },
   "dependencies": {
     "centrifuge": "^5.7.0",
-    "convex": "1.42.0",
-    "ws": "^8.21.0"
+    "ws": "^8.23.1"
   },
   "optionalDependencies": {
     "node-pty": "^1.2.0-beta.12"
@@ -43,11 +42,14 @@
   "devDependencies": {
     "@types/node": "^25.8.0",
     "@types/ws": "^8.18.1",
+    "convex": "1.42.0",
+    "esbuild": "0.27.0",
     "typescript": "^6.0.3"
   },
   "pnpm": {
     "overrides": {
-      "protobufjs@<=7.6.4": "7.6.5"
+      "protobufjs@<=7.6.4": "7.6.5",
+      "ws@>=8.0.0 <8.23.0": "$ws"
     }
   }
 }

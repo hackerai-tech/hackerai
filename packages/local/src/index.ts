@@ -13,7 +13,7 @@
  */
 
 import { OperationChannelRouter } from "./operation-channels";
-import { ConvexHttpClient } from "convex/browser";
+import { ConvexHttpClient } from "./convex-http-client";
 import {
   Centrifuge,
   Subscription,
