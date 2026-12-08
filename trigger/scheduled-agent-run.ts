@@ -85,7 +85,7 @@ export const scheduledAgentRun = task({
     };
     const capture = (
       outcome: ScheduleEvent["outcome"],
-      skip_reason?: AgentStartSkipReason,
+      detail?: Pick<ScheduleEvent, "skip_reason" | "trigger_run_id">,
     ) => {
       try {
         phLogger.event(SCHEDULE_EVENT, {
@@ -94,7 +94,7 @@ export const scheduledAgentRun = task({
             outcome,
             trigger,
             kind: "agent",
-            ...(skip_reason && { skip_reason }),
+            ...detail,
           }),
           userId,
         });
@@ -108,7 +108,7 @@ export const scheduledAgentRun = task({
         .catch(() => undefined);
     const skip = async (reason: AgentStartSkipReason) => {
       await settle("skipped");
-      capture("rejected", reason);
+      capture("rejected", { skip_reason: reason });
       return { outcome: reason };
     };
 
@@ -240,7 +240,7 @@ export const scheduledAgentRun = task({
           approvalSessionId: chat.active_agent_approval_session_id ?? null,
         },
       });
-      capture("success");
+      capture("success", { trigger_run_id: handle.id });
       return { outcome: "started" as const, runId: handle.id };
     } catch (error) {
       if (!runStarted) await settle("failed");

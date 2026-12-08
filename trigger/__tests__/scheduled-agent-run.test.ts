@@ -154,6 +154,8 @@ describe("scheduled Agent run start", () => {
       operation: "agent_start",
       outcome: "success",
       kind: "agent",
+      // Joins the run's own cost and stop events.
+      trigger_run_id: "run-1",
     });
     // Neither the prompt nor the chat reaches analytics.
     expect(JSON.stringify(mockEvent.mock.calls)).not.toMatch(

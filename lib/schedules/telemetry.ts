@@ -34,6 +34,11 @@ export interface ScheduleEvent {
   /** Which kind of schedule; absent on page-level events. */
   kind?: "report" | "retest" | "agent";
   skip_reason?: AgentStartSkipReason;
+  /**
+   * On a started `agent_start`: the run's id, which its `hackerai-agent_run`
+   * and cost events also carry, so scheduled runs' cost and stops can be read.
+   */
+  trigger_run_id?: string;
   /** On `view`: whether this user can create Agent tasks. */
   agent_enabled?: boolean;
 }
@@ -55,6 +60,7 @@ export function scheduleEventProperties(event: ScheduleEvent) {
     }),
     ...(event.kind && { kind: event.kind }),
     ...(event.skip_reason && { skip_reason: event.skip_reason }),
+    ...(event.trigger_run_id && { trigger_run_id: event.trigger_run_id }),
     ...(event.agent_enabled !== undefined && {
       agent_enabled: event.agent_enabled,
     }),
