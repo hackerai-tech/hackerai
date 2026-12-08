@@ -678,7 +678,9 @@ describe("AgentApprovalPrompt", () => {
     const renderWithModes = (
       runPermissionMode: "ask_approval" | "auto_review" | "full_access",
       selectedPermissionMode: "ask_approval" | "auto_review" | "full_access",
-      overrides: Partial<typeof request> = {},
+      overrides: Partial<typeof request> & {
+        isHostSafetyCheck?: boolean;
+      } = {},
     ) =>
       render(
         <AgentApprovalPrompt
