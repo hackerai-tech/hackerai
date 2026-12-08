@@ -37,7 +37,7 @@ jest.mock("@/lib/findings/export-client", () => ({
   downloadFindingsReport: (...args: unknown[]) => mockDownload(...args),
 }));
 jest.mock("@/lib/analytics/client", () => ({
-  captureAuthenticatedEvent: (...args: unknown[]) => mockCapture(...args),
+  captureQueuedAuthenticatedEvent: (...args: unknown[]) => mockCapture(...args),
 }));
 const mockCaptureFinding = jest.fn();
 const mockDownload = jest.fn();
@@ -316,10 +316,12 @@ it("offers the bug bounty report first in Export and records its exposure once p
     "href",
     "/findings/bounty-report?finding=finding-1",
   );
-  expect(mockCapture).toHaveBeenCalledWith(
-    "finding_bounty_report_item_viewed",
-    { surface: "findings_page", has_report: false },
-  );
+  // Queued, so an exposure before analytics is ready is still counted.
+  expect(mockCapture).toHaveBeenCalledWith({
+    event: "finding_bounty_report_item_viewed",
+    properties: { surface: "findings_page", has_report: false },
+    dedupeKey: expect.any(String),
+  });
   await userEvent.keyboard("{Escape}");
 
   // Reopening, or reaching it from the export dialog, is the same exposure.

@@ -37,7 +37,8 @@ import {
   findingFollowupPrompt,
   type FindingFollowupIntent,
 } from "@/lib/findings/followup";
-import { captureAuthenticatedEvent } from "@/lib/analytics/client";
+import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
+import { v4 as uuidv4 } from "uuid";
 import { captureFindingEvent } from "@/lib/findings/client-telemetry";
 import type { FindingEvent } from "@/lib/findings/telemetry";
 import { getSourceMessageHref } from "@/lib/findings/source-message";
@@ -206,9 +207,11 @@ export function FindingFollowupActions({
     if (bountyExposed.current) return;
     bountyExposed.current = true;
     try {
-      captureAuthenticatedEvent("finding_bounty_report_item_viewed", {
-        surface,
-        has_report: hasBountyReport,
+      // Queued until analytics is ready, so an early open is still counted.
+      captureQueuedAuthenticatedEvent({
+        event: "finding_bounty_report_item_viewed",
+        properties: { surface, has_report: hasBountyReport },
+        dedupeKey: uuidv4(),
       });
     } catch {
       // Analytics cannot block the export menu.

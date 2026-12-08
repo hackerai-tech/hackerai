@@ -95,8 +95,16 @@ describe("/api/finding-bounty-reports", () => {
 
   it("reads and changes nothing when the rollout is off", async () => {
     mockEnabled.mockResolvedValue(false);
-    const read = await route.GET(get({ findingId: "f1", format: "markdown" }));
+    const read = await route.GET(get({ findingId: "f1" }));
     expect(await read.json()).toEqual({ enabled: false });
+    // A download fails, so the state body is never saved as the report.
+    const download = await route.GET(
+      get({ findingId: "f1", format: "markdown" }),
+    );
+    expect(download.status).toBe(404);
+    expect(await download.json()).toEqual({
+      message: "Bug bounty reports are not available.",
+    });
     const decided = await route.POST(
       post({ findingId: "f1", version: 1, secretId: "s", decision: "redact" }),
     );

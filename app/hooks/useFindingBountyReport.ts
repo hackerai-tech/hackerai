@@ -106,6 +106,8 @@ export async function loadBountyReportMarkdown(
     cache: "no-store",
   });
   if (!response.ok) throw await refused(response);
+  if (!response.headers.get("Content-Type")?.startsWith("text/markdown"))
+    throw new Error("The report could not be exported.");
   return response.text();
 }
 

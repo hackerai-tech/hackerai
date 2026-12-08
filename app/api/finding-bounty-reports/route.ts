@@ -59,9 +59,12 @@ const unavailable = (stage: string, error: unknown) => {
 export const GET = withServiceQueryRecovery(async (req: NextRequest) => {
   try {
     const { userId } = await getUserIDAndPro(req);
-    if (!(await isFindingBountyReportEnabled(userId)))
-      return json({ enabled: false });
     const params = req.nextUrl.searchParams;
+    if (!(await isFindingBountyReportEnabled(userId)))
+      // A download must never succeed with the state body as its text.
+      return params.get("format") === "markdown"
+        ? json({ message: "Bug bounty reports are not available." }, 404)
+        : json({ enabled: false });
     const id = findingId.safeParse(params.get("findingId"));
     const requested = params.has("version")
       ? version.safeParse(params.get("version"))

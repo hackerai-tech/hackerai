@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
@@ -488,7 +488,24 @@ export function FindingBountyReport({
   const [pendingSecret, setPendingSecret] = useState<string | null>(null);
   const [busy, setBusy] = useState<"copy" | "download" | null>(null);
 
-  const report = shown.data?.enabled === true ? shown.data.report : null;
+  // While a pinned version's own read is pending (a newer compose made it
+  // no longer the latest), keep showing the report already on screen.
+  const onScreen = useRef<{
+    findingId: string;
+    report: BountyReportView | null;
+  } | null>(null);
+  const loaded = shown.data?.enabled === true ? shown.data.report : null;
+  const kept = onScreen.current;
+  const report =
+    loaded ??
+    (shown.data === undefined &&
+    kept?.findingId === findingId &&
+    kept.report?.version === pinned
+      ? kept.report
+      : null);
+  useEffect(() => {
+    onScreen.current = { findingId, report };
+  });
   const viewLatest = async () => {
     const fresh = await latest.mutate();
     setPinned(fresh?.enabled ? fresh.report?.version : undefined);
@@ -592,7 +609,7 @@ export function FindingBountyReport({
   );
 
   let body: React.ReactNode;
-  if (shown.error && !shown.data) {
+  if (shown.error && !shown.data && !report) {
     body = (
       <Notice
         title="The report could not be loaded"
@@ -610,9 +627,9 @@ export function FindingBountyReport({
         {errorMessage(shown.error)}
       </Notice>
     );
-  } else if (!shown.data) {
+  } else if (!shown.data && !report) {
     body = <Notice title="Loading report…" />;
-  } else if (!shown.data.enabled) {
+  } else if (shown.data?.enabled === false) {
     body = (
       <Notice title="Bug bounty reports are not available">
         This export is not available for your account yet.

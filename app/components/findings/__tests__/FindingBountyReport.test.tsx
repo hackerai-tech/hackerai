@@ -78,8 +78,8 @@ const exportable = (version: number, overrides: Record<string, unknown> = {}) =>
 
 /** Answers by request; `latest` and `versions` may change between calls. */
 let server: {
-  latest: () => Reply;
-  version: (n: number) => Reply;
+  latest: () => Reply | Promise<Reply>;
+  version: (n: number) => Reply | Promise<Reply>;
   markdown: () => Reply | Promise<Reply>;
   decide: (body: Record<string, unknown>) => Reply | Promise<Reply>;
 };
@@ -100,9 +100,10 @@ beforeEach(() => {
       const url = String(input);
       requests.push({ url, init });
       const params = new URL(url, "http://localhost").searchParams;
+      const markdown = params.get("format") === "markdown";
       const answer = await (init?.method === "POST"
         ? server.decide(JSON.parse(String(init.body)))
-        : params.get("format") === "markdown"
+        : markdown
           ? server.markdown()
           : params.has("version")
             ? server.version(Number(params.get("version")))
@@ -110,6 +111,12 @@ beforeEach(() => {
       return {
         ok: answer.status < 300,
         status: answer.status,
+        headers: new Headers({
+          "Content-Type":
+            markdown && answer.text !== undefined
+              ? "text/markdown; charset=utf-8"
+              : "application/json",
+        }),
         json: async () => answer.body,
         text: async () => answer.text ?? "",
       } as Response;
@@ -388,6 +395,25 @@ it("pins the first version shown, so a refresh does not swap the report under a 
     await screen.findByText(/A newer version \(version 3\) exists/),
   ).toBeVisible();
   expect(screen.getByText("# IDOR on invoices, version 2")).toBeVisible();
+});
+
+it("keeps the pinned report and its actions on screen while that version loads", async () => {
+  renderReport();
+  expect(
+    await screen.findByText("# IDOR on invoices, version 2"),
+  ).toBeVisible();
+
+  // Version 2 is no longer the latest, and its own read has not answered.
+  server.version = () => new Promise(() => {});
+  server.latest = () => reply(200, view(3));
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(
+    await screen.findByText(/A newer version \(version 3\) exists/),
+  ).toBeVisible();
+  expect(screen.getByText("# IDOR on invoices, version 2")).toBeVisible();
+  expect(downloadButton()).toBeInTheDocument();
 });
 
 it("reloads the latest version when a decision targets one that was replaced", async () => {
