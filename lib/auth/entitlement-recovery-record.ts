@@ -3,6 +3,7 @@ import {
   entitlementForTier,
   hasPaidEntitlement,
   parseEntitlements,
+  selfHostedPlan,
 } from "./entitlements";
 
 /**
@@ -96,7 +97,8 @@ async function configuredRedisReader(): Promise<RecoveryRecordReader | null> {
 
 /**
  * Entitlements for a signed identity (WorkOS JWT claims: `subject`, `org_id`,
- * `entitlements`). A paid token is used as issued. A Free token in an
+ * `entitlements`). A paid token is used as issued. On a deployment without
+ * Stripe, a Free token gets the self-hosted plan. Otherwise a Free token in an
  * organization is supplemented only by that user's verified record for that
  * signed organization; nothing here calls WorkOS or Stripe.
  */
@@ -109,6 +111,14 @@ export async function resolveSignedIdentityEntitlements(
 ): Promise<string[]> {
   const tokenEntitlements = parseEntitlements(identity.entitlements);
   if (hasPaidEntitlement(tokenEntitlements)) return tokenEntitlements;
+  // A deployment without Stripe has no billing records to read.
+  const selfHostedTier = selfHostedPlan();
+  if (selfHostedTier) {
+    const entitlement = entitlementForTier(selfHostedTier);
+    return entitlement
+      ? [...tokenEntitlements, entitlement]
+      : tokenEntitlements;
+  }
   const organizationId = identity.org_id;
   if (typeof organizationId !== "string" || !organizationId) {
     return tokenEntitlements;

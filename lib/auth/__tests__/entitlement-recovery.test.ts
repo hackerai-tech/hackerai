@@ -134,6 +134,64 @@ const freeToken = (userId: string, organizationId = ORG) => ({
   tokenSubscription: "free" as const,
 });
 
+describe("resolveAuthorizedSubscription on a deployment without Stripe", () => {
+  const billedKey = process.env.STRIPE_SECRET_KEY;
+  afterEach(() => {
+    process.env.STRIPE_SECRET_KEY = billedKey;
+    delete process.env.SELF_HOSTED_PLAN;
+  });
+
+  it("gives a Free token Pro without billing or store access", async () => {
+    delete process.env.STRIPE_SECRET_KEY;
+    const { deps, store, clients } = setup();
+
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_self_hosted"), deps),
+    ).resolves.toBe("pro");
+    await expect(
+      resolveAuthorizedSubscriptionWithin(
+        { ...freeToken("user_self_hosted"), responseBudgetMs: 1_000 },
+        deps,
+      ),
+    ).resolves.toEqual({ tier: "pro" });
+    expect(store.get).not.toHaveBeenCalled();
+    expect(clients.stripe.subscriptions.list).not.toHaveBeenCalled();
+  });
+
+  it("uses the tier SELF_HOSTED_PLAN names, including Free", async () => {
+    delete process.env.STRIPE_SECRET_KEY;
+    const { deps } = setup();
+
+    process.env.SELF_HOSTED_PLAN = "ultra";
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_ultra"), deps),
+    ).resolves.toBe("ultra");
+
+    process.env.SELF_HOSTED_PLAN = "free";
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_free"), deps),
+    ).resolves.toBe("free");
+
+    // Team needs a billed organization, so it is not a self-hosted choice.
+    process.env.SELF_HOSTED_PLAN = "team";
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_team"), deps),
+    ).resolves.toBe("pro");
+  });
+
+  it("never grants a plan once Stripe is configured", async () => {
+    process.env.SELF_HOSTED_PLAN = "ultra";
+    const { deps } = setup();
+
+    await expect(
+      resolveAuthorizedSubscription(
+        { userId: "user_billed", tokenSubscription: "free" },
+        deps,
+      ),
+    ).resolves.toBe("free");
+  });
+});
+
 describe("resolveAuthorizedSubscription", () => {
   it("uses a paid token as issued without billing or store access", async () => {
     const { deps, store, clients } = setup();

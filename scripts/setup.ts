@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import crypto from "node:crypto";
 import path from "node:path";
 import chalk from "chalk";
+import { fillEnvTemplate, type SetupEnvKey } from "./lib/env-template";
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -52,13 +53,23 @@ async function getOpenRouterApiKey(): Promise<string> {
 }
 
 async function getOpenAiApiKey(): Promise<string> {
-  console.log(`\n${chalk.bold("Getting OpenAI API Key")}`);
+  console.log(`\n${chalk.bold("Getting OpenAI API Key (optional)")}`);
+  console.log(
+    "OpenAI moderation recognises security requests and adds HackerAI's authorized-engagement context.",
+  );
+  console.log(
+    chalk.yellow(
+      "Without it, HackerAI still works, but security requests are refused more often.",
+    ),
+  );
   console.log(
     "You can find your OpenAI API Key at: https://platform.openai.com/api-keys",
   );
-  const key = await question("Enter your OpenAI API Key: ");
+  const key = (
+    await question("Enter your OpenAI API Key (press enter to skip): ")
+  ).trim();
 
-  if (key.startsWith("sk-")) {
+  if (!key || key.startsWith("sk-")) {
     return key;
   }
 
@@ -68,13 +79,20 @@ async function getOpenAiApiKey(): Promise<string> {
   return await getOpenAiApiKey();
 }
 
-async function getS3Config(): Promise<{
-  AWS_S3_ACCESS_KEY_ID: string;
-  AWS_S3_SECRET_ACCESS_KEY: string;
-  AWS_S3_REGION: string;
-  AWS_S3_BUCKET_NAME: string;
-}> {
-  console.log(`\n${chalk.bold("Getting required Amazon S3 configuration")}`);
+type S3Config = Pick<
+  Record<SetupEnvKey, string>,
+  | "AWS_S3_ACCESS_KEY_ID"
+  | "AWS_S3_SECRET_ACCESS_KEY"
+  | "AWS_S3_REGION"
+  | "AWS_S3_BUCKET_NAME"
+>;
+
+async function getS3Config(): Promise<S3Config | null> {
+  console.log(`\n${chalk.bold("Amazon S3 file storage (optional)")}`);
+  console.log("Needed for file uploads and files that Agent mode saves.");
+  const configure = await question("Configure Amazon S3 now? (y/N): ");
+  if (configure.trim().toLowerCase() !== "y") return null;
+
   console.log("Create a bucket and credentials at: https://aws.amazon.com/s3/");
 
   return {
@@ -95,14 +113,16 @@ async function getS3Config(): Promise<{
 }
 
 async function getE2bApiKey(): Promise<string> {
-  console.log(`\n${chalk.bold("Getting E2B API Key for cloud sandbox")}`);
+  console.log(`\n${chalk.bold("Getting E2B API Key (optional)")}`);
   console.log(
-    "E2B provides the cloud sandbox environment for agent mode (paid feature, free users use local sandbox)",
+    "Paid plans run Agent mode in an E2B cloud sandbox by default. Without it, choose your local sandbox.",
   );
   console.log("You can find your E2B API Key at: https://e2b.dev/dashboard");
-  const key = await question("Enter your E2B API Key: ");
+  const key = (
+    await question("Enter your E2B API Key (press enter to skip): ")
+  ).trim();
 
-  if (key.startsWith("e2b_")) {
+  if (!key || key.startsWith("e2b_")) {
     return key;
   }
 
@@ -213,11 +233,7 @@ async function configureWorkOSDashboard() {
   );
 }
 
-async function configureConvexDashboard(
-  workOSClientId: string,
-  workOSAuthDomain: string,
-  convexServiceRoleKey: string,
-) {
+async function configureConvexDashboard(convexEnv: Record<string, string>) {
   console.log(`\n${chalk.bold("Configure Convex Dashboard")}`);
   console.log(
     "Please add the following environment variables to your Convex Dashboard:",
@@ -226,11 +242,11 @@ async function configureConvexDashboard(
   console.log("2. Select your project");
   console.log("3. Go to Settings → Environment Variables");
   console.log("4. Add the following required variables:\n");
-  console.log(chalk.bold(`   WORKOS_CLIENT_ID=${workOSClientId}`));
-  console.log(chalk.bold(`   WORKOS_AUTH_DOMAIN=${workOSAuthDomain}`));
-  console.log(chalk.bold(`   CONVEX_SERVICE_ROLE_KEY=${convexServiceRoleKey}`));
-  console.log("   - AWS_S3_* variables from .env.local");
+  for (const [name, value] of Object.entries(convexEnv)) {
+    console.log(chalk.bold(`   ${name}=${value}`));
+  }
   console.log("\nOptional variables (add later if using these features):");
+  console.log("   - AWS_S3_* variables (if using file storage)");
   console.log("   - REDIS_URL (if using Redis for stream resumption)");
   console.log("   - STRIPE_* variables (if using Stripe payments)");
   return await question(
@@ -238,141 +254,21 @@ async function configureConvexDashboard(
   );
 }
 
-async function writeEnvFile(envVars: Record<string, string>) {
+async function writeEnvFile(envVars: Partial<Record<SetupEnvKey, string>>) {
   console.log(`\n${chalk.bold("Writing environment variables to .env.local")}`);
 
-  const envContent = `# =============================================================================
-# AUTHENTICATION - WorkOS (Required)
-# =============================================================================
-# Sign up at: https://workos.com/
-WORKOS_API_KEY=${envVars.WORKOS_API_KEY}
-
-# ⚠️ IMPORTANT: Also add this to Convex Dashboard → Environment Variables
-WORKOS_CLIENT_ID=${envVars.WORKOS_CLIENT_ID}
-
-# Use api.workos.com unless WorkOS has configured a custom Authentication API domain.
-# ⚠️ IMPORTANT: Also add this to Convex Dashboard → Environment Variables
-WORKOS_AUTH_DOMAIN=${envVars.WORKOS_AUTH_DOMAIN}
-
-# Generate with: node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
-WORKOS_COOKIE_PASSWORD=${envVars.WORKOS_COOKIE_PASSWORD}
-NEXT_PUBLIC_WORKOS_REDIRECT_URI=${envVars.NEXT_PUBLIC_WORKOS_REDIRECT_URI}
-
-# Server-only HMAC key for privacy-preserving free quota identity hashes.
-# Generate with: node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
-ACCOUNT_IDENTITY_HMAC_SECRET=${envVars.ACCOUNT_IDENTITY_HMAC_SECRET}
-
-# =============================================================================
-# CONVEX DATABASE (Required)
-# =============================================================================
-# Run \`npx convex dev\` first to generate these values
-CONVEX_DEPLOYMENT=${envVars.CONVEX_DEPLOYMENT || ""}
-NEXT_PUBLIC_CONVEX_URL=${envVars.NEXT_PUBLIC_CONVEX_URL || ""}
-
-# Generate with: node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
-# ⚠️ IMPORTANT: Also add this to Convex Dashboard → Environment Variables
-CONVEX_SERVICE_ROLE_KEY=${envVars.CONVEX_SERVICE_ROLE_KEY}
-
-# =============================================================================
-# S3 FILE STORAGE (Required)
-# =============================================================================
-# AWS S3 credentials for file storage
-# Sign up at: https://aws.amazon.com/s3/
-# ⚠️ IMPORTANT: Also add these to Convex Dashboard → Environment Variables
-# and Trigger.dev → Environment Variables.
-AWS_S3_ACCESS_KEY_ID=${envVars.AWS_S3_ACCESS_KEY_ID}
-AWS_S3_SECRET_ACCESS_KEY=${envVars.AWS_S3_SECRET_ACCESS_KEY}
-AWS_S3_REGION=${envVars.AWS_S3_REGION}
-AWS_S3_BUCKET_NAME=${envVars.AWS_S3_BUCKET_NAME}
-
-# Regional storage rollout. Keep false until the matching bucket names and IAM
-# access are configured in both Convex and Trigger.dev for this environment.
-S3_REGIONAL_STORAGE_ENABLED=false
-AWS_S3_BUCKET_NAME_EU_CENTRAL_1=
-AWS_S3_BUCKET_NAME_US_EAST_1=
-AWS_S3_BUCKET_NAME_US_WEST_2=
-
-# Optional S3 configuration (defaults shown, uncomment to override)
-# S3_URL_LIFETIME_SECONDS=3600
-# S3_URL_EXPIRATION_BUFFER_SECONDS=300
-
-# =============================================================================
-# AI PROVIDERS
-# =============================================================================
-# OpenRouter - Get key at: https://openrouter.ai/
-OPENROUTER_API_KEY=${envVars.OPENROUTER_API_KEY}
-
-# OpenAI - Get key at: https://platform.openai.com/
-OPENAI_API_KEY=${envVars.OPENAI_API_KEY}
-
-# =============================================================================
-# CODE EXECUTION - CLOUD SANDBOX (Required for Agent Mode)
-# =============================================================================
-
-# Sign up at: https://e2b.dev/
-E2B_API_KEY=${envVars.E2B_API_KEY}
-E2B_TEMPLATE=terminal-agent-sandbox
-
-# =============================================================================
-# WEB SEARCH & SCRAPING (Optional)
-# =============================================================================
-# Web Search API - https://docs.perplexity.ai/guides/search-quickstart
-# PERPLEXITY_API_KEY=
-
-# Jina AI - URL content extraction: https://jina.ai/reader
-# JINA_API_KEY=
-
-# =============================================================================
-# REDIS (Optional - for stream resumption)
-# =============================================================================
-# ⚠️ IMPORTANT: Also add this to Convex Dashboard → Environment Variables
-# REDIS_URL=redis://localhost:6379
-
-# =============================================================================
-# RATE LIMITING (Optional - Upstash Redis)
-# =============================================================================
-# Sign up at: https://upstash.com/
-# UPSTASH_REDIS_REST_URL=https://your-endpoint.upstash.io
-# UPSTASH_REDIS_REST_TOKEN=
-
-# =============================================================================
-# FEATURE FLAGS (Optional)
-# =============================================================================
-# Cross-tab token sharing - coordinates auth token refresh across browser tabs
-# to prevent WorkOS rate limits. Value is rollout percentage (0-100).
-# NEXT_PUBLIC_FF_CROSS_TAB_TOKEN_SHARING=0
-
-# =============================================================================
-# ANALYTICS & OBSERVABILITY (Optional - PostHog)
-# =============================================================================
-# Sign up at: https://posthog.com/
-# Used for product analytics, tool-call events, and server error tracking.
-# NEXT_PUBLIC_POSTHOG_KEY=phc_
-# NEXT_PUBLIC_POSTHOG_HOST=https://app.posthog.com
-# NEXT_PUBLIC_POSTHOG_TRACK_FREE_USERS=true
-# Required in CI/production builds to upload source maps for readable stack traces.
-# Personal API key with the Source map upload preset.
-# POSTHOG_CLI_API_KEY=phx_
-# POSTHOG_CLI_PROJECT_ID=
-# POSTHOG_CLI_HOST=https://us.posthog.com
-
-# =============================================================================
-# PAYMENTS (Optional - Stripe)
-# =============================================================================
-# Sign up at: https://stripe.com/
-# ⚠️ IMPORTANT: If using Stripe, also add these to Convex Dashboard → Environment Variables
-# STRIPE_API_KEY=sk_test_
-# STRIPE_EXTRA_USAGE_WEBHOOK_SECRET=
-
-# =============================================================================
-# BASE URL (Required)
-# =============================================================================
-NEXT_PUBLIC_BASE_URL=${envVars.NEXT_PUBLIC_BASE_URL || "http://localhost:3000"}
-`;
-
-  await fs.writeFile(path.join(process.cwd(), ".env.local"), envContent);
+  const template = await fs.readFile(
+    path.join(process.cwd(), ".env.local.example"),
+    "utf8",
+  );
+  await fs.writeFile(
+    path.join(process.cwd(), ".env.local"),
+    fillEnvTemplate(template, envVars),
+  );
   console.log(
-    chalk.green("✓ .env.local file created with all necessary variables"),
+    chalk.green(
+      "✓ .env.local created from .env.local.example; optional sections are left blank",
+    ),
   );
 }
 
@@ -493,21 +389,11 @@ async function setupConvex(): Promise<{
 async function main() {
   console.log(chalk.bold.blue("🚀 HackerAI Setup Script"));
   console.log(
-    "This script will help you configure all the necessary environment variables\n",
+    "This script asks for the required keys first, then optional ones you can skip.\n",
   );
 
-  // Get required API keys
+  // Required: models and sign-in.
   const OPENROUTER_API_KEY = await getOpenRouterApiKey();
-  const OPENAI_API_KEY = await getOpenAiApiKey();
-  const {
-    AWS_S3_ACCESS_KEY_ID,
-    AWS_S3_SECRET_ACCESS_KEY,
-    AWS_S3_REGION,
-    AWS_S3_BUCKET_NAME,
-  } = await getS3Config();
-  const E2B_API_KEY = await getE2bApiKey();
-
-  // Get WorkOS configuration
   const WORKOS_API_KEY = await getWorkOSApiKey();
   const WORKOS_CLIENT_ID = await getWorkOSClientId();
   const WORKOS_AUTH_DOMAIN = await getWorkOSAuthDomain();
@@ -517,21 +403,19 @@ async function main() {
   const CONVEX_SERVICE_ROLE_KEY = generateConvexServiceRoleKey();
   const ACCOUNT_IDENTITY_HMAC_SECRET = generateAccountIdentityHmacSecret();
 
-  // Configure WorkOS dashboard
+  // Optional: each can be added to .env.local later.
+  const OPENAI_API_KEY = await getOpenAiApiKey();
+  const E2B_API_KEY = await getE2bApiKey();
+  const s3Config = await getS3Config();
+
   await configureWorkOSDashboard();
 
-  // Setup Convex database
   const { NEXT_PUBLIC_CONVEX_URL, CONVEX_DEPLOYMENT, useLocal } =
     await setupConvex();
 
-  // Write the complete environment file
   await writeEnvFile({
     OPENROUTER_API_KEY,
     OPENAI_API_KEY,
-    AWS_S3_ACCESS_KEY_ID,
-    AWS_S3_SECRET_ACCESS_KEY,
-    AWS_S3_REGION,
-    AWS_S3_BUCKET_NAME,
     E2B_API_KEY,
     WORKOS_API_KEY,
     WORKOS_CLIENT_ID,
@@ -543,7 +427,15 @@ async function main() {
     CONVEX_DEPLOYMENT,
     CONVEX_SERVICE_ROLE_KEY,
     NEXT_PUBLIC_BASE_URL,
+    ...s3Config,
   });
+
+  const convexEnv: Record<string, string> = {
+    WORKOS_CLIENT_ID,
+    WORKOS_AUTH_DOMAIN,
+    CONVEX_SERVICE_ROLE_KEY,
+    ...s3Config,
+  };
 
   if (useLocal) {
     // For local deployments, set env vars directly on the local backend
@@ -551,16 +443,7 @@ async function main() {
       `\n${chalk.bold("Setting environment variables on local Convex deployment...")}`,
     );
     try {
-      const requiredLocalConvexEnv = {
-        WORKOS_CLIENT_ID,
-        WORKOS_AUTH_DOMAIN,
-        CONVEX_SERVICE_ROLE_KEY,
-        AWS_S3_ACCESS_KEY_ID,
-        AWS_S3_SECRET_ACCESS_KEY,
-        AWS_S3_REGION,
-        AWS_S3_BUCKET_NAME,
-      };
-      for (const [name, value] of Object.entries(requiredLocalConvexEnv)) {
+      for (const [name, value] of Object.entries(convexEnv)) {
         await execFileAsync("npx", [
           "convex",
           "env",
@@ -580,16 +463,12 @@ async function main() {
         ),
       );
       console.log(
-        "   npx convex env set <NAME> <VALUE> --local (for each required WorkOS, service-role, and AWS_S3_* variable)",
+        `   npx convex env set <NAME> <VALUE> --local (for ${Object.keys(convexEnv).join(", ")})`,
       );
     }
   } else {
     // Configure Convex Dashboard for cloud deployments
-    await configureConvexDashboard(
-      WORKOS_CLIENT_ID,
-      WORKOS_AUTH_DOMAIN,
-      CONVEX_SERVICE_ROLE_KEY,
-    );
+    await configureConvexDashboard(convexEnv);
   }
 
   const devCommand = useLocal ? "pnpm run dev:local" : "pnpm run dev";
@@ -599,6 +478,19 @@ async function main() {
   console.log(`1. Review your ${chalk.bold(".env.local")} file`);
   console.log(`2. Start the development server: ${chalk.bold(devCommand)}`);
   console.log(`3. Visit: ${chalk.bold("http://localhost:3000")}`);
+  console.log(
+    "\nWithout Stripe, every account gets the Pro plan (set SELF_HOSTED_PLAN to change it).",
+  );
+  console.log(
+    `Ask mode works now. To add Agent mode, file uploads or search, fill in section 3 of ${chalk.bold(".env.local")}.`,
+  );
+  if (!OPENAI_API_KEY) {
+    console.log(
+      chalk.yellow(
+        "\nOPENAI_API_KEY is blank, so security requests are refused more often.",
+      ),
+    );
+  }
   if (useLocal) {
     console.log(
       `\n${chalk.cyan("Note:")} Local Convex deployment runs as a subprocess of the dev command.`,
