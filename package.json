@@ -76,7 +76,7 @@
   "dependencies": {
     "@ai-sdk/openai": "3.0.147",
     "@ai-sdk/openai-compatible": "2.0.96",
-    "@ai-sdk/react": "3.0.346",
+    "@ai-sdk/react": "3.0.305",
     "@aws-sdk/client-cost-explorer": "3.1185.0",
     "@aws-sdk/client-s3": "3.1185.0",
     "@aws-sdk/client-sts": "3.1185.0",
@@ -124,7 +124,7 @@
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/headless": "^6.0.0",
     "@xterm/xterm": "^6.0.0",
-    "ai": "6.0.343",
+    "ai": "6.0.302",
     "ai-elements": "^1.9.1",
     "centrifuge": "^5.8.0",
     "chalk": "^6.0.1",
