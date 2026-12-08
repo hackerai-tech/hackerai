@@ -34,6 +34,7 @@ import {
   FindingHuntToolHandler,
   type FindingHuntToolName,
 } from "./tools/FindingHuntToolHandler";
+import { FindingBountyReportToolHandler } from "./tools/FindingBountyReportToolHandler";
 import { ScheduleToolHandler } from "./tools/ScheduleToolHandler";
 import { ToolValidationErrorHandler } from "./tools/ToolErrorHandler";
 import { FindingCard } from "./findings/FindingCard";
@@ -530,6 +531,9 @@ export const MessagePartHandler = memo(function MessagePartHandler({
           toolName={part.type.slice("tool-".length) as FindingHuntToolName}
         />
       );
+
+    case "tool-compose_bounty_report":
+      return <FindingBountyReportToolHandler part={part} status={status} />;
 
     case "tool-manage_schedules":
       return <ScheduleToolHandler part={part} status={status} />;

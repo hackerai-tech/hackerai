@@ -400,6 +400,24 @@ describe("agent tool schemas — Head Start bundle boundary", () => {
     );
     expect(toolIndexSrc).toMatch(/return\s+mode\s*===\s*"ask"/);
   });
+
+  test("normal and durable Agent expose compose_bounty_report only behind its flag", () => {
+    // Ask never evaluates the flag; Agent passes its decision to createTools.
+    expect(chatHandlerSrc).toMatch(
+      /findingBountyReportAssignment = isAgentMode\(mode\)\s*\?\s*isFindingBountyReportEnabled\(userId\)\s*:\s*Promise\.resolve\(false\)/,
+    );
+    expect(taskSrc).toMatch(
+      /findingBountyReportAssignment =\s*isFindingBountyReportEnabled\(userId\)/,
+    );
+    for (const source of [chatHandlerSrc, taskSrc])
+      expect(source).toMatch(
+        /findingBountyReportToolsEnabled:\s*await findingBountyReportAssignment/,
+      );
+    expect(subagentSrc).not.toMatch(/findingBountyReportToolsEnabled/);
+    expect(toolIndexSrc).toMatch(
+      /\.\.\.\(runtimePolicy\.findingBountyReportToolsEnabled && \{\s*compose_bounty_report: createComposeBountyReport\(context\),\s*\}\)/,
+    );
+  });
 });
 
 describe("agent-long-transport — direct UI stream reader", () => {

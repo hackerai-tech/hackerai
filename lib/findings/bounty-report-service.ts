@@ -1,0 +1,509 @@
+import { createHash } from "node:crypto";
+import type { FunctionReturnType } from "convex/server";
+import { api } from "@/convex/_generated/api";
+import {
+  BOUNTY_RESTORE_FIELDS,
+  MAX_CONVEX_ARRAY_LENGTH,
+  type BountyRestoreField,
+} from "@/convex/findingBountyReportValidators";
+import { getConvexClient } from "@/lib/db/convex-client";
+import {
+  BountyReportError,
+  bountyReportSections,
+  canExportBountyReport,
+  checkBountyReportWith,
+  redactBountyReport,
+  renderRedactedBountyReportMarkdown,
+  type BountyAccount,
+  type BountyCheck,
+  type BountyReport,
+  type BountySecret,
+  type BountySecretDecisions,
+  type RedactedBountySecret,
+  type BountyStep,
+} from "./bounty-report";
+import type { Cvss40Basis, Cvss40Breakdown } from "./cvss40";
+
+const serviceKey = () => process.env.CONVEX_SERVICE_ROLE_KEY!;
+
+type FindingDetail = Extract<
+  FunctionReturnType<typeof api.findings.getReportForBackend>,
+  { success: true }
+>["report"];
+type StoredSecret = Extract<
+  FunctionReturnType<typeof api.findingBountyReports.composeForBackend>,
+  { success: true }
+>["secrets"][number];
+
+/** What the Agent supplies; the finding supplies everything else. */
+export type BountyReportAgentInput = {
+  asset?: string;
+  cweName?: string;
+  accounts: BountyAccount[];
+  steps: Array<Omit<BountyStep, "provenance">>;
+  cvss40: { metrics: Cvss40Breakdown; basis: Partial<Cvss40Basis> };
+};
+
+export type BountyReportFailure = {
+  success: false;
+  error: "not_found" | "conflict" | "invalid" | "too_large" | "blocked";
+  message: string;
+  checks?: BountyCheck[];
+};
+
+/** A secret as the browser and the Agent see it: never a value or a hash. */
+export type BountySecretView = {
+  id: string;
+  kind: string;
+  confidence: "high" | "low";
+  steps: number[];
+  decision?: "redact" | "keep";
+  keepAvailable: boolean;
+  /**
+   * Why a possible secret cannot be kept: its value was never in the finding,
+   * or the finding has changed since the report was composed.
+   */
+  keepUnavailable?: "not_in_finding" | "finding_changed";
+};
+
+const failure = (
+  error: BountyReportFailure["error"],
+  message: string,
+  checks?: BountyCheck[],
+): BountyReportFailure => ({
+  success: false,
+  error,
+  message,
+  ...(checks && { checks }),
+});
+
+const sha256 = (value: string) =>
+  createHash("sha256").update(value, "utf8").digest("hex");
+
+/**
+ * The checklist and export gate, always derived from the stored row. A
+ * stored Keep counts only while the finding still holds its value
+ * (`keptValues`, from `readKeptValues`); otherwise the hit is unresolved.
+ * With kept values, the report is rendered with them restored, as the
+ * download is; a rendering the size caps refuse blocks the secrets check,
+ * so the view and the download never disagree. `restored` is that
+ * rendering.
+ */
+export const deriveBountyChecks = (
+  report: BountyReport,
+  secrets: readonly StoredSecret[],
+  keptValues: ReadonlyMap<string, string>,
+) => {
+  const decisions: BountySecretDecisions = Object.fromEntries(
+    secrets.flatMap((secret) =>
+      secret.decision === "redact" ||
+      (secret.decision === "keep" && keptValues.has(secret.id))
+        ? [[secret.id, secret.decision]]
+        : [],
+    ),
+  );
+  const checks = checkBountyReportWith(
+    report,
+    secrets as readonly BountySecret[],
+    decisions,
+  );
+  // Restore only values the owner kept; every one of them was verified.
+  const values = new Map(
+    secrets.flatMap((secret) =>
+      decisions[secret.id] === "keep"
+        ? [[secret.id, keptValues.get(secret.id)!] as const]
+        : [],
+    ),
+  );
+  let restored: string | undefined;
+  if (values.size > 0) {
+    try {
+      restored = renderRedactedBountyReportMarkdown(
+        { report, secrets: secrets as RedactedBountySecret[] },
+        values,
+      );
+    } catch (error) {
+      if (!(error instanceof BountyReportError)) throw error;
+      const index = checks.findIndex((check) => check.id === "secrets");
+      checks[index] = {
+        id: "secrets",
+        status: "block",
+        message: `The kept values cannot be exported: ${error.message} Choose Redact for a kept value.`,
+      };
+    }
+  }
+  return { checks, canExport: canExportBountyReport(checks), restored };
+};
+
+const CWE = /^CWE-(\d+)$/;
+
+/**
+ * The report from the finding and the Agent's input. Every step is
+ * reconstructed: the Agent rebuilt it from the finding's evidence.
+ */
+export const buildBountyReport = (
+  finding: FindingDetail,
+  input: BountyReportAgentInput,
+): BountyReport => {
+  if (!input.steps.some((step) => step.kind === "exploit"))
+    throw new BountyReportError(
+      "add at least one exploit step: the report has to show the vulnerability.",
+    );
+  const cweId = finding.cwe?.match(CWE)?.[1];
+  if (cweId && !input.cweName?.trim())
+    throw new BountyReportError(
+      `name the weakness for ${finding.cwe} in cwe_name.`,
+    );
+  return {
+    title: finding.title,
+    asset: input.asset?.trim() || finding.target,
+    ...(cweId && { cwe: { id: Number(cweId), name: input.cweName!.trim() } }),
+    ...(finding.cve && { cve: finding.cve }),
+    cvss31: finding.cvss_breakdown,
+    cvss40: input.cvss40,
+    impact: finding.impact,
+    accounts: input.accounts,
+    steps: input.steps.map((step) => ({
+      ...step,
+      provenance: "reconstructed" as const,
+    })),
+  };
+};
+
+/** Where a likely secret's value sits in the finding, read again on download. */
+const locate = (finding: FindingDetail, value: string) => {
+  for (const field of BOUNTY_RESTORE_FIELDS) {
+    const offset = finding[field].indexOf(value);
+    if (offset >= 0) return { field, offset, length: value.length };
+  }
+  return undefined;
+};
+
+const readPointer = (
+  finding: FindingDetail,
+  restore: { field: BountyRestoreField; offset: number; length: number },
+) =>
+  finding[restore.field].slice(restore.offset, restore.offset + restore.length);
+
+/**
+ * Kept values, read from the finding as it is now. A value whose hash no
+ * longer matches is missing from the map.
+ */
+const readKeptValues = (
+  finding: FindingDetail | null,
+  secrets: readonly StoredSecret[],
+) => {
+  const values = new Map<string, string>();
+  if (!finding) return values;
+  for (const secret of secrets) {
+    if (secret.confidence !== "low" || !secret.restore) continue;
+    const value = readPointer(finding, secret.restore);
+    if (sha256(value) === secret.value_sha256) values.set(secret.id, value);
+  }
+  return values;
+};
+
+const toSecretViews = (
+  secrets: readonly StoredSecret[],
+  keepable: ReadonlyMap<string, string>,
+): BountySecretView[] =>
+  secrets.map((secret) => ({
+    id: secret.id,
+    kind: secret.kind,
+    confidence: secret.confidence,
+    steps: secret.steps,
+    ...(secret.decision && { decision: secret.decision }),
+    keepAvailable: keepable.has(secret.id),
+    ...(secret.confidence === "low" &&
+      !keepable.has(secret.id) && {
+        keepUnavailable: secret.restore
+          ? ("finding_changed" as const)
+          : ("not_in_finding" as const),
+      }),
+  }));
+
+const readFinding = async (
+  userId: string,
+  chatId: string,
+  findingId: string,
+): Promise<FindingDetail | null> => {
+  const result = await getConvexClient().query(
+    api.findings.getReportForBackend,
+    { serviceKey: serviceKey(), userId, chatId, findingId },
+  );
+  return result.success ? result.report : null;
+};
+
+/**
+ * Compose, redact and save a new version. Nothing here contacts the target.
+ * Messages and results never carry a secret value.
+ */
+export async function composeBountyReport({
+  userId,
+  chatId,
+  findingId,
+  assistantMessageId,
+  triggerRunId,
+  expectedUpdatedAt,
+  input,
+  abortSignal,
+}: {
+  userId: string;
+  chatId: string;
+  findingId: string;
+  assistantMessageId: string;
+  triggerRunId?: string;
+  expectedUpdatedAt: number;
+  input: BountyReportAgentInput;
+  abortSignal?: AbortSignal;
+}) {
+  const finding = await readFinding(userId, chatId, findingId);
+  abortSignal?.throwIfAborted();
+  if (!finding)
+    return failure("not_found", "The report is not available in this chat.");
+  if (finding.updated_at !== expectedUpdatedAt)
+    return failure(
+      "conflict",
+      "The report changed. Read it again with get_report before composing.",
+    );
+
+  let redacted;
+  let markdown;
+  try {
+    // The finding's own labelled credentials are redacted wherever the
+    // report repeats them; the finding's text is not copied into the report.
+    redacted = redactBountyReport(buildBountyReport(finding, input), {
+      sourceTexts: BOUNTY_RESTORE_FIELDS.map((field) => finding[field]),
+    });
+    markdown = renderRedactedBountyReportMarkdown(redacted);
+  } catch (error) {
+    if (error instanceof BountyReportError)
+      return failure("invalid", error.message);
+    throw error;
+  }
+  const { report, secrets, lowConfidenceValues } = redacted;
+  const stored = secrets.map((secret) => {
+    const value = lowConfidenceValues.get(secret.id);
+    if (secret.confidence !== "low" || value === undefined)
+      return { ...secret, steps: [...secret.steps], at: [...secret.at] };
+    const restore = locate(finding, value);
+    return {
+      ...secret,
+      steps: [...secret.steps],
+      at: [...secret.at],
+      value_sha256: sha256(value),
+      ...(restore && { restore }),
+    };
+  });
+  // Convex refuses a longer array before the mutation runs.
+  if (
+    stored.length > MAX_CONVEX_ARRAY_LENGTH ||
+    stored.some((secret) => secret.at.length > MAX_CONVEX_ARRAY_LENGTH)
+  )
+    return failure(
+      "too_large",
+      `The report holds more than ${MAX_CONVEX_ARRAY_LENGTH.toLocaleString("en-US")} redacted values, or repeats one more often than that; shorten the steps.`,
+    );
+
+  // A stopped run saves nothing.
+  abortSignal?.throwIfAborted();
+  const saved = await getConvexClient().mutation(
+    api.findingBountyReports.composeForBackend,
+    {
+      serviceKey: serviceKey(),
+      userId,
+      chatId,
+      findingId,
+      assistantMessageId,
+      ...(triggerRunId !== undefined && { triggerRunId }),
+      expectedUpdatedAt,
+      report: JSON.stringify(report),
+      markdown,
+      secrets: stored,
+    },
+  );
+  if (!saved.success) return failure(saved.error, saved.message);
+
+  const keptValues = readKeptValues(finding, saved.secrets);
+  const { checks, canExport } = deriveBountyChecks(
+    report,
+    saved.secrets,
+    keptValues,
+  );
+  return {
+    success: true as const,
+    reportId: `${findingId}@${saved.version}`,
+    version: saved.version,
+    checks,
+    canExport,
+    secrets: toSecretViews(saved.secrets, keptValues),
+    // Credentials the Agent wrote out in steps instead of using placeholders.
+    rawCredentialsInSteps: secrets.filter(
+      (secret) =>
+        secret.confidence === "high" && secret.steps.some((step) => step > 0),
+    ).length,
+  };
+}
+
+const loadReport = async (
+  userId: string,
+  findingId: string,
+  version?: number,
+) => {
+  const result = await getConvexClient().query(
+    api.findingBountyReports.getForBackend,
+    {
+      serviceKey: serviceKey(),
+      userId,
+      findingId,
+      ...(version !== undefined && { version }),
+    },
+  );
+  if (!result.available) return null;
+  return {
+    ...result.report,
+    versions: result.versions,
+    parsed: JSON.parse(result.report.report) as BountyReport,
+  };
+};
+
+const needsFinding = (secrets: readonly StoredSecret[]) =>
+  secrets.some((secret) => secret.confidence === "low" && secret.restore);
+
+/**
+ * A stored version with its checks, derived from the finding as it is now.
+ * The view and the download both use this, so they always agree.
+ */
+const loadCheckedReport = async (
+  userId: string,
+  findingId: string,
+  version?: number,
+) => {
+  const row = await loadReport(userId, findingId, version);
+  if (!row) return null;
+  const finding = needsFinding(row.secrets)
+    ? await readFinding(userId, row.chat_id, findingId)
+    : null;
+  const keptValues = readKeptValues(finding, row.secrets);
+  return {
+    row,
+    keptValues,
+    ...deriveBountyChecks(row.parsed, row.secrets, keptValues),
+  };
+};
+
+/**
+ * The stored report in the parts the report view lays out, with no value
+ * restored. A row that no longer renders gives none; the view then shows
+ * its stored Markdown, and the download refuses it as it did before.
+ */
+const sectionsOf = (row: {
+  parsed: BountyReport;
+  secrets: readonly StoredSecret[];
+}) => {
+  try {
+    return bountyReportSections({
+      report: row.parsed,
+      secrets: row.secrets as RedactedBountySecret[],
+    });
+  } catch (error) {
+    if (error instanceof BountyReportError) return undefined;
+    throw error;
+  }
+};
+
+/** The owner's report for the browser: redacted, with derived checks. */
+export async function getBountyReportView({
+  userId,
+  findingId,
+  version,
+}: {
+  userId: string;
+  findingId: string;
+  version?: number;
+}) {
+  const loaded = await loadCheckedReport(userId, findingId, version);
+  if (!loaded) return failure("not_found", "The report is not available.");
+  const { row, keptValues, checks, canExport } = loaded;
+  return {
+    success: true as const,
+    version: row.version,
+    versions: row.versions,
+    createdAt: row.created_at,
+    markdown: row.markdown,
+    sections: sectionsOf(row),
+    checks,
+    canExport,
+    secrets: toSecretViews(row.secrets, keptValues),
+  };
+}
+
+/** Record Redact or Keep, then return the view with its new checks. */
+export async function setBountySecretDecision({
+  userId,
+  findingId,
+  version,
+  secretId,
+  decision,
+}: {
+  userId: string;
+  findingId: string;
+  version: number;
+  secretId: string;
+  decision: "redact" | "keep";
+}) {
+  const result = await getConvexClient().mutation(
+    api.findingBountyReports.setDecisionForBackend,
+    {
+      serviceKey: serviceKey(),
+      userId,
+      findingId,
+      version,
+      secretId,
+      decision,
+    },
+  );
+  if (!result.success) return failure(result.error, result.message);
+  return getBountyReportView({ userId, findingId, version });
+}
+
+/**
+ * The Markdown to download. Refused while a check blocks export, with the
+ * same checks the view shows. Kept values are read again from the finding
+ * and restored in memory only; a Keep whose value no longer matches its hash
+ * is unresolved, so it blocks the download.
+ */
+export async function renderBountyReportDownload({
+  userId,
+  findingId,
+  version,
+}: {
+  userId: string;
+  findingId: string;
+  version?: number;
+}) {
+  const loaded = await loadCheckedReport(userId, findingId, version);
+  if (!loaded) return failure("not_found", "The report is not available.");
+  const { row, checks, canExport, restored } = loaded;
+  if (!canExport)
+    return failure(
+      "blocked",
+      "Resolve the checklist before downloading the report.",
+      checks,
+    );
+  // With kept values, the rendering the checks were derived from.
+  if (restored !== undefined)
+    return { success: true as const, version: row.version, markdown: restored };
+  let markdown;
+  try {
+    markdown = renderRedactedBountyReportMarkdown({
+      report: row.parsed,
+      secrets: row.secrets as RedactedBountySecret[],
+    });
+  } catch (error) {
+    if (error instanceof BountyReportError)
+      return failure("invalid", error.message);
+    throw error;
+  }
+  return { success: true as const, version: row.version, markdown };
+}

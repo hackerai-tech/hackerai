@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -37,6 +37,8 @@ import {
   findingFollowupPrompt,
   type FindingFollowupIntent,
 } from "@/lib/findings/followup";
+import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
+import { v4 as uuidv4 } from "uuid";
 import { captureFindingEvent } from "@/lib/findings/client-telemetry";
 import type { FindingEvent } from "@/lib/findings/telemetry";
 import { getSourceMessageHref } from "@/lib/findings/source-message";
@@ -51,6 +53,11 @@ import {
   FindingExportStatus,
   useFindingExport,
 } from "./FindingExportMenu";
+import {
+  bountyReportHref,
+  type BountyReportEntry,
+} from "./FindingBountyReportItem";
+import type { BountyReportState } from "@/app/hooks/useFindingBountyReport";
 
 type PrepareOptions = { recordRetest?: boolean };
 
@@ -161,6 +168,7 @@ export function FindingFollowupActions({
   surface,
   retestState,
   huntState,
+  bountyState,
   showSource,
   onCloseFinding,
 }: {
@@ -169,6 +177,8 @@ export function FindingFollowupActions({
   surface: NonNullable<FindingEvent["surface"]>;
   retestState: FindingRetestState | undefined;
   huntState: FindingHuntState | undefined;
+  /** Offers the bug bounty report in Export only when the rollout is on. */
+  bountyState?: BountyReportState;
   showSource: boolean;
   onCloseFinding?: () => void;
 }) {
@@ -189,6 +199,27 @@ export function FindingFollowupActions({
     retestState.retests[0]?.status === "running";
   const huntRunning =
     huntState?.enabled === true && huntState.hunts[0]?.status === "running";
+  // Exposure: once per finding (this component is keyed by it), when the
+  // report item is actually rendered in an open export menu or dialog.
+  const bountyExposed = useRef(false);
+  const hasBountyReport = bountyState?.enabled === true && !!bountyState.report;
+  const onBountyShown = useCallback(() => {
+    if (bountyExposed.current) return;
+    bountyExposed.current = true;
+    try {
+      // Queued until analytics is ready, so an early open is still counted.
+      captureQueuedAuthenticatedEvent({
+        event: "finding_bounty_report_item_viewed",
+        properties: { surface, has_report: hasBountyReport },
+        dedupeKey: uuidv4(),
+      });
+    } catch {
+      // Analytics cannot block the export menu.
+    }
+  }, [surface, hasBountyReport]);
+  const bountyReport: BountyReportEntry | undefined = bountyState?.enabled
+    ? { href: bountyReportHref(finding.finding_id), onShown: onBountyShown }
+    : undefined;
 
   return (
     <>
@@ -238,6 +269,7 @@ export function FindingFollowupActions({
             label="Export"
             getFindings={async () => [finding]}
             exporter={exporter}
+            bountyReport={bountyReport}
           />
         </div>
         <DropdownMenu
@@ -322,6 +354,7 @@ export function FindingFollowupActions({
         open={exportDialogOpen}
         onOpenChange={setExportDialogOpen}
         returnFocusTo={moreTrigger}
+        bountyReport={bountyReport}
       />
       {dialog}
     </>

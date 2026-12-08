@@ -67,6 +67,7 @@ import {
   huntEnvironmentValidator,
   huntStoredCandidateValidator,
 } from "./findingHuntValidators";
+import { bountyStoredSecretValidator } from "./findingBountyReportValidators";
 import {
   researchCohortReportValidator,
   researchCoverageValidator,
@@ -997,6 +998,27 @@ export default defineSchema({
     .index("by_finding_and_started", ["finding_id", "started_at"])
     .index("by_finding_and_message", ["finding_id", "assistant_message_id"])
     .index("by_user_and_started", ["user_id", "started_at"])
+    .index("by_user_and_chat", ["user_id", "chat_id"]),
+
+  // Versions of a finding's bug bounty report. Each compose inserts an
+  // immutable version; only a secret's Redact or Keep decision changes. The
+  // report and Markdown hold placeholders, never a secret value.
+  finding_bounty_reports: defineTable({
+    user_id: v.string(),
+    chat_id: v.string(),
+    finding_id: v.string(),
+    assistant_message_id: v.string(),
+    trigger_run_id: v.optional(v.string()),
+    version: v.number(),
+    finding_updated_at: v.number(),
+    schema_version: v.literal(1),
+    created_at: v.number(),
+    report: v.string(),
+    markdown: v.string(),
+    secrets: v.array(bountyStoredSecretValidator),
+  })
+    .index("by_finding_and_version", ["finding_id", "version"])
+    .index("by_user_and_created", ["user_id", "created_at"])
     .index("by_user_and_chat", ["user_id", "chat_id"]),
 
   // Legacy executable HTTP retest data from Preview. Hidden and read-only:

@@ -1136,6 +1136,11 @@ export const deleteFinding = mutation({
       findingId: finding.finding_id,
       userId: identity.subject,
     });
+    await ctx.scheduler.runAfter(
+      0,
+      internal.findingBountyReports.deleteForFinding,
+      { findingId: finding.finding_id, userId: identity.subject },
+    );
 
     const source = await getFindingSource(
       ctx,

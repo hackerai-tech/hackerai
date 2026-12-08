@@ -19,7 +19,6 @@ import {
   createValueMatcher,
   findSecrets,
   MAX_KNOWN_VALUE_TOTAL_CHARS,
-  redactSecrets,
   SecretScanLimitError,
   type SecretConfidence,
   type SecretKind,
@@ -37,7 +36,12 @@ export type BountyRequest = {
   body?: string;
 };
 
+/** HTTP/2 and later have no text form a raw request block can show. */
+export type BountyHttpVersion = "HTTP/1.0" | "HTTP/1.1";
+
 export type BountyResponse = {
+  /** The version on the captured status line. Absent means HTTP/1.1. */
+  http_version?: BountyHttpVersion;
   status: number;
   reason?: string;
   headers: readonly BountyHeader[];
@@ -87,10 +91,17 @@ export type BountyReport = {
 export class BountyReportError extends Error {}
 
 /**
- * In UTF-8 bytes. curl gets the body as one --data-raw argument, and Linux
- * limits one argument to 128 KiB; the rest is headroom.
+ * In UTF-8 bytes, as curl receives it. Linux limits one argument to 128 KiB;
+ * the rest is headroom. The body is one --data-raw argument and each header
+ * one -H argument.
  */
-export const MAX_REQUEST_BODY_BYTES = 100 * 1024;
+export const MAX_CURL_ARGUMENT_BYTES = 100 * 1024;
+export const MAX_REQUEST_BODY_BYTES = MAX_CURL_ARGUMENT_BYTES;
+/**
+ * The URL and every header together, in UTF-8 bytes, so the whole curl
+ * command stays far below the limit on all arguments at once.
+ */
+export const MAX_REQUEST_HEAD_BYTES = 64 * 1024;
 export const MAX_RESPONSE_BODY_CHARS = 2_000;
 /**
  * A response body is shown up to MAX_RESPONSE_BODY_CHARS, but its credential
@@ -153,7 +164,22 @@ const assertRequest = (request: BountyRequest, where?: string) => {
   if (url!.protocol !== "http:" && url!.protocol !== "https:") {
     fail(where, "the request URL must use http or https.");
   }
+  // curl sends userinfo as an Authorization header the raw request would not
+  // show, so the two renderings would disagree. The parser drops an empty
+  // userinfo ("https://:@host"), but curl still sends it, so look for the
+  // "@" delimiter in the authority as written.
+  const authority = request.url
+    .slice(url!.protocol.length)
+    .replace(/^\/*/, "")
+    .split(/[/?#]/, 1)[0];
+  if (url!.username || url!.password || authority.includes("@")) {
+    fail(
+      where,
+      "the request URL has a user name or password; send credentials in an Authorization header instead.",
+    );
+  }
   assertHeaders(request.headers, where);
+  assertRequestSize(request, where);
   let hosts = 0;
   request.headers.forEach(([name, value], index) => {
     // curl reads "Name:" followed only by whitespace as "remove the header".
@@ -173,17 +199,6 @@ const assertRequest = (request: BountyRequest, where?: string) => {
     if (request.method === "HEAD") {
       fail(where, "a HEAD request cannot have a body.");
     }
-    // Every character takes at least one byte, so the length check first
-    // bounds the encoding.
-    if (
-      request.body.length > MAX_REQUEST_BODY_BYTES ||
-      new TextEncoder().encode(request.body).length > MAX_REQUEST_BODY_BYTES
-    ) {
-      fail(
-        where,
-        `the request body is longer than ${MAX_REQUEST_BODY_BYTES / 1024} KiB; shorten it before exporting.`,
-      );
-    }
     // A command-line argument ends at NUL, so curl could not send it.
     if (request.body.includes("\0")) {
       fail(where, "the request body has a NUL character.");
@@ -191,7 +206,53 @@ const assertRequest = (request: BountyRequest, where?: string) => {
   }
 };
 
+/**
+ * The size caps: each curl argument (header or body) and the URL plus
+ * headers. Checked on the request as given and again on every request a
+ * report renders, since a placeholder or a restored value changes its size.
+ */
+const assertRequestSize = (request: BountyRequest, where?: string) => {
+  const encoder = new TextEncoder();
+  let headBytes = encoder.encode(request.url).length;
+  request.headers.forEach(([name, value], index) => {
+    // As curl receives the -H argument: "Name: value", or "Name;" when empty.
+    const bytes = encoder.encode(`${name}: ${value}`).length;
+    if (bytes > MAX_CURL_ARGUMENT_BYTES) {
+      fail(
+        where,
+        `header ${index + 1} is longer than ${MAX_CURL_ARGUMENT_BYTES / 1024} KiB; shorten it before exporting.`,
+      );
+    }
+    headBytes += bytes;
+  });
+  if (headBytes > MAX_REQUEST_HEAD_BYTES) {
+    fail(
+      where,
+      `the URL and headers are longer than ${MAX_REQUEST_HEAD_BYTES / 1024} KiB together; shorten them before exporting.`,
+    );
+  }
+  // Every character takes at least one byte, so the length check first
+  // bounds the encoding.
+  if (
+    typeof request.body === "string" &&
+    (request.body.length > MAX_REQUEST_BODY_BYTES ||
+      encoder.encode(request.body).length > MAX_REQUEST_BODY_BYTES)
+  ) {
+    fail(
+      where,
+      `the request body is longer than ${MAX_REQUEST_BODY_BYTES / 1024} KiB; shorten it before exporting.`,
+    );
+  }
+};
+
 const assertResponse = (response: BountyResponse, where?: string) => {
+  if (
+    response.http_version !== undefined &&
+    response.http_version !== "HTTP/1.0" &&
+    response.http_version !== "HTTP/1.1"
+  ) {
+    fail(where, HTTP_VERSION_MESSAGE);
+  }
   if (
     !Number.isInteger(response.status) ||
     response.status < 100 ||
@@ -220,6 +281,9 @@ const assertResponse = (response: BountyResponse, where?: string) => {
     );
   }
 };
+
+export const HTTP_VERSION_MESSAGE =
+  "the response must be HTTP/1.0 or HTTP/1.1. The raw request block needs an HTTP/1.1 capture; capture the exchange again over HTTP/1.1, for example with curl --http1.1.";
 
 const isHost = ([name]: BountyHeader) => name.toLowerCase() === "host";
 
@@ -313,7 +377,7 @@ export const renderCurlCommand = (request: BountyRequest): string => {
 };
 
 const rawHttpResponse = (response: BountyResponse): string => {
-  const status = `HTTP/1.1 ${response.status}${response.reason ? ` ${response.reason}` : ""}`;
+  const status = `${response.http_version ?? "HTTP/1.1"} ${response.status}${response.reason ? ` ${response.reason}` : ""}`;
   const head = [
     status,
     ...response.headers.map(([name, value]) => `${name}: ${value}`),
@@ -343,14 +407,8 @@ const plain = (value: string) =>
 const isWordChar = (char: string | undefined) =>
   char !== undefined && /[A-Za-z0-9]/.test(char);
 
-/**
- * User text as literal Markdown on one line, safe inside a table cell: no
- * HTML, entity, link, image, emphasis, code or heading syntax survives. An
- * underscore between letters is left alone; it cannot start emphasis.
- */
-const inline = (value: string) => {
-  const text = plain(value);
-  return text.replace(/[&<>\\`*_[\]#|~]/g, (char, offset: number) => {
+const escapeInline = (text: string) =>
+  text.replace(/[&<>\\`*_[\]#|~]/g, (char, offset: number) => {
     switch (char) {
       case "&":
         return "&amp;";
@@ -366,7 +424,37 @@ const inline = (value: string) => {
         return `\\${char}`;
     }
   });
-};
+
+/**
+ * User text as literal Markdown on one line, safe inside a table cell: no
+ * HTML, entity, link, image, emphasis, code or heading syntax survives. An
+ * underscore between letters is left alone; it cannot start emphasis.
+ */
+const inline = (value: string) => escapeInline(plain(value));
+
+/**
+ * A well-formed single-backtick span: one backtick on each side, neither part
+ * of a longer backtick run. The report view splits prose the same way.
+ */
+const CODE_SPAN = /(?<!`)`([^`]+)`(?!`)/;
+
+/**
+ * Prose as `inline` text, except that each well-formed single-backtick span
+ * stays a code span, whose content Markdown shows literally. A span holding a
+ * pipe or a backslash would break a table cell, so it stays escaped text, as
+ * does any backtick outside a well-formed span.
+ */
+const prose = (value: string) =>
+  plain(value)
+    .split(CODE_SPAN)
+    .map((part, index) => {
+      if (index % 2 === 0) return escapeInline(part);
+      const span = `\`${part}\``;
+      return part.includes("|") || part.includes("\\")
+        ? escapeInline(span)
+        : span;
+    })
+    .join("");
 
 /**
  * A code span for a table cell: its delimiter is longer than any backtick
@@ -539,7 +627,7 @@ const listSteps = (steps: readonly number[]) =>
 const formatBasis = (entry: unknown): string => {
   if (!entry || typeof entry !== "object") return "Not stated";
   const { kind, steps, note } = entry as Record<string, unknown>;
-  const explained = isText(note) && note.trim() ? inline(note) : "";
+  const explained = isText(note) && note.trim() ? prose(note) : "";
   if (kind === "assumption") {
     return explained ? `Assumption: ${explained}` : "Assumption, not explained";
   }
@@ -578,13 +666,13 @@ const draftSummary = (report: BountyReport): string => {
   }
 
   const parts = [
-    `# ${inline(report.title)}`,
+    `# ${prose(report.title)}`,
     [
       "| Field | Value |",
       "| --- | --- |",
       ...rows.map(([name, value]) => `| ${name} | ${value} |`),
     ].join("\n"),
-    `**Impact:** ${inline(report.impact)}`,
+    `**Impact:** ${prose(report.impact)}`,
   ];
   if (report.accounts.length > 0) {
     parts.push(
@@ -614,13 +702,40 @@ const isContentLength = ([name]: BountyHeader) =>
  * length of what it sends, gets no Content-Length. A request left as
  * recorded keeps its own, even a wrong one, as a smuggling proof needs.
  */
+const stepRequest = (
+  request: BountyRequest,
+  number: number,
+  resized: boolean,
+) => {
+  const length = String(new TextEncoder().encode(request.body ?? "").length);
+  const raw: BountyRequest = resized
+    ? {
+        ...request,
+        headers: request.headers.map((header) =>
+          isContentLength(header) ? ([header[0], length] as const) : header,
+        ),
+      }
+    : request;
+  const curl: BountyRequest = resized
+    ? {
+        ...request,
+        headers: request.headers.filter((header) => !isContentLength(header)),
+      }
+    : request;
+  // What is shown, placeholders or restored values included, must still
+  // fit the caps the input was checked against.
+  assertRequestSize(raw, `Step ${number}`);
+  assertRequestSize(curl, `Step ${number}`);
+  return { raw: rawHttpRequest(raw), curl: curlCommand(curl) };
+};
+
 const draftStep = (
   step: BountyStep,
   number: number,
   resized: boolean,
 ): string => {
   const parts = [
-    `### Step ${number}${KIND_LABELS[step.kind]}: ${inline(step.action)}`,
+    `### Step ${number}${KIND_LABELS[step.kind]}: ${prose(step.action)}`,
   ];
   const notes: string[] = [];
   if (step.actor) notes.push(`As ${inline(step.actor)}.`);
@@ -633,27 +748,8 @@ const draftStep = (
   }
   if (notes.length > 0) parts.push(notes.join(" "));
   if (step.request) {
-    const { request } = step;
-    const length = String(new TextEncoder().encode(request.body ?? "").length);
-    const raw: BountyRequest = resized
-      ? {
-          ...request,
-          headers: request.headers.map((header) =>
-            isContentLength(header) ? ([header[0], length] as const) : header,
-          ),
-        }
-      : request;
-    const curl: BountyRequest = resized
-      ? {
-          ...request,
-          headers: request.headers.filter((header) => !isContentLength(header)),
-        }
-      : request;
-    parts.push(
-      "**Request**",
-      codeBlock(rawHttpRequest(raw), "http"),
-      codeBlock(curlCommand(curl), "bash"),
-    );
+    const { raw, curl } = stepRequest(step.request, number, resized);
+    parts.push("**Request**", codeBlock(raw, "http"), codeBlock(curl, "bash"));
   }
   if (step.response) {
     parts.push(
@@ -697,6 +793,7 @@ type FieldContext = {
   location: number;
   header?: string;
   session?: boolean;
+  requestBody?: boolean;
   responseBody?: boolean;
 };
 
@@ -740,7 +837,10 @@ const mapReportText = (
       const method = text(step.request.method, location);
       const url = text(step.request.url, location);
       const requestHeaders = headers(step.request.headers, location);
-      const body = optional(step.request.body, location);
+      const body =
+        step.request.body === undefined
+          ? undefined
+          : visit(step.request.body, { location, requestBody: true });
       request = { method, url, headers: requestHeaders, body };
     }
     let response: BountyResponse | undefined;
@@ -752,6 +852,9 @@ const mapReportText = (
           ? undefined
           : visit(step.response.body, { location, responseBody: true });
       response = {
+        ...(step.response.http_version && {
+          http_version: step.response.http_version,
+        }),
         status: step.response.status,
         reason,
         headers: responseHeaders,
@@ -818,15 +921,30 @@ const detectorText = (text: string, context: FieldContext) => {
   return text;
 };
 
-/** Credential values from every raw field, before anything is rendered. */
-const collectKnownValues = (report: BountyReport): string[] => {
+/**
+ * Credential values from every raw field, before anything is rendered, and
+ * from `sourceTexts` where the report repeats them.
+ */
+const collectKnownValues = (
+  report: BountyReport,
+  sourceTexts: readonly string[],
+): string[] => {
   const values = new Set<string>();
+  const fields: string[] = [];
   mapReportText(report, (text, context) => {
     for (const value of collectCredentialValues(detectorText(text, context))) {
       values.add(value);
     }
+    fields.push(text);
     return text;
   });
+  // A value the source labels as a credential is one in the report too,
+  // even where the report repeats it without the label.
+  for (const text of sourceTexts) {
+    for (const value of collectCredentialValues(text)) {
+      if (fields.some((field) => field.includes(value))) values.add(value);
+    }
+  }
   if (values.size > MAX_KNOWN_VALUES) {
     fail(
       undefined,
@@ -937,9 +1055,9 @@ export type BountySecretDecisions = Readonly<Record<string, "redact" | "keep">>;
  * secrets of each field in display order. Rendering escapes and quotes
  * values, so redaction has to happen on these raw fields, before rendering.
  */
-const analyze = (report: BountyReport) => {
+const analyze = (report: BountyReport, sourceTexts: readonly string[]) => {
   validateReport(report);
-  const knownValues = collectKnownValues(report);
+  const knownValues = collectKnownValues(report, sourceTexts);
 
   // One id per distinct value, numbered per kind in order of appearance, so
   // the same token reads as the same placeholder everywhere.
@@ -987,7 +1105,255 @@ const placeholderFor = (secret: BountySecret) =>
   `<REDACTED_${secret.id.toUpperCase().replace(/-/g, "_")}>`;
 
 export const findBountyReportSecrets = (report: BountyReport): BountySecret[] =>
-  analyze(report).secrets;
+  analyze(report, []).secrets;
+
+/**
+ * A placeholder redaction wrote: its field, numbered in the order
+ * `mapReportText` visits fields, and its offset in that field's redacted
+ * text. Text that only looks like a placeholder is not one.
+ */
+export type BountyPlaceholderAt = { field: number; offset: number };
+
+export type RedactedBountySecret = BountySecret & {
+  at: BountyPlaceholderAt[];
+};
+
+/**
+ * A report with every secret, of either confidence, replaced by its
+ * placeholder and every long response body already trimmed. It holds no
+ * secret value, so it can be stored; `renderRedactedBountyReportMarkdown`
+ * renders it, and its checks come from `checkBountyReportWith`.
+ */
+export type RedactedBountyReport = {
+  report: BountyReport;
+  secrets: RedactedBountySecret[];
+};
+
+/**
+ * Redact every secret. The values of low-confidence hits come back apart,
+ * keyed by secret id, for a caller that has to find them again; they are not
+ * part of the redacted report and must not be stored with it.
+ * `sourceTexts` are texts the report was written from, such as the finding:
+ * a credential value they label is redacted wherever the report repeats it.
+ * They are read for that only and are not part of the report.
+ */
+export const redactBountyReport = (
+  report: BountyReport,
+  { sourceTexts = [] }: { sourceTexts?: readonly string[] } = {},
+): RedactedBountyReport & {
+  lowConfidenceValues: ReadonlyMap<string, string>;
+} => {
+  const { fields, secrets } = analyze(report, sourceTexts);
+  const lowConfidenceValues = new Map<string, string>();
+  const at = new Map<string, BountyPlaceholderAt[]>();
+  let index = 0;
+  const redacted = mapReportText(report, () => {
+    const fieldIndex = index++;
+    const field = fields[fieldIndex];
+    // Matches are sorted and do not overlap.
+    let text = "";
+    let cursor = 0;
+    field.matches.forEach((match, position) => {
+      const secret = field.secrets[position];
+      if (secret.confidence === "low") {
+        lowConfidenceValues.set(secret.id, match.value);
+      }
+      text += field.text.slice(cursor, match.start);
+      const placed = at.get(secret.id) ?? [];
+      placed.push({ field: fieldIndex, offset: text.length });
+      at.set(secret.id, placed);
+      text += placeholderFor(secret);
+      cursor = match.end;
+    });
+    return text + field.text.slice(cursor) + field.suffix;
+  });
+  // A value first seen as a likely secret can turn out to be a credential.
+  for (const secret of secrets) {
+    if (secret.confidence === "high") lowConfidenceValues.delete(secret.id);
+  }
+  return {
+    report: redacted,
+    secrets: secrets.map((secret) => ({
+      ...secret,
+      at: at.get(secret.id) ?? [],
+    })),
+    lowConfidenceValues,
+  };
+};
+
+/**
+ * Markdown for a redacted report. `kept` maps the id of a low-confidence
+ * hit the user chose to keep to its value; that value replaces the
+ * placeholders redaction wrote for it, and nothing else. High-confidence
+ * secrets always stay redacted.
+ */
+const resolvePlaceholders = (
+  { report, secrets }: RedactedBountyReport,
+  kept: ReadonlyMap<string, string>,
+) => {
+  const byField = new Map<
+    number,
+    Array<{ offset: number; secret: RedactedBountySecret }>
+  >();
+  for (const secret of secrets) {
+    for (const { field, offset } of secret.at) {
+      const placed = byField.get(field) ?? [];
+      placed.push({ offset, secret });
+      byField.set(field, placed);
+    }
+  }
+  const restores = (secret: BountySecret) =>
+    secret.confidence === "low" && kept.has(secret.id);
+  // A body that still holds a placeholder is not the body that was sent.
+  const resized = report.steps.map(() => false);
+  let index = 0;
+  const shown = mapReportText(report, (text, context) => {
+    const placed = (byField.get(index++) ?? []).sort(
+      (a, b) => a.offset - b.offset,
+    );
+    let result = "";
+    let cursor = 0;
+    for (const { offset, secret } of placed) {
+      const placeholder = placeholderFor(secret);
+      if (
+        offset < cursor ||
+        text.slice(offset, offset + placeholder.length) !== placeholder
+      ) {
+        fail(undefined, "the stored report does not match its secret list.");
+      }
+      if (restores(secret)) {
+        result += text.slice(cursor, offset) + kept.get(secret.id)!;
+      } else {
+        result += text.slice(cursor, offset + placeholder.length);
+        if (context.requestBody) resized[context.location - 1] = true;
+      }
+      cursor = offset + placeholder.length;
+    }
+    return result + text.slice(cursor);
+  });
+  return { shown, resized };
+};
+
+export const renderRedactedBountyReportMarkdown = (
+  redacted: RedactedBountyReport,
+  kept: ReadonlyMap<string, string> = new Map(),
+): string => {
+  const { shown, resized } = resolvePlaceholders(redacted, kept);
+  return draftMarkdown(shown, resized);
+};
+
+export type BountyScore = { score: number; severity: string; vector: string };
+
+export type BountyBasisRow = {
+  metric: string;
+  value: string;
+  kind: "evidence" | "assumption" | "missing";
+  steps: number[];
+  note?: string;
+};
+
+/** One step as the report shows it, with its request already rendered. */
+export type BountySectionStep = {
+  number: number;
+  kind: BountyStepKind;
+  action: string;
+  actor?: string;
+  provenance: BountyStep["provenance"];
+  request?: { raw: string; curl: string };
+  response?: string;
+};
+
+/**
+ * The redacted report in the parts the report view lays out: the same text
+ * the Markdown shows, placeholders included, with each request rendered as
+ * the Markdown renders it. Single-line fields are plain text.
+ */
+export type BountyReportSections = {
+  title: string;
+  asset: string;
+  cwe?: { id: number; name: string };
+  cve?: string;
+  cvss40: BountyScore;
+  cvss31?: BountyScore;
+  basis: BountyBasisRow[];
+  impact: string;
+  accounts: Array<{ name: string; role: string; session?: string }>;
+  steps: BountySectionStep[];
+};
+
+const basisRow = (
+  metric: Cvss40Metric,
+  report: BountyReport,
+): BountyBasisRow => {
+  const entry = report.cvss40.basis[metric] as unknown;
+  const row = {
+    metric: CVSS40_METRIC_ABBREVIATIONS[metric],
+    value: CVSS40_VALUE_NAMES[metric][report.cvss40.metrics[metric]],
+  };
+  if (!isRecord(entry)) return { ...row, kind: "missing", steps: [] };
+  const note = isText(entry.note) && entry.note.trim() ? plain(entry.note) : "";
+  const steps = Array.isArray(entry.steps)
+    ? [...new Set(entry.steps.filter((step) => Number.isSafeInteger(step)))]
+    : [];
+  const kind =
+    entry.kind === "evidence" || entry.kind === "assumption"
+      ? entry.kind
+      : "missing";
+  return {
+    ...row,
+    kind,
+    steps: kind === "evidence" ? steps : [],
+    ...(note && { note }),
+  };
+};
+
+/** The sections of a stored redacted report, with no value restored. */
+export const bountyReportSections = (
+  redacted: RedactedBountyReport,
+): BountyReportSections => {
+  const { shown: report, resized } = resolvePlaceholders(redacted, new Map());
+  const cvss40 = calculateCvss40(report.cvss40.metrics);
+  const cvss31 = report.cvss31 && calculateCvss31(report.cvss31);
+  return {
+    title: plain(report.title),
+    asset: plain(report.asset),
+    ...(report.cwe && {
+      cwe: { id: report.cwe.id, name: plain(report.cwe.name) },
+    }),
+    ...(report.cve && { cve: plain(report.cve) }),
+    cvss40: {
+      score: cvss40.score,
+      severity: severityLabel(cvss40.severity),
+      vector: cvss40.vector,
+    },
+    ...(cvss31 && {
+      cvss31: {
+        score: cvss31.score,
+        severity: severityLabel(cvss31.severity),
+        vector: cvss31.vector,
+      },
+    }),
+    basis: CVSS40_METRICS.map((metric) => basisRow(metric, report)),
+    impact: plain(report.impact),
+    accounts: report.accounts.map((account) => ({
+      name: plain(account.name),
+      role: ROLE_LABELS[account.role],
+      ...(account.session !== undefined &&
+        plain(account.session) && { session: plain(account.session) }),
+    })),
+    steps: report.steps.map((step, index) => ({
+      number: index + 1,
+      kind: step.kind,
+      action: plain(step.action),
+      ...(step.actor && { actor: plain(step.actor) }),
+      provenance: step.provenance,
+      ...(step.request && {
+        request: stepRequest(step.request, index + 1, resized[index]),
+      }),
+      ...(step.response && { response: rawHttpResponse(step.response) }),
+    })),
+  };
+};
 
 /**
  * The report as Markdown. Every secret is replaced by a placeholder, except
@@ -997,29 +1363,11 @@ export const renderBountyReportMarkdown = (
   report: BountyReport,
   decisions: BountySecretDecisions = {},
 ): string => {
-  const { fields } = analyze(report);
-  let index = 0;
-  const redacted = mapReportText(report, () => {
-    const field = fields[index++];
-    const bySpan = new Map<SecretMatch, BountySecret>();
-    field.matches.forEach((match, position) => {
-      const secret = field.secrets[position];
-      if (secret.confidence === "high" || decisions[secret.id] !== "keep") {
-        bySpan.set(match, secret);
-      }
-    });
-    return (
-      redactSecrets(field.text, [...bySpan.keys()], (match) =>
-        placeholderFor(bySpan.get(match)!),
-      ) + field.suffix
-    );
-  });
-  return draftMarkdown(
-    redacted,
-    redacted.steps.map(
-      (step, index) => step.request?.body !== report.steps[index].request?.body,
-    ),
+  const { lowConfidenceValues, ...redacted } = redactBountyReport(report);
+  const kept = new Map(
+    [...lowConfidenceValues].filter(([id]) => decisions[id] === "keep"),
   );
+  return renderRedactedBountyReportMarkdown(redacted, kept);
 };
 
 export type BountyCheckId = "scope" | "steps" | "control" | "secrets" | "cvss";
@@ -1073,8 +1421,19 @@ const locationList = (steps: readonly number[]) => {
 export const checkBountyReport = (
   report: BountyReport,
   decisions: BountySecretDecisions = {},
+): BountyCheck[] =>
+  checkBountyReportWith(report, findBountyReportSecrets(report), decisions);
+
+/**
+ * The checklist from secrets found earlier, so a stored redacted report is
+ * checked against its own secrets and the current decisions. Redaction does
+ * not change the scope, steps, control or CVSS checks.
+ */
+export const checkBountyReportWith = (
+  report: BountyReport,
+  secrets: readonly BountySecret[],
+  decisions: BountySecretDecisions = {},
 ): BountyCheck[] => {
-  const secrets = findBountyReportSecrets(report);
   const checks: BountyCheck[] = [
     {
       id: "scope",
@@ -1132,9 +1491,11 @@ export const checkBountyReport = (
   const undecided = secrets.filter(
     (secret) => secret.confidence === "low" && !decisions[secret.id],
   );
-  const redacted = secrets.filter(
-    (secret) => secret.confidence === "high" || decisions[secret.id] !== "keep",
-  );
+  const kept = secrets.filter(
+    (secret) => secret.confidence === "low" && decisions[secret.id] === "keep",
+  ).length;
+  const redacted = secrets.length - kept;
+  const count = (n: number) => `${n} ${n === 1 ? "secret" : "secrets"}`;
   checks.push(
     undecided.length > 0
       ? {
@@ -1146,9 +1507,13 @@ export const checkBountyReport = (
           id: "secrets",
           status: "pass",
           message:
-            redacted.length === 0
-              ? "No secrets found."
-              : `${redacted.length} ${redacted.length === 1 ? "secret" : "secrets"} redacted.`,
+            kept === 0
+              ? redacted === 0
+                ? "No secrets found."
+                : `${count(redacted)} redacted.`
+              : redacted === 0
+                ? `${count(kept)} kept, none redacted.`
+                : `${count(redacted)} redacted, ${kept} kept.`,
         },
   );
 

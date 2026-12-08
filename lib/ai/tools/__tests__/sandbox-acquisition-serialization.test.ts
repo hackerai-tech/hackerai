@@ -116,6 +116,33 @@ describe("sandbox acquisition serialization", () => {
     jest.useRealTimers();
   });
 
+  it("exposes compose_bounty_report only to Agent runs whose flag is on", () => {
+    const toolsFor = (
+      mode: "agent" | "ask",
+      policy: { findingBountyReportToolsEnabled?: boolean },
+    ) => {
+      const args: Parameters<typeof createTools> = [
+        "user-1",
+        "chat-1",
+        {} as never,
+        mode,
+        {} as never,
+      ];
+      args[22] = policy;
+      return Object.keys(createTools(...args).tools);
+    };
+    expect(toolsFor("agent", {})).not.toContain("compose_bounty_report");
+    expect(
+      toolsFor("agent", { findingBountyReportToolsEnabled: false }),
+    ).not.toContain("compose_bounty_report");
+    expect(
+      toolsFor("ask", { findingBountyReportToolsEnabled: true }),
+    ).not.toContain("compose_bounty_report");
+    expect(
+      toolsFor("agent", { findingBountyReportToolsEnabled: true }),
+    ).toContain("compose_bounty_report");
+  });
+
   it("gives only opted-in runs one preview URL resolver across tool rebuilds", () => {
     const args: Parameters<typeof createTools> = [
       "user-1",

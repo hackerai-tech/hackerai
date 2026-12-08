@@ -224,7 +224,7 @@ describe("projects", () => {
     });
   });
 
-  it("deletes a project while preserving its tasks", async () => {
+  it("deletes a project while preserving its tasks and their bug bounty reports", async () => {
     const tasks = [
       { _id: "task-1", id: "chat-1" },
       { _id: "task-2", id: "chat-2" },
@@ -276,6 +276,10 @@ describe("projects", () => {
       agent_approval_grants: undefined,
     });
     expect(deleteDocument).toHaveBeenCalledWith("project-1");
+    // Tasks are detached, not deleted, so their reports stay with them and
+    // go only when the chat itself is deleted.
+    expect(deleteDocument).toHaveBeenCalledTimes(1);
+    expect(ctx.db.query).not.toHaveBeenCalledWith("finding_bounty_reports");
     expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
       0,
       "syncChatFindingProject",
