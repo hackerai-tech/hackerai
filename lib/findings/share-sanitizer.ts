@@ -15,8 +15,8 @@ type SharedFindingPart = {
 };
 
 const VALID_SEVERITIES = new Set(["critical", "high", "medium", "low", "info"]);
-// Retest and hunt parts carry private targets, observations and evidence
-// paths; schedule parts carry the owner's private schedule names.
+// Retest, hunt and bug bounty report parts carry private targets,
+// observations, requests and evidence paths; schedule parts carry the owner's private schedule names.
 const PRIVATE_FINDING_FOLLOWUP_TOOLS = new Set([
   "get_finding_retests",
   "start_finding_retest",
@@ -27,6 +27,7 @@ const PRIVATE_FINDING_FOLLOWUP_TOOLS = new Set([
   "start_finding_hunt",
   "record_finding_hunt_candidate",
   "complete_finding_hunt",
+  "compose_bounty_report",
   "manage_schedules",
 ]);
 

@@ -15,7 +15,7 @@ const privateInput = {
 };
 
 describe("public finding sanitizer", () => {
-  it("removes retest and hunt observations from shared chats and forks in every tool state", () => {
+  it("removes retest, hunt and bug bounty report parts from shared chats and forks in every tool state", () => {
     const parts = [
       "get_finding_retests",
       "start_finding_retest",
@@ -26,6 +26,7 @@ describe("public finding sanitizer", () => {
       "start_finding_hunt",
       "record_finding_hunt_candidate",
       "complete_finding_hunt",
+      "compose_bounty_report",
     ].flatMap((toolName) =>
       [
         "input-streaming",

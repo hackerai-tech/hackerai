@@ -36,8 +36,12 @@ jest.mock("@/lib/findings/client-telemetry", () => ({
 jest.mock("@/lib/findings/export-client", () => ({
   downloadFindingsReport: (...args: unknown[]) => mockDownload(...args),
 }));
+jest.mock("@/lib/analytics/client", () => ({
+  captureQueuedAuthenticatedEvent: (...args: unknown[]) => mockCapture(...args),
+}));
 const mockCaptureFinding = jest.fn();
 const mockDownload = jest.fn();
+const mockCapture = jest.fn();
 
 const finding = {
   finding_id: "finding-1",
@@ -300,4 +304,64 @@ it("omits source and closure where they don't apply", async () => {
   await userEvent.click(screen.getByRole("button", { name: "More actions" }));
   expect(screen.queryByRole("menuitem", { name: /source/ })).toBeNull();
   expect(screen.queryByRole("menuitem", { name: /Close finding/ })).toBeNull();
+});
+
+it("offers the bug bounty report first in Export and records its exposure once per finding", async () => {
+  renderActions({ bountyState: { enabled: true, report: null } });
+  const exportButton = screen.getByRole("button", { name: /^Export/ });
+  await userEvent.click(exportButton);
+  const items = screen.getAllByRole("menuitem");
+  expect(items[0]).toHaveAccessibleName(/Bug bounty report/);
+  expect(items[0]).toHaveAttribute(
+    "href",
+    "/findings/bounty-report?finding=finding-1",
+  );
+  // Queued, so an exposure before analytics is ready is still counted.
+  expect(mockCapture).toHaveBeenCalledWith({
+    event: "finding_bounty_report_item_viewed",
+    properties: { surface: "findings_page", has_report: false },
+    dedupeKey: expect.any(String),
+  });
+  await userEvent.keyboard("{Escape}");
+
+  // Reopening, or reaching it from the export dialog, is the same exposure.
+  await userEvent.click(exportButton);
+  await userEvent.keyboard("{Escape}");
+  await userEvent.click(screen.getByRole("button", { name: "More actions" }));
+  await userEvent.click(screen.getByRole("menuitem", { name: "Export…" }));
+  expect(
+    within(screen.getByRole("dialog", { name: "Export report" })).getByRole(
+      "link",
+      { name: /Bug bounty report/ },
+    ),
+  ).toHaveAttribute("href", "/findings/bounty-report?finding=finding-1");
+  expect(mockCapture).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["unknown", undefined],
+  ["off", { enabled: false }],
+] as const)(
+  "offers no bug bounty report and records no exposure while the rollout is %s",
+  async (_label, bountyState) => {
+    renderActions({ bountyState });
+    await userEvent.click(screen.getByRole("button", { name: /^Export/ }));
+    expect(screen.getAllByRole("menuitem").length).toBeGreaterThan(0);
+    expect(
+      screen.queryByRole("menuitem", { name: /Bug bounty report/ }),
+    ).toBeNull();
+    expect(mockCapture).not.toHaveBeenCalled();
+  },
+);
+
+it("focuses the bug bounty report first in the narrow export dialog", async () => {
+  renderActions({ bountyState: { enabled: true, report: null } });
+  await userEvent.click(screen.getByRole("button", { name: "More actions" }));
+  await userEvent.click(screen.getByRole("menuitem", { name: "Export…" }));
+  const dialog = screen.getByRole("dialog", { name: "Export report" });
+  await waitFor(() =>
+    expect(
+      within(dialog).getByRole("link", { name: /Bug bounty report/ }),
+    ).toHaveFocus(),
+  );
 });

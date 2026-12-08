@@ -5,6 +5,7 @@ import {
   isNotesRelevantRecallEnabled,
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
+import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
 import { createChatFinishObserver } from "@/lib/api/chat-finish-observer";
 import { markLoopRecoveryCheckpoint } from "@/lib/chat/message-reconciliation";
 import { resolvePaidProAutoModel } from "@/lib/ai/paid-model-routing";
@@ -770,6 +771,10 @@ export const createChatHandler = () => {
       const findingHuntAssignment = isAgentMode(mode)
         ? isFindingHuntsEnabled(userId)
         : Promise.resolve(false);
+      // Ask never receives the bug bounty report tool.
+      const findingBountyReportAssignment = isAgentMode(mode)
+        ? isFindingBountyReportEnabled(userId)
+        : Promise.resolve(false);
       const scheduleToolsEnabled =
         isAgentMode(mode) && canUseSchedules(subscription);
       const notesEnabled =
@@ -1129,6 +1134,8 @@ export const createChatHandler = () => {
                 notesRelevantRecallEnabled:
                   notesEnabled && (await notesRecallAssignment),
                 findingHuntToolsEnabled: await findingHuntAssignment,
+                findingBountyReportToolsEnabled:
+                  await findingBountyReportAssignment,
                 ...(scheduleToolsEnabled && {
                   scheduleTools: { organizationId },
                 }),

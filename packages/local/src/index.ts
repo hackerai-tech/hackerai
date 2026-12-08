@@ -25,6 +25,7 @@ import { spawn, ChildProcess } from "child_process";
 import { randomBytes } from "crypto";
 import { StringDecoder } from "string_decoder";
 import os from "os";
+import { statSync } from "fs";
 import { getEnvironmentId } from "./environment-identity";
 import {
   truncateOutput,
@@ -70,6 +71,22 @@ import {
 const CLIENT_VERSION: string = require("../package.json").version;
 
 const DEFAULT_SHELL = getDefaultShell(os.platform());
+
+/**
+ * Reject a missing working directory before spawning: Node reports a missing
+ * `cwd` as `spawn <shell> ENOENT`, which reads as if the shell were missing.
+ */
+function assertDirectory(directory: string): void {
+  let isDirectory = false;
+  try {
+    isDirectory = statSync(directory).isDirectory();
+  } catch {
+    // Reported below with the requested path.
+  }
+  if (!isDirectory) {
+    throw new Error(`Working directory not found: ${directory}`);
+  }
+}
 
 // Idle timeout: auto-terminate after 1 hour without commands
 const IDLE_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
@@ -1024,7 +1041,7 @@ export class LocalSandboxClient {
       let fullCommand = command;
 
       // Detect whether the default shell is cmd.exe so we emit the
-      // correct syntax for cd and environment variable injection.
+      // correct syntax for environment variable injection.
       const shellBase =
         DEFAULT_SHELL.shell
           .toLowerCase()
@@ -1033,11 +1050,11 @@ export class LocalSandboxClient {
           .pop() ?? "";
       const useCmd = shellBase === "cmd" || shellBase === "cmd.exe";
 
-      if (cwd && cwd.trim() !== "") {
-        fullCommand = useCmd
-          ? `cd /d "${cwd}" && ${fullCommand}`
-          : `cd "${cwd}" 2>/dev/null && ${fullCommand}`;
-      }
+      // Start the shell in the directory instead of prefixing `cd "<cwd>"`.
+      // No shell parses the path, so spaces, quotes, `$` and a trailing
+      // backslash (which escapes Bash's closing quote) cannot break it.
+      const workingDirectory = cwd && cwd.trim() !== "" ? cwd : undefined;
+      if (workingDirectory) assertDirectory(workingDirectory);
 
       if (env) {
         const envString = Object.entries(env)
@@ -1064,7 +1081,7 @@ export class LocalSandboxClient {
         if (stdin !== undefined) {
           throw new Error("Background commands do not accept stdin");
         }
-        const pid = await this.spawnBackground(fullCommand);
+        const pid = await this.spawnBackground(fullCommand, workingDirectory);
         await emit({ type: "exit", exitCode: 0, pid });
         console.log(
           chalk.green(`✓ Background process started with PID: ${pid}`),
@@ -1083,6 +1100,7 @@ export class LocalSandboxClient {
           : stdinEncoding === "base64"
             ? Buffer.from(stdin, "base64")
             : stdin,
+        workingDirectory,
         emit,
       );
     } catch (error: unknown) {
@@ -1182,6 +1200,7 @@ export class LocalSandboxClient {
     shouldShow: boolean,
     displayText: string,
     stdin?: string | Buffer,
+    cwd?: string,
     emit: CommandOutputSink = this.relayOutput(commandId),
   ): Promise<void> {
     const startTime = Date.now();
@@ -1197,6 +1216,7 @@ export class LocalSandboxClient {
         fullCommand,
       );
       const proc = spawn(DEFAULT_SHELL.shell, spawnSpec.args, {
+        cwd,
         stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
         detached: os.platform() !== "win32",
         ...(this.commandIdentity && {
@@ -1361,13 +1381,17 @@ export class LocalSandboxClient {
     });
   }
 
-  private async spawnBackground(fullCommand: string): Promise<number> {
+  private async spawnBackground(
+    fullCommand: string,
+    cwd?: string,
+  ): Promise<number> {
     const spawnSpec = buildShellSpawn(
       DEFAULT_SHELL.shell,
       DEFAULT_SHELL.shellFlag,
       fullCommand,
     );
     const child = spawn(DEFAULT_SHELL.shell, spawnSpec.args, {
+      cwd,
       detached: os.platform() !== "win32",
       stdio: "ignore",
       ...(this.commandIdentity && {
