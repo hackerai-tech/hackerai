@@ -22,6 +22,9 @@ jest.mock("../_generated/api", () => ({
   internal: {
     projects: { detachProjectTasksBatch: "detachProjectTasksBatch" },
     findings: { syncChatFindingProject: "syncChatFindingProject" },
+    savedLogins: {
+      clearDeletedSavedLoginFromChats: "clearDeletedSavedLoginFromChats",
+    },
   },
 }));
 jest.mock("../lib/suspensionGuards", () => ({
@@ -49,9 +52,23 @@ const INDEXES: Record<string, string[]> = {
   by_user_and_saved_logins: ["user_id", "saved_login_ids"],
 };
 
-// Convex orders undefined before every number; range bounds follow that order.
-const compare = (a: unknown, b: unknown) =>
-  a === b ? 0 : a === undefined ? -1 : b === undefined ? 1 : a! < b! ? -1 : 1;
+// Convex orders undefined first and arrays after strings and numbers,
+// comparing arrays element by element; range bounds follow that order.
+const compare = (a: unknown, b: unknown): number => {
+  if (a === b) return 0;
+  if (a === undefined) return -1;
+  if (b === undefined) return 1;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+      const order = compare(a[i], b[i]);
+      if (order !== 0) return order;
+    }
+    return Math.sign(a.length - b.length);
+  }
+  if (Array.isArray(a)) return 1;
+  if (Array.isArray(b)) return -1;
+  return (a as string) < (b as string) ? -1 : 1;
+};
 
 /**
  * In-memory tables with Convex index semantics for eq/gte/lt and take. A
@@ -67,8 +84,20 @@ function createDb(seed: Record<string, Row[]> = {}) {
     Object.keys(tables).find((table) =>
       tables[table].some((row) => row._id === id),
     );
+  // Rows each table's queries returned, to prove what a transaction reads.
+  const reads: Record<string, number> = {};
+  const cursors = new Map<string, unknown[]>();
+  const created = new Map<string, number>();
+  for (const rows of Object.values(tables))
+    for (const row of rows) created.set(row._id, created.size);
+  const counted = (table: string, rows: Row[]) => {
+    reads[table] = (reads[table] ?? 0) + rows.length;
+    return rows;
+  };
   const db = {
     tables,
+    reads,
+    pages: [] as Array<Record<string, unknown>>,
     normalizeId: (table: string, id: string) =>
       id.startsWith(`${table}:`) ? id : null,
     get: async (id: string) => {
@@ -79,6 +108,7 @@ function createDb(seed: Record<string, Row[]> = {}) {
     },
     insert: async (table: string, doc: Record<string, unknown>) => {
       const _id = `${table}:new-${++nextId}`;
+      created.set(_id, created.size);
       (tables[table] ??= []).push({ _id, ...doc });
       return _id;
     },
@@ -89,6 +119,11 @@ function createDb(seed: Record<string, Row[]> = {}) {
         if (value === undefined) delete row[field];
         else row[field] = value;
       }
+    },
+    replace: async (id: string, doc: Record<string, unknown>) => {
+      const table = tableOf(id)!;
+      const index = tables[table].findIndex((row) => row._id === id);
+      tables[table][index] = { _id: id, ...doc };
     },
     delete: async (id: string) => {
       const table = tableOf(id);
@@ -116,19 +151,44 @@ function createDb(seed: Record<string, Row[]> = {}) {
           },
         };
         build(q);
+        // Convex breaks index ties by creation order.
+        const keyOf = (row: Row) => [
+          ...fields.map((field) => row[field]),
+          created.get(row._id),
+        ];
         const rows = (tables[table] ?? [])
           .filter((row) => tests.every((test) => test(row)))
-          .sort((a, b) => {
-            for (const field of fields) {
-              const order = compare(a[field], b[field]);
-              if (order !== 0) return order;
-            }
-            return 0;
-          });
+          .sort((a, b) => compare(keyOf(a), keyOf(b)));
+        // A cursor is the last row's index key, as in Convex: rows patched
+        // or removed behind it never shift the next page.
+        const after = (row: Row, cursor: unknown[]) =>
+          compare(keyOf(row), cursor) > 0;
         return {
-          take: async (limit: number) => rows.slice(0, limit),
-          first: async () => rows[0] ?? null,
-          collect: async () => rows,
+          take: async (limit: number) => counted(table, rows.slice(0, limit)),
+          first: async () => counted(table, rows.slice(0, 1))[0] ?? null,
+          collect: async () => counted(table, rows),
+          paginate: async (opts: {
+            numItems: number;
+            cursor: string | null;
+            [option: string]: unknown;
+          }) => {
+            db.pages.push(opts);
+            const rest = opts.cursor
+              ? rows.filter((row) => after(row, cursors.get(opts.cursor!)!))
+              : rows;
+            const page = counted(table, rest.slice(0, opts.numItems));
+            const last = page[page.length - 1];
+            const continueCursor = `cursor-${cursors.size}`;
+            cursors.set(
+              continueCursor,
+              last ? keyOf(last) : (cursors.get(opts.cursor ?? "") ?? []),
+            );
+            return {
+              page,
+              isDone: rest.length <= opts.numItems,
+              continueCursor,
+            };
+          },
         };
       },
     }),
@@ -223,6 +283,33 @@ async function create(db: ReturnType<typeof createDb>, overrides = {}) {
 
 const list = (db: ReturnType<typeof createDb>, user: string | null) =>
   savedLogins.list.handler({ db, auth: asUser(user) } as any, {});
+
+/**
+ * A mutation context whose scheduler queues jobs. drain() runs the queued
+ * saved login jobs one transaction at a time and returns the chat rows each
+ * one read.
+ */
+function ctxFor(db: ReturnType<typeof createDb>, user: string | null = null) {
+  const jobs: Array<{ name: string; args: any }> = [];
+  const scheduler = {
+    runAfter: jest.fn(async (_delay: number, name: any, args: any) => {
+      jobs.push({ name, args });
+    }),
+  };
+  const ctx = { db, auth: asUser(user), scheduler } as any;
+  const drain = async () => {
+    const chatReads: number[] = [];
+    for (let job = jobs.shift(); job; job = jobs.shift()) {
+      const fn = (savedLogins as Record<string, any>)[job.name];
+      if (!fn) continue;
+      const before = db.reads.chats ?? 0;
+      await fn.handler({ db, scheduler }, job.args);
+      chatReads.push((db.reads.chats ?? 0) - before);
+    }
+    return chatReads;
+  };
+  return { ctx, jobs, scheduler, drain };
+}
 
 describe("saved logins", () => {
   beforeEach(() => jest.clearAllMocks());
@@ -332,18 +419,28 @@ describe("saved logins", () => {
       expect(db.tables.saved_logins).toHaveLength(2);
     });
 
-    it("replaces a login in one step, keeping its name free and its slot", async () => {
+    it("replaces a login in place, keeping its id, its name free and its slot", async () => {
       const db = createDb({ projects: projects() });
       for (let i = 0; i < 4; i++) await create(db, { name: `p${i}` });
-      const { savedLoginId: old } = await create(db);
-      const { savedLoginId: fresh } = await create(db, {
-        replaceSavedLoginId: old,
+      const { savedLoginId: old } = await create(db, {
+        checkPath: "/old",
+        identityMarker: "old-marker",
       });
-      expect(fresh).not.toBe(old);
-      expect(await db.get(old)).toBeNull();
+      await db.patch(old, { status: "verified", last_used_at: 5 });
+      const fresh = ENVELOPE.replace("C".repeat(40), "D".repeat(40));
+      const { savedLoginId } = await create(db, {
+        replaceSavedLoginId: old,
+        envelope: fresh,
+        origins: [ORIGINS[0]],
+      });
+      expect(savedLoginId).toBe(old);
+      const row = await db.get(old);
+      expect(row).toMatchObject({ origins: [ORIGINS[0]], status: "unknown" });
+      for (const field of ["check_path", "identity_marker", "last_used_at"])
+        expect(row).not.toHaveProperty(field);
       expect(
-        db.tables.saved_login_envelopes.some((e) => e.saved_login_id === old),
-      ).toBe(false);
+        db.tables.saved_login_envelopes.filter((e) => e.saved_login_id === old),
+      ).toEqual([expect.objectContaining({ envelope: fresh })]);
       expect(db.tables.saved_logins).toHaveLength(5);
     });
 
@@ -555,7 +652,7 @@ describe("saved logins", () => {
       const row = loginRow();
       const kept = loginRow({ name: "kept" });
       const db = createDb(withEnvelopes([row, kept]));
-      await savedLogins.remove.handler({ db, auth: asUser("user-1") } as any, {
+      await savedLogins.remove.handler(ctxFor(db, "user-1").ctx, {
         savedLoginId: row._id as any,
       });
       expect(db.tables.saved_logins.map((r) => r._id)).toEqual([kept._id]);
@@ -878,9 +975,11 @@ describe("saved logins", () => {
 
     it("takes a deleted login off every chat, so later adds and removes work", async () => {
       const db = setup();
-      await savedLogins.remove.handler({ db, auth: asUser("user-1") } as any, {
+      const { ctx, drain } = ctxFor(db, "user-1");
+      await savedLogins.remove.handler(ctx, {
         savedLoginId: personalA._id as any,
       });
+      await drain();
       expect(ids(db, "chat-1")).toEqual([personalB._id]);
       expect(ids(db, "chat-2")).toBeUndefined();
       expect(ids(db, "chat-3")).toEqual([projectLogin._id]);
@@ -892,23 +991,125 @@ describe("saved logins", () => {
       expect(ids(db, "chat-1")).toEqual([personalC._id]);
     });
 
-    it("takes purged and project logins off chats through the same delete", async () => {
+    it("takes purged logins off chats once their cleanup drains", async () => {
       const db = setup();
-      await savedLogins.purgeStale.handler({ db } as any, { cutoffTimeMs: 10 });
+      const { ctx, drain } = ctxFor(db);
+      await savedLogins.purgeStale.handler(ctx, { cutoffTimeMs: 10 });
+      await drain();
       expect(db.tables.saved_logins).toEqual([]);
       for (const chat of db.tables.chats)
         expect(chat).not.toHaveProperty("saved_login_ids");
     });
 
-    it("puts the replacement in a replaced login's place on chats", async () => {
+    it("keeps chats on a replaced login without reading any chat", async () => {
       const db = setup();
-      const { savedLoginId: fresh } = await create(db, {
+      const { savedLoginId } = await create(db, {
         ...personal,
         name: "alice",
         replaceSavedLoginId: personalA._id,
       });
-      expect(ids(db, "chat-1")).toEqual([fresh, personalB._id]);
-      expect(ids(db, "chat-2")).toEqual([fresh]);
+      expect(savedLoginId).toBe(personalA._id);
+      expect(ids(db, "chat-1")).toEqual([personalA._id, personalB._id]);
+      expect(ids(db, "chat-2")).toEqual([personalA._id]);
+      expect(db.reads.chats ?? 0).toBe(0);
+    });
+
+    // Many chats with selections, cycling through both, then each login.
+    const manyChats = (count: number, loginIds: string[]): Row[] =>
+      Array.from({ length: count }, (_, i) => ({
+        _id: `chats:many-${i}`,
+        id: `many-${i}`,
+        user_id: "user-1",
+        saved_login_ids: i % 3 === 0 ? loginIds : [loginIds[(i % 3) - 1]],
+      }));
+
+    it("deletes without reading chats; the cleanup drains in bounded steps", async () => {
+      const db = createDb({
+        projects: projects(),
+        chats: [
+          ...manyChats(250, [personalA._id, personalB._id]),
+          {
+            _id: "chats:other-user",
+            id: "other",
+            user_id: "user-2",
+            saved_login_ids: [personalA._id],
+          },
+        ],
+        ...withEnvelopes([personalA, personalB, personalC]),
+      });
+      const { ctx, jobs, drain } = ctxFor(db, "user-1");
+      await savedLogins.remove.handler(ctx, {
+        savedLoginId: personalA._id as any,
+      });
+      expect(db.reads.chats ?? 0).toBe(0);
+      expect(jobs).toHaveLength(1);
+
+      // Before the cleanup drains, readers skip the stale id.
+      const worker = await savedLogins.getForWorker.handler(
+        { db } as any,
+        {
+          serviceKey: "service-key",
+          userId: "user-1",
+          savedLoginId: personalA._id,
+        } as any,
+      );
+      expect(worker).toBeNull();
+      await expect(
+        set(db, "many-0", [personalB._id, personalC._id]),
+      ).resolves.toBe(true);
+
+      const steps = await drain();
+      expect(steps.length).toBeGreaterThan(1);
+      for (const read of steps)
+        expect(read).toBeLessThanOrEqual(
+          savedLogins.SAVED_LOGIN_CHAT_CLEANUP_PAGE_SIZE,
+        );
+      for (const page of db.pages) {
+        expect(page.numItems).toBe(
+          savedLogins.SAVED_LOGIN_CHAT_CLEANUP_PAGE_SIZE,
+        );
+        expect(page.maximumBytesRead).toBeLessThanOrEqual(8 * 1024 * 1024);
+      }
+      const left = db.tables.chats.filter((chat) => chat.user_id === "user-1");
+      for (const chat of left)
+        expect(chat.saved_login_ids ?? []).not.toContain(personalA._id);
+      expect(ids(db, "many-0")).toEqual([personalB._id, personalC._id]);
+      expect(ids(db, "many-1")).toBeUndefined();
+      expect(ids(db, "many-2")).toEqual([personalB._id]);
+      expect(ids(db, "many-3")).toEqual([personalB._id]);
+      expect(ids(db, "other")).toEqual([personalA._id]);
+    });
+
+    it("purges one user's stale logins without reading their chats", async () => {
+      const stale = Array.from({ length: 20 }, (_, i) =>
+        loginRow({
+          _id: `saved_logins:stale-${i}`,
+          scope: "personal",
+          project_id: undefined,
+          name: `stale-${i}`,
+        }),
+      );
+      const db = createDb({
+        chats: Array.from({ length: 200 }, (_, i) => ({
+          _id: `chats:s-${i}`,
+          id: `s-${i}`,
+          user_id: "user-1",
+          saved_login_ids: [stale[i % 20]._id],
+        })),
+        ...withEnvelopes(stale),
+      });
+      const { ctx, jobs, drain } = ctxFor(db);
+      await expect(
+        savedLogins.purgeStale.handler(ctx, { cutoffTimeMs: 10 }),
+      ).resolves.toEqual({ deletedCount: 20 });
+      expect(db.reads.chats ?? 0).toBe(0);
+      expect(jobs).toHaveLength(20);
+      for (const read of await drain())
+        expect(read).toBeLessThanOrEqual(
+          savedLogins.SAVED_LOGIN_CHAT_CLEANUP_PAGE_SIZE,
+        );
+      for (const chat of db.tables.chats)
+        expect(chat).not.toHaveProperty("saved_login_ids");
     });
 
     it("applies the valid part of a first message's choice", async () => {
@@ -980,6 +1181,36 @@ describe("saved logins", () => {
       expect(scheduler.runAfter).not.toHaveBeenCalled();
     });
 
+    it("deletes a project's logins without reading chats outside the project", async () => {
+      const own = Array.from({ length: 5 }, (_, i) =>
+        loginRow({ _id: `saved_logins:own-${i}`, name: `n${i}` }),
+      );
+      const mine = loginRow({
+        _id: "saved_logins:mine",
+        scope: "personal",
+        project_id: undefined,
+      });
+      const db = createDb({
+        projects: [{ ...projects()[0], deletion_started_at: 5 }],
+        ...withEnvelopes([...own, mine]),
+        chats: Array.from({ length: 300 }, (_, i) => ({
+          _id: `chats:p-${i}`,
+          id: `p-${i}`,
+          user_id: "user-1",
+          saved_login_ids: [mine._id],
+        })),
+      });
+      const { ctx, jobs } = ctxFor(db);
+      await detachProjectTasksBatch.handler(ctx, {
+        projectId: PROJECT_A as any,
+        userId: "user-1",
+      });
+      expect(db.tables.saved_logins.map((row) => row._id)).toEqual([mine._id]);
+      expect(await db.get(PROJECT_A)).toBeNull();
+      expect(db.reads.chats ?? 0).toBe(0);
+      expect(jobs).toEqual([]);
+    });
+
     it("clears the saved login selection of chats detached from the project", async () => {
       const db = createDb({
         projects: [{ ...projects()[0], deletion_started_at: 5 }],
@@ -1030,7 +1261,9 @@ describe("saved logins", () => {
       ];
       const db = createDb(withEnvelopes(rows));
       await expect(
-        savedLogins.purgeStale.handler({ db } as any, { cutoffTimeMs: cutoff }),
+        savedLogins.purgeStale.handler(ctxFor(db).ctx, {
+          cutoffTimeMs: cutoff,
+        }),
       ).resolves.toEqual({ deletedCount: 2 });
       const left = ["saved_logins:never-used-new", "saved_logins:recent-use"];
       expect(db.tables.saved_logins.map((row) => row._id).sort()).toEqual(left);
@@ -1058,7 +1291,7 @@ describe("saved logins", () => {
         ]),
       );
       const purge = () =>
-        savedLogins.purgeStale.handler({ db } as any, {
+        savedLogins.purgeStale.handler(ctxFor(db).ctx, {
           cutoffTimeMs: cutoff,
           limit: 4,
         });
@@ -1115,9 +1348,11 @@ describe("saved logins", () => {
         } as any,
       );
       await list(db, "user-1");
-      await savedLogins.remove.handler({ db, auth: asUser("user-1") } as any, {
+      const { ctx, drain } = ctxFor(db, "user-1");
+      await savedLogins.remove.handler(ctx, {
         savedLoginId: savedLoginId as any,
       });
+      await drain();
       for (const spy of spies) expect(spy).not.toHaveBeenCalled();
     });
   });

@@ -194,15 +194,43 @@ if protected.exists() and name in protected.read_text().split('\\n'):
     def refuse():
         print('This browser session holds a saved login, so this command was not executed. Only page commands run in it: open, snapshot, click, fill, type, press, get text, screenshot and similar, with their basic flags. Commands and options that read cookies, storage or saved state, run scripts, record network data, or change or attach the browser are refused.', file=sys.stderr)
         sys.exit(75)
+    def before_path(value):
+        for stop in '/?#':
+            value = value.split(stop, 1)[0]
+        return value
     def page_url(value):
-        # http(s), about:blank, or a bare host (host:port included). Never
-        # file:, data:, javascript: or browser-internal pages.
-        head = value.split('/', 1)[0]
-        if ':' not in head:
+        # The whole token is an http(s) URL, about:blank, or a bare host with
+        # an optional port. The CLI passes http(s):, about:, data:, file: and
+        # chrome: URLs on as they are and puts https:// before anything else,
+        # so a bare host must not read as a scheme: it is a dotted name,
+        # localhost, an IPv4 address or a bracketed IPv6 address, and its
+        # port is a whole decimal 1..65535. Whitespace and control characters,
+        # which the browser may strip, are refused anywhere.
+        if any(ord(c) < 33 or ord(c) == 127 or c.isspace() for c in value):
+            return False
+        lower = value.lower()
+        if lower == 'about:blank':
             return True
-        scheme, rest = value.split(':', 1)
-        return (scheme.lower() in ('http', 'https') or value.lower() == 'about:blank'
-                or (rest[:1].isdigit() and scheme.replace('-', '').replace('.', '').isalnum()))
+        for scheme in ('http://', 'https://'):
+            if lower.startswith(scheme):
+                return before_path(value[len(scheme):]) != ''
+        host = before_path(value)
+        if host.startswith('['):
+            end = host.find(']')
+            if end < 2 or any(c not in '0123456789abcdef:.' for c in host[1:end].lower()):
+                return False
+            port = host[end + 1:]
+        else:
+            name, colon, port = host.partition(':')
+            if (name == '' or any(c not in 'abcdefghijklmnopqrstuvwxyz0123456789.-' for c in name.lower())
+                    or ('.' not in name and name.lower() != 'localhost')):
+                return False
+            port = colon + port
+        if port == '':
+            return True
+        digits = port[1:]
+        return (port[0] == ':' and 0 < len(digits) <= 5
+                and all(c in '0123456789' for c in digits) and 1 <= int(digits) <= 65535)
     no_flags = {}
     global_flags = {'--json': False}  # True: the flag takes a value.
     commands = {

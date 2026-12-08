@@ -80,6 +80,7 @@ import type * as lib_retainedTail from "../lib/retainedTail.js";
 import type * as lib_savedLoginCascade from "../lib/savedLoginCascade.js";
 import type * as lib_savedLoginEnvelope from "../lib/savedLoginEnvelope.js";
 import type * as lib_savedLoginFields from "../lib/savedLoginFields.js";
+import type * as lib_savedLoginOrigin from "../lib/savedLoginOrigin.js";
 import type * as lib_serviceFunctions from "../lib/serviceFunctions.js";
 import type * as lib_settlementAction from "../lib/settlementAction.js";
 import type * as lib_settlementReceiptValidators from "../lib/settlementReceiptValidators.js";
@@ -215,6 +216,7 @@ declare const fullApi: ApiFromModules<{
   "lib/savedLoginCascade": typeof lib_savedLoginCascade;
   "lib/savedLoginEnvelope": typeof lib_savedLoginEnvelope;
   "lib/savedLoginFields": typeof lib_savedLoginFields;
+  "lib/savedLoginOrigin": typeof lib_savedLoginOrigin;
   "lib/serviceFunctions": typeof lib_serviceFunctions;
   "lib/settlementAction": typeof lib_settlementAction;
   "lib/settlementReceiptValidators": typeof lib_settlementReceiptValidators;

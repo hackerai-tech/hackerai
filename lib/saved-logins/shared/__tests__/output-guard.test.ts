@@ -1,4 +1,5 @@
 import { describe, expect, it, jest } from "@jest/globals";
+import { inspect } from "node:util";
 import type { ToolSet, UIMessageStreamWriter } from "ai";
 import { guardSavedLoginOutput } from "../output-guard";
 import { SAVED_LOGIN_REDACTION, SavedLoginRedactor } from "../redactor";
@@ -172,6 +173,109 @@ describe("saved login output guard", () => {
     expect(terminalText(parts, "call_4")).toBe(
       `partial ${SAVED_LOGIN_REDACTION}`,
     );
+  });
+
+  describe("thrown errors", () => {
+    /** What a tool call throws once it has passed through the guard. */
+    const thrownBy = async (error: unknown) => {
+      const { guardTools } = setup();
+      const tools = guardTools({
+        t: {
+          execute: async () => {
+            throw error;
+          },
+        },
+      } as unknown as ToolSet);
+      return await tools.t.execute!(...toolCall("e")).catch(
+        (caught: unknown) => caught,
+      );
+    };
+    // Every field, hidden ones and nested causes included, as a log or the
+    // saved message could show it.
+    const everything = (value: unknown) =>
+      inspect(value, { depth: 20, showHidden: true });
+
+    it("masks a value in the cause", async () => {
+      const thrown = (await thrownBy(
+        new Error("failed", { cause: new Error(`Cookie: ${TOKEN}`) }),
+      )) as Error;
+      expect(everything(thrown)).not.toContain(TOKEN);
+      expect((thrown.cause as Error).message).toBe(
+        `Cookie: ${SAVED_LOGIN_REDACTION}`,
+      );
+      expect(thrown.cause).toBeInstanceOf(Error);
+    });
+
+    it("masks own fields such as stdout and stderr, keeping the class", async () => {
+      class CommandExitError extends Error {
+        constructor(
+          public stdout: string,
+          public stderr: string,
+          public detail: { header: string },
+        ) {
+          super("command failed");
+        }
+      }
+      const thrown = (await thrownBy(
+        new CommandExitError(`out ${TOKEN}`, `err ${TOKEN}`, {
+          header: `Cookie: ${TOKEN}`,
+        }),
+      )) as CommandExitError;
+      expect(thrown).toBeInstanceOf(CommandExitError);
+      expect(thrown.stdout).toBe(`out ${SAVED_LOGIN_REDACTION}`);
+      expect(thrown.stderr).toBe(`err ${SAVED_LOGIN_REDACTION}`);
+      expect(everything(thrown)).not.toContain(TOKEN);
+      expect(Object.keys(thrown)).toEqual(["stdout", "stderr", "detail"]);
+    });
+
+    it("masks nested and cyclic causes without looping", async () => {
+      const outer = new Error("outer");
+      const middle = new Error("middle", {
+        cause: new Error(`inner ${TOKEN}`),
+      });
+      outer.cause = middle;
+      const loop = new Error(`loop ${TOKEN}`);
+      loop.cause = outer;
+      (middle.cause as Error).cause = loop;
+      const thrown = (await thrownBy(outer)) as Error;
+      expect(everything(thrown)).not.toContain(TOKEN);
+      const inner = (thrown.cause as Error).cause as Error;
+      expect(inner.message).toBe(`inner ${SAVED_LOGIN_REDACTION}`);
+      expect((inner.cause as Error).cause).toBe(thrown);
+    });
+
+    it("masks every error of an AggregateError", async () => {
+      const thrown = (await thrownBy(
+        new AggregateError(
+          [new TypeError(`bad ${TOKEN}`), `plain ${TOKEN}`],
+          "several failed",
+        ),
+      )) as AggregateError;
+      expect(thrown).toBeInstanceOf(AggregateError);
+      expect(thrown.errors[0]).toBeInstanceOf(TypeError);
+      expect(everything(thrown)).not.toContain(TOKEN);
+    });
+
+    it("masks a frozen or read-only error without throwing", async () => {
+      const frozen = Object.freeze(new Error(`frozen ${TOKEN}`));
+      const thrown = (await thrownBy(frozen)) as Error;
+      expect(thrown).toBeInstanceOf(Error);
+      expect(thrown).not.toBeInstanceOf(TypeError);
+      expect(thrown.message).toBe(`frozen ${SAVED_LOGIN_REDACTION}`);
+      expect(everything(thrown)).not.toContain(TOKEN);
+
+      const readOnly = new Error("x");
+      Object.defineProperty(readOnly, "message", {
+        get: () => `getter ${TOKEN}`,
+      });
+      Object.defineProperty(readOnly, "stack", {
+        value: `Error: ${TOKEN}`,
+        writable: false,
+      });
+      const masked = (await thrownBy(readOnly)) as Error;
+      expect(masked.message).toBe(`getter ${SAVED_LOGIN_REDACTION}`);
+      expect(everything(masked)).not.toContain(TOKEN);
+    });
   });
 
   it("passes everything through untouched before any login is known", async () => {

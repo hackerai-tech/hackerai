@@ -378,6 +378,123 @@ const HOSTILE_ENV: Record<string, string> = {
   ALL_PROXY: "http://x.test:8080",
 };
 
+// Navigation targets. agent-browser 0.39.3 passes http(s):, about:, data:,
+// file: and chrome: URLs to Chrome as they are and prefixes anything else
+// with https://, so a protected session may only open a web page, about:blank
+// or a bare host. Each refused target is tried with every navigating command.
+const REFUSED_URLS: string[] = [
+  "data:text/html,x",
+  "data:1,<script>x</script>",
+  "DATA:text/html,x",
+  "file:///etc/passwd",
+  "file:0/etc/passwd",
+  "FILE:///etc/passwd",
+  "javascript:alert(1)",
+  "javascript:1;alert(1)",
+  "JavaScript:1",
+  "blob:https://app.example.test/1",
+  "view-source:https://app.example.test",
+  "chrome://version",
+  "chrome-extension://abc/page.html",
+  "about:1",
+  "about:srcdoc",
+  "about:blank#x",
+  "http:foo",
+  "https:foo",
+  "HTTP:foo",
+  "https:/app.example.test",
+  "http://",
+  "https:///etc/passwd",
+  "ftp://app.example.test",
+  "ws://app.example.test",
+  // Whitespace and control characters, which Chrome may strip.
+  " data:text/html,x",
+  "\tfile:///etc/passwd",
+  "java\tscript:alert(1)",
+  "https://app.example.test\n",
+  " https://app.example.test",
+  "https://app.example.test/\u00a0",
+  "\u0001javascript:alert(1)",
+  // Bare hosts with a port that is not a whole decimal 1..65535.
+  "localhost:0",
+  "localhost:65536",
+  "localhost:99999",
+  "localhost:+1",
+  "localhost:1e3",
+  "localhost:80a",
+  "localhost:",
+  "localhost:\u0663",
+  "localhost:8080:1",
+  "[::1]:0",
+  "[::1]:x",
+  "[::1]:",
+  "[::1",
+  "[javascript:1]",
+  // Bare forms that are not a host name.
+  "foo:1",
+  "user@app.example.test",
+  "app_example.test",
+];
+
+const ALLOWED_URLS: string[] = [
+  "https://app.example.test/account?tab=1#top",
+  "http://localhost:3000/login",
+  "HTTPS://APP.EXAMPLE.TEST/",
+  "about:blank",
+  "app.example.test",
+  "app.example.test:65535/path?q=1#x",
+  "localhost",
+  "localhost:1",
+  "127.0.0.1:8080",
+  "[::1]",
+  "[::1]:8080",
+  "[::1]:8080/login",
+];
+
+export function verifyProtectedSessionUrls() {
+  withHarness((h) => {
+    assert.equal(
+      h.shell(savedLoginCommand("load-login", h.root, "saved-admin"), {
+        HACKERAI_SAVED_LOGIN_STATE: SEALED,
+      }).status,
+      0,
+    );
+    const call = (args: string[]) =>
+      h.wrapper(["--session", "saved-admin", ...args]);
+    for (const url of REFUSED_URLS) {
+      for (const args of [
+        ["open", url],
+        ["goto", url],
+        ["navigate", url],
+        ["tab", "new", url],
+      ]) {
+        h.resetCalls();
+        assert.equal(call(args).status, 75, JSON.stringify(args));
+        assert.deepEqual(h.calls(), [], JSON.stringify(args));
+      }
+    }
+    for (const url of ALLOWED_URLS) {
+      for (const args of [
+        ["open", url],
+        ["tab", "new", url],
+      ]) {
+        h.resetCalls();
+        const result = call(args);
+        assert.equal(
+          result.status,
+          0,
+          `${JSON.stringify(args)} ${result.stderr}`,
+        );
+        assert.deepEqual(h.calls()[0]?.args, [
+          "--session",
+          "saved-admin",
+          ...args,
+        ]);
+      }
+    }
+  });
+}
+
 export function verifyProtectedSessionRefusals() {
   withHarness((h) => {
     assert.equal(
@@ -460,5 +577,8 @@ if (typeof it !== "undefined") {
   );
   linux("a protected session refuses commands that expose its values", () =>
     verifyProtectedSessionRefusals(),
+  );
+  linux("a protected session opens only web pages and about:blank", () =>
+    verifyProtectedSessionUrls(),
   );
 }

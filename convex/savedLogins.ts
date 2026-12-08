@@ -6,6 +6,7 @@ import {
   type MutationCtx,
   type QueryCtx,
 } from "./lib/serviceFunctions";
+import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { validateServiceKey } from "./lib/utils";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
@@ -32,6 +33,12 @@ export const SAVED_LOGIN_STALE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 // Each purged login reads its envelope once to delete it; 50 envelopes at the
 // maximum size stay well under the 16 MiB transaction limit.
 export const SAVED_LOGIN_PURGE_BATCH_SIZE = 50;
+/**
+ * Chats one cleanup step reads after a delete. The byte cap keeps a step far
+ * below the transaction read limit however large the chat rows are.
+ */
+export const SAVED_LOGIN_CHAT_CLEANUP_PAGE_SIZE = 100;
+const SAVED_LOGIN_CHAT_CLEANUP_MAX_BYTES = 4 * 1024 * 1024;
 
 const statusValidator = v.union(
   v.literal("verified"),
@@ -266,8 +273,9 @@ export const setForChatForBackend = mutation({
 
 /**
  * The worker is the only writer: it filters and encrypts the browser state
- * before calling this. With replaceSavedLoginId ("Sign in again") the old
- * login is deleted in the same transaction, so its name and slot carry over.
+ * before calling this. With replaceSavedLoginId ("Sign in again") the login
+ * is rewritten in place: it keeps its id, name slot and chat selections, and
+ * the swap reads no chat.
  */
 export const createForWorker = mutation({
   args: {
@@ -363,7 +371,7 @@ export const createForWorker = mutation({
     }
 
     const now = Date.now();
-    const savedLoginId = await ctx.db.insert("saved_logins", {
+    const fields = {
       user_id: args.userId,
       scope: args.scope,
       ...(projectId ? { project_id: projectId } : {}),
@@ -372,23 +380,37 @@ export const createForWorker = mutation({
       origins,
       ...(checkPath ? { check_path: checkPath } : {}),
       ...(identityMarker ? { identity_marker: identityMarker } : {}),
-      status: "unknown",
+      status: "unknown" as const,
       cookie_count: args.cookieCount,
       storage_origin_count: args.storageOriginCount,
       state_bytes: args.stateBytes,
       ...(args.droppedCookieDomains?.length
         ? { dropped_cookie_domains: args.droppedCookieDomains }
         : {}),
-      created_at: now,
+      created_at: replaced?.created_at ?? now,
       updated_at: now,
-    });
+    };
+    let savedLoginId: Id<"saved_logins">;
+    if (replaced) {
+      savedLoginId = replaced._id;
+      // replace drops the old login's optional fields (check path, marker,
+      // last use) along with its envelope below.
+      await ctx.db.replace(savedLoginId, fields);
+      const envelopes = await ctx.db
+        .query("saved_login_envelopes")
+        .withIndex("by_user_and_saved_login", (q) =>
+          q.eq("user_id", args.userId).eq("saved_login_id", savedLoginId),
+        )
+        .take(2);
+      for (const envelope of envelopes) await ctx.db.delete(envelope._id);
+    } else {
+      savedLoginId = await ctx.db.insert("saved_logins", fields);
+    }
     await ctx.db.insert("saved_login_envelopes", {
       user_id: args.userId,
       saved_login_id: savedLoginId,
       envelope: args.envelope,
     });
-    // Chats that selected the old login keep the new one in its place.
-    if (replaced) await deleteSavedLogin(ctx, replaced, savedLoginId);
     return { savedLoginId };
   },
 });
@@ -490,5 +512,50 @@ export const purgeStale = internalMutation({
       await deleteSavedLogin(ctx, row);
     }
     return { deletedCount: neverUsed.length + unused.length };
+  },
+});
+
+/**
+ * One bounded step of taking a deleted login off the user's chats; schedules
+ * the next step until the range is done. A deleted id is never selected
+ * again (every write checks the login is live), so a chat behind the cursor
+ * cannot gain it.
+ */
+export const clearDeletedSavedLoginFromChats = internalMutation({
+  args: {
+    userId: v.string(),
+    savedLoginId: v.id("saved_logins"),
+    cursor: v.union(v.string(), v.null()),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    // Every array sorts after undefined, so this range is exactly the user's
+    // chats with a selection.
+    const { page, isDone, continueCursor } = await ctx.db
+      .query("chats")
+      .withIndex("by_user_and_saved_logins", (q) =>
+        q.eq("user_id", args.userId).gte("saved_login_ids", []),
+      )
+      .paginate({
+        numItems: SAVED_LOGIN_CHAT_CLEANUP_PAGE_SIZE,
+        cursor: args.cursor,
+        maximumBytesRead: SAVED_LOGIN_CHAT_CLEANUP_MAX_BYTES,
+      });
+    for (const chat of page) {
+      const ids = chat.saved_login_ids ?? [];
+      if (!ids.includes(args.savedLoginId)) continue;
+      const next = ids.filter((id) => id !== args.savedLoginId);
+      await ctx.db.patch(chat._id, {
+        saved_login_ids: next.length ? next : undefined,
+      });
+    }
+    if (!isDone) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.savedLogins.clearDeletedSavedLoginFromChats,
+        { ...args, cursor: continueCursor },
+      );
+    }
+    return null;
   },
 });
