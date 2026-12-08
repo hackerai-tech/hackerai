@@ -174,13 +174,21 @@ export function canUseExtraUsage(
 type MaxModelEntitlementOptions = {
   extraUsageAvailable?: boolean;
   extraUsageConfig?: ExtraUsageAvailability | null;
+  /** Pro Plus `pro_plus_max_included_v1` test arm: Max uses included usage. */
+  maxIncluded?: boolean;
 };
+
+const hasIncludedMax = (
+  subscription: SubscriptionTier,
+  maxIncluded: boolean | undefined,
+): boolean =>
+  subscription === "ultra" || (subscription === "pro-plus" && !!maxIncluded);
 
 export function canUseMaxModel(
   subscription: SubscriptionTier,
   options: MaxModelEntitlementOptions = {},
 ): boolean {
-  if (subscription === "ultra") return true;
+  if (hasIncludedMax(subscription, options.maxIncluded)) return true;
   if (subscription === "free") return false;
   return (
     options.extraUsageAvailable ?? canUseExtraUsage(options.extraUsageConfig)
@@ -191,11 +199,12 @@ export function withExtraUsageBillingForModel(
   extraUsageConfig: ExtraUsageConfig | undefined,
   model: SelectedModel | null | undefined,
   subscription: SubscriptionTier,
+  options: { maxIncluded?: boolean } = {},
 ): ExtraUsageConfig | undefined {
   if (
     !extraUsageConfig ||
     model !== "hackerai-max" ||
-    subscription === "ultra"
+    hasIncludedMax(subscription, options.maxIncluded)
   ) {
     return extraUsageConfig;
   }

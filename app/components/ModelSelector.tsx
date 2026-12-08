@@ -33,7 +33,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import {
@@ -281,7 +281,7 @@ const ModelOptionList = ({
   isAuto,
   isFreeUser,
   subscription,
-  maxModelExtraUsageAvailable,
+  maxModelAvailable,
   maxModelEntitlementLoading,
   onAutoSelect,
   onSelect,
@@ -293,7 +293,8 @@ const ModelOptionList = ({
   isAuto: boolean;
   isFreeUser: boolean;
   subscription: SubscriptionTier;
-  maxModelExtraUsageAvailable: boolean;
+  /** Extra Usage or the Pro Plus included-Max experiment unlocks Max. */
+  maxModelAvailable: boolean;
   maxModelEntitlementLoading: boolean;
   onAutoSelect: () => void;
   onSelect: (option: ModelOption) => void;
@@ -340,7 +341,7 @@ const ModelOptionList = ({
       const isLocked = isModelLockedForSubscription(
         subscription,
         option.id,
-        maxModelExtraUsageAvailable,
+        maxModelAvailable,
       );
       const isPending = isMaxModel(option.id) && maxModelEntitlementLoading;
       const showUpgradeTooltip =
@@ -430,6 +431,37 @@ const ModelOptionList = ({
   </div>
 );
 
+// ── Pro Plus included-Max experiment ───────────────────────────────
+
+/**
+ * One lookup per mounted selector. The lookup records experiment exposure, so
+ * it runs only once the selector shows Max access to a Pro Plus user.
+ * `undefined` while pending or not yet needed; a failure keeps Max locked.
+ */
+const useProPlusMaxIncluded = (enabled: boolean): boolean | undefined => {
+  const [maxIncluded, setMaxIncluded] = useState<boolean>();
+  const shouldFetch = enabled && maxIncluded === undefined;
+  useEffect(() => {
+    if (!shouldFetch) return;
+    const controller = new AbortController();
+    void fetch("/api/experiments/pro-plus-max-included", {
+      cache: "no-store",
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) return false;
+        const body = (await response.json()) as { maxIncluded?: unknown };
+        return body.maxIncluded === true;
+      })
+      .catch(() => false)
+      .then((value) => {
+        if (!controller.signal.aborted) setMaxIncluded(value);
+      });
+    return () => controller.abort();
+  }, [shouldFetch]);
+  return maxIncluded;
+};
+
 // ── Main component ─────────────────────────────────────────────────
 
 export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
@@ -446,10 +478,20 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
     api.extraUsage.getMaxModelExtraUsageEntitlement,
     shouldCheckPersonalMaxExtraUsage ? {} : "skip",
   );
-  const maxModelEntitlementLoading =
-    shouldCheckPersonalMaxExtraUsage && maxModelEntitlement === undefined;
+  const proPlusMaxIncluded = useProPlusMaxIncluded(
+    subscription === "pro-plus" && shouldCheckPersonalMaxExtraUsage,
+  );
   const maxModelExtraUsageAvailable =
     maxModelEntitlement?.extraUsageAvailable ?? false;
+  // Extra Usage already unlocks Max, so only wait on the experiment otherwise.
+  const maxModelEntitlementLoading =
+    shouldCheckPersonalMaxExtraUsage &&
+    (maxModelEntitlement === undefined ||
+      (subscription === "pro-plus" &&
+        !maxModelExtraUsageAvailable &&
+        proPlusMaxIncluded === undefined));
+  const maxModelAvailable =
+    maxModelExtraUsageAvailable || proPlusMaxIncluded === true;
   const subscriptionValue = normalizeSelectedModelForSubscription(
     value,
     subscription,
@@ -458,7 +500,7 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
     value === "hackerai-max" && maxModelEntitlementLoading
       ? subscriptionValue
       : (normalizeMaxModelForSubscription(subscriptionValue, subscription, {
-          extraUsageAvailable: maxModelExtraUsageAvailable,
+          extraUsageAvailable: maxModelAvailable,
         }) ?? "auto");
   const isAuto = displayValue === "auto";
 
@@ -495,11 +537,7 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
     }
 
     if (
-      isModelLockedForSubscription(
-        subscription,
-        option.id,
-        maxModelExtraUsageAvailable,
-      )
+      isModelLockedForSubscription(subscription, option.id, maxModelAvailable)
     ) {
       setOpen(false);
       if (
@@ -597,7 +635,7 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
               isAuto={isAuto}
               isFreeUser={isFreeUser}
               subscription={subscription}
-              maxModelExtraUsageAvailable={maxModelExtraUsageAvailable}
+              maxModelAvailable={maxModelAvailable}
               maxModelEntitlementLoading={maxModelEntitlementLoading}
               onAutoSelect={handleAutoSelect}
               onSelect={handleModelSelect}
@@ -622,7 +660,7 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
             isAuto={isAuto}
             isFreeUser={isFreeUser}
             subscription={subscription}
-            maxModelExtraUsageAvailable={maxModelExtraUsageAvailable}
+            maxModelAvailable={maxModelAvailable}
             maxModelEntitlementLoading={maxModelEntitlementLoading}
             onAutoSelect={handleAutoSelect}
             onSelect={handleModelSelect}
