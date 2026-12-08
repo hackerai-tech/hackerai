@@ -6,13 +6,16 @@ import {
   recordResumeFailure,
   renewConsent,
   reconcileLegacyPreflightFailure,
+  resumeTimeoutHoldActive,
 } from "../store";
+import { RESUME_TIMEOUT_HOLD_MS, isRepeatedResumeTimeout } from "../failure";
 jest.mock("@/lib/posthog/server", () => ({
   getPostHogBooleanFlagDecisionForUser: jest.fn(),
 }));
 const mockEval = jest.fn();
+const mockGet = jest.fn();
 jest.mock("@/lib/rate-limit/redis", () => ({
-  createRedisClient: () => ({ eval: mockEval }),
+  createRedisClient: () => ({ eval: mockEval, get: mockGet }),
 }));
 const token = "7ad19af5-4d14-4d4b-aab7-90734610a6da";
 const target = {
@@ -153,3 +156,105 @@ it.each([
     expect(mockEval).not.toHaveBeenCalled();
   },
 );
+
+describe("repeated resume timeouts of one paused workspace", () => {
+  const second = "0f1d5d0e-6a0d-4d0c-9a51-2f4a1b6f3c11";
+  const timedOut = (overrides: Record<string, unknown> = {}) => ({
+    ...target,
+    attempts: [token, second],
+    uncertain: true,
+    timeoutOnly: true,
+    lastFailedAt: Date.now() - 60_000,
+    ...overrides,
+  });
+  const recoveryOn = () =>
+    jest
+      .mocked(getPostHogBooleanFlagDecisionForUser)
+      .mockImplementation(async (flag) => flag === RECOVERY_FLAG);
+
+  it.each([
+    ["two timed-out resumes", {}, true],
+    ["only one attempt so far", { attempts: [token] }, false],
+    // A non-timeout failure merged in clears timeoutOnly: support decides.
+    ["a failure other than a timeout", { timeoutOnly: false }, false],
+    ["no timeout flag recorded", { timeoutOnly: undefined }, false],
+    ["a definite outcome", { uncertain: false }, false],
+    ["the guest-agent refusal", { reason: "guest_agent_unresponsive" }, false],
+    [
+      "a latest failure older than the hold",
+      { lastFailedAt: Date.now() - RESUME_TIMEOUT_HOLD_MS - 1 },
+      false,
+    ],
+    [
+      "a failure dated in the future",
+      { lastFailedAt: Date.now() + 60_000 },
+      false,
+    ],
+  ])("detects the repeat only for %s", (_label, overrides, expected) => {
+    expect(
+      isRepeatedResumeTimeout(timedOut(overrides) as never, "synthetic"),
+    ).toBe(expected);
+    if (expected)
+      expect(isRepeatedResumeTimeout(timedOut() as never, "other")).toBe(false);
+  });
+
+  it("holds further resumes while customer recovery is available", async () => {
+    recoveryOn();
+    mockGet.mockResolvedValue(null);
+    await expect(
+      resumeTimeoutHoldActive("owner", timedOut() as never, "synthetic"),
+    ).resolves.toBe(true);
+  });
+
+  it.each([
+    ["recovery is not rolled out", false],
+    ["the rollout cannot be evaluated", null],
+  ])("resumes normally when %s", async (_label, decision) => {
+    jest
+      .mocked(getPostHogBooleanFlagDecisionForUser)
+      .mockResolvedValue(decision);
+    await expect(
+      resumeTimeoutHoldActive("owner", timedOut() as never, "synthetic"),
+    ).resolves.toBe(false);
+  });
+
+  it("resumes normally where recovery is not configured", async () => {
+    recoveryOn();
+    delete process.env.CLOUD_DISK_RECOVERY_TARGETS;
+    await expect(
+      resumeTimeoutHoldActive("owner", timedOut() as never, "synthetic"),
+    ).resolves.toBe(false);
+  });
+
+  it("never holds a workspace recovered after those failures", async () => {
+    recoveryOn();
+    const failures = timedOut();
+    mockGet.mockResolvedValue({
+      sandboxId: "synthetic",
+      completedAt: new Date(failures.lastFailedAt + 1_000).toISOString(),
+    });
+    await expect(
+      resumeTimeoutHoldActive("owner", failures as never, "synthetic"),
+    ).resolves.toBe(false);
+  });
+
+  it("still holds when the only recovery predates the failures", async () => {
+    recoveryOn();
+    const failures = timedOut();
+    mockGet.mockResolvedValue({
+      sandboxId: "synthetic",
+      completedAt: new Date(failures.lastFailedAt - 60_000).toISOString(),
+    });
+    await expect(
+      resumeTimeoutHoldActive("owner", failures as never, "synthetic"),
+    ).resolves.toBe(true);
+  });
+
+  it("resumes normally when the recovery record cannot be read", async () => {
+    recoveryOn();
+    mockGet.mockRejectedValue(new Error("redis down"));
+    await expect(
+      resumeTimeoutHoldActive("owner", timedOut() as never, "synthetic"),
+    ).resolves.toBe(false);
+  });
+});

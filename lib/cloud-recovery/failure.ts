@@ -22,3 +22,32 @@ export const failureSchema = z.object({
   lastFailedAt: z.number(),
 });
 export type ResumeFailures = z.infer<typeof failureSchema>;
+
+/**
+ * How long repeated resume timeouts of one workspace hold off further resume
+ * requests. After it, one ordinary attempt runs again, so a provider-wide
+ * outage cannot keep a healthy workspace from resuming for long.
+ */
+export const RESUME_TIMEOUT_HOLD_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * Two distinct acquisitions of this paused workspace in a row ended only in
+ * resume timeouts (E2B's 504 after its ~70 s wait, or our connect deadline),
+ * with no success between them, and the latest is recent. E2B traces these to
+ * a guest agent that stopped answering before the pause, which no retry fixes.
+ */
+export function isRepeatedResumeTimeout(
+  failures: ResumeFailures,
+  sandboxId: string,
+  now = Date.now(),
+): boolean {
+  return (
+    failures.sandboxId === sandboxId &&
+    failures.attempts.length >= 2 &&
+    failures.uncertain &&
+    failures.timeoutOnly === true &&
+    failures.reason === undefined &&
+    now - failures.lastFailedAt >= 0 &&
+    now - failures.lastFailedAt < RESUME_TIMEOUT_HOLD_MS
+  );
+}

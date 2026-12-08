@@ -1,6 +1,10 @@
 import { resolveCloudWorkspaceRegion } from "./cloud-workspace-routing";
 import { DEFAULT_TRIGGER_RUN_REGION } from "@/lib/api/trigger-region";
-import { readFailures } from "@/lib/cloud-recovery/store";
+import {
+  readFailures,
+  resumeTimeoutHoldActive,
+} from "@/lib/cloud-recovery/store";
+import { CLOUD_WORKSPACE_RESUME_TIMEOUT_HOLD_MESSAGE } from "./cloud-unavailability-message";
 import {
   ensureCloudNetwork,
   parseCloudNetworkSuboperation,
@@ -206,6 +210,22 @@ export async function ensureCloudSandboxConnection(options: {
         (state?.phase === "e2b" && state.destinationId !== failed.sandboxId))
     )
       throw new CloudWorkspaceUnavailableError();
+    // Checked before activity is registered: recovery needs 15 quiet minutes.
+    if (
+      failed &&
+      destinationId === failed.sandboxId &&
+      (await resumeTimeoutHoldActive(options.userId, failed, destinationId))
+    ) {
+      options.signal?.throwIfAborted();
+      throw new E2BAcquisitionError(
+        CLOUD_WORKSPACE_RESUME_TIMEOUT_HOLD_MESSAGE,
+        {
+          e2b_phase: "connect",
+          e2b_error_category: "permanent",
+          cloud_resume_timeout_hold: true,
+        },
+      );
+    }
     // Ordinary retries must remain pinned to the known failed workspace. A
     // temporarily empty inventory cannot authorize an empty replacement.
     // Register activity before any provider connect or create. The recovery
