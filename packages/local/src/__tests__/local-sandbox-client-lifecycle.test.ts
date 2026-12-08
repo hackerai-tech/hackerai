@@ -202,6 +202,7 @@ describe("LocalSandboxClient cleanup", () => {
       false,
       "cat >/tmp/private-record",
       Buffer.from("private evidence"),
+      undefined,
     );
   });
 
@@ -234,6 +235,7 @@ describe("LocalSandboxClient cleanup", () => {
         undefined,
         shown,
         label,
+        undefined,
         undefined,
       );
     },
