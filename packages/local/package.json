@@ -35,7 +35,7 @@
   "dependencies": {
     "centrifuge": "^5.7.0",
     "convex": "1.42.0",
-    "ws": "^8.21.0"
+    "ws": "^8.23.1"
   },
   "optionalDependencies": {
     "node-pty": "^1.2.0-beta.12"
@@ -47,7 +47,8 @@
   },
   "pnpm": {
     "overrides": {
-      "protobufjs@<=7.6.4": "7.6.5"
+      "protobufjs@<=7.6.4": "7.6.5",
+      "ws@>=8.0.0 <8.23.0": "$ws"
     }
   }
 }
