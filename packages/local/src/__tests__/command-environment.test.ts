@@ -20,6 +20,34 @@ describe("commandProcessEnv", () => {
     });
   });
 
+  it("replaces the existing Windows spelling and keeps distinct Unix names", () => {
+    const env = commandProcessEnv(
+      { TEMP: "C:\\old", PATH: "inherited" },
+      { Temp: "C:\\chosen" },
+      undefined,
+    );
+
+    expect(env).toEqual(
+      process.platform === "win32"
+        ? { PATH: "inherited", Temp: "C:\\chosen" }
+        : { TEMP: "C:\\old", PATH: "inherited", Temp: "C:\\chosen" },
+    );
+  });
+
+  it("replaces the existing Windows spelling of the isolated home", () => {
+    const env = commandProcessEnv(
+      { Home: "/old", PATH: "inherited" },
+      undefined,
+      "/isolated",
+    );
+
+    expect(env).toEqual(
+      process.platform === "win32"
+        ? { PATH: "inherited", HOME: "/isolated" }
+        : { Home: "/old", PATH: "inherited", HOME: "/isolated" },
+    );
+  });
+
   it("rejects a name or a NUL value without echoing the value", () => {
     expect(() =>
       commandProcessEnv({}, { "BAD NAME": "secret" }, undefined),

@@ -8,6 +8,10 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * trailing backslash before the closing quote.
  * Returns undefined when nothing is added so the child keeps Node's default
  * environment.
+ *
+ * On Windows, two keys that differ only by case make spawn keep the one that
+ * comes first in lexicographic order and drop the override. A child reading
+ * `TEMP` would then see the inherited value instead of `Temp`.
  */
 export function commandProcessEnv(
   base: NodeJS.ProcessEnv,
@@ -17,7 +21,7 @@ export function commandProcessEnv(
   if (!extra && identityHome === undefined) return undefined;
 
   const env: NodeJS.ProcessEnv = { ...base };
-  if (identityHome !== undefined) env.HOME = identityHome;
+  if (identityHome !== undefined) assignEnv(env, "HOME", identityHome);
   if (!extra) return env;
 
   for (const [key, value] of Object.entries(extra)) {
@@ -27,7 +31,17 @@ export function commandProcessEnv(
     if (value.includes("\0")) {
       throw new Error("Invalid environment variable value");
     }
-    env[key] = value;
+    assignEnv(env, key, value);
   }
   return env;
+}
+
+function assignEnv(env: NodeJS.ProcessEnv, key: string, value: string): void {
+  if (process.platform === "win32") {
+    const folded = key.toLowerCase();
+    for (const existing of Object.keys(env)) {
+      if (existing.toLowerCase() === folded) delete env[existing];
+    }
+  }
+  env[key] = value;
 }
