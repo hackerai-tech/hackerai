@@ -12,6 +12,7 @@ import {
   isConfirmedToolFailureLoopStop,
   isTerminalEmptyAssistantResponse,
   detectAssistantContentLoopFromText,
+  fitsAgentRecoveryContext,
   getMaxAgentFirstRecoveryModel,
   getNextProviderDisconnectRetryModel,
   getProviderRetryUsageOptions,
@@ -326,46 +327,106 @@ describe("prepareProviderDisconnectContinuation", () => {
 });
 
 describe("getNextProviderDisconnectRetryModel", () => {
-  it("uses GLM 5.3 and then one final Kimi retry", () => {
-    expect(
-      getNextProviderDisconnectRetryModel({
-        originalModel: "model-deepseek-v4-pro-0813",
-        failedModel: "model-deepseek-v4-pro-0813",
-        completedRetryCount: 0,
-      }),
-    ).toBe("model-glm-5.3");
+  const deepSeek = "model-deepseek-v4.1-flash-1017-pro";
+  const paid = (
+    failedModel: string,
+    recovery: {
+      providerSkipAvailable?: boolean;
+      needsVision?: boolean;
+      fits?: (model: string) => boolean;
+    } = {},
+  ) =>
+    getNextProviderDisconnectRetryModel({
+      failedModel,
+      completedRetryCount: 1,
+      recoveryLeg: 2,
+      subscription: "pro",
+      paidDeepSeekRecovery: {
+        providerSkipAvailable: false,
+        needsVision: false,
+        fits: () => true,
+        ...recovery,
+      },
+    });
 
-    expect(
-      getNextProviderDisconnectRetryModel({
-        originalModel: "model-deepseek-v4-pro-0813",
-        failedModel: "model-glm-5.3",
-        completedRetryCount: 1,
-      }),
-    ).toBe("model-kimi-k3");
+  it("retries a paid DeepSeek leg once without its upstream, then Bedrock, then Kimi", () => {
+    expect(paid(deepSeek, { providerSkipAvailable: true })).toBe(deepSeek);
+    expect(paid(deepSeek)).toBe("model-ergo-1.0-bedrock");
+    expect(paid(deepSeek, { needsVision: true })).toBe(
+      "model-grok-4.6-bedrock",
+    );
+    expect(paid("model-ergo-1.0-bedrock")).toBe("model-kimi-k3");
+    expect(paid("model-grok-4.6-bedrock")).toBe("model-kimi-k3");
+    expect(paid("model-kimi-k3")).toBeUndefined();
   });
 
-  it("stops after Kimi and does not affect other original models", () => {
+  it("skips a paid recovery model that cannot hold the continuation", () => {
+    expect(paid(deepSeek, { fits: (model) => model === "model-kimi-k3" })).toBe(
+      "model-kimi-k3",
+    );
+    expect(paid(deepSeek, { fits: () => false })).toBeUndefined();
+    expect(paid("model-ergo-1.0-bedrock", { fits: () => false })).toBe(
+      undefined,
+    );
+  });
+
+  it("never continues a paid route on GLM or an unrelated model", () => {
+    for (const failedModel of ["model-glm-5.3", "model-grok-4.6", "x"])
+      expect(paid(failedModel)).toBeUndefined();
+  });
+
+  it("stops routes outside the paid chain and Max after its second leg", () => {
     expect(
       getNextProviderDisconnectRetryModel({
-        originalModel: "model-deepseek-v4-pro-0813",
-        failedModel: "model-grok-4.6",
-        completedRetryCount: 1,
-      }),
-    ).toBeUndefined();
-    expect(
-      getNextProviderDisconnectRetryModel({
-        originalModel: "model-deepseek-v4-pro-0813",
-        failedModel: "model-kimi-k3",
-        completedRetryCount: 2,
-      }),
-    ).toBeUndefined();
-    expect(
-      getNextProviderDisconnectRetryModel({
-        originalModel: "model-grok-4.6",
-        failedModel: "model-grok-4.6",
+        failedModel: deepSeek,
         completedRetryCount: 0,
+        recoveryLeg: 1,
       }),
     ).toBeUndefined();
+    expect(
+      getNextProviderDisconnectRetryModel({
+        failedModel: deepSeek,
+        completedRetryCount: 1,
+        recoveryLeg: 2,
+        selectedModelOverride: "hackerai-max",
+        agentModelContextEnabled: true,
+        subscription: "ultra",
+        requiredContextTokens: 1000,
+      }),
+    ).toBeUndefined();
+  });
+});
+
+describe("fitsAgentRecoveryContext", () => {
+  const fits = (
+    modelId: string,
+    requiredContextTokens: number | undefined,
+    fallbackModelIds?: string[],
+  ) =>
+    fitsAgentRecoveryContext({
+      requiredContextTokens,
+      policy: "paid_480k",
+      subscription: "pro",
+      modelId,
+      fallbackModelIds,
+    });
+
+  it("admits a paid recovery leg only within the smallest serving model's threshold", () => {
+    for (const [modelId, fallbacks] of [
+      ["x-ai/grok-4.6", undefined],
+      ["amazon/ergo-1.0", undefined],
+      // Paid Kimi keeps its transparent Grok fallback, so Grok bounds it.
+      ["moonshotai/kimi-k3", ["x-ai/grok-4.6"]],
+    ] as const) {
+      expect(fits(modelId, 448_000, fallbacks && [...fallbacks])).toBe(true);
+      expect(fits(modelId, 448_001, fallbacks && [...fallbacks])).toBe(false);
+    }
+    expect(fits("moonshotai/kimi-k3", 480_000)).toBe(true);
+  });
+
+  it("rejects an unknown continuation size", () => {
+    expect(fits("moonshotai/kimi-k3", undefined)).toBe(false);
+    expect(fits("moonshotai/kimi-k3", Number.NaN)).toBe(false);
   });
 });
 
@@ -1160,19 +1221,17 @@ describe("Agent Max final recovery admission", () => {
   ])(
     "keeps the second recovery on DeepSeek within its capacity (expanded=%s, %s tokens)",
     (agentModelContextEnabled, requiredContextTokens, expected) => {
-      for (const originalModel of ["model-grok-4.6", "model-glm-5.3"]) {
-        expect(
-          getNextProviderDisconnectRetryModel({
-            originalModel,
-            failedModel: deepSeek,
-            completedRetryCount: 1,
-            selectedModelOverride: "hackerai-max",
-            agentModelContextEnabled,
-            subscription: "ultra",
-            requiredContextTokens,
-          }),
-        ).toBe(expected);
-      }
+      expect(
+        getNextProviderDisconnectRetryModel({
+          recoveryLeg: 1,
+          failedModel: deepSeek,
+          completedRetryCount: 1,
+          selectedModelOverride: "hackerai-max",
+          agentModelContextEnabled,
+          subscription: "ultra",
+          requiredContextTokens,
+        }),
+      ).toBe(expected);
     },
   );
   it("recovers Max Agent Grok on Bedrock before DeepSeek", () => {
@@ -1209,7 +1268,7 @@ describe("Agent Max final recovery admission", () => {
     (completedRetryCount, requiredContextTokens, expected) => {
       expect(
         getNextProviderDisconnectRetryModel({
-          originalModel: "model-grok-4.6",
+          recoveryLeg: 1,
           failedModel: "model-grok-4.6-bedrock",
           completedRetryCount,
           selectedModelOverride: "hackerai-max",
@@ -1230,7 +1289,7 @@ describe("Agent Max final recovery admission", () => {
     (_name, failedModel, completedRetryCount) => {
       expect(
         getNextProviderDisconnectRetryModel({
-          originalModel: "model-grok-4.6",
+          recoveryLeg: 1,
           failedModel,
           completedRetryCount,
           selectedModelOverride: "hackerai-max",

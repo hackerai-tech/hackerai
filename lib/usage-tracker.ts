@@ -5,6 +5,7 @@ import {
   isPositiveFiniteNumber,
 } from "@/lib/provider-usage-cost";
 import { calculateRawModelUsageCostDollars } from "@/lib/rate-limit";
+import type { ModelBillingRateCap } from "@/lib/chat/paid-deepseek-recovery";
 import { isValidTokenCount } from "@/lib/token-usage";
 import type { UsageDeductionFailureReason } from "@/lib/rate-limit";
 import type { ChatApiEndpoint } from "@/lib/api/agent-endpoints";
@@ -202,6 +203,8 @@ export class UsageTracker {
   private retryResets = 0;
   /** First model step of the current leg, set by beginModelLeg(). */
   private modelLegStartStep?: number;
+  /** Billing only: measurement and provider cost keep the actual spend. */
+  private modelBillingRateCap?: ModelBillingRateCap;
 
   // Jina Reader requests actually sent by this run's own tools. Measurement
   // only: no rate is known, so these never enter cost or deductions, and model
@@ -286,6 +289,14 @@ export class UsageTracker {
     this.cacheWriteTokens = this.summarizationCacheWriteTokens;
     this.modelCacheTelemetryObserved = false;
     this.modelStepCosts = [];
+  }
+
+  /**
+   * Bills each model step served by a capped model at no more than the same
+   * tokens at the cap's rates. Summarization and non-model costs are unchanged.
+   */
+  setModelBillingRateCap(cap: ModelBillingRateCap | undefined): void {
+    this.modelBillingRateCap = cap;
   }
 
   /** Starts a model leg whose usage discardModelLeg() can remove on its own. */
@@ -616,20 +627,27 @@ export class UsageTracker {
       });
     }
 
+    const cap = this.modelBillingRateCap;
+    const tokenCost = (stepCost: ModelStepCost, modelName: string) =>
+      calculateRawModelUsageCostDollars({
+        inputTokens: stepCost.inputTokens,
+        outputTokens: stepCost.outputTokens,
+        cacheReadTokens: stepCost.cacheReadTokens,
+        cacheWriteTokens: stepCost.cacheWriteTokens,
+        modelName,
+      });
+    const cappedModelSteps = new Set(this.modelStepCosts);
     return modelSteps.reduce((totalCost, stepCost) => {
+      const stepModel = stepCost.modelName ?? accountingModel ?? selectedModel;
       const authoritativeCost = stepCost.authoritativeCost ?? stepCost.rawCost;
-      if (isPositiveFiniteNumber(authoritativeCost)) {
-        return totalCost + authoritativeCost;
-      }
+      const cost = isPositiveFiniteNumber(authoritativeCost)
+        ? authoritativeCost
+        : tokenCost(stepCost, stepModel);
       return (
         totalCost +
-        calculateRawModelUsageCostDollars({
-          inputTokens: stepCost.inputTokens,
-          outputTokens: stepCost.outputTokens,
-          cacheReadTokens: stepCost.cacheReadTokens,
-          cacheWriteTokens: stepCost.cacheWriteTokens,
-          modelName: stepCost.modelName ?? accountingModel ?? selectedModel,
-        })
+        (cap && cappedModelSteps.has(stepCost) && cap.appliesTo.has(stepModel)
+          ? Math.min(cost, tokenCost(stepCost, cap.rateModel))
+          : cost)
       );
     }, 0);
   }

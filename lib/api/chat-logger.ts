@@ -1557,6 +1557,12 @@ type AgentCompletionAnalyticsArgs = {
   providerRecoveryAttempts?: number;
   providerRecoveryModels?: readonly string[];
   providerRecoverySucceeded?: boolean;
+  /** OpenRouter provider slugs a recovery leg excluded. */
+  providerRecoveryIgnoredProviders?: readonly string[];
+  /** A recovery leg left an unidentified provider on a fresh session. */
+  providerRecoverySessionReset?: boolean;
+  /** Model of the recovery leg that served the final response. */
+  providerRecoveryServedModel?: string;
   /** First abort reason; only a constructed error contributes closed fields. */
   localConnectionLostError?: unknown;
   /** Added by run reporting; only its own history contributes closed fields. */
@@ -1631,6 +1637,9 @@ export function captureAgentRun({
   providerRecoveryAttempts,
   providerRecoveryModels,
   providerRecoverySucceeded,
+  providerRecoveryIgnoredProviders,
+  providerRecoverySessionReset,
+  providerRecoveryServedModel,
   localConnectionLostError,
   modelRecoveryHistory,
   localRecoverySummary,
@@ -1927,6 +1936,17 @@ export function captureAgentRun({
       ...(providerRecoverySucceeded !== undefined && {
         provider_recovery_succeeded: providerRecoverySucceeded,
       }),
+      ...(providerRecoveryIgnoredProviders?.length && {
+        provider_recovery_ignored_providers: [
+          ...providerRecoveryIgnoredProviders,
+        ],
+      }),
+      ...(providerRecoverySessionReset && {
+        provider_recovery_session_reset: true,
+      }),
+      ...(providerRecoveryServedModel && {
+        provider_recovery_served_model: providerRecoveryServedModel,
+      }),
       ...(stepLimitTelemetry && {
         step_limit_telemetry_version: stepLimitTelemetry.version,
         configured_max_steps: stepLimitTelemetry.configuredMaxSteps,
@@ -2206,6 +2226,9 @@ export function captureAgentCompletionAnalytics(
     providerRecoveryAttempts: args.providerRecoveryAttempts,
     providerRecoveryModels: args.providerRecoveryModels,
     providerRecoverySucceeded: args.providerRecoverySucceeded,
+    providerRecoveryIgnoredProviders: args.providerRecoveryIgnoredProviders,
+    providerRecoverySessionReset: args.providerRecoverySessionReset,
+    providerRecoveryServedModel: args.providerRecoveryServedModel,
     localConnectionLostError: args.localConnectionLostError,
     modelRecoveryHistory: args.modelRecoveryHistory,
     localRecoverySummary: args.localRecoverySummary,

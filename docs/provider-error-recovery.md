@@ -17,6 +17,25 @@ existing provider privacy/routing constraints, lasts only for that run's
 recovery, and does not increase the retry budget. Unknown provider display
 names are not guessed into routing slugs.
 
+Paid, non-Max DeepSeek Agent routes get a three-leg chain. A retriable
+transport failure first retries the same model with the failed upstream in
+`provider.ignore`; when OpenRouter does not name a known upstream, the retry
+uses a fresh sticky-routing session instead. Only the first recovery leg can
+skip, and it takes precedence over the auxiliary vision summary. Any provider
+failure of the skip leg, such as no remaining endpoint, moves on. The next leg is Ergo on
+Bedrock, or Grok 4.6 on Bedrock when the continuation has images or PDFs, and
+the last is Kimi K3. Each leg must fit the recovery model's own Agent budget,
+including its transparent fallbacks; because paid Kimi keeps its Grok fallback,
+a continuation too large for Grok skips both. Paid routes never fall back to
+GLM 5.3 models; Free routing is unchanged. Recovery steps served by Ergo, Grok
+4.6 or Kimi on a paid route the user did not select are billed at no more than
+DeepSeek V4.1 Flash 1017 rates for the same tokens; measured cost keeps the
+actual model price. Ask keeps its single bounded retry, so paid Ask uses only
+the provider skip (or the model switch when no skip applies). Agent attempt
+events record `ignored_providers` and `session_reset`; the chat outcome adds
+`provider_recovery_ignored_providers`, `provider_recovery_session_reset` and
+`provider_recovery_served_model`. None of these fields carry user content.
+
 A retained local tool call can lack its result even before a completed sibling
 or later step. Continuation preserves that call as an error with an explicitly
 unknown execution outcome, so the next request has a matching result without

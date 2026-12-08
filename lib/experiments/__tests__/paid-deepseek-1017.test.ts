@@ -234,7 +234,7 @@ describe("paid 1017 routing", () => {
       ),
     ).toBe(DEEPSEEK_1017_MODEL_KEY);
     expect(getRetryFallbackModel(DEEPSEEK_1017_MODEL_KEY, "agent")).toBe(
-      "model-glm-5.3-flash",
+      "model-ergo-1.0-bedrock",
     );
     expect(getFallbackSlugs(DEEPSEEK_1017_MODEL_KEY, "agent")).toEqual(
       getFallbackSlugs(base.selectedModel, "agent"),
