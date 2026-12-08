@@ -32,12 +32,12 @@ function LoginRow({
 }) {
   return (
     <li className="flex items-start justify-between gap-3 py-3">
-      <div className="min-w-0 space-y-1">
+      <div className="min-w-0 flex-1 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-medium break-all">{login.name}</span>
           <SavedLoginStatus status={login.status} />
         </div>
-        <div className="text-sm text-muted-foreground">
+        <div className="text-sm text-muted-foreground [overflow-wrap:anywhere]">
           {login.account_role}
         </div>
         <ul className="text-xs text-muted-foreground">

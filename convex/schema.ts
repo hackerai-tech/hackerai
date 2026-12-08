@@ -494,6 +494,8 @@ export default defineSchema({
     ])
     .index("by_user_and_pinned", ["user_id", "pinned_at"])
     .index("by_share_id", ["share_id"])
+    // Chats with a saved login selection, so a deleted login leaves none.
+    .index("by_user_and_saved_logins", ["user_id", "saved_login_ids"])
     .searchIndex("search_title", {
       searchField: "title",
       filterFields: ["user_id"],

@@ -11,6 +11,7 @@ const FLAG_TIMEOUT_MS = 1_000;
 export async function isSavedTestLoginsEnabled(
   userId: string,
 ): Promise<boolean> {
+  if (!userId.trim()) return false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return (

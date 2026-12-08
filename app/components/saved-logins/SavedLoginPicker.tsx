@@ -39,13 +39,25 @@ export function SavedLoginPicker({ chatId }: { chatId: string }) {
     if (existing) setPendingSavedLoginIds(chatId, []);
   }, [chatId, existing]);
   const projectId = existing ? existing.project_id : activeProjectId;
-  const selected: string[] = existing
-    ? (existing.saved_login_ids ?? [])
-    : pending;
   const cloud = (existing?.sandbox_type ?? sandboxPreference) === "e2b";
   const inScope = (logins ?? []).filter(
     (login) => !login.project_id || login.project_id === projectId,
   );
+  const stored: string[] = existing
+    ? (existing.saved_login_ids ?? [])
+    : pending;
+  // Only logins usable in this chat now: a deleted or out-of-scope id is
+  // never shown, counted or sent back.
+  const selected = stored.filter((id) =>
+    inScope.some((login) => login._id === id),
+  );
+  // A new chat's pending choice keeps only what is still valid, so the first
+  // message never carries a deleted or out-of-scope login.
+  const prune =
+    chat === null && logins !== undefined && selected.length < pending.length;
+  useEffect(() => {
+    if (prune) setPendingSavedLoginIds(chatId, selected);
+  }, [chatId, prune, selected]);
   const shown = enabled === true && inScope.length > 0;
   useSavedLoginsExposure("composer", shown);
   if (!shown) return null;
@@ -70,9 +82,7 @@ export function SavedLoginPicker({ chatId }: { chatId: string }) {
         ? selected.filter((value) => value !== id)
         : [...selected, id],
     );
-  const count = selected.filter((id) =>
-    inScope.some((login) => login._id === id),
-  ).length;
+  const count = selected.length;
 
   return (
     <Popover>
@@ -116,7 +126,7 @@ export function SavedLoginPicker({ chatId }: { chatId: string }) {
                     <span className="break-all">{login.name}</span>
                     <SavedLoginStatus status={login.status} />
                   </span>
-                  <span className="block text-xs text-muted-foreground">
+                  <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">
                     {login.account_role}
                   </span>
                 </label>

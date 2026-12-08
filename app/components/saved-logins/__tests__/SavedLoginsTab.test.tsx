@@ -88,6 +88,36 @@ it("groups logins by scope with their status and the limits of what is saved", (
   });
 });
 
+// Long unbroken values must wrap inside their box instead of overflowing it.
+const LONG = "x".repeat(120);
+const wrapsInside = (text: string, boundary: string) => {
+  const element = screen.getByText(text);
+  expect(element.className).toMatch(/\[overflow-wrap:anywhere\]|break-all/);
+  let node: HTMLElement | null = element;
+  while (node && !node.matches(boundary)) {
+    if (node.className.includes("min-w-0")) return;
+    node = node.parentElement;
+  }
+  throw new Error(`${text.slice(0, 12)} has no shrinkable box`);
+};
+
+it("wraps a long name, role and site inside the settings list", () => {
+  mockState = {
+    enabled: true,
+    logins: [
+      login({
+        name: `N${LONG}`,
+        account_role: `R${LONG}`,
+        origins: [`https://${"o".repeat(120)}.example.test`],
+      }),
+    ],
+  };
+  render(<SavedLoginsTab />);
+  wrapsInside(`N${LONG}`, "ul.divide-y > li");
+  wrapsInside(`R${LONG}`, "ul.divide-y > li");
+  wrapsInside(`https://${"o".repeat(120)}.example.test`, "ul.divide-y > li");
+});
+
 it("deletes a login only after confirmation", async () => {
   const user = userEvent.setup();
   render(<SavedLoginsTab />);

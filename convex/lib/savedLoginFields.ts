@@ -1,5 +1,6 @@
 import { ConvexError, v } from "convex/values";
 import { SAVED_LOGIN_MAX_PLAINTEXT_BYTES } from "./savedLoginEnvelope";
+import { siteOrigin } from "./savedLoginOrigin";
 
 /**
  * Field rules shared by the save request (browser handoff) and the worker's
@@ -50,18 +51,9 @@ export const normalizeIdentityMarker = (value: string | undefined) =>
     ? undefined
     : normalizeText(value, MAX_IDENTITY_MARKER_LENGTH, "Identity marker");
 
-function isOrigin(value: string) {
-  try {
-    const url = new URL(value);
-    return (
-      value.length <= MAX_ORIGIN_LENGTH &&
-      (url.protocol === "https:" || url.protocol === "http:") &&
-      url.origin === value
-    );
-  } catch {
-    return false;
-  }
-}
+/** An exact origin, by the same rule the save fields use to produce one. */
+const isOrigin = (value: string) =>
+  value.length <= MAX_ORIGIN_LENGTH && siteOrigin(value) === value;
 
 /** 1 to 5 distinct exact http(s) origins; the first is the check target. */
 export function validateSavedLoginOrigins(origins: string[]) {

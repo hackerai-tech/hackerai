@@ -195,6 +195,43 @@ describe("saving a login from a takeover", () => {
     expectNoValueLogged();
   });
 
+  it("masks every value read from the live browser, dropped origins included, even if the save fails", async () => {
+    const DROPPED_LOCAL = "synthetic-dropped-local-3a7c";
+    const DROPPED_TAB = "synthetic-dropped-tab-6b2e";
+    const JSON_LEAF = "synthetic-json-leaf-91fd";
+    const live = {
+      ...DAEMON_STATE,
+      origins: [
+        ...DAEMON_STATE.origins,
+        {
+          origin: "https://tracker.test",
+          localStorage: [
+            { name: "a", value: DROPPED_LOCAL },
+            { name: "j", value: JSON.stringify({ token: JSON_LEAF }) },
+          ],
+          sessionStorage: [{ name: "b", value: DROPPED_TAB }],
+        },
+      ],
+    };
+    for (const create of [
+      () => ({ savedLoginId: "sl_1" }),
+      () => {
+        throw new Error("write refused");
+      },
+    ]) {
+      const convex = fakeConvex({
+        "browserHandoffs:takeLoginSaveForWorker": () => REQUEST,
+        "savedLogins:createForWorker": create,
+        "browserHandoffs:finishLoginSaveForWorker": () => true,
+      });
+      const run = new runtime.SavedLoginRun(scope, convex.client);
+      await run.saveFromHandoff("session_1", async () => live);
+      for (const value of [TAB, DROPPED_LOCAL, DROPPED_TAB, JSON_LEAF])
+        expect(run.redactor.redact(value)).toBe(SAVED_LOGIN_REDACTION);
+    }
+    expectNoValueLogged();
+  });
+
   it("does nothing without a pending request", async () => {
     const convex = fakeConvex({
       "browserHandoffs:takeLoginSaveForWorker": () => null,

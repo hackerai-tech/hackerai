@@ -3,10 +3,16 @@ import type { MutationCtx } from "./serviceFunctions";
 
 export const SAVED_LOGIN_DELETE_BATCH_SIZE = 50;
 
-/** Deletes one saved login and its envelope. Every delete path uses this. */
+/**
+ * Deletes one saved login and its envelope, and takes it off every chat that
+ * selected it, so a chat's selection only names live logins. A replacement
+ * (same user, scope and project) takes its place instead. Every delete path
+ * uses this.
+ */
 export async function deleteSavedLogin(
   ctx: MutationCtx,
   row: Pick<Doc<"saved_logins">, "_id" | "user_id">,
+  replacementId?: Id<"saved_logins">,
 ) {
   // One envelope per login; take(2) also removes a stray duplicate.
   const envelopes = await ctx.db
@@ -17,6 +23,24 @@ export async function deleteSavedLogin(
     .take(2);
   for (const envelope of envelopes) await ctx.db.delete(envelope._id);
   await ctx.db.delete(row._id);
+  // Every array sorts after undefined, so this range is exactly the user's
+  // chats with a selection (at most 2 ids each).
+  const chats = await ctx.db
+    .query("chats")
+    .withIndex("by_user_and_saved_logins", (q) =>
+      q.eq("user_id", row.user_id).gte("saved_login_ids", []),
+    )
+    .collect();
+  for (const chat of chats) {
+    const ids = chat.saved_login_ids ?? [];
+    if (!ids.includes(row._id)) continue;
+    const next = replacementId
+      ? ids.map((id) => (id === row._id ? replacementId : id))
+      : ids.filter((id) => id !== row._id);
+    await ctx.db.patch(chat._id, {
+      saved_login_ids: next.length ? next : undefined,
+    });
+  }
 }
 
 /**

@@ -149,3 +149,69 @@ it("sends a new chat's choice with Agent requests only", () => {
   expect(savedLoginRequestFields("chat-new", "ask")).toEqual({});
   expect(savedLoginRequestFields("chat-other", "agent")).toEqual({});
 });
+
+// Long unbroken values must wrap inside their box instead of overflowing it.
+const LONG = "x".repeat(120);
+const wrapsInside = (text: string, boundary: string) => {
+  const element = screen.getByText(text);
+  expect(element.className).toMatch(/\[overflow-wrap:anywhere\]|break-all/);
+  let node: HTMLElement | null = element;
+  while (node && !node.matches(boundary)) {
+    if (node.className.includes("min-w-0")) return;
+    node = node.parentElement;
+  }
+  throw new Error(`${text.slice(0, 12)} has no shrinkable box`);
+};
+
+it("wraps a long name and role inside the popover", async () => {
+  mockState = {
+    enabled: true,
+    logins: [login("l", `N${LONG}`, { account_role: `R${LONG}` })],
+  };
+  render(<SavedLoginPicker chatId="chat-new" />);
+  await open();
+  wrapsInside(`N${LONG}`, "li");
+  wrapsInside(`R${LONG}`, "li");
+});
+
+it("never shows or sends a deleted or out-of-scope login stored on a chat", async () => {
+  // A personal chat whose row still names a deleted login and a project one.
+  setMockQueryResult({
+    id: "chat-1",
+    sandbox_type: "e2b",
+    saved_login_ids: ["saved_logins:gone", viewer._id, otherProject._id],
+  });
+  render(<SavedLoginPicker chatId="chat-1" />);
+  expect(
+    screen.getByRole("button", { name: /Saved logins/ }).textContent,
+  ).toContain("1");
+  const user = await open();
+  expect((screen.getByLabelText(/Support/) as HTMLInputElement).disabled).toBe(
+    false,
+  );
+  await user.click(screen.getByLabelText(/Support/));
+  await waitFor(() =>
+    expect(mockSetForChat).toHaveBeenCalledWith({
+      chatId: "chat-1",
+      savedLoginIds: [viewer._id, support._id],
+    }),
+  );
+  await user.click(screen.getByLabelText(/Viewer/));
+  await waitFor(() =>
+    expect(mockSetForChat).toHaveBeenLastCalledWith({
+      chatId: "chat-1",
+      savedLoginIds: [],
+    }),
+  );
+});
+
+it("drops a new chat's pending login once it is deleted or leaves the chat's scope", async () => {
+  setPendingSavedLoginIds("chat-new", [otherProject._id, admin._id]);
+  render(<SavedLoginPicker chatId="chat-new" />);
+  await waitFor(() =>
+    expect(getPendingSavedLoginIds("chat-new")).toEqual([admin._id]),
+  );
+  mockState = { enabled: true, logins: [viewer, support] };
+  render(<SavedLoginPicker chatId="chat-new" />);
+  await waitFor(() => expect(getPendingSavedLoginIds("chat-new")).toEqual([]));
+});

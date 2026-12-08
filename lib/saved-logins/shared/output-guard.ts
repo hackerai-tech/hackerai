@@ -68,8 +68,30 @@ export function guardSavedLoginOutput(
       } as Parameters<UIMessageStreamWriter["write"]>[0]);
   };
 
-  async function* redactIterable(source: AsyncIterable<unknown>) {
-    for await (const value of source) yield redactor.redactValue(value);
+  /**
+   * A thrown error reaches the model and the saved message like a result. An
+   * Error keeps its identity and class (callers test instanceof); only its
+   * text is masked.
+   */
+  const redactError = (error: unknown) => {
+    if (!(error instanceof Error)) return redactor.redactValue(error);
+    error.message = redactor.redact(error.message);
+    if (error.stack) error.stack = redactor.redact(error.stack);
+    return error;
+  };
+
+  /** A streamed call ends when its iteration does, not when execute returns. */
+  async function* redactIterable(
+    source: AsyncIterable<unknown>,
+    toolCallId: string | undefined,
+  ) {
+    try {
+      for await (const value of source) yield redactor.redactValue(value);
+    } catch (error) {
+      throw redactError(error);
+    } finally {
+      flush(toolCallId);
+    }
   }
 
   const guardTools = (tools: ToolSet): ToolSet =>
@@ -82,14 +104,18 @@ export function guardSavedLoginOutput(
           {
             ...definition,
             execute: async (...args: Parameters<typeof execute>) => {
+              const toolCallId = args[1]?.toolCallId;
+              let result: unknown;
               try {
-                const result = await execute(...args);
-                return isAsyncIterable(result)
-                  ? redactIterable(result)
-                  : redactor.redactValue(result);
-              } finally {
-                flush(args[1]?.toolCallId);
+                result = await execute(...args);
+              } catch (error) {
+                flush(toolCallId);
+                throw redactError(error);
               }
+              if (isAsyncIterable(result))
+                return redactIterable(result, toolCallId);
+              flush(toolCallId);
+              return redactor.redactValue(result);
             },
           },
         ];

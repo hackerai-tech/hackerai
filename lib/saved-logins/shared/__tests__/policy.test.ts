@@ -33,6 +33,15 @@ describe("saved test logins flag", () => {
     await expect(isSavedTestLoginsEnabled("user-1")).resolves.toBe(false);
   });
 
+  it.each(["", "   ", "\t\n"])(
+    "is off for an empty user id without asking PostHog (%j)",
+    async (userId) => {
+      mockDecision.mockResolvedValue(true);
+      await expect(isSavedTestLoginsEnabled(userId)).resolves.toBe(false);
+      expect(mockDecision).not.toHaveBeenCalled();
+    },
+  );
+
   it("fails closed when evaluation throws", async () => {
     mockDecision.mockRejectedValue(new Error("network"));
     await expect(isSavedTestLoginsEnabled("user-1")).resolves.toBe(false);

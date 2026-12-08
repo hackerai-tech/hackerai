@@ -183,18 +183,109 @@ for arg in sys.argv[1:]:
 if skip_next or not name or len(name) > 80 or any(c in name for c in '/\\x00\\r\\n'):
     raise RuntimeError('Invalid browser session name')
 protected = root / 'protected-sessions'
+child_env = None  # None: the real CLI inherits this environment unchanged.
 if protected.exists() and name in protected.read_text().split('\\n'):
-    # A saved login lives in this session. Refuse every command, flag and
-    # variable that prints or exports its values or hands out the raw browser,
-    # wherever the token appears (option values are not parsed).
-    flags = ('--state', '--profile', '--restore', '--restore-save', '--session-name',
-             '--cdp', '--auto-connect', '--provider', '-p')
-    if (any(arg in ('state', 'cookies', 'storage', 'auth', 'connect', 'cdp-url', 'har', 'requests', 'request')
-            or arg in flags or arg.startswith(tuple(flag + '=' for flag in flags)) for arg in args)
-            or any(os.environ.get(key) for key in ('AGENT_BROWSER_STATE', 'AGENT_BROWSER_PROFILE', 'AGENT_BROWSER_RESTORE',
-                   'AGENT_BROWSER_SESSION_NAME', 'AGENT_BROWSER_CDP', 'AGENT_BROWSER_AUTO_CONNECT', 'AGENT_BROWSER_PROVIDER'))):
-        print('This browser session holds a saved login, so this command was not executed. Commands that read or export its cookies, storage, saved state or request headers, or attach another browser, are refused. Use the page itself: open, snapshot, click, fill, get text.', file=sys.stderr)
+    # A saved login lives in this session. Fail closed over the whole CLI:
+    # only the page commands below run, with only their own listed flags, in
+    # an environment and config this gate builds. The CLI reads its global
+    # flags anywhere in argv, even inside text, so no other dash token is
+    # passed through. Anything not listed (a future command, flag or variable
+    # included) is refused or dropped.
+    def refuse():
+        print('This browser session holds a saved login, so this command was not executed. Only page commands run in it: open, snapshot, click, fill, type, press, get text, screenshot and similar, with their basic flags. Commands and options that read cookies, storage or saved state, run scripts, record network data, or change or attach the browser are refused.', file=sys.stderr)
         sys.exit(75)
+    def page_url(value):
+        # http(s), about:blank, or a bare host (host:port included). Never
+        # file:, data:, javascript: or browser-internal pages.
+        head = value.split('/', 1)[0]
+        if ':' not in head:
+            return True
+        scheme, rest = value.split(':', 1)
+        return (scheme.lower() in ('http', 'https') or value.lower() == 'about:blank'
+                or (rest[:1].isdigit() and scheme.replace('-', '').replace('.', '').isalnum()))
+    no_flags = {}
+    global_flags = {'--json': False}  # True: the flag takes a value.
+    commands = {
+        'open': no_flags, 'goto': no_flags, 'navigate': no_flags,
+        'back': no_flags, 'forward': no_flags, 'reload': no_flags,
+        'click': {'--new-tab': False, '--human': False}, 'dblclick': no_flags,
+        'fill': no_flags, 'type': {'--clear': False, '--delay': True},
+        'hover': no_flags, 'focus': no_flags, 'check': no_flags, 'uncheck': no_flags,
+        'select': no_flags, 'drag': {'--human': False}, 'tap': no_flags, 'swipe': no_flags,
+        'press': no_flags, 'key': no_flags, 'keydown': no_flags, 'keyup': no_flags,
+        'keyboard': no_flags, 'highlight': no_flags,
+        'scroll': {'-s': True, '--selector': True},
+        'scrollintoview': no_flags, 'scrollinto': no_flags,
+        'wait': {'--timeout': True, '-u': True, '--url': True, '-l': True, '--load': True,
+                 '-t': True, '--text': True},
+        'screenshot': {'-f': False, '--full': False, '--if-changed': False, '--threshold': True},
+        'pdf': no_flags,
+        'snapshot': {'-i': False, '--interactive': False, '-c': False, '--compact': False,
+                     '-C': False, '-u': False, '-d': True, '--depth': True, '-s': True,
+                     '--selector': True, '--delta': False, '--full': False},
+        'get': no_flags, 'is': no_flags, 'find': {'--exact': False, '--name': True},
+        'mouse': {'--duration': True, '--steps': True, '--seed': True, '--human': False},
+        'tab': {'--label': True}, 'window': no_flags, 'frame': no_flags, 'dialog': no_flags,
+        'close': no_flags, 'quit': no_flags, 'exit': no_flags,
+    }
+    subcommands = {
+        'get': ('text', 'value', 'attr', 'url', 'title', 'count', 'box', 'styles', 'html'),
+        'is': ('visible', 'enabled', 'checked'),
+        'keyboard': ('type', 'inserttext'),
+        'mouse': ('move', 'down', 'up', 'wheel'),
+        'window': ('new',),
+        'dialog': ('accept', 'dismiss', 'status'),
+    }
+    command = None
+    positional = []
+    value_next = False
+    for arg in args:
+        if arg.startswith('-'):
+            # A flag value never starts with a dash: the CLI would read it as a flag.
+            takes = None if value_next else (commands[command] if command else {}).get(arg, global_flags.get(arg))
+            if takes is None:
+                refuse()
+            value_next = takes
+        elif value_next:
+            value_next = False
+        elif command is None:
+            if arg not in commands:
+                refuse()
+            command = arg
+        else:
+            positional.append(arg)
+    if command is None or value_next:
+        refuse()
+    if command in subcommands and positional[:1] not in [[sub] for sub in subcommands[command]]:
+        refuse()
+    if command in ('open', 'goto', 'navigate') and not (positional and page_url(positional[0])):
+        refuse()  # A bare open relaunches the browser with default options.
+    if command == 'tab' and positional[:1] == ['new'] and len(positional) > 1 and not page_url(positional[1]):
+        refuse()
+    # The pinned config must still be the empty one written at prepare; it
+    # replaces every default config file.
+    config = root / 'config.json'
+    try:
+        intact = (not config.is_symlink() and config.is_file()
+                  and config.stat().st_uid == os.getuid() and config.read_text().strip() == '{}')
+    except OSError:
+        intact = False
+    if not intact:
+        refuse()
+    # The daemon inherits the CLI's environment and reads launch options from
+    # it, so the child gets an environment built from this list only.
+    child_env = {key: value for key, value in os.environ.items()
+                 if key in ('PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LANGUAGE', 'TERM', 'TZ',
+                            'TMPDIR', 'SHELL', 'PWD') or key.startswith('LC_')}
+    for key in ('AGENT_BROWSER_IDLE_TIMEOUT_MS', 'AGENT_BROWSER_DEFAULT_TIMEOUT'):
+        # Part of the daemon's fingerprint: a changed value restarts it.
+        if os.environ.get(key, '').isdigit():
+            child_env[key] = os.environ[key]
+    if os.environ.get('AGENT_BROWSER_ENCRYPTION_KEY'):
+        child_env['AGENT_BROWSER_ENCRYPTION_KEY'] = os.environ['AGENT_BROWSER_ENCRYPTION_KEY']
+    child_env['AGENT_BROWSER_SOCKET_DIR'] = str(root / 'sockets')
+    child_env['AGENT_BROWSER_CONFIG'] = str(config)
+    child_env['AGENT_BROWSER_RESTORE_SAVE'] = 'never'
 if verify.exists() and active.read_text().strip() != name:
     raise RuntimeError('Snapshot the current browser before changing sessions')
 sys.argv = [sys.argv[0], '--session', name, *args]
@@ -531,13 +622,13 @@ if verify.exists():
         print('Browser handoff resumed; this command was not executed. Run agent-browser snapshot -i first in this same session with its original environment. Only interactive, compact and JSON output flags are supported until verification finishes. This is a handoff verification gate, not a socket failure; do not reload, switch sessions, or repair the browser.', file=sys.stderr)
         record_wrapper('completed', 75)
         sys.exit(75)
-    result = __import__('subprocess').run([%r, *args], close_fds=True)
+    result = __import__('subprocess').run([%r, *args], close_fds=True, env=child_env)
     if result.returncode == 0:
         verify.unlink(missing_ok=True)
     record_wrapper('completed', result.returncode, True)
     sys.exit(result.returncode)
 closing = close_target()  # Snapshot before the close can remove the socket.
-result = __import__('subprocess').run([%r, *sys.argv[1:]], close_fds=True)
+result = __import__('subprocess').run([%r, *sys.argv[1:]], close_fds=True, env=child_env)
 if result.returncode == 0:
     environment_path.write_text(environment_digest)
     environment_path.chmod(0o600)

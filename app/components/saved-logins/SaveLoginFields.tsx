@@ -2,6 +2,7 @@
 
 import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
+import { siteOrigin } from "@/convex/lib/savedLoginOrigin";
 import {
   useSavedLoginsEnabled,
   useSavedLoginsExposure,
@@ -11,7 +12,7 @@ export type SaveLoginDraft = {
   save: boolean;
   name: string;
   accountRole: string;
-  /** One site per line: an origin, a page URL or a bare host. */
+  /** One site per line: an origin, a page URL, or a bare host or host:port. */
   sites: string;
   checkPath: string;
   identityMarker: string;
@@ -38,19 +39,6 @@ export type SaveLoginRequest = {
 };
 
 const MAX_SITES = 5;
-
-function siteOrigin(site: string) {
-  try {
-    const url = new URL(
-      /^[a-z][a-z0-9+.-]*:/i.test(site) ? site : `https://${site}`,
-    );
-    return url.protocol === "https:" || url.protocol === "http:"
-      ? url.origin
-      : null;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * The resume request's saveLogin field. The server applies the full rules;

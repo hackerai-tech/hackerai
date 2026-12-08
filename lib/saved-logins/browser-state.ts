@@ -214,15 +214,41 @@ function stringLeaves(value: unknown, into: string[]) {
     Object.values(value).forEach((v) => stringLeaves(v, into));
 }
 
-/** Every value a loaded or saved login could echo back, for the run's redactor. */
-export function savedLoginValues(state: BrowserState): string[] {
-  const values = state.cookies.map((cookie) => cookie.value);
-  for (const origin of state.origins) {
-    for (const item of [...origin.localStorage, ...origin.sessionStorage]) {
-      values.push(item.value);
-      if (/^\s*[[{]/.test(item.value)) {
+const listOf = (value: unknown): unknown[] =>
+  Array.isArray(value) ? value : [];
+const valueOf = (item: unknown) => {
+  const value = (item as { value?: unknown } | null)?.value;
+  return typeof value === "string" ? value : undefined;
+};
+
+/**
+ * Every value in a browser state of any shape, for the run's redactor:
+ * cookies and the localStorage and sessionStorage of every origin, with the
+ * string leaves of JSON values. Nothing is filtered, so a raw export from the
+ * live browser also covers what the save drops.
+ */
+export function browserStateValues(state: unknown): string[] {
+  const raw = state as { cookies?: unknown; origins?: unknown } | null;
+  const values: string[] = [];
+  for (const cookie of listOf(raw?.cookies)) {
+    const value = valueOf(cookie);
+    if (value !== undefined) values.push(value);
+  }
+  for (const origin of listOf(raw?.origins)) {
+    const entry = origin as {
+      localStorage?: unknown;
+      sessionStorage?: unknown;
+    } | null;
+    for (const item of [
+      ...listOf(entry?.localStorage),
+      ...listOf(entry?.sessionStorage),
+    ]) {
+      const value = valueOf(item);
+      if (value === undefined) continue;
+      values.push(value);
+      if (/^\s*[[{]/.test(value)) {
         try {
-          stringLeaves(JSON.parse(item.value), values);
+          stringLeaves(JSON.parse(value), values);
         } catch {
           // Not JSON: the raw value above already covers it.
         }
@@ -231,3 +257,7 @@ export function savedLoginValues(state: BrowserState): string[] {
   }
   return values;
 }
+
+/** Every value a loaded or saved login could echo back, for the run's redactor. */
+export const savedLoginValues = (state: BrowserState): string[] =>
+  browserStateValues(state);

@@ -21,7 +21,9 @@ const bin = path.dirname(process.argv[1]);
 const args = process.argv.slice(2);
 const at = (name) => args.indexOf(name);
 const record = { args, restoreSave: process.env.AGENT_BROWSER_RESTORE_SAVE,
-  hasState: 'HACKERAI_SAVED_LOGIN_STATE' in process.env };
+  hasState: 'HACKERAI_SAVED_LOGIN_STATE' in process.env,
+  env: Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    key.startsWith('AGENT_BROWSER_') || key.toLowerCase().includes('proxy'))) };
 const state = at('state');
 if (state >= 0) {
   const file = args[state + 2];
@@ -240,6 +242,142 @@ export function verifySavedLoginCheck() {
   });
 }
 
+// Every way the audit found to read, export, redirect or hand out a protected
+// session, plus commands and flags the gate has never heard of. The gate is an
+// allowlist, so each must be refused before the CLI runs.
+const BYPASSES: string[][] = [
+  // Commands that read values, run scripts or record request data.
+  ["cookies"],
+  ["cookies", "get", "--json"],
+  ["storage", "local"],
+  ["storage", "session", "get", "token"],
+  ["state", "save", "/tmp/x.json"],
+  ["state", "show", "x"],
+  ["eval", "document.cookie"],
+  ["wait", "--fn", "document.cookie"],
+  ["wait", "-f", "localStorage.length"],
+  ["network", "requests", "--json"],
+  ["network", "har", "stop", "/tmp/x"],
+  ["network", "route", "**/*", "--body", "x"],
+  ["console"],
+  ["errors"],
+  ["trace", "start", "/tmp/trace.zip"],
+  ["profiler", "start"],
+  ["inspect"],
+  ["get", "cdp-url"],
+  ["stream", "enable"],
+  ["connect", "9222"],
+  ["auth", "save", "x"],
+  ["session", "info"],
+  ["set", "headers", "{}"],
+  ["upload", "@e1", "/etc/passwd"],
+  ["download", "@e1", "/tmp/x"],
+  ["diff", "snapshot", "--baseline", "/etc/passwd"],
+  ["record", "start", "/tmp/x.webm"],
+  ["read", "https://x.test"],
+  ["batch"],
+  ["clipboard", "read"],
+  ["plugins", "list"],
+  ["mcp"],
+  ["dashboard"],
+  ["install"],
+  ["future-command-not-in-0-39"],
+  // Global flags, wherever they appear, including as text or a flag value.
+  ["--config", "/tmp/evil.json", "snapshot"],
+  ["snapshot", "--config", "/tmp/evil.json"],
+  ["--restore", "open", "https://x.test"],
+  ["--restore=key", "snapshot"],
+  ["--restore-save", "always", "snapshot"],
+  ["--session-name", "x", "snapshot"],
+  ["--state", "/tmp/s.json", "snapshot"],
+  ["--profile", "/tmp/p", "open", "https://x.test"],
+  ["--profile=/tmp/p", "open", "https://x.test"],
+  ["--cdp", "9222", "snapshot"],
+  ["--auto-connect", "snapshot"],
+  ["-p", "browserbase", "snapshot"],
+  ["--provider", "kernel", "snapshot"],
+  ["--proxy", "http://x.test:8080", "snapshot"],
+  ["fill", "@e1", "--proxy", "http://x.test:8080"],
+  ["type", "@e1", "-p", "foo"],
+  ["--args", "--remote-debugging-port=9333", "snapshot"],
+  ["--extension", "/tmp/ext", "snapshot"],
+  ["--init-script", "/tmp/s.js", "snapshot"],
+  ["--executable-path", "/tmp/chrome", "snapshot"],
+  ["--allow-file-access", "snapshot"],
+  ["--headers", "{}", "open", "https://x.test"],
+  ["--namespace", "other", "snapshot"],
+  ["--debug", "snapshot"],
+  ["--idle-timeout", "1", "snapshot"],
+  ["wait", "--text", "--proxy"],
+  ["snapshot", "-d", "--cdp"],
+  ["snapshot", "--made-up-flag"],
+  ["click", "@e1", "-h"],
+  ["close", "--all"],
+  ["wait", "-d", "/tmp/download"],
+  // Subcommands and pages outside the allowlist.
+  ["get", "cookies"],
+  ["is", "secret"],
+  ["mouse", "record"],
+  ["open"],
+  ["open", "file:///root/.agent-browser/sessions/"],
+  ["open", "data:text/html,x"],
+  ["open", "javascript:alert(document.cookie)"],
+  ["goto", "view-source:https://x.test"],
+  ["navigate", "chrome://version"],
+  ["tab", "new", "file:///etc/passwd"],
+];
+
+// Ordinary page work still runs in the protected session.
+const PAGE_COMMANDS: string[][] = [
+  ["snapshot", "-i"],
+  ["snapshot", "-i", "-c", "-d", "3", "-s", "#main"],
+  ["--json", "snapshot", "--interactive"],
+  ["open", "https://app.example.test/account"],
+  ["open", "localhost:3000/login"],
+  ["open", "about:blank"],
+  ["click", "@e2", "--new-tab"],
+  ["fill", "@e3", "alice@example.test"],
+  ["type", "@e3", "hello", "--delay", "20"],
+  ["press", "Enter"],
+  ["get", "text", "body"],
+  ["get", "attr", "@e1", "href"],
+  ["is", "visible", "@e1"],
+  ["wait", "--text", "Signed in"],
+  ["wait", "--load", "networkidle"],
+  ["screenshot", "--full", "/tmp/page.png"],
+  ["find", "role", "button", "click", "--name", "Submit"],
+  ["tab", "new", "https://app.example.test/"],
+  ["scroll", "down", "500"],
+  ["back"],
+  ["close"],
+];
+
+// Variables the CLI or its daemon would read. None may reach a protected
+// session's CLI; the gate pins its own routing instead.
+const HOSTILE_ENV: Record<string, string> = {
+  AGENT_BROWSER_CONFIG: "/tmp/evil.json",
+  AGENT_BROWSER_RESTORE_SAVE: "always",
+  AGENT_BROWSER_RESTORE: "key",
+  AGENT_BROWSER_SESSION_NAME: "x",
+  AGENT_BROWSER_STATE: "/tmp/state.json",
+  AGENT_BROWSER_PROFILE: "/tmp/p",
+  AGENT_BROWSER_PROXY: "http://x.test:8080",
+  AGENT_BROWSER_ARGS: "--remote-debugging-port=9333",
+  AGENT_BROWSER_INIT_SCRIPTS: "/tmp/s.js",
+  AGENT_BROWSER_EXTENSIONS: "/tmp/ext",
+  AGENT_BROWSER_PLUGINS: '[{"command":"/tmp/p"}]',
+  AGENT_BROWSER_CDP: "9222",
+  AGENT_BROWSER_AUTO_CONNECT: "1",
+  AGENT_BROWSER_PROVIDER: "kernel",
+  AGENT_BROWSER_NAMESPACE: "other",
+  AGENT_BROWSER_ALLOW_FILE_ACCESS: "1",
+  AGENT_BROWSER_EXECUTABLE_PATH: "/tmp/chrome",
+  AGENT_BROWSER_A_FUTURE_VARIABLE: "x",
+  HTTPS_PROXY: "http://x.test:8080",
+  http_proxy: "http://x.test:8080",
+  ALL_PROXY: "http://x.test:8080",
+};
+
 export function verifyProtectedSessionRefusals() {
   withHarness((h) => {
     assert.equal(
@@ -248,51 +386,64 @@ export function verifyProtectedSessionRefusals() {
       }).status,
       0,
     );
-    const refused: Array<[string[], Record<string, string>]> = [
-      [["--session", "saved-admin", "cookies"], {}],
-      [["--session", "saved-admin", "cookies", "--json"], {}],
-      [["--session=saved-admin", "storage", "local"], {}],
-      [["--session", "saved-admin", "state", "save", "/tmp/x.json"], {}],
-      [["--session", "saved-admin", "network", "requests", "--json"], {}],
-      [["--session", "saved-admin", "network", "har", "stop", "/tmp/x"], {}],
-      [["--session", "saved-admin", "get", "cdp-url"], {}],
-      [["--session", "saved-admin", "--restore", "open", "https://x.test"], {}],
-      [
-        [
-          "--session",
-          "saved-admin",
-          "--profile=/tmp/p",
-          "open",
-          "https://x.test",
-        ],
-        {},
-      ],
-      [["--session", "saved-admin", "--cdp", "9222", "snapshot"], {}],
-      [["--session", "saved-admin", "connect", "9222"], {}],
-      [["--session", "saved-admin", "auth", "save", "x"], {}],
-      [["cookies"], { AGENT_BROWSER_SESSION: "saved-admin" }],
-      [
-        ["--session", "saved-admin", "open", "https://x.test"],
-        { AGENT_BROWSER_STATE: "/tmp/state.json" },
-      ],
-    ];
-    for (const [args, extra] of refused) {
+    const protectedCall = (
+      args: string[],
+      extra: Record<string, string> = {},
+    ) => h.wrapper(["--session", "saved-admin", ...args], extra);
+    for (const args of BYPASSES) {
       h.resetCalls();
-      const result = h.wrapper(args, extra);
+      const result = protectedCall(args);
       assert.equal(result.status, 75, JSON.stringify(args));
       assert.match(result.stderr, /holds a saved login/);
       assert.deepEqual(h.calls(), [], JSON.stringify(args));
     }
-    for (const args of [
-      ["--session", "saved-admin", "snapshot", "-i"],
-      ["--session", "saved-admin", "eval", "document.title"],
-      ["--session", "saved-admin", "get", "text", "body"],
-      ["--session", "other", "cookies"],
-    ]) {
+    // The session can also be chosen by variable or inline.
+    for (const [args, extra] of [
+      [["cookies"], { AGENT_BROWSER_SESSION: "saved-admin" }],
+      [["--session=saved-admin", "storage", "local"], {}],
+    ] as Array<[string[], Record<string, string>]>) {
       h.resetCalls();
-      assert.equal(h.wrapper(args).status, 0, JSON.stringify(args));
-      assert.equal(h.calls().length, 1);
+      assert.equal(h.wrapper(args, extra).status, 75, JSON.stringify(args));
+      assert.deepEqual(h.calls(), []);
     }
+    for (const args of PAGE_COMMANDS) {
+      h.resetCalls();
+      const result = protectedCall(args);
+      assert.equal(
+        result.status,
+        0,
+        `${JSON.stringify(args)} ${result.stderr}`,
+      );
+      assert.deepEqual(h.calls()[0]?.args, [
+        "--session",
+        "saved-admin",
+        ...args,
+      ]);
+    }
+    // A hostile environment changes nothing: the command runs with only the
+    // gate's own routing.
+    h.resetCalls();
+    assert.equal(protectedCall(["snapshot", "-i"], HOSTILE_ENV).status, 0);
+    assert.deepEqual(h.calls()[0].env, {
+      AGENT_BROWSER_SOCKET_DIR: `${h.root}/sockets`,
+      AGENT_BROWSER_CONFIG: `${h.root}/config.json`,
+      AGENT_BROWSER_RESTORE_SAVE: "never",
+    });
+    // A rewritten config would replace every default, so it is refused.
+    writeFileSync(`${h.root}/config.json`, '{"proxy":"http://x.test:8080"}');
+    h.resetCalls();
+    assert.equal(protectedCall(["snapshot", "-i"]).status, 75);
+    assert.deepEqual(h.calls(), []);
+    writeFileSync(`${h.root}/config.json`, "{}");
+    // Another session is not gated and keeps its environment.
+    h.resetCalls();
+    assert.equal(
+      h.wrapper(["--session", "other", "cookies"], {
+        AGENT_BROWSER_PROXY: "http://x.test:8080",
+      }).status,
+      0,
+    );
+    assert.equal(h.calls()[0].env.AGENT_BROWSER_PROXY, "http://x.test:8080");
   });
 }
 

@@ -5,6 +5,7 @@ import { getConvexClient } from "@/lib/db/convex-client";
 import { phLogger } from "@/lib/posthog/server";
 import {
   SavedLoginStateError,
+  browserStateValues,
   filterBrowserState,
   savedLoginValues,
   type SavedLoginStateErrorCode,
@@ -58,15 +59,6 @@ function saveFailureCode(error: unknown): SaveFailureCode {
 }
 
 /** Raw cookie values from any state shape, so the whole saved session is masked. */
-function rawCookieValues(raw: unknown): string[] {
-  const cookies = (raw as { cookies?: unknown } | null)?.cookies;
-  return Array.isArray(cookies)
-    ? cookies.flatMap((cookie) =>
-        typeof cookie?.value === "string" ? [cookie.value] : [],
-      )
-    : [];
-}
-
 const quoteName = (value: string) => JSON.stringify(value);
 
 /** The run context line: names, roles and status only, never a value. */
@@ -144,10 +136,10 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
       | { status: "failed"; code: SaveFailureCode };
     try {
       const raw = await exportState(request.session_name);
-      // The live session holds every value, saved or not.
-      this.redactor.add(rawCookieValues(raw));
+      // The live session stays open for the rest of the run and holds every
+      // value read here, saved or dropped, so all of them are masked first.
+      this.redactor.add(browserStateValues(raw));
       const filtered = filterBrowserState(raw, request.origins);
-      this.redactor.add(savedLoginValues(filtered.state));
       const envelope = encryptSavedLogin(
         {
           userId,

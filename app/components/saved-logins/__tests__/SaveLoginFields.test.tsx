@@ -9,6 +9,7 @@ import {
   buildSaveLoginRequest,
   type SaveLoginDraft,
 } from "../SaveLoginFields";
+import { validateSavedLoginOrigins } from "@/convex/lib/savedLoginFields";
 
 const mockCapture = jest.fn();
 jest.mock("@/lib/analytics/client", () => ({
@@ -36,6 +37,49 @@ beforeEach(() => {
 });
 
 describe("buildSaveLoginRequest", () => {
+  it("accepts a bare host:port: loopback over http, everything else over https", () => {
+    const sites = [
+      "localhost:3000",
+      "staging.example.test:8443",
+      "127.0.0.1:5173",
+      "[::1]:8080",
+      "app.localhost:3000",
+      "localhost",
+      "staging.example.test",
+      "http://staging.example.test:8080/login",
+    ];
+    const origins = [
+      "http://localhost:3000",
+      "https://staging.example.test:8443",
+      "http://127.0.0.1:5173",
+      "http://[::1]:8080",
+      "http://app.localhost:3000",
+      "http://localhost",
+      "https://staging.example.test",
+      "http://staging.example.test:8080",
+    ];
+    for (const [index, site] of sites.entries()) {
+      expect(buildSaveLoginRequest(draft({ sites: site }))).toMatchObject({
+        request: { origins: [origins[index]] },
+      });
+      // The server refuses anything but exact origins; every origin the
+      // fields produce passes its check.
+      expect(validateSavedLoginOrigins([origins[index]])).toEqual([
+        origins[index],
+      ]);
+    }
+    expect(() => validateSavedLoginOrigins(["localhost:3000"])).toThrow();
+  });
+
+  it.each(["javascript:alert(1)", "mailto:a@example.test", "data:text/html,x"])(
+    "still refuses a non-web scheme: %s",
+    (site) => {
+      expect(buildSaveLoginRequest(draft({ sites: site }))).toEqual({
+        error: "Use http or https sites",
+      });
+    },
+  );
+
   it("sends nothing unless the user chose to save", () => {
     expect(buildSaveLoginRequest({ ...draft(), save: false })).toEqual({
       request: undefined,

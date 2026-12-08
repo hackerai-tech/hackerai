@@ -90,6 +90,90 @@ describe("saved login output guard", () => {
     expect(JSON.stringify(out)).not.toContain(TOKEN);
   });
 
+  it("masks a thrown tool error like a result and keeps its class", async () => {
+    class ToolFailure extends Error {}
+    const { guardTools } = setup();
+    const tools = guardTools({
+      t: {
+        execute: async () => {
+          throw new ToolFailure(`request failed with cookie ${TOKEN}`);
+        },
+      },
+      s: {
+        execute: async () => {
+          throw `plain ${TOKEN}`;
+        },
+      },
+    } as unknown as ToolSet);
+    const thrown = (await tools.t.execute!(...toolCall("c")).catch(
+      (error: unknown) => error,
+    )) as Error;
+    expect(thrown).toBeInstanceOf(ToolFailure);
+    expect(thrown.message).toBe(
+      `request failed with cookie ${SAVED_LOGIN_REDACTION}`,
+    );
+    expect(thrown.stack).not.toContain(TOKEN);
+    await expect(tools.s.execute!(...toolCall("d"))).rejects.toBe(
+      `plain ${SAVED_LOGIN_REDACTION}`,
+    );
+  });
+
+  it("flushes a streamed call's terminal carry when iteration ends, not when it starts", async () => {
+    const { parts, writer, guardTools } = setup();
+    const text = `out ${TOKEN} done`;
+    const tools = guardTools({
+      stream: {
+        execute: async function* () {
+          for (let i = 0; i < text.length; i += 4) {
+            writer.write(terminal(text.slice(i, i + 4), "call_3") as never);
+            yield { status: "running" };
+          }
+          yield { status: "done" };
+        },
+      },
+    } as unknown as ToolSet);
+    const iterable = (await tools.stream.execute!(
+      ...toolCall("call_3"),
+    )) as AsyncIterable<unknown>;
+    for await (const _ of iterable) {
+      // Consume like the SDK does.
+    }
+    expect(terminalText(parts, "call_3")).toBe(
+      `out ${SAVED_LOGIN_REDACTION} done`,
+    );
+  });
+
+  it("masks an error thrown while a streamed result is iterated, and still flushes", async () => {
+    const { parts, writer, guardTools } = setup();
+    const tools = guardTools({
+      stream: {
+        execute: async function* () {
+          writer.write(
+            terminal(`partial ${TOKEN.slice(0, 12)}`, "call_4") as never,
+          );
+          yield { status: "running" };
+          writer.write(terminal(TOKEN.slice(12), "call_4") as never);
+          throw new Error(`lost ${TOKEN}`);
+        },
+      },
+    } as unknown as ToolSet);
+    const iterable = (await tools.stream.execute!(
+      ...toolCall("call_4"),
+    )) as AsyncIterable<unknown>;
+    let thrown: Error | undefined;
+    try {
+      for await (const _ of iterable) {
+        // Consume like the SDK does.
+      }
+    } catch (error) {
+      thrown = error as Error;
+    }
+    expect(thrown?.message).toBe(`lost ${SAVED_LOGIN_REDACTION}`);
+    expect(terminalText(parts, "call_4")).toBe(
+      `partial ${SAVED_LOGIN_REDACTION}`,
+    );
+  });
+
   it("passes everything through untouched before any login is known", async () => {
     const { parts, writer, guardTools } = setup([]);
     const part = terminal(`plain ${TOKEN}`);

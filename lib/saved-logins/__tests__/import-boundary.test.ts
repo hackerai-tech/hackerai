@@ -9,7 +9,10 @@ const ROOT = join(__dirname, "../../..");
 const LIB = join(ROOT, "lib/saved-logins");
 const SHARED = join(LIB, "shared");
 const SOURCE = /\.(?:[cm]?[jt]sx?)$/;
-const SPECIFIER = /(?:from\s*|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']/g;
+const SPECIFIER =
+  /(?:from\s*|import\s*\(\s*|import\s+|require\s*\(\s*)["']([^"']+)["']/g;
+// A specifier that leaves shared/ for a sibling module.
+const PARENT = /^\.\.(?:\/|$)/;
 
 function sourceFiles(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -62,6 +65,8 @@ describe("saved login key custody", () => {
           'import { x } from "@/lib/saved-logins/keyring";',
           "const c = require('../../lib/saved-logins/crypto');",
           'await import("../../lib/saved-logins/runtime")',
+          'import "@/lib/saved-logins/browser-state";',
+          'export { k } from "@/lib/saved-logins/keyring";',
           'import { v } from "./savedLogins";',
           'import { P } from "@/app/components/saved-logins/SavedLoginPicker";',
           'import { F } from "./saved-logins/SaveLoginFields";',
@@ -71,6 +76,8 @@ describe("saved login key custody", () => {
       "@/lib/saved-logins/keyring",
       "@/lib/saved-logins/crypto",
       "@/lib/saved-logins/runtime",
+      "@/lib/saved-logins/browser-state",
+      "@/lib/saved-logins/keyring",
     ]);
     expect(
       savedLoginImports(
@@ -80,6 +87,16 @@ describe("saved login key custody", () => {
     ).toEqual(["@/lib/saved-logins/runtime"]);
     expect(isShared("@/lib/saved-logins/shared/policy")).toBe(true);
     expect(isShared("@/lib/saved-logins/sharedKeys")).toBe(false);
+    expect(PARENT.test("../crypto")).toBe(true);
+    expect(PARENT.test("..")).toBe(true);
+    expect(PARENT.test("./redactor")).toBe(false);
+    expect(PARENT.test("..foo")).toBe(false);
+  });
+
+  it("no guard pattern in this file contains a control character", () => {
+    const self = readFileSync(__filename, "utf8");
+    // Escapes such as \b are fine; a raw byte silently changes the pattern.
+    expect(self).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/);
   });
 
   it("app/ imports only lib/saved-logins/shared/", () => {
@@ -96,7 +113,7 @@ describe("saved login key custody", () => {
       .filter((file) =>
         specifiers(readFileSync(file, "utf8")).some(
           (specifier) =>
-            /^\.\.(?:\/|$)/.test(specifier) ||
+            PARENT.test(specifier) ||
             (specifier.includes("saved-logins/") && !isShared(specifier)),
         ),
       )
@@ -107,7 +124,11 @@ describe("saved login key custody", () => {
   // The modules that read SAVED_LOGIN_KEYS or call the worker functions.
   const KEY_HOLDERS = /saved-logins\/(?:keyring|crypto|runtime)(?:\.ts)?$/;
   const WORKER_FUNCTIONS =
-    /savedLogins\.(?:createForWorker|getForWorker|recordUseForWorker)/;
+    /\bsavedLogins\.(?:createForWorker|getForWorker|recordUseForWorker)\b/;
+  const workerCallers = (files: { path: string; source: string }[]) =>
+    files
+      .filter(({ source }) => WORKER_FUNCTIONS.test(source))
+      .map(({ path }) => path);
   const outsideWorker = () =>
     ["lib", "components", "hooks"]
       .flatMap((directory) => sourceFiles(join(ROOT, directory)))
@@ -130,10 +151,39 @@ describe("saved login key custody", () => {
     expect(bad).toEqual([]);
   });
 
+  it("the worker function pattern finds a real call and nothing else", () => {
+    const runtime = readFileSync(join(LIB, "runtime.ts"), "utf8");
+    expect(workerCallers([{ path: "runtime", source: runtime }])).toEqual([
+      "runtime",
+    ]);
+    for (const call of [
+      "convex.query(api.savedLogins.getForWorker, args)",
+      "api.savedLogins.createForWorker,",
+      "mutation(api.savedLogins.recordUseForWorker)",
+    ])
+      expect(WORKER_FUNCTIONS.test(call)).toBe(true);
+    for (const other of [
+      "api.savedLogins.getForWorkerCache",
+      "api.mySavedLogins.getForWorker",
+      "api.savedLogins.listForUser",
+    ])
+      expect(WORKER_FUNCTIONS.test(other)).toBe(false);
+  });
+
   it("only trigger/ and lib/saved-logins/ call the saved login worker functions", () => {
-    const bad = [...outsideWorker(), ...sourceFiles(join(ROOT, "app"))]
-      .filter((file) => WORKER_FUNCTIONS.test(readFileSync(file, "utf8")))
-      .map((file) => relative(ROOT, file));
-    expect(bad).toEqual([]);
+    const files = [...outsideWorker(), ...sourceFiles(join(ROOT, "app"))].map(
+      (file) => ({
+        path: relative(ROOT, file),
+        source: readFileSync(file, "utf8"),
+      }),
+    );
+    expect(files.length).toBeGreaterThan(10);
+    expect(workerCallers(files)).toEqual([]);
+    // An unauthorized caller added anywhere in that set is reported.
+    const intruder = {
+      path: join("app", "components", "Intruder.tsx"),
+      source: "useQuery(api.savedLogins.getForWorker, {});",
+    };
+    expect(workerCallers([...files, intruder])).toEqual([intruder.path]);
   });
 });

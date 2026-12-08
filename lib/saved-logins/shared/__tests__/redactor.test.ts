@@ -85,6 +85,51 @@ describe("saved login redaction", () => {
     );
   });
 
+  it("never throws on a lone surrogate and masks the forms output can carry", () => {
+    const redactor = new SavedLoginRedactor();
+    const value = "abc\ud800def-value";
+    expect(() => redactor.add([value, "\udc00lone-low-value"])).not.toThrow();
+    expect(redactor.redact(`x ${value} y`)).toBe(
+      `x ${SAVED_LOGIN_REDACTION} y`,
+    );
+    // Written out as UTF-8, a lone surrogate becomes U+FFFD.
+    expect(redactor.redact("abc\ufffddef-value")).toBe(SAVED_LOGIN_REDACTION);
+    expect(redactor.redact(encodeURIComponent("abc\ufffddef-value"))).toBe(
+      SAVED_LOGIN_REDACTION,
+    );
+  });
+
+  it("keeps a value under the length floor out of every form", () => {
+    const redactor = new SavedLoginRedactor();
+    redactor.add(["a b", "a/b", 'a"b']);
+    expect(redactor.active).toBe(false);
+    for (const text of ["a%20b", "a%2Fb", 'a\\"b'])
+      expect(redactor.redact(text)).toBe(text);
+  });
+
+  it("masks object keys and null-prototype objects", () => {
+    const redactor = new SavedLoginRedactor();
+    redactor.add(["synthetic-key-value-8e1f"]);
+    const bare = Object.assign(Object.create(null), {
+      note: "synthetic-key-value-8e1f",
+      nested: Object.assign(Object.create(null), {
+        "synthetic-key-value-8e1f": 1,
+      }),
+    });
+    const out = redactor.redactValue({
+      "synthetic-key-value-8e1f": "v",
+      bare,
+    });
+    expect(JSON.stringify(out)).not.toContain("synthetic-key-value-8e1f");
+    expect(out).toEqual({
+      [SAVED_LOGIN_REDACTION]: "v",
+      bare: {
+        note: SAVED_LOGIN_REDACTION,
+        nested: { [SAVED_LOGIN_REDACTION]: 1 },
+      },
+    });
+  });
+
   it("escapes regular expression characters in values", () => {
     const redactor = withValues("a.b*c(d)");
     expect(redactor.redact("aXbbbc(d) a.b*c(d)")).toBe(

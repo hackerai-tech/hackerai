@@ -193,11 +193,18 @@ export const remove = mutation({
   },
 });
 
+/**
+ * Stores a chat's selection. Every stored id names a live login usable in the
+ * chat's current scope. A user's own choice is refused whole if any id is not
+ * (the picker only offers valid ones); the first message's choice, chosen
+ * before the chat existed, keeps its valid part (keepValid).
+ */
 async function selectForChat(
   ctx: MutationCtx,
   userId: string,
   chatId: string,
   savedLoginIds: Id<"saved_logins">[],
+  keepValid = false,
 ) {
   const chat = await ctx.db
     .query("chats")
@@ -213,11 +220,13 @@ async function selectForChat(
   ) {
     invalid("Choose up to 2 distinct saved logins");
   }
+  const usable: Id<"saved_logins">[] = [];
   for (const id of savedLoginIds) {
-    if (!(await usableInChat(ctx, userId, id, chat.project_id))) notFound();
+    if (await usableInChat(ctx, userId, id, chat.project_id)) usable.push(id);
+    else if (!keepValid) notFound();
   }
   await ctx.db.patch(chat._id, {
-    saved_login_ids: savedLoginIds.length ? savedLoginIds : undefined,
+    saved_login_ids: usable.length ? usable : undefined,
   });
   return true;
 }
@@ -245,7 +254,13 @@ export const setForChatForBackend = mutation({
   returns: v.boolean(),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
-    return selectForChat(ctx, args.userId, args.chatId, args.savedLoginIds);
+    return selectForChat(
+      ctx,
+      args.userId,
+      args.chatId,
+      args.savedLoginIds,
+      true,
+    );
   },
 });
 
@@ -347,7 +362,6 @@ export const createForWorker = mutation({
       });
     }
 
-    if (replaced) await deleteSavedLogin(ctx, replaced);
     const now = Date.now();
     const savedLoginId = await ctx.db.insert("saved_logins", {
       user_id: args.userId,
@@ -373,6 +387,8 @@ export const createForWorker = mutation({
       saved_login_id: savedLoginId,
       envelope: args.envelope,
     });
+    // Chats that selected the old login keep the new one in its place.
+    if (replaced) await deleteSavedLogin(ctx, replaced, savedLoginId);
     return { savedLoginId };
   },
 });

@@ -46,6 +46,7 @@ const INDEXES: Record<string, string[]> = {
   by_user_id: ["user_id"],
   by_chat_id: ["id"],
   by_user_project_and_updated: ["user_id", "project_id"],
+  by_user_and_saved_logins: ["user_id", "saved_login_ids"],
 };
 
 // Convex orders undefined before every number; range bounds follow that order.
@@ -127,6 +128,7 @@ function createDb(seed: Record<string, Row[]> = {}) {
         return {
           take: async (limit: number) => rows.slice(0, limit),
           first: async () => rows[0] ?? null,
+          collect: async () => rows,
         };
       },
     }),
@@ -806,15 +808,135 @@ describe("saved logins", () => {
       ).resolves.toBe(true);
       expect(db.tables.chats[0].saved_login_ids).toEqual([projectLogin._id]);
       await expect(
-        setForBackend({ savedLoginIds: [otherProjectLogin._id] }),
-      ).rejects.toThrow("Saved login not found");
-      await expect(
         setForBackend({ userId: "user-2", savedLoginIds: [] }),
       ).rejects.toThrow("Not your chat");
       await expect(
         setForBackend({ serviceKey: "wrong", savedLoginIds: [] }),
       ).rejects.toThrow("Unauthorized");
       expect(db.tables.chats[0].saved_login_ids).toEqual([projectLogin._id]);
+    });
+  });
+
+  describe("chat selections stay resolvable", () => {
+    const personalA = loginRow({
+      _id: "saved_logins:pa",
+      scope: "personal",
+      project_id: undefined,
+    });
+    const personalB = loginRow({
+      _id: "saved_logins:pb",
+      scope: "personal",
+      project_id: undefined,
+      name: "bob",
+    });
+    const personalC = loginRow({
+      _id: "saved_logins:pc",
+      scope: "personal",
+      project_id: undefined,
+      name: "carol",
+    });
+    const projectLogin = loginRow({ _id: "saved_logins:proj" });
+    const chats = (): Row[] => [
+      {
+        _id: "chats:1",
+        id: "chat-1",
+        user_id: "user-1",
+        saved_login_ids: [personalA._id, personalB._id],
+      },
+      {
+        _id: "chats:2",
+        id: "chat-2",
+        user_id: "user-1",
+        saved_login_ids: [personalA._id],
+      },
+      {
+        _id: "chats:3",
+        id: "chat-3",
+        user_id: "user-1",
+        project_id: PROJECT_A,
+        saved_login_ids: [projectLogin._id],
+      },
+      { _id: "chats:4", id: "chat-4", user_id: "user-2" },
+    ];
+    const setup = () =>
+      createDb({
+        projects: projects(),
+        chats: chats(),
+        ...withEnvelopes([personalA, personalB, personalC, projectLogin]),
+      });
+    const ids = (db: ReturnType<typeof createDb>, chatId: string) =>
+      db.tables.chats.find((row) => row.id === chatId)?.saved_login_ids;
+    const set = (
+      db: ReturnType<typeof createDb>,
+      chatId: string,
+      savedLoginIds: string[],
+    ) =>
+      savedLogins.setForChat.handler({ db, auth: asUser("user-1") } as any, {
+        chatId,
+        savedLoginIds: savedLoginIds as any,
+      });
+
+    it("takes a deleted login off every chat, so later adds and removes work", async () => {
+      const db = setup();
+      await savedLogins.remove.handler({ db, auth: asUser("user-1") } as any, {
+        savedLoginId: personalA._id as any,
+      });
+      expect(ids(db, "chat-1")).toEqual([personalB._id]);
+      expect(ids(db, "chat-2")).toBeUndefined();
+      expect(ids(db, "chat-3")).toEqual([projectLogin._id]);
+      // What the picker sends after the delete: add C, then remove B.
+      await expect(
+        set(db, "chat-1", [personalB._id, personalC._id]),
+      ).resolves.toBe(true);
+      await expect(set(db, "chat-1", [personalC._id])).resolves.toBe(true);
+      expect(ids(db, "chat-1")).toEqual([personalC._id]);
+    });
+
+    it("takes purged and project logins off chats through the same delete", async () => {
+      const db = setup();
+      await savedLogins.purgeStale.handler({ db } as any, { cutoffTimeMs: 10 });
+      expect(db.tables.saved_logins).toEqual([]);
+      for (const chat of db.tables.chats)
+        expect(chat).not.toHaveProperty("saved_login_ids");
+    });
+
+    it("puts the replacement in a replaced login's place on chats", async () => {
+      const db = setup();
+      const { savedLoginId: fresh } = await create(db, {
+        ...personal,
+        name: "alice",
+        replaceSavedLoginId: personalA._id,
+      });
+      expect(ids(db, "chat-1")).toEqual([fresh, personalB._id]);
+      expect(ids(db, "chat-2")).toEqual([fresh]);
+    });
+
+    it("applies the valid part of a first message's choice", async () => {
+      const db = setup();
+      const setForBackend = (chatId: string, savedLoginIds: string[]) =>
+        savedLogins.setForChatForBackend.handler(
+          { db } as any,
+          {
+            serviceKey: "service-key",
+            userId: "user-1",
+            chatId,
+            savedLoginIds,
+          } as any,
+        );
+      // A deleted id and a project login outside the chat's project.
+      await expect(
+        setForBackend("chat-2", ["saved_logins:gone", personalC._id]),
+      ).resolves.toBe(true);
+      expect(ids(db, "chat-2")).toEqual([personalC._id]);
+      await expect(setForBackend("chat-2", [projectLogin._id])).resolves.toBe(
+        true,
+      );
+      expect(ids(db, "chat-2")).toBeUndefined();
+      // The signed-in user's own choice is still refused whole.
+      await expect(
+        set(db, "chat-2", ["saved_logins:gone", personalC._id]),
+      ).rejects.toThrow("Saved login not found");
+      expect(ids(db, "chat-2")).toBeUndefined();
     });
   });
 
