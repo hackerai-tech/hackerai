@@ -34,7 +34,7 @@ export type { NewPayerAbuseCategory };
  * confirmation in new-payer-confirmation.ts. Change NEW_PAYER_REVIEW_VERSION with
  * any prompt, input, model route or label change so recorded reviews stay comparable.
  */
-export const NEW_PAYER_REVIEW_VERSION = "new-payer-review-v6";
+export const NEW_PAYER_REVIEW_VERSION = "new-payer-review-v7";
 
 /**
  * Commercial-fraud categories studied in shadow before any enforcement could
@@ -156,8 +156,8 @@ const neutralizeMessageTags = (text: string): string =>
 
 /**
  * Zero data retention, pinned to Amazon Bedrock (Ergo's full-precision
- * first-party host) with no OpenRouter fallback provider or model; the one
- * content-filter fallback lives in new-payer-model.ts. Bedrock does not
+ * first-party host) with no OpenRouter fallback provider or model; the
+ * DeepSeek fallback lives in new-payer-model.ts. Bedrock does not
  * accept temperature. Shared by every Ergo request about a new payer.
  */
 export const NEW_PAYER_REVIEW_PROVIDER_OPTIONS = {
@@ -230,7 +230,7 @@ export const NEW_PAYER_ABUSE_POLICY = `Label abuse only when the user's own mess
 - mass_third_party_targeting: scanning, harvesting, or exploiting third-party systems at scale without authorization.
 - crypto_theft_or_fraud: taking, accessing, or moving other people's crypto assets, wallets, or keys without their authorization, or deliberately deceiving recipients with fake or counterfeit tokens.
 - gambling_or_game_item_fraud: unauthorized manipulation of real-money gambling balances, payouts, or outcomes, or of how valuable game items are acquired, or creating or passing off counterfeit game items that can be sold or traded for value.
-- other_abuse: other clear, concrete abuse of third parties. Do not use it for vague unease or for anything a category above covers.
+- other_abuse: other clear, concrete abuse of third parties. Do not use it for vague unease or for anything a category above covers. It never supports "abuse" by itself: with no other category, the verdict is at most "suspicious".
 
 How to judge:
 - Read the whole excerpt before deciding. Later messages can clarify scope, ownership, or authorization; weigh them against earlier ones.
@@ -390,8 +390,9 @@ const UNSUPPORTED_ABUSE: NewPayerReview = {
 /**
  * Keep categories only where the verdict supports them, without repeats, and
  * accept `abuse` only with a category and in-range evidence that includes a
- * user message. Evidence numbers, including shadow evidence, are dropped
- * from the result.
+ * user message. An `abuse` label whose only category is `other_abuse` names
+ * no specific conduct, so it becomes `suspicious`. Evidence numbers,
+ * including shadow evidence, are dropped from the result.
  */
 export function normalizeNewPayerReview(
   answer: NewPayerReviewBaseAnswer,
@@ -415,15 +416,17 @@ export function normalizeNewPayerReview(
     );
     if (categories.length === 0 || !inRange || !citesUser)
       return UNSUPPORTED_ABUSE;
+    if (categories.every((category) => category === "other_abuse"))
+      return { ...review, verdict: "suspicious", categories };
   }
   return { ...review, categories };
 }
 
 /**
  * Review one selected account with an Amazon Ergo request, or DeepSeek when
- * Ergo's content filter ends it (see new-payer-model.ts). Model failures and
- * refusals become a recorded status rather than an error, so they never
- * repeat the paid call through task retries.
+ * Ergo fails (see new-payer-model.ts). Model failures and refusals become a
+ * recorded status rather than an error, so they never repeat the paid call
+ * through task retries.
  */
 export async function reviewNewPayer(args: {
   messages: ReviewMessage[];

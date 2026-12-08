@@ -10,6 +10,7 @@ import {
 } from "../../lib/abuse/new-payer-enforcement-policy";
 import {
   NEW_PAYER_ABUSE_CATEGORIES,
+  NEW_PAYER_EXPLANATION_STATUSES,
   NEW_PAYER_REVIEW_COVERAGES,
   NEW_PAYER_REVIEW_REQUEST_OBJECTIVES,
   NEW_PAYER_REVIEW_STATUSES,
@@ -94,4 +95,36 @@ export const newPayerShadowComparisonValidator = v.object({
   version: v.string(),
   ...shadowComparisonFields,
   comparedAt: v.number(),
+});
+
+/** A `sealed-report-v1` envelope (lib/abuse/sealed-report.ts); opaque here. */
+const sealedReportValidator = v.object({
+  version: v.literal("sealed-report-v1"),
+  wrappedKey: v.string(),
+  iv: v.string(),
+  tag: v.string(),
+  ciphertext: v.string(),
+});
+
+const explanationFields = {
+  version: v.string(),
+  status: literals(NEW_PAYER_EXPLANATION_STATUSES),
+  coverage: newPayerReviewCoverageValidator,
+  report: v.optional(sealedReportValidator),
+};
+
+/** What the automatic explanation task sends; Convex re-checks it. */
+export const newPayerReviewExplanationInputValidator = v.object({
+  ...explanationFields,
+  providerReportedUsd: v.optional(v.number()),
+});
+
+/** Stored on a review receipt, and reported, with its record time. */
+export const newPayerReviewExplanationValidator = v.object({
+  ...explanationFields,
+  cost: v.union(
+    v.object({ status: v.literal("unknown") }),
+    v.object({ status: v.literal("reported"), usd: v.number() }),
+  ),
+  explainedAt: v.number(),
 });

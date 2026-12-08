@@ -11,6 +11,7 @@ import {
   newPayerReviewRequestValidator,
   newPayerReviewStatusValidator,
   newPayerReviewVerdictValidator,
+  newPayerReviewExplanationValidator,
   newPayerShadowComparisonValidator,
   newPayerStatedAuthorizationValidator,
 } from "./lib/newPayerEnforcementValidators";
@@ -51,6 +52,7 @@ const reviewRow = v.object({
     v.null(),
   ),
   shadowComparison: v.optional(newPayerShadowComparisonValidator),
+  explanation: v.optional(newPayerReviewExplanationValidator),
   execution: v.literal("unverified"),
 });
 
@@ -63,6 +65,21 @@ const noticeStatus = v.union(
   v.literal("uncertain"),
   v.literal("canceled"),
 );
+
+/** Source IDs of owner-approved manual bans (docs/abuse-response.md). */
+const MANUAL_BAN_SOURCE = "support:security-abuse:";
+/** This policy's own restrictions, already reported as decisions. */
+const NEW_PAYER_ENFORCEMENT_SOURCE = newPayerEnforcementSourceId("");
+
+const supportBanRow = v.object({
+  userId: v.string(),
+  createdAt: v.number(),
+  origin: v.union(v.literal("manual"), v.literal("other_support")),
+  restriction: v.union(v.literal("active"), v.literal("resolved")),
+  notice: noticeStatus,
+  /** Whether the account has a scheduled review receipt still retained. */
+  reviewed: v.boolean(),
+});
 
 /**
  * Decisions made in `[from, to)` and still-open confirmations reserved in
@@ -86,6 +103,14 @@ const noticeStatus = v.union(
  * `shadowComparison` appears only on receipts that recorded the paired
  * shadow comparison: closed labels, coverage and the candidate's reported
  * charge, beside the receipt's own incumbent status and verdict.
+ * `explanation` appears only on flagged receipts that recorded the
+ * automatic explanation: its closed status, coverage and charge, and the
+ * report as ciphertext only the operator key opens.
+ *
+ * The flag also adds `supportBans`: support `security_abuse` restrictions
+ * created in the window other than this policy's own, such as an owner's
+ * manual ban, with `supportBansTruncated`. Identifiers, closed labels and
+ * times only; never the operator's reason or source reference.
  * Without the flag the result is unchanged.
  */
 export const daily = query({
@@ -101,6 +126,8 @@ export const daily = query({
     truncated: v.boolean(),
     reviews: v.optional(v.array(reviewRow)),
     reviewsTruncated: v.optional(v.boolean()),
+    supportBans: v.optional(v.array(supportBanRow)),
+    supportBansTruncated: v.optional(v.boolean()),
     decisions: v.array(
       v.object({
         reference: v.string(),
@@ -268,9 +295,39 @@ export const daily = query({
         ...(row.shadow_comparison
           ? { shadowComparison: row.shadow_comparison }
           : {}),
+        ...(row.explanation ? { explanation: row.explanation } : {}),
         execution: "unverified" as const,
       };
     });
+    const created = await ctx.db
+      .query("user_suspensions")
+      .withIndex("by_creation_time", (q) =>
+        q.gte("_creationTime", from).lt("_creationTime", to),
+      )
+      .take(MAX_REPORT_ROWS + 1);
+    const supportBans = [];
+    for (const row of created.slice(0, MAX_REPORT_ROWS)) {
+      if (
+        row.source !== "support" ||
+        row.category !== "security_abuse" ||
+        row.source_id.startsWith(NEW_PAYER_ENFORCEMENT_SOURCE)
+      )
+        continue;
+      const receipt = await ctx.db
+        .query("new_payer_reviews")
+        .withIndex("by_user", (q) => q.eq("user_id", row.user_id))
+        .first();
+      supportBans.push({
+        userId: row.user_id,
+        createdAt: row.created_at,
+        origin: row.source_id.startsWith(MANUAL_BAN_SOURCE)
+          ? ("manual" as const)
+          : ("other_support" as const),
+        restriction: row.status,
+        notice: row.notice_status ?? ("not_queued" as const),
+        reviewed: receipt !== null,
+      });
+    }
     return {
       from,
       to,
@@ -278,6 +335,8 @@ export const daily = query({
       decisions,
       reviews,
       reviewsTruncated: receipts.length > MAX_REPORT_REVIEWS,
+      supportBans,
+      supportBansTruncated: created.length > MAX_REPORT_ROWS,
     };
   },
 });

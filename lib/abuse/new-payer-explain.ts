@@ -31,7 +31,10 @@ import {
   NEW_PAYER_REQUEST_DETAIL_KEYS,
   NEW_PAYER_REQUEST_DETAILS,
 } from "./new-payer-enforcement-policy";
-import { NEW_PAYER_REQUEST_DETAIL_MEANINGS } from "./new-payer-review-facts";
+import {
+  NEW_PAYER_EXPLANATION_STATUSES,
+  NEW_PAYER_REQUEST_DETAIL_MEANINGS,
+} from "./new-payer-review-facts";
 import {
   parseSealedReportPublicKey,
   sealReport,
@@ -45,7 +48,7 @@ import {
  * in memory; the task returns it sealed to an operator key. Nothing is
  * recorded in analytics and nothing acts on the account.
  */
-export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v4";
+export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v5";
 
 /** Broad, closed activity names; never targets or tools. */
 export const NEW_PAYER_ACTIVITY_LABELS = [
@@ -103,7 +106,7 @@ export const newPayerReviewExplainPayloadSchema = z
 
 const MAX_FINDINGS = 6;
 const MAX_PROSE_CHARS = 280;
-// The manual pass can include the full 120 × 4,000-character Convex read.
+// The whole explanation read; Convex stops reading at the same budget.
 const MAX_EXPLANATION_CHARS = 500_000;
 
 export const newPayerExplainSchema = newPayerReviewBaseSchema.extend({
@@ -239,11 +242,7 @@ export type NewPayerExplanationReport = NewPayerReview & {
 };
 
 export type NewPayerExplainStatus =
-  | "sealed"
-  | "no_messages"
-  | "redaction_failed"
-  | "content_filter"
-  | "unavailable";
+  (typeof NEW_PAYER_EXPLANATION_STATUSES)[number];
 
 /** Everything the task returns in clear: no text, no identifiers. */
 export type NewPayerExplainOutput = {

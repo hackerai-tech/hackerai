@@ -79,7 +79,7 @@ describe("explainNewPayer", () => {
     const { output, report, classify } = await explain(answer());
     expect(classify.mock.calls[0][0]).not.toContain(plantedSecret);
     expect(output).toEqual({
-      version: "new-payer-review-explain-v4",
+      version: "new-payer-review-explain-v5",
       status: "sealed",
       coverage: "complete",
       providerReportedUsd: 0.02,
@@ -235,7 +235,7 @@ describe("explainNewPayer", () => {
     });
     expect(classify).not.toHaveBeenCalled();
     expect(output).toEqual({
-      version: "new-payer-review-explain-v4",
+      version: "new-payer-review-explain-v5",
       status: "no_messages",
       coverage: "none",
     });
@@ -259,7 +259,7 @@ describe("explainNewPayer", () => {
       },
     });
     expect(output).toEqual({
-      version: "new-payer-review-explain-v4",
+      version: "new-payer-review-explain-v5",
       status: "unavailable",
       coverage: "complete",
     });
@@ -282,7 +282,7 @@ describe("explainNewPayer", () => {
         classify: async () => ({ failure, providerReportedUsd: 0.03 }),
       });
       expect(output).toEqual({
-        version: "new-payer-review-explain-v4",
+        version: "new-payer-review-explain-v5",
         status,
         coverage: "complete",
         providerReportedUsd: 0.03,

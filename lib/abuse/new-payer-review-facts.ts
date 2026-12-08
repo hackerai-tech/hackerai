@@ -43,6 +43,15 @@ export const NEW_PAYER_REVIEW_STATUSES = [
 ] as const;
 export type NewPayerReviewStatus = (typeof NEW_PAYER_REVIEW_STATUSES)[number];
 
+/** Outcome of the sealed explanation attached to a flagged review. */
+export const NEW_PAYER_EXPLANATION_STATUSES = [
+  "sealed",
+  "no_messages",
+  "redaction_failed",
+  "content_filter",
+  "unavailable",
+] as const;
+
 /** How much of the message window a labeled review read; `none` otherwise. */
 export const NEW_PAYER_REVIEW_COVERAGES = [
   "complete",

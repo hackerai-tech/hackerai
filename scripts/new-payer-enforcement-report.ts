@@ -7,7 +7,8 @@ const USAGE = `Usage: pnpm exec tsx scripts/new-payer-enforcement-report.ts \\
   [--include-reviews]
 
 Reads automatic new-payer decisions reserved in [from, to), at most 26 hours.
---include-reviews also reads every scheduled review receipt in the window.
+--include-reviews also reads every scheduled review receipt in the window
+and the other support bans made in it.
 Environment: NEXT_PUBLIC_CONVEX_URL, CONVEX_NEW_PAYER_REPORT_KEY.`;
 
 const MAX_WINDOW_MS = 26 * 60 * 60 * 1000;

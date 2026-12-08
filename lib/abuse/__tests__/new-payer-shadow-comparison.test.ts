@@ -188,8 +188,9 @@ describe("new payer shadow comparison", () => {
   );
 
   it("compares against an unlabeled Ergo incumbent", async () => {
+    // Ergo answered, so nothing fell back, but its answer failed the schema.
     steps(
-      { error: new Error("upstream 503") },
+      { finishReason: "stop", output: { verdict: "abuse" } },
       { finishReason: "stop", output: flag },
     );
     const { review, comparison } = await pair();
