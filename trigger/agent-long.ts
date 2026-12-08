@@ -13,6 +13,7 @@ import {
   isNotesRelevantRecallEnabled,
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
+import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
 import { canUseSchedules } from "@/lib/schedules/access";
 import { captureGoalLifecycle } from "@/lib/goals/analytics";
 import { goalExecutionInstructions } from "@/lib/goals/commands";
@@ -2522,6 +2523,8 @@ export const agentLongTask = task({
       const findingRetestAssignment = isFindingRetestsEnabled(userId);
       const findingHuntAssignment = isFindingHuntsEnabled(userId);
       const savedLoginAssignment = isSavedTestLoginsEnabled(userId);
+      const findingBountyReportAssignment =
+        isFindingBountyReportEnabled(userId);
       const scheduleToolsEnabled = canUseSchedules(subscription);
       const notesEnabled = userCustomization?.include_notes ?? true;
       // Evaluated once per task run and shared by the tools and recall.
@@ -3435,6 +3438,8 @@ export const agentLongTask = task({
                       }),
                     }),
                   }),
+                findingBountyReportToolsEnabled:
+                  await findingBountyReportAssignment,
                 ...(scheduleToolsEnabled && {
                   scheduleTools: { organizationId },
                 }),

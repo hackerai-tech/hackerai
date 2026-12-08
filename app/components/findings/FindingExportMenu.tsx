@@ -26,6 +26,11 @@ import { downloadFindingsReport } from "@/lib/findings/export-client";
 import type { FindingExportFormat } from "@/lib/findings/export";
 import { cn } from "@/lib/utils";
 import type { FindingDetailRecord } from "@/types/finding";
+import {
+  BountyReportDialogLink,
+  BountyReportMenuItem,
+  type BountyReportEntry,
+} from "./FindingBountyReportItem";
 
 /** Thrown by getFindings when any requested finding no longer exists. */
 export class FindingExportUnavailableError extends Error {
@@ -155,13 +160,16 @@ export function FindingExportDialog({
   open,
   onOpenChange,
   returnFocusTo,
+  bountyReport,
 }: {
   exporter: FindingExporter;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   returnFocusTo?: React.RefObject<HTMLElement | null>;
+  /** Offered first, as a link to the finding's bug bounty report. */
+  bountyReport?: BountyReportEntry;
 }) {
-  const firstFormat = useRef<HTMLButtonElement>(null);
+  const items = useRef<HTMLUListElement>(null);
   const { isBusy } = exporter;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -169,7 +177,7 @@ export function FindingExportDialog({
         className="max-h-[calc(100dvh-2rem)] gap-4 overflow-y-auto overscroll-contain sm:max-w-sm"
         onOpenAutoFocus={(event) => {
           event.preventDefault();
-          firstFormat.current?.focus();
+          items.current?.querySelector<HTMLElement>("a, button")?.focus();
         }}
         onCloseAutoFocus={(event) => {
           if (!returnFocusTo?.current) return;
@@ -181,12 +189,16 @@ export function FindingExportDialog({
           <DialogTitle>Export report</DialogTitle>
           <DialogDescription>Download this finding as:</DialogDescription>
         </DialogHeader>
-        <ul className="-mx-2">
-          {EXPORT_FORMATS.map((item, index) => (
+        <ul ref={items} className="-mx-2">
+          {bountyReport ? (
+            <li className="mb-1 border-b pb-1">
+              <BountyReportDialogLink entry={bountyReport} />
+            </li>
+          ) : null}
+          {EXPORT_FORMATS.map((item) => (
             <li key={item.format}>
               {/* aria-disabled keeps focus on the row while an export runs. */}
               <button
-                ref={index === 0 ? firstFormat : undefined}
                 type="button"
                 aria-disabled={isBusy || undefined}
                 onClick={() => {
@@ -266,6 +278,7 @@ export function FindingExportMenu({
   variant = "outline",
   align = "start",
   exporter: sharedExporter,
+  bountyReport,
 }: {
   getFindings: () => Promise<FindingDetailRecord[]>;
   label?: string;
@@ -274,6 +287,8 @@ export function FindingExportMenu({
   align?: "start" | "end";
   /** Share busy state with another export entry point; its owner announces status. */
   exporter?: FindingExporter;
+  /** Offered first, as a link to the finding's bug bounty report. */
+  bountyReport?: BountyReportEntry;
 }) {
   const ownExporter = useFindingExport(getFindings);
   const exporter = sharedExporter ?? ownExporter;
@@ -313,6 +328,12 @@ export function FindingExportMenu({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align={align} className="min-w-56">
+          {bountyReport ? (
+            <>
+              <BountyReportMenuItem entry={bountyReport} />
+              <DropdownMenuSeparator />
+            </>
+          ) : null}
           <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">
             Download as
           </DropdownMenuLabel>

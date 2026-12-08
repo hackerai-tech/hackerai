@@ -240,6 +240,35 @@ old restore is still starting. Cancellation, other 409s, other 5xx responses and
 unknown outcomes remain support-only. Uncertainty from one of those failures
 cannot be erased by a later known timeout or definite 400/422 failure.
 
+### Repeated resume timeouts hold further resumes
+
+E2B traces its 504 after a ~70 second resume to a snapshot whose guest agent
+stopped answering before the pause but was not marked, so it is not refused
+with the 409 below. Every later resume waits the same ~70 seconds and fails,
+and each attempt also resets the fifteen-minute idle window and the activity
+lease that recovery needs, so a customer who keeps retrying can never confirm
+recovery.
+
+When the recorded failures for the pinned workspace are two distinct
+acquisitions in a row that ended only in resume timeouts (504 or a connection
+deadline, no success between them, no other failure kind merged in), and the
+latest is less than two hours old, and E2B still reports that exact workspace
+as paused (a timed-out resume can finish later; a running workspace or a failed
+state read connects normally), acquisition sends no resume. It stops
+before registering activity and fails the run with
+`workspace_recovery_required`: the Agent, sidebar and attachments say the
+workspace needs recovery, and the existing consent-gated recovery can be
+offered once the idle window passes. The acquisition failure event carries
+`cloud_resume_timeout_hold: true`.
+
+The hold applies only while `cloud-workspace-customer-recovery` is on for the
+customer and `CLOUD_DISK_RECOVERY_TARGETS` is configured, and never after a
+recovery that completed since those failures. Any read failure resumes
+normally. After two hours one ordinary resume runs again, so a provider-wide
+incident cannot keep a healthy workspace from resuming for long. It is not
+flagged separately. Nothing reboots, replaces or deletes the workspace
+automatically.
+
 ### Memory restore refused for an unresponsive guest agent
 
 E2B pauses a sandbox whose guest agent stopped answering and marks the snapshot.

@@ -24,6 +24,7 @@ import {
   isGoalWorkspaceSelectionRefusal,
 } from "@/lib/chat/goal-submission";
 import { toast } from "sonner";
+import type { FileMessagePart } from "@/types/file";
 
 jest.mock("uuid", () => ({
   v4: jest.fn(() => "queued-message-id"),
@@ -512,8 +513,10 @@ const AskQueueHarness = () => {
 
 const QueueEditingHarness = ({
   mode = "agent",
+  files,
 }: {
   mode?: "agent" | "ask";
+  files?: FileMessagePart[];
 }) => {
   const {
     messageQueue,
@@ -526,9 +529,9 @@ const QueueEditingHarness = ({
 
   useEffect(() => {
     setChatMode(mode);
-    queueMessage("original queued message");
+    queueMessage("original queued message", files);
     setEditingQueuedMessageId("queued-message-id");
-  }, [queueMessage, setEditingQueuedMessageId, setChatMode, mode]);
+  }, [queueMessage, setEditingQueuedMessageId, setChatMode, mode, files]);
 
   useEffect(() => {
     if (messageQueue[0] && !hasSetActualEditingId.current) {
@@ -3563,6 +3566,33 @@ describe("Chat Component Integration", () => {
       );
       expect(screen.getByTestId("queue-state")).toHaveTextContent("Queued: 0");
       expect(mockChatHandlerArgs.sendQueuedMessage).toBeUndefined();
+    });
+
+    it("keeps a queued attachment with a missing Desktop path out of automatic dispatch", async () => {
+      mockDesktopState = { subscription: "pro" };
+      const files: FileMessagePart[] = [
+        {
+          type: "file",
+          mediaType: "text/plain",
+          name: "example.txt",
+          size: 7,
+          storage: "local-desktop",
+          localAttachmentId: "native-file",
+        },
+      ];
+      render(
+        <TestWrapper>
+          <QueueEditingHarness mode="ask" files={files} />
+          <Chat autoResume={false} />
+        </TestWrapper>,
+      );
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Save queued edit" }),
+        );
+      });
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(screen.getByTestId("queue-state")).toHaveTextContent("Queued: 1");
     });
 
     it("does not flush queued work when an interrupted local run reconnects", async () => {

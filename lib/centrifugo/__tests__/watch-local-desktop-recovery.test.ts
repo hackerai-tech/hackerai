@@ -2,7 +2,7 @@
 import { Centrifuge, type Subscription } from "centrifuge";
 import { watchLocalRunConnection } from "../watch-local-run-connection";
 import { sandboxConnectionChannel } from "../types";
-import { AcknowledgedCommandOutput } from "../acknowledged-command-output";
+import { AcknowledgedCommandOutput } from "@/packages/local/src/acknowledged-command-output";
 import {
   DESKTOP_SESSION_CHALLENGE,
   answerDesktopSessionChallenge,

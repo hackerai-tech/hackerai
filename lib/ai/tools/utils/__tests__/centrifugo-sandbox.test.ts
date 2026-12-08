@@ -2,7 +2,7 @@ import {
   getAttachmentDownloadFailureContext,
   recordAttachmentDownloadFailure,
 } from "../attachment-download-diagnostics";
-import { AcknowledgedCommandOutput } from "@/lib/centrifugo/acknowledged-command-output";
+import { AcknowledgedCommandOutput } from "@/packages/local/src/acknowledged-command-output";
 import { IncompleteFileWriteError } from "../incomplete-file-write";
 import { phLogger } from "@/lib/posthog/server";
 import { emitPostHogLog } from "@/lib/posthog/logs";
@@ -869,77 +869,128 @@ describe("CentrifugoSandbox", () => {
     expect(mockSubscriptions[1].publish).toHaveBeenCalledTimes(1);
   });
 
-  it("recovers dropped output and ACKs through the real sender without replaying a command", async () => {
+  it("does not ask a CLI host that cannot retain output to sequence it", async () => {
     const sandbox = new CentrifugoSandbox(
       "user-1",
       {
         ...defaultConnection,
-        isDesktop: true,
+        isDesktop: false,
         capabilities: { commands: true, pty: true, operationChannels: true },
       },
       defaultConfig,
     );
-    const stdout = jest.fn();
-    const pending = sandbox.commands.run("one execution", { onStdout: stdout });
+    const pending = sandbox.commands.run("one execution");
     await jest.advanceTimersByTimeAsync(0);
     const reply = mockSubscriptions[0];
     reply.emit("subscribed");
     await jest.advanceTimersByTimeAsync(0);
-    const control = mockSubscriptions[1];
-    expect(control.publish).toHaveBeenCalledWith(
-      expect.objectContaining({ outputProtocol: "ack-v1" }),
+    // An older CLI would ignore the request and its unsequenced stream would
+    // then be judged by rules it never agreed to.
+    expect(mockSubscriptions[1].publish.mock.calls[0][0]).not.toHaveProperty(
+      "outputProtocol",
     );
     reply.emit("publication", {
       data: { type: "operation_ready", commandId: FIXED_UUID },
     });
-    let connected = true;
-    let dropOutput = true;
-    let dropAck = true;
-    const sender = new AcknowledgedCommandOutput(
-      FIXED_UUID,
-      Date.now() + 60_000,
-      async (frame) => {
-        if (!connected) return; // Broker accepts output while receiver is absent.
-        if (frame.sequence === 1 && dropOutput) {
-          dropOutput = false;
-          return;
-        }
-        reply.emit("publication", { data: frame });
-      },
-      () => true,
-    );
-    reply.publish.mockImplementation(async (message) => {
-      if (message.type === "command_output_ack") {
-        if (dropAck) {
-          dropAck = false;
-          return;
-        }
-        sender.acknowledge(message.sequence);
-      } else if (message.type === "command_output_resume")
-        sender.resume(message.sequence);
+    reply.emit("publication", {
+      data: { type: "exit", commandId: FIXED_UUID, exitCode: 0 },
     });
-    sender.append({ type: "stdout", data: "start" });
-    await jest.advanceTimersByTimeAsync(50);
-    connected = false;
-    reply.emit("subscribing");
-    sender.append({ type: "stdout", data: "middle" });
-    sender.append({ type: "exit", exitCode: 0 });
-    await jest.advanceTimersByTimeAsync(2000);
-    expect(stdout.mock.calls).toEqual([["start"]]);
-    connected = true;
-    reply.emit("subscribed", { recovered: false });
-    await jest.advanceTimersByTimeAsync(3000);
     await expect(pending).resolves.toEqual(
-      expect.objectContaining({ stdout: "startmiddle", exitCode: 0 }),
+      expect.objectContaining({ exitCode: 0 }),
     );
-    await expect(sender.delivered).resolves.toBeUndefined();
-    expect(stdout.mock.calls).toEqual([["start"], ["middle"]]);
-    expect(control.publish).toHaveBeenCalledTimes(1);
-    expect(reply.publish).toHaveBeenCalledWith(
-      expect.objectContaining({ type: "command_output_resume" }),
+    expect(reply.publish).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "command_output_ack" }),
     );
-    expect(reply.unsubscribe).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    ["Desktop", { isDesktop: true }, {}],
+    [
+      "a CLI host with session recovery",
+      { isDesktop: false },
+      { sessionRecovery: true },
+    ],
+  ] as const)(
+    "recovers dropped output and ACKs from %s through the real sender without replaying a command",
+    async (_host, host, capability) => {
+      const sandbox = new CentrifugoSandbox(
+        "user-1",
+        {
+          ...defaultConnection,
+          ...host,
+          capabilities: {
+            commands: true,
+            pty: true,
+            operationChannels: true,
+            ...capability,
+          },
+        },
+        defaultConfig,
+      );
+      const stdout = jest.fn();
+      const pending = sandbox.commands.run("one execution", {
+        onStdout: stdout,
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      const reply = mockSubscriptions[0];
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      const control = mockSubscriptions[1];
+      expect(control.publish).toHaveBeenCalledWith(
+        expect.objectContaining({ outputProtocol: "ack-v1" }),
+      );
+      reply.emit("publication", {
+        data: { type: "operation_ready", commandId: FIXED_UUID },
+      });
+      let connected = true;
+      let dropOutput = true;
+      let dropAck = true;
+      const sender = new AcknowledgedCommandOutput(
+        FIXED_UUID,
+        Date.now() + 60_000,
+        async (frame) => {
+          if (!connected) return; // Broker accepts output while receiver is absent.
+          if (frame.sequence === 1 && dropOutput) {
+            dropOutput = false;
+            return;
+          }
+          reply.emit("publication", { data: frame });
+        },
+        () => true,
+      );
+      reply.publish.mockImplementation(async (message) => {
+        if (message.type === "command_output_ack") {
+          if (dropAck) {
+            dropAck = false;
+            return;
+          }
+          sender.acknowledge(message.sequence);
+        } else if (message.type === "command_output_resume")
+          sender.resume(message.sequence);
+      });
+      sender.append({ type: "stdout", data: "start" });
+      await jest.advanceTimersByTimeAsync(50);
+      connected = false;
+      reply.emit("subscribing");
+      sender.append({ type: "stdout", data: "middle" });
+      sender.append({ type: "exit", exitCode: 0 });
+      await jest.advanceTimersByTimeAsync(2000);
+      expect(stdout.mock.calls).toEqual([["start"]]);
+      connected = true;
+      reply.emit("subscribed", { recovered: false });
+      await jest.advanceTimersByTimeAsync(3000);
+      await expect(pending).resolves.toEqual(
+        expect.objectContaining({ stdout: "startmiddle", exitCode: 0 }),
+      );
+      await expect(sender.delivered).resolves.toBeUndefined();
+      expect(stdout.mock.calls).toEqual([["start"], ["middle"]]);
+      expect(control.publish).toHaveBeenCalledTimes(1);
+      expect(reply.publish).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "command_output_resume" }),
+      );
+      expect(reply.unsubscribe).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each([
     ["foreground", { background: false, timeoutMs: 45_000 }, false, 45_000],

@@ -7,11 +7,12 @@ the native invocation; `AcknowledgedCommandOutput` owns retained delivery.
 
 ## Negotiation and receipt
 
-New workers request `outputProtocol: "ack-v1"` only for isolated Desktop command
-channels. A supporting Desktop labels every output frame with that protocol and
-a consecutive sequence. An older Desktop ignores the request and emits its
-existing stream; the worker keeps its legacy completeness checks. CLI, file and
-PTY protocols are unchanged.
+New workers request `outputProtocol: "ack-v1"` only on an isolated command
+channel of a host that can prove its session: Desktop, or a CLI that advertises
+`sessionRecovery` (see [CLI hosts](#cli-hosts)). A supporting host labels every
+output frame with that protocol and a consecutive sequence. An older host
+ignores the request and emits its existing stream; the worker keeps its legacy
+completeness checks. File and PTY protocols are unchanged.
 
 The worker accepts only the next consecutive frame, deduplicates older frames,
 and requests resume at its last contiguous cursor when a gap or resubscription
@@ -55,7 +56,7 @@ persistence after restarting the app.
 ## Run recovery windows
 
 An Agent run recovers a host outage only within a window fixed at its first
-interruption. A host that has not proven its native session (a CLI host or an
+interruption. A host that has not proven its session (an older CLI, or an
 older Desktop binary without launch identity) cannot vouch for earlier
 commands, so its departure stops the run; only the observer's own outage may
 recover, within 15 seconds. A host that proved its session may return for the
@@ -78,6 +79,34 @@ publishes an end notice on its own connection, so its run stops at once; a
 force quit or crash that runs no page code is bounded by the window instead.
 The notice can only end a run, and only the relay's publisher record makes it
 authoritative.
+
+## CLI hosts
+
+`@hackerai/local` 0.9.0 and later advertise `capabilities.sessionRecovery`.
+Only then does a run treat the CLI like Desktop above: it challenges the host,
+waits the same 120 seconds for it to return, and requests `ack-v1` output. An
+older CLI never advertises it and keeps stopping the run when it leaves.
+
+The CLI's identity is an ID minted once per process, with page generation 0.
+The relay SDK reconnects with the same connection ID, so a network drop keeps
+the session; a restarted process registers a new connection and can never
+answer for the old one. Commands keep running through a drop. Their output
+stays in the process's bounded window and is replayed from the receiver's
+cursor. A filled window stops the command, as an overflowing unretained stream
+already did.
+
+Ctrl+C, SIGTERM, a closed terminal (SIGHUP) and the idle timeout publish the
+end notice before cleanup, so a waiting run that receives it stops at once. The
+notice is best effort: it is sent only while the client is subscribed to the
+relay and shutdown waits at most one second for it. When it is not delivered,
+as after a stop during an outage, a crash or SIGKILL, the run stops when its
+recovery window ends, or at once if this client had not yet proven its session
+to that run. A CLI terminal
+session has no replay, so one open across an outage is settled as an unknown
+outcome, as on Desktop.
+
+The backend must accept the capability before a CLI that sends it is
+published: the connect mutation rejects unknown capability fields.
 
 ## Unknown outcomes
 
@@ -106,7 +135,7 @@ already closed, so no `command_cancel` is sent; the tool keeps the session and
 reports the outcome as unknown. The remaining fragments of a request whose
 outcome became unknown during publication are never sent.
 
-A host that never proved its session (a CLI host or an older binary) cannot
+A host that never proved its session (an older CLI or an older binary) cannot
 answer such a challenge, so an unknown outcome still stops its run. A
 different launch or page still stops the run as before.
 

@@ -105,6 +105,15 @@ async function runToModelOutput(
   return toModelOutput({ output });
 }
 
+// Like E2B's files.read: raw bytes for format "bytes"; otherwise the
+// Response.text() UTF-8 decode, which drops a leading byte-order mark.
+// (jsdom has no Response; TextDecoder's default decode is the same.)
+function cloudFileRead(bytes: Uint8Array) {
+  return jest.fn(async (_path: string, opts?: { format?: string }) =>
+    opts?.format === "bytes" ? bytes : new TextDecoder().decode(bytes),
+  );
+}
+
 function makeSandbox(
   commandRun: jest.Mock<Promise<FakeCommandResult>, [string, any?]>,
   opts?: { windows?: boolean },
@@ -995,7 +1004,7 @@ describe("file tool large text safety", () => {
     const sandbox = {
       commands: { run: commandRun },
       files: {
-        read: jest.fn(async () => "const a = 1;\r\nconst b = 2;\r\n"),
+        read: cloudFileRead(Buffer.from("const a = 1;\r\nconst b = 2;\r\n")),
         write,
         remove: jest.fn(async () => undefined),
         list: jest.fn(),
@@ -1037,7 +1046,7 @@ describe("file tool large text safety", () => {
     const sandbox = {
       commands: { run: commandRun },
       files: {
-        read: jest.fn(async () => "run X\n"),
+        read: cloudFileRead(Buffer.from("run X\n")),
         write,
         remove: jest.fn(async () => undefined),
         list: jest.fn(),
@@ -1146,7 +1155,9 @@ describe("file tool small-file append on a real file", () => {
         }
       },
     );
-    const read = jest.fn((path: string) => readFile(path, "utf8"));
+    const read = jest.fn((path: string, opts?: { format?: string }) =>
+      opts?.format === "bytes" ? readFile(path) : readFile(path, "utf8"),
+    );
     const write = jest.fn((path: string, content: string) =>
       writeFile(path, content, "utf8"),
     );
@@ -1221,6 +1232,58 @@ describe("file tool small-file append on a real file", () => {
       "alpha\r\nbeta\r\ngamma\r\ndelta\r\n",
     );
   });
+});
+
+describe("file tool on a cloud file with a UTF-8 byte-order mark", () => {
+  function makeCloudSandbox(bytes: Uint8Array) {
+    const write = jest.fn(async () => undefined);
+    const sandbox = {
+      commands: {
+        run: jest.fn(async () => ({
+          stdout: JSON.stringify({
+            kind: "file",
+            path: "/home/user/settings.ps1",
+            sizeBytes: bytes.length,
+          }),
+          stderr: "",
+          exitCode: 0,
+        })),
+      },
+      files: {
+        read: cloudFileRead(bytes),
+        write,
+        remove: jest.fn(async () => undefined),
+        list: jest.fn(),
+      },
+    };
+    return { sandbox, write };
+  }
+
+  test.each([
+    {
+      action: "edit",
+      input: { edits: [{ find: "a=1", replace: "a=2" }] },
+      written: "\uFEFFa=2\n",
+    },
+    { action: "append", input: { text: "b=2\n" }, written: "\uFEFFa=1\nb=2\n" },
+  ])(
+    "keeps the byte-order mark on $action",
+    async ({ action, input, written }) => {
+      const bytes = new Uint8Array([0xef, 0xbb, 0xbf, ...Buffer.from("a=1\n")]);
+      const { sandbox, write } = makeCloudSandbox(bytes);
+
+      await runTool(createFile(makeContext(sandbox)), {
+        action,
+        path: "/home/user/settings.ps1",
+        brief: `${action} a BOM file`,
+        ...input,
+      });
+
+      expect(write).toHaveBeenCalledWith("/home/user/settings.ps1", written, {
+        user: "user",
+      });
+    },
+  );
 });
 
 describe("file tool image view", () => {

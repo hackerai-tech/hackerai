@@ -11,6 +11,7 @@ import { buildSandboxCommandOptions } from "./utils/sandbox-command-options";
 import {
   getSandboxLogFields,
   isCentrifugoSandbox,
+  isE2BSandbox,
 } from "./utils/sandbox-types";
 import {
   getSandboxUploadedFileUrl,
@@ -826,6 +827,20 @@ function getNativeDesktopFiles(sandbox: AnySandbox): NativeDesktopFiles | null {
     return null;
   }
   return maybeSandbox.files ?? null;
+}
+
+/** Reads a whole text file that will be written back, keeping a UTF-8 BOM. */
+async function readSandboxTextForRewrite(
+  sandbox: AnySandbox,
+  path: string,
+): Promise<string> {
+  if (!isE2BSandbox(sandbox)) return sandbox.files.read(path);
+  // E2B's text format decodes with Response.text(), which drops the BOM.
+  const bytes = await sandbox.files.read(path, {
+    format: "bytes",
+    user: "user" as const,
+  });
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
 }
 
 function toWindowsBashPath(path: string): string {
@@ -1749,9 +1764,10 @@ export const createFile = (
               // Read existing content first
               let existingContent = "";
               try {
-                existingContent = await sandbox.files.read(path, {
-                  user: "user" as const,
-                });
+                existingContent = await readSandboxTextForRewrite(
+                  sandbox,
+                  path,
+                );
               } catch (error) {
                 // Only a probe-confirmed missing file may start empty. Writing the
                 // appended text alone over an unread existing file would erase it.
@@ -1817,9 +1833,10 @@ export const createFile = (
               }
 
               // Read existing content
-              const originalContent = await sandbox.files.read(path, {
-                user: "user" as const,
-              });
+              const originalContent = await readSandboxTextForRewrite(
+                sandbox,
+                path,
+              );
 
               if (!originalContent) {
                 return {

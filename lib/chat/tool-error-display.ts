@@ -29,6 +29,7 @@ const TOOL_DISPLAY_NAMES: Record<string, string> = {
   "tool-start_finding_hunt": "Similar issue hunt",
   "tool-record_finding_hunt_candidate": "Similar issue hunt",
   "tool-complete_finding_hunt": "Similar issue hunt",
+  "tool-compose_bounty_report": "Bug bounty report",
   "tool-manage_schedules": "Schedules",
   "tool-shell": "Terminal",
   "tool-run_terminal_cmd": "Terminal",

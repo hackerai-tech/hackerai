@@ -68,6 +68,7 @@ import {
   FindingEvidenceBadge,
 } from "./FindingEvidenceBadge";
 import { FindingFollowupActions } from "./FindingFollowupActions";
+import { useFindingBountyReport } from "@/app/hooks/useFindingBountyReport";
 import { FindingRetestReminder } from "./FindingRetestReminder";
 import {
   FindingAgentRetests,
@@ -495,6 +496,7 @@ export function FindingDetail({
   }
   const retestState = useFindingRetestState(shownFindingId);
   const huntState = useFindingHuntState(shownFindingId);
+  const { data: bountyState } = useFindingBountyReport(shownFindingId);
   // The selected tab belongs to one finding; another finding opens on Overview.
   const [tabState, setTabState] = useState<{
     findingId?: string;
@@ -920,6 +922,7 @@ export function FindingDetail({
             surface={surface}
             retestState={retestState}
             huntState={huntState}
+            bountyState={bountyState}
             showSource={surface === "findings_page"}
             onCloseFinding={
               surface === "findings_page" && finding.status === "active"

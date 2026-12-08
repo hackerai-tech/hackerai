@@ -155,6 +155,72 @@ describe("useServerMessageQueue", () => {
     expect(result.current.messageQueue).toEqual([]);
   });
 
+  it("holds a previously listed draft through auth recovery until the queue confirms its disposition", async () => {
+    const { result, rerender } = render();
+    act(() => result.current.queueMessage("Already queued"));
+    await act(async () => {});
+    const { id } = result.current.messageQueue[0];
+    const storedRows = [
+      { id, text: "Already queued", sentAt: 1, fromSteer: false },
+    ];
+    mockRows = storedRows;
+    rerender();
+    expect(result.current.messageQueue[0].held).toBeUndefined();
+
+    mockAuth = { ...settledAuth, isRefreshing: true };
+    mockRows = [];
+    rerender();
+    expect(result.current.messageQueue).toEqual([
+      expect.objectContaining({ id, held: true }),
+    ]);
+
+    // A cached row can outlive the server's claim while auth is recovering.
+    mockRows = storedRows;
+    rerender();
+    expect(result.current.messageQueue).toEqual([
+      expect.objectContaining({ id, held: true, onServer: true }),
+    ]);
+
+    // A reconnect can settle auth before the subscription returns a snapshot.
+    mockAuth = settledAuth;
+    mockRows = undefined;
+    rerender();
+    expect(result.current.messageQueue).toEqual([
+      expect.objectContaining({ id, held: true }),
+    ]);
+
+    mockRows = [];
+    rerender();
+    expect(result.current.messageQueue).toEqual([]);
+    expect(mockEnqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds an acknowledged enqueue that auth recovery has not listed yet", async () => {
+    const { result, rerender } = render();
+    act(() => result.current.queueMessage("Saved before the snapshot"));
+    await act(async () => {});
+    const { id, held } = result.current.messageQueue[0];
+    expect(held).toBeUndefined();
+    expect(mockEnqueue).toHaveBeenCalledTimes(1);
+
+    mockAuth = { ...settledAuth, isRefreshing: true };
+    rerender();
+    expect(result.current.messageQueue).toEqual([
+      expect.objectContaining({ id, held: true }),
+    ]);
+
+    mockAuth = settledAuth;
+    mockRows = [
+      { id, text: "Saved before the snapshot", sentAt: 1, fromSteer: false },
+    ];
+    rerender();
+    expect(result.current.messageQueue[0]).toMatchObject({
+      id,
+      onServer: true,
+    });
+    expect(result.current.messageQueue[0].held).toBeUndefined();
+  });
+
   it("hides a removed message at once and removes it on the server", () => {
     mockRows = [{ id: "a", text: "Remove me", sentAt: 1, fromSteer: true }];
     const { result } = render();
@@ -193,6 +259,120 @@ describe("useServerMessageQueue", () => {
     mockRows = [{ id: "a", text: "Old", sentAt: 1, fromSteer: false }];
     rerender();
     expect(result.current.messageQueue[0].text).toBe("New");
+  });
+
+  it("keeps a saved message's edit behind the reload guard until its write settles", async () => {
+    let finishEdit!: () => void;
+    mockUpdate.mockImplementationOnce(
+      () => new Promise((resolve) => (finishEdit = () => resolve(null))),
+    );
+    mockRows = [{ id: "a", text: "Old", sentAt: 1, fromSteer: false }];
+    const { result, rerender } = renderHook(
+      ({ chatId }: { chatId: string }) =>
+        useServerMessageQueue({ userId: "user-1", chatId, enabled: true }),
+      { initialProps: { chatId: "chat-1" } },
+    );
+    expect(result.current.hasPendingDrafts()).toBe(false);
+
+    mockAuth = { ...settledAuth, isRefreshing: true };
+    rerender({ chatId: "chat-1" });
+    act(() => result.current.updateQueuedMessage("a", "New"));
+    expect(result.current.messageQueue[0].text).toBe("New");
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    mockAuth = settledAuth;
+    mockRows = [{ id: "a", text: "New", sentAt: 1, fromSteer: false }];
+    rerender({ chatId: "chat-1" });
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    mockRows = [];
+    rerender({ chatId: "chat-2" });
+    expect(result.current.hasPendingDrafts()).toBe(true);
+    await act(async () => finishEdit());
+    expect(result.current.hasPendingDrafts()).toBe(false);
+
+    mockRows = [{ id: "a", text: "New", sentAt: 1, fromSteer: false }];
+    rerender({ chatId: "chat-1" });
+    mockRows = [
+      {
+        id: "a",
+        text: "Later edit on another device",
+        sentAt: 1,
+        fromSteer: false,
+      },
+    ];
+    rerender({ chatId: "chat-1" });
+    expect(result.current.messageQueue[0].text).toBe(
+      "Later edit on another device",
+    );
+  });
+
+  it("shows a newer server edit as soon as the local edit is acknowledged", async () => {
+    let finishEdit!: () => void;
+    mockUpdate.mockImplementationOnce(
+      () => new Promise((resolve) => (finishEdit = () => resolve(null))),
+    );
+    mockRows = [{ id: "a", text: "Original", sentAt: 1, fromSteer: false }];
+    const { result, rerender } = render();
+    act(() => result.current.updateQueuedMessage("a", "My edit"));
+
+    // Convex can deliver a snapshot after both writes, then acknowledge ours.
+    mockRows = [{ id: "a", text: "Other device", sentAt: 1, fromSteer: false }];
+    rerender();
+    expect(result.current.messageQueue[0].text).toBe("My edit");
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    await act(async () => finishEdit());
+    expect(result.current.messageQueue[0].text).toBe("Other device");
+    expect(result.current.hasPendingDrafts()).toBe(false);
+  });
+
+  it("keeps an acknowledged edit in the draft shown while auth obscures its server row", async () => {
+    const { result, rerender } = render();
+    act(() => result.current.queueMessage("Original draft"));
+    await act(async () => {});
+    const { id } = result.current.messageQueue[0];
+    mockRows = [{ id, text: "Original draft", sentAt: 1, fromSteer: false }];
+    rerender();
+
+    mockAuth = { ...settledAuth, isRefreshing: true };
+    mockRows = [];
+    rerender();
+    await act(async () => result.current.updateQueuedMessage(id, "Saved edit"));
+
+    expect(result.current.messageQueue[0]).toMatchObject({
+      id,
+      text: "Saved edit",
+      held: true,
+    });
+    expect(result.current.hasPendingDrafts()).toBe(false);
+  });
+
+  it("keeps the latest queued edit when an earlier write fails and releases the guard on rejection", async () => {
+    let rejectEarlier!: (error: Error) => void;
+    let rejectLatest!: (error: Error) => void;
+    mockUpdate
+      .mockImplementationOnce(
+        () => new Promise((_resolve, reject) => (rejectEarlier = reject)),
+      )
+      .mockImplementationOnce(
+        () => new Promise((_resolve, reject) => (rejectLatest = reject)),
+      );
+    mockRows = [{ id: "a", text: "Old", sentAt: 1, fromSteer: false }];
+    const { result } = render();
+    act(() => result.current.updateQueuedMessage("a", "Earlier edit"));
+    act(() => result.current.updateQueuedMessage("a", "Latest edit"));
+    const rejection = new ConvexError({
+      code: "QUEUED_MESSAGE_SENDING",
+      message: "This message is already being sent.",
+    });
+    await act(async () => rejectEarlier(rejection));
+    expect(result.current.messageQueue[0].text).toBe("Latest edit");
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    await act(async () => rejectLatest(rejection));
+    expect(result.current.messageQueue[0].text).toBe("Old");
+    expect(result.current.hasPendingDrafts()).toBe(false);
   });
 
   it("removes a stored message on the server even before a snapshot lists it", async () => {
@@ -251,15 +431,132 @@ describe("useServerMessageQueue", () => {
     expect(result.current.messageQueue).toEqual([]);
   });
 
+  it("protects the local file path after a queued Desktop attachment is saved", async () => {
+    const { result, rerender } = render();
+    const attachment = {
+      type: "file",
+      name: "example.txt",
+      size: 7,
+      mediaType: "text/plain",
+      storage: "local-desktop",
+      localAttachmentId: "native-file",
+    } as const;
+    const files = [{ ...attachment, localPath: "/tmp/example.txt" }];
+    act(() => result.current.queueMessage("Attached file", files));
+    await act(async () => {});
+    const { id } = result.current.messageQueue[0];
+    expect(mockEnqueue).toHaveBeenCalledWith(
+      expect.objectContaining({ files: [attachment] }),
+    );
+    const storedRows = [
+      {
+        id,
+        text: "Attached file",
+        files: [attachment],
+        sentAt: 1,
+        fromSteer: false,
+      },
+    ];
+    mockRows = storedRows;
+    rerender();
+    expect(result.current.messageQueue[0].files).toEqual(files);
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    // A stale session can briefly see an empty server queue.
+    mockAuth = { ...settledAuth, isLoading: true, isAuthenticated: false };
+    mockRows = [];
+    rerender();
+    expect(result.current.messageQueue[0].files).toEqual(files);
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    mockAuth = settledAuth;
+    mockRows = storedRows;
+    rerender();
+    await act(async () => result.current.removeQueuedMessage(id));
+    expect(result.current.hasPendingDrafts()).toBe(false);
+  });
+
+  it("releases the reload guard after a removed draft's enqueue is rejected by the server", async () => {
+    let rejectEnqueue!: (error: Error) => void;
+    mockEnqueue.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => (rejectEnqueue = reject)),
+    );
+    const { result } = render();
+    act(() => result.current.queueMessage("Discard this draft"));
+    const { id } = result.current.messageQueue[0];
+    act(() => result.current.removeQueuedMessage(id));
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    await act(async () => {
+      rejectEnqueue(
+        new ConvexError({ code: "ACCESS_DENIED", message: "Chat not found" }),
+      );
+    });
+    expect(result.current.messageQueue).toEqual([]);
+    expect(result.current.hasPendingDrafts()).toBe(false);
+    expect(mockRemove).not.toHaveBeenCalled();
+  });
+
+  it("reconciles an uncertain enqueue failure before releasing a removed draft", async () => {
+    let rejectEnqueue!: (error: Error) => void;
+    let finishRemoval!: () => void;
+    mockEnqueue.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => (rejectEnqueue = reject)),
+    );
+    mockRemove.mockImplementationOnce(
+      () => new Promise((resolve) => (finishRemoval = () => resolve(null))),
+    );
+    const { result } = render();
+    act(() => result.current.queueMessage("Discard this draft"));
+    const { id } = result.current.messageQueue[0];
+    act(() => result.current.removeQueuedMessage(id));
+    await act(async () => rejectEnqueue(new Error("Response lost")));
+    expect(mockRemove).toHaveBeenCalledWith({ chatId: "chat-1", id });
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    await act(async () => finishRemoval());
+    expect(result.current.messageQueue).toEqual([]);
+    expect(result.current.hasPendingDrafts()).toBe(false);
+  });
+
+  it("shows a failed removal as held and lets the user retry it", async () => {
+    let rejectEnqueue!: (error: Error) => void;
+    mockEnqueue.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => (rejectEnqueue = reject)),
+    );
+    mockRemove.mockRejectedValueOnce(new Error("offline"));
+    const { result } = render();
+    act(() => result.current.queueMessage("Discard this draft"));
+    const { id } = result.current.messageQueue[0];
+    act(() => result.current.removeQueuedMessage(id));
+    await act(async () => rejectEnqueue(new Error("Response lost")));
+    expect(result.current.messageQueue).toEqual([
+      expect.objectContaining({ id, held: true }),
+    ]);
+    expect(result.current.hasPendingDrafts()).toBe(true);
+
+    await act(async () => result.current.removeQueuedMessage(id));
+    expect(mockRemove).toHaveBeenCalledTimes(2);
+    expect(mockEnqueue).toHaveBeenCalledTimes(1);
+    expect(result.current.messageQueue).toEqual([]);
+    expect(result.current.hasPendingDrafts()).toBe(false);
+  });
+
   it("shows a message again when removing its stored copy fails", async () => {
     let finishStore!: () => void;
+    let rejectRemoval!: () => void;
     mockEnqueue.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
           finishStore = () => resolve(null);
         }),
     );
-    mockRemove.mockRejectedValueOnce(new Error("offline"));
+    mockRemove.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectRemoval = () => reject(new Error("offline"));
+        }),
+    );
     const { result } = render();
     let id: string | undefined;
     act(() => {
@@ -270,9 +567,12 @@ describe("useServerMessageQueue", () => {
     expect(result.current.messageQueue).toEqual([]);
     await act(async () => finishStore());
     await waitFor(() => expect(mockRemove).toHaveBeenCalled());
+    expect(result.current.hasPendingDrafts()).toBe(true);
+    await act(async () => rejectRemoval());
     await waitFor(() =>
       expect(result.current.messageQueue.map((item) => item.id)).toEqual([id]),
     );
+    expect(result.current.hasPendingDrafts()).toBe(false);
   });
 
   it("shows a server send, and stops showing it when its claim expires", () => {

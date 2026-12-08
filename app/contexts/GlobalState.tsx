@@ -809,6 +809,17 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   const { queueBehavior, setQueueBehavior, agentSteeringEnabled } =
     useFollowUpBehavior(user?.id);
 
+  // The server queue uses the sandbox preference below. Read its latest
+  // committed draft check when the user clicks Reconnect.
+  const hasPendingServerDrafts = useRef<(() => boolean) | null>(null);
+  const hasPendingComposerWork = useCallback(
+    () =>
+      getUploadedFiles().length > 0 ||
+      queuesRef.current.size > 0 ||
+      hasPendingServerDrafts.current?.() === true,
+    [getUploadedFiles],
+  );
+
   // Tauri detection + sandbox preference (co-located in a custom hook)
   const {
     sandboxPreference,
@@ -818,7 +829,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     desktopBridgeStatus,
     desktopEnvironmentId,
     retryDesktopBridge,
-  } = useSandboxPreference(!!user, user?.id);
+  } = useSandboxPreference(!!user, user?.id, hasPendingComposerWork);
 
   const [agentPermissionMode, setAgentPermissionMode] =
     useState<AgentPermissionMode>(() => readAgentPermissionMode());
@@ -2048,6 +2059,10 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     enabled: agentSteeringEnabled,
     settings: queueSettings,
   });
+  const hasPendingDrafts = serverQueue.hasPendingDrafts;
+  useLayoutEffect(() => {
+    hasPendingServerDrafts.current = hasPendingDrafts;
+  }, [hasPendingDrafts]);
   // Messages queued while the rollout was still loading move to the server
   // queue once steering turns on, so none are dropped by the switch.
   const adoptLocalMessages = serverQueue.adoptLocalMessages;

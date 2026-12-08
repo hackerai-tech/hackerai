@@ -55,6 +55,14 @@ export const CLOUD_WORKSPACE_MEMORY_RESTORE_REFUSED_MESSAGE =
   "Your cloud workspace could not resume from its saved state and needs recovery before it can be used. Files already saved to its disk are preserved." +
   DISABLED_MESSAGES.workspace_recovery_required.agent;
 
+/**
+ * A paused workspace whose last two resumes timed out. No resume is sent: each
+ * would wait for the same unresponsive workspace and delay its recovery.
+ */
+export const CLOUD_WORKSPACE_RESUME_TIMEOUT_HOLD_MESSAGE =
+  "Your cloud workspace did not finish resuming after repeated attempts and needs recovery before it can be used. Files already saved to its disk are preserved." +
+  DISABLED_MESSAGES.workspace_recovery_required.agent;
+
 /** Model-only suffixes that the Computer sidebar removes before display. */
 export const CLOUD_UNAVAILABLE_AGENT_GUIDANCE: readonly string[] = [
   COOLDOWN_AGENT_GUIDANCE,

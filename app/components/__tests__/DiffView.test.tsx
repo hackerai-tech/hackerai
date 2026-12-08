@@ -543,3 +543,43 @@ it.each([
   );
   expect(mockEditorLanguages.at(-1)).toBe(expected);
 });
+
+it("moves between the Diff, Original and Modified tabs with arrow, Home and End keys", () => {
+  render(
+    <DiffView
+      originalContent="alpha=1"
+      modifiedContent="alpha=2"
+      language="text"
+    />,
+  );
+  expect(
+    screen.getByRole("tablist", { name: "Diff view" }),
+  ).toBeInTheDocument();
+  const tab = (name: string) => screen.getByRole("tab", { name });
+  const expectSelected = (name: string) => {
+    for (const other of ["Diff", "Original", "Modified"]) {
+      expect(tab(other)).toHaveAttribute(
+        "aria-selected",
+        String(other === name),
+      );
+      expect(tab(other).tabIndex).toBe(other === name ? 0 : -1);
+    }
+    expect(tab(name)).toHaveFocus();
+  };
+  expect(tab("Diff").tabIndex).toBe(0);
+  expect(tab("Original").tabIndex).toBe(-1);
+  expect(tab("Modified").tabIndex).toBe(-1);
+
+  fireEvent.keyDown(tab("Diff"), { key: "ArrowRight" });
+  expectSelected("Original");
+  expect(screen.getByText("alpha=1")).toBeInTheDocument();
+  fireEvent.keyDown(tab("Original"), { key: "End" });
+  expectSelected("Modified");
+  expect(screen.getByText("alpha=2")).toBeInTheDocument();
+  fireEvent.keyDown(tab("Modified"), { key: "ArrowRight" });
+  expectSelected("Diff");
+  fireEvent.keyDown(tab("Diff"), { key: "ArrowLeft" });
+  expectSelected("Modified");
+  fireEvent.keyDown(tab("Modified"), { key: "Home" });
+  expectSelected("Diff");
+});

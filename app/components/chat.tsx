@@ -120,6 +120,7 @@ import { useContextDetailsPreference } from "@/app/hooks/useContextDetailsPrefer
 import type { ContextMeterData } from "./ChatContextDetails";
 import { getLatestAgentLongAssistantMessageForPartialSave } from "@/lib/chat/agent-partial-save-snapshot";
 import { toast } from "sonner";
+import { isUnavailableLocalAttachment } from "@/lib/chat/queued-message";
 import {
   addAuthenticatedExceptionStep,
   captureAuthenticatedEvent,
@@ -3189,6 +3190,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       messageQueue.length > 0 &&
       !messageQueue[0].deliveryStatus &&
       !messageQueue[0].held &&
+      !messageQueue[0].files?.some(isUnavailableLocalAttachment) &&
       // The server is sending a queued message: wait for its run.
       !messageQueue.some((message) => message.dispatching) &&
       !headWaitsForServer &&

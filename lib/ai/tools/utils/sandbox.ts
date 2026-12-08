@@ -114,6 +114,8 @@ export class E2BAcquisitionError extends Error {
       e2b_connect_reported_status?: CloudErrorContext["cloud_http_status"];
       e2b_connect_type_error_signal?: CloudErrorContext["cloud_type_error_signal"];
       e2b_connect_transport_code?: CloudErrorContext["cloud_transport_code"];
+      /** Set when no resume was sent: see resumeTimeoutHoldActive. */
+      cloud_resume_timeout_hold?: true;
     },
     /** Closed SDK class of the replaced provider error; drives retry policy. */
     readonly errorKind: ReturnType<typeof getE2BErrorKind> = "other_error",

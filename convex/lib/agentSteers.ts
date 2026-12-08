@@ -27,7 +27,8 @@ export async function settleSteer(
 
 /**
  * Chat deletion removes steers with the rest of the chat's content. True
- * when the batch was full, so the caller deletes again before the chat row.
+ * when it deleted any, so the caller ends the transaction and deletes again
+ * before anything else.
  */
 export async function deleteAgentSteersForChat(
   ctx: MutationCtx,
@@ -38,7 +39,7 @@ export async function deleteAgentSteersForChat(
     .withIndex("by_chat_id", (q) => q.eq("chat_id", chatId))
     .take(AGENT_STEER_SCAN_LIMIT);
   for (const row of rows) await ctx.db.delete(row._id);
-  return rows.length === AGENT_STEER_SCAN_LIMIT;
+  return rows.length > 0;
 }
 
 async function findSteerRow(

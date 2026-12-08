@@ -2,8 +2,14 @@ jest.mock("../cloud-workspace-routing", () => ({
   resolveCloudWorkspaceRegion: jest.fn(),
 }));
 import { resolveCloudWorkspaceRegion } from "../cloud-workspace-routing";
-jest.mock("@/lib/cloud-recovery/store", () => ({ readFailures: jest.fn() }));
-import { readFailures } from "@/lib/cloud-recovery/store";
+jest.mock("@/lib/cloud-recovery/store", () => ({
+  readFailures: jest.fn(),
+  resumeTimeoutHoldActive: jest.fn(),
+}));
+import {
+  readFailures,
+  resumeTimeoutHoldActive,
+} from "@/lib/cloud-recovery/store";
 jest.mock("@/lib/cloud-network/service", () => ({
   readNetworkSettings: jest.fn(async () => null),
   ensureCloudNetwork: jest.fn(async () => {}),
@@ -14,7 +20,7 @@ jest.mock("@/lib/cloud-network/service", () => ({
 }));
 import { ensureCloudNetwork } from "@/lib/cloud-network/service";
 import { CloudAcquisitionBudget } from "../cloud-acquisition-budget";
-import type { Sandbox } from "@e2b/code-interpreter";
+import { Sandbox } from "@e2b/code-interpreter";
 import { ensureCloudSandboxConnection } from "../cloud-sandbox";
 import { ensureSandboxConnection, E2BAcquisitionError } from "../sandbox";
 import { phLogger } from "@/lib/posthog/server";
@@ -25,11 +31,19 @@ import {
 } from "../cloud-workspace-guard";
 
 jest.mock("@e2b/code-interpreter", () => ({
-  Sandbox: { list: jest.fn(), kill: jest.fn() },
+  Sandbox: { list: jest.fn(), kill: jest.fn(), getInfo: jest.fn() },
 }));
 jest.mock("../sandbox", () => ({
   ensureSandboxConnection: jest.fn(),
-  E2BAcquisitionError: class E2BAcquisitionError extends Error {},
+  E2BAcquisitionError: class E2BAcquisitionError extends Error {
+    constructor(
+      message: string,
+      readonly diagnostics?: Record<string, unknown>,
+    ) {
+      super(message);
+      this.name = "E2BAcquisitionError";
+    }
+  },
 }));
 jest.mock("../cloud-workspace-guard", () => ({
   ...jest.requireActual("../cloud-workspace-guard"),
@@ -1034,4 +1048,114 @@ it("pins ordinary retries to a failed workspace even if discovery would return e
     if (original === undefined) delete process.env.CLOUD_DISK_RECOVERY_TARGETS;
     else process.env.CLOUD_DISK_RECOVERY_TARGETS = original;
   }
+});
+
+describe("a workspace whose last two resumes timed out", () => {
+  const held = {
+    ...recovered,
+    sourceId: "hung-paused",
+    destinationId: "hung-paused",
+    origin: "adopted" as const,
+  };
+  beforeEach(() => {
+    read.mockResolvedValue(held);
+    available.mockResolvedValue(undefined);
+    jest.mocked(readFailures).mockResolvedValue({
+      sandboxId: "hung-paused",
+      region: "us-east-1",
+    } as never);
+  });
+
+  const providerState = (state: string, sandboxId = "hung-paused") =>
+    jest
+      .mocked(Sandbox.getInfo)
+      .mockResolvedValue({ sandboxId, state } as never);
+
+  it("sends no resume and routes the run to recovery", async () => {
+    jest.mocked(resumeTimeoutHoldActive).mockResolvedValue(true);
+    providerState("paused");
+    const publish = jest.fn();
+    const failure = await ensureCloudSandboxConnection({
+      userId: "user-1",
+      setSandbox: publish,
+      context: { triggerRegion: "us-east-1", triggerRunId: "run-1" },
+    }).catch((error) => error);
+    expect(failure.message).toContain("needs recovery");
+    expect(failure.message).not.toMatch(
+      /temporarily unavailable|retry shortly/,
+    );
+    expect(jest.mocked(resumeTimeoutHoldActive)).toHaveBeenCalledWith(
+      "user-1",
+      expect.objectContaining({ sandboxId: "hung-paused" }),
+      "hung-paused",
+    );
+    // No provider request, and no activity that would delay recovery.
+    expect(ensure).not.toHaveBeenCalled();
+    expect(available).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+    expect(failedEvents()).toEqual([
+      expect.objectContaining({
+        cloud_resume_timeout_hold: true,
+        e2b_phase: "connect",
+        trigger_run_id: "run-1",
+      }),
+    ]);
+  });
+
+  it.each([
+    ["E2B reports it running", () => providerState("running")],
+    ["E2B reports another sandbox", () => providerState("paused", "other")],
+    [
+      "the state cannot be read",
+      () =>
+        jest.mocked(Sandbox.getInfo).mockRejectedValue(new Error("timeout")),
+    ],
+  ])(
+    "connects normally when %s, since a timed-out resume can still finish",
+    async (_label, arrange) => {
+      jest.mocked(resumeTimeoutHoldActive).mockResolvedValue(true);
+      arrange();
+      ensure.mockRejectedValueOnce(new Error("stop after hold check"));
+      await expect(
+        ensureCloudSandboxConnection({
+          userId: "user-1",
+          setSandbox: jest.fn(),
+          context: { triggerRegion: "us-east-1" },
+        }),
+      ).rejects.toThrow("stop after hold check");
+      expect(available).toHaveBeenCalledWith("user-1", "hung-paused");
+      expect(ensure).toHaveBeenCalled();
+    },
+  );
+
+  it("resumes as before when the hold does not apply", async () => {
+    jest.mocked(resumeTimeoutHoldActive).mockResolvedValue(false);
+    ensure.mockRejectedValueOnce(new Error("504 gateway timeout"));
+    await expect(
+      ensureCloudSandboxConnection({
+        userId: "user-1",
+        setSandbox: jest.fn(),
+        context: { triggerRegion: "us-east-1" },
+      }),
+    ).rejects.toThrow("504 gateway timeout");
+    expect(available).toHaveBeenCalledWith("user-1", "hung-paused");
+    expect(ensure).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ destinationId: "hung-paused" }),
+    );
+  });
+
+  it("never consults the hold without recorded failures", async () => {
+    jest.mocked(readFailures).mockResolvedValue(null);
+    ensure.mockRejectedValueOnce(new Error("stop after routing"));
+    await expect(
+      ensureCloudSandboxConnection({
+        userId: "user-1",
+        setSandbox: jest.fn(),
+        context: { triggerRegion: "us-east-1" },
+      }),
+    ).rejects.toThrow("stop after routing");
+    expect(jest.mocked(resumeTimeoutHoldActive)).not.toHaveBeenCalled();
+    expect(jest.mocked(Sandbox.getInfo)).not.toHaveBeenCalled();
+  });
 });

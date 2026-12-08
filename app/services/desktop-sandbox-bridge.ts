@@ -3,7 +3,7 @@ import {
   registerDesktopCommand,
   wasDesktopRunStopped,
 } from "./desktop-command-cancellation";
-import { AcknowledgedCommandOutput } from "@/lib/centrifugo/acknowledged-command-output";
+import { AcknowledgedCommandOutput } from "@/packages/local/src/acknowledged-command-output";
 import {
   DESKTOP_SESSION_CHALLENGE,
   DESKTOP_SESSION_ENDED,

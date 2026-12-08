@@ -371,6 +371,24 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
         candidates: [],
       },
     ],
+    finding_bounty_reports: [
+      {
+        _id: "bounty-report-user",
+        user_id: userId,
+        chat_id: "chat-1",
+        finding_id: "finding-1",
+        version: 1,
+        created_at: 1,
+      },
+      {
+        _id: "bounty-report-other",
+        user_id: otherUserId,
+        chat_id: "chat-other-id",
+        finding_id: "finding-other",
+        version: 1,
+        created_at: 1,
+      },
+    ],
     finding_retest_recipes: [
       {
         _id: "retest-recipe-user",
@@ -1026,6 +1044,12 @@ describe("userDeletion", () => {
     ).toBeUndefined();
     expect(
       row(tables, "finding_variant_hunts", "variant-hunt-other"),
+    ).toMatchObject({ user_id: "user_other" });
+    expect(
+      row(tables, "finding_bounty_reports", "bounty-report-user"),
+    ).toBeUndefined();
+    expect(
+      row(tables, "finding_bounty_reports", "bounty-report-other"),
     ).toMatchObject({ user_id: "user_other" });
     expect(
       row(tables, "local_sandbox_heartbeats", "heartbeat-other"),

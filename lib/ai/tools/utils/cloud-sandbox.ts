@@ -1,6 +1,10 @@
 import { resolveCloudWorkspaceRegion } from "./cloud-workspace-routing";
 import { DEFAULT_TRIGGER_RUN_REGION } from "@/lib/api/trigger-region";
-import { readFailures } from "@/lib/cloud-recovery/store";
+import {
+  readFailures,
+  resumeTimeoutHoldActive,
+} from "@/lib/cloud-recovery/store";
+import { CLOUD_WORKSPACE_RESUME_TIMEOUT_HOLD_MESSAGE } from "./cloud-unavailability-message";
 import {
   ensureCloudNetwork,
   parseCloudNetworkSuboperation,
@@ -206,6 +210,32 @@ export async function ensureCloudSandboxConnection(options: {
         (state?.phase === "e2b" && state.destinationId !== failed.sandboxId))
     )
       throw new CloudWorkspaceUnavailableError();
+    // Checked before activity is registered: recovery needs 15 quiet minutes.
+    // A timed-out resume can still finish at E2B, so hold only while the
+    // workspace is verifiably paused; a read failure resumes normally.
+    if (
+      failed &&
+      destinationId === failed.sandboxId &&
+      (await resumeTimeoutHoldActive(options.userId, failed, destinationId)) &&
+      (await Sandbox.getInfo(destinationId, {
+        ...getE2BClusterRouting(workspaceRegion).createCluster
+          .connectionOptions,
+        requestTimeoutMs: 10_000,
+      }).then(
+        (info) => info.sandboxId === destinationId && info.state === "paused",
+        () => false,
+      ))
+    ) {
+      options.signal?.throwIfAborted();
+      throw new E2BAcquisitionError(
+        CLOUD_WORKSPACE_RESUME_TIMEOUT_HOLD_MESSAGE,
+        {
+          e2b_phase: "connect",
+          e2b_error_category: "permanent",
+          cloud_resume_timeout_hold: true,
+        },
+      );
+    }
     // Ordinary retries must remain pinned to the known failed workspace. A
     // temporarily empty inventory cannot authorize an empty replacement.
     // Register activity before any provider connect or create. The recovery

@@ -101,7 +101,7 @@ export async function retireQueuedMessage(
     await ctx.db.delete(row._id);
 }
 
-/** True when the batch was full, so the caller deletes again. */
+/** True when it deleted any, so the caller ends the transaction and deletes again. */
 export async function deleteQueuedMessagesForChat(
   ctx: MutationCtx,
   chatId: string,
@@ -111,5 +111,5 @@ export async function deleteQueuedMessagesForChat(
     .withIndex("by_chat_and_sent", (q) => q.eq("chat_id", chatId))
     .take(QUEUED_MESSAGE_DELETE_BATCH);
   for (const row of rows) await ctx.db.delete(row._id);
-  return rows.length === QUEUED_MESSAGE_DELETE_BATCH;
+  return rows.length > 0;
 }

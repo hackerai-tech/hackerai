@@ -36,6 +36,7 @@ import {
   getCloudSandboxProviderForInstance,
   isCentrifugoSandbox,
   isE2BSandbox,
+  hostRecoversSession,
   type ConnectionInfo,
 } from "./sandbox-types";
 import { refreshE2BSandboxLeaseBestEffort } from "./sandbox";
@@ -372,10 +373,12 @@ export class HybridSandboxManager implements SandboxManager {
         this.sandbox.getConnectionId() === this.currentConnectionId
           ? this.sandbox
           : undefined;
-      // Without known Desktop metadata the watch keeps fail-closed departure.
+      // Without known host metadata the watch keeps fail-closed departure.
+      const info = sandbox?.getConnectionInfo();
       this.watchRunConnection({
         connectionId: this.currentConnectionId,
-        isDesktop: sandbox?.getConnectionInfo().isDesktop,
+        isDesktop: info?.isDesktop,
+        capabilities: info?.capabilities,
       });
     }
     return () => {
@@ -433,7 +436,10 @@ export class HybridSandboxManager implements SandboxManager {
   }
 
   private watchRunConnection(
-    connection: Pick<ConnectionInfo, "connectionId" | "isDesktop">,
+    connection: Pick<
+      ConnectionInfo,
+      "connectionId" | "isDesktop" | "capabilities"
+    >,
   ): void {
     if (this.localConnectionLost) throw this.localConnectionLost;
     if (!this.onLocalConnectionLost) return;
@@ -448,8 +454,9 @@ export class HybridSandboxManager implements SandboxManager {
       onLost: (error) => {
         this.loseRunConnection(error);
       },
-      // CLI hosts never answer a session proof; any departure stays terminal.
-      ...(connection.isDesktop === true && {
+      // A host that cannot prove its session never answers a challenge, so
+      // its departure stays terminal.
+      ...(hostRecoversSession(connection) && {
         desktopSession: {
           publishedCommands: () =>
             [...this.gatedSandboxes].flatMap((sandbox) =>
