@@ -44,7 +44,10 @@ Commands run directly on your OS without any isolation. Only connect machines yo
 From 0.9.0, a short network or relay interruption no longer ends the Agent run
 using this computer. The client reconnects on its own, the run waits up to two
 minutes for it, and output produced meanwhile is delivered once it is back.
-Commands are never run a second time. Stopping the client on purpose (Ctrl+C or
+That output is kept within limits: until 30 seconds after the command's own time
+limit, and up to 8 MiB of undelivered output per command. Past either limit the Agent is told the
+output could not be recovered. Commands are never run a second time. Stopping
+the client on purpose (Ctrl+C or
 closing its terminal) tells a waiting run to end immediately. If that notice
 cannot be delivered, for example because the client is offline, the run ends
 when its wait runs out. Details:
