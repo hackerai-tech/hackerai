@@ -648,7 +648,11 @@ export const ComputerSidebarBase: React.FC<ComputerSidebarProps> = ({
         e.currentTarget.querySelectorAll<HTMLElement>(
           'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
         ),
-      ).filter((element) => element.getClientRects().length > 0);
+      ).filter(
+        // Roving tabs keep unselected tabs at tabIndex -1; they are not stops.
+        (element) =>
+          element.tabIndex >= 0 && element.getClientRects().length > 0,
+      );
       const firstElement = focusableElements[0];
       const lastElement = focusableElements.at(-1);
       if (e.shiftKey && document.activeElement === firstElement) {
