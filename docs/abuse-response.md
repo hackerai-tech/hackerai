@@ -427,14 +427,18 @@ abuse categories, a confidence and the numbers of the messages that support an
 `abuse` verdict. An `abuse` label is kept only with a category and in-range
 message numbers that include a user message; assistant output alone does not
 count. Otherwise the task records `insufficient_evidence` with low confidence.
-The task uses the message numbers in memory to check the label. When Ergo's
-content filter ends the request, either as the finish status or as a
-structured-output error carrying it, the same redacted prompt goes once to
+`other_abuse` names no specific conduct, so an `abuse` label whose only
+category is `other_abuse` is recorded as `suspicious`.
+The task uses the message numbers in memory to check the label. When the Ergo
+request ends without a usable answer (a content filter, provider error,
+output limit or unparseable output), the same redacted prompt goes once to
 DeepSeek V4.1 Flash (`deepseek/deepseek-v4.1-flash-1017`) through OpenRouter
 with zero data retention, `require_parameters`, the same output limit and
-schema, and SDK retries disabled. Its label passes the same checks. No other
-failure falls back. A second refusal ends the review with `content_filter`;
-any other failure, from either model, ends it with `unavailable`.
+schema, and SDK retries disabled. Its label passes the same checks. A parsed
+Ergo answer that fails the label schema does not fall back. A second refusal
+ends the review with `content_filter`; any other DeepSeek failure ends it
+with `unavailable`. The enforcement confirmation keeps its own routing: it
+falls back only after a content-filter refusal.
 The `new_payer_ai_reviewed` PostHog event stores the labels, the review status,
 the route that answered (`ergo` or `deepseek`), a shadow disposition and
 message counts; message text, cited message numbers and model prose are never
@@ -521,7 +525,31 @@ Receipts are deleted with the account and expire after 90 days.
 
 `newPayerEnforcementReport.daily` with `includeReviews: true` (the CLI's
 `--include-reviews`) adds `reviews` and its own `reviewsTruncated` for
-receipts recorded in the window; without it the result is unchanged.
+receipts recorded in the window. It also adds `supportBans`, with
+`supportBansTruncated`: support `security_abuse` restrictions created in the
+window other than this policy's own, such as an owner's manual ban (`origin:
+"manual"` for source IDs starting `support:security-abuse:`). Each row has the
+account, creation time, restriction and ban-email status, and whether the
+account has a retained review receipt, never the operator's reason or source
+reference. Without the flag the result is unchanged.
+
+#### Automatic sealed explanation
+
+A run that has just recorded a receipt whose labels name a shadow category
+(disposition `would_flag` or `manual_review`) queues one
+`new-payer-review-auto-explain` run, with an idempotency key per invoice and
+explanation version. It is a no-op until the Production or Preview Trigger
+environment has `NEW_PAYER_EXPLAIN_REPORT_PUBLIC_KEY`, the operator's base64
+SPKI report key; the risk run then reports `explanation: "not_configured"`.
+The explanation task applies the receipt's own run, environment, deployment
+and identifier gates before it reads anything. It runs the manual
+explanation below once, without retries, and
+`newPayerReviews.recordExplanation` attaches the closed status, coverage,
+reported charge and sealed report to that receipt at most once. Convex
+accepts it only within a day of a flagged review in a shadow category, for
+the same account, payment time and run, and checks the envelope's lengths.
+The report shows it as `explanation` on the review row; only the operator's
+private key opens it. It never acts on the account or feeds enforcement.
 
 #### Paired shadow comparison
 
@@ -553,11 +581,14 @@ and the account binding before selecting a case.
 The manual-only `new-payer-review-explain` Trigger task explains one account.
 An operator supplies `userId`, `paidAt` in milliseconds and
 `reportPublicKey`. The task uses the worker's configured Convex deployment.
-It reads the same bounded message window as the automatic review and can
-include all 120 messages returned by Convex. It applies the same credential
+It reads the automatic review's message window with a longer explanation read:
+up to 120 messages of up to 16,000 characters each, stopping at the
+500,000-character explanation budget, so one long request does not leave the
+explanation's coverage partial. It applies the same credential
 redaction and abuse policy and makes one Bedrock-only Ergo request with
 zero-data-retention requested and SDK retries disabled. It falls back to
-DeepSeek exactly as the automatic review does, also without SDK retries. The
+DeepSeek after any Ergo failure, as the automatic review does, also without
+SDK retries. The
 answering route and the shadow disposition, computed by the same helper from
 the explanation's checked labels and coverage, appear only inside the sealed
 report.

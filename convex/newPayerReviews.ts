@@ -8,8 +8,12 @@ import {
   newPayerReviewVerdictValidator,
   newPayerReviewCoverageValidator,
   newPayerShadowComparisonInputValidator,
+  newPayerReviewExplanationInputValidator,
 } from "./lib/newPayerEnforcementValidators";
-import { isNewPayerIdentifier } from "../lib/abuse/new-payer-enforcement-policy";
+import {
+  isNewPayerIdentifier,
+  NEW_PAYER_ENFORCEMENT_CATEGORIES,
+} from "../lib/abuse/new-payer-enforcement-policy";
 import {
   NEW_PAYER_ABUSE_CATEGORIES,
   newPayerReviewFactsFrom,
@@ -284,6 +288,123 @@ export const recordShadowComparison = mutation({
     const comparison = coherentShadowComparison(receipt, args.comparison, now);
     if (!comparison) return ineligible;
     await ctx.db.patch(receipt._id, { shadow_comparison: comparison });
+    return { status: "recorded" as const };
+  },
+});
+
+const EXPLANATION_VERSION = /^new-payer-review-explain-v[0-9]{1,4}$/;
+/** Queued right after the receipt; allow for a backed-up queue. */
+const MAX_EXPLANATION_DELAY_MS = 24 * 60 * 60 * 1000;
+/** One bounded explanation; a larger reported charge is not trusted. */
+const MAX_EXPLANATION_CHARGE_USD = 10;
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+/**
+ * Exact base64 lengths of a 2048-bit RSA-wrapped key, a 12-byte nonce and a
+ * 16-byte tag, and a ciphertext bound far above the explanation's capped
+ * findings and prose.
+ */
+const SEALED_LENGTHS = { wrappedKey: 344, iv: 16, tag: 24 } as const;
+const MAX_SEALED_CIPHERTEXT_CHARS = 64 * 1024;
+
+type ExplanationInput = Infer<typeof newPayerReviewExplanationInputValidator>;
+
+const wellFormedSealedReport = (report: ExplanationInput["report"]) =>
+  !!report &&
+  (Object.keys(SEALED_LENGTHS) as Array<keyof typeof SEALED_LENGTHS>).every(
+    (field) =>
+      report[field].length === SEALED_LENGTHS[field] &&
+      BASE64.test(report[field]),
+  ) &&
+  report.ciphertext.length > 0 &&
+  report.ciphertext.length <= MAX_SEALED_CIPHERTEXT_CHARS &&
+  BASE64.test(report.ciphertext);
+
+/**
+ * Attach the automatic sealed explanation to one flagged review receipt, at
+ * most once. Only the explanation task calls this, with the service key,
+ * for the receipt its scheduled run recorded: the receipt must exist for
+ * this invoice, account, payment time and run, be labeled abuse or
+ * suspicious in a shadow category, be recent, and belong to an account not
+ * being deleted. The report is ciphertext only the operator key opens; a
+ * sealed status always carries one and every other status none. It shares
+ * the receipt's deletion and retention and never feeds enforcement.
+ */
+export const recordExplanation = mutation({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    stripeInvoiceId: v.string(),
+    paidAt: v.number(),
+    runId: v.string(),
+    explanation: newPayerReviewExplanationInputValidator,
+  },
+  returns: v.object({
+    status: v.union(
+      v.literal("recorded"),
+      v.literal("existing"),
+      v.literal("ineligible"),
+    ),
+  }),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const now = Date.now();
+    const ineligible = { status: "ineligible" as const };
+    const input = args.explanation;
+    if (
+      !isNewPayerIdentifier("user", args.userId) ||
+      !isNewPayerIdentifier("invoice", args.stripeInvoiceId) ||
+      !isNewPayerIdentifier("run", args.runId) ||
+      !EXPLANATION_VERSION.test(input.version) ||
+      (input.status === "sealed") !== (input.report !== undefined) ||
+      (input.report !== undefined && !wellFormedSealedReport(input.report))
+    )
+      return ineligible;
+    const receipt = await ctx.db
+      .query("new_payer_reviews")
+      .withIndex("by_invoice", (q) =>
+        q.eq("stripe_invoice_id", args.stripeInvoiceId),
+      )
+      .first();
+    if (
+      !receipt ||
+      receipt.user_id !== args.userId ||
+      receipt.paid_at !== args.paidAt ||
+      receipt.trigger_run_id !== args.runId
+    )
+      return ineligible;
+    if (receipt.explanation) return { status: "existing" as const };
+    const flagged =
+      receipt.status === "labeled" &&
+      (receipt.verdict === "abuse" || receipt.verdict === "suspicious") &&
+      receipt.categories.some((category) =>
+        (NEW_PAYER_ENFORCEMENT_CATEGORIES as readonly string[]).includes(
+          category,
+        ),
+      );
+    if (
+      !flagged ||
+      now < receipt.reviewed_at - CLOCK_SKEW_MS ||
+      now > receipt.reviewed_at + MAX_EXPLANATION_DELAY_MS ||
+      (await isUserDeletionFenced(ctx.db, args.userId))
+    )
+      return ineligible;
+    const usd = input.providerReportedUsd;
+    await ctx.db.patch(receipt._id, {
+      explanation: {
+        version: input.version,
+        status: input.status,
+        coverage: input.coverage,
+        ...(input.report ? { report: input.report } : {}),
+        cost:
+          usd !== undefined &&
+          Number.isFinite(usd) &&
+          usd >= 0 &&
+          usd <= MAX_EXPLANATION_CHARGE_USD
+            ? { status: "reported" as const, usd }
+            : { status: "unknown" as const },
+        explainedAt: now,
+      },
+    });
     return { status: "recorded" as const };
   },
 });

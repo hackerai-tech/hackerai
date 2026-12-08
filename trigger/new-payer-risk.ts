@@ -1,4 +1,4 @@
-import { logger, schemaTask } from "@trigger.dev/sdk";
+import { idempotencyKeys, logger, schemaTask, tasks } from "@trigger.dev/sdk";
 import { v5 as uuidv5 } from "uuid";
 import { z } from "zod";
 import { api } from "@/convex/_generated/api";
@@ -38,6 +38,13 @@ import {
   runNewPayerShadowComparison,
 } from "@/lib/abuse/new-payer-shadow-comparison";
 import { NEW_PAYER_SHADOW_COMPARISON_FLAG } from "@/lib/abuse/new-payer-shadow-comparison-labels";
+import { NEW_PAYER_EXPLAIN_VERSION } from "@/lib/abuse/new-payer-explain";
+import {
+  NEW_PAYER_EXPLAIN_PUBLIC_KEY_ENV,
+  wantsNewPayerAutoExplanation,
+  type NewPayerAutoExplainPayload,
+} from "@/lib/abuse/new-payer-auto-explain";
+import type { newPayerReviewAutoExplainTask } from "./new-payer-review-auto-explain";
 
 const MAX_DURATION_SECONDS = 5 * 60;
 
@@ -79,7 +86,9 @@ export type NewPayerRiskPayload = z.infer<typeof newPayerRiskPayloadSchema>;
  * report receipt; its outcome never changes, retries or repeats anything.
  * Only once this run records that receipt, a flagged paired shadow
  * comparison may add one candidate review of the same prompt to it; see
- * `lib/abuse/new-payer-shadow-comparison.ts`.
+ * `lib/abuse/new-payer-shadow-comparison.ts`. A recorded review naming a
+ * shadow category also queues one sealed explanation for the operator; see
+ * `trigger/new-payer-review-auto-explain.ts`.
  */
 export const newPayerRiskScoreTask = schemaTask({
   id: "new-payer-risk-score",
@@ -280,6 +289,38 @@ export const newPayerRiskScoreTask = schemaTask({
     });
     // Closed status only; never labels, prompts or model text.
     logger.info("New payer shadow comparison", { status: shadowComparison });
+
+    let explanation: "queued" | "not_configured" | "unavailable" | undefined;
+    if (wantsNewPayerAutoExplanation(receipt, result)) {
+      const explainPayload: NewPayerAutoExplainPayload = {
+        convexUrl: payload.convexUrl,
+        userId: payload.userId,
+        stripeInvoiceId: payload.stripeInvoiceId,
+        paidAt: payload.payment.paidAt,
+        reviewRunId: ctx.run.id,
+      };
+      if (!process.env[NEW_PAYER_EXPLAIN_PUBLIC_KEY_ENV]?.trim())
+        explanation = "not_configured";
+      else
+        try {
+          await tasks.trigger<typeof newPayerReviewAutoExplainTask>(
+            "new-payer-review-auto-explain",
+            explainPayload,
+            {
+              // Global: at most one explanation per invoice and version.
+              idempotencyKey: await idempotencyKeys.create(
+                `new-payer-explain:${payload.stripeInvoiceId}:${NEW_PAYER_EXPLAIN_VERSION}`,
+                { scope: "global" },
+              ),
+            },
+          );
+          explanation = "queued";
+        } catch {
+          // The receipt stands without an explanation; never retry the run.
+          explanation = "unavailable";
+        }
+      logger.info("New payer explanation", { status: explanation });
+    }
     return {
       version: NEW_PAYER_RISK_VERSION,
       ...score,
@@ -287,6 +328,7 @@ export const newPayerRiskScoreTask = schemaTask({
       ...(enforcement ? { enforcement } : {}),
       reviewReceipt: receipt,
       shadowComparison,
+      ...(explanation ? { explanation } : {}),
     };
   },
 });

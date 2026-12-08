@@ -29,7 +29,12 @@ export const newPayerReviewExplainTask = schemaTask({
 
     const excerpt = await createServiceConvexClient(convexUrl).query(
       api.newPayerRisk.reviewMessages,
-      { serviceKey, userId: payload.userId, paidAt: payload.paidAt },
+      {
+        serviceKey,
+        userId: payload.userId,
+        paidAt: payload.paidAt,
+        read: "explanation",
+      },
     );
     return explainNewPayer({
       messages: excerpt.messages,

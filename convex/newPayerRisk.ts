@@ -93,7 +93,17 @@ export const usageSummary = query({
 
 /** Text messages returned for one review. */
 const MAX_REVIEW_MESSAGES = 120;
-const MAX_REVIEW_MESSAGE_CHARS = 4_000;
+/**
+ * Per-message text limits. The scheduled review's prompt budget is small, so
+ * it clips each message. The explanation of a flagged account reads each
+ * message up to four times longer, so one long request does not leave its
+ * coverage partial, and stops at its whole prompt budget (MAX_EXPLANATION_CHARS
+ * in lib/abuse/new-payer-explain.ts).
+ */
+const REVIEW_READS = {
+  review: { messageChars: 4_000, totalChars: Number.POSITIVE_INFINITY },
+  explanation: { messageChars: 16_000, totalChars: 500_000 },
+} as const;
 /**
  * Stops the scan well inside Convex's per-query read limit. Agent messages can
  * carry large tool output, so the budget counts whole stored documents.
@@ -117,6 +127,8 @@ export const reviewMessages = query({
     serviceKey: v.string(),
     userId: v.string(),
     paidAt: v.number(),
+    /** Absent for the scheduled review; see REVIEW_READS. */
+    read: v.optional(v.literal("explanation")),
   },
   returns: v.object({
     messages: v.array(
@@ -129,10 +141,12 @@ export const reviewMessages = query({
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    const limits = REVIEW_READS[args.read ?? "review"];
 
     const messages: { role: "user" | "assistant"; text: string }[] = [];
     const chatDeleting = new Map<string, boolean>();
     let bytesRead = 0;
+    let charsReturned = 0;
     let truncated = false;
     for await (const message of ctx.db
       .query("messages")
@@ -176,9 +190,15 @@ export const reviewMessages = query({
       }
       if (deleting) continue;
       const { text, truncated: messageTruncated } =
-        extractMessageTextWithCoverage(message.parts, MAX_REVIEW_MESSAGE_CHARS);
+        extractMessageTextWithCoverage(message.parts, limits.messageChars);
       truncated ||= messageTruncated;
-      if (text) messages.push({ role: message.role, text });
+      if (!text) continue;
+      if (charsReturned + text.length > limits.totalChars) {
+        truncated = true;
+        break;
+      }
+      charsReturned += text.length;
+      messages.push({ role: message.role, text });
     }
     return { messages, truncated };
   },
