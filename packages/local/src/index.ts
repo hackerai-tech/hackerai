@@ -26,6 +26,7 @@ import { randomBytes } from "crypto";
 import { StringDecoder } from "string_decoder";
 import os from "os";
 import { statSync } from "fs";
+import { commandProcessEnv } from "./command-environment";
 import { getEnvironmentId } from "./environment-identity";
 import {
   truncateOutput,
@@ -1038,50 +1039,28 @@ export class LocalSandboxClient {
     }
 
     try {
-      let fullCommand = command;
-
-      // Detect whether the default shell is cmd.exe so we emit the
-      // correct syntax for environment variable injection.
-      const shellBase =
-        DEFAULT_SHELL.shell
-          .toLowerCase()
-          .replace(/\\/g, "/")
-          .split("/")
-          .pop() ?? "";
-      const useCmd = shellBase === "cmd" || shellBase === "cmd.exe";
+      const fullCommand = command;
 
       // Start the shell in the directory instead of prefixing `cd "<cwd>"`.
       // No shell parses the path, so spaces, quotes, `$` and a trailing
       // backslash (which escapes Bash's closing quote) cannot break it.
       const workingDirectory = cwd && cwd.trim() !== "" ? cwd : undefined;
       if (workingDirectory) assertDirectory(workingDirectory);
-
-      if (env) {
-        const envString = Object.entries(env)
-          .map(([k, v]) => {
-            if (useCmd) {
-              // cmd.exe: use `set` with no trailing space inside quotes
-              const escaped = v.replace(/%/g, "%%").replace(/"/g, '""');
-              return `set "${k}=${escaped}"`;
-            }
-            const escaped = v
-              .replace(/\\/g, "\\\\")
-              .replace(/"/g, '\\"')
-              .replace(/\$/g, "\\$")
-              .replace(/`/g, "\\`");
-            return `export ${k}="${escaped}"`;
-          })
-          .join(useCmd ? " && " : "; ");
-        fullCommand = useCmd
-          ? `${envString} && ${fullCommand}`
-          : `${envString}; ${fullCommand}`;
-      }
+      const processEnv = commandProcessEnv(
+        process.env,
+        env,
+        this.commandIdentity?.home,
+      );
 
       if (background) {
         if (stdin !== undefined) {
           throw new Error("Background commands do not accept stdin");
         }
-        const pid = await this.spawnBackground(fullCommand, workingDirectory);
+        const pid = await this.spawnBackground(
+          fullCommand,
+          workingDirectory,
+          processEnv,
+        );
         await emit({ type: "exit", exitCode: 0, pid });
         console.log(
           chalk.green(`✓ Background process started with PID: ${pid}`),
@@ -1101,6 +1080,7 @@ export class LocalSandboxClient {
             ? Buffer.from(stdin, "base64")
             : stdin,
         workingDirectory,
+        processEnv,
         emit,
       );
     } catch (error: unknown) {
@@ -1201,6 +1181,7 @@ export class LocalSandboxClient {
     displayText: string,
     stdin?: string | Buffer,
     cwd?: string,
+    processEnv?: NodeJS.ProcessEnv,
     emit: CommandOutputSink = this.relayOutput(commandId),
   ): Promise<void> {
     const startTime = Date.now();
@@ -1215,6 +1196,9 @@ export class LocalSandboxClient {
         DEFAULT_SHELL.shellFlag,
         fullCommand,
       );
+      const env =
+        processEnv ??
+        commandProcessEnv(process.env, undefined, this.commandIdentity?.home);
       const proc = spawn(DEFAULT_SHELL.shell, spawnSpec.args, {
         cwd,
         stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
@@ -1222,8 +1206,8 @@ export class LocalSandboxClient {
         ...(this.commandIdentity && {
           uid: this.commandIdentity.uid,
           gid: this.commandIdentity.gid,
-          env: { ...process.env, HOME: this.commandIdentity.home },
         }),
+        ...(env && { env }),
         ...spawnSpec.options,
       });
       this.activeStreamCommands.set(commandId, proc);
@@ -1384,12 +1368,16 @@ export class LocalSandboxClient {
   private async spawnBackground(
     fullCommand: string,
     cwd?: string,
+    processEnv?: NodeJS.ProcessEnv,
   ): Promise<number> {
     const spawnSpec = buildShellSpawn(
       DEFAULT_SHELL.shell,
       DEFAULT_SHELL.shellFlag,
       fullCommand,
     );
+    const env =
+      processEnv ??
+      commandProcessEnv(process.env, undefined, this.commandIdentity?.home);
     const child = spawn(DEFAULT_SHELL.shell, spawnSpec.args, {
       cwd,
       detached: os.platform() !== "win32",
@@ -1397,8 +1385,8 @@ export class LocalSandboxClient {
       ...(this.commandIdentity && {
         uid: this.commandIdentity.uid,
         gid: this.commandIdentity.gid,
-        env: { ...process.env, HOME: this.commandIdentity.home },
       }),
+      ...(env && { env }),
       ...spawnSpec.options,
     });
     child.unref();
