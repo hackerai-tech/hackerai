@@ -788,6 +788,34 @@ describe("saved logins", () => {
         set(db, [personalLogin._id], "user-1", "chat-new"),
       ).resolves.toBe(false);
     });
+
+    it("lets the Agent route apply the first message's choice with the same rules", async () => {
+      const db = setup();
+      const setForBackend = (args: Record<string, unknown>): Promise<boolean> =>
+        savedLogins.setForChatForBackend.handler(
+          { db } as any,
+          {
+            serviceKey: "service-key",
+            userId: "user-1",
+            chatId: "chat-1",
+            ...args,
+          } as any,
+        );
+      await expect(
+        setForBackend({ savedLoginIds: [projectLogin._id] }),
+      ).resolves.toBe(true);
+      expect(db.tables.chats[0].saved_login_ids).toEqual([projectLogin._id]);
+      await expect(
+        setForBackend({ savedLoginIds: [otherProjectLogin._id] }),
+      ).rejects.toThrow("Saved login not found");
+      await expect(
+        setForBackend({ userId: "user-2", savedLoginIds: [] }),
+      ).rejects.toThrow("Not your chat");
+      await expect(
+        setForBackend({ serviceKey: "wrong", savedLoginIds: [] }),
+      ).rejects.toThrow("Unauthorized");
+      expect(db.tables.chats[0].saved_login_ids).toEqual([projectLogin._id]);
+    });
   });
 
   describe("project deletion", () => {

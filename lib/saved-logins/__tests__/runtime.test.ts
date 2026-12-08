@@ -10,7 +10,16 @@ import {
 } from "@jest/globals";
 import { ConvexError } from "convex/values";
 import { getFunctionName } from "convex/server";
-import { SavedLoginRun, savedLoginRunContext } from "../runtime";
+
+const mockEvent = jest.fn();
+jest.mock("@/lib/posthog/server", () => ({
+  phLogger: { event: (...args: unknown[]) => mockEvent(...args) },
+}));
+
+import type { SavedLoginRun as SavedLoginRunType } from "../runtime";
+
+// Loaded after the mock above is registered.
+let runtime: typeof import("../runtime");
 import { SavedLoginStateError } from "../browser-state";
 import { decryptSavedLogin, encryptSavedLogin } from "../crypto";
 import { SAVED_LOGIN_REDACTION } from "../shared/redactor";
@@ -22,7 +31,8 @@ const STORAGE = "synthetic-storage-value-77d0";
 const TAB = "synthetic-tab-value-1f2e";
 const TRACKER = "synthetic-tracker-value-90bb";
 const original = process.env.SAVED_LOGIN_KEYS;
-beforeAll(() => {
+beforeAll(async () => {
+  runtime = await import("../runtime");
   process.env.SAVED_LOGIN_KEYS = JSON.stringify({
     active: "k1",
     keys: { k1: "3".repeat(64) },
@@ -93,6 +103,7 @@ const scope = {
 
 let logged: string[];
 beforeEach(() => {
+  mockEvent.mockClear();
   logged = [];
   for (const level of ["log", "info", "warn", "error"] as const) {
     jest.spyOn(console, level).mockImplementation((...args: unknown[]) => {
@@ -103,7 +114,12 @@ beforeEach(() => {
 const expectNoValueLogged = () => {
   for (const value of [COOKIE, STORAGE, TAB, TRACKER, "PRIVATE_SERVICE_KEY"])
     expect(logged.join("\n")).not.toContain(value);
+  // Audit events carry counts and codes, never names, targets or values.
+  const sent = JSON.stringify(mockEvent.mock.calls).toLowerCase();
+  for (const content of [COOKIE, STORAGE, TRACKER, ORIGIN, "alice", "bob"])
+    expect(sent).not.toContain(content.toLowerCase());
 };
+const events = () => mockEvent.mock.calls;
 
 describe("saving a login from a takeover", () => {
   it("filters, seals and stores the session, then reports the saved id", async () => {
@@ -112,7 +128,7 @@ describe("saving a login from a takeover", () => {
       "savedLogins:createForWorker": () => ({ savedLoginId: "sl_1" }),
       "browserHandoffs:finishLoginSaveForWorker": () => true,
     });
-    const run = new SavedLoginRun(scope, convex.client);
+    const run = new runtime.SavedLoginRun(scope, convex.client);
     const exportState = jest.fn(async (_name: string) => DAEMON_STATE);
     await run.saveFromHandoff("session_1", exportState);
 
@@ -153,6 +169,20 @@ describe("saving a login from a takeover", () => {
         result: { status: "saved", savedLoginId: "sl_1" },
       },
     });
+    expect(events()).toEqual([
+      [
+        "saved_login_saved",
+        {
+          userId: "user_1",
+          scope: "personal",
+          replaced: false,
+          cookie_count: 1,
+          storage_origin_count: 1,
+          state_bytes: expect.any(Number),
+          dropped_cookie_domain_count: 1,
+        },
+      ],
+    ]);
     // The live session's values are masked for the rest of the run,
     // including cookies that were not saved.
     expect(run.redactor.redact(`${COOKIE} ${STORAGE} ${TRACKER}`)).toBe(
@@ -170,7 +200,7 @@ describe("saving a login from a takeover", () => {
       "browserHandoffs:takeLoginSaveForWorker": () => null,
     });
     const exportState = jest.fn(async () => DAEMON_STATE);
-    await new SavedLoginRun(scope, convex.client).saveFromHandoff(
+    await new runtime.SavedLoginRun(scope, convex.client).saveFromHandoff(
       "session_1",
       exportState,
     );
@@ -206,7 +236,7 @@ describe("saving a login from a takeover", () => {
         },
         "browserHandoffs:finishLoginSaveForWorker": () => true,
       });
-      await new SavedLoginRun(scope, convex.client).saveFromHandoff(
+      await new runtime.SavedLoginRun(scope, convex.client).saveFromHandoff(
         "session_1",
         exportState as () => Promise<unknown>,
       );
@@ -214,6 +244,9 @@ describe("saving a login from a takeover", () => {
         status: "failed",
         code,
       });
+      expect(events()).toEqual([
+        ["saved_login_save_failed", { userId: "user_1", code }],
+      ]);
       expectNoValueLogged();
     },
   );
@@ -254,7 +287,7 @@ describe("loading the chat's logins", () => {
   function fakeBrowser(landing: string, marker: boolean | null) {
     const loads: Array<{ name: string; state: unknown; masked: boolean }> = [];
     const closed: string[] = [];
-    let run: SavedLoginRun<string> | undefined;
+    let run: SavedLoginRunType<string> | undefined;
     const browser: SavedLoginBrowser<string> = {
       loadSessionState: async (_sandbox, name, state) => {
         loads.push({
@@ -272,7 +305,7 @@ describe("loading the chat's logins", () => {
       browser,
       loads,
       closed,
-      bind: (r: SavedLoginRun<string>) => (run = r),
+      bind: (r: SavedLoginRunType<string>) => (run = r),
     };
   }
 
@@ -284,7 +317,7 @@ describe("loading the chat's logins", () => {
           : row("b", "alice admin"),
       "savedLogins:recordUseForWorker": () => null,
     });
-    const run = new SavedLoginRun<string>(
+    const run = new runtime.SavedLoginRun<string>(
       { ...scope, savedLoginIds: ["a", "b"], chatProjectId: "proj_1" },
       convex.client,
     );
@@ -308,6 +341,10 @@ describe("loading the chat's logins", () => {
         .filter((c) => c.name === "savedLogins:recordUseForWorker")
         .map((c) => c.args.status),
     ).toEqual(["verified", "verified"]);
+    expect(events()).toEqual([
+      ["saved_login_loaded", { userId: "user_1", status: "verified" }],
+      ["saved_login_loaded", { userId: "user_1", status: "verified" }],
+    ]);
     expect(context).toContain('Browser session "saved-alice-admin"');
     expect(context).toContain("checked on its page");
     expect(context).not.toContain(COOKIE);
@@ -320,7 +357,7 @@ describe("loading the chat's logins", () => {
       "savedLogins:getForWorker": () => row("a", "alice"),
       "savedLogins:recordUseForWorker": () => null,
     });
-    const run = new SavedLoginRun<string>(
+    const run = new runtime.SavedLoginRun<string>(
       { ...scope, savedLoginIds: ["a"] },
       convex.client,
     );
@@ -330,6 +367,9 @@ describe("loading the chat's logins", () => {
     expect(fake.closed).toEqual(["saved-alice"]);
     expect(convex.calls.at(-1)?.args.status).toBe("logged_out");
     expect(context).toContain('"alice" was not loaded');
+    expect(events()).toEqual([
+      ["saved_login_loaded", { userId: "user_1", status: "logged_out" }],
+    ]);
     expect(context).not.toContain("Browser session");
   });
 
@@ -347,7 +387,7 @@ describe("loading the chat's logins", () => {
       "savedLogins:getForWorker": (args: { savedLoginId: string }) =>
         args.savedLoginId === "a" ? null : tampered,
     });
-    const run = new SavedLoginRun<string>(
+    const run = new runtime.SavedLoginRun<string>(
       { ...scope, savedLoginIds: ["a", "b"] },
       convex.client,
     );
@@ -357,10 +397,14 @@ describe("loading the chat's logins", () => {
       "2 selected login(s) could not be loaded",
     );
     expect(fake.loads).toEqual([]);
+    expect(events()).toEqual([
+      ["saved_login_load_failed", { userId: "user_1", code: "not_found" }],
+      ["saved_login_load_failed", { userId: "user_1", code: "failed" }],
+    ]);
     expectNoValueLogged();
   });
 
   it("adds no context when nothing was selected", () => {
-    expect(savedLoginRunContext([], [], 0)).toBeUndefined();
+    expect(runtime.savedLoginRunContext([], [], 0)).toBeUndefined();
   });
 });

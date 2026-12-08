@@ -193,42 +193,59 @@ export const remove = mutation({
   },
 });
 
+async function selectForChat(
+  ctx: MutationCtx,
+  userId: string,
+  chatId: string,
+  savedLoginIds: Id<"saved_logins">[],
+) {
+  const chat = await ctx.db
+    .query("chats")
+    .withIndex("by_chat_id", (q) => q.eq("id", chatId))
+    .first();
+  if (!chat) return false;
+  if (chat.user_id !== userId || chat.deletion_started_at) {
+    throw new ConvexError({ code: "FORBIDDEN", message: "Not your chat" });
+  }
+  if (
+    savedLoginIds.length > MAX_CHAT_SAVED_LOGINS ||
+    new Set(savedLoginIds).size !== savedLoginIds.length
+  ) {
+    invalid("Choose up to 2 distinct saved logins");
+  }
+  for (const id of savedLoginIds) {
+    if (!(await usableInChat(ctx, userId, id, chat.project_id))) notFound();
+  }
+  await ctx.db.patch(chat._id, {
+    saved_login_ids: savedLoginIds.length ? savedLoginIds : undefined,
+  });
+  return true;
+}
+
+const chatSelectionArgs = {
+  chatId: v.string(),
+  savedLoginIds: v.array(v.id("saved_logins")),
+};
+
 /**
  * Chooses the logins the worker loads for this chat's runs. Returns false
  * when the chat does not exist yet, so the caller sends the choice with the
  * first message instead.
  */
 export const setForChat = mutation({
-  args: {
-    chatId: v.string(),
-    savedLoginIds: v.array(v.id("saved_logins")),
-  },
+  args: chatSelectionArgs,
+  returns: v.boolean(),
+  handler: async (ctx, args) =>
+    selectForChat(ctx, await requireUser(ctx), args.chatId, args.savedLoginIds),
+});
+
+/** The first Agent message's choice, applied once its chat exists. */
+export const setForChatForBackend = mutation({
+  args: { serviceKey: v.string(), userId: v.string(), ...chatSelectionArgs },
   returns: v.boolean(),
   handler: async (ctx, args) => {
-    const userId = await requireUser(ctx);
-    const chat = await ctx.db
-      .query("chats")
-      .withIndex("by_chat_id", (q) => q.eq("id", args.chatId))
-      .first();
-    if (!chat) return false;
-    if (chat.user_id !== userId || chat.deletion_started_at) {
-      throw new ConvexError({ code: "FORBIDDEN", message: "Not your chat" });
-    }
-    if (
-      args.savedLoginIds.length > MAX_CHAT_SAVED_LOGINS ||
-      new Set(args.savedLoginIds).size !== args.savedLoginIds.length
-    ) {
-      invalid("Choose up to 2 distinct saved logins");
-    }
-    for (const id of args.savedLoginIds) {
-      if (!(await usableInChat(ctx, userId, id, chat.project_id))) notFound();
-    }
-    await ctx.db.patch(chat._id, {
-      saved_login_ids: args.savedLoginIds.length
-        ? args.savedLoginIds
-        : undefined,
-    });
-    return true;
+    validateServiceKey(args.serviceKey);
+    return selectForChat(ctx, args.userId, args.chatId, args.savedLoginIds);
   },
 });
 

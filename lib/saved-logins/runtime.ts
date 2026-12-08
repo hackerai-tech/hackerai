@@ -2,6 +2,7 @@ import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { getConvexClient } from "@/lib/db/convex-client";
+import { phLogger } from "@/lib/posthog/server";
 import {
   SavedLoginStateError,
   filterBrowserState,
@@ -183,9 +184,19 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         },
       );
       result = { status: "saved", savedLoginId };
+      phLogger.event("saved_login_saved", {
+        userId,
+        scope: request.scope,
+        replaced: !!request.replace_saved_login_id,
+        cookie_count: filtered.cookieCount,
+        storage_origin_count: filtered.storageOriginCount,
+        state_bytes: filtered.stateBytes,
+        dropped_cookie_domain_count: filtered.droppedCookieDomains.length,
+      });
     } catch (error) {
       result = { status: "failed", code: saveFailureCode(error) };
       console.warn(`[saved-logins] save failed: ${result.code}`);
+      phLogger.event("saved_login_save_failed", { userId, code: result.code });
     }
     try {
       await this.convex().mutation(
@@ -220,6 +231,10 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         });
         if (!row) {
           unavailable++;
+          phLogger.event("saved_login_load_failed", {
+            userId,
+            code: "not_found",
+          });
           continue;
         }
         const plaintext = decryptSavedLogin(
@@ -260,6 +275,7 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
             status,
           })
           .catch(() => console.warn("[saved-logins] status unavailable"));
+        phLogger.event("saved_login_loaded", { userId, status });
         if (status === "logged_out") {
           await browser.closeSession(sandbox, sessionName).catch(() => {});
           loggedOut.push(row.name);
@@ -273,9 +289,10 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         }
       } catch (error) {
         unavailable++;
-        console.warn(
-          `[saved-logins] load skipped: ${error instanceof SavedLoginStateError ? error.code : "failed"}`,
-        );
+        const code =
+          error instanceof SavedLoginStateError ? error.code : "failed";
+        console.warn(`[saved-logins] load skipped: ${code}`);
+        phLogger.event("saved_login_load_failed", { userId, code });
       }
     }
     return savedLoginRunContext(loaded, loggedOut, unavailable);

@@ -1,12 +1,13 @@
 import { describe, expect, it } from "@jest/globals";
 import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 
 // Only the Trigger worker may hold SAVED_LOGIN_KEYS. The browser bundle
 // (app/) may use lib/saved-logins/shared/ only, and Convex (convex/) imports
 // nothing from lib/saved-logins. shared/ never reaches the keyring or crypto.
 const ROOT = join(__dirname, "../../..");
-const SHARED = join(ROOT, "lib/saved-logins/shared");
+const LIB = join(ROOT, "lib/saved-logins");
+const SHARED = join(LIB, "shared");
 const SOURCE = /\.(?:[cm]?[jt]sx?)$/;
 const SPECIFIER = /(?:from\s*|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']/g;
 
@@ -21,8 +22,22 @@ function sourceFiles(directory: string): string[] {
 
 const specifiers = (source: string) =>
   Array.from(source.matchAll(SPECIFIER), (match) => match[1]);
-const savedLoginImports = (source: string) =>
-  specifiers(source).filter((specifier) => specifier.includes("saved-logins/"));
+/**
+ * The lib/saved-logins modules a file imports, resolved from its location and
+ * written as "@/lib/saved-logins/<module>". Other folders named saved-logins
+ * (UI components) are not key custody.
+ */
+const savedLoginImports = (file: string, source: string) =>
+  specifiers(source).flatMap((specifier) => {
+    const path = specifier.startsWith("@/")
+      ? join(ROOT, specifier.slice(2))
+      : specifier.startsWith(".")
+        ? join(dirname(file), specifier)
+        : null;
+    return path && path.startsWith(LIB + sep)
+      ? [`@/lib/saved-logins/${relative(LIB, path).split(sep).join("/")}`]
+      : [];
+  });
 const isShared = (specifier: string) =>
   /saved-logins\/shared(?:\/|$)/.test(specifier);
 
@@ -31,7 +46,7 @@ function offenders(directory: string, allowed: (specifier: string) => boolean) {
   expect(files.length).toBeGreaterThan(10);
   return files
     .filter((file) =>
-      savedLoginImports(readFileSync(file, "utf8")).some(
+      savedLoginImports(file, readFileSync(file, "utf8")).some(
         (specifier) => !allowed(specifier),
       ),
     )
@@ -42,18 +57,27 @@ describe("saved login key custody", () => {
   it("the import pattern finds each import form", () => {
     expect(
       savedLoginImports(
+        join(ROOT, "app/components/x.tsx"),
         [
           'import { x } from "@/lib/saved-logins/keyring";',
           "const c = require('../../lib/saved-logins/crypto');",
-          'await import("../lib/saved-logins/keyring")',
+          'await import("../../lib/saved-logins/runtime")',
           'import { v } from "./savedLogins";',
+          'import { P } from "@/app/components/saved-logins/SavedLoginPicker";',
+          'import { F } from "./saved-logins/SaveLoginFields";',
         ].join("\n"),
       ),
     ).toEqual([
       "@/lib/saved-logins/keyring",
-      "../../lib/saved-logins/crypto",
-      "../lib/saved-logins/keyring",
+      "@/lib/saved-logins/crypto",
+      "@/lib/saved-logins/runtime",
     ]);
+    expect(
+      savedLoginImports(
+        join(ROOT, "lib/ai/tools/x.ts"),
+        'import { SavedLoginRun } from "../../saved-logins/runtime";',
+      ),
+    ).toEqual(["@/lib/saved-logins/runtime"]);
     expect(isShared("@/lib/saved-logins/shared/policy")).toBe(true);
     expect(isShared("@/lib/saved-logins/sharedKeys")).toBe(false);
   });
@@ -98,7 +122,7 @@ describe("saved login key custody", () => {
     expect(KEY_HOLDERS.test("@/lib/saved-logins/browser-state")).toBe(false);
     const bad = outsideWorker()
       .filter((file) =>
-        savedLoginImports(readFileSync(file, "utf8")).some((specifier) =>
+        savedLoginImports(file, readFileSync(file, "utf8")).some((specifier) =>
           KEY_HOLDERS.test(specifier),
         ),
       )

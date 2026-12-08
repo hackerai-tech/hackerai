@@ -7,7 +7,18 @@ import { normalizeBrowserInputBatch } from "@/lib/ai/browser-handoff/input";
 let mockSession: Record<string, unknown> | null;
 jest.mock("convex/react", () => ({ useQuery: () => mockSession }));
 jest.mock("@/convex/_generated/api", () => ({
-  api: { browserHandoffs: { getForUser: "getForUser" } },
+  api: {
+    browserHandoffs: { getForUser: "getForUser" },
+    chats: { getChatByIdFromClient: "getChatByIdFromClient" },
+  },
+}));
+let mockSavedLoginsEnabled = false;
+jest.mock("@/app/hooks/useSavedLogins", () => ({
+  ...jest.requireActual("@/app/hooks/useSavedLogins"),
+  useSavedLoginsEnabled: () => mockSavedLoginsEnabled,
+}));
+jest.mock("@/lib/analytics/client", () => ({
+  captureAuthenticatedEvent: jest.fn(),
 }));
 
 const frame = {
@@ -50,6 +61,7 @@ async function takeControl() {
 
 beforeEach(() => {
   jest.useFakeTimers();
+  mockSavedLoginsEnabled = false;
   sessionStorage.clear();
   mockSession = { sessionId: "session-a", state: "agent" };
   actions = [];
@@ -3373,5 +3385,105 @@ describe("capture GET activation diagnostics", () => {
       await jest.advanceTimersByTimeAsync(1600);
     });
     expect(urls.map(activation)).toEqual(["1", "64"]);
+  });
+});
+
+describe("saving the login on exit", () => {
+  async function exitWithSave(fields: Record<string, string>) {
+    mockSavedLoginsEnabled = true;
+    render(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+        runActive
+      />,
+    );
+    await act(async () => {});
+    await takeControl();
+    fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Save this login/ }));
+    for (const [label, value] of Object.entries(fields))
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+  }
+
+  it("sends the login details with the resume", async () => {
+    await exitWithSave({
+      Name: "Staging admin",
+      "Account role": "admin",
+      Sites: "https://staging.example.test/dashboard",
+    });
+    expect(actions.at(-1)).toMatchObject({
+      action: "resume",
+      grant: "grant-a",
+      saveLogin: {
+        name: "Staging admin",
+        accountRole: "admin",
+        origins: ["https://staging.example.test"],
+        scope: "personal",
+      },
+    });
+  });
+
+  it("asks for missing details before leaving the browser", async () => {
+    await exitWithSave({ "Account role": "admin", Sites: "staging.test" });
+    expect(actions.some((body) => body.action === "resume")).toBe(false);
+    expect(screen.getByRole("alert")).toHaveTextContent("Name the login");
+    expect(
+      screen.getByRole("button", { name: "Send and continue" }),
+    ).toBeEnabled();
+  });
+
+  it("keeps control when the server refuses only the save", async () => {
+    handleAction = async (body) =>
+      body.action === "resume"
+        ? response(
+            {
+              error: "Saved logins are not available",
+              saveLoginRejected: true,
+            },
+            false,
+            403,
+          )
+        : response(
+            body.action === "take" ? { grant: "grant-a", frame } : { frame },
+          );
+    await exitWithSave({
+      Name: "Staging admin",
+      "Account role": "admin",
+      Sites: "https://staging.example.test",
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Saved logins are not available",
+    );
+    expect(screen.getByLabelText("Name")).toBeEnabled();
+    handleAction = async () => response({ state: "agent", frame });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Save this login/ }));
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+    expect(actions.at(-1)).toMatchObject({
+      action: "resume",
+      grant: "grant-a",
+    });
+    expect(actions.at(-1)).not.toHaveProperty("saveLogin");
+  });
+
+  it("shows the outcome of the last save", async () => {
+    mockSession = {
+      sessionId: "session-a",
+      state: "agent",
+      loginSave: { status: "failed", code: "duplicate_name" },
+    };
+    await mount();
+    expect(screen.getByText(/already uses that name/)).toBeVisible();
   });
 });

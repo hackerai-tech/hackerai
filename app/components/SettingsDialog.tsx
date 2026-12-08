@@ -13,6 +13,7 @@ import {
   Server,
   ChartNoAxesCombined,
   Gauge,
+  KeyRound,
 } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { ManageNotesDialog } from "@/app/components/ManageNotesDialog";
@@ -28,6 +29,8 @@ import { ExtraUsageSection } from "@/app/components/ExtraUsageSection";
 import { TeamExtraUsageSection } from "@/app/components/TeamExtraUsageSection";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useSavedLogins } from "@/app/hooks/useSavedLogins";
+import { SavedLoginsTab } from "@/app/components/saved-logins/SavedLoginsTab";
 
 // Keep the widget runtime and its vendor styles out of the initial app bundle.
 const SecurityTab = dynamic(
@@ -60,6 +63,7 @@ const SettingsDialog = ({
   const isMobile = useIsMobile();
   const { subscription } = useGlobalState();
   const [isTeamAdmin, setIsTeamAdmin] = useState<boolean | null>(null);
+  const savedLogins = useSavedLogins(open);
 
   useEffect(() => {
     // Only consulted when subscription === "team"; tabs() condition gates
@@ -91,6 +95,11 @@ const SettingsDialog = ({
 
   // Shared tabs for all users with agent mode access
   const agentsTab = { id: "Agents", label: "Agents", icon: Infinity };
+  // Existing logins stay listed (and deletable) with the flag off.
+  const savedLoginsTabs =
+    savedLogins.enabled || savedLogins.logins?.length
+      ? [{ id: "Saved logins", label: "Saved logins", icon: KeyRound }]
+      : [];
   const localSandboxTab = {
     id: "Remote Control",
     label: "Remote Control",
@@ -111,6 +120,7 @@ const SettingsDialog = ({
       ? [
           ...baseTabs,
           agentsTab,
+          ...savedLoginsTabs,
           localSandboxTab,
           usageTab,
           ...(isTeamAdmin ? [extraUsageTab] : []),
@@ -121,12 +131,19 @@ const SettingsDialog = ({
         ? [
             ...baseTabs,
             agentsTab,
+            ...savedLoginsTabs,
             localSandboxTab,
             usageTab,
             extraUsageTab,
             accountTab,
           ]
-        : [...baseTabs, agentsTab, localSandboxTab, accountTab];
+        : [
+            ...baseTabs,
+            agentsTab,
+            ...savedLoginsTabs,
+            localSandboxTab,
+            accountTab,
+          ];
 
   const canShowInitialTab = initialTab
     ? tabs.some((t) => t.id === initialTab)
@@ -262,6 +279,8 @@ const SettingsDialog = ({
                 {activeTab === "Data controls" && <DataControlsTab />}
 
                 {activeTab === "Agents" && <AgentsTab />}
+
+                {activeTab === "Saved logins" && <SavedLoginsTab />}
 
                 {activeTab === "Remote Control" && <RemoteControlTab />}
 

@@ -89,6 +89,7 @@ import { isDesktopPreference } from "@/lib/sandbox/environment";
 import { WifiOff } from "lucide-react";
 import { GoalTargetIcon } from "@/components/icons/goal-target";
 import { GoalModeButton } from "./GoalModeButton";
+import { SavedLoginPicker } from "@/app/components/saved-logins/SavedLoginPicker";
 import { getGoalSuggestionDraft } from "./goal-suggestion";
 import { Button } from "@/components/ui/button";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
@@ -1919,6 +1920,11 @@ const ChatInputContent = ({
                         }),
                     }
                   : undefined
+              }
+              savedLoginControl={
+                user && isAgent && chatId && !isWaitingForReply ? (
+                  <SavedLoginPicker chatId={chatId} />
+                ) : undefined
               }
               goalControl={
                 goalMode && !isWaitingForReply ? (

@@ -161,6 +161,7 @@ import { finalizeNewChatRoute, getRouteChatIdFromPathname } from "./chat-route";
 import { ChatPerformanceTracker } from "@/lib/analytics/chat-performance";
 import { useChatPerformance } from "@/app/hooks/useChatPerformance";
 import { useBrowserResponsiveness } from "@/app/hooks/useBrowserResponsiveness";
+import { savedLoginRequestFields } from "@/app/hooks/useSavedLogins";
 
 import { HackingSuggestions } from "./HackingSuggestions";
 
@@ -1417,6 +1418,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
             ...(activeProjectIdRef.current
               ? { projectId: activeProjectIdRef.current }
               : {}),
+            ...savedLoginRequestFields(id, body?.mode),
           },
         };
       },

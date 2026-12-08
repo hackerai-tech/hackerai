@@ -145,6 +145,11 @@ jest.mock("@/lib/posthog/server", () => {
   };
 });
 
+let mockSavedLoginsEnabled = true;
+jest.mock("@/lib/saved-logins/shared/policy", () => ({
+  isSavedTestLoginsEnabled: async () => mockSavedLoginsEnabled,
+}));
+
 jest.mock("@trigger.dev/sdk", () => ({
   auth: { createPublicToken: mockCreatePublicToken },
   idempotencyKeys: { create: jest.fn() },
@@ -823,6 +828,88 @@ describe("web request correlation at Agent dispatch", () => {
       ).status,
     ).toBe(200);
     expect(mockResolveWorkspaceRegion).not.toHaveBeenCalled();
+  });
+
+  describe("saved logins chosen before the first message", () => {
+    const { getFunctionName } = require("convex/server");
+    const selections = () =>
+      mockGoalMutation.mock.calls.filter(
+        ([reference]: [unknown]) =>
+          getFunctionName(reference) === "savedLogins:setForChatForBackend",
+      );
+    beforeEach(() => {
+      mockSavedLoginsEnabled = true;
+    });
+
+    it("applies the choice to the new chat before the run starts", async () => {
+      const response = await start("/api/agent", "full_access", requestId, {
+        sandboxPreference: "e2b",
+        savedLoginIds: ["login-a", "login-b"],
+      });
+      expect(response.status).toBe(200);
+      expect(selections()).toHaveLength(1);
+      expect(selections()[0][1]).toEqual({
+        serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY,
+        userId: "user-1",
+        chatId: "chat-1",
+        savedLoginIds: ["login-a", "login-b"],
+      });
+      const selectionOrder =
+        mockGoalMutation.mock.invocationCallOrder[
+          mockGoalMutation.mock.calls.indexOf(selections()[0])
+        ];
+      expect(
+        mockHandleInitialChatAndUserMessage.mock.invocationCallOrder[0],
+      ).toBeLessThan(selectionOrder);
+      expect(selectionOrder).toBeLessThan(
+        mockTriggerTask.mock.invocationCallOrder[0],
+      );
+    });
+
+    it("ignores the choice when saved logins are off or the chat already exists", async () => {
+      mockSavedLoginsEnabled = false;
+      await start("/api/agent", "full_access", requestId, {
+        savedLoginIds: ["login-a"],
+      });
+      mockSavedLoginsEnabled = true;
+      await start("/api/agent", "full_access", requestId, {
+        savedLoginIds: ["login-a"],
+      });
+      // The second request found chat-1; its picker writes through setForChat.
+      expect(selections()).toHaveLength(0);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(2);
+    });
+
+    it("rejects a malformed choice", async () => {
+      for (const savedLoginIds of [
+        "login-a",
+        ["login-a", "login-b", "login-c"],
+        [7],
+      ]) {
+        const response = await start("/api/agent", "full_access", requestId, {
+          savedLoginIds,
+        });
+        expect(response.status).toBe(400);
+      }
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+    });
+
+    it("still starts the run when the choice cannot be applied", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      mockGoalMutation.mockImplementation(async (reference: unknown) => {
+        if (getFunctionName(reference) === "savedLogins:setForChatForBackend")
+          throw new Error("Saved login not found");
+        return null;
+      });
+      const response = await start("/api/agent", "full_access", requestId, {
+        savedLoginIds: ["login-gone"],
+      });
+      expect(response.status).toBe(200);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls.flat().join(" ")).toContain(
+        "saved_login_selection_failed",
+      );
+    });
   });
 
   it.each(["desktop", "desktop-environment:test", "e2b"])(
