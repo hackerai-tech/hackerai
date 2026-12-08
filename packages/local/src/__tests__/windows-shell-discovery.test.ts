@@ -110,6 +110,12 @@ describe("Windows shell discovery", () => {
   });
 
   const windowsIt = process.platform === "win32" ? it : it.skip;
+  // Git Bash is optional on a developer machine. Windows CI must still run
+  // the real shell and fail when it is missing.
+  const windowsBashIt =
+    process.platform === "win32" && (integrationBash || process.env.CI)
+      ? it
+      : it.skip;
   windowsIt(
     "does not execute a project-local where.bat during portable Git lookup",
     () => {
@@ -198,7 +204,7 @@ describe("Windows shell discovery", () => {
     },
   );
 
-  windowsIt(
+  windowsBashIt(
     "runs a quoted && command from Git Bash when the directory path has spaces and a trailing backslash",
     () => {
       const root = mkdtempSync(join(tmpdir(), "hackerai-quote-"));
