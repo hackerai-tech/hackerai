@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
 import type { SubscriptionTier } from "@/types/chat";
@@ -7,6 +7,24 @@ import type { SubscriptionTier } from "@/types/chat";
 let mockSubscription: SubscriptionTier;
 let mockMaxEntitlement: unknown;
 let mockIsMobile: boolean;
+let mockMaxIncludedResponse: Promise<Response>;
+const mockFetch = jest.fn(
+  (_url: string, _init?: RequestInit) => mockMaxIncludedResponse,
+);
+Object.defineProperty(globalThis, "fetch", {
+  configurable: true,
+  value: mockFetch,
+});
+const maxIncludedResponse = (maxIncluded: boolean) =>
+  Promise.resolve({
+    ok: true,
+    json: async () => ({ maxIncluded }),
+  } as Response);
+// Let the Pro Plus included-Max lookup settle.
+const settleMaxAccess = () =>
+  act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
 const mockUseQuery = jest.fn((_query: unknown, args: unknown) =>
   args === "skip" ? undefined : mockMaxEntitlement,
 );
@@ -61,6 +79,8 @@ describe("ModelSelector", () => {
     mockSubscription = "pro-plus";
     mockMaxEntitlement = undefined;
     mockIsMobile = false;
+    mockMaxIncludedResponse = maxIncludedResponse(false);
+    mockFetch.mockClear();
     mockUseQuery.mockClear();
     mockRedirectToPricing.mockClear();
     mockOpenSettingsDialog.mockClear();
@@ -176,7 +196,7 @@ describe("ModelSelector", () => {
     expect(onChange).toHaveBeenCalledWith("hackerai-pro");
   });
 
-  it("opens the Max access dialog when a Pro Plus user clicks the locked desktop row", () => {
+  it("opens the Max access dialog when a Pro Plus user clicks the locked desktop row", async () => {
     mockMaxEntitlement = {
       extraUsageAvailable: false,
       reason: "disabled",
@@ -187,6 +207,7 @@ describe("ModelSelector", () => {
     render(<ModelSelector value="auto" onChange={onChange} mode="agent" />);
 
     fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+    await settleMaxAccess();
     const maxButton = screen.getByRole("button", { name: /HackerAI Max/i });
 
     expect(maxButton).toHaveAccessibleName(
@@ -221,6 +242,7 @@ describe("ModelSelector", () => {
     render(<ModelSelector value="auto" onChange={jest.fn()} mode="agent" />);
 
     fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+    await settleMaxAccess();
     await user.hover(screen.getByRole("button", { name: /HackerAI Max/i }));
 
     expect(
@@ -230,7 +252,7 @@ describe("ModelSelector", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("can upgrade to Ultra from the locked Max desktop dialog", () => {
+  it("can upgrade to Ultra from the locked Max desktop dialog", async () => {
     mockMaxEntitlement = {
       extraUsageAvailable: false,
       reason: "disabled",
@@ -240,6 +262,7 @@ describe("ModelSelector", () => {
     render(<ModelSelector value="auto" onChange={jest.fn()} mode="agent" />);
 
     fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+    await settleMaxAccess();
     fireEvent.click(screen.getByRole("button", { name: /HackerAI Max/i }));
     fireEvent.click(screen.getByRole("button", { name: "Upgrade to Ultra" }));
 
@@ -252,7 +275,7 @@ describe("ModelSelector", () => {
     expect(mockOpenSettingsDialog).not.toHaveBeenCalled();
   });
 
-  it("shows both Max access choices after a locked mobile selection", () => {
+  it("shows both Max access choices after a locked mobile selection", async () => {
     mockIsMobile = true;
     mockMaxEntitlement = {
       extraUsageAvailable: false,
@@ -264,6 +287,7 @@ describe("ModelSelector", () => {
     render(<ModelSelector value="auto" onChange={onChange} mode="agent" />);
 
     fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+    await settleMaxAccess();
     fireEvent.click(screen.getByRole("button", { name: /HackerAI Max/i }));
 
     expect(
@@ -282,7 +306,7 @@ describe("ModelSelector", () => {
     expect(mockRedirectToPricing).not.toHaveBeenCalled();
   });
 
-  it("can upgrade to Ultra from the locked Max mobile dialog", () => {
+  it("can upgrade to Ultra from the locked Max mobile dialog", async () => {
     mockIsMobile = true;
     mockMaxEntitlement = {
       extraUsageAvailable: false,
@@ -293,6 +317,7 @@ describe("ModelSelector", () => {
     render(<ModelSelector value="auto" onChange={jest.fn()} mode="agent" />);
 
     fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+    await settleMaxAccess();
     fireEvent.click(screen.getByRole("button", { name: /HackerAI Max/i }));
     fireEvent.click(screen.getByRole("button", { name: "Upgrade to Ultra" }));
 
@@ -420,5 +445,73 @@ describe("ModelSelector", () => {
 
     expect(maxButton).toBeDefined();
     expect(maxButton).toHaveAttribute("aria-pressed", "true");
+  });
+  describe("Pro Plus included-Max experiment", () => {
+    const noExtraUsage = {
+      extraUsageAvailable: false,
+      reason: "disabled",
+      hasBalance: false,
+      autoReloadEnabled: false,
+    };
+
+    it("lets the test arm select Max without Extra Usage", async () => {
+      mockMaxEntitlement = noExtraUsage;
+      mockMaxIncludedResponse = maxIncludedResponse(true);
+      const onChange = jest.fn();
+      render(<ModelSelector value="auto" onChange={onChange} mode="agent" />);
+
+      expect(mockFetch).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+      await settleMaxAccess();
+      fireEvent.click(screen.getByRole("button", { name: /HackerAI Max/i }));
+
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(onChange).toHaveBeenCalledWith("hackerai-max");
+      expect(mockOpenSettingsDialog).not.toHaveBeenCalled();
+    });
+
+    it("keeps a saved Max selection for the test arm", async () => {
+      mockMaxEntitlement = noExtraUsage;
+      mockMaxIncludedResponse = maxIncludedResponse(true);
+      render(
+        <ModelSelector
+          value="hackerai-max"
+          onChange={jest.fn()}
+          mode="agent"
+        />,
+      );
+      await settleMaxAccess();
+
+      expect(
+        screen.getByRole("button", { name: /^HackerAI Max$/i }),
+      ).toBeVisible();
+    });
+
+    it("keeps Max locked when the lookup fails", async () => {
+      mockMaxEntitlement = noExtraUsage;
+      mockMaxIncludedResponse = Promise.reject(new Error("offline"));
+      const onChange = jest.fn();
+      render(<ModelSelector value="auto" onChange={onChange} mode="agent" />);
+
+      fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+      await settleMaxAccess();
+      fireEvent.click(screen.getByRole("button", { name: /HackerAI Max/i }));
+
+      expect(onChange).not.toHaveBeenCalled();
+      expect(
+        screen.getByRole("dialog", { name: "Unlock HackerAI Max" }),
+      ).toBeVisible();
+    });
+
+    it("does not enroll other plans", async () => {
+      mockSubscription = "pro";
+      mockMaxEntitlement = noExtraUsage;
+      render(<ModelSelector value="auto" onChange={jest.fn()} mode="agent" />);
+
+      fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+      await settleMaxAccess();
+
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
   });
 });

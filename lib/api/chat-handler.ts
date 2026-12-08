@@ -211,6 +211,10 @@ import {
 } from "@/lib/utils/stream-writer-utils";
 import { Id } from "@/convex/_generated/dataModel";
 import { phLogger } from "@/lib/posthog/server";
+import {
+  evaluateProPlusMaxIncluded,
+  includesMaxForProPlus,
+} from "@/lib/experiments/pro-plus-max-included";
 import type { ExperimentAnalyticsContext } from "@/lib/analytics/experiment-context";
 import { PAID_FUNNEL_EVENTS } from "@/lib/analytics/paid-funnel";
 import { readAnalyticsRequestContext } from "@/lib/analytics/request-context";
@@ -582,14 +586,26 @@ export const createChatHandler = () => {
         { regenerate },
       );
       const extraUsageAvailable = canUseExtraUsage(baseExtraUsageConfig);
+      const maxIncluded = includesMaxForProPlus(
+        subscription === "pro-plus" && selectedModelOverride === "hackerai-max"
+          ? await evaluateProPlusMaxIncluded({
+              posthog: (posthog ??= PostHogClient()),
+              userId,
+              subscription,
+            })
+          : undefined,
+        subscription,
+      );
       selectedModelOverride =
         normalizeMaxModelForSubscription(selectedModelOverride, subscription, {
           extraUsageAvailable,
+          maxIncluded,
         }) ?? undefined;
       const extraUsageConfig = withExtraUsageBillingForModel(
         baseExtraUsageConfig,
         selectedModelOverride,
         subscription,
+        { maxIncluded },
       );
       const attachmentCounts = countFileAttachments(truncatedMessages);
       const directGlmVisionEnabled =
@@ -668,6 +684,7 @@ export const createChatHandler = () => {
         uploadBasePath,
         modelOverride: selectedModelOverride,
         extraUsageAvailable,
+        maxIncluded,
         allowLocalDesktopFiles:
           isAgentMode(mode) && isDesktopPreference(sandboxPreference ?? "e2b"),
         directGlmVisionEnabled,
@@ -2097,7 +2114,7 @@ export const createChatHandler = () => {
                         selectedModelOverride,
                         false,
                         false,
-                        { extraUsageAvailable },
+                        { extraUsageAvailable, maxIncluded },
                       )
                     : fallbackModel;
                 phLogger.error("Provider API error, retrying with fallback", {
@@ -2401,7 +2418,7 @@ export const createChatHandler = () => {
                               selectedModelOverride,
                               false,
                               false,
-                              { extraUsageAvailable },
+                              { extraUsageAvailable, maxIncluded },
                             )
                           : shouldRetryWithoutImageToolResults
                             ? selectedModel
