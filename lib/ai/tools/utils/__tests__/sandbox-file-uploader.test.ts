@@ -702,16 +702,35 @@ describe("uploadSandboxFileToConvex", () => {
         { exitCode: 22 },
       );
       sandbox.files.uploadToUrl.mockRejectedValue(rejected);
+      const refreshes: unknown[] = [];
       await expect(
         uploadSandboxFileToConvex({
           sandbox: sandbox as any,
           userId: "u1",
           fullPath: "C:\\project\\report.txt",
+          onSizeRefresh: (refresh) => {
+            refreshes.push(refresh);
+          },
         }),
       ).rejects.toThrow(
         oversized ? "exceeds the maximum generated file size" : "403",
       );
-      expect(stat).toHaveBeenCalledTimes(2);
+      // One settle check before the bounded retry; none past the size limit.
+      expect(stat).toHaveBeenCalledTimes(oversized ? 2 : 3);
+      // cmd.exe may own this connection: never send it the POSIX snapshot.
+      expect(sandbox.commands.run).not.toHaveBeenCalled();
+      expect(refreshes).toEqual([
+        expect.objectContaining(
+          oversized
+            ? { size_refresh_result: "grew" }
+            : {
+                size_refresh_result: "grew",
+                size_refresh_retry: "failed",
+                size_refresh_settled: true,
+                size_refresh_snapshot: "unavailable",
+              },
+        ),
+      ]);
       expect(mockGenerateS3UploadUrl).toHaveBeenCalledTimes(oversized ? 1 : 2);
       expect(sandbox.files.uploadToUrl).toHaveBeenCalledTimes(
         oversized ? 1 : 2,
@@ -732,6 +751,59 @@ describe("uploadSandboxFileToConvex", () => {
       }
     },
   );
+
+  test("re-signs the live path when the snapshot copy cannot be made", async () => {
+    const sandbox = makeSandbox(10, true);
+    let statCalls = 0;
+    let uploads = 0;
+    sandbox.commands.run.mockImplementation(async (command: string) => {
+      if (command.includes("stat -Lc%s"))
+        return { stdout: statCalls++ ? "20" : "10", stderr: "", exitCode: 0 };
+      if (command.includes("mktemp -d"))
+        return { stdout: "", stderr: "No space left on device", exitCode: 1 };
+      if (command.includes("curl -fsSL -X PUT")) {
+        if (uploads++) return { stdout: "", stderr: "", exitCode: 0 };
+        return {
+          stdout: "",
+          stderr:
+            "curl: (22) The requested URL returned error: 403\n__HACKERAI_UPLOAD_STORAGE_CODE__:SignatureDoesNotMatch\n__HACKERAI_UPLOAD_CANONICAL_LENGTH__:larger",
+          exitCode: 22,
+        };
+      }
+      return { stdout: "", stderr: "unexpected command", exitCode: 1 };
+    });
+    const refreshes: unknown[] = [];
+    const saved = await uploadSandboxFileToConvex({
+      sandbox: sandbox as any,
+      userId: "u1",
+      fullPath: "/home/user/report.txt",
+      onSizeRefresh: (refresh) => {
+        refreshes.push(refresh);
+      },
+    });
+    // Without a copy, delivery is no worse than the previous size refresh.
+    const uploadCommands = sandbox.commands.run.mock.calls
+      .map(([command]) => command as string)
+      .filter((command) => command.includes("curl -fsSL -X PUT"));
+    expect(uploadCommands).toHaveLength(2);
+    expect(uploadCommands[1]).toContain("'/home/user/report.txt'");
+    expect(mockGenerateS3UploadUrl.mock.calls.map((call) => call[3])).toEqual([
+      10, 20,
+    ]);
+    expect(saved.sizeBytes).toBe(20);
+    expect(refreshes).toEqual([
+      expect.objectContaining({
+        size_refresh_result: "grew",
+        size_refresh_retry: "succeeded",
+        size_refresh_snapshot: "failed",
+      }),
+    ]);
+    expect(
+      sandbox.commands.run.mock.calls.some(([command]) =>
+        (command as string).startsWith("rm -rf"),
+      ),
+    ).toBe(false);
+  });
 
   test.each([false, true])(
     "does not re-sign after an uncertain native outcome followed by a rejected fallback (diagnostic getter fails=%s)",

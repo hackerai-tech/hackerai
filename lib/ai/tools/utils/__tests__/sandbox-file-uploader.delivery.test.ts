@@ -6,9 +6,11 @@ jest.mock("@/lib/db/convex-client", () => ({ getConvexClient: jest.fn() }));
 import { execFile } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import {
+  appendFileSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -98,6 +100,7 @@ posixDescribe(
   "Desktop delivery through a real shell and SigV4 verifier",
   () => {
     let directory: string;
+    let temporaryDirectory: string;
     let endpoint: string;
     let accepted: Buffer[];
     let statuses: number[];
@@ -110,6 +113,9 @@ posixDescribe(
 
     beforeEach(async () => {
       directory = mkdtempSync(join(tmpdir(), "delivery-sigv4-"));
+      // The shell's own TMPDIR, so leftovers from a transfer are observable.
+      temporaryDirectory = join(directory, "tmp");
+      mkdirSync(temporaryDirectory);
       accepted = [];
       statuses = [];
       warnings = jest
@@ -230,7 +236,11 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
             execFile(
               "/bin/sh",
               ["-c", command],
-              { cwd: directory, timeout: 5000 },
+              {
+                cwd: directory,
+                timeout: 5000,
+                env: { ...process.env, TMPDIR: temporaryDirectory },
+              },
               (error, stdout, stderr) =>
                 resolve({
                   stdout,
@@ -327,6 +337,8 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
           sandbox_type: expect.any(String),
           size_refresh_result: "grew",
           size_refresh_retry: "succeeded",
+          size_refresh_settled: true,
+          size_refresh_snapshot: "created",
         },
       ]);
       expect(statuses).toEqual([403, 403, 200]);
@@ -341,6 +353,106 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
         expect.anything(),
         expect.objectContaining({ size: updated.length }),
       );
+    });
+
+    it("delivers a stable snapshot when the source keeps growing after the re-sign", async () => {
+      const path = join(directory, "scan.log");
+      writeFileSync(path, "line 1\n");
+      const sign = jest.mocked(generateS3UploadUrl).getMockImplementation()!;
+      // A background writer appends between every signature and transfer, so
+      // re-signing the live path can never match what curl then reads.
+      jest.mocked(generateS3UploadUrl).mockImplementation(async (...args) => {
+        const result = await sign(...args);
+        appendFileSync(path, "more output\n");
+        return result;
+      });
+      const refreshes: unknown[] = [];
+      const saved = await uploadSandboxFileToConvex({
+        sandbox: adapter(),
+        userId: "fixture",
+        fullPath: path,
+        onSizeRefresh: (refresh) => {
+          refreshes.push(refresh);
+        },
+      });
+      // The copy holds the bytes present when the retry began.
+      const snapshot = Buffer.from("line 1\nmore output\n");
+      expect(statuses).toEqual([403, 403, 200]);
+      expect(accepted).toEqual([snapshot]);
+      expect(saved.sizeBytes).toBe(snapshot.length);
+      expect(getConvexClient().action).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ name: "scan.log", size: snapshot.length }),
+      );
+      expect(refreshes).toEqual([
+        {
+          sandbox_type: expect.any(String),
+          size_refresh_result: "grew",
+          size_refresh_retry: "succeeded",
+          size_refresh_settled: true,
+          size_refresh_snapshot: "created",
+        },
+      ]);
+      // The private copy is removed and the source is left to its writer.
+      expect(readdirSync(temporaryDirectory)).toEqual([]);
+      expect(readFileSync(path, "utf8")).toBe(
+        "line 1\nmore output\nmore output\n",
+      );
+    });
+
+    it("re-signs after a proven length mismatch even when the fallback fails without a response", async () => {
+      const path = join(directory, "report.txt");
+      writeFileSync(path, "before");
+      const updated = Buffer.from("completed report\n");
+      const sign = jest.mocked(generateS3UploadUrl).getMockImplementation()!;
+      jest
+        .mocked(generateS3UploadUrl)
+        .mockImplementationOnce(async (...args) => {
+          const result = await sign(...args);
+          writeFileSync(path, updated);
+          return result;
+        });
+      const sandbox = adapter();
+      const run = jest.mocked(sandbox.commands.run).getMockImplementation()!;
+      let fallbackFailed = false;
+      // Production: Desktop native 403 mismatch, then the POSIX fallback exits
+      // 1 before any HTTP status is known.
+      jest
+        .mocked(sandbox.commands.run)
+        .mockImplementation(async (command, ...rest) => {
+          if (
+            !fallbackFailed &&
+            command.includes("__HACKERAI_UPLOAD_EXIT_CODE__")
+          ) {
+            fallbackFailed = true;
+            return { stdout: "", stderr: "", exitCode: 1 };
+          }
+          return run(command, ...rest);
+        });
+      const failures: unknown[] = [];
+      const saved = await uploadSandboxFileToConvex({
+        sandbox,
+        userId: "fixture",
+        fullPath: path,
+        onTransferAttemptFailure: (failure) => {
+          failures.push(failure);
+        },
+      });
+      expect(failures).toEqual([
+        expect.objectContaining({
+          transfer_attempt_kind: "native",
+          upload_canonical_length_check: "mismatch",
+        }),
+        expect.objectContaining({
+          transfer_attempt_kind: "command",
+          transfer_exit_code: 1,
+          upload_reported_http_status: null,
+        }),
+      ]);
+      expect(statuses).toEqual([403, 200]);
+      expect(accepted).toEqual([updated]);
+      expect(saved.sizeBytes).toBe(updated.length);
+      expect(readdirSync(temporaryDirectory)).toEqual([]);
     });
 
     it.each(["copy", "write"])(
