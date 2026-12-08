@@ -5,6 +5,7 @@ import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { Button } from "@/components/ui/button";
 import { redirectToPricing } from "../hooks/usePricingDialog";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
 import type { ChatMode, SubscriptionTier } from "@/types";
 import type { LimitCapReason } from "@/lib/limit-pressure";
@@ -250,6 +251,7 @@ const RateLimitWarningContent = ({
     isPersonalMonthlyWarning &&
     (extraUsage === undefined ||
       (extraUsage?.extraUsageAvailable === true && extraUsage.hasBalance));
+  const billingEnabled = useBillingEnabled();
   const capturedUpgradeImpressionRef = useRef(false);
   const capturedAddCreditImpressionRef = useRef(false);
   const timeString = formatTimeUntil(data.resetTime);
@@ -263,6 +265,7 @@ const RateLimitWarningContent = ({
   // Credits are the way past a used-up monthly plan, so the daily-allowance
   // banner offers them too.
   const extraUsageCta =
+    billingEnabled &&
     (data.warningType === "token-bucket" ||
       data.warningType === "paid-daily-free-allowance") &&
     !hideMonthlyWarning
@@ -275,6 +278,7 @@ const RateLimitWarningContent = ({
     data.warningType === "extra-usage-active" ||
     data.warningType === "paid-daily-free-allowance";
   const showUpgrade =
+    billingEnabled &&
     !hideMonthlyWarning &&
     data.warningType !== "agent-run-spend-cap" &&
     data.warningType !== "extra-usage-active" &&

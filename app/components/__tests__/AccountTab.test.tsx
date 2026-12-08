@@ -86,12 +86,28 @@ jest.mock("../CancelSubscriptionDialog", () => ({
 
 const AccountTab = require("../AccountTab")
   .AccountTab as typeof import("../AccountTab").AccountTab;
+const { BillingAvailabilityProvider } =
+  require("@/app/contexts/BillingAvailability") as typeof import("@/app/contexts/BillingAvailability");
 
 describe("AccountTab", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockOnCancellationCompleted = undefined;
     window.history.replaceState(null, "", "/");
+  });
+
+  it("shows a self-hosted plan without billing controls or a Stripe lookup", () => {
+    render(
+      <BillingAvailabilityProvider billingEnabled={false}>
+        <AccountTab />
+      </BillingAvailabilityProvider>,
+    );
+
+    expect(screen.getByText("HackerAI Pro")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /manage/i }),
+    ).not.toBeInTheDocument();
+    expect(mockGetSubscriptionCancellationStatus).not.toHaveBeenCalled();
   });
 
   it("shows the actual Stripe renewal amount and interval", async () => {

@@ -63,8 +63,8 @@ still works, but expect more refused or watered-down answers.
 
 #### Plans
 
-Without `STRIPE_SECRET_KEY`, nobody can buy a plan, so every account gets Pro.
-To try another plan, set `SELF_HOSTED_PLAN` to `free`, `pro`, `pro-plus` or
+Without `STRIPE_SECRET_KEY`, nobody can buy a plan, so every account gets Pro
+and upgrade, Extra Usage and billing controls are hidden. To try another plan, set `SELF_HOSTED_PLAN` to `free`, `pro`, `pro-plus` or
 `ultra` in `.env.local` and on your Convex deployment.
 
 Once `STRIPE_SECRET_KEY` is set, `SELF_HOSTED_PLAN` is ignored and plans come
