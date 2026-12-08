@@ -12,7 +12,13 @@ export type ScheduleOperation =
   | "resume"
   | "archive"
   | "delete"
-  | "run";
+  | "run"
+  /** The server tried to start an Agent task's run after recording it. */
+  | "agent_start";
+
+/** Why an Agent task's run did not start. Content-free by construction. */
+export type AgentStartSkipReason =
+  "not_found" | "ineligible" | "chat_unavailable" | "workspace_unavailable";
 
 export interface ScheduleEvent {
   operation: ScheduleOperation;
@@ -25,6 +31,11 @@ export interface ScheduleEvent {
   run_status?: "completed" | "skipped" | "failed";
   enabled?: boolean;
   schedule_count?: number;
+  /** Which kind of schedule; absent on page-level events. */
+  kind?: "report" | "retest" | "agent";
+  skip_reason?: AgentStartSkipReason;
+  /** On `view`: whether this user can create Agent tasks. */
+  agent_enabled?: boolean;
 }
 
 export function scheduleEventProperties(event: ScheduleEvent) {
@@ -41,6 +52,11 @@ export function scheduleEventProperties(event: ScheduleEvent) {
     ...(event.enabled !== undefined && { enabled: event.enabled }),
     ...(event.schedule_count !== undefined && {
       schedule_count: event.schedule_count,
+    }),
+    ...(event.kind && { kind: event.kind }),
+    ...(event.skip_reason && { skip_reason: event.skip_reason }),
+    ...(event.agent_enabled !== undefined && {
+      agent_enabled: event.agent_enabled,
     }),
   };
 }

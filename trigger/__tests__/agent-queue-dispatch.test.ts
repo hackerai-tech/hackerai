@@ -261,6 +261,16 @@ describe("server dispatch of queued follow-ups", () => {
     );
   });
 
+  it("sends a follow-up to a scheduled run without the schedule's cap", async () => {
+    await dispatch({
+      ...finishedRun,
+      agentPermissionMode: "full_access",
+      scheduledRun: { capDollars: 3 },
+    } as AgentLongPayload);
+    const [, payload] = (tasks.trigger as jest.Mock).mock.calls[0];
+    expect(payload.scheduledRun).toBeUndefined();
+  });
+
   it("starts a message queued under the retired Standard tier on Fast", async () => {
     mockQuery.mockResolvedValue({
       id: "queued-1",

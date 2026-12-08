@@ -13,6 +13,11 @@ import {
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
 import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
 import { canUseSchedules } from "@/lib/schedules/access";
+import {
+  scheduledRunModel,
+  scheduledRunTemplate,
+} from "@/lib/schedules/agent-run";
+import { agentRunNeedsApprovalSession } from "@/lib/chat/agent-approval-session-policy";
 import { captureGoalLifecycle } from "@/lib/goals/analytics";
 import { goalExecutionInstructions } from "@/lib/goals/commands";
 import { judgeGoalCompletion, retainGoalRunMessages } from "@/lib/goals/judge";
@@ -1682,6 +1687,8 @@ export type AgentLongPayload = {
     routeStartedAt: number;
     triggerRequestedAt: number;
   };
+  /** Set when a schedule started this run: it stops at the cap. */
+  scheduledRun?: { capDollars: number };
 };
 
 export const agentLongTask = task({
@@ -3488,7 +3495,22 @@ export const agentLongTask = task({
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
                 ...(scheduleToolsEnabled && {
-                  scheduleTools: { organizationId },
+                  scheduleTools: {
+                    organizationId,
+                    // Only a run that needs nobody's approval can repeat
+                    // unattended, so only it can schedule Agent tasks.
+                    ...(!agentRunNeedsApprovalSession(
+                      agentPermissionMode,
+                      sandboxPreference,
+                    ) && {
+                      agentRun: scheduledRunTemplate({
+                        model: scheduledRunModel(rawSelectedModelOverride),
+                        region: triggerRegion,
+                        region_class: requestRegionClass,
+                        country: userLocation?.country,
+                      }),
+                    }),
+                  },
                 }),
                 signal: userStopSignal.signal,
                 requestHostCommandApproval,
@@ -3901,6 +3923,12 @@ export const agentLongTask = task({
                   subscription,
                   {
                     extraUsageConfig,
+                    ...(payload.scheduledRun && {
+                      agentRunSpendCap: {
+                        capDollars: payload.scheduledRun.capDollars,
+                        basis: "scheduled_run" as const,
+                      },
+                    }),
                   },
                 )
               : null;

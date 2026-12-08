@@ -374,6 +374,32 @@ describe("RateLimitWarning", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("names a scheduled run's per-run budget instead of the Pro cap", () => {
+    render(
+      <RateLimitWarning
+        data={{
+          warningType: "agent-run-spend-cap",
+          resetTime: new Date(Date.now() + 60_000),
+          subscription: "pro",
+          mode: "agent",
+          runCostDollars: 3.1,
+          runCapDollars: 3,
+          monthlyRemainingDollars: 20,
+          capBasis: "scheduled_run",
+          premiumContinuationAllowed: false,
+        }}
+        onDismiss={jest.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByText(
+        /This scheduled run paused after using \$3\.10 of its \$3\.00 per-run budget/,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/legacy/i)).not.toBeInTheDocument();
+  });
+
   it("uses current-model continuation copy when premium continuation is unavailable", () => {
     render(
       <RateLimitWarning

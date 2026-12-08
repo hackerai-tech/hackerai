@@ -34,6 +34,19 @@ jest.mock("@/lib/posthog/server", () => ({
 jest.mock("@/lib/schedules/access", () => ({
   canUseSchedules: jest.fn(() => true),
   canUseRetestReminders: (...args: unknown[]) => mockReminders(...args),
+  canUseScheduledAgentRuns: (...args: unknown[]) => mockAgentRuns(...args),
+}));
+jest.mock("@/lib/schedules/agent-run-dispatch", () => ({
+  enqueueScheduledAgentRun: (...args: unknown[]) => mockEnqueue(...args),
+}));
+jest.mock("@vercel/functions", () => ({
+  geolocation: () => ({ country: "DE" }),
+}));
+jest.mock("@/lib/api/trigger-region", () => ({
+  getRegionalExecutionContextForVercelRequest: () => ({
+    triggerRegion: "eu-central-1",
+    requestRegionClass: "europe",
+  }),
 }));
 import { getFunctionName } from "convex/server";
 import * as route from "../route";
@@ -41,7 +54,9 @@ import * as route from "../route";
 const mockMutation = jest.fn(),
   mockQuery = jest.fn(),
   mockEvent = jest.fn(),
-  mockReminders = jest.fn();
+  mockReminders = jest.fn(),
+  mockAgentRuns = jest.fn(),
+  mockEnqueue = jest.fn();
 
 const post = (body: unknown) =>
   route.POST({ json: async () => body } as unknown as NextRequest);
@@ -171,5 +186,84 @@ describe("POST /api/schedules retest reminders", () => {
     // A report run never reads the experiment or passes its gate.
     expect(mockReminders).not.toHaveBeenCalled();
     expect(mockMutation.mock.calls[1][1]).not.toHaveProperty("reminderAccess");
+  });
+});
+
+describe("POST /api/schedules Agent tasks", () => {
+  const saveTask = {
+    action: "save",
+    definition: {
+      name: "Weekly recon",
+      timing: {
+        type: "weekly",
+        time: "09:00",
+        weekdays: [1],
+        timezone: "UTC",
+      },
+    },
+    prompt: "Re-run recon on example.com",
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockAgentRuns.mockResolvedValue(true);
+    mockQuery.mockResolvedValue([
+      { id: "task-1", prompt: "Re-run recon on example.com" },
+    ]);
+  });
+
+  it("refuses an Agent task while scheduled runs are off for the user", async () => {
+    mockAgentRuns.mockResolvedValue(false);
+
+    const response = await post(saveTask);
+
+    expect(response.status).toBe(403);
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+
+  it("saves the task with the request's placement for its runs", async () => {
+    mockMutation.mockResolvedValue("task-1");
+
+    await post(saveTask);
+
+    expect(mockMutation.mock.calls[0][1]).toMatchObject({
+      prompt: "Re-run recon on example.com",
+      agentRun: {
+        region: "eu-central-1",
+        region_class: "europe",
+        country: "DE",
+      },
+    });
+    // The prompt is user content and never reaches analytics.
+    expect(events("schedule_operation")[0][1]).toMatchObject({
+      kind: "agent",
+    });
+    expect(JSON.stringify(mockEvent.mock.calls)).not.toContain("example.com");
+  });
+
+  it("hands a manual run to the start task and returns its chat", async () => {
+    mockMutation.mockResolvedValue({ at: 70, agentChatId: "chat-1" });
+
+    const response = await post({ action: "run", id: "task-1" });
+
+    expect(mockMutation.mock.calls[0][1]).toMatchObject({ agentAccess: true });
+    expect(mockEnqueue).toHaveBeenCalledWith({
+      scheduleId: "task-1",
+      userId: "owner",
+      at: 70,
+      trigger: "manual",
+    });
+    expect(await response.json()).toEqual({ chatId: "chat-1" });
+  });
+
+  it("starts nothing by hand once scheduled runs are off", async () => {
+    mockAgentRuns.mockResolvedValue(false);
+    mockMutation.mockResolvedValue({ at: 70, agentChatId: null });
+
+    const response = await post({ action: "run", id: "task-1" });
+
+    expect(mockMutation.mock.calls[0][1]).toMatchObject({ agentAccess: false });
+    expect(mockEnqueue).not.toHaveBeenCalled();
+    expect(response.status).toBe(403);
   });
 });

@@ -1,7 +1,11 @@
-import { getPostHogFeatureFlagVariantForUser } from "@/lib/posthog/server";
+import {
+  getPostHogBooleanFlagDecisionForUser,
+  getPostHogFeatureFlagVariantForUser,
+} from "@/lib/posthog/server";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import type { SubscriptionTier } from "@/types";
 
+import { SCHEDULED_AGENT_RUNS_FLAG } from "./agent-run";
 import {
   RETEST_REMINDERS_FLAG,
   RETEST_REMINDERS_TEST_VARIANT,
@@ -14,6 +18,35 @@ export function canUseSchedules(subscription: SubscriptionTier): boolean {
 }
 
 const RETEST_REMINDERS_TIMEOUT_MS = 1_000;
+const AGENT_RUNS_TIMEOUT_MS = 1_000;
+
+/**
+ * Whether schedules may start Agent runs for this user. Checked when one is
+ * saved and again before every run, so turning the flag off stops them. A
+ * slow or failed check counts as off.
+ */
+export async function canUseScheduledAgentRuns(
+  userId: string,
+  subscription: SubscriptionTier,
+): Promise<boolean> {
+  if (!canUseSchedules(subscription)) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      getPostHogBooleanFlagDecisionForUser(
+        SCHEDULED_AGENT_RUNS_FLAG,
+        userId,
+      ).then((enabled) => enabled === true),
+      new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), AGENT_RUNS_TIMEOUT_MS);
+      }),
+    ]);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * The user's arm in the "Retest this finding later" experiment, or null when
