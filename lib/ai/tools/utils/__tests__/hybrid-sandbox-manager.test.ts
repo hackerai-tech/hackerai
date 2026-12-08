@@ -2026,7 +2026,7 @@ describe("Agent connection interruption", () => {
       };
       return { options: call[0], watch: result };
     };
-    const acquire = async (isDesktop: boolean) => {
+    const acquire = async (isDesktop: boolean, sessionRecovery = false) => {
       const manager = new HybridSandboxManager(
         "u",
         jest.fn(),
@@ -2048,6 +2048,7 @@ describe("Agent connection interruption", () => {
             pty: true,
             files: true,
             operationChannels: true,
+            ...(sessionRecovery && { sessionRecovery: true }),
           },
         }),
       ]);
@@ -2056,7 +2057,7 @@ describe("Agent connection interruption", () => {
       return { manager, onLost, dispose, list, gate, sandbox };
     };
 
-    it("lets only a Desktop host reconcile, and gates its sandbox's publications by the run's watch", async () => {
+    it("lets a Desktop host reconcile, and gates its sandbox's publications by the run's watch", async () => {
       const { dispose, gate, sandbox } = await acquire(true);
       const { options, watch } = lastWatch();
       expect(options.connectionId).toBe("selected");
@@ -2079,9 +2080,25 @@ describe("Agent connection interruption", () => {
       expect(gate).toHaveBeenLastCalledWith(watch);
     });
 
-    it("keeps fail-closed departure for a CLI host", async () => {
+    it("keeps fail-closed departure for a CLI host that cannot prove its session", async () => {
       const { dispose } = await acquire(false);
       expect(lastWatch().options.desktopSession).toBeUndefined();
+      dispose();
+    });
+
+    it("lets a CLI host that advertises session recovery reconcile like Desktop", async () => {
+      const { dispose, sandbox } = await acquire(false, true);
+      const inFlight = {
+        commandId: "running",
+        outputComplete: () => false,
+        resumeOutput: () => {},
+      };
+      jest
+        .spyOn(sandbox as CentrifugoSandbox, "getPublishedCommands")
+        .mockReturnValue([inFlight]);
+      expect(lastWatch().options.desktopSession!.publishedCommands()).toEqual([
+        inFlight,
+      ]);
       dispose();
     });
 

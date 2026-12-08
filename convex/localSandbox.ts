@@ -340,6 +340,7 @@ export const connect = mutation({
         commandStdin: v.optional(v.boolean()),
         privateArtifactNamespace: v.optional(v.string()),
         operationChannels: v.optional(v.boolean()),
+        sessionRecovery: v.optional(v.boolean()),
       }),
     ),
   },
@@ -864,6 +865,7 @@ const connectionDetailsFields = {
     commandStdin: v.optional(v.boolean()),
     privateArtifactNamespace: v.optional(v.string()),
     operationChannels: v.optional(v.boolean()),
+    sessionRecovery: v.optional(v.boolean()),
   }),
 };
 

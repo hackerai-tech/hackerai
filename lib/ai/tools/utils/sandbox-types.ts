@@ -56,7 +56,29 @@ export interface ConnectionInfo {
     commandStdin?: boolean;
     privateArtifactNamespace?: string;
     operationChannels?: boolean;
+    /**
+     * A CLI host that answers session challenges, retains command output
+     * until acknowledged, and announces an intentional shutdown. Desktop
+     * hosts do all three without advertising it.
+     */
+    sessionRecovery?: boolean;
   };
+}
+
+/**
+ * Whether a run may wait for this host to return after a relay outage. Such a
+ * host proves it is still the same process, names the commands it can still
+ * replay output for, and says when it leaves on purpose. Desktop always does;
+ * a CLI host says so in its capabilities. Any other host's departure ends the
+ * run at once.
+ */
+export function hostRecoversSession(
+  connection: Pick<ConnectionInfo, "isDesktop" | "capabilities">,
+): boolean {
+  return (
+    connection.isDesktop === true ||
+    connection.capabilities?.sessionRecovery === true
+  );
 }
 
 /**

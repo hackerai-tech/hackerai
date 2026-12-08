@@ -15,7 +15,7 @@ import {
 import {
   AcknowledgedCommandOutput,
   type AcknowledgedCommandSettlement,
-} from "@/lib/centrifugo/acknowledged-command-output";
+} from "@/packages/local/src/acknowledged-command-output";
 import { sanitizeDesktopAckEvent } from "../desktop-ack-privacy";
 import {
   applyDesktopRuntimeIdentity,

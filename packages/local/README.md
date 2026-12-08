@@ -39,6 +39,15 @@ Commands run directly on your host OS. The client connects to HackerAI and relay
 
 Commands run directly on your OS without any isolation. Only connect machines you trust and control. The client auto-terminates after 1 hour of inactivity.
 
+## Connection drops
+
+From 0.9.0, a short network or relay interruption no longer ends the Agent run
+using this computer. The client reconnects on its own, the run waits up to two
+minutes for it, and output produced meanwhile is delivered once it is back.
+Commands are never run a second time. Stopping the client on purpose (Ctrl+C or
+closing its terminal) ends a waiting run immediately. Details:
+[command output recovery](../../docs/desktop-command-recovery.md#cli-hosts).
+
 ## Private terminal output storage
 
 On POSIX hosts, the client enables private terminal saving only after checking
@@ -64,7 +73,8 @@ filesystem permissions or storage problem and restart the client. Do not use
 `sudo` or remove another user's files to bypass the checks.
 
 Release the backend schema and worker support for `privateArtifactNamespace`
-before publishing a CLI that advertises it. A web/worker deployment alone does
+and `sessionRecovery` before publishing a CLI that advertises them: the
+backend rejects a connection that sends a capability it does not know. A web/worker deployment alone does
 not update installed CLI processes; restart them with the new package after
 publishing.
 

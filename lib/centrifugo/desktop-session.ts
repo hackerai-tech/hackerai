@@ -13,23 +13,34 @@
  * process loss advances the generation (and fences that page's commands).
  * Binaries without these fields can never answer, so their hosts keep the
  * existing fail-closed departure behavior.
+ *
+ * A CLI host that advertises `sessionRecovery` answers the same challenge
+ * with an ID minted once per process and generation 0 (see
+ * packages/local/src/session-proof.ts). Older CLI hosts never answer.
  */
 
 import type {
   LocalOperationKind,
   LocalUnreconciledCause,
 } from "@/lib/chat/local-connection-stop";
+import {
+  MAX_RECONCILED_COMMANDS,
+  SESSION_CHALLENGE,
+  SESSION_ENDED,
+  SESSION_PROOF,
+} from "../../packages/local/src/session-proof";
 
-export const DESKTOP_SESSION_CHALLENGE = "desktop_session_challenge";
-export const DESKTOP_SESSION_PROOF = "desktop_session_proof";
+// The CLI host answers the same challenge, so its package owns the wire names.
+// A relative path: Convex bundles this module too.
+export { MAX_RECONCILED_COMMANDS };
+export const DESKTOP_SESSION_CHALLENGE = SESSION_CHALLENGE;
+export const DESKTOP_SESSION_PROOF = SESSION_PROOF;
 /**
- * Published by a bridge that is stopping on purpose (sign-out, quit, switch
- * off). It can only end a run sooner, never keep or revive one.
+ * Published by a host that is stopping on purpose (sign-out, quit, switch
+ * off, or a CLI shutting down). It can only end a run sooner, never keep or
+ * revive one.
  */
-export const DESKTOP_SESSION_ENDED = "desktop_session_ended";
-
-/** Bounds one challenge's command list; a run never has this many in flight. */
-export const MAX_RECONCILED_COMMANDS = 64;
+export const DESKTOP_SESSION_ENDED = SESSION_ENDED;
 /** The host's bound on its native identity read. */
 export const NATIVE_SESSION_READ_TIMEOUT_MS = 2_000;
 
@@ -103,16 +114,16 @@ export interface DesktopDispatchGate {
    * it recorded as unknown, and no later dispatch is admitted until the same
    * native session proves itself again. A host that never proved its session
    * cannot, so the run stops for manual Resume. A no-op once monitoring
-   * ended, keeping the first cause. Absent for CLI hosts, which keep their
-   * behavior.
+   * ended, keeping the first cause. Absent for hosts that cannot prove their
+   * session (an older CLI), which keep their behavior.
    */
   reportUncertainExecution?(execution: UncertainExecution): void;
 }
 
 /**
- * Only a watched Desktop run continues past an execution whose outcome is
- * unknown. Its results must say so, and nothing may send that execution
- * again. Ask, CLI and other hosts keep their results.
+ * Only a watched run on a session-proving host continues past an execution
+ * whose outcome is unknown. Its results must say so, and nothing may send
+ * that execution again. Ask and other hosts keep their results.
  */
 export const continuesPastUnknownOutcome = (
   gate: DesktopDispatchGate | undefined,

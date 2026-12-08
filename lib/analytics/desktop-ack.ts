@@ -5,7 +5,7 @@ import {
   getIdentifiedAnalyticsUserId,
   subscribeAuthenticatedAnalytics,
 } from "./client";
-import type { AcknowledgedCommandSettlement } from "../centrifugo/acknowledged-command-output";
+import type { AcknowledgedCommandSettlement } from "@/packages/local/src/acknowledged-command-output";
 import {
   isDesktopAckAge,
   isDesktopAckStopSource,

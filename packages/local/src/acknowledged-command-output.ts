@@ -4,6 +4,8 @@ export interface CommandOutputChunk {
   data?: string;
   exitCode?: number;
   message?: string;
+  /** Only a background start: the detached process the exit reports. */
+  pid?: number;
 }
 
 export interface AcknowledgedCommandFrame extends CommandOutputChunk {
