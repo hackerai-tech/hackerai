@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { DiffEditor, type DiffOnMount } from "@monaco-editor/react";
 import { ComputerCodeBlock } from "./ComputerCodeBlock";
 import { createDiffViewDiagnostics } from "@/lib/analytics/diff-view-diagnostics";
@@ -22,6 +22,7 @@ export const DiffView: React.FC<DiffViewProps> = ({
   wrap = true,
 }) => {
   const [viewMode, setViewMode] = useState<ViewMode>("diff");
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [diagnostics] = useState(createDiffViewDiagnostics);
   useEffect(() => {
     const unsubscribe = subscribeAuthenticatedAnalytics(diagnostics.retry);
@@ -85,11 +86,17 @@ export const DiffView: React.FC<DiffViewProps> = ({
     setViewMode(tab);
   };
 
-  const handleTabKeyDown = (e: React.KeyboardEvent, tab: ViewMode) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      setViewMode(tab);
-    }
+  const handleTabKeyDown = (e: React.KeyboardEvent, index: number) => {
+    let next: number | undefined;
+    if (e.key === "Enter" || e.key === " ") next = index;
+    if (e.key === "ArrowRight") next = (index + 1) % tabs.length;
+    if (e.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+    if (e.key === "Home") next = 0;
+    if (e.key === "End") next = tabs.length - 1;
+    if (next === undefined) return;
+    e.preventDefault();
+    setViewMode(tabs[next].id);
+    tabRefs.current[next]?.focus();
   };
 
   // Map common language names to Monaco language IDs
@@ -115,19 +122,26 @@ export const DiffView: React.FC<DiffViewProps> = ({
 
   return (
     <div className="flex flex-col h-full">
-      <div className="flex gap-1 px-3 py-2 border-b border-border/30 bg-muted/20">
-        {tabs.map((tab) => (
+      <div
+        role="tablist"
+        aria-label="Diff view"
+        className="flex gap-1 px-3 py-2 border-b border-border/30 bg-muted/20"
+      >
+        {tabs.map((tab, index) => (
           <button
             key={tab.id}
+            ref={(el) => {
+              tabRefs.current[index] = el;
+            }}
             type="button"
             onClick={() => handleTabChange(tab.id)}
-            onKeyDown={(e) => handleTabKeyDown(e, tab.id)}
+            onKeyDown={(e) => handleTabKeyDown(e, index)}
             className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
               viewMode === tab.id
                 ? "bg-primary text-primary-foreground"
                 : "text-muted-foreground hover:text-foreground hover:bg-muted/50"
             }`}
-            tabIndex={0}
+            tabIndex={viewMode === tab.id ? 0 : -1}
             aria-selected={viewMode === tab.id}
             role="tab"
           >
