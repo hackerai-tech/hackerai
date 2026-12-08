@@ -22,9 +22,13 @@ transport failure first retries the same model with the failed upstream in
 `provider.ignore`; when OpenRouter does not name a known upstream, the retry
 uses a fresh sticky-routing session instead. Only the first recovery leg can
 skip, and it takes precedence over the auxiliary vision summary. Any provider
-failure of the skip leg, such as no remaining endpoint, moves on. The next leg is Ergo on
-Bedrock, or Grok 4.6 on Bedrock when the continuation has images or PDFs, and
-the last is Kimi K3. Each leg must fit the recovery model's own Agent budget,
+failure of the skip leg, such as no remaining endpoint, moves on. The next leg
+is Ergo on any OpenRouter provider, or Grok 4.6 on Bedrock when the
+continuation has images or PDFs, and the last is Kimi K3. Ergo and Kimi share
+upstreams with DeepSeek, so every failed upstream OpenRouter identifies on a
+paid route stays ignored for the rest of that run's recovery; the paid Ask
+retry ignores it too. Every OpenRouter request is zero-data-retention, enforced
+by the shared transport, and Ergo is never pinned to a single provider. Each leg must fit the recovery model's own Agent budget,
 including its transparent fallbacks; because paid Kimi keeps its Grok fallback,
 a continuation too large for Grok skips both. Paid routes never fall back to
 GLM 5.3 models; Free routing is unchanged. Recovery steps served by Ergo, Grok

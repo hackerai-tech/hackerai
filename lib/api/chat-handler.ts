@@ -2634,19 +2634,20 @@ export const createChatHandler = () => {
                         !userStopSignal.signal.aborted
                       ) {
                         isRetryWithFallback = true;
-                        // Skip the failed upstream, or leave it through a
-                        // fresh OpenRouter session when it is unknown.
-                        const skippedProviderSlug = paidProviderSkip
+                        // A paid retry avoids the failed upstream, which
+                        // Ergo and Kimi can share with DeepSeek. A skip with
+                        // an unknown upstream uses a fresh OpenRouter session.
+                        const failedProviderSlug = paidDeepSeekRoute
                           ? getFailedOpenRouterProviderSlug(
                               state.providerError,
                               state.providerErrorMetadata,
                             )
                           : undefined;
-                        streamCtx.ignoredProviderSlugs = skippedProviderSlug
-                          ? [skippedProviderSlug]
+                        streamCtx.ignoredProviderSlugs = failedProviderSlug
+                          ? [failedProviderSlug]
                           : undefined;
                         streamCtx.cacheSessionRecoveryKey =
-                          paidProviderSkip && !skippedProviderSlug
+                          paidProviderSkip && !failedProviderSlug
                             ? `${requestId}:provider-skip`
                             : undefined;
                         if (paidProviderSkip)

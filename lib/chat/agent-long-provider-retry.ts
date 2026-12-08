@@ -457,8 +457,8 @@ export const prepareProviderPromptRejectionContinuation = (
 };
 
 /**
- * Ergo has its own limited Bedrock capacity. A rate limit on an Ergo step is
- * not a reason to stop the run, because its Grok fallback has separate capacity.
+ * A rate limit on an Ergo step is not a reason to stop the run, because its
+ * Grok fallback on Bedrock has separate capacity.
  */
 const isMaxErgoCapacityError = (failedModel: string, error: unknown) =>
   failedModel === MAX_ERGO_MODEL_KEY &&

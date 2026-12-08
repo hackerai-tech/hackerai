@@ -67,7 +67,7 @@ describe("Max Agent text model", () => {
 });
 
 describe("Max Ergo routing", () => {
-  it("serves Ergo through Bedrock only with fixed high reasoning", () => {
+  it("serves Ergo on every OpenRouter provider with fixed high reasoning", () => {
     expect(myProvider.languageModel(MAX_ERGO_MODEL_KEY).modelId).toBe(
       ERGO_1_SLUG,
     );
@@ -82,10 +82,8 @@ describe("Max Ergo routing", () => {
       },
     ) as { openrouter: Record<string, unknown> };
     expect(openrouter.reasoning).toEqual({ enabled: true, effort: "high" });
-    expect(openrouter.provider).toEqual({
-      only: ["amazon-bedrock"],
-      allow_fallbacks: false,
-    });
+    // Never pinned to one provider; the transport adds zero data retention.
+    expect(openrouter.provider).toBeUndefined();
     expect(openrouter.models).toBeUndefined();
   });
 

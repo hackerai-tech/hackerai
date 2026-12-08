@@ -4835,11 +4835,13 @@ export const agentLongTask = task({
             };
 
             // Upstream routing for the next recovery leg. Transport
-            // recoveries keep avoiding Together; a paid provider skip also
-            // avoids the failed upstream, or starts a fresh OpenRouter session
-            // when that upstream is unknown. Other legs do not inherit the
-            // skip. Call before resetAgentStreamStateForRetry.
-            let transportIgnoredSlugs: string[] = [];
+            // recoveries keep avoiding Together. On a paid DeepSeek route,
+            // each identified failed upstream stays ignored for the rest of
+            // the run's recovery: Ergo and Kimi share OpenRouter upstreams
+            // with DeepSeek. A paid provider skip with an unknown upstream
+            // starts a fresh OpenRouter session instead. Call before
+            // resetAgentStreamStateForRetry.
+            let recoveryIgnoredSlugs: string[] = [];
             const setRecoveryLegProviderRouting = ({
               transportFailure,
               providerSkip,
@@ -4847,30 +4849,27 @@ export const agentLongTask = task({
               transportFailure: boolean;
               providerSkip: boolean;
             }) => {
-              if (transportFailure)
-                transportIgnoredSlugs = [
-                  ...new Set([
-                    ...transportIgnoredSlugs,
-                    ...getProviderDisconnectIgnoredSlugs(
-                      state.providerError,
-                      state.providerErrorMetadata,
-                    ),
-                  ]),
-                ];
-              const skippedSlug = providerSkip
+              const failedSlug = paidDeepSeekRoute
                 ? getFailedOpenRouterProviderSlug(
                     state.providerError,
                     state.providerErrorMetadata,
                   )
                 : undefined;
-              streamCtx.ignoredProviderSlugs = [
+              recoveryIgnoredSlugs = [
                 ...new Set([
-                  ...transportIgnoredSlugs,
-                  ...(skippedSlug ? [skippedSlug] : []),
+                  ...recoveryIgnoredSlugs,
+                  ...(transportFailure
+                    ? getProviderDisconnectIgnoredSlugs(
+                        state.providerError,
+                        state.providerErrorMetadata,
+                      )
+                    : []),
+                  ...(failedSlug ? [failedSlug] : []),
                 ]),
               ];
+              streamCtx.ignoredProviderSlugs = recoveryIgnoredSlugs;
               streamCtx.cacheSessionRecoveryKey =
-                providerSkip && !skippedSlug
+                providerSkip && !failedSlug
                   ? `${ctx.run.id}:provider-skip`
                   : undefined;
               providerRecoverySessionReset ||= Boolean(

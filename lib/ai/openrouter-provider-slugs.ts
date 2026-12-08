@@ -3,11 +3,16 @@
  * `provider.ignore` takes slugs ("inference-net"). Display names are not
  * reliably convertible, so only verified pairs are mapped. Source: the
  * public https://openrouter.ai/api/v1/providers list, for the providers
- * serving DeepSeek V4.1 Flash 1017 zero-data-retention endpoints (checked
- * 2026-12-08). An unlisted name stays unknown rather than guessed.
+ * serving the paid recovery models (DeepSeek V4.1 Flash 1017 zero-data-retention
+ * endpoints, Ergo, Kimi K3 and Grok 4.6; checked 2026-12-08). An unlisted name
+ * stays unknown rather than guessed.
  */
 const OPENROUTER_PROVIDER_SLUGS: Readonly<Record<string, string>> = {
+  akashml: "akashml",
+  alibaba: "alibaba",
+  "amazon bedrock": "amazon-bedrock",
   baseten: "baseten",
+  chutes: "chutes",
   cloudflare: "cloudflare",
   cohere: "cohere",
   coreweave: "coreweave",
@@ -20,11 +25,14 @@ const OPENROUTER_PROVIDER_SLUGS: Readonly<Record<string, string>> = {
   google: "google-vertex",
   inceptron: "inceptron",
   inferencenet: "inference-net",
+  "io net": "io-net",
   ionstream: "ionstream",
+  kt: "kt",
   makora: "makora",
   mistral: "mistral",
   modal: "modal",
   modelrun: "modelrun",
+  "moonshot ai": "moonshotai",
   morph: "morph",
   "near ai": "near-ai",
   nebius: "nebius",
@@ -42,6 +50,7 @@ const OPENROUTER_PROVIDER_SLUGS: Readonly<Record<string, string>> = {
   together: "together",
   venice: "venice",
   wafer: "wafer",
+  xai: "xai",
 };
 
 /** Verified OpenRouter slug for a provider display name, or undefined. */
