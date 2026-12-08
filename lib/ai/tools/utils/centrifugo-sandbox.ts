@@ -97,7 +97,7 @@ import {
   normalizeSandboxPlatform,
   getSandboxFileName,
 } from "./platform-utils";
-import type { ConnectionInfo } from "./sandbox-types";
+import { hostRecoversSession, type ConnectionInfo } from "./sandbox-types";
 import {
   buildPosixCurlUploadCommand,
   getUploadFailureDiagnostics,
@@ -631,7 +631,7 @@ export interface PublishedOperationRegistration {
 
 /** Output could not be recovered after the same Desktop session returned. */
 export const DESKTOP_OUTPUT_UNRECONCILED_MESSAGE =
-  "The Desktop connection was interrupted and its output could not be recovered after it reconnected";
+  "The connection to this computer was interrupted and its output could not be recovered after it reconnected";
 
 /**
  * Centrifugo-based sandbox that implements E2B-compatible interface.
@@ -933,6 +933,18 @@ export class CentrifugoSandbox extends EventEmitter {
 
   supportsOperationChannels(): boolean {
     return this.connectionInfo.capabilities?.operationChannels === true;
+  }
+
+  /**
+   * The host keeps a command's output until this receiver acknowledges it,
+   * so a relay drop replays output instead of losing it. Only on the
+   * command's own channel, and only for a host that can prove its session.
+   */
+  private retainsCommandOutput(): boolean {
+    return (
+      this.supportsOperationChannels() &&
+      hostRecoversSession(this.connectionInfo)
+    );
   }
 
   /** Selected connection mode for diagnostics, not the physical host OS. */
@@ -1410,13 +1422,17 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             this.connectionInfo.connectionId,
           );
 
-      // Desktop retains output across relay outages after native execution ends.
-      // Keep the receiver and its token alive for that bounded delivery window;
-      // this does not extend native execution or change CLI command deadlines.
+      // A host that retains output keeps it across relay outages after
+      // execution ends. Keep the receiver and its token alive for that bounded
+      // delivery window; this does not extend execution or change the
+      // deadlines of a host that does not retain output. Desktop keeps the
+      // window on a shared channel too, as before.
       const maxWaitTime =
         timeout +
         5000 +
-        (this.connectionInfo.isDesktop ? DESKTOP_COMMAND_DELIVERY_GRACE_MS : 0);
+        (this.connectionInfo.isDesktop || this.retainsCommandOutput()
+          ? DESKTOP_COMMAND_DELIVERY_GRACE_MS
+          : 0);
       const tokenExpSeconds = Math.ceil(maxWaitTime / 1000) + 30;
       const token = await generateCentrifugoToken(
         this.userId,
@@ -1488,9 +1504,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         let terminalCursorPublished = false;
         let terminalReceivedDuringCancellation = false;
         let completeTerminal: (() => void) | undefined;
-        // Desktop retains this command's output only when it was requested.
-        const requestsAcknowledgedOutput =
-          isolated && this.connectionInfo.isDesktop === true;
+        // The host retains this command's output only when it was requested.
+        const requestsAcknowledgedOutput = this.retainsCommandOutput();
         const gate = this.dispatchGate;
         // Ends only readiness waits before publication starts; never a
         // published command, whose Stop goes to the host.
@@ -1861,8 +1876,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           if (
             message.type !== "command_cancel_result" &&
             message.outputProtocol === "ack-v1" &&
-            isolated &&
-            this.connectionInfo.isDesktop
+            requestsAcknowledgedOutput
           )
             acknowledgedOutput = true;
           const sequence = "sequence" in message ? message.sequence : undefined;
@@ -2223,7 +2237,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               chatId: this.chatId,
               triggerRunId: this.triggerRunId,
               targetConnectionId: this.connectionInfo.connectionId,
-              ...(isolated && this.connectionInfo.isDesktop
+              ...(requestsAcknowledgedOutput
                 ? { outputProtocol: "ack-v1" as const }
                 : {}),
             };

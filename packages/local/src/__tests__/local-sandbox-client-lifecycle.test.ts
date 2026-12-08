@@ -203,6 +203,7 @@ describe("LocalSandboxClient cleanup", () => {
       "cat >/tmp/private-record",
       Buffer.from("private evidence"),
       undefined,
+      expect.any(Function),
     );
   });
 
@@ -237,6 +238,7 @@ describe("LocalSandboxClient cleanup", () => {
         label,
         undefined,
         undefined,
+        expect.any(Function),
       );
     },
   );

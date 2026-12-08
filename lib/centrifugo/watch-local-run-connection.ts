@@ -39,10 +39,10 @@ const PRESENCE_TIMEOUT_MS = 10_000;
 // Once the selected host is verified, an outage may recover. The window is
 // fixed at its first interruption: neither SDK retries, failed lookups nor
 // failed proofs extend it, and only fresh verification ends it.
-// Without a proven native session only the observer's own outage recovers, and
-// this short window bounds how long a CLI host's departure can go unseen.
+// Without a proven host session only the observer's own outage recovers, and
+// this short window bounds how long such a host's departure can go unseen.
 const OBSERVER_RECOVERY_MS = 15_000;
-// With a proven native session, readiness after any outage needs a fresh proof
+// With a proven host session, readiness after any outage needs a fresh proof
 // from that same session plus reconciled commands, so the host may take as
 // long to return as the backend keeps its connection.
 const SESSION_RECOVERY_MS = LOCAL_RUN_HOST_RECOVERY_MS;
@@ -129,7 +129,10 @@ export type LocalRunConnectionWatch = DesktopDispatchGate & {
   recoverySummary(): LocalRunRecoverySummary;
 };
 
-/** Desktop hosts only: the run's published commands, read when reconciling. */
+/**
+ * Only for a host that can prove its session (Desktop, or a CLI advertising
+ * session recovery): the run's published commands, read when reconciling.
+ */
 export type DesktopSessionReconciliation = {
   publishedCommands(): readonly PublishedDesktopCommand[];
 };
@@ -144,8 +147,8 @@ export function watchLocalRunConnection({
   connectionId: string;
   onLost: (error: LocalConnectionLostError) => void;
   /**
-   * Omitted for CLI hosts: they never answer a session challenge, so any
-   * departure of the selected host stops the run as before.
+   * Omitted for a host that never answers a session challenge (an older CLI):
+   * any departure of the selected host stops the run as before.
    */
   desktopSession?: DesktopSessionReconciliation;
 }): LocalRunConnectionWatch {
@@ -708,7 +711,7 @@ export function watchLocalRunConnection({
       void check();
       return waitUntilReady(signal);
     },
-    // Only a Desktop host can recover. An execution with an unknown outcome
+    // Only a session-proving host can recover. An execution with an unknown outcome
     // stays recorded by its owner; no later dispatch proceeds until the same
     // proven session answers a fresh challenge. Without a proven session no
     // proof can vouch for the host, so the run stops.

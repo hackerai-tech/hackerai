@@ -1985,6 +1985,8 @@ export default defineSchema({
         commandStdin: v.optional(v.boolean()),
         privateArtifactNamespace: v.optional(v.string()),
         operationChannels: v.optional(v.boolean()),
+        // A CLI host that answers session challenges and retains command output.
+        sessionRecovery: v.optional(v.boolean()),
       }),
     ),
     // Initial timestamp and fallback for sessions created before heartbeat separation.

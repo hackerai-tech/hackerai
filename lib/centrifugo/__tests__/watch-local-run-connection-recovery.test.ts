@@ -2,7 +2,7 @@
 import { Centrifuge } from "centrifuge";
 import { watchLocalRunConnection } from "../watch-local-run-connection";
 import { sandboxConnectionChannel } from "../types";
-import { AcknowledgedCommandOutput } from "../acknowledged-command-output";
+import { AcknowledgedCommandOutput } from "@/packages/local/src/acknowledged-command-output";
 import { OperationChannelRouter } from "@/packages/local/src/operation-channels";
 import { CentrifugoSandbox } from "@/lib/ai/tools/utils/centrifugo-sandbox";
 import { getLocalStopDiagnostic } from "@/lib/chat/local-connection-stop";
