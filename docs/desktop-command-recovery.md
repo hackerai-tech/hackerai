@@ -96,10 +96,11 @@ cursor. A filled window stops the command, as an overflowing unretained stream
 already did.
 
 Ctrl+C, SIGTERM, a closed terminal (SIGHUP) and the idle timeout publish the
-end notice before cleanup, so a waiting run stops at once. The notice is sent
-only while the client is subscribed to the relay. A client stopped during an
-outage, a crash and SIGKILL publish nothing: the run waits out its window and
-then stops. A CLI terminal
+end notice before cleanup, so a waiting run that receives it stops at once. The
+notice is best effort: it is sent only while the client is subscribed to the
+relay and shutdown waits at most one second for it. When it is not delivered,
+as after a stop during an outage, a crash or SIGKILL, the run waits out its
+window and then stops. A CLI terminal
 session has no replay, so one open across an outage is settled as an unknown
 outcome, as on Desktop.
 
