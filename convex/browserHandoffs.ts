@@ -229,6 +229,7 @@ export const registerForBackend = mutation({
     triggerRegion: v.optional(v.string()),
     directory: v.string(),
     expiresAt: v.number(),
+    acceptsLoginSaves: v.optional(v.boolean()),
   },
   returns: v.boolean(),
   handler: async (ctx, args) => {
@@ -290,6 +291,7 @@ export const registerForBackend = mutation({
       trigger_region: args.triggerRegion,
       directory: args.directory,
       state: "agent",
+      ...(args.acceptsLoginSaves && { accepts_login_saves: true }),
       expires_at: args.expiresAt,
       updated_at: Date.now(),
     });
@@ -768,7 +770,8 @@ export const getExitNotesForBackend = query({
 /**
  * Records "Save this login" from the takeover exit, while the user still
  * holds control. Only the authenticated owner's live grant can create it, so
- * no Agent tool can. The worker takes it at its next tool call.
+ * no Agent tool can. The worker takes it at its next tool call. A worker that
+ * started without saved logins never takes one, so that gets "not_taken".
  */
 export const requestLoginSaveForBackend = mutation({
   args: {
@@ -786,6 +789,7 @@ export const requestLoginSaveForBackend = mutation({
     v.literal("requested"),
     v.literal("pending"),
     v.literal("unavailable"),
+    v.literal("not_taken"),
   ),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
@@ -803,6 +807,7 @@ export const requestLoginSaveForBackend = mutation({
       !row.controlled_session_name
     )
       return "unavailable";
+    if (!row.accepts_login_saves) return "not_taken";
     if (row.login_save_request) return "pending";
     let projectId: Doc<"chats">["project_id"];
     if (args.scope === "project") {

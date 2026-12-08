@@ -526,6 +526,8 @@ export default defineSchema({
     input_id: v.optional(v.string()),
     input_expires_at: v.optional(v.number()),
     exit_note_ids: v.optional(v.array(v.string())),
+    // Set when the registering worker installed a save handler at run start.
+    accepts_login_saves: v.optional(v.boolean()),
     // A "Save this login" request from the takeover exit, taken by the worker.
     login_save_request: v.optional(browserLoginSaveRequestValidator),
     login_save_claimed_at: v.optional(v.number()),

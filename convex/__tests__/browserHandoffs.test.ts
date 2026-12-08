@@ -106,6 +106,7 @@ function fixture() {
     runId = "run-parent",
     sessionId = scope.sessionId,
     lifetimeMs = 60_000,
+    acceptsLoginSaves?: boolean,
   ) =>
     browser.registerForBackend.handler(ctx as never, {
       serviceKey: "key",
@@ -117,6 +118,7 @@ function fixture() {
       sandboxId: "sandbox",
       directory: "/dev/shm/hackerai-browser-0123456789abcdef01234567",
       expiresAt: Date.now() + lifetimeMs,
+      ...(acceptsLoginSaves !== undefined && { acceptsLoginSaves }),
     });
   return { rows, ctx, scope, register };
 }
@@ -944,7 +946,11 @@ describe("saving a login after takeover", () => {
     checkPath: "/account",
     scope: "personal" as const,
   };
-  async function takeOver() {
+  async function takeOver(
+    { acceptsLoginSaves }: { acceptsLoginSaves?: boolean } = {
+      acceptsLoginSaves: true,
+    },
+  ) {
     const setup = fixture();
     // A one-hour session, so a stale save claim can expire inside it.
     await setup.register(
@@ -952,6 +958,7 @@ describe("saving a login after takeover", () => {
       "run-parent",
       setup.scope.sessionId,
       3_600_000,
+      acceptsLoginSaves,
     );
     await browser.beginTakeoverForBackend.handler(setup.ctx as never, {
       ...setup.scope,
@@ -1064,6 +1071,18 @@ describe("saving a login after takeover", () => {
       grant,
     });
     expect(await released.request()).toBe("unavailable");
+  });
+
+  it("refuses a save the run's worker will never take, and records nothing", async () => {
+    // The worker read the flag at run start; a flag turned on later must not
+    // leave a request that looks saved but that no worker takes.
+    for (const options of [{ acceptsLoginSaves: false }, {}]) {
+      const { request, row, publicState } = await takeOver(options);
+      expect(await request()).toBe("not_taken");
+      expect(row.login_save_request).toBeUndefined();
+      expect(row.state).toBe("human");
+      expect((await publicState())?.loginSave).toBeUndefined();
+    }
   });
 
   it("validates the fields with the saved login rules", async () => {

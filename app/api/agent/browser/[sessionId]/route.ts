@@ -1158,7 +1158,7 @@ export async function POST(
       // An earlier exit attempt recorded it; the worker takes it on resume.
       loginSave = "pending";
     } else if (saveLogin) {
-      let requested: "requested" | "pending" | "unavailable";
+      let requested: "requested" | "pending" | "unavailable" | "not_taken";
       try {
         requested = await convex.mutation(
           api.browserHandoffs.requestLoginSaveForBackend,
@@ -1175,6 +1175,12 @@ export async function POST(
           : saveRefused("Could not save the login. Please try again.", 503);
       }
       if (requested === "unavailable") return json({ state: "stale" }, 409);
+      // The run's worker started without saved logins and will never take it.
+      if (requested === "not_taken")
+        return saveRefused(
+          "This Agent run cannot save logins. Save it during a new run.",
+          409,
+        );
       loginSave = requested;
     }
     const started = await convex.mutation(

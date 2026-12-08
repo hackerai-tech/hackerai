@@ -145,6 +145,34 @@ describe("saved logins in the browser owner", () => {
     await owner.cleanup();
   });
 
+  it("registers the viewer as taking saves only when a save handler is installed", async () => {
+    const registered = async (withHandler: boolean) => {
+      const mutation = jest.fn(async () => true);
+      jest.mocked(getConvexClient).mockReturnValue({
+        query: jest.fn(async () => ({ runActive: true, state: "agent" })),
+        mutation,
+      } as never);
+      const owner = new BrowserSessions(scope);
+      if (withHandler) owner.setLoginSaveHandler(async () => {});
+      const sandbox = {
+        sandboxId: "sandbox_1",
+        commands: {
+          run: jest.fn(async () => ({ exitCode: 0, stdout: "/usr/bin" })),
+        },
+      } as unknown as AnySandbox;
+      await owner.prepare(sandbox, "internal");
+      await owner.cleanup();
+      const call = (mutation.mock.calls as unknown[][]).find(
+        ([reference]) =>
+          getFunctionName(reference as never) ===
+          "browserHandoffs:registerForBackend",
+      );
+      return (call?.[1] as { acceptsLoginSaves?: boolean }).acceptsLoginSaves;
+    };
+    expect(await registered(true)).toBe(true);
+    expect(await registered(false)).toBe(false);
+  });
+
   it("loads a state through the environment, never the command line", async () => {
     const { owner, sandbox, commands, key } = await preparedOwner(async () => ({
       exitCode: 0,

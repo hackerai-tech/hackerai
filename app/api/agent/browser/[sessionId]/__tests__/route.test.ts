@@ -1607,6 +1607,20 @@ it("treats a lost grant as a stale exit and keeps control with the user", async 
   expect(mutationNames()).not.toContain("beginResumeForBackend");
 });
 
+it("refuses a save when the run started before saved logins were on", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  mockRequestLoginSave.mockResolvedValueOnce("not_taken");
+  const result = await exitAndSave();
+  expect(result.status).toBe(409);
+  expect(await result.json()).toEqual({
+    error: "This Agent run cannot save logins. Save it during a new run.",
+    saveLoginRejected: true,
+  });
+  expect(mutationNames()).not.toContain("beginResumeForBackend");
+  expect(mockPause).not.toHaveBeenCalled();
+});
+
 it("keeps an earlier attempt's save request when the exit is retried", async () => {
   mockState = "recovery";
   mockFailure = "none";

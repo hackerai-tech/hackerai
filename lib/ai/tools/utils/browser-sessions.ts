@@ -406,6 +406,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
           triggerRegion: this.handoffScope.triggerRegion,
           directory: current.directory,
           expiresAt: this.expiresAt,
+          acceptsLoginSaves: !!this.loginSaveHandler,
         })
         .then((registered) => {
           current.registered = registered;
