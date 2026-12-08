@@ -193,6 +193,7 @@ export function AgentApprovalPrompt({
   const runModeMismatch =
     request.runPermissionMode &&
     selectedPermissionMode &&
+    !request.isHostSafetyCheck &&
     request.runPermissionMode !== selectedPermissionMode
       ? {
           runLabel: AGENT_PERMISSION_MODE_LABELS[request.runPermissionMode],

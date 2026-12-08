@@ -1400,6 +1400,21 @@ describe("Chat Component Integration", () => {
       expect(storedRunMode("ask_approval")).toBe("ask_approval");
       expect(storedRunMode("bypass_everything")).toBeUndefined();
     });
+
+    it("keeps the explicit host safety-check marker", () => {
+      const stored = getStoredAgentApprovalRequest({
+        active_agent_approval_pending: true,
+        active_agent_approval_request: {
+          approvalId: "approval-1",
+          toolCallId: "tool-1",
+          operation: "terminal_execute",
+          runPermissionMode: "full_access",
+          isHostSafetyCheck: true,
+        },
+      });
+
+      expect(stored?.isHostSafetyCheck).toBe(true);
+    });
   });
 
   it.each([true, false])(

@@ -716,12 +716,13 @@ describe("AgentApprovalPrompt", () => {
       ).toBeInTheDocument();
     });
 
-    it("keeps a Full access safety check free of a mismatch notice", () => {
+    it("keeps a Full access safety check free of a mismatch notice when the selector differs", () => {
       const safetyCheck =
         "Safety check: this command involves access to SSH keys and config (~/.ssh).";
-      renderWithModes("full_access", "full_access", {
+      renderWithModes("full_access", "ask_approval", {
         target: "cat ~/.ssh/config",
         justification: safetyCheck,
+        isHostSafetyCheck: true,
       });
 
       expect(screen.getByText(safetyCheck)).toBeInTheDocument();

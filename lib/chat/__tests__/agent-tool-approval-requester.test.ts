@@ -1097,7 +1097,11 @@ describe("host command guard approvals", () => {
         .map(([input]) => input as { pending: boolean; request?: unknown })
         .filter((input) => input.pending)
         .at(-1) as {
-        request: { justification?: string; runPermissionMode?: string };
+        request: {
+          justification?: string;
+          runPermissionMode?: string;
+          isHostSafetyCheck?: boolean;
+        };
       }
     ).request;
 
@@ -1117,6 +1121,7 @@ describe("host command guard approvals", () => {
     // The guard-only requester asks like Ask for approval, but the run itself
     // is still Full access; the card compares this with the selector.
     expect(pendingRequest().runPermissionMode).toBe("full_access");
+    expect(pendingRequest().isHostSafetyCheck).toBe(true);
     mockSessionWaits[0].resolve({
       ok: true,
       output: signedDecision(pendingApprovalId(), "deny"),

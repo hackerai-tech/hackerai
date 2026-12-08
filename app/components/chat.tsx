@@ -248,6 +248,9 @@ export const getStoredAgentApprovalRequest = (
     ...(isAgentPermissionMode(approvalRequest.runPermissionMode)
       ? { runPermissionMode: approvalRequest.runPermissionMode }
       : {}),
+    ...(approvalRequest.isHostSafetyCheck === true
+      ? { isHostSafetyCheck: true }
+      : {}),
   };
 };
 

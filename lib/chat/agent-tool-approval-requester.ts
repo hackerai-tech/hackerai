@@ -161,12 +161,14 @@ const buildPendingApprovalRequest = ({
   autoReview,
   source,
   runPermissionMode,
+  isHostSafetyCheck,
 }: {
   approvalId: string;
   request: AgentToolApprovalRequest;
   autoReview?: AgentAutoReviewDecisionWithPhase;
   source: AgentApprovalRequesterSource;
   runPermissionMode: AgentPermissionMode;
+  isHostSafetyCheck: boolean;
 }): AgentToolApprovalPendingRequest => {
   const autoReviewSummary: AgentAutoReviewSummary | undefined =
     autoReview?.rolloutPhase === "enforce"
@@ -193,6 +195,7 @@ const buildPendingApprovalRequest = ({
     ...(request.prefixRule ? { prefixRule: request.prefixRule } : {}),
     ...(autoReviewSummary ? { autoReview: autoReviewSummary } : {}),
     runPermissionMode,
+    ...(isHostSafetyCheck ? { isHostSafetyCheck: true } : {}),
     createdAt: Date.now(),
   };
 };
@@ -219,6 +222,7 @@ const restoreSandboxScopedAgentApprovalTargetGrant = (
 export const buildAgentToolApprovalRequester = ({
   agentPermissionMode,
   runPermissionMode = agentPermissionMode,
+  isHostSafetyCheck = false,
   approvalSessionId,
   approvalSessionWaits,
   writer,
@@ -251,6 +255,8 @@ export const buildAgentToolApprovalRequester = ({
    * which asks like Ask for approval. Display only; it changes no decision.
    */
   runPermissionMode?: AgentPermissionMode;
+  /** Marks the separate host-guard requester used by Full access runs. */
+  isHostSafetyCheck?: boolean;
   approvalSessionId?: string;
   /** Task-owned waits; the task awaits `finish()` before it returns. */
   approvalSessionWaits: AgentApprovalSessionWaits;
@@ -791,6 +797,7 @@ export const buildAgentToolApprovalRequester = ({
           autoReview: autoReviewDecision,
           source,
           runPermissionMode,
+          isHostSafetyCheck,
         }),
         approvalDeadline,
       );
@@ -1155,6 +1162,7 @@ export const buildAgentApprovalRequesters = (
             ...options,
             agentPermissionMode: "ask_approval",
             runPermissionMode: options.agentPermissionMode,
+            isHostSafetyCheck: true,
           })
         : undefined),
   };

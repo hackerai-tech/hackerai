@@ -147,6 +147,7 @@ const activeAgentApprovalRequestValidator = v.object({
       v.literal("full_access"),
     ),
   ),
+  isHostSafetyCheck: v.optional(v.boolean()),
 });
 
 const agentApprovalTargetGrantValidator = v.union(

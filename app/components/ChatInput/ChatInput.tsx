@@ -446,6 +446,9 @@ const ChatInputContent = ({
             ...(storedApprovalRequest.runPermissionMode
               ? { runPermissionMode: storedApprovalRequest.runPermissionMode }
               : {}),
+            ...(storedApprovalRequest.isHostSafetyCheck
+              ? { isHostSafetyCheck: true }
+              : {}),
           }
         : (activeToolApprovalRequest ?? storedApprovalRequest),
     [activeToolApprovalRequest, storedApprovalRequest],

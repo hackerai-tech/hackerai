@@ -681,6 +681,8 @@ export type AgentToolApprovalPendingRequest = {
    * Absent on approvals saved before this field existed.
    */
   runPermissionMode?: AgentPermissionMode;
+  /** True only for a host-guard approval raised by a Full access run. */
+  isHostSafetyCheck?: boolean;
 };
 
 export type AgentToolApprovalPromptRequest = AgentToolApprovalPendingRequest & {
