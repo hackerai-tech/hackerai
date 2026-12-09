@@ -58,6 +58,7 @@ import {
 import {
   CentrifugoMessageReassembler,
   fragmentCentrifugoMessage,
+  isCentrifugoTransportFragment,
 } from "@/packages/local/src/centrifugo-transport";
 import {
   getSandboxUploadFailureMetadata,
@@ -6262,7 +6263,7 @@ describe("CentrifugoSandbox", () => {
         const startIndex = mockSubscriptions.length;
         const write = sandbox.files.write("large.txt", content);
         const chunks: string[] = [];
-        for (let index = 0; index < 2; index++) {
+        for (let index = 0; index < 4; index++) {
           await jest.advanceTimersByTimeAsync(0);
           const sub = mockSubscriptions[startIndex + index];
           sub.emit("subscribed");
@@ -6285,7 +6286,7 @@ describe("CentrifugoSandbox", () => {
 
     it("chunks large native writes into file_write then file_append requests", async () => {
       const sandbox = createDesktopSandbox();
-      const content = "x".repeat(70 * 1024);
+      const content = "x".repeat(30 * 1024);
       const promise = sandbox.files.write("C:\\repo\\large.txt", content);
 
       await jest.advanceTimersByTimeAsync(0);
@@ -6379,13 +6380,124 @@ describe("CentrifugoSandbox", () => {
       expect(error).toMatchObject({
         writeOutcome: "unknown",
         confirmedChunks: 1,
-        totalChunks: 4,
+        totalChunks: 7,
       });
-      expect(error.message).toContain("1 of 4 chunks were confirmed");
+      expect(error.message).toContain("1 of 7 chunks were confirmed");
       expect(error.message).toContain("do not append the missing part");
       expect(error.message).toContain("rewrite the whole file");
       // The remaining chunk is never sent after the interruption.
       expect(mockSubscriptions).toHaveLength(2);
+    });
+
+    it("sends native file_write and file_append chunks directly with zero double-base64 inflation", async () => {
+      const sandbox = createDesktopSandbox();
+      const content = "x".repeat(64 * 1024);
+      const writePromise = sandbox.files.write(
+        "C:\\repo\\wire-check.txt",
+        content,
+      );
+
+      const published: Array<Record<string, unknown>> = [];
+      let subIndex = 0;
+      while (true) {
+        await jest.advanceTimersByTimeAsync(0);
+        const sub = mockSubscriptions[subIndex];
+        if (!sub) break;
+        sub.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        const req = (sub.publish as jest.Mock).mock.calls[0][0] as Record<
+          string,
+          unknown
+        >;
+        published.push(req);
+        sub.emit("publication", {
+          data: { type: "file_ok", requestId: req.requestId },
+        });
+        subIndex += 1;
+      }
+      await writePromise;
+
+      expect(published.length).toBe(4);
+      let directWireBytes = 0;
+      for (const req of published) {
+        const fragments = fragmentCentrifugoMessage({
+          ...req,
+          authorizationId: "auth-00000000-0000-4000-8000-000000000001",
+          operationChannel: true,
+        });
+        expect(fragments).toHaveLength(1);
+        expect(isCentrifugoTransportFragment(fragments[0])).toBe(false);
+        const bytes = Buffer.byteLength(JSON.stringify(fragments[0]), "utf8");
+        expect(bytes).toBeLessThanOrEqual(32 * 1024);
+        directWireBytes += bytes;
+      }
+
+      // Compare against legacy 48 KiB base64 chunks which exceeded 32 KiB and
+      // triggered a second base64 pass via fragmentCentrifugoMessage.
+      const encoded = Buffer.from(content, "utf8").toString("base64");
+      let legacyWireBytes = 0;
+      for (let offset = 0; offset < encoded.length; offset += 48 * 1024) {
+        const legacyFragments = fragmentCentrifugoMessage({
+          type: offset === 0 ? "file_write" : "file_append",
+          path: "C:\\repo\\wire-check.txt",
+          content: encoded.slice(offset, offset + 48 * 1024),
+          isBase64: true,
+          requestId: "req-legacy",
+          targetConnectionId: "conn-1",
+          authorizationId: "auth-00000000-0000-4000-8000-000000000001",
+          operationChannel: true,
+        });
+        expect(isCentrifugoTransportFragment(legacyFragments[0])).toBe(true);
+        legacyWireBytes += legacyFragments.reduce(
+          (sum, frag) => sum + Buffer.byteLength(JSON.stringify(frag), "utf8"),
+          0,
+        );
+      }
+      expect(directWireBytes).toBeLessThan(legacyWireBytes * 0.8);
+    });
+
+    it("falls back to base64 chunking for JSON-heavy strings that would exceed 32 KiB after escaping", async () => {
+      const sandbox = createDesktopSandbox();
+      // 20 KiB raw string of quotes expands to 40 KiB when JSON-escaped.
+      const content = '"'.repeat(20 * 1024);
+      const writePromise = sandbox.files.write("C:\\repo\\quotes.txt", content);
+
+      const published: Array<Record<string, unknown>> = [];
+      let subIndex = 0;
+      while (true) {
+        await jest.advanceTimersByTimeAsync(0);
+        const sub = mockSubscriptions[subIndex];
+        if (!sub) break;
+        sub.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        const req = (sub.publish as jest.Mock).mock.calls[0][0] as Record<
+          string,
+          unknown
+        >;
+        published.push(req);
+        sub.emit("publication", {
+          data: { type: "file_ok", requestId: req.requestId },
+        });
+        subIndex += 1;
+      }
+      await writePromise;
+
+      expect(published.length).toBe(2);
+      for (const req of published) {
+        expect(req.isBase64).toBe(true);
+        const fragments = fragmentCentrifugoMessage({
+          ...req,
+          operationChannel: true,
+        });
+        expect(fragments).toHaveLength(1);
+        expect(isCentrifugoTransportFragment(fragments[0])).toBe(false);
+      }
+      expect(
+        Buffer.from(
+          published.map((r) => String(r.content)).join(""),
+          "base64",
+        ).toString("utf8"),
+      ).toBe(content);
     });
   });
 

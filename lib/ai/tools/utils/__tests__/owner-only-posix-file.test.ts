@@ -12,6 +12,10 @@ import os from "node:os";
 import { spawn } from "node:child_process";
 import { preparePrivateArtifactStorage } from "@/packages/local/src/private-artifact-hardening";
 import {
+  fragmentCentrifugoMessage,
+  isCentrifugoTransportFragment,
+} from "@/packages/local/src/centrifugo-transport";
+import {
   classifyPersistenceFailure,
   checkpointCommandContext,
 } from "../persistence-failure";
@@ -238,7 +242,7 @@ describe("owner-only POSIX terminal artifacts", () => {
         commands.run.mock.calls.filter(
           ([, options]) => options?.stdin !== undefined,
         ),
-      ).toHaveLength(1);
+      ).toHaveLength(Math.ceil(Buffer.byteLength(content) / (16 * 1024)));
       expect(
         commands.run.mock.calls.filter(([command]) =>
           command.includes("mv -f"),
@@ -326,5 +330,70 @@ describe("owner-only POSIX terminal artifacts", () => {
       ),
     ).rejects.toThrow("operation failed");
     expect(await readFile(outside, "utf8")).toBe("do not overwrite");
+  });
+
+  it("keeps every stdin chunk under the direct Centrifugo message ceiling with zero double-base64", async () => {
+    const { root, directory, filePath, sandbox, commands } = fixture();
+    const payload = Buffer.alloc(64 * 1024, 0x61);
+
+    await writeOwnerOnlyPosixFile(sandbox, root, directory, filePath, payload);
+
+    const stdinCalls = commands.run.mock.calls.filter(
+      ([, options]) => options?.stdin !== undefined,
+    );
+    expect(stdinCalls.length).toBe(4);
+
+    let totalDirectWireBytes = 0;
+    for (const [command, options] of stdinCalls) {
+      const stdinBuf = Buffer.isBuffer(options.stdin)
+        ? options.stdin
+        : Buffer.from(options.stdin, "utf8");
+      const commandMessage: Record<string, unknown> = {
+        type: "command",
+        commandId: "00000000-0000-4000-8000-000000000001",
+        command,
+        cwd: "/home/user/workspace",
+        timeout: 30_000,
+        displayName: "",
+        stdin: stdinBuf.toString("base64"),
+        stdinEncoding: "base64",
+        chatId: "chat-1234567890",
+        triggerRunId: "run-1234567890",
+        targetConnectionId: "conn-1234567890",
+        outputProtocol: "ack-v1",
+        operationChannel: true,
+      };
+      const fragments = fragmentCentrifugoMessage(commandMessage);
+      expect(fragments).toHaveLength(1);
+      expect(isCentrifugoTransportFragment(fragments[0])).toBe(false);
+      const wireBytes = Buffer.byteLength(JSON.stringify(fragments[0]), "utf8");
+      expect(wireBytes).toBeLessThanOrEqual(32 * 1024);
+      totalDirectWireBytes += wireBytes;
+    }
+
+    // Compare against the legacy 512 KiB single-chunk double-base64 path.
+    const legacyFragments = fragmentCentrifugoMessage({
+      type: "command",
+      commandId: "00000000-0000-4000-8000-000000000001",
+      command: stdinCalls[0][0],
+      cwd: "/home/user/workspace",
+      timeout: 30_000,
+      displayName: "",
+      stdin: payload.toString("base64"),
+      stdinEncoding: "base64",
+      chatId: "chat-1234567890",
+      triggerRunId: "run-1234567890",
+      targetConnectionId: "conn-1234567890",
+      outputProtocol: "ack-v1",
+      operationChannel: true,
+    });
+    expect(legacyFragments.length).toBeGreaterThan(1);
+    expect(isCentrifugoTransportFragment(legacyFragments[0])).toBe(true);
+    const legacyWireBytes = legacyFragments.reduce(
+      (sum, frag) => sum + Buffer.byteLength(JSON.stringify(frag), "utf8"),
+      0,
+    );
+    expect(totalDirectWireBytes).toBeLessThan(legacyWireBytes * 0.8);
+    expect(await readFile(filePath)).toEqual(payload);
   });
 });

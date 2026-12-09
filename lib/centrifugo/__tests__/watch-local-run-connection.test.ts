@@ -129,18 +129,18 @@ test("detects a crash without a leave event and rejects a replacement session", 
   mockSubscription.presence.mockResolvedValue({
     clients: { replacement: { connInfo: { connectionId: "replacement" } } },
   });
-  await jest.advanceTimersByTimeAsync(5_000);
+  await jest.advanceTimersByTimeAsync(30_000);
   expect(cause()).toMatchObject({
     reason: "selected_presence_absent",
     hadPositivePresence: true,
-    lastPositivePresenceAgeMs: 5_000,
+    lastPositivePresenceAgeMs: 30_000,
   });
 });
 
 test("stops a thinking run even when no commands are being executed", async () => {
   const { cause } = await start();
   mockSubscription.presence.mockResolvedValue({ clients: {} });
-  await jest.advanceTimersByTimeAsync(5_000);
+  await jest.advanceTimersByTimeAsync(30_000);
   expect(cause()?.reason).toBe("selected_presence_absent");
 });
 
@@ -280,8 +280,8 @@ test("bounds a hung first presence check", async () => {
 
 // After verification a failed or hung read opens the recovery window instead.
 test.each([
-  ["rejected", () => Promise.reject(new Error("PRIVATE")), 5_000],
-  ["hung", () => new Promise(() => {}), 15_000],
+  ["rejected", () => Promise.reject(new Error("PRIVATE")), 30_000],
+  ["hung", () => new Promise(() => {}), 40_000],
 ])(
   "a %s later presence read expires the window unless a read confirms the host",
   async (_kind, read, interruptedAt) => {
@@ -307,8 +307,8 @@ test.each([
 test("a later read confirming the host ends a presence-read interruption", async () => {
   const { onLost } = await start();
   mockSubscription.presence.mockRejectedValueOnce(new Error("PRIVATE"));
-  await jest.advanceTimersByTimeAsync(5_000);
-  // The next read, at the normal cadence, confirms the host.
+  await jest.advanceTimersByTimeAsync(30_000);
+  // The recovery retry read, at the 5s recovery cadence, confirms the host.
   await jest.advanceTimersByTimeAsync(5_000);
   expect(mockSubscription.presence).toHaveBeenCalledTimes(3);
   await jest.advanceTimersByTimeAsync(60_000);
@@ -369,7 +369,7 @@ test.each([
     const now = jest.spyOn(performance, "now").mockImplementation(clock);
     try {
       const { onLost, cause } = await start();
-      await jest.advanceTimersByTimeAsync(15_000);
+      await jest.advanceTimersByTimeAsync(90_000);
       expect(onLost).not.toHaveBeenCalled();
       expect(mockSubscription.presence).toHaveBeenCalledTimes(4);
       mockSubscription.emit("leave", {
@@ -395,7 +395,7 @@ test("omits a stale age when the clock fails after an earlier positive read", as
     throw new Error("clock unavailable");
   });
   try {
-    await jest.advanceTimersByTimeAsync(5_000);
+    await jest.advanceTimersByTimeAsync(30_000);
     now.mockRestore();
     mockClient.state = "disconnected";
     mockClient.emit("disconnected", { code: 1 });
@@ -736,8 +736,8 @@ describe("an observer interruption after the host was verified", () => {
       const reads = mockSubscription.presence.mock.calls.length;
       await jest.advanceTimersByTimeAsync(60_000);
       expect(onLost).not.toHaveBeenCalled();
-      // The normal cadence resumes.
-      expect(mockSubscription.presence).toHaveBeenCalledTimes(reads + 12);
+      // The normal 30s steady-state cadence resumes.
+      expect(mockSubscription.presence).toHaveBeenCalledTimes(reads + 2);
     },
   );
 
@@ -791,7 +791,7 @@ describe("an observer interruption after the host was verified", () => {
     const { onLost, cause } = await start();
     const stale = deferred();
     mockSubscription.presence.mockReturnValueOnce(stale.promise);
-    await jest.advanceTimersByTimeAsync(5_000);
+    await jest.advanceTimersByTimeAsync(30_000);
     mockSubscription.emit("subscribing", { code: 2500 });
     mockSubscription.presence.mockImplementation(hang);
     await resubscribed();
@@ -807,26 +807,26 @@ describe("an observer interruption after the host was verified", () => {
     const { onLost, cause } = await start();
     const stale = deferred();
     mockSubscription.presence.mockReturnValueOnce(stale.promise);
-    await jest.advanceTimersByTimeAsync(5_000);
+    await jest.advanceTimersByTimeAsync(30_000);
     mockSubscription.emit("subscribing", { code: 2500 });
     await resubscribed();
     stale.reject(new Error("PRIVATE"));
     await flush();
     // Later reads hang: only their own timeout may open a new window.
     mockSubscription.presence.mockImplementation(hang);
-    await jest.advanceTimersByTimeAsync(29_999);
+    await jest.advanceTimersByTimeAsync(54_999);
     expect(onLost).not.toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(1);
     expect(cause()).toMatchObject({
       reason: "observer_recovery_expired",
-      lastPositivePresenceAgeMs: 30_000,
+      lastPositivePresenceAgeMs: 55_000,
     });
   });
 
   test("keeps at most one current read", async () => {
     await start();
     mockSubscription.presence.mockRejectedValueOnce(new Error("PRIVATE"));
-    await jest.advanceTimersByTimeAsync(5_000);
+    await jest.advanceTimersByTimeAsync(30_000);
     mockSubscription.presence.mockImplementation(hang);
     await jest.advanceTimersByTimeAsync(2_000);
     // Resubscribed while the next scheduled read was pending.

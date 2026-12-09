@@ -34,7 +34,12 @@ import {
 
 // This lease belongs to one run and one connection incarnation. A new Desktop
 // session may restore availability, but must never revive the interrupted run.
-const PRESENCE_INTERVAL_MS = 5_000;
+// joinLeave: true delivers immediate departure notifications; steady-state
+// presence polling is a 30s safety fallback (still well below
+// LOCAL_HOST_DEPARTURE_DETECTION_MS = 60s), while active recovery windows keep
+// a 5s retry cadence so observer/session recovery SLAs stay tight.
+const PRESENCE_INTERVAL_MS = 30_000;
+const RECOVERY_PRESENCE_INTERVAL_MS = 5_000;
 const PRESENCE_TIMEOUT_MS = 10_000;
 // Once the selected host is verified, an outage may recover. The window is
 // fixed at its first interruption: neither SDK retries, failed lookups nor
@@ -332,7 +337,7 @@ export function watchLocalRunConnection({
   const sessionRecoveryCheckDelay = () => {
     const elapsed = recovery && recoveryElapsed(recovery);
     return elapsed !== undefined && elapsed >= OBSERVER_RECOVERY_MS
-      ? PRESENCE_INTERVAL_MS
+      ? RECOVERY_PRESENCE_INTERVAL_MS
       : SESSION_RECOVERY_CHECK_MS;
   };
   // Either clock passing the deadline ends it, even if its timer is late.
@@ -386,7 +391,7 @@ export function watchLocalRunConnection({
     // A subscription that is still current is looked up again.
     if (subscribed)
       scheduleCheck(
-        baseline ? sessionRecoveryCheckDelay() : PRESENCE_INTERVAL_MS,
+        baseline ? sessionRecoveryCheckDelay() : RECOVERY_PRESENCE_INTERVAL_MS,
       );
   };
   // Before verification any observer failure still stops the run.

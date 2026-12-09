@@ -9,7 +9,10 @@ import path from "node:path";
 import type { AnySandbox } from "@/types";
 import { isCentrifugoSandbox } from "./sandbox-types";
 
-const WRITE_CHUNK_BYTES = 512 * 1024;
+// Keep each base64-encoded stdin chunk (~21.8 KiB) plus shell/JSON envelope
+// well below MAX_DIRECT_MESSAGE_BYTES (32 KiB) so fragmentCentrifugoMessage
+// sends it directly without a second base64 pass.
+const WRITE_CHUNK_BYTES = 16 * 1024;
 const COMMAND_TIMEOUT_MS = 30_000;
 
 type LocalPosixSandbox = Extract<

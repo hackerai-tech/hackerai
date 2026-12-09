@@ -52,6 +52,8 @@ jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: () => ({ query: mockQuery, mutation: mockMutation }),
 }));
 jest.mock("@e2b/code-interpreter", () => ({ Sandbox: class {} }));
+import { Centrifuge } from "centrifuge";
+import { generateCentrifugoToken } from "@/lib/centrifugo/jwt";
 import { HybridSandboxManager } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
 import { LOCAL_SANDBOX_RETIRE_AFTER_MS } from "@/lib/centrifugo/presence";
 import { GET } from "../route";
@@ -85,6 +87,8 @@ describe.each(["presence-route", "sandbox-manager"] as const)(
       jest.clearAllMocks();
       jest.useFakeTimers();
       mockSubs.length = 0;
+      delete process.env.CENTRIFUGO_API_URL;
+      delete process.env.CENTRIFUGO_API_KEY;
       process.env.CENTRIFUGO_WS_URL =
         "wss://relay.example.com/connection/websocket";
       process.env.NEXT_PUBLIC_CONVEX_URL = "https://test.convex.cloud";
@@ -190,3 +194,169 @@ describe.each(["presence-route", "sandbox-manager"] as const)(
     );
   },
 );
+
+describe("presence short-circuit and HTTP Server API batch probe", () => {
+  const savedEnv = { ...process.env };
+  const originalFetch = global.fetch;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockSubs.length = 0;
+    delete process.env.CENTRIFUGO_API_URL;
+    delete process.env.CENTRIFUGO_API_KEY;
+    process.env.CENTRIFUGO_WS_URL =
+      "wss://relay.example.com/connection/websocket";
+    process.env.NEXT_PUBLIC_CONVEX_URL = "https://test.convex.cloud";
+    process.env.CONVEX_SERVICE_ROLE_KEY = "test-key";
+    global.fetch = jest.fn();
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    process.env = { ...savedEnv };
+    global.fetch = originalFetch;
+    jest.restoreAllMocks();
+  });
+
+  it("short-circuits GET /api/sandbox/presence when user has no connections without JWT or Centrifugo I/O", async () => {
+    process.env.CENTRIFUGO_API_URL = "http://127.0.0.1:9000";
+    process.env.CENTRIFUGO_API_KEY = "test-api-key";
+    mockQuery.mockResolvedValue([]);
+
+    const response = await GET({} as NextRequest);
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      connections: [],
+      onlineCount: 0,
+    });
+    expect(generateCentrifugoToken).not.toHaveBeenCalled();
+    expect(Centrifuge).not.toHaveBeenCalled();
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+
+  it("uses one POST /api/batch call in GET /api/sandbox/presence and sweeps only stale offline connections", async () => {
+    process.env.CENTRIFUGO_API_URL = "http://127.0.0.1:9000";
+    process.env.CENTRIFUGO_API_KEY = "test-api-key";
+    const now = Date.now();
+    mockQuery.mockResolvedValue([
+      { connectionId: "online-1", lastSeen: now },
+      {
+        connectionId: "recent-offline",
+        lastSeen: now - LOCAL_SANDBOX_RETIRE_AFTER_MS + 10_000,
+      },
+      {
+        connectionId: "stale-offline",
+        lastSeen: now - LOCAL_SANDBOX_RETIRE_AFTER_MS - 10_000,
+      },
+    ]);
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        replies: [
+          {
+            presence: {
+              presence: {
+                "client-1": { conn_info: { connectionId: "online-1" } },
+              },
+            },
+          },
+          { presence: { presence: {} } },
+          { presence: { presence: {} } },
+        ],
+      }),
+    });
+
+    const response = await GET({} as NextRequest);
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.onlineCount).toBe(1);
+    expect(
+      body.connections.map((c: { connectionId: string; online: boolean }) => [
+        c.connectionId,
+        c.online,
+      ]),
+    ).toEqual([
+      ["online-1", true],
+      ["recent-offline", false],
+      ["stale-offline", false],
+    ]);
+
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect((global.fetch as jest.Mock).mock.calls[0][0]).toBe(
+      "http://127.0.0.1:9000/api/batch",
+    );
+    expect(Centrifuge).not.toHaveBeenCalled();
+    expect(generateCentrifugoToken).not.toHaveBeenCalled();
+    expect(mockMutation).toHaveBeenCalledTimes(1);
+    expect(mockMutation).toHaveBeenCalledWith(expect.anything(), {
+      serviceKey: "test-key",
+      connectionId: "stale-offline",
+    });
+  });
+
+  it("skips stale sweep when HTTP batch presence is unavailable", async () => {
+    process.env.CENTRIFUGO_API_URL = "http://127.0.0.1:9000";
+    process.env.CENTRIFUGO_API_KEY = "test-api-key";
+    mockQuery.mockResolvedValue([
+      {
+        connectionId: "stale-offline",
+        lastSeen: Date.now() - LOCAL_SANDBOX_RETIRE_AFTER_MS - 10_000,
+      },
+    ]);
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: false,
+      status: 503,
+      body: { cancel: jest.fn().mockResolvedValue(undefined) },
+    });
+
+    const response = await GET({} as NextRequest);
+    expect(response.status).toBe(200);
+    expect((await response.json()).onlineCount).toBe(0);
+    expect(Centrifuge).not.toHaveBeenCalled();
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+
+  it("uses HTTP Server API batch presence in HybridSandboxManager without opening a WebSocket", async () => {
+    process.env.CENTRIFUGO_API_URL = "http://127.0.0.1:9000";
+    process.env.CENTRIFUGO_API_KEY = "test-api-key";
+    mockQuery.mockResolvedValue([
+      { connectionId: "one", lastSeen: Date.now() },
+      {
+        connectionId: "two",
+        lastSeen: Date.now() - LOCAL_SANDBOX_RETIRE_AFTER_MS - 1_000,
+      },
+    ]);
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        replies: [
+          {
+            presence: {
+              presence: {
+                "client-1": { conn_info: { connectionId: "one" } },
+              },
+            },
+          },
+          { presence: { presence: {} } },
+        ],
+      }),
+    });
+
+    const connections = await new HybridSandboxManager(
+      "user",
+      jest.fn(),
+      "one",
+      "test-key",
+    ).listConnections();
+
+    expect(connections.map((c) => c.connectionId)).toEqual(["one"]);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(Centrifuge).not.toHaveBeenCalled();
+    expect(generateCentrifugoToken).not.toHaveBeenCalled();
+    expect(mockMutation).toHaveBeenCalledWith(expect.anything(), {
+      serviceKey: "test-key",
+      connectionId: "two",
+    });
+  });
+});
