@@ -538,6 +538,35 @@ const samePersistedMessages = <
         msg.parts.length === b[index].parts.length,
     ));
 
+const mergePersistedMessages = <
+  T extends {
+    message_id: Id<"subagent_messages">;
+    sequence: number;
+    created_at: number;
+  },
+>(
+  retained: T[] | undefined,
+  live: T[],
+  isExhausted: boolean,
+): T[] => {
+  if (!retained?.length || isExhausted || live.length === 0) {
+    return live;
+  }
+  const liveIds = new Set(live.map((message) => message.message_id));
+  const oldestLive = live[0];
+  const earlierRetained = retained.filter(
+    (message) =>
+      !liveIds.has(message.message_id) &&
+      (message.created_at < oldestLive.created_at ||
+        (message.created_at === oldestLive.created_at &&
+          message.sequence < oldestLive.sequence)),
+  );
+  if (earlierRetained.length === 0) {
+    return live;
+  }
+  return [...earlierRetained, ...live];
+};
+
 const Transcript = memo(function Transcript({
   child,
   sidebarContent,
@@ -568,23 +597,35 @@ const Transcript = memo(function Transcript({
     subagentId: string;
     messages: NonNullable<typeof livePersisted>;
   } | null>(null);
-  if (
-    livePersisted !== undefined &&
-    (retainedPersisted?.subagentId !== child.subagent_id ||
-      !samePersistedMessages(retainedPersisted.messages, livePersisted))
-  ) {
-    setRetainedPersisted({
-      subagentId: child.subagent_id,
-      messages: livePersisted,
-    });
-  }
   const cachedPersisted =
     retainedPersisted?.subagentId === child.subagent_id
       ? retainedPersisted.messages
       : undefined;
-  // Retain the last loaded transcript while hidden or re-subscribing so mounted
-  // feedback drafts survive tab switches with zero active WS subscriptions.
-  const persisted = livePersisted ?? cachedPersisted;
+  const mergedLivePersisted = useMemo(
+    () =>
+      livePersisted === undefined
+        ? undefined
+        : mergePersistedMessages(
+            cachedPersisted,
+            livePersisted,
+            persistedQuery.status === "Exhausted",
+          ),
+    [cachedPersisted, livePersisted, persistedQuery.status],
+  );
+  if (
+    mergedLivePersisted !== undefined &&
+    (retainedPersisted?.subagentId !== child.subagent_id ||
+      !samePersistedMessages(retainedPersisted.messages, mergedLivePersisted))
+  ) {
+    setRetainedPersisted({
+      subagentId: child.subagent_id,
+      messages: mergedLivePersisted,
+    });
+  }
+  // Retain the last loaded transcript (and earlier pages older than a reloaded
+  // page 1) while hidden or re-subscribing so mounted feedback drafts survive
+  // tab switches with zero active WS subscriptions while hidden.
+  const persisted = mergedLivePersisted ?? cachedPersisted;
   const active = isActive(child.status);
   const hasPersistedAssistant = persisted?.some(
     (message) => message.role === "assistant",

@@ -1406,6 +1406,94 @@ describe("SubagentsSidebar", () => {
     );
   });
 
+  it("preserves earlier-page messages and feedback drafts when returning to a tab after page 1 reloads", async () => {
+    const allMessages = Array.from({ length: 25 }, (_, index) => ({
+      message_id: `subagent-message-${index + 1}`,
+      sequence: index + 1,
+      role: "assistant" as const,
+      parts: [{ type: "text", text: `Subagent message #${index + 1}` }],
+      created_at: persistedAssistantCreatedAt + index * 1_000,
+      updated_at: persistedAssistantCreatedAt + index * 1_000,
+    }));
+    // Simulated paginated state: starts with 25 loaded messages (2 pages),
+    // then resets to page 1 (newest 20 messages, CanLoadMore) after tab return.
+    let paginatedResponse = {
+      results: [...allMessages].reverse(),
+      status: "Exhausted" as "Exhausted" | "CanLoadMore",
+      loadMore: jest.fn(),
+      isLoading: false,
+    };
+    mockUseQuery.mockImplementation((query, args) => {
+      if (args === "skip") return undefined;
+      if (query === "getOwned") return doneChild;
+      if (query === "getMessagesOwnedPaginated") return paginatedResponse;
+      return [];
+    });
+    const content = {
+      kind: "subagents" as const,
+      parentMessageId: "parent-message",
+      toolCallId: "tool-1",
+    };
+
+    const { rerender } = render(
+      <SubagentTabPanel
+        subagentId="sa_done"
+        content={content}
+        computerOpen={true}
+        shown={true}
+      />,
+    );
+
+    const earlierMessage = screen.getByText("Subagent message #1");
+    expect(earlierMessage).toBeVisible();
+    const earlierSection = earlierMessage.closest("section");
+    expect(earlierSection).not.toBeNull();
+
+    // Open feedback draft on message #1 (earlier page, outside newest 20).
+    fireEvent.click(
+      within(earlierSection!).getByRole("button", { name: "Poor response" }),
+    );
+    const draftInput = await within(earlierSection!).findByPlaceholderText(
+      "What went wrong?",
+    );
+    fireEvent.change(draftInput, {
+      target: { value: "Earlier-page feedback draft." },
+    });
+
+    // Hide the tab: queries skip and usePaginatedQuery resets back to page 1 on return.
+    rerender(
+      <SubagentTabPanel
+        subagentId="sa_done"
+        content={content}
+        computerOpen={true}
+        shown={false}
+      />,
+    );
+    paginatedResponse = {
+      results: [...allMessages.slice(5)].reverse(),
+      status: "CanLoadMore",
+      loadMore: jest.fn(),
+      isLoading: false,
+    };
+
+    // Return to the tab: page 1 (messages #6..#25) reloads while earlier messages
+    // (#1..#5) and the unsent feedback draft remain mounted.
+    rerender(
+      <SubagentTabPanel
+        subagentId="sa_done"
+        content={content}
+        computerOpen={true}
+        shown={true}
+      />,
+    );
+
+    expect(screen.getByText("Subagent message #1")).toBeVisible();
+    expect(screen.getByText("Subagent message #25")).toBeVisible();
+    expect(screen.getByPlaceholderText("What went wrong?")).toHaveValue(
+      "Earlier-page feedback draft.",
+    );
+  });
+
   it("does not record abandonment when the resolved parent id changes", () => {
     let selectedChild = {
       ...activeChild,
