@@ -395,7 +395,9 @@ const validateImageUrl = async (
       validation.detectedMediaType &&
       isSupportedImageMediaType(validation.detectedMediaType)
     ) {
-      return { valid: true, mediaType: validation.detectedMediaType };
+      // Re-validate binary structure against the sniffed image format before
+      // accepting (or persisting image_validated) for a mislabeled file.
+      return validateImageBytes(bytes);
     }
 
     return validation;

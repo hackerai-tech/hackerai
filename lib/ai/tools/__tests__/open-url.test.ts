@@ -167,7 +167,8 @@ describe("open_url", () => {
     expect(budgetsRequested).toEqual(["48000"]);
 
     // A rebuilt tool instance resumes at the deep cursor directly with budget 200000.
-    const resumed = (await runTool(createOpenUrlTool(), {
+    const tool2 = createOpenUrlTool();
+    const resumed = (await runTool(tool2, {
       url: "https://example.com/deep",
       cursor,
       brief: "Continue deep",
@@ -175,6 +176,31 @@ describe("open_url", () => {
     expect(budgetsRequested).toEqual(["48000", "200000"]);
     expect(resumed).toContain("Page content tokens");
     expect(resumed).not.toContain("Error opening URL");
+
+    // Repeating the same 48k cursor against the cached escalated 200k snapshot
+    // verifies the prefix hash instead of rejecting on the full-document digest.
+    const repeated = (await runTool(tool2, {
+      url: "https://example.com/deep",
+      cursor,
+      brief: "Retry deep cursor",
+    })) as string;
+    expect(budgetsRequested).toEqual(["48000", "200000"]);
+    expect(repeated).toBe(resumed);
+
+    // A 48k cursor with a mismatched prefix against the cached 200k snapshot is rejected.
+    const decodedCursor = JSON.parse(
+      Buffer.from(cursor!, "base64url").toString("utf8"),
+    );
+    const mismatchedPrefixCursor = Buffer.from(
+      JSON.stringify({ ...decodedCursor, prefix: "0".repeat(32) }),
+    ).toString("base64url");
+    const mismatched = (await runTool(tool2, {
+      url: "https://example.com/deep",
+      cursor: mismatchedPrefixCursor,
+      brief: "Mismatched prefix cursor",
+    })) as string;
+    expect(budgetsRequested).toEqual(["48000", "200000"]);
+    expect(mismatched).toContain("Page content changed");
 
     // If the page prefix changed on the escalated fetch, reject instead of stitching versions.
     global.fetch = jest.fn(async () => ({

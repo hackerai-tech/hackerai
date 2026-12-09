@@ -1296,7 +1296,7 @@ describe("NBR workspace optimizations", () => {
       expect(response.headers.get("cache-control")).toBe("private, no-store");
       expect(response.headers.get("x-content-type-options")).toBe("nosniff");
       expect(response.headers.get("content-disposition")).toBe(
-        'attachment; filename="shot.png"',
+        `attachment; filename="shot.png"; filename*=UTF-8''shot.png`,
       );
       expect(response.headers.get("x-workspace-size")).toBe("4");
       expect(response.headers.get("x-workspace-revision")).toBe(revision);
@@ -1317,4 +1317,72 @@ describe("NBR workspace optimizations", () => {
       globalThis.Response = originalResponse;
     }
   });
+
+  it.each([
+    [
+      "reports/报告.txt",
+      `attachment; filename="__.txt"; filename*=UTF-8''%E6%8A%A5%E5%91%8A.txt`,
+    ],
+    [
+      "reports/📄.txt",
+      `attachment; filename="_.txt"; filename*=UTF-8''%F0%9F%93%84.txt`,
+    ],
+  ])(
+    "encodes Unicode download filename %s with RFC 5987 Content-Disposition without throwing",
+    async (downloadPath, expectedDisposition) => {
+      const originalResponse = globalThis.Response;
+      if (typeof globalThis.Response !== "function") {
+        const primitives =
+          require("next/dist/compiled/@edge-runtime/primitives/fetch") as {
+            Response: typeof Response;
+          };
+        globalThis.Response = primitives.Response;
+      }
+      try {
+        const payload = new Uint8Array([0x6f, 0x6b]);
+        const revision = "9".repeat(64);
+        jest.mocked(accessCloudWorkspaceFiles).mockResolvedValueOnce({
+          kind: "binary_stream",
+          state: "running",
+          sandboxId: "sandbox-1",
+          root: "/home/user",
+          environmentLabel: "Cloud",
+          size: payload.byteLength,
+          revision,
+          stream: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(payload);
+              controller.close();
+            },
+          }),
+        } as any);
+
+        const response = await POST({
+          nextUrl: new URL("https://preview.example/api/workspace-files"),
+          headers: new Headers({
+            origin: "https://preview.example",
+            accept: "application/octet-stream, application/json",
+          }),
+          signal: new AbortController().signal,
+          text: async () =>
+            JSON.stringify({
+              chatId: "chat",
+              action: "download",
+              sandboxId: "sandbox-1",
+              path: downloadPath,
+            }),
+        } as unknown as NextRequest);
+
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-disposition")).toBe(
+          expectedDisposition,
+        );
+        expect(
+          Array.from(new Uint8Array(await response.arrayBuffer())),
+        ).toEqual(Array.from(payload));
+      } finally {
+        globalThis.Response = originalResponse;
+      }
+    },
+  );
 });

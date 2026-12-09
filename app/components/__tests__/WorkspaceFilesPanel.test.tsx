@@ -709,3 +709,50 @@ it("consumes raw binary application/octet-stream Cloud downloads in a single req
   // Only 1 list + 1 binary download request (no multi-chunk JSON polling).
   expect(fetchMock).toHaveBeenCalledTimes(2);
 });
+
+it("maps mid-stream binary download read rejections to the file_changed error message", async () => {
+  mockNative = true;
+  fetchMock.mockImplementation(async (_url, options) => {
+    const body = JSON.parse(options.body);
+    if (body.action === "download") {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({
+          "content-type": "application/octet-stream",
+          "content-length": "6",
+          "x-workspace-size": "6",
+          "x-workspace-sandbox-id": "owned",
+        }),
+        body: {
+          getReader: () => {
+            let step = 0;
+            return {
+              read: async () => {
+                if (step === 0) {
+                  step = 1;
+                  return { done: false, value: new Uint8Array([1, 2]) };
+                }
+                throw new TypeError("stream terminated unexpectedly");
+              },
+              cancel: async () => {},
+            };
+          },
+        },
+      };
+    }
+    return response(listing([{ ...file, name: "archive.zip", size: 6 }]));
+  });
+
+  render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Download archive.zip" }),
+  );
+
+  expect(
+    await screen.findByText(
+      "The file changed during download. Try again after it finishes writing.",
+    ),
+  ).toBeVisible();
+  expect(downloadFile).not.toHaveBeenCalled();
+});

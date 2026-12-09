@@ -211,11 +211,16 @@ export const createOpenUrlTool = (context?: OpenUrlLogContext) => {
           parsedCursor.offset + OPEN_URL_OUTPUT_TOKENS >= snapshot.tokenCount,
         );
         if (cursor && snapshot?.url === url && !needsSnapshotEscalation) {
+          const verifiedSnapshotEscalation =
+            snapshot.tokenBudget === JINA_ESCALATED_TOKEN_BUDGET &&
+            Boolean(parsedCursor?.prefix) &&
+            parsedCursor?.budget !== JINA_ESCALATED_TOKEN_BUDGET;
           return formatUrlContentPage(snapshot.content, url, cursor, {
             tokenBudget: snapshot.tokenBudget,
             includePrefixHash:
               snapshot.possiblyBudgetTruncated &&
               snapshot.tokenBudget < JINA_ESCALATED_TOKEN_BUDGET,
+            verifiedEscalation: verifiedSnapshotEscalation,
           });
         }
         const shouldEscalateWithoutSnapshot = Boolean(

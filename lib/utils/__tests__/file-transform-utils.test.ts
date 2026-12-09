@@ -1348,6 +1348,56 @@ describe("processMessageFiles image size guards", () => {
     });
   });
 
+  it("rejects structurally invalid image bytes even when declared media type disagrees with magic bytes", async () => {
+    const previousServiceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
+    process.env.CONVEX_SERVICE_ROLE_KEY = "test-service-key";
+    try {
+      // PNG magic signature followed by truncated garbage (no IHDR/IDAT/IEND chunks),
+      // misdeclared as image/jpeg to exercise the declared_media_type_mismatch recovery path.
+      const truncatedPng = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00,
+      ]);
+      mockConvexAction.mockResolvedValueOnce([
+        fileUrlInfo("https://storage.example/corrupt.jpg", {
+          sizeBytes: truncatedPng.byteLength,
+          mediaType: "image/jpeg",
+          name: "corrupt.jpg",
+        }),
+      ]);
+      global.fetch = jest.fn(async () =>
+        responseLike({
+          headers: { "content-length": String(truncatedPng.byteLength) },
+          body: streamBody(truncatedPng),
+        }),
+      ) as any;
+
+      const result = await processMessageFiles(
+        makeMessage({
+          type: "file",
+          fileId: "file_corrupt_mislabeled",
+          mediaType: "image/jpeg",
+          name: "corrupt.jpg",
+        }),
+        "ask",
+        "user123",
+        undefined,
+        "pro",
+      );
+
+      expect(result.messages[0].parts[1]).toEqual({
+        type: "text",
+        text: '[Image "corrupt.jpg" omitted: could not verify valid image bytes before sending it to the model. Please reattach or regenerate the image.]',
+      });
+      expect(mockConvexMutation).not.toHaveBeenCalled();
+    } finally {
+      if (previousServiceKey === undefined) {
+        delete process.env.CONVEX_SERVICE_ROLE_KEY;
+      } else {
+        process.env.CONVEX_SERVICE_ROLE_KEY = previousServiceKey;
+      }
+    }
+  });
+
   it("strips client URLs from stored ask-mode non-media file parts", async () => {
     mockConvexQuery.mockResolvedValue([]);
 

@@ -2,14 +2,16 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   mkdirSync,
+  statSync,
   writeFileSync,
   symlinkSync,
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   filesystemListDiagnostics,
   WORKSPACE_READER_PYTHON,
@@ -548,5 +550,82 @@ exec(reader, dict(__name__='__main__'))
     expect(
       read({ action: "download", path: "link.dat", metadataOnly: true }),
     ).toEqual({ error: "unreadable_path" });
+  });
+
+  it("stages validated regular files into a 0700 directory via O_NOFOLLOW and rejects symlinks", () => {
+    const bytes = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00, 0x42]);
+    writeFileSync(join(root, "artifact.bin"), bytes);
+
+    const staged = read({
+      action: "download",
+      path: "artifact.bin",
+      stageForRead: true,
+    });
+    expect(staged).toEqual({
+      root,
+      size: bytes.length,
+      revision: expect.stringMatching(/^[a-f0-9]{64}$/),
+      stagedPath: expect.stringMatching(
+        /hackerai-ws-dl-[A-Za-z0-9_-]+\/payload$/,
+      ),
+    });
+    expect(staged.data).toBeUndefined();
+    const stagedDir = dirname(staged.stagedPath);
+    try {
+      expect(readFileSync(staged.stagedPath)).toEqual(bytes);
+      expect(statSync(stagedDir).mode & 0o777).toBe(0o700);
+      expect(statSync(staged.stagedPath).mode & 0o777).toBe(0o600);
+    } finally {
+      rmSync(stagedDir, { recursive: true, force: true });
+    }
+
+    writeFileSync(join(fixture, "outside.bin"), "PRIVATE");
+    symlinkSync(join(fixture, "outside.bin"), join(root, "evil-link.bin"));
+    expect(
+      read({ action: "download", path: "evil-link.bin", stageForRead: true }),
+    ).toEqual({ error: "unreadable_path" });
+  });
+
+  it("enforces an explicit revision before metadataOnly and stageForRead shortcuts", () => {
+    const targetPath = join(root, "pinned.txt");
+    writeFileSync(targetPath, "v1");
+    const initial = read({
+      action: "download",
+      path: "pinned.txt",
+      metadataOnly: true,
+    });
+    expect(initial.revision).toMatch(/^[a-f0-9]{64}$/);
+
+    writeFileSync(targetPath, "v2-updated");
+    expect(
+      read({
+        action: "download",
+        path: "pinned.txt",
+        metadataOnly: true,
+        revision: initial.revision,
+      }),
+    ).toEqual({ error: "file_changed" });
+    expect(
+      read({
+        action: "download",
+        path: "pinned.txt",
+        stageForRead: true,
+        revision: initial.revision,
+      }),
+    ).toEqual({ error: "file_changed" });
+
+    const current = read({
+      action: "download",
+      path: "pinned.txt",
+      metadataOnly: true,
+    });
+    expect(
+      read({
+        action: "download",
+        path: "pinned.txt",
+        metadataOnly: true,
+        revision: current.revision,
+      }),
+    ).toEqual(current);
   });
 });

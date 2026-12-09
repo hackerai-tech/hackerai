@@ -268,9 +268,11 @@ it("returns a 0-byte unchanged preview when knownRevision matches", async () => 
   expect((result as Record<string, unknown>).data).toBeUndefined();
 });
 
-it("streams raw binary bytes via E2B files.read without base64 JSON chunking when streamDownload is enabled", async () => {
+it("streams staged binary bytes via E2B files.read without reopening user paths and cleans up", async () => {
   const revision = "d".repeat(64);
   const payload = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0xff, 0x00]);
+  const stagedDir = "/tmp/hackerai-ws-dl-abc123";
+  const stagedPath = `${stagedDir}/payload`;
   const filesRead = jest.fn(async () => {
     return new ReadableStream<Uint8Array>({
       start(controller) {
@@ -280,9 +282,10 @@ it("streams raw binary bytes via E2B files.read without base64 JSON chunking whe
       },
     });
   });
+  const filesRemove = jest.fn(async () => {});
   jest.mocked(Sandbox.connect).mockResolvedValue({
     commands,
-    files: { read: filesRead },
+    files: { read: filesRead, remove: filesRemove },
   } as any);
   run.mockResolvedValue({
     exitCode: 0,
@@ -290,6 +293,7 @@ it("streams raw binary bytes via E2B files.read without base64 JSON chunking whe
       root: "/home/user",
       size: payload.byteLength,
       revision,
+      stagedPath,
     }),
   });
 
@@ -312,7 +316,8 @@ it("streams raw binary bytes via E2B files.read without base64 JSON chunking whe
     size: payload.byteLength,
     revision,
   });
-  expect(filesRead).toHaveBeenCalledWith("/home/user/reports/export.zip", {
+  // Must read only the root-only staged file, never the user-controlled /home/user path.
+  expect(filesRead).toHaveBeenCalledWith(stagedPath, {
     format: "stream",
     user: "root",
     gzip: true,
@@ -338,11 +343,15 @@ it("streams raw binary bytes via E2B files.read without base64 JSON chunking whe
     offset += chunk.byteLength;
   }
   expect(Array.from(combined)).toEqual(Array.from(payload));
+  expect(filesRemove).toHaveBeenCalledTimes(1);
+  expect(filesRemove).toHaveBeenCalledWith(stagedDir, { user: "root" });
 });
 
-it("errors the binary stream if E2B emits more bytes than validated metadata size", async () => {
+it("errors the binary stream if E2B emits more bytes than validated metadata size and cleans up", async () => {
   const revision = "e".repeat(64);
+  const stagedDir = "/tmp/hackerai-ws-dl-overflow";
   const cancel = jest.fn(async () => {});
+  const filesRemove = jest.fn(async () => {});
   let emitted = false;
   const filesRead = jest.fn(async () => ({
     getReader: () => ({
@@ -356,11 +365,16 @@ it("errors the binary stream if E2B emits more bytes than validated metadata siz
   }));
   jest.mocked(Sandbox.connect).mockResolvedValue({
     commands,
-    files: { read: filesRead },
+    files: { read: filesRead, remove: filesRemove },
   } as any);
   run.mockResolvedValue({
     exitCode: 0,
-    stdout: JSON.stringify({ root: "/home/user", size: 3, revision }),
+    stdout: JSON.stringify({
+      root: "/home/user",
+      size: 3,
+      revision,
+      stagedPath: `${stagedDir}/payload`,
+    }),
   });
 
   const result = await accessCloudWorkspaceFiles(
@@ -375,4 +389,92 @@ it("errors the binary stream if E2B emits more bytes than validated metadata siz
   ).stream.getReader();
   await expect(reader.read()).rejects.toMatchObject({ code: "file_changed" });
   expect(cancel).toHaveBeenCalled();
+  expect(filesRemove).toHaveBeenCalledWith(stagedDir, { user: "root" });
+});
+
+it("errors the binary stream on early EOF when fewer bytes arrive than expected size", async () => {
+  const revision = "a".repeat(64);
+  const stagedDir = "/tmp/hackerai-ws-dl-short";
+  const filesRemove = jest.fn(async () => {});
+  const filesRead = jest.fn(async () => {
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2]));
+        controller.close();
+      },
+    });
+  });
+  jest.mocked(Sandbox.connect).mockResolvedValue({
+    commands,
+    files: { read: filesRead, remove: filesRemove },
+  } as any);
+  run.mockResolvedValue({
+    exitCode: 0,
+    stdout: JSON.stringify({
+      root: "/home/user",
+      size: 6,
+      revision,
+      stagedPath: `${stagedDir}/payload`,
+    }),
+  });
+
+  const result = await accessCloudWorkspaceFiles(
+    "owner",
+    "us-east-1",
+    input({ action: "download", sandboxId: "sandbox", path: "truncated.bin" }),
+    {},
+    { streamDownload: true },
+  );
+  const reader = (
+    result as { stream: ReadableStream<Uint8Array> }
+  ).stream.getReader();
+  expect(await reader.read()).toEqual({
+    done: false,
+    value: new Uint8Array([1, 2]),
+  });
+  await expect(reader.read()).rejects.toMatchObject({ code: "file_changed" });
+  expect(filesRemove).toHaveBeenCalledWith(stagedDir, { user: "root" });
+});
+
+it("cancels the opened stream and removes staged files if the post-open recovery fence fails", async () => {
+  const revision = "b".repeat(64);
+  const stagedDir = "/tmp/hackerai-ws-dl-fenced";
+  const rawCancel = jest.fn(async () => {});
+  const filesRemove = jest.fn(async () => {});
+  const filesRead = jest.fn(async () => ({
+    cancel: rawCancel,
+    getReader: jest.fn(),
+  }));
+  jest.mocked(Sandbox.connect).mockResolvedValue({
+    commands,
+    files: { read: filesRead, remove: filesRemove },
+  } as any);
+  run.mockResolvedValue({
+    exitCode: 0,
+    stdout: JSON.stringify({
+      root: "/home/user",
+      size: 4,
+      revision,
+      stagedPath: `${stagedDir}/payload`,
+    }),
+  });
+  jest
+    .mocked(assertCloudWorkspaceAvailable)
+    .mockResolvedValueOnce(undefined)
+    .mockResolvedValueOnce(undefined)
+    .mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(new Error("post-open fenced"));
+
+  await expect(
+    accessCloudWorkspaceFiles(
+      "owner",
+      "us-east-1",
+      input({ action: "download", sandboxId: "sandbox", path: "secret.bin" }),
+      {},
+      { streamDownload: true },
+    ),
+  ).rejects.toThrow("post-open fenced");
+  expect(filesRead).toHaveBeenCalledTimes(1);
+  expect(rawCancel).toHaveBeenCalledTimes(1);
+  expect(filesRemove).toHaveBeenCalledWith(stagedDir, { user: "root" });
 });

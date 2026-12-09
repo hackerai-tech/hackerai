@@ -39,6 +39,35 @@ const headers = {
 const json = (body: unknown, status = 200) =>
   NextResponse.json(body, { status, headers });
 
+function encodeRfc5987Value(value: string): string {
+  const wellFormed = Buffer.from(value, "utf8").toString("utf8");
+  return encodeURIComponent(wellFormed).replace(
+    /[!'()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+/** Build an ASCII-safe RFC 5987 Content-Disposition header so Unicode filenames never fail Response construction. */
+function buildAttachmentContentDisposition(rawFilename: string): string {
+  const cleaned =
+    Array.from(rawFilename, (char) => {
+      const code = char.charCodeAt(0);
+      return code <= 0x1f || code === 0x7f ? "_" : char;
+    })
+      .join("")
+      .trim() || "download";
+  const asciiFallback =
+    Array.from(cleaned, (char) => {
+      const code = char.charCodeAt(0);
+      return code < 0x20 || code > 0x7e || char === '"' || char === "\\"
+        ? "_"
+        : char;
+    })
+      .join("")
+      .trim() || "download";
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeRfc5987Value(cleaned)}`;
+}
+
 type Stage =
   | "request"
   | "auth"
@@ -559,13 +588,12 @@ export async function POST(req: NextRequest) {
       result.kind === "binary_stream"
     ) {
       const rawFilename = input.path.split("/").pop() || "download";
-      const safeFilename = rawFilename.replace(/["\\\r\n]/g, "_");
       return new Response(result.stream, {
         status: 200,
         headers: {
           ...headers,
           "Content-Type": "application/octet-stream",
-          "Content-Disposition": `attachment; filename="${safeFilename}"`,
+          "Content-Disposition": buildAttachmentContentDisposition(rawFilename),
           "Content-Length": String(result.size),
           "X-Workspace-Size": String(result.size),
           "X-Workspace-Revision": result.revision,

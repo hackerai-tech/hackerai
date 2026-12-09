@@ -127,6 +127,7 @@ async function readBinaryDownloadResponse(
   native: boolean,
   tooLarge: string,
   fileChangedMessage: string,
+  signal: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
   if (expectedSize !== null) {
     if (native && expectedSize > saveLimit) {
@@ -138,6 +139,18 @@ async function readBinaryDownloadResponse(
       throw new Error(fileChangedMessage);
     }
   }
+
+  const toStreamReadError = (cause: unknown): unknown => {
+    if (
+      signal.aborted ||
+      (cause instanceof Error && cause.name === "AbortError") ||
+      cause instanceof FileTooLargeError ||
+      (cause instanceof Error && cause.message === fileChangedMessage)
+    ) {
+      return cause;
+    }
+    return new Error(fileChangedMessage);
+  };
 
   if (response.body) {
     const reader = response.body.getReader();
@@ -158,6 +171,8 @@ async function readBinaryDownloadResponse(
         }
         chunks.push(value);
       }
+    } catch (cause) {
+      throw toStreamReadError(cause);
     } finally {
       void reader.cancel().catch(() => {});
     }
@@ -173,7 +188,12 @@ async function readBinaryDownloadResponse(
     return bytes;
   }
 
-  const raw = new Uint8Array(await response.arrayBuffer());
+  let raw: Uint8Array;
+  try {
+    raw = new Uint8Array(await response.arrayBuffer());
+  } catch (cause) {
+    throw toStreamReadError(cause);
+  }
   if (native && raw.byteLength > saveLimit) {
     throw new FileTooLargeError(tooLarge);
   }
@@ -479,6 +499,7 @@ export function LiveWorkspaceFilesPanel({
             native,
             tooLarge,
             errors.file_changed,
+            controller.signal,
           );
           if (controller.signal.aborted) return;
         } else {

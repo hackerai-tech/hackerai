@@ -283,13 +283,10 @@ async function validateCorsConfiguration(): Promise<ValidationResult> {
       const rules = response.CORSRules!;
       const allowedOrigins = rules.flatMap((rule) => rule.AllowedOrigins || []);
       const allowedMethods = rules.flatMap((rule) => rule.AllowedMethods || []);
-      const allowedHeaders = rules.flatMap((rule) => rule.AllowedHeaders || []);
-      const exposeHeaders = rules.flatMap((rule) => rule.ExposeHeaders || []);
-      const allowsRange = allowedHeaders.some(
-        (header) => header === "*" || header.toLowerCase() === "range",
-      );
-      const exposesContentRange = exposeHeaders.some(
-        (header) => header === "*" || header.toLowerCase() === "content-range",
+      const getRules = rules.filter((rule) =>
+        (rule.AllowedMethods || []).some(
+          (method) => method.toUpperCase() === "GET",
+        ),
       );
       const warnings: string[] = [];
       if (allowedOrigins.includes("*")) {
@@ -297,15 +294,27 @@ async function validateCorsConfiguration(): Promise<ValidationResult> {
           "CORS allows all origins (*). Consider restricting to specific application domains.",
         );
       }
-      if (!allowsRange) {
-        warnings.push(
-          'CORS AllowedHeaders does not include "Range" (or "*"), which is required for HTTP Range previews.',
+      for (const rule of getRules) {
+        const ruleOrigins = (
+          rule.AllowedOrigins?.length ? rule.AllowedOrigins : ["<unspecified>"]
+        ).join(", ");
+        const allowsRange = (rule.AllowedHeaders || []).some(
+          (header) => header === "*" || header.toLowerCase() === "range",
         );
-      }
-      if (!exposesContentRange) {
-        warnings.push(
-          'CORS ExposeHeaders does not include "Content-Range", so browser Range previews cannot read total object size from headers.',
+        const exposesContentRange = (rule.ExposeHeaders || []).some(
+          (header) =>
+            header === "*" || header.toLowerCase() === "content-range",
         );
+        if (!allowsRange) {
+          warnings.push(
+            `CORS GET rule for origin(s) [${ruleOrigins}] omits "Range" (or "*") in AllowedHeaders; while simple single-range requests are CORS-safelisted in Fetch, allowing "Range" is recommended for compatibility with clients that preflight.`,
+          );
+        }
+        if (!exposesContentRange) {
+          warnings.push(
+            `CORS GET rule for origin(s) [${ruleOrigins}] omits "Content-Range" in ExposeHeaders, so browser Range previews for those origins cannot read total object size from response headers.`,
+          );
+        }
       }
 
       return {
