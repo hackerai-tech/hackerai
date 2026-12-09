@@ -175,6 +175,22 @@ async function userMessagedSince(ctx: Ctx, row: Row) {
   return newer.some((message) => message.role === "user");
 }
 
+/** Whether the chat's recent automatic starts leave room for one more. */
+function capAllowsStart(chatRows: Row[], now: number) {
+  const recentStarts = chatRows
+    .filter(
+      (other) =>
+        other.claimed_at !== undefined &&
+        (other.state === "starting" ||
+          other.state === "started" ||
+          // A Stop during startup can cancel a run that was still admitted.
+          (other.state === "cancelled" &&
+            other.continued_run_id !== undefined)),
+    )
+    .map((other) => other.claimed_at!);
+  return localAutoContinueCapAllows(recentStarts, now);
+}
+
 /**
  * The user's Stop or environment switch that applies to a run created at
  * `runStartedAt`. `cancelForChat` settles the stops recorded before the
@@ -583,18 +599,7 @@ export const claimReturn = mutation({
       return settle("cancelled", "user_message", false);
     if (await requiresManualResume(ctx, args.userId))
       return settle("manual", "user_opt_out", false, { returned_at: now });
-    const recentStarts = (await recentRowsForChat(ctx, row.chat_id, now))
-      .filter(
-        (other) =>
-          other.claimed_at !== undefined &&
-          (other.state === "starting" ||
-            other.state === "started" ||
-            // A Stop during startup can cancel a run that was still admitted.
-            (other.state === "cancelled" &&
-              other.continued_run_id !== undefined)),
-      )
-      .map((other) => other.claimed_at!);
-    if (!localAutoContinueCapAllows(recentStarts, now))
+    if (!capAllowsStart(await recentRowsForChat(ctx, row.chat_id, now), now))
       return settle("suppressed", "cap", true, { returned_at: now });
     return settle("starting", undefined, true, {
       returned_at: now,
@@ -853,7 +858,14 @@ export const getForChat = query({
         stoppedRunId: starting.stopped_run_id,
       };
     }
-    if (!waiting || (await requiresManualResume(ctx, identity.subject)))
+    // The checks `claimReturn` makes at the return, so the notice never
+    // promises a start it would refuse. Its own checks stay: these can change.
+    if (
+      !waiting ||
+      !capAllowsStart(rows, now) ||
+      (await userMessagedSince(ctx, waiting)) ||
+      (await requiresManualResume(ctx, identity.subject))
+    )
       return null;
     return {
       state: "awaiting_return" as const,

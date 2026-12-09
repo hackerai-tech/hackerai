@@ -1187,6 +1187,35 @@ describe("automatic continuation after a Desktop comes back", () => {
     expect(await chatNotice()).toBeNull();
     delete tables.chats[0].active_trigger_run_id;
 
+    // The user already sent a message, even if cancelling the stop failed.
+    messageSince("user");
+    expect(await chatNotice()).toBeNull();
+    tables.messages = [];
+
+    // The chat used its automatic starts for now.
+    for (const [index, claimedAt] of [
+      now - 3_000,
+      now - 2_000,
+      now - 1_000,
+    ].entries())
+      tables.agent_local_auto_continues.push({
+        _id: `earlier-start-${index}`,
+        stopped_run_id: `run_earlier_${index}`,
+        chat_id: "chat",
+        user_id: "owner",
+        state: "started",
+        stopped_at: claimedAt - 1_000,
+        claimed_at: claimedAt,
+      });
+    expect(await chatNotice()).toBeNull();
+    tables.agent_local_auto_continues =
+      tables.agent_local_auto_continues.filter(
+        (row) => !String(row._id).startsWith("earlier-start-"),
+      );
+    expect(await chatNotice()).toEqual(
+      expect.objectContaining({ state: "awaiting_return" }),
+    );
+
     // The account requires a manual Resume.
     (tables.user_customization ??= []).push({
       _id: "customization",
