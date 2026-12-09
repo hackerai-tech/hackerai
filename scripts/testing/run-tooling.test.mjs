@@ -136,5 +136,29 @@ test("each tooling runner propagates a real failing Node test instead of reporti
   });
   for (const suite of suites)
     assert.notEqual(runSuites([{ ...suite, files: ["fail.mjs"] }], dir), 0);
+  writeFileSync(
+    join(dir, "pass.mjs"),
+    "import { test } from 'node:test'; test('passing fixture', () => {});",
+  );
+  assert.equal(
+    runSuites(
+      [
+        { name: "a", files: ["pass.mjs"] },
+        { name: "b", files: ["pass.mjs"] },
+      ],
+      dir,
+    ),
+    0,
+  );
+  assert.notEqual(
+    runSuites(
+      [
+        { name: "a", files: ["pass.mjs"] },
+        { name: "b", files: ["fail.mjs"] },
+      ],
+      dir,
+    ),
+    0,
+  );
   assert.throws(() => changedFiles(join(dir, "missing")));
 });

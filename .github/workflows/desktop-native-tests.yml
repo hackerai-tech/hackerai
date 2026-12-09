@@ -18,6 +18,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: desktop-native-tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   linux-native-tests:
     runs-on: ubuntu-latest
@@ -41,8 +45,8 @@ jobs:
       - name: Install native dependencies
         run: |
           bash .github/scripts/prefer-ubuntu-apt-mirror.sh
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - name: Test Linux native cancellation and command handling
         working-directory: packages/desktop/src-tauri
         run: cargo test --locked --lib
@@ -96,8 +100,11 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22.23.4
+          cache: pnpm
       - name: Install desktop packaging tools
         working-directory: packages/desktop
-        run: pnpm install --frozen-lockfile
+        env:
+          HUSKY: "0"
+        run: pnpm install --frozen-lockfile --prefer-offline
       - name: Upgrade signed NSIS package and verify automatic restart
         run: python .github/scripts/test-windows-packaged-upgrade.py

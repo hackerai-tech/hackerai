@@ -103,3 +103,19 @@ test("deleted sources are not lint targets and changed tooling is linted", (t) =
   f.commit();
   assert.equal(f.run(next).status, 1);
 });
+
+test("shared runtime PR edits lint only changed files while config changes still lint everything", (t) => {
+  const f = fixture(t);
+  f.put("app/legacy.js", "debugger;\n");
+  f.put("lib/service.js", "export const ok = 1;\n");
+  const base = f.commit();
+  f.put("lib/service.js", "export const ok = 2;\n");
+  f.commit();
+  const scoped = f.run(base);
+  assert.equal(scoped.status, 0);
+  assert.match(scoped.stdout, /Linted 1 source files/);
+  const next = f.git("rev-parse", "HEAD");
+  f.put("lib/service.js", "debugger;\n");
+  f.commit();
+  assert.equal(f.run(next).status, 1);
+});
