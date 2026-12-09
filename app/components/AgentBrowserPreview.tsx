@@ -602,9 +602,8 @@ export function AgentBrowserPreview({
           response.status !== 202 &&
           data.frameUnchanged === true
         ) {
-          if (typeof data.frameHash === "string")
-            lastFrameHashRef.current = data.frameHash;
-          if (responseEtag) lastEtagRef.current = responseEtag;
+          // acceptFrame alone records validators, and only when it accepts this
+          // metadata or confirms it matches the displayed frame.
           captureFailures = 0;
           const existing = displayedFrameRef.current;
           if (existing !== null) {

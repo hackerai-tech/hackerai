@@ -3675,4 +3675,81 @@ describe("wire-byte polling optimizations", () => {
     const lastTwo = seenIfNoneMatch.slice(-2);
     expect(lastTwo).toEqual([etagB, etagB]);
   });
+
+  it("does not store validators from a rejected metadata-only frameUnchanged replay of the previous session", async () => {
+    const blankImage = "data:image/png;base64,identical-blank";
+    const etagA = '"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"';
+    const etagB = '"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"';
+    const hashA = "a".repeat(64);
+    const hashB = "b".repeat(64);
+    const seen: Array<{
+      ifFrameHash: string | null;
+      ifNoneMatch: string | null;
+    }> = [];
+    let nonFreshCalls = 0;
+    let freshCalls = 0;
+    const ok = (etag: string, body: Record<string, unknown>) =>
+      ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: etag }),
+        json: async () => ({ state: "agent", now: Date.now(), ...body }),
+      }) as Response;
+
+    global.fetch = jest.fn(async (url, options) => {
+      if (options?.body) return response({ ok: true });
+      const headers = new Headers(options?.headers as HeadersInit | undefined);
+      seen.push({
+        ifFrameHash: captureUrl(url).searchParams.get("ifFrameHash"),
+        ifNoneMatch: headers.get("if-none-match"),
+      });
+      if (isFreshCapture(url)) {
+        freshCalls++;
+        return ok(etagB, {
+          frame: {
+            ...frame,
+            image: blankImage,
+            browserSessionName: "session-b",
+          },
+          frameHash: hashB,
+        });
+      }
+      nonFreshCalls++;
+      // Ordinary GET A displays session-a once; later ordinary GETs replay it
+      // as metadata-only frameUnchanged responses carrying A's validators.
+      if (nonFreshCalls === 1)
+        return ok(etagA, {
+          frame: {
+            ...frame,
+            image: blankImage,
+            browserSessionName: "session-a",
+          },
+          frameHash: hashA,
+        });
+      return ok(etagA, {
+        frame: {
+          width: frame.width,
+          height: frame.height,
+          capturedAt: Date.now(),
+          browserSessionName: "session-a",
+        },
+        frameHash: hashA,
+        frameUnchanged: true,
+      });
+    });
+
+    await mount();
+    // Fresh GET B at 4s displays session-b, then ordinary GET A replays twice.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(7_500);
+    });
+
+    expect(freshCalls).toBeGreaterThanOrEqual(1);
+    expect(nonFreshCalls).toBeGreaterThanOrEqual(3);
+    // The rejected duplicate A must not overwrite B's validators.
+    expect(seen.slice(-2)).toEqual([
+      { ifFrameHash: hashB, ifNoneMatch: etagB },
+      { ifFrameHash: hashB, ifNoneMatch: etagB },
+    ]);
+  });
 });
