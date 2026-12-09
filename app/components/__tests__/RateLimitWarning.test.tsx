@@ -175,6 +175,50 @@ describe("RateLimitWarning", () => {
     ).toBeInTheDocument();
   });
 
+  it("keeps limit and reset copy but drops purchase advice without billing", () => {
+    const {
+      BillingAvailabilityProvider,
+    } = require("@/app/contexts/BillingAvailability");
+    const { rerender } = render(
+      <BillingAvailabilityProvider billingEnabled={false}>
+        <RateLimitWarning
+          data={{
+            warningType: "token-bucket",
+            bucketType: "monthly",
+            remainingPercent: 0,
+            resetTime: new Date(Date.now() + 60_000),
+            subscription: "free",
+            capReason: "free_monthly_exhausted",
+          }}
+          onDismiss={jest.fn()}
+        />
+      </BillingAvailabilityProvider>,
+    );
+    const freeLimit = screen.getByText(
+      /You've reached your free monthly usage limit/i,
+    );
+    expect(freeLimit).toHaveTextContent(/Resets in/);
+    expect(freeLimit).not.toHaveTextContent(/upgrade/i);
+
+    rerender(
+      <BillingAvailabilityProvider billingEnabled={false}>
+        <RateLimitWarning
+          data={{
+            ...monthlyWarning,
+            subscription: "pro",
+            remainingPercent: 0,
+            cutOff: true,
+            capReason: "monthly_exhausted",
+          }}
+          onDismiss={jest.fn()}
+        />
+      </BillingAvailabilityProvider>,
+    );
+    const paidLimit = screen.getByText(/You've reached your monthly limit/i);
+    expect(paidLimit).toHaveTextContent(/Resets in/);
+    expect(paidLimit).not.toHaveTextContent(/credits|upgrade/i);
+  });
+
   it("names the weekly Free allowance when that week is exhausted", () => {
     render(
       <RateLimitWarning
