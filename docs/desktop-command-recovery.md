@@ -93,13 +93,23 @@ launch's next page. Either notice stops the run at
 once only if it is delivered; the bridge waits at most one second for it. A
 lost notice, a force quit, or a crash that runs no page code is a departure
 like any other: the run stops as replaced if it next asks for this computer and
-finds the new connection, or otherwise when its recovery window expires. A
-sign-out whose notice is lost can therefore still continue automatically if
-the same account signs back in on that launch. Either notice can only end a run, and only the relay's publisher
-record makes it authoritative.
+finds the new connection, or otherwise when its recovery window expires.
+Either notice can only end a run, and only the relay's publisher record makes
+it authoritative.
 
 Automatic continuation needs the same native launch on the same or a later
-page; a relaunch keeps the manual Resume. It also needs a return within 30
+page; a relaunch keeps the manual Resume. It also needs the same WorkOS
+sign-in session: each Desktop connection records a one-way binding of the
+session that registered it, a stop keeps its own connection's binding, and the
+returning connection, the report, the claim and the Agent start must all carry
+that same binding. This does not depend on the sign-out notice, so a sign-out
+whose notice is lost never continues automatically, even when the same account
+signs back in on that launch; the stop keeps the manual Resume. The run then
+uses only the exact connection it was admitted for, never the computer's newest
+connection, and stops if that connection is gone. A Desktop registration also
+stays with its session: a later session of the account cannot renew or
+heartbeat it. Stops recorded before session bindings, or on a connection
+registered without one, keep the manual Resume. It also needs a return within 30
 minutes of the stop, no newer message from the user in the chat, room under
 the chat's cap of three automatic starts in five minutes, and an account that
 has not chosen to resume Desktop runs manually.

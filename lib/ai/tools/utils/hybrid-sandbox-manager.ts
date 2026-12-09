@@ -88,6 +88,17 @@ type SandboxInstance = AnySandbox;
 // Uses `string & {}` to preserve autocomplete for well-known values while allowing arbitrary strings.
 export type SandboxPreference = "e2b" | "desktop" | (string & {});
 
+/**
+ * Restricts a run to one exact local connection. A server-started automatic
+ * continuation is admitted for the connection its signed-in session returned
+ * on; the environment's newest connection may belong to another sign-in
+ * session. `connectionId: null` means a pin was required but none was
+ * admitted, so no local connection is usable.
+ */
+export interface LocalConnectionPin {
+  connectionId: string | null;
+}
+
 export interface SandboxFallbackInfo {
   occurred: boolean;
   reason?: "connection_unavailable" | "no_local_connections";
@@ -538,6 +549,7 @@ export class HybridSandboxManager implements SandboxManager {
     private requestId?: string,
     private chatId?: string,
     private cloudSandboxContext?: CloudSandboxAcquisitionContext,
+    private readonly localConnectionPin?: LocalConnectionPin,
   ) {
     this.sandbox = initialSandbox || null;
     if (this.sandbox && isE2BSandbox(this.sandbox))
@@ -903,12 +915,21 @@ export class HybridSandboxManager implements SandboxManager {
           preference: this.sandboxPreference,
         });
       }
-      const storedConnections = await getConvexClient(
-        this.cloudSandboxContext?.signal,
-      ).query(api.localSandbox.listConnectionsForBackend, {
-        serviceKey: this.serviceKey,
-        userId: this.userID,
-      });
+      const pin = this.localConnectionPin;
+      // Every local selection (acquisition, prompt context, PTY support and
+      // same-machine recovery) reads this list, so a pinned run can never
+      // reach another connection, and fails closed once its own is gone.
+      const storedConnections = (
+        await getConvexClient(this.cloudSandboxContext?.signal).query(
+          api.localSandbox.listConnectionsForBackend,
+          {
+            serviceKey: this.serviceKey,
+            userId: this.userID,
+          },
+        )
+      ).filter(
+        (connection) => !pin || connection.connectionId === pin.connectionId,
+      );
       const connections = storedConnections.filter(
         (connection) =>
           !this.quarantinedConnectionIds.has(connection.connectionId),

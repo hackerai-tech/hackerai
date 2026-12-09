@@ -16,6 +16,7 @@ import {
   analyticsAccountCohort,
   type AnalyticsAccountCohort,
 } from "@/lib/analytics/account-cohort";
+import { authSessionBinding } from "@/lib/auth/session-binding";
 
 const getSessionUserEmail = (session: unknown): string | undefined => {
   if (!session || typeof session !== "object") return undefined;
@@ -67,6 +68,9 @@ export type AuthKitSessionPhase = Parameters<AuthKitSessionObserver>[0];
  * @param req - NextRequest object (server-side only)
  * @param onPhase - Optional finite progress observer.
  * @param onAuthKitSessionPhase - Optional AuthKit subphase observer.
+ * @param options.sessionBinding - Also return the one-way binding of the
+ *   validated WorkOS sign-in session (lib/auth/session-binding.ts). Only for
+ *   server-side same-session checks; the raw session ID is never returned.
  * @returns Authenticated identity, subscription and quota metadata.
  * @throws ChatSDKError - When user is not authenticated
  */
@@ -74,6 +78,7 @@ export const getUserIDAndPro = async (
   req: NextRequest,
   onPhase?: (phase: AuthSessionPhase) => void,
   onAuthKitSessionPhase?: AuthKitSessionObserver,
+  options: { sessionBinding?: boolean } = {},
 ): Promise<{
   userId: string;
   subscription: SubscriptionTier;
@@ -84,6 +89,11 @@ export const getUserIDAndPro = async (
   freeUsageQuotaSubject?: string;
   /** Verified WorkOS account creation time from the sealed session. */
   accountCreatedAt?: string;
+  /**
+   * With `options.sessionBinding` only: this request's validated sign-in
+   * session, one-way bound. Absent when the session has no ID.
+   */
+  authSessionBinding?: string;
 }> => {
   /** Observe progress without allowing diagnostics to alter authentication. */
   const reportPhase = (phase: AuthSessionPhase) => {
@@ -117,6 +127,10 @@ export const getUserIDAndPro = async (
       organizationId,
       tokenSubscription,
     });
+    // AuthKit's `sessionId` is the `sid` of the access token it validated.
+    const sessionBinding = options.sessionBinding
+      ? await authSessionBinding(session.sessionId)
+      : undefined;
 
     return {
       userId: session.user.id,
@@ -138,6 +152,9 @@ export const getUserIDAndPro = async (
         typeof session.user.createdAt === "string"
           ? session.user.createdAt
           : undefined,
+      ...(sessionBinding !== undefined && {
+        authSessionBinding: sessionBinding,
+      }),
     };
   } catch (error) {
     if (error instanceof ChatSDKError) {

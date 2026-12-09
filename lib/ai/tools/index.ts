@@ -4,6 +4,7 @@ import { createBrowserHandoff } from "./browser-handoff";
 import { DefaultSandboxManager } from "./utils/sandbox-manager";
 import {
   HybridSandboxManager,
+  type LocalConnectionPin,
   type SandboxPreference,
 } from "./utils/hybrid-sandbox-manager";
 import { TodoManager } from "./utils/todo-manager";
@@ -99,6 +100,8 @@ export { isE2BSandbox };
 
 export type CreateToolsRuntimePolicy = {
   signal?: AbortSignal;
+  /** The one local connection this run may use (automatic continuation). */
+  localConnectionPin?: LocalConnectionPin;
   allowedToolNames?: readonly string[];
   additionalTools?: (context: ToolContext) => ToolSet;
   ptyScopeId?: string;
@@ -315,6 +318,7 @@ export const createTools = (
           triggerRunId,
           chatId,
           cloudSandboxContext,
+          runtimePolicy.localConnectionPin,
         )
       : new DefaultSandboxManager(
           userID,

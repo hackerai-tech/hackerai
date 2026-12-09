@@ -163,7 +163,11 @@ export async function cancelLocalAutoContinuesForChat(args: {
 
 type RouteHandler = (req: NextRequest) => Promise<Response>;
 
-/** A same-user request to another route handler, reusing auth and geo. */
+/**
+ * A same-user request to another route handler, reusing auth and geo. The
+ * cloned session cookie is what lets the Agent start route re-validate the
+ * same sign-in session for an automatic continuation.
+ */
 function internalRequest(req: NextRequest, path: string, body: unknown) {
   const headers = new Headers(req.headers);
   headers.delete("content-length");
@@ -485,8 +489,16 @@ export const createLocalAutoContinuePost =
     const body = parseBody(raw);
     if (!body) return new NextResponse("Invalid request", { status: 400 });
     let userId: string;
+    // The validated sign-in session reporting a return. Only that session's
+    // own stops, on its own connection, can continue.
+    let authSessionBinding: string | undefined;
     try {
-      ({ userId } = await getUserIDAndPro(req));
+      ({ userId, authSessionBinding } = await getUserIDAndPro(
+        req,
+        undefined,
+        undefined,
+        { sessionBinding: body.action === "return" },
+      ));
     } catch (error) {
       if (error instanceof ChatSDKError)
         return new NextResponse("Unauthorized", { status: 401 });
@@ -533,6 +545,9 @@ export const createLocalAutoContinuePost =
       return stopped ? NextResponse.json({ ok: true }) : retry();
     }
 
+    // Without a proven session nothing can continue; manual Resume remains.
+    if (authSessionBinding === undefined)
+      return NextResponse.json({ pending: false });
     const convex = getConvexClient();
     // Later pages pass back the first page's bound with its cursor.
     const observe = (cursor: string | null, stoppedAfter?: number) =>
@@ -540,6 +555,7 @@ export const createLocalAutoContinuePost =
         serviceKey: serviceKey(),
         userId,
         connectionId: body.connectionId,
+        authSessionBinding,
         cursor,
         ...(stoppedAfter !== undefined && { stoppedAfter }),
       });
@@ -561,6 +577,7 @@ export const createLocalAutoContinuePost =
               userId,
               stoppedRunId,
               connectionId: body.connectionId,
+              authSessionBinding,
             },
           );
           if (!claim.claimed) {

@@ -2035,6 +2035,11 @@ export default defineSchema({
     // A reconnect with both unchanged is the same Desktop session.
     native_launch_id: v.optional(v.string()),
     native_page_generation: v.optional(v.number()),
+    // Desktop only, set by `connectDesktop` from the verified token's WorkOS
+    // session (see lib/auth/session-binding.ts). Never the raw session ID and
+    // never returned to clients. Absent on older rows: such a connection can
+    // never continue a stopped run automatically.
+    auth_session_binding: v.optional(v.string()),
   })
     .index("by_user_id", ["user_id"])
     .index("by_connection_id", ["connection_id"])
@@ -2711,6 +2716,14 @@ export default defineSchema({
     environment_id: v.optional(v.string()),
     native_launch_id: v.optional(v.string()),
     native_page_generation: v.optional(v.number()),
+    /**
+     * The stopped run's own connection's sign-in session binding, copied
+     * from that connection only. Server-only. Without it, the stop can only
+     * be resumed manually.
+     */
+    auth_session_binding: v.optional(v.string()),
+    /** The exact ready connection, of that same session, that claimed it. */
+    claimed_connection_id: v.optional(v.string()),
     /** The stopped run's settings, reused by the continuation. */
     sandbox_preference: v.optional(v.string()),
     agent_permission_mode: v.optional(v.string()),
@@ -2730,6 +2743,13 @@ export default defineSchema({
     .index("by_user_environment_state_stopped_at", [
       "user_id",
       "environment_id",
+      "state",
+      "stopped_at",
+    ])
+    .index("by_user_environment_session_state_stopped_at", [
+      "user_id",
+      "environment_id",
+      "auth_session_binding",
       "state",
       "stopped_at",
     ]),
