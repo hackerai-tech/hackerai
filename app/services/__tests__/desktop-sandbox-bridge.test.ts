@@ -8118,6 +8118,19 @@ describe("desktop lifecycle recovery", () => {
     );
   });
 
+  it("announces an unloading page as a departure, not an intentional stop", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    await bridge.start();
+    await bridge.stop({ pageUnloading: true });
+    expect(mockSubscription.publish).toHaveBeenCalledWith({
+      type: "desktop_page_unloaded",
+      connectionId: "conn-123",
+    });
+    expect(mockSubscription.publish).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "desktop_session_ended" }),
+    );
+  });
+
   it("submits the end notice before teardown and never waits past its bound", async () => {
     let resolvePublish!: () => void;
     const bridge = new DesktopSandboxBridge(buildConfig());
@@ -8227,6 +8240,35 @@ describe("desktop lifecycle recovery", () => {
     expect(config.disconnectDesktop).toHaveBeenCalledTimes(1);
     resolveDisconnect({ success: true });
     await pending;
+  });
+
+  it("lets a sign-out wait for its remote disconnect before navigating", async () => {
+    let rejectDisconnect!: (error: Error) => void;
+    const config = buildConfig({
+      disconnectDesktop: jest.fn(
+        () =>
+          new Promise<{ success: boolean }>((_, reject) => {
+            rejectDisconnect = reject;
+          }),
+      ),
+    });
+    const bridge = new DesktopSandboxBridge(config);
+    await bridge.start();
+    let stopped = false;
+    const stopping = bridge.stop({ awaitDisconnect: true }).then(() => {
+      stopped = true;
+    });
+    for (let turn = 0; turn < 20 && !rejectDisconnect; turn += 1) {
+      await Promise.resolve();
+    }
+    expect(config.disconnectDesktop).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    expect(stopped).toBe(false);
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    rejectDisconnect(new Error("offline"));
+    await stopping;
+    expect(stopped).toBe(true);
+    warn.mockRestore();
   });
 
   it.each(["token", "heartbeat"])(

@@ -78,12 +78,31 @@ bridge still renegotiates its transport after 30 seconds. When the relay
 closes a late connect handshake (code 3502, common on wake from sleep), the
 bridge reconnects the same connection up to three times before a subscription
 is ready. Any other terminal SDK disconnect still re-registers at once, and a
-run stopped this way waits for the user to resume it. A bridge
-stopping on purpose (sign-out, page unload, switching Desktop off) first
-publishes an end notice on its own connection, so its run stops at once; a
-force quit or crash that runs no page code is bounded by the window instead.
-The notice can only end a run, and only the relay's publisher record makes it
-authoritative.
+run stopped this way continues automatically once its stop is recorded: the
+Desktop watches for stops waiting on its computer and reports its return then,
+even if it reconnected earlier. A bridge stopping on purpose (sign-out,
+switching Desktop off) first publishes an end notice on its own connection, so
+its run stops at once and never continues automatically. A sign-out waits up
+to 1.5 seconds for that notice and the Desktop's disconnect before the page
+navigates away. A notice sent while a page unloads may never leave it: WebKit
+(macOS) closes the page's sockets first. A disconnect still in flight makes
+Convex ask the user to confirm leaving (WebView2 on Windows). An unloading
+page (a reload, a navigation, or a window closing) publishes a page-unloaded
+notice instead: its run also stops at once, and may continue on the same
+launch's next page. Either notice stops the run at
+once only if it is delivered; the bridge waits at most one second for it. A
+lost notice, a force quit, or a crash that runs no page code is a departure
+like any other: the run stops as replaced if it next asks for this computer and
+finds the new connection, or otherwise when its recovery window expires. A
+sign-out whose notice is lost can therefore still continue automatically if
+the same account signs back in on that launch. Either notice can only end a run, and only the relay's publisher
+record makes it authoritative.
+
+Automatic continuation needs the same native launch on the same or a later
+page; a relaunch keeps the manual Resume. It also needs a return within 30
+minutes of the stop, no newer message from the user in the chat, room under
+the chat's cap of three automatic starts in five minutes, and an account that
+has not chosen to resume Desktop runs manually.
 
 ## CLI hosts
 

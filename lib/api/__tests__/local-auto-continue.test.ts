@@ -554,13 +554,11 @@ describe("automatic continuation after a Desktop comes back", () => {
       native_launch_id: "b".repeat(32),
     });
     connection("relaunched", { native_launch_id: "c".repeat(32) });
-    connection("reloaded-page", { native_page_generation: 1 });
     await recordStop();
 
     await report("other-computer");
     expect(events("agent_local_auto_continue_outcome")).toEqual([]);
     await report("relaunched");
-    await report("reloaded-page");
     // The original session can never return after its launch was replaced.
     await report();
 
@@ -804,19 +802,33 @@ describe("automatic continuation after a Desktop comes back", () => {
     ).toEqual(["cancelled"]);
   });
 
-  it("does not continue on a reload of the same launch", async () => {
+  it("continues a run its page stopped by unloading, on the same launch's next page", async () => {
     connection("reloaded-page", { native_page_generation: 1 });
-    await recordStop();
+    await recordStop("run_stopped", "selected_host_page_unloaded");
     await report("reloaded-page");
-    await report();
 
-    expect(startAgent).not.toHaveBeenCalled();
+    expect(startAgent).toHaveBeenCalledTimes(1);
+    expect(events("agent_local_auto_continue_exposed")).toHaveLength(1);
     expect(events("agent_local_auto_continue_outcome")).toEqual([
       expect.objectContaining({
-        outcome: "ineligible",
-        reason: "session_replaced",
+        outcome: "started",
+        local_stop_reason: "selected_host_page_unloaded",
       }),
     ]);
+  });
+
+  it("leaves a stop waiting when an earlier page of its launch reports", async () => {
+    // The run stopped on the launch's third page; the first page is stale.
+    tables.local_sandbox_connections[0].native_page_generation = 2;
+    connection("third-page", { native_page_generation: 2 });
+    await recordStop();
+    await report("returned-connection");
+
+    expect(startAgent).not.toHaveBeenCalled();
+    expect(events("agent_local_auto_continue_outcome")).toEqual([]);
+
+    await report("third-page");
+    expect(startAgent).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -1155,6 +1167,87 @@ describe("automatic continuation after a Desktop comes back", () => {
     expect((await startBodies()).map((body) => body.localAutoContinue)).toEqual(
       [{ stoppedRunId: "run_stopped" }],
     );
+  });
+
+  it("shows the chat's stop as waiting only while it can still continue", async () => {
+    await recordStop();
+    expect(await chatNotice()).toEqual({
+      state: "awaiting_return",
+      stoppedRunId: "run_stopped",
+      continuesUntil: NOW + 30 * 60_000,
+    });
+
+    // Past the stop-age limit, it would never continue.
+    now += 30 * 60_000 + 1;
+    expect(await chatNotice()).toBeNull();
+    now = NOW;
+
+    // Another run now owns the chat.
+    tables.chats[0].active_trigger_run_id = "run_other";
+    expect(await chatNotice()).toBeNull();
+    delete tables.chats[0].active_trigger_run_id;
+
+    // The user already sent a message, even if cancelling the stop failed.
+    messageSince("user");
+    expect(await chatNotice()).toBeNull();
+    tables.messages = [];
+
+    // The chat used its automatic starts for now.
+    for (const [index, claimedAt] of [
+      now - 3_000,
+      now - 2_000,
+      now - 1_000,
+    ].entries())
+      tables.agent_local_auto_continues.push({
+        _id: `earlier-start-${index}`,
+        stopped_run_id: `run_earlier_${index}`,
+        chat_id: "chat",
+        user_id: "owner",
+        state: "started",
+        stopped_at: claimedAt - 1_000,
+        claimed_at: claimedAt,
+      });
+    expect(await chatNotice()).toBeNull();
+    tables.agent_local_auto_continues =
+      tables.agent_local_auto_continues.filter(
+        (row) => !String(row._id).startsWith("earlier-start-"),
+      );
+    expect(await chatNotice()).toEqual(
+      expect.objectContaining({ state: "awaiting_return" }),
+    );
+
+    // The account requires a manual Resume.
+    (tables.user_customization ??= []).push({
+      _id: "customization",
+      user_id: "owner",
+      require_manual_desktop_resume: true,
+    });
+    expect(await chatNotice()).toBeNull();
+  });
+
+  it("lists this computer's newest waiting stop for its Desktop to report", async () => {
+    const awaiting = (environmentId: string, subject = "owner") =>
+      (
+        require("@/convex/agentLocalAutoContinues") as Record<
+          string,
+          { handler: (ctx: unknown, args: unknown) => Promise<unknown> }
+        >
+      ).getAwaitingReturn.handler(
+        { db, auth: { getUserIdentity: async () => ({ subject }) } },
+        { environmentId },
+      );
+    expect(await awaiting("computer-1")).toBeNull();
+    await recordStop("run_older");
+    now += 1_000;
+    stoppedChat();
+    await recordStop("run_stopped");
+
+    expect(await awaiting("computer-1")).toBe("run_stopped");
+    expect(await awaiting("computer-2")).toBeNull();
+    expect(await awaiting("computer-1", "someone-else")).toBeNull();
+
+    await report();
+    expect(await awaiting("computer-1")).toBeNull();
   });
 
   it("keeps showing a running continuation after a late stop report for its chat", async () => {

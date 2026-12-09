@@ -151,6 +151,7 @@ import { useWorkspaceFilesEnabled } from "./ComputerPanelToggle";
 import { SlowLoadingNotice } from "./SlowLoadingNotice";
 import { useAutoResume } from "../hooks/useAutoResume";
 import { useAutoContinue } from "../hooks/useAutoContinue";
+import { useBeforeDeadline } from "../hooks/useBeforeDeadline";
 import { findActiveTimelineAnchorMessageId } from "./message-timeline-rows";
 import { useCommittedRef, useLatestRef } from "../hooks/useLatestRef";
 import { useDataStreamDispatch } from "./DataStreamProvider";
@@ -996,7 +997,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     api.agentGoals.get,
     chatDataForCurrentChat ? { chatId } : "skip",
   );
-  // Starting or running only; a waiting stop looks the same in both arms.
+  // Waiting for its computer, starting, or running.
   const localAutoContinue = useQuery(
     api.agentLocalAutoContinues.getForChat,
     isConvexAuthenticated && chatDataForCurrentChat ? { chatId } : "skip",
@@ -3101,6 +3102,13 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     status,
     resumeStream,
   });
+  // A waiting stop can continue only until its age limit; time alone never
+  // updates the query, so the promise ends here at that moment.
+  const stoppedRunAutoContinues = useBeforeDeadline(
+    localAutoContinue?.state === "awaiting_return"
+      ? localAutoContinue.continuesUntil
+      : undefined,
+  );
   const showLocalAutoContinue =
     localAutoContinue?.state === "starting" ||
     (!!autoContinuedRunId && autoContinuedRunId === activeTriggerRunId);
@@ -3685,6 +3693,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                           sandboxPreference,
                           computerUnavailableReason: computerSendDisabledReason,
                         })}
+                        stoppedRunAutoContinues={stoppedRunAutoContinues}
                         agentRunSpendCapWarning={agentRunSpendCapWarning}
                         uploadStatus={uploadStatus}
                         summarizationStatus={summarizationStatus}

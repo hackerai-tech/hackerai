@@ -8,7 +8,7 @@ import {
 } from "./presence";
 import {
   DESKTOP_SESSION_CHALLENGE,
-  isDesktopSessionEnded,
+  readDesktopDepartureNotice,
   MAX_RECONCILED_COMMANDS,
   newDesktopSessionNonce,
   parseDesktopSessionProof,
@@ -662,9 +662,16 @@ export function watchLocalRunConnection({
           void check();
       });
       subscription.on("publication", (context) => {
-        // An intentional stop ends the run now rather than at the window.
-        if (isDesktopSessionEnded(context.data, context.info, connectionId))
-          lost("selected_host_ended");
+        // A notice ends the run now rather than at the window. Only an
+        // intentional stop is final; an unloading page's launch may return.
+        const notice = readDesktopDepartureNotice(
+          context.data,
+          context.info,
+          connectionId,
+        );
+        if (notice === "ended") lost("selected_host_ended");
+        else if (notice === "page_unloaded")
+          lost("selected_host_page_unloaded");
         else acceptProof(context.data, context.info);
       });
     }
