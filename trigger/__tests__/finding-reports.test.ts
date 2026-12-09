@@ -167,4 +167,15 @@ describe("due schedule dispatch", () => {
       run_status: "skipped",
     });
   });
+
+  it("runs every 5 minutes in Production only", () => {
+    expect(dispatchFindingReports).toMatchObject({
+      id: "dispatch-finding-reports",
+      cron: {
+        pattern: "*/5 * * * *",
+        window: "0m",
+        environments: ["PRODUCTION"],
+      },
+    });
+  });
 });

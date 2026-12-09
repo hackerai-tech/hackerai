@@ -3,7 +3,10 @@ import { CostExplorerClient } from "@aws-sdk/client-cost-explorer";
 import { GetCallerIdentityCommand, STSClient } from "@aws-sdk/client-sts";
 import { awsCredentialsProvider } from "@vercel/oidc-aws-credentials-provider";
 import { fetchAwsCostWindow } from "@/lib/billing/aws-costs";
-import { completedUtcDayWindow } from "@/lib/billing/platform-costs";
+import {
+  completedUtcDayWindow,
+  resolvePlatformCostSyncDays,
+} from "@/lib/billing/platform-costs";
 import {
   isAuthorizedCronRequest,
   logCostSync,
@@ -58,6 +61,14 @@ export async function GET(request: Request) {
       { error: "AWS cost reader not configured" },
       { status: 503 },
     );
+  const observedAt = Date.now();
+  const syncDays = resolvePlatformCostSyncDays(request.url, observedAt);
+  if (syncDays === null) {
+    return NextResponse.json(
+      { error: "Invalid days parameter" },
+      { status: 400 },
+    );
+  }
   let sts: STSClient | undefined;
   let costs: CostExplorerClient | undefined;
   let phase = "configuration";
@@ -88,8 +99,7 @@ export async function GET(request: Request) {
       )
     )
       throw new Error("AWS caller differs from the approved cost role");
-    const observedAt = Date.now();
-    const window = completedUtcDayWindow(observedAt, 35);
+    const window = completedUtcDayWindow(observedAt, syncDays);
     costs = new CostExplorerClient({
       region: "us-east-1",
       credentials,
@@ -112,6 +122,7 @@ export async function GET(request: Request) {
     });
     logCostSync("info", "platform_cost_sync_completed", {
       vendor: "aws",
+      window_days: syncDays,
       row_count: rows.length,
       ...result,
     });

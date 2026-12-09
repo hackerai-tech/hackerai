@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
-import { completedUtcDayWindow } from "@/lib/billing/platform-costs";
+import {
+  completedUtcDayWindow,
+  resolvePlatformCostSyncDays,
+} from "@/lib/billing/platform-costs";
 import { parsePostHogSpend } from "@/lib/billing/posthog-costs";
 import {
   fetchWithRetry,
@@ -28,10 +31,17 @@ export async function GET(request: Request) {
       { status: 503 },
     );
   }
+  const observedAt = Date.now();
+  const syncDays = resolvePlatformCostSyncDays(request.url, observedAt);
+  if (syncDays === null) {
+    return NextResponse.json(
+      { error: "Invalid days parameter" },
+      { status: 400 },
+    );
+  }
   let phase: "configuration" | "cost_read" | "persist" | "response" =
     "configuration";
   try {
-    const observedAt = Date.now();
     const token = requireEnvironment("POSTHOG_BILLING_READ_TOKEN");
     const organization = requireEnvironment("POSTHOG_BILLING_ORGANIZATION_ID");
     const projects = requireEnvironment("POSTHOG_BILLING_PROJECT_IDS");
@@ -47,7 +57,7 @@ export async function GET(request: Request) {
     ) {
       throw new Error("Invalid billing scope");
     }
-    const window = completedUtcDayWindow(observedAt, 35);
+    const window = completedUtcDayWindow(observedAt, syncDays);
     // The organization REST endpoint is beta-gated. The billing endpoint is
     // available to billing:read keys; pin its organization and customer, too.
     const url = new URL("https://us.posthog.com/api/billing/spend/");
@@ -82,6 +92,7 @@ export async function GET(request: Request) {
     phase = "response";
     logCostSync("info", "platform_cost_sync_completed", {
       vendor: "posthog",
+      window_days: syncDays,
       row_count: rows.length,
       ...result,
     });

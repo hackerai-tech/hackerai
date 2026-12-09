@@ -62,9 +62,9 @@ function captureReminderPosted(userId: string, postedAt: number) {
 export const dispatchFindingReports = schedules.task({
   id: "dispatch-finding-reports",
   cron: {
-    pattern: "* * * * *",
+    pattern: "*/5 * * * *",
     window: "0m",
-    environments: ["DEVELOPMENT", "PREVIEW", "STAGING", "PRODUCTION"],
+    environments: ["PRODUCTION"],
   },
   maxDuration: 60,
   run: async () => {

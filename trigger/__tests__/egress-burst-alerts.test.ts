@@ -191,18 +191,20 @@ it("deduplicates a logged minute and warns again for a new minute", async () => 
   expect(afterConcurrent).toBeGreaterThanOrEqual(1);
   expect(afterConcurrent).toBeLessThanOrEqual(2);
 
-  // A minute later the window still holds it, but it is not logged again.
-  await upload("eu", MINUTE + 1);
-  await ok(runEgressBurstAlerts(at(MINUTE + 1)));
+  // Three minutes later MINUTE is still in the 5-minute window, not logged again.
+  await uploadQuietMinute(MINUTE - 1);
+  await uploadQuietMinute(MINUTE + 1);
+  await uploadQuietMinute(MINUTE + 2);
+  await ok(runEgressBurstAlerts(at(MINUTE + 3)));
   expect(volumeWarnings()).toHaveLength(afterConcurrent);
 
   // A new minute for the same owner gets its own warning.
-  await upload("eu", MINUTE + 2, [count(first, 6)]);
-  await ok(runEgressBurstAlerts(at(MINUTE + 2)));
+  await upload("eu", MINUTE + 3, [count(first, 6)]);
+  await ok(runEgressBurstAlerts(at(MINUTE + 3)));
   expect(volumeWarnings()).toHaveLength(afterConcurrent + 1);
   expect(volumeWarnings().at(-1)).toEqual([
     "High connection volume",
-    expect.objectContaining({ minute: MINUTE + 2, connections: 6 }),
+    expect.objectContaining({ minute: MINUTE + 3, connections: 6 }),
   ]);
 });
 
@@ -250,7 +252,9 @@ it("logs an expiring warning ahead of stronger warnings that can wait", async ()
     connections: 5,
   });
 
-  await ok(runEgressBurstAlerts(at(MINUTE + 1)));
+  await uploadQuietMinute(MINUTE - 1);
+  await uploadQuietMinute(MINUTE + 1);
+  await ok(runEgressBurstAlerts(at(MINUTE + 3)));
   expect(volumeWarnings()).toHaveLength(21);
   expect(volumeWarnings()[20][1]).toMatchObject({
     minute: MINUTE,
@@ -276,7 +280,10 @@ it("reports incomplete coverage if an expiring warning exceeds the logging limit
     "High connection volume warnings expired before logging",
     { minute: OLDEST, expired: 1 },
   );
-  await ok(runEgressBurstAlerts(at(MINUTE + 1)));
+  await uploadQuietMinute(MINUTE - 1);
+  await uploadQuietMinute(MINUTE);
+  await uploadQuietMinute(MINUTE + 1);
+  await ok(runEgressBurstAlerts(at(MINUTE + 3)));
   expect(volumeWarnings()).toHaveLength(20);
 });
 
@@ -320,7 +327,8 @@ it("evaluates a late upload while its minute is still in the window", async () =
   await ok(runEgressBurstAlerts(at()));
   expect(volumeWarnings()).toHaveLength(0);
   await upload("eu", MINUTE, [count(first, 5)]);
-  await ok(runEgressBurstAlerts(at(MINUTE + 1)));
+  await uploadQuietMinute(MINUTE + 1);
+  await ok(runEgressBurstAlerts(at(MINUTE + 3)));
   expect(volumeWarnings()).toHaveLength(1);
 });
 
@@ -383,11 +391,12 @@ it.each([false, true])(
   async (lateUpload) => {
     const minute = OLDEST;
     store.delete(telemetryMinuteKey("eu", minute));
-    await uploadQuietMinute(minute - 1);
+    for (let m = minute - 3; m <= minute - 1; m++) await uploadQuietMinute(m);
     await uploadQuietMinute(MINUTE - 1);
     await uploadQuietMinute(MINUTE);
 
-    await ok(runEgressBurstAlerts(at(MINUTE - 1)));
+    // Three minutes earlier, OLDEST is still inside the non-expiring half of the window.
+    await ok(runEgressBurstAlerts(at(MINUTE - 3)));
     if (lateUpload) {
       await upload("eu", minute, [count(first, 5)]);
       await ok(runEgressBurstAlerts(at()));
@@ -412,6 +421,19 @@ it.each([false, true])(
     }
   },
 );
+
+it("reports missing minutes anywhere in the 3-minute expiring slice", async () => {
+  store.delete(telemetryMinuteKey("eu", MINUTE - 3));
+  await uploadQuietMinute(MINUTE - 1);
+  await uploadQuietMinute(MINUTE);
+
+  const error = await failure(runEgressBurstAlerts(at()));
+  expect(error.failures).toEqual([{ kind: "missing_minute", region: "eu" }]);
+  expect(logger.warn).toHaveBeenCalledWith("Egress telemetry minute missing", {
+    region: "eu",
+    minute: MINUTE - 3,
+  });
+});
 
 it("alerts on an incomplete minute even when the missing event count is unknown", async () => {
   // Startup and a failed journal stream both produce this shape. Neither
@@ -508,10 +530,10 @@ it.each<[string, Record<string, string | undefined>]>([
   expect(redis.mget).not.toHaveBeenCalled();
 });
 
-it("is scheduled every minute in Production only, without retries", () => {
+it("is scheduled every 3 minutes in Production only, without retries", () => {
   expect(egressBurstAlertsTask).toMatchObject({
     id: "egress-burst-alerts",
-    cron: { pattern: "* * * * *", environments: ["PRODUCTION"] },
+    cron: { pattern: "*/3 * * * *", environments: ["PRODUCTION"] },
     retry: { maxAttempts: 1 },
   });
 });
