@@ -18,8 +18,15 @@ import { createRedisClient } from "@/lib/rate-limit/redis";
 
 /** Collectors seal a minute after it ends; evaluate settled minutes only. */
 const SETTLE_MINUTES = 2;
-/** Re-read recent minutes so a briefly late upload is still evaluated. */
-const EVALUATED_MINUTES = 5;
+/** Run every 3 minutes instead of every minute. */
+const SCHEDULE_INTERVAL_MINUTES = 3;
+/**
+ * Re-read two runs' worth of minutes, so every minute is evaluated by exactly
+ * two scheduled runs. A briefly late upload is still seen, and a failed
+ * attribution read or warning mark on a minute's first run is retried by the
+ * next. Reads 2 keys per minute instead of the previous 5.
+ */
+const EVALUATED_MINUTES = 2 * SCHEDULE_INTERVAL_MINUTES;
 const WARNING_TTL_S = 60 * 60;
 /** New warnings per run; later runs handle any still within the window. */
 const MAX_WARNINGS = 20;
@@ -129,6 +136,8 @@ export async function runEgressBurstAlerts(
     (_, index) => latest - index,
   );
   const oldest = latest - EVALUATED_MINUTES + 1;
+  // Every minute leaving the 5-minute scan before the next scheduled run.
+  const expiringCutoff = oldest + SCHEDULE_INTERVAL_MINUTES - 1;
 
   const failures: Failure[] = [];
   const candidates: Candidate[] = [];
@@ -158,17 +167,24 @@ export async function runEgressBurstAlerts(
       } catch {
         // The recorded heartbeat failure still reports the gap.
       }
-    } else if (records.at(-1) === null) {
-      // The oldest minute leaves the warning scan after this run. Give newer
-      // minutes their full late-upload window before reporting a gap.
-      failures.push({ kind: "missing_minute", region });
-      try {
-        logger.warn("Egress telemetry minute missing", {
-          region,
-          minute: oldest,
-        });
-      } catch {
-        // The recorded coverage failure still reports the gap.
+    } else {
+      // Minutes leaving the warning scan before the next run have reached the
+      // end of their late-upload window; report any that are still missing.
+      const missingExpiring = minutes.filter(
+        (minute, index) => minute <= expiringCutoff && records[index] === null,
+      );
+      if (missingExpiring.length > 0) {
+        failures.push({ kind: "missing_minute", region });
+        for (const minute of missingExpiring) {
+          try {
+            logger.warn("Egress telemetry minute missing", {
+              region,
+              minute,
+            });
+          } catch {
+            // The recorded coverage failure still reports the gap.
+          }
+        }
       }
     }
     records.forEach((record, index) => {
@@ -202,7 +218,13 @@ export async function runEgressBurstAlerts(
   }
 
   candidates.sort((a, b) => b.connections - a.connections);
-  await warnForNewCandidates(redis, candidates, threshold, oldest, failures);
+  await warnForNewCandidates(
+    redis,
+    candidates,
+    threshold,
+    expiringCutoff,
+    failures,
+  );
 
   if (failures.length) throw new EgressBurstAlertError(failures);
   return { status: "ok" };
@@ -216,7 +238,7 @@ async function warnForNewCandidates(
   redis: NonNullable<ReturnType<typeof createRedisClient>>,
   candidates: Candidate[],
   threshold: number,
-  oldest: number,
+  expiringCutoff: number,
   failures: Failure[],
 ) {
   if (!candidates.length) return;
@@ -228,10 +250,10 @@ async function warnForNewCandidates(
     return;
   }
   const pending = candidates.filter((_, index) => marks[index] === null);
-  // The oldest minute has no later chance to warn. Preserve volume ordering
+  // Expiring minutes have no later chance to warn. Preserve volume ordering
   // within each group while giving those warnings the first slots.
-  const expiring = pending.filter(({ minute }) => minute === oldest);
-  const later = pending.filter(({ minute }) => minute !== oldest);
+  const expiring = pending.filter(({ minute }) => minute <= expiringCutoff);
+  const later = pending.filter(({ minute }) => minute > expiringCutoff);
   for (const candidate of [...expiring, ...later].slice(0, MAX_WARNINGS)) {
     const { region, minute, owner, connections } = candidate;
     try {
@@ -267,16 +289,26 @@ async function warnForNewCandidates(
       failures.push({ kind: "state" });
     }
   }
-  const expired = Math.max(0, expiring.length - MAX_WARNINGS);
+  const overflow = expiring.slice(MAX_WARNINGS);
+  const expired = overflow.length;
   if (expired) {
     failures.push({ kind: "warning_capacity" });
-    try {
-      logger.warn(`${WARNING_TITLE} warnings expired before logging`, {
-        minute: oldest,
-        expired,
-      });
-    } catch {
-      // The recorded coverage failure still reports the gap.
+    const expiredByMinute = new Map<number, number>();
+    for (const candidate of overflow) {
+      expiredByMinute.set(
+        candidate.minute,
+        (expiredByMinute.get(candidate.minute) ?? 0) + 1,
+      );
+    }
+    for (const [minute, count] of expiredByMinute) {
+      try {
+        logger.warn(`${WARNING_TITLE} warnings expired before logging`, {
+          minute,
+          expired: count,
+        });
+      } catch {
+        // The recorded coverage failure still reports the gap.
+      }
     }
   }
   if (pending.length - expired > MAX_WARNINGS)
@@ -288,11 +320,11 @@ async function warnForNewCandidates(
 
 export const egressBurstAlertsTask = schedules.task({
   id: "egress-burst-alerts",
-  // Production only, every minute.
-  cron: { pattern: "* * * * *", environments: ["PRODUCTION"] },
+  // Production only, every 3 minutes.
+  cron: { pattern: "*/3 * * * *", environments: ["PRODUCTION"] },
   machine: { preset: "small-1x" },
   maxDuration: 60,
-  // No retry: the next minute's run re-evaluates the same window.
+  // No retry: the next run re-evaluates overlapping minutes.
   retry: { maxAttempts: 1 },
   queue: { name: "egress-burst-alerts", concurrencyLimit: 1 },
   run: (payload) => runEgressBurstAlerts(payload.timestamp),

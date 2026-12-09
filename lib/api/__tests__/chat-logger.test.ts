@@ -2979,8 +2979,18 @@ describe("createChatLogger provider image diagnostic", () => {
         String(url).endsWith("/i/v1/logs"),
       );
       expect(exports).toHaveLength(1);
-      const records = JSON.parse((exports[0][1] as { body: string }).body)
-        .resourceLogs[0].scopeLogs[0].logRecords;
+      const exportInit = exports[0][1] as {
+        headers?: Record<string, string>;
+        body: string | Uint8Array;
+      };
+      const rawBody =
+        exportInit.headers?.["Content-Encoding"] === "gzip"
+          ? require("node:zlib")
+              .gunzipSync(exportInit.body as Uint8Array)
+              .toString("utf8")
+          : String(exportInit.body);
+      const records =
+        JSON.parse(rawBody).resourceLogs[0].scopeLogs[0].logRecords;
       expect(records).toHaveLength(1);
       return new Map<string, Record<string, unknown>>(
         records[0].attributes.map(

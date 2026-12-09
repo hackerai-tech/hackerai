@@ -314,6 +314,44 @@ export function mapConvexUsageToRows(
     .sort((a, b) => a.serviceName.localeCompare(b.serviceName));
 }
 
+export const PLATFORM_COST_INCREMENTAL_DAYS = 5;
+export const PLATFORM_COST_FULL_RECONCILIATION_DAYS = 35;
+
+/**
+ * Resolves the daily platform-cost sync window length:
+ * - Explicit `?days=<1..35>` query param overrides the schedule (returns null if invalid).
+ * - Explicit `?backfill=1` or `?backfill=true` runs the full 35-day reconciliation.
+ * - Otherwise, Sundays (UTC day 0) run the full 35-day reconciliation and Mon–Sat
+ *   run a 5-day incremental sync to cut weekly provider/Convex volume by ~73%.
+ */
+export function resolvePlatformCostSyncDays(
+  requestUrl: string,
+  nowMs: number,
+): number | null {
+  if (!Number.isFinite(nowMs)) throw new Error("nowMs must be finite");
+  const url = new URL(requestUrl);
+  const daysParam = url.searchParams.get("days");
+  if (daysParam !== null) {
+    if (!/^[1-9]\d*$/.test(daysParam)) return null;
+    const days = Number(daysParam);
+    if (
+      !Number.isSafeInteger(days) ||
+      days < 1 ||
+      days > PLATFORM_COST_FULL_RECONCILIATION_DAYS
+    ) {
+      return null;
+    }
+    return days;
+  }
+  const backfill = url.searchParams.get("backfill")?.toLowerCase();
+  if (backfill === "1" || backfill === "true") {
+    return PLATFORM_COST_FULL_RECONCILIATION_DAYS;
+  }
+  return new Date(nowMs).getUTCDay() === 0
+    ? PLATFORM_COST_FULL_RECONCILIATION_DAYS
+    : PLATFORM_COST_INCREMENTAL_DAYS;
+}
+
 export function completedUtcDayWindow(
   now: number,
   days: number,

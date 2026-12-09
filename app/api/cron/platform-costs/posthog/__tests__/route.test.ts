@@ -93,7 +93,7 @@ test("reports persistence failures without exposing the underlying error", async
   );
 });
 
-test("reconciles complete UTC days under the explicit organization and project scope", async () => {
+test("uses a 5-day incremental UTC window on Mon-Sat under the explicit scope", async () => {
   jest
     .mocked(fetchWithRetry)
     .mockImplementationOnce(async (_url, _init, consume) =>
@@ -103,17 +103,17 @@ test("reconciles complete UTC days under the explicit organization and project s
           customer_id: 12345,
           results: [
             {
-              dates: Array.from({ length: 35 }, (_, i) =>
-                new Date(Date.UTC(2026, 9, 8 + i)).toISOString().slice(0, 10),
+              dates: Array.from({ length: 5 }, (_, i) =>
+                new Date(Date.UTC(2026, 10, 7 + i)).toISOString().slice(0, 10),
               ),
-              data: Array.from({ length: 35 }, (_, i) => i),
+              data: Array.from({ length: 5 }, (_, i) => i),
             },
           ],
         }),
       ),
     );
   jest.mocked(replaceCostWindow).mockResolvedValueOnce({
-    inserted: 35,
+    inserted: 5,
     updated: 0,
     deleted: 0,
     unchanged: 0,
@@ -125,10 +125,12 @@ test("reconciles complete UTC days under the explicit organization and project s
   expect(url.searchParams.get("organization_id")).toBe(
     "00000000-0000-0000-0000-000000000001",
   );
+  expect(url.searchParams.get("start_date")).toBe("2026-11-07");
+  expect(url.searchParams.get("end_date")).toBe("2026-11-11");
   expect(replaceCostWindow).toHaveBeenCalledWith(
     expect.objectContaining({
       vendor: "posthog",
-      startDay: "2026-10-08",
+      startDay: "2026-11-07",
       endDay: "2026-11-11",
       rows: expect.arrayContaining([
         expect.objectContaining({
@@ -138,6 +140,70 @@ test("reconciles complete UTC days under the explicit organization and project s
       ]),
     }),
   );
+});
+
+test("reconciles the full 35-day window on Sunday UTC or with ?backfill=true", async () => {
+  const mockSeries = (days: number, endUtcMs: number) =>
+    jest
+      .mocked(fetchWithRetry)
+      .mockImplementationOnce(async (_url, _init, consume) =>
+        consume(
+          Response.json({
+            status: "ok",
+            customer_id: 12345,
+            results: [
+              {
+                dates: Array.from({ length: days }, (_, i) =>
+                  new Date(endUtcMs - (days - 1 - i) * 86_400_000)
+                    .toISOString()
+                    .slice(0, 10),
+                ),
+                data: Array.from({ length: days }, (_, i) => i),
+              },
+            ],
+          }),
+        ),
+      );
+  jest.mocked(replaceCostWindow).mockResolvedValue({
+    inserted: 35,
+    updated: 0,
+    deleted: 0,
+    unchanged: 0,
+  });
+
+  // Sunday 2026-11-15 UTC -> 35 days ending 2026-11-14.
+  jest.setSystemTime(new Date("2026-11-15T12:47:00Z"));
+  mockSeries(35, Date.UTC(2026, 10, 14));
+  expect((await GET(new Request("https://example.test"))).status).toBe(200);
+  expect(replaceCostWindow).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      vendor: "posthog",
+      startDay: "2026-10-11",
+      endDay: "2026-11-14",
+    }),
+  );
+
+  // Thursday with ?backfill=true -> 35 days ending 2026-11-11.
+  jest.setSystemTime(new Date("2026-11-12T18:00:00Z"));
+  mockSeries(35, Date.UTC(2026, 10, 11));
+  expect(
+    (await GET(new Request("https://example.test/?backfill=true"))).status,
+  ).toBe(200);
+  expect(replaceCostWindow).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      vendor: "posthog",
+      startDay: "2026-10-08",
+      endDay: "2026-11-11",
+    }),
+  );
+});
+
+test("rejects invalid days query parameters before fetching", async () => {
+  expect((await GET(new Request("https://example.test/?days=40"))).status).toBe(
+    400,
+  );
+  expect(fetchWithRetry).not.toHaveBeenCalled();
+  expect(replaceCostWindow).not.toHaveBeenCalled();
 });
 
 test("a different billing customer cannot replace the configured account's costs", async () => {

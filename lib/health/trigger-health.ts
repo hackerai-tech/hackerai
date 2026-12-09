@@ -5,7 +5,20 @@ import { getTriggerHealthConfig, healthCacheKey } from "./config";
 import { freshReport, getReport, type HealthResult } from "./trigger-report";
 import { runProbe, type ProbeResult } from "./trigger-probe";
 
-const MAX_PROBE_AGE_MS = 180_000;
+/**
+ * Covers one lease-skipped tick (60s), one 2-minute cron interval (120s),
+ * worst-case probe timeout (40s), and cron jitter/publication margin (30s)
+ * = 250s, staying strictly under MAX_REPORT_AGE_MS (300s).
+ */
+export const MAX_PROBE_AGE_MS = 250_000;
+/**
+ * Reuse a cached healthy 1h Trigger report younger than this instead of
+ * re-fetching it. Even if a lease-contended tick is skipped (60s) before the
+ * next 2-minute cron (120s) runs and waits up to PROBE_TIMEOUT_MS (40s),
+ * 50s + 60s + 120s + 40s = 270s still leaves 30s of jitter/publication margin
+ * under MAX_REPORT_AGE_MS (300s).
+ */
+export const REPORT_REFRESH_MIN_AGE_MS = 50_000;
 const statusSchema = z.enum(["healthy", "degraded", "failing", "unknown"]);
 const timestamp = z.iso.datetime({ offset: true });
 const snapshotSchema = z.object({
@@ -94,6 +107,16 @@ redis.call('SET', KEYS[2], ARGV[2], 'EX', 600)
 return 1
 `;
 
+function hasFreshHealthyReport(previous: Snapshot | undefined): boolean {
+  if (!previous || previous.reportRefreshError) return false;
+  const { report } = previous;
+  if (report.status !== "healthy" || report.error || !report.generatedAt) {
+    return false;
+  }
+  const age = Date.now() - Date.parse(report.generatedAt);
+  return age >= -30_000 && age < REPORT_REFRESH_MIN_AGE_MS;
+}
+
 export async function refreshTriggerHealth(): Promise<{
   ok: boolean;
   skipped?: boolean;
@@ -113,20 +136,24 @@ export async function refreshTriggerHealth(): Promise<{
     });
     if (!acquired) return { ok: true, skipped: true };
     const previous = snapshotSchema.safeParse(await redis.get(key));
-    const reportAttemptAt = new Date().toISOString();
-    const [probe, report] = await Promise.all([
-      runProbe(config),
-      getReport(config),
-    ]);
+    const previousSnapshot = previous.success ? previous.data : undefined;
+    const reuseCachedReport = hasFreshHealthyReport(previousSnapshot);
+    const reportAttemptAt = reuseCachedReport
+      ? previousSnapshot!.reportAttemptAt
+      : new Date().toISOString();
+    const [probe, report] = reuseCachedReport
+      ? [await runProbe(config), previousSnapshot!.report]
+      : await Promise.all([runProbe(config), getReport(config)]);
     // Only a transient retrieval failure may reuse prior evidence. An explicit
     // failing/unknown report or denied credentials takes effect immediately.
     const transient =
-      report.error === "trigger_report_timeout" ||
-      report.error === "trigger_report_fetch_failed" ||
-      (report.error === "trigger_report_unavailable" &&
-        (report.sourceStatus === 429 || (report.sourceStatus ?? 0) >= 500));
-    const oldReport = previous.success
-      ? freshReport(previous.data.report)
+      !reuseCachedReport &&
+      (report.error === "trigger_report_timeout" ||
+        report.error === "trigger_report_fetch_failed" ||
+        (report.error === "trigger_report_unavailable" &&
+          (report.sourceStatus === 429 || (report.sourceStatus ?? 0) >= 500)));
+    const oldReport = previousSnapshot
+      ? freshReport(previousSnapshot.report)
       : undefined;
     const retain = transient && oldReport?.generatedAt && !oldReport.error;
     const snapshot: Snapshot = {
@@ -146,7 +173,8 @@ export async function refreshTriggerHealth(): Promise<{
         probe_status: probe.status,
         probe_error: probe.error,
         report_status: snapshot.report.status,
-        report_error: report.error,
+        report_error: reuseCachedReport ? undefined : report.error,
+        report_reused: reuseCachedReport,
         published: published === 1,
       }),
     );

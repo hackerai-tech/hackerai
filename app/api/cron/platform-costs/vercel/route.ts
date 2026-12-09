@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import {
   completedVercelBillingDayWindow,
   parseVercelFocusStream,
+  resolvePlatformCostSyncDays,
   selectVercelReplacement,
 } from "@/lib/billing/platform-costs";
 import {
@@ -17,8 +18,6 @@ import {
 export const runtime = "nodejs";
 export const maxDuration = 120;
 
-const RECONCILIATION_DAYS = 35;
-
 /** Reconciles completed Vercel billing days into the platform cost table. */
 export async function GET(request: Request) {
   const requestId = request.headers.get("x-vercel-id") ?? randomUUID();
@@ -31,13 +30,17 @@ export async function GET(request: Request) {
   }
 
   const startedAt = Date.now();
+  const syncDays = resolvePlatformCostSyncDays(request.url, startedAt);
+  if (syncDays === null) {
+    return NextResponse.json(
+      { error: "Invalid days parameter" },
+      { status: 400 },
+    );
+  }
   try {
     const token = requireEnvironment("VERCEL_BILLING_READ_TOKEN");
     const teamId = requireEnvironment("VERCEL_BILLING_TEAM_ID");
-    const window = completedVercelBillingDayWindow(
-      startedAt,
-      RECONCILIATION_DAYS,
-    );
+    const window = completedVercelBillingDayWindow(startedAt, syncDays);
     const url = new URL("https://api.vercel.com/v1/billing/charges");
     url.searchParams.set("from", window.from);
     url.searchParams.set("to", window.to);
@@ -75,6 +78,7 @@ export async function GET(request: Request) {
     logCostSync("info", "platform_cost_sync_completed", {
       request_id: requestId,
       vendor: "vercel",
+      window_days: syncDays,
       duration_ms: Date.now() - startedAt,
       row_count: rows.length,
       excluded_row_count: fetchedRows.length - rows.length,

@@ -39,8 +39,8 @@ const original = { ...process.env };
 const identity = jest.fn();
 const costs = jest.fn();
 const destroy = jest.fn();
-const request = () =>
-  new Request("https://example.test/api/cron/platform-costs/aws");
+const request = (query = "") =>
+  new Request(`https://example.test/api/cron/platform-costs/aws${query}`);
 beforeEach(() => {
   jest.clearAllMocks();
   jest.useFakeTimers().setSystemTime(new Date("2026-11-12T18:00:00Z"));
@@ -71,28 +71,31 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
-const complete = () => ({
+const complete = (days = 5, endDate = Date.UTC(2026, 10, 11)) => ({
   GroupDefinitions: [
     { Type: "DIMENSION", Key: "SERVICE" },
     { Type: "DIMENSION", Key: "RECORD_TYPE" },
   ],
-  ResultsByTime: Array.from({ length: 35 }, (_, index) => ({
-    TimePeriod: {
-      Start: new Date(Date.UTC(2026, 9, 8 + index)).toISOString().slice(0, 10),
-      End: new Date(Date.UTC(2026, 9, 9 + index)).toISOString().slice(0, 10),
-    },
-    Groups: [
-      {
-        Keys: ["Compute", "Usage"],
-        Metrics: { UnblendedCost: { Amount: "1", Unit: "USD" } },
+  ResultsByTime: Array.from({ length: days }, (_, index) => {
+    const startMs = endDate - (days - 1 - index) * 86_400_000;
+    return {
+      TimePeriod: {
+        Start: new Date(startMs).toISOString().slice(0, 10),
+        End: new Date(startMs + 86_400_000).toISOString().slice(0, 10),
       },
-    ],
-  })),
+      Groups: [
+        {
+          Keys: ["Compute", "Usage"],
+          Metrics: { UnblendedCost: { Amount: "1", Unit: "USD" } },
+        },
+      ],
+    };
+  }),
 });
 
-const noMarketplace = () => ({
-  ...complete(),
-  ResultsByTime: complete().ResultsByTime.map((row) => ({
+const noMarketplace = (days = 5, endDate = Date.UTC(2026, 10, 11)) => ({
+  ...complete(days, endDate),
+  ResultsByTime: complete(days, endDate).ResultsByTime.map((row) => ({
     ...row,
     Groups: [],
   })),
@@ -125,10 +128,10 @@ test("wrong account or role identity stops before reading or storing cost data",
   expect(replaceCostWindow).not.toHaveBeenCalled();
 });
 
-test("a complete AWS response reaches the existing bounded replacement path", async () => {
+test("uses a 5-day incremental window on Mon-Sat and reaches the bounded replacement path", async () => {
   costs
-    .mockResolvedValueOnce(noMarketplace())
-    .mockResolvedValueOnce(complete());
+    .mockResolvedValueOnce(noMarketplace(5))
+    .mockResolvedValueOnce(complete(5));
   expect((await GET(request())).status).toBe(200);
   expect(awsCredentialsProvider).toHaveBeenCalledWith(
     expect.objectContaining({
@@ -142,7 +145,7 @@ test("a complete AWS response reaches the existing bounded replacement path", as
   expect(replaceCostWindow).toHaveBeenCalledWith(
     expect.objectContaining({
       vendor: "aws",
-      startDay: "2026-10-08",
+      startDay: "2026-11-07",
       endDay: "2026-11-11",
       rows: expect.arrayContaining([
         expect.objectContaining({
@@ -152,8 +155,48 @@ test("a complete AWS response reaches the existing bounded replacement path", as
       ]),
     }),
   );
-  expect(jest.mocked(replaceCostWindow).mock.calls[0][0].rows).toHaveLength(35);
+  expect(jest.mocked(replaceCostWindow).mock.calls[0][0].rows).toHaveLength(5);
   expect(destroy).toHaveBeenCalledTimes(2);
+});
+
+test("reconciles the full 35-day window on Sunday UTC or when explicitly requested", async () => {
+  // Sunday 2026-11-15 UTC (endDay = 2026-11-14, startDay = 2026-10-11).
+  jest.setSystemTime(new Date("2026-11-15T12:37:00Z"));
+  const sundayEnd = Date.UTC(2026, 10, 14);
+  costs
+    .mockResolvedValueOnce(noMarketplace(35, sundayEnd))
+    .mockResolvedValueOnce(complete(35, sundayEnd));
+  expect((await GET(request())).status).toBe(200);
+  expect(replaceCostWindow).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      vendor: "aws",
+      startDay: "2026-10-11",
+      endDay: "2026-11-14",
+    }),
+  );
+  expect(jest.mocked(replaceCostWindow).mock.calls[0][0].rows).toHaveLength(35);
+
+  // Explicit ?days=35 on Thursday 2026-11-12 overrides the 5-day default.
+  jest.setSystemTime(new Date("2026-11-12T18:00:00Z"));
+  costs
+    .mockResolvedValueOnce(noMarketplace(35))
+    .mockResolvedValueOnce(complete(35));
+  expect((await GET(request("?days=35"))).status).toBe(200);
+  expect(replaceCostWindow).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      vendor: "aws",
+      startDay: "2026-10-08",
+      endDay: "2026-11-11",
+    }),
+  );
+});
+
+test("rejects invalid days query parameters before touching AWS", async () => {
+  for (const query of ["?days=0", "?days=36", "?days=abc"]) {
+    expect((await GET(request(query))).status).toBe(400);
+  }
+  expect(awsCredentialsProvider).not.toHaveBeenCalled();
+  expect(replaceCostWindow).not.toHaveBeenCalled();
 });
 
 test("failed pagination and incomplete daily data preserve stored costs and redact errors", async () => {

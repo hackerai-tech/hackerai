@@ -1,4 +1,9 @@
-import { readTriggerHealth, refreshTriggerHealth } from "../trigger-health";
+import {
+  MAX_PROBE_AGE_MS,
+  REPORT_REFRESH_MIN_AGE_MS,
+  readTriggerHealth,
+  refreshTriggerHealth,
+} from "../trigger-health";
 import { getTriggerHealthConfig, healthCacheKey } from "../config";
 import { getReport } from "../trigger-report";
 import { runProbe } from "../trigger-probe";
@@ -82,7 +87,7 @@ it("coalesces collectors across instances and never triggers work from public re
 });
 it("preserves the original report timestamp for short reporting failures", async () => {
   const previous = snapshot();
-  previous.report.generatedAt = new Date(NOW.getTime() - 120_000).toISOString();
+  previous.report.generatedAt = new Date(NOW.getTime() - 180_000).toISOString();
   mockGet.mockResolvedValue(previous);
   reportFetch.mockResolvedValue({
     status: "unknown",
@@ -94,17 +99,85 @@ it("preserves the original report timestamp for short reporting failures", async
     reportRefreshError: "trigger_report_timeout",
   });
 });
+it("skips re-fetching the 1h report while a cached healthy report is still fresh", async () => {
+  const previous = snapshot();
+  const reportGeneratedAt = new Date(
+    NOW.getTime() - REPORT_REFRESH_MIN_AGE_MS + 1,
+  ).toISOString();
+  const previousAttemptAt = new Date(NOW.getTime() - 100_000).toISOString();
+  previous.report.generatedAt = reportGeneratedAt;
+  previous.reportAttemptAt = previousAttemptAt;
+  mockGet.mockResolvedValue(previous);
+
+  expect(await refreshTriggerHealth()).toEqual({ ok: true });
+  expect(probeFetch).toHaveBeenCalledTimes(1);
+  expect(reportFetch).not.toHaveBeenCalled();
+  expect(published()).toEqual({
+    probe: { status: "healthy", checkedAt: NOW.toISOString() },
+    report: previous.report,
+    reportAttemptAt: previousAttemptAt,
+  });
+});
+it.each([
+  {
+    name: "past the refresh threshold",
+    mutate: (prev: ReturnType<typeof snapshot>) => {
+      prev.report.generatedAt = new Date(
+        NOW.getTime() - REPORT_REFRESH_MIN_AGE_MS,
+      ).toISOString();
+    },
+  },
+  {
+    name: "degraded",
+    mutate: (prev: ReturnType<typeof snapshot>) => {
+      prev.report.status = "degraded";
+    },
+  },
+  {
+    name: "failing",
+    mutate: (prev: ReturnType<typeof snapshot>) => {
+      prev.report.status = "failing";
+    },
+  },
+  {
+    name: "unknown",
+    mutate: (prev: ReturnType<typeof snapshot>) => {
+      prev.report.status = "unknown";
+    },
+  },
+  {
+    name: "carrying a prior refresh error",
+    mutate: (prev: ReturnType<typeof snapshot>) => {
+      Object.assign(prev, { reportRefreshError: "trigger_report_timeout" });
+    },
+  },
+])(
+  "refreshes the 1h report when the cached report is $name",
+  async ({ mutate }) => {
+    const previous = snapshot();
+    mutate(previous);
+    mockGet.mockResolvedValue(previous);
+    await refreshTriggerHealth();
+    expect(reportFetch).toHaveBeenCalledTimes(1);
+  },
+);
 it.each(["failing", "unknown"] as const)(
   "immediately replaces old healthy reports with explicit %s evidence",
   async (status) => {
-    mockGet.mockResolvedValue(snapshot());
+    const previous = snapshot();
+    previous.report.generatedAt = new Date(
+      NOW.getTime() - 180_000,
+    ).toISOString();
+    mockGet.mockResolvedValue(previous);
     reportFetch.mockResolvedValue({ status, generatedAt: NOW.toISOString() });
     await refreshTriggerHealth();
     expect(published().report.status).toBe(status);
   },
 );
 it("does not retain a report after credentials are denied", async () => {
-  mockGet.mockResolvedValue(snapshot());
+  const previous = snapshot();
+  previous.report.generatedAt = new Date(NOW.getTime() - 180_000).toISOString();
+  mockGet.mockResolvedValue(previous);
   reportFetch.mockResolvedValue({
     status: "unknown",
     error: "trigger_report_unavailable",
@@ -124,7 +197,13 @@ it("does not extend report evidence beyond five minutes", async () => {
   await refreshTriggerHealth();
   expect(published().report.status).toBe("unknown");
 });
-it.each([-180_001, 30_001])(
+it("keeps a healthy probe fresh through cron jitter and a slow next probe (185s)", async () => {
+  const previous = snapshot();
+  previous.probe.checkedAt = new Date(NOW.getTime() - 185_000).toISOString();
+  mockGet.mockResolvedValue(previous);
+  expect((await readTriggerHealth()).probe).toEqual(previous.probe);
+});
+it.each([-(MAX_PROBE_AGE_MS + 1), 30_001])(
   "expires old or future probe timestamps on every read (%i)",
   async (offset) => {
     const previous = snapshot();
