@@ -335,6 +335,7 @@ interface FileProbeSenderState {
   fileRequestId: string | null;
   dispatchEntered: boolean;
   publicationStarted: boolean;
+  responseWaitTransport?: "operation_channel" | "shared_connection";
   frozen: boolean;
 }
 
@@ -904,6 +905,11 @@ export class CentrifugoSandbox extends EventEmitter {
                 sender_phase: sender.phase,
                 sender_dispatch_entered: sender.dispatchEntered,
                 sender_publication_started: sender.publicationStarted,
+                ...(sender.phase === "response_wait" &&
+                  sender.responseWaitTransport && {
+                    sender_response_wait_transport:
+                      sender.responseWaitTransport,
+                  }),
                 // The sender did not see readiness. The request UUID digest
                 // lets operators join this to an exact receiver receipt.
                 ...(sender.phase === "operation_ready" &&
@@ -1342,7 +1348,14 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               });
               await subscription.publish(request);
             }
-            noteFileProbe(probe, { phase: "response_wait" });
+            // The isolated branch has observed readiness. The shared branch
+            // has completed its publish call and does not wait for readiness.
+            noteFileProbe(probe, {
+              phase: "response_wait",
+              responseWaitTransport: isolated
+                ? "operation_channel"
+                : "shared_connection",
+            });
           } catch (error) {
             if (
               isolated &&
