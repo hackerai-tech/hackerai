@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import { useAction } from "convex/react";
+import { useAction, useConvexAuth } from "convex/react";
 import { ConvexError } from "convex/values";
 import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
@@ -30,6 +30,7 @@ export function useAttachmentDownload() {
     useAction(api.s3Actions.getFileUrlAction),
   );
   const fileUrlCache = useFileUrlCacheContext();
+  const { isLoading: isAuthLoading } = useConvexAuth();
   const inFlightRef = useRef(false);
   const [isDownloading, setIsDownloading] = useState(false);
 
@@ -79,6 +80,12 @@ export function useAttachmentDownload() {
           fileId && fileUrlCache ? fileUrlCache.getCachedUrl(fileId) : null;
         if (cachedUrl) return await downloadFromUrl(cachedUrl, fileName);
 
+        // Signing needs the session; a request sent while it loads is rejected.
+        if (fileId && isAuthLoading) {
+          toast.error("Reconnecting. Try the download again in a moment.");
+          return "failed";
+        }
+
         let url: string | null = null;
         try {
           if (fileId) {
@@ -111,7 +118,7 @@ export function useAttachmentDownload() {
         setIsDownloading(false);
       }
     },
-    [downloadFromUrl, fileUrlCache, getFileUrlAction],
+    [downloadFromUrl, fileUrlCache, getFileUrlAction, isAuthLoading],
   );
 
   return { downloadAttachment, isDownloading };

@@ -1,6 +1,10 @@
 import "@testing-library/jest-dom";
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { useAction } from "convex/react";
+import {
+  resetMockConvexAuth,
+  setMockConvexAuth,
+  useAction,
+} from "convex/react";
 import { toast } from "sonner";
 import { FileUrlCacheProvider } from "@/app/contexts/FileUrlCacheContext";
 import { toSandboxAttachmentHref } from "@/lib/chat/sandbox-attachment-links";
@@ -49,11 +53,12 @@ describe("SandboxAttachmentLink", () => {
 
   afterEach(() => {
     global.fetch = originalFetch;
+    resetMockConvexAuth();
     jest.restoreAllMocks();
   });
 
-  function renderLink(attachments: ReadonlyMap<string, FileDetails> | null) {
-    return render(
+  function linkTree(attachments: ReadonlyMap<string, FileDetails> | null) {
+    return (
       <FileUrlCacheProvider
         getCachedUrl={(fileId) => cache.get(fileId) ?? null}
         setCachedUrl={(fileId, url) => cache.set(fileId, url)}
@@ -67,8 +72,12 @@ describe("SandboxAttachmentLink", () => {
             .
           </p>
         </SandboxAttachmentContext.Provider>
-      </FileUrlCacheProvider>,
+      </FileUrlCacheProvider>
     );
+  }
+
+  function renderLink(attachments: ReadonlyMap<string, FileDetails> | null) {
+    return render(linkTree(attachments));
   }
 
   const link = () =>
@@ -128,6 +137,26 @@ describe("SandboxAttachmentLink", () => {
 
     await click();
     expect(fetchMock).toHaveBeenCalledWith(freshUrl);
+    expect(startBlobDownload).toHaveBeenCalledWith(blob, "report.txt");
+  });
+
+  it("waits for the session to load before resolving a stored file", async () => {
+    const attachments = new Map([[path, report]]);
+    setMockConvexAuth({ isLoading: true });
+    const { rerender } = renderLink(attachments);
+
+    await click();
+    expect(getFileUrlAction).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(
+      "Reconnecting. Try the download again in a moment.",
+    );
+    expect(link()).not.toHaveAttribute("aria-busy");
+
+    setMockConvexAuth({ isLoading: false });
+    rerender(linkTree(attachments));
+    await click();
+    expect(getFileUrlAction).toHaveBeenCalledWith({ fileId: "file-1" });
     expect(startBlobDownload).toHaveBeenCalledWith(blob, "report.txt");
   });
 
