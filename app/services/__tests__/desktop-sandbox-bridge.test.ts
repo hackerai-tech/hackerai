@@ -8021,6 +8021,14 @@ describe("desktop lifecycle recovery", () => {
       expect(onTerminated).not.toHaveBeenCalled();
       expect(bridge.getConnectionId()).toBe("conn-123");
       expect(config.connectDesktop).toHaveBeenCalledTimes(1);
+      expect(captureAuthenticatedEvent).toHaveBeenCalledWith(
+        "desktop_bridge_relay_state_changed",
+        expect.objectContaining({
+          state: "disconnected",
+          code: 3502,
+          sameConnectionRetry: true,
+        }),
+      );
     } finally {
       await bridge.stop();
     }

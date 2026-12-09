@@ -63,7 +63,8 @@ recover, within 15 seconds. A host that proved its session may return for the
 presence grace, 120 seconds. The run notices a silent host up to about a
 minute late (the relay's ping timeout), and that silence can begin up to one
 heartbeat interval (30 seconds) after the last heartbeat. So presence sweeps
-retire an absent connection only 210 seconds after its last heartbeat, and a
+retire an absent connection only 240 seconds after its last heartbeat (one
+more interval absorbs a late heartbeat), and a
 run never sweeps the connection it is watching: its watcher ends that wait.
 Readiness after any outage still requires a fresh proof from the same launch
 and page. Every in-flight command must then be either reconciled or settled

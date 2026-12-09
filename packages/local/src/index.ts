@@ -96,7 +96,8 @@ const IDLE_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
 const IDLE_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
 // Presence sweeps retire a registered connection that is missing from the
-// relay once its last heartbeat is older than two minutes. Refresh it while
+// relay once its last heartbeat is old enough that no run can still be waiting
+// for it (LOCAL_SANDBOX_RETIRE_AFTER_MS, four minutes). Refresh it while
 // subscribed (matching Desktop's cadence) so a brief WebSocket drop on a
 // long-lived connection stays inside the reconnect grace window.
 const RELAY_HEARTBEAT_INTERVAL_MS = 30 * 1000;

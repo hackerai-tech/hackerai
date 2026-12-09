@@ -36,11 +36,12 @@ export const LOCAL_RUN_HOST_HOLD_MS =
 /**
  * How long after its last heartbeat a silent connection may be retired. That
  * heartbeat can precede the outage by one interval, and the bridge then holds
- * the connection for LOCAL_RUN_HOST_HOLD_MS. Retiring it sooner ends a run's
- * recovery early: the run, and the bridge's return, both find it gone.
+ * the connection for LOCAL_RUN_HOST_HOLD_MS. One more interval absorbs a late
+ * heartbeat. Retiring it sooner ends a run's recovery early: the run, and the
+ * bridge's return, both find it gone.
  */
 export const LOCAL_SANDBOX_RETIRE_AFTER_MS =
-  LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS + LOCAL_RUN_HOST_HOLD_MS;
+  2 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS + LOCAL_RUN_HOST_HOLD_MS;
 
 const asRecord = (value: unknown): Record<string, unknown> | null =>
   typeof value === "object" && value !== null

@@ -1965,6 +1965,54 @@ describe("Agent connection interruption", () => {
     if (priorSecret === undefined) delete process.env.CENTRIFUGO_TOKEN_SECRET;
     else process.env.CENTRIFUGO_TOKEN_SECRET = priorSecret;
   });
+  it("never sweeps or drops the connection its own run is waiting for", async () => {
+    const manager = new HybridSandboxManager(
+      "u",
+      jest.fn(),
+      "desktop-environment:machine",
+      "key",
+      null,
+      "pro",
+    );
+    const stop = manager.stopOnLocalDisconnect(jest.fn());
+    const watched = makeConnection({
+      connectionId: "conn-watched",
+      environmentId: "machine",
+      isDesktop: true,
+      capabilities: { commands: true, pty: true, files: true },
+    });
+    const list = jest
+      .spyOn(manager, "listConnections")
+      .mockResolvedValue([watched]);
+    await manager.getSandboxContextForPrompt();
+    list.mockRestore();
+
+    // The host has been silent past the retirement age and is absent from presence.
+    const sub = Object.assign(new EventEmitter(), {
+      subscribe() {
+        queueMicrotask(() => sub.emit("subscribed"));
+      },
+      unsubscribe: jest.fn(),
+      presence: jest.fn(async () => ({ clients: {} })),
+    });
+    jest
+      .spyOn(Centrifuge.prototype, "newSubscription")
+      .mockReturnValue(sub as any);
+    jest.spyOn(Centrifuge.prototype, "connect").mockImplementation(() => {});
+    jest.spyOn(Centrifuge.prototype, "disconnect").mockImplementation(() => {});
+    mockConvexQuery.mockResolvedValue([
+      { ...watched, lastSeen: Date.now() - LOCAL_SANDBOX_RETIRE_AFTER_MS - 1 },
+    ]);
+    mockConvexMutation.mockClear();
+
+    const connections = await manager.listConnections();
+
+    expect(sub.presence).toHaveBeenCalledTimes(1);
+    expect(connections.map((c) => c.connectionId)).toEqual(["conn-watched"]);
+    expect(mockConvexMutation).not.toHaveBeenCalled();
+    stop();
+  });
+
   it.each(["prompt", "acquisition"])(
     "keeps an initially offline computer on reconnect-required recovery during %s",
     async (phase) => {

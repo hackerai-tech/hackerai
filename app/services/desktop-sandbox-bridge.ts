@@ -1774,18 +1774,19 @@ export class DesktopSandboxBridge {
     client.on("disconnected", (ctx) => {
       // A client replaced by a restart must not tear down its successor.
       if (this.isStoppingOrStopped || this.client !== client) return;
-      this.logRelayState("disconnected", {
-        code: ctx.code,
-        reason: ctx.reason,
-      });
       // A late handshake doesn't invalidate this connection, and a run may be
       // waiting for it. Reconnect it: token refresh and heartbeats still end
       // it if the backend has retired it, and the stuck-relay watchdog stays
       // armed until a subscription is ready.
-      if (
+      const reconnectSameConnection =
         ctx.code === CENTRIFUGO_STALE_DISCONNECT_CODE &&
-        this.staleReconnects < DESKTOP_STALE_RECONNECT_LIMIT
-      ) {
+        this.staleReconnects < DESKTOP_STALE_RECONNECT_LIMIT;
+      this.logRelayState("disconnected", {
+        code: ctx.code,
+        reason: ctx.reason,
+        ...(reconnectSameConnection && { sameConnectionRetry: true }),
+      });
+      if (reconnectSameConnection) {
         this.staleReconnects += 1;
         client.connect();
         return;
