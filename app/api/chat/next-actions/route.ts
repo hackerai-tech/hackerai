@@ -226,10 +226,20 @@ async function handlePost(req: NextRequest, progress: { stage: PostStage }) {
       captureExposure: false,
     });
     const saved = enabled ? context.saved : null;
-    if (saved)
-      return saved.consumed || !saved.batch
+    if (saved) {
+      if (saved.consumed || !saved.batch) return empty(200, "saved_consumed");
+      // Re-check saved state after eligibility awaits so a concurrent dismissal
+      // or consumption in another tab cannot be resurrected.
+      const freshSaved = await convex.query(api.nextActions.getForBackend, {
+        serviceKey,
+        userId,
+        chatId,
+        messageId,
+      });
+      return !freshSaved || freshSaved.consumed || !freshSaved.batch
         ? empty(200, "saved_consumed")
-        : batchResponse(saved.batch);
+        : batchResponse(freshSaved.batch);
+    }
     // Returning to a chat only restores existing work; it never spends tokens.
     if (restoreOnly) return empty(200, "restore_miss");
     if (

@@ -184,6 +184,9 @@ beforeEach(() => {
           typeof achievedElapsedMs === "number",
       };
     }
+    if (fn === "nextActions:getForBackend") {
+      return saved;
+    }
     throw new Error(`Unexpected Convex query in test: ${fn}`);
   });
   jest.mocked(createRedisClient).mockReturnValue({ eval: reserve } as never);
@@ -488,6 +491,7 @@ test("restores an older saved batch without model work or a second enrollment ev
   expect(await result.json()).toEqual(batch);
   expect(query.mock.calls.map(([ref]) => getFunctionName(ref))).toEqual([
     "messages:getNextActionsContextForBackend",
+    "nextActions:getForBackend",
   ]);
   expect(query.mock.calls[0][1]).toMatchObject({
     restoreOnly: true,
@@ -497,6 +501,36 @@ test("restores an older saved batch without model work or a second enrollment ev
   expect(generateNextActions).not.toHaveBeenCalled();
   expect(reserve).not.toHaveBeenCalled();
   expect(capture).not.toHaveBeenCalled();
+});
+
+test("does not resurrect a saved batch consumed during eligibility checks", async () => {
+  const batch = {
+    batchId: "saved-race",
+    validationVersion: 7,
+    messageId: "answer",
+    mode: "ask",
+    suggestions: ["Explain the missing impact evidence."],
+  };
+  saved = { consumed: false, batch };
+  jest
+    .mocked(assertUserCanMakeCostIncurringRequest)
+    .mockImplementationOnce(async () => {
+      // Another tab dismisses/consumes the batch while eligibility is awaited.
+      saved = { consumed: true };
+    });
+  const result = await POST(
+    request({ chatId, messageId: "answer", restoreOnly: true } as never),
+  );
+  expect(await result.json()).toEqual({ suggestions: [] });
+  expect(result.headers.get("X-HackerAI-Next-Actions-Reason")).toBe(
+    "saved_consumed",
+  );
+  expect(query.mock.calls.map(([ref]) => getFunctionName(ref))).toEqual([
+    "messages:getNextActionsContextForBackend",
+    "nextActions:getForBackend",
+  ]);
+  expect(generateNextActions).not.toHaveBeenCalled();
+  expect(reserve).not.toHaveBeenCalled();
 });
 
 test.each([
