@@ -822,6 +822,12 @@ const GLM_FLASH_AGENT_FALLBACK_CHAIN = [
   "model-glm-5.3",
 ] as const satisfies readonly ModelName[];
 
+// Free Agent runs DeepSeek 1017 at max reasoning and falls back only to the
+// GLM Flash Agent route.
+const FREE_AGENT_FALLBACK_CHAIN = [
+  "model-glm-5.3-flash-agent",
+] as const satisfies readonly ModelName[];
+
 const GLM_FLASH_RECOVERY_FALLBACK_CHAIN = [
   "model-deepseek-v4-pro-0813",
   "model-glm-5.3",
@@ -836,7 +842,7 @@ const MODEL_FALLBACK_CHAIN: Partial<Record<ModelName, readonly ModelName[]>> = {
   "ask-model-free": DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
   "ask-model-free-glm": GLM_FLASH_AGENT_FALLBACK_CHAIN,
   "ask-model-free-deepseek-v41": DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
-  "agent-model-free": DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
+  "agent-model-free": FREE_AGENT_FALLBACK_CHAIN,
   "model-glm-5.3-flash-agent": GLM_FLASH_AGENT_FALLBACK_CHAIN,
   "model-deepseek-v4-pro-0813": DEEPSEEK_V4_PRO_0813_FALLBACK_CHAIN,
   "model-grok-4.6": GROK_4_6_FALLBACK_CHAIN,
@@ -1021,11 +1027,11 @@ function getRouteRetryFallbackModel(
   ) {
     return "model-deepseek-v4-flash-vision";
   }
+  if (modelName === "agent-model-free") return "model-glm-5.3-flash-agent";
   if (
     modelName === DEEPSEEK_1017_MODEL_KEY ||
     modelName === "ask-model-free" ||
     modelName === "ask-model-free-deepseek-v41" ||
-    modelName === "agent-model-free" ||
     modelName === "model-deepseek-v4-flash-vision" ||
     modelName === "model-deepseek-v4-flash-vision-pro"
   ) {
@@ -1286,11 +1292,13 @@ export function buildProviderOptions(
       modelName === "ask-model-free-deepseek-v41");
   const isGrok45 = modelId === GROK_4_5_SLUG;
   const isGrok46 = modelId === GROK_4_6_SLUG;
-  // Agent DeepSeek routes default to high; paid Auto opts into max below and
-  // explicit Fast uses low on the 1017 snapshot.
+  // Agent DeepSeek routes default to high; paid Auto and free Agent opt into
+  // max below and explicit Fast uses low on the 1017 snapshot.
   const isAgentDeepSeekV4 = mode === "agent" && isDeepSeekV4;
   const usesMaxDeepSeekReasoning =
-    isAgentDeepSeekV4 && options.isPaidAutoAgentRequest === true;
+    isAgentDeepSeekV4 &&
+    (options.isPaidAutoAgentRequest === true ||
+      modelName === "agent-model-free");
   const fallbackSlugs = getFallbackSlugs(modelName, mode, options);
   // Reasoning follows the route's full chain, so excluded models and the
   // paid GLM filter do not change the primary model's reasoning effort.

@@ -1830,8 +1830,8 @@ describe("supportsMultimodalToolResults", () => {
     expect(supportsMultimodalToolResults("x-ai/grok-4.6")).toBe(true);
   });
 
-  it("rejects free DeepSeek Agent while accepting the legacy GLM Agent key", () => {
-    expect(supportsMultimodalToolResults("agent-model-free")).toBe(false);
+  it("accepts the free DeepSeek 1017 Agent and GLM Agent keys", () => {
+    expect(supportsMultimodalToolResults("agent-model-free")).toBe(true);
     expect(supportsMultimodalToolResults("model-glm-5.3-flash-agent")).toBe(
       true,
     );

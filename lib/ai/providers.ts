@@ -1689,6 +1689,7 @@ export function supportsMultimodalToolResults(modelName?: string): boolean {
     normalized === "ask-model-free-glm" ||
     normalized === "ask-model-free" ||
     normalized === "ask-model-free-deepseek-v41" ||
+    normalized === "agent-model-free" ||
     normalized === "model-glm-5.3-flash-pro" ||
     normalized === "model-glm-5.3-flash-agent" ||
     normalized === "model-deepseek-v4-flash-vision" ||

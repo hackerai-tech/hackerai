@@ -80,19 +80,17 @@ describe("subagent model routing", () => {
   });
 
   it("promotes a text-only model to vision when an image tool result appears", () => {
-    expect(
-      resolveSubagentModelForImageToolResults(SUBAGENT_FREE_TEXT_MODEL, false),
-    ).toBe(SUBAGENT_FREE_TEXT_MODEL);
-    expect(
-      resolveSubagentModelForImageToolResults(SUBAGENT_FREE_TEXT_MODEL, true),
-    ).toBe(SUBAGENT_VISION_MODEL);
     expect(resolveSubagentModelForImageToolResults("model-glm-5.3", true)).toBe(
       SUBAGENT_VISION_MODEL,
     );
   });
 
   it("keeps a selected multimodal model for image tool results", () => {
-    for (const model of [SUBAGENT_PAID_TEXT_MODEL, "model-grok-4.6"]) {
+    for (const model of [
+      SUBAGENT_FREE_TEXT_MODEL,
+      SUBAGENT_PAID_TEXT_MODEL,
+      "model-grok-4.6",
+    ]) {
       expect(supportsMultimodalToolResults(model)).toBe(true);
       expect(resolveSubagentModelForImageToolResults(model, true)).toBe(model);
     }

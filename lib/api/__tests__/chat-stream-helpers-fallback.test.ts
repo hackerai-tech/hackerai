@@ -546,16 +546,18 @@ describe("buildProviderOptions fallback chain", () => {
     expect(opts.openrouter.models).toHaveLength(3);
   });
 
-  it("runs free Agent on DeepSeek Flash and tries GLM Flash before established fallbacks", () => {
+  it("runs free Agent on DeepSeek 1017 at max reasoning with only GLM Flash as fallback", () => {
     const opts = buildProviderOptions(
       true,
       "user-1",
       "agent-model-free",
       "agent",
+      { subscription: "free" },
     );
     expect(opts.openrouter).toMatchObject({
-      reasoning: { enabled: true, effort: "high" },
-      models: [GLM_FLASH_SLUG, DEEPSEEK_V4_PRO_0813_SLUG, GLM_SLUG],
+      reasoning: { enabled: true, effort: "max" },
+      provider: { require_parameters: true },
+      models: [GLM_FLASH_SLUG],
       user: "user-1",
     });
   });
@@ -1102,10 +1104,12 @@ describe("getRetryFallbackModel", () => {
     );
   });
 
-  it("retries free Agent DeepSeek Flash with GLM Flash", () => {
-    expect(getRetryFallbackModel("agent-model-free", "agent")).toBe(
-      "model-glm-5.3-flash",
-    );
+  it("retries free Agent DeepSeek Flash with the GLM Flash Agent route", () => {
+    expect(
+      getRetryFallbackModel("agent-model-free", "agent", undefined, {
+        subscription: "free",
+      }),
+    ).toBe("model-glm-5.3-flash-agent");
   });
 
   it("retries the GLM Agent route with DeepSeek V4.1 Flash", () => {
@@ -1254,30 +1258,28 @@ describe("getContentFilterRetryModel", () => {
     );
   });
 
-  it("uses GLM Flash when the configured free Agent primary was served", () => {
+  it("uses the GLM Flash Agent route when the free Agent primary was served", () => {
     expect(
       getContentFilterRetryModel(
         "agent-model-free",
         "agent",
-        DEEPSEEK_FLASH_CANONICAL_SLUG,
+        DEEPSEEK_VISION_SLUG,
+        undefined,
+        { subscription: "free" },
       ),
-    ).toBe("model-glm-5.3-flash");
+    ).toBe("model-glm-5.3-flash-agent");
   });
 
-  it("advances to GLM 5.3 when OpenRouter already served DeepSeek Pro 0813", () => {
+  it("moves past GLM Flash when OpenRouter already served the free Agent fallback", () => {
     expect(
       getContentFilterRetryModel(
         "agent-model-free",
         "agent",
-        DEEPSEEK_V4_PRO_0813_SLUG,
+        GLM_FLASH_SLUG,
+        undefined,
+        { subscription: "free" },
       ),
     ).toBe("model-glm-5.3");
-  });
-
-  it("restarts at GLM Flash when OpenRouter already served GLM 5.3", () => {
-    expect(
-      getContentFilterRetryModel("agent-model-free", "agent", GLM_SLUG),
-    ).toBe("model-glm-5.3-flash");
   });
 
   it("skips GLM for a paid route", () => {
