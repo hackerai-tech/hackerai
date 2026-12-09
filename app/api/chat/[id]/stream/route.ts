@@ -3,7 +3,6 @@ import { createUIMessageStream, JsonToSseTransformStream } from "ai";
 import { ChatSDKError } from "@/lib/errors";
 import type { ChatMessage } from "@/types/chat";
 import { getStreamContext } from "@/lib/api/chat-handler";
-import { createSseStreamResponse } from "@/lib/api/sse-compression";
 import { getChatById } from "@/lib/db/actions";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { api } from "@/convex/_generated/api";
@@ -58,8 +57,6 @@ export async function GET(
   if (chat.user_id !== userId) {
     return new ChatSDKError("forbidden:chat").toResponse();
   }
-
-  const acceptEncoding = req.headers?.get?.("accept-encoding") ?? null;
 
   const streamContext = getStreamContext();
 
@@ -154,7 +151,7 @@ export async function GET(
 
         let pendingFirstDelivered = false;
 
-        const abortableStream = new ReadableStream<string | Uint8Array>({
+        const abortableStream = new ReadableStream({
           async pull(controller) {
             try {
               if (!pendingFirstDelivered) {
@@ -238,11 +235,7 @@ export async function GET(
           },
         });
 
-        return createSseStreamResponse({
-          stream: abortableStream,
-          acceptEncoding,
-          status: 200,
-        });
+        return new Response(abortableStream, { status: 200 });
       }
     }
   }
@@ -265,11 +258,10 @@ export async function GET(
       if (recentStreamId) {
         await clearStaleActiveStream();
       }
-      return createSseStreamResponse({
-        stream: emptyDataStream.pipeThrough(new JsonToSseTransformStream()),
-        acceptEncoding,
-        status: 200,
-      });
+      return new Response(
+        emptyDataStream.pipeThrough(new JsonToSseTransformStream()),
+        { status: 200 },
+      );
     }
 
     const restoredStream = createUIMessageStream<ChatMessage>({
@@ -282,16 +274,14 @@ export async function GET(
       },
     });
 
-    return createSseStreamResponse({
-      stream: restoredStream.pipeThrough(new JsonToSseTransformStream()),
-      acceptEncoding,
-      status: 200,
-    });
+    return new Response(
+      restoredStream.pipeThrough(new JsonToSseTransformStream()),
+      { status: 200 },
+    );
   } catch {
-    return createSseStreamResponse({
-      stream: emptyDataStream.pipeThrough(new JsonToSseTransformStream()),
-      acceptEncoding,
-      status: 200,
-    });
+    return new Response(
+      emptyDataStream.pipeThrough(new JsonToSseTransformStream()),
+      { status: 200 },
+    );
   }
 }

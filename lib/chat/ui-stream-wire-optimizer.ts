@@ -119,6 +119,18 @@ const isCoalescableToolInputDelta = (
   typeof chunk.inputTextDelta === "string" &&
   hasOnlyKeys(chunk, TOOL_INPUT_DELTA_KEYS);
 
+/**
+ * Explicit append-only producer ID prefixes (`lib/ai/tools/run-terminal-cmd.ts`
+ * and `lib/ai/tools/interact-terminal-session.ts`). Arbitrary non-append-only
+ * `data-terminal` IDs may be reused by callers for in-place AI SDK replacement,
+ * so they are never merged or renamed.
+ */
+const APPEND_ONLY_DATA_TERMINAL_ID_PREFIXES = ["pty-", "terminal-"] as const;
+
+const isAppendOnlyDataTerminalId = (id: string | undefined): boolean =>
+  id === undefined ||
+  APPEND_ONLY_DATA_TERMINAL_ID_PREFIXES.some((prefix) => id.startsWith(prefix));
+
 const isCoalescableDataTerminal = (
   chunk: unknown,
 ): chunk is DataTerminalChunk =>
@@ -347,6 +359,14 @@ export function createUiStreamWireOptimizer<
       }
 
       if (isCoalescableDataTerminal(chunk)) {
+        // Non-append-only custom producer IDs may be reused later in the stream
+        // to replace an earlier part in-place; preserve their exact IDs and
+        // never coalesce or rename them.
+        if (!isAppendOnlyDataTerminalId(chunk.id)) {
+          flushPending(controller);
+          controller.enqueue(chunk);
+          return;
+        }
         const isReplacement =
           chunk.id !== undefined && seenTerminalIds.has(chunk.id);
         if (chunk.id !== undefined) rememberTerminalId(chunk.id);

@@ -7,13 +7,11 @@ import {
   readUIMessageStream,
   type UIMessageChunk,
 } from "ai";
-import zlib from "node:zlib";
 import {
   createUiStreamWireOptimizer,
   optimizeUiStreamForWire,
   stripUiStreamProviderMetadata,
 } from "../ui-stream-wire-optimizer";
-import { createGzipSyncFlushTransformStream } from "@/lib/api/sse-compression";
 
 const streamFromChunks = <T>(chunks: T[]): ReadableStream<T> =>
   new ReadableStream<T>({
@@ -273,7 +271,7 @@ describe("createUiStreamWireOptimizer", () => {
     expect(result).toEqual(chunks);
   });
 
-  it("never drops absorbed data-terminal output when an earlier id repeats in an A, B, A sequence", async () => {
+  it("preserves exact AI SDK replacement semantics for arbitrary custom data-terminal IDs and coalesces append-only pty-/terminal- streams", async () => {
     const readTerminalText = async (chunks: UIMessageChunk[]) => {
       let latest: any;
       for await (const msg of readUIMessageStream({
@@ -288,23 +286,23 @@ describe("createUiStreamWireOptimizer", () => {
         .join("");
     };
 
-    // Case 1: A, B, A within the same coalescing window
+    // Case 1: A("old"), B("tail"), A("new") within one window -> exact "newtail"
     const sameWindowChunks = [
       { type: "start", messageId: "m1" },
       {
         type: "data-terminal",
         id: "A",
-        data: { terminal: "from-A-1\n", toolCallId: "call_1" },
+        data: { terminal: "old", toolCallId: "call_1" },
       },
       {
         type: "data-terminal",
         id: "B",
-        data: { terminal: "from-B\n", toolCallId: "call_1" },
+        data: { terminal: "tail", toolCallId: "call_1" },
       },
       {
         type: "data-terminal",
         id: "A",
-        data: { terminal: "from-A-2\n", toolCallId: "call_1" },
+        data: { terminal: "new", toolCallId: "call_1" },
       },
       { type: "finish", finishReason: "stop" },
     ] as unknown as UIMessageChunk[];
@@ -312,36 +310,30 @@ describe("createUiStreamWireOptimizer", () => {
     const sameWindowOptimized = await collectStream(
       optimizeUiStreamForWire(streamFromChunks(sameWindowChunks)),
     );
-    const mergedTerminal = sameWindowOptimized.find(
-      (c) => c.type === "data-terminal",
-    ) as { id?: string; data?: { terminal?: string } } | undefined;
-    expect(mergedTerminal?.id).not.toBe("A");
-    expect(mergedTerminal?.id).not.toBe("B");
-    expect(mergedTerminal?.data?.terminal).toBe("from-A-1\nfrom-B\n");
+    expect(await readTerminalText(sameWindowOptimized)).toBe("newtail");
+    expect(await readTerminalText(sameWindowOptimized)).toBe(
+      await readTerminalText(sameWindowChunks),
+    );
 
-    const sameWindowText = await readTerminalText(sameWindowOptimized);
-    expect(sameWindowText).toContain("from-B\n");
-    expect(sameWindowText).toContain("from-A-2\n");
-
-    // Case 2: A, B flushed first (boundary between B and second A), then A repeats later
+    // Case 2: A, B separated by a boundary, then A repeats -> exact "newtail"
     const crossFlushChunks = [
       { type: "start", messageId: "m2" },
       {
         type: "data-terminal",
         id: "A",
-        data: { terminal: "from-A-1\n", toolCallId: "call_1" },
+        data: { terminal: "old", toolCallId: "call_1" },
       },
       {
         type: "data-terminal",
         id: "B",
-        data: { terminal: "from-B\n", toolCallId: "call_1" },
+        data: { terminal: "tail", toolCallId: "call_1" },
       },
       { type: "text-start", id: "t1" },
       { type: "text-end", id: "t1" },
       {
         type: "data-terminal",
         id: "A",
-        data: { terminal: "from-A-2\n", toolCallId: "call_1" },
+        data: { terminal: "new", toolCallId: "call_1" },
       },
       { type: "finish", finishReason: "stop" },
     ] as unknown as UIMessageChunk[];
@@ -349,11 +341,12 @@ describe("createUiStreamWireOptimizer", () => {
     const crossFlushOptimized = await collectStream(
       optimizeUiStreamForWire(streamFromChunks(crossFlushChunks)),
     );
-    const crossFlushText = await readTerminalText(crossFlushOptimized);
-    expect(crossFlushText).toContain("from-B\n");
-    expect(crossFlushText).toContain("from-A-2\n");
+    expect(await readTerminalText(crossFlushOptimized)).toBe("newtail");
+    expect(await readTerminalText(crossFlushOptimized)).toBe(
+      await readTerminalText(crossFlushChunks),
+    );
 
-    // Case 3: Single unmerged chunk preserves its original id so direct A -> A replacement still replaces
+    // Case 3: Direct A -> A replacement -> exact "new-A\n"
     const directReplaceChunks = [
       { type: "start", messageId: "m3" },
       {
@@ -374,8 +367,7 @@ describe("createUiStreamWireOptimizer", () => {
     );
     expect(await readTerminalText(directReplaceOptimized)).toBe("new-A\n");
 
-    // Case 4: A("old"), A("new"), B("tail") in one window: the replacement A keeps
-    // its id (so it replaces "old") and B is not absorbed into it.
+    // Case 4: A("old"), A("new"), B("tail") -> exact "newtail"
     const replaceThenAppendChunks = [
       { type: "start", messageId: "m4" },
       {
@@ -402,6 +394,35 @@ describe("createUiStreamWireOptimizer", () => {
     expect(await readTerminalText(replaceThenAppendOptimized)).toBe("newtail");
     expect(await readTerminalText(replaceThenAppendOptimized)).toBe(
       await readTerminalText(replaceThenAppendChunks),
+    );
+
+    // Case 5: Append-only `terminal-<uuid>-<seq>` producer chunks coalesce cleanly
+    const appendOnlyTerminalChunks = [
+      { type: "start", messageId: "m5" },
+      {
+        type: "data-terminal",
+        id: "terminal-abc123-1",
+        data: { terminal: "line 1\n", toolCallId: "call_1" },
+      },
+      {
+        type: "data-terminal",
+        id: "terminal-abc123-2",
+        data: { terminal: "line 2\n", toolCallId: "call_1" },
+      },
+      { type: "finish", finishReason: "stop" },
+    ] as unknown as UIMessageChunk[];
+
+    const appendOnlyOptimized = await collectStream(
+      optimizeUiStreamForWire(streamFromChunks(appendOnlyTerminalChunks)),
+    );
+    const coalescedParts = appendOnlyOptimized.filter(
+      (c) => c.type === "data-terminal",
+    ) as Array<{ id?: string; data?: { terminal?: string } }>;
+    expect(coalescedParts).toHaveLength(1);
+    expect(coalescedParts[0].id).toMatch(/^dt-c-/);
+    expect(coalescedParts[0].data?.terminal).toBe("line 1\nline 2\n");
+    expect(await readTerminalText(appendOnlyOptimized)).toBe(
+      "line 1\nline 2\n",
     );
   });
 
@@ -597,10 +618,10 @@ describe("createUiStreamWireOptimizer", () => {
     expect(reconstructedOptimized).toEqual(stripPartMeta(reconstructedRaw));
   });
 
-  it("achieves >=75% wire-byte reduction on simulated Agent S2 + Ask SSE streams and >=90% with gzip", async () => {
+  it("achieves >=75% wire-byte reduction on simulated Agent S2 + Ask SSE streams", async () => {
     const encoder = new TextEncoder();
 
-    // Use real non-repeating repo source files so gzip and coalescing numbers
+    // Use real non-repeating repo source files so coalescing numbers
     // reflect genuine entropy rather than artificial repeated strings.
     const uniqueCorpus = [
       fs.readFileSync(
@@ -616,7 +637,7 @@ describe("createUiStreamWireOptimizer", () => {
         "utf8",
       ),
       fs.readFileSync(
-        path.resolve(__dirname, "../../api/sse-compression.ts"),
+        path.resolve(__dirname, "../../api/chat-stream-resumption.ts"),
         "utf8",
       ),
     ].join("\n\n");
@@ -678,22 +699,6 @@ describe("createUiStreamWireOptimizer", () => {
       );
     };
 
-    const serializeGzipSseBytes = async (
-      stream: ReadableStream<UIMessageChunk>,
-    ): Promise<number> => {
-      const gzippedChunks = await collectStream(
-        stream
-          .pipeThrough(new JsonToSseTransformStream())
-          .pipeThrough(createGzipSyncFlushTransformStream()),
-      );
-      const total = Buffer.concat(gzippedChunks.map((u) => Buffer.from(u)));
-      // Verify output is genuinely valid gzip!
-      expect(zlib.gunzipSync(total).toString("utf8")).toContain(
-        '"type":"finish"',
-      );
-      return total.byteLength;
-    };
-
     const rawAskSseBytes = await serializeSseBytes(streamFromChunks(askChunks));
     // Simulate a conservative live 60ms streaming flush window (~60 chars/window)
     const optimizedAskSseBytes = await serializeSseBytes(
@@ -701,17 +706,10 @@ describe("createUiStreamWireOptimizer", () => {
         maxBufferedChars: 60,
       }),
     );
-    const gzippedAskSseBytes = await serializeGzipSseBytes(
-      optimizeUiStreamForWire(streamFromChunks(askChunks), {
-        maxBufferedChars: 60,
-      }),
-    );
 
     const askCoalescedReduction = 1 - optimizedAskSseBytes / rawAskSseBytes;
-    const askGzipReduction = 1 - gzippedAskSseBytes / rawAskSseBytes;
 
     expect(askCoalescedReduction).toBeGreaterThanOrEqual(0.75);
-    expect(askGzipReduction).toBeGreaterThanOrEqual(0.9);
 
     // 2. Simulated 6-step Agent Trigger S2 stream using unique non-repeating slices
     const agentChunks: UIMessageChunk[] = [
