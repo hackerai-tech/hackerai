@@ -3,7 +3,12 @@ jest.mock("../BlockedChatBillingRecovery", () => ({
     children,
   }: {
     children: import("react").ReactNode;
-  }) => children,
+  }) =>
+    require("react").createElement(
+      "div",
+      { "data-testid": "billing-recovery" },
+      children,
+    ),
 }));
 import "@testing-library/jest-dom";
 import { describe, expect, it, jest, beforeEach } from "@jest/globals";
@@ -194,6 +199,8 @@ describe("RateLimitWarning", () => {
         />
       </BillingAvailabilityProvider>,
     );
+    // Billing recovery would replace the notice for organization members.
+    expect(screen.queryByTestId("billing-recovery")).not.toBeInTheDocument();
     const freeLimit = screen.getByText(
       /You've reached your free monthly usage limit/i,
     );

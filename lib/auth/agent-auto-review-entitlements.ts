@@ -1,4 +1,5 @@
 import {
+  hasActiveOrganizationMembership,
   resolveBillingBackedEntitlement,
   type BillingBackedEntitlement,
   type BillingEntitlementClients,
@@ -21,12 +22,20 @@ export async function resolveCurrentAgentEntitlementContext(
   input: { userId: string; organizationId?: string },
   clients: AgentEntitlementClients,
 ): Promise<CurrentAgentEntitlementContext> {
-  // Match run admission, which gives Free tokens the self-hosted plan. The
-  // organization is echoed so revalidation compares equal to the run start.
+  // Match run admission, which gives Free tokens the self-hosted plan.
+  // Organization-bound work still needs an active membership, as on billed
+  // deployments; without one the organization is dropped so the caller sees a
+  // changed context.
   const selfHostedTier = selfHostedPlan();
   if (selfHostedTier) {
-    return input.organizationId
-      ? { subscription: selfHostedTier, organizationId: input.organizationId }
+    const { userId, organizationId } = input;
+    return organizationId &&
+      (await hasActiveOrganizationMembership(
+        { userId, organizationId },
+        clients,
+        "scoped_query",
+      ))
+      ? { subscription: selfHostedTier, organizationId }
       : { subscription: selfHostedTier };
   }
   return resolveBillingBackedEntitlement(input, clients, {

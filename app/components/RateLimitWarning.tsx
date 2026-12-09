@@ -229,7 +229,10 @@ const getUpgradeCtaText = (
 const WARNING_STYLES = "bg-input-chat border-black/8 dark:border-border";
 
 export const RateLimitWarning = (props: RateLimitWarningProps) => {
+  // Billing recovery needs billing; without it, show the limit notice itself.
+  const billingEnabled = useBillingEnabled();
   const isBlocked =
+    billingEnabled &&
     props.data.warningType === "token-bucket" &&
     props.data.remainingPercent === 0;
   return isBlocked ? (

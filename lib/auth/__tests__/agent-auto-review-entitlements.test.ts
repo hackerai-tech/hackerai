@@ -70,10 +70,21 @@ describe("getCurrentAgentEntitlementContext on a deployment without Stripe", () 
         clients,
       ),
     ).resolves.toEqual({ subscription: "pro", organizationId: "org_1" });
-    expect(
-      clients.workos.userManagement.listOrganizationMemberships,
-    ).not.toHaveBeenCalled();
+    expect(clients.workos.organizations.getOrganization).not.toHaveBeenCalled();
     expect(clients.stripe.subscriptions.list).not.toHaveBeenCalled();
+  });
+
+  it("drops the organization once the user is no longer a member", async () => {
+    // Queued organization work must not dispatch for a removed member.
+    delete process.env.STRIPE_SECRET_KEY;
+    process.env.SELF_HOSTED_PLAN = "pro";
+
+    await expect(
+      resolveCurrentAgentEntitlementContext(
+        { userId: "user_1", organizationId: "org_1" },
+        createClients({ memberships: [] }),
+      ),
+    ).resolves.toEqual({ subscription: "pro" });
   });
 
   it("keeps billing truth when only the Stripe key is missing", async () => {
