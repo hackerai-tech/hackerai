@@ -46,6 +46,8 @@ export const getMaxStepsForUser = (mode: ChatMode): number => {
  *   DeepSeek V4.1 Flash. Paid Fast uses the same snapshot with low
  *   reasoning; explicit Pro uses max reasoning, including images.
  *   Entitled Max requests use Grok 4.6 for text, PDFs and native images.
+ *   Free Agent uses the same DeepSeek V4.1 Flash snapshot with max reasoning
+ *   for every attachment type, falling back to GLM 5.3 Flash.
  *   Pro/Pro+ Auto image turns also use GLM 5.3 Flash; other eligible
  *   image turns use DeepSeek V4.1 Flash vision before fallbacks.
  * @returns Model name to use
@@ -70,6 +72,8 @@ export function selectModel(
     subscription,
     options,
   );
+  // Free users cannot pick a tier; DeepSeek reads images and PDFs natively.
+  if (subscription === "free" && isAgent) return "agent-model-free";
   // Resolve explicit Fast before legacy media promotions so text, images
   // and PDFs retain the same native DeepSeek snapshot on every paid plan.
   if (subscription !== "free" && allowedSelectedModel === "hackerai-fast") {
@@ -106,9 +110,7 @@ export function selectModel(
   }
   const autoModel: ModelName =
     subscription === "free"
-      ? isAgent
-        ? "model-glm-5.3-flash-agent"
-        : "ask-model-free-glm"
+      ? "ask-model-free-glm"
       : hasProviderImage
         ? "model-grok-4.5"
         : paidAutoTextModel;
