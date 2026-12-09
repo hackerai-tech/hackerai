@@ -337,6 +337,17 @@ describe("SaveLoginFields", () => {
       // Keep bindSavedLoginReauthChat exercised for no-op on empty chatId.
       bindSavedLoginReauthChat("");
     }
+
+    // Sending an Agent message outside a project target's project clears it instead of binding.
+    startSavedLoginReauth(
+      savedLogin({
+        _id: "saved_logins:p2" as SavedLoginSummary["_id"],
+        scope: "project",
+        project_id: "projects:a" as SavedLoginSummary["project_id"],
+      }),
+    );
+    savedLoginRequestFields("chat-wrong-project", "agent", "projects:other");
+    expect(getSavedLoginReauth()).toBeNull();
   });
 });
 

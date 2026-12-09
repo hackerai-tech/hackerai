@@ -41,7 +41,10 @@ import {
   SavedLoginSaveResult,
   buildSaveLoginRequest,
 } from "@/app/components/saved-logins/SaveLoginFields";
-import { clearSavedLoginReauth } from "@/app/hooks/useSavedLogins";
+import {
+  clearSavedLoginReauth,
+  getSavedLoginReauth,
+} from "@/app/hooks/useSavedLogins";
 
 type BrowserFrame = {
   image: string;
@@ -803,10 +806,12 @@ export function AgentBrowserPreview({
   const loginSaveCode =
     loginSave && "code" in loginSave ? loginSave.code : undefined;
   useEffect(() => {
-    if (loginSaveStatus === "saved" || loginSaveCode === "not_found") {
+    if (loginSaveStatus !== "saved" && loginSaveCode !== "not_found") return;
+    const reauth = getSavedLoginReauth();
+    if (reauth && (!reauth.chatId || reauth.chatId === chatId)) {
       clearSavedLoginReauth();
     }
-  }, [loginSaveStatus, loginSaveCode]);
+  }, [chatId, loginSaveStatus, loginSaveCode]);
 
   useLayoutEffect(() => {
     if (grant && fullScreen) inputRef.current?.focus({ preventScroll: true });

@@ -117,6 +117,7 @@ export function SavedLoginsTab({ onClose }: { onClose?: () => void } = {}) {
     if (enabled !== true) return;
     const prompt = savedLoginReauthPrompt(login);
     initializeNewChat();
+    startSavedLoginReauth(login);
     setChatMode("agent");
     // Run only this chat in Cloud without overwriting the user's saved default.
     setSandboxPreference("e2b", { remember: false });
@@ -126,7 +127,6 @@ export function SavedLoginsTab({ onClose }: { onClose?: () => void } = {}) {
     } else {
       router.push("/");
     }
-    startSavedLoginReauth(login);
     try {
       upsertDraft("new", prompt);
     } catch {

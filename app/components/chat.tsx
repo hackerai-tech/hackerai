@@ -1426,7 +1426,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
             ...(activeProjectIdRef.current
               ? { projectId: activeProjectIdRef.current }
               : {}),
-            ...savedLoginRequestFields(id, body?.mode),
+            ...savedLoginRequestFields(
+              id,
+              body?.mode,
+              activeProjectIdRef.current,
+            ),
           },
         };
       },

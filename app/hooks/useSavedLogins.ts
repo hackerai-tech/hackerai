@@ -127,9 +127,13 @@ export function usePendingSavedLoginIds(chatId: string) {
 }
 
 /** Request fields for a send: the pending choice, on Agent requests only. */
-export function savedLoginRequestFields(chatId: string, mode: unknown) {
+export function savedLoginRequestFields(
+  chatId: string,
+  mode: unknown,
+  projectId?: string | null,
+) {
   if (isAgentMode(mode as ChatMode)) {
-    bindSavedLoginReauthChat(chatId);
+    bindSavedLoginReauthChat(chatId, projectId);
   }
   const ids = getPendingSavedLoginIds(chatId);
   return ids.length && isAgentMode(mode as ChatMode)
@@ -259,11 +263,18 @@ export function startSavedLoginReauth(login: SavedLoginSummary) {
   notifyReauth();
 }
 
-/** Binds an unbound Sign in again target to the chat that sends its prompt. */
-export function bindSavedLoginReauthChat(chatId: string) {
+/** Binds an unbound Sign in again target to a matching-scope chat on first send. */
+export function bindSavedLoginReauthChat(
+  chatId: string,
+  projectId?: string | null,
+) {
   if (!chatId) return;
   const current = loadReauthTarget();
   if (!current || current.chatId) return;
+  if (current.scope === "project" && current.projectId !== projectId) {
+    clearSavedLoginReauth();
+    return;
+  }
   reauthTarget = { ...current, chatId };
   persistReauthTarget(reauthTarget);
   notifyReauth();

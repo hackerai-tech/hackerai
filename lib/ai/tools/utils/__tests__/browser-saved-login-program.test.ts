@@ -139,7 +139,7 @@ function createHarness() {
         "                lifecycle = {",
         "                    'reused': not relaunched,",
         "                    'launched': relaunched,",
-        "                    'relaunchedBrowser': relaunched,",
+        "                    'relaunchedBrowser': False,",
         "                    'restartedBackground': False,",
         "                    'effectiveLaunch': {'browserLaunched': True},",
         "                }",

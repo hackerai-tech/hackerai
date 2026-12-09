@@ -3622,6 +3622,45 @@ describe("saving the login on exit", () => {
     }
   });
 
+  it("does not clear a Sign in again target bound to another chat", async () => {
+    const { bindSavedLoginReauthChat } =
+      require("@/app/hooks/useSavedLogins") as typeof import("@/app/hooks/useSavedLogins");
+    startSavedLoginReauth({
+      _id: "saved_logins:1" as SavedLoginSummary["_id"],
+      scope: "personal",
+      name: "Staging admin",
+      account_role: "admin",
+      origins: ["https://staging.example.test"],
+      status: "logged_out",
+      cookie_count: 1,
+      storage_origin_count: 0,
+      state_bytes: 100,
+      created_at: 1,
+      updated_at: 1,
+    });
+    bindSavedLoginReauthChat("chat-reauth");
+    try {
+      mockSession = {
+        sessionId: "session-other",
+        state: "agent",
+        loginSave: { status: "saved" },
+      };
+      render(
+        <AgentBrowserPreview
+          chatId="chat-other"
+          agentId="parent"
+          liveSelection
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()?.chatId).toBe("chat-reauth");
+    } finally {
+      act(() => {
+        clearSavedLoginReauth();
+      });
+    }
+  });
+
   it("keeps control on mid-run flag flip 409 not_taken and lets the user continue without saving", async () => {
     handleAction = async (body) =>
       body.action === "resume"
