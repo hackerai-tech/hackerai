@@ -108,8 +108,10 @@ instead of completing bank authentication should not be left with a payable
 renewal for a subscription that no longer exists, or blocked from starting a new
 one. Billing-owned PaymentIntents cannot be canceled directly: void the invoice,
 then verify its terminal status, all invoice payments canceled, and each
-authentication PaymentIntent canceled. External authentication allocations
-remain for review. Cleanup failures retry the deletion
+authentication PaymentIntent canceled. A retry that finds the renewal already
+void repeats that verification for either kind of cancellation, and checkout
+stays blocked while any payment on a voided renewal is not yet canceled.
+External authentication allocations remain for review. Cleanup failures retry the deletion
 webhook before it is marked processed. Cleanup runs even if customer-user lookup
 fails or finds no users. A concurrent paid invoice stays under
 the existing late-payment reconciliation policy.

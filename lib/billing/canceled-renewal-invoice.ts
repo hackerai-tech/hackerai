@@ -208,7 +208,9 @@ export async function voidUnpaidCanceledRenewalInvoice(
   const invoice = await getCanceledRenewalInvoice(stripe, subscription);
   if (!invoice) return "not_applicable";
   if (invoice.status === "paid") return "paid";
-  const alreadyVoided = automaticCancellation && invoice.status === "void";
+  // A retry after a committed void must still verify that the authentication
+  // attempt was canceled, whichever kind of cancellation retired it.
+  const alreadyVoided = invoice.status === "void";
   if (
     renewalNeedsReconciliation(
       invoice,
@@ -266,6 +268,20 @@ async function verifyRetiredRenewal(
   ) {
     throw new Error(`Canceled renewal ${invoice.id} retirement is unverified`);
   }
+  const problem = await liveRenewalPayment(stripe, invoice, originalIntents);
+  if (problem) throw new Error(`Canceled renewal ${invoice.id} ${problem}`);
+}
+
+/**
+ * Voiding cancels a renewal's payment attempts. Until each one is confirmed
+ * canceled, an authentication attempt could still be completed and charge
+ * the old renewal.
+ */
+async function liveRenewalPayment(
+  stripe: Stripe,
+  invoice: Stripe.Invoice,
+  originalIntents: string[] = [],
+): Promise<"still has a payment" | "authentication is unverified" | undefined> {
   const payments = await stripe.invoicePayments.list({
     invoice: invoice.id,
     limit: 100,
@@ -274,7 +290,7 @@ async function verifyRetiredRenewal(
     payments.has_more ||
     payments.data.some((payment) => payment.status !== "canceled")
   ) {
-    throw new Error(`Canceled renewal ${invoice.id} still has a payment`);
+    return "still has a payment";
   }
   const intentIds = new Set(originalIntents);
   for (const payment of payments.data) {
@@ -283,20 +299,15 @@ async function verifyRetiredRenewal(
         ? stripeObjectId(payment.payment.payment_intent)
         : undefined;
     if (stripeObjectId(payment.invoice) !== invoice.id || !intentId) {
-      throw new Error(
-        `Canceled renewal ${invoice.id} authentication is unverified`,
-      );
+      return "authentication is unverified";
     }
     intentIds.add(intentId);
   }
   for (const intentId of intentIds) {
     const intent = await stripe.paymentIntents.retrieve(intentId);
-    if (intent.status !== "canceled") {
-      throw new Error(
-        `Canceled renewal ${invoice.id} authentication is unverified`,
-      );
-    }
+    if (intent.status !== "canceled") return "authentication is unverified";
   }
+  return undefined;
 }
 
 /** Explicit recovery for old cancellations whose deletion webhook already ran.
@@ -434,6 +445,10 @@ export async function hasRecentCanceledRenewalAtRisk(
 
       const invoice = await getCanceledRenewalInvoice(stripe, subscription);
       if (!invoice) continue;
+      if (invoice.status === "void") {
+        if (await liveRenewalPayment(stripe, invoice)) return true;
+        continue;
+      }
       if (
         (invoice.status === "open" || invoice.status === "uncollectible") &&
         invoice.amount_remaining > 0
