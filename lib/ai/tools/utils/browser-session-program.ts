@@ -309,9 +309,14 @@ if protected.exists() and name in protected.read_text().split('\\n'):
         # Part of the daemon's fingerprint: a changed value restarts it.
         if os.environ.get(key, '').isdigit():
             child_env[key] = os.environ[key]
-    if os.environ.get('AGENT_BROWSER_NO_AUTO_DIALOG', '').lower() in ('0', '1', 'true', 'false'):
-        # Non-routing daemon fingerprint boolean: stripping it restarts the daemon.
-        child_env['AGENT_BROWSER_NO_AUTO_DIALOG'] = os.environ['AGENT_BROWSER_NO_AUTO_DIALOG']
+    raw_no_auto_dialog = os.environ.get('AGENT_BROWSER_NO_AUTO_DIALOG')
+    if raw_no_auto_dialog is not None:
+        # Non-routing daemon fingerprint boolean: match agent-browser 0.39.3's
+        # env_var_is_truthy semantics (everything except 0/false/no/"" is true)
+        # and normalize to "1"/"0" so truthy forms like "yes" never restart it.
+        child_env['AGENT_BROWSER_NO_AUTO_DIALOG'] = (
+            '0' if raw_no_auto_dialog.lower() in ('0', 'false', 'no', '') else '1'
+        )
     if os.environ.get('AGENT_BROWSER_ENCRYPTION_KEY'):
         child_env['AGENT_BROWSER_ENCRYPTION_KEY'] = os.environ['AGENT_BROWSER_ENCRYPTION_KEY']
     child_env['AGENT_BROWSER_SOCKET_DIR'] = str(root / 'sockets')

@@ -75,6 +75,37 @@ describe("saved login redaction", () => {
     expect(out).toBe(`x ${SAVED_LOGIN_REDACTION} y`);
   });
 
+  it("never leaks any fragment of a longer value containing an inner saved value across every split", () => {
+    const inner = "inner42";
+    const outer = `lead-${inner}-tail99`;
+    const redactor = withValues(inner, outer);
+    const full = `before ${outer} and ${inner} after`;
+    const expected = `before ${SAVED_LOGIN_REDACTION} and ${SAVED_LOGIN_REDACTION} after`;
+    expect(redactor.redact(full)).toBe(expected);
+
+    // Split directly after the inner token inside the outer value.
+    const afterInner = full.indexOf(inner) + inner.length;
+    const direct = redactor.stream();
+    expect(
+      direct.push(full.slice(0, afterInner)) +
+        direct.push(full.slice(afterInner)) +
+        direct.flush(),
+    ).toBe(expected);
+
+    // Every single two-chunk split point must produce identical redaction with zero leaks.
+    for (let split = 0; split <= full.length; split++) {
+      const stream = redactor.stream();
+      const out =
+        stream.push(full.slice(0, split)) +
+        stream.push(full.slice(split)) +
+        stream.flush();
+      expect(out).toBe(expected);
+      expect(out).not.toContain("lead-");
+      expect(out).not.toContain("-tail99");
+      expect(out).not.toContain(inner);
+    }
+  });
+
   it("applies values added after a stream started", () => {
     const redactor = new SavedLoginRedactor();
     const stream = redactor.stream();

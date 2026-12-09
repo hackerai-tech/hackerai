@@ -99,13 +99,15 @@ export class SavedLoginRedactor {
     return value;
   }
 
-  /** True when `suffix` is a strict prefix of at least one saved value. */
-  private hasLongerPrefix(suffix: string): boolean {
-    if (!suffix || suffix.length >= this.longest) return false;
-    const candidates = this.byFirstChar.get(suffix[0]);
+  /** True when `text.slice(index)` is a strict prefix of at least one saved value. */
+  private hasLongerPrefix(text: string, index: number): boolean {
+    const remaining = text.length - index;
+    if (remaining <= 0 || remaining >= this.longest) return false;
+    const candidates = this.byFirstChar.get(text[index]);
     if (!candidates) return false;
+    const suffix = text.slice(index);
     for (const value of candidates) {
-      if (value.length > suffix.length && value.startsWith(suffix)) return true;
+      if (value.length > remaining && value.startsWith(suffix)) return true;
     }
     return false;
   }
@@ -118,7 +120,7 @@ export class SavedLoginRedactor {
     const maxHold = Math.min(text.length, this.longest - 1);
     const start = text.length - maxHold;
     for (let index = start; index < text.length; index++) {
-      if (this.hasLongerPrefix(text.slice(index))) {
+      if (this.hasLongerPrefix(text, index)) {
         return text.length - index;
       }
     }
@@ -126,9 +128,9 @@ export class SavedLoginRedactor {
   }
 
   /**
-   * One per output stream. Holds back only a trailing prefix that could still
-   * complete a saved value across chunks so unrelated output streams promptly;
-   * flush() at the end of the stream.
+   * One per output stream. Holds back only the longest trailing suffix that
+   * could still complete a saved value across chunks so unrelated output
+   * streams promptly while overlapping values never leak; flush() at end.
    */
   stream(): RedactionStream {
     let carry = "";
@@ -141,22 +143,22 @@ export class SavedLoginRedactor {
           return out;
         }
         const text = carry + chunk;
+        // No suffix starting before `cut` is a strict prefix of any saved value,
+        // so matches starting before `cut` cannot grow or be superseded by a
+        // longer overlapping value arriving in later chunks.
+        const cut = text.length - this.trailingPrefixLength(text);
         let out = "";
         let position = 0;
         for (const match of text.matchAll(pattern)) {
-          if (this.hasLongerPrefix(text.slice(match.index))) {
-            out += text.slice(position, match.index);
-            carry = text.slice(match.index);
-            return out;
-          }
+          if (match.index >= cut) break;
           out += text.slice(position, match.index) + SAVED_LOGIN_REDACTION;
           position = match.index + match[0].length;
         }
-        const tail = text.slice(position);
-        const hold = this.trailingPrefixLength(tail);
-        const safeEnd = tail.length - hold;
-        if (safeEnd > 0) out += tail.slice(0, safeEnd);
-        carry = hold > 0 ? tail.slice(safeEnd) : "";
+        if (position < cut) {
+          out += text.slice(position, cut);
+          position = cut;
+        }
+        carry = text.slice(position);
         return out;
       },
       flush: () => {

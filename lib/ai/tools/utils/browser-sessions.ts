@@ -946,22 +946,19 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
           signal,
         );
         if (ran) {
-          if (retryable) {
+          if (retryable && retryableSaveAttempts + 1 < 3) {
             retryableSaveAttempts += 1;
-            if (retryableSaveAttempts < 3) {
-              await abortableDelay(1000, signal);
-              continue;
-            }
-          } else {
-            retryableSaveAttempts = 0;
-            for (const session of pendingSaves) {
-              settledSaves.add(session.sessionId);
-            }
-            // Re-read ownership after the save completes so a takeover that
-            // started during the save or a newly pending replacement browser is
-            // never bypassed by the pre-save snapshot.
+            await abortableDelay(1000, signal);
             continue;
           }
+          retryableSaveAttempts = 0;
+          for (const session of pendingSaves) {
+            settledSaves.add(session.sessionId);
+          }
+          // Re-read ownership after the save settles or exhausts retries so a
+          // takeover that started during the save or a newly pending
+          // replacement browser is never bypassed by the pre-save snapshot.
+          continue;
         }
       }
       if (current.every(({ state }) => state.state === "agent")) return waited;

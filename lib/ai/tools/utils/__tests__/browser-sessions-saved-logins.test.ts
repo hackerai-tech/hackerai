@@ -356,6 +356,61 @@ describe("saved logins in the browser owner", () => {
     await owner.cleanup();
   });
 
+  it("re-reads handoff ownership after exhausting 3 retryable save rounds before admitting tools", async () => {
+    let phase: "save_pending" | "human_during_last_round" | "agent_resumed" =
+      "save_pending";
+    const query = jest.fn(async () => {
+      if (phase === "save_pending") {
+        return { runActive: true, state: "agent", loginSavePending: true };
+      }
+      if (phase === "human_during_last_round") {
+        return { runActive: true, state: "human", loginSavePending: false };
+      }
+      return { runActive: true, state: "agent", loginSavePending: false };
+    });
+    jest.mocked(getConvexClient).mockReturnValue({
+      query,
+      mutation: jest.fn(async () => true),
+    } as never);
+    const owner = new BrowserSessions(scope);
+    const sandbox = {
+      sandboxId: "sandbox_retry_exhausted",
+      commands: {
+        run: jest.fn(async () => ({ exitCode: 0, stdout: "/usr/bin" })),
+      },
+    } as unknown as AnySandbox;
+    await owner.prepare(sandbox, "internal");
+
+    let attempts = 0;
+    let resolveThirdAttempt!: () => void;
+    const thirdAttemptDone = new Promise<void>((resolve) => {
+      resolveThirdAttempt = resolve;
+    });
+    owner.setLoginSaveHandler(async () => {
+      attempts += 1;
+      if (attempts === 3) {
+        phase = "human_during_last_round";
+        resolveThirdAttempt();
+      }
+      return "retryable";
+    });
+
+    let admitted = false;
+    const gatePromise = owner.waitForAgentControl().then(() => {
+      admitted = true;
+    });
+    await thirdAttemptDone;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(attempts).toBe(3);
+    expect(admitted).toBe(false);
+    expect(query.mock.calls.length).toBeGreaterThanOrEqual(4);
+
+    phase = "agent_resumed";
+    await gatePromise;
+    expect(admitted).toBe(true);
+    await owner.cleanup();
+  });
+
   it("does not claim or export a pending login save while the user still controls the browser", async () => {
     let state: "human" | "resuming" | "agent" = "human";
     let pending = true;

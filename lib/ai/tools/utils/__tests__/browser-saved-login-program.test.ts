@@ -737,16 +737,28 @@ export function verifyProtectedSessionRefusals() {
       AGENT_BROWSER_RESTORE_SAVE: "never",
     });
     // Safe non-routing daemon fingerprint boolean AGENT_BROWSER_NO_AUTO_DIALOG
-    // is preserved so post-handoff snapshot -i does not restart the daemon;
+    // is normalized with agent-browser 0.39.3's truthy/falsy rules (including
+    // "yes"/"no") so post-handoff snapshot -i does not restart the daemon;
     // and if a daemon PID changes during verify-required, verification refuses to clear.
-    h.resetCalls();
-    assert.equal(
-      protectedCall(["snapshot", "-i"], {
-        AGENT_BROWSER_NO_AUTO_DIALOG: "true",
-      }).status,
-      0,
-    );
-    assert.equal(h.calls()[0].env.AGENT_BROWSER_NO_AUTO_DIALOG, "true");
+    for (const [raw, expected] of [
+      ["false", "0"],
+      ["no", "0"],
+      ["0", "0"],
+      ["", "0"],
+      ["true", "1"],
+      ["1", "1"],
+      ["YES", "1"],
+      ["yes", "1"],
+    ]) {
+      h.resetCalls();
+      assert.equal(
+        protectedCall(["snapshot", "-i"], {
+          AGENT_BROWSER_NO_AUTO_DIALOG: raw,
+        }).status,
+        0,
+      );
+      assert.equal(h.calls()[0].env.AGENT_BROWSER_NO_AUTO_DIALOG, expected);
+    }
     h.liveDaemon("saved-admin", { sealed: SEALED });
     const pidFile = `${h.root}/sockets/saved-admin.pid`;
     writeFileSync(pidFile, "111111");
@@ -758,7 +770,7 @@ export function verifyProtectedSessionRefusals() {
     assert.equal(existsSync(`${h.root}/verify-required`), true);
     writeFileSync(`${h.bin}/replace-pid-file`, pidFile);
     const restarted = protectedCall(["snapshot", "-i"], {
-      AGENT_BROWSER_NO_AUTO_DIALOG: "true",
+      AGENT_BROWSER_NO_AUTO_DIALOG: "yes",
     });
     assert.equal(restarted.status, 75);
     assert.equal(existsSync(`${h.root}/verify-required`), true);
@@ -766,7 +778,7 @@ export function verifyProtectedSessionRefusals() {
     // Once the daemon stays intact, snapshot -i clears verify-required.
     assert.equal(
       protectedCall(["snapshot", "-i"], {
-        AGENT_BROWSER_NO_AUTO_DIALOG: "true",
+        AGENT_BROWSER_NO_AUTO_DIALOG: "yes",
       }).status,
       0,
     );
