@@ -28,6 +28,9 @@ const WIRE_STRIPPED_PROVIDER_METADATA_KEYS = [
   "resultProviderMetadata",
 ] as const;
 
+// Bounds memory for replacement detection on very long Agent runs.
+const MAX_TRACKED_TERMINAL_IDS = 4096;
+
 const TEXT_OR_REASONING_DELTA_KEYS = new Set(["type", "id", "delta"]);
 const TOOL_INPUT_DELTA_KEYS = new Set(["type", "toolCallId", "inputTextDelta"]);
 const DATA_TERMINAL_TOP_KEYS = new Set(["type", "id", "data", "transient"]);
@@ -68,7 +71,6 @@ type DataTerminalChunk = {
 type PendingDataTerminalBuffer = {
   kind: "data-terminal";
   chunk: DataTerminalChunk;
-  mergedIds: Set<string>;
   mergedCount: number;
 };
 
@@ -148,12 +150,8 @@ const canMergeDataTerminal = (
   if (Boolean(pending.chunk.transient) !== Boolean(incoming.transient)) {
     return false;
   }
-  // In the AI SDK UI stream reducer, a second data-* chunk with the exact same
-  // id replaces the existing part rather than appending. Never merge an incoming
-  // chunk whose id matches any id already absorbed into this pending buffer.
-  if (incoming.id !== undefined && pending.mergedIds.has(incoming.id)) {
-    return false;
-  }
+  // Same-id replacement chunks never reach this point: the transform emits
+  // them unmerged with their original id before attempting to coalesce.
   return dataTerminalMetadataMatches(pending.chunk.data, incoming.data);
 };
 
@@ -222,6 +220,16 @@ export function createUiStreamWireOptimizer<
 
   const coalescedTerminalPrefix = createCoalescedTerminalPrefix();
   let coalescedTerminalSeq = 0;
+  // Producer ids seen earlier in this stream. A later chunk reusing one is a
+  // replacement in the AI SDK reducer, so it must keep its id and stay unmerged.
+  const seenTerminalIds = new Set<string>();
+  const rememberTerminalId = (id: string) => {
+    seenTerminalIds.add(id);
+    if (seenTerminalIds.size > MAX_TRACKED_TERMINAL_IDS) {
+      const oldest = seenTerminalIds.values().next().value;
+      if (oldest !== undefined) seenTerminalIds.delete(oldest);
+    }
+  };
 
   let pending: PendingBuffer | null = null;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -339,6 +347,15 @@ export function createUiStreamWireOptimizer<
       }
 
       if (isCoalescableDataTerminal(chunk)) {
+        const isReplacement =
+          chunk.id !== undefined && seenTerminalIds.has(chunk.id);
+        if (chunk.id !== undefined) rememberTerminalId(chunk.id);
+        if (isReplacement) {
+          flushPending(controller);
+          controller.enqueue(chunk);
+          return;
+        }
+
         if (
           pending?.kind === "data-terminal" &&
           canMergeDataTerminal(pending, chunk) &&
@@ -346,9 +363,6 @@ export function createUiStreamWireOptimizer<
         ) {
           pending.chunk.data.terminal += chunk.data.terminal;
           pending.mergedCount += 1;
-          if (chunk.id !== undefined) {
-            pending.mergedIds.add(chunk.id);
-          }
           // Mint a fresh non-colliding id whenever a merged chunk absorbs output
           // from multiple chunks with at least one defined id, so a later chunk
           // reusing an absorbed producer id cannot replace and drop absorbed output.
@@ -364,15 +378,10 @@ export function createUiStreamWireOptimizer<
           return;
         }
 
-        const mergedIds = new Set<string>();
-        if (chunk.id !== undefined) {
-          mergedIds.add(chunk.id);
-        }
         bufferOrFlush(
           {
             kind: "data-terminal",
             chunk: cloneDataTerminalChunk(chunk),
-            mergedIds,
             mergedCount: 1,
           },
           chunk.data.terminal.length,

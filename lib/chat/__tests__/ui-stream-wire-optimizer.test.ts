@@ -373,6 +373,36 @@ describe("createUiStreamWireOptimizer", () => {
       optimizeUiStreamForWire(streamFromChunks(directReplaceChunks)),
     );
     expect(await readTerminalText(directReplaceOptimized)).toBe("new-A\n");
+
+    // Case 4: A("old"), A("new"), B("tail") in one window: the replacement A keeps
+    // its id (so it replaces "old") and B is not absorbed into it.
+    const replaceThenAppendChunks = [
+      { type: "start", messageId: "m4" },
+      {
+        type: "data-terminal",
+        id: "A",
+        data: { terminal: "old", toolCallId: "call_1" },
+      },
+      {
+        type: "data-terminal",
+        id: "A",
+        data: { terminal: "new", toolCallId: "call_1" },
+      },
+      {
+        type: "data-terminal",
+        id: "B",
+        data: { terminal: "tail", toolCallId: "call_1" },
+      },
+      { type: "finish", finishReason: "stop" },
+    ] as unknown as UIMessageChunk[];
+
+    const replaceThenAppendOptimized = await collectStream(
+      optimizeUiStreamForWire(streamFromChunks(replaceThenAppendChunks)),
+    );
+    expect(await readTerminalText(replaceThenAppendOptimized)).toBe("newtail");
+    expect(await readTerminalText(replaceThenAppendOptimized)).toBe(
+      await readTerminalText(replaceThenAppendChunks),
+    );
   });
 
   it("flushes immediately when maxBufferedChars is reached and never enlarges already-oversized chunks", async () => {
