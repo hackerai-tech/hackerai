@@ -351,6 +351,10 @@ import {
   type AgentLongStreamChunk,
 } from "@/lib/chat/agent-long-realtime-sanitizer";
 import {
+  optimizeUiStreamForWire,
+  stripUiStreamProviderMetadata,
+} from "@/lib/chat/ui-stream-wire-optimizer";
+import {
   createActiveRuntimeBudget,
   createRuntimeSettlementWatchdog,
   type ActiveRuntimeBudget,
@@ -1490,7 +1494,7 @@ const withAgentLongStreamHeartbeat = (
               return;
             }
             for (const part of sanitizeAgentLongRealtimeChunk(
-              value as AgentLongStreamChunk,
+              stripUiStreamProviderMetadata(value) as AgentLongStreamChunk,
             )) {
               safeEnqueue(part as AgentLongUiStreamPart);
             }
@@ -7165,7 +7169,7 @@ export const agentLongTask = task({
         .set("status", "streaming")
         .set("model", selectedModel)
         .set("setupBeforeStreamMs", Date.now() - taskStartTime);
-      const streamPipe = agentUiStream.pipe(uiStream);
+      const streamPipe = agentUiStream.pipe(optimizeUiStreamForWire(uiStream));
       streamPiped = true;
       try {
         await waitForAgentUiStream(streamPipe);

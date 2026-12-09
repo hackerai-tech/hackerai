@@ -124,6 +124,7 @@ import { createSubagentFinalizationDiagnostics } from "@/lib/ai/subagents/finali
 import { sanitizeForConvexValue } from "@/lib/db/convex-value-sanitizer";
 import { compactMessageForStorage } from "@/lib/chat/compaction/prune-tool-outputs";
 import { sanitizeAgentLongRealtimeChunk } from "@/lib/chat/agent-long-realtime-sanitizer";
+import { optimizeUiStreamForWire } from "@/lib/chat/ui-stream-wire-optimizer";
 import { toolResultsContainImageViewResult } from "@/lib/chat/multimodal-tool-result-recovery";
 import { UsageTracker } from "@/lib/usage-tracker";
 import type { UsageLogPersistence } from "@/lib/db/actions";
@@ -242,7 +243,7 @@ const cancellationCleanup = new Map<string, CancellationCleanup>();
 const sanitizeStream = (
   stream: ReadableStream<UIMessageChunk>,
 ): ReadableStream<UIMessageChunk> =>
-  stream.pipeThrough(
+  optimizeUiStreamForWire(stream).pipeThrough(
     new TransformStream<UIMessageChunk, UIMessageChunk>({
       transform(chunk, controller) {
         for (const sanitized of sanitizeAgentLongRealtimeChunk(chunk)) {
