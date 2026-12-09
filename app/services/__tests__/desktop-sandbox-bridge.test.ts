@@ -8242,6 +8242,35 @@ describe("desktop lifecycle recovery", () => {
     await pending;
   });
 
+  it("lets a sign-out wait for its remote disconnect before navigating", async () => {
+    let rejectDisconnect!: (error: Error) => void;
+    const config = buildConfig({
+      disconnectDesktop: jest.fn(
+        () =>
+          new Promise<{ success: boolean }>((_, reject) => {
+            rejectDisconnect = reject;
+          }),
+      ),
+    });
+    const bridge = new DesktopSandboxBridge(config);
+    await bridge.start();
+    let stopped = false;
+    const stopping = bridge.stop({ awaitDisconnect: true }).then(() => {
+      stopped = true;
+    });
+    for (let turn = 0; turn < 20 && !rejectDisconnect; turn += 1) {
+      await Promise.resolve();
+    }
+    expect(config.disconnectDesktop).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    expect(stopped).toBe(false);
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    rejectDisconnect(new Error("offline"));
+    await stopping;
+    expect(stopped).toBe(true);
+    warn.mockRestore();
+  });
+
   it.each(["token", "heartbeat"])(
     "keeps session replacement terminal when detected by %s",
     async (source) => {

@@ -1647,9 +1647,10 @@ describe("useSandboxPreference", () => {
       ).then(() => {
         signOutDone = true;
       });
-      // The intentional stop, not a page unload, and sign-out waits for it.
+      // The intentional stop, not a page unload, and sign-out waits for it
+      // and its disconnect.
       expect(stop).toHaveBeenCalledTimes(1);
-      expect(stop).toHaveBeenCalledWith();
+      expect(stop).toHaveBeenCalledWith({ awaitDisconnect: true });
       await Promise.resolve();
       expect(signOutDone).toBe(false);
       finishStop();

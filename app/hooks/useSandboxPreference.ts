@@ -680,9 +680,10 @@ export function useSandboxPreference(
       });
     };
     // An unloading page's notice may never leave it, so a sign-out ends the
-    // bridge on purpose and waits for that notice before navigating.
+    // bridge on purpose and waits for that notice before navigating. It also
+    // waits for the disconnect, which Convex would otherwise ask to confirm.
     const handleSignOut = async () => {
-      await releaseBridgeForPageExit()?.stop();
+      await releaseBridgeForPageExit()?.stop({ awaitDisconnect: true });
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     const removeSignOutHandler = onSignOut(handleSignOut);

@@ -4775,7 +4775,11 @@ export class DesktopSandboxBridge {
    */
   async stop({
     pageUnloading = false,
-  }: { pageUnloading?: boolean } = {}): Promise<void> {
+    awaitDisconnect = false,
+  }: {
+    pageUnloading?: boolean;
+    awaitDisconnect?: boolean;
+  } = {}): Promise<void> {
     this.startupGeneration += 1;
     this.commandOutputStopSource = "bridge_stop";
     this.isStoppingOrStopped = true;
@@ -4857,9 +4861,15 @@ export class DesktopSandboxBridge {
     // Convex queues mutations while offline. Local cleanup and recovery must
     // never wait for that network request to settle.
     if (connectionId) {
-      void this.config.disconnectDesktop({ connectionId }).catch((error) => {
-        console.warn("[DesktopSandboxBridge] Failed to disconnect:", error);
-      });
+      const disconnected = this.config
+        .disconnectDesktop({ connectionId })
+        .catch((error) => {
+          console.warn("[DesktopSandboxBridge] Failed to disconnect:", error);
+        });
+      // A sign-out navigates once this resolves, and Convex asks the user to
+      // confirm leaving while a mutation is still in flight. The sign-out
+      // bounds this wait, so an offline mutation cannot hold it.
+      if (awaitDisconnect) await disconnected;
     }
   }
 }
