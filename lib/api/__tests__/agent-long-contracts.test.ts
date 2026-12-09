@@ -1614,7 +1614,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       sanitizerIdx,
     );
     const finalPipeIdx = taskSrc.indexOf(
-      "agentUiStream.pipe(uiStream)",
+      "agentUiStream.pipe(optimizeUiStreamForWire(uiStream))",
       mergeIdx,
     );
 

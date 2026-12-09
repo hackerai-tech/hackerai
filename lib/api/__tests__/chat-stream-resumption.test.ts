@@ -1,9 +1,17 @@
+/** @jest-environment node */
+import { EventEmitter } from "node:events";
 import { generateId } from "ai";
+import { createClient } from "redis";
 import { startStream } from "@/lib/db/actions";
 import { phLogger } from "@/lib/posthog/server";
-import { setupChatStreamResumption } from "../chat-stream-resumption";
+import {
+  getPooledResumableStreamContext,
+  resetPooledResumableStreamClientsForTests,
+  setupChatStreamResumption,
+} from "../chat-stream-resumption";
 
 jest.mock("ai", () => ({ generateId: jest.fn() }));
+jest.mock("redis", () => ({ createClient: jest.fn() }));
 jest.mock("@/lib/db/actions", () => ({ startStream: jest.fn() }));
 jest.mock("@/lib/posthog/server", () => ({ phLogger: { warn: jest.fn() } }));
 
@@ -170,4 +178,170 @@ it("keeps concurrent request IDs and failure phases separate when registrations 
         stream_resumption_phase: "register",
       }),
     );
+});
+
+describe("getPooledResumableStreamContext", () => {
+  type FakeRedisClient = EventEmitter & {
+    isOpen: boolean;
+    connect: jest.Mock;
+    get: jest.Mock;
+    set: jest.Mock;
+    publish: jest.Mock;
+    incr: jest.Mock;
+    subscribe: jest.Mock;
+    unsubscribe: jest.Mock;
+    destroy: jest.Mock;
+  };
+
+  const originalRedisUrl = process.env.REDIS_URL;
+  const originalKvUrl = process.env.KV_URL;
+  let createdClients: FakeRedisClient[];
+  let warnSpy: jest.SpyInstance;
+
+  const makeFakeRedisClient = (): FakeRedisClient => {
+    const emitter = new EventEmitter();
+    const client = Object.assign(emitter, {
+      isOpen: false,
+      connect: jest.fn(async () => {
+        client.isOpen = true;
+      }),
+      get: jest.fn(async () => "1"),
+      set: jest.fn(async () => "OK"),
+      publish: jest.fn(async () => 1),
+      incr: jest.fn(async () => 1),
+      subscribe: jest.fn(async () => {}),
+      unsubscribe: jest.fn(async () => {}),
+      destroy: jest.fn(() => {
+        client.isOpen = false;
+      }),
+    });
+    createdClients.push(client);
+    return client;
+  };
+
+  beforeEach(() => {
+    createdClients = [];
+    resetPooledResumableStreamClientsForTests();
+    jest
+      .mocked(createClient)
+      .mockReset()
+      .mockImplementation(makeFakeRedisClient as never);
+    warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    delete process.env.REDIS_URL;
+    delete process.env.KV_URL;
+  });
+
+  afterEach(() => {
+    resetPooledResumableStreamClientsForTests();
+    warnSpy.mockRestore();
+    if (originalRedisUrl === undefined) delete process.env.REDIS_URL;
+    else process.env.REDIS_URL = originalRedisUrl;
+    if (originalKvUrl === undefined) delete process.env.KV_URL;
+    else process.env.KV_URL = originalKvUrl;
+  });
+
+  it("returns null without allocating Redis clients when REDIS_URL and KV_URL are unset", () => {
+    expect(getPooledResumableStreamContext({ waitUntil: null })).toBeNull();
+    expect(createClient).not.toHaveBeenCalled();
+  });
+
+  it("reuses one pooled publisher and subscriber client across repeated requests", async () => {
+    process.env.REDIS_URL = "rediss://user:secret@example-redis.internal:6379";
+
+    const ctx1 = getPooledResumableStreamContext({ waitUntil: null });
+    const ctx2 = getPooledResumableStreamContext({ waitUntil: null });
+    const ctx3 = getPooledResumableStreamContext({ waitUntil: null });
+
+    expect(ctx1).not.toBeNull();
+    expect(ctx2).not.toBeNull();
+    expect(ctx3).not.toBeNull();
+
+    // First command lazily creates and connects publisher once; subsequent calls reuse it.
+    await expect(ctx1!.hasExistingStream("s1")).resolves.toBe(true);
+    await expect(ctx2!.hasExistingStream("s2")).resolves.toBe(true);
+    await expect(ctx3!.hasExistingStream("s3")).resolves.toBe(true);
+
+    expect(createClient).toHaveBeenCalledTimes(1);
+    expect(createdClients[0].connect).toHaveBeenCalledTimes(1);
+
+    // Creating streams across requests shares one subscriber + one publisher total.
+    const makeStream = () =>
+      new ReadableStream<string>({
+        start(c) {
+          c.enqueue('data: {"type":"start"}\n\n');
+          c.close();
+        },
+      });
+    await ctx1!.createNewResumableStream("stream-a", makeStream);
+    await ctx2!.createNewResumableStream("stream-b", makeStream);
+
+    expect(createClient).toHaveBeenCalledTimes(2);
+    expect(createdClients[0].connect).toHaveBeenCalledTimes(1);
+    expect(createdClients[1].connect).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles socket errors safely without leaking credentials and recreates closed clients after end", async () => {
+    process.env.REDIS_URL =
+      "rediss://user:top-secret-password@private.redis:6379";
+
+    const ctx = getPooledResumableStreamContext({ waitUntil: null })!;
+    await ctx.hasExistingStream("s1");
+    const publisher = createdClients[0];
+
+    // Repeated socket errors emit at most one sanitized warning until ready fires.
+    publisher.emit(
+      "error",
+      Object.assign(new Error("private host top-secret-password"), {
+        code: "ECONNRESET",
+      }),
+    );
+    publisher.emit("error", new Error("second error suppressed"));
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const serialized = String(warnSpy.mock.calls[0][0]);
+    expect(JSON.parse(serialized)).toEqual({
+      event: "resumable_stream_redis_error",
+      client: "publisher",
+      reason: "ECONNRESET",
+    });
+    expect(serialized).not.toContain("top-secret-password");
+    expect(serialized).not.toContain("private");
+
+    // Once ready fires, a subsequent error is reported again.
+    publisher.emit("ready");
+    publisher.emit(
+      "error",
+      Object.assign(new Error("boom"), { code: "OTHER" }),
+    );
+    expect(warnSpy).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(warnSpy.mock.calls[1][0]))).toEqual({
+      event: "resumable_stream_redis_error",
+      client: "publisher",
+      reason: "unknown",
+    });
+
+    // If the client permanently closes (`end`), the next request reconnects with a fresh client.
+    publisher.isOpen = false;
+    publisher.emit("end");
+    await ctx.hasExistingStream("s2");
+    expect(createClient).toHaveBeenCalledTimes(2);
+    expect(createdClients[1].connect).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers after an initial connect failure on the next request", async () => {
+    process.env.REDIS_URL = "redis://localhost:6379";
+
+    let attempt = 0;
+    jest.mocked(createClient).mockImplementation((() => {
+      const client = makeFakeRedisClient();
+      if (attempt++ === 0) {
+        client.connect.mockRejectedValueOnce(new Error("ECONNREFUSED"));
+      }
+      return client;
+    }) as never);
+
+    const ctx = getPooledResumableStreamContext({ waitUntil: null })!;
+    await expect(ctx.hasExistingStream("s1")).rejects.toThrow("ECONNREFUSED");
+    await expect(ctx.hasExistingStream("s1")).resolves.toBe(true);
+    expect(createClient).toHaveBeenCalledTimes(2);
+  });
 });

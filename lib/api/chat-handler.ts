@@ -1,4 +1,9 @@
-import { setupChatStreamResumption } from "@/lib/api/chat-stream-resumption";
+import {
+  getPooledResumableStreamContext,
+  setupChatStreamResumption,
+} from "@/lib/api/chat-stream-resumption";
+import { createSseStreamResponse } from "@/lib/api/sse-compression";
+import { optimizeUiStreamForWire } from "@/lib/chat/ui-stream-wire-optimizer";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import {
   getLatestUserTaskText,
@@ -43,8 +48,8 @@ import { evaluateAbliteratedModel } from "@/lib/experiments/abliterated-model";
 import { AbliteratedModelTelemetry } from "@/lib/analytics/abliterated-model";
 import {
   createUIMessageStream,
-  createUIMessageStreamResponse,
   generateId,
+  JsonToSseTransformStream,
 } from "ai";
 import { systemPrompt } from "@/lib/system-prompt";
 import { getResumeSection } from "@/lib/system-prompt/resume";
@@ -203,7 +208,6 @@ import {
   getEmptyProcessedMessagesMetadata,
 } from "@/lib/utils/local-attachment-messages";
 import { after } from "next/server";
-import { createResumableStreamContext } from "resumable-stream";
 import {
   writeUploadStartStatus,
   writeUploadCompleteStatus,
@@ -292,7 +296,7 @@ import { FREE_RUN_LOCK_TTL_SECONDS } from "@/lib/rate-limit/free-config";
 
 function getStreamContext() {
   try {
-    return createResumableStreamContext({ waitUntil: after });
+    return getPooledResumableStreamContext({ waitUntil: after });
   } catch (_) {
     return null;
   }
@@ -3906,18 +3910,28 @@ export const createChatHandler = () => {
         },
       });
 
-      return createUIMessageStreamResponse({
-        stream,
-        headers: {
-          "Transfer-Encoding": "chunked",
-        },
-        async consumeSseStream({ stream: sseStream }) {
-          await setupChatStreamResumption({
-            chatId,
-            stream: sseStream,
-            getStreamContext,
-          });
-        },
+      const sseStream = optimizeUiStreamForWire(stream).pipeThrough(
+        new JsonToSseTransformStream(),
+      );
+      const streamContext = getStreamContext();
+      let responseSseStream: ReadableStream<string> = sseStream;
+      if (streamContext) {
+        const [clientSseStream, resumptionSseStream] = sseStream.tee();
+        responseSseStream = clientSseStream;
+        void setupChatStreamResumption({
+          chatId,
+          stream: resumptionSseStream,
+          getStreamContext: () => streamContext,
+        }).finally(() => {
+          if (!resumptionSseStream.locked) {
+            void resumptionSseStream.cancel().catch(() => {});
+          }
+        });
+      }
+
+      return createSseStreamResponse({
+        stream: responseSseStream,
+        acceptEncoding: req.headers.get("accept-encoding"),
       });
     } catch (error) {
       // Clear timeout if error occurs before onFinish
