@@ -10,9 +10,7 @@ describe("getPreferredFileStorageRegion", () => {
     global.fetch = fetchMock;
 
     await expect(getPreferredFileStorageRegion()).resolves.toBe("eu-central-1");
-    expect(fetchMock).toHaveBeenCalledWith("/api/file-storage/region", {
-      cache: "no-store",
-    });
+    expect(fetchMock).toHaveBeenCalledWith("/api/file-storage/region");
     delete (global as { fetch?: typeof fetch }).fetch;
   });
 

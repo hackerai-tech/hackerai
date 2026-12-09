@@ -33,7 +33,7 @@ const RETEST_HISTORY: FindingHistorySource<EnabledRetestState> = {
     try {
       const response = await fetch(
         `/api/finding-retests?findingId=${encodeURIComponent(findingId)}`,
-        { cache: "no-store" },
+        { cache: "no-cache" },
       );
       return response.ok
         ? ((await response.json()) as FindingRetestState)

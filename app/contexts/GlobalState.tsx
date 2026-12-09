@@ -410,6 +410,7 @@ const GlobalStateActionsContext = createContext<
 
 interface GlobalStateProviderProps {
   children: ReactNode;
+  hasPendingReferralAttribution?: boolean;
 }
 
 interface LocalSandboxConnection {
@@ -433,6 +434,7 @@ interface LocalSandboxConnection {
 
 const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   children,
+  hasPendingReferralAttribution = false,
 }) => {
   const { clearInput, getInput } = useComposerActions();
   const {
@@ -632,7 +634,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   }, [user]);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || !hasPendingReferralAttribution) return;
 
     fetch("/api/referrals/attribution", {
       method: "POST",
@@ -663,7 +665,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       .catch(() => {
         // Referral attribution is best-effort and must never block app startup.
       });
-  }, [user]);
+  }, [user, hasPendingReferralAttribution]);
 
   const unreadReferralRewardNotifications = useQuery(
     api.referrals.getUnreadRewardNotifications,
@@ -2089,23 +2091,24 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     setQueuedMessageDelivery: localSetQueuedMessageDelivery,
     clearQueue: localClearQueue,
   };
+  const useServerQueue = agentSteeringEnabled && queueChatId !== null;
   const {
     messageQueue,
     queueMessage,
     updateQueuedMessage,
     setQueuedMessageDelivery,
     clearQueue,
-  } = agentSteeringEnabled ? serverQueue : localQueue;
+  } = useServerQueue ? serverQueue : localQueue;
   const removeFromServerQueue = serverQueue.removeQueuedMessage;
   const removeQueuedMessage = useCallback(
     (id: string) => {
-      if (!agentSteeringEnabled) return localRemoveQueuedMessage(id);
+      if (!useServerQueue) return localRemoveQueuedMessage(id);
       removeFromServerQueue(id);
       setEditingQueuedMessageId((currentId) =>
         currentId === id ? null : currentId,
       );
     },
-    [agentSteeringEnabled, localRemoveQueuedMessage, removeFromServerQueue],
+    [useServerQueue, localRemoveQueuedMessage, removeFromServerQueue],
   );
 
   const markChatNavigationStarted = useCallback(() => {
@@ -2356,9 +2359,14 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
 
 export const GlobalStateProvider: React.FC<GlobalStateProviderProps> = ({
   children,
+  hasPendingReferralAttribution = false,
 }) => (
   <ComposerStateProvider>
-    <GlobalStateProviderInner>{children}</GlobalStateProviderInner>
+    <GlobalStateProviderInner
+      hasPendingReferralAttribution={hasPendingReferralAttribution}
+    >
+      {children}
+    </GlobalStateProviderInner>
   </ComposerStateProvider>
 );
 

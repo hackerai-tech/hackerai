@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
 import { withServiceQueryRecovery } from "@/lib/db/service-query-recovery.node";
+import { privateConditionalJsonResponse } from "@/lib/api/http-cache";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { ChatSDKError } from "@/lib/errors";
 import { phLogger } from "@/lib/posthog/server";
@@ -26,7 +27,9 @@ export const GET = withServiceQueryRecovery(async (req: NextRequest) => {
   try {
     const { userId, subscription } = await getUserIDAndPro(req);
     if (!(await isFindingRetestsEnabled(userId)))
-      return json({ enabled: false } satisfies FindingRetestState);
+      return privateConditionalJsonResponse(req, {
+        enabled: false,
+      } satisfies FindingRetestState);
     const id = findingId.safeParse(req.nextUrl.searchParams.get("findingId"));
     if (!id.success) return json({ message: "Invalid finding" }, 400);
     const history = await getAgentRetestHistory({
@@ -38,7 +41,7 @@ export const GET = withServiceQueryRecovery(async (req: NextRequest) => {
       return json({ message: "Finding unavailable" }, 404);
     // Assignment only; the browser records exposure on the Retests tab.
     const arm = await getRetestReminderArm(userId, subscription);
-    return json({
+    return privateConditionalJsonResponse(req, {
       enabled: true,
       chat_title: history.finding.chat_title,
       retests: history.retests,

@@ -256,6 +256,39 @@ describe("goal controls", () => {
     ).not.toBeInTheDocument();
     expect(fetch).not.toHaveBeenCalled();
   });
+  it("fetches /api/agent-goal reconciliation only when goal.activeRunId is set", async () => {
+    setMockQueryResult({ ...goal, state: "paused", activeRunId: undefined });
+    const { rerender } = render(
+      <AgentGoalPanel
+        chatId="chat-reconcile"
+        exists
+        eligible
+        idle
+        send={jest.fn()}
+        settings={settings}
+      />,
+    );
+    await act(async () => {});
+    expect(fetch).not.toHaveBeenCalled();
+
+    setMockQueryResult({ ...goal, state: "running", activeRunId: "run-99" });
+    rerender(
+      <AgentGoalPanel
+        chatId="chat-reconcile"
+        exists
+        eligible
+        idle={false}
+        send={jest.fn()}
+        settings={settings}
+      />,
+    );
+    await waitFor(() =>
+      expect(fetch).toHaveBeenCalledWith(
+        "/api/agent-goal?chatId=chat-reconcile",
+        expect.objectContaining({ cache: "no-store" }),
+      ),
+    );
+  });
   it("resumes legacy capped goals without extra runs and restores saved settings", async () => {
     setMockQueryResult(goal);
     const send = jest.fn().mockResolvedValue(undefined);

@@ -119,13 +119,16 @@ export function useAuthFromAuthKit(
     user,
     loading: isLoading,
     organizationId,
+    entitlements,
     sessionId,
     refreshAuth,
   } = deps.useAuth();
   const { getAccessToken, accessToken, refresh } = deps.useAccessToken();
   const accessTokenRef = useRef<string | undefined>(undefined);
   const lastRefreshErrorAt = useRef<number>(0);
-  const hasResolvedOrgRef = useRef(false);
+  const resolvedOrgIdRef = useRef<string | undefined>(undefined);
+  const inFlightOrgIdRef = useRef<string | undefined>(undefined);
+  const resolvedOrgUserIdRef = useRef<string | undefined>(undefined);
   const authContext = JSON.stringify([user?.id, sessionId, organizationId]);
   const authContextRef = useRef(authContext);
   const userId = user?.id;
@@ -177,22 +180,59 @@ export function useAuthFromAuthKit(
   useSharedTokenCleanup(isCrossTabEnabled);
 
   // Eagerly ensure session is scoped to the user's organization so JWTs
-  // include entitlements (e.g. "pro-plus-plan"). Running this in an effect
-  // (rather than inside fetchAccessToken) avoids a mid-auth-flow state
-  // change that would cause Convex to briefly flip isLoading back to true,
-  // producing a visible loading-screen flash.
+  // include entitlements (e.g. "pro-plus-plan"). Skip the mount rotation when
+  // the verified initial token already resolved this organization and its
+  // entitlements; still refresh if the organization changes or entitlements
+  // are missing.
   useEffect(() => {
-    if (organizationId && !hasResolvedOrgRef.current && refreshAuth) {
-      refreshAuth({ organizationId })
-        .then(() => {
-          hasResolvedOrgRef.current = true;
-        })
-        .catch(() => {
-          // Non-fatal: the token may still include entitlements if the
-          // session was already org-scoped.
-        });
+    if (!userId) {
+      resolvedOrgUserIdRef.current = undefined;
+      resolvedOrgIdRef.current = undefined;
+      inFlightOrgIdRef.current = undefined;
+      return;
     }
-  }, [organizationId, refreshAuth]);
+    if (resolvedOrgUserIdRef.current !== userId) {
+      resolvedOrgUserIdRef.current = userId;
+      resolvedOrgIdRef.current = undefined;
+      inFlightOrgIdRef.current = undefined;
+    }
+    if (!organizationId || !refreshAuth) return;
+    if (
+      resolvedOrgIdRef.current === organizationId ||
+      inFlightOrgIdRef.current === organizationId
+    ) {
+      return;
+    }
+
+    if (
+      resolvedOrgIdRef.current === undefined &&
+      Array.isArray(entitlements) &&
+      entitlements.length > 0
+    ) {
+      resolvedOrgIdRef.current = organizationId;
+      return;
+    }
+
+    inFlightOrgIdRef.current = organizationId;
+    refreshAuth({ organizationId })
+      .then((result) => {
+        if (
+          resolvedOrgUserIdRef.current === userId &&
+          (!result || !("error" in result))
+        ) {
+          resolvedOrgIdRef.current = organizationId;
+        }
+      })
+      .catch(() => {
+        // Non-fatal: the token may still include entitlements if the
+        // session was already org-scoped.
+      })
+      .finally(() => {
+        if (inFlightOrgIdRef.current === organizationId) {
+          inFlightOrgIdRef.current = undefined;
+        }
+      });
+  }, [userId, organizationId, entitlements, refreshAuth]);
 
   useEffect(() => {
     accessTokenRef.current = accessToken;

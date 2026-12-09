@@ -4,9 +4,7 @@ export async function getPreferredFileStorageRegion(): Promise<
   S3StorageRegion | undefined
 > {
   try {
-    const response = await fetch("/api/file-storage/region", {
-      cache: "no-store",
-    });
+    const response = await fetch("/api/file-storage/region");
     if (!response.ok) return undefined;
 
     const data: unknown = await response.json();

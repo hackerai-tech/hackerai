@@ -104,8 +104,8 @@ jest.mock("react-hotkeys-hook", () => ({
 jest.mock("convex/react", () => ({
   useAuth: () => ({ user: null, entitlements: [] }),
   useConvexAuth: () => ({ isLoading: false, isAuthenticated: true }),
-  useMutation: () => jest.fn(),
-  useAction: () => jest.fn(),
+  useMutation: () => jest.fn().mockResolvedValue(undefined),
+  useAction: () => jest.fn().mockResolvedValue(undefined),
   useQuery: (...args: unknown[]) => mockUseQuery(...args),
 }));
 
@@ -4306,17 +4306,11 @@ describe("ChatInput - Integration Tests", () => {
       isCheckingProPlan: true,
       chatModeAccessResolved: false,
     };
-    let resolveGoal: (value: unknown) => void = () => {};
-    const goalResponse = new Promise((resolve) => {
-      resolveGoal = resolve;
-    });
-    mockFetch.mockImplementation((url) =>
-      url === "/api/agent-goal"
-        ? goalResponse
-        : Promise.resolve({
-            ok: true,
-            json: async () => ({ assignment: null }),
-          }),
+    mockFetch.mockImplementation(() =>
+      Promise.resolve({
+        ok: true,
+        json: async () => ({ assignment: null }),
+      }),
     );
     window.localStorage.setItem(
       CONVERSATION_DRAFTS_STORAGE_KEY,
@@ -4350,15 +4344,14 @@ describe("ChatInput - Integration Tests", () => {
       chatModeAccessResolved: true,
     };
     rerender(ui());
-    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
-    expect(mockOnSubmit).not.toHaveBeenCalled();
-    await act(async () => {
-      resolveGoal({ ok: true, json: async () => ({ enabled: true }) });
-    });
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "Send message" }),
       ).toBeEnabled(),
+    );
+    expect(mockFetch).not.toHaveBeenCalledWith(
+      "/api/agent-goal",
+      expect.anything(),
     );
     expect(screen.getByRole("textbox")).toHaveAttribute(
       "placeholder",
@@ -5195,25 +5188,19 @@ describe("ChatInput - Integration Tests", () => {
   );
 
   it.each([
-    { mobile: false, subscription: "free", chatMode: "agent", enabled: true },
-    { mobile: false, subscription: "pro", chatMode: "ask", enabled: true },
-    { mobile: false, subscription: "pro", chatMode: "agent", enabled: false },
-    { mobile: true, subscription: "free", chatMode: "agent", enabled: true },
-    { mobile: true, subscription: "pro", chatMode: "ask", enabled: true },
-    { mobile: true, subscription: "pro", chatMode: "agent", enabled: false },
+    { mobile: false, subscription: "free", chatMode: "agent" },
+    { mobile: false, subscription: "pro", chatMode: "ask" },
+    { mobile: true, subscription: "free", chatMode: "agent" },
+    { mobile: true, subscription: "pro", chatMode: "ask" },
   ] as const)(
     "keeps the existing attachment action outside eligible Agent: %j",
-    async ({ mobile, subscription, chatMode, enabled }) => {
+    async ({ mobile, subscription, chatMode }) => {
       mockIsMobile = mobile;
       jest.mocked(useAuth).mockReturnValue({
         user: { id: "goal-menu-user" },
         entitlements: [],
       } as ReturnType<typeof useAuth>);
       mockSandboxState = { subscription, chatMode, isCheckingProPlan: false };
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: async () => ({ enabled }),
-      });
       render(
         <TestWrapper>
           <ChatInput
@@ -5230,6 +5217,10 @@ describe("ChatInput - Integration Tests", () => {
       expect(
         screen.queryByRole("button", { name: "Add files or pursue a goal" }),
       ).not.toBeInTheDocument();
+      expect(mockFetch).not.toHaveBeenCalledWith(
+        "/api/agent-goal",
+        expect.anything(),
+      );
     },
   );
 
@@ -5432,28 +5423,18 @@ describe("ChatInput - Integration Tests", () => {
     );
   });
 
-  it.each(["chat", "ask", "free"])(
-    "ignores a late availability response after changing %s",
+  it.each(["ask", "free"] as const)(
+    "immediately disables goal availability without fetching after changing to %s",
     async (change) => {
       mockSandboxState = {
         chatMode: "agent",
         subscription: "pro",
         isCheckingProPlan: false,
       };
-      let resolveAvailability!: (value: { enabled: boolean }) => void;
-      const availability = new Promise<{ enabled: boolean }>((resolve) => {
-        resolveAvailability = resolve;
-      });
-      const readAvailability = jest.fn(() => availability);
-      mockFetch.mockResolvedValueOnce({ ok: true, json: readAvailability });
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: async () => ({ enabled: false }),
-      });
-      const ui = (chatId: string) => (
+      const ui = () => (
         <TestWrapper>
           <ChatInput
-            chatId={chatId}
+            chatId="first-chat"
             onSubmit={mockOnSubmit}
             onStop={mockOnStop}
             onSendNow={jest.fn()}
@@ -5461,14 +5442,12 @@ describe("ChatInput - Integration Tests", () => {
           />
         </TestWrapper>
       );
-      const { rerender } = render(ui("first-chat"));
-      await waitFor(() => expect(readAvailability).toHaveBeenCalled());
+      const { rerender } = render(ui());
       if (change === "ask")
         mockSandboxState = { ...mockSandboxState, chatMode: "ask" };
       if (change === "free")
         mockSandboxState = { ...mockSandboxState, subscription: "free" };
-      rerender(ui(change === "chat" ? "second-chat" : "first-chat"));
-      await act(async () => resolveAvailability({ enabled: true }));
+      rerender(ui());
       fireEvent.change(screen.getByRole("textbox"), {
         target: { value: "Create a marker /goal" },
       });
@@ -5480,6 +5459,10 @@ describe("ChatInput - Integration Tests", () => {
       expect(screen.getByRole("textbox")).not.toHaveAttribute(
         "placeholder",
         "Describe your goal, define measurable outcomes for best results",
+      );
+      expect(mockFetch).not.toHaveBeenCalledWith(
+        "/api/agent-goal",
+        expect.anything(),
       );
     },
   );
