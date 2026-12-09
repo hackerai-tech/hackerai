@@ -8,11 +8,14 @@ jest.mock("../lib/userDeletionFence", () => ({
 }));
 
 import {
+  getCloudWorkspaceSizeForBackend,
   getUserCustomization,
   getUserCustomizationForBackend,
   saveUserCustomization,
+  setCloudWorkspaceSize,
 } from "../userCustomization";
 import { validateServiceKey } from "../lib/utils";
+import { isUserDeletionFenced } from "../lib/userDeletionFence";
 
 const invoke = (fn: unknown, ctx: unknown, args: unknown = {}) =>
   (
@@ -42,6 +45,7 @@ function context() {
     db: {
       query: jest.fn(() => ({ withIndex: jest.fn(() => ({ first })) })),
       patch: jest.fn(),
+      insert: jest.fn(),
     },
   };
 }
@@ -82,5 +86,77 @@ describe("user customization without traits", () => {
       nickname: "Sam",
       updated_at: expect.any(Number),
     });
+  });
+});
+
+describe("cloud workspace size", () => {
+  const withRow = (row: Record<string, unknown> | null) => {
+    const ctx = context();
+    ctx.db.query.mockReturnValue({
+      withIndex: jest.fn(() => ({
+        first: jest.fn().mockResolvedValue(row),
+      })),
+    } as never);
+    return ctx;
+  };
+
+  it("gives the backend the saved size only with the service key", async () => {
+    const read = (row: Record<string, unknown> | null) =>
+      invoke(getCloudWorkspaceSizeForBackend, withRow(row), {
+        serviceKey: "synthetic",
+        userId: "owner",
+      });
+    await expect(
+      read({ ...legacyRow, cloud_workspace_size: "performance" }),
+    ).resolves.toEqual({ size: "performance" });
+    await expect(read(legacyRow)).resolves.toEqual({ size: "standard" });
+    expect(validateServiceKey).toHaveBeenCalledWith("synthetic");
+
+    jest.mocked(validateServiceKey).mockImplementationOnce(() => {
+      throw new Error("invalid service key");
+    });
+    await expect(read(legacyRow)).rejects.toThrow("invalid service key");
+  });
+
+  it("charges an account being deleted at the standard size", async () => {
+    jest.mocked(isUserDeletionFenced).mockResolvedValueOnce(true);
+    await expect(
+      invoke(
+        getCloudWorkspaceSizeForBackend,
+        withRow({ ...legacyRow, cloud_workspace_size: "performance" }),
+        { serviceKey: "synthetic", userId: "owner" },
+      ),
+    ).resolves.toEqual({ size: "standard" });
+  });
+
+  it("saves only the signed-in user's size without touching other preferences", async () => {
+    const existing = withRow(legacyRow);
+    await invoke(setCloudWorkspaceSize, existing, { size: "performance" });
+    expect(existing.db.patch).toHaveBeenCalledWith("customization", {
+      cloud_workspace_size: "performance",
+      updated_at: expect.any(Number),
+    });
+
+    const first = withRow(null);
+    await invoke(setCloudWorkspaceSize, first, { size: "performance" });
+    expect(first.db.insert).toHaveBeenCalledWith("user_customization", {
+      user_id: "owner",
+      cloud_workspace_size: "performance",
+      updated_at: expect.any(Number),
+    });
+
+    const unchanged = withRow(legacyRow);
+    await invoke(setCloudWorkspaceSize, unchanged, { size: "standard" });
+    expect(unchanged.db.patch).not.toHaveBeenCalled();
+    expect(unchanged.db.insert).not.toHaveBeenCalled();
+  });
+
+  it("refuses to save without a signed-in user", async () => {
+    const ctx = withRow(legacyRow);
+    ctx.auth.getUserIdentity.mockResolvedValue(null);
+    await expect(
+      invoke(setCloudWorkspaceSize, ctx, { size: "performance" }),
+    ).rejects.toThrow();
+    expect(ctx.db.patch).not.toHaveBeenCalled();
   });
 });

@@ -17,6 +17,7 @@ import {
   e2bTimeoutOrigin as statusWaitTimeoutOrigin,
   type E2BTimeoutOrigin as StatusWaitTimeoutOrigin,
 } from "@/lib/ai/tools/utils/e2b-timeout-origin";
+import { unwrapE2BUnreachableError } from "@/lib/ai/tools/utils/e2b-errors";
 import { validateImageBytes } from "@/lib/utils/image-validation";
 import {
   BROWSER_BRIDGE_CLOSED_EXIT,
@@ -131,7 +132,7 @@ export function browserRelayRenewFailureContext(error: unknown) {
         value <= 255
       )
         exitCode = value;
-    } else if (error instanceof TimeoutError) {
+    } else if (unwrapE2BUnreachableError(error) instanceof TimeoutError) {
       kind = "timeout";
     } else if (error instanceof Error) {
       kind = "other_error";
@@ -338,7 +339,8 @@ export function browserRelayStopFailureContext(
             ? Object.getOwnPropertyDescriptor(result, "exitCode")?.value
             : undefined,
         );
-      } else if (error instanceof TimeoutError) kind = "timeout";
+      } else if (unwrapE2BUnreachableError(error) instanceof TimeoutError)
+        kind = "timeout";
       else if (error instanceof BrowserPreviewUnavailable)
         kind = "preview_unavailable";
     } catch {
@@ -2310,7 +2312,7 @@ export async function captureBrowserFrame(
           }
         } else
           kind =
-            error instanceof TimeoutError
+            unwrapE2BUnreachableError(error) instanceof TimeoutError
               ? "timeout"
               : error instanceof BrowserPreviewUnavailable
                 ? "preview_unavailable"
