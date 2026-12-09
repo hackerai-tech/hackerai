@@ -56,6 +56,7 @@ export function DesktopUpdateRequired() {
   const [unopenedUrl, setUnopenedUrl] = useState<string | null>(null);
   const installing = useRef(false);
   const updateButton = useRef<HTMLButtonElement>(null);
+  const downloadButton = useRef<HTMLButtonElement>(null);
 
   const openExternally = useCallback((url: string) => {
     setUnopenedUrl(null);
@@ -130,6 +131,11 @@ export function DesktopUpdateRequired() {
     }
   }, []);
 
+  // The update button leaves once the install is done; keep focus inside.
+  useEffect(() => {
+    if (phase.kind === "restart_needed") downloadButton.current?.focus();
+  }, [phase.kind]);
+
   if (!version) return null;
 
   const busy = phase.kind === "downloading" || phase.kind === "installing";
@@ -174,6 +180,7 @@ export function DesktopUpdateRequired() {
         </AlertDialogHeader>
         <AlertDialogFooter>
           <Button
+            ref={downloadButton}
             variant="outline"
             onClick={() => {
               track("manual_download");
@@ -185,8 +192,13 @@ export function DesktopUpdateRequired() {
           {phase.kind !== "restart_needed" && (
             <Button
               ref={updateButton}
-              disabled={busy}
-              onClick={() => void installUpdate()}
+              // aria-disabled rather than disabled: a disabled button drops
+              // keyboard focus out of the dialog while the update runs.
+              aria-disabled={busy}
+              className="aria-disabled:pointer-events-none aria-disabled:opacity-50"
+              onClick={() => {
+                if (!busy) void installUpdate();
+              }}
             >
               {busy && <Loader2 className="size-4 animate-spin" />}
               {primaryLabel}

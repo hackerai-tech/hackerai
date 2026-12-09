@@ -160,6 +160,29 @@ describe("DesktopUpdateRequired", () => {
     expect(stages()).toContain("install_failed");
   });
 
+  it("keeps focus on the update button while it runs", async () => {
+    nativeVersion("0.0.81");
+    let finishDownload: () => void = () => undefined;
+    mockDownloadAndInstall.mockImplementation(
+      () => new Promise<void>((resolve) => (finishDownload = resolve)),
+    );
+    render(<DesktopUpdateRequired />);
+    const button = await screen.findByRole("button", {
+      name: "Update and restart",
+    });
+    await waitFor(() => expect(button).toHaveFocus());
+
+    fireEvent.click(button);
+    const busy = await screen.findByRole("button", { name: "Downloading…" });
+    expect(busy).toHaveAttribute("aria-disabled", "true");
+    expect(busy).toHaveFocus();
+    fireEvent.click(busy);
+    expect(mockCheck).toHaveBeenCalledTimes(1);
+
+    finishDownload();
+    await waitFor(() => expect(mockRelaunch).toHaveBeenCalledTimes(1));
+  });
+
   it("asks for a manual restart when the update installed but relaunch failed", async () => {
     nativeVersion("0.0.81");
     mockDownloadAndInstall.mockResolvedValue(undefined);
@@ -175,6 +198,9 @@ describe("DesktopUpdateRequired", () => {
     expect(
       screen.queryByRole("button", { name: /Update and restart|Try again/ }),
     ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Download installer" }),
+    ).toHaveFocus();
     expect(stages()).toContain("restart_failed");
   });
 
