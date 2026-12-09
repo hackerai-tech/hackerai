@@ -866,6 +866,121 @@ it("logs the failed-OPEN queue state in the final spare slot only, displacing no
   }
 });
 
+/** The helper's typed completed-OPEN status deadline, with its delivered progress. */
+const completedOpenContext: Partial<BrowserCaptureFailureContext> = {
+  capture_stage: "stream_status",
+  capture_error_kind: "command_exit",
+  capture_command_exit_code: 3,
+  capture_deadline_diagnostic_version: 1,
+  capture_deadline_phase: "awaiting_response",
+  capture_wrapper_receipt_version: 1,
+  capture_wrapper_action: "other",
+  capture_wrapper_phase: "completed",
+  capture_wrapper_exit_code: 1,
+  capture_wrapper_session_matches: true,
+  capture_wrapper_age: "older",
+  capture_open_receipt_version: 1,
+  capture_open_receipt_status: "recorded",
+  capture_open_phase: "completed",
+  capture_open_exit_code: 0,
+  capture_open_session_matches: true,
+  capture_open_age: "older",
+  capture_daemon_socket_queue_version: 1,
+  capture_daemon_socket_pending_count: 2,
+  capture_daemon_socket_held_count: 1,
+  capture_sdk_delivered_exit_progress_v1: "write_deadline",
+  capture_completed_open_preconnect_held_v1: "absent",
+};
+
+it.each([
+  ["no negotiation", ""],
+  ["an OPEN negotiation", "deferOpen=1&deferWait=1"],
+])(
+  "logs the completed-OPEN pre-connect state in the final spare slot only after %s, displacing nothing",
+  async (_case, query) => {
+    const filler = (count: number) =>
+      Object.fromEntries(
+        Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+      );
+    const base = await failedOpenGet(completedOpenContext, query);
+    expect(Object.entries(base).at(-1)).toEqual([
+      "capture_completed_open_preconnect_held_v1",
+      "absent",
+    ]);
+    expect(base).toMatchObject({
+      fresh_requested: true,
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      capture_daemon_socket_held_count: 1,
+    });
+    // Every other field, without the code, as the route logged it before.
+    const others = Object.keys(base).length - 1;
+    for (const [count, keeps] of [
+      [71 - others, true],
+      [72 - others, false],
+    ] as const) {
+      jest.mocked(phLogger.info).mockClear();
+      const fields = await failedOpenGet(
+        { ...filler(count), ...completedOpenContext },
+        query,
+      );
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(fields).toMatchObject({
+        ...filler(count),
+        capture_sdk_delivered_exit_progress_v1: "write_deadline",
+        request_id: previewRequestId,
+      });
+      if (keeps)
+        expect(Object.entries(fields).at(-1)).toEqual([
+          "capture_completed_open_preconnect_held_v1",
+          "absent",
+        ]);
+      else
+        expect(fields).not.toHaveProperty(
+          "capture_completed_open_preconnect_held_v1",
+        );
+    }
+  },
+);
+
+it.each<[string, Record<string, unknown>, boolean]>([
+  ["a nonfresh GET", {}, false],
+  [
+    "an unsupported value",
+    { capture_completed_open_preconnect_held_v1: "PRIVATE" },
+    true,
+  ],
+  ["a failed OPEN", { capture_open_exit_code: 1 }, true],
+  ["a lt5m OPEN", { capture_open_age: "lt5m" }, true],
+  ["a latest wrapper that exited 0", { capture_wrapper_exit_code: 0 }, true],
+  ["a lt5m latest wrapper", { capture_wrapper_age: "lt5m" }, true],
+  [
+    "a still-started latest wrapper",
+    { capture_wrapper_phase: "started", capture_wrapper_exit_code: "none" },
+    true,
+  ],
+  ["two held connections", { capture_daemon_socket_held_count: 2 }, true],
+  ["none pending", { capture_daemon_socket_pending_count: 0 }, true],
+  ["a connecting deadline", { capture_deadline_phase: "connecting" }, true],
+  ["another exit", { capture_command_exit_code: 6 }, true],
+  ["the fresh screenshot", { capture_stage: "fresh_screenshot" }, true],
+])(
+  "omits the completed-OPEN pre-connect state for %s, keeping the event otherwise unchanged",
+  async (_case, override, fresh) => {
+    const fields = await failedOpenGet(
+      { ...completedOpenContext, ...override },
+      "",
+      fresh,
+    );
+    expect(fields).not.toHaveProperty(
+      "capture_completed_open_preconnect_held_v1",
+    );
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+    });
+  },
+);
+
 /** A fresh GET capture's SDK stat rejection with its closed group. */
 const freshStatContext: Partial<BrowserCaptureFailureContext> = {
   capture_stage: "fresh_stat",

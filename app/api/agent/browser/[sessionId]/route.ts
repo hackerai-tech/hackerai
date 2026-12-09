@@ -237,6 +237,35 @@ function isFailedOpenStatusDeadline(context?: BrowserCaptureFailureContext) {
   );
 }
 
+/**
+ * A fresh status lookup's delivered helper deadline awaiting a response with one held
+ * beside at least one pending connection, after the selected session's older sticky OPEN
+ * that completed with exit 0 and its latest wrapper, an older completed other command
+ * that exited 1: the only scope of the completed-OPEN pre-connect code. A diagnostic
+ * scope, never a route decision.
+ */
+function isCompletedOpenStatusDeadline(context?: BrowserCaptureFailureContext) {
+  return (
+    context?.capture_stage === "stream_status" &&
+    context.capture_error_kind === "command_exit" &&
+    context.capture_command_exit_code === 3 &&
+    context.capture_deadline_phase === "awaiting_response" &&
+    context.capture_open_receipt_status === "recorded" &&
+    context.capture_open_phase === "completed" &&
+    context.capture_open_exit_code === 0 &&
+    context.capture_open_session_matches === true &&
+    context.capture_open_age === "older" &&
+    context.capture_wrapper_action === "other" &&
+    context.capture_wrapper_phase === "completed" &&
+    context.capture_wrapper_exit_code === 1 &&
+    context.capture_wrapper_session_matches === true &&
+    context.capture_wrapper_age === "older" &&
+    context.capture_daemon_socket_queue_version === 1 &&
+    (context.capture_daemon_socket_pending_count ?? 0) >= 1 &&
+    context.capture_daemon_socket_held_count === 1
+  );
+}
+
 const FRESH_STAT_OUTCOMES = new Set([
   "sdk_rejected",
   "size_rejected",
@@ -333,6 +362,8 @@ const unavailableGet = (
       capture_close_proof_failure_v1: closeProofFailure,
       capture_close_proof_publication_v1: closeProofPublication,
       capture_failed_open_listener_queue_v1: failedOpenListenerQueue,
+      // Appended after every other field below, in a slot still left.
+      capture_completed_open_preconnect_held_v1: completedOpenPreconnectHeld,
       capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
       capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
       // A route decision input, not part of the unavailable event.
@@ -481,11 +512,25 @@ const unavailableGet = (
       (stage === "connect_sandbox" &&
         browserSandboxLookupFailureContext(error)) ||
       {};
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const lookupFields = {
       ...bridgeFields,
       // Last and whole: only this GET's own lookup rejection, in slots still left.
       ...(Object.keys(bridgeFields).length + Object.keys(lookup).length <=
         MAX_BROWSER_PREVIEW_LOG_FIELDS && lookup),
+    };
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...lookupFields,
+      // Only a fresh GET's completed-OPEN status deadline, with or without a
+      // negotiated deferral, in a slot left after every other field.
+      ...(stage === "capture_frame" &&
+        (completedOpenPreconnectHeld === "present" ||
+          completedOpenPreconnectHeld === "absent") &&
+        request.nextUrl.searchParams.get("fresh") === "1" &&
+        isCompletedOpenStatusDeadline(captureContext) &&
+        Object.keys(lookupFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_completed_open_preconnect_held_v1:
+            completedOpenPreconnectHeld,
+        }),
     });
     after(async () => {
       try {
