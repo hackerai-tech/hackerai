@@ -4,9 +4,12 @@ import { useState } from "react";
 import { setMockQueryResult } from "@/__mocks__/convex-react";
 import {
   SAVED_LOGIN_REAUTH_TTL_MS,
+  adoptPendingSavedLoginReauthChatId,
   bindSavedLoginReauthChat,
   clearSavedLoginReauth,
+  disarmPendingSavedLoginReauthHandoff,
   getSavedLoginReauth,
+  hasPendingSavedLoginReauthCloud,
   savedLoginRequestFields,
   startSavedLoginReauth,
   type SavedLoginSummary,
@@ -238,7 +241,7 @@ describe("SaveLoginFields", () => {
     const target = savedLogin();
     mockLogins = [target];
     setMockQueryResult({ id: "chat-1", project_id: "projects:a" });
-    startSavedLoginReauth(target);
+    startSavedLoginReauth(target, "chat-1");
     render(<Harness />);
     await waitFor(() => {
       const value = JSON.parse(screen.getByTestId("draft").textContent!);
@@ -275,7 +278,7 @@ describe("SaveLoginFields", () => {
       name: "Project viewer",
     });
     mockLogins = [projectLogin];
-    startSavedLoginReauth(projectLogin);
+    startSavedLoginReauth(projectLogin, "chat-proj");
 
     // Outside the project (personal chat): must not prefill or offer it.
     setMockQueryResult({ id: "chat-personal" });
@@ -285,7 +288,7 @@ describe("SaveLoginFields", () => {
     expect(personalDraft.replaceSavedLoginId).toBeUndefined();
     unmount();
 
-    // Inside the matching project: prefills with project scope and id.
+    // Inside the matching project and created chat: prefills with project scope and id.
     setMockQueryResult({ id: "chat-proj", project_id: "projects:a" });
     render(<Harness chatId="chat-proj" />);
     await waitFor(() => {
@@ -301,7 +304,7 @@ describe("SaveLoginFields", () => {
   it("clears a Sign in again target that was deleted before exit", async () => {
     const gone = savedLogin();
     mockLogins = [];
-    startSavedLoginReauth(gone);
+    startSavedLoginReauth(gone, "chat-1");
     render(<Harness />);
     await waitFor(() => expect(getSavedLoginReauth()).toBeNull());
     const value = JSON.parse(screen.getByTestId("draft").textContent!);
@@ -328,26 +331,153 @@ describe("SaveLoginFields", () => {
       .mockReturnValue(Date.now() + SAVED_LOGIN_REAUTH_TTL_MS + 1000);
     try {
       expect(getSavedLoginReauth()).toBeNull();
-      render(<Harness chatId="chat-reauth" />);
+      const { unmount: unmountExpired } = render(
+        <Harness chatId="chat-reauth" />,
+      );
       const expired = JSON.parse(screen.getByTestId("draft").textContent!);
       expect(expired.save).toBe(false);
       expect(expired.replaceSavedLoginId).toBeUndefined();
+      unmountExpired();
     } finally {
       nowSpy.mockRestore();
       // Keep bindSavedLoginReauthChat exercised for no-op on empty chatId.
       bindSavedLoginReauthChat("");
     }
+  });
 
-    // Sending an Agent message outside a project target's project clears it instead of binding.
-    startSavedLoginReauth(
+  it("never binds or prefills another chat reached by back/forward within TTL (personal and project)", () => {
+    const personal = savedLogin();
+    mockLogins = [personal];
+    startSavedLoginReauth(personal);
+
+    // Reaching an existing chat via back/forward disarms handoff without clearing the target.
+    disarmPendingSavedLoginReauthHandoff("chat-existing");
+    expect(hasPendingSavedLoginReauthCloud()).toBe(false);
+    expect(
+      adoptPendingSavedLoginReauthChatId(null, () => "chat-new-other"),
+    ).toBeNull();
+    savedLoginRequestFields("chat-existing", "agent", null, {
+      isNewChat: false,
+    });
+    expect(getSavedLoginReauth()?.savedLoginId).toBe("saved_logins:1");
+    expect(getSavedLoginReauth()?.chatId).toBeUndefined();
+
+    // Unbound target must not prefill in the back/forward chat.
+    setMockQueryResult({ id: "chat-existing" });
+    const first = render(<Harness chatId="chat-existing" />);
+    const firstDraft = JSON.parse(screen.getByTestId("draft").textContent!);
+    expect(firstDraft.save).toBe(false);
+    expect(firstDraft.replaceSavedLoginId).toBeUndefined();
+    first.unmount();
+
+    // Project-scoped target: back/forward to an existing chat even in the SAME project
+    // or a wrong project must neither bind nor prefill.
+    const projectLogin = savedLogin({
+      _id: "saved_logins:p2" as SavedLoginSummary["_id"],
+      scope: "project",
+      project_id: "projects:a" as SavedLoginSummary["project_id"],
+    });
+    mockLogins = [projectLogin];
+    startSavedLoginReauth(projectLogin);
+    expect(
+      adoptPendingSavedLoginReauthChatId("projects:other", () => "chat-wrong"),
+    ).toBeNull();
+    expect(
+      adoptPendingSavedLoginReauthChatId(null, () => "chat-personal"),
+    ).toBeNull();
+
+    // Existing chat in the same project reached via back/forward.
+    disarmPendingSavedLoginReauthHandoff("chat-existing-proj");
+    savedLoginRequestFields("chat-existing-proj", "agent", "projects:a", {
+      isNewChat: false,
+    });
+    expect(getSavedLoginReauth()?.chatId).toBeUndefined();
+    setMockQueryResult({ id: "chat-existing-proj", project_id: "projects:a" });
+    const second = render(<Harness chatId="chat-existing-proj" />);
+    const secondDraft = JSON.parse(screen.getByTestId("draft").textContent!);
+    expect(secondDraft.save).toBe(false);
+    expect(secondDraft.replaceSavedLoginId).toBeUndefined();
+    second.unmount();
+
+    // A mounted draft that switches project scope before sending detaches so it cannot prefill.
+    startSavedLoginReauth(projectLogin, "chat-draft");
+    savedLoginRequestFields("chat-draft", "agent", "projects:other", {
+      isNewChat: true,
+    });
+    expect(getSavedLoginReauth()?.chatId).toBeUndefined();
+    setMockQueryResult({ id: "chat-draft", project_id: "projects:a" });
+    const third = render(<Harness chatId="chat-draft" />);
+    const thirdDraft = JSON.parse(screen.getByTestId("draft").textContent!);
+    expect(thirdDraft.save).toBe(false);
+    expect(thirdDraft.replaceSavedLoginId).toBeUndefined();
+    third.unmount();
+  });
+
+  it("never binds or prefills a chat reached via pasted URL reload within TTL (personal and project)", () => {
+    const checkPastedUrlReload = (
+      target: SavedLoginSummary,
+      projectId: string | null,
+    ) => {
+      startSavedLoginReauth(target);
+      jest.isolateModules(() => {
+        const reloaded = jest.requireActual(
+          "@/app/hooks/useSavedLogins",
+        ) as typeof import("@/app/hooks/useSavedLogins");
+        // sessionStorage retains the pending target within the 30-min TTL,
+        // while the in-memory handoff is gone after a full document reload.
+        expect(reloaded.getSavedLoginReauth()?.savedLoginId).toBe(target._id);
+        expect(reloaded.getSavedLoginReauth()?.chatId).toBeUndefined();
+        expect(reloaded.hasPendingSavedLoginReauthCloud()).toBe(false);
+        expect(
+          reloaded.adoptPendingSavedLoginReauthChatId(
+            projectId,
+            () => "chat-pasted-new",
+          ),
+        ).toBeNull();
+
+        // Sending in a pasted existing chat or a pasted new-chat URL must not bind.
+        reloaded.savedLoginRequestFields(
+          "chat-pasted-existing",
+          "agent",
+          projectId,
+          {
+            isNewChat: false,
+          },
+        );
+        reloaded.savedLoginRequestFields(
+          "chat-pasted-new",
+          "agent",
+          projectId,
+          {
+            isNewChat: true,
+          },
+        );
+        expect(reloaded.getSavedLoginReauth()?.chatId).toBeUndefined();
+      });
+
+      // Unbound target reloaded into another chat must not prefill SaveLoginFields.
+      mockLogins = [target];
+      setMockQueryResult(
+        projectId
+          ? { id: "chat-pasted-existing", project_id: projectId }
+          : { id: "chat-pasted-existing" },
+      );
+      const { unmount } = render(<Harness chatId="chat-pasted-existing" />);
+      const pastedDraft = JSON.parse(screen.getByTestId("draft").textContent!);
+      expect(pastedDraft.save).toBe(false);
+      expect(pastedDraft.replaceSavedLoginId).toBeUndefined();
+      unmount();
+    };
+
+    checkPastedUrlReload(savedLogin(), null);
+    checkPastedUrlReload(
       savedLogin({
-        _id: "saved_logins:p2" as SavedLoginSummary["_id"],
+        _id: "saved_logins:p3" as SavedLoginSummary["_id"],
         scope: "project",
         project_id: "projects:a" as SavedLoginSummary["project_id"],
       }),
+      "projects:a",
     );
-    savedLoginRequestFields("chat-wrong-project", "agent", "projects:other");
-    expect(getSavedLoginReauth()).toBeNull();
   });
 });
 

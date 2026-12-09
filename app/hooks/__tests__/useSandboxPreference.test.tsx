@@ -2522,6 +2522,34 @@ describe("useSandboxPreference with Sign in again", () => {
         fresh.result.current.resetSandboxPreference();
       });
       expect(fresh.result.current.sandboxPreference).toBe(savedDefault);
+
+      // When Sign in again already received a created chatId from initializeNewChat,
+      // Cloud still survives mount/reset until first send or back/forward away.
+      act(() => {
+        startSavedLoginReauth(
+          {
+            _id: "saved_logins:2" as never,
+            scope: "personal",
+            name: "Staging admin",
+            account_role: "admin",
+            origins: ["https://staging.example.test"],
+            status: "logged_out",
+            cookie_count: 1,
+            storage_origin_count: 0,
+            state_bytes: 100,
+            created_at: 1,
+            updated_at: 1,
+          },
+          "chat-created",
+        );
+        fresh.result.current.resetSandboxPreference();
+      });
+      expect(fresh.result.current.sandboxPreference).toBe("e2b");
+      act(() => {
+        savedLoginRequestFields("chat-created", "agent");
+        fresh.result.current.resetSandboxPreference();
+      });
+      expect(fresh.result.current.sandboxPreference).toBe(savedDefault);
       fresh.unmount();
     },
   );

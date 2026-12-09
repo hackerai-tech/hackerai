@@ -153,8 +153,7 @@ export function SaveLoginFields({
       login.scope === "personal" ||
       (projectId !== undefined && login.project_id === projectId),
   );
-  const reauthMatchesChat =
-    reauth !== null && (!reauth.chatId || reauth.chatId === chatId);
+  const reauthMatchesChat = reauth !== null && reauth.chatId === chatId;
   const reauthInScope =
     reauthMatchesChat &&
     (reauth.scope === "personal" ||

@@ -256,6 +256,16 @@ it("starts Sign in again for a project login inside that project's scope", async
   expect(onClose).toHaveBeenCalledTimes(1);
 });
 
+it("records the created chat id on the Sign in again target when initializeNewChat returns one", async () => {
+  const user = userEvent.setup();
+  mockGlobal.initializeNewChat.mockReturnValueOnce("chat-created-1");
+  render(<SavedLoginsTab />);
+  await user.click(
+    screen.getByRole("button", { name: "Sign in again for Staging admin" }),
+  );
+  expect(getSavedLoginReauth()?.chatId).toBe("chat-created-1");
+});
+
 it("explains how to add the first login", () => {
   mockState = { enabled: true, logins: [] };
   render(<SavedLoginsTab />);

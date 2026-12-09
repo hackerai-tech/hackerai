@@ -3496,21 +3496,24 @@ describe("saving the login on exit", () => {
 
   it("sends replaceSavedLoginId and clears reauth only on save success, keeping it retryable after failed saves", async () => {
     mockSavedLoginsEnabled = true;
-    startSavedLoginReauth({
-      _id: "saved_logins:1" as SavedLoginSummary["_id"],
-      scope: "personal",
-      name: "Staging admin",
-      account_role: "admin",
-      origins: ["https://staging.example.test"],
-      check_path: "/secure",
-      identity_marker: "Welcome",
-      status: "logged_out",
-      cookie_count: 1,
-      storage_origin_count: 0,
-      state_bytes: 100,
-      created_at: 1,
-      updated_at: 1,
-    });
+    startSavedLoginReauth(
+      {
+        _id: "saved_logins:1" as SavedLoginSummary["_id"],
+        scope: "personal",
+        name: "Staging admin",
+        account_role: "admin",
+        origins: ["https://staging.example.test"],
+        check_path: "/secure",
+        identity_marker: "Welcome",
+        status: "logged_out",
+        cookie_count: 1,
+        storage_origin_count: 0,
+        state_bytes: 100,
+        created_at: 1,
+        updated_at: 1,
+      },
+      "chat",
+    );
     try {
       const view = render(
         <AgentBrowserPreview
@@ -3592,19 +3595,22 @@ describe("saving the login on exit", () => {
   });
 
   it("clears reauth and explains when the target login was deleted before the worker wrote", async () => {
-    startSavedLoginReauth({
-      _id: "saved_logins:1" as SavedLoginSummary["_id"],
-      scope: "personal",
-      name: "Staging admin",
-      account_role: "admin",
-      origins: ["https://staging.example.test"],
-      status: "logged_out",
-      cookie_count: 1,
-      storage_origin_count: 0,
-      state_bytes: 100,
-      created_at: 1,
-      updated_at: 1,
-    });
+    startSavedLoginReauth(
+      {
+        _id: "saved_logins:1" as SavedLoginSummary["_id"],
+        scope: "personal",
+        name: "Staging admin",
+        account_role: "admin",
+        origins: ["https://staging.example.test"],
+        status: "logged_out",
+        cookie_count: 1,
+        storage_origin_count: 0,
+        state_bytes: 100,
+        created_at: 1,
+        updated_at: 1,
+      },
+      "chat",
+    );
     try {
       mockSession = {
         sessionId: "session-a",
@@ -3622,10 +3628,8 @@ describe("saving the login on exit", () => {
     }
   });
 
-  it("does not clear a Sign in again target bound to another chat", async () => {
-    const { bindSavedLoginReauthChat } =
-      require("@/app/hooks/useSavedLogins") as typeof import("@/app/hooks/useSavedLogins");
-    startSavedLoginReauth({
+  it("does not clear a pending or other-chat Sign in again target from an unrelated chat preview", async () => {
+    const target: SavedLoginSummary = {
       _id: "saved_logins:1" as SavedLoginSummary["_id"],
       scope: "personal",
       name: "Staging admin",
@@ -3637,9 +3641,43 @@ describe("saving the login on exit", () => {
       state_bytes: 100,
       created_at: 1,
       updated_at: 1,
-    });
-    bindSavedLoginReauthChat("chat-reauth");
+    };
     try {
+      // Unbound pending target must survive another chat's old saved and not_found previews.
+      startSavedLoginReauth(target);
+      mockSession = {
+        sessionId: "session-other",
+        state: "agent",
+        loginSave: { status: "saved" },
+      };
+      const view = render(
+        <AgentBrowserPreview
+          chatId="chat-other"
+          agentId="parent"
+          liveSelection
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()?.savedLoginId).toBe("saved_logins:1");
+
+      mockSession = {
+        sessionId: "session-other",
+        state: "agent",
+        loginSave: { status: "failed", code: "not_found" },
+      };
+      view.rerender(
+        <AgentBrowserPreview
+          chatId="chat-other"
+          agentId="parent"
+          liveSelection
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()?.savedLoginId).toBe("saved_logins:1");
+      view.unmount();
+
+      // Bound target must also survive another chat's saved preview.
+      startSavedLoginReauth(target, "chat-reauth");
       mockSession = {
         sessionId: "session-other",
         state: "agent",

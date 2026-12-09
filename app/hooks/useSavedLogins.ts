@@ -131,9 +131,10 @@ export function savedLoginRequestFields(
   chatId: string,
   mode: unknown,
   projectId?: string | null,
+  options?: { isNewChat?: boolean },
 ) {
   if (isAgentMode(mode as ChatMode)) {
-    bindSavedLoginReauthChat(chatId, projectId);
+    bindSavedLoginReauthChat(chatId, projectId, options);
   }
   const ids = getPendingSavedLoginIds(chatId);
   return ids.length && isAgentMode(mode as ChatMode)
@@ -145,7 +146,20 @@ export function savedLoginRequestFields(
 // exit so saving replaces the existing login row in place with the same id.
 const REAUTH_STORAGE_KEY = "hackerai:saved-login-reauth";
 let reauthTarget: SavedLoginReauthTarget | null | undefined = undefined;
+// In-memory-only handoff marker set when Sign in again starts in this tab and
+// cleared on first Agent send, any navigation to another chat, or full reload.
+// Never persisted to sessionStorage so pasted URLs cannot adopt/bind a target.
+let pendingReauthHandoff = false;
 const reauthListeners = new Set<() => void>();
+
+function reauthMatchesScope(
+  target: SavedLoginReauthTarget,
+  projectId?: string | null,
+): boolean {
+  return target.scope === "project"
+    ? Boolean(projectId) && target.projectId === projectId
+    : !projectId;
+}
 
 function isReauthExpired(target: SavedLoginReauthTarget, now = Date.now()) {
   return (
@@ -217,6 +231,7 @@ function loadReauthTarget(): SavedLoginReauthTarget | null {
   if (reauthTarget !== undefined) {
     if (reauthTarget && isReauthExpired(reauthTarget)) {
       reauthTarget = null;
+      pendingReauthHandoff = false;
       persistReauthTarget(null);
     }
     return reauthTarget;
@@ -244,7 +259,10 @@ function notifyReauth() {
 export const getSavedLoginReauth = (): SavedLoginReauthTarget | null =>
   loadReauthTarget();
 
-export function startSavedLoginReauth(login: SavedLoginSummary) {
+export function startSavedLoginReauth(
+  login: SavedLoginSummary,
+  chatId?: string,
+) {
   const next: SavedLoginReauthTarget = {
     savedLoginId: login._id,
     scope: login.scope,
@@ -257,30 +275,99 @@ export function startSavedLoginReauth(login: SavedLoginSummary) {
     ...(login.check_path ? { checkPath: login.check_path } : {}),
     ...(login.identity_marker ? { identityMarker: login.identity_marker } : {}),
     startedAt: Date.now(),
+    ...(chatId ? { chatId } : {}),
   };
   reauthTarget = next;
+  pendingReauthHandoff = true;
   persistReauthTarget(next);
   notifyReauth();
 }
 
-/** Binds an unbound Sign in again target to a matching-scope chat on first send. */
+/** True only while a newly started Sign in again flow is entering its new chat. */
+export function hasPendingSavedLoginReauthCloud(): boolean {
+  if (!pendingReauthHandoff) return false;
+  if (!loadReauthTarget()) {
+    pendingReauthHandoff = false;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Claims the chat id for a newly mounted Sign in again new chat (`/` or
+ * `/?project=<id>`). Returns null on pasted URLs, back/forward traversals,
+ * or scope mismatches so unrelated chats never adopt the pending target.
+ */
+export function adoptPendingSavedLoginReauthChatId(
+  projectId: string | null | undefined,
+  createChatId: () => string,
+): string | null {
+  if (!pendingReauthHandoff) return null;
+  const current = loadReauthTarget();
+  if (!current) {
+    pendingReauthHandoff = false;
+    return null;
+  }
+  if (!reauthMatchesScope(current, projectId)) return null;
+  if (current.chatId) return current.chatId;
+  const chatId = createChatId();
+  reauthTarget = { ...current, chatId };
+  persistReauthTarget(reauthTarget);
+  notifyReauth();
+  return chatId;
+}
+
+/**
+ * Ends the one-shot new-chat handoff when the user navigates to another chat
+ * (for example via browser back/forward) without clearing the target itself.
+ */
+export function disarmPendingSavedLoginReauthHandoff(routeChatId?: string) {
+  if (!pendingReauthHandoff) return;
+  const current = loadReauthTarget();
+  if (!current || !routeChatId || current.chatId !== routeChatId) {
+    pendingReauthHandoff = false;
+  }
+}
+
+/**
+ * Binds (or confirms) a Sign in again target on the first Agent send of the
+ * new chat created by that flow. Existing chats (e.g. reached by back/forward
+ * or a pasted URL), full-page reloads, and scope mismatches never bind it.
+ */
 export function bindSavedLoginReauthChat(
   chatId: string,
   projectId?: string | null,
+  { isNewChat = true }: { isNewChat?: boolean } = {},
 ) {
   if (!chatId) return;
   const current = loadReauthTarget();
-  if (!current || current.chatId) return;
-  if (current.scope === "project" && current.projectId !== projectId) {
-    clearSavedLoginReauth();
+  if (!current) {
+    pendingReauthHandoff = false;
     return;
   }
+  if (!isNewChat) return;
+  if (current.chatId) {
+    if (current.chatId !== chatId) return;
+    pendingReauthHandoff = false;
+    if (!reauthMatchesScope(current, projectId)) {
+      const { chatId: _detached, ...rest } = current;
+      reauthTarget = rest;
+      persistReauthTarget(reauthTarget);
+      notifyReauth();
+    }
+    return;
+  }
+  if (!pendingReauthHandoff || !reauthMatchesScope(current, projectId)) {
+    return;
+  }
+  pendingReauthHandoff = false;
   reauthTarget = { ...current, chatId };
   persistReauthTarget(reauthTarget);
   notifyReauth();
 }
 
 export function clearSavedLoginReauth() {
+  pendingReauthHandoff = false;
   if (reauthTarget === null) {
     persistReauthTarget(null);
     return;

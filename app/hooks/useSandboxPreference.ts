@@ -28,7 +28,7 @@ import {
   subscribeAuthenticatedAnalytics,
 } from "@/lib/analytics/client";
 import { isEnvironmentPreference } from "@/lib/sandbox/environment";
-import { getSavedLoginReauth } from "@/app/hooks/useSavedLogins";
+import { hasPendingSavedLoginReauthCloud } from "@/app/hooks/useSavedLogins";
 import { isUnauthenticatedConvexError } from "@/lib/auth/expected-auth-errors";
 import { DesktopRelayTelemetry } from "@/lib/analytics/desktop-relay";
 import {
@@ -469,10 +469,11 @@ export function useSandboxPreference(
   );
   const [sandboxPreference, setSandboxPreferenceState] =
     useState<SandboxPreference>(() => {
-      const reauth = getSavedLoginReauth();
-      // A pending unbound Sign in again flow starts its first chat in Cloud
+      // A pending Sign in again flow starts its created chat in Cloud
       // without changing the user's remembered default for later new chats.
-      return reauth && !reauth.chatId ? "e2b" : newChatPreferenceRef.current;
+      return hasPendingSavedLoginReauthCloud()
+        ? "e2b"
+        : newChatPreferenceRef.current;
     });
 
   const [hasExplicitSandboxPreference, setHasExplicitSandboxPreference] =
@@ -889,9 +890,8 @@ export function useSandboxPreference(
   );
 
   const resetSandboxPreference = useCallback(() => {
-    const reauth = getSavedLoginReauth();
     setSandboxPreferenceState(
-      reauth && !reauth.chatId ? "e2b" : newChatPreferenceRef.current,
+      hasPendingSavedLoginReauthCloud() ? "e2b" : newChatPreferenceRef.current,
     );
   }, []);
 

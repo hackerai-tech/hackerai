@@ -371,7 +371,7 @@ interface GlobalStateType {
   closeSidebar: () => void;
   toggleChatSidebar: () => void;
   initializeChat: (chatId: string, fromRoute?: boolean) => void;
-  initializeNewChat: () => void;
+  initializeNewChat: () => string | void;
   // Tracks chat navigation before its destination route commits.
   markChatNavigationStarted: () => void;
   getChatNavigationRevision: () => number;
@@ -389,7 +389,7 @@ interface GlobalStateType {
   setMigrateFromPentestgptDialogOpen: (open: boolean) => void;
 
   // Register a chat reset function that will be invoked on initializeNewChat
-  setChatReset: (fn: (() => void) | null) => void;
+  setChatReset: (fn: (() => string | void) | null) => void;
   // Register stream cleanup that runs before navigating to another chat
   setChatNavigationHandler: (fn: ((nextChatId: string) => void) | null) => void;
 }
@@ -754,7 +754,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     },
     [],
   );
-  const chatResetRef = useRef<(() => void) | null>(null);
+  const chatResetRef = useRef<(() => string | void) | null>(null);
   const chatNavigationHandlerRef = useRef<
     ((nextChatId: string) => void) | null
   >(null);
@@ -2138,13 +2138,18 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     markChatNavigationStarted();
     clearSavedLoginReauth();
     // Allow chat component to reset its local state immediately
+    let nextChatId: string | undefined;
     if (chatResetRef.current) {
-      chatResetRef.current();
+      const created = chatResetRef.current();
+      if (typeof created === "string" && created) {
+        nextChatId = created;
+      }
     }
     setTodos([]);
     setIsTodoPanelExpanded(false);
     setActiveProjectId(null);
     resetSandboxPreference();
+    return nextChatId;
   }, [markChatNavigationStarted, resetSandboxPreference]);
 
   const getChatNavigationRevision = useCallback(
@@ -2152,7 +2157,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     [],
   );
 
-  const setChatReset = useCallback((fn: (() => void) | null) => {
+  const setChatReset = useCallback((fn: (() => string | void) | null) => {
     chatResetRef.current = fn;
   }, []);
 

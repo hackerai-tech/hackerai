@@ -163,7 +163,11 @@ import { finalizeNewChatRoute, getRouteChatIdFromPathname } from "./chat-route";
 import { ChatPerformanceTracker } from "@/lib/analytics/chat-performance";
 import { useChatPerformance } from "@/app/hooks/useChatPerformance";
 import { useBrowserResponsiveness } from "@/app/hooks/useBrowserResponsiveness";
-import { savedLoginRequestFields } from "@/app/hooks/useSavedLogins";
+import {
+  adoptPendingSavedLoginReauthChatId,
+  disarmPendingSavedLoginReauthHandoff,
+  savedLoginRequestFields,
+} from "@/app/hooks/useSavedLogins";
 
 import { HackingSuggestions } from "./HackingSuggestions";
 
@@ -1430,6 +1434,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
               id,
               body?.mode,
               activeProjectIdRef.current,
+              { isNewChat: !isExistingChatRef.current },
             ),
           },
         };
@@ -2193,7 +2198,15 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       return;
     }
 
-    const nextChatId = routeChatId ?? uuidv4();
+    if (routeChatId || !isInitialSync) {
+      disarmPendingSavedLoginReauthHandoff(routeChatId);
+    }
+    const nextChatId =
+      routeChatId ??
+      (isInitialSync
+        ? adoptPendingSavedLoginReauthChatId(activeProjectIdRef.current, uuidv4)
+        : null) ??
+      uuidv4();
     // Back/Forward can switch chats within the same mounted home page.
     if (!isInitialSync && activeChatIdRef.current !== nextChatId) {
       stopActiveBrowserStream(nextChatId);
@@ -2207,6 +2220,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     setRouteAdoptedChatId(routeChatId);
   }, [
     routeChatId,
+    activeProjectIdRef,
     committedChatIdRef,
     resetSandboxPreference,
     setStreamedTitle,
@@ -2583,6 +2597,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       dispatchStreaming({ type: "RESET_ON_FINISH" });
       setHasUserDismissedRateLimitWarning(false);
       resetAutoContinueCount();
+      return nextChatId;
     };
     setChatReset(reset);
     return () => setChatReset(null);

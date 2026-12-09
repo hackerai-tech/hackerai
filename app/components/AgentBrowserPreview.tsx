@@ -808,7 +808,7 @@ export function AgentBrowserPreview({
   useEffect(() => {
     if (loginSaveStatus !== "saved" && loginSaveCode !== "not_found") return;
     const reauth = getSavedLoginReauth();
-    if (reauth && (!reauth.chatId || reauth.chatId === chatId)) {
+    if (reauth && reauth.chatId === chatId) {
       clearSavedLoginReauth();
     }
   }, [chatId, loginSaveStatus, loginSaveCode]);
