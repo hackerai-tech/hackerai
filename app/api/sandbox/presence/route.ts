@@ -13,7 +13,7 @@ import { api } from "@/convex/_generated/api";
 import { phLogger } from "@/lib/posthog/server";
 import { sandboxConnectionChannel } from "@/lib/centrifugo/types";
 import {
-  LOCAL_SANDBOX_PRESENCE_GRACE_MS,
+  LOCAL_SANDBOX_RETIRE_AFTER_MS,
   presenceHasConnectionId,
 } from "@/lib/centrifugo/presence";
 
@@ -147,16 +147,16 @@ async function handlePresence(request: NextRequest) {
   }));
 
   // Disconnect stale connections in Convex (connected in DB but not in presence).
-  // Skip rows whose lastSeen is within the grace window — covers the race where a
-  // client has just inserted its row but hasn't finished subscribing to Centrifugo,
-  // and brief WebSocket reconnects on healthy clients (last_heartbeat is bumped on
-  // a lightweight client heartbeat).
+  // Skip rows heard from recently — covers the race where a client has just
+  // inserted its row but hasn't finished subscribing to Centrifugo, brief
+  // WebSocket reconnects on healthy clients (last_heartbeat is bumped on a
+  // lightweight client heartbeat), and a run still waiting for its host.
   if (presenceReliable) {
     const now = Date.now();
     const stale = connections.filter(
       (conn) =>
         !onlineConnectionIds.has(conn.connectionId) &&
-        now - conn.lastSeen > LOCAL_SANDBOX_PRESENCE_GRACE_MS,
+        now - conn.lastSeen > LOCAL_SANDBOX_RETIRE_AFTER_MS,
     );
     if (stale.length > 0) {
       const results = await Promise.allSettled(

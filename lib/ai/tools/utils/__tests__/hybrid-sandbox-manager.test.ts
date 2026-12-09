@@ -56,6 +56,7 @@ import {
   isSameLocalMachine,
   LOCAL_SANDBOX_PRESENCE_GRACE_MS,
 } from "../hybrid-sandbox-manager";
+import { LOCAL_SANDBOX_RETIRE_AFTER_MS } from "@/lib/centrifugo/presence";
 import {
   assertAgentApprovalSandboxIdentity,
   assertLocalSandboxFallbackAllowed,
@@ -148,6 +149,51 @@ describe("filterConnectionsByPresence", () => {
 
     expect(result.availableConnections).toEqual([live]);
     expect(result.staleConnections).toEqual([stale]);
+  });
+
+  it("retires a stale connection only once no run can still be waiting for it", () => {
+    const now = 1_000_000;
+    const waitable = makeConnection({
+      connectionId: "conn-waitable",
+      lastSeen: now - LOCAL_SANDBOX_RETIRE_AFTER_MS,
+    });
+    const abandoned = makeConnection({
+      connectionId: "conn-abandoned",
+      lastSeen: now - LOCAL_SANDBOX_RETIRE_AFTER_MS - 1,
+    });
+
+    const result = filterConnectionsByPresence(
+      [waitable, abandoned],
+      new Set(),
+      now,
+    );
+
+    expect(result.availableConnections).toEqual([]);
+    expect(result.staleConnections).toEqual([waitable, abandoned]);
+    expect(result.retiredConnections).toEqual([abandoned]);
+  });
+
+  it("keeps the run's watched connection for its watcher to recover or end", () => {
+    const now = 1_000_000;
+    const watched = makeConnection({
+      connectionId: "conn-watched",
+      lastSeen: now - LOCAL_SANDBOX_RETIRE_AFTER_MS - 1,
+    });
+    const other = makeConnection({
+      connectionId: "conn-other",
+      lastSeen: now - LOCAL_SANDBOX_RETIRE_AFTER_MS - 1,
+    });
+
+    const result = filterConnectionsByPresence(
+      [watched, other],
+      new Set(),
+      now,
+      { watchedConnectionId: "conn-watched" },
+    );
+
+    expect(result.availableConnections).toEqual([watched]);
+    expect(result.staleConnections).toEqual([other]);
+    expect(result.retiredConnections).toEqual([other]);
   });
 });
 
