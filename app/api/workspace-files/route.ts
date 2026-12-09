@@ -21,6 +21,7 @@ import {
 import type { ReceiverCleanupReason } from "@/lib/centrifugo/receiver-diagnostics";
 import { getE2BConnectConflictMessageSignal } from "@/lib/ai/tools/utils/e2b-errors";
 import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
+import { E2B_TIMEOUT_ORIGINS } from "@/lib/ai/tools/utils/e2b-timeout-origin";
 import { accessCloudWorkspaceFiles } from "@/lib/sandbox/cloud-workspace-files";
 import {
   RECOVERY_WORKSPACE_PHASES,
@@ -237,6 +238,32 @@ function describeCloudConnect(
   }
 }
 
+const READER_SDK_PHASES = new Set<string>(["start", "wait"]);
+const TIMEOUT_ORIGINS = new Set<string>(E2B_TIMEOUT_ORIGINS);
+
+/** Which pinned-SDK call (start or wait) rejected an unexpected Cloud list or
+ * resume reader run with this exact SDK TimeoutError, and its closed origin
+ * hint. Any other rejection, or an unreadable record, omits both fields. */
+function describeCloudReaderTimeout(
+  error: unknown,
+  access: WorkspaceAccess,
+): Diagnostics {
+  try {
+    const timeout = access.cloudReaderTimeout?.(error);
+    if (!timeout) return {};
+    const { phase, timeoutOrigin } = timeout;
+    return READER_SDK_PHASES.has(phase) && TIMEOUT_ORIGINS.has(timeoutOrigin)
+      ? {
+          cloud_reader_sdk_phase_v1: phase,
+          cloud_reader_timeout_origin_v1: timeoutOrigin,
+        }
+      : {};
+  } catch {
+    // Optional detail must not drop the existing rejection fields.
+    return {};
+  }
+}
+
 function logRejection(
   status: number,
   action: string | undefined,
@@ -358,6 +385,11 @@ function describeFailure(
           access.step === "connect" &&
           action === "resume"
             ? describeCloudConnect(error, access)
+            : {}),
+          ...(access.reader === "cloud" &&
+          access.step === "run_reader" &&
+          (action === "list" || action === "resume")
+            ? describeCloudReaderTimeout(error, access)
             : {}),
         }
       : {}),

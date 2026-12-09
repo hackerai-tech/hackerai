@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { E2BTimeoutOrigin } from "@/lib/ai/tools/utils/e2b-timeout-origin";
 
 export const WORKSPACE_DOWNLOAD_LIMIT = 50 * 1024 * 1024;
 export const WORKSPACE_PREVIEW_LIMIT = 256 * 1024;
@@ -127,6 +128,12 @@ export type WorkspaceAccessProgress = {
    * set after owner/template validation and the availability fence. Call it
    * only for a qualifying connect failure; the raw ID never leaves the adapter. */
   connectTargetFingerprint?: () => string | null;
+  /** Cloud list/resume only: set by the reader run when the pinned SDK's start
+   * or wait rejected with an SDK TimeoutError. Returns closed labels only for
+   * that exact rejection instance. Only the labels are returned to the log. */
+  cloudReaderTimeout?: (
+    rejection: unknown,
+  ) => { phase: "start" | "wait"; timeoutOrigin: E2BTimeoutOrigin } | undefined;
 };
 
 export class WorkspaceFileError extends Error {

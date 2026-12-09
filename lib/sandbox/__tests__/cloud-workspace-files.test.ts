@@ -21,7 +21,15 @@ jest.mock("@/lib/ai/tools/utils/cloud-workspace-guard", () => ({
 }));
 const input = (extra = {}) =>
   workspaceRequest.parse({ chatId: "chat", action: "list", ...extra });
+// The reader's outcome. Like the SDK's Commands.run, a background run returns
+// a handle whose wait settles with it; a foreground run settles directly.
 const run = jest.fn();
+const commands = {
+  run: async (cmd: string, opts?: { background?: boolean }) => {
+    const result = run(cmd, opts);
+    return opts?.background ? { wait: () => result } : result;
+  },
+};
 beforeEach(() => {
   jest.resetAllMocks();
   jest.mocked(readCloudWorkspaceState).mockResolvedValue(null);
@@ -30,7 +38,7 @@ beforeEach(() => {
     state: "running",
     metadata: { userID: "owner", template: "terminal-agent-sandbox" },
   } as any);
-  jest.mocked(Sandbox.connect).mockResolvedValue({ commands: { run } } as any);
+  jest.mocked(Sandbox.connect).mockResolvedValue({ commands } as any);
   run.mockResolvedValue({
     exitCode: 0,
     stdout: JSON.stringify({ entries: [], total: 0, nextOffset: null }),
