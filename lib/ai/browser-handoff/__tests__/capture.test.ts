@@ -5190,6 +5190,255 @@ describe("stream-status SDK start acknowledgement phase", () => {
   });
 });
 
+describe("frame-bridge SDK timeout phase", () => {
+  // Literal copies of the texts pinned e2b 2.52.1 appends after its private
+  // transport message when it builds a TimeoutError.
+  const SDK_TEXTS = {
+    rpc_deadline:
+      "This error is likely due to exceeding 'timeoutMs' — the total time a long running request (like command execution or directory watch) can be active. It can be modified by passing 'timeoutMs' when making the request. Use '0' to disable the timeout.",
+    rpc_canceled:
+      "This error is likely due to exceeding 'requestTimeoutMs'. You can pass the request timeout value as an option when making the request.",
+    sandbox_unavailable:
+      "This error is likely due to sandbox timeout. You can modify the sandbox timeout by passing 'timeoutMs' when starting the sandbox or calling '.setTimeout' on the sandbox with the desired timeout.",
+    sandbox_gone:
+      "The sandbox was killed or reached its end of life while the request was in flight.",
+  } as const;
+  const sdkTimeout = (origin: keyof typeof SDK_TEXTS | "unclassified") =>
+    new TimeoutError(
+      origin === "unclassified"
+        ? "PRIVATE deadline_exceeded"
+        : `PRIVATE https://private.invalid/?token=x: ${SDK_TEXTS[origin]}`,
+    );
+  const bridgeCommand = browserBridgeCommand(1234, "frame");
+  const foreground = { user: "root", timeoutMs: 8_000 };
+  const background = { ...foreground, background: true };
+  const PAIR = [
+    "capture_frame_bridge_sdk_phase_v1",
+    "capture_frame_bridge_timeout_origin_v1",
+  ];
+
+  /**
+   * Model e2b `run` for the bridge only: `start` yields the handle or rejects;
+   * a background run returns it, and a foreground run awaits its wait, as the
+   * pinned SDK does. Status and screenshot use the fixture.
+   */
+  function bridgeSandbox(start: () => Promise<ReturnType<typeof sdkHandle>>) {
+    const sandbox = fixture();
+    const run = sandbox.commands.run.getMockImplementation()!;
+    sandbox.commands.run.mockImplementation(async (command, options) => {
+      if (command !== bridgeCommand) return run(command, options);
+      const handle = await start();
+      return options?.background ? handle : handle.wait();
+    });
+    return sandbox;
+  }
+  const bridgeCalls = (sandbox: ReturnType<typeof fixture>) =>
+    sandbox.commands.run.mock.calls.filter(
+      ([command]) => command === bridgeCommand,
+    );
+  const capture = (
+    sandbox: ReturnType<typeof fixture>,
+    observed: jest.Mock,
+    {
+      requireFresh = false,
+      streamPort,
+      optIn = true,
+    }: { requireFresh?: boolean; streamPort?: number; optIn?: boolean } = {},
+  ) =>
+    captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      requireFresh,
+      streamPort,
+      observed,
+      optIn ? { observeFrameBridgeSdkPhase: true } : undefined,
+    ).catch((error: unknown) => error);
+
+  it.each(
+    (["start", "wait"] as const).flatMap((phase) =>
+      (
+        [
+          "rpc_deadline",
+          "rpc_canceled",
+          "sandbox_unavailable",
+          "sandbox_gone",
+          "unclassified",
+        ] as const
+      ).map((origin) => [phase, origin] as const),
+    ),
+  )(
+    "records the %s rejection with its %s origin from one start and at most one wait",
+    async (phase, origin) => {
+      const error = sdkTimeout(origin);
+      const handle = sdkHandle(async () => {
+        throw error;
+      });
+      const sandbox = bridgeSandbox(async () => {
+        if (phase === "start") throw error;
+        return handle;
+      });
+      const observed = jest.fn();
+
+      expect(await capture(sandbox, observed)).toBe(error);
+      expect(observed.mock.calls).toEqual([
+        [
+          {
+            capture_stage: "frame_bridge",
+            capture_error_kind: "timeout",
+            capture_command_exit_code: "none",
+            capture_frame_bridge_sdk_phase_v1: phase,
+            capture_frame_bridge_timeout_origin_v1: origin,
+          },
+        ],
+      ]);
+      // The same command and options, only background added; no retry.
+      expect(bridgeCalls(sandbox)).toEqual([[bridgeCommand, background]]);
+      expect(handle.wait).toHaveBeenCalledTimes(phase === "wait" ? 1 : 0);
+      expect(JSON.stringify(observed.mock.calls)).not.toMatch(
+        /PRIVATE|likely due|end of life/,
+      );
+    },
+  );
+
+  it.each<[string, () => unknown, string]>([
+    ["another error", () => new Error("PRIVATE"), "other_error"],
+    ["a thrown value", () => "PRIVATE", "thrown_value"],
+    [
+      "a TimeoutError-named error",
+      () => Object.assign(new Error("PRIVATE"), { name: "TimeoutError" }),
+      "other_error",
+    ],
+  ])(
+    "records no pair for %s and rethrows it unchanged",
+    async (_case, make, kind) => {
+      for (const phase of ["start", "wait"] as const) {
+        const error = make();
+        const sandbox = bridgeSandbox(async () => {
+          if (phase === "start") throw error;
+          return sdkHandle(async () => {
+            throw error;
+          });
+        });
+        const observed = jest.fn();
+        expect(await capture(sandbox, observed)).toBe(error);
+        expect(observed).toHaveBeenCalledTimes(1);
+        expect(observed.mock.calls[0][0]).toMatchObject({
+          capture_stage: "frame_bridge",
+          capture_error_kind: kind,
+        });
+        for (const key of PAIR)
+          expect(observed.mock.calls[0][0]).not.toHaveProperty(key);
+      }
+    },
+  );
+
+  it("keeps a waited bridge exit's diagnostic and closed state without the pair", async () => {
+    const exit = (exitCode: number) =>
+      new CommandExitError({
+        exitCode,
+        stdout: JSON.stringify({
+          bridge_failure: [1, "early_close", "awaiting_frame", 1006],
+        }),
+        stderr: "PRIVATE",
+      });
+    const open = exit(6);
+    let sandbox = bridgeSandbox(async () =>
+      sdkHandle(async () => {
+        throw open;
+      }),
+    );
+    let observed = jest.fn();
+    expect(await capture(sandbox, observed)).toBe(open);
+    expect(observed.mock.calls[0][0]).toMatchObject({
+      capture_stage: "frame_bridge",
+      capture_error_kind: "command_exit",
+      capture_command_exit_code: 6,
+      capture_bridge_failure: "early_close",
+    });
+    for (const key of PAIR)
+      expect(observed.mock.calls[0][0]).not.toHaveProperty(key);
+
+    // The bridge's own closed exit still becomes the existing closed state.
+    sandbox = bridgeSandbox(async () =>
+      sdkHandle(async () => {
+        throw exit(7);
+      }),
+    );
+    observed = jest.fn();
+    const closed = await capture(sandbox, observed);
+    expect(closed).toBeInstanceOf(BrowserPreviewUnavailable);
+    expect(closed).toHaveProperty("state", "closed");
+    for (const key of PAIR)
+      expect(observed.mock.calls[0][0]).not.toHaveProperty(key);
+  });
+
+  it("returns the same frame from one background start and one wait", async () => {
+    const sandbox = fixture();
+    const observed = jest.fn();
+    expect(await capture(sandbox, observed)).toEqual({
+      image: `data:image/jpeg;base64,${cached.toString("base64")}`,
+      width: 800,
+      height: 600,
+      capturedAt: 0,
+      browserSessionName: "default",
+    });
+    expect(observed).not.toHaveBeenCalled();
+    expect(bridgeCalls(sandbox)).toEqual([[bridgeCommand, background]]);
+    const handle = await sandbox.commands.run.mock.results.find(
+      (_result, index) =>
+        sandbox.commands.run.mock.calls[index][0] === bridgeCommand,
+    )!.value;
+    expect(handle.wait).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, Parameters<typeof capture>[2]]>([
+    ["no opt-in", { optIn: false }],
+    ["a fresh capture", { requireFresh: true }],
+    ["a caller-supplied port", { streamPort: 1234 }],
+  ])(
+    "keeps the legacy foreground bridge run and no pair for %s",
+    async (_case, input) => {
+      const error = sdkTimeout("rpc_deadline");
+      const sandbox = bridgeSandbox(async () =>
+        sdkHandle(async () => {
+          throw error;
+        }),
+      );
+      const observed = jest.fn();
+      expect(await capture(sandbox, observed, input)).toBe(error);
+      expect(bridgeCalls(sandbox)).toEqual([[bridgeCommand, foreground]]);
+      expect(observed.mock.calls[0][0]).toMatchObject({
+        capture_stage: "frame_bridge",
+        capture_error_kind: "timeout",
+      });
+      for (const key of PAIR)
+        expect(observed.mock.calls[0][0]).not.toHaveProperty(key);
+    },
+  );
+
+  it("keeps the legacy foreground bridge run without an observer", async () => {
+    const error = sdkTimeout("rpc_deadline");
+    const sandbox = bridgeSandbox(async () =>
+      sdkHandle(async () => {
+        throw error;
+      }),
+    );
+    await expect(
+      captureBrowserFrame(
+        sandbox as unknown as Sandbox,
+        location,
+        "default",
+        false,
+        undefined,
+        undefined,
+        { observeFrameBridgeSdkPhase: true },
+      ),
+    ).rejects.toBe(error);
+    expect(bridgeCalls(sandbox)).toEqual([[bridgeCommand, foreground]]);
+  });
+});
+
 const completedSelectedWrapper = {
   ...startedSelectedWrapper,
   wrapper_action: "other",

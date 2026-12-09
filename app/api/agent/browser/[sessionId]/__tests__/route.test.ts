@@ -227,6 +227,7 @@ it.each([false, true])(
         recognizeClosed: true,
         observeStatusProgress: true,
         observeFreshStat: true,
+        observeFrameBridgeSdkPhase: true,
       },
     );
   },
@@ -507,6 +508,7 @@ it("defers only a negotiated refresh on the active Agent browser", async () => {
     recognizeClosed: true,
     observeStatusProgress: true,
     observeFreshStat: true,
+    observeFrameBridgeSdkPhase: true,
     freshScreenshotOnly: true,
   });
   expect(getActiveBrowserSessionName).toHaveBeenCalledTimes(2);
@@ -545,6 +547,7 @@ it("identifies a negotiated OPEN deferral without changing WAIT responses", asyn
     recognizeClosed: true,
     observeStatusProgress: true,
     observeFreshStat: true,
+    observeFrameBridgeSdkPhase: true,
     freshScreenshotOnly: true,
   });
   expect(phLogger.info).toHaveBeenCalledTimes(1);
@@ -896,6 +899,76 @@ it.each<[string, Record<string, unknown>]>([
   expect(fields).toHaveProperty("capture_error_kind", "other_error");
 });
 
+/** A nonfresh GET capture's frame_bridge SDK timeout with its closed pair. */
+const bridgeTimeoutContext: Partial<BrowserCaptureFailureContext> = {
+  capture_stage: "frame_bridge",
+  capture_error_kind: "timeout",
+  capture_command_exit_code: "none",
+  capture_frame_bridge_sdk_phase_v1: "wait",
+  capture_frame_bridge_timeout_origin_v1: "rpc_deadline",
+};
+const bridgeTimeoutPair = Object.entries(bridgeTimeoutContext).slice(3);
+const bridgeTimeoutKeys = (fields: Record<string, unknown>) =>
+  Object.keys(fields).filter((key) => key.startsWith("capture_frame_bridge_"));
+
+it("logs the whole frame_bridge SDK timeout pair last in spare budget only, displacing nothing", async () => {
+  const filler = (count: number) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+    );
+  const base = await failedOpenGet(bridgeTimeoutContext, "", false);
+  expect(Object.entries(base).slice(-2)).toEqual(bridgeTimeoutPair);
+  // Every other field, without the pair, as the route logged it before.
+  const others = Object.keys(base).length - 2;
+  for (const [count, keeps] of [
+    [70 - others, true],
+    [71 - others, false],
+  ] as const) {
+    jest.mocked(phLogger.info).mockClear();
+    const fields = await failedOpenGet(
+      { ...filler(count), ...bridgeTimeoutContext },
+      "",
+      false,
+    );
+    expect(fields).toMatchObject({
+      ...filler(count),
+      capture_stage: "frame_bridge",
+      capture_error_kind: "timeout",
+      request_id: previewRequestId,
+    });
+    if (keeps) {
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(Object.entries(fields).slice(-2)).toEqual(bridgeTimeoutPair);
+    } else {
+      expect(Object.keys(fields)).toHaveLength(71);
+      expect(bridgeTimeoutKeys(fields)).toEqual([]);
+    }
+  }
+});
+
+it.each<[string, Record<string, unknown>]>([
+  ["another capture stage", { capture_stage: "stream_status" }],
+  ["a command exit", { capture_error_kind: "command_exit" }],
+  ["an unsupported phase", { capture_frame_bridge_sdk_phase_v1: "PRIVATE" }],
+  [
+    "an unsupported origin",
+    { capture_frame_bridge_timeout_origin_v1: "PRIVATE" },
+  ],
+  ["a missing phase", { capture_frame_bridge_sdk_phase_v1: undefined }],
+  ["a missing origin", { capture_frame_bridge_timeout_origin_v1: undefined }],
+])(
+  "omits the whole frame_bridge SDK timeout pair for %s",
+  async (_case, overrides) => {
+    const context = { ...bridgeTimeoutContext, ...overrides };
+    const fields = await failedOpenGet(context, "", false);
+    expect(bridgeTimeoutKeys(fields)).toEqual([]);
+    expect(fields).toHaveProperty(
+      "capture_error_kind",
+      context.capture_error_kind,
+    );
+  },
+);
+
 it.each<[string, Record<string, unknown>, string, boolean]>([
   ["a WAIT-only negotiation", {}, "deferWait=1", true],
   ["no negotiation", {}, "", true],
@@ -976,6 +1049,7 @@ it.each([
       recognizeClosed: true,
       observeStatusProgress: true,
       observeFreshStat: true,
+      observeFrameBridgeSdkPhase: true,
       ...(screenshotOnly && { freshScreenshotOnly: true }),
     });
     expect(await response.json()).toMatchObject({ frame: { image: "fresh" } });

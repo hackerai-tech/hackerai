@@ -1224,6 +1224,11 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // check reporting the sandbox gone mid-request); unclassified for any other
   // TimeoutError. A hint about the SDK's error family, not a cause.
   capture_sdk_wait_timeout_origin_v1?: StatusWaitTimeoutOrigin;
+  // Opted-in non-fresh GET's own frame_bridge SDK TimeoutError only, as one
+  // pair: start means the SDK returned no process handle; wait means it did and
+  // that handle's wait rejected. The origin is the same closed hint as above.
+  capture_frame_bridge_sdk_phase_v1?: "start" | "wait";
+  capture_frame_bridge_timeout_origin_v1?: StatusWaitTimeoutOrigin;
   // Opted-in status wait only, with a settled helper-deadline result (exit 3).
   // A recognized frame establishes delivery on this command.
   capture_sdk_delivered_exit_progress_v1?: StatusProgressLabel;
@@ -1413,6 +1418,10 @@ function screenshotJpegSize(bytes: Buffer) {
  * caller keeps the bridge frame and its dimensions.
  * With onFailure, only that GET opts into observeFreshStat, adding one closed
  * fresh_stat outcome group without changing the stat, read or cleanup calls.
+ * With onFailure, only that GET opts into observeFrameBridgeSdkPhase: its own
+ * non-fresh bridge run is then the pinned SDK's foreground run split into the
+ * same start (background) and one wait on that handle, so an SDK TimeoutError
+ * records which call rejected and its closed origin hint.
  */
 export async function captureBrowserFrame(
   sandbox: Sandbox,
@@ -1428,11 +1437,19 @@ export async function captureBrowserFrame(
     observeStatusProgress?: boolean;
     freshScreenshotOnly?: boolean;
     observeFreshStat?: boolean;
+    observeFrameBridgeSdkPhase?: boolean;
   },
 ) {
   let stage: BrowserCaptureFailureContext["capture_stage"] = "stream_status";
   let decodeDiagnostic: FrameDecodeDiagnostic = {};
   let returnedBridgeFailure: unknown;
+  // The exact bridge SDK rejection, for identity matching only.
+  let bridgeRejection: { error: unknown; phase: "start" | "wait" } | undefined;
+  const observeBridgeSdkPhase =
+    onFailure !== undefined &&
+    !requireFresh &&
+    streamPort === undefined &&
+    options?.observeFrameBridgeSdkPhase === true;
   let statusRejection: StatusCommandRejection | undefined;
   let freshReadPhase: "sdk_read" | "bytes_convert" | undefined;
   // The exact fresh_stat failure this capture threw, for identity matching only.
@@ -1479,13 +1496,34 @@ export async function captureBrowserFrame(
     let capturedAt = 0;
     if (!freshScreenshotOnly) {
       stage = "frame_bridge";
-      const result = await sandbox.commands.run(
-        browserBridgeCommand(port, "frame"),
-        {
-          ...buildSandboxCommandOptions(sandbox),
-          timeoutMs: 8_000,
-        },
-      );
+      const bridgeCommand = browserBridgeCommand(port, "frame");
+      const bridgeOptions = {
+        ...buildSandboxCommandOptions(sandbox),
+        timeoutMs: 8_000,
+      };
+      let result: CommandResult;
+      if (!observeBridgeSdkPhase)
+        result = await sandbox.commands.run(bridgeCommand, bridgeOptions);
+      else {
+        // The pinned SDK's foreground run is exactly this start then the same
+        // handle's wait: one request, deadline and timer, no retry or callback.
+        let handle: CommandHandle;
+        try {
+          handle = await sandbox.commands.run(bridgeCommand, {
+            ...bridgeOptions,
+            background: true,
+          });
+        } catch (error) {
+          bridgeRejection = { error, phase: "start" };
+          throw error;
+        }
+        try {
+          result = await handle.wait();
+        } catch (error) {
+          bridgeRejection = { error, phase: "wait" };
+          throw error;
+        }
+      }
       if (result.exitCode !== 0) {
         returnedBridgeFailure = result;
         throw new BrowserPreviewUnavailable(
@@ -2331,6 +2369,28 @@ export async function captureBrowserFrame(
       } catch {
         /* An unreadable phase omits the group and keeps the original rejection. */
       }
+      let bridgeSdkPhase: Pick<
+        BrowserCaptureFailureContext,
+        | "capture_frame_bridge_sdk_phase_v1"
+        | "capture_frame_bridge_timeout_origin_v1"
+      > = {};
+      try {
+        // Only this exact SDK TimeoutError; an exit or success records nothing.
+        if (
+          stage === "frame_bridge" &&
+          bridgeRejection &&
+          bridgeRejection.error === error
+        ) {
+          const timeoutOrigin = statusWaitTimeoutOrigin(error);
+          if (timeoutOrigin !== undefined)
+            bridgeSdkPhase = {
+              capture_frame_bridge_sdk_phase_v1: bridgeRejection.phase,
+              capture_frame_bridge_timeout_origin_v1: timeoutOrigin,
+            };
+        }
+      } catch {
+        /* An unreadable rejection omits the pair and keeps the original error. */
+      }
       const deliveredExitProgress =
         stage === "stream_status" &&
         statusRejection &&
@@ -2370,6 +2430,7 @@ export async function captureBrowserFrame(
           }),
           ...freshRead,
           ...freshStat,
+          ...bridgeSdkPhase,
         });
       } catch {
         /* Observers cannot change capture behavior. */
