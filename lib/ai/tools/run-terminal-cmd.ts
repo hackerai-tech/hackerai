@@ -681,7 +681,9 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               pid: session.pid,
               output: capOutput(stripAnsi(new TextDecoder().decode(delta))),
               sessionSnapshot: snapshots.cleaned,
-              rawSnapshot: snapshots.raw,
+              ...(snapshots.raw !== undefined
+                ? { rawSnapshot: snapshots.raw }
+                : {}),
               ...(session.bufferTruncated ? { bufferTruncated: true } : {}),
               ...terminalExitFields(exited),
             },

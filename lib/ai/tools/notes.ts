@@ -520,8 +520,7 @@ export const createUpdateNote = (context: ToolContext, recall = false) => {
       return {
         success: true,
         message: `Note '${result.modified?.title || note_id}' updated successfully`,
-        original: result.original,
-        modified: result.modified,
+        ...(result.modified ? { modified: result.modified } : {}),
       };
     } catch (error) {
       console.error("Update note tool error:", error);

@@ -826,12 +826,40 @@ const stripBulkyOutputFields = (part: ToolPart): ToolPart => {
 
   if (
     part.type === "tool-run_terminal_cmd" ||
-    part.type === "tool-interact_terminal_session"
+    part.type === "tool-interact_terminal_session" ||
+    part.type === "tool-shell"
   ) {
-    const { rawSnapshot, ...restOutput } = output as Record<string, unknown>;
+    const outputRecord = output as Record<string, unknown>;
+    let changed = false;
+    let nextOutput: Record<string, unknown> = outputRecord;
 
-    if (rawSnapshot !== undefined) {
-      return { ...part, output: restOutput };
+    if (
+      "rawSnapshot" in outputRecord &&
+      outputRecord.rawSnapshot !== undefined
+    ) {
+      const { rawSnapshot: _rawSnapshot, ...rest } = nextOutput;
+      nextOutput = rest;
+      changed = true;
+    }
+
+    if (
+      nextOutput.result &&
+      typeof nextOutput.result === "object" &&
+      !Array.isArray(nextOutput.result)
+    ) {
+      const resultRecord = nextOutput.result as Record<string, unknown>;
+      if (
+        "rawSnapshot" in resultRecord &&
+        resultRecord.rawSnapshot !== undefined
+      ) {
+        const { rawSnapshot: _nestedRawSnapshot, ...restResult } = resultRecord;
+        nextOutput = { ...nextOutput, result: restResult };
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      return { ...part, output: nextOutput };
     }
   }
 

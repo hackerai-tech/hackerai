@@ -230,7 +230,19 @@ export function buildNotesSidebarContent({
     newNoteId = result?.note_id;
   } else if (action === "update") {
     original = result?.original;
-    modified = result?.modified;
+    modified = result?.modified
+      ? {
+          title: result.modified.title,
+          category: result.modified.category,
+          tags: Array.isArray(result.modified.tags) ? result.modified.tags : [],
+          content:
+            typeof result.modified.content === "string"
+              ? result.modified.content
+              : typeof input?.content === "string"
+                ? input.content.trim()
+                : "",
+        }
+      : undefined;
     affectedTitle = modified?.title || input?.title || input?.note_id;
     totalCount = 1;
   } else if (action === "delete") {

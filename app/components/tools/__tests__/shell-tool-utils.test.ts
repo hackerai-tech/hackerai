@@ -428,4 +428,34 @@ describe("terminal display text source", () => {
       expect(produced(part)).toEqual({ live, handler });
     },
   );
+
+  it("uses full sessionSnapshot instead of partial streamed delta when completed PTY omits rawSnapshot", () => {
+    const executing = computeShellTerminalBlock({
+      isShellTool: true,
+      shellInput: { action: "wait", session: "s1" },
+      shellOutput: undefined,
+      isExecuting: true,
+      hasResult: false,
+      streamingOutput: "NEW\n",
+      toolCallId: "wait-1",
+    });
+    expect(executing.sidebarContent?.rawBytes).toBe("NEW\n");
+
+    const completed = computeShellTerminalBlock({
+      isShellTool: true,
+      shellInput: { action: "wait", session: "s1" },
+      shellOutput: {
+        result: {
+          output: "NEW\n",
+          sessionSnapshot: "OLD\nNEW",
+        },
+      },
+      isExecuting: false,
+      hasResult: true,
+      streamingOutput: "NEW\n",
+      toolCallId: "wait-1",
+    });
+    expect(completed.sidebarContent?.output).toBe("OLD\nNEW");
+    expect(completed.sidebarContent?.rawBytes).toBeUndefined();
+  });
 });
