@@ -303,29 +303,19 @@ describe("createUiStreamWireOptimizer", () => {
 
   it("flushes buffered deltas after flushIntervalMs and cleans up all timers on close, cancel, and error", async () => {
     jest.useFakeTimers();
-    const flushMicrotasks = async () => {
-      for (let i = 0; i < 6; i++) {
-        await Promise.resolve();
-      }
-    };
 
-    // 1. Timer flush + normal close
-    let sourceController!: ReadableStreamDefaultController<UIMessageChunk>;
-    const source = new ReadableStream<UIMessageChunk>({
-      start(controller) {
-        sourceController = controller;
-      },
-    });
-    const optimized = optimizeUiStreamForWire(source, {
+    // 1. Timer flush + normal close (awaiting writer.write guarantees transform()
+    // completed before asserting timer state, independent of Node stream pipe timing)
+    const optimizer = createUiStreamWireOptimizer({
       flushIntervalMs: 50,
       maxBufferedChars: 2048,
     });
-    const reader = optimized.getReader();
+    const writer = optimizer.writable.getWriter();
+    const reader = optimizer.readable.getReader();
 
-    sourceController.enqueue({ type: "text-delta", id: "t1", delta: "hi " });
-    sourceController.enqueue({ type: "text-delta", id: "t1", delta: "there" });
     const firstRead = reader.read();
-    await flushMicrotasks();
+    await writer.write({ type: "text-delta", id: "t1", delta: "hi " });
+    await writer.write({ type: "text-delta", id: "t1", delta: "there" });
     expect(jest.getTimerCount()).toBe(1);
 
     jest.advanceTimersByTime(50);
@@ -336,11 +326,10 @@ describe("createUiStreamWireOptimizer", () => {
     expect(jest.getTimerCount()).toBe(0);
 
     // Enqueue another delta and close immediately: flush() must emit it and clear timer.
-    sourceController.enqueue({ type: "text-delta", id: "t1", delta: "!" });
     const secondRead = reader.read();
-    await flushMicrotasks();
+    await writer.write({ type: "text-delta", id: "t1", delta: "!" });
     expect(jest.getTimerCount()).toBe(1);
-    sourceController.close();
+    await writer.close();
     await expect(secondRead).resolves.toEqual({
       done: false,
       value: { type: "text-delta", id: "t1", delta: "!" },
@@ -352,22 +341,17 @@ describe("createUiStreamWireOptimizer", () => {
     expect(jest.getTimerCount()).toBe(0);
 
     // 2. Consumer cancel clears armed timer without throwing
-    let cancelSourceController!: ReadableStreamDefaultController<UIMessageChunk>;
-    const cancelableSource = new ReadableStream<UIMessageChunk>({
-      start(controller) {
-        cancelSourceController = controller;
-      },
-    });
-    const cancelReader = optimizeUiStreamForWire(cancelableSource, {
+    const cancelOptimizer = createUiStreamWireOptimizer({
       flushIntervalMs: 50,
-    }).getReader();
-    cancelSourceController.enqueue({
+    });
+    const cancelWriter = cancelOptimizer.writable.getWriter();
+    const cancelReader = cancelOptimizer.readable.getReader();
+    const canceledRead = cancelReader.read();
+    await cancelWriter.write({
       type: "text-delta",
       id: "t2",
       delta: "pending",
     });
-    const canceledRead = cancelReader.read();
-    await flushMicrotasks();
     expect(jest.getTimerCount()).toBe(1);
     await cancelReader.cancel("user stopped");
     await expect(canceledRead).resolves.toEqual({
@@ -376,25 +360,20 @@ describe("createUiStreamWireOptimizer", () => {
     });
     expect(jest.getTimerCount()).toBe(0);
 
-    // 3. Source error clears armed timer cleanly
-    let errorSourceController!: ReadableStreamDefaultController<UIMessageChunk>;
-    const errSource = new ReadableStream<UIMessageChunk>({
-      start(controller) {
-        errorSourceController = controller;
-      },
-    });
-    const errReader = optimizeUiStreamForWire(errSource, {
+    // 3. Upstream abort/error clears armed timer cleanly
+    const errOptimizer = createUiStreamWireOptimizer({
       flushIntervalMs: 50,
-    }).getReader();
-    errorSourceController.enqueue({
+    });
+    const errWriter = errOptimizer.writable.getWriter();
+    const errReader = errOptimizer.readable.getReader();
+    const erroredRead = errReader.read();
+    await errWriter.write({
       type: "reasoning-delta",
       id: "r2",
       delta: "partial",
     });
-    const erroredRead = errReader.read();
-    await flushMicrotasks();
     expect(jest.getTimerCount()).toBe(1);
-    errorSourceController.error(new Error("upstream disconnect"));
+    await errWriter.abort(new Error("upstream disconnect"));
     await expect(erroredRead).rejects.toThrow("upstream disconnect");
     expect(jest.getTimerCount()).toBe(0);
   });
