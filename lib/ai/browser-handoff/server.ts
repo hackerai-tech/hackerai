@@ -613,8 +613,8 @@ async function runStagedForegroundCommand(
   buildCommand: (stagedPath: string | null) => string,
   options: Omit<
     NonNullable<Parameters<Sandbox["commands"]["run"]>[1]>,
-    "background"
-  > & { background?: false },
+    "background" | "retainOutput"
+  > & { background?: false; retainOutput?: true },
 ): Promise<CommandResult> {
   for (let attempt = 0; ; attempt++) {
     const stagedPath = await ensureStagedScript(
