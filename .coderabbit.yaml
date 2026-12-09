@@ -11,7 +11,7 @@ reviews:
   review_info: true
   collapse_walkthrough: true
   high_level_summary: false
-  changed_files_summary: true
+  changed_files_summary: false
   sequence_diagrams: false
   estimate_code_review_effort: false
   assess_linked_issues: false
@@ -39,6 +39,10 @@ reviews:
     drafts: false
     auto_incremental_review: true
 
+  finishing_touches:
+    unit_tests:
+      enabled: false
+
   # PR title/description release receipts are reviewed directly; skip extra LLM check passes.
   pre_merge_checks:
     title:
@@ -49,9 +53,9 @@ reviews:
       mode: "off"
 
   # Disable tools that wait on GitHub Actions CI (`github-checks`), duplicate CI
-  # linters/security scans (ESLint, CodeQL), or add slow prose/style checks.
-  # Keep fast, high-signal tools CI does not already run (gitleaks, trufflehog,
-  # actionlint, zizmor, shellcheck, hadolint, clippy, ruff, osvScanner, ast-grep).
+  # linters/security scans (ESLint, CodeQL, Dependabot), or add slow prose/IaC passes.
+  # Keep fast, high-signal tools CI does not already run (gitleaks, actionlint,
+  # zizmor, shellcheck, hadolint, clippy, ruff, ast-grep, dotenvLint).
   tools:
     github-checks:
       enabled: false
@@ -76,6 +80,14 @@ reviews:
     presidio:
       enabled: false
     trivy:
+      enabled: false
+    trufflehog:
+      enabled: false
+    checkov:
+      enabled: false
+    yamllint:
+      enabled: false
+    osvScanner:
       enabled: false
 
 knowledge_base:

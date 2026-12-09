@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
   mkdirSync,
+  readFileSync,
   writeFileSync,
   renameSync,
   rmSync,
@@ -352,4 +353,13 @@ test("the actual aggregate command accepts intentional skips and fails closed fo
   );
   assert.notEqual(malformed.status, 0);
   assert.doesNotMatch(malformed.stderr, /invalid-private-sentinel/);
+});
+
+test("workflow fetch-depth expressions use truthy string '0' instead of falsy numeric 0", () => {
+  const workflow = readFileSync(
+    resolve(root, ".github/workflows/test.yml"),
+    "utf8",
+  );
+  assert.doesNotMatch(workflow, /fetch-depth:.*&&\s*0\s*\|\|/);
+  assert.match(workflow, /fetch-depth:.*&&\s*'0'\s*\|\|\s*'1'/);
 });
