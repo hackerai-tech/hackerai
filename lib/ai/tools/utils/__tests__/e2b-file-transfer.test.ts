@@ -1,0 +1,278 @@
+/**
+ * @jest-environment node
+ */
+jest.mock("@/lib/posthog/server", () => ({
+  phLogger: { event: jest.fn() },
+}));
+
+import { createHash } from "node:crypto";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
+import type { AddressInfo } from "node:net";
+import { gunzipSync } from "node:zlib";
+import { Sandbox } from "e2b";
+import { E2B_GZIP_MIN_BYTES, writeE2BTextFile } from "../e2b-file-transfer";
+import { saveFullOutputToFile } from "../terminal-output-saver";
+
+type CapturedUpload = {
+  path: string;
+  contentType: string;
+  contentEncoding: string | undefined;
+  wireBytes: number;
+  rawBody: Buffer;
+  decodedBody: Buffer;
+};
+
+function buildRealisticToolOutput(targetBytes: number): string {
+  const lines: string[] = [
+    "# Nmap 7.95 scan initiated against 10.10.0.0/24",
+    "Host is up (0.0042s latency).",
+    "PORT      STATE SERVICE       VERSION",
+  ];
+  let total = lines.join("\n").length;
+  let i = 0;
+  while (total < targetBytes) {
+    const port = 1000 + (i % 60000);
+    const hostOctet = (i % 254) + 1;
+    const status = i % 7 === 0 ? 200 : i % 5 === 0 ? 302 : 403;
+    const line =
+      i % 2 === 0
+        ? `10.10.0.${hostOctet}:${port}/tcp open  http          nginx 1.24.0 (Ubuntu) [Size: ${1024 + (i % 8192)}, Words: ${42 + (i % 500)}]`
+        : `[ffuf] /api/v1/internal/resource-${i.toString(16).padStart(6, "0")} [Status: ${status}, Size: ${480 + (i % 4096)}, Lines: ${12 + (i % 80)}, Duration: ${3 + (i % 40)}ms]`;
+    lines.push(line);
+    total += line.length + 1;
+    i += 1;
+  }
+  return lines.join("\n").slice(0, targetBytes);
+}
+
+function sha256(value: Buffer | string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function createMockEnvdServer(opts?: {
+  onRequest?: (
+    req: IncomingMessage,
+    res: ServerResponse,
+    rawBody: Buffer,
+  ) => boolean | void;
+}) {
+  const uploads: CapturedUpload[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks);
+      if (opts?.onRequest?.(req, res, rawBody) === true) {
+        return;
+      }
+
+      const url = new URL(req.url || "/", "http://127.0.0.1");
+      if (req.method === "POST" && url.pathname === "/files") {
+        const contentType = String(req.headers["content-type"] ?? "");
+        const contentEncoding = req.headers["content-encoding"]
+          ? String(req.headers["content-encoding"])
+          : undefined;
+        const filePath = url.searchParams.get("path") ?? "";
+        const decodedBody =
+          contentEncoding === "gzip" ? gunzipSync(rawBody) : rawBody;
+
+        uploads.push({
+          path: filePath,
+          contentType,
+          contentEncoding,
+          wireBytes: rawBody.byteLength,
+          rawBody,
+          decodedBody,
+        });
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify([
+            {
+              name: filePath.split("/").pop() || "file",
+              path: filePath,
+              type: "file",
+            },
+          ]),
+        );
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("not found");
+    });
+  });
+
+  return {
+    uploads,
+    start: async () => {
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      const { port } = server.address() as AddressInfo;
+      return `http://127.0.0.1:${port}`;
+    },
+    close: async () => {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+    },
+  };
+}
+
+function makeRealE2BSandbox(sandboxUrl: string, envdVersion = "0.10.0") {
+  const sandbox = new Sandbox({
+    sandboxId: "sbx-wire-test",
+    sandboxUrl,
+    envdVersion,
+    apiKey: "test-api-key",
+  });
+  // Override command runner and list/remove so saveFullOutputToFile exercises
+  // the real E2B SDK `sandbox.files.write` over HTTP without needing a live VM.
+  (sandbox as unknown as { commands: unknown }).commands = {
+    run: jest.fn(async () => ({ stdout: "", stderr: "", exitCode: 0 })),
+  };
+  const realFiles = sandbox.files;
+  (sandbox as unknown as { files: unknown }).files = {
+    write: realFiles.write.bind(realFiles),
+    read: realFiles.read.bind(realFiles),
+    list: jest.fn(async () => []),
+    remove: jest.fn(async () => undefined),
+  };
+  return sandbox;
+}
+
+describe("writeE2BTextFile and saveFullOutputToFile over real E2B SDK HTTP", () => {
+  it("cuts HTTP wire bytes by >=85% on 1 MiB and 5 MiB realistic tool output with exact byte fidelity", async () => {
+    const envd = createMockEnvdServer();
+    const sandboxUrl = await envd.start();
+    try {
+      const sandbox = makeRealE2BSandbox(sandboxUrl, "0.10.0");
+
+      for (const sizeBytes of [1 * 1024 * 1024, 5 * 1024 * 1024]) {
+        envd.uploads.length = 0;
+        const output = buildRealisticToolOutput(sizeBytes);
+        const expectedHash = sha256(output);
+
+        // Baseline: raw uncompressed E2B SDK write
+        await sandbox.files.write("/home/user/baseline.txt", output);
+        const baselineUpload = envd.uploads[0];
+        expect(baselineUpload.contentEncoding).toBeUndefined();
+        expect(baselineUpload.wireBytes).toBeGreaterThanOrEqual(sizeBytes);
+
+        // Optimized: saveFullOutputToFile using writeE2BTextFile (gzip: true)
+        const savedPath = await saveFullOutputToFile(
+          sandbox as any,
+          output,
+          "chat-wire-bench",
+        );
+        expect(savedPath).toMatch(/^\/home\/user\/terminal_full_output\/chat-/);
+
+        const gzipUpload = envd.uploads[1];
+        expect(gzipUpload.contentEncoding).toBe("gzip");
+        expect(gzipUpload.contentType).toBe("application/octet-stream");
+        expect(gzipUpload.decodedBody.byteLength).toBe(
+          Buffer.byteLength(output, "utf8"),
+        );
+        expect(sha256(gzipUpload.decodedBody)).toBe(expectedHash);
+
+        const reductionRatio =
+          1 - gzipUpload.wireBytes / baselineUpload.wireBytes;
+        expect(reductionRatio).toBeGreaterThanOrEqual(0.85);
+      }
+    } finally {
+      await envd.close();
+    }
+  });
+
+  it("falls back automatically to uncompressed multipart upload on older envd < 0.5.7", async () => {
+    const envd = createMockEnvdServer();
+    const sandboxUrl = await envd.start();
+    try {
+      const sandbox = makeRealE2BSandbox(sandboxUrl, "0.5.0");
+      const output = buildRealisticToolOutput(8192);
+
+      const savedPath = await saveFullOutputToFile(
+        sandbox as any,
+        output,
+        "chat-legacy-envd",
+      );
+      expect(savedPath).not.toBeNull();
+      expect(envd.uploads).toHaveLength(1);
+      expect(envd.uploads[0].contentEncoding).toBeUndefined();
+      expect(envd.uploads[0].contentType).toContain("multipart/form-data");
+      expect(envd.uploads[0].rawBody.toString("utf8")).toContain(output);
+    } finally {
+      await envd.close();
+    }
+  });
+
+  it("falls back once to uncompressed upload when endpoint rejects gzip with HTTP 415", async () => {
+    let attempts = 0;
+    const envd = createMockEnvdServer({
+      onRequest: (req, res) => {
+        attempts += 1;
+        if (req.headers["content-encoding"] === "gzip") {
+          res.writeHead(415, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "Unsupported Media Type" }));
+          return true;
+        }
+        return false;
+      },
+    });
+    const sandboxUrl = await envd.start();
+    try {
+      const sandbox = makeRealE2BSandbox(sandboxUrl, "0.10.0");
+      const output = "x".repeat(E2B_GZIP_MIN_BYTES * 2);
+
+      await writeE2BTextFile(sandbox as any, "/home/user/out.txt", output);
+      expect(attempts).toBe(2);
+      expect(envd.uploads).toHaveLength(1);
+      expect(envd.uploads[0].contentEncoding).toBeUndefined();
+      expect(envd.uploads[0].rawBody.toString("utf8")).toContain(output);
+    } finally {
+      await envd.close();
+    }
+  });
+
+  it("enforces an explicit timeout signal on streamed gzip uploads so stalled writes cannot hang", async () => {
+    let abortedOnServer = false;
+    const pendingResponses: ServerResponse[] = [];
+    const envd = createMockEnvdServer({
+      onRequest: (req, res) => {
+        pendingResponses.push(res);
+        req.on("close", () => {
+          abortedOnServer = true;
+        });
+        // Intentionally never respond so the AbortController timeout must fire.
+        return true;
+      },
+    });
+    const sandboxUrl = await envd.start();
+    try {
+      const sandbox = makeRealE2BSandbox(sandboxUrl, "0.10.0");
+      const output = "z".repeat(E2B_GZIP_MIN_BYTES * 4);
+
+      await expect(
+        writeE2BTextFile(sandbox as any, "/home/user/stalled.txt", output, {
+          timeoutMs: 120,
+        }),
+      ).rejects.toMatchObject({
+        name: "TimeoutError",
+        message: expect.stringMatching(/timed out/i),
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(abortedOnServer).toBe(true);
+    } finally {
+      for (const res of pendingResponses) {
+        res.destroy();
+      }
+      await envd.close();
+    }
+  });
+});

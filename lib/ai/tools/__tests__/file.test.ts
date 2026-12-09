@@ -44,6 +44,7 @@ const mockPhEvent = phLogger.event as jest.MockedFunction<
 
 const VALID_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
+const VALID_PNG_BYTES = Buffer.from(VALID_PNG_BASE64, "base64");
 
 function makeContext(
   sandbox: unknown,
@@ -116,7 +117,11 @@ function cloudFileRead(bytes: Uint8Array) {
 
 function makeSandbox(
   commandRun: jest.Mock<Promise<FakeCommandResult>, [string, any?]>,
-  opts?: { windows?: boolean },
+  opts?: {
+    windows?: boolean;
+    localLinux?: boolean;
+    fileRead?: jest.Mock<Promise<unknown>, [string, any?]>;
+  },
 ) {
   return {
     ...(opts?.windows
@@ -125,12 +130,20 @@ function makeSandbox(
           getConnectionId: () => "windows-session",
           isWindows: () => true,
         }
-      : {}),
+      : opts?.localLinux
+        ? {
+            sandboxKind: "centrifugo" as const,
+            getConnectionId: () => "linux-session",
+            isWindows: () => false,
+          }
+        : {}),
     commands: { run: commandRun },
     files: {
-      read: jest.fn(async () => {
-        throw new Error("files.read should not be called");
-      }),
+      read:
+        opts?.fileRead ??
+        jest.fn(async () => {
+          throw new Error("files.read should not be called");
+        }),
       write: jest.fn(async () => undefined),
       remove: jest.fn(async () => undefined),
       list: jest.fn(),
@@ -1306,20 +1319,21 @@ describe("file tool image view", () => {
     const commandRun = jest
       .fn<Promise<FakeCommandResult>, [string, any?]>()
       .mockImplementationOnce(async (_command, opts) => {
-        expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+        expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("0");
         return {
           stdout: JSON.stringify({
             path: "/tmp/screenshot.png",
+            resolvedPath: "/tmp/screenshot.png",
             mediaType: "image/png",
             sizeBytes: 68,
             kind: "image",
-            data: VALID_PNG_BASE64,
           }),
           stderr: "",
           exitCode: 0,
         };
       });
-    const sandbox = makeSandbox(commandRun);
+    const fileRead = cloudFileRead(VALID_PNG_BYTES);
+    const sandbox = makeSandbox(commandRun, { fileRead });
     const tool = createFile(
       makeContext(sandbox, { modelName: "model-kimi-k3" }),
     );
@@ -1350,6 +1364,10 @@ describe("file tool image view", () => {
     });
 
     expect(commandRun).toHaveBeenCalledTimes(1);
+    expect(fileRead).toHaveBeenCalledWith("/tmp/screenshot.png", {
+      format: "bytes",
+      user: "root",
+    });
     // The preview stores the validated bytes, not a later read of the path.
     expect(mockUploadSandboxFileToConvex).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1399,20 +1417,22 @@ describe("file tool image view", () => {
     const commandRun = jest
       .fn<Promise<FakeCommandResult>, [string, any?]>()
       .mockImplementationOnce(async (_command, opts) => {
-        expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+        expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("0");
         return {
           stdout: JSON.stringify({
             path: "/tmp/screenshot.png",
+            resolvedPath: "/tmp/screenshot.png",
             mediaType: "image/png",
             sizeBytes: 68,
             kind: "image",
-            data: VALID_PNG_BASE64,
           }),
           stderr: "",
           exitCode: 0,
         };
       });
-    const sandbox = makeSandbox(commandRun);
+    const sandbox = makeSandbox(commandRun, {
+      fileRead: cloudFileRead(VALID_PNG_BYTES),
+    });
     const tool = createFile(
       makeContext(sandbox, { modelName: "model-deepseek-v4-pro" }),
     );
@@ -1463,16 +1483,21 @@ describe("file tool image view", () => {
       const commandRun = jest.fn(async () => ({
         stdout: JSON.stringify({
           path: "/tmp/broken.png",
+          resolvedPath: "/tmp/broken.png",
           mediaType: "image/png",
           sizeBytes: 8,
           kind: "image",
-          data: "iVBORw0KGgo=",
         }),
         stderr: "",
         exitCode: 0,
       }));
       const tool = createFile(
-        makeContext(makeSandbox(commandRun), { modelName }),
+        makeContext(
+          makeSandbox(commandRun, {
+            fileRead: cloudFileRead(Buffer.from("iVBORw0KGgo=", "base64")),
+          }),
+          { modelName },
+        ),
       );
 
       await expect(
@@ -1542,21 +1567,24 @@ describe("file tool image view", () => {
       new Error("temporary URL refresh failure"),
     );
     const commandRun = jest.fn(async (_command, opts) => {
-      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("0");
       return {
         stdout: JSON.stringify({
           path: "/tmp/screenshot.png",
+          resolvedPath: "/tmp/screenshot.png",
           mediaType: "image/png",
           sizeBytes: 68,
           kind: "image",
-          data: VALID_PNG_BASE64,
         }),
         stderr: "",
         exitCode: 0,
       };
     });
     const tool = createFile(
-      makeContext(makeSandbox(commandRun), { modelName: "model-kimi-k3" }),
+      makeContext(
+        makeSandbox(commandRun, { fileRead: cloudFileRead(VALID_PNG_BYTES) }),
+        { modelName: "model-kimi-k3" },
+      ),
     );
 
     await expect(
@@ -1607,10 +1635,10 @@ describe("file tool image view", () => {
       jest.fn(async () => ({
         stdout: JSON.stringify({
           path: "/tmp/shot.png",
+          resolvedPath: "/tmp/shot.png",
           mediaType: "image/png",
           sizeBytes: 68,
           kind: "image",
-          data: VALID_PNG_BASE64,
         }),
         stderr: "",
         exitCode: 0,
@@ -1632,9 +1660,12 @@ describe("file tool image view", () => {
         sizeBytes: 68,
         tokens: 0,
       });
-      const context = makeContext(makeSandbox(commandRun), {
-        modelName: "model-kimi-k3",
-      });
+      const context = makeContext(
+        makeSandbox(commandRun, { fileRead: cloudFileRead(VALID_PNG_BYTES) }),
+        {
+          modelName: "model-kimi-k3",
+        },
+      );
       const tool = createFile(context, "file", resolver);
       const result = await runTool(tool, {
         action: "view",
@@ -1705,14 +1736,14 @@ describe("file tool image view", () => {
       mediaType: "image/png",
     });
     const commandRun = jest.fn(async (_command, opts) => {
-      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("0");
       return {
         stdout: JSON.stringify({
           path: "/tmp/screenshot.png",
+          resolvedPath: "/tmp/screenshot.png",
           mediaType: "image/png",
           sizeBytes: 68,
           kind: "image",
-          data: VALID_PNG_BASE64,
         }),
         stderr: "",
         exitCode: 0,
@@ -1721,7 +1752,9 @@ describe("file tool image view", () => {
     const describeImage = jest.fn(async () => ({
       description: "A browser displays a 403 Forbidden response.",
     }));
-    const sandbox = makeSandbox(commandRun);
+    const sandbox = makeSandbox(commandRun, {
+      fileRead: cloudFileRead(VALID_PNG_BYTES),
+    });
     const tool = createFile(
       makeContext(sandbox, {
         modelName: "model-deepseek-v4-pro-0813",
@@ -1760,14 +1793,14 @@ describe("file tool image view", () => {
       mediaType: "image/png",
     });
     const commandRun = jest.fn(async (_command, opts) => {
-      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("0");
       return {
         stdout: JSON.stringify({
           path: "/tmp/screenshot.png",
+          resolvedPath: "/tmp/screenshot.png",
           mediaType: "image/png",
           sizeBytes: 68,
           kind: "image",
-          data: VALID_PNG_BASE64,
         }),
         stderr: "",
         exitCode: 0,
@@ -1778,7 +1811,9 @@ describe("file tool image view", () => {
       auxiliaryVisionEnabled = false;
       throw new Error("provider failed");
     });
-    const sandbox = makeSandbox(commandRun);
+    const sandbox = makeSandbox(commandRun, {
+      fileRead: cloudFileRead(VALID_PNG_BYTES),
+    });
     const tool = createFile(
       makeContext(sandbox, {
         modelName: "model-deepseek-v4-pro-0813",
@@ -1826,16 +1861,18 @@ describe("file tool image view", () => {
     const commandRun = jest.fn(async () => ({
       stdout: JSON.stringify({
         path: "/tmp/screenshot.png",
+        resolvedPath: "/tmp/screenshot.png",
         mediaType: "image/png",
         sizeBytes: 68,
         kind: "image",
-        data: VALID_PNG_BASE64,
       }),
       stderr: "",
       exitCode: 0,
     }));
     const abortError = new DOMException("Stopped", "AbortError");
-    const sandbox = makeSandbox(commandRun);
+    const sandbox = makeSandbox(commandRun, {
+      fileRead: cloudFileRead(VALID_PNG_BYTES),
+    });
     const tool = createFile(
       makeContext(sandbox, {
         modelName: "model-deepseek-v4-pro-0813",
@@ -2017,20 +2054,22 @@ describe("file tool image view", () => {
     });
 
     const commandRun = jest.fn(async (_command, opts) => {
-      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("0");
       return {
         stdout: JSON.stringify({
           path: "/tmp/screenshot.png",
+          resolvedPath: "/tmp/screenshot.png",
           mediaType: "image/png",
           sizeBytes: 68,
           kind: "image",
-          data: VALID_PNG_BASE64,
         }),
         stderr: "",
         exitCode: 0,
       };
     });
-    const sandbox = makeSandbox(commandRun);
+    const sandbox = makeSandbox(commandRun, {
+      fileRead: cloudFileRead(VALID_PNG_BYTES),
+    });
     const tool = createFile(
       makeContext(sandbox, { modelName: "model-kimi-k3" }),
     );
@@ -2063,20 +2102,22 @@ describe("file tool image view", () => {
 
   test("returns a text error instead of invalid image-data for corrupt sandbox images", async () => {
     const commandRun = jest.fn(async (_command, opts) => {
-      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("0");
       return {
         stdout: JSON.stringify({
           path: "/tmp/broken.png",
+          resolvedPath: "/tmp/broken.png",
           mediaType: "image/png",
           sizeBytes: 8,
           kind: "image",
-          data: "iVBORw0KGgo=",
         }),
         stderr: "",
         exitCode: 0,
       };
     });
-    const sandbox = makeSandbox(commandRun);
+    const sandbox = makeSandbox(commandRun, {
+      fileRead: cloudFileRead(Buffer.from("iVBORw0KGgo=", "base64")),
+    });
     const tool = createFile(
       makeContext(sandbox, { modelName: "model-kimi-k3" }),
     );
@@ -2114,6 +2155,58 @@ describe("file tool image view", () => {
         size_bytes: 8,
         file_extension: "png",
         path_prefix_class: "tmp",
+      }),
+    );
+  });
+
+  test("keeps base64 stdout inspection on local Linux sandboxes without calling files.read", async () => {
+    mockUploadSandboxFileToConvex.mockResolvedValue({
+      url: "https://s3.example/local-shot.png?signature=fresh",
+      fileId: "file-local-1" as never,
+      name: "local-shot.png",
+      mediaType: "image/png",
+      sizeBytes: 68,
+      tokens: 0,
+    });
+
+    const commandRun = jest.fn(async (_command, opts) => {
+      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+      return {
+        stdout: JSON.stringify({
+          path: "/tmp/local-shot.png",
+          resolvedPath: "/tmp/local-shot.png",
+          mediaType: "image/png",
+          sizeBytes: 68,
+          kind: "image",
+          data: VALID_PNG_BASE64,
+        }),
+        stderr: "",
+        exitCode: 0,
+      };
+    });
+    const sandbox = makeSandbox(commandRun, { localLinux: true });
+    const tool = createFile(
+      makeContext(sandbox, { modelName: "model-kimi-k3" }),
+    );
+
+    const result = await runTool(tool, {
+      action: "view",
+      path: "/tmp/local-shot.png",
+      brief: "Inspect local Linux screenshot",
+    });
+    expect(result).toMatchObject({
+      action: "view",
+      mediaType: "image/png",
+      sizeBytes: 68,
+      kind: "image",
+      previewUploadSucceeded: true,
+    });
+    expect(sandbox.files.read).not.toHaveBeenCalled();
+    expect(mockUploadSandboxFileToConvex).toHaveBeenCalledWith(
+      expect.objectContaining({
+        fullPath: "/tmp/local-shot.png",
+        content: VALID_PNG_BYTES,
+        mediaType: "image/png",
       }),
     );
   });

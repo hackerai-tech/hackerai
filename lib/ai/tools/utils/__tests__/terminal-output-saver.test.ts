@@ -685,6 +685,69 @@ describe("saveFullOutputToFile", () => {
     warnSpy.mockRestore();
     jest.useRealTimers();
   });
+
+  it("enables gzip upload with an abort signal for cloud outputs >= 1 KiB while keeping Desktop writes uncompressed", async () => {
+    const largeOutput = "nmap scan line 10.0.0.1:443 open https\n".repeat(120);
+    const cloudSandbox = createSandbox();
+    const cloudSavedPath = await saveFullOutputToFile(
+      cloudSandbox as any,
+      largeOutput,
+      CHAT_ID,
+    );
+    expect(cloudSavedPath).toContain(
+      `/home/user/terminal_full_output/chat-${CHAT_KEY}/`,
+    );
+    expect(cloudSandbox.files.write).toHaveBeenCalledWith(
+      cloudSavedPath,
+      largeOutput,
+      expect.objectContaining({
+        gzip: true,
+        signal: expect.any(AbortSignal),
+      }),
+    );
+
+    const desktopSandbox = createSandbox({
+      sandboxKind: "centrifugo",
+      nativeFileRelay: true,
+    });
+    const desktopSavedPath = await saveFullOutputToFile(
+      desktopSandbox as any,
+      largeOutput,
+      CHAT_ID,
+    );
+    expect(desktopSavedPath).not.toBeNull();
+    expect(desktopSandbox.files.write).toHaveBeenCalledWith(
+      desktopSavedPath,
+      largeOutput,
+    );
+  });
+
+  it("does not double-write a cloud gzip save after a non-encoding failure like ENOSPC", async () => {
+    const largeOutput = "line\n".repeat(400);
+    const cloudSandbox = createSandbox();
+    cloudSandbox.files.write.mockRejectedValueOnce(
+      new Error("ENOSPC: no space left on device"),
+    );
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const eventSpy = jest.spyOn(phLogger, "event").mockImplementation(() => {});
+    try {
+      await expect(
+        saveFullOutputToFile(cloudSandbox as any, largeOutput, CHAT_ID),
+      ).resolves.toBeNull();
+      expect(cloudSandbox.files.write).toHaveBeenCalledTimes(1);
+      expect(eventSpy).toHaveBeenCalledWith(
+        "terminal_output_persistence_result",
+        expect.objectContaining({
+          provider: "e2b",
+          result: "failed",
+          failure_category: "no_space",
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+      eventSpy.mockRestore();
+    }
+  });
 });
 
 describe("classifyTerminalOutputPersistenceFailure", () => {

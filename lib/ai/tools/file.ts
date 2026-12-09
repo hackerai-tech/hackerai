@@ -5,7 +5,10 @@ import type {
   AnySandbox,
   ToolContext,
 } from "@/types";
-import { truncateOutput } from "@/lib/token-utils";
+import {
+  FILE_READ_TRUNCATION_MESSAGE,
+  truncateOutput,
+} from "@/lib/token-utils";
 import { supportsMultimodalToolResults } from "@/lib/ai/providers";
 import { buildSandboxCommandOptions } from "./utils/sandbox-command-options";
 import {
@@ -24,6 +27,7 @@ import { validateImageBytes } from "@/lib/utils/image-validation";
 import { validateDownloadUrl } from "./utils/path-validation";
 import type { FileViewPreviewUrlResolver } from "./utils/file-view-preview-urls";
 import { IncompleteFileWriteError } from "./utils/incomplete-file-write";
+import { writeE2BTextFile } from "./utils/e2b-file-transfer";
 import {
   getSandboxWithFallbackGuard,
   resolveToolErrorMessage,
@@ -43,6 +47,13 @@ const MAX_VIEW_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_TEXT_FILE_READ_BYTES = 1024 * 1024;
 const MAX_TEXT_READ_RESULT_BYTES = 1024 * 1024;
 const MAX_AUTO_REVIEW_FILE_CHANGE_CHARS = 24 * 1024;
+// Below 4 KiB, direct read+write uses fewer wire bytes than an inline Python
+// patch script + JSON envelope. Above 4 KiB (up to 1 MiB), patching inside E2B
+// avoids downloading and re-uploading the full file over the wire.
+const E2B_IN_SANDBOX_MUTATION_MIN_BYTES = 4096;
+const E2B_IN_SANDBOX_ENV_PAYLOAD_MAX_BYTES = 16 * 1024;
+const E2B_PREVIEW_HEAD_CHARS = 12 * 1024;
+const E2B_PREVIEW_TAIL_CHARS = 36 * 1024;
 const RASTER_IMAGE_EXTENSIONS = new Set([
   "gif",
   "jpe",
@@ -83,9 +94,11 @@ type ViewMetadata = {
 
 type SandboxViewPayload = {
   path: string;
+  resolvedPath?: string;
   mediaType: string;
   sizeBytes: number;
   kind: ViewKind;
+  bytes?: Buffer<ArrayBuffer>;
   data?: string;
 };
 
@@ -183,6 +196,7 @@ if not media_type.startswith("image/"):
 
 payload = {
     "path": path,
+    "resolvedPath": os.path.realpath(path),
     "mediaType": media_type,
     "sizeBytes": size,
     "kind": "image",
@@ -366,6 +380,228 @@ try:
     os.remove(source_path)
 except OSError:
     pass
+`;
+
+const E2B_IN_SANDBOX_APPEND_SCRIPT = String.raw`
+import json
+import os
+import sys
+
+target_path = os.environ["HACKERAI_FILE_APPEND_TARGET_PATH"]
+source_path = os.environ.get("HACKERAI_FILE_APPEND_SOURCE_PATH")
+max_bytes = int(os.environ.get("HACKERAI_FILE_MAX_BYTES", "1048576"))
+preview_head = int(os.environ.get("HACKERAI_FILE_PREVIEW_HEAD_CHARS", "12288"))
+preview_tail = int(os.environ.get("HACKERAI_FILE_PREVIEW_TAIL_CHARS", "36864"))
+
+def emit(payload, code=0):
+    print(json.dumps(payload, separators=(",", ":")))
+    sys.exit(code)
+
+try:
+    if source_path:
+        with open(source_path, "r", encoding="utf-8", errors="replace") as sf:
+            append_raw = sf.read()
+    else:
+        append_raw = os.environ["HACKERAI_FILE_APPEND_TEXT"]
+finally:
+    if source_path:
+        try:
+            os.remove(source_path)
+        except OSError:
+            pass
+
+if not os.path.exists(target_path):
+    emit({"errorKind": "missing"})
+
+if not os.path.isfile(target_path):
+    emit({"errorKind": "not_file"})
+
+size = os.path.getsize(target_path)
+if size > max_bytes:
+    emit({"errorKind": "too_large", "sizeBytes": size})
+
+try:
+    with open(target_path, "rb") as f:
+        raw_bytes = f.read()
+except OSError:
+    emit({"errorKind": "read_failed"})
+
+line_ending = "\r\n" if b"\r\n" in raw_bytes else "\n"
+if raw_bytes:
+    normalized = append_raw.replace("\r\n", "\n")
+    append_text = normalized.replace("\n", "\r\n") if line_ending == "\r\n" else normalized
+else:
+    append_text = append_raw
+
+with open(target_path, "ab") as f:
+    f.write(append_text.encode("utf-8"))
+
+existing = raw_bytes.decode("utf-8", errors="replace")
+full_limit = preview_head + preview_tail
+if len(existing) <= full_limit:
+    emit({
+        "ok": True,
+        "lineEnding": line_ending,
+        "hadContent": len(raw_bytes) > 0,
+        "existingFull": existing,
+    })
+
+head_end = preview_head
+if head_end > 0 and head_end < len(existing) and existing[head_end - 1] == "\r" and existing[head_end] == "\n":
+    head_end -= 1
+
+tail_start = len(existing) - preview_tail
+if tail_start > 0 and tail_start < len(existing) and existing[tail_start - 1] == "\r" and existing[tail_start] == "\n":
+    tail_start += 1
+
+emit({
+    "ok": True,
+    "lineEnding": line_ending,
+    "hadContent": True,
+    "existingHead": existing[:head_end],
+    "existingTail": existing[tail_start:],
+    "truncated": True,
+})
+`;
+
+const E2B_IN_SANDBOX_EDIT_SCRIPT = String.raw`
+import json
+import os
+import sys
+
+target_path = os.environ["HACKERAI_FILE_EDIT_TARGET_PATH"]
+spec_path = os.environ.get("HACKERAI_FILE_EDIT_SPEC_PATH")
+max_bytes = int(os.environ.get("HACKERAI_FILE_MAX_BYTES", "1048576"))
+preview_head = int(os.environ.get("HACKERAI_FILE_PREVIEW_HEAD_CHARS", "12288"))
+preview_tail = int(os.environ.get("HACKERAI_FILE_PREVIEW_TAIL_CHARS", "36864"))
+
+def emit(payload, code=0):
+    print(json.dumps(payload, separators=(",", ":")))
+    sys.exit(code)
+
+try:
+    if spec_path:
+        with open(spec_path, "r", encoding="utf-8", errors="replace") as sf:
+            edits = json.loads(sf.read())
+    else:
+        edits = json.loads(os.environ["HACKERAI_FILE_EDIT_SPEC"])
+finally:
+    if spec_path:
+        try:
+            os.remove(spec_path)
+        except OSError:
+            pass
+
+if not os.path.exists(target_path):
+    emit({"errorKind": "missing"})
+
+if not os.path.isfile(target_path):
+    emit({"errorKind": "not_file"})
+
+size = os.path.getsize(target_path)
+if size > max_bytes:
+    emit({"errorKind": "too_large", "sizeBytes": size})
+
+with open(target_path, "rb") as f:
+    raw_bytes = f.read()
+
+original = raw_bytes.decode("utf-8", errors="replace")
+if not original:
+    emit({"errorKind": "empty"})
+
+line_ending = "\r\n" if "\r\n" in original else "\n"
+
+def convert_line_ending(text):
+    normalized = text.replace("\r\n", "\n")
+    return normalized.replace("\n", "\r\n") if line_ending == "\r\n" else normalized
+
+normalized_edits = [
+    {
+        "find": convert_line_ending(e["find"]),
+        "replace": convert_line_ending(e["replace"]),
+        "all": bool(e.get("all", False)),
+    }
+    for e in edits
+]
+
+missing_indices = [
+    i for i, e in enumerate(normalized_edits) if e["find"] not in original
+]
+if missing_indices:
+    emit({"errorKind": "missing_finds", "missingIndices": missing_indices})
+
+content = original
+total_replacements = 0
+for e in normalized_edits:
+    find = e["find"]
+    replace = e["replace"]
+    if e["all"]:
+        count = content.count(find)
+        content = content.replace(find, replace)
+        total_replacements += count
+    else:
+        content = content.replace(find, replace, 1)
+        total_replacements += 1
+
+with open(target_path, "wb") as f:
+    f.write(content.encode("utf-8"))
+
+full_limit = preview_head + preview_tail
+
+def slice_preview(text):
+    if len(text) <= full_limit:
+        return {"full": text}
+    head_end = preview_head
+    if head_end > 0 and head_end < len(text) and text[head_end - 1] == "\r" and text[head_end] == "\n":
+        head_end -= 1
+    tail_start = len(text) - preview_tail
+    if tail_start > 0 and tail_start < len(text) and text[tail_start - 1] == "\r" and text[tail_start] == "\n":
+        tail_start += 1
+    return {
+        "head": text[:head_end],
+        "tail": text[tail_start:],
+        "tailStart": tail_start,
+    }
+
+if len(original) <= full_limit and len(content) <= full_limit:
+    emit({
+        "ok": True,
+        "totalReplacements": total_replacements,
+        "originalFull": original,
+    })
+
+orig_preview = slice_preview(original)
+mod_preview = slice_preview(content)
+
+payload = {
+    "ok": True,
+    "totalReplacements": total_replacements,
+}
+
+if "full" in orig_preview:
+    payload["originalFull"] = orig_preview["full"]
+else:
+    payload["originalHead"] = orig_preview["head"]
+    payload["originalTail"] = orig_preview["tail"]
+    payload["originalTruncated"] = True
+
+if "full" in mod_preview:
+    payload["modifiedFull"] = mod_preview["full"]
+else:
+    if "full" not in orig_preview and mod_preview["head"] == orig_preview["head"]:
+        payload["modifiedHeadSame"] = True
+    else:
+        payload["modifiedHead"] = mod_preview["head"]
+    if "full" not in orig_preview and mod_preview["tail"] == orig_preview["tail"]:
+        payload["modifiedTailSame"] = True
+    else:
+        payload["modifiedTail"] = mod_preview["tail"]
+    tail_start = mod_preview["tailStart"]
+    payload["modifiedTruncated"] = True
+    payload["modifiedTailStartLine"] = 1 + content[:tail_start].count("\n")
+    payload["modifiedTailStartsLine"] = (tail_start == 0 or content[tail_start - 1] == "\n")
+
+emit(payload)
 `;
 
 const getFilename = (path: string) => path.split("/").pop() || path;
@@ -766,13 +1002,21 @@ async function runSandboxCommand(
   command: string,
   envVars?: Record<string, string>,
   timeoutMs = 60_000,
+  e2bUser?: "root" | "user",
 ): Promise<SandboxCommandResult> {
   try {
+    const commandOptions = buildSandboxCommandOptions(
+      sandbox,
+      undefined,
+      envVars,
+    );
     const result = await sandbox.commands.run(command, {
-      ...buildSandboxCommandOptions(sandbox, undefined, envVars),
+      ...commandOptions,
+      ...(isE2BSandbox(sandbox) && e2bUser ? { user: e2bUser } : {}),
       envs: envVars,
       timeoutMs,
     } as ReturnType<typeof buildSandboxCommandOptions> & {
+      user?: "root" | "user";
       envs?: Record<string, string>;
     });
     return {
@@ -874,10 +1118,11 @@ async function runPythonScript(
   script: string,
   envVars: Record<string, string>,
   timeoutMs: number,
+  e2bUser?: "root" | "user",
 ): Promise<SandboxCommandResult> {
   if (!isWindowsSandbox(sandbox)) {
     const command = `PYTHON_BIN="$(command -v python3 || command -v python)" && "$PYTHON_BIN" - <<'PY'\n${script}\nPY`;
-    return runSandboxCommand(sandbox, command, envVars, timeoutMs);
+    return runSandboxCommand(sandbox, command, envVars, timeoutMs, e2bUser);
   }
 
   const shell = await detectSandboxShell(sandbox);
@@ -1145,8 +1390,8 @@ async function appendSandboxTextFile(
   }
 
   const tempPath = `/tmp/hackerai_append_${Date.now()}_${Math.random().toString(36).slice(2)}.tmp`;
-  await sandbox.files.write(tempPath, text, {
-    user: "user" as const,
+  await writeE2BTextFile(sandbox, tempPath, text, {
+    user: "user",
   });
 
   const result = await runPythonScript(
@@ -1164,6 +1409,259 @@ async function appendSandboxTextFile(
   if (result.exitCode !== 0) {
     throw new Error(result.stderr || result.stdout || "Failed to append file");
   }
+}
+
+type FileEditSpec = {
+  find: string;
+  replace: string;
+  all?: boolean;
+};
+
+type E2BInSandboxAppendResponse =
+  | {
+      errorKind: "missing" | "not_file" | "read_failed";
+    }
+  | {
+      errorKind: "too_large";
+      sizeBytes: number;
+    }
+  | {
+      ok: true;
+      lineEnding: "\n" | "\r\n";
+      hadContent: boolean;
+      existingFull: string;
+      truncated?: false;
+    }
+  | {
+      ok: true;
+      lineEnding: "\n" | "\r\n";
+      hadContent: true;
+      existingHead: string;
+      existingTail: string;
+      truncated: true;
+    };
+
+type E2BInSandboxEditResponse =
+  | {
+      errorKind: "missing" | "not_file" | "empty";
+    }
+  | {
+      errorKind: "too_large";
+      sizeBytes: number;
+    }
+  | {
+      errorKind: "missing_finds";
+      missingIndices: number[];
+    }
+  | {
+      ok: true;
+      totalReplacements: number;
+      originalFull?: string;
+      originalHead?: string;
+      originalTail?: string;
+      originalTruncated?: boolean;
+      modifiedFull?: string;
+      modifiedHead?: string;
+      modifiedTail?: string;
+      modifiedHeadSame?: boolean;
+      modifiedTailSame?: boolean;
+      modifiedTruncated?: boolean;
+      modifiedTailStartLine?: number;
+      modifiedTailStartsLine?: boolean;
+    };
+
+function formatMissingFindDetails(
+  edits: FileEditSpec[],
+  missingIndices: number[],
+): string {
+  return missingIndices
+    .map((idx) => {
+      const find = edits[idx].find;
+      const snippet =
+        find.length > 50
+          ? find.slice(0, 50).replace(/[\uD800-\uDBFF]$/, "") + "..."
+          : find;
+      return `Edit #${idx + 1}: "${snippet}"`;
+    })
+    .join("\n");
+}
+
+function applyNormalizedEdits(
+  originalContent: string,
+  requiredEdits: FileEditSpec[],
+): { content: string; totalReplacements: number } {
+  const lineEnding = detectLineEnding(originalContent);
+  const normalizedEdits = requiredEdits.map((edit) => ({
+    ...edit,
+    find: convertToLineEnding(edit.find, lineEnding),
+    replace: convertToLineEnding(edit.replace, lineEnding),
+  }));
+
+  let content = originalContent;
+  let totalReplacements = 0;
+
+  for (const edit of normalizedEdits) {
+    const { find, replace, all = false } = edit;
+    if (all) {
+      const count = content.split(find).length - 1;
+      content = content.split(find).join(replace);
+      totalReplacements += count;
+    } else {
+      // A replacer function keeps `$$`, `$&`, etc. literal.
+      content = content.replace(find, () => replace);
+      totalReplacements += 1;
+    }
+  }
+
+  return { content, totalReplacements };
+}
+
+function formatNumberedLines(text: string): string {
+  return normalizeLineEndings(text)
+    .split("\n")
+    .map((line, index) => `${(index + 1).toString().padStart(6)}|${line}`)
+    .join("\n");
+}
+
+function formatNumberedPreview(args: {
+  head: string;
+  tail: string;
+  tailStartLine: number;
+  tailStartsLine: boolean;
+}): string {
+  const headNumbered = formatNumberedLines(args.head);
+  const tailLines = normalizeLineEndings(args.tail).split("\n");
+  const tailNumbered = tailLines
+    .map((line, index) => {
+      if (index === 0 && !args.tailStartsLine) return line;
+      return `${(args.tailStartLine + index).toString().padStart(6)}|${line}`;
+    })
+    .join("\n");
+  return `${headNumbered}${FILE_READ_TRUNCATION_MESSAGE}${tailNumbered}`;
+}
+
+async function appendE2BTextFileInSandbox(
+  sandbox: AnySandbox,
+  path: string,
+  text: string,
+): Promise<E2BInSandboxAppendResponse> {
+  const envVars: Record<string, string> = {
+    HACKERAI_FILE_APPEND_TARGET_PATH: path,
+    HACKERAI_FILE_MAX_BYTES: String(MAX_TEXT_FILE_READ_BYTES),
+    HACKERAI_FILE_PREVIEW_HEAD_CHARS: String(E2B_PREVIEW_HEAD_CHARS),
+    HACKERAI_FILE_PREVIEW_TAIL_CHARS: String(E2B_PREVIEW_TAIL_CHARS),
+  };
+
+  let tempPath: string | undefined;
+  const stageViaFile =
+    Buffer.byteLength(text, "utf8") > E2B_IN_SANDBOX_ENV_PAYLOAD_MAX_BYTES ||
+    text.includes("\0");
+  if (stageViaFile) {
+    tempPath = `/tmp/hackerai_append_payload_${Date.now()}_${Math.random().toString(36).slice(2)}.tmp`;
+    await writeE2BTextFile(sandbox, tempPath, text, { user: "user" });
+    envVars.HACKERAI_FILE_APPEND_SOURCE_PATH = tempPath;
+  } else {
+    envVars.HACKERAI_FILE_APPEND_TEXT = text;
+  }
+
+  let result: SandboxCommandResult;
+  try {
+    result = await runPythonScript(
+      sandbox,
+      E2B_IN_SANDBOX_APPEND_SCRIPT,
+      envVars,
+      60_000,
+      "user",
+    );
+  } catch (error) {
+    if (tempPath) {
+      await sandbox.files.remove(tempPath).catch(() => undefined);
+    }
+    throw error;
+  }
+
+  if (result.exitCode !== 0) {
+    if (tempPath) {
+      await sandbox.files.remove(tempPath).catch(() => undefined);
+    }
+    throw new Error(result.stderr || result.stdout || "Failed to append file");
+  }
+
+  try {
+    return JSON.parse(result.stdout.trim()) as E2BInSandboxAppendResponse;
+  } catch {
+    throw new Error(
+      `Failed to parse in-sandbox append response: ${result.stderr || result.stdout || "No output returned"}`,
+    );
+  }
+}
+
+async function editE2BTextFileInSandbox(
+  sandbox: AnySandbox,
+  path: string,
+  edits: FileEditSpec[],
+): Promise<E2BInSandboxEditResponse> {
+  const serializedEdits = JSON.stringify(edits);
+  const envVars: Record<string, string> = {
+    HACKERAI_FILE_EDIT_TARGET_PATH: path,
+    HACKERAI_FILE_MAX_BYTES: String(MAX_TEXT_FILE_READ_BYTES),
+    HACKERAI_FILE_PREVIEW_HEAD_CHARS: String(E2B_PREVIEW_HEAD_CHARS),
+    HACKERAI_FILE_PREVIEW_TAIL_CHARS: String(E2B_PREVIEW_TAIL_CHARS),
+  };
+
+  let tempPath: string | undefined;
+  const stageViaFile =
+    Buffer.byteLength(serializedEdits, "utf8") >
+      E2B_IN_SANDBOX_ENV_PAYLOAD_MAX_BYTES || serializedEdits.includes("\0");
+  if (stageViaFile) {
+    tempPath = `/tmp/hackerai_edit_spec_${Date.now()}_${Math.random().toString(36).slice(2)}.json`;
+    await writeE2BTextFile(sandbox, tempPath, serializedEdits, {
+      user: "user",
+    });
+    envVars.HACKERAI_FILE_EDIT_SPEC_PATH = tempPath;
+  } else {
+    envVars.HACKERAI_FILE_EDIT_SPEC = serializedEdits;
+  }
+
+  let result: SandboxCommandResult;
+  try {
+    result = await runPythonScript(
+      sandbox,
+      E2B_IN_SANDBOX_EDIT_SCRIPT,
+      envVars,
+      60_000,
+      "user",
+    );
+  } catch (error) {
+    if (tempPath) {
+      await sandbox.files.remove(tempPath).catch(() => undefined);
+    }
+    throw error;
+  }
+
+  if (result.exitCode !== 0) {
+    if (tempPath) {
+      await sandbox.files.remove(tempPath).catch(() => undefined);
+    }
+    throw new Error(result.stderr || result.stdout || "Failed to edit file");
+  }
+
+  try {
+    return JSON.parse(result.stdout.trim()) as E2BInSandboxEditResponse;
+  } catch {
+    throw new Error(
+      `Failed to parse in-sandbox edit response: ${result.stderr || result.stdout || "No output returned"}`,
+    );
+  }
+}
+
+function getViewPayloadBase64(payload: SandboxViewPayload): string {
+  if (payload.data) return payload.data;
+  if (payload.bytes) {
+    payload.data = payload.bytes.toString("base64");
+    return payload.data;
+  }
+  throw new Error("View inspection did not return image data.");
 }
 
 const getSandboxViewPath = (sandbox: unknown, path: string): string => {
@@ -1191,9 +1689,11 @@ async function readSandboxFileForView(
   }
 
   const sandboxPath = getSandboxViewPath(sandbox, path);
+  const useE2BBinaryRead = includeData && isE2BSandbox(sandbox);
   const viewEnvVars = {
     HACKERAI_FILE_VIEW_PATH: sandboxPath,
-    HACKERAI_FILE_VIEW_INCLUDE_DATA: includeData ? "1" : "0",
+    HACKERAI_FILE_VIEW_INCLUDE_DATA:
+      includeData && !useE2BBinaryRead ? "1" : "0",
     HACKERAI_FILE_VIEW_MAX_BYTES: String(MAX_VIEW_FILE_BYTES),
   };
   const command = `PYTHON_BIN="$(command -v python3 || command -v python)" && "$PYTHON_BIN" - <<'PY'\n${VIEW_FILE_SCRIPT}\nPY`;
@@ -1263,20 +1763,73 @@ async function readSandboxFileForView(
     throw new Error("View inspection returned an invalid payload.");
   }
 
-  if (includeData && !payload.data) {
-    throw new Error("View inspection did not return image data.");
-  }
+  if (useE2BBinaryRead) {
+    const readPath = payload.resolvedPath || payload.path;
+    let rawBytes: Uint8Array;
+    try {
+      rawBytes = await sandbox.files.read(readPath, {
+        format: "bytes",
+        user: "root" as const,
+      });
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        (error.name === "NotFoundError" || error.name === "FileNotFoundError")
+      ) {
+        throw new Error(`File not found or is not a regular file: ${path}`);
+      }
+      throw error;
+    }
 
-  if (includeData && payload.data) {
-    const validation = validateImageBytes(
-      Buffer.from(payload.data, "base64"),
-      payload.mediaType,
-    );
+    const imageBytes: Buffer<ArrayBuffer> | null = ArrayBuffer.isView(rawBytes)
+      ? typeof SharedArrayBuffer !== "undefined" &&
+        rawBytes.buffer instanceof SharedArrayBuffer
+        ? Buffer.from(
+            new Uint8Array(
+              rawBytes.buffer,
+              rawBytes.byteOffset,
+              rawBytes.byteLength,
+            ),
+          )
+        : Buffer.from(
+            rawBytes.buffer as ArrayBuffer,
+            rawBytes.byteOffset,
+            rawBytes.byteLength,
+          )
+      : null;
+
+    if (!imageBytes || imageBytes.byteLength === 0) {
+      throw new Error("View inspection did not return image data.");
+    }
+
+    if (imageBytes.byteLength > MAX_VIEW_FILE_BYTES) {
+      throw new Error(
+        `Image is too large for view (${imageBytes.byteLength} bytes). Maximum supported size is ${MAX_VIEW_FILE_BYTES} bytes.`,
+      );
+    }
+
+    const validation = validateImageBytes(imageBytes, payload.mediaType);
     if (!validation.valid) {
       throw new Error(
         `View inspection found invalid image data (${validation.reason}).`,
       );
     }
+
+    payload.bytes = imageBytes;
+    payload.sizeBytes = imageBytes.byteLength;
+    payload.mediaType = validation.mediaType;
+  } else if (includeData) {
+    if (!payload.data) {
+      throw new Error("View inspection did not return image data.");
+    }
+    const imageBytes = Buffer.from(payload.data, "base64");
+    const validation = validateImageBytes(imageBytes, payload.mediaType);
+    if (!validation.valid) {
+      throw new Error(
+        `View inspection found invalid image data (${validation.reason}).`,
+      );
+    }
+    payload.bytes = imageBytes;
     payload.mediaType = validation.mediaType;
   }
 
@@ -1290,14 +1843,17 @@ async function uploadViewPreviewFiles(args: {
   payload: SandboxViewPayload;
 }): Promise<{ files: ViewPreviewFile[]; url: string }> {
   const { context, sandbox, sourcePath, payload } = args;
-  if (!payload.data) throw new Error("View preview requires validated bytes.");
+  const imageBytes =
+    payload.bytes ??
+    (payload.data ? Buffer.from(payload.data, "base64") : undefined);
+  if (!imageBytes) throw new Error("View preview requires validated bytes.");
 
   const uploaded = await uploadSandboxFileToConvex({
     sandbox,
     userId: context.userID,
     fullPath: sourcePath,
     // Upload the validated bytes; the sandbox path may have changed since.
-    content: Buffer.from(payload.data, "base64"),
+    content: imageBytes,
     mediaType: payload.mediaType,
     name: getFilename(sourcePath),
     storageRegion: context.triggerRegion,
@@ -1355,7 +1911,7 @@ export const createFile = (
     if (existing) return existing;
     const description = auxiliaryVision
       .describeImage({
-        image: viewPayload.data!,
+        image: getViewPayloadBase64(viewPayload),
         mediaType: viewPayload.mediaType,
         filename,
         source: "file_view",
@@ -1731,8 +2287,8 @@ export const createFile = (
 
             case "write": {
               const content = text!; // Checked before approval and sandbox access.
-              await sandbox.files.write(path, content, {
-                user: "user" as const,
+              await writeE2BTextFile(sandbox, path, content, {
+                user: "user",
               });
 
               return `File written: ${path}`;
@@ -1761,17 +2317,63 @@ export const createFile = (
                 };
               }
 
-              // Read existing content first
-              let existingContent = "";
-              try {
-                existingContent = await readSandboxTextForRewrite(
+              if (
+                isE2BSandbox(sandbox) &&
+                existingState.kind === "file" &&
+                existingState.sizeBytes > E2B_IN_SANDBOX_MUTATION_MIN_BYTES
+              ) {
+                const inSandboxResult = await appendE2BTextFileInSandbox(
                   sandbox,
                   path,
+                  content,
                 );
-              } catch (error) {
-                // Only a probe-confirmed missing file may start empty. Writing the
-                // appended text alone over an unread existing file would erase it.
-                if (existingState.kind !== "missing") {
+                if ("errorKind" in inSandboxResult) {
+                  if (inSandboxResult.errorKind === "not_file") {
+                    return {
+                      error: `Cannot append to ${path} because it is not a file.`,
+                    };
+                  }
+                  if (inSandboxResult.errorKind === "too_large") {
+                    await appendSandboxTextFile(sandbox, path, content);
+                    return {
+                      content: `File appended: ${path}\nExisting file is ${formatBytes(inSandboxResult.sizeBytes)}, so the full diff preview was skipped to avoid loading the entire file into memory.`,
+                    };
+                  }
+                  return {
+                    error: `Cannot append to ${path} because its existing content could not be read. No write was attempted.`,
+                    executionOutcome: "not_executed" as const,
+                  };
+                }
+
+                const appendText = inSandboxResult.hadContent
+                  ? convertToLineEnding(content, inSandboxResult.lineEnding)
+                  : content;
+                const existingPreview = inSandboxResult.truncated
+                  ? `${inSandboxResult.existingHead}${FILE_READ_TRUNCATION_MESSAGE}${inSandboxResult.existingTail}`
+                  : inSandboxResult.existingFull;
+
+                return {
+                  content: `File appended: ${path}`,
+                  originalContent: truncateOutput({
+                    content: existingPreview,
+                    mode: "read-file",
+                  }),
+                  modifiedContent: truncateOutput({
+                    content: existingPreview + appendText,
+                    mode: "read-file",
+                  }),
+                };
+              }
+
+              // Read existing content first (skip when the probe already confirmed missing).
+              let existingContent = "";
+              if (existingState.kind !== "missing") {
+                try {
+                  existingContent = await readSandboxTextForRewrite(
+                    sandbox,
+                    path,
+                  );
+                } catch (error) {
                   if (context.auxiliaryVision?.isAborted?.()) throw error;
                   return {
                     error: `Cannot append to ${path} because its existing content could not be read. No write was attempted.`,
@@ -1789,8 +2391,8 @@ export const createFile = (
                 : content;
               const newContent = existingContent + appendText;
 
-              await sandbox.files.write(path, newContent, {
-                user: "user" as const,
+              await writeE2BTextFile(sandbox, path, newContent, {
+                user: "user",
               });
 
               // Return both original and modified content for UI diff view in computer sidebar
@@ -1832,6 +2434,108 @@ export const createFile = (
                 };
               }
 
+              if (
+                isE2BSandbox(sandbox) &&
+                existingState.sizeBytes > E2B_IN_SANDBOX_MUTATION_MIN_BYTES &&
+                !requiredEdits.some((edit) => edit.find === "")
+              ) {
+                const inSandboxResult = await editE2BTextFileInSandbox(
+                  sandbox,
+                  path,
+                  requiredEdits,
+                );
+                if ("errorKind" in inSandboxResult) {
+                  if (inSandboxResult.errorKind === "missing_finds") {
+                    const details = formatMissingFindDetails(
+                      requiredEdits,
+                      inSandboxResult.missingIndices,
+                    );
+                    return {
+                      error: `Atomic edit failed - the following find string(s) were not found in the file:\n${details}\nNo edits were applied.`,
+                    };
+                  }
+                  if (inSandboxResult.errorKind === "not_file") {
+                    return {
+                      error: `Cannot edit ${path} because it is not a file.`,
+                    };
+                  }
+                  if (inSandboxResult.errorKind === "too_large") {
+                    return {
+                      error: `File ${path} is too large for the edit action (${formatBytes(inSandboxResult.sizeBytes)}). Use a targeted shell command, restore the file from a clean source, or replace it with the write action instead of loading the whole file into memory.`,
+                    };
+                  }
+                  return {
+                    error: `Cannot edit file ${path} - file is empty or does not exist`,
+                  };
+                }
+
+                // When both original and modified fit inside the preview budget,
+                // the sandbox only sends `originalFull` and we derive `modified`
+                // locally to avoid transmitting both copies over the wire.
+                if (
+                  inSandboxResult.originalFull !== undefined &&
+                  !inSandboxResult.modifiedTruncated &&
+                  inSandboxResult.modifiedFull === undefined
+                ) {
+                  const { content, totalReplacements } = applyNormalizedEdits(
+                    inSandboxResult.originalFull,
+                    requiredEdits,
+                  );
+                  const numberedLines = formatNumberedLines(content);
+                  return {
+                    content: truncateOutput({
+                      content: `Multi-edit completed: ${requiredEdits.length} edits applied, ${totalReplacements} total replacements made\nLatest content with line numbers:\n${numberedLines}`,
+                      mode: "read-file",
+                    }),
+                    originalContent: truncateOutput({
+                      content: inSandboxResult.originalFull,
+                      mode: "read-file",
+                    }),
+                    modifiedContent: truncateOutput({
+                      content,
+                      mode: "read-file",
+                    }),
+                  };
+                }
+
+                const originalPreview = inSandboxResult.originalTruncated
+                  ? `${inSandboxResult.originalHead ?? ""}${FILE_READ_TRUNCATION_MESSAGE}${inSandboxResult.originalTail ?? ""}`
+                  : (inSandboxResult.originalFull ?? "");
+                const modHead = inSandboxResult.modifiedHeadSame
+                  ? (inSandboxResult.originalHead ?? "")
+                  : (inSandboxResult.modifiedHead ?? "");
+                const modTail = inSandboxResult.modifiedTailSame
+                  ? (inSandboxResult.originalTail ?? "")
+                  : (inSandboxResult.modifiedTail ?? "");
+                const modifiedPreview = inSandboxResult.modifiedTruncated
+                  ? `${modHead}${FILE_READ_TRUNCATION_MESSAGE}${modTail}`
+                  : (inSandboxResult.modifiedFull ?? "");
+                const numberedPreview = inSandboxResult.modifiedTruncated
+                  ? formatNumberedPreview({
+                      head: modHead,
+                      tail: modTail,
+                      tailStartLine: inSandboxResult.modifiedTailStartLine ?? 1,
+                      tailStartsLine:
+                        inSandboxResult.modifiedTailStartsLine ?? true,
+                    })
+                  : formatNumberedLines(modifiedPreview);
+
+                return {
+                  content: truncateOutput({
+                    content: `Multi-edit completed: ${requiredEdits.length} edits applied, ${inSandboxResult.totalReplacements} total replacements made\nLatest content with line numbers:\n${numberedPreview}`,
+                    mode: "read-file",
+                  }),
+                  originalContent: truncateOutput({
+                    content: originalPreview,
+                    mode: "read-file",
+                  }),
+                  modifiedContent: truncateOutput({
+                    content: modifiedPreview,
+                    mode: "read-file",
+                  }),
+                };
+              }
+
               // Read existing content
               const originalContent = await readSandboxTextForRewrite(
                 sandbox,
@@ -1851,59 +2555,36 @@ export const createFile = (
                 find: convertToLineEnding(edit.find, lineEnding),
                 replace: convertToLineEnding(edit.replace, lineEnding),
               }));
-              const missingFinds: { index: number; find: string }[] = [];
+              const missingIndices: number[] = [];
               for (let i = 0; i < normalizedEdits.length; i++) {
                 if (!originalContent.includes(normalizedEdits[i].find)) {
-                  missingFinds.push({
-                    index: i + 1,
-                    find: requiredEdits[i].find,
-                  });
+                  missingIndices.push(i);
                 }
               }
 
-              if (missingFinds.length > 0) {
-                const details = missingFinds
-                  .map(
-                    (m) =>
-                      `Edit #${m.index}: "${m.find.length > 50 ? m.find.slice(0, 50).replace(/[\uD800-\uDBFF]$/, "") + "..." : m.find}"`,
-                  )
-                  .join("\n");
+              if (missingIndices.length > 0) {
+                const details = formatMissingFindDetails(
+                  requiredEdits,
+                  missingIndices,
+                );
                 return {
                   error: `Atomic edit failed - the following find string(s) were not found in the file:\n${details}\nNo edits were applied.`,
                 };
               }
 
               // Apply edits sequentially (all find strings validated above)
-              let content = originalContent;
-              let totalReplacements = 0;
-
-              for (const edit of normalizedEdits) {
-                const { find, replace, all = false } = edit;
-
-                if (all) {
-                  const count = content.split(find).length - 1;
-                  content = content.split(find).join(replace);
-                  totalReplacements += count;
-                } else {
-                  // A replacer function keeps `$$`, `$&`, etc. literal.
-                  content = content.replace(find, () => replace);
-                  totalReplacements += 1;
-                }
-              }
+              const { content, totalReplacements } = applyNormalizedEdits(
+                originalContent,
+                requiredEdits,
+              );
 
               // Write the modified content back
-              await sandbox.files.write(path, content, {
-                user: "user" as const,
+              await writeE2BTextFile(sandbox, path, content, {
+                user: "user",
               });
 
               // Format content with line numbers for model output (padded format with pipe separator)
-              const lines = normalizeLineEndings(content).split("\n");
-              const numberedLines = lines
-                .map(
-                  (line, index) =>
-                    `${(index + 1).toString().padStart(6)}|${line}`,
-                )
-                .join("\n");
+              const numberedLines = formatNumberedLines(content);
 
               // Return full diff data (persisted for UI)
               // toModelOutput will control what the model sees
@@ -2116,7 +2797,7 @@ export const createFile = (
                 { type: "text" as const, text: viewOutput.content },
                 {
                   type: "image-data" as const,
-                  data: viewPayload.data!,
+                  data: getViewPayloadBase64(viewPayload),
                   mediaType: viewPayload.mediaType,
                 },
               ],
