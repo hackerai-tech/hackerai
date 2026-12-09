@@ -45,6 +45,7 @@ jest.mock("../private-artifact-hardening", () => ({
 import { preparePrivateArtifactStorage } from "../private-artifact-hardening";
 import { LocalSandboxClient } from "../index";
 import { ConvexHttpClient } from "convex/browser";
+import { ConvexError } from "convex/values";
 import { EventEmitter } from "events";
 
 const config = {
@@ -458,12 +459,13 @@ describe("LocalSandboxClient cleanup", () => {
         unsubscribe: jest.fn(),
       }) as FakeSubscription;
       const readyAt: number[] = [];
+      let registrations = 0;
       const mutation = jest.fn(async (name: string) => {
         if (name === "localSandbox:connect") {
           return {
             success: true,
             userId: "user-1",
-            connectionId: "connection-1",
+            connectionId: `connection-${++registrations}`,
             centrifugoToken: "relay-token",
             centrifugoWsUrl: "wss://relay.example.test/connection/websocket",
           };
@@ -489,11 +491,29 @@ describe("LocalSandboxClient cleanup", () => {
       return { client, subscription, readyAt, mutation };
     }
 
+    // How ConvexHttpClient surfaces a server ConvexError: the wire message,
+    // with the thrown value forwarded as `data`.
+    function serverConvexError(data: string) {
+      const error = new ConvexError<string>(
+        `[Request ID: test] Server Error\nUncaught ConvexError: ${data}`,
+      );
+      error.data = data;
+      return error;
+    }
+
+    const inactiveGuidance = () =>
+      jest
+        .mocked(console.error)
+        .mock.calls.flat()
+        .join("\n")
+        .match(/Restart HackerAI Local to reconnect/g) ?? [];
+
     beforeEach(() => {
       jest.useFakeTimers();
       jest.spyOn(console, "log").mockImplementation(() => {});
       jest.spyOn(console, "info").mockImplementation(() => {});
       jest.spyOn(console, "warn").mockImplementation(() => {});
+      jest.spyOn(console, "error").mockImplementation(() => {});
     });
 
     afterEach(() => {
@@ -609,6 +629,104 @@ describe("LocalSandboxClient cleanup", () => {
       } finally {
         await client.cleanup();
       }
+    });
+
+    it("stops heartbeats for a registration the server reports inactive, even after a transient failure and with a resubscribe queued", async () => {
+      let readyCalls = 0;
+      let rejectInFlight!: (error: unknown) => void;
+      const { client, subscription, readyAt, mutation } =
+        await startConnectedClient(() => {
+          readyCalls += 1;
+          if (readyCalls === 2) {
+            return Promise.reject(new Error("network unavailable"));
+          }
+          if (readyCalls === 3) {
+            return new Promise<null>((_resolve, reject) => {
+              rejectInFlight = reject;
+            });
+          }
+          return Promise.resolve(null);
+        });
+
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(readyAt).toHaveLength(2);
+
+      // The inactive answer arrives while a resubscribe heartbeat is queued.
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(readyAt).toHaveLength(3);
+      subscription.emit("subscribed", {});
+      rejectInFlight(serverConvexError("Connection is no longer active"));
+      await jest.advanceTimersByTimeAsync(0);
+      expect(readyAt).toHaveLength(3);
+      expect(inactiveGuidance()).toHaveLength(1);
+
+      // Neither the timer nor later resubscribes retry the same registration.
+      await jest.advanceTimersByTimeAsync(10 * 60_000);
+      subscription.emit("subscribed", {});
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(readyAt).toHaveLength(3);
+      expect(inactiveGuidance()).toHaveLength(1);
+
+      // The client itself is left running for the user to restart.
+      expect(subscription.unsubscribe).not.toHaveBeenCalled();
+      expect(mutation).not.toHaveBeenCalledWith(
+        "localSandbox:disconnect",
+        expect.anything(),
+      );
+
+      await client.cleanup();
+    });
+
+    it.each([
+      [
+        "a plain Error with the same text",
+        new Error("Connection is no longer active"),
+      ],
+      ["another ConvexError", serverConvexError("Rate limit exceeded")],
+    ])("keeps beating and recovers after %s", async (_label, failure) => {
+      let readyCalls = 0;
+      const { client, readyAt } = await startConnectedClient(() =>
+        ++readyCalls === 2 ? Promise.reject(failure) : Promise.resolve(null),
+      );
+
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(readyAt).toHaveLength(2);
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(readyAt).toHaveLength(4);
+      expect(inactiveGuidance()).toHaveLength(0);
+      expect(jest.mocked(console.log).mock.calls.flat().join("\n")).toContain(
+        "Relay heartbeat restored",
+      );
+
+      await client.cleanup();
+    });
+
+    it("heartbeats normally for a new registration after the previous one was reported inactive", async () => {
+      let readyCalls = 0;
+      const { client, readyAt, mutation } = await startConnectedClient(() =>
+        ++readyCalls === 2
+          ? Promise.reject(serverConvexError("Connection is no longer active"))
+          : Promise.resolve(null),
+      );
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(readyAt).toHaveLength(2);
+
+      const internals = client as unknown as {
+        connect: () => Promise<void>;
+        startIdleCheck: () => void;
+      };
+      internals.startIdleCheck = jest.fn();
+      await internals.connect();
+      expect(mutation).toHaveBeenLastCalledWith("localSandbox:ready", {
+        token: config.token,
+        connectionId: "connection-2",
+      });
+      expect(readyAt).toHaveLength(3);
+
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(readyAt).toHaveLength(5);
+
+      await client.cleanup();
     });
   });
 });
