@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::authorization_connector_diagnostics::{
     observe_connector_with_tcp_progress, observe_shared_send, shared_connector_layer,
-    ConnectorPhaseReport, ConnectorPhaseSnapshot,
+    ClientRetirement, ConnectorPhaseReport, ConnectorPhaseSnapshot,
 };
 
 #[derive(Clone, Copy)]
@@ -33,13 +33,16 @@ static SHARED: SharedClient = SharedClient::new();
 /// the validated loaded origin, with the connector report for that POST
 /// alone. Run the send `within` the report's scope. `pool_checkout` applies
 /// only to the shared Windows client, whose lease is returned for the send's
-/// result to be passed to `SharedLease::after_send`.
+/// result to be passed to `SharedLease::after_send`. `client_retirement`
+/// applies only beside `pool_checkout`; that settlement is then passed to the
+/// report's `after_lease`.
 pub(crate) fn client<H>(
     operation: Operation,
     endpoint: &str,
     connector_observer: Option<H>,
     tcp_progress: bool,
     pool_checkout: bool,
+    client_retirement: bool,
 ) -> reqwest::Result<(
     reqwest::Client,
     Option<ConnectorPhaseReport<H>>,
@@ -54,7 +57,12 @@ where
         })?;
         return Ok((
             client,
-            observe_shared_send(connector_observer, tcp_progress, pool_checkout),
+            observe_shared_send(
+                connector_observer,
+                tcp_progress,
+                pool_checkout,
+                client_retirement,
+            ),
             Some(lease),
         ));
     }
@@ -95,11 +103,11 @@ impl SharedLease<'_> {
     /// than by the connect timeout, retires the client it used, and only that
     /// one, so the next authorized command builds a client with no idle
     /// connections. Nothing is resent: this POST still fails, and sends
-    /// already given the client keep their own handle.
-    pub(crate) fn after_send<T>(self, sent: &reqwest::Result<T>) {
-        if matches!(sent, Err(error) if error.is_timeout() && !error.is_connect()) {
-            self.cache.retire(self.generation);
-        }
+    /// already given the client keep their own handle. Returns what that
+    /// retirement found, or `None` when the result retires nothing.
+    pub(crate) fn after_send<T>(self, sent: &reqwest::Result<T>) -> Option<ClientRetirement> {
+        matches!(sent, Err(error) if error.is_timeout() && !error.is_connect())
+            .then(|| self.cache.retire(self.generation))
     }
 }
 
@@ -155,14 +163,17 @@ impl SharedClient {
     }
 
     /// Empties the slot only if it still holds `generation`; a client that
-    /// already replaced it is kept.
-    fn retire(&self, generation: u64) {
+    /// already replaced it is kept. The outcome is the one decided under the
+    /// lock, never re-read.
+    fn retire(&self, generation: u64) -> ClientRetirement {
         let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if slot
-            .as_ref()
-            .is_some_and(|slot| slot.generation == generation)
-        {
-            *slot = None;
+        match slot.as_ref() {
+            None => ClientRetirement::AlreadyEmpty,
+            Some(current) if current.generation == generation => {
+                *slot = None;
+                ClientRetirement::Retired
+            }
+            Some(_) => ClientRetirement::AlreadyReplaced,
         }
     }
 }
@@ -620,6 +631,19 @@ mod shared_tests {
 
     /// As `observed`, with or without the pool checkout opt-in.
     async fn observed_with(request: reqwest::RequestBuilder, pool_checkout: bool) -> Observed {
+        observed_lease(request, pool_checkout, false, None).await.0
+    }
+
+    /// As `observed_with`, also with or without the client retirement opt-in,
+    /// and with this send's own lease, settled with its result as the native
+    /// send settles it. Returns that settlement and how many snapshots were
+    /// sent before it.
+    async fn observed_lease(
+        request: reqwest::RequestBuilder,
+        pool_checkout: bool,
+        client_retirement: bool,
+        lease: Option<SharedLease<'_>>,
+    ) -> (Observed, Option<ClientRetirement>, usize) {
         let snapshots = Arc::new(Mutex::new(Vec::new()));
         let delivered = snapshots.clone();
         let report = observe_shared_send(
@@ -631,9 +655,11 @@ mod shared_tests {
             }),
             true,
             pool_checkout,
+            client_retirement,
         )
         .unwrap();
         let (scope, probe) = (report.scope(), report.probe());
+        let after_lease = report.after_lease();
         let failures = Arc::new(AtomicUsize::new(0));
         let counted = failures.clone();
         let send_observer = Some(
@@ -654,19 +680,25 @@ mod shared_tests {
             ),
         )
         .await;
+        let before_settlement = snapshots.lock().unwrap().len();
+        let retirement = lease.and_then(|lease| lease.after_send(&result));
+        if let Some(connector) = after_lease {
+            connector.settle(retirement);
+        }
         let at_headers = result
             .as_ref()
             .ok()
             .and_then(|_| probe.at_headers(started.elapsed()))
             .map(|snapshot| serde_json::to_value(snapshot).unwrap());
         let snapshots = snapshots.lock().unwrap().clone();
-        Observed {
+        let observed = Observed {
             result,
             send_failures: failures.load(Ordering::SeqCst),
             snapshots,
             at_headers,
             pool_seen: probe.pool_checkout_seen(),
-        }
+        };
+        (observed, retirement, before_settlement)
     }
 
     /// The exact legacy snapshot of a send that made no connector call.
@@ -1242,26 +1274,213 @@ mod shared_tests {
         let lease = |at: Instant| cache.get(endpoint, || at, build).unwrap().1;
         let built = || builds.load(Ordering::SeqCst);
 
-        // Two sends on the first client; other outcomes keep it.
-        let (first, concurrent) = (lease(start), lease(start));
+        // Three sends on the first client; other outcomes keep it and
+        // settle nothing.
+        let (first, late, concurrent) = (lease(start), lease(start), lease(start));
         for kept in [Ok(()), connect_timeout, refused] {
-            lease(start).after_send(&kept);
+            assert_eq!(lease(start).after_send(&kept), None);
         }
         assert_eq!(built(), 1);
-        // One send's timeout retires it; the next send builds a new client.
-        first.after_send(&timed_out);
+        // One send's timeout retires it; another timeout of that client
+        // before any rebuild finds the slot already empty.
+        use ClientRetirement::*;
+        assert_eq!(first.after_send(&timed_out), Some(Retired));
+        assert_eq!(late.after_send(&timed_out), Some(AlreadyEmpty));
+        // The next send builds a new client.
         let replacement = lease(start);
         assert_eq!(built(), 2);
         // The concurrent send's later timeout leaves the replacement in use.
-        concurrent.after_send(&timed_out);
+        assert_eq!(concurrent.after_send(&timed_out), Some(AlreadyReplaced));
         lease(start);
         assert_eq!(built(), 2);
         // Nor can a timeout on an expired client retire its successor.
         let successor = start + SHARED_CLIENT_LIFETIME;
         lease(successor);
         assert_eq!(built(), 3);
-        replacement.after_send(&timed_out);
+        assert_eq!(replacement.after_send(&timed_out), Some(AlreadyReplaced));
         lease(successor);
         assert_eq!(built(), 3);
+    }
+
+    /// v4 on Windows: the pooled snapshot with this settlement; the exact v1
+    /// elsewhere.
+    fn settled_snapshot(retirement: &str) -> serde_json::Value {
+        let mut snapshot = pooled_snapshot();
+        if cfg!(windows) {
+            snapshot["version"] = 4.into();
+            snapshot["clientRetirement"] = retirement.into();
+        }
+        snapshot
+    }
+
+    /// Two pooled sends lease the same client; the early one times out
+    /// first and retires it, then, when `replace`, an authorization builds and
+    /// uses its replacement before the late one times out.
+    async fn late_lease(replace: bool) -> [(Observed, Option<ClientRetirement>, usize); 2] {
+        let server = Server::start().await;
+        // Two warm connections, then only the replacement's own call.
+        let stall = Stall::connecting(vec![true; if replace { 3 } else { 2 }]);
+        let cache = SharedClient::new();
+        let (first, second) = tokio::join!(
+            authorize(&cache, &server, &stall, "hold-w1"),
+            authorize(&cache, &server, &stall, "hold-w2"),
+        );
+        assert_eq!(decision(first.unwrap()).await, Ok(()));
+        assert_eq!(decision(second.unwrap()).await, Ok(()));
+        // Both idle connections now read POSTs but never answer.
+        server.stale.store(2, Ordering::SeqCst);
+        let lease = || {
+            cache
+                .get(&server.url, Instant::now, || build_shared(stall.clone()))
+                .unwrap()
+        };
+        let ((early_client, early), (late_client, late)) = (lease(), lease());
+        let early = async {
+            let early = observed_lease(
+                post(&early_client, &server, "approve-early").timeout(Duration::from_millis(800)),
+                true,
+                true,
+                Some(early),
+            )
+            .await;
+            if replace {
+                let next = authorize(&cache, &server, &stall, "approve-next").await;
+                assert_eq!(decision(next.unwrap()).await, Ok(()));
+            }
+            early
+        };
+        let late = observed_lease(
+            post(&late_client, &server, "approve-late").timeout(Duration::from_millis(2000)),
+            true,
+            true,
+            Some(late),
+        );
+        let (early, late) = tokio::join!(early, late);
+        // Give an unexpected replay time to arrive before counting.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(stall.unused_calls(), 0);
+        // Each POST once; the two pooled ones on the two stale connections,
+        // and only the replacement's own on a new one.
+        let posts = server.posts();
+        let mut ids: Vec<_> = posts.iter().map(|(_, id)| id.as_str()).collect();
+        ids.sort();
+        let mut expected = vec!["approve-early", "approve-late", "hold-w1", "hold-w2"];
+        if replace {
+            expected.push("approve-next");
+            expected.sort();
+        }
+        assert_eq!(ids, expected, "{posts:?}");
+        for (connection, id) in &posts {
+            assert_eq!(*connection <= 2, id != "approve-next", "{posts:?}");
+        }
+        assert_eq!(server.connections(), if replace { 3 } else { 2 });
+        [early, late]
+    }
+
+    #[tokio::test]
+    async fn authorization_shared_send_timeout_reports_its_own_lease_settlement() {
+        use ClientRetirement::*;
+        for (replace, late_outcome, late_wire) in [
+            (true, AlreadyReplaced, "already_replaced"),
+            (false, AlreadyEmpty, "already_empty"),
+        ] {
+            let [early, late] = late_lease(replace).await;
+            for ((observed, retirement, before_settlement), outcome, wire) in
+                [(early, Retired, "retired"), (late, late_outcome, late_wire)]
+            {
+                let error = observed.result.unwrap_err();
+                assert!(error.is_timeout() && !error.is_connect(), "{error}");
+                assert_eq!(observed.send_failures, 1);
+                assert_eq!(observed.pool_seen, cfg!(windows));
+                // The settlement this send's own lease made under the lock.
+                assert_eq!(retirement, Some(outcome));
+                // Held only where it can become v4; sent once either way,
+                // with no generation, endpoint or other value.
+                assert_eq!(before_settlement, usize::from(!cfg!(windows)));
+                assert_eq!(observed.snapshots, [settled_snapshot(wire)]);
+                assert!(!observed.snapshots[0].to_string().contains("127.0.0.1"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn authorization_shared_client_retirement_joins_only_an_opted_in_pooled_timeout() {
+        let server = Server::start().await;
+        // The cold send's own call, then one warm call per rebuilt client.
+        let stall = Stall::connecting([true, true, true]);
+        let cache = SharedClient::new();
+        let short = Duration::from_millis(800);
+        let leased = |id: &str| {
+            let (client, lease) = cache
+                .get(&server.url, Instant::now, || build_shared(stall.clone()))
+                .unwrap();
+            (post(&client, &server, id), lease)
+        };
+
+        // A timeout of the send's own connector call keeps its snapshot and
+        // sends it at the failure, though its lease retires the client.
+        let (request, lease) = leased("silent-cold");
+        let (cold, retirement, before_settlement) =
+            observed_lease(request.timeout(short), true, true, Some(lease)).await;
+        assert!(cold.result.unwrap_err().is_timeout());
+        assert_eq!(retirement, Some(ClientRetirement::Retired));
+        assert_eq!(before_settlement, 1);
+        let snapshot = &cold.snapshots[..];
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(
+            (
+                snapshot[0]["phase"].as_str(),
+                snapshot[0]["attempts"].as_u64()
+            ),
+            (Some("connected"), Some(1))
+        );
+        assert!(
+            snapshot[0].get("clientRetirement").is_none(),
+            "{snapshot:?}"
+        );
+        assert!(snapshot[0].get("poolCheckout").is_none(), "{snapshot:?}");
+
+        // Without the opt-in a pooled timeout keeps the exact v3, sent at the
+        // failure, though its lease settles the same way.
+        let (warm, lease) = leased("approve-warm");
+        let sent = warm.send().await;
+        assert_eq!(lease.after_send(&sent), None);
+        assert_eq!(decision(sent.unwrap()).await, Ok(()));
+        let (request, lease) = leased("silent-plain");
+        let (plain, retirement, before_settlement) =
+            observed_lease(request.timeout(short), true, false, Some(lease)).await;
+        assert!(plain.result.unwrap_err().is_timeout());
+        assert_eq!(retirement, Some(ClientRetirement::Retired));
+        assert_eq!(before_settlement, 1);
+        assert_eq!(plain.snapshots, [pooled_snapshot()]);
+
+        // A pooled send that fails other than by timeout settles nothing and
+        // keeps the exact legacy snapshot, sent at the failure.
+        let (rewarm, lease) = leased("approve-rewarm");
+        let sent = rewarm.send().await;
+        assert_eq!(lease.after_send(&sent), None);
+        assert_eq!(decision(sent.unwrap()).await, Ok(()));
+        let (request, lease) = leased("close-pooled");
+        let (closed, retirement, before_settlement) =
+            observed_lease(request, true, true, Some(lease)).await;
+        assert!(!closed.result.unwrap_err().is_timeout());
+        assert_eq!(closed.pool_seen, cfg!(windows));
+        assert_eq!(retirement, None);
+        assert_eq!(before_settlement, 1);
+        assert_eq!(closed.snapshots, [not_started_v1()]);
+
+        // One POST each: nothing was resent.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(stall.unused_calls(), 0);
+        assert_eq!(server.connections(), 3);
+        assert_eq!(
+            server.posts(),
+            [
+                on(1, &["silent-cold"]),
+                on(2, &["approve-warm", "silent-plain"]),
+                on(3, &["approve-rewarm", "close-pooled"]),
+            ]
+            .concat()
+        );
     }
 }
