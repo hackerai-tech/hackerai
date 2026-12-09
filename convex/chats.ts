@@ -44,7 +44,11 @@ import {
 } from "./lib/suspensionGuards";
 import { resolveBranchedFromTitle } from "./lib/branchedChatTitle";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
-import { getSidebarChatAttention } from "./lib/sidebarChatAttention";
+import {
+  getSidebarChatAttention,
+  projectSidebarChat,
+  sidebarChatsPageValidator,
+} from "./lib/sidebarChatAttention";
 import { deleteScopeBatch } from "./lib/legacyEngagementScope";
 
 const DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE = 10;
@@ -1146,10 +1150,10 @@ export const updateChat = mutation({
         return null;
 
       // Prepare update object with only provided fields.
-      // update_time is only bumped for user-visible changes (title, model,
-      // sandbox) so that background writes (todos, stream-state cleanup,
-      // finish_reason) don't invalidate the sidebar's by_user_and_updated
-      // query on every agent turn.
+      // update_time is only bumped when the sidebar-visible title changes so
+      // background writes (todos, stream-state cleanup, finish_reason) and
+      // repeated model/sandbox metadata don't invalidate the sidebar's
+      // by_user_project_and_updated query on every agent turn.
       const updateData: {
         title?: string;
         finish_reason?: string;
@@ -1178,8 +1182,11 @@ export const updateChat = mutation({
 
       // A generated title never replaces the owner's rename.
       const title = chat.title_manually_edited ? undefined : args.title;
+      const titleChanged = title !== undefined && title !== chat.title;
       if (title !== undefined) {
-        updateData.title = title;
+        if (titleChanged) {
+          updateData.title = title;
+        }
         await syncFindingSourceChatTitle(ctx, chat.user_id, chat.id, title);
       }
 
@@ -1187,7 +1194,10 @@ export const updateChat = mutation({
         updateData.finish_reason = args.finishReason;
       }
 
-      if (args.defaultModelSlug !== undefined) {
+      if (
+        args.defaultModelSlug !== undefined &&
+        args.defaultModelSlug !== chat.default_model_slug
+      ) {
         updateData.default_model_slug = args.defaultModelSlug;
       }
 
@@ -1195,21 +1205,25 @@ export const updateChat = mutation({
         updateData.todos = args.todos;
       }
 
-      if (args.sandboxType !== undefined) {
+      if (
+        args.sandboxType !== undefined &&
+        args.sandboxType !== chat.sandbox_type
+      ) {
         updateData.sandbox_type = args.sandboxType;
       }
 
-      if (args.selectedModel !== undefined) {
+      if (
+        args.selectedModel !== undefined &&
+        args.selectedModel !== chat.selected_model
+      ) {
         updateData.selected_model = args.selectedModel;
       }
 
-      // Bump update_time only when a sidebar-visible field actually changed.
-      if (
-        title !== undefined ||
-        args.defaultModelSlug !== undefined ||
-        args.sandboxType !== undefined ||
-        args.selectedModel !== undefined
-      ) {
+      // Bump update_time only when the sidebar-visible title actually changed.
+      // Model/sandbox preferences are not shown in the sidebar (and message
+      // saves already advance update_time on conversation activity), so
+      // passing unchanged preferences on every turn must not churn update_time.
+      if (titleChanged) {
         updateData.update_time = Date.now();
       }
 
@@ -1231,6 +1245,7 @@ export const getUserChats = query({
   args: {
     paginationOpts: paginationOptsValidator,
   },
+  returns: sidebarChatsPageValidator,
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) {
@@ -1320,42 +1335,18 @@ export const getUserChats = query({
           .map((chat) => [chat.id, chat]),
       );
 
-      // Step 4: Enhance chats using the map
+      // Step 4: Project only sidebar-rendered fields using the map
       const attention = await getSidebarChatAttention(ctx, combinedPage);
-      const enhancedChats = combinedPage.map(
-        (
-          {
-            objective_checkpoint: _privateObjectiveCheckpoint,
-            next_actions: _privateNextActions,
-            agent_compaction_tally: _privateCompactionTally,
-            active_agent_user_wait: privateUserWait,
-            ...chat
-          },
-          index,
-        ) => {
-          const sidebarChat = {
-            ...chat,
-            ...(privateUserWait
-              ? { active_agent_user_wait: { status: privateUserWait.status } }
-              : {}),
-            ...attention[index],
-          };
-          if (chat.branched_from_chat_id) {
-            const branchedFromChat = branchedChatMap.get(
-              chat.branched_from_chat_id,
-            );
-            return {
-              ...sidebarChat,
-              branched_from_title: resolveBranchedFromTitle(
-                chat,
-                branchedFromChat,
-                identity.subject,
-              ),
-            };
-          }
-          return sidebarChat;
-        },
-      );
+      const enhancedChats = combinedPage.map((chat, index) => {
+        const branchedFromTitle = chat.branched_from_chat_id
+          ? resolveBranchedFromTitle(
+              chat,
+              branchedChatMap.get(chat.branched_from_chat_id),
+              identity.subject,
+            )
+          : undefined;
+        return projectSidebarChat(chat, attention[index], branchedFromTitle);
+      });
 
       return {
         ...result,

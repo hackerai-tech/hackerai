@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { useConvex } from "convex/react";
 import { useState } from "react";
+import { ChatLayoutListsProvider } from "@/app/contexts/ChatLayoutLists";
 import { MessageSearchDialog } from "../MessageSearchDialog";
 
 const mockRouterPush = jest.fn();
@@ -43,13 +44,15 @@ jest.mock("@/hooks/use-mobile", () => ({
   useIsMobile: () => false,
 }));
 
+const mockUseChats = jest.fn(() => ({
+  results: [],
+  status: "Exhausted",
+  loadMore: jest.fn(),
+  isLoading: false,
+}));
+
 jest.mock("@/app/hooks/useChats", () => ({
-  useChats: () => ({
-    results: [],
-    status: "Exhausted",
-    loadMore: jest.fn(),
-    isLoading: false,
-  }),
+  useChats: (shouldFetch?: boolean) => mockUseChats(shouldFetch),
 }));
 
 const originalIntersectionObserver = global.IntersectionObserver;
@@ -74,6 +77,7 @@ describe("MessageSearchDialog", () => {
     (useConvex().query as jest.Mock).mockReset();
     mockRouterPush.mockReset();
     mockMarkChatNavigationStarted.mockClear();
+    mockUseChats.mockClear();
   });
 
   afterEach(() => {
@@ -298,5 +302,31 @@ describe("MessageSearchDialog", () => {
     });
     expect(screen.getByText("first result")).toBeVisible();
     consoleError.mockRestore();
+  });
+
+  it("reuses layout chat list data without opening a duplicate useChats subscription", () => {
+    const sharedChatList = {
+      results: [
+        {
+          _id: "doc-shared",
+          id: "chat-shared",
+          title: "Shared layout task",
+          update_time: Date.now(),
+        },
+      ],
+      status: "Exhausted" as const,
+      loadMore: jest.fn(),
+      isLoading: false,
+    };
+
+    render(
+      <ChatLayoutListsProvider chatListData={sharedChatList as any}>
+        <MessageSearchDialog isOpen={true} onClose={jest.fn()} />
+      </ChatLayoutListsProvider>,
+    );
+
+    expect(screen.getByText("Shared layout task")).toBeVisible();
+    expect(mockUseChats).toHaveBeenCalledWith(false);
+    expect(mockUseChats).not.toHaveBeenCalledWith(true);
   });
 });

@@ -27,6 +27,7 @@ import {
   isThisMonth,
 } from "date-fns";
 import { useGlobalStateActions } from "../contexts/GlobalState";
+import { useSharedChatList } from "../contexts/ChatLayoutLists";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useChats } from "../hooks/useChats";
 import {
@@ -71,9 +72,12 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
   const isMobile = useIsMobile();
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  // Only fetch chats when dialog is open and there's no search query
+  // Reuse the layout's paginated chat subscription when available; only open a
+  // fallback subscription when rendered standalone without ChatLayout.
+  const sharedChatList = useSharedChatList();
   const shouldFetchChats = isOpen && !searchQuery.trim();
-  const chatsQuery = useChats(shouldFetchChats);
+  const fallbackChatsQuery = useChats(shouldFetchChats && !sharedChatList);
+  const chatsQuery = sharedChatList ?? fallbackChatsQuery;
   const chats = chatsQuery.results ?? [];
   const trimmedDebouncedQuery = debouncedQuery.trim();
   const isSearchReady =

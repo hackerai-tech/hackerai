@@ -445,6 +445,122 @@ describe("updateChat", () => {
     const update = patch.mock.calls[0]?.[1] as Record<string, unknown>;
     expect(update).not.toHaveProperty("last_run_finished_at");
   });
+
+  it("does not bump update_time or rewrite unchanged model and sandbox metadata", async () => {
+    const { updateChat } = await import("../chats");
+    const { ctx, patch } = makeCtx({
+      existingChat: {
+        _id: "chat-doc-1",
+        id: "chat-1",
+        user_id: "user-1",
+        title: "Existing title",
+        default_model_slug: "agent",
+        sandbox_type: "e2b",
+        selected_model: "auto",
+        update_time: 1000,
+      },
+    });
+
+    await expect(
+      updateChat.handler(ctx, {
+        serviceKey: SERVICE_KEY,
+        chatId: "chat-1",
+        finishReason: "stop",
+        defaultModelSlug: "agent",
+        sandboxType: "e2b",
+        selectedModel: "auto",
+      }),
+    ).resolves.toBeNull();
+
+    const update = patch.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(update).not.toHaveProperty("update_time");
+    expect(update).not.toHaveProperty("default_model_slug");
+    expect(update).not.toHaveProperty("sandbox_type");
+    expect(update).not.toHaveProperty("selected_model");
+  });
+
+  it("persists changed model and sandbox metadata without bumping update_time", async () => {
+    const { updateChat } = await import("../chats");
+    const { ctx, patch } = makeCtx({
+      existingChat: {
+        _id: "chat-doc-1",
+        id: "chat-1",
+        user_id: "user-1",
+        title: "Existing title",
+        default_model_slug: "ask",
+        sandbox_type: "e2b",
+        selected_model: "auto",
+        update_time: 1000,
+      },
+    });
+
+    await expect(
+      updateChat.handler(ctx, {
+        serviceKey: SERVICE_KEY,
+        chatId: "chat-1",
+        defaultModelSlug: "agent",
+        sandboxType: "desktop",
+        selectedModel: "model-x",
+      }),
+    ).resolves.toBeNull();
+
+    const update = patch.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(update).toMatchObject({
+      default_model_slug: "agent",
+      sandbox_type: "desktop",
+      selected_model: "model-x",
+    });
+    expect(update).not.toHaveProperty("update_time");
+  });
+
+  it("bumps update_time only when the generated title actually changes", async () => {
+    const { updateChat } = await import("../chats");
+    const sameTitleCtx = makeCtx({
+      existingChat: {
+        _id: "chat-doc-1",
+        id: "chat-1",
+        user_id: "user-1",
+        title: "Same title",
+        update_time: 1000,
+      },
+    });
+
+    await updateChat.handler(sameTitleCtx.ctx, {
+      serviceKey: SERVICE_KEY,
+      chatId: "chat-1",
+      title: "Same title",
+    });
+    const sameUpdate = sameTitleCtx.patch.mock.calls.at(-1)?.[1] as Record<
+      string,
+      unknown
+    >;
+    expect(sameUpdate).not.toHaveProperty("title");
+    expect(sameUpdate).not.toHaveProperty("update_time");
+
+    const newTitleCtx = makeCtx({
+      existingChat: {
+        _id: "chat-doc-1",
+        id: "chat-1",
+        user_id: "user-1",
+        title: "New Chat",
+        update_time: 1000,
+      },
+    });
+
+    await updateChat.handler(newTitleCtx.ctx, {
+      serviceKey: SERVICE_KEY,
+      chatId: "chat-1",
+      title: "Renamed by generator",
+    });
+    const changedUpdate = newTitleCtx.patch.mock.calls.at(-1)?.[1] as Record<
+      string,
+      unknown
+    >;
+    expect(changedUpdate).toMatchObject({
+      title: "Renamed by generator",
+      update_time: expect.any(Number),
+    });
+  });
 });
 
 describe("manual chat title ownership", () => {

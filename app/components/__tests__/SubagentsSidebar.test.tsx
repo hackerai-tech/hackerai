@@ -25,6 +25,34 @@ const mockSetMessageFeedback = jest.fn<any>();
 const mockUseSubagentRealtime = jest.fn<any>();
 jest.mock("convex/react", () => ({
   useQuery: (...args: unknown[]) => mockUseQuery(...args),
+  usePaginatedQuery: (query: unknown, args: unknown) => {
+    const value = mockUseQuery(query, args);
+    if (args === "skip") {
+      return {
+        results: [],
+        status: "LoadingFirstPage",
+        loadMore: jest.fn(),
+        isLoading: false,
+      };
+    }
+    if (value === undefined) {
+      return {
+        results: [],
+        status: "LoadingFirstPage",
+        loadMore: jest.fn(),
+        isLoading: true,
+      };
+    }
+    if (Array.isArray(value)) {
+      return {
+        results: [...value].reverse(),
+        status: "Exhausted",
+        loadMore: jest.fn(),
+        isLoading: false,
+      };
+    }
+    return value;
+  },
   // Resolve each keyed request through the same query fixture.
   useQueries: (requests: Record<string, { query: unknown; args: unknown }>) =>
     Object.fromEntries(
@@ -41,7 +69,9 @@ jest.mock("@/convex/_generated/api", () => ({
     subagents: {
       listForParentMessage: "listForParentMessage",
       getOwned: "getOwned",
+      getTabSummaryOwned: "getTabSummaryOwned",
       getMessagesOwned: "getMessagesOwned",
+      getMessagesOwnedPaginated: "getMessagesOwnedPaginated",
       setMessageFeedback: "setMessageFeedback",
     },
   },
@@ -1123,9 +1153,13 @@ describe("SubagentsSidebar", () => {
   it("labels Computer tabs from live child state and counts only working children", () => {
     mockUseQuery.mockImplementation((query, args) => {
       if (query === "listForParentMessage") return [activeChild, doneChild];
-      if (query === "getOwned")
+      if (query === "getTabSummaryOwned")
         return args?.subagentId === "sa_other_turn"
-          ? { ...doneChild, subagent_id: "sa_other_turn", title: "Older turn" }
+          ? {
+              subagent_id: "sa_other_turn",
+              title: "Older turn",
+              status: "completed",
+            }
           : null;
       return [];
     });
@@ -1155,6 +1189,129 @@ describe("SubagentsSidebar", () => {
         sa_missing: { title: "Subagent" },
       },
     });
+    // Children already present in listForParentMessage must not open duplicate summary subscriptions.
+    expect(mockUseQuery).not.toHaveBeenCalledWith("getTabSummaryOwned", {
+      subagentId: "sa_done",
+    });
+    expect(mockUseQuery).toHaveBeenCalledWith("getTabSummaryOwned", {
+      subagentId: "sa_other_turn",
+    });
+  });
+
+  it("skips transcript, detail, and realtime subscriptions when a tab panel is hidden", () => {
+    mockUseQuery.mockImplementation((query, args) => {
+      if (args === "skip") return undefined;
+      if (query === "getOwned") return activeChild;
+      if (query === "getMessagesOwnedPaginated") {
+        return [
+          {
+            message_id: "subagent-message-1",
+            sequence: 1,
+            role: "assistant",
+            parts: [{ type: "text", text: "Subagent working output." }],
+            created_at: persistedAssistantCreatedAt,
+            updated_at: persistedAssistantCreatedAt,
+          },
+        ];
+      }
+      return [];
+    });
+    const content = {
+      kind: "subagents" as const,
+      parentMessageId: "parent-message",
+      toolCallId: "tool-1",
+    };
+
+    const { rerender } = render(
+      <SubagentTabPanel
+        subagentId="sa_active"
+        content={content}
+        computerOpen={true}
+        shown={false}
+      />,
+    );
+
+    expect(mockUseQuery).toHaveBeenCalledWith("getOwned", "skip");
+    expect(mockUseQuery).toHaveBeenCalledWith("listForParentMessage", "skip");
+    expect(mockUseQuery).not.toHaveBeenCalledWith(
+      "getOwned",
+      expect.objectContaining({ subagentId: "sa_active" }),
+    );
+    expect(mockUseQuery).not.toHaveBeenCalledWith(
+      "getMessagesOwnedPaginated",
+      expect.objectContaining({ subagentId: "sa_active" }),
+    );
+    expect(mockUseSubagentRealtime).not.toHaveBeenCalledWith(
+      expect.objectContaining({ enabled: true }),
+    );
+
+    mockUseQuery.mockClear();
+    rerender(
+      <SubagentTabPanel
+        subagentId="sa_active"
+        content={content}
+        computerOpen={true}
+        shown={true}
+      />,
+    );
+
+    expect(mockUseQuery).toHaveBeenCalledWith("getOwned", {
+      subagentId: "sa_active",
+    });
+    expect(mockUseQuery).toHaveBeenCalledWith("getMessagesOwnedPaginated", {
+      subagentId: "sa_active",
+    });
+    // Full-id tab panels must not open a duplicate parent-turn list subscription.
+    expect(mockUseQuery).toHaveBeenCalledWith("listForParentMessage", "skip");
+    expect(mockUseQuery).not.toHaveBeenCalledWith(
+      "listForParentMessage",
+      expect.objectContaining({ parentMessageId: "parent-message" }),
+    );
+    expect(screen.getByText("Subagent working output.")).toBeVisible();
+  });
+
+  it("loads earlier subagent transcript messages when paginated results have more pages", () => {
+    const loadMore = jest.fn();
+    mockUseQuery.mockImplementation((query, args) => {
+      if (args === "skip") return undefined;
+      if (query === "getOwned") return doneChild;
+      if (query === "getMessagesOwnedPaginated") {
+        return {
+          results: [
+            {
+              message_id: "subagent-message-2",
+              sequence: 2,
+              role: "assistant",
+              parts: [{ type: "text", text: "Latest subagent message." }],
+              created_at: persistedAssistantCreatedAt,
+              updated_at: persistedAssistantCreatedAt,
+            },
+          ],
+          status: "CanLoadMore",
+          loadMore,
+          isLoading: false,
+        };
+      }
+      return [];
+    });
+
+    render(
+      <SubagentTabPanel
+        subagentId="sa_done"
+        content={{
+          kind: "subagents",
+          parentMessageId: "parent-message",
+          toolCallId: "tool-1",
+        }}
+        shown={true}
+      />,
+    );
+
+    expect(screen.getByText("Latest subagent message.")).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Load earlier messages" }),
+    );
+    expect(loadMore).toHaveBeenCalledWith(20);
   });
 
   it("does not record abandonment when the resolved parent id changes", () => {
