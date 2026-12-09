@@ -10,6 +10,7 @@ import {
   getExtraUsageBundle,
 } from "@/lib/billing/extra-usage-bundles";
 import { toast } from "sonner";
+import { openCreditCheckout } from "@/app/hooks/useTauri";
 import {
   TurnOffExtraUsageDialog,
   BuyExtraUsageDialog,
@@ -303,7 +304,7 @@ const ExtraUsageSection = () => {
             }),
           }),
         );
-        window.location.href = result.url;
+        if (await openCreditCheckout(result.url)) setShowBuyDialog(false);
       } else {
         if (
           result.errorCode === "bundle_cap_exceeded" ||

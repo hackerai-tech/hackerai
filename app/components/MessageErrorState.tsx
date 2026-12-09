@@ -10,6 +10,7 @@ import {
 } from "@/app/components/extra-usage/BuyExtraUsageDialog";
 import { api } from "@/convex/_generated/api";
 import { toast } from "sonner";
+import { isTauriEnvironment, openCreditCheckout } from "@/app/hooks/useTauri";
 import { MemoizedMarkdown } from "./MemoizedMarkdown";
 import {
   ChatSDKError,
@@ -263,7 +264,9 @@ const MessageErrorContent = ({
         baseUrl: window.location.origin,
         checkoutAttemptId,
         returnPath: getCurrentReturnPath(),
-        resumeAfterPurchase: true,
+        // Desktop finishes checkout in the system browser. Its return page
+        // must not retry this chat there; the app offers Continue instead.
+        resumeAfterPurchase: !isTauriEnvironment(),
         enableExtraUsageAfterPurchase: true,
       });
 
@@ -283,7 +286,7 @@ const MessageErrorContent = ({
           stripe_checkout_session_id: result.checkoutSessionId,
         }),
       );
-      window.location.href = result.url;
+      await openCreditCheckout(result.url);
     } catch (error) {
       console.error("Failed to purchase credits:", error);
       toast.error("Failed to purchase credits");

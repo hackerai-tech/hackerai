@@ -67,6 +67,11 @@ jest.mock("@/lib/analytics/client", () => ({
   captureUpgradeCtaImpression: jest.fn(),
 }));
 
+const mockOpenUrl = jest.fn();
+jest.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: (url: string) => mockOpenUrl(url),
+}));
+
 const mockConvexAction = jest.fn();
 jest.mock("convex/react", () => ({
   useAction: () => mockConvexAction,
@@ -358,6 +363,58 @@ describe("MessageErrorState", () => {
     expect(onRetry).toHaveBeenCalledWith({
       limitRescue: { type: "paid_daily_free_allowance" },
     });
+  });
+
+  it("opens Desktop checkout in the system browser without retrying the chat there", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+    try {
+      jest.spyOn(Date, "now").mockReturnValue(Date.UTC(2026, 7, 22));
+      mockOpenUrl.mockResolvedValue(undefined);
+      const user = userEvent.setup();
+      const error = new ChatSDKError(
+        "rate_limit:chat",
+        "You've hit your monthly usage limit.",
+        { capReason: "monthly_exhausted" },
+      );
+      mockConvexAction.mockResolvedValue({
+        url: "https://checkout.stripe.com/c/pay/cs_test",
+        checkoutSessionId: "cs_test",
+      });
+
+      render(
+        <TestWrapper>
+          <MessageErrorState error={error} onRetry={jest.fn()} />
+        </TestWrapper>,
+      );
+      await user.click(
+        screen.getByRole("button", { name: "Add $15 and continue" }),
+      );
+      await user.click(
+        screen.getByRole("button", { name: /^\$30(?: Recommended)?$/ }),
+      );
+      await user.click(screen.getByRole("button", { name: "Purchase" }));
+
+      await waitFor(() =>
+        expect(mockOpenUrl).toHaveBeenCalledWith(
+          "https://checkout.stripe.com/c/pay/cs_test",
+        ),
+      );
+      expect(mockConvexAction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          amountDollars: 30,
+          resumeAfterPurchase: false,
+          enableExtraUsageAfterPurchase: true,
+        }),
+      );
+    } finally {
+      Object.defineProperty(window, "__TAURI_INTERNALS__", {
+        configurable: true,
+        value: undefined,
+      });
+    }
   });
 
   it("opens Checkout directly and marks the stopped task for resume", async () => {

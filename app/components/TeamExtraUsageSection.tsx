@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
+import { openCreditCheckout } from "@/app/hooks/useTauri";
 import {
   AdjustSpendingLimitDialog,
   AutoReloadDialog,
@@ -66,10 +67,13 @@ export const TeamExtraUsageSection = () => {
   const [showAutoReloadDialog, setShowAutoReloadDialog] = useState(false);
   const [memberDialog, setMemberDialog] = useState<Member | null>(null);
   const capturedBuyCtaImpressionRef = useRef(false);
+  const checkoutOpenedInBrowserRef = useRef(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setLoadError(false);
+  const load = useCallback(async ({ quiet = false } = {}) => {
+    if (!quiet) {
+      setLoading(true);
+      setLoadError(false);
+    }
     try {
       const res = await fetch("/api/team/extra-usage");
       if (!res.ok) throw new Error(await res.text());
@@ -78,15 +82,39 @@ export const TeamExtraUsageSection = () => {
       setMembers(data.members);
     } catch (err) {
       console.error("Failed to load team extra usage:", err);
-      toast.error("Failed to load team extra usage");
-      setLoadError(true);
+      if (!quiet) {
+        toast.error("Failed to load team extra usage");
+        setLoadError(true);
+      }
     } finally {
-      setLoading(false);
+      if (!quiet) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void load();
+  }, [load]);
+
+  // Desktop finishes checkout in the system browser. Refresh the pool when
+  // the admin returns so the purchased balance shows without a reload.
+  useEffect(() => {
+    const refreshAfterBrowserCheckout = () => {
+      if (
+        checkoutOpenedInBrowserRef.current &&
+        document.visibilityState === "visible"
+      ) {
+        void load({ quiet: true });
+      }
+    };
+    window.addEventListener("focus", refreshAfterBrowserCheckout);
+    document.addEventListener("visibilitychange", refreshAfterBrowserCheckout);
+    return () => {
+      window.removeEventListener("focus", refreshAfterBrowserCheckout);
+      document.removeEventListener(
+        "visibilitychange",
+        refreshAfterBrowserCheckout,
+      );
+    };
   }, [load]);
 
   useEffect(() => {
@@ -190,7 +218,10 @@ export const TeamExtraUsageSection = () => {
           stripe_checkout_session_id: data.checkoutSessionId,
         }),
       );
-      window.location.href = data.url;
+      if (await openCreditCheckout(data.url)) {
+        checkoutOpenedInBrowserRef.current = true;
+        setShowBuyDialog(false);
+      }
     } catch (err) {
       console.error("Failed to start checkout:", err);
       toast.error(

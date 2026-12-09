@@ -6,6 +6,7 @@ import {
   DESKTOP_UPDATE_URL,
   getLocalFileMetadata,
   navigateToAuth,
+  openCreditCheckout,
   pickLocalFiles,
   pickLocalFolder,
   readLocalFile,
@@ -32,6 +33,7 @@ jest.mock("@tauri-apps/plugin-dialog", () => ({
 jest.mock("sonner", () => ({
   toast: {
     error: jest.fn(),
+    success: jest.fn(),
   },
 }));
 
@@ -285,5 +287,57 @@ describe("saveBinaryFileToLocal", () => {
       ),
     ).rejects.toBeInstanceOf(FileTooLargeError);
     expect(mockInvoke).not.toHaveBeenCalled();
+  });
+});
+
+describe("openCreditCheckout", () => {
+  // A hash change keeps jsdom on the page instead of navigating away.
+  const checkoutUrl = () =>
+    `${window.location.href.split("#")[0]}#stripe-checkout`;
+
+  beforeEach(() => {
+    window.location.hash = "";
+    consoleErrorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    mockOpenUrl.mockReset().mockResolvedValue(undefined);
+    (toast.success as jest.Mock).mockReset();
+  });
+
+  afterEach(() => {
+    consoleErrorSpy.mockRestore();
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: undefined,
+    });
+  });
+
+  it("opens Desktop checkout in the system browser so local runs keep their page", async () => {
+    setTauriEnvironment();
+    const url = checkoutUrl();
+
+    await expect(openCreditCheckout(url)).resolves.toBe(true);
+
+    expect(mockOpenUrl).toHaveBeenCalledWith(url);
+    expect(window.location.hash).toBe("");
+    expect(toast.success).toHaveBeenCalledWith(
+      "Checkout opened in your browser",
+      expect.anything(),
+    );
+  });
+
+  it("falls back to the app window when Desktop can't open the browser", async () => {
+    setTauriEnvironment();
+    mockOpenUrl.mockRejectedValue(new Error("no browser"));
+
+    await expect(openCreditCheckout(checkoutUrl())).resolves.toBe(false);
+
+    expect(window.location.hash).toBe("#stripe-checkout");
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("navigates as before on the web", async () => {
+    await expect(openCreditCheckout(checkoutUrl())).resolves.toBe(false);
+
+    expect(mockOpenUrl).not.toHaveBeenCalled();
+    expect(window.location.hash).toBe("#stripe-checkout");
   });
 });

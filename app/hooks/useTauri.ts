@@ -47,6 +47,25 @@ export async function openInBrowser(url: string): Promise<boolean> {
   }
 }
 
+/**
+ * Opens a credit checkout without replacing the Desktop app's page: unloading
+ * it ends every local run on this computer. Desktop uses the system browser;
+ * the balance updates in the app once payment completes. The web app, or a
+ * Desktop whose browser won't open, navigates as before. Returns true when the
+ * checkout opened in the system browser.
+ */
+export async function openCreditCheckout(url: string): Promise<boolean> {
+  if (await openInBrowser(url)) {
+    toast.success("Checkout opened in your browser", {
+      description:
+        "Finish paying there. Your balance updates here automatically.",
+    });
+    return true;
+  }
+  window.location.href = url;
+  return false;
+}
+
 async function promptDesktopUpdate(): Promise<void> {
   toast.error("Update HackerAI Desktop to sign in", {
     description:
