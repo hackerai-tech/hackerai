@@ -9,6 +9,14 @@ const keyringSchema = z.object({
   ),
 });
 
+/** A missing or invalid SAVED_LOGIN_KEYS, told apart in the worker's run log. */
+export class SavedLoginKeysError extends Error {
+  constructor() {
+    super("Saved login storage is unavailable");
+    this.name = "SavedLoginKeysError";
+  }
+}
+
 /** Reads SAVED_LOGIN_KEYS at call time and fails closed on any defect. */
 export function savedLoginKeyring() {
   try {
@@ -22,6 +30,6 @@ export function savedLoginKeyring() {
       throw new Error();
     return result;
   } catch {
-    throw new Error("Saved login storage is unavailable");
+    throw new SavedLoginKeysError();
   }
 }

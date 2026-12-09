@@ -754,8 +754,10 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
       stdout = result.stdout;
     } catch (error) {
       // Exit 3: no live browser for that session. Never read command output.
+      const exitCode = commandExitCode(error);
       throw new SavedLoginStateError(
-        commandExitCode(error) === 3 ? "unavailable" : "failed",
+        exitCode === 3 ? "unavailable" : "failed",
+        exitCode,
       );
     }
     return openAgentBrowserState(

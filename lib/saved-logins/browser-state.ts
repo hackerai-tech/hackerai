@@ -38,7 +38,11 @@ export type SavedLoginStateErrorCode =
   "nothing_to_save" | "too_large" | "unavailable" | "failed";
 
 export class SavedLoginStateError extends Error {
-  constructor(readonly code: SavedLoginStateErrorCode) {
+  constructor(
+    readonly code: SavedLoginStateErrorCode,
+    /** The export command's exit code, for the run log only. */
+    readonly exitCode?: number,
+  ) {
     super(`Saved login state refused: ${code}`);
     this.name = "SavedLoginStateError";
   }

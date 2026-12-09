@@ -16,6 +16,7 @@ import {
   savedLoginCheckUrl,
   type SavedLoginCheckStatus,
 } from "./identity-check";
+import { SavedLoginKeysError } from "./keyring";
 import { SavedLoginRedactor } from "./shared/redactor";
 import type { SavedLoginBrowser, SavedLoginRunHooks } from "./shared/run-hooks";
 
@@ -134,12 +135,16 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
     let result:
       | { status: "saved"; savedLoginId: Id<"saved_logins"> }
       | { status: "failed"; code: SaveFailureCode };
+    // Operators only: the user-facing code stays generic for most failures.
+    let stage: "export" | "filter" | "seal" | "store" = "export";
     try {
       const raw = await exportState(request.session_name);
       // The live session stays open for the rest of the run and holds every
       // value read here, saved or dropped, so all of them are masked first.
       this.redactor.add(browserStateValues(raw));
+      stage = "filter";
       const filtered = filterBrowserState(raw, request.origins);
+      stage = "seal";
       const envelope = encryptSavedLogin(
         {
           userId,
@@ -149,6 +154,7 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         },
         filtered.plaintext,
       );
+      stage = "store";
       const { savedLoginId } = await this.convex().mutation(
         api.savedLogins.createForWorker,
         {
@@ -187,8 +193,18 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
       });
     } catch (error) {
       result = { status: "failed", code: saveFailureCode(error) };
-      console.warn(`[saved-logins] save failed: ${result.code}`);
-      phLogger.event("saved_login_save_failed", { userId, code: result.code });
+      const failedAt = error instanceof SavedLoginKeysError ? "keys" : stage;
+      const exitCode =
+        error instanceof SavedLoginStateError ? error.exitCode : undefined;
+      console.warn(
+        `[saved-logins] save failed: ${result.code} (stage: ${failedAt}${exitCode === undefined ? "" : `, exit ${exitCode}`})`,
+      );
+      phLogger.event("saved_login_save_failed", {
+        userId,
+        code: result.code,
+        stage: failedAt,
+        ...(exitCode === undefined ? {} : { exit_code: exitCode }),
+      });
     }
     try {
       await this.convex().mutation(

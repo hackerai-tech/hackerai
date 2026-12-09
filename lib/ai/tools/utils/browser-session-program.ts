@@ -778,6 +778,14 @@ elif action == 'save-login':
         sys.exit(3)
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
         sys.exit(3)
+    # A socket left by an exited daemon is not a live browser: the CLI would
+    # start a blank one and export it. Only a daemon that answers counts.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(2)
+        try:
+            probe.connect(str(socket_path))
+        except OSError:
+            sys.exit(3)
     directory = transfer_directory()
     try:
         cli(name, 'state', 'save', str(directory / 'state.json'))

@@ -133,6 +133,22 @@ describe("saved logins in the browser owner", () => {
     await owner.cleanup();
   });
 
+  it("keeps the export command's exit code for the run log", async () => {
+    const { owner } = await preparedOwner(
+      async () => Promise.reject({ name: "CommandExitError", exitCode: 4 }),
+      { loginSavePending: true },
+    );
+    const errors: SavedLoginStateError[] = [];
+    owner.setLoginSaveHandler(async (_id, exportState) => {
+      await exportState("human").catch((error) => errors.push(error));
+    });
+    await owner.waitForAgentControl();
+    expect(errors.map(({ code, exitCode }) => ({ code, exitCode }))).toEqual([
+      { code: "failed", exitCode: 4 },
+    ]);
+    await owner.cleanup();
+  });
+
   it("does not call the handler without a pending save", async () => {
     const { owner } = await preparedOwner(async () => ({
       exitCode: 0,

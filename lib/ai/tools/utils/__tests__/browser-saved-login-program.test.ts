@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -71,6 +71,7 @@ function createHarness() {
   assert.equal(prepared.status, 0, prepared.stderr);
   // Preparing runs the CLI once through the gate; start from an empty ledger.
   writeFileSync(`${bin}/calls`, "");
+  const listeners: ChildProcess[] = [];
   return {
     root,
     bin,
@@ -94,6 +95,25 @@ function createHarness() {
           timeout: 5000,
         },
       ),
+    /** A daemon socket that accepts connections until cleanup. */
+    liveSocket: (name: string) => {
+      const path = `${root}/sockets/${name}.sock`;
+      listeners.push(
+        spawn(
+          "python3",
+          [
+            "-c",
+            "import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(8); time.sleep(60)",
+            path,
+          ],
+          { stdio: "ignore" },
+        ),
+      );
+      for (let i = 0; i < 100 && !existsSync(path); i++)
+        spawnSync("sleep", ["0.05"]);
+      assert.ok(existsSync(path), "listener did not start");
+    },
+    /** A socket file left behind by a daemon that has exited. */
     openSocket: (name: string) => {
       const made = spawnSync(
         "python3",
@@ -117,6 +137,7 @@ function createHarness() {
         ? readFileSync(`${root}/protected-sessions`, "utf8").trim().split("\n")
         : [],
     cleanup: () => {
+      for (const listener of listeners) listener.kill();
       shell(browserSessionCommand("cleanup", root, 0));
       rmSync(bin, { recursive: true, force: true });
     },
@@ -143,7 +164,18 @@ export function verifySavedLoginExport() {
     assert.equal(missing.status, 3);
     assert.deepEqual(h.calls(), []);
 
+    // A socket left by an exited daemon is not a live browser. The CLI would
+    // start a new blank one and export it, so nothing may run.
     h.openSocket("admin");
+    const stale = h.shell(savedLoginCommand("save-login", h.root, "admin"), {
+      FAKE_SEALED: SEALED,
+    });
+    assert.equal(stale.status, 3);
+    assert.equal(stale.stdout, "");
+    assert.deepEqual(h.calls(), []);
+    rmSync(`${h.root}/sockets/admin.sock`);
+
+    h.liveSocket("admin");
     const saved = h.shell(savedLoginCommand("save-login", h.root, "admin"), {
       FAKE_SEALED: SEALED,
     });

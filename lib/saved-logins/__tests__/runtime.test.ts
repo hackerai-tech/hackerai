@@ -248,24 +248,32 @@ describe("saving a login from a takeover", () => {
   it.each([
     [
       "unavailable",
+      "export",
       () => Promise.reject(new SavedLoginStateError("unavailable")),
       undefined,
     ],
-    ["nothing_to_save", async () => ({ cookies: [], origins: [] }), undefined],
+    [
+      "nothing_to_save",
+      "filter",
+      async () => ({ cookies: [], origins: [] }),
+      undefined,
+    ],
     [
       "limit",
+      "store",
       async () => DAEMON_STATE,
       new ConvexError({ code: "SAVED_LOGIN_LIMIT", message: "limit" }),
     ],
     [
       "duplicate_name",
+      "store",
       async () => DAEMON_STATE,
       new ConvexError({ code: "SAVED_LOGIN_DUPLICATE_NAME", message: "dup" }),
     ],
-    ["failed", async () => DAEMON_STATE, new Error(`boom ${COOKIE}`)],
+    ["failed", "store", async () => DAEMON_STATE, new Error(`boom ${COOKIE}`)],
   ] as const)(
-    "reports %s without a value",
-    async (code, exportState, createError) => {
+    "reports %s from the %s stage without a value",
+    async (code, stage, exportState, createError) => {
       const convex = fakeConvex({
         "browserHandoffs:takeLoginSaveForWorker": () => REQUEST,
         "savedLogins:createForWorker": () => {
@@ -282,9 +290,73 @@ describe("saving a login from a takeover", () => {
         code,
       });
       expect(events()).toEqual([
-        ["saved_login_save_failed", { userId: "user_1", code }],
+        ["saved_login_save_failed", { userId: "user_1", code, stage }],
       ]);
+      expect(logged).toContain(
+        `[saved-logins] save failed: ${code} (stage: ${stage})`,
+      );
       expectNoValueLogged();
+    },
+  );
+
+  // A generic "failed" told operators nothing: a worker without its keyring,
+  // a refused export and a write error all looked the same in the run log.
+  it.each([
+    [
+      "the worker has no keyring",
+      async () => DAEMON_STATE,
+      () => {
+        delete process.env.SAVED_LOGIN_KEYS;
+      },
+      { stage: "keys" },
+      "(stage: keys)",
+    ],
+    [
+      "the export command exits non-zero",
+      () => Promise.reject(new SavedLoginStateError("failed", 4)),
+      () => {},
+      { stage: "export", exit_code: 4 },
+      "(stage: export, exit 4)",
+    ],
+    [
+      "the exported file cannot be opened",
+      () => Promise.reject(new SavedLoginStateError("failed")),
+      () => {},
+      { stage: "export" },
+      "(stage: export)",
+    ],
+  ] as const)(
+    "names the failing stage when %s",
+    async (_case, exportState, arrange, detail, suffix) => {
+      const keys = process.env.SAVED_LOGIN_KEYS;
+      arrange();
+      try {
+        const convex = fakeConvex({
+          "browserHandoffs:takeLoginSaveForWorker": () => REQUEST,
+          "browserHandoffs:finishLoginSaveForWorker": () => true,
+        });
+        await new runtime.SavedLoginRun(scope, convex.client).saveFromHandoff(
+          "session_1",
+          exportState as () => Promise<unknown>,
+        );
+        // The user still sees the generic code; only operators get the stage.
+        expect(convex.calls.at(-1)?.args.result).toEqual({
+          status: "failed",
+          code: "failed",
+        });
+        expect(events()).toEqual([
+          [
+            "saved_login_save_failed",
+            { userId: "user_1", code: "failed", ...detail },
+          ],
+        ]);
+        expect(logged).toContain(
+          `[saved-logins] save failed: failed ${suffix}`,
+        );
+        expectNoValueLogged();
+      } finally {
+        process.env.SAVED_LOGIN_KEYS = keys;
+      }
     },
   );
 });
