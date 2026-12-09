@@ -792,6 +792,11 @@ export const getForChat = query({
       ),
       stoppedRunId: v.string(),
       continuedRunId: v.optional(v.string()),
+      /**
+       * A waiting stop's last moment to continue. Time alone never re-runs
+       * this query, so the client stops showing the promise at this time.
+       */
+      continuesUntil: v.optional(v.number()),
     }),
   ),
   handler: async (ctx, args) => {
@@ -841,12 +846,19 @@ export const getForChat = query({
               (row.chat_finished_at === undefined ||
                 row.chat_finished_at === chat.last_run_finished_at),
           );
-    const shown = starting ?? waiting;
-    if (!shown || (await requiresManualResume(ctx, identity.subject)))
+    if (starting) {
+      if (await requiresManualResume(ctx, identity.subject)) return null;
+      return {
+        state: "starting" as const,
+        stoppedRunId: starting.stopped_run_id,
+      };
+    }
+    if (!waiting || (await requiresManualResume(ctx, identity.subject)))
       return null;
     return {
-      state: starting ? ("starting" as const) : ("awaiting_return" as const),
-      stoppedRunId: shown.stopped_run_id,
+      state: "awaiting_return" as const,
+      stoppedRunId: waiting.stopped_run_id,
+      continuesUntil: waiting.stopped_at + LOCAL_AUTO_CONTINUE_MAX_STOP_AGE_MS,
     };
   },
 });

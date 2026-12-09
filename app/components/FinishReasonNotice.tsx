@@ -58,8 +58,8 @@ interface FinishReasonNoticeProps {
    */
   stoppedComputerReconnected?: boolean;
   /**
-   * The server will continue this stop by itself once its computer is back,
-   * unless the user acts first.
+   * The server will continue this stop by itself if its computer comes back
+   * without restarting the app, unless the user acts first.
    */
   stoppedRunAutoContinues?: boolean;
   status?: ChatStatus;
@@ -127,7 +127,7 @@ export const FinishReasonNotice = ({
               {computerBack
                 ? "Your computer is back. Resume to continue this run."
                 : continuesWhenBack
-                  ? "Lost connection to the selected computer. This run continues automatically when it reconnects."
+                  ? "Lost connection to the selected computer. If it reconnects without restarting the app, this run continues automatically."
                   : copy.reason}
             </p>
             <p className="mt-0.5 text-sm">

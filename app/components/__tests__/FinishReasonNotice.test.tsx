@@ -247,7 +247,7 @@ describe("FinishReasonNotice", () => {
         "Reconnect your computer or choose another environment",
     });
     expect(screen.getByRole("status")).toHaveTextContent(
-      "Lost connection to the selected computer. This run continues automatically when it reconnects.",
+      "Lost connection to the selected computer. If it reconnects without restarting the app, this run continues automatically.",
     );
 
     // Back: Resume stays the user's choice while the server claims it.

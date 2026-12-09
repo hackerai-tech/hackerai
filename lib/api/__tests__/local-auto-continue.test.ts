@@ -1174,6 +1174,7 @@ describe("automatic continuation after a Desktop comes back", () => {
     expect(await chatNotice()).toEqual({
       state: "awaiting_return",
       stoppedRunId: "run_stopped",
+      continuesUntil: NOW + 30 * 60_000,
     });
 
     // Past the stop-age limit, it would never continue.

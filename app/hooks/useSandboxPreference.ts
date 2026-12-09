@@ -29,6 +29,7 @@ import {
 } from "@/lib/analytics/client";
 import { isEnvironmentPreference } from "@/lib/sandbox/environment";
 import { isUnauthenticatedConvexError } from "@/lib/auth/expected-auth-errors";
+import { isSigningOut } from "@/lib/utils/sign-out-intent";
 import { DesktopRelayTelemetry } from "@/lib/analytics/desktop-relay";
 import {
   createDesktopReturnReporter,
@@ -667,8 +668,9 @@ export function useSandboxPreference(
       bridgeRetryListener = null;
       bridgeStatus = "idle";
       bridgeEnvironmentId = undefined;
-      // A reload is not a quit: the run it stops may continue on the next page.
-      void activeBridge?.stop({ pageUnloading: true });
+      // A reload is not a quit: the run it stops may continue on the next
+      // page. Signing out navigates away too, but ends its run on purpose.
+      void activeBridge?.stop({ pageUnloading: !isSigningOut() });
       activeBridge = null;
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
