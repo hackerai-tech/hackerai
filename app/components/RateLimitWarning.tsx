@@ -123,9 +123,12 @@ const getMessage = (
   const purchase = (sentence: string) => (billingEnabled ? `${sentence} ` : "");
   // Paid monthly usage refills only when the renewal invoice is paid, never
   // on a timer. A reset time already past means that renewal is pending, so
-  // "resets now" would be wrong. Free and daily allowances reset on a timer.
+  // "resets now" would be wrong. Free and daily allowances reset on a timer,
+  // as do all plans on a deployment without billing.
   const paidRenewalPending =
-    data.subscription !== "free" && data.resetTime.getTime() <= Date.now();
+    billingEnabled &&
+    data.subscription !== "free" &&
+    data.resetTime.getTime() <= Date.now();
   const monthlyReset = (sentence: string) =>
     paidRenewalPending ? "Your usage refills when your plan renews." : sentence;
 

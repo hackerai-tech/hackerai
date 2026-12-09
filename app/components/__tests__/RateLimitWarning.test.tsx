@@ -469,6 +469,31 @@ describe("RateLimitWarning", () => {
     expect(warning).not.toHaveTextContent(/resets now/i);
   });
 
+  it("keeps timed reset copy for a paid plan on a deployment without billing", () => {
+    // Without billing there is no renewal invoice; buckets refill on a timer.
+    const {
+      BillingAvailabilityProvider,
+    } = require("@/app/contexts/BillingAvailability");
+    render(
+      <BillingAvailabilityProvider billingEnabled={false}>
+        <RateLimitWarning
+          data={{
+            ...monthlyWarning,
+            subscription: "pro",
+            remainingPercent: 0,
+            resetTime: new Date(Date.now() - 60_000),
+            capReason: "monthly_exhausted",
+          }}
+          onDismiss={jest.fn()}
+        />
+      </BillingAvailabilityProvider>,
+    );
+
+    const warning = screen.getByTestId("rate-limit-warning");
+    expect(warning).toHaveTextContent(/It resets/);
+    expect(warning).not.toHaveTextContent(/when your plan renews/i);
+  });
+
   it("uses extra usage copy when paid overflow credits are active", () => {
     render(
       <RateLimitWarning

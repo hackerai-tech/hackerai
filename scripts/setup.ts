@@ -234,7 +234,10 @@ async function configureWorkOSDashboard() {
   );
 }
 
-async function configureConvexDashboard(convexEnv: Record<string, string>) {
+async function configureConvexDashboard(
+  convexEnv: Record<string, string>,
+  staleNames: readonly string[],
+) {
   console.log(`\n${chalk.bold("Configure Convex Dashboard")}`);
   console.log(
     "Please add the following environment variables to your Convex Dashboard:",
@@ -245,6 +248,10 @@ async function configureConvexDashboard(convexEnv: Record<string, string>) {
   console.log("4. Add the following required variables:\n");
   for (const [name, value] of Object.entries(convexEnv)) {
     console.log(chalk.bold(`   ${name}=${value}`));
+  }
+  if (staleNames.length > 0) {
+    console.log("\nDelete these variables if they are set:\n");
+    for (const name of staleNames) console.log(chalk.bold(`   ${name}`));
   }
   console.log("\nOptional variables (add later if using these features):");
   console.log("   - AWS_S3_* variables (if using file storage)");
@@ -443,22 +450,23 @@ async function main() {
     ...(SELF_HOSTED_PLAN ? { SELF_HOSTED_PLAN } : {}),
     ...s3Config,
   };
+  // A blank plan means Free; a value left on Convex from an earlier run would
+  // otherwise keep granting the old plan there.
+  const staleConvexEnv = SELF_HOSTED_PLAN ? [] : ["SELF_HOSTED_PLAN"];
 
   if (useLocal) {
-    // For local deployments, set env vars directly on the local backend
+    // For local deployments, set env vars directly on the local backend.
+    // `convex env` has no --local flag; it targets the local deployment
+    // through CONVEX_DEPLOYMENT, which .env.local now holds.
     console.log(
       `\n${chalk.bold("Setting environment variables on local Convex deployment...")}`,
     );
     try {
       for (const [name, value] of Object.entries(convexEnv)) {
-        await execFileAsync("npx", [
-          "convex",
-          "env",
-          "set",
-          name,
-          value,
-          "--local",
-        ]);
+        await execFileAsync("npx", ["convex", "env", "set", name, value]);
+      }
+      for (const name of staleConvexEnv) {
+        await execFileAsync("npx", ["convex", "env", "remove", name]);
       }
       console.log(
         chalk.green("✓ Environment variables set on local Convex deployment"),
@@ -470,12 +478,17 @@ async function main() {
         ),
       );
       console.log(
-        `   npx convex env set <NAME> <VALUE> --local (for ${Object.keys(convexEnv).join(", ")})`,
+        `   npx convex env set <NAME> <VALUE> (for ${Object.keys(convexEnv).join(", ")})`,
       );
+      if (staleConvexEnv.length > 0) {
+        console.log(
+          `   npx convex env remove <NAME> (for ${staleConvexEnv.join(", ")})`,
+        );
+      }
     }
   } else {
     // Configure Convex Dashboard for cloud deployments
-    await configureConvexDashboard(convexEnv);
+    await configureConvexDashboard(convexEnv, staleConvexEnv);
   }
 
   const devCommand = useLocal ? "pnpm run dev:local" : "pnpm run dev";
