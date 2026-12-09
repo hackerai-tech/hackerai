@@ -159,7 +159,7 @@ describe("new payer risk task review receipt", () => {
       stripeInvoiceId: "in_synthetic1",
       paidAt: PAID_AT,
       runId: "run_scheduled1",
-      version: "new-payer-review-v7",
+      version: "new-payer-review-v8",
       status: "labeled",
       verdict: "abuse",
       categories: ["crypto_theft_or_fraud"],
@@ -455,7 +455,7 @@ describe("new payer risk task automatic explanation", () => {
       },
       {
         idempotencyKey: {
-          key: "new-payer-explain:in_synthetic1:new-payer-review-explain-v5",
+          key: "new-payer-explain:in_synthetic1:new-payer-review-explain-v6",
           options: { scope: "global" },
         },
       },

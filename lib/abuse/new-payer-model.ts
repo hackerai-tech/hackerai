@@ -143,7 +143,7 @@ function sumCharges(...charges: Array<number | undefined>) {
 }
 
 /**
- * One Bedrock-only Ergo request. When it ends without a usable answer and
+ * One Ergo request. When it ends without a usable answer and
  * `fallbackOn` covers that failure (see `FallbackPolicy`), the same prompt
  * goes once to DeepSeek V4.1 Flash with SDK retries disabled. A content
  * filter counts by finish status or a structured-output error carrying that

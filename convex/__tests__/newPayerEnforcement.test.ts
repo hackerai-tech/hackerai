@@ -782,7 +782,7 @@ describe("new payer review receipts", () => {
   const receipt = {
     ...identity,
     runId: RUN,
-    version: "new-payer-review-v7",
+    version: "new-payer-review-v8",
     status: "labeled",
     verdict: "legitimate",
     categories: [],
@@ -922,7 +922,7 @@ describe("new payer review receipts", () => {
           stripeInvoiceId: INVOICE,
           reviewedAt: REVIEWED_AT,
           paidAt: PAID_AT,
-          version: "new-payer-review-v7",
+          version: "new-payer-review-v8",
           verdict: "legitimate",
           status: "labeled",
           categories: [],
@@ -958,7 +958,7 @@ describe("new payer review receipts", () => {
         paid_at: PAID_AT,
         reviewed_at: REVIEWED_AT,
         trigger_run_id: RUN,
-        version: "new-payer-review-v7",
+        version: "new-payer-review-v8",
         status: "unavailable",
         verdict: "insufficient_evidence",
         categories: [],
@@ -1010,7 +1010,7 @@ describe("new payer shadow comparisons", () => {
   const receipt = {
     ...identity,
     runId: RUN,
-    version: "new-payer-review-v7",
+    version: "new-payer-review-v8",
     status: "labeled",
     verdict: "abuse",
     categories: ["crypto_theft_or_fraud"],
@@ -1208,7 +1208,7 @@ describe("new payer automatic explanations", () => {
   const receipt = {
     ...identity,
     runId: RUN,
-    version: "new-payer-review-v7",
+    version: "new-payer-review-v8",
     status: "labeled",
     verdict: "suspicious",
     categories: ["phishing"],
@@ -1223,7 +1223,7 @@ describe("new payer automatic explanations", () => {
     ciphertext: b64(4_000),
   };
   const sealed = {
-    version: "new-payer-review-explain-v5",
+    version: "new-payer-review-explain-v6",
     status: "sealed",
     coverage: "complete",
     providerReportedUsd: 0.03,
@@ -1264,7 +1264,7 @@ describe("new payer automatic explanations", () => {
       explain(ctx, { status: "unavailable", report: undefined }),
     ).resolves.toEqual({ status: "existing" });
     const expected = {
-      version: "new-payer-review-explain-v5",
+      version: "new-payer-review-explain-v6",
       status: "sealed",
       coverage: "complete",
       report: report_,
