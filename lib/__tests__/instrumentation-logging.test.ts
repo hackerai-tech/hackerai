@@ -4,8 +4,17 @@ jest.mock("@/app/posthog", () => ({
   default: () => ({ captureException: mockCaptureException }),
 }));
 
+import { gunzipSync } from "node:zlib";
 import { onRequestError } from "@/instrumentation";
 import { flushPostHogLogs } from "@/lib/posthog/logs";
+
+function readOtlpBody(options: RequestInit | undefined): string {
+  const headers = (options?.headers ?? {}) as Record<string, string>;
+  if (headers["Content-Encoding"] === "gzip") {
+    return gunzipSync(options?.body as Uint8Array).toString("utf8");
+  }
+  return String(options?.body);
+}
 
 describe("request error diagnostic exports", () => {
   const originalFetch = global.fetch;
@@ -49,7 +58,7 @@ describe("request error diagnostic exports", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, options] = fetchMock.mock.calls[0];
     expect(url).toBe("http://127.0.0.1:9/i/v1/logs");
-    const body = String(options?.body);
+    const body = readOtlpBody(options);
     expect(body).not.toContain("SYNTHETIC_");
     const records = JSON.parse(body).resourceLogs[0].scopeLogs[0].logRecords;
     expect(
@@ -107,7 +116,7 @@ describe("request error diagnostic exports", () => {
       },
     );
     await flushPostHogLogs();
-    const body = String(jest.mocked(global.fetch).mock.calls[0][1]?.body);
+    const body = readOtlpBody(jest.mocked(global.fetch).mock.calls[0][1]);
     expect(body).not.toContain("SYNTHETIC_");
     const records = JSON.parse(body).resourceLogs[0].scopeLogs[0].logRecords;
     expect(records).toHaveLength(1);
@@ -163,7 +172,7 @@ describe("request error diagnostic exports", () => {
         },
       );
       await flushPostHogLogs();
-      const body = String(jest.mocked(global.fetch).mock.calls[0][1]?.body);
+      const body = readOtlpBody(jest.mocked(global.fetch).mock.calls[0][1]);
       expect(body).not.toContain("SYNTHETIC_");
       const records = JSON.parse(body).resourceLogs[0].scopeLogs[0].logRecords;
       expect(records).toHaveLength(1);
@@ -267,7 +276,7 @@ describe("request error diagnostic exports", () => {
       await flushPostHogLogs();
 
       expect(global.fetch).toHaveBeenCalledTimes(1);
-      const body = String(jest.mocked(global.fetch).mock.calls[0][1]?.body);
+      const body = readOtlpBody(jest.mocked(global.fetch).mock.calls[0][1]);
       expect(body).not.toContain("SYNTHETIC_");
       const records = JSON.parse(body).resourceLogs[0].scopeLogs[0].logRecords;
       expect(records).toHaveLength(1);
@@ -358,7 +367,7 @@ describe("request error diagnostic exports", () => {
     await flushPostHogLogs();
 
     expect(global.fetch).toHaveBeenCalledTimes(1);
-    const body = String(jest.mocked(global.fetch).mock.calls[0][1]?.body);
+    const body = readOtlpBody(jest.mocked(global.fetch).mock.calls[0][1]);
     expect(body).not.toContain("SYNTHETIC_");
     const records = JSON.parse(body).resourceLogs[0].scopeLogs[0].logRecords;
     expect(records).toHaveLength(1);

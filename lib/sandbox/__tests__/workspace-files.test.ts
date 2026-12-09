@@ -2,14 +2,16 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   mkdirSync,
+  statSync,
   writeFileSync,
   symlinkSync,
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   filesystemListDiagnostics,
   WORKSPACE_READER_PYTHON,
@@ -490,5 +492,140 @@ exec(reader, dict(__name__='__main__'))
       workspaceRequest.safeParse({ chatId: "chat", action: "list", path })
         .success,
     ).toBe(false);
+  });
+
+  it("short-circuits preview with 0 content bytes when knownRevision matches and re-reads after edit", () => {
+    const filePath = join(root, "notes.txt");
+    writeFileSync(filePath, "initial contents");
+
+    const first = read({ action: "preview", path: "notes.txt" });
+    expect(Buffer.from(first.data, "base64").toString("utf8")).toBe(
+      "initial contents",
+    );
+    expect(first.revision).toMatch(/^[a-f0-9]{64}$/);
+
+    const unchanged = read({
+      action: "preview",
+      path: "notes.txt",
+      knownRevision: first.revision,
+    });
+    expect(unchanged).toEqual({
+      root,
+      unchanged: true,
+      size: 16,
+      revision: first.revision,
+    });
+    expect(unchanged.data).toBeUndefined();
+
+    // After the file changes, knownRevision no longer matches and fresh bytes are returned.
+    writeFileSync(filePath, "updated contents with more bytes");
+    const updated = read({
+      action: "preview",
+      path: "notes.txt",
+      knownRevision: first.revision,
+    });
+    expect(updated.unchanged).toBeUndefined();
+    expect(updated.revision).not.toBe(first.revision);
+    expect(Buffer.from(updated.data, "base64").toString("utf8")).toBe(
+      "updated contents with more bytes",
+    );
+  });
+
+  it("validates regular files and returns metadataOnly without reading or base64-encoding bytes", () => {
+    writeFileSync(join(root, "binary.dat"), Buffer.from([1, 2, 3, 4, 5]));
+    const meta = read({
+      action: "download",
+      path: "binary.dat",
+      metadataOnly: true,
+    });
+    expect(meta).toEqual({
+      root,
+      size: 5,
+      revision: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect(meta.data).toBeUndefined();
+
+    writeFileSync(join(fixture, "secret"), "PRIVATE");
+    symlinkSync(join(fixture, "secret"), join(root, "link.dat"));
+    expect(
+      read({ action: "download", path: "link.dat", metadataOnly: true }),
+    ).toEqual({ error: "unreadable_path" });
+  });
+
+  it("stages validated regular files into a 0700 directory via O_NOFOLLOW and rejects symlinks", () => {
+    const bytes = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00, 0x42]);
+    writeFileSync(join(root, "artifact.bin"), bytes);
+
+    const staged = read({
+      action: "download",
+      path: "artifact.bin",
+      stageForRead: true,
+    });
+    expect(staged).toEqual({
+      root,
+      size: bytes.length,
+      revision: expect.stringMatching(/^[a-f0-9]{64}$/),
+      stagedPath: expect.stringMatching(
+        /hackerai-ws-dl-[A-Za-z0-9_-]+\/payload$/,
+      ),
+    });
+    expect(staged.data).toBeUndefined();
+    const stagedDir = dirname(staged.stagedPath);
+    try {
+      expect(readFileSync(staged.stagedPath)).toEqual(bytes);
+      expect(statSync(stagedDir).mode & 0o777).toBe(0o700);
+      expect(statSync(staged.stagedPath).mode & 0o777).toBe(0o600);
+    } finally {
+      rmSync(stagedDir, { recursive: true, force: true });
+    }
+
+    writeFileSync(join(fixture, "outside.bin"), "PRIVATE");
+    symlinkSync(join(fixture, "outside.bin"), join(root, "evil-link.bin"));
+    expect(
+      read({ action: "download", path: "evil-link.bin", stageForRead: true }),
+    ).toEqual({ error: "unreadable_path" });
+  });
+
+  it("enforces an explicit revision before metadataOnly and stageForRead shortcuts", () => {
+    const targetPath = join(root, "pinned.txt");
+    writeFileSync(targetPath, "v1");
+    const initial = read({
+      action: "download",
+      path: "pinned.txt",
+      metadataOnly: true,
+    });
+    expect(initial.revision).toMatch(/^[a-f0-9]{64}$/);
+
+    writeFileSync(targetPath, "v2-updated");
+    expect(
+      read({
+        action: "download",
+        path: "pinned.txt",
+        metadataOnly: true,
+        revision: initial.revision,
+      }),
+    ).toEqual({ error: "file_changed" });
+    expect(
+      read({
+        action: "download",
+        path: "pinned.txt",
+        stageForRead: true,
+        revision: initial.revision,
+      }),
+    ).toEqual({ error: "file_changed" });
+
+    const current = read({
+      action: "download",
+      path: "pinned.txt",
+      metadataOnly: true,
+    });
+    expect(
+      read({
+        action: "download",
+        path: "pinned.txt",
+        metadataOnly: true,
+        revision: current.revision,
+      }),
+    ).toEqual(current);
   });
 });

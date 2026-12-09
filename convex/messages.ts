@@ -32,16 +32,23 @@ import { validateServiceKey, copyChatSummary } from "./lib/utils";
 import { fileCountAggregate } from "./fileAggregate";
 import { convexLogger } from "./lib/logger";
 import type { RetainedTailDoc } from "./lib/retainedTail";
-import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
+import {
+  assertUserCanAccessChatHistory,
+  isUserBlockedFromChatHistory,
+} from "./lib/suspensionGuards";
+import { nextActionsStateValidator } from "./lib/nextActionsState";
+import { buildPredictionSources } from "../lib/chat/next-actions/sources";
+import { stripBackendUiOnlyParts } from "../lib/chat/backend-message-part-sanitizer";
 import {
   getVisibleSharedChatByShareId,
   listVisibleSharedMessages,
   sharedMessageValidator,
 } from "./lib/sharedChatSnapshot";
-import { stripOpenRouterReasoningMetadataFromParts } from "../lib/chat/provider-metadata-sanitizer";
+import { stripProviderMetadataFromParts } from "../lib/chat/provider-metadata-sanitizer";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
-import { invalidateModelHistory } from "./modelHistory";
+import { invalidateModelHistory } from "./lib/modelHistoryHelpers";
 import {
+  buildMessageSearchSnippet,
   MAX_MESSAGE_SEARCH_QUERY_LENGTH,
   MIN_MESSAGE_SEARCH_QUERY_LENGTH,
 } from "../lib/utils/message-search";
@@ -1466,7 +1473,7 @@ export const getMessagesByChatId = query({
           id: message.id,
           chat_id: message.chat_id,
           role: message.role,
-          parts: message.parts,
+          parts: stripProviderMetadataFromParts(message.parts),
           created_at: message._creationTime,
           source_message_id: message.source_message_id,
           feedback,
@@ -2133,6 +2140,383 @@ export const getLastAssistantMessage = query({
   },
 });
 
+const isBackendVisibleMessage = (message: {
+  is_hidden?: boolean;
+  is_browser_handoff?: boolean;
+}): boolean =>
+  message.is_hidden !== true || message.is_browser_handoff === true;
+
+/**
+ * Projected context query for POST /api/chat/next-actions.
+ *
+ * Replaces up to 5 separate backend queries (prediction preference, full chat
+ * document, 6 full messages, full last-assistant message, and saved next
+ * actions) with one projected read. Computes bounded prediction sources (<=12k
+ * chars) inside Convex and skips reading older messages completely on
+ * restoreOnly / saved-hit / expired / control-arm requests.
+ */
+export const getNextActionsContextForBackend = query({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    chatId: v.string(),
+    messageId: v.string(),
+    restoreOnly: v.optional(v.boolean()),
+    includeSaved: v.optional(v.boolean()),
+    includeSources: v.optional(v.boolean()),
+    minFinishedAt: v.optional(v.number()),
+  },
+  returns: v.object({
+    preferenceEnabled: v.boolean(),
+    chat: v.union(
+      v.object({
+        finish_reason: v.optional(v.string()),
+        last_run_finished_at: v.optional(v.number()),
+        active_stream_id: v.optional(v.string()),
+        active_trigger_run_id: v.optional(v.string()),
+        active_agent_approval_pending: v.optional(v.boolean()),
+        has_active_agent_user_wait: v.boolean(),
+        canceled_at: v.optional(v.number()),
+        default_model_slug: v.optional(
+          v.union(
+            v.literal("ask"),
+            v.literal("agent"),
+            v.literal("agent-long"),
+          ),
+        ),
+      }),
+      v.null(),
+    ),
+    latestMessage: v.union(
+      v.object({
+        id: v.string(),
+        role: v.union(
+          v.literal("user"),
+          v.literal("assistant"),
+          v.literal("system"),
+        ),
+        goalAchieved: v.boolean(),
+      }),
+      v.null(),
+    ),
+    hasLatestSourceContext: v.boolean(),
+    saved: v.union(nextActionsStateValidator, v.null()),
+    sources: v.array(
+      v.object({
+        id: v.string(),
+        role: v.union(v.literal("user"), v.literal("assistant")),
+        text: v.string(),
+        latestUserReplyStopped: v.optional(v.boolean()),
+      }),
+    ),
+  }),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+
+    const preference = await ctx.db
+      .query("user_customization")
+      .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
+      .first();
+    if (preference?.predictions_enabled === false) {
+      return {
+        preferenceEnabled: false,
+        chat: null,
+        latestMessage: null,
+        hasLatestSourceContext: false,
+        saved: null,
+        sources: [],
+      };
+    }
+
+    const chat = await ctx.db
+      .query("chats")
+      .withIndex("by_chat_id", (q) => q.eq("id", args.chatId))
+      .first();
+    if (
+      !chat ||
+      chat.user_id !== args.userId ||
+      chat.deletion_started_at !== undefined
+    ) {
+      return {
+        preferenceEnabled: true,
+        chat: null,
+        latestMessage: null,
+        hasLatestSourceContext: false,
+        saved: null,
+        sources: [],
+      };
+    }
+
+    const chatSummary = {
+      ...(chat.finish_reason !== undefined
+        ? { finish_reason: chat.finish_reason }
+        : {}),
+      ...(chat.last_run_finished_at !== undefined
+        ? { last_run_finished_at: chat.last_run_finished_at }
+        : {}),
+      ...(chat.active_stream_id !== undefined
+        ? { active_stream_id: chat.active_stream_id }
+        : {}),
+      ...(chat.active_trigger_run_id !== undefined
+        ? { active_trigger_run_id: chat.active_trigger_run_id }
+        : {}),
+      ...(chat.active_agent_approval_pending !== undefined
+        ? { active_agent_approval_pending: chat.active_agent_approval_pending }
+        : {}),
+      has_active_agent_user_wait: chat.active_agent_user_wait !== undefined,
+      ...(chat.canceled_at !== undefined
+        ? { canceled_at: chat.canceled_at }
+        : {}),
+      ...(chat.default_model_slug !== undefined
+        ? { default_model_slug: chat.default_model_slug }
+        : {}),
+    };
+
+    const completed =
+      chat.finish_reason === "stop" &&
+      !chat.active_stream_id &&
+      !chat.active_trigger_run_id &&
+      !chat.active_agent_approval_pending &&
+      !chat.active_agent_user_wait &&
+      !chat.canceled_at;
+    if (!completed) {
+      return {
+        preferenceEnabled: true,
+        chat: chatSummary,
+        latestMessage: null,
+        hasLatestSourceContext: false,
+        saved: null,
+        sources: [],
+      };
+    }
+
+    const newestRaw = await ctx.db
+      .query("messages")
+      .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
+      .order("desc")
+      .take(1);
+    const unfilteredLatest = newestRaw[0] ?? null;
+    let recentSixRaw: Doc<"messages">[] | null = null;
+    let visibleLatest: Doc<"messages"> | null =
+      unfilteredLatest && isBackendVisibleMessage(unfilteredLatest)
+        ? unfilteredLatest
+        : null;
+    if (unfilteredLatest && !visibleLatest) {
+      recentSixRaw = await ctx.db
+        .query("messages")
+        .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
+        .order("desc")
+        .take(6);
+      visibleLatest = recentSixRaw.find(isBackendVisibleMessage) ?? null;
+    }
+
+    const goalAchieved =
+      unfilteredLatest?.id === args.messageId &&
+      unfilteredLatest.role === "assistant" &&
+      typeof unfilteredLatest.goal?.achievedElapsedMs === "number";
+
+    if (!visibleLatest) {
+      return {
+        preferenceEnabled: true,
+        chat: chatSummary,
+        latestMessage: null,
+        hasLatestSourceContext: false,
+        saved: null,
+        sources: [],
+      };
+    }
+
+    const latestMessage = {
+      id: visibleLatest.id,
+      role: visibleLatest.role,
+      goalAchieved,
+    };
+
+    if (
+      visibleLatest.id !== args.messageId ||
+      visibleLatest.role !== "assistant" ||
+      goalAchieved
+    ) {
+      return {
+        preferenceEnabled: true,
+        chat: chatSummary,
+        latestMessage,
+        hasLatestSourceContext: false,
+        saved: null,
+        sources: [],
+      };
+    }
+
+    const latestOnlySources = buildPredictionSources([
+      {
+        id: visibleLatest.id,
+        role: visibleLatest.role,
+        parts: visibleLatest.parts,
+      },
+    ]);
+    const hasLatestSourceContext = latestOnlySources.some(
+      (source) => source.id === args.messageId && source.text.trim().length > 0,
+    );
+    if (!hasLatestSourceContext) {
+      return {
+        preferenceEnabled: true,
+        chat: chatSummary,
+        latestMessage,
+        hasLatestSourceContext: false,
+        saved: null,
+        sources: [],
+      };
+    }
+
+    let saved: Infer<typeof nextActionsStateValidator> | null = null;
+    if (
+      args.includeSaved &&
+      chat.last_run_finished_at !== undefined &&
+      unfilteredLatest?.user_id === args.userId &&
+      unfilteredLatest.id === args.messageId &&
+      unfilteredLatest.role === "assistant" &&
+      chat.next_actions?.messageId === args.messageId
+    ) {
+      const blocked =
+        (await isUserBlockedFromChatHistory(ctx, args.userId)) ||
+        (await isUserDeletionFenced(ctx.db, args.userId));
+      if (!blocked) {
+        const candidate = chat.next_actions;
+        const mode = chat.default_model_slug === "ask" ? "ask" : "agent";
+        if (candidate.consumed) {
+          saved = candidate;
+        } else if (
+          candidate.finishedAt === chat.last_run_finished_at &&
+          (!candidate.batch || candidate.batch.mode === mode)
+        ) {
+          saved = candidate;
+        }
+      }
+    }
+
+    const isExpired =
+      !chat.last_run_finished_at ||
+      (args.minFinishedAt !== undefined &&
+        chat.last_run_finished_at < args.minFinishedAt);
+
+    if (
+      args.restoreOnly ||
+      saved !== null ||
+      args.includeSources === false ||
+      isExpired
+    ) {
+      return {
+        preferenceEnabled: true,
+        chat: chatSummary,
+        latestMessage,
+        hasLatestSourceContext: true,
+        saved,
+        sources: [],
+      };
+    }
+
+    const recentRaw =
+      recentSixRaw ??
+      (await ctx.db
+        .query("messages")
+        .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
+        .order("desc")
+        .take(6));
+    const visibleRecent = recentRaw.filter(isBackendVisibleMessage);
+    const sources = buildPredictionSources(
+      visibleRecent.map((message) => ({
+        id: message.id,
+        role: message.role,
+        parts: message.parts,
+      })),
+    );
+
+    return {
+      preferenceEnabled: true,
+      chat: chatSummary,
+      latestMessage,
+      hasLatestSourceContext: sources.some(
+        (source) =>
+          source.id === args.messageId && source.text.trim().length > 0,
+      ),
+      saved: null,
+      sources,
+    };
+  },
+});
+
+/**
+ * Lightweight finalize check for POST /api/chat/next-actions.
+ *
+ * Replaces the post-generation re-reads of full `getChatById`,
+ * `getMessagesPageForBackend({ numItems: 1 })`, and `getLastAssistantMessage`
+ * with a ~100-byte boolean/ID status response.
+ */
+export const isLatestAssistantGoalAchievedForBackend = query({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    chatId: v.string(),
+    messageId: v.string(),
+    expectedLastRunFinishedAt: v.number(),
+  },
+  returns: v.object({
+    chatMatches: v.boolean(),
+    latestMessageId: v.union(v.string(), v.null()),
+    latestMessageRole: v.union(
+      v.literal("user"),
+      v.literal("assistant"),
+      v.literal("system"),
+      v.null(),
+    ),
+    goalAchieved: v.boolean(),
+  }),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+
+    const chat = await ctx.db
+      .query("chats")
+      .withIndex("by_chat_id", (q) => q.eq("id", args.chatId))
+      .first();
+    const chatMatches =
+      !!chat &&
+      chat.user_id === args.userId &&
+      chat.deletion_started_at === undefined &&
+      chat.canceled_at === undefined &&
+      !chat.active_stream_id &&
+      !chat.active_trigger_run_id &&
+      chat.finish_reason === "stop" &&
+      chat.last_run_finished_at === args.expectedLastRunFinishedAt;
+    if (!chatMatches) {
+      return {
+        chatMatches: false,
+        latestMessageId: null,
+        latestMessageRole: null,
+        goalAchieved: false,
+      };
+    }
+
+    const latestRaw = await ctx.db
+      .query("messages")
+      .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
+      .order("desc")
+      .first();
+    const latestVisible =
+      latestRaw && isBackendVisibleMessage(latestRaw) ? latestRaw : null;
+    const goalAchieved =
+      latestRaw?.id === args.messageId &&
+      latestRaw.role === "assistant" &&
+      typeof latestRaw.goal?.achievedElapsedMs === "number";
+
+    return {
+      chatMatches: true,
+      latestMessageId: latestVisible?.id ?? null,
+      latestMessageRole: latestVisible?.role ?? null,
+      goalAchieved,
+    };
+  },
+});
+
 /**
  * Get a page of messages for backend processing (adaptive backfill)
  */
@@ -2142,6 +2526,7 @@ export const getMessagesPageForBackend = query({
     chatId: v.string(),
     userId: v.string(),
     paginationOpts: paginationOptsValidator,
+    stopAtMessageId: v.optional(v.string()),
   },
   returns: v.object({
     page: v.array(
@@ -2178,18 +2563,50 @@ export const getMessagesPageForBackend = query({
     // nested query for every history page during periods of high concurrency.
     await loadOwnedChat(ctx, args.chatId, args.userId);
 
+    // Optional summary/retained-tail cutoff: if the anchor message still exists
+    // in this chat, bound the indexed scan to `_creationTime >= anchor` so
+    // pre-compaction messages are neither read nor transferred. If the anchor
+    // was deleted (e.g., regenerate/branch), fall back cleanly to full backfill.
+    let minCreationTime: number | undefined;
+    if (args.stopAtMessageId) {
+      const stopMessage = await ctx.db
+        .query("messages")
+        .withIndex("by_message_id", (q) => q.eq("id", args.stopAtMessageId!))
+        .first();
+      if (
+        stopMessage &&
+        stopMessage.chat_id === args.chatId &&
+        isBackendVisibleMessage(stopMessage)
+      ) {
+        minCreationTime = stopMessage._creationTime;
+      }
+    }
+
     const result = await ctx.db
       .query("messages")
-      .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
+      .withIndex("by_chat_id", (q) =>
+        minCreationTime !== undefined
+          ? q.eq("chat_id", args.chatId).gte("_creationTime", minCreationTime)
+          : q.eq("chat_id", args.chatId),
+      )
       .order("desc")
       .paginate(withMessagePageReadLimit(args.paginationOpts));
 
     // Takeover notes are private user instructions needed by subsequent runs.
     // Client history, search and sharing still exclude every hidden message.
-    const visiblePage = result.page.filter(
-      (message) =>
-        message.is_hidden !== true || message.is_browser_handoff === true,
-    );
+    const allVisiblePage = result.page.filter(isBackendVisibleMessage);
+    let visiblePage = allVisiblePage;
+    let stoppedAtCutoff = false;
+    if (args.stopAtMessageId) {
+      const stopIndex = allVisiblePage.findIndex(
+        (message) => message.id === args.stopAtMessageId,
+      );
+      if (stopIndex >= 0) {
+        visiblePage = allVisiblePage.slice(0, stopIndex + 1);
+        stoppedAtCutoff = true;
+      }
+    }
+
     const fileIds = new Set<Id<"files">>();
     for (const message of visiblePage) {
       extractFileIdsFromParts(message.parts).forEach((fileId) =>
@@ -2206,14 +2623,17 @@ export const getMessagesPageForBackend = query({
       page: visiblePage.map((message) => ({
         id: message.id,
         role: message.role,
-        parts: stripUnownedFileParts(message.parts, ownedFileIds),
+        parts: stripBackendUiOnlyParts(
+          message.role,
+          stripUnownedFileParts(message.parts, ownedFileIds),
+        ),
       })),
-      abliterationHistory: visiblePage
+      abliterationHistory: allVisiblePage
         .filter((message) => message.role === "assistant")
         .map(getAbliterationHistoryEntry),
       fileTokens,
-      isDone: result.isDone,
-      continueCursor: result.continueCursor,
+      isDone: result.isDone || stoppedAtCutoff,
+      continueCursor: stoppedAtCutoff ? null : result.continueCursor,
     };
   },
 });
@@ -2470,7 +2890,9 @@ export const searchMessages = query({
         page: paginatedResults.map((result) => ({
           id: result.id,
           chat_id: result.chat_id,
-          content: result.content,
+          content: result.content
+            ? buildMessageSearchSnippet(result.content, searchQuery)
+            : "",
           created_at: result.created_at,
           updated_at: result.updated_at,
           chat_title: result.chat_title,
@@ -3120,11 +3542,19 @@ export const getPreviewMessages = query({
             .filter((detail) => detail !== undefined);
         }
 
+        const parts = stripProviderMetadataFromParts(m.parts);
+        const hasTextPart = parts.some(
+          (part: any) =>
+            part?.type === "text" &&
+            typeof part.text === "string" &&
+            part.text.length > 0,
+        );
+
         return {
           id: m.id,
           role: m.role,
-          content: m.content,
-          parts: stripOpenRouterReasoningMetadataFromParts(m.parts),
+          ...(hasTextPart ? {} : { content: m.content }),
+          parts,
           fileDetails,
         };
       });

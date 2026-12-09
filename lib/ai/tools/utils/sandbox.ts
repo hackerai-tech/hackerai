@@ -42,6 +42,8 @@ import {
   getE2BErrorKind,
   getUserFacingE2BErrorMessage,
   isE2BPermanentError,
+  isE2BSandboxUnavailableError,
+  unwrapE2BUnreachableError,
 } from "./e2b-errors";
 import { retryWithBackoff } from "./retry-with-backoff";
 import { checkpointCloudErrorContext } from "./persistence-failure";
@@ -55,6 +57,12 @@ import {
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import { BASH_SANDBOX_AUTOPAUSE_TIMEOUT } from "./e2b-lease";
 import { guardWorkspaceTempStorage } from "./e2b-temp-storage-guard";
+import {
+  connectAtWorkspaceSize,
+  createAtWorkspaceSize,
+  resolveCloudWorkspaceSize,
+  trackWorkspaceSize,
+} from "./cloud-workspace-sizing";
 import { CLOUD_WORKSPACE_MEMORY_RESTORE_REFUSED_MESSAGE } from "./cloud-unavailability-message";
 export {
   BASH_SANDBOX_AUTOPAUSE_TIMEOUT,
@@ -185,6 +193,8 @@ export const ensureSandboxConnection = async (
     return { sandbox: initialSandbox };
   }
   const startedAt = performance.now();
+  // Resolved alongside the provider lookups; never rejects.
+  const workspaceSize = resolveCloudWorkspaceSize(userID);
   let phase: E2BAcquisitionPhase = "routing";
   let connectState: "running" | "paused" | null = null;
   let connectSelectionSource: "pinned" | "inventory" | null = null;
@@ -280,30 +290,40 @@ export const ensureSandboxConnection = async (
         ? CLOUD_RESUME_DEADLINE_MS
         : null;
       options.reportStage?.("connect", { resumingPausedWorkspace });
-      const sandbox = await retryWithBackoff(
-        () =>
-          connectSelectedSandbox(options.destinationId!, {
-            ...createCluster.connectionOptions,
-            ...requestOptions,
-            ...(resumingPausedWorkspace
-              ? { requestTimeoutMs: CLOUD_RESUME_DEADLINE_MS, retries: 0 }
-              : {}),
-            timeoutMs: BASH_SANDBOX_AUTOPAUSE_TIMEOUT,
-          }),
-        {
-          signal,
-          // A failed restore can have an uncertain provider-side outcome.
-          // Do not issue another resume automatically within this acquisition.
-          maxRetries: resumingPausedWorkspace ? 1 : MAX_CONNECT_RETRIES,
-          isPermanentError: isPermanentConnectError,
-          baseDelayMs: 400,
-          jitterMs: 40,
-        },
-      );
+      const { sandbox, sizing } = await connectAtWorkspaceSize({
+        userId: userID,
+        sandboxId: options.destinationId,
+        paused: resumingPausedWorkspace,
+        current: info,
+        size: workspaceSize,
+        connect: (onResume) =>
+          retryWithBackoff(
+            () =>
+              connectSelectedSandbox(options.destinationId!, {
+                ...createCluster.connectionOptions,
+                ...requestOptions,
+                ...(resumingPausedWorkspace
+                  ? { requestTimeoutMs: CLOUD_RESUME_DEADLINE_MS, retries: 0 }
+                  : {}),
+                ...(onResume && { onResume }),
+                timeoutMs: BASH_SANDBOX_AUTOPAUSE_TIMEOUT,
+              }),
+            {
+              signal,
+              // A failed restore can have an uncertain provider-side outcome.
+              // Do not issue another resume automatically within this acquisition.
+              maxRetries: resumingPausedWorkspace ? 1 : MAX_CONNECT_RETRIES,
+              isPermanentError: isPermanentConnectError,
+              baseDelayMs: 400,
+              jitterMs: 40,
+            },
+          ),
+      });
       signal?.throwIfAborted();
       await clearResumeFailures(userID, sandbox.sandboxId).catch(() => {});
       signal?.throwIfAborted();
       rememberE2BSandboxVersion(sandbox, info.metadata?.sandboxVersion);
+      trackWorkspaceSize(userID, sandbox, sizing);
       void guardWorkspaceTempStorage(userID, sandbox);
       setSandbox(sandbox);
       reportBoot("reuse_existing", 0);
@@ -431,24 +451,33 @@ export const ensureSandboxConnection = async (
           ? CLOUD_RESUME_DEADLINE_MS
           : null;
         options.reportStage?.("connect", { resumingPausedWorkspace });
-        const sandbox = await retryWithBackoff(
-          () =>
-            connectSelectedSandbox(existingSandboxInfo.sandboxId, {
-              ...existingCluster.connectionOptions,
-              ...requestOptions,
-              ...(resumingPausedWorkspace
-                ? { requestTimeoutMs: CLOUD_RESUME_DEADLINE_MS, retries: 0 }
-                : {}),
-              timeoutMs: BASH_SANDBOX_AUTOPAUSE_TIMEOUT,
-            }),
-          {
-            signal,
-            maxRetries: resumingPausedWorkspace ? 1 : MAX_CONNECT_RETRIES,
-            isPermanentError: isPermanentConnectError,
-            baseDelayMs: 400,
-            jitterMs: 40,
-          },
-        );
+        const { sandbox, sizing } = await connectAtWorkspaceSize({
+          userId: userID,
+          sandboxId: existingSandboxInfo.sandboxId,
+          paused: resumingPausedWorkspace,
+          current: existingSandboxInfo,
+          size: workspaceSize,
+          connect: (onResume) =>
+            retryWithBackoff(
+              () =>
+                connectSelectedSandbox(existingSandboxInfo.sandboxId, {
+                  ...existingCluster.connectionOptions,
+                  ...requestOptions,
+                  ...(resumingPausedWorkspace
+                    ? { requestTimeoutMs: CLOUD_RESUME_DEADLINE_MS, retries: 0 }
+                    : {}),
+                  ...(onResume && { onResume }),
+                  timeoutMs: BASH_SANDBOX_AUTOPAUSE_TIMEOUT,
+                }),
+              {
+                signal,
+                maxRetries: resumingPausedWorkspace ? 1 : MAX_CONNECT_RETRIES,
+                isPermanentError: isPermanentConnectError,
+                baseDelayMs: 400,
+                jitterMs: 40,
+              },
+            ),
+        });
         signal?.throwIfAborted();
         await clearResumeFailures(userID, sandbox.sandboxId).catch(() => {});
         signal?.throwIfAborted();
@@ -456,6 +485,7 @@ export const ensureSandboxConnection = async (
           sandbox,
           existingSandboxInfo.metadata?.sandboxVersion,
         );
+        trackWorkspaceSize(userID, sandbox, sizing);
         // Existing workspaces may predate the image's disk-backed /tmp.
         void guardWorkspaceTempStorage(userID, sandbox);
         setSandbox(sandbox);
@@ -511,30 +541,38 @@ export const ensureSandboxConnection = async (
     if ((await listWorkspaceInventory(userID, signal)).length)
       throw new CloudWorkspaceUnavailableError();
     signal?.throwIfAborted();
+    const size = await workspaceSize;
+    signal?.throwIfAborted();
     const creating = await startWorkspaceCreation(userID, reservation);
     // No automatic HTTP/application retry: a failed response can hide a successful
     // provider create. A future request reconciles this token from inventory.
-    const sandbox = await Sandbox.create(createTemplate, {
-      network,
-      ...createCluster.connectionOptions,
-      ...requestOptions,
-      retries: 0,
-      timeoutMs: BASH_SANDBOX_AUTOPAUSE_TIMEOUT,
-      lifecycle: { onTimeout: "pause", autoResume: true },
-      secure: true,
-      metadata: {
-        userID,
-        template: createCluster.template,
-        secure: "true",
-        sandboxVersion: createVersion,
-        e2bCluster: createCluster.cluster,
-        workspaceCreationToken: creating.token,
-      },
-    });
+    // Only a size refusal, which E2B returns before creating anything, is
+    // repeated, at the template's own size.
+    const { sandbox, sizing } = await createAtWorkspaceSize(size, (resources) =>
+      Sandbox.create(createTemplate, {
+        network,
+        ...createCluster.connectionOptions,
+        ...requestOptions,
+        retries: 0,
+        timeoutMs: BASH_SANDBOX_AUTOPAUSE_TIMEOUT,
+        lifecycle: { onTimeout: "pause", autoResume: true },
+        secure: true,
+        ...resources,
+        metadata: {
+          userID,
+          template: createCluster.template,
+          secure: "true",
+          sandboxVersion: createVersion,
+          e2bCluster: createCluster.cluster,
+          workspaceCreationToken: creating.token,
+        },
+      }),
+    );
     // Persist before observing abort: late success still owns these files.
     await finishWorkspaceCreation(userID, creating, sandbox.sandboxId);
     signal?.throwIfAborted();
     rememberE2BSandboxVersion(sandbox, createVersion);
+    trackWorkspaceSize(userID, sandbox, sizing);
     setSandbox(sandbox);
     reportBoot(createPath, 1);
     return { sandbox };
@@ -596,8 +634,8 @@ export const ensureSandboxConnection = async (
           (signal?.aborted
             ? signal.reason instanceof CloudAcquisitionTimeoutError &&
               signal.reason.acquisitionStage === "connect"
-            : error instanceof TimeoutError
-              ? !error.message.includes("sandbox timeout")
+            : unwrapE2BUnreachableError(error) instanceof TimeoutError
+              ? !isE2BSandboxUnavailableError(error)
               : connectGatewayTimeout !== undefined &&
                 error === connectGatewayTimeout),
       }).catch(() => {});

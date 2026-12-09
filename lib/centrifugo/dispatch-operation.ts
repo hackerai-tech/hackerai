@@ -8,6 +8,13 @@ import {
   awaitDispatchReadiness,
   type DesktopDispatchGate,
 } from "./desktop-session";
+import {
+  isCentrifugoServerApiConfigured,
+  presenceViaCentrifugoServerApi,
+  publishViaCentrifugoServerApi,
+} from "./server-api";
+
+const CONTROL_OPERATION_TIMEOUT_MS = 5000;
 
 /** Publication completed, but the client's readiness reply was not observed. */
 export class RelayOperationReadinessTimeout extends Error {
@@ -63,19 +70,29 @@ export async function dispatchIsolatedOperation(
   });
   // A control-channel failure can happen before we begin awaiting readiness.
   void ready.catch(() => {});
-  const control = client.newSubscription(
-    sandboxConnectionChannel(userId, connectionId),
-  );
-  control.on("error", () => {
-    /* ready/publish reject with transport errors */
-  });
-  control.subscribe();
+  const channel = sandboxConnectionChannel(userId, connectionId);
+  const useServerApi = isCentrifugoServerApiConfigured();
+  let control: Subscription | undefined;
+  if (!useServerApi) {
+    control = client.newSubscription(channel);
+    control.on("error", () => {
+      /* ready/publish reject with transport errors */
+    });
+    control.subscribe();
+  }
   try {
     observe("control_ready");
     await awaitDispatchReadiness(readiness?.gate, readiness?.signal);
-    await control.ready(5000);
+    if (control) {
+      await control.ready(CONTROL_OPERATION_TIMEOUT_MS);
+    }
     observe("presence");
-    const presence = await control.presence();
+    const presence = useServerApi
+      ? await presenceViaCentrifugoServerApi(channel, {
+          timeoutMs: CONTROL_OPERATION_TIMEOUT_MS,
+          signal: readiness?.signal,
+        })
+      : await control!.presence();
     if (!presenceHasConnectionId(presence, connectionId))
       throw new LocalCommandRelayUnsubscribedError(connectionId);
     observe("publish");
@@ -99,20 +116,30 @@ export async function dispatchIsolatedOperation(
       if (!isActive())
         throw new Error("Relay operation ended before dispatch completed");
       onBeforePublish?.();
-      await control.publish(fragment);
+      if (useServerApi) {
+        await publishViaCentrifugoServerApi(
+          channel,
+          fragment as Record<string, unknown>,
+          { timeoutMs: CONTROL_OPERATION_TIMEOUT_MS },
+        );
+      } else {
+        await control!.publish(fragment);
+      }
     }
     observe("operation_ready");
     timeout = setTimeout(
       () => rejectReady(new RelayOperationReadinessTimeout()),
-      5000,
+      CONTROL_OPERATION_TIMEOUT_MS,
     );
     await ready;
     observe("ready_received");
   } finally {
     clearTimeout(timeout);
     reply.removeListener("publication", onReady!);
-    control.unsubscribe();
-    control.removeAllListeners();
-    client.removeSubscription(control);
+    if (control) {
+      control.unsubscribe();
+      control.removeAllListeners();
+      client.removeSubscription(control);
+    }
   }
 }

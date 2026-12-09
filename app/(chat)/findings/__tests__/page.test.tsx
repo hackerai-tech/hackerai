@@ -10,10 +10,11 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { ChatLayoutListsProvider } from "@/app/contexts/ChatLayoutLists";
 
 const mockUseProjects = jest.fn();
 jest.mock("@/app/hooks/useProjects", () => ({
-  useProjects: () => mockUseProjects(),
+  useProjects: (...args: unknown[]) => mockUseProjects(...args),
 }));
 // Keeps only the path into the real nested Close finding dialog.
 jest.mock("@/app/components/findings/FindingFollowupActions", () => ({
@@ -1540,5 +1541,32 @@ describe("FindingsPage", () => {
       fireEvent.keyDown(dialog, { key: "j" });
       expect(window.location.search).toBe("?finding=finding-elsewhere");
     });
+  });
+
+  it("reuses layout project list data without opening a duplicate useProjects subscription", () => {
+    const sharedProjectList = {
+      results: [
+        {
+          _id: "project-shared",
+          _creationTime: 1,
+          user_id: "user-1",
+          name: "Shared Scope Project",
+          created_at: 1,
+          updated_at: 1,
+        },
+      ],
+      status: "Exhausted" as const,
+      loadMore: jest.fn(),
+      isLoading: false,
+    };
+
+    render(
+      <ChatLayoutListsProvider projectListData={sharedProjectList as any}>
+        <Page />
+      </ChatLayoutListsProvider>,
+    );
+
+    expect(mockUseProjects).toHaveBeenCalledWith(10, false);
+    expect(mockUseProjects).not.toHaveBeenCalledWith(expect.anything(), true);
   });
 });

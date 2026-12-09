@@ -56,6 +56,11 @@ const continuation: UIMessage = {
   role: "user",
   parts: [{ type: "text", text: "Pursue the updated saved goal" }],
 };
+const storedUser: UIMessage = {
+  id: "user-1",
+  role: "user",
+  parts: [{ type: "text", text: "Check attached image" }],
+};
 const preparedUser: UIMessage = {
   id: "user-1",
   role: "user",
@@ -72,13 +77,63 @@ const assistant: UIMessage = {
   role: "assistant",
   parts: [{ type: "text", text: "Previous slice" }],
 };
+const storedUser2: UIMessage = {
+  id: "user-2",
+  role: "user",
+  parts: [{ type: "text", text: "Inspect fixture" }],
+};
+const preparedUser2: UIMessage = {
+  id: "user-2",
+  role: "user",
+  parts: [
+    { type: "text", text: "Inspect fixture" },
+    {
+      type: "text",
+      text: '<attachment filename="fixture.txt" path="/tmp/uploads/fixture.txt" />',
+    },
+  ],
+};
 
-it("preserves prepared Desktop attachments and ends with the current continuation turn", () => {
-  const payload = [preparedUser, assistant];
-  const result = select(true, payload, [assistant, continuation], continuation);
+it("merges prepared Desktop attachments into persisted history and keeps the continuation turn last", () => {
+  const payload = [preparedUser];
+  const result = select(
+    true,
+    payload,
+    [storedUser, assistant, continuation],
+    continuation,
+  );
   expect(result).toEqual([preparedUser, assistant, continuation]);
   expect(result[0]).toBe(preparedUser);
-  expect(payload).toEqual([preparedUser, assistant]);
+  expect(payload).toEqual([preparedUser]);
+});
+
+it("preserves earlier persisted turns when regenerating a Desktop message with slim prepared payload", () => {
+  const persisted = [storedUser, assistant, storedUser2];
+  const result = select(true, [preparedUser2], persisted);
+  expect(result).toEqual([storedUser, assistant, preparedUser2]);
+  expect(result[2]).toBe(preparedUser2);
+
+  // Earlier attachment regenerated: replaces U1 by ID while preserving A1 and U2.
+  const earlierResult = select(
+    true,
+    [preparedUser, storedUser2],
+    [storedUser, assistant, storedUser2],
+  );
+  expect(earlierResult).toEqual([preparedUser, assistant, storedUser2]);
+  expect(earlierResult[0]).toBe(preparedUser);
+
+  // Truncated earlier attachment before the matched tail is not re-appended at the end.
+  const truncatedResult = select(
+    true,
+    [preparedUser, storedUser2],
+    [assistant, storedUser2],
+  );
+  expect(truncatedResult).toEqual([assistant, storedUser2]);
+});
+
+it("appends an unseen prepared trailing turn when persisted history does not include it yet", () => {
+  const result = select(true, [preparedUser2], [storedUser, assistant]);
+  expect(result).toEqual([storedUser, assistant, preparedUser2]);
 });
 
 it("does not duplicate a continuation already fetched from persisted history", () => {
@@ -88,8 +143,8 @@ it("does not duplicate a continuation already fetched from persisted history", (
   );
 });
 
-it("retains ordinary prepared input and the empty-history fallback", () => {
+it("retains the empty-history fallback for prepared and ordinary payloads", () => {
   const payload = [preparedUser];
-  expect(select(true, payload, [assistant])).toBe(payload);
+  expect(select(true, payload, [])).toBe(payload);
   expect(select(false, payload, [])).toBe(payload);
 });

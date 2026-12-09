@@ -567,7 +567,11 @@ export const createAgentTriggerPost = ({
         freeUsageQuotaSubject,
         analyticsAccountCohort,
         accountCreatedAt,
-      } = await getUserIDAndPro(req);
+        authSessionBinding,
+      } = await getUserIDAndPro(req, undefined, undefined, {
+        // Only an automatic continuation is bound to its sign-in session.
+        sessionBinding: localAutoContinue !== undefined,
+      });
       const freeQuotaSubject = freeUsageQuotaSubject ?? legacyQuotaSubject;
       // Resolved once from this authenticated session; the worker records
       // exposure at its first cost-cap check. Never rejects.
@@ -593,28 +597,57 @@ export const createAgentTriggerPost = ({
           "forbidden:api",
           "Retest reminders are currently disabled.",
         );
+      // The exact returning connection an automatic continuation must use.
+      let localAutoContinueConnectionId: string | undefined;
+      let localAutoContinueDeploymentId: string | undefined;
       if (localAutoContinue) {
-        // Only the one claimed start of this stop may run as automatic.
+        if (
+          process.env.VERCEL_ENV === "production" ||
+          process.env.VERCEL_ENV === "preview"
+        ) {
+          // A hosted web deployment may only start an automatic continuation
+          // on its own worker build, which understands the connection pin.
+          localAutoContinueDeploymentId = process.env.VERCEL_GIT_COMMIT_SHA;
+          if (
+            !localAutoContinueDeploymentId ||
+            !/^[0-9a-f]{40}$/.test(localAutoContinueDeploymentId) ||
+            process.env.TRIGGER_VERSION?.trim()
+          ) {
+            return new NextResponse(
+              "Automatic continuation is temporarily unavailable.",
+              { status: 503 },
+            );
+          }
+        }
+        // Only the one claimed start of this stop may run as automatic, and
+        // only for the sign-in session that ran the stopped run.
         stage = "local_auto_continue_claim";
-        const claim = await getConvexClient().query(
-          api.agentLocalAutoContinues.getClaim,
-          {
-            serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
-            stoppedRunId: localAutoContinue.stoppedRunId,
-          },
-        );
+        const claim =
+          authSessionBinding === undefined
+            ? null
+            : await getConvexClient().query(
+                api.agentLocalAutoContinues.getClaim,
+                {
+                  serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+                  stoppedRunId: localAutoContinue.stoppedRunId,
+                  authSessionBinding,
+                },
+              );
         // Bound to the computer that came back: a generic Desktop
         // preference could otherwise select another connected one.
         if (
           !claim ||
           claim.userId !== userId ||
           claim.chatId !== chatId ||
-          claim.sandboxPreference !== sandboxPreference
+          claim.sandboxPreference !== sandboxPreference ||
+          typeof claim.connectionId !== "string" ||
+          !claim.connectionId
         )
           return new NextResponse(
             "This automatic continuation is no longer pending.",
             { status: 409 },
           );
+        localAutoContinueConnectionId = claim.connectionId;
       }
       let selectedModelOverride: SelectedModel | undefined =
         normalizeSelectedModelOverrideForSubscription(
@@ -854,6 +887,14 @@ export const createAgentTriggerPost = ({
             process.env.CONVEX_SERVICE_ROLE_KEY!,
             null,
             subscription,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            localAutoContinue
+              ? { connectionId: localAutoContinueConnectionId ?? null }
+              : undefined,
           );
           desktopAttachmentStep = "sandbox_context";
           await sandboxManager.getSandboxContextForPrompt();
@@ -1064,7 +1105,9 @@ export const createAgentTriggerPost = ({
       const triggerRequestedAt = Date.now();
       const triggerPriority = getAgentTriggerPriority(subscription);
       const triggerMachine = getAgentTriggerMachine(subscription);
-      const approvalDeploymentPin = getAgentApprovalDeploymentPin();
+      const approvalDeploymentPin = localAutoContinueDeploymentId
+        ? { externalDeploymentId: localAutoContinueDeploymentId }
+        : getAgentApprovalDeploymentPin();
       const approvalWorkerVersion = approvalDeploymentPin.lockToVersion;
       const approvalExternalDeploymentId =
         approvalDeploymentPin.externalDeploymentId;
@@ -1117,10 +1160,10 @@ export const createAgentTriggerPost = ({
         regionalSubscriptionCountry,
         messages: messagesForPayload,
         localDesktopAttachmentsPrepared,
-        // Trigger's sessions.start() caps the entire inline body at 32 KiB.
-        // The Agent worker loads todos from Convex, so the session doesn't need
-        // the client's duplicate list. Keep the field's array shape.
-        baseTodos: approvalSessionId || !Array.isArray(todos) ? [] : todos,
+        // The Agent worker always hydrates todos from Convex (trigger/agent-long.ts),
+        // so neither approval sessions nor tasks.trigger payloads need the client's
+        // duplicate list. Keep the field's array shape for payload compatibility.
+        baseTodos: [],
         sandboxPreference,
         agentPermissionMode: permissionSnapshot.mode,
         approvalSessionId,
@@ -1145,6 +1188,9 @@ export const createAgentTriggerPost = ({
           }),
         ...(localAutoContinue && {
           localAutoContinueOfRunId: localAutoContinue.stoppedRunId,
+          // The worker may use this connection only, never the environment's
+          // latest one, which another sign-in session may have registered.
+          localAutoContinueConnectionId,
         }),
         regenerate,
         limitRescue,
@@ -1210,6 +1256,9 @@ export const createAgentTriggerPost = ({
         idempotencyKey: triggerIdempotencyKey,
         idempotencyKeyTTL: "6h",
         metadata: triggerMetadata,
+        ...(localAutoContinueDeploymentId && {
+          externalDeploymentId: localAutoContinueDeploymentId,
+        }),
       };
       let triggerRequestBodyBytes: number | undefined;
       const triggerPayloadTooLargeResponse = async (

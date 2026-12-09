@@ -341,3 +341,45 @@ test("an exonerated case restores its selected workspace without killing or rest
     processState: "unconfirmed",
   });
 });
+test("containment status confirmation skips presigned payload downloads while target verification retains payload access", async () => {
+  await executeAbuseContainment(row(), "operator");
+  expect(mockRetrieve).toHaveBeenCalledWith(
+    "run_root",
+    expect.objectContaining({ prepareData: expect.any(Function) }),
+  );
+  expect(mockRetrieve).toHaveBeenCalledWith(
+    "run_child",
+    expect.objectContaining({ prepareData: expect.any(Function) }),
+  );
+  const statusOptions = mockRetrieve.mock.calls[0][1] as {
+    prepareData: (v: unknown) => unknown;
+  };
+  const sentinel = { status: "CANCELED" };
+  expect(statusOptions.prepareData(sentinel)).toBe(sentinel);
+
+  mockRetrieve.mockReset();
+  mockInfo.mockReset();
+  mockInfo.mockResolvedValue({
+    sandboxId: "sandbox",
+    metadata: { userID: "subject" },
+  });
+  mockRetrieve.mockResolvedValueOnce({
+    taskIdentifier: "agent-long",
+    payload: {
+      userId: "subject",
+      chatId: "chat",
+      convexUrl: "https://preview.convex.cloud",
+      sandboxPreference: "e2b",
+      triggerRegion: "us-east-1",
+    },
+  });
+  await verifyContainmentTarget({
+    userId: "subject",
+    chatId: "chat",
+    runId: "run_root",
+    sandboxId: "sandbox",
+    region: "us-east-1",
+  });
+  // Must NOT pass prepareData override because verifyContainmentTarget reads run.payload.
+  expect(mockRetrieve).toHaveBeenCalledWith("run_root");
+});

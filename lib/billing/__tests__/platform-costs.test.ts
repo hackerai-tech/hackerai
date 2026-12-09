@@ -6,6 +6,9 @@ import {
   mapConvexUsageToRows,
   parseConvexDeploymentUsage,
   parseVercelFocusStream,
+  PLATFORM_COST_FULL_RECONCILIATION_DAYS,
+  PLATFORM_COST_INCREMENTAL_DAYS,
+  resolvePlatformCostSyncDays,
   selectVercelReplacement,
   type PlatformCostRow,
 } from "../platform-costs";
@@ -354,5 +357,68 @@ describe("platform cost normalization", () => {
     expect(() =>
       convexUsageBaseUrl("https://-careful-otter-456.convex.cloud"),
     ).toThrow("canonical https://*.convex.cloud URL");
+  });
+
+  describe("resolvePlatformCostSyncDays", () => {
+    it.each([
+      ["Monday", "2026-11-09T12:00:00Z", PLATFORM_COST_INCREMENTAL_DAYS],
+      ["Tuesday", "2026-11-10T12:00:00Z", PLATFORM_COST_INCREMENTAL_DAYS],
+      ["Wednesday", "2026-11-11T12:00:00Z", PLATFORM_COST_INCREMENTAL_DAYS],
+      ["Thursday", "2026-11-12T12:00:00Z", PLATFORM_COST_INCREMENTAL_DAYS],
+      ["Friday", "2026-11-13T12:00:00Z", PLATFORM_COST_INCREMENTAL_DAYS],
+      ["Saturday", "2026-11-14T12:00:00Z", PLATFORM_COST_INCREMENTAL_DAYS],
+      [
+        "Sunday",
+        "2026-11-15T12:00:00Z",
+        PLATFORM_COST_FULL_RECONCILIATION_DAYS,
+      ],
+    ])("uses %s UTC default window (%i days)", (_day, iso, expected) => {
+      expect(
+        resolvePlatformCostSyncDays(
+          "https://example.test/api/cron/platform-costs/aws",
+          Date.parse(iso),
+        ),
+      ).toBe(expected);
+    });
+
+    it("honors explicit days and backfill query overrides on weekdays", () => {
+      const thursday = Date.parse("2026-11-12T12:00:00Z");
+      expect(
+        resolvePlatformCostSyncDays(
+          "https://example.test/api/cron/platform-costs/aws?days=35",
+          thursday,
+        ),
+      ).toBe(35);
+      expect(
+        resolvePlatformCostSyncDays(
+          "https://example.test/api/cron/platform-costs/aws?days=14",
+          thursday,
+        ),
+      ).toBe(14);
+      expect(
+        resolvePlatformCostSyncDays(
+          "https://example.test/api/cron/platform-costs/aws?backfill=true",
+          thursday,
+        ),
+      ).toBe(35);
+      expect(
+        resolvePlatformCostSyncDays(
+          "https://example.test/api/cron/platform-costs/aws?backfill=1",
+          thursday,
+        ),
+      ).toBe(35);
+    });
+
+    it.each(["0", "-5", "36", "100", "abc", "5.5"])(
+      "returns null for invalid days=%s",
+      (days) => {
+        expect(
+          resolvePlatformCostSyncDays(
+            `https://example.test/api/cron/platform-costs/aws?days=${days}`,
+            Date.parse("2026-11-12T12:00:00Z"),
+          ),
+        ).toBeNull();
+      },
+    );
   });
 });

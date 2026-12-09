@@ -3,10 +3,11 @@ import { runs } from "@trigger.dev/sdk";
 import { closeAgentApprovalSession } from "@/lib/api/agent-approval-session";
 import {
   getActiveTriggerRunsForUser,
-  getChatById,
+  getChatStatusForBackend,
   setActiveTriggerRun,
 } from "@/lib/db/actions";
 import { listActiveSubagentsForUser } from "@/lib/db/subagents";
+import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "@/lib/api/trigger-run-retrieve";
 
 /** Provider reads one request may spend; larger sets stay blocked. */
 const MAX_RECONCILED_PARENT_RUNS = 5;
@@ -72,7 +73,10 @@ const clearTerminalParentReference = async (
 ): Promise<boolean> => {
   try {
     const run = await withTimeout(
-      runs.retrieve(triggerRunId, { retry: { maxAttempts: 1 } }),
+      runs.retrieve(triggerRunId, {
+        retry: { maxAttempts: 1 },
+        ...SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS,
+      }),
     );
     const metadata =
       run.metadata && typeof run.metadata === "object"
@@ -86,7 +90,7 @@ const clearTerminalParentReference = async (
       return false;
 
     // A successor may have replaced the reference since the list was read.
-    const chat = await withTimeout(getChatById({ id: chatId }));
+    const chat = await withTimeout(getChatStatusForBackend({ id: chatId }));
     if (
       !chat ||
       chat.user_id !== userId ||

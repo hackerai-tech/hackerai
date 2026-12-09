@@ -28,8 +28,12 @@ jest.mock("../lib/suspensionGuards", () => ({
   isUserBlockedFromChatHistory: jest.fn<any>().mockResolvedValue(false),
 }));
 
-const { forkSharedChat, getSharedSnapshot } =
-  require("../sharedChats") as typeof import("../sharedChats");
+const {
+  forkSharedChat,
+  getSharedSnapshot,
+  getUserSharedChats,
+  unshareAllChats,
+} = require("../sharedChats") as typeof import("../sharedChats");
 
 describe("getSharedSnapshot", () => {
   it("returns frozen, anonymous chat data with one shared-chat lookup", async () => {
@@ -149,7 +153,6 @@ describe("getSharedSnapshot", () => {
         {
           id: "visible-text",
           role: "user",
-          content: "hello",
           parts: [{ type: "text", text: "hello" }],
           update_time: 100,
         },
@@ -163,7 +166,6 @@ describe("getSharedSnapshot", () => {
         {
           id: "visible-terminal",
           role: "assistant",
-          content: undefined,
           parts: [
             {
               type: "tool-run_terminal_cmd",
@@ -286,6 +288,188 @@ describe("getSharedSnapshot", () => {
       expect.any(Error),
     );
     consoleError.mockRestore();
+  });
+
+  it("strips client-unused provider metadata and duplicated content from shared messages", async () => {
+    const sharedChat = {
+      _id: "source-doc",
+      _creationTime: 1,
+      id: "source-1",
+      title: "Shared title",
+      user_id: "source-owner",
+      share_id: "11111111-1111-4111-8111-111111111111",
+      share_date: 200,
+      update_time: 200,
+    };
+    const repeatedText = "Detailed pentest report body. ".repeat(100);
+    const messagesCollect = jest.fn<any>().mockResolvedValue([
+      {
+        _id: "message-1",
+        _creationTime: 10,
+        id: "msg-1",
+        chat_id: sharedChat.id,
+        user_id: sharedChat.user_id,
+        role: "assistant",
+        content: repeatedText,
+        parts: [
+          {
+            type: "text",
+            text: repeatedText,
+            providerMetadata: { anthropic: { signature: "sig-1".repeat(50) } },
+            callProviderMetadata: { openai: { itemId: "item-1" } },
+            resultProviderMetadata: { google: { thoughtSignature: "gsig" } },
+          },
+        ],
+        update_time: 100,
+      },
+    ]);
+    const query = jest.fn<any>((table: string) => ({
+      withIndex: jest.fn<any>().mockReturnValue(
+        table === "chats"
+          ? { first: jest.fn<any>().mockResolvedValue(sharedChat) }
+          : {
+              order: jest.fn<any>().mockReturnValue({
+                collect: messagesCollect,
+              }),
+            },
+      ),
+    }));
+
+    const snapshot = await getSharedSnapshot.handler({ db: { query } } as any, {
+      shareId: sharedChat.share_id,
+    });
+
+    expect(snapshot?.messages).toEqual([
+      {
+        id: "msg-1",
+        role: "assistant",
+        parts: [{ type: "text", text: repeatedText }],
+        update_time: 100,
+      },
+    ]);
+    expect(snapshot?.messages[0]).not.toHaveProperty("content");
+  });
+});
+
+describe("getUserSharedChats", () => {
+  it("queries only shared chats via by_user_and_share_date instead of scanning all user chats", async () => {
+    const sharedRows = [
+      {
+        _id: "chat-doc-2",
+        id: "chat-2",
+        title: "Newer shared",
+        user_id: "user-1",
+        share_id: "22222222-2222-4222-8222-222222222222",
+        share_date: 2000,
+        update_time: 2100,
+      },
+      {
+        _id: "chat-doc-1",
+        id: "chat-1",
+        title: "Older shared",
+        user_id: "user-1",
+        share_id: "11111111-1111-4111-8111-111111111111",
+        share_date: 1000,
+        update_time: 1100,
+      },
+    ];
+    const gt = jest.fn<any>().mockReturnThis();
+    const eq = jest.fn<any>().mockReturnValue({ gt });
+    const collect = jest.fn<any>().mockResolvedValue(sharedRows);
+    const order = jest.fn<any>().mockReturnValue({ collect });
+    const withIndex = jest.fn<any>((indexName: string, applyIndex: any) => {
+      applyIndex({ eq });
+      return { order };
+    });
+    const ctx = {
+      auth: {
+        getUserIdentity: jest
+          .fn<any>()
+          .mockResolvedValue({ subject: "user-1" }),
+      },
+      db: {
+        query: jest.fn<any>(() => ({ withIndex })),
+      },
+    };
+
+    const result = await getUserSharedChats.handler(ctx as any, {});
+
+    expect(withIndex).toHaveBeenCalledWith(
+      "by_user_and_share_date",
+      expect.any(Function),
+    );
+    expect(eq).toHaveBeenCalledWith("user_id", "user-1");
+    expect(gt).toHaveBeenCalledWith("share_date", 0);
+    expect(order).toHaveBeenCalledWith("desc");
+    expect(result).toEqual([
+      {
+        _id: "chat-doc-2",
+        id: "chat-2",
+        title: "Newer shared",
+        share_id: "22222222-2222-4222-8222-222222222222",
+        share_date: 2000,
+        update_time: 2100,
+      },
+      {
+        _id: "chat-doc-1",
+        id: "chat-1",
+        title: "Older shared",
+        share_id: "11111111-1111-4111-8111-111111111111",
+        share_date: 1000,
+        update_time: 1100,
+      },
+    ]);
+  });
+});
+
+describe("unshareAllChats", () => {
+  it("clears positive, negative, zero, and missing share_date rows that carry share_id", async () => {
+    const rows = [
+      { _id: "c-pos", user_id: "user-1", share_id: "s-pos", share_date: 2000 },
+      { _id: "c-neg", user_id: "user-1", share_id: "s-neg", share_date: -100 },
+      { _id: "c-zero", user_id: "user-1", share_id: "s-zero", share_date: 0 },
+      { _id: "c-missing-date", user_id: "user-1", share_id: "s-nodate" },
+      { _id: "c-unshared", user_id: "user-1" },
+    ];
+    const gt = jest.fn<any>();
+    const eq = jest.fn<any>().mockReturnValue({ gt });
+    const collect = jest.fn<any>().mockResolvedValue(rows);
+    const withIndex = jest.fn<any>((_indexName: string, applyIndex: any) => {
+      applyIndex({ eq });
+      return { collect };
+    });
+    const patch = jest.fn<any>().mockResolvedValue(undefined);
+    const ctx = {
+      auth: {
+        getUserIdentity: jest
+          .fn<any>()
+          .mockResolvedValue({ subject: "user-1" }),
+      },
+      db: {
+        query: jest.fn<any>(() => ({ withIndex })),
+        patch,
+      },
+    };
+
+    await expect(unshareAllChats.handler(ctx as any, {})).resolves.toBeNull();
+
+    expect(withIndex).toHaveBeenCalledWith(
+      "by_user_and_share_date",
+      expect.any(Function),
+    );
+    expect(eq).toHaveBeenCalledWith("user_id", "user-1");
+    // Must NOT filter gt("share_date", 0) so legacy negative/zero/missing dates are cleared.
+    expect(gt).not.toHaveBeenCalled();
+    expect(patch).toHaveBeenCalledTimes(4);
+    for (const id of ["c-pos", "c-neg", "c-zero", "c-missing-date"]) {
+      expect(patch).toHaveBeenCalledWith(
+        id,
+        expect.objectContaining({
+          share_id: undefined,
+          share_date: undefined,
+        }),
+      );
+    }
   });
 });
 

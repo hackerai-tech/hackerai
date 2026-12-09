@@ -87,6 +87,7 @@ import {
 import {
   cancelAgentLongRealtimeStreams,
   fetchAgentLongStream,
+  hasRecentAgentLongStreamChunk,
   resumeAgentLongStream,
   type AgentLongRunStarted,
 } from "@/lib/chat/agent-long-transport";
@@ -118,7 +119,11 @@ import {
 } from "@/lib/chat/context-pressure";
 import { useContextDetailsPreference } from "@/app/hooks/useContextDetailsPreference";
 import type { ContextMeterData } from "./ChatContextDetails";
-import { getLatestAgentLongAssistantMessageForPartialSave } from "@/lib/chat/agent-partial-save-snapshot";
+import {
+  createGatedAgentPartialSaveWrite,
+  getLatestAgentLongAssistantMessageForPartialSave,
+  hasPersistedAssistantMessageForRun,
+} from "@/lib/chat/agent-partial-save-snapshot";
 import { toast } from "sonner";
 import { isUnavailableLocalAttachment } from "@/lib/chat/queued-message";
 import {
@@ -151,6 +156,7 @@ import { useWorkspaceFilesEnabled } from "./ComputerPanelToggle";
 import { SlowLoadingNotice } from "./SlowLoadingNotice";
 import { useAutoResume } from "../hooks/useAutoResume";
 import { useAutoContinue } from "../hooks/useAutoContinue";
+import { useBeforeDeadline } from "../hooks/useBeforeDeadline";
 import { findActiveTimelineAnchorMessageId } from "./message-timeline-rows";
 import { useCommittedRef, useLatestRef } from "../hooks/useLatestRef";
 import { useDataStreamDispatch } from "./DataStreamProvider";
@@ -256,6 +262,55 @@ export const getStoredAgentApprovalRequest = (
     ...(approvalRequest.isHostSafetyCheck === true
       ? { isHostSafetyCheck: true }
       : {}),
+  };
+};
+
+export const prepareOutgoingChatRequestBody = ({
+  chatId,
+  lastMessage,
+  body,
+  projectId,
+}: {
+  chatId: string;
+  lastMessage: ChatMessage[];
+  body?: Record<string, unknown>;
+  projectId?: string | null;
+}) => {
+  const { messages: bodyMessages, ...restBody } = body ?? {};
+  const outgoingMessages = Array.isArray(bodyMessages)
+    ? normalizeMessages(bodyMessages as ChatMessage[]).messages
+    : lastMessage;
+  const messagesWithoutHeartbeats =
+    stripAgentLongHeartbeatPartsFromMessages(outgoingMessages);
+  const messagesWithoutUrls = messagesWithoutHeartbeats.map((msg) => {
+    if (!msg.parts || msg.parts.length === 0) return msg;
+    const strippedParts = msg.parts.map((part: any) => {
+      if (part.type === "file" && "url" in part) {
+        const { url, ...partWithoutUrl } = part;
+        return partWithoutUrl;
+      }
+      return part;
+    });
+    return {
+      ...msg,
+      parts: strippedParts,
+    };
+  });
+
+  // Only deferred free-Ask regenerations use client-supplied todos; all other
+  // requests hydrate todos from Convex.
+  if (
+    "todos" in restBody &&
+    !Array.isArray(restBody.deferredRegenerateAssistantIds)
+  ) {
+    delete restBody.todos;
+  }
+
+  return {
+    chatId,
+    ...restBody,
+    messages: messagesWithoutUrls,
+    ...(projectId ? { projectId } : {}),
   };
 };
 
@@ -890,8 +945,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   const hasUserDismissedWarningRef = useLatestRef(
     hasUserDismissedRateLimitWarning,
   );
-  // Use ref for todos to avoid stale closures in auto-send
-  const todosRef = useLatestRef(todos);
   // Use ref for sandbox preference to avoid stale closures in auto-send
   const sandboxPreferenceRef = useLatestRef(sandboxPreference);
   const activeProjectIdRef = useLatestRef(activeProjectId);
@@ -988,6 +1041,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     )
       ? paginatedMessages.results
       : undefined;
+  const paginatedMessageResultsRef = useLatestRef(paginatedMessageResults);
 
   // Use the shared local sandbox connection subscription when validating a saved non-E2B sandbox.
   const storedSandboxType = (chatDataForCurrentChat as any)?.sandbox_type as
@@ -1001,7 +1055,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     api.agentGoals.get,
     chatDataForCurrentChat ? { chatId } : "skip",
   );
-  // Starting or running only; a waiting stop looks the same in both arms.
+  // Waiting for its computer, starting, or running.
   const localAutoContinue = useQuery(
     api.agentLocalAutoContinues.getForChat,
     isConvexAuthenticated && chatDataForCurrentChat ? { chatId } : "skip",
@@ -1400,36 +1454,15 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           setMessagesRef.current(normalizedMessages);
         }
 
-        const stripUrlsFromMessages = (msgs: ChatMessage[]): ChatMessage[] => {
-          const messagesWithoutHeartbeats =
-            stripAgentLongHeartbeatPartsFromMessages(msgs);
-          return messagesWithoutHeartbeats.map((msg) => {
-            if (!msg.parts || msg.parts.length === 0) return msg;
-            const strippedParts = msg.parts.map((part: any) => {
-              if (part.type === "file" && "url" in part) {
-                const { url, ...partWithoutUrl } = part;
-                return partWithoutUrl;
-              }
-              return part;
-            });
-            return {
-              ...msg,
-              parts: strippedParts,
-            };
-          });
-        };
-
-        const messagesWithoutUrls = stripUrlsFromMessages(lastMessage);
-
         return {
           headers: getPostHogRequestHeaders(),
           body: {
-            chatId: id,
-            messages: messagesWithoutUrls,
-            ...body,
-            ...(activeProjectIdRef.current
-              ? { projectId: activeProjectIdRef.current }
-              : {}),
+            ...prepareOutgoingChatRequestBody({
+              chatId: id,
+              lastMessage,
+              body: body as Record<string, unknown> | undefined,
+              projectId: activeProjectIdRef.current,
+            }),
             ...savedLoginRequestFields(
               id,
               body?.mode,
@@ -2055,7 +2088,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
             body: {
               mode: "agent",
               isAutoContinue: true,
-              todos: todosRef.current,
               sandboxPreference: sandboxPreferenceRef.current,
               agentPermissionMode: agentPermissionModeRef.current,
               selectedModel: requestSelectedModelRef.current,
@@ -2079,7 +2111,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       sandboxPreferenceRef,
       computerSendDisabledReasonRef,
       messagesRef,
-      todosRef,
       agentPermissionModeRef,
       requestSelectedModelRef,
     ],
@@ -2242,6 +2273,14 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       );
       if (!partialMessage) return;
 
+      const isAlreadyPersisted = () =>
+        activeChatIdRef.current === chatId &&
+        hasPersistedAssistantMessageForRun(
+          paginatedMessageResultsRef.current,
+          partialMessage.id,
+        );
+      if (isAlreadyPersisted()) return;
+
       const saveKey = `${chatId}:${partialMessage.id}`;
       // Capture the request now: the correlation ref is cleared on completion.
       const requestBody = JSON.stringify({
@@ -2256,19 +2295,18 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       return agentLongPartialSavesRef.current.save(
         chatId,
         saveKey,
-        async () => {
-          return fetchAgentPartialSaveWithDiagnostic(
-            AGENT_PARTIAL_SAVE_ENDPOINT,
-            {
+        createGatedAgentPartialSaveWrite({
+          isPersisted: isAlreadyPersisted,
+          write: async () =>
+            fetchAgentPartialSaveWithDiagnostic(AGENT_PARTIAL_SAVE_ENDPOINT, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: requestBody,
-            },
-          );
-        },
+            }),
+        }),
       );
     },
-    [chatId],
+    [chatId, paginatedMessageResultsRef],
   );
 
   useEffect(() => {
@@ -2490,6 +2528,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           ? activeTriggerRunRef.current
           : null);
       if (!runId) return;
+      if (hasRecentAgentLongStreamChunk(runId)) return;
 
       isCompletionCheckInFlight = true;
       const requestAbortController = new AbortController();
@@ -3122,6 +3161,13 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     status,
     resumeStream,
   });
+  // A waiting stop can continue only until its age limit; time alone never
+  // updates the query, so the promise ends here at that moment.
+  const stoppedRunAutoContinues = useBeforeDeadline(
+    localAutoContinue?.state === "awaiting_return"
+      ? localAutoContinue.continuesUntil
+      : undefined,
+  );
   const showLocalAutoContinue =
     localAutoContinue?.state === "starting" ||
     (!!autoContinuedRunId && autoContinuedRunId === activeTriggerRunId);
@@ -3232,7 +3278,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       if (nextMessage && !nextMessage.deliveryStatus) {
         const body = {
           mode: chatModeRef.current,
-          todos: todosRef.current,
           sandboxPreference: sandboxPreferenceRef.current,
           agentPermissionMode: agentPermissionModeRef.current,
           selectedModel: requestSelectedModelRef.current,
@@ -3326,7 +3371,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     subscriptionRef,
     removeQueuedMessage,
     chatModeRef,
-    todosRef,
     sandboxPreferenceRef,
     agentPermissionModeRef,
     requestSelectedModelRef,
@@ -3706,6 +3750,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                           sandboxPreference,
                           computerUnavailableReason: computerSendDisabledReason,
                         })}
+                        stoppedRunAutoContinues={stoppedRunAutoContinues}
                         agentRunSpendCapWarning={agentRunSpendCapWarning}
                         uploadStatus={uploadStatus}
                         summarizationStatus={summarizationStatus}

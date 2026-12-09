@@ -21,7 +21,7 @@ export const LOCAL_AUTO_CONTINUE_CAP_WINDOW_MS = 5 * 60_000;
 export const LOCAL_AUTO_CONTINUE_START_LEASE_MS = 2 * 60_000;
 
 export const LOCAL_AUTO_CONTINUE_STATES = [
-  /** Eligible; waiting for the same Desktop session to come back. */
+  /** Eligible; waiting for the same Desktop launch to come back. */
   "awaiting_return",
   /** Never continues automatically; see the reason. */
   "ineligible",
@@ -76,7 +76,7 @@ export type LocalAutoContinueCancelReason = Extract<
 >;
 
 /**
- * Stops that may end when the same session returns. An allowlist: a stop
+ * Stops that may end when the same launch returns. An allowlist: a stop
  * reason added later stays manual until someone decides it is safe to continue
  * unattended. An unreconciled command is included: the continuation has the
  * same resume context as a manual Resume, which inspects the uncertain command
@@ -84,6 +84,8 @@ export type LocalAutoContinueCancelReason = Extract<
  */
 const HOST_DEPARTURE_REASONS: ReadonlySet<LocalStopReason> = new Set([
   "selected_host_left",
+  // A reload or navigation, not a quit: the same launch's next page returns.
+  "selected_host_page_unloaded",
   "selected_presence_absent",
   "selected_host_recovery_expired",
   "selected_connection_unavailable",
@@ -94,7 +96,7 @@ const HOST_DEPARTURE_REASONS: ReadonlySet<LocalStopReason> = new Set([
 const INELIGIBLE_STOP_REASONS: Partial<
   Record<LocalStopReason, LocalAutoContinueReason>
 > = {
-  // The Desktop announced a quit or sign-out.
+  // The host announced an intentional stop, such as a sign-out.
   selected_host_ended: "intentional_stop",
   // Another launch or page now owns the computer, or never proved itself.
   desktop_session_replaced: "session_replaced",

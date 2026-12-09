@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useCompactTaskSidebar } from "@/hooks/use-workspace-layout";
 import { useGlobalState } from "../contexts/GlobalState";
+import { ChatLayoutListsProvider } from "../contexts/ChatLayoutLists";
 import { useChats } from "../hooks/useChats";
 import { useProjects } from "../hooks/useProjects";
 import { SidebarProvider } from "@/components/ui/sidebar";
@@ -196,78 +197,83 @@ function ChatLayoutContent({ children }: { children: React.ReactNode }) {
   const desktopSidebarExpanded = chatSidebarOpen && !forceTaskSidebarRail;
 
   return (
-    <div className="flex min-h-0 flex-1 w-full overflow-hidden">
-      <KeyboardShortcuts
-        onToggleMobileSidebar={() => setChatSidebarOpen(!chatSidebarOpen)}
-      />
-      <AgentInputNotifications />
-      {/* Chat Sidebar - Desktop: only mount once isMobile is resolved to avoid flash on mobile */}
-      {isMobile === false && (
-        <div
-          data-testid="sidebar"
-          data-layout={forceTaskSidebarRail ? "compact-rail" : "standard"}
-          // Sidebar's gap owns the width so the chat tracks its panel throughout toggles.
-          className="relative z-10 min-w-0 shrink-0 overflow-hidden bg-sidebar"
-        >
-          <SidebarProvider
-            open={desktopSidebarExpanded}
-            onOpenChange={handleDesktopSidebarOpenChange}
-            persistOpenState={!forceTaskSidebarRail}
-            defaultOpen={true}
-          >
-            <MainSidebar
-              chatListData={chatListData}
-              projectListData={projectListData}
-            />
-          </SidebarProvider>
-        </div>
-      )}
-
-      {/* Main content slot - pages render here */}
-      <div className="flex min-h-0 flex-1 min-w-0 flex-col relative">
-        {/* Billing status is checked on demand in Account settings. Keep the
-            global layout free of billing/Stripe status requests. */}
-        {children}
-      </div>
-
-      {/* Overlay task sidebar for mobile and constrained desktop workspaces. */}
-      {taskSidebarOverlayOpen && (
-        <div
-          className="fixed inset-0 z-[55] flex bg-black/50"
-          onClick={closeTaskSidebarOverlay}
-          data-testid="task-sidebar-overlay"
-        >
-          <div
-            ref={panelRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Task sidebar"
-            data-shortcuts-scope="navigation"
-            tabIndex={-1}
-            className={`h-full bg-background shadow-lg transform transition-transform duration-300 ease-in-out ${
-              isMobile
-                ? "w-full max-w-80"
-                : "w-[300px] max-w-[calc(100vw-2rem)]"
-            }`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <MainSidebar
-              isMobileOverlay={true}
-              onClose={closeTaskSidebarOverlay}
-              chatListData={chatListData}
-              projectListData={projectListData}
-            />
-          </div>
-        </div>
-      )}
-      {/* Load settings on first use, then keep it mounted for close animations. */}
-      {hasOpenedSettingsDialog && (
-        <SettingsDialog
-          open={settingsDialogOpen}
-          onOpenChange={setSettingsDialogOpen}
-          initialTab={settingsDialogTab}
+    <ChatLayoutListsProvider
+      chatListData={chatListData}
+      projectListData={projectListData}
+    >
+      <div className="flex min-h-0 flex-1 w-full overflow-hidden">
+        <KeyboardShortcuts
+          onToggleMobileSidebar={() => setChatSidebarOpen(!chatSidebarOpen)}
         />
-      )}
-    </div>
+        <AgentInputNotifications />
+        {/* Chat Sidebar - Desktop: only mount once isMobile is resolved to avoid flash on mobile */}
+        {isMobile === false && (
+          <div
+            data-testid="sidebar"
+            data-layout={forceTaskSidebarRail ? "compact-rail" : "standard"}
+            // Sidebar's gap owns the width so the chat tracks its panel throughout toggles.
+            className="relative z-10 min-w-0 shrink-0 overflow-hidden bg-sidebar"
+          >
+            <SidebarProvider
+              open={desktopSidebarExpanded}
+              onOpenChange={handleDesktopSidebarOpenChange}
+              persistOpenState={!forceTaskSidebarRail}
+              defaultOpen={true}
+            >
+              <MainSidebar
+                chatListData={chatListData}
+                projectListData={projectListData}
+              />
+            </SidebarProvider>
+          </div>
+        )}
+
+        {/* Main content slot - pages render here */}
+        <div className="flex min-h-0 flex-1 min-w-0 flex-col relative">
+          {/* Billing status is checked on demand in Account settings. Keep the
+            global layout free of billing/Stripe status requests. */}
+          {children}
+        </div>
+
+        {/* Overlay task sidebar for mobile and constrained desktop workspaces. */}
+        {taskSidebarOverlayOpen && (
+          <div
+            className="fixed inset-0 z-[55] flex bg-black/50"
+            onClick={closeTaskSidebarOverlay}
+            data-testid="task-sidebar-overlay"
+          >
+            <div
+              ref={panelRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Task sidebar"
+              data-shortcuts-scope="navigation"
+              tabIndex={-1}
+              className={`h-full bg-background shadow-lg transform transition-transform duration-300 ease-in-out ${
+                isMobile
+                  ? "w-full max-w-80"
+                  : "w-[300px] max-w-[calc(100vw-2rem)]"
+              }`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <MainSidebar
+                isMobileOverlay={true}
+                onClose={closeTaskSidebarOverlay}
+                chatListData={chatListData}
+                projectListData={projectListData}
+              />
+            </div>
+          </div>
+        )}
+        {/* Load settings on first use, then keep it mounted for close animations. */}
+        {hasOpenedSettingsDialog && (
+          <SettingsDialog
+            open={settingsDialogOpen}
+            onOpenChange={setSettingsDialogOpen}
+            initialTab={settingsDialogTab}
+          />
+        )}
+      </div>
+    </ChatLayoutListsProvider>
   );
 }

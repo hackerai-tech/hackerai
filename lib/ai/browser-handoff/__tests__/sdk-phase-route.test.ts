@@ -17,7 +17,9 @@ import {
 import {
   BrowserPreviewUnavailable,
   browserSandboxIdentityFailureContext,
+  browserSandboxLookupFailureContext,
 } from "@/lib/ai/browser-handoff/server";
+import { browserBridgeCommand } from "@/lib/ai/browser-handoff/bridge-program";
 import sharp from "sharp";
 
 jest.mock("server-only", () => ({}));
@@ -432,6 +434,331 @@ describe("sandbox identity guard diagnostic", () => {
   });
 });
 
+describe("sandbox lookup error diagnostic", () => {
+  const LOOKUP_WARNING = "[browser-preview] sandbox lookup unavailable";
+  const lookupFields = (fields: Record<string, unknown>) =>
+    Object.fromEntries(
+      Object.entries(fields).filter(([key]) =>
+        key.startsWith("sandbox_lookup_"),
+      ),
+    );
+  const fetchFailed = (code: unknown) =>
+    new TypeError("fetch failed", {
+      cause: Object.assign(new Error("PRIVATE cause"), { code }),
+    });
+
+  it.each<[string, () => unknown, Record<string, unknown>]>([
+    [
+      "a busy E2B API",
+      () =>
+        Object.assign(new Error("PRIVATE busy"), {
+          name: "ServiceBusyError",
+          statusCode: 503,
+        }),
+      {
+        sandbox_lookup_error_kind: "service_busy",
+        sandbox_lookup_http_status: 503,
+      },
+    ],
+    [
+      "an SDK timeout",
+      () =>
+        Object.assign(new TimeoutError("PRIVATE lookup"), {
+          name: "TimeoutError",
+        }),
+      {
+        sandbox_lookup_error_kind: "timeout",
+        sandbox_lookup_http_status: "none",
+      },
+    ],
+    [
+      "a missing sandbox",
+      () =>
+        Object.assign(new Error("PRIVATE_SANDBOX_ID"), {
+          name: "SandboxNotFoundError",
+          statusCode: 404,
+        }),
+      {
+        sandbox_lookup_error_kind: "sandbox_not_found",
+        sandbox_lookup_http_status: 404,
+      },
+    ],
+    [
+      "a fetch transport failure",
+      () => fetchFailed("ECONNRESET"),
+      {
+        sandbox_lookup_error_kind: "other_error",
+        sandbox_lookup_http_status: "none",
+        sandbox_lookup_type_error_signal: "fetch_failed",
+        sandbox_lookup_transport_code: "ECONNRESET",
+      },
+    ],
+    [
+      "an unlisted transport code",
+      () => fetchFailed("PRIVATE_CODE"),
+      {
+        sandbox_lookup_error_kind: "other_error",
+        sandbox_lookup_http_status: "none",
+        sandbox_lookup_type_error_signal: "fetch_failed",
+        sandbox_lookup_transport_code: "other",
+      },
+    ],
+    [
+      "an unknown name and out-of-range status",
+      () =>
+        Object.assign(new Error("PRIVATE"), {
+          name: "PRIVATE_NAME",
+          statusCode: 600,
+        }),
+      {
+        sandbox_lookup_error_kind: "other_error",
+        sandbox_lookup_http_status: "other",
+      },
+    ],
+    [
+      "a thrown value",
+      () => "PRIVATE thrown",
+      {
+        sandbox_lookup_error_kind: "thrown_value",
+        sandbox_lookup_http_status: "none",
+      },
+    ],
+  ])(
+    "GET labels %s at its existing connect event without connecting",
+    async (_case, thrown, expected) => {
+      jest.mocked(Sandbox.getInfo).mockRejectedValue(thrown());
+
+      const response = await get(getRequest(), routeContext());
+
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ state: "disconnected" });
+      expect(Sandbox.getInfo).toHaveBeenCalledTimes(1);
+      expect(Sandbox.getInfo).toHaveBeenCalledWith("PRIVATE_SANDBOX_ID", {
+        requestTimeoutMs: 8_000,
+      });
+      expect(Sandbox.connect).not.toHaveBeenCalled();
+      expect(console.warn).toHaveBeenCalledTimes(1);
+      expect(console.warn).toHaveBeenCalledWith(LOOKUP_WARNING);
+      const { event, fields } = loggedEvent();
+      expect(event).toBe("agent_browser_preview_get_unavailable");
+      expect(lookupFields(fields)).toEqual({
+        sandbox_lookup_error_diagnostic_version: 1,
+        ...expected,
+      });
+      expect(identityFields(fields)).toEqual({});
+      expect(JSON.stringify(fields)).not.toContain("PRIVATE");
+    },
+  );
+
+  it("appends the whole group after every existing GET field", async () => {
+    jest.mocked(Sandbox.getInfo).mockRejectedValue(fetchFailed("ETIMEDOUT"));
+
+    await get(getRequest(), routeContext());
+
+    const { fields } = loggedEvent();
+    // The complete event: existing fields unchanged, then only the new group.
+    expect(Object.entries(fields)).toEqual([
+      ["diagnostic_version", 1],
+      ["failure_stage", "connect_sandbox"],
+      ["preview_state", "disconnected"],
+      ["failure_kind", "preview_unavailable"],
+      ["fresh_requested", false],
+      ["web_build_commit", "unknown"],
+      ["browser_session_id", SESSION_ID],
+      ["handoff_state", "recovery"],
+      ["run_active", true],
+      ["trigger_run_id", `run_${"a".repeat(26)}`],
+      ["sandbox_lookup_error_diagnostic_version", 1],
+      ["sandbox_lookup_error_kind", "other_error"],
+      ["sandbox_lookup_http_status", "none"],
+      ["sandbox_lookup_type_error_signal", "fetch_failed"],
+      ["sandbox_lookup_transport_code", "ETIMEDOUT"],
+    ]);
+  });
+
+  it.each([
+    [
+      "an identity mismatch",
+      () =>
+        jest.mocked(Sandbox.getInfo).mockResolvedValue({
+          state: "running",
+          metadata: { ...VALID, userID: "PRIVATE_USER" },
+        } as never),
+      0,
+      {
+        sandbox_identity_guard_version: 1,
+        sandbox_identity_guard_reason: "user_mismatch",
+      },
+    ],
+    [
+      "a connect failure",
+      () => {
+        jest
+          .mocked(Sandbox.getInfo)
+          .mockResolvedValue({ state: "running", metadata: VALID } as never);
+        jest
+          .mocked(Sandbox.connect)
+          .mockRejectedValue(fetchFailed("ECONNRESET"));
+      },
+      1,
+      {},
+    ],
+    [
+      "a forged preview error",
+      () => {
+        jest
+          .mocked(Sandbox.getInfo)
+          .mockResolvedValue({ state: "running", metadata: VALID } as never);
+        jest.mocked(Sandbox.connect).mockRejectedValue(
+          Object.assign(new BrowserPreviewUnavailable("disconnected"), {
+            sandbox_lookup_error_diagnostic_version: 1,
+            sandbox_lookup_error_kind: "PRIVATE",
+          }),
+        );
+      },
+      1,
+      {},
+    ],
+  ] as const)(
+    "omits the group for %s at the same stage",
+    async (_case, arrange, connects, identity) => {
+      arrange();
+
+      const response = await get(getRequest(), routeContext());
+
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ state: "disconnected" });
+      expect(Sandbox.connect).toHaveBeenCalledTimes(connects);
+      expect(console.warn).not.toHaveBeenCalledWith(LOOKUP_WARNING);
+      const { fields } = loggedEvent();
+      expect(fields).toMatchObject({ failure_stage: "connect_sandbox" });
+      expect(lookupFields(fields)).toEqual({});
+      expect(identityFields(fields)).toEqual(identity);
+      expect(JSON.stringify(fields)).not.toContain("PRIVATE");
+    },
+  );
+
+  it("connects once and logs nothing when the lookup succeeds", async () => {
+    jest
+      .mocked(Sandbox.getInfo)
+      .mockResolvedValue({ state: "running", metadata: VALID } as never);
+    jest.mocked(Sandbox.connect).mockResolvedValue({
+      files: { read: jest.fn(async () => "PRIVATE_SELECTION/") },
+    } as never);
+
+    const response = await get(getRequest(), routeContext());
+
+    // The invalid selection fails later as closed; the connect itself succeeded.
+    expect(response.status).toBe(410);
+    expect(Sandbox.connect).toHaveBeenCalledTimes(1);
+    expect(Sandbox.connect).toHaveBeenCalledWith("PRIVATE_SANDBOX_ID", {
+      timeoutMs: 60_000,
+      requestTimeoutMs: 8_000,
+    });
+    expect(console.warn).not.toHaveBeenCalled();
+    expect(phLogger.info).not.toHaveBeenCalled();
+  });
+
+  /** A rejection that records every reflective read of it. */
+  const observedRejection = (reads: string[]) =>
+    new Proxy(Object.assign(new Error("PRIVATE"), { statusCode: 503 }), {
+      get(target, key, receiver) {
+        reads.push(`get:${String(key)}`);
+        return Reflect.get(target, key, receiver);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        reads.push(`own:${String(key)}`);
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+      getPrototypeOf(target) {
+        reads.push("prototype");
+        return Reflect.getPrototypeOf(target);
+      },
+    });
+
+  it("GET reads only through the existing bounded classifier", async () => {
+    const reads: string[] = [];
+    jest.mocked(Sandbox.getInfo).mockRejectedValue(observedRejection(reads));
+
+    await get(getRequest(), routeContext());
+
+    expect(reads).not.toEqual([]);
+    expect(reads.filter((read) => read.startsWith("get:"))).toEqual([]);
+    expect(lookupFields(loggedEvent().fields)).toEqual({
+      sandbox_lookup_error_diagnostic_version: 1,
+      sandbox_lookup_error_kind: "other_error",
+      sandbox_lookup_http_status: 503,
+    });
+  });
+
+  const grant = "g".repeat(32);
+  it.each([
+    ["take", { browserSessionName: "default" }, "disconnected"],
+    [
+      "resume",
+      { browserSessionName: "default", requestId: "a".repeat(36) },
+      "disconnected",
+    ],
+    ["release", { grant }, "recovery"],
+    ["heartbeat", { grant }, "recovery"],
+    [
+      "input",
+      { grant, input: { kind: "click", x: 10, y: 10 } },
+      "disconnected",
+    ],
+    ["viewport", { grant, width: 800, height: 600 }, "disconnected"],
+  ] as const)(
+    "POST %s keeps its connect event and never inspects the lookup error",
+    async (action, body, previewState) => {
+      const reads: string[] = [];
+      jest.mocked(Sandbox.getInfo).mockRejectedValue(observedRejection(reads));
+
+      const response = await post(
+        postRequest({ action, ...body }),
+        routeContext(),
+      );
+
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ state: previewState });
+      expect(Sandbox.connect).not.toHaveBeenCalled();
+      expect(console.warn).toHaveBeenCalledWith(LOOKUP_WARNING);
+      expect(reads).toEqual([]);
+      const { event, fields } = loggedEvent();
+      expect(event).toBe("agent_browser_preview_post_unavailable");
+      expect(fields).toMatchObject({
+        action,
+        failure_stage: "connect_sandbox",
+        preview_state: previewState,
+      });
+      expect(lookupFields(fields)).toEqual({});
+      expect(JSON.stringify(fields)).not.toContain("PRIVATE");
+    },
+  );
+
+  it("attests only an opted-in lookup rejection and never throws", () => {
+    const hostile = new Proxy(
+      {},
+      {
+        get: () => {
+          throw new Error("PRIVATE trap");
+        },
+        getPrototypeOf: () => {
+          throw new Error("PRIVATE trap");
+        },
+      },
+    );
+    for (const value of [
+      undefined,
+      null,
+      "service_busy",
+      { sandbox_lookup_error_kind: "service_busy" },
+      new BrowserPreviewUnavailable("disconnected"),
+      hostile,
+    ])
+      expect(browserSandboxLookupFailureContext(value)).toBeUndefined();
+  });
+});
+
 const handle = (error: unknown) => ({
   pid: 1,
   wait: jest.fn(async () => {
@@ -510,11 +837,18 @@ const connectFreshRead = ({
     capturedAt: 0,
   });
   const port = { exitCode: 0, stdout: JSON.stringify({ data: { port: 1 } }) };
-  // Stream status starts in the background; bridge and screenshot succeed.
+  // Stream status (and a nonfresh GET's frame bridge) start in the
+  // background; bridge and screenshot succeed.
   const run = jest.fn(
-    async (_command: string, options?: { background?: boolean }) =>
+    async (command: string, options?: { background?: boolean }) =>
       options?.background
-        ? { pid: 1, wait: async () => port }
+        ? {
+            pid: 1,
+            wait: async () =>
+              command.includes('"action":')
+                ? port
+                : { exitCode: 0, stdout: frame },
+          }
         : { exitCode: 0, stdout: frame },
   );
   const read = jest.fn(async (_path: string, options?: { format?: string }) =>
@@ -812,7 +1146,11 @@ describe("passive fresh Agent GET screenshot", () => {
     );
     const run = jest.fn(
       async (command: string, options?: { background?: boolean }) => {
-        if (options?.background) return { pid: 1, wait: status };
+        if (options?.background)
+          return {
+            pid: 1,
+            wait: command.includes('"action":') ? status : bridge,
+          };
         if (command.includes('"action":"screenshot"'))
           return { exitCode: 0, stdout: "" };
         return bridge();
@@ -866,6 +1204,7 @@ describe("passive fresh Agent GET screenshot", () => {
         capturedAt: expect.any(Number),
         browserSessionName: "default",
       },
+      frameHash: expect.stringMatching(/^[a-f0-9]{64}$/),
       now: expect.any(Number),
     });
     expect(body.frame.capturedAt).toBeGreaterThanOrEqual(before);
@@ -1616,7 +1955,7 @@ describe("GET status wait progress", () => {
   };
   const timeout = () =>
     new TimeoutError("PRIVATE deadline https://private.invalid/?token=PRIVATE");
-  // Literal copies of the texts pinned e2b 2.52.1 appends after its private
+  // Literal copies of the texts pinned e2b 2.67.1 appends after its private
   // transport message as `${message}: ${text}` when it builds a TimeoutError.
   const SDK_TEXTS = {
     rpc_deadline:
@@ -1624,7 +1963,7 @@ describe("GET status wait progress", () => {
     rpc_canceled:
       "This error is likely due to exceeding 'requestTimeoutMs'. You can pass the request timeout value as an option when making the request.",
     sandbox_unavailable:
-      "This error is likely due to sandbox timeout. You can modify the sandbox timeout by passing 'timeoutMs' when starting the sandbox or calling '.setTimeout' on the sandbox with the desired timeout.",
+      "The sandbox was killed or reached its timeout. You can modify the sandbox timeout by passing 'timeoutMs' when starting the sandbox or calling '.setTimeout' on the sandbox with the desired timeout.",
     sandbox_gone:
       "The sandbox was killed or reached its end of life while the request was in flight.",
   } as const;
@@ -1692,6 +2031,13 @@ describe("GET status wait progress", () => {
       expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|hp1|\/dev\/shm/);
     },
   );
+
+  it("copies texts the installed SDK still produces", () => {
+    const { readFileSync } = require("node:fs") as typeof import("node:fs");
+    const sdk = readFileSync(require.resolve("e2b"), "utf8");
+    for (const text of Object.values(SDK_TEXTS))
+      expect(sdk).toContain(JSON.stringify(text).slice(1, -1));
+  });
 
   describe("SDK timeout origin", () => {
     const originOf = (fields: Record<string, unknown>) =>
@@ -2066,8 +2412,16 @@ describe("GET status wait progress", () => {
       }),
       () => frames("ecws"),
     );
-    connect(async (_command: string, options?: Record<string, unknown>) =>
-      options?.background ? handle : { exitCode: 0, stdout: frame },
+    const bridge = {
+      pid: 2,
+      wait: async () => ({ exitCode: 0, stdout: frame }),
+    };
+    connect(async (command: string, options?: Record<string, unknown>) =>
+      options?.background
+        ? command.includes('"action":')
+          ? handle
+          : bridge
+        : { exitCode: 0, stdout: frame },
     );
 
     const response = await get(getRequest(), routeContext());
@@ -2540,6 +2894,204 @@ describe("GET status wait progress", () => {
       expect(progressFields(fields)).toEqual({
         capture_sdk_delivered_exit_progress_v1: "write_deadline",
       });
+    });
+  });
+
+  describe("frame-bridge SDK timeout phase", () => {
+    const BridgeExit = CommandExitError as unknown as new (
+      message: string,
+    ) => Error;
+    const isBridge = (command: string) =>
+      command === browserBridgeCommand(1, "frame");
+    const BRIDGE_KEYS = /^capture_frame_bridge_(sdk_phase|timeout_origin)_v1$/;
+    const bridgePair = (fields: Record<string, unknown>) =>
+      Object.entries(fields).filter(([key]) => BRIDGE_KEYS.test(key));
+
+    /** A nonfresh GET whose status answers and whose bridge start or wait rejects. */
+    async function bridgeGet(phase: "start" | "wait", error: unknown) {
+      const bridge = {
+        pid: 2,
+        wait: jest.fn(async () => {
+          throw error;
+        }),
+      };
+      const status = {
+        pid: 1,
+        wait: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ data: { port: 1 } }),
+          stderr: "",
+        }),
+      };
+      const run = jest.fn(
+        async (command: string, options?: Record<string, unknown>) => {
+          if (!isBridge(command)) return status;
+          if (phase === "start") throw error;
+          return bridge;
+        },
+      );
+      connect(run);
+      const response = await get(getRequest(), routeContext());
+      return {
+        response,
+        bridgeCalls: run.mock.calls.filter(([command]) => isBridge(command)),
+        wait: bridge.wait,
+      };
+    }
+
+    it.each(
+      (["start", "wait"] as const).flatMap((phase) =>
+        [...Object.keys(SDK_TEXTS), "unclassified"].map(
+          (origin) => [phase, origin] as const,
+        ),
+      ),
+    )(
+      "appends the %s phase and %s origin last to the GET-unavailable event",
+      async (phase, origin) => {
+        const error =
+          origin === "unclassified"
+            ? timeout()
+            : sdkTimeout(origin as keyof typeof SDK_TEXTS);
+        const { response, bridgeCalls, wait } = await bridgeGet(phase, error);
+
+        expect(response.status).toBe(503);
+        expect(bridgeCalls).toEqual([
+          [
+            expect.any(String),
+            { user: "root", timeoutMs: 8_000, background: true },
+          ],
+        ]);
+        expect(wait).toHaveBeenCalledTimes(phase === "wait" ? 1 : 0);
+        const { event, fields } = loggedEvent();
+        expect(event).toBe("agent_browser_preview_get_unavailable");
+        expect(fields).toMatchObject({
+          failure_stage: "capture_frame",
+          capture_stage: "frame_bridge",
+          capture_error_kind: "timeout",
+        });
+        expect(Object.entries(fields).slice(-2)).toEqual([
+          ["capture_frame_bridge_sdk_phase_v1", phase],
+          ["capture_frame_bridge_timeout_origin_v1", origin],
+        ]);
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
+
+    it.each<[string, () => unknown, string]>([
+      ["another error", () => new Error("PRIVATE bridge"), "other_error"],
+      ["a bridge exit", () => new BridgeExit("PRIVATE exit"), "command_exit"],
+    ])("records no pair for %s at either phase", async (_case, make, kind) => {
+      for (const phase of ["start", "wait"] as const) {
+        jest.mocked(phLogger.info).mockClear();
+        const { response } = await bridgeGet(phase, make());
+        expect(response.status).toBe(503);
+        const { fields } = loggedEvent();
+        expect(fields).toMatchObject({
+          capture_stage: "frame_bridge",
+          capture_error_kind: kind,
+        });
+        expect(bridgePair(fields)).toEqual([]);
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      }
+    });
+
+    it("keeps the fresh GET bridge run in the foreground without the pair", async () => {
+      const bridgeOptions: Array<Record<string, unknown> | undefined> = [];
+      connect(async (command: string, options?: Record<string, unknown>) => {
+        if (!isBridge(command))
+          return {
+            pid: 1,
+            wait: async () => ({
+              exitCode: 0,
+              stdout: JSON.stringify({ data: { port: 1 } }),
+              stderr: "",
+            }),
+          };
+        bridgeOptions.push(options);
+        throw sdkTimeout("rpc_deadline");
+      });
+
+      const response = await get(freshRequest(), routeContext());
+
+      expect(response.status).toBe(503);
+      expect(bridgeOptions).toEqual([{ user: "root", timeoutMs: 8_000 }]);
+      const { fields } = loggedEvent();
+      expect(fields).toMatchObject({
+        fresh_requested: true,
+        capture_stage: "frame_bridge",
+        capture_error_kind: "timeout",
+      });
+      expect(bridgePair(fields)).toEqual([]);
+    });
+
+    it("skips the frame bridge on POST resume and leaves POST viewport bridge timeouts unopted", async () => {
+      const bridgeOptions: Array<Record<string, unknown> | undefined> = [];
+      const input = {
+        pid: 2,
+        sendStdin: jest.fn(async () => undefined),
+        closeStdin: jest.fn(async () => undefined),
+        wait: jest.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+      };
+      const status = {
+        pid: 1,
+        wait: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ data: { port: 1 } }),
+          stderr: "",
+        }),
+      };
+      connect(async (command: string, options?: Record<string, unknown>) => {
+        if (isBridge(command)) {
+          bridgeOptions.push(options);
+          throw sdkTimeout("rpc_deadline");
+        }
+        if (options?.background) return options.stdin ? input : status;
+        return {
+          exitCode: 0,
+          stdout: command.includes("stream_status")
+            ? JSON.stringify({ data: { port: 1 } })
+            : "",
+          stderr: "",
+        };
+      });
+
+      // POST resume passes freshScreenshotOnly: true, so it never calls frame_bridge.
+      const resumeResponse = await post(
+        postRequest({
+          action: "resume",
+          browserSessionName: "default",
+          requestId: "a".repeat(36),
+        }),
+        routeContext(),
+      );
+      expect(resumeResponse.status).toBe(503);
+      expect(bridgeOptions).toHaveLength(0);
+
+      // POST viewport still uses frame_bridge unopted without emitting the GET-only pair.
+      jest.mocked(phLogger.info).mockClear();
+      const viewportResponse = await post(
+        postRequest({
+          action: "viewport",
+          grant: "g".repeat(32),
+          width: 800,
+          height: 600,
+        }),
+        routeContext(),
+      );
+      expect(viewportResponse.status).toBe(503);
+      expect(bridgeOptions.length).toBeGreaterThan(0);
+      for (const options of bridgeOptions)
+        expect(options).toEqual({ user: "root", timeoutMs: 8_000 });
+      const { event, fields } = loggedEvent();
+      expect(event).toBe("agent_browser_preview_post_unavailable");
+      expect(fields).toMatchObject({
+        action: "viewport",
+        failure_stage: "resize_viewport",
+        viewport_failure_phase: "capture_frame",
+        viewport_error_kind: "timeout",
+      });
+      expect(bridgePair(fields)).toEqual([]);
+      expect(JSON.stringify(fields)).not.toMatch(LEAKED);
     });
   });
 });

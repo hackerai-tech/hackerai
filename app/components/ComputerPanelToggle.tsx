@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import useSWR from "swr";
 import { Folder } from "lucide-react";
 import { useConvex, useConvexAuth } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
@@ -17,22 +16,8 @@ import { canBrowseSelectedLocalWorkspace } from "@/lib/sandbox/environment";
 const NO_MESSAGES: FileMessage[] = [];
 
 export function useWorkspaceFilesEnabled(chatId?: string): boolean {
-  const { data } = useSWR(
-    chatId ? `/api/workspace-files?chatId=${encodeURIComponent(chatId)}` : null,
-    async (url: string) => {
-      const response = await fetch(url);
-      if (response.status >= 500 || response.status === 429) {
-        throw new Error("Computer availability temporarily unavailable");
-      }
-      return response.ok ? response.json() : { enabled: false };
-    },
-    {
-      revalidateOnFocus: false,
-      errorRetryCount: 2,
-      errorRetryInterval: 2_000,
-    },
-  );
-  return data?.enabled === true;
+  const { isAuthenticated } = useConvexAuth();
+  return Boolean(chatId && isAuthenticated);
 }
 
 /** Check older saved downloads without requiring the user to scroll back. */

@@ -581,8 +581,13 @@ describe("partial-save writer source", () => {
     expect(chatSource.match(/AGENT_PARTIAL_SAVE_ENDPOINT/g)?.length ?? 0).toBe(
       2,
     );
+    // The queued write is gated (skipped once Convex holds the saved reply), but
+    // its only network path is still the diagnostic wrapper.
     expect(chatSource).toMatch(
-      /agentLongPartialSavesRef\.current\.save\(\s*chatId,\s*saveKey,\s*async \(\) => \{\s*return fetchAgentPartialSaveWithDiagnostic\(\s*AGENT_PARTIAL_SAVE_ENDPOINT,\s*\{\s*method: "POST",\s*headers: \{ "Content-Type": "application\/json" \},\s*body: requestBody,\s*\},\s*\);/,
+      /agentLongPartialSavesRef\.current\.save\(\s*chatId,\s*saveKey,\s*createGatedAgentPartialSaveWrite\(\{\s*isPersisted: isAlreadyPersisted,\s*write: async \(\) =>\s*fetchAgentPartialSaveWithDiagnostic\(\s*AGENT_PARTIAL_SAVE_ENDPOINT,\s*\{\s*method: "POST",\s*headers: \{ "Content-Type": "application\/json" \},\s*body: requestBody,\s*\}\s*\),\s*\}\),\s*\);/,
     );
+    expect(
+      chatSource.match(/fetchAgentPartialSaveWithDiagnostic\(/g),
+    ).toHaveLength(1);
   });
 });

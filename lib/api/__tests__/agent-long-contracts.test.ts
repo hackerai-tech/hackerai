@@ -748,7 +748,7 @@ describe("agent-long chat UI — completion reconciliation", () => {
       /await assertUserCanAccessChatHistory\(userId,\s*\{\s*retryNetworkFailure:\s*true,\s*retryServiceUnavailable:\s*true,\s*signal:\s*req\.signal,\s*attemptTimeoutMs:\s*PARTIAL_SAVE_HISTORY_READ_ATTEMPT_TIMEOUT_MS,?\s*\}\)/,
     );
     expect(agentPartialSaveRouteSrc).toMatch(
-      /getChatById\(\{\s*id:\s*body\.chatId\s*\}\)/,
+      /getChatStatusForBackend\(\{\s*id:\s*body\.chatId\s*\}\)/,
     );
     expect(agentPartialSaveRouteSrc).toMatch(/chat\.user_id\s*!==\s*userId/);
     expect(agentPartialSaveRouteSrc).toMatch(
@@ -1124,7 +1124,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(routeSrc).toMatch(/messages must be an array/);
 
     const parseIdx = routeSrc.indexOf("parseAgentTriggerRequestBody(req)");
-    const authIdx = routeSrc.indexOf("await getUserIDAndPro(req)");
+    const authIdx = routeSrc.search(/await getUserIDAndPro\(\s*req\b/);
     const triggerIdx = routeSrc.indexOf("tasks.trigger", authIdx);
 
     expect(parseIdx).toBeGreaterThan(-1);
@@ -1288,7 +1288,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
   });
 
   test("approval refresh relies on the persisted task owner and active run", () => {
-    expect(resumeSrc).toMatch(/getChatById\(\{ id: chatId \}\)/);
+    expect(resumeSrc).toMatch(/getChatStatusForBackend\(\{ id: chatId \}\)/);
     expect(resumeSrc).toMatch(/chat\.user_id\s*!==\s*userId/);
     expect(resumeSrc).toMatch(/chat\.active_trigger_run_id/);
     expect(resumeSrc).toMatch(/chat\.active_agent_approval_session_id/);
@@ -1614,7 +1614,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       sanitizerIdx,
     );
     const finalPipeIdx = taskSrc.indexOf(
-      "agentUiStream.pipe(uiStream)",
+      "agentUiStream.pipe(optimizeUiStreamForWire(uiStream))",
       mergeIdx,
     );
 

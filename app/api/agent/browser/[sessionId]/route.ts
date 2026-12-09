@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { after, NextRequest, NextResponse } from "next/server";
 import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
@@ -32,6 +32,7 @@ import {
   browserRelayStopFailureContext,
   browserSessionReadFailureContext,
   browserSandboxIdentityFailureContext,
+  browserSandboxLookupFailureContext,
   getPrivateStreamPort,
   sendBrowserInput,
   resizeBrowserViewport,
@@ -45,8 +46,27 @@ export const maxDuration = 30;
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-const json = (body: unknown, status = 200) =>
-  NextResponse.json(body, { status, headers: { "Cache-Control": "no-store" } });
+const json = (
+  body: unknown,
+  status = 200,
+  headers: Record<string, string> = { "Cache-Control": "no-store" },
+) => NextResponse.json(body, { status, headers });
+const FRAME_HASH_RE = /^[a-f0-9]{16,64}$/i;
+
+function parseIfFrameHash(params: URLSearchParams): string | null {
+  const values = params.getAll("ifFrameHash");
+  if (values.length !== 1) return null;
+  const value = values[0];
+  return FRAME_HASH_RE.test(value) ? value.toLowerCase() : null;
+}
+
+function etagMatches(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const normalizedTarget = etag.replace(/^W\//, "");
+  return header
+    .split(",")
+    .some((tag) => tag.trim().replace(/^W\//, "") === normalizedTarget);
+}
 const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
 class BrowserAuthenticationError extends Error {}
 
@@ -250,6 +270,41 @@ function freshStatFields(context?: BrowserCaptureFailureContext) {
   return fields;
 }
 
+const FRAME_BRIDGE_SDK_PHASES = new Set(["start", "wait"]);
+const FRAME_BRIDGE_TIMEOUT_ORIGINS = new Set<
+  BrowserCaptureFailureContext["capture_frame_bridge_timeout_origin_v1"]
+>([
+  "rpc_deadline",
+  "rpc_canceled",
+  "sandbox_unavailable",
+  "sandbox_gone",
+  "unclassified",
+]);
+
+/**
+ * The frame_bridge SDK timeout pair, whole or empty: only beside that stage,
+ * with both closed values the capture recorded.
+ */
+function frameBridgeSdkFields(context?: BrowserCaptureFailureContext) {
+  if (
+    context?.capture_stage !== "frame_bridge" ||
+    context.capture_error_kind !== "timeout" ||
+    !FRAME_BRIDGE_SDK_PHASES.has(
+      context.capture_frame_bridge_sdk_phase_v1 ?? "",
+    ) ||
+    !FRAME_BRIDGE_TIMEOUT_ORIGINS.has(
+      context.capture_frame_bridge_timeout_origin_v1,
+    )
+  )
+    return {};
+  return {
+    capture_frame_bridge_sdk_phase_v1:
+      context.capture_frame_bridge_sdk_phase_v1,
+    capture_frame_bridge_timeout_origin_v1:
+      context.capture_frame_bridge_timeout_origin_v1,
+  };
+}
+
 type PreviewGetStage =
   | "resolve_session"
   | "connect_sandbox"
@@ -291,6 +346,9 @@ const unavailableGet = (
       capture_fresh_stat_http_status: _freshStatHttpStatus,
       capture_fresh_stat_type_error_signal: _freshStatTypeErrorSignal,
       capture_fresh_stat_transport_code: _freshStatTransportCode,
+      // Appended after it, whole or not at all.
+      capture_frame_bridge_sdk_phase_v1: _bridgeSdkPhase,
+      capture_frame_bridge_timeout_origin_v1: _bridgeTimeoutOrigin,
       ...captureFields
     } = captureContext ?? {};
     const fields = {
@@ -408,11 +466,29 @@ const unavailableGet = (
     };
     const freshStat =
       stage === "capture_frame" ? freshStatFields(captureContext) : {};
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const statFields = {
       ...queuedFields,
       // Last and whole: only in slots left after every other field.
       ...(Object.keys(queuedFields).length + Object.keys(freshStat).length <=
         MAX_BROWSER_PREVIEW_LOG_FIELDS && freshStat),
+    };
+    const bridgeSdk =
+      stage === "capture_frame" ? frameBridgeSdkFields(captureContext) : {};
+    const bridgeFields = {
+      ...statFields,
+      // After fresh_stat (a disjoint stage), whole, only in slots still left.
+      ...(Object.keys(statFields).length + Object.keys(bridgeSdk).length <=
+        MAX_BROWSER_PREVIEW_LOG_FIELDS && bridgeSdk),
+    };
+    const lookup =
+      (stage === "connect_sandbox" &&
+        browserSandboxLookupFailureContext(error)) ||
+      {};
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...bridgeFields,
+      // Last and whole: only this GET's own lookup rejection, in slots still left.
+      ...(Object.keys(bridgeFields).length + Object.keys(lookup).length <=
+        MAX_BROWSER_PREVIEW_LOG_FIELDS && lookup),
     });
     after(async () => {
       try {
@@ -638,7 +714,9 @@ export const GET = withServiceQueryRecovery(async function GET(
   if (!resolved) return json({ state: "expired" }, 404);
   try {
     stage = "connect_sandbox";
-    const sandbox = await connectBrowserSandbox(resolved.session);
+    const sandbox = await connectBrowserSandbox(resolved.session, {
+      observeLookupFailure: true,
+    });
     stage = "read_active_session";
     const browserSessionName = await getActiveBrowserSessionName(
       sandbox,
@@ -688,6 +766,7 @@ export const GET = withServiceQueryRecovery(async function GET(
           recognizeClosed: true,
           observeStatusProgress: true,
           observeFreshStat: true,
+          observeFrameBridgeSdkPhase: true,
           ...(deferDuringWait && { deferDuringWait: true }),
           ...(deferDuringOpen && { deferDuringOpen: true }),
           // Display-only: input always installs a separate POST take frame first.
@@ -721,11 +800,11 @@ export const GET = withServiceQueryRecovery(async function GET(
       browserSessionName
     )
       return json({ state: "stale" }, 409);
-    if (setupCondition) {
-      recordPreviewPending(request, "setup_only", setupCondition);
-      return json({ state: "loading" }, 202);
-    }
     if (frame === undefined) {
+      if (setupCondition) {
+        recordPreviewPending(request, "setup_only", setupCondition);
+        return json({ state: "loading" }, 202);
+      }
       const response = json(
         {
           state: resolved.session.state,
@@ -737,7 +816,53 @@ export const GET = withServiceQueryRecovery(async function GET(
       if (deferralReason) recordPreviewPending(request, deferralReason);
       return response;
     }
-    return json({ state: resolved.session.state, frame, now: Date.now() });
+    const frameImage = typeof frame.image === "string" ? frame.image : "";
+    const frameHash = createHash("sha256").update(frameImage).digest("hex");
+    const etagDigest = createHash("sha256")
+      .update(
+        JSON.stringify([
+          resolved.session.state,
+          browserSessionName,
+          frame.width ?? 0,
+          frame.height ?? 0,
+          frameHash,
+        ]),
+      )
+      .digest("hex")
+      .slice(0, 32);
+    const etag = `"${etagDigest}"`;
+    const frameHeaders = {
+      ETag: etag,
+      "Cache-Control": "private, no-cache",
+    };
+    if (etagMatches(request.headers?.get?.("if-none-match") ?? null, etag)) {
+      return new NextResponse(null, { status: 304, headers: frameHeaders });
+    }
+    const requestedFrameHash = parseIfFrameHash(query);
+    if (requestedFrameHash && requestedFrameHash === frameHash) {
+      const { image: _omitted, ...frameMeta } = frame;
+      return json(
+        {
+          state: resolved.session.state,
+          frame: frameMeta,
+          frameHash,
+          frameUnchanged: true,
+          now: Date.now(),
+        },
+        200,
+        frameHeaders,
+      );
+    }
+    return json(
+      {
+        state: resolved.session.state,
+        frame,
+        frameHash,
+        now: Date.now(),
+      },
+      200,
+      frameHeaders,
+    );
   } catch (error) {
     const session = resolved.session;
     const activeSessionRead =
@@ -1039,6 +1164,7 @@ export async function POST(
           (context) => {
             captureContext = context;
           },
+          { freshScreenshotOnly: true },
         ),
         startBrowserRelay(
           sandbox,
@@ -1237,6 +1363,7 @@ export async function POST(
         (context) => {
           captureContext = context;
         },
+        { freshScreenshotOnly: true },
       );
       if (Date.now() - frame.capturedAt > 15_000) {
         captureFrameAgeExceeded = true;

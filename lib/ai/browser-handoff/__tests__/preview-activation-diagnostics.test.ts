@@ -1,3 +1,4 @@
+import { gunzipSync } from "node:zlib";
 import type { BrowserBridgeFailureContext } from "../bridge-program";
 import {
   PREVIEW_ACTIVATION_PARAM,
@@ -1402,7 +1403,11 @@ describe("actual phLogger to OTLP export", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [endpoint, init] = fetchMock.mock.calls[0];
     expect(endpoint).toBe("https://logs.test.invalid/i/v1/logs");
-    const body = String(init.body);
+    const headers = (init.headers ?? {}) as Record<string, string>;
+    const body =
+      headers["Content-Encoding"] === "gzip"
+        ? gunzipSync(init.body as Uint8Array).toString("utf8")
+        : String(init.body);
     for (const canary of CANARIES) expect(body).not.toContain(canary);
     const records = JSON.parse(body).resourceLogs[0].scopeLogs[0].logRecords;
     expect(records).toHaveLength(1);

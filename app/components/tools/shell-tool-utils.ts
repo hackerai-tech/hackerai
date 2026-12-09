@@ -551,8 +551,9 @@ export function computeShellTerminalBlock(
     isInteractiveAction || (!isShellTool && !!legacyInteractive);
   const rawSnapshot = shellOutput?.result?.rawSnapshot;
   const effectiveRawBytes = isInteractiveContext
-    ? hasResult && rawSnapshot
-      ? rawSnapshot
+    ? hasResult
+      ? rawSnapshot ||
+        (sessionSnapshot ? undefined : streamingOutput || undefined)
       : streamingOutput || rawSnapshot || undefined
     : undefined;
 

@@ -12,6 +12,7 @@ import {
 type OptionalComponent = ReactNode | ComponentType;
 
 export const mockLegendListScrollToIndex = jest.fn(async () => {});
+export const mockLegendListRender = jest.fn();
 
 const renderOptionalComponent = (component: OptionalComponent) => {
   if (typeof component === "function") {
@@ -91,6 +92,7 @@ export const LegendList = forwardRef(function MockLegendList<
   }>,
 ) {
   const scrollElementRef = useRef<HTMLDivElement>(null);
+  mockLegendListRender({ dataKey, keyExtractor });
 
   useImperativeHandle(
     forwardedRef,

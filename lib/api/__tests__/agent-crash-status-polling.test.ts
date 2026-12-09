@@ -33,6 +33,11 @@ jest.mock("@/lib/db/actions", () => ({
     user_id: "owner",
     active_trigger_run_id: "run",
   }),
+  getChatStatusForBackend: async () => ({
+    id: "chat",
+    user_id: "owner",
+    active_trigger_run_id: "run",
+  }),
   saveMessage: (...args: unknown[]) => mockSaveMessage(...args),
   setActiveTriggerRun: (...args: unknown[]) => mockSetActiveTriggerRun(...args),
 }));
@@ -110,6 +115,9 @@ it("closes the real streaming client after an oversized crash replay instead of 
       undefined,
       onRunClosed,
     );
+    // First silent-stream status poll fires on the 10s cadence (no t=0 poll).
+    expect(statusPolls).toBe(0);
+    await jest.advanceTimersByTimeAsync(10_000);
     const reader = response.body!.getReader();
     const decoder = new TextDecoder();
     let body = "";
@@ -239,6 +247,9 @@ it("keeps the real streaming client on its run through a hanging status read and
       onRunClosed,
     );
 
+    // No immediate t=0 poll; first silent-stream status check starts at 10s.
+    expect(statusRequests).toHaveLength(0);
+    await jest.advanceTimersByTimeAsync(10_000);
     await jest.advanceTimersByTimeAsync(4_999);
     expect(statusRequests).toHaveLength(1);
     expect(statusResponses).toEqual([]);

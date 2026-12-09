@@ -496,10 +496,10 @@ describe("resolveAgentModelForImageToolResults", () => {
     ).toBe("model-glm-5.3");
   });
 
-  it("promotes free Agent DeepSeek to its vision route for image tool results", () => {
+  it("keeps free Agent on native DeepSeek 1017 for image tool results", () => {
     expect(
       resolveAgentModelForImageToolResults("agent-model-free", "agent", true),
-    ).toBe("model-deepseek-v4-flash-vision");
+    ).toBe("agent-model-free");
   });
 
   it("does not change Ask routes or multimodal Agent models", () => {

@@ -102,7 +102,9 @@ export function AgentGoalPanel({
   };
 }) {
   const goal = useQuery(api.agentGoals.get, exists ? { chatId } : "skip");
-  const [enabled, setEnabled] = useState(false);
+  const activeRunId = goal?.activeRunId;
+  const [serverDisabled, setServerDisabled] = useState(false);
+  const enabled = eligible && !serverDisabled;
   const [expanded, setExpanded] = useState(false);
   const isMobile = useIsMobile();
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -116,19 +118,25 @@ export function AgentGoalPanel({
   const busy = submitting || controlling;
   const exposure = useRef(false);
   useEffect(() => {
-    if (!eligible) return;
+    setServerDisabled(false);
+  }, [chatId, eligible]);
+  useEffect(() => {
+    // Only reconcile with the server when an active goal run needs status checks.
+    if (!eligible || !exists || !activeRunId) return;
     const abort = new AbortController();
-    fetch(
-      exists
-        ? `/api/agent-goal?chatId=${encodeURIComponent(chatId)}`
-        : "/api/agent-goal",
-      { signal: abort.signal, cache: "no-store" },
-    )
+    fetch(`/api/agent-goal?chatId=${encodeURIComponent(chatId)}`, {
+      signal: abort.signal,
+      cache: "no-store",
+    })
       .then((r) => (r.ok ? r.json() : null))
-      .then((r) => setEnabled(r?.enabled === true))
+      .then((r) => {
+        if (!abort.signal.aborted && r && r.enabled === false) {
+          setServerDisabled(true);
+        }
+      })
       .catch(() => undefined);
     return () => abort.abort();
-  }, [eligible, exists, chatId]);
+  }, [eligible, exists, chatId, activeRunId]);
   useEffect(() => {
     if (goal && enabled && eligible && !exposure.current) {
       exposure.current = true;

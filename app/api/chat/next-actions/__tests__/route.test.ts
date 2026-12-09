@@ -81,41 +81,114 @@ beforeEach(() => {
   });
   jest.mocked(getPostHogFlagWithoutExposure).mockResolvedValue(true);
   jest.mocked(getConvexClient).mockReturnValue({ query, mutation } as never);
-  query.mockImplementation(async (_name, args) =>
-    getFunctionName(_name) === "messages:getLastAssistantMessage"
-      ? {
+  query.mockImplementation(async (_name, args) => {
+    const fn = getFunctionName(_name);
+    if (fn === "messages:getNextActionsContextForBackend") {
+      if (!predictionsEnabled) {
+        return {
+          preferenceEnabled: false,
+          chat: null,
+          latestMessage: null,
+          hasLatestSourceContext: false,
+          saved: null,
+          sources: [],
+        };
+      }
+      if (
+        !chat ||
+        chat.user_id !== args.userId ||
+        chat.deletion_started_at !== undefined
+      ) {
+        return {
+          preferenceEnabled: true,
+          chat: null,
+          latestMessage: null,
+          hasLatestSourceContext: false,
+          saved: null,
+          sources: [],
+        };
+      }
+      const chatSummary = {
+        ...(chat.finish_reason !== undefined
+          ? { finish_reason: chat.finish_reason }
+          : {}),
+        ...(chat.last_run_finished_at !== undefined
+          ? { last_run_finished_at: chat.last_run_finished_at }
+          : {}),
+        ...(chat.active_stream_id !== undefined
+          ? { active_stream_id: chat.active_stream_id }
+          : {}),
+        ...(chat.active_trigger_run_id !== undefined
+          ? { active_trigger_run_id: chat.active_trigger_run_id }
+          : {}),
+        ...(chat.active_agent_approval_pending !== undefined
+          ? {
+              active_agent_approval_pending: chat.active_agent_approval_pending,
+            }
+          : {}),
+        has_active_agent_user_wait: chat.active_agent_user_wait !== undefined,
+        ...(chat.canceled_at !== undefined
+          ? { canceled_at: chat.canceled_at }
+          : {}),
+        ...(chat.default_model_slug !== undefined
+          ? { default_model_slug: chat.default_model_slug }
+          : {}),
+      };
+      const goalAchieved =
+        args.messageId === "answer" && typeof achievedElapsedMs === "number";
+      const includeSources =
+        args.includeSources !== false && !args.restoreOnly && !saved;
+      return {
+        preferenceEnabled: true,
+        chat: chatSummary,
+        latestMessage: {
           id: "answer",
           role: "assistant",
-          metadata: { goal: { achievedElapsedMs } },
-        }
-      : args.userId && !args.chatId
-        ? { enabled: predictionsEnabled }
-        : args.chatId && !args.paginationOpts
-          ? saved
-          : args.paginationOpts
-            ? {
-                page: [
-                  {
-                    id: "answer",
-                    role: "assistant",
-                    parts: [
-                      {
-                        type: "text",
-                        text: "Synthetic finding lacks impact evidence.",
-                      },
-                    ],
-                  },
-                  {
-                    id: "user",
-                    role: "user",
-                    parts: [
-                      { type: "text", text: "Explain this synthetic finding." },
-                    ],
-                  },
-                ],
-              }
-            : chat,
-  );
+          goalAchieved,
+        },
+        hasLatestSourceContext: true,
+        saved: args.includeSaved ? saved : null,
+        sources: includeSources
+          ? [
+              {
+                id: "user",
+                role: "user",
+                text: "Explain this synthetic finding.",
+              },
+              {
+                id: "answer",
+                role: "assistant",
+                text: "Synthetic finding lacks impact evidence.",
+              },
+            ]
+          : [],
+      };
+    }
+    if (fn === "messages:isLatestAssistantGoalAchievedForBackend") {
+      const chatMatches =
+        !!chat &&
+        chat.user_id === args.userId &&
+        chat.deletion_started_at === undefined &&
+        chat.canceled_at === undefined &&
+        !chat.active_stream_id &&
+        !chat.active_trigger_run_id &&
+        chat.finish_reason === "stop" &&
+        chat.last_run_finished_at === args.expectedLastRunFinishedAt;
+      return {
+        chatMatches,
+        latestMessageId: chatMatches ? "answer" : null,
+        latestMessageRole: chatMatches ? "assistant" : null,
+        goalAchieved:
+          chatMatches &&
+          args.messageId === "answer" &&
+          typeof achievedElapsedMs === "number",
+      };
+    }
+    if (fn === "nextActions:getForBackend") {
+      return saved;
+    }
+    throw new Error(`Unexpected Convex query in test: ${fn}`);
+  });
   jest.mocked(createRedisClient).mockReturnValue({ eval: reserve } as never);
   reserve.mockResolvedValue(1);
   jest.mocked(generateNextActions).mockResolvedValue({
@@ -140,10 +213,16 @@ test("generates from owned bounded persisted context and emits no content in ana
   expect((await result.json()).suggestions).toEqual([
     "Explain the missing impact evidence.",
   ]);
-  expect(
-    query.mock.calls.find(([, args]) => args.paginationOpts)?.[1].paginationOpts
-      .numItems,
-  ).toBe(6);
+  expect(query.mock.calls.map(([ref]) => getFunctionName(ref))).toEqual([
+    "messages:getNextActionsContextForBackend",
+    "nextActions:getForBackend",
+    "messages:isLatestAssistantGoalAchievedForBackend",
+  ]);
+  expect(query.mock.calls[0][1]).toMatchObject({
+    restoreOnly: false,
+    includeSaved: true,
+    includeSources: true,
+  });
   expect(generateNextActions).toHaveBeenCalledWith(
     expect.arrayContaining([expect.objectContaining({ id: "answer" })]),
     expect.any(AbortSignal),
@@ -295,16 +374,19 @@ test("malformed JSON keeps the existing empty 200 behavior with a bounded reason
 });
 
 test.each([
-  { page: [] },
-  { page: [{ id: "new-answer", role: "assistant" }] },
-  { page: [{ id: "new-question", role: "user" }] },
+  { latestMessageId: null, latestMessageRole: null },
+  { latestMessageId: "new-answer", latestMessageRole: "assistant" },
+  { latestMessageId: "new-question", latestMessageRole: "user" },
 ])(
   "discards a prediction when the source message changes during generation: %j",
-  async ({ page }) => {
+  async ({ latestMessageId, latestMessageRole }) => {
     jest.mocked(generateNextActions).mockImplementationOnce(async () => {
-      query.mockImplementation(async (_name, args) =>
-        args.paginationOpts ? { page } : chat,
-      );
+      query.mockImplementationOnce(async () => ({
+        chatMatches: true,
+        latestMessageId,
+        latestMessageRole,
+        goalAchieved: false,
+      }));
       return {
         suggestions: ["Explain the evidence."],
         inputTokens: 1,
@@ -408,9 +490,69 @@ test("restores an older saved batch without model work or a second enrollment ev
     request({ chatId, messageId: "answer", restoreOnly: true } as never),
   );
   expect(await result.json()).toEqual(batch);
+  expect(query.mock.calls.map(([ref]) => getFunctionName(ref))).toEqual([
+    "messages:getNextActionsContextForBackend",
+    "nextActions:getForBackend",
+  ]);
+  expect(query.mock.calls[0][1]).toMatchObject({
+    restoreOnly: true,
+    includeSaved: true,
+    includeSources: false,
+  });
   expect(generateNextActions).not.toHaveBeenCalled();
   expect(reserve).not.toHaveBeenCalled();
   expect(capture).not.toHaveBeenCalled();
+});
+
+test("does not resurrect a saved batch consumed during eligibility checks", async () => {
+  const batch = {
+    batchId: "saved-race",
+    validationVersion: 7,
+    messageId: "answer",
+    mode: "ask",
+    suggestions: ["Explain the missing impact evidence."],
+  };
+  saved = { consumed: false, batch };
+  jest
+    .mocked(assertUserCanMakeCostIncurringRequest)
+    .mockImplementationOnce(async () => {
+      // Another tab dismisses/consumes the batch while eligibility is awaited.
+      saved = { consumed: true };
+    });
+  const result = await POST(
+    request({ chatId, messageId: "answer", restoreOnly: true } as never),
+  );
+  expect(await result.json()).toEqual({ suggestions: [] });
+  expect(result.headers.get("X-HackerAI-Next-Actions-Reason")).toBe(
+    "saved_consumed",
+  );
+  expect(query.mock.calls.map(([ref]) => getFunctionName(ref))).toEqual([
+    "messages:getNextActionsContextForBackend",
+    "nextActions:getForBackend",
+  ]);
+  expect(generateNextActions).not.toHaveBeenCalled();
+  expect(reserve).not.toHaveBeenCalled();
+});
+
+test("skips generation when another tab consumes the turn during eligibility checks", async () => {
+  saved = null;
+  jest
+    .mocked(assertUserCanMakeCostIncurringRequest)
+    .mockImplementationOnce(async () => {
+      // Another tab dismisses/consumes the turn while eligibility is awaited.
+      saved = { consumed: true };
+    });
+  const result = await POST(request());
+  expect(await result.json()).toEqual({ suggestions: [] });
+  expect(result.headers.get("X-HackerAI-Next-Actions-Reason")).toBe(
+    "saved_consumed",
+  );
+  expect(query.mock.calls.map(([ref]) => getFunctionName(ref))).toEqual([
+    "messages:getNextActionsContextForBackend",
+    "nextActions:getForBackend",
+  ]);
+  expect(reserve).not.toHaveBeenCalled();
+  expect(generateNextActions).not.toHaveBeenCalled();
 });
 
 test.each([

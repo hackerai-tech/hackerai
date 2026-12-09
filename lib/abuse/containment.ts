@@ -16,6 +16,7 @@ import {
 } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import { isDesktopPreference } from "@/lib/sandbox/environment";
+import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "@/lib/api/trigger-run-retrieve";
 
 type Scope = NonNullable<Doc<"abuse_cases">["containment"]>;
 const TERMINAL = new Set([
@@ -233,7 +234,9 @@ export async function executeAbuseContainment(
       approval
     ) {
       const statuses = await Promise.allSettled(
-        ids.map((id) => runs.retrieve(id)),
+        ids.map((id) =>
+          runs.retrieve(id, SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS),
+        ),
       );
       if (
         statuses.every(

@@ -79,15 +79,45 @@ const mockPause = jest.fn(
     mockPaused = paused;
   },
 );
-jest.mock("next/server", () => ({
-  after: jest.fn(),
-  NextResponse: {
-    json: (body: unknown, init: { status: number }) => ({
-      status: init.status,
-      json: async () => body,
-    }),
-  },
-}));
+jest.mock("next/server", () => {
+  class MockNextResponse {
+    status: number;
+    headers: Headers;
+    private readonly bodyText: string;
+
+    constructor(
+      body: BodyInit | null,
+      init?: { status?: number; headers?: Record<string, string> },
+    ) {
+      this.status = init?.status ?? 200;
+      this.headers = new Headers(init?.headers);
+      this.bodyText = typeof body === "string" ? body : "";
+    }
+
+    async text() {
+      return this.bodyText;
+    }
+
+    async json() {
+      return JSON.parse(this.bodyText);
+    }
+
+    static json(
+      body: unknown,
+      init: { status: number; headers?: Record<string, string> },
+    ) {
+      return {
+        status: init.status,
+        headers: new Headers(init.headers),
+        json: async () => body,
+      };
+    }
+  }
+  return {
+    after: jest.fn(),
+    NextResponse: MockNextResponse,
+  };
+});
 jest.mock("@/convex/_generated/api", () => ({
   api: { browserHandoffs: new Proxy({}, { get: (_target, name) => name }) },
 }));
@@ -134,6 +164,7 @@ jest.mock("@/lib/ai/browser-handoff/server", () => ({
   browserRelayStopFailureContext: (error: unknown) => mockStopContext(error),
   browserRelayRenewFailureContext: (error: unknown) => mockRenewContext(error),
   browserSandboxIdentityFailureContext: () => undefined,
+  browserSandboxLookupFailureContext: () => undefined,
   browserSessionReadFailureContext: () =>
     mockFailure === "read-active"
       ? {
@@ -209,11 +240,13 @@ const preview = (
   fresh: boolean,
   requestId = previewRequestId,
   diagnosticQuery = "",
+  extraHeaders: Record<string, string> = {},
 ) =>
   get(
     {
       headers: new Headers({
         "x-vercel-id": requestId,
+        ...extraHeaders,
       }),
       nextUrl: new URL(
         `https://preview.example/api/agent/browser/test?${fresh ? "fresh=1&" : ""}${diagnosticQuery}`,
@@ -241,6 +274,7 @@ it.each([false, true])(
         recognizeClosed: true,
         observeStatusProgress: true,
         observeFreshStat: true,
+        observeFrameBridgeSdkPhase: true,
       },
     );
   },
@@ -521,6 +555,7 @@ it("defers only a negotiated refresh on the active Agent browser", async () => {
     recognizeClosed: true,
     observeStatusProgress: true,
     observeFreshStat: true,
+    observeFrameBridgeSdkPhase: true,
     freshScreenshotOnly: true,
   });
   expect(getActiveBrowserSessionName).toHaveBeenCalledTimes(2);
@@ -559,6 +594,7 @@ it("identifies a negotiated OPEN deferral without changing WAIT responses", asyn
     recognizeClosed: true,
     observeStatusProgress: true,
     observeFreshStat: true,
+    observeFrameBridgeSdkPhase: true,
     freshScreenshotOnly: true,
   });
   expect(phLogger.info).toHaveBeenCalledTimes(1);
@@ -910,6 +946,76 @@ it.each<[string, Record<string, unknown>]>([
   expect(fields).toHaveProperty("capture_error_kind", "other_error");
 });
 
+/** A nonfresh GET capture's frame_bridge SDK timeout with its closed pair. */
+const bridgeTimeoutContext: Partial<BrowserCaptureFailureContext> = {
+  capture_stage: "frame_bridge",
+  capture_error_kind: "timeout",
+  capture_command_exit_code: "none",
+  capture_frame_bridge_sdk_phase_v1: "wait",
+  capture_frame_bridge_timeout_origin_v1: "rpc_deadline",
+};
+const bridgeTimeoutPair = Object.entries(bridgeTimeoutContext).slice(3);
+const bridgeTimeoutKeys = (fields: Record<string, unknown>) =>
+  Object.keys(fields).filter((key) => key.startsWith("capture_frame_bridge_"));
+
+it("logs the whole frame_bridge SDK timeout pair last in spare budget only, displacing nothing", async () => {
+  const filler = (count: number) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+    );
+  const base = await failedOpenGet(bridgeTimeoutContext, "", false);
+  expect(Object.entries(base).slice(-2)).toEqual(bridgeTimeoutPair);
+  // Every other field, without the pair, as the route logged it before.
+  const others = Object.keys(base).length - 2;
+  for (const [count, keeps] of [
+    [70 - others, true],
+    [71 - others, false],
+  ] as const) {
+    jest.mocked(phLogger.info).mockClear();
+    const fields = await failedOpenGet(
+      { ...filler(count), ...bridgeTimeoutContext },
+      "",
+      false,
+    );
+    expect(fields).toMatchObject({
+      ...filler(count),
+      capture_stage: "frame_bridge",
+      capture_error_kind: "timeout",
+      request_id: previewRequestId,
+    });
+    if (keeps) {
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(Object.entries(fields).slice(-2)).toEqual(bridgeTimeoutPair);
+    } else {
+      expect(Object.keys(fields)).toHaveLength(71);
+      expect(bridgeTimeoutKeys(fields)).toEqual([]);
+    }
+  }
+});
+
+it.each<[string, Record<string, unknown>]>([
+  ["another capture stage", { capture_stage: "stream_status" }],
+  ["a command exit", { capture_error_kind: "command_exit" }],
+  ["an unsupported phase", { capture_frame_bridge_sdk_phase_v1: "PRIVATE" }],
+  [
+    "an unsupported origin",
+    { capture_frame_bridge_timeout_origin_v1: "PRIVATE" },
+  ],
+  ["a missing phase", { capture_frame_bridge_sdk_phase_v1: undefined }],
+  ["a missing origin", { capture_frame_bridge_timeout_origin_v1: undefined }],
+])(
+  "omits the whole frame_bridge SDK timeout pair for %s",
+  async (_case, overrides) => {
+    const context = { ...bridgeTimeoutContext, ...overrides };
+    const fields = await failedOpenGet(context, "", false);
+    expect(bridgeTimeoutKeys(fields)).toEqual([]);
+    expect(fields).toHaveProperty(
+      "capture_error_kind",
+      context.capture_error_kind,
+    );
+  },
+);
+
 it.each<[string, Record<string, unknown>, string, boolean]>([
   ["a WAIT-only negotiation", {}, "deferWait=1", true],
   ["no negotiation", {}, "", true],
@@ -990,6 +1096,7 @@ it.each([
       recognizeClosed: true,
       observeStatusProgress: true,
       observeFreshStat: true,
+      observeFrameBridgeSdkPhase: true,
       ...(screenshotOnly && { freshScreenshotOnly: true }),
     });
     expect(await response.json()).toMatchObject({ frame: { image: "fresh" } });
@@ -1096,6 +1203,164 @@ it.each(["", "read-active"])(
     );
   },
 );
+
+describe("GET ETag 304, ifFrameHash, completion verification, and single-capture POST", () => {
+  const bigImage = `data:image/jpeg;base64,${"A".repeat(120_000)}`;
+  const fullFrame = {
+    image: bigImage,
+    width: 1280,
+    height: 720,
+    capturedAt: 1_700_000_000_000,
+    browserSessionName: "default",
+  };
+
+  it("verifies active-session after capture and emits ETag + frameHash", async () => {
+    mockFailure = "";
+    mockState = "agent";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+
+    const response = await preview(false);
+    expect(response.status).toBe(200);
+    expect(getActiveBrowserSessionName).toHaveBeenCalledTimes(2);
+    expect(response.headers.get("etag")).toMatch(/^"[a-f0-9]{32}"$/);
+    expect(response.headers.get("cache-control")).toBe("private, no-cache");
+    const body = await response.json();
+    expect(body).toMatchObject({
+      state: "agent",
+      frame: fullFrame,
+      frameHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+      now: expect.any(Number),
+    });
+  });
+
+  it("returns 409 stale instead of 200/304 if active-session switches during capture", async () => {
+    mockFailure = "";
+    mockState = "agent";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+    const first = await preview(false);
+    const etag = first.headers.get("etag")!;
+    const firstBody = await first.json();
+
+    mockCapture.mockResolvedValueOnce(fullFrame);
+    jest
+      .mocked(getActiveBrowserSessionName)
+      .mockResolvedValueOnce("default")
+      .mockResolvedValueOnce("another-browser");
+    const stale = await preview(
+      false,
+      previewRequestId,
+      `ifFrameHash=${firstBody.frameHash}`,
+      { "if-none-match": etag },
+    );
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toEqual({ state: "stale" });
+  });
+
+  it("returns 304 Not Modified on matching If-None-Match (strong or weak) with 0 body bytes", async () => {
+    mockFailure = "";
+    mockState = "agent";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+
+    const first = await preview(false);
+    const etag = first.headers.get("etag")!;
+    expect(etag).toBeTruthy();
+
+    for (const headerValue of [etag, `W/${etag}`, `"other", ${etag}`]) {
+      mockCapture.mockResolvedValueOnce(fullFrame);
+      const cached = await preview(false, previewRequestId, "", {
+        "if-none-match": headerValue,
+      });
+      expect(cached.status).toBe(304);
+      expect(cached.headers.get("etag")).toBe(etag);
+      expect(cached.headers.get("cache-control")).toBe("private, no-cache");
+      expect(await cached.text()).toBe("");
+    }
+  });
+
+  it("omits base64 image payload (>95% byte cut) when ?ifFrameHash matches, even if state changed", async () => {
+    mockFailure = "";
+    mockState = "agent";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+
+    const first = await preview(false);
+    const etag = first.headers.get("etag")!;
+    const firstBody = await first.json();
+    const fullBytes = Buffer.byteLength(JSON.stringify(firstBody));
+
+    // State changes from agent -> waiting while pixels stay identical:
+    // ETag no longer matches (no 304), but ifFrameHash matches -> frameUnchanged: true without image!
+    mockState = "waiting";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+    const second = await preview(
+      false,
+      previewRequestId,
+      `ifFrameHash=${firstBody.frameHash}`,
+      { "if-none-match": etag },
+    );
+    expect(second.status).toBe(200);
+    expect(second.headers.get("etag")).not.toBe(etag);
+    const secondBody = await second.json();
+    expect(secondBody).toEqual({
+      state: "waiting",
+      frame: {
+        width: 1280,
+        height: 720,
+        capturedAt: 1_700_000_000_000,
+        browserSessionName: "default",
+      },
+      frameHash: firstBody.frameHash,
+      frameUnchanged: true,
+      now: expect.any(Number),
+    });
+    expect(secondBody.frame).not.toHaveProperty("image");
+
+    const unchangedBytes = Buffer.byteLength(JSON.stringify(secondBody));
+    expect(unchangedBytes).toBeLessThan(fullBytes * 0.05);
+
+    // Mismatched or invalid ifFrameHash still returns the full frame
+    mockCapture.mockResolvedValueOnce(fullFrame);
+    const mismatch = await preview(
+      false,
+      previewRequestId,
+      `ifFrameHash=${"0".repeat(64)}`,
+    );
+    expect(mismatch.status).toBe(200);
+    expect(await mismatch.json()).toMatchObject({
+      frame: fullFrame,
+      frameHash: firstBody.frameHash,
+    });
+  });
+
+  it("passes freshScreenshotOnly: true in POST take and resume for single frame capture", async () => {
+    mockFailure = "";
+    mockState = "waiting";
+    mockCapture.mockResolvedValueOnce({ ...fullFrame, capturedAt: Date.now() });
+
+    expect((await take()).status).toBe(200);
+    expect(mockCapture).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.anything(),
+      "default",
+      true,
+      1234,
+      expect.any(Function),
+      { freshScreenshotOnly: true },
+    );
+
+    mockState = "recovery";
+    mockCapture.mockResolvedValueOnce({ ...fullFrame, capturedAt: Date.now() });
+    expect((await exitTakeover()).status).toBe(200);
+    expect(mockCapture).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.anything(),
+      "default",
+      true,
+      undefined,
+      expect.any(Function),
+      { freshScreenshotOnly: true },
+    );
+  });
+});
 
 it("does not add a failure diagnostic to an already closed browser", async () => {
   mockCapture.mockRejectedValueOnce(new BrowserPreviewUnavailable("closed"));

@@ -1,6 +1,6 @@
 // Create stable mock references for hooks
-const mockMutation = jest.fn();
-const mockAction = jest.fn();
+const mockMutation = jest.fn().mockResolvedValue(undefined);
+const mockAction = jest.fn().mockResolvedValue(undefined);
 
 export const useMutation = () => mockMutation;
 

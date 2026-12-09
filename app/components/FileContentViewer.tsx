@@ -5,6 +5,10 @@ import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { isMacPlatform } from "@/lib/keyboard-shortcuts";
 import { isPdfFile, isTextViewableFile } from "@/lib/utils/file-utils";
+import {
+  fetchRangePreviewBytes,
+  FILE_CONTENT_VIEWER_RANGE_BYTES,
+} from "@/lib/utils/s3-range-preview";
 import { LocalDesktopFile } from "@/types/file";
 import { useFileUrlCacheContext } from "../contexts/FileUrlCacheContext";
 import { readLocalPreviewFile } from "../hooks/useTauri";
@@ -71,6 +75,7 @@ export const FileContentViewer = ({
     if (!isOpen) return;
 
     let cancelled = false;
+    const controller = new AbortController();
     // Blob URL created for in-memory PDF previews; must be revoked on cleanup.
     let createdBlobUrl: string | null = null;
 
@@ -148,16 +153,25 @@ export const FileContentViewer = ({
           text = await readableFile.slice(0, 1024 * 1024).text();
           if (!cancelled && readableFile.size > 1024 * 1024) setTruncated(true);
         } else {
-          // Restored-from-draft attachment: fetch content from storage using a
-          // short-lived signed URL keyed by the file id.
+          // Restored-from-draft attachment: fetch only the bounded preview prefix
+          // using an HTTP Range request so multi-megabyte drafts don't download in full.
           const url = await resolveFileUrl(fileId!);
           if (!url) throw new Error("Could not resolve file URL");
 
-          const response = await fetch(url);
-          if (!response.ok) {
-            throw new Error(`Failed to fetch file (${response.status})`);
-          }
-          text = await response.text();
+          const preview = await fetchRangePreviewBytes(
+            url,
+            FILE_CONTENT_VIEWER_RANGE_BYTES,
+            {
+              signal: controller.signal,
+              knownSizeBytes:
+                typeof file.size === "number" && file.size > 0
+                  ? file.size
+                  : undefined,
+            },
+          );
+          if (cancelled) return;
+          text = new TextDecoder("utf-8").decode(preview.bytes);
+          if (preview.truncated) setTruncated(true);
         }
 
         if (cancelled) return;
@@ -189,6 +203,7 @@ export const FileContentViewer = ({
 
     return () => {
       cancelled = true;
+      controller.abort();
       if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
     };
   }, [isOpen, file, fileId, localPath, resolveFileUrl]);

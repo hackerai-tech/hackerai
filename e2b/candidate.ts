@@ -1,5 +1,6 @@
 import { Template } from "e2b";
 import { template } from "./template";
+import { CLOUD_WORKSPACE_TEMPLATE_RESOURCES } from "../lib/ai/tools/utils/e2b-workspace-size";
 
 /** Build a new candidate without moving the template's default tag. */
 export async function buildCandidate(
@@ -55,8 +56,8 @@ export async function buildCandidate(
     // Keep SDK phase-specific defaults: its upload bound is longer than API
     // reads. A lookup timeout here would also abort Docker COPY uploads.
     skipCache: true,
-    cpuCount: 4,
-    memoryMB: 4096,
+    // Resizable: workspaces start standard and can be resumed larger.
+    ...CLOUD_WORKSPACE_TEMPLATE_RESOURCES,
   });
   const after = await Template.getTags(build.templateId, lookupOptions);
   if (

@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
 import { withServiceQueryRecovery } from "@/lib/db/service-query-recovery.node";
+import { privateConditionalJsonResponse } from "@/lib/api/http-cache";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { ChatSDKError } from "@/lib/errors";
 import { phLogger } from "@/lib/posthog/server";
@@ -25,7 +26,9 @@ export const GET = withServiceQueryRecovery(async (req: NextRequest) => {
   try {
     const { userId } = await getUserIDAndPro(req);
     if (!(await isFindingHuntsEnabled(userId)))
-      return json({ enabled: false } satisfies FindingHuntState);
+      return privateConditionalJsonResponse(req, {
+        enabled: false,
+      } satisfies FindingHuntState);
     const id = findingId.safeParse(req.nextUrl.searchParams.get("findingId"));
     if (!id.success) return json({ message: "Invalid finding" }, 400);
     const history = await getFindingHuntHistory({
@@ -35,7 +38,7 @@ export const GET = withServiceQueryRecovery(async (req: NextRequest) => {
     });
     if (!history.available)
       return json({ message: "Finding unavailable" }, 404);
-    return json({
+    return privateConditionalJsonResponse(req, {
       enabled: true,
       chat_title: history.finding.chat_title,
       hunts: history.hunts,

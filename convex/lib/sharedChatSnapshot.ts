@@ -6,7 +6,7 @@ import type { GenericDatabaseReader } from "convex/server";
 import { v } from "convex/values";
 
 import type { DataModel, Doc } from "../_generated/dataModel";
-import { stripOpenRouterReasoningMetadataFromParts } from "../../lib/chat/provider-metadata-sanitizer";
+import { stripProviderMetadataFromParts } from "../../lib/chat/provider-metadata-sanitizer";
 import { sanitizeTerminalPartForShare } from "../../lib/chat/shared-terminal-sanitizer";
 import { isUserBlockedFromChatHistory } from "./suspensionGuards";
 
@@ -80,6 +80,16 @@ export const serializeSharedChat = (chat: VisibleSharedChat) => ({
 export const sharedMessageContent = (content: string | undefined) =>
   content === undefined ? undefined : sanitizeFindingLinksForShare(content);
 
+const hasTextPart = (parts: unknown[]): boolean =>
+  parts.some(
+    (part) =>
+      typeof part === "object" &&
+      part !== null &&
+      (part as { type?: unknown }).type === "text" &&
+      typeof (part as { text?: unknown }).text === "string" &&
+      (part as { text: string }).text.length > 0,
+  );
+
 export const listVisibleSharedMessages = async (
   ctx: SharedChatReaderCtx,
   chat: VisibleSharedChat,
@@ -101,13 +111,9 @@ export const listVisibleSharedMessages = async (
       (a, b) =>
         a.update_time - b.update_time || a._creationTime - b._creationTime,
     )
-    .map((message) => ({
-      id: message.id,
-      role: message.role,
-      content: sharedMessageContent(message.content),
-      update_time: message.update_time,
-      parts: sanitizeFindingPartsForShare(
-        stripOpenRouterReasoningMetadataFromParts(message.parts),
+    .map((message) => {
+      const parts = sanitizeFindingPartsForShare(
+        stripProviderMetadataFromParts(message.parts),
       ).map((part: any) => {
         if (part.type === "file") {
           return {
@@ -117,6 +123,19 @@ export const listVisibleSharedMessages = async (
         }
 
         return sanitizeTerminalPartForShare(part);
-      }),
-    }));
+      });
+      // Avoid duplicating plain-text `content` alongside `parts` when `parts`
+      // already carries text; keep scrubbed fallback only when parts lack text.
+      const content = hasTextPart(parts)
+        ? undefined
+        : sharedMessageContent(message.content);
+
+      return {
+        id: message.id,
+        role: message.role,
+        ...(content !== undefined ? { content } : {}),
+        update_time: message.update_time,
+        parts,
+      };
+    });
 };

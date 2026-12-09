@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: desktop-upgrade-tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   linux-upgrade:
     strategy:
@@ -33,6 +37,7 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22.23.4
+          cache: pnpm
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           toolchain: stable
@@ -47,6 +52,8 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils file
       - name: Install desktop tooling
         working-directory: packages/desktop
-        run: pnpm install --frozen-lockfile
+        env:
+          HUSKY: "0"
+        run: pnpm install --frozen-lockfile --prefer-offline
       - name: Upgrade signed Debian and AppImage packages
         run: python3 .github/scripts/test-linux-packaged-upgrade.py

@@ -1,4 +1,8 @@
-import { setupChatStreamResumption } from "@/lib/api/chat-stream-resumption";
+import {
+  getPooledResumableStreamContext,
+  setupChatStreamResumption,
+} from "@/lib/api/chat-stream-resumption";
+import { optimizeUiStreamForWire } from "@/lib/chat/ui-stream-wire-optimizer";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import {
   getLatestUserTaskText,
@@ -203,7 +207,6 @@ import {
   getEmptyProcessedMessagesMetadata,
 } from "@/lib/utils/local-attachment-messages";
 import { after } from "next/server";
-import { createResumableStreamContext } from "resumable-stream";
 import {
   writeUploadStartStatus,
   writeUploadCompleteStatus,
@@ -292,7 +295,7 @@ import { FREE_RUN_LOCK_TTL_SECONDS } from "@/lib/rate-limit/free-config";
 
 function getStreamContext() {
   try {
-    return createResumableStreamContext({ waitUntil: after });
+    return getPooledResumableStreamContext({ waitUntil: after });
   } catch (_) {
     return null;
   }
@@ -3907,7 +3910,7 @@ export const createChatHandler = () => {
       });
 
       return createUIMessageStreamResponse({
-        stream,
+        stream: optimizeUiStreamForWire(stream),
         headers: {
           "Transfer-Encoding": "chunked",
         },

@@ -30,6 +30,7 @@ import {
 import { isEnvironmentPreference } from "@/lib/sandbox/environment";
 import { hasPendingSavedLoginReauthCloud } from "@/app/hooks/useSavedLogins";
 import { isUnauthenticatedConvexError } from "@/lib/auth/expected-auth-errors";
+import { isSigningOut, onSignOut } from "@/lib/utils/sign-out-intent";
 import { DesktopRelayTelemetry } from "@/lib/analytics/desktop-relay";
 import {
   createDesktopReturnReporter,
@@ -491,6 +492,18 @@ export function useSandboxPreference(
       ? { preference: sandboxPreference }
       : "skip",
   );
+  // A stop waiting for this computer. It can be recorded after this page is
+  // already connected, so the reporter reports again whenever it changes.
+  const awaitingReturnStop = useQuery(
+    api.agentLocalAutoContinues.getAwaitingReturn,
+    isAuthenticated && desktopEnvironmentId
+      ? { environmentId: desktopEnvironmentId }
+      : "skip",
+  );
+  useEffect(() => {
+    if (awaitingReturnStop !== undefined)
+      desktopReturnReporter.onAwaitingStop(awaitingReturnStop);
+  }, [awaitingReturnStop]);
   const upgradedPreference =
     sandboxPreference === "desktop" && desktopEnvironmentId
       ? `desktop-environment:${desktopEnvironmentId}`
@@ -657,7 +670,7 @@ export function useSandboxPreference(
 
     // The singleton survives remounts; its events and timers must target the
     // currently mounted consumer, not the component that first started it.
-    const handleBeforeUnload = () => {
+    const releaseBridgeForPageExit = () => {
       bridgeTelemetry.flush();
       advanceBridgeGeneration();
       clearBridgeRecovery(true);
@@ -666,16 +679,33 @@ export function useSandboxPreference(
       bridgeRetryListener = null;
       bridgeStatus = "idle";
       bridgeEnvironmentId = undefined;
-      void activeBridge?.stop();
+      const bridge = activeBridge;
       activeBridge = null;
+      return bridge;
+    };
+    const handleBeforeUnload = () => {
+      // A reload is not a quit: the run it stops may continue on the next
+      // page. A sign-out that outran its own stop below still ends on purpose.
+      void releaseBridgeForPageExit()?.stop({
+        pageUnloading: !isSigningOut(),
+      });
+    };
+    // An unloading page's notice may never leave it, so a sign-out ends the
+    // bridge on purpose and waits for that notice before navigating. It also
+    // waits for the disconnect, which Convex would otherwise ask to confirm.
+    const handleSignOut = async () => {
+      desktopReturnReporter.reset();
+      await releaseBridgeForPageExit()?.stop({ awaitDisconnect: true });
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
+    const removeSignOutHandler = onSignOut(handleSignOut);
     const cleanup = () => {
       cancelled = true;
       if (bridgeStateListener === updateBridgeState) bridgeStateListener = null;
       if (bridgeRetryListener === requestBridgeRetry)
         bridgeRetryListener = null;
       window.removeEventListener("beforeunload", handleBeforeUnload);
+      removeSignOutHandler();
     };
 
     // A connection ID survives transient transport outages. Preserve the
@@ -720,7 +750,17 @@ export function useSandboxPreference(
                   refreshCentrifugoTokenDesktop: (args) =>
                     refreshTokenRef.current(args),
                   disconnectDesktop: (args) => disconnectRef.current(args),
-                  heartbeatDesktop: (args) => heartbeatRef.current(args),
+                  heartbeatDesktop: async (args) => {
+                    const result = await heartbeatRef.current(args);
+                    if (
+                      result.success &&
+                      generation === bridgeGeneration &&
+                      !isSigningOut()
+                    ) {
+                      desktopReturnReporter.onReady(args.connectionId);
+                    }
+                    return result;
+                  },
                   readNativeAuthFrontendState,
                   readNativeAuthProviderState: readConvexAuthProviderState,
                   registrationAuthGate: createRegistrationAuthGate(

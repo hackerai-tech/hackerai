@@ -11,7 +11,11 @@ import type { Id } from "./_generated/dataModel";
 import { validateServiceKey } from "./lib/utils";
 import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
 import { resolveBranchedFromTitle } from "./lib/branchedChatTitle";
-import { getSidebarChatAttention } from "./lib/sidebarChatAttention";
+import {
+  getSidebarChatAttention,
+  projectSidebarChat,
+  sidebarChatsPageValidator,
+} from "./lib/sidebarChatAttention";
 import { deleteProjectSavedLoginsBatch } from "./lib/savedLoginCascade";
 
 const MAX_PROJECT_NAME_LENGTH = 80;
@@ -331,6 +335,7 @@ export const getProjectThreads = query({
     projectId: v.id("projects"),
     paginationOpts: paginationOptsValidator,
   },
+  returns: sidebarChatsPageValidator,
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return emptyPage();
@@ -377,33 +382,16 @@ export const getProjectThreads = query({
     const attention = await getSidebarChatAttention(ctx, result.page);
     return {
       ...result,
-      page: result.page.map(
-        (
-          {
-            objective_checkpoint: _privateObjectiveCheckpoint,
-            next_actions: _privateNextActions,
-            agent_compaction_tally: _privateAgentCompactionTally,
-            active_agent_user_wait: privateUserWait,
-            ...chat
-          },
-          index,
-        ) => ({
-          ...chat,
-          ...(privateUserWait
-            ? { active_agent_user_wait: { status: privateUserWait.status } }
-            : {}),
-          ...attention[index],
-          ...(chat.branched_from_chat_id
-            ? {
-                branched_from_title: resolveBranchedFromTitle(
-                  chat,
-                  branchedChatMap.get(chat.branched_from_chat_id),
-                  identity.subject,
-                ),
-              }
-            : {}),
-        }),
-      ),
+      page: result.page.map((chat, index) => {
+        const branchedFromTitle = chat.branched_from_chat_id
+          ? resolveBranchedFromTitle(
+              chat,
+              branchedChatMap.get(chat.branched_from_chat_id),
+              identity.subject,
+            )
+          : undefined;
+        return projectSidebarChat(chat, attention[index], branchedFromTitle);
+      }),
     };
   },
 });

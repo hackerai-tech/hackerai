@@ -25,6 +25,34 @@ const mockSetMessageFeedback = jest.fn<any>();
 const mockUseSubagentRealtime = jest.fn<any>();
 jest.mock("convex/react", () => ({
   useQuery: (...args: unknown[]) => mockUseQuery(...args),
+  usePaginatedQuery: (query: unknown, args: unknown) => {
+    const value = mockUseQuery(query, args);
+    if (args === "skip") {
+      return {
+        results: [],
+        status: "LoadingFirstPage",
+        loadMore: jest.fn(),
+        isLoading: false,
+      };
+    }
+    if (value === undefined) {
+      return {
+        results: [],
+        status: "LoadingFirstPage",
+        loadMore: jest.fn(),
+        isLoading: true,
+      };
+    }
+    if (Array.isArray(value)) {
+      return {
+        results: [...value].reverse(),
+        status: "Exhausted",
+        loadMore: jest.fn(),
+        isLoading: false,
+      };
+    }
+    return value;
+  },
   // Resolve each keyed request through the same query fixture.
   useQueries: (requests: Record<string, { query: unknown; args: unknown }>) =>
     Object.fromEntries(
@@ -41,7 +69,9 @@ jest.mock("@/convex/_generated/api", () => ({
     subagents: {
       listForParentMessage: "listForParentMessage",
       getOwned: "getOwned",
+      getTabSummaryOwned: "getTabSummaryOwned",
       getMessagesOwned: "getMessagesOwned",
+      getMessagesOwnedPaginated: "getMessagesOwnedPaginated",
       setMessageFeedback: "setMessageFeedback",
     },
   },
@@ -1123,9 +1153,13 @@ describe("SubagentsSidebar", () => {
   it("labels Computer tabs from live child state and counts only working children", () => {
     mockUseQuery.mockImplementation((query, args) => {
       if (query === "listForParentMessage") return [activeChild, doneChild];
-      if (query === "getOwned")
+      if (query === "getTabSummaryOwned")
         return args?.subagentId === "sa_other_turn"
-          ? { ...doneChild, subagent_id: "sa_other_turn", title: "Older turn" }
+          ? {
+              subagent_id: "sa_other_turn",
+              title: "Older turn",
+              status: "completed",
+            }
           : null;
       return [];
     });
@@ -1155,6 +1189,309 @@ describe("SubagentsSidebar", () => {
         sa_missing: { title: "Subagent" },
       },
     });
+    // Children already present in listForParentMessage must not open duplicate summary subscriptions.
+    expect(mockUseQuery).not.toHaveBeenCalledWith("getTabSummaryOwned", {
+      subagentId: "sa_done",
+    });
+    expect(mockUseQuery).toHaveBeenCalledWith("getTabSummaryOwned", {
+      subagentId: "sa_other_turn",
+    });
+  });
+
+  it("skips transcript, detail, and realtime subscriptions when a tab panel is hidden", () => {
+    mockUseQuery.mockImplementation((query, args) => {
+      if (args === "skip") return undefined;
+      if (query === "getOwned") return activeChild;
+      if (query === "getMessagesOwnedPaginated") {
+        return [
+          {
+            message_id: "subagent-message-1",
+            sequence: 1,
+            role: "assistant",
+            parts: [{ type: "text", text: "Subagent working output." }],
+            created_at: persistedAssistantCreatedAt,
+            updated_at: persistedAssistantCreatedAt,
+          },
+        ];
+      }
+      return [];
+    });
+    const content = {
+      kind: "subagents" as const,
+      parentMessageId: "parent-message",
+      toolCallId: "tool-1",
+    };
+
+    const { rerender } = render(
+      <SubagentTabPanel
+        subagentId="sa_active"
+        content={content}
+        computerOpen={true}
+        shown={false}
+      />,
+    );
+
+    expect(mockUseQuery).toHaveBeenCalledWith("getOwned", "skip");
+    expect(mockUseQuery).toHaveBeenCalledWith("listForParentMessage", "skip");
+    expect(mockUseQuery).not.toHaveBeenCalledWith(
+      "getOwned",
+      expect.objectContaining({ subagentId: "sa_active" }),
+    );
+    expect(mockUseQuery).not.toHaveBeenCalledWith(
+      "getMessagesOwnedPaginated",
+      expect.objectContaining({ subagentId: "sa_active" }),
+    );
+    expect(mockUseSubagentRealtime).not.toHaveBeenCalledWith(
+      expect.objectContaining({ enabled: true }),
+    );
+
+    mockUseQuery.mockClear();
+    rerender(
+      <SubagentTabPanel
+        subagentId="sa_active"
+        content={content}
+        computerOpen={true}
+        shown={true}
+      />,
+    );
+
+    expect(mockUseQuery).toHaveBeenCalledWith("getOwned", {
+      subagentId: "sa_active",
+    });
+    expect(mockUseQuery).toHaveBeenCalledWith("getMessagesOwnedPaginated", {
+      subagentId: "sa_active",
+    });
+    // Full-id tab panels must not open a duplicate parent-turn list subscription.
+    expect(mockUseQuery).toHaveBeenCalledWith("listForParentMessage", "skip");
+    expect(mockUseQuery).not.toHaveBeenCalledWith(
+      "listForParentMessage",
+      expect.objectContaining({ parentMessageId: "parent-message" }),
+    );
+    expect(screen.getByText("Subagent working output.")).toBeVisible();
+  });
+
+  it("loads earlier subagent transcript messages when paginated results have more pages", () => {
+    const loadMore = jest.fn();
+    mockUseQuery.mockImplementation((query, args) => {
+      if (args === "skip") return undefined;
+      if (query === "getOwned") return doneChild;
+      if (query === "getMessagesOwnedPaginated") {
+        return {
+          results: [
+            {
+              message_id: "subagent-message-2",
+              sequence: 2,
+              role: "assistant",
+              parts: [{ type: "text", text: "Latest subagent message." }],
+              created_at: persistedAssistantCreatedAt,
+              updated_at: persistedAssistantCreatedAt,
+            },
+          ],
+          status: "CanLoadMore",
+          loadMore,
+          isLoading: false,
+        };
+      }
+      return [];
+    });
+
+    render(
+      <SubagentTabPanel
+        subagentId="sa_done"
+        content={{
+          kind: "subagents",
+          parentMessageId: "parent-message",
+          toolCallId: "tool-1",
+        }}
+        shown={true}
+      />,
+    );
+
+    expect(screen.getByText("Latest subagent message.")).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Load earlier messages" }),
+    );
+    expect(loadMore).toHaveBeenCalledWith(20);
+  });
+
+  it("keeps mounted feedback drafts intact while hiding a viewed tab with zero active queries", async () => {
+    const persistedMessage = {
+      message_id: "subagent-message-1",
+      sequence: 1,
+      role: "assistant",
+      parts: [{ type: "text", text: "Subagent final finding." }],
+      created_at: persistedAssistantCreatedAt,
+      updated_at: persistedAssistantCreatedAt,
+    };
+    mockUseQuery.mockImplementation((query, args) => {
+      if (args === "skip") return undefined;
+      if (query === "getOwned") return doneChild;
+      if (query === "getMessagesOwnedPaginated") return [persistedMessage];
+      return [];
+    });
+    const content = {
+      kind: "subagents" as const,
+      parentMessageId: "parent-message",
+      toolCallId: "tool-1",
+    };
+
+    const { rerender } = render(
+      <SubagentTabPanel
+        subagentId="sa_done"
+        content={content}
+        computerOpen={true}
+        shown={true}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Poor response" }));
+    const draftInput = await screen.findByPlaceholderText("What went wrong?");
+    fireEvent.change(draftInput, {
+      target: { value: "Missed secondary endpoint." },
+    });
+    expect(draftInput).toHaveValue("Missed secondary endpoint.");
+
+    // Switch away to another Computer tab: all queries and realtime must stop,
+    // while the transcript and unsent feedback draft stay mounted.
+    mockUseQuery.mockClear();
+    mockUseSubagentRealtime.mockClear();
+    rerender(
+      <SubagentTabPanel
+        subagentId="sa_done"
+        content={content}
+        computerOpen={true}
+        shown={false}
+      />,
+    );
+
+    expect(mockUseQuery).toHaveBeenCalledWith("getOwned", "skip");
+    expect(mockUseQuery).toHaveBeenCalledWith("listForParentMessage", "skip");
+    expect(mockUseQuery).toHaveBeenCalledWith(
+      "getMessagesOwnedPaginated",
+      "skip",
+    );
+    expect(mockUseQuery).not.toHaveBeenCalledWith(
+      "getOwned",
+      expect.objectContaining({ subagentId: "sa_done" }),
+    );
+    expect(mockUseQuery).not.toHaveBeenCalledWith(
+      "getMessagesOwnedPaginated",
+      expect.objectContaining({ subagentId: "sa_done" }),
+    );
+    expect(mockUseSubagentRealtime).not.toHaveBeenCalledWith(
+      expect.objectContaining({ enabled: true }),
+    );
+    expect(screen.getByPlaceholderText("What went wrong?")).toHaveValue(
+      "Missed secondary endpoint.",
+    );
+
+    // Returning to the tab re-subscribes without losing the unsent draft.
+    mockUseQuery.mockClear();
+    rerender(
+      <SubagentTabPanel
+        subagentId="sa_done"
+        content={content}
+        computerOpen={true}
+        shown={true}
+      />,
+    );
+    expect(mockUseQuery).toHaveBeenCalledWith("getOwned", {
+      subagentId: "sa_done",
+    });
+    expect(mockUseQuery).toHaveBeenCalledWith("getMessagesOwnedPaginated", {
+      subagentId: "sa_done",
+    });
+    expect(screen.getByPlaceholderText("What went wrong?")).toHaveValue(
+      "Missed secondary endpoint.",
+    );
+  });
+
+  it("preserves earlier-page messages and feedback drafts when returning to a tab after page 1 reloads", async () => {
+    const allMessages = Array.from({ length: 25 }, (_, index) => ({
+      message_id: `subagent-message-${index + 1}`,
+      sequence: index + 1,
+      role: "assistant" as const,
+      parts: [{ type: "text", text: `Subagent message #${index + 1}` }],
+      created_at: persistedAssistantCreatedAt + index * 1_000,
+      updated_at: persistedAssistantCreatedAt + index * 1_000,
+    }));
+    // Simulated paginated state: starts with 25 loaded messages (2 pages),
+    // then resets to page 1 (newest 20 messages, CanLoadMore) after tab return.
+    let paginatedResponse = {
+      results: [...allMessages].reverse(),
+      status: "Exhausted" as "Exhausted" | "CanLoadMore",
+      loadMore: jest.fn(),
+      isLoading: false,
+    };
+    mockUseQuery.mockImplementation((query, args) => {
+      if (args === "skip") return undefined;
+      if (query === "getOwned") return doneChild;
+      if (query === "getMessagesOwnedPaginated") return paginatedResponse;
+      return [];
+    });
+    const content = {
+      kind: "subagents" as const,
+      parentMessageId: "parent-message",
+      toolCallId: "tool-1",
+    };
+
+    const { rerender } = render(
+      <SubagentTabPanel
+        subagentId="sa_done"
+        content={content}
+        computerOpen={true}
+        shown={true}
+      />,
+    );
+
+    const earlierMessage = screen.getByText("Subagent message #1");
+    expect(earlierMessage).toBeVisible();
+    const earlierSection = earlierMessage.closest("section");
+    expect(earlierSection).not.toBeNull();
+
+    // Open feedback draft on message #1 (earlier page, outside newest 20).
+    fireEvent.click(
+      within(earlierSection!).getByRole("button", { name: "Poor response" }),
+    );
+    const draftInput = await within(earlierSection!).findByPlaceholderText(
+      "What went wrong?",
+    );
+    fireEvent.change(draftInput, {
+      target: { value: "Earlier-page feedback draft." },
+    });
+
+    // Hide the tab: queries skip and usePaginatedQuery resets back to page 1 on return.
+    rerender(
+      <SubagentTabPanel
+        subagentId="sa_done"
+        content={content}
+        computerOpen={true}
+        shown={false}
+      />,
+    );
+    paginatedResponse = {
+      results: [...allMessages.slice(5)].reverse(),
+      status: "CanLoadMore",
+      loadMore: jest.fn(),
+      isLoading: false,
+    };
+
+    // Return to the tab: page 1 (messages #6..#25) reloads while earlier messages
+    // (#1..#5) and the unsent feedback draft remain mounted.
+    rerender(
+      <SubagentTabPanel
+        subagentId="sa_done"
+        content={content}
+        computerOpen={true}
+        shown={true}
+      />,
+    );
+
+    expect(screen.getByText("Subagent message #1")).toBeVisible();
+    expect(screen.getByText("Subagent message #25")).toBeVisible();
+    expect(screen.getByPlaceholderText("What went wrong?")).toHaveValue(
+      "Earlier-page feedback draft.",
+    );
   });
 
   it("does not record abandonment when the resolved parent id changes", () => {

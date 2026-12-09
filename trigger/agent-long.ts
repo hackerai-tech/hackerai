@@ -199,6 +199,7 @@ import {
   UsageRefundTracker,
 } from "@/lib/rate-limit";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
+import { runWithStartupSuspensionReadRecovery } from "@/lib/db/service-query-recovery.node";
 import {
   parseCloudAcquisitionStage,
   type CloudAcquisitionStage,
@@ -210,7 +211,7 @@ import {
   getUserCustomization,
   persistAgentApprovalGrant,
   getMessagesByChatId,
-  getChatById,
+  getChatStatusForBackend,
   getCurrentAgentEntitlementContext,
   prepareForNewStream,
   recordAgentCompactionTally,
@@ -352,6 +353,10 @@ import {
   sanitizeAgentLongRealtimeChunk,
   type AgentLongStreamChunk,
 } from "@/lib/chat/agent-long-realtime-sanitizer";
+import {
+  optimizeUiStreamForWire,
+  stripUiStreamProviderMetadata,
+} from "@/lib/chat/ui-stream-wire-optimizer";
 import {
   createActiveRuntimeBudget,
   createRuntimeSettlementWatchdog,
@@ -1492,7 +1497,7 @@ const withAgentLongStreamHeartbeat = (
               return;
             }
             for (const part of sanitizeAgentLongRealtimeChunk(
-              value as AgentLongStreamChunk,
+              stripUiStreamProviderMetadata(value) as AgentLongStreamChunk,
             )) {
               safeEnqueue(part as AgentLongUiStreamPart);
             }
@@ -1686,6 +1691,11 @@ export type AgentLongPayload = {
   resumeTrigger?: AgentResumeTrigger;
   /** The stopped run this automatic continuation resumes. */
   localAutoContinueOfRunId?: string;
+  /**
+   * The exact connection its sign-in session returned on and was admitted
+   * for. The run uses no other; absent with the field above, it uses none.
+   */
+  localAutoContinueConnectionId?: string;
   regenerate?: boolean;
   isNewChat?: boolean;
   limitRescue?: LimitRescueRequest;
@@ -1830,6 +1840,10 @@ export const agentLongTask = task({
   run: async (payload: AgentLongPayload, { ctx, signal: triggerSignal }) => {
     if (payload.goalGeneration !== undefined)
       payload.goalWorkerVersion ??= ctx.deployment?.version;
+    const localConnectionPin =
+      payload.localAutoContinueOfRunId === undefined
+        ? undefined
+        : { connectionId: payload.localAutoContinueConnectionId ?? null };
     const triggerRegion = payload.triggerRegion ?? DEFAULT_TRIGGER_RUN_REGION;
     const requestRegionClass =
       payload.requestRegionClass ??
@@ -2196,7 +2210,12 @@ export const agentLongTask = task({
     let activeGoal: Awaited<ReturnType<typeof getGoal>> = null;
     try {
       // Check inside the cleanup boundary, before sandbox reconnect can resume work.
-      await assertUserCanMakeCostIncurringRequest(userId);
+      // Only this first check may recover an unmeasured transport failure, from
+      // the run's shared recovery budget. Later checks keep their existing policy.
+      await runWithStartupSuspensionReadRecovery(
+        () => assertUserCanMakeCostIncurringRequest(userId),
+        userStopSignal.signal,
+      );
       if (payload.goalGeneration !== undefined) {
         activeGoal = await goalConvex().mutation(goalApi.agentGoals.claimRun, {
           serviceKey: goalServiceKey(),
@@ -2332,12 +2351,48 @@ export const agentLongTask = task({
         sandboxPreference,
       });
       const truncatedMessages = fetched.truncatedMessages;
-      let messagesForProcessing =
-        localDesktopAttachmentsPrepared && messages.length > 0
-          ? messages
-          : truncatedMessages.length
-            ? truncatedMessages
-            : messages;
+      let messagesForProcessing: UIMessage[];
+      if (localDesktopAttachmentsPrepared && messages.length > 0) {
+        if (truncatedMessages.length > 0) {
+          // Prepared payloads may contain only the user message(s) carrying
+          // restageable local-desktop paths. Merge prepared user messages into
+          // authoritative fetched history by ID so earlier turns are preserved,
+          // and append only an unseen trailing user message if not yet fetched.
+          const preparedUserById = new Map<string, UIMessage>();
+          for (const message of messages) {
+            if (message.role === "user") {
+              preparedUserById.set(message.id, message);
+            }
+          }
+          const storedIds = new Set(truncatedMessages.map((m) => m.id));
+          let lastMatchedIndex = -1;
+          messages.forEach((message, index) => {
+            if (storedIds.has(message.id)) lastMatchedIndex = index;
+          });
+          const mergedHistory = truncatedMessages.map((stored) =>
+            stored.role === "user"
+              ? (preparedUserById.get(stored.id) ?? stored)
+              : stored,
+          );
+          const unseenTail = messages
+            .slice(lastMatchedIndex + 1)
+            .filter((message) => {
+              if (storedIds.has(message.id)) return false;
+              storedIds.add(message.id);
+              return true;
+            });
+          messagesForProcessing =
+            unseenTail.length > 0
+              ? [...mergedHistory, ...unseenTail]
+              : mergedHistory;
+        } else {
+          messagesForProcessing = messages;
+        }
+      } else {
+        messagesForProcessing = truncatedMessages.length
+          ? truncatedMessages
+          : messages;
+      }
       if (
         goalContinuationMessage &&
         !messagesForProcessing.some((m) => m.id === goalContinuationMessage.id)
@@ -3064,7 +3119,7 @@ export const agentLongTask = task({
 
               await assertUserCanMakeCostIncurringRequest(userId);
 
-              const currentChat = await getChatById({ id: chatId });
+              const currentChat = await getChatStatusForBackend({ id: chatId });
               const pendingRequest = currentChat?.active_agent_approval_request;
               if (
                 !currentChat ||
@@ -3166,7 +3221,7 @@ export const agentLongTask = task({
                   "The current entitlement context differs from the run start.",
                 );
               }
-              const currentChat = await getChatById({ id: chatId });
+              const currentChat = await getChatStatusForBackend({ id: chatId });
               if (
                 !currentChat ||
                 currentChat.user_id !== userId ||
@@ -3275,7 +3330,7 @@ export const agentLongTask = task({
                 );
               }
 
-              const currentChat = await getChatById({ id: chatId });
+              const currentChat = await getChatStatusForBackend({ id: chatId });
               if (
                 !currentChat ||
                 currentChat.user_id !== userId ||
@@ -3518,6 +3573,7 @@ export const agentLongTask = task({
                   }),
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
+                localConnectionPin,
                 ...(scheduleToolsEnabled && {
                   scheduleTools: {
                     organizationId,
@@ -3571,6 +3627,10 @@ export const agentLongTask = task({
                         delegate_task: createDelegateTaskTool(toolContext, {
                           organizationId,
                           sandboxPreference,
+                          localConnectionPin,
+                          localConnectionWorkerVersion: localConnectionPin
+                            ? ctx.deployment?.version
+                            : undefined,
                           permissionMode: agentPermissionMode,
                           subscription,
                           parentModel: selectedModel,
@@ -3593,6 +3653,10 @@ export const agentLongTask = task({
                         continue_agent: createContinueAgentTool(toolContext, {
                           organizationId,
                           sandboxPreference,
+                          localConnectionPin,
+                          localConnectionWorkerVersion: localConnectionPin
+                            ? ctx.deployment?.version
+                            : undefined,
                           permissionMode: agentPermissionMode,
                           subscription,
                           billingPolicy:
@@ -7137,7 +7201,7 @@ export const agentLongTask = task({
         .set("status", "streaming")
         .set("model", selectedModel)
         .set("setupBeforeStreamMs", Date.now() - taskStartTime);
-      const streamPipe = agentUiStream.pipe(uiStream);
+      const streamPipe = agentUiStream.pipe(optimizeUiStreamForWire(uiStream));
       streamPiped = true;
       try {
         await waitForAgentUiStream(streamPipe);

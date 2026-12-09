@@ -6,6 +6,7 @@ import {
 import { AcknowledgedCommandOutput } from "@/packages/local/src/acknowledged-command-output";
 import {
   DESKTOP_SESSION_CHALLENGE,
+  DESKTOP_PAGE_UNLOADED,
   DESKTOP_SESSION_ENDED,
   answerDesktopSessionChallenge,
   parseDesktopSessionChallenge,
@@ -4767,7 +4768,18 @@ export class DesktopSandboxBridge {
     }
   }
 
-  async stop(): Promise<void> {
+  /**
+   * Ends this bridge. `pageUnloading` is for a page that is going away (a
+   * reload, a navigation, or a window closing): its run ends as a departure
+   * the same launch's next page may continue, not as an intentional stop.
+   */
+  async stop({
+    pageUnloading = false,
+    awaitDisconnect = false,
+  }: {
+    pageUnloading?: boolean;
+    awaitDisconnect?: boolean;
+  } = {}): Promise<void> {
     this.startupGeneration += 1;
     this.commandOutputStopSource = "bridge_stop";
     this.isStoppingOrStopped = true;
@@ -4808,7 +4820,12 @@ export class DesktopSandboxBridge {
         try {
           await Promise.race([
             subscription
-              .publish({ type: DESKTOP_SESSION_ENDED, connectionId })
+              .publish({
+                type: pageUnloading
+                  ? DESKTOP_PAGE_UNLOADED
+                  : DESKTOP_SESSION_ENDED,
+                connectionId,
+              })
               .catch(() => {}),
             new Promise<void>((resolve) => {
               timer = setTimeout(resolve, SESSION_ENDED_PUBLISH_TIMEOUT_MS);
@@ -4844,9 +4861,15 @@ export class DesktopSandboxBridge {
     // Convex queues mutations while offline. Local cleanup and recovery must
     // never wait for that network request to settle.
     if (connectionId) {
-      void this.config.disconnectDesktop({ connectionId }).catch((error) => {
-        console.warn("[DesktopSandboxBridge] Failed to disconnect:", error);
-      });
+      const disconnected = this.config
+        .disconnectDesktop({ connectionId })
+        .catch((error) => {
+          console.warn("[DesktopSandboxBridge] Failed to disconnect:", error);
+        });
+      // A sign-out navigates once this resolves, and Convex asks the user to
+      // confirm leaving while a mutation is still in flight. The sign-out
+      // bounds this wait, so an offline mutation cannot hold it.
+      if (awaitDisconnect) await disconnected;
     }
   }
 }

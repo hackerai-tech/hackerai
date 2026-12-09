@@ -122,8 +122,17 @@ export function useFreeAgentActivationStatus({
     };
   }, [enabled, userId, nonce]);
 
+  const current =
+    enabled && userId && result?.userId === userId ? result : null;
+  // Excluded/off (`null`) and `control` are terminal for this account; gated
+  // (`requiresAgent`) keeps throttled focus revalidation because server
+  // eligibility can change (e.g., if analytics consent is revoked).
+  const isTerminalState =
+    current?.known === true &&
+    (current.status === null || current.status.variant === "control");
+
   useEffect(() => {
-    if (!enabled || !userId) return;
+    if (!enabled || !userId || isTerminalState) return;
     const refreshOnReturn = () => {
       if (document.visibilityState === "hidden") return;
       if (
@@ -140,10 +149,8 @@ export function useFreeAgentActivationStatus({
       window.removeEventListener("focus", refreshOnReturn);
       document.removeEventListener("visibilitychange", refreshOnReturn);
     };
-  }, [enabled, refresh, userId]);
+  }, [enabled, isTerminalState, refresh, userId]);
 
-  const current =
-    enabled && userId && result?.userId === userId ? result : null;
   // Disabled clients are definitively outside the experiment.
   const statusKnown = !enabled || !userId || (current?.known ?? false);
   return { status: current?.status ?? null, statusKnown, refresh };

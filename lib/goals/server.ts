@@ -17,6 +17,7 @@ type GoalExecutionContext = {
   goalGeneration?: number;
 };
 import { ChatSDKError } from "@/lib/errors";
+import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "@/lib/api/trigger-run-retrieve";
 
 export const goalServiceKey = () => {
   const value = process.env.CONVEX_SERVICE_ROLE_KEY;
@@ -151,7 +152,10 @@ export async function reconcileGoal(
   if (!goal?.activeRunId) return goal;
   enter("retrieve_run");
   const { runs } = await import("@trigger.dev/sdk");
-  const run = await runs.retrieve(goal.activeRunId);
+  const run = await runs.retrieve(
+    goal.activeRunId,
+    SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS,
+  );
   const metadata = run.metadata as Record<string, unknown> | undefined;
   if (metadata?.chatId !== chatId || metadata?.userId !== userId)
     throw new ChatSDKError(

@@ -1040,41 +1040,23 @@ const ChatInputContent = ({
     setWorkspaceRecovery((current) =>
       current?.scope === scope ? null : current,
     );
-  const [goalEnabled, setGoalEnabled] = useState<boolean | null>(null);
+  const goalEligibilityResolved =
+    chatModeAccessResolved && !isCheckingProPlan && !isResolvingInitialState;
+  const goalEnabled =
+    goalEligibilityResolved && chatMode === "agent" && subscription !== "free";
   const [dismissedGoalSuggestionInput, setDismissedGoalSuggestionInput] =
     useState<string | null>(null);
   useEffect(() => {
-    setGoalEnabled(null);
     // Entitlements and the saved chat mode hydrate after the first render.
     // Do not erase a restored goal draft while that state is unresolved.
-    if (!chatModeAccessResolved || isCheckingProPlan || isResolvingInitialState)
-      return;
+    if (!goalEligibilityResolved) return;
     if (chatMode !== "agent" || subscription === "free") {
       setGoalMode(false);
-      return;
     }
-    const abort = new AbortController();
-    fetch("/api/agent-goal", { signal: abort.signal, cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!abort.signal.aborted) setGoalEnabled(data?.enabled === true);
-      })
-      .catch(() => {
-        if (!abort.signal.aborted) setGoalEnabled(false);
-      });
-    return () => abort.abort();
-  }, [
-    chatId,
-    chatMode,
-    chatModeAccessResolved,
-    isCheckingProPlan,
-    isResolvingInitialState,
-    subscription,
-    setGoalMode,
-  ]);
+  }, [chatMode, goalEligibilityResolved, subscription, setGoalMode]);
   const goalSendDisabledReason =
     goalMode && !goalEnabled
-      ? goalEnabled === false
+      ? goalEligibilityResolved
         ? "Goal mode is unavailable. Exit goal mode to send a normal message."
         : "Checking goal availability…"
       : undefined;

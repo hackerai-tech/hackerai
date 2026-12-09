@@ -33,8 +33,10 @@ import {
 } from "ai";
 
 import { agentUiStream } from "./streams";
+import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "@/lib/api/trigger-run-retrieve";
 import { waitForAgentUiStream } from "@/lib/chat/consume-agent-ui-stream";
 import { createTools } from "@/lib/ai/tools";
+import type { LocalConnectionPin } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
 import {
   createTrackedProvider,
   supportsMultimodalToolResults,
@@ -122,6 +124,7 @@ import { createSubagentFinalizationDiagnostics } from "@/lib/ai/subagents/finali
 import { sanitizeForConvexValue } from "@/lib/db/convex-value-sanitizer";
 import { compactMessageForStorage } from "@/lib/chat/compaction/prune-tool-outputs";
 import { sanitizeAgentLongRealtimeChunk } from "@/lib/chat/agent-long-realtime-sanitizer";
+import { optimizeUiStreamForWire } from "@/lib/chat/ui-stream-wire-optimizer";
 import { toolResultsContainImageViewResult } from "@/lib/chat/multimodal-tool-result-recovery";
 import { UsageTracker } from "@/lib/usage-tracker";
 import type { UsageLogPersistence } from "@/lib/db/actions";
@@ -158,6 +161,7 @@ import {
 import { getPaidRecoveryBillingRateCap } from "@/lib/chat/paid-deepseek-recovery";
 import {
   getChatById,
+  getChatStatusForBackend,
   getCurrentAgentEntitlementContext,
   getUserCustomization,
   persistAgentApprovalGrant,
@@ -220,6 +224,7 @@ type SubagentTaskPayload = {
   subagentId: string;
   convexUrl?: string;
   triggerRegion?: TriggerRunRegion;
+  localConnectionPin?: LocalConnectionPin;
   /** The parent's frozen weekly Free window. Absent (old payloads): monthly. */
   freeAllowance?: FreeAllowancePolicy;
 };
@@ -238,7 +243,7 @@ const cancellationCleanup = new Map<string, CancellationCleanup>();
 const sanitizeStream = (
   stream: ReadableStream<UIMessageChunk>,
 ): ReadableStream<UIMessageChunk> =>
-  stream.pipeThrough(
+  optimizeUiStreamForWire(stream).pipeThrough(
     new TransformStream<UIMessageChunk, UIMessageChunk>({
       transform(chunk, controller) {
         for (const sanitized of sanitizeAgentLongRealtimeChunk(chunk)) {
@@ -730,7 +735,10 @@ export const subagentTask = task({
           parentTriggerRunId: row.parent_trigger_run_id,
           loadChild: getSubagent,
           retrieveParent: async (parentTriggerRunId) =>
-            await runs.retrieve(parentTriggerRunId),
+            await runs.retrieve(
+              parentTriggerRunId,
+              SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS,
+            ),
         });
       } catch (error) {
         runtimeAuthorizationRevoked = true;
@@ -1157,7 +1165,10 @@ export const subagentTask = task({
                 parentTriggerRunId: row.parent_trigger_run_id,
                 loadChild: getSubagent,
                 retrieveParent: async (parentTriggerRunId) =>
-                  await runs.retrieve(parentTriggerRunId),
+                  await runs.retrieve(
+                    parentTriggerRunId,
+                    SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS,
+                  ),
               });
               await assertUserCanMakeCostIncurringRequest(row.user_id);
 
@@ -1183,7 +1194,9 @@ export const subagentTask = task({
                 );
               }
 
-              const currentChat = await getChatById({ id: row.chat_id });
+              const currentChat = await getChatStatusForBackend({
+                id: row.chat_id,
+              });
               const pendingRequest = currentChat?.active_agent_approval_request;
               if (
                 !currentChat ||
@@ -1375,6 +1388,7 @@ export const subagentTask = task({
                   profile.finalResultTool.name,
                 ],
                 browserAgentId: row.subagent_id,
+                localConnectionPin: payload.localConnectionPin,
                 signal: activeAbort.signal,
                 requestHostCommandApproval,
                 additionalTools: () => ({

@@ -20,7 +20,6 @@ import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { useFileUrlCacheContext } from "@/app/contexts/FileUrlCacheContext";
 import type { FilePart } from "@/types/file";
-import JSZip from "jszip";
 import { toast } from "sonner";
 import { isTauriEnvironment, openDownloadsFolder } from "@/app/hooks/useTauri";
 import { formatTaskTitle } from "@/app/utils/task-ui-copy";
@@ -365,6 +364,8 @@ const AllFilesDialog = ({
           items[0].file.part.filename ||
           "Unknown file";
       } else {
+        const { default: JSZip } = await import("jszip");
+        if (scope.signal.aborted) return;
         const zip = new JSZip();
         const usedNames = new Set<string>();
         items.forEach(({ file }, index) => {

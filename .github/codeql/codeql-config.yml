@@ -1,0 +1,20 @@
+name: "HackerAI CodeQL config"
+
+# Unit tests, mocks, E2E specs, and vendored docs do not ship to production and
+# account for over half of extracted JS/TS source bytes. Production code,
+# scripts, workflows, Docker, Go, Python, and Rust sources remain fully scanned.
+paths-ignore:
+  - "**/__tests__/**"
+  - "**/*.test.ts"
+  - "**/*.test.tsx"
+  - "**/*.test.js"
+  - "**/*.test.jsx"
+  - "**/*.test.mjs"
+  - "**/*.test.cjs"
+  - "**/*.spec.ts"
+  - "**/*.spec.tsx"
+  - "**/*.spec.js"
+  - "**/*.spec.jsx"
+  - "__mocks__/**"
+  - "e2e/**"
+  - "third_party/**"

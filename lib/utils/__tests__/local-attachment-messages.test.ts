@@ -3,6 +3,7 @@ import {
   getEmptyProcessedMessagesMetadata,
   hasRestageableLocalDesktopAttachments,
   hasUnrestageableLocalDesktopAttachments,
+  selectMinimalClientMessagesForRegenerate,
 } from "../local-attachment-messages";
 
 describe("local attachment message helpers", () => {
@@ -132,6 +133,84 @@ describe("local attachment message helpers", () => {
       processing_input_regenerate: true,
       processing_input_auto_continue: false,
       processing_input_sandbox_preference: "desktop",
+    });
+  });
+
+  describe("selectMinimalClientMessagesForRegenerate", () => {
+    const hugeAssistant = {
+      id: "assistant-1",
+      role: "assistant",
+      parts: [{ type: "text", text: "A".repeat(200_000) }],
+    };
+    const plainUser1 = {
+      id: "user-1",
+      role: "user",
+      parts: [{ type: "text", text: "first turn" }],
+    };
+    const localUser1 = {
+      id: "user-1",
+      role: "user",
+      parts: [
+        { type: "text", text: "inspect first" },
+        {
+          type: "file",
+          storage: "local-desktop",
+          localPath: "/Users/alice/one.txt",
+        },
+      ],
+    };
+    const localUser2 = {
+      id: "user-2",
+      role: "user",
+      parts: [
+        { type: "text", text: "inspect second" },
+        {
+          type: "file",
+          storage: "local-desktop",
+          localPath: "/Users/alice/two.txt",
+        },
+      ],
+    };
+    const plainUser2 = {
+      id: "user-2",
+      role: "user",
+      parts: [{ type: "text", text: "follow up" }],
+    };
+
+    it("returns empty array when no localPath attachments exist and last user is persisted", () => {
+      expect(
+        selectMinimalClientMessagesForRegenerate([
+          plainUser1,
+          hugeAssistant,
+          plainUser2,
+        ]),
+      ).toEqual([]);
+    });
+
+    it("uploads only the restageable local-desktop user message, omitting historical assistant payloads", () => {
+      const history = [plainUser1, hugeAssistant, localUser2];
+      const selected = selectMinimalClientMessagesForRegenerate(history);
+      expect(selected).toEqual([localUser2]);
+      expect(Buffer.byteLength(JSON.stringify(selected), "utf8")).toBeLessThan(
+        1_000,
+      );
+    });
+
+    it("keeps the last user message at the tail when an earlier user message has localPath", () => {
+      const selected = selectMinimalClientMessagesForRegenerate([
+        localUser1,
+        hugeAssistant,
+        plainUser2,
+      ]);
+      expect(selected).toEqual([localUser1, plainUser2]);
+    });
+
+    it("sends only the single unpersisted last user message when retrying an unpersisted turn", () => {
+      const selected = selectMinimalClientMessagesForRegenerate(
+        [plainUser1, hugeAssistant, plainUser2],
+        { includeLastUserMessage: true },
+      );
+      expect(selected).toEqual([plainUser2]);
     });
   });
 });

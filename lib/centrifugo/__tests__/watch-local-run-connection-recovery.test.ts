@@ -287,10 +287,10 @@ test("keeps a verified host selected across a brief observer-only reset", async 
   const recovered = relay.observer()!;
   expect(recovered).not.toBe(observer);
   expect(onLost).not.toHaveBeenCalled();
-  // Monitoring continues at the normal cadence, well past the window.
+  // Monitoring continues at the 30s steady-state cadence, well past the window.
   await jest.advanceTimersByTimeAsync(60_000);
   expect(onLost).not.toHaveBeenCalled();
-  expect(relay.presenceReplies).toBeGreaterThanOrEqual(reads + 12);
+  expect(relay.presenceReplies).toBeGreaterThanOrEqual(reads + 2);
   // A positively observed departure still ends the run, once.
   host.stop();
   await settle();

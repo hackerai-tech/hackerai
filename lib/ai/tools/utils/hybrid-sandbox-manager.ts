@@ -59,6 +59,10 @@ import {
   LOCAL_SANDBOX_RETIRE_AFTER_MS,
   presenceHasConnectionId,
 } from "@/lib/centrifugo/presence";
+import {
+  batchPresenceViaCentrifugoServerApi,
+  isCentrifugoServerApiConfigured,
+} from "@/lib/centrifugo/server-api";
 import { isExpectedAlreadyGoneCleanupError } from "@/lib/utils/cleanup-errors";
 import {
   ensureCloudSandboxConnection,
@@ -87,6 +91,17 @@ type SandboxInstance = AnySandbox;
 // "e2b" for cloud sandbox, "desktop" for Tauri desktop app, or a connectionId UUID for a specific local connection.
 // Uses `string & {}` to preserve autocomplete for well-known values while allowing arbitrary strings.
 export type SandboxPreference = "e2b" | "desktop" | (string & {});
+
+/**
+ * Restricts a run to one exact local connection. A server-started automatic
+ * continuation is admitted for the connection its signed-in session returned
+ * on; the environment's newest connection may belong to another sign-in
+ * session. `connectionId: null` means a pin was required but none was
+ * admitted, so no local connection is usable.
+ */
+export interface LocalConnectionPin {
+  connectionId: string | null;
+}
 
 export interface SandboxFallbackInfo {
   occurred: boolean;
@@ -260,6 +275,40 @@ async function queryLiveSandboxConnectionIds(
       onlineConnectionIds: new Set(),
       durationMs: 0,
     };
+  }
+
+  if (isCentrifugoServerApiConfigured()) {
+    const start = Date.now();
+    try {
+      const channels = connectionIds.map((connectionId) =>
+        sandboxConnectionChannel(userId, connectionId),
+      );
+      const presenceByChannel = await batchPresenceViaCentrifugoServerApi(
+        channels,
+        { timeoutMs: LOCAL_SANDBOX_PRESENCE_TIMEOUT_MS },
+      );
+      const onlineConnectionIds = new Set<string>();
+      for (const connectionId of connectionIds) {
+        const result = presenceByChannel.get(
+          sandboxConnectionChannel(userId, connectionId),
+        );
+        if (result && presenceHasConnectionId(result, connectionId)) {
+          onlineConnectionIds.add(connectionId);
+        }
+      }
+      return {
+        reliable: true,
+        onlineConnectionIds,
+        durationMs: Date.now() - start,
+      };
+    } catch (error) {
+      return {
+        reliable: false,
+        onlineConnectionIds: new Set(),
+        durationMs: Date.now() - start,
+        error,
+      };
+    }
   }
 
   const wsUrl = process.env.CENTRIFUGO_WS_URL;
@@ -538,6 +587,7 @@ export class HybridSandboxManager implements SandboxManager {
     private requestId?: string,
     private chatId?: string,
     private cloudSandboxContext?: CloudSandboxAcquisitionContext,
+    private readonly localConnectionPin?: LocalConnectionPin,
   ) {
     this.sandbox = initialSandbox || null;
     if (this.sandbox && isE2BSandbox(this.sandbox))
@@ -903,12 +953,21 @@ export class HybridSandboxManager implements SandboxManager {
           preference: this.sandboxPreference,
         });
       }
-      const storedConnections = await getConvexClient(
-        this.cloudSandboxContext?.signal,
-      ).query(api.localSandbox.listConnectionsForBackend, {
-        serviceKey: this.serviceKey,
-        userId: this.userID,
-      });
+      const pin = this.localConnectionPin;
+      // Every local selection (acquisition, prompt context, PTY support and
+      // same-machine recovery) reads this list, so a pinned run can never
+      // reach another connection, and fails closed once its own is gone.
+      const storedConnections = (
+        await getConvexClient(this.cloudSandboxContext?.signal).query(
+          api.localSandbox.listConnectionsForBackend,
+          {
+            serviceKey: this.serviceKey,
+            userId: this.userID,
+          },
+        )
+      ).filter(
+        (connection) => !pin || connection.connectionId === pin.connectionId,
+      );
       const connections = storedConnections.filter(
         (connection) =>
           !this.quarantinedConnectionIds.has(connection.connectionId),

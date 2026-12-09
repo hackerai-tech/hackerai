@@ -3,8 +3,10 @@ export const LOCAL_CONNECTION_LOST_FINISH_REASON = "local-connection-lost";
 /** First observed cause; watcher/manager origin and phase are derived offline. */
 const LOCAL_STOP_REASONS = [
   "selected_host_left",
-  // The selected Desktop announced an intentional stop (quit, sign-out).
+  // The selected host announced an intentional stop (sign-out, switch off).
   "selected_host_ended",
+  // The selected Desktop's page unloaded (reload, navigation, window close).
+  "selected_host_page_unloaded",
   "selected_presence_absent",
   "observer_reconnecting",
   "observer_disconnected",

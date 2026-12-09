@@ -3,12 +3,13 @@ import { NextRequest, NextResponse } from "next/server";
 import { runs, wait } from "@trigger.dev/sdk";
 
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
-import { getChatById } from "@/lib/db/actions";
+import { getChatStatusForBackend } from "@/lib/db/actions";
 import { claimAgentUserWaitReply } from "@/lib/db/agent-user-wait";
 import { workos } from "@/app/api/workos";
 import { handleAgentRouteError } from "./agent-route-errors";
 import type { AgentApiEndpoint } from "./agent-endpoints";
 import { MAX_AGENT_USER_REPLY_LENGTH } from "@/lib/chat/agent-user-wait";
+import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "./trigger-run-retrieve";
 
 const TERMINAL_RUN_STATUSES = new Set([
   "COMPLETED",
@@ -110,7 +111,7 @@ export const createAgentUserReplyPost =
       }
 
       stage = "authorize_wait";
-      const chat = await getChatById({ id: chatId });
+      const chat = await getChatStatusForBackend({ id: chatId });
       const pending = chat?.active_agent_user_wait;
       if (
         chat?.user_id === userId &&
@@ -142,7 +143,10 @@ export const createAgentUserReplyPost =
       }
 
       stage = "verify_run";
-      const run = await runs.retrieve(runId);
+      const run = await runs.retrieve(
+        runId,
+        SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS,
+      );
       const metadata =
         run.metadata && typeof run.metadata === "object"
           ? (run.metadata as Record<string, unknown>)

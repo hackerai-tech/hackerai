@@ -1,15 +1,22 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { Chat } from "../../../components/chat";
 import { useConvexAuth } from "convex/react";
 import Loading from "@/components/ui/loading";
-import PricingDialog from "../../../components/PricingDialog";
 import { usePricingDialog } from "../../../hooks/usePricingDialog";
 import { useGlobalState } from "../../../contexts/GlobalState";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
-import { use, useEffect } from "react";
+import { use, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useHasAuthenticatedBefore } from "@/app/hooks/useHasAuthenticatedBefore";
+
+const PricingDialog = dynamic(
+  () => import("../../../components/PricingDialog"),
+  {
+    ssr: false,
+  },
+);
 
 export default function Page(props: { params: Promise<{ id: string }> }) {
   const params = use(props.params);
@@ -23,6 +30,10 @@ export default function Page(props: { params: Promise<{ id: string }> }) {
   const hasAuthHint = useHasAuthenticatedBefore();
 
   const shouldRenderChat = isAuthenticated || (isLoading && hasAuthHint);
+  const [hasOpenedPricing, setHasOpenedPricing] = useState(showPricing);
+  if (showPricing && !hasOpenedPricing) {
+    setHasOpenedPricing(true);
+  }
 
   useEffect(() => {
     if (!isLoading && !isAuthenticated) {
@@ -42,7 +53,7 @@ export default function Page(props: { params: Promise<{ id: string }> }) {
         </div>
       )}
 
-      {billingEnabled && (
+      {billingEnabled && hasOpenedPricing && (
         <PricingDialog
           isOpen={showPricing}
           onClose={handleClosePricing}

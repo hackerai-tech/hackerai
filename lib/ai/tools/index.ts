@@ -6,6 +6,7 @@ import { createBrowserHandoff } from "./browser-handoff";
 import { DefaultSandboxManager } from "./utils/sandbox-manager";
 import {
   HybridSandboxManager,
+  type LocalConnectionPin,
   type SandboxPreference,
 } from "./utils/hybrid-sandbox-manager";
 import { TodoManager } from "./utils/todo-manager";
@@ -81,7 +82,9 @@ import {
 } from "./utils/sandbox-types";
 import { getSandboxWithFallbackGuard } from "./utils/sandbox-fallback";
 import { createE2BResourcePressureObserver } from "@/lib/analytics/sandbox-resource-pressure";
-import { E2B_COST_PER_MS } from "./utils/e2b-cost";
+import { e2bCostPerMs } from "./utils/e2b-cost";
+import { getE2BSandboxBilledResources } from "./utils/e2b-workspace-size";
+import { observeWorkspaceMemoryAtRunEnd } from "./utils/cloud-workspace-sizing";
 import { phLogger } from "@/lib/posthog/server";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import type { CloudSandboxAcquisitionContext } from "./utils/cloud-sandbox";
@@ -99,6 +102,8 @@ export { isE2BSandbox };
 
 export type CreateToolsRuntimePolicy = {
   signal?: AbortSignal;
+  /** The one local connection this run may use (automatic continuation). */
+  localConnectionPin?: LocalConnectionPin;
   allowedToolNames?: readonly string[];
   additionalTools?: (context: ToolContext) => ToolSet;
   ptyScopeId?: string;
@@ -195,6 +200,11 @@ export const createTools = (
   let providerSelectionRecorded = false;
   let sandboxBootInfo: SandboxBootInfo | null = null;
   let lastE2BSandbox: Sandbox | null = null;
+  // Closed E2B runtime, charged at the size of the client that ran it: a
+  // reconnect within a run can find the workspace at another size.
+  let e2bSettledCostDollars = 0;
+  const e2bCostOf = (ms: number, client: Sandbox | null) =>
+    ms * e2bCostPerMs(getE2BSandboxBilledResources(client));
   let runLeaseHeartbeat: E2BSandboxLeaseHeartbeat | null = null;
   // Set by run-end cleanup. A slow acquisition that publishes afterwards (for
   // example the turn-start background inventory) must not keep a lease alive.
@@ -234,6 +244,9 @@ export const createTools = (
   const trackSandboxUsage = (newSandbox: AnySandbox) => {
     sandbox = newSandbox;
     const provider = getCloudSandboxProviderForInstance(newSandbox);
+    const previousE2BSandbox = lastE2BSandbox;
+    const e2bClientChanged =
+      isE2BSandbox(newSandbox) && newSandbox !== previousE2BSandbox;
     if (isE2BSandbox(newSandbox)) {
       lastE2BSandbox = newSandbox;
       if (runLeaseClosed) {
@@ -251,10 +264,12 @@ export const createTools = (
     if (
       sandboxCostSegmentStartedAt !== null &&
       sandboxCostProvider !== null &&
-      sandboxCostProvider !== provider
+      (sandboxCostProvider !== provider || e2bClientChanged)
     ) {
-      sandboxAccumulatedRuntimeMs[sandboxCostProvider] +=
-        now - sandboxCostSegmentStartedAt;
+      const elapsedMs = now - sandboxCostSegmentStartedAt;
+      sandboxAccumulatedRuntimeMs[sandboxCostProvider] += elapsedMs;
+      if (sandboxCostProvider === "e2b")
+        e2bSettledCostDollars += e2bCostOf(elapsedMs, previousE2BSandbox);
       sandboxCostSegmentStartedAt = null;
     }
     if (provider !== null && sandboxCostSegmentStartedAt === null) {
@@ -310,6 +325,7 @@ export const createTools = (
           triggerRunId,
           chatId,
           cloudSandboxContext,
+          runtimePolicy.localConnectionPin,
         )
       : new DefaultSandboxManager(
           userID,
@@ -596,11 +612,13 @@ export const createTools = (
     }
 
     const runtimeMs = { ...sandboxAccumulatedRuntimeMs };
+    let e2bCostDollars = e2bSettledCostDollars;
     if (sandboxCostSegmentStartedAt !== null && sandboxCostProvider !== null) {
-      runtimeMs[sandboxCostProvider] +=
-        performance.now() - sandboxCostSegmentStartedAt;
+      const elapsedMs = performance.now() - sandboxCostSegmentStartedAt;
+      runtimeMs[sandboxCostProvider] += elapsedMs;
+      if (sandboxCostProvider === "e2b")
+        e2bCostDollars += e2bCostOf(elapsedMs, lastE2BSandbox);
     }
-    const e2bCostDollars = runtimeMs.e2b * E2B_COST_PER_MS;
     return {
       totalCostDollars: e2bCostDollars,
       e2bRuntimeMs: runtimeMs.e2b,
@@ -614,7 +632,12 @@ export const createTools = (
 
   const releaseE2BSandboxIdleLease = async (): Promise<boolean> => {
     if (!lastE2BSandbox) return false;
-    return releaseE2BSandboxIdleLeaseBestEffort(lastE2BSandbox);
+    // Before the workspace pauses, so its next resume can grow its memory.
+    const [, released] = await Promise.all([
+      observeWorkspaceMemoryAtRunEnd(userID, lastE2BSandbox),
+      releaseE2BSandboxIdleLeaseBestEffort(lastE2BSandbox),
+    ]);
+    return released;
   };
 
   const stopE2BSandboxRunLeaseHeartbeat = async (): Promise<void> => {

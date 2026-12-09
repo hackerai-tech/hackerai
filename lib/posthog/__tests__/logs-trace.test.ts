@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { gunzipSync } from "node:zlib";
 import { context, ROOT_CONTEXT, trace, TraceFlags } from "@opentelemetry/api";
 import type { Context, ContextManager, Span } from "@opentelemetry/api";
 import { emitPostHogLog, flushPostHogLogs } from "../logs";
@@ -54,9 +55,15 @@ describe("queued log trace correlation", () => {
   afterAll(() => {
     context.disable();
   });
-  const records = () =>
-    JSON.parse(fetchMock.mock.calls[0][1].body).resourceLogs[0].scopeLogs[0]
-      .logRecords;
+  const records = () => {
+    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    const headers = (init.headers ?? {}) as Record<string, string>;
+    const raw =
+      headers["Content-Encoding"] === "gzip"
+        ? gunzipSync(init.body as Uint8Array).toString("utf8")
+        : String(init.body);
+    return JSON.parse(raw).resourceLogs[0].scopeLogs[0].logRecords;
+  };
 
   it("retains each concurrent caller's IDs when flushing under another span", async () => {
     await Promise.all(

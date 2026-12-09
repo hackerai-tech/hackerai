@@ -27,7 +27,7 @@ beforeEach(() => {
 });
 
 it.each(["us-dev", "us-prod", "eu-dev", "eu-prod"])(
-  "builds %s as a candidate with unchanged resources and an exact validation reference",
+  "builds %s as a resizable candidate with an exact validation reference",
   async (target) => {
     await expect(buildCandidate(target, tag, env)).resolves.toMatchObject({
       validationReference: "template:new",
@@ -47,6 +47,8 @@ it.each(["us-dev", "us-prod", "eu-dev", "eu-prod"])(
         skipCache: true,
         cpuCount: 4,
         memoryMB: 4096,
+        maxCpuCount: 8,
+        maxMemoryMB: 8192,
         retries: 0,
       }),
     );

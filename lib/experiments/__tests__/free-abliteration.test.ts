@@ -60,7 +60,9 @@ describe.each(["ask", "agent"] as const)(
         generationStepLimit: 3,
       });
       expect(myProvider.languageModel(assignment!.baselineModel).modelId).toBe(
-        "z-ai/glm-5.3-flash",
+        mode === "agent"
+          ? "deepseek/deepseek-v4.1-flash-1017"
+          : "z-ai/glm-5.3-flash",
       );
       expect(
         Array.from({ length: 5 }, (_, stepIndex) =>

@@ -11,8 +11,10 @@ import {
 import {
   WORKSPACE_DOWNLOAD_LIMIT,
   WORKSPACE_PREVIEW_LIMIT,
-  type WorkspaceEntry,
-  type WorkspaceListing,
+} from "@/lib/sandbox/workspace-limits";
+import type {
+  WorkspaceEntry,
+  WorkspaceListing,
 } from "@/lib/sandbox/workspace-files";
 import {
   workspaceImageTypes,

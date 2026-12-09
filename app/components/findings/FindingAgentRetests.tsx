@@ -1,6 +1,7 @@
 "use client";
 
 import type { AgentRetestOutcome } from "@/lib/findings/agent-retest";
+import { subscribeFindingRetestChanges } from "@/lib/findings/retest-events";
 import { getSourceMessageHref } from "@/lib/findings/source-message";
 import type {
   FindingAgentRetestView,
@@ -33,7 +34,7 @@ const RETEST_HISTORY: FindingHistorySource<EnabledRetestState> = {
     try {
       const response = await fetch(
         `/api/finding-retests?findingId=${encodeURIComponent(findingId)}`,
-        { cache: "no-store" },
+        { cache: "no-cache" },
       );
       return response.ok
         ? ((await response.json()) as FindingRetestState)
@@ -44,6 +45,8 @@ const RETEST_HISTORY: FindingHistorySource<EnabledRetestState> = {
   },
   isRunning: (state) =>
     state.retests.some((retest) => retest.status === "running"),
+  // A retest tool that succeeds in this tab refreshes its finding at once.
+  subscribe: subscribeFindingRetestChanges,
 };
 
 /**

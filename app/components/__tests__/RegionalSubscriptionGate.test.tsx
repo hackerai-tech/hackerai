@@ -331,11 +331,25 @@ describe("subscription before task presentation", () => {
     await screen.findByText("$29");
   });
 
-  it("rechecks rollback on focus", async () => {
-    render(view());
-    await screen.findByText("$29");
-    mockFetch.mockResolvedValue(response({ assignment: null }));
-    act(() => window.dispatchEvent(new Event("focus")));
-    await waitFor(() => expect(screen.getByText("Send task")).toBeVisible());
+  it("throttles focus rechecks to 60 seconds and rechecks rollback after the interval", async () => {
+    let now = 1_000_000;
+    const nowSpy = jest.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      render(view());
+      await screen.findByText("$29");
+      const callsAfterMount = mockFetch.mock.calls.length;
+
+      mockFetch.mockResolvedValue(response({ assignment: null }));
+      now += 30_000;
+      act(() => window.dispatchEvent(new Event("focus")));
+      expect(mockFetch).toHaveBeenCalledTimes(callsAfterMount);
+      expect(screen.queryByText("Send task")).not.toBeInTheDocument();
+
+      now += 30_000;
+      act(() => window.dispatchEvent(new Event("focus")));
+      await waitFor(() => expect(screen.getByText("Send task")).toBeVisible());
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

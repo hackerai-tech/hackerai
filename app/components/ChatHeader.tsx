@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import dynamic from "next/dynamic";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { PanelLeft, Sparkle, SquarePen, Split, Share } from "lucide-react";
@@ -16,11 +17,15 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { WorkspaceFilesShortcut } from "./ComputerPanelToggle";
-import { ShareDialog } from "./ShareDialog";
 import { navigateToAuth } from "@/app/hooks/useTauri";
 import { captureUpgradeCtaImpression } from "@/lib/analytics/client";
 import { formatTaskTitle } from "@/app/utils/task-ui-copy";
 import type { FileMessage } from "@/lib/workspace-preview/chat-files";
+
+const ShareDialog = dynamic(
+  () => import("./ShareDialog").then((module) => module.ShareDialog),
+  { ssr: false },
+);
 
 interface ChatHeaderProps {
   hasMessages: boolean;
@@ -68,6 +73,7 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
   const router = useRouter();
   const isMobile = useIsMobile();
   const [showShareDialog, setShowShareDialog] = useState(false);
+  const [hasOpenedShareDialog, setHasOpenedShareDialog] = useState(false);
   const taskTitle = chatTitle ? formatTaskTitle(chatTitle) : chatTitle;
 
   // Show sidebar toggle for logged-in users
@@ -232,13 +238,15 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
   if (hasMessages || hasActiveChat) {
     return (
       <>
-        <ShareDialog
-          open={showShareDialog}
-          onOpenChange={setShowShareDialog}
-          chatId={id || ""}
-          chatTitle={taskTitle || ""}
-          existingShareId={chatData?.share_id}
-        />
+        {hasOpenedShareDialog && (
+          <ShareDialog
+            open={showShareDialog}
+            onOpenChange={setShowShareDialog}
+            chatId={id || ""}
+            chatTitle={taskTitle || ""}
+            existingShareId={chatData?.share_id}
+          />
+        )}
         <div className="px-4 bg-background flex-shrink-0">
           <div className="flex flex-row items-center justify-between pt-3 pb-1 gap-1 max-md:gap-2 max-md:pt-2 sticky top-0 z-10 bg-background flex-shrink-0">
             <div className="flex items-center gap-2 max-md:gap-3 min-w-0">
@@ -307,7 +315,10 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
                 aria-label="Share"
                 data-testid="share-chat-button"
                 data-desktop-only
-                onClick={() => setShowShareDialog(true)}
+                onClick={() => {
+                  setHasOpenedShareDialog(true);
+                  setShowShareDialog(true);
+                }}
                 className={`relative flex-shrink-0 rounded-full h-[34px] px-3 py-0 text-sm font-medium transition-colors hover:bg-[#ffffff1a] max-md:hidden ${
                   isExistingChat && id && taskTitle
                     ? ""

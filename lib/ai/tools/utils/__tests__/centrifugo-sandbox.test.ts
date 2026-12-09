@@ -2804,6 +2804,7 @@ describe("CentrifugoSandbox", () => {
             sender_phase: "response_wait",
             sender_dispatch_entered: true,
             sender_publication_started: true,
+            sender_response_wait_transport: "operation_channel",
           },
         },
       ])(
@@ -3376,7 +3377,7 @@ describe("CentrifugoSandbox", () => {
         expect(jest.getTimerCount()).toBe(0);
       });
 
-      describe("request digest in the Agent mirror", () => {
+      describe("sender evidence in the Agent mirror", () => {
         const runId = `run_${"c3".repeat(12)}`;
         // Wire contract, computed outside this code:
         // printf %s <requestId> | shasum -a 256
@@ -3391,29 +3392,24 @@ describe("CentrifugoSandbox", () => {
 
         beforeEach(() => emitLog.mockClear());
 
-        // Publishes the isolated probe, optionally accepts its readiness, and
-        // lets the unchanged 3000ms deadline expire with no terminal reply.
+        // Publishes the probe and lets its deadline expire without a reply.
         const expireProbe = async ({
           generatedId = requestId,
-          ready = false,
+          operationChannels = true,
           stall,
         }: {
           generatedId?: string;
-          ready?: boolean;
+          operationChannels?: boolean;
           stall?: () => () => void;
         }) => {
           crypto.randomUUID = jest.fn(() => generatedId) as any;
           const release = stall?.();
-          const sandbox = probeDesktop(true, undefined, runId);
+          const sandbox = probeDesktop(operationChannels, undefined, runId);
           const pending = sandbox.confirmNativeFileRelay().catch((e) => e);
           await jest.advanceTimersByTimeAsync(0);
           const reply = mockSubscriptions[0];
           reply.emit("subscribed");
           await jest.advanceTimersByTimeAsync(0);
-          if (ready)
-            reply.emit("publication", {
-              data: { type: "operation_ready", requestId: generatedId },
-            });
           await jest.advanceTimersByTimeAsync(3000);
           release?.();
           // The existing 5s readiness timer is released after the probe.
@@ -3465,13 +3461,27 @@ describe("CentrifugoSandbox", () => {
           expect(mirrored()).toHaveLength(1);
         });
 
+        it("records the shared connection when a published probe gets no reply", async () => {
+          await expireProbe({ operationChannels: false });
+
+          expect(fileStatPublishes()).toBe(1);
+          expect(mirrored()).toEqual([
+            {
+              level: "warn",
+              event: "desktop_file_capability_probe",
+              body: "desktop_file_capability_probe",
+              attributes: {
+                ...timeoutAttributes,
+                sender_phase: "response_wait",
+                sender_publication_started: true,
+                sender_response_wait_transport: "shared_connection",
+              },
+            },
+          ]);
+          expect(JSON.stringify(emitLog.mock.calls)).not.toContain(requestId);
+        });
+
         it.each([
-          {
-            name: "a deadline after readiness",
-            options: { ready: true },
-            phase: "response_wait",
-            published: true,
-          },
           {
             name: "a non-canonical generated ID",
             options: { generatedId: requestId.toUpperCase() },

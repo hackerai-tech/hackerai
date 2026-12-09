@@ -10,9 +10,26 @@ export const languages = [
   "python",
   "rust",
 ];
+export const integrationSuites = [
+  "docker",
+  "benchmarks",
+  "egress",
+  "build",
+  "desktop-linux",
+  "redis",
+];
+const nodeIntegrationSuites = new Set(["build", "redis"]);
 const allTooling = suites.map((suite) => suite.name);
 const critical =
   /^(convex\/|trigger\/|types\/|__mocks__\/|lib\/|app\/(?:api|services)\/|packages\/)/;
+const codeqlIgnoredJsTest =
+  /(?:^|\/)(?:__tests__|__mocks__|e2e)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const snapshotFile = /\/__snapshots__\/[^/]+\.snap$/;
+const inertAsset = /\.(png|jpe?g|webp|gif|svg|ico|woff2?|ttf)$/;
+const inertReadme =
+  /^(?:e2b|packages\/(?:desktop|local)|scripts(?:\/[a-z0-9_.-]+)*)\/README\.md$/i;
+const redisScripts =
+  /^scripts\/(?:verify-paid-usage-ledger\.mjs|verify-cloud-recovery-admission\.mjs|lib\/retire-miosa-workspace\.mjs|tests\/)/;
 
 /** Compare committed PR content, including deletions and both sides of renames. */
 export function changedSince(base, root = process.cwd()) {
@@ -48,8 +65,9 @@ export function selectPlan(
   const complete = () => ({
     jest: "full",
     typecheck: true,
-    integrations: true,
+    integrations: integrationSuites,
     lint: true,
+    lintFull: true,
     tooling: allTooling,
     languages,
     coverage,
@@ -57,17 +75,42 @@ export function selectPlan(
   if (full || paths === null) return complete();
   let jest = "none";
   let typecheck = false;
-  let integrations = false;
   let lint = false;
+  const integrations = new Set();
   const tooling = new Set();
   const security = new Set();
   for (const path of paths) {
     if (/\.[cm]?[jt]sx?$/.test(path)) lint = true;
-    if (/\.(?:py|go|rs)$/.test(path) && !/^packages\/desktop\//.test(path))
-      return complete();
     if (
       /^scripts\/testing\//.test(path) ||
-      /^\.github\/(workflows|actions)\//.test(path)
+      /^\.github\/(workflows|actions|codeql)\//.test(path)
+    )
+      return complete();
+    if (/^docker\//.test(path)) return complete();
+    if (/^scripts\/egress\//.test(path)) {
+      if (inertReadme.test(path)) continue;
+      if (
+        /\.(?:c|py|pam|json|sh|md)$/.test(path) ||
+        /\/Dockerfile$/.test(path)
+      ) {
+        integrations.add("egress");
+        if (/\.py$/.test(path)) security.add("python");
+        continue;
+      }
+      return complete();
+    }
+    if (/^scripts\/benchmarks\/controller\//.test(path)) {
+      if (/\.md$/.test(path)) continue;
+      if (/\.py$/.test(path)) {
+        integrations.add("benchmarks");
+        security.add("python");
+        continue;
+      }
+      return complete();
+    }
+    if (
+      /\.(?:py|go|rs)$/.test(path) &&
+      !/^packages\/desktop\/src-tauri\//.test(path)
     )
       return complete();
     if (
@@ -83,37 +126,85 @@ export function selectPlan(
       // A new source/runtime type needs the broad checks until classified.
       if (!/\.(?:[cm]?js|json|md)$/.test(path)) return complete();
       for (const suite of selectSuites([path])) tooling.add(suite.name);
-      if (/\.[cm]?js$/.test(path)) security.add("javascript-typescript");
+      if (/\.[cm]?js$/.test(path) && !codeqlIgnoredJsTest.test(path))
+        security.add("javascript-typescript");
       continue;
     }
     if (
-      (/^docs\//.test(path) ||
+      ((/^docs\//.test(path) ||
         !path.includes("/") ||
         /^\.agents\//.test(path)) &&
-      /\.md$/.test(path)
+        /\.md$/.test(path)) ||
+      inertReadme.test(path)
     )
       continue;
+    if (/^(?:public|docs)\//.test(path) && inertAsset.test(path)) continue;
     if (
-      /^public\//.test(path) &&
-      /\.(png|jpe?g|webp|gif|svg|ico|woff2?|ttf)$/.test(path)
-    )
-      continue;
-    if (/^docker\//.test(path)) return complete();
-    if (critical.test(path)) {
-      if (!/\.(?:[cm]?[jt]sx?|json|rs|toml|lock)$/.test(path))
-        return complete();
+      [
+        "scripts/build.mjs",
+        "scripts/build.test.mjs",
+        "next.config.ts",
+      ].includes(path)
+    ) {
       jest = "full";
-      typecheck = integrations = true;
-      for (const suite of selectSuites([path])) tooling.add(suite.name);
-      security.add("javascript-typescript");
-      if (/^packages\/desktop\//.test(path)) security.add("rust");
+      typecheck = true;
+      integrations.add("build");
+      if (!codeqlIgnoredJsTest.test(path))
+        security.add("javascript-typescript");
       continue;
     }
-    if (/^app\//.test(path) && /\.(?:[cm]?[jt]sx?|css|scss)$/.test(path)) {
-      if (!exists(path)) return complete();
-      if (jest !== "full") jest = "related";
+    if (/^\.env\.(?:local|e2e)\.example$/.test(path)) {
+      jest = "full";
+      continue;
+    }
+    if (/^scripts\//.test(path) && /\.(?:[cm]?[jt]sx?|json)$/.test(path)) {
+      jest = "full";
       typecheck = true;
-      security.add("javascript-typescript");
+      if (redisScripts.test(path)) integrations.add("redis");
+      for (const suite of selectSuites([path])) tooling.add(suite.name);
+      if (/\.[cm]?[jt]sx?$/.test(path) && !codeqlIgnoredJsTest.test(path))
+        security.add("javascript-typescript");
+      continue;
+    }
+    if (critical.test(path)) {
+      const desktopExtra =
+        /^packages\/desktop\//.test(path) &&
+        /\.(?:html|css|sh|plist|desktop)$/.test(path);
+      if (
+        !/\.(?:[cm]?[jt]sx?|json|rs|toml|lock)$/.test(path) &&
+        !snapshotFile.test(path) &&
+        !desktopExtra
+      )
+        return complete();
+      jest = "full";
+      typecheck = true;
+      if (/^packages\/desktop\/src-tauri\//.test(path)) {
+        integrations.add("desktop-linux");
+        if (
+          /\.(?:rs|toml|lock)$/.test(path) ||
+          /tauri(?:\.[^/]+)?\.conf\.json$/.test(path)
+        )
+          security.add("rust");
+      } else if (!/^packages\//.test(path)) {
+        integrations.add("redis");
+      }
+      for (const suite of selectSuites([path])) tooling.add(suite.name);
+      if (/\.[cm]?[jt]sx?$/.test(path) && !codeqlIgnoredJsTest.test(path))
+        security.add("javascript-typescript");
+      continue;
+    }
+    if (
+      /^(?:app|components|hooks)\//.test(path) &&
+      (/\.(?:[cm]?[jt]sx?|css|scss)$/.test(path) || snapshotFile.test(path))
+    ) {
+      if (!exists(path)) jest = "full";
+      else if (jest !== "full") jest = "related";
+      typecheck = true;
+      for (const suite of selectSuites([path])) {
+        if (suite.name !== "testing") tooling.add(suite.name);
+      }
+      if (/\.[cm]?[jt]sx?$/.test(path) && !codeqlIgnoredJsTest.test(path))
+        security.add("javascript-typescript");
       continue;
     }
     return complete();
@@ -121,8 +212,9 @@ export function selectPlan(
   return {
     jest,
     typecheck,
-    integrations,
+    integrations: integrationSuites.filter((name) => integrations.has(name)),
     lint,
+    lintFull: false,
     tooling: allTooling.filter((name) => tooling.has(name)),
     languages: languages.filter((name) => security.has(name)),
     coverage,
@@ -145,10 +237,15 @@ export function planForEvent(env = process.env, root = process.cwd()) {
 
 export function planOutputs(plan) {
   const shards = plan.coverage || plan.jest !== "full" ? [1] : [1, 2, 3, 4];
+  const needsNode = plan.integrations.some((name) =>
+    nodeIntegrationSuites.has(name),
+  );
   return {
     jest: plan.jest,
     typecheck: String(plan.typecheck),
-    integrations: String(plan.integrations),
+    integrations: String(plan.integrations.length > 0),
+    integration_suites: JSON.stringify(plan.integrations),
+    integration_needs_node: String(needsNode),
     lint: String(plan.lint),
     tooling: String(plan.tooling.length > 0),
     tooling_suites: JSON.stringify(plan.tooling),
@@ -182,6 +279,20 @@ export function assertGate(needs) {
   }
   if (!["none", "related", "full"].includes(outputs.jest))
     throw new CIGateError("Invalid Jest plan");
+  if (outputs.integrations === "true") {
+    let selected;
+    try {
+      selected = JSON.parse(outputs.integration_suites);
+    } catch {
+      throw new CIGateError("Invalid integration plan");
+    }
+    if (
+      !Array.isArray(selected) ||
+      !selected.length ||
+      selected.some((name) => !integrationSuites.includes(name))
+    )
+      throw new CIGateError("Invalid integration plan");
+  }
   const expected = {
     typecheck: outputs.typecheck === "true",
     integrations: outputs.integrations === "true",

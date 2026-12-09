@@ -75,6 +75,16 @@ describe("Header", () => {
     ).not.toHaveAttribute("aria-current");
   });
 
+  it("renders a single shared HackerAI logo link across desktop and mobile", () => {
+    const { container } = render(<Header publicRedesign />);
+
+    const homeLinks = screen.getAllByRole("link", { name: "HackerAI home" });
+    expect(homeLinks).toHaveLength(1);
+    expect(
+      container.querySelectorAll('svg[viewBox="0 0 512 512"]'),
+    ).toHaveLength(1);
+  });
+
   it("offers direct sign in in the redesigned mobile menu", async () => {
     const user = userEvent.setup();
     render(<Header currentPath="/pricing" publicRedesign />);

@@ -47,6 +47,7 @@ jest.mock("@/lib/auth/get-user-id", () => ({
 
 jest.mock("@/lib/db/actions", () => ({
   getChatById: mockGetChatById,
+  getChatStatusForBackend: mockGetChatById,
   setActiveTriggerRun: mockSetActiveTriggerRun,
 }));
 
@@ -260,7 +261,10 @@ describe("agent resume route", () => {
       publicAccessToken: "run-token",
       approvalSessionPublicAccessToken: "approval-session-token",
     });
-    expect(mockRunsRetrieve).toHaveBeenCalledWith("run-auto-review-1");
+    expect(mockRunsRetrieve).toHaveBeenCalledWith(
+      "run-auto-review-1",
+      expect.objectContaining({ prepareData: expect.any(Function) }),
+    );
     expect(mockCreatePublicToken).toHaveBeenNthCalledWith(1, {
       scopes: { read: { runs: ["run-auto-review-1"] } },
       expirationTime: "6h",

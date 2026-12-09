@@ -181,6 +181,13 @@ describe("PostHogProvider", () => {
         capture_pageview: false,
         autocapture: false,
         advanced_disable_feature_flags: true,
+        disable_surveys: true,
+        disable_conversations: true,
+        disable_product_tours: true,
+        capture_dead_clicks: false,
+        capture_performance: false,
+        enable_heatmaps: false,
+        disable_external_dependency_loading: false,
       }),
     );
     expect(posthog.set_config).not.toHaveBeenCalled();
@@ -2855,5 +2862,46 @@ describe("React boundary failure context", () => {
       hackerai_react_boundary_recent_catch_state: "unavailable",
       hackerai_react_boundary_chat_content_mounted: false,
     });
+  });
+
+  it("blocks external PostHog script loading when session recording is ineligible", async () => {
+    mockUseGlobalState.mockReturnValue({
+      subscription: "free",
+    });
+    const posthog = {
+      __loaded: false,
+      init: jest.fn(),
+      set_config: jest.fn(),
+      opt_in_capturing: jest.fn(),
+      has_opted_out_capturing: jest.fn(() => false),
+      identify: jest.fn(),
+      sessionRecordingStarted: jest.fn(() => false),
+      startSessionRecording: jest.fn(),
+      stopSessionRecording: jest.fn(),
+      reset: jest.fn(),
+      opt_out_capturing: jest.fn(),
+    };
+    mockLoadPostHogClient.mockResolvedValue(posthog);
+
+    render(
+      <PostHogProvider analyticsAllowed>
+        <div>child</div>
+      </PostHogProvider>,
+    );
+
+    await waitFor(() => expect(posthog.init).toHaveBeenCalledTimes(1));
+    expect(posthog.init).toHaveBeenCalledWith(
+      "phc_test",
+      expect.objectContaining({
+        disable_surveys: true,
+        disable_conversations: true,
+        disable_product_tours: true,
+        capture_dead_clicks: false,
+        capture_performance: false,
+        enable_heatmaps: false,
+        disable_external_dependency_loading: true,
+      }),
+    );
+    expect(posthog.startSessionRecording).not.toHaveBeenCalled();
   });
 });

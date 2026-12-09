@@ -3258,6 +3258,228 @@ describe("getMessagesByChatId", () => {
     },
   );
 
+  it("merges slim restageable local-desktop user messages into authoritative Convex history on regenerate", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const oldUser = {
+      id: "old-user",
+      role: "user" as const,
+      parts: [{ type: "text" as const, text: "earlier turn" }],
+    };
+    const oldAssistant = {
+      id: "old-assistant",
+      role: "assistant" as const,
+      parts: [{ type: "text" as const, text: "earlier tool output" }],
+    };
+    const storedUser2 = {
+      id: "user-2",
+      role: "user" as const,
+      parts: [
+        { type: "text" as const, text: "analyze fixture" },
+        {
+          type: "file" as const,
+          mediaType: "text/plain",
+          url: "",
+          storage: "local-desktop",
+          localAttachmentId: "fixture",
+        },
+      ],
+    };
+    const clientUser2WithLocalPath = {
+      ...storedUser2,
+      parts: [
+        { type: "text" as const, text: "analyze fixture" },
+        {
+          type: "file" as const,
+          mediaType: "text/plain",
+          url: "",
+          storage: "local-desktop",
+          localAttachmentId: "fixture",
+          localPath: "/fixtures/notes.txt",
+        },
+      ],
+    };
+    const staleTrailingAssistant = {
+      id: "assistant-2",
+      role: "assistant" as const,
+      parts: [{ type: "text" as const, text: "answer being regenerated" }],
+    };
+
+    mockQuery
+      .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" })
+      .mockResolvedValueOnce({
+        page: [staleTrailingAssistant, storedUser2, oldAssistant, oldUser],
+        isDone: true,
+        continueCursor: null,
+      });
+
+    const result = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      mode: "agent",
+      regenerate: true,
+      newMessages: [clientUser2WithLocalPath],
+      useClientMessagesForRegenerate: true,
+    });
+
+    expect(result.truncatedMessages).toEqual([
+      oldUser,
+      oldAssistant,
+      clientUser2WithLocalPath,
+    ]);
+  });
+
+  it("preserves backend providerMetadata on assistant messages during local-desktop regenerate even when client history was stripped", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const storedUserWithLocalFile = {
+      id: "user-1",
+      role: "user" as const,
+      parts: [
+        { type: "text" as const, text: "analyze file" },
+        {
+          type: "file" as const,
+          mediaType: "text/plain",
+          url: "",
+          storage: "local-desktop",
+          localAttachmentId: "att-1",
+        },
+      ],
+    };
+    const clientUserWithLocalFile = {
+      ...storedUserWithLocalFile,
+      parts: [
+        { type: "text" as const, text: "analyze file" },
+        {
+          type: "file" as const,
+          mediaType: "text/plain",
+          url: "",
+          storage: "local-desktop",
+          localAttachmentId: "att-1",
+          localPath: "/Users/me/report.txt",
+        },
+      ],
+    };
+    const strippedClientAssistant = {
+      id: "assistant-1",
+      role: "assistant" as const,
+      parts: [
+        { type: "reasoning" as const, text: "checking auth" },
+        {
+          type: "tool-file" as const,
+          toolCallId: "call-1",
+          state: "output-available" as const,
+          input: { action: "read", path: "/app/a.ts" },
+          output: { content: "     1|ok" },
+        },
+        { type: "text" as const, text: "done" },
+      ],
+    };
+    const backendAssistantWithMetadata = {
+      id: "assistant-1",
+      role: "assistant" as const,
+      parts: [
+        {
+          type: "reasoning" as const,
+          text: "checking auth",
+          providerMetadata: { google: { thoughtSignature: "sig-reasoning" } },
+        },
+        {
+          type: "tool-file" as const,
+          toolCallId: "call-1",
+          state: "output-available" as const,
+          input: { action: "read", path: "/app/a.ts" },
+          output: { content: "     1|ok" },
+          callProviderMetadata: { google: { thoughtSignature: "sig-call" } },
+          resultProviderMetadata: { openai: { itemId: "rs_123" } },
+        },
+        {
+          type: "text" as const,
+          text: "done",
+          providerMetadata: { openai: { itemId: "msg_123" } },
+        },
+      ],
+    };
+    const followUpUser = {
+      id: "user-2",
+      role: "user" as const,
+      parts: [{ type: "text" as const, text: "try again" }],
+    };
+
+    mockQuery
+      .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" })
+      .mockResolvedValueOnce({
+        page: [
+          followUpUser,
+          backendAssistantWithMetadata,
+          storedUserWithLocalFile,
+        ],
+        isDone: true,
+        continueCursor: null,
+      });
+
+    const result = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      mode: "agent",
+      regenerate: true,
+      useClientMessagesForRegenerate: true,
+      newMessages: [
+        clientUserWithLocalFile,
+        strippedClientAssistant,
+        followUpUser,
+      ] as any,
+    });
+
+    expect(result.truncatedMessages).toHaveLength(3);
+    expect((result.truncatedMessages[0].parts[1] as any).localPath).toBe(
+      "/Users/me/report.txt",
+    );
+    expect(result.truncatedMessages[1].parts).toEqual(
+      backendAssistantWithMetadata.parts,
+    );
+  });
+
+  it("rejects minimal-payload local-desktop regeneration when authoritative Convex history cannot be read", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const user1WithLocalPath = {
+      id: "user-1",
+      role: "user" as const,
+      parts: [
+        { type: "text" as const, text: "scan target" },
+        {
+          type: "file" as const,
+          mediaType: "text/plain",
+          url: "",
+          storage: "local-desktop",
+          localAttachmentId: "fixture",
+          localPath: "/fixtures/notes.txt",
+        },
+      ],
+    };
+    const user2 = {
+      id: "user-2",
+      role: "user" as const,
+      parts: [{ type: "text" as const, text: "summarize the findings above" }],
+    };
+
+    mockQuery
+      .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" })
+      .mockRejectedValue(new Error("Convex backend unavailable"));
+
+    await expect(
+      getMessagesByChatId({
+        chatId: "chat-1",
+        userId: "user-1",
+        subscription: "pro",
+        mode: "ask",
+        regenerate: true,
+        newMessages: [user1WithLocalPath, user2],
+        useClientMessagesForRegenerate: true,
+      }),
+    ).rejects.toThrow(/messages\.getMessagesPageForBackend|database/i);
+  });
+
   it("does not append client history older than the fetched page", async () => {
     const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
     const message = (id: string) => ({

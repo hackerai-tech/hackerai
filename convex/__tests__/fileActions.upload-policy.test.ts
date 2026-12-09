@@ -439,7 +439,11 @@ describe("fileActions saveFile upload policy", () => {
 
     expect(ctx.runMutation).toHaveBeenCalledWith(
       "internal.fileStorage.saveFileToDb",
-      expect.objectContaining({ s3Key: "users/user123/photo.jpg" }),
+      expect.objectContaining({
+        s3Key: "users/user123/photo.jpg",
+        imageValidated: true,
+        validatedMediaType: "image/png",
+      }),
     );
   });
 

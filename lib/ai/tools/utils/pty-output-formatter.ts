@@ -231,18 +231,59 @@ export async function cleanPtyForUI(
   return fallbackClean(text);
 }
 
+export const MAX_PERSISTED_RAW_SNAPSHOT_BYTES = 32 * 1024;
+const ANSI_ESCAPE_RE = /[\x1B\x9B]/;
+
+/**
+ * Returns the UTF-8-safe tail of `bytes`, bounded to at most `maxBytes`.
+ */
+export function slicePtyTailBytes(
+  bytes: Uint8Array,
+  maxBytes: number = MAX_PERSISTED_RAW_SNAPSHOT_BYTES,
+): Uint8Array {
+  if (bytes.byteLength <= maxBytes) return bytes;
+  const tail = bytes.subarray(bytes.byteLength - maxBytes);
+  let offset = 0;
+  // Advance past any UTF-8 continuation bytes (10xxxxxx) so decoding stays valid.
+  while (offset < tail.byteLength && (tail[offset] & 0xc0) === 0x80) {
+    offset += 1;
+  }
+  return tail.subarray(offset);
+}
+
+/**
+ * Shapes `rawSnapshot` for streaming/persistence:
+ * - Omit when `raw` has no ANSI escape sequences (identical to `sessionSnapshot`).
+ * - Cap to a clean UTF-8 tail <= `maxBytes` (default 32 KiB) when ANSI codes exist.
+ */
+export function formatPersistedRawSnapshot(
+  raw: string,
+  maxBytes: number = MAX_PERSISTED_RAW_SNAPSHOT_BYTES,
+): string | undefined {
+  if (!raw || !ANSI_ESCAPE_RE.test(raw)) return undefined;
+  const encoded = new TextEncoder().encode(raw);
+  if (encoded.byteLength <= maxBytes) return raw;
+  let sliced = slicePtyTailBytes(encoded, maxBytes);
+  const firstNewline = sliced.indexOf(0x0a);
+  if (firstNewline >= 0 && firstNewline + 1 < sliced.byteLength) {
+    sliced = sliced.subarray(firstNewline + 1);
+  }
+  return new TextDecoder().decode(sliced);
+}
+
 interface SnapshotSource {
   snapshot(session: { sessionId: string; chatId: string }): Uint8Array;
 }
 
-/** Returns both raw and cleaned snapshots for persistence. */
+/** Returns cleaned snapshot and optional capped raw ANSI snapshot for persistence. */
 export async function getSessionSnapshots(
   mgr: SnapshotSource,
   session: { sessionId: string; chatId: string },
   logContext?: PtyParserLogContext,
-): Promise<{ raw: string; cleaned: string }> {
+): Promise<{ raw?: string; cleaned: string }> {
   const bytes = mgr.snapshot(session);
-  const raw = new TextDecoder().decode(bytes);
-  const cleaned = await cleanPtyForUI(raw, logContext);
-  return { raw, cleaned };
+  const rawText = new TextDecoder().decode(bytes);
+  const cleaned = await cleanPtyForUI(rawText, logContext);
+  const raw = formatPersistedRawSnapshot(rawText);
+  return { ...(raw !== undefined ? { raw } : {}), cleaned };
 }

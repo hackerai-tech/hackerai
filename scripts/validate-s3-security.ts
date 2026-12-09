@@ -283,14 +283,45 @@ async function validateCorsConfiguration(): Promise<ValidationResult> {
       const rules = response.CORSRules!;
       const allowedOrigins = rules.flatMap((rule) => rule.AllowedOrigins || []);
       const allowedMethods = rules.flatMap((rule) => rule.AllowedMethods || []);
+      const getRules = rules.filter((rule) =>
+        (rule.AllowedMethods || []).some(
+          (method) => method.toUpperCase() === "GET",
+        ),
+      );
+      const warnings: string[] = [];
+      if (allowedOrigins.includes("*")) {
+        warnings.push(
+          "CORS allows all origins (*). Consider restricting to specific application domains.",
+        );
+      }
+      for (const rule of getRules) {
+        const ruleOrigins = (
+          rule.AllowedOrigins?.length ? rule.AllowedOrigins : ["<unspecified>"]
+        ).join(", ");
+        const allowsRange = (rule.AllowedHeaders || []).some(
+          (header) => header === "*" || header.toLowerCase() === "range",
+        );
+        const exposesContentRange = (rule.ExposeHeaders || []).some(
+          (header) =>
+            header === "*" || header.toLowerCase() === "content-range",
+        );
+        if (!allowsRange) {
+          warnings.push(
+            `CORS GET rule for origin(s) [${ruleOrigins}] omits "Range" (or "*") in AllowedHeaders; while simple single-range requests are CORS-safelisted in Fetch, allowing "Range" is recommended for compatibility with clients that preflight.`,
+          );
+        }
+        if (!exposesContentRange) {
+          warnings.push(
+            `CORS GET rule for origin(s) [${ruleOrigins}] omits "Content-Range" in ExposeHeaders, so browser Range previews for those origins cannot read total object size from response headers.`,
+          );
+        }
+      }
 
       return {
         name: "CORS Configuration",
         passed: true,
         message: `CORS is configured with ${rules.length} rule(s). Allowed origins: ${allowedOrigins.join(", ")}. Allowed methods: ${allowedMethods.join(", ")}.`,
-        warning: allowedOrigins.includes("*")
-          ? "CORS allows all origins (*). Consider restricting to specific application domains."
-          : undefined,
+        warning: warnings.length > 0 ? warnings.join(" ") : undefined,
       };
     } else {
       return {

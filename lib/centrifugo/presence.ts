@@ -1,5 +1,6 @@
 type PresenceClientInfo = {
   connInfo?: unknown;
+  conn_info?: unknown;
   info?: unknown;
 };
 
@@ -66,6 +67,7 @@ export const getConnectionIdFromPresenceClient = (
 
   return (
     getConnectionIdFromInfo(client.connInfo) ??
+    getConnectionIdFromInfo(client.conn_info) ??
     getConnectionIdFromInfo(client.info)
   );
 };

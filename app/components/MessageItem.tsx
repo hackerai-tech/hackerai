@@ -83,6 +83,8 @@ interface MessageItemProps {
   continueDisabledReason?: string;
   /** The stopped run's own computer is connected again. */
   stoppedComputerReconnected?: boolean;
+  /** The stopped run continues by itself once its computer is back. */
+  stoppedRunAutoContinues?: boolean;
   mode?: ChatMode;
   branchedFromChatId?: string;
   branchedFromChatTitle?: string;
@@ -135,6 +137,8 @@ function areMessageItemPropsEqual(
   if (prev.finishReason !== next.finishReason) return false;
   if (prev.continueDisabledReason !== next.continueDisabledReason) return false;
   if (prev.stoppedComputerReconnected !== next.stoppedComputerReconnected)
+    return false;
+  if (prev.stoppedRunAutoContinues !== next.stoppedRunAutoContinues)
     return false;
   if (prev.onContinue !== next.onContinue) return false;
   if (prev.mode !== next.mode) return false;
@@ -218,6 +222,7 @@ export const MessageItem = memo(function MessageItem({
   finishReason,
   continueDisabledReason,
   stoppedComputerReconnected,
+  stoppedRunAutoContinues,
   mode,
   branchedFromChatId,
   branchedFromChatTitle,
@@ -796,6 +801,7 @@ export const MessageItem = memo(function MessageItem({
               }
               continueDisabledReason={continueDisabledReason}
               stoppedComputerReconnected={stoppedComputerReconnected}
+              stoppedRunAutoContinues={stoppedRunAutoContinues}
               status={status}
               mode={mode}
               agentRunSpendCapPremiumContinuationAllowed={

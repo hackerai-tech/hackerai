@@ -1,26 +1,81 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useConvex, useMutation } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { SharedMessages, type SharedMessage } from "./SharedMessages";
 import { Loader2, AlertCircle } from "lucide-react";
 import { SharedChatProvider, useSharedChatContext } from "./SharedChatContext";
-import { ComputerSidebarBase } from "@/app/components/ComputerSidebar";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import Header from "@/app/components/Header";
 import ChatHeader from "@/app/components/ChatHeader";
-import { KeyboardShortcuts } from "@/app/components/KeyboardShortcuts";
-import MainSidebar from "@/app/components/Sidebar";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import { useComposerInput } from "@/app/contexts/ComposerState";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ChatInput } from "@/app/components/ChatInput";
 import { upsertDraft } from "@/lib/utils/client-storage";
 import { formatTaskTitle } from "@/app/utils/task-ui-copy";
+
+// Keep heavy authenticated/interactive panels out of the initial read-only share bundle.
+const ComputerSidebarBase = dynamic(
+  () =>
+    import("@/app/components/ComputerSidebar").then(
+      (module) => module.ComputerSidebarBase,
+    ),
+  { ssr: false },
+);
+
+const MainSidebar = dynamic(
+  () =>
+    import("@/app/components/Sidebar").then((module) => {
+      const LoadedSidebar = module.default;
+      return function DynamicMainSidebar({
+        autoFocusOnMount,
+        ...props
+      }: React.ComponentProps<typeof LoadedSidebar> & {
+        autoFocusOnMount?: boolean;
+      }) {
+        const containerRef = useRef<HTMLDivElement>(null);
+
+        useEffect(() => {
+          if (!autoFocusOnMount) return;
+          const container = containerRef.current;
+          if (!container || container.contains(document.activeElement)) return;
+          const firstFocusable = container.querySelector<HTMLElement>(
+            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          );
+          firstFocusable?.focus();
+        }, [autoFocusOnMount]);
+
+        if (!autoFocusOnMount) {
+          return <LoadedSidebar {...props} />;
+        }
+
+        return (
+          <div ref={containerRef} className="contents">
+            <LoadedSidebar {...props} />
+          </div>
+        );
+      };
+    }),
+  { ssr: false },
+);
+
+const ChatInput = dynamic(
+  () => import("@/app/components/ChatInput").then((module) => module.ChatInput),
+  { ssr: false },
+);
+
+const KeyboardShortcuts = dynamic(
+  () =>
+    import("@/app/components/KeyboardShortcuts").then(
+      (module) => module.KeyboardShortcuts,
+    ),
+  { ssr: false },
+);
 
 // Desktop wrapper component that connects ComputerSidebarBase to SharedChatContext
 function SharedComputerSidebarDesktop({
@@ -102,6 +157,11 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
   const isMobile = useIsMobile();
   const { user, loading: authLoading } = useAuth();
   const { chatSidebarOpen, setChatSidebarOpen } = useGlobalState();
+  const [hasOpenedMobileSidebar, setHasOpenedMobileSidebar] =
+    useState(chatSidebarOpen);
+  if (chatSidebarOpen && !hasOpenedMobileSidebar) {
+    setHasOpenedMobileSidebar(true);
+  }
   const input = useComposerInput();
   const router = useRouter();
   const convex = useConvex();
@@ -355,10 +415,13 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
               }}
             >
               <SheetTitle className="sr-only">Task sidebar</SheetTitle>
-              <MainSidebar
-                isMobileOverlay
-                onClose={() => setChatSidebarOpen(false)}
-              />
+              {hasOpenedMobileSidebar && (
+                <MainSidebar
+                  isMobileOverlay
+                  autoFocusOnMount
+                  onClose={() => setChatSidebarOpen(false)}
+                />
+              )}
             </SheetContent>
           </Sheet>
         )}

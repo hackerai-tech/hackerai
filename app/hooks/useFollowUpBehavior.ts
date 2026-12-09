@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import type { QueueBehavior } from "@/types/chat";
 
 type LegacyQueueBehavior = Exclude<QueueBehavior, "steer">;
@@ -27,9 +27,9 @@ const write = (key: string, value: string) => {
 };
 
 /**
- * What Enter does while an Agent run is working. With mid-run steering
- * available, the default is to steer; an explicit choice always wins, and an
- * existing "Stop & send" choice is kept.
+ * What Enter does while an Agent run is working. Mid-run steering is GA for
+ * signed-in users, so the default is to steer; an explicit choice always wins,
+ * and an existing "Stop & send" choice is kept.
  */
 export function useFollowUpBehavior(userId: string | undefined) {
   const [legacy, setLegacy] = useState<LegacyQueueBehavior>(() =>
@@ -41,33 +41,7 @@ export function useFollowUpBehavior(userId: string | undefined) {
       ? saved
       : null;
   });
-  const [availability, setAvailability] = useState<{
-    userId: string;
-    enabled: boolean;
-  } | null>(null);
-  const agentSteeringEnabled =
-    !!userId && availability?.userId === userId && availability.enabled;
-
-  useEffect(() => {
-    if (!userId) return;
-    let cancelled = false;
-    fetch("/api/experiments/agent-steering", {
-      credentials: "same-origin",
-      cache: "no-store",
-    })
-      .then(async (response) =>
-        response.ok
-          ? ((await response.json()) as { enabled?: unknown }).enabled === true
-          : false,
-      )
-      .catch(() => false)
-      .then((enabled) => {
-        if (!cancelled) setAvailability({ userId, enabled });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [userId]);
+  const agentSteeringEnabled = Boolean(userId);
 
   const queueBehavior: QueueBehavior = agentSteeringEnabled
     ? (explicit ?? (legacy === "stop-and-send" ? "stop-and-send" : "steer"))

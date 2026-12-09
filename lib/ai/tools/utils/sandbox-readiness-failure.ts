@@ -18,6 +18,10 @@ export function classifySandboxReadinessFailureSignal(
   ) {
     return classifySandboxReadinessFailureSignal(error.cause);
   }
+  // e2b 2.67 wraps a dropped connection whose health probe also failed; older
+  // SDKs surfaced the transport error itself.
+  if (error.name === "SandboxUnreachableError" && error.cause instanceof Error)
+    return classifySandboxReadinessFailureSignal(error.cause);
 
   // The acquisition boundary deliberately replaces provider prose with safe
   // copy. Classify its finite diagnostics, not that replacement message.
@@ -66,6 +70,9 @@ export function classifySandboxReadinessFailureSignal(
   }
   if (
     name.includes("timeout") ||
+    // e2b 2.67's TimeoutError subclasses for a sandbox the proxy cannot serve.
+    name === "sandboxnotrunningerror" ||
+    name === "sandboxunreachableerror" ||
     message.includes("timed out") ||
     message.includes("aborted due to timeout")
   ) {

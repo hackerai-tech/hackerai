@@ -66,6 +66,10 @@ it.each(["agent", "ask"] as const)(
       ],
     });
     expect(mockQuery).toHaveBeenCalledTimes(3);
+    expect(mockQuery.mock.calls[2][1]).toMatchObject({
+      chatId: "chat-test",
+      stopAtMessageId: "old-assistant",
+    });
     expect(result.chat?.todos).toEqual(todos);
     const context = JSON.stringify(result.truncatedMessages);
     expect(context).toContain("<context_summary>");

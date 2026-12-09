@@ -6,7 +6,11 @@ import {
   renderHook,
   screen,
 } from "@testing-library/react";
-import { useAction } from "convex/react";
+import {
+  resetMockConvexAuth,
+  setMockConvexAuth,
+  useAction,
+} from "convex/react";
 import type { ComponentProps } from "react";
 import { FileUrlCacheProvider } from "@/app/contexts/FileUrlCacheContext";
 import { useFileUrlCache } from "@/app/hooks/useFileUrlCache";
@@ -129,6 +133,7 @@ describe("FilePartRenderer", () => {
 
     afterEach(() => {
       global.fetch = originalFetch;
+      resetMockConvexAuth();
       jest.restoreAllMocks();
     });
 
@@ -221,6 +226,43 @@ describe("FilePartRenderer", () => {
         screen.queryByRole("button", { name: "Download report.txt" }),
       ).not.toBeInTheDocument();
     });
+
+    it("keeps a stored file's card usable while the session loads", async () => {
+      setMockConvexAuth({ isLoading: true });
+      renderWithCache(part);
+
+      await clickDownload();
+
+      expect(mockGetFileUrlAction).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledWith(
+        "Reconnecting. Try the download again in a moment.",
+      );
+      expect(
+        screen.queryByText("Failed to get download URL"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Download report.txt" }),
+      ).toBeEnabled();
+    });
+
+    it.each([
+      { name: "a cached URL", cached: true, fileId: part.fileId },
+      { name: "a direct URL", cached: false, fileId: undefined },
+    ])(
+      "downloads $name while the session loads",
+      async ({ cached, fileId }) => {
+        if (cached) cache.set("file-1", freshUrl);
+        setMockConvexAuth({ isLoading: true });
+        renderWithCache({ ...part, fileId });
+
+        await clickDownload();
+
+        expect(mockGetFileUrlAction).not.toHaveBeenCalled();
+        expect(fetchMock).toHaveBeenCalledWith(cached ? freshUrl : oldUrl);
+        expect(startBlobDownload).toHaveBeenCalledWith(blob, "report.txt");
+      },
+    );
 
     it("downloads a stored DNG original through the file card without fetching an inline preview", async () => {
       const original = new Blob(["raw sensor bytes"], {

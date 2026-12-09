@@ -23,7 +23,7 @@ export function BlockedChatBillingRecovery({
     error,
     isLoading,
     isValidating,
-    mutate,
+    checkFresh,
     authLoading,
     user,
     scopeKey,
@@ -66,7 +66,7 @@ export function BlockedChatBillingRecovery({
               size="sm"
               variant="outline"
               disabled={isValidating}
-              onClick={() => void mutate()}
+              onClick={() => void checkFresh()}
             >
               Check again
             </Button>
@@ -93,7 +93,7 @@ export function BlockedChatBillingRecovery({
         subscription={subscription}
         surface="blocked_chat"
         scopeKey={scopeKey}
-        onCheck={() => mutate()}
+        onCheck={() => checkFresh()}
       />
       {!needsBillingRecovery && children}
     </>

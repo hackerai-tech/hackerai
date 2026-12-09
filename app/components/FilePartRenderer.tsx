@@ -22,6 +22,8 @@ import { useAttachmentDownload } from "../hooks/useAttachmentDownload";
 import { useS3ActionDiagnostics } from "../hooks/useS3ActionDiagnostics";
 import { isAbortError } from "../hooks/useFileUrlCache";
 
+const IMAGE_PREFETCH_ROOT_MARGIN = "300px";
+
 const FilePartRendererComponent = ({
   part,
   partIndex,
@@ -53,15 +55,52 @@ const FilePartRendererComponent = ({
     return part.url || null;
   });
   const [urlError, setUrlError] = useState<string | null>(null);
+  const [isNearViewport, setIsNearViewport] = useState(
+    () => typeof IntersectionObserver === "undefined",
+  );
+  const [placeholderNode, setPlaceholderNode] = useState<HTMLDivElement | null>(
+    null,
+  );
 
   const fileName = part.name || part.filename;
   const showsInlineImage = canPreviewImageInline(part.mediaType, fileName);
+  const canLoadImage =
+    isNearViewport ||
+    !part.fileId ||
+    Boolean(fileUrl) ||
+    Boolean(fileUrlCache?.getCachedUrl(part.fileId));
 
-  // Fetch URL ONLY for images (inline display) - non-images are fetched lazily
-  // on click. Dependencies stay stable while a reply streams; a new file,
-  // authentication state or remount loads again, from the cache when fresh.
+  // Defer signing and downloading off-screen chat images until they scroll near
+  // the viewport, avoiding eager multi-MB fetches across long chat histories.
   useEffect(() => {
-    if (!showsInlineImage) {
+    if (
+      !showsInlineImage ||
+      canLoadImage ||
+      !placeholderNode ||
+      typeof IntersectionObserver !== "function"
+    ) {
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setIsNearViewport(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: IMAGE_PREFETCH_ROOT_MARGIN },
+    );
+
+    observer.observe(placeholderNode);
+    return () => observer.disconnect();
+  }, [showsInlineImage, canLoadImage, placeholderNode]);
+
+  // Fetch URL ONLY for near-viewport images (inline display) - non-images are
+  // fetched lazily on click. Dependencies stay stable while a reply streams; a
+  // new file, authentication state or remount loads again, from cache when fresh.
+  useEffect(() => {
+    if (!showsInlineImage || !canLoadImage) {
       return;
     }
 
@@ -135,7 +174,14 @@ const FilePartRendererComponent = ({
       current = false;
     };
     // fileUrlCacheRef is a ref, so it doesn't need to be in deps
-  }, [part.url, part.fileId, showsInlineImage, getFileUrlAction, loadImageUrl]);
+  }, [
+    part.url,
+    part.fileId,
+    showsInlineImage,
+    canLoadImage,
+    getFileUrlAction,
+    loadImageUrl,
+  ]);
 
   // Non-images are fetched lazily on click through the shared download owner.
   const handleNonImageFileClick = useCallback(
@@ -271,7 +317,11 @@ const FilePartRendererComponent = ({
               : "h-36 w-36 max-w-64";
 
             return (
-              <div key={partId} className="overflow-hidden rounded-lg">
+              <div
+                key={partId}
+                ref={setPlaceholderNode}
+                className="overflow-hidden rounded-lg"
+              >
                 <div
                   className={`${loadingClass} bg-token-main-surface-secondary text-token-text-tertiary relative flex items-center justify-center overflow-hidden rounded-lg`}
                   aria-label={`Loading ${part.name || part.filename || "image"}`}
@@ -331,6 +381,8 @@ const FilePartRendererComponent = ({
                   alt={altText}
                   width={902}
                   height={2048}
+                  loading="lazy"
+                  decoding="async"
                   className={imageClass}
                   style={{ maxWidth: "100%", height: "auto" }}
                 />

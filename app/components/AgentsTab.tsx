@@ -1,6 +1,7 @@
 "use client";
 
 import { CloudNetworkSettings } from "./CloudNetworkSettings";
+import { CloudWorkspaceSizeSetting } from "./CloudWorkspaceSizeSetting";
 
 import {
   Select,
@@ -85,6 +86,8 @@ const AgentsTab = () => {
       <KeepAwakeSetting />
 
       <DesktopManualResumeSetting />
+
+      {subscription !== "free" && <CloudWorkspaceSizeSetting />}
 
       {subscription !== "free" && <CloudNetworkSettings />}
 

@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
   mkdirSync,
+  readFileSync,
   writeFileSync,
   renameSync,
   rmSync,
@@ -13,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   changedSince,
+  integrationSuites,
   selectPlan,
   planForEvent,
   planOutputs,
@@ -108,7 +110,96 @@ test("a committed frontend edit uses related tests even when the working tree is
     coverage: false,
     paths: changedSince(base, fixture.cwd),
   });
+  assert.ok(args.includes("--maxWorkers=4"));
   assert.deepEqual(args.slice(-2), ["--findRelatedTests", "app/view.tsx"]);
+});
+
+test("components, hooks, snapshots, scripts, and inert README/doc assets avoid unnecessary full fallbacks", () => {
+  for (const path of ["components/ui/button.tsx", "hooks/use-mobile.ts"]) {
+    const plan = selectPlan([path], { exists: () => true });
+    assert.equal(plan.jest, "related", path);
+    assert.equal(plan.typecheck, true, path);
+    assert.equal(plan.lint, true, path);
+    assert.equal(plan.lintFull, false, path);
+    assert.deepEqual(plan.integrations, [], path);
+    assert.deepEqual(plan.languages, ["javascript-typescript"], path);
+  }
+  const markdownUi = selectPlan(["app/components/MemoizedMarkdown.tsx"], {
+    exists: () => true,
+  });
+  assert.equal(markdownUi.jest, "related");
+  assert.deepEqual(markdownUi.tooling, ["markdown"]);
+
+  for (const path of [
+    "docs/screenshots/demo.png",
+    "e2b/README.md",
+    "packages/local/README.md",
+    "packages/desktop/README.md",
+    "scripts/egress/README.md",
+  ]) {
+    const inert = selectPlan([path]);
+    assert.equal(inert.jest, "none", path);
+    assert.equal(inert.typecheck, false, path);
+    assert.equal(inert.lint, false, path);
+    assert.deepEqual(inert.integrations, [], path);
+    assert.deepEqual(inert.tooling, [], path);
+    assert.deepEqual(inert.languages, [], path);
+  }
+
+  const testOnly = selectPlan([
+    "lib/sandbox/__tests__/cloud-workspace-files.test.ts",
+  ]);
+  assert.equal(testOnly.jest, "full");
+  assert.equal(testOnly.typecheck, true);
+  assert.equal(testOnly.lint, true);
+  assert.equal(testOnly.lintFull, false);
+  assert.deepEqual(testOnly.integrations, ["redis"]);
+  assert.deepEqual(testOnly.languages, []);
+
+  const withProd = selectPlan([
+    "lib/sandbox/__tests__/cloud-workspace-files.test.ts",
+    "lib/sandbox/cloud-workspace-files.ts",
+  ]);
+  assert.deepEqual(withProd.languages, ["javascript-typescript"]);
+
+  const snapshot = selectPlan([
+    "lib/ai/tools/__tests__/__snapshots__/finding-bounty-report.test.ts.snap",
+  ]);
+  assert.equal(snapshot.jest, "full");
+  assert.deepEqual(snapshot.languages, []);
+
+  const envTemplate = selectPlan([".env.local.example"]);
+  assert.equal(envTemplate.jest, "full");
+  assert.deepEqual(envTemplate.integrations, []);
+  assert.deepEqual(envTemplate.languages, []);
+
+  const tsScript = selectPlan(["scripts/setup.ts"]);
+  assert.equal(tsScript.jest, "full");
+  assert.equal(tsScript.typecheck, true);
+  assert.equal(tsScript.lintFull, false);
+  assert.deepEqual(tsScript.integrations, []);
+  assert.deepEqual(tsScript.languages, ["javascript-typescript"]);
+
+  const redisScript = selectPlan([
+    "scripts/verify-cloud-recovery-admission.mjs",
+  ]);
+  assert.deepEqual(redisScript.integrations, ["redis"]);
+  assert.deepEqual(redisScript.languages, ["javascript-typescript"]);
+
+  const egressChange = selectPlan(["scripts/egress/collector.py"]);
+  assert.deepEqual(egressChange.integrations, ["egress"]);
+  assert.equal(planOutputs(egressChange).integration_needs_node, "false");
+  assert.deepEqual(egressChange.languages, ["python"]);
+
+  const buildChange = selectPlan(["scripts/build.mjs"]);
+  assert.deepEqual(buildChange.integrations, ["build"]);
+  assert.equal(planOutputs(buildChange).integration_needs_node, "true");
+  assert.deepEqual(buildChange.languages, ["javascript-typescript"]);
+
+  const desktopWeb = selectPlan(["packages/desktop/scripts/build.js"]);
+  assert.equal(desktopWeb.jest, "full");
+  assert.deepEqual(desktopWeb.integrations, []);
+  assert.deepEqual(desktopWeb.languages, ["javascript-typescript"]);
 });
 
 test("missing history, shared configuration and unknown executable paths retain all checks", () => {
@@ -121,6 +212,7 @@ test("missing history, shared configuration and unknown executable paths retain 
     "pnpm-lock.yaml",
     "jest.config.ts",
     ".github/workflows/test.yml",
+    ".github/codeql/codeql-config.yml",
     "scripts/testing/ci.mjs",
     "docker/install_trivy.sh",
     "docs/helper.py",
@@ -137,7 +229,7 @@ test("missing history, shared configuration and unknown executable paths retain 
   }
 });
 
-test("shared runtime and desktop changes retain their safety integrations and security languages", () => {
+test("shared runtime and desktop changes retain their scoped safety integrations and security languages", () => {
   for (const path of [
     "convex/chat.ts",
     "trigger/agent.ts",
@@ -148,15 +240,15 @@ test("shared runtime and desktop changes retain their safety integrations and se
   ]) {
     const plan = selectPlan([path]);
     assert.equal(plan.jest, "full", path);
-    assert.equal(plan.integrations, true, path);
+    assert.deepEqual(plan.integrations, ["redis"], path);
     assert.equal(plan.typecheck, true, path);
+    assert.equal(plan.lintFull, false, path);
     assert.ok(plan.languages.includes("javascript-typescript"), path);
   }
-  assert.ok(
-    selectPlan(["packages/desktop/src-tauri/src/main.rs"]).languages.includes(
-      "rust",
-    ),
-  );
+  const rustPlan = selectPlan(["packages/desktop/src-tauri/src/main.rs"]);
+  assert.deepEqual(rustPlan.integrations, ["desktop-linux"]);
+  assert.deepEqual(rustPlan.languages, ["rust"]);
+  assert.equal(planOutputs(rustPlan).integration_needs_node, "false");
 });
 
 test("executable skill tooling is covered while ordinary prose can skip runtime jobs", () => {
@@ -174,7 +266,7 @@ test("executable skill tooling is covered while ordinary prose can skip runtime 
     assert.equal(prose.jest, "none");
     assert.equal(prose.typecheck, false);
     assert.equal(prose.lint, false);
-    assert.equal(prose.integrations, false);
+    assert.deepEqual(prose.integrations, []);
     assert.deepEqual(prose.tooling, []);
     assert.deepEqual(prose.languages, []);
   }
@@ -184,6 +276,8 @@ test("main and nightly retain full coverage; manual runs retain the complete PR 
   for (const event of ["push", "schedule", "workflow_dispatch"]) {
     const plan = planForEvent({ GITHUB_EVENT_NAME: event });
     assert.equal(plan.jest, "full");
+    assert.deepEqual(plan.integrations, integrationSuites);
+    assert.equal(plan.lintFull, true);
     assert.deepEqual(plan.languages, all.languages);
     assert.deepEqual(plan.tooling, all.tooling);
     assert.equal(plan.coverage, event !== "workflow_dispatch");
@@ -202,7 +296,7 @@ function results(plan) {
     changes: { result: "success", outputs },
     lint: { result: plan.lint ? "success" : "skipped" },
     typecheck: { result: plan.typecheck ? "success" : "skipped" },
-    integrations: { result: plan.integrations ? "success" : "skipped" },
+    integrations: { result: plan.integrations.length ? "success" : "skipped" },
     tooling: { result: plan.tooling.length ? "success" : "skipped" },
     codeql: { result: plan.languages.length ? "success" : "skipped" },
     jest: { result: plan.jest !== "none" ? "success" : "skipped" },
@@ -239,6 +333,12 @@ test("the actual aggregate command accepts intentional skips and fails closed fo
   const needs = results(all);
   delete needs.changes.outputs.security;
   assert.notEqual(gate(needs).status, 0);
+  const badIntegrations = results(all);
+  badIntegrations.changes.outputs.integration_suites = '["unknown"]';
+  assert.notEqual(gate(badIntegrations).status, 0);
+  const emptyIntegrations = results(all);
+  emptyIntegrations.changes.outputs.integration_suites = "[]";
+  assert.notEqual(gate(emptyIntegrations).status, 0);
   const failed = results(all);
   failed.jest.result = "failure";
   assert.match(gate(failed).stderr, /CI job did not satisfy its plan: jest/);
@@ -253,4 +353,13 @@ test("the actual aggregate command accepts intentional skips and fails closed fo
   );
   assert.notEqual(malformed.status, 0);
   assert.doesNotMatch(malformed.stderr, /invalid-private-sentinel/);
+});
+
+test("workflow fetch-depth expressions use truthy string '0' instead of falsy numeric 0", () => {
+  const workflow = readFileSync(
+    resolve(root, ".github/workflows/test.yml"),
+    "utf8",
+  );
+  assert.doesNotMatch(workflow, /fetch-depth:.*&&\s*0\s*\|\|/);
+  assert.match(workflow, /fetch-depth:.*&&\s*'0'\s*\|\|\s*'1'/);
 });

@@ -33,6 +33,11 @@ const AUTHKIT_BYPASS_PATHS = new Set([
   "/api/abuse",
   "/api/analytics-consent",
   "/api/desktop/authorized-operation",
+  "/api/extra-usage/webhook",
+  "/api/fraud/webhook",
+  "/api/subscription/webhook",
+  "/api/influencers/webhook",
+  "/api/workos/webhook",
   "/api/health/connectivity",
   "/api/health/core",
   "/api/health/trigger-agent-mode",
@@ -48,6 +53,7 @@ const AUTHKIT_BYPASS_PATHS = new Set([
   "/api/internal/influencers/partners",
   // Signed collector uploads; the route verifies its own per-region HMAC.
   "/api/internal/egress-telemetry",
+  "/manifest.json",
   "/robots.txt",
   "/sitemap.xml",
 ]);
@@ -89,11 +95,6 @@ const UNAUTHENTICATED_PATHS = new Set([
   "/logout",
   "/api/clear-auth-cookies",
   "/api/auth/desktop-callback",
-  "/api/extra-usage/webhook",
-  "/api/fraud/webhook",
-  "/api/subscription/webhook",
-  "/api/influencers/webhook",
-  "/api/workos/webhook",
   "/callback",
   "/desktop-login",
   "/desktop-callback",
@@ -105,7 +106,6 @@ const UNAUTHENTICATED_PATHS = new Set([
   "/download",
   "/product",
   "/pricing",
-  "/manifest.json",
 ]);
 
 function getRedirectUri(request: NextRequest): string | undefined {
@@ -212,12 +212,21 @@ function withAttributionCookies(
     failClosed: process.env.NODE_ENV === "production",
   });
   if (!analyticsConsent.analyticsAllowed) {
-    response.cookies.delete(FIRST_TOUCH_ATTRIBUTION_COOKIE_NAME);
-    response.cookies.delete(REFERRAL_COOKIE_NAME);
-    response.cookies.delete(REFERRAL_COOKIE_CREATED_AT_NAME);
+    if (request.cookies.has(FIRST_TOUCH_ATTRIBUTION_COOKIE_NAME)) {
+      response.cookies.delete(FIRST_TOUCH_ATTRIBUTION_COOKIE_NAME);
+    }
+    if (request.cookies.has(REFERRAL_COOKIE_NAME)) {
+      response.cookies.delete(REFERRAL_COOKIE_NAME);
+    }
+    if (request.cookies.has(REFERRAL_COOKIE_CREATED_AT_NAME)) {
+      response.cookies.delete(REFERRAL_COOKIE_CREATED_AT_NAME);
+    }
     const postHogKey = process.env.NEXT_PUBLIC_POSTHOG_KEY?.trim();
     if (postHogKey) {
-      response.cookies.delete(`ph_${postHogKey}_posthog`);
+      const postHogCookieName = `ph_${postHogKey}_posthog`;
+      if (request.cookies.has(postHogCookieName)) {
+        response.cookies.delete(postHogCookieName);
+      }
     }
     return response;
   }
@@ -880,10 +889,51 @@ export default async function proxy(request: NextRequest) {
     );
   }
 
+  const redirectHeaders = buildResponseHeaders(headers, {
+    preserveSessionCookies: hadSessionCookie && refreshHitRateLimit,
+    preservePkceCookies: true,
+  });
+
   return withAttributionCookies(
     request,
-    NextResponse.redirect(authorizationUrl, { headers: responseHeaders }),
+    NextResponse.redirect(authorizationUrl, { headers: redirectHeaders }),
   );
+}
+
+const AUTHKIT_INTERNAL_REQUEST_ONLY_HEADERS = new Set([
+  "x-workos-authorization-url",
+  "x-workos-pkce-state",
+]);
+
+const AUTHKIT_INTERNAL_RESPONSE_HEADERS = new Set([
+  SESSION_HEADER,
+  "x-workos-middleware",
+  "x-url",
+  "x-redirect-uri",
+  "x-sign-up-paths",
+  "x-middleware-cache",
+  "x-workos-authorization-url",
+  "x-workos-pkce-state",
+]);
+
+const PKCE_VERIFIER_COOKIE_NAME = "wos-auth-verifier";
+
+function isPkceVerifierSetCookie(setCookieHeader: string): boolean {
+  const separatorIndex = setCookieHeader.indexOf("=");
+  if (separatorIndex === -1) return false;
+  const cookieName = setCookieHeader.slice(0, separatorIndex).trim();
+  return (
+    cookieName === PKCE_VERIFIER_COOKIE_NAME ||
+    cookieName.startsWith(`${PKCE_VERIFIER_COOKIE_NAME}-`)
+  );
+}
+
+function getSetCookieHeaders(headers: Headers): string[] {
+  if (typeof headers.getSetCookie === "function") {
+    return headers.getSetCookie();
+  }
+  const value = headers.get("set-cookie");
+  return value ? [value] : [];
 }
 
 function buildRequestHeaders(
@@ -892,7 +942,11 @@ function buildRequestHeaders(
 ): Headers {
   const merged = new Headers(request.headers);
   authkitHeaders.forEach((value, key) => {
-    if (key.startsWith("x-")) {
+    const lower = key.toLowerCase();
+    if (
+      lower.startsWith("x-") &&
+      !AUTHKIT_INTERNAL_REQUEST_ONLY_HEADERS.has(lower)
+    ) {
       merged.set(key, value);
     }
   });
@@ -901,16 +955,46 @@ function buildRequestHeaders(
 
 function buildResponseHeaders(
   authkitHeaders: Headers,
-  { preserveSessionCookies = false } = {},
+  {
+    preserveSessionCookies = false,
+    preservePkceCookies = false,
+  }: {
+    preserveSessionCookies?: boolean;
+    preservePkceCookies?: boolean;
+  } = {},
 ): Headers {
-  const responseHeaders = new Headers(authkitHeaders);
-  responseHeaders.delete(SESSION_HEADER);
+  const responseHeaders = new Headers();
+
+  authkitHeaders.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    if (lower === "set-cookie") return;
+    if (
+      AUTHKIT_INTERNAL_RESPONSE_HEADERS.has(lower) ||
+      lower.startsWith("x-workos-")
+    ) {
+      return;
+    }
+    responseHeaders.set(key, value);
+  });
 
   // AuthKit clears session cookies for every refresh exception. A provider
   // rate limit is transient, so forwarding those deletions would turn a
   // recoverable retry into a logged-out session.
-  if (preserveSessionCookies) {
-    responseHeaders.delete("set-cookie");
+  if (!preserveSessionCookies) {
+    for (const cookie of getSetCookieHeaders(authkitHeaders)) {
+      if (!preservePkceCookies && isPkceVerifierSetCookie(cookie)) {
+        continue;
+      }
+      responseHeaders.append("set-cookie", cookie);
+    }
+  }
+
+  if (
+    preservePkceCookies &&
+    responseHeaders.has("set-cookie") &&
+    !responseHeaders.has("cache-control")
+  ) {
+    responseHeaders.set("cache-control", "no-store");
   }
 
   return responseHeaders;
@@ -919,7 +1003,7 @@ function buildResponseHeaders(
 export const config = {
   matcher: [
     // Skip Next.js internals and all static files, unless found in search params
-    "/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)",
+    "/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|avif|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)",
     // Always run for API routes
     "/(api|trpc)(.*)",
   ],

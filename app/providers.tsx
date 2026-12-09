@@ -220,6 +220,14 @@ export function PostHogProvider({
 
         const apiHost =
           process.env.NEXT_PUBLIC_POSTHOG_HOST ?? "https://us.i.posthog.com";
+        const replayLocale =
+          userLocale == null ? window.navigator.language : userLocale;
+        const shouldRecordSession =
+          Boolean(userId) &&
+          !privateReplaySession.current &&
+          !consentRequired &&
+          subscription !== "free" &&
+          isEnglishLocale(replayLocale);
         const config = {
           api_host: apiHost,
           capture_pageview: false,
@@ -229,7 +237,13 @@ export function PostHogProvider({
           person_profiles: "identified_only",
           save_referrer: Boolean(userId),
           save_campaign_params: Boolean(userId),
-          disable_surveys: !userId,
+          disable_surveys: true,
+          disable_conversations: true,
+          disable_product_tours: true,
+          capture_dead_clicks: false,
+          capture_performance: false,
+          enable_heatmaps: false,
+          disable_external_dependency_loading: !shouldRecordSession,
           capture_exceptions: userId
             ? {
                 capture_unhandled_errors: true,
@@ -438,15 +452,7 @@ export function PostHogProvider({
           referralHandled.current = captureXReferralVisit(posthog);
         }
 
-        const replayLocale =
-          userLocale == null ? window.navigator.language : userLocale;
-        const shouldRecordSession =
-          !privateReplaySession.current &&
-          !consentRequired &&
-          subscription !== "free" &&
-          isEnglishLocale(replayLocale);
-
-        if (shouldRecordSession) {
+        if (shouldRecordSession && !privateReplaySession.current) {
           if (!posthog.sessionRecordingStarted()) {
             posthog.startSessionRecording();
           }

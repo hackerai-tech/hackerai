@@ -14,9 +14,12 @@ type Timer = ReturnType<typeof setTimeout>;
 /**
  * Tells the server when this page's Desktop bridge is connected again after
  * an outage, so a run that outage stopped can continue once (HAC-275). It
- * only reports; the server decides. State lives for the page: a reload or a
- * relaunch is a new native session no stop can match, so the page's first
- * connection is never reported.
+ * only reports; the server decides.
+ *
+ * A computer is often back before its run's stop is recorded, because the
+ * stop waits out the recovery window, and a reloaded page is back before the
+ * stop of the page it replaced. So it also reports whenever the server lists
+ * a newer stop waiting for this computer while this page is connected.
  */
 export function createDesktopReturnReporter({
   report,
@@ -29,43 +32,83 @@ export function createDesktopReturnReporter({
 }) {
   let connectedBefore = false;
   let interrupted = false;
+  // This page's connection while it is connected.
+  let connected: string | null = null;
+  let readyConnection: string | null = null;
+  // The newest stop the server lists as waiting for this computer.
+  let awaiting: string | null = null;
+  // The waiting stop and connection last reported, so each is reported once.
+  let reportedFor: string | null = null;
   let timers: Timer[] = [];
   const stopReporting = () => {
     for (const timer of timers) cancel(timer);
     timers = [];
+  };
+  const reportReturn = (connectionId: string) => {
+    if (awaiting) reportedFor = `${awaiting}\n${connectionId}`;
+    stopReporting();
+    timers = DESKTOP_RETURN_REPORT_DELAYS_MS.map((delay) =>
+      schedule(() => {
+        void report(connectionId).catch(() => undefined);
+      }, delay),
+    );
+  };
+  const reportWaitingStop = () => {
+    if (!awaiting || !connected) return;
+    if (reportedFor === `${awaiting}\n${connected}`) return;
+    reportReturn(connected);
   };
   return {
     /** Every bridge connection state, with the connection it belongs to. */
     onState(state: string, connectionId: string | null | undefined) {
       if (state !== "connected") {
         if (connectedBefore) interrupted = true;
+        connected = null;
         // The server may still list the old connection as connected; a
         // report now could claim a stop while this computer is away.
         stopReporting();
         return;
       }
+      connected = connectionId ?? null;
       if (!connectedBefore) {
         connectedBefore = true;
+        reportWaitingStop();
         return;
       }
-      if (!interrupted || !connectionId) return;
-      interrupted = false;
-      stopReporting();
-      timers = DESKTOP_RETURN_REPORT_DELAYS_MS.map((delay) =>
-        schedule(() => {
-          void report(connectionId).catch(() => undefined);
-        }, delay),
-      );
+      if (interrupted && connectionId) {
+        interrupted = false;
+        reportReturn(connectionId);
+        return;
+      }
+      reportWaitingStop();
+    },
+    /** The first successful authenticated heartbeat makes this registration ready. */
+    onReady(connectionId: string) {
+      if (connected !== connectionId || readyConnection === connectionId)
+        return;
+      readyConnection = connectionId;
+      // Give this stop one full report window after registration is ready.
+      if (awaiting) reportReturn(connectionId);
+    },
+    /** The server's newest stop waiting for this computer, or none. */
+    onAwaitingStop(stoppedRunId: string | null) {
+      awaiting = stoppedRunId;
+      reportWaitingStop();
     },
     /** The bridge ended; its replacement's connection is a return. */
     onTerminated() {
       if (connectedBefore) interrupted = true;
+      connected = null;
       stopReporting();
     },
     /** Sign-out: nothing from this account may be reported for the next. */
     reset() {
       connectedBefore = false;
       interrupted = false;
+      connected = null;
+      readyConnection = null;
+      awaiting = null;
+      reportedFor = null;
       stopReporting();
     },
   };

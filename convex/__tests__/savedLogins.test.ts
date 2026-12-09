@@ -31,6 +31,10 @@ jest.mock("../lib/suspensionGuards", () => ({
   assertUserCanAccessChatHistory: jest.fn(async () => undefined),
 }));
 jest.mock("../lib/sidebarChatAttention", () => ({
+  ...(jest.requireActual("../lib/sidebarChatAttention") as Record<
+    string,
+    unknown
+  >),
   getSidebarChatAttention: jest.fn(async () => []),
 }));
 

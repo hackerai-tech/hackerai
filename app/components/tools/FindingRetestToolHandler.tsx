@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { memo } from "react";
+import { memo, useEffect } from "react";
 import { ArrowUpRight, RotateCcw } from "lucide-react";
+import { notifyFindingRetestChanged } from "@/lib/findings/retest-events";
 import type { ChatStatus, SidebarToolError } from "@/types/chat";
 import ToolBlock from "@/components/ui/tool-block";
 import { ToolErrorHandler } from "./ToolErrorHandler";
@@ -102,6 +103,19 @@ export const FindingRetestToolHandler = memo(function FindingRetestToolHandler({
   const { toolCallId = "", state, input, output } = part;
   const result = output?.result ?? output;
   const icon = <RotateCcw aria-hidden="true" />;
+
+  // A saved start or completion changes the finding's retest history; let a
+  // mounted finding view refresh at once instead of waiting for focus/remount.
+  const changedFindingId =
+    toolName !== "get_finding_retests" &&
+    state === "output-available" &&
+    result?.success === true &&
+    typeof input?.finding_id === "string"
+      ? (input.finding_id as string)
+      : null;
+  useEffect(() => {
+    if (changedFindingId) notifyFindingRetestChanged(changedFindingId);
+  }, [changedFindingId, toolCallId]);
 
   if (state === "input-streaming" || state === "input-available")
     return status === "streaming" ? (
