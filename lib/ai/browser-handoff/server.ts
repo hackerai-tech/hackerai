@@ -1456,6 +1456,16 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // owner, request acceptance or a cause. Absent is unmeasured (older helper, any
   // unverified sample or record, budget, cap or any other stage or exit).
   capture_failed_open_listener_queue_v1?: (typeof BROWSER_FAILED_OPEN_LISTENER_QUEUES)[number];
+  // Browser Preview GET's own fresh observed status only (no OPEN deferral needed), a
+  // delivered exit3 awaiting_response beside the queue counts above with exactly one
+  // held and at least one pending, after the selected session's older sticky OPEN that
+  // completed with exit 0 and its latest wrapper, an older completed other command
+  // that exited 1: whether that held connection's inode was already held in one sample
+  // taken before the helper connected (same socket, daemon PID and start ticks,
+  // listener and records). A timing observation, not which client it is, the lock
+  // owner, request acceptance or a cause. Absent is unmeasured (older helper, any
+  // unverified sample or record, budget, cap or any other stage or exit).
+  capture_completed_open_preconnect_held_v1?: "present" | "absent";
   capture_close_receipt_version?: 1;
   capture_close_receipt_status?:
     "unavailable" | "not_observed" | "unreadable" | "recorded";
@@ -1738,6 +1748,12 @@ export async function captureBrowserFrame(
     requireFresh &&
     streamPort === undefined &&
     options?.deferDuringOpen === true;
+  // This request's own fresh status lookup that observes its progress (never owned_port).
+  const statusObservesFresh =
+    onFailure !== undefined &&
+    requireFresh &&
+    streamPort === undefined &&
+    options?.observeStatusProgress === true;
   // This request's own status lookup that opts in, with or without owned_port.
   const statusRecognizesClosed =
     streamPort === undefined && options?.recognizeClosed === true;
@@ -2071,6 +2087,7 @@ export async function captureBrowserFrame(
         | "capture_open_preconnect_held_v1"
         | "capture_active_other_command_v1"
         | "capture_failed_open_listener_queue_v1"
+        | "capture_completed_open_preconnect_held_v1"
         | "capture_close_receipt_version"
         | "capture_close_receipt_status"
         | "capture_close_phase"
@@ -2506,6 +2523,32 @@ export async function captureBrowserFrame(
                   parsed?.e1 === 1
                 )
                   precondition.capture_active_other_command_v1 = "eval";
+                // Only this request's own fresh observed status, at its delivered exit3
+                // (never an SDK wait origin), beside the completed OPEN branch above and
+                // the latest wrapper's older completed other command that exited 1.
+                const completedPreconnectHeld = parsed?.h;
+                if (
+                  stage === "stream_status" &&
+                  statusObservesFresh &&
+                  statusRejection?.error === error &&
+                  statusRejection.phase === "wait" &&
+                  statusRejection.timeoutOrigin === undefined &&
+                  precondition.capture_open_phase === "completed" &&
+                  precondition.capture_open_exit_code === 0 &&
+                  precondition.capture_open_age === "older" &&
+                  precondition.capture_wrapper_action === "other" &&
+                  precondition.capture_wrapper_phase === "completed" &&
+                  precondition.capture_wrapper_exit_code === 1 &&
+                  precondition.capture_wrapper_session_matches === true &&
+                  precondition.capture_wrapper_age === "older" &&
+                  queue[1] >= 1 &&
+                  queue[2] === 1 &&
+                  (completedPreconnectHeld === 1 ||
+                    completedPreconnectHeld === 2) &&
+                  Buffer.byteLength(stdout, "utf8") <= 544
+                )
+                  precondition.capture_completed_open_preconnect_held_v1 =
+                    completedPreconnectHeld === 1 ? "present" : "absent";
               }
               // Only this request's own OPEN opt-in, at its status lookup's delivered
               // exit3 (never an SDK wait origin), beside the same published records the

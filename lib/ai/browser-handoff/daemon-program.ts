@@ -261,6 +261,14 @@ let deferOpen = false;
 // Only that opted-in status beside the selected still-running plain OPEN: one bounded
 // sample taken before this helper connects, compared once at its own deadline. Local only.
 let preconnect;
+// Whether preconnectQueue took its one listener sample, so no second sample can run.
+let preconnectSampled = false;
+// Only the Browser GET's opted-in fresh status (observe_progress, no owned_port).
+let observedStatus = false;
+// Only that status beside the selected session's older successful sticky OPEN and its older
+// completed exit-1 other wrapper: one bounded sample taken before this helper connects,
+// compared once at its own deadline. Local only; the PID and start ticks never leave.
+let completedPreconnect;
 // Only a recognize_closed screenshot: this guest's wall-clock ms just before its
 // one local write attempt (not daemon receipt). Compared locally, never exported.
 let screenshotWriteAt;
@@ -391,11 +399,35 @@ function daemonVersionFile() {
   } finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch {} } }
 }
 const uint64 = text => /^(0|[1-9][0-9]{0,19})$/.test(text) && (text.length < 20 || text <= '18446744073709551615');
+/** One bounded read of this UID's own /proc/<pid>/stat: the fields after the command
+ * name (state first, start ticks at index 19), or undefined for a foreign, oversized or
+ * malformed view. Opening errors throw to the caller. Never scans or signals processes.
+ */
+function ownProcessStat(pid) {
+  let fd;
+  try {
+    fd = fs.openSync('/proc/' + pid + '/stat',
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const info = fs.fstatSync(fd);
+    // Only this UID's own regular stat file is read; another user's bytes never are.
+    if (!info.isFile() || info.uid !== process.getuid()) return;
+    const bytes = Buffer.alloc(4097);
+    const size = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    if (size > 4096) return;
+    // The command name can contain spaces and parentheses; fields follow the last ')'.
+    const text = bytes.subarray(0, size).toString('latin1');
+    const head = text.indexOf(' (');
+    const close = text.lastIndexOf(')');
+    const fields = close > head ? text.slice(close + 1).trim().split(' ') : [];
+    if (head < 1 || text.slice(0, head) !== String(pid) || fields.length < 20 ||
+        !/^[A-Za-z]$/.test(fields[0]) || !uint64(fields[19])) return;
+    return fields;
+  } finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch {} } }
+}
 /** Compare the started wrapper's private [1, PID, start ticks] with one bounded
  * procfs stat read; never scan or signal processes or export the PID, ticks or name.
  */
 function wrapperProcess(identity) {
-  let fd;
   if (!Array.isArray(identity) || identity.length !== 3 || identity[0] !== 1 ||
       !Number.isSafeInteger(identity[1]) || identity[1] < 1 || identity[1] > 2147483647 ||
       typeof identity[2] !== 'string' || !uint64(identity[2])) return 0;
@@ -405,27 +437,14 @@ function wrapperProcess(identity) {
         fs.statfsSync('/proc').type !== 0x9fa0) return 0;
   } catch { return 0; }
   try {
-    fd = fs.openSync('/proc/' + identity[1] + '/stat',
-      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    const info = fs.fstatSync(fd);
-    // Only this UID's own regular stat file is read; another user's bytes never are.
-    if (!info.isFile() || info.uid !== process.getuid()) return 6;
-    const bytes = Buffer.alloc(4097);
-    const size = fs.readSync(fd, bytes, 0, bytes.length, 0);
-    if (size > 4096) return 6;
-    // The command name can contain spaces and parentheses; fields follow the last ')'.
-    const text = bytes.subarray(0, size).toString('latin1');
-    const head = text.indexOf(' (');
-    const close = text.lastIndexOf(')');
-    const fields = close > head ? text.slice(close + 1).trim().split(' ') : [];
-    if (head < 1 || text.slice(0, head) !== String(identity[1]) || fields.length < 20 ||
-        !/^[A-Za-z]$/.test(fields[0]) || !uint64(fields[19])) return 6;
+    const fields = ownProcessStat(identity[1]);
+    if (!fields) return 6;
     if (fields[19] !== identity[2]) return 2;
     return fields[0] === 'Z' ? 4 : 3;
   } catch (error) {
     return error?.code === 'ENOENT' || error?.code === 'ESRCH' ? 1 :
       error?.code === 'EACCES' || error?.code === 'EPERM' ? 5 : 6;
-  } finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch {} } }
+  }
 }
 /** After a queue sample beside a STARTED plain OPEN, reread each bounded receipt once.
  * True only when both still show that same selected STARTED invocation (action, timestamp,
@@ -467,6 +486,34 @@ function failedOpenStillBeside(before, open, sessionKey) {
       sticky.exit === 1 && sticky.session_key === sessionKey && sticky.at === open.at &&
       recent(sticky.at) && wrapperProcess(identity) === 3;
   } catch { return false; }
+}
+/** The h scope: the selected session's latest wrapper is an older completed other command
+ * that exited 1, beside its older sticky OPEN that completed with exit 0. Ages are the
+ * existing buckets; 'older' is at least five minutes on this guest's clock.
+ */
+function completedOpenPair(latest, sticky, sessionKey) {
+  return validReceipt(latest) && latest.action === 'other' && latest.phase === 'completed' &&
+    latest.exit === 1 && latest.session_key === sessionKey && latest.open_receipt_support === 1 &&
+    receiptAge(latest.at) === 'older' &&
+    validReceipt(sticky) && sticky.action === 'open' && sticky.phase === 'completed' &&
+    sticky.exit === 0 && sticky.session_key === sessionKey && receiptAge(sticky.at) === 'older';
+}
+/** Reread both bounded receipts once: true only when they still show that same scoped pair
+ * (both timestamps). Consistent observations, not a cause. Any doubt is false.
+ */
+function completedOpenPairStill(latestAt, stickyAt, sessionKey) {
+  try {
+    const latest = readReceipt('wrapper-receipt.json');
+    const sticky = readReceipt('open-receipt.json');
+    return completedOpenPair(latest, sticky, sessionKey) && latest.at === latestAt &&
+      sticky.at === stickyAt;
+  } catch { return false; }
+}
+/** The sampled daemon PID's start ticks from one bounded owned procfs read; a foreign,
+ * missing or malformed view is undefined. Local only, never exported.
+ */
+function daemonStart(pid) {
+  try { return ownProcessStat(pid)?.[19]; } catch {}
 }
 /** Return finite observations only; session keys and private paths stay local. */
 function wrapperReceipt() {
@@ -587,6 +634,22 @@ function wrapperReceipt() {
                   identity.every((value, index) => value === receipt.process[index]) &&
                   wrapperProcess(identity) === 3) result.e1 = 1;
             } catch {}
+          }
+          // h: an opted-in fresh status's sole held connection here, beside at least one
+          // pending, was already held (1) or not (2) at its one pre-connect sample. Both
+          // samples matched the selected socket's start lstat and share the daemon PID, its
+          // start ticks, the listener and this same scoped pair of records, which a reread
+          // after this sample still shows. A timing observation, not which client it is, the
+          // lock owner, request acceptance or a cause; never the inodes. Any doubt omits it.
+          const before = completedPreconnect;
+          if (before && queue.held.size === 1 && queue.pending >= 1 &&
+              before.queue.pid === queue.pid && before.queue.listener === queue.listener &&
+              completedOpenPair(receipt, open, sessionKey) && receipt.at === before.latestAt &&
+              open.at === before.stickyAt) {
+            const start = daemonStart(queue.pid);
+            if (start !== undefined && start === before.start &&
+                completedOpenPairStill(before.latestAt, before.stickyAt, sessionKey))
+              result.h = before.queue.held.has([...queue.held][0]) ? 1 : 2;
           }
         }
       }
@@ -802,9 +865,34 @@ function preconnectQueue() {
     if (!validReceipt(receipt) || receipt.action !== 'open' || receipt.phase !== 'started' ||
         receipt.session_key !== sessionKey || receipt.open_receipt_support !== 1 ||
         !openStillStarted(receipt, sessionKey)) return;
+    preconnectSampled = true;
     const queue = listenerQueue(20000000n);
     if (queue && openStillStarted(receipt, sessionKey) &&
         process.hrtime.bigint() - started <= 20000000n) return { queue, receipt };
+  } catch {}
+}
+/** Before connecting, the opted-in fresh status samples the selected daemon's accepted
+ * connections once with the deadline scanner, only between two reads showing the selected
+ * session's same older completed exit-1 other wrapper beside its older successful sticky
+ * OPEN. Keeps those timestamps, the sample and the sampled daemon PID's start ticks; the
+ * whole read, sample and reread share one 20 ms budget. Any doubt is undefined. Never exported.
+ */
+function completedOpenPreconnect() {
+  try {
+    const started = process.hrtime.bigint();
+    if (!argumentsValid || !rootInfo?.isDirectory() || rootInfo.uid !== process.getuid() ||
+        (rootInfo.mode & 0o077) !== 0 || typeof fs.constants?.O_NOFOLLOW !== 'number' ||
+        typeof fs.constants.O_NONBLOCK !== 'number') return;
+    const sessionKey = createHash('sha256').update(name, 'utf8').digest('hex');
+    const latest = readReceipt('wrapper-receipt.json');
+    const sticky = readReceipt('open-receipt.json');
+    if (!completedOpenPair(latest, sticky, sessionKey)) return;
+    const queue = listenerQueue(20000000n);
+    if (!queue) return;
+    const start = daemonStart(queue.pid);
+    if (start !== undefined && completedOpenPairStill(latest.at, sticky.at, sessionKey) &&
+        process.hrtime.bigint() - started <= 20000000n)
+      return { queue, start, latestAt: latest.at, stickyAt: sticky.at };
   } catch {}
 }
 /** Only the selected session's still-STARTED WAIT whose exact wrapper incarnation
@@ -900,6 +988,10 @@ function finish(code, value) {
     // fq1 likewise, appended after it (the two never share an exit).
     const failedOpenQueue = value?.fq1;
     if (failedOpenQueue !== undefined) delete value.fq1;
+    // h is a single-character key so its six bytes fit next to the full completed-OPEN
+    // packet. It needs a successful OPEN and never appears beside fq1.
+    const completedPreconnectHeld = value?.h;
+    if (completedPreconnectHeld !== undefined) delete value.h;
     // Drop optional codes newest first at the parser cap. The unchecked CLI
     // fallback [1, 0] yields to cp1 (exit2) or e1 (exit3) when that swap alone fits.
     if (value?.op1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.op1;
@@ -928,6 +1020,10 @@ function finish(code, value) {
     if (failedOpenQueue !== undefined &&
         Buffer.byteLength(JSON.stringify({ ...value, fq1: failedOpenQueue })) <= 544)
       value = { ...value, fq1: failedOpenQueue };
+    // Only beside the q1 counts that scope it, which the drops above may have removed.
+    if (completedPreconnectHeld !== undefined && value?.q1 !== undefined &&
+        Buffer.byteLength(JSON.stringify({ ...value, h: completedPreconnectHeld })) <= 544)
+      value = { ...value, h: completedPreconnectHeld };
   }
   // Helper-selected disposition, not actual exit delivery; exit3 is only this
   // helper's own deadline.
@@ -966,10 +1062,13 @@ try {
   precondition = 'request_invalid';
   // The internal opt-ins never reach the daemon.
   const { owned_port: ownedPort, defer_wait: deferWait, defer_open: deferOpenRequested,
-    recognize_closed: recognizeClosed, observe_progress: _progress, ...request } = JSON.parse(payload);
+    recognize_closed: recognizeClosed, observe_progress: observeProgress, ...request } = JSON.parse(payload);
   if (!['stream_status', 'screenshot', 'viewport'].includes(request.action)) throw new Error();
   // A screenshot sent during an OPEN can still write its file later, so only status.
   deferOpen = deferOpenRequested === true && ownedPort === undefined &&
+    request.action === 'stream_status';
+  // The Browser GET's own fresh status only: never owned_port, a screenshot or viewport.
+  observedStatus = observeProgress === true && ownedPort === undefined &&
     request.action === 'stream_status';
   const id = 'hackerai-preview';
   // Upstream runs WAIT under its daemon state lock, so a queued fresh status or
@@ -997,6 +1096,8 @@ try {
     }, 6000);
     // With the unchanged deadline already armed and before any daemon traffic.
     if (deferOpen) preconnect = preconnectQueue();
+    // At most one pre-connect sample per helper: only when no started-OPEN sample ran.
+    if (observedStatus && !preconnectSampled) completedPreconnect = completedOpenPreconnect();
     socket = net.createConnection(address);
     socket.setEncoding('utf8');
     // The socket path is initialized with the 6s deadline already armed.
@@ -1100,8 +1201,10 @@ type BrowserDaemonRequest =
   // the helper strips it and falls back to this same daemon request otherwise.
   // recognize_closed (either status form) only lets an absent socket with a
   // verified close answer; the helper strips it before any daemon traffic.
-  // observe_progress (either status form) only adds stderr progress frames;
-  // the helper strips it before any daemon traffic.
+  // observe_progress (either status form) only adds stderr progress frames and,
+  // on the fresh form below without owned_port, one local pre-connect queue sample
+  // beside an older successful OPEN and older failed other command for an exit3
+  // code; the helper strips it before any daemon traffic.
   | {
       action: "stream_status";
       owned_port?: true;
