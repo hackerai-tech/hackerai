@@ -1030,12 +1030,14 @@ describe("saving a login after takeover", () => {
 
   it("tells the worker a save is pending until it finishes, and refuses to claim before handoff ends", async () => {
     const { request, take, finish, scope, ctx, row } = await takeOver();
-    const pending = async () =>
-      (await browser.getForBackend.handler(ctx as never, scope))
-        ?.loginSavePending;
-    expect(await pending()).toBeUndefined();
+    const state = async () =>
+      await browser.getForBackend.handler(ctx as never, scope);
+    expect((await state())?.loginSavePending).toBeUndefined();
+    expect((await state())?.loginSaveRequestedAt).toBeUndefined();
     expect(await request()).toBe("requested");
-    expect(await pending()).toBe(true);
+    const first = await state();
+    expect(first?.loginSavePending).toBe(true);
+    expect(first?.loginSaveRequestedAt).toEqual(expect.any(Number));
     // While takeover is still active or resuming/in recovery, the worker must
     // never claim or export the browser state.
     expect(await take()).toBeNull();
@@ -1048,7 +1050,19 @@ describe("saving a login after takeover", () => {
     expect(await finish({ status: "failed", code: "nothing_to_save" })).toBe(
       true,
     );
-    expect(await pending()).toBeUndefined();
+    expect((await state())?.loginSavePending).toBeUndefined();
+    expect((await state())?.loginSaveRequestedAt).toBeUndefined();
+    // A second save request on the same session gets a strictly newer identity.
+    row.state = "human";
+    row.controlled_session_name = "shop";
+    row.grant = grant;
+    row.grant_expires_at = Date.now() + 30_000;
+    expect(await request()).toBe("requested");
+    const second = await state();
+    expect(second?.loginSavePending).toBe(true);
+    expect(second?.loginSaveRequestedAt).toBeGreaterThan(
+      first!.loginSaveRequestedAt!,
+    );
   });
 
   it("takes the chat's project for project scope and refuses it in a personal chat", async () => {

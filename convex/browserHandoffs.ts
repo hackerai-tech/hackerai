@@ -91,6 +91,7 @@ const privateSession = v.object({
   abandonAfter: v.optional(v.number()),
   // A "Save this login" request waits for the worker (taken with its claim).
   loginSavePending: v.optional(v.boolean()),
+  loginSaveRequestedAt: v.optional(v.number()),
   expiresAt: v.number(),
   updatedAt: v.number(),
 });
@@ -333,7 +334,10 @@ export const getForBackend = query({
       state: publicView(row).state,
       grantExpiresAt: row.grant_expires_at ?? null,
       controlledSessionName: row.controlled_session_name ?? null,
-      ...(row.login_save_request && { loginSavePending: true }),
+      ...(row.login_save_request && {
+        loginSavePending: true,
+        loginSaveRequestedAt: row.login_save_request.requested_at,
+      }),
       expiresAt: row.expires_at,
       updatedAt: row.updated_at,
     };
@@ -831,7 +835,10 @@ export const requestLoginSaveForBackend = mutation({
         ...(args.replaceSavedLoginId
           ? { replace_saved_login_id: args.replaceSavedLoginId }
           : {}),
-        requested_at: Date.now(),
+        requested_at: Math.max(
+          Date.now(),
+          (row.login_save_result?.finished_at ?? 0) + 1,
+        ),
       },
       login_save_claimed_at: undefined,
       login_save_result: undefined,
@@ -887,7 +894,7 @@ export const finishLoginSaveForWorker = mutation({
         ...(result.status === "saved"
           ? { saved_login_id: result.savedLoginId }
           : { code: result.code }),
-        finished_at: Date.now(),
+        finished_at: Math.max(Date.now(), row.login_save_request.requested_at),
       },
     });
     return true;

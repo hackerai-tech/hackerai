@@ -411,6 +411,44 @@ describe("saved logins in the browser owner", () => {
     await owner.cleanup();
   });
 
+  it("processes a later save request on the same session when a takeover+resume completes before the earlier save returns", async () => {
+    let pendingRequestedAt: number | undefined = 1001;
+    const query = jest.fn(async () => ({
+      runActive: true,
+      state: "agent",
+      ...(pendingRequestedAt !== undefined
+        ? { loginSavePending: true, loginSaveRequestedAt: pendingRequestedAt }
+        : { loginSavePending: false }),
+    }));
+    jest.mocked(getConvexClient).mockReturnValue({
+      query,
+      mutation: jest.fn(async () => true),
+    } as never);
+    const owner = new BrowserSessions(scope);
+    const sandbox = {
+      sandboxId: "sandbox_two_saves",
+      commands: {
+        run: jest.fn(async () => ({ exitCode: 0, stdout: "/usr/bin" })),
+      },
+    } as unknown as AnySandbox;
+    await owner.prepare(sandbox, "internal");
+
+    const handledRequests: number[] = [];
+    owner.setLoginSaveHandler(async () => {
+      const seen = pendingRequestedAt!;
+      handledRequests.push(seen);
+      // Simulate a second takeover+save+resume landing before the first save's
+      // response reaches waitForAgentControl, leaving state === "agent" with a
+      // newer loginSaveRequestedAt on the same browser session.
+      pendingRequestedAt = seen === 1001 ? 1002 : undefined;
+      return "settled";
+    });
+
+    await owner.waitForAgentControl();
+    expect(handledRequests).toEqual([1001, 1002]);
+    await owner.cleanup();
+  });
+
   it("does not claim or export a pending login save while the user still controls the browser", async () => {
     let state: "human" | "resuming" | "agent" = "human";
     let pending = true;

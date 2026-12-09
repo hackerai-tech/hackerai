@@ -759,6 +759,17 @@ export function verifyProtectedSessionRefusals() {
       );
       assert.equal(h.calls()[0].env.AGENT_BROWSER_NO_AUTO_DIALOG, expected);
     }
+    // Explicitly seed the "yes" baseline before resume, independently of the
+    // normalization matrix order above, and assert child_env on both
+    // verify-required invocations.
+    h.resetCalls();
+    assert.equal(
+      protectedCall(["snapshot", "-i"], {
+        AGENT_BROWSER_NO_AUTO_DIALOG: "yes",
+      }).status,
+      0,
+    );
+    assert.equal(h.calls()[0].env.AGENT_BROWSER_NO_AUTO_DIALOG, "1");
     h.liveDaemon("saved-admin", { sealed: SEALED });
     const pidFile = `${h.root}/sockets/saved-admin.pid`;
     writeFileSync(pidFile, "111111");
@@ -768,20 +779,25 @@ export function verifyProtectedSessionRefusals() {
       0,
     );
     assert.equal(existsSync(`${h.root}/verify-required`), true);
+    h.resetCalls();
     writeFileSync(`${h.bin}/replace-pid-file`, pidFile);
     const restarted = protectedCall(["snapshot", "-i"], {
       AGENT_BROWSER_NO_AUTO_DIALOG: "yes",
     });
     assert.equal(restarted.status, 75);
+    assert.equal(h.calls()[0].env.AGENT_BROWSER_NO_AUTO_DIALOG, "1");
     assert.equal(existsSync(`${h.root}/verify-required`), true);
     rmSync(`${h.bin}/replace-pid-file`, { force: true });
-    // Once the daemon stays intact, snapshot -i clears verify-required.
+    // Once the daemon stays intact, snapshot -i clears verify-required and
+    // still forwards the normalized child_env value.
+    h.resetCalls();
     assert.equal(
       protectedCall(["snapshot", "-i"], {
         AGENT_BROWSER_NO_AUTO_DIALOG: "yes",
       }).status,
       0,
     );
+    assert.equal(h.calls()[0].env.AGENT_BROWSER_NO_AUTO_DIALOG, "1");
     assert.equal(existsSync(`${h.root}/verify-required`), false);
     // A rewritten config would replace every default, so it is refused.
     writeFileSync(`${h.root}/config.json`, '{"proxy":"http://x.test:8080"}');

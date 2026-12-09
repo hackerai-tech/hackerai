@@ -933,16 +933,14 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
         signal?.throwIfAborted();
         throw new Error("Browser session ownership has ended.");
       }
-      const pendingSaves = current.flatMap(({ session, state }) =>
-        state.state === "agent" &&
-        state.loginSavePending &&
-        !settledSaves.has(session.sessionId)
-          ? [session]
-          : [],
-      );
+      const pendingSaves = current.flatMap(({ session, state }) => {
+        if (state.state !== "agent" || !state.loginSavePending) return [];
+        const key = `${session.sessionId}:${state.loginSaveRequestedAt ?? "legacy"}`;
+        return settledSaves.has(key) ? [] : [{ session, key }];
+      });
       if (pendingSaves.length) {
         const { ran, retryable } = await withCancellation(
-          this.runPendingLoginSaves(pendingSaves),
+          this.runPendingLoginSaves(pendingSaves.map(({ session }) => session)),
           signal,
         );
         if (ran) {
@@ -952,8 +950,8 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
             continue;
           }
           retryableSaveAttempts = 0;
-          for (const session of pendingSaves) {
-            settledSaves.add(session.sessionId);
+          for (const { key } of pendingSaves) {
+            settledSaves.add(key);
           }
           // Re-read ownership after the save settles or exhausts retries so a
           // takeover that started during the save or a newly pending
