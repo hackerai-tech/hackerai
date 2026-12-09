@@ -1189,6 +1189,53 @@ describe("compactMessageForStorage", () => {
     expect(result.compacted).toBe(false);
     expect(result.message).toBe(message);
   });
+
+  it("uses exact safeCountTokens by default so server compaction retains more recent outputs than the byte estimate", () => {
+    const { compactMessageForStorage: compactWithByteEstimate } =
+      require("../storage-compaction") as typeof import("../storage-compaction");
+
+    // Repeated ASCII compresses far better under BPE (~760 tokens/output) than
+    // the client UTF-8 bytes/4 estimate (~1,510 tokens/output).
+    const message = makeAssistantMessage([
+      ...Array.from({ length: 180 }, (_, index) =>
+        makeToolPart(
+          "run_terminal_cmd",
+          { output: `result-${index}-` + "x".repeat(6000), exitCode: 0 },
+          { command: `scan-target-${index}` },
+        ),
+      ),
+      { type: "text", text: "Final summary preserved." },
+    ]);
+
+    const exactResult = compactMessageForStorage(message);
+    const estimateResult = compactWithByteEstimate(message);
+
+    const countKeptCompleteOutputs = (parts: UIMessage["parts"]) =>
+      parts.filter(
+        (part) =>
+          part.type === "tool-run_terminal_cmd" &&
+          typeof (part as { output?: unknown }).output === "object",
+      ).length;
+
+    const exactKept = countKeptCompleteOutputs(exactResult.message.parts);
+    const estimateKept = countKeptCompleteOutputs(estimateResult.message.parts);
+
+    expect(exactResult.afterSizeBytes).toBeLessThanOrEqual(850 * 1024);
+    expect(estimateResult.afterSizeBytes).toBeLessThanOrEqual(850 * 1024);
+    expect(exactKept).toBeGreaterThan(estimateKept);
+    expect(exactKept).toBe(27);
+    // The newest 27 tool outputs are preserved intact in order.
+    for (let index = 180 - exactKept; index < 180; index++) {
+      expect(
+        typeof (exactResult.message.parts[index] as { output?: unknown })
+          .output,
+      ).toBe("object");
+    }
+    expect(
+      (exactResult.message.parts[180 - exactKept - 1] as { output?: unknown })
+        .output,
+    ).toBe(`[Terminal: ran 'scan-target-${180 - exactKept - 1}', exit code 0]`);
+  });
 });
 
 // ---------------------------------------------------------------------------

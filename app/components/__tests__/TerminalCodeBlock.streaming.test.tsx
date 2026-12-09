@@ -118,4 +118,71 @@ describe("TerminalCodeBlock streaming progress and pure-JS ANSI rendering", () =
       "initial line",
     );
   });
+
+  it("retains rendered output when switching from immediate mode back to streaming with unchanged text", async () => {
+    // 1. Stream output A so streamedHtml holds A.
+    const { container, rerender } = render(terminal("output A"));
+    await advance(150);
+    expect(container.querySelector("code")).toHaveTextContent("output A");
+
+    // 2. Switch to immediate (completed) mode with output B.
+    rerender(
+      terminal("output B", {
+        isExecuting: false,
+        status: "ready",
+      }),
+    );
+    expect(container.querySelector("code")).toHaveTextContent("output B");
+
+    // 3. Switch back to streaming mode with identical output B.
+    rerender(
+      terminal("output B", {
+        isExecuting: true,
+        status: "streaming",
+      }),
+    );
+    expect(container.querySelector("code")).toHaveTextContent("output B");
+    expect(container.querySelector("code")).not.toHaveTextContent("output A");
+    expect(screen.queryByText("Processing output...")).not.toBeInTheDocument();
+
+    await advance(150);
+    expect(container.querySelector("code")).toHaveTextContent("output B");
+  });
+
+  it("recovers output B when switching immediate -> streaming even after cache eviction", async () => {
+    const { container, rerender } = render(
+      terminal("evictable output B", {
+        isExecuting: false,
+        status: "ready",
+      }),
+    );
+    expect(container.querySelector("code")).toHaveTextContent(
+      "evictable output B",
+    );
+
+    // Evict "evictable output B" from the 100-entry FIFO cache via separate renders.
+    for (let i = 0; i < 105; i++) {
+      const filler = render(
+        terminal(`cache-filler-${i}`, {
+          isExecuting: false,
+          status: "ready",
+        }),
+      );
+      filler.unmount();
+    }
+
+    // Switching the mounted block to streaming mode with the same text must not
+    // stall on shimmer because lastRenderedCodeRef did not claim streamedHtml had it.
+    rerender(
+      terminal("evictable output B", {
+        isExecuting: true,
+        status: "streaming",
+      }),
+    );
+    await advance(150);
+    expect(container.querySelector("code")).toHaveTextContent(
+      "evictable output B",
+    );
+    expect(screen.queryByText("Processing output...")).not.toBeInTheDocument();
+  });
 });

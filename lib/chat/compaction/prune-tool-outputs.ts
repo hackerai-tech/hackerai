@@ -3,7 +3,7 @@ import { safeCountTokens } from "@/lib/token-utils";
 import {
   PROTECTED_TOOLS,
   buildPlaceholderFromParts,
-  compactMessageForStorage,
+  compactMessageForStorage as compactMessageForStorageFast,
   estimateSerializedSizeBytes,
   isCompactPlaceholderOutput,
   isModelToolOutput,
@@ -14,11 +14,25 @@ import {
 } from "./storage-compaction";
 
 export {
-  compactMessageForStorage,
   estimateSerializedSizeBytes,
   type PruneResult,
   type StorageCompactionResult,
 };
+
+/**
+ * Server-side storage compaction export preserving exact `safeCountTokens`
+ * budgeting for persisted messages. Browser Stop handling imports the
+ * tokenizer-free variant directly from `./storage-compaction`.
+ */
+export function compactMessageForStorage<T extends UIMessage>(
+  message: T,
+  options: Parameters<typeof compactMessageForStorageFast<T>>[1] = {},
+): StorageCompactionResult<T> {
+  return compactMessageForStorageFast(message, {
+    countTokens: safeCountTokens,
+    ...options,
+  });
+}
 
 /**
  * Default rolling token budget for tool outputs (protection window).

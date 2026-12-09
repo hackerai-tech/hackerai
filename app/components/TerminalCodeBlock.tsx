@@ -89,10 +89,11 @@ const AnsiCodeBlock = ({
   delay: customDelay,
 }: AnsiCodeBlockProps) => {
   const effectiveDelay = customDelay ?? (isStreaming ? 150 : 0);
-  const immediateHtml = useMemo(
-    () => (code && effectiveDelay === 0 ? renderCachedAnsi(code) : ""),
-    [code, effectiveDelay],
-  );
+  const immediateOrCachedHtml = useMemo(() => {
+    if (!code) return "";
+    if (effectiveDelay === 0) return renderCachedAnsi(code);
+    return ansiCache.get(code) ?? "";
+  }, [code, effectiveDelay]);
   const [streamedHtml, setStreamedHtml] = useState<string>("");
   const renderTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const pendingCodeRef = useRef("");
@@ -142,14 +143,9 @@ const AnsiCodeBlock = ({
       renderTimeoutRef.current = null;
     }
     pendingCodeRef.current = code;
-    lastRenderedCodeRef.current = code;
   }, [code, effectiveDelay, scheduleRender]);
 
-  const htmlContent = !code
-    ? ""
-    : effectiveDelay === 0
-      ? immediateHtml
-      : streamedHtml;
+  const htmlContent = !code ? "" : immediateOrCachedHtml || streamedHtml;
 
   // Memoize the className to prevent unnecessary re-calculations
   const containerClassName = useMemo(() => {
