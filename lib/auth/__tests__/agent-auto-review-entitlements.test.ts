@@ -47,6 +47,47 @@ const createClients = ({
     },
   }) satisfies Clients;
 
+describe("getCurrentAgentEntitlementContext on a deployment without Stripe", () => {
+  const billedKey = process.env.STRIPE_SECRET_KEY;
+  afterEach(() => {
+    process.env.STRIPE_SECRET_KEY = billedKey;
+    delete process.env.SELF_HOSTED_PLAN;
+  });
+
+  // Admission gives Free tokens this plan, so a differing answer here cancels
+  // the run as an authorization mismatch after a user reply or approval.
+  it("revalidates as the self-hosted plan without billing lookups", async () => {
+    delete process.env.STRIPE_SECRET_KEY;
+    process.env.SELF_HOSTED_PLAN = "pro";
+    const clients = createClients();
+
+    await expect(
+      resolveCurrentAgentEntitlementContext({ userId: "user_1" }, clients),
+    ).resolves.toEqual({ subscription: "pro" });
+    await expect(
+      resolveCurrentAgentEntitlementContext(
+        { userId: "user_1", organizationId: "org_1" },
+        clients,
+      ),
+    ).resolves.toEqual({ subscription: "pro", organizationId: "org_1" });
+    expect(
+      clients.workos.userManagement.listOrganizationMemberships,
+    ).not.toHaveBeenCalled();
+    expect(clients.stripe.subscriptions.list).not.toHaveBeenCalled();
+  });
+
+  it("keeps billing truth when only the Stripe key is missing", async () => {
+    delete process.env.STRIPE_SECRET_KEY;
+
+    await expect(
+      resolveCurrentAgentEntitlementContext(
+        { userId: "user_1" },
+        createClients(),
+      ),
+    ).resolves.toEqual({ subscription: "free" });
+  });
+});
+
 describe("getCurrentAgentEntitlementContext", () => {
   it("keeps an unscoped run on the free entitlement", async () => {
     const clients = createClients();

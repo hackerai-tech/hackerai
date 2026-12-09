@@ -3,6 +3,7 @@ import {
   type BillingBackedEntitlement,
   type BillingEntitlementClients,
 } from "@/lib/auth/billing-backed-entitlements";
+import { selfHostedPlan } from "@/lib/auth/entitlements";
 
 export type AgentEntitlementClients = BillingEntitlementClients;
 
@@ -20,6 +21,14 @@ export async function resolveCurrentAgentEntitlementContext(
   input: { userId: string; organizationId?: string },
   clients: AgentEntitlementClients,
 ): Promise<CurrentAgentEntitlementContext> {
+  // Match run admission, which gives Free tokens the self-hosted plan. The
+  // organization is echoed so revalidation compares equal to the run start.
+  const selfHostedTier = selfHostedPlan();
+  if (selfHostedTier) {
+    return input.organizationId
+      ? { subscription: selfHostedTier, organizationId: input.organizationId }
+      : { subscription: selfHostedTier };
+  }
   return resolveBillingBackedEntitlement(input, clients, {
     verification: "scoped_query",
   });
