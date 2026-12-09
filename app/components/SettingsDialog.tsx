@@ -283,7 +283,9 @@ const SettingsDialog = ({
 
                 {activeTab === "Agents" && <AgentsTab />}
 
-                {activeTab === "Saved logins" && <SavedLoginsTab />}
+                {activeTab === "Saved logins" && (
+                  <SavedLoginsTab onClose={() => onOpenChange(false)} />
+                )}
 
                 {activeTab === "Remote Control" && <RemoteControlTab />}
 

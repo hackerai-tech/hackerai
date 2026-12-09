@@ -3,6 +3,12 @@ import React from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { AgentBrowserPreview } from "../AgentBrowserPreview";
 import { normalizeBrowserInputBatch } from "@/lib/ai/browser-handoff/input";
+import {
+  clearSavedLoginReauth,
+  getSavedLoginReauth,
+  startSavedLoginReauth,
+  type SavedLoginSummary,
+} from "@/app/hooks/useSavedLogins";
 
 let mockSession: Record<string, unknown> | null;
 jest.mock("convex/react", () => ({ useQuery: () => mockSession }));
@@ -16,6 +22,7 @@ let mockSavedLoginsEnabled = false;
 jest.mock("@/app/hooks/useSavedLogins", () => ({
   ...jest.requireActual("@/app/hooks/useSavedLogins"),
   useSavedLoginsEnabled: () => mockSavedLoginsEnabled,
+  useSavedLoginsList: () => undefined,
 }));
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: jest.fn(),
@@ -3485,5 +3492,99 @@ describe("saving the login on exit", () => {
     };
     await mount();
     expect(screen.getByText(/already uses that name/)).toBeVisible();
+  });
+
+  it("sends replaceSavedLoginId and clears reauth when finishing Sign in again", async () => {
+    mockSavedLoginsEnabled = true;
+    startSavedLoginReauth({
+      _id: "saved_logins:1" as SavedLoginSummary["_id"],
+      scope: "personal",
+      name: "Staging admin",
+      account_role: "admin",
+      origins: ["https://staging.example.test"],
+      check_path: "/secure",
+      identity_marker: "Welcome",
+      status: "logged_out",
+      cookie_count: 1,
+      storage_origin_count: 0,
+      state_bytes: 100,
+      created_at: 1,
+      updated_at: 1,
+    });
+    try {
+      render(
+        <AgentBrowserPreview
+          chatId="chat"
+          agentId="parent"
+          liveSelection
+          browserRequested
+          runActive
+        />,
+      );
+      await act(async () => {});
+      await takeControl();
+      fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+      await act(async () => {});
+      expect(
+        screen.getByRole("checkbox", { name: /Save this login/ }),
+      ).toBeChecked();
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Send and continue" }),
+        );
+      });
+      expect(actions.at(-1)).toMatchObject({
+        action: "resume",
+        grant: "grant-a",
+        saveLogin: {
+          name: "Staging admin",
+          accountRole: "admin",
+          origins: ["https://staging.example.test"],
+          checkPath: "/secure",
+          identityMarker: "Welcome",
+          scope: "personal",
+          replaceSavedLoginId: "saved_logins:1",
+        },
+      });
+      expect(getSavedLoginReauth()).toBeNull();
+    } finally {
+      act(() => {
+        clearSavedLoginReauth();
+      });
+    }
+  });
+
+  it("keeps control on mid-run flag flip 409 not_taken and lets the user continue without saving", async () => {
+    handleAction = async (body) =>
+      body.action === "resume"
+        ? response(
+            {
+              error:
+                "This Agent run cannot save logins. Save it during a new run.",
+              saveLoginRejected: true,
+            },
+            false,
+            409,
+          )
+        : response(
+            body.action === "take" ? { grant: "grant-a", frame } : { frame },
+          );
+    await exitWithSave({
+      Name: "Staging admin",
+      "Account role": "admin",
+      Sites: "https://staging.example.test",
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "This Agent run cannot save logins. Save it during a new run.",
+    );
+    expect(screen.getByLabelText("Name")).toBeEnabled();
+    handleAction = async () => response({ state: "agent", frame });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Save this login/ }));
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+    expect(actions.at(-1)).not.toHaveProperty("saveLogin");
   });
 });

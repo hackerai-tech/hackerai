@@ -1,8 +1,34 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { SavedLoginSummary } from "@/app/hooks/useSavedLogins";
+import {
+  clearSavedLoginReauth,
+  getSavedLoginReauth,
+  type SavedLoginSummary,
+} from "@/app/hooks/useSavedLogins";
 import { SavedLoginsTab } from "../SavedLoginsTab";
 
+const mockPush = jest.fn();
+jest.mock("next/navigation", () => ({
+  useRouter: () => ({ push: mockPush }),
+}));
+const mockGlobal = {
+  initializeNewChat: jest.fn(),
+  setActiveProjectId: jest.fn(),
+  setChatMode: jest.fn(),
+  setSandboxPreference: jest.fn(),
+  closeSidebar: jest.fn(),
+};
+jest.mock("@/app/contexts/GlobalState", () => ({
+  useGlobalState: () => mockGlobal,
+}));
+const mockSetInput = jest.fn();
+jest.mock("@/app/contexts/ComposerState", () => ({
+  useComposerActions: () => ({ setInput: mockSetInput }),
+}));
+const mockUpsertDraft = jest.fn();
+jest.mock("@/lib/utils/client-storage", () => ({
+  upsertDraft: (...args: unknown[]) => mockUpsertDraft(...args),
+}));
 const mockCapture = jest.fn();
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: (...args: unknown[]) => mockCapture(...args),
@@ -22,7 +48,13 @@ jest.mock("@/app/hooks/useProjects", () => ({
     results: [{ _id: "projects:a", name: "Acme staging" }],
   }),
 }));
-jest.mock("sonner", () => ({ toast: { error: jest.fn() } }));
+const mockToast = { error: jest.fn(), info: jest.fn() };
+jest.mock("sonner", () => ({
+  toast: {
+    error: (...args: unknown[]) => mockToast.error(...args),
+    info: (...args: unknown[]) => mockToast.info(...args),
+  },
+}));
 
 const login = (
   overrides: Partial<SavedLoginSummary> = {},
@@ -42,6 +74,17 @@ const login = (
 });
 
 beforeEach(() => {
+  clearSavedLoginReauth();
+  mockPush.mockClear();
+  mockGlobal.initializeNewChat.mockClear();
+  mockGlobal.setActiveProjectId.mockClear();
+  mockGlobal.setChatMode.mockClear();
+  mockGlobal.setSandboxPreference.mockClear();
+  mockGlobal.closeSidebar.mockClear();
+  mockSetInput.mockClear();
+  mockUpsertDraft.mockClear();
+  mockToast.error.mockClear();
+  mockToast.info.mockClear();
   mockCapture.mockClear();
   mockRemove.mockClear();
   mockState = {
@@ -133,14 +176,77 @@ it("deletes a login only after confirmation", async () => {
   );
 });
 
-it("keeps existing logins deletable when saved logins are off", () => {
+it("keeps existing logins deletable and hides Sign in again when saved logins are off", () => {
   mockState = { enabled: false, logins: [login()] };
   render(<SavedLoginsTab />);
   expect(screen.getByText(/not available for your account/)).toBeTruthy();
   expect(
     screen.getByRole("button", { name: "Delete saved login Staging admin" }),
   ).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /Sign in again/ })).toBeNull();
   expect(mockCapture).not.toHaveBeenCalled();
+});
+
+it("starts Sign in again for a personal login in a new Cloud Agent chat", async () => {
+  const user = userEvent.setup();
+  const onClose = jest.fn();
+  mockState = {
+    enabled: true,
+    logins: [
+      login({
+        check_path: "/secure",
+        identity_marker: "Welcome to the Secure Area",
+      }),
+    ],
+  };
+  render(<SavedLoginsTab onClose={onClose} />);
+  await user.click(
+    screen.getByRole("button", { name: "Sign in again for Staging admin" }),
+  );
+  expect(getSavedLoginReauth()).toEqual({
+    savedLoginId: "saved_logins:1",
+    scope: "personal",
+    name: "Staging admin",
+    accountRole: "admin",
+    origins: ["https://staging.example.test"],
+    checkPath: "/secure",
+    identityMarker: "Welcome to the Secure Area",
+  });
+  expect(mockGlobal.initializeNewChat).toHaveBeenCalledTimes(1);
+  expect(mockGlobal.setChatMode).toHaveBeenCalledWith("agent");
+  expect(mockGlobal.setSandboxPreference).toHaveBeenCalledWith("e2b");
+  expect(mockGlobal.setActiveProjectId).not.toHaveBeenCalled();
+  expect(mockPush).toHaveBeenCalledWith("/");
+  expect(mockSetInput).toHaveBeenCalledWith(
+    expect.stringContaining("https://staging.example.test/secure"),
+  );
+  expect(mockUpsertDraft).toHaveBeenCalledWith(
+    "new",
+    expect.stringContaining("https://staging.example.test/secure"),
+  );
+  expect(mockGlobal.closeSidebar).toHaveBeenCalledTimes(1);
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(mockToast.info).toHaveBeenCalledTimes(1);
+});
+
+it("starts Sign in again for a project login inside that project's scope", async () => {
+  const user = userEvent.setup();
+  const onClose = jest.fn();
+  render(<SavedLoginsTab onClose={onClose} />);
+  await user.click(
+    screen.getByRole("button", { name: "Sign in again for Viewer" }),
+  );
+  expect(getSavedLoginReauth()).toEqual({
+    savedLoginId: "saved_logins:2",
+    scope: "project",
+    projectId: "projects:a",
+    name: "Viewer",
+    accountRole: "viewer",
+    origins: ["https://staging.example.test"],
+  });
+  expect(mockGlobal.setActiveProjectId).toHaveBeenCalledWith("projects:a");
+  expect(mockPush).toHaveBeenCalledWith("/?project=projects%3Aa");
+  expect(onClose).toHaveBeenCalledTimes(1);
 });
 
 it("explains how to add the first login", () => {

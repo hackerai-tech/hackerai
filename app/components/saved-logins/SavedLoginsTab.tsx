@@ -1,8 +1,9 @@
 "use client";
 
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 import { toast } from "sonner";
-import { Trash2 } from "lucide-react";
+import { RotateCw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   AlertDialog,
@@ -14,24 +15,33 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useComposerActions } from "@/app/contexts/ComposerState";
 import { useProjects } from "@/app/hooks/useProjects";
 import {
+  savedLoginReauthPrompt,
+  startSavedLoginReauth,
   useRemoveSavedLogin,
   useSavedLogins,
   useSavedLoginsExposure,
   type SavedLoginSummary,
 } from "@/app/hooks/useSavedLogins";
+import { upsertDraft } from "@/lib/utils/client-storage";
 import { SavedLoginStatus } from "./SavedLoginStatus";
 
 function LoginRow({
   login,
+  canSignInAgain,
+  onSignInAgain,
   onDelete,
 }: {
   login: SavedLoginSummary;
+  canSignInAgain: boolean;
+  onSignInAgain: () => void;
   onDelete: () => void;
 }) {
   return (
-    <li className="flex items-start justify-between gap-3 py-3">
+    <li className="flex flex-col gap-2 py-3 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
       <div className="min-w-0 flex-1 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-medium break-all">{login.name}</span>
@@ -48,20 +58,43 @@ function LoginRow({
           ))}
         </ul>
       </div>
-      <Button
-        variant="ghost"
-        size="sm"
-        className="shrink-0"
-        aria-label={`Delete saved login ${login.name}`}
-        onClick={onDelete}
-      >
-        <Trash2 className="size-4" />
-      </Button>
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+        {canSignInAgain && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="shrink-0 gap-1.5"
+            aria-label={`Sign in again for ${login.name}`}
+            onClick={onSignInAgain}
+          >
+            <RotateCw className="size-3.5" aria-hidden />
+            Sign in again
+          </Button>
+        )}
+        <Button
+          variant="ghost"
+          size="sm"
+          className="shrink-0"
+          aria-label={`Delete saved login ${login.name}`}
+          onClick={onDelete}
+        >
+          <Trash2 className="size-4" />
+        </Button>
+      </div>
     </li>
   );
 }
 
-export function SavedLoginsTab() {
+export function SavedLoginsTab({ onClose }: { onClose?: () => void } = {}) {
+  const router = useRouter();
+  const {
+    initializeNewChat,
+    setActiveProjectId,
+    setChatMode,
+    setSandboxPreference,
+    closeSidebar,
+  } = useGlobalState();
+  const { setInput } = useComposerActions();
   const { enabled, logins } = useSavedLogins();
   const { results: projects } = useProjects(100);
   const remove = useRemoveSavedLogin();
@@ -79,6 +112,32 @@ export function SavedLoginsTab() {
   const ordered = [...groups.entries()].sort(([a], [b]) =>
     a === "" ? -1 : b === "" ? 1 : 0,
   );
+
+  const startSignInAgain = (login: SavedLoginSummary) => {
+    if (enabled !== true) return;
+    startSavedLoginReauth(login);
+    const prompt = savedLoginReauthPrompt(login);
+    initializeNewChat();
+    setChatMode("agent");
+    setSandboxPreference("e2b");
+    if (login.scope === "project" && login.project_id) {
+      setActiveProjectId(login.project_id);
+      router.push(`/?project=${encodeURIComponent(login.project_id)}`);
+    } else {
+      router.push("/");
+    }
+    try {
+      upsertDraft("new", prompt);
+    } catch {
+      // Composer input is set directly below even when localStorage is blocked.
+    }
+    setInput(prompt);
+    closeSidebar();
+    onClose?.();
+    toast.info(
+      `Ready to sign in again for "${login.name}". Send the prompt, sign in during takeover, then save.`,
+    );
+  };
 
   const confirmDelete = async () => {
     if (!pending || deleting) return;
@@ -131,6 +190,8 @@ export function SavedLoginsTab() {
                 <LoginRow
                   key={login._id}
                   login={login}
+                  canSignInAgain={enabled === true}
+                  onSignInAgain={() => startSignInAgain(login)}
                   onDelete={() => setPending(login)}
                 />
               ))}

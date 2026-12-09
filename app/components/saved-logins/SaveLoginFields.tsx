@@ -1,11 +1,18 @@
 "use client";
 
+import { useEffect, useRef } from "react";
 import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
+import type { Id } from "@/convex/_generated/dataModel";
 import { siteOrigin } from "@/convex/lib/savedLoginOrigin";
 import {
+  clearSavedLoginReauth,
+  useSavedLoginReauth,
   useSavedLoginsEnabled,
   useSavedLoginsExposure,
+  useSavedLoginsList,
+  type SavedLoginReauthTarget,
+  type SavedLoginSummary,
 } from "@/app/hooks/useSavedLogins";
 
 export type SaveLoginDraft = {
@@ -17,6 +24,7 @@ export type SaveLoginDraft = {
   checkPath: string;
   identityMarker: string;
   scope: "personal" | "project";
+  replaceSavedLoginId?: Id<"saved_logins">;
 };
 
 export const EMPTY_SAVE_LOGIN_DRAFT: SaveLoginDraft = {
@@ -36,7 +44,36 @@ export type SaveLoginRequest = {
   checkPath?: string;
   identityMarker?: string;
   scope: "personal" | "project";
+  replaceSavedLoginId?: Id<"saved_logins">;
 };
+
+/** Builds a prefilled replacement draft from an existing login or reauth target. */
+export function saveLoginDraftFromTarget(
+  target: SavedLoginReauthTarget | SavedLoginSummary,
+): SaveLoginDraft {
+  if ("savedLoginId" in target) {
+    return {
+      save: true,
+      name: target.name,
+      accountRole: target.accountRole,
+      sites: target.origins.join("\n"),
+      checkPath: target.checkPath ?? "",
+      identityMarker: target.identityMarker ?? "",
+      scope: target.scope,
+      replaceSavedLoginId: target.savedLoginId,
+    };
+  }
+  return {
+    save: true,
+    name: target.name,
+    accountRole: target.account_role,
+    sites: target.origins.join("\n"),
+    checkPath: target.check_path ?? "",
+    identityMarker: target.identity_marker ?? "",
+    scope: target.scope,
+    replaceSavedLoginId: target._id,
+  };
+}
 
 const MAX_SITES = 5;
 
@@ -74,6 +111,9 @@ export function buildSaveLoginRequest(
       // The fields offer "project" only in a project chat; the server
       // refuses it elsewhere.
       scope: draft.scope,
+      ...(draft.replaceSavedLoginId && {
+        replaceSavedLoginId: draft.replaceSavedLoginId,
+      }),
     },
   };
 }
@@ -84,7 +124,9 @@ const inputClass =
 /** The project of a chat, or undefined outside a project (or while loading). */
 function useChatProjectId(chatId: string) {
   const chat = useQuery(api.chats.getChatByIdFromClient, { id: chatId });
-  return chat?.project_id ?? undefined;
+  return chat && !Array.isArray(chat)
+    ? (chat.project_id ?? undefined)
+    : undefined;
 }
 
 /** "Save this login" in the takeover exit dialog. */
@@ -100,11 +142,75 @@ export function SaveLoginFields({
   disabled?: boolean;
 }) {
   const enabled = useSavedLoginsEnabled();
+  const logins = useSavedLoginsList(enabled === true);
+  const reauth = useSavedLoginReauth();
   const projectId = useChatProjectId(chatId);
+  const appliedReauthRef = useRef<string | null>(null);
   useSavedLoginsExposure("takeover_exit", enabled === true);
+
+  const replaceable = (logins ?? []).filter(
+    (login) =>
+      login.scope === "personal" ||
+      (projectId !== undefined && login.project_id === projectId),
+  );
+  const reauthInScope =
+    reauth !== null &&
+    (reauth.scope === "personal" ||
+      (projectId !== undefined && reauth.projectId === projectId));
+  const reauthLive =
+    reauthInScope &&
+    (logins === undefined ||
+      replaceable.some((login) => login._id === reauth.savedLoginId));
+
+  // Prefill once when the user started "Sign in again" from Settings and opened
+  // takeover exit in a matching-scope chat.
+  useEffect(() => {
+    if (!reauth) {
+      appliedReauthRef.current = null;
+      return;
+    }
+    if (enabled !== true) return;
+    if (
+      reauthInScope &&
+      logins !== undefined &&
+      !replaceable.some((login) => login._id === reauth.savedLoginId)
+    ) {
+      clearSavedLoginReauth();
+      if (value.replaceSavedLoginId === reauth.savedLoginId) {
+        onChange({
+          ...value,
+          replaceSavedLoginId: undefined,
+          scope: projectId ? "project" : "personal",
+        });
+      }
+      return;
+    }
+    if (!reauthLive || appliedReauthRef.current === reauth.savedLoginId) return;
+    if (value.save || value.replaceSavedLoginId) return;
+    appliedReauthRef.current = reauth.savedLoginId;
+    const live = replaceable.find((login) => login._id === reauth.savedLoginId);
+    onChange(saveLoginDraftFromTarget(live ?? reauth));
+  }, [
+    enabled,
+    reauth,
+    reauthInScope,
+    reauthLive,
+    logins,
+    replaceable,
+    projectId,
+    value,
+    onChange,
+  ]);
+
   if (enabled !== true) return null;
   const set = (patch: Partial<SaveLoginDraft>) =>
     onChange({ ...value, ...patch });
+  const replacing = value.replaceSavedLoginId
+    ? (replaceable.find((login) => login._id === value.replaceSavedLoginId) ??
+      (reauthLive && reauth?.savedLoginId === value.replaceSavedLoginId
+        ? reauth
+        : undefined))
+    : undefined;
   const field = (
     id: keyof SaveLoginDraft,
     label: string,
@@ -114,7 +220,7 @@ export function SaveLoginFields({
       <span className="font-medium">{label}</span>
       <input
         className={inputClass}
-        value={value[id] as string}
+        value={(value[id] as string | undefined) ?? ""}
         disabled={disabled}
         onChange={(event) => set({ [id]: event.target.value })}
         {...props}
@@ -133,11 +239,15 @@ export function SaveLoginFields({
           onChange={(event) =>
             set({
               save: event.target.checked,
-              scope: projectId ? "project" : "personal",
+              scope: value.replaceSavedLoginId
+                ? value.scope
+                : projectId
+                  ? "project"
+                  : "personal",
             })
           }
         />
-        <span>
+        <span className="min-w-0">
           <span className="font-medium">Save this login</span>
           <span className="block text-muted-foreground">
             Start later Cloud runs already signed in as this account.
@@ -146,6 +256,57 @@ export function SaveLoginFields({
       </label>
       {value.save && (
         <div className="space-y-3">
+          {(replaceable.length > 0 || replacing) && (
+            <label className="block space-y-1 text-sm">
+              <span className="font-medium">Save to</span>
+              <select
+                className={inputClass}
+                value={value.replaceSavedLoginId ?? ""}
+                disabled={disabled}
+                onChange={(event) => {
+                  const chosenId = event.target.value;
+                  if (!chosenId) {
+                    clearSavedLoginReauth();
+                    onChange({
+                      ...value,
+                      replaceSavedLoginId: undefined,
+                      scope: projectId ? "project" : "personal",
+                    });
+                    return;
+                  }
+                  const picked = replaceable.find(
+                    (login) => login._id === chosenId,
+                  );
+                  if (picked) onChange(saveLoginDraftFromTarget(picked));
+                }}
+              >
+                <option value="">New saved login</option>
+                {replaceable.map((login) => (
+                  <option key={login._id} value={login._id}>
+                    Update: {login.name} ({login.account_role})
+                  </option>
+                ))}
+                {replacing &&
+                  !replaceable.some(
+                    (login) => login._id === value.replaceSavedLoginId,
+                  ) && (
+                    <option value={value.replaceSavedLoginId}>
+                      Update: {replacing.name} (
+                      {"account_role" in replacing
+                        ? replacing.account_role
+                        : replacing.accountRole}
+                      )
+                    </option>
+                  )}
+              </select>
+            </label>
+          )}
+          {replacing && (
+            <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+              Updating &ldquo;{replacing.name}&rdquo; in place. Chats using it
+              keep working.
+            </p>
+          )}
           {field("name", "Name", {
             maxLength: 60,
             placeholder: "Staging admin",
@@ -180,7 +341,7 @@ export function SaveLoginFields({
               placeholder: "Signed in as admin",
             },
           )}
-          {projectId && (
+          {projectId && !value.replaceSavedLoginId && (
             <label className="block space-y-1 text-sm">
               <span className="font-medium">Keep it for</span>
               <select

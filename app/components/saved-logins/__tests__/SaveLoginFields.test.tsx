@@ -1,7 +1,13 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { setMockQueryResult } from "@/__mocks__/convex-react";
+import {
+  clearSavedLoginReauth,
+  getSavedLoginReauth,
+  startSavedLoginReauth,
+  type SavedLoginSummary,
+} from "@/app/hooks/useSavedLogins";
 import {
   EMPTY_SAVE_LOGIN_DRAFT,
   SaveLoginFields,
@@ -16,10 +22,31 @@ jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: (...args: unknown[]) => mockCapture(...args),
 }));
 let mockEnabled: boolean | undefined = true;
+let mockLogins: SavedLoginSummary[] | undefined = undefined;
 jest.mock("@/app/hooks/useSavedLogins", () => ({
   ...jest.requireActual("@/app/hooks/useSavedLogins"),
   useSavedLoginsEnabled: () => mockEnabled,
+  useSavedLoginsList: () => mockLogins,
 }));
+
+const savedLogin = (
+  overrides: Partial<SavedLoginSummary> = {},
+): SavedLoginSummary => ({
+  _id: "saved_logins:1" as SavedLoginSummary["_id"],
+  scope: "personal",
+  name: "Staging admin",
+  account_role: "admin",
+  origins: ["https://staging.example.test"],
+  check_path: "/secure",
+  identity_marker: "Welcome",
+  status: "logged_out",
+  cookie_count: 1,
+  storage_origin_count: 0,
+  state_bytes: 100,
+  created_at: 1,
+  updated_at: 1,
+  ...overrides,
+});
 
 const draft = (overrides: Partial<SaveLoginDraft> = {}): SaveLoginDraft => ({
   ...EMPTY_SAVE_LOGIN_DRAFT,
@@ -31,8 +58,10 @@ const draft = (overrides: Partial<SaveLoginDraft> = {}): SaveLoginDraft => ({
 });
 
 beforeEach(() => {
+  clearSavedLoginReauth();
   mockCapture.mockClear();
   mockEnabled = true;
+  mockLogins = undefined;
   setMockQueryResult(null);
 });
 
@@ -126,6 +155,32 @@ describe("buildSaveLoginRequest", () => {
     expect(buildSaveLoginRequest(draft(overrides))).toEqual({
       error,
     });
+    // The same validation errors still apply when updating an existing login.
+    expect(
+      buildSaveLoginRequest(
+        draft({
+          ...overrides,
+          replaceSavedLoginId:
+            "saved_logins:1" as SaveLoginDraft["replaceSavedLoginId"],
+        }),
+      ),
+    ).toEqual({ error });
+  });
+
+  it("includes replaceSavedLoginId when updating an existing login", () => {
+    expect(
+      buildSaveLoginRequest(
+        draft({
+          replaceSavedLoginId:
+            "saved_logins:1" as SaveLoginDraft["replaceSavedLoginId"],
+        }),
+      ),
+    ).toMatchObject({
+      request: {
+        name: "Staging admin",
+        replaceSavedLoginId: "saved_logins:1",
+      },
+    });
   });
 });
 
@@ -173,6 +228,81 @@ describe("SaveLoginFields", () => {
     mockEnabled = false;
     rerender(<Harness chatId="chat-2" />);
     expect(container.querySelector("input")).toBeNull();
+  });
+
+  it("prefills and locks scope when started from Settings Sign in again", async () => {
+    const user = userEvent.setup();
+    const target = savedLogin();
+    mockLogins = [target];
+    setMockQueryResult({ id: "chat-1", project_id: "projects:a" });
+    startSavedLoginReauth(target);
+    render(<Harness />);
+    await waitFor(() => {
+      const value = JSON.parse(screen.getByTestId("draft").textContent!);
+      expect(value).toMatchObject({
+        save: true,
+        name: "Staging admin",
+        accountRole: "admin",
+        sites: "https://staging.example.test",
+        checkPath: "/secure",
+        identityMarker: "Welcome",
+        scope: "personal",
+        replaceSavedLoginId: "saved_logins:1",
+      });
+    });
+    expect(
+      screen.getByText(/Updating .*Staging admin.* in place/),
+    ).toBeTruthy();
+    expect(screen.queryByLabelText("Keep it for")).toBeNull();
+
+    // Switching back to "New saved login" clears replaceSavedLoginId and restores scope.
+    await user.selectOptions(screen.getByLabelText("Save to"), "");
+    expect(getSavedLoginReauth()).toBeNull();
+    expect(screen.getByLabelText("Keep it for")).toBeTruthy();
+    const updated = JSON.parse(screen.getByTestId("draft").textContent!);
+    expect(updated.replaceSavedLoginId).toBeUndefined();
+    expect(updated.scope).toBe("project");
+  });
+
+  it("never prefills a project Sign in again target outside its own project", async () => {
+    const projectLogin = savedLogin({
+      _id: "saved_logins:p" as SavedLoginSummary["_id"],
+      scope: "project",
+      project_id: "projects:a" as SavedLoginSummary["project_id"],
+      name: "Project viewer",
+    });
+    mockLogins = [projectLogin];
+    startSavedLoginReauth(projectLogin);
+
+    // Outside the project (personal chat): must not prefill or offer it.
+    setMockQueryResult({ id: "chat-personal" });
+    const { unmount } = render(<Harness chatId="chat-personal" />);
+    const personalDraft = JSON.parse(screen.getByTestId("draft").textContent!);
+    expect(personalDraft.save).toBe(false);
+    expect(personalDraft.replaceSavedLoginId).toBeUndefined();
+    unmount();
+
+    // Inside the matching project: prefills with project scope and id.
+    setMockQueryResult({ id: "chat-proj", project_id: "projects:a" });
+    render(<Harness chatId="chat-proj" />);
+    await waitFor(() => {
+      const projectDraft = JSON.parse(screen.getByTestId("draft").textContent!);
+      expect(projectDraft).toMatchObject({
+        save: true,
+        scope: "project",
+        replaceSavedLoginId: "saved_logins:p",
+      });
+    });
+  });
+
+  it("clears a Sign in again target that was deleted before exit", async () => {
+    const gone = savedLogin();
+    mockLogins = [];
+    startSavedLoginReauth(gone);
+    render(<Harness />);
+    await waitFor(() => expect(getSavedLoginReauth()).toBeNull());
+    const value = JSON.parse(screen.getByTestId("draft").textContent!);
+    expect(value.replaceSavedLoginId).toBeUndefined();
   });
 });
 

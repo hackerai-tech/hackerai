@@ -41,6 +41,7 @@ import {
   SavedLoginSaveResult,
   buildSaveLoginRequest,
 } from "@/app/components/saved-logins/SaveLoginFields";
+import { clearSavedLoginReauth } from "@/app/hooks/useSavedLogins";
 
 type BrowserFrame = {
   image: string;
@@ -965,6 +966,9 @@ export function AgentBrowserPreview({
       setExitOpen(false);
       setNote("");
       setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
+      if (saveLogin.request?.replaceSavedLoginId) {
+        clearSavedLoginReauth();
+      }
       try {
         if (noteStorageKey) {
           sessionStorage.removeItem(noteStorageKey);
