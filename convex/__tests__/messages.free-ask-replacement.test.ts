@@ -72,7 +72,7 @@ jest.mock("../lib/userDeletionFence", () => ({
     mockIsUserDeletionFenced(...args),
 }));
 const mockInvalidateModelHistory = jest.fn<any>();
-jest.mock("../modelHistory", () => ({
+jest.mock("../lib/modelHistoryHelpers", () => ({
   invalidateModelHistory: (...args: unknown[]) =>
     mockInvalidateModelHistory(...args),
 }));

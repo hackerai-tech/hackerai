@@ -35,6 +35,7 @@ export const hasServiceQueryRecoveryScope = (): boolean =>
 const recoverableQueries = new Set([
   "agentGoals:getForBackend",
   "chats:getChatById",
+  "chats:getChatStatusForBackend",
   "localSandbox:listConnectionsForBackend",
   "localSandbox:resolveEnvironmentPreferenceForBackend",
   "browserHandoffs:getForBackend",

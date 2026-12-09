@@ -12,7 +12,6 @@ import { createRedisClient } from "@/lib/rate-limit/redis";
 import PostHogClient from "@/app/posthog";
 import { getPostHogFlagWithoutExposure } from "@/lib/posthog/flag-assignment";
 import {
-  buildPredictionSources,
   NEXT_ACTIONS_FLAG,
   NEXT_ACTIONS_VERSION,
   NEXT_ACTIONS_VALIDATION_VERSION,
@@ -168,17 +167,24 @@ async function handlePost(req: NextRequest, progress: { stage: PostStage }) {
     if (!enabled && assignment !== "control") return empty(200, "not_offered");
     const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY!;
     const convex = getConvexClient(signal);
-    const preference = await convex.query(
-      api.userCustomization.getPredictionPreferenceForBackend,
-      { serviceKey, userId },
+    const restoreOnly = parsed.data.restoreOnly === true;
+    const minFinishedAt = Date.now() - 5 * 60_000;
+    const context = await convex.query(
+      api.messages.getNextActionsContextForBackend,
+      {
+        serviceKey,
+        userId,
+        chatId,
+        messageId,
+        restoreOnly,
+        includeSaved: enabled,
+        includeSources: enabled && !restoreOnly,
+        minFinishedAt,
+      },
     );
-    if (!preference.enabled) return empty(200, "preference_disabled");
-    const chat = await convex.query(api.chats.getChatById, {
-      serviceKey,
-      id: chatId,
-    });
-    if (!chat || chat.user_id !== userId || chat.deletion_started_at)
-      return empty(404, "chat_unavailable");
+    if (!context.preferenceEnabled) return empty(200, "preference_disabled");
+    const chat = context.chat;
+    if (!chat) return empty(404, "chat_unavailable");
     // Agent persists after its browser finish. The client may retry this read
     // briefly; no reservation/model work occurs until the source is settled.
     const completed =
@@ -186,49 +192,29 @@ async function handlePost(req: NextRequest, progress: { stage: PostStage }) {
       !chat.active_stream_id &&
       !chat.active_trigger_run_id &&
       !chat.active_agent_approval_pending &&
-      !chat.active_agent_user_wait &&
+      !chat.has_active_agent_user_wait &&
       !chat.canceled_at;
     if (!completed)
       return empty(
         409,
         chat.canceled_at
           ? "source_canceled"
-          : chat.active_agent_approval_pending || chat.active_agent_user_wait
+          : chat.active_agent_approval_pending ||
+              chat.has_active_agent_user_wait
             ? "source_waiting"
             : chat.active_stream_id || chat.active_trigger_run_id
               ? "source_active"
               : "source_not_successful",
       );
-    const history = await convex.query(api.messages.getMessagesPageForBackend, {
-      serviceKey,
-      userId,
-      chatId,
-      paginationOpts: { cursor: null, numItems: 6 },
-    });
     if (
-      history.page[0]?.id !== messageId ||
-      history.page[0]?.role !== "assistant"
+      context.latestMessage?.id !== messageId ||
+      context.latestMessage.role !== "assistant"
     )
       return empty(409, "source_stale");
     // Goal completion is persisted separately from model prose. Do not let a
     // prediction reopen a finished workflow, including an older saved draft.
-    const goalAchieved = async () => {
-      const answer = await convex.query(api.messages.getLastAssistantMessage, {
-        serviceKey,
-        userId,
-        chatId,
-      });
-      return (
-        answer?.id === messageId &&
-        typeof answer.metadata?.goal?.achievedElapsedMs === "number"
-      );
-    };
-    if (await goalAchieved()) return empty(200, "goal_complete");
-    const sources = buildPredictionSources(history.page);
-    if (
-      !sources.some((source) => source.id === messageId && source.text.trim())
-    )
-      return empty(200, "context_empty");
+    if (context.latestMessage.goalAchieved) return empty(200, "goal_complete");
+    if (!context.hasLatestSourceContext) return empty(200, "context_empty");
     const mode = chat.default_model_slug === "ask" ? "ask" : "agent";
     // Enrollment eligibility must be identical in both randomized arms.
     await assertUserCanMakeCostIncurringRequest(userId, { signal });
@@ -239,25 +225,43 @@ async function handlePost(req: NextRequest, progress: { stage: PostStage }) {
       surface: mode,
       captureExposure: false,
     });
-    const saved = enabled
-      ? await convex.query(api.nextActions.getForBackend, {
-          serviceKey,
-          userId,
-          chatId,
-          messageId,
-        })
-      : null;
-    if (saved)
-      return saved.consumed || !saved.batch
+    const saved = enabled ? context.saved : null;
+    if (saved) {
+      if (saved.consumed || !saved.batch) return empty(200, "saved_consumed");
+      // Re-check saved state after eligibility awaits so a concurrent dismissal
+      // or consumption in another tab cannot be resurrected.
+      const freshSaved = await convex.query(api.nextActions.getForBackend, {
+        serviceKey,
+        userId,
+        chatId,
+        messageId,
+      });
+      return !freshSaved || freshSaved.consumed || !freshSaved.batch
         ? empty(200, "saved_consumed")
-        : batchResponse(saved.batch);
+        : batchResponse(freshSaved.batch);
+    }
     // Returning to a chat only restores existing work; it never spends tokens.
-    if (parsed.data.restoreOnly) return empty(200, "restore_miss");
+    if (restoreOnly) return empty(200, "restore_miss");
     if (
       !chat.last_run_finished_at ||
       Date.now() - chat.last_run_finished_at > 5 * 60_000
     )
       return empty(200, "source_expired");
+    if (enabled) {
+      // Re-check after eligibility awaits so a concurrent dismissal or save in
+      // another tab short-circuits before reserving budget or calling the model.
+      const freshSaved = await convex.query(api.nextActions.getForBackend, {
+        serviceKey,
+        userId,
+        chatId,
+        messageId,
+      });
+      if (freshSaved)
+        return freshSaved.consumed || !freshSaved.batch
+          ? empty(200, "saved_consumed")
+          : batchResponse(freshSaved.batch);
+    }
+    const sources = context.sources;
     const properties = {
       definition_version: NEXT_ACTIONS_VERSION,
       prompt_version: "ordered-tool-single-reply-v6",
@@ -353,35 +357,22 @@ async function handlePost(req: NextRequest, progress: { stage: PostStage }) {
     });
     progress.stage = "finalize";
     signal.throwIfAborted();
-    const latest = await convex.query(api.chats.getChatById, {
-      serviceKey,
-      id: chatId,
-    });
-    if (
-      !latest ||
-      latest.user_id !== userId ||
-      latest.deletion_started_at ||
-      latest.canceled_at ||
-      latest.active_stream_id ||
-      latest.active_trigger_run_id ||
-      latest.finish_reason !== "stop" ||
-      latest.last_run_finished_at !== chat.last_run_finished_at
-    )
-      return empty(200, "source_changed");
-    // Regeneration can delete the answer before a replacement run is admitted,
-    // without changing the chat's completion fields.
-    const latestHistory = await convex.query(
-      api.messages.getMessagesPageForBackend,
+    // Single projected re-check replaces separate full chat, message-page, and
+    // last-assistant reads while preserving regeneration and goal-completion fences.
+    const finalizeCheck = await convex.query(
+      api.messages.isLatestAssistantGoalAchievedForBackend,
       {
         serviceKey,
         userId,
         chatId,
-        paginationOpts: { cursor: null, numItems: 1 },
+        messageId,
+        expectedLastRunFinishedAt: chat.last_run_finished_at,
       },
     );
+    if (!finalizeCheck.chatMatches) return empty(200, "source_changed");
     if (
-      latestHistory.page[0]?.id !== messageId ||
-      latestHistory.page[0]?.role !== "assistant"
+      finalizeCheck.latestMessageId !== messageId ||
+      finalizeCheck.latestMessageRole !== "assistant"
     )
       return empty(200, "source_stale");
     if (!result.suggestions.length)
@@ -389,7 +380,7 @@ async function handlePost(req: NextRequest, progress: { stage: PostStage }) {
         200,
         result.unavailable ? "provider_unavailable" : "prediction_empty",
       );
-    if (await goalAchieved()) return empty(200, "goal_complete");
+    if (finalizeCheck.goalAchieved) return empty(200, "goal_complete");
     progress.stage = "persist";
     const savedBatch = await convex.mutation(api.nextActions.saveForBackend, {
       serviceKey,

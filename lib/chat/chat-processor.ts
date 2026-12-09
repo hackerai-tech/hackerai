@@ -28,6 +28,10 @@ import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { CONTEXT_USAGE_PART_TYPE } from "@/lib/chat/context-pressure";
 import { isAgentSteerPart } from "@/lib/chat/agent-steer";
 import { RETEST_REMINDER_PART_TYPE } from "@/lib/schedules/retest-reminder";
+import {
+  BACKEND_UI_ONLY_PART_TYPES,
+  stripBulkyUiToolOutputFieldsFromPart,
+} from "@/lib/chat/backend-message-part-sanitizer";
 /**
  * Get maximum steps allowed for a request.
  * Agent mode: 500 steps. Ask mode: 15 steps (free users only).
@@ -485,62 +489,9 @@ function stripOriginalContentFromMessages(messages: UIMessage[]): UIMessage[] {
 
     let hasChanges = false;
     const cleanedParts = message.parts.map((part: any) => {
-      // Process tool-file parts with read, edit, or append action and object output
-      if (
-        (part.type === "tool-file" ||
-          part.type === "tool-file_edit" ||
-          part.type === "tool-file_write") &&
-        (part.type === "tool-file_edit" ||
-          part.input?.action === "read" ||
-          part.input?.action === "edit" ||
-          part.input?.action === "append") &&
-        typeof part.output === "object" &&
-        part.output !== null &&
-        ("originalContent" in part.output || "modifiedContent" in part.output)
-      ) {
-        hasChanges = true;
-        const { originalContent, modifiedContent, ...restOutput } = part.output;
-        return {
-          ...part,
-          output: restOutput,
-        };
-      }
-
-      // Process tool-update_note parts to strip original/modified diff data
-      if (
-        part.type === "tool-update_note" &&
-        typeof part.output === "object" &&
-        part.output !== null &&
-        ("original" in part.output || "modified" in part.output)
-      ) {
-        hasChanges = true;
-        const { original, modified, ...restOutput } = part.output;
-        return {
-          ...part,
-          output: restOutput,
-        };
-      }
-
-      // Process PTY tool parts to strip rawSnapshot. Output shape is
-      // `{ result: { output, sessionSnapshot, rawSnapshot, ... } }`.
-      if (
-        (part.type === "tool-run_terminal_cmd" ||
-          part.type === "tool-interact_terminal_session") &&
-        typeof part.output === "object" &&
-        part.output !== null &&
-        typeof (part.output as any).result === "object" &&
-        (part.output as any).result !== null &&
-        "rawSnapshot" in (part.output as any).result
-      ) {
-        hasChanges = true;
-        const { rawSnapshot, ...restResult } = (part.output as any).result;
-        return {
-          ...part,
-          output: { ...part.output, result: restResult },
-        };
-      }
-
-      return part;
+      const stripped = stripBulkyUiToolOutputFieldsFromPart(part);
+      if (stripped.changed) hasChanges = true;
+      return stripped.part;
     });
 
     return hasChanges ? { ...message, parts: cleanedParts } : message;
@@ -643,11 +594,8 @@ function stripProviderMetadata(messages: UIMessage[]): UIMessage[] {
 
 // UI-only part types that should not be sent to AI providers
 const UI_ONLY_PART_TYPES = new Set([
-  "data-agent-auto-review",
-  "data-agent-auto-review-lifecycle",
+  ...BACKEND_UI_ONLY_PART_TYPES,
   CONTEXT_USAGE_PART_TYPE,
-  "data-summarization",
-  "data-shared-finding",
   RETEST_REMINDER_PART_TYPE,
 ]);
 

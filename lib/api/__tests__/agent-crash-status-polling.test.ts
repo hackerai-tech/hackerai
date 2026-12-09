@@ -33,6 +33,11 @@ jest.mock("@/lib/db/actions", () => ({
     user_id: "owner",
     active_trigger_run_id: "run",
   }),
+  getChatStatusForBackend: async () => ({
+    id: "chat",
+    user_id: "owner",
+    active_trigger_run_id: "run",
+  }),
   saveMessage: (...args: unknown[]) => mockSaveMessage(...args),
   setActiveTriggerRun: (...args: unknown[]) => mockSetActiveTriggerRun(...args),
 }));

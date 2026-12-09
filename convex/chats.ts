@@ -9,7 +9,7 @@ import { deleteAgentSteersForChat } from "./lib/agentSteers";
 import { deleteQueuedMessagesForChat } from "./lib/queuedMessages";
 import { goalTimingForState } from "../lib/goals/timing";
 import { scheduleFileDeletion } from "./lib/fileDeletion";
-import { deleteModelHistory } from "./modelHistory";
+import { deleteModelHistory } from "./lib/modelHistoryHelpers";
 import { deleteFindingRetestsForChatBatch } from "./findingRetests";
 import { deleteFindingAgentRetestsForChatBatch } from "./findingAgentRetests";
 import { deleteFindingHuntsForChatBatch } from "./findingHunts";
@@ -837,6 +837,133 @@ export const getChatById = query({
       return chatPublic;
     } catch (error) {
       console.error("Failed to get chat by id (backend):", error);
+      return null;
+    }
+  },
+});
+
+/**
+ * Backend: Lightweight chat status/ownership projection (~300-450 B vs 12-25 KB
+ * for full `getChatById`). Omits `todos`, `agent_approval_grants`, full approval
+ * command/rationale details, user-wait question arrays, `objective_checkpoint`,
+ * `next_actions`, and sidebar/UI metadata.
+ */
+export const getChatStatusForBackend = query({
+  args: { serviceKey: v.string(), id: v.string() },
+  returns: v.union(
+    v.object({
+      id: v.string(),
+      user_id: v.string(),
+      finish_reason: v.optional(v.string()),
+      last_run_finished_at: v.optional(v.number()),
+      active_stream_id: v.optional(v.string()),
+      active_trigger_run_id: v.optional(v.string()),
+      active_agent_approval_session_id: v.optional(v.string()),
+      active_agent_approval_pending: v.optional(v.boolean()),
+      active_agent_approval_request: v.optional(
+        v.object({
+          approvalId: v.string(),
+          toolCallId: v.string(),
+          sourceRunId: v.optional(v.string()),
+          sourceAgentId: v.optional(v.string()),
+        }),
+      ),
+      active_agent_user_wait: v.optional(
+        v.object({
+          runId: v.string(),
+          toolCallId: v.string(),
+          tokenId: v.string(),
+          status: v.union(v.literal("waiting"), v.literal("submitting")),
+        }),
+      ),
+      canceled_at: v.optional(v.number()),
+      deletion_started_at: v.optional(v.number()),
+      default_model_slug: v.optional(
+        v.union(v.literal("ask"), v.literal("agent"), v.literal("agent-long")),
+      ),
+    }),
+    v.null(),
+  ),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+
+    try {
+      const chat = await ctx.db
+        .query("chats")
+        .withIndex("by_chat_id", (q) => q.eq("id", args.id))
+        .first();
+
+      if (!chat) return null;
+
+      return {
+        id: chat.id,
+        user_id: chat.user_id,
+        ...(chat.finish_reason !== undefined
+          ? { finish_reason: chat.finish_reason }
+          : {}),
+        ...(chat.last_run_finished_at !== undefined
+          ? { last_run_finished_at: chat.last_run_finished_at }
+          : {}),
+        ...(chat.active_stream_id !== undefined
+          ? { active_stream_id: chat.active_stream_id }
+          : {}),
+        ...(chat.active_trigger_run_id !== undefined
+          ? { active_trigger_run_id: chat.active_trigger_run_id }
+          : {}),
+        ...(chat.active_agent_approval_session_id !== undefined
+          ? {
+              active_agent_approval_session_id:
+                chat.active_agent_approval_session_id,
+            }
+          : {}),
+        ...(chat.active_agent_approval_pending !== undefined
+          ? {
+              active_agent_approval_pending: chat.active_agent_approval_pending,
+            }
+          : {}),
+        ...(chat.active_agent_approval_request
+          ? {
+              active_agent_approval_request: {
+                approvalId: chat.active_agent_approval_request.approvalId,
+                toolCallId: chat.active_agent_approval_request.toolCallId,
+                ...(chat.active_agent_approval_request.sourceRunId !== undefined
+                  ? {
+                      sourceRunId:
+                        chat.active_agent_approval_request.sourceRunId,
+                    }
+                  : {}),
+                ...(chat.active_agent_approval_request.sourceAgentId !==
+                undefined
+                  ? {
+                      sourceAgentId:
+                        chat.active_agent_approval_request.sourceAgentId,
+                    }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(chat.active_agent_user_wait
+          ? {
+              active_agent_user_wait: {
+                runId: chat.active_agent_user_wait.runId,
+                toolCallId: chat.active_agent_user_wait.toolCallId,
+                tokenId: chat.active_agent_user_wait.tokenId,
+                status: chat.active_agent_user_wait.status,
+              },
+            }
+          : {}),
+        ...(chat.canceled_at !== undefined
+          ? { canceled_at: chat.canceled_at }
+          : {}),
+        ...(chat.deletion_started_at !== undefined
+          ? { deletion_started_at: chat.deletion_started_at }
+          : {}),
+        ...(chat.default_model_slug !== undefined
+          ? { default_model_slug: chat.default_model_slug }
+          : {}),
+      };
+    } catch (error) {
+      console.error("Failed to get chat status by id (backend):", error);
       return null;
     }
   },

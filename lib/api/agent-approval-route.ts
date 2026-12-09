@@ -3,7 +3,7 @@ import { runs, sessions } from "@trigger.dev/sdk";
 
 import { workos } from "@/app/api/workos";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
-import { getChatById } from "@/lib/db/actions";
+import { getChatStatusForBackend } from "@/lib/db/actions";
 import { ChatSDKError } from "@/lib/errors";
 import { signAgentToolApprovalInput } from "@/lib/chat/agent-approval-authorization";
 import {
@@ -14,6 +14,7 @@ import {
 import type { AgentApiEndpoint } from "@/lib/api/agent-endpoints";
 import { handleAgentRouteError } from "@/lib/api/agent-route-errors";
 import { AGENT_APPROVAL_PROTOCOL_VERSION } from "@/lib/api/agent-approval-session";
+import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "@/lib/api/trigger-run-retrieve";
 
 type ApprovalDecisionValue = {
   type: "agent-tool-approval";
@@ -169,7 +170,7 @@ export const createAgentApprovalPost =
       }
 
       stage = "authorize_chat";
-      const chat = await getChatById({ id: chatId });
+      const chat = await getChatStatusForBackend({ id: chatId });
       if (!chat || chat.user_id !== userId) {
         return new NextResponse("Forbidden", { status: 403 });
       }
@@ -188,7 +189,7 @@ export const createAgentApprovalPost =
 
       stage = "verify_trigger_state";
       const [run, session] = (await Promise.all([
-        runs.retrieve(runId),
+        runs.retrieve(runId, SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS),
         sessions.retrieve(approvalSessionId),
       ])) as [TriggerRunSnapshot, TriggerSessionSnapshot];
       const metadata = getMetadata(run.metadata);

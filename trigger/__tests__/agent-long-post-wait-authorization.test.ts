@@ -272,7 +272,7 @@ describe("agent-long post-wait authorization contract", () => {
       /verifyAgentToolApprovalInputAuthorization\([\s\S]*assertUserCanMakeCostIncurringRequest\(userId\)/,
     );
     expect(taskSource).toMatch(
-      /getChatById\(\{ id: chatId \}\)[\s\S]*active_trigger_run_id !== ctx\.run\.id[\s\S]*active_agent_approval_session_id/,
+      /getChatStatusForBackend\(\{ id: chatId \}\)[\s\S]*active_trigger_run_id !== ctx\.run\.id[\s\S]*active_agent_approval_session_id/,
     );
     expect(taskSource).toMatch(
       /buildExtraUsageConfig\([\s\S]*failClosedOnLookupError: true/,
