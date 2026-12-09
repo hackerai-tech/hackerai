@@ -1159,12 +1159,10 @@ it.each([
 );
 
 it.each(["", "read-active"])(
-  "attributes verification failure without replaying a deferred capture (%s)",
+  "attributes verification failure without replaying a successful capture (%s)",
   async (failure) => {
     mockFailure = failure;
-    mockState = "agent";
-    mockRunActive = true;
-    mockCapture.mockRejectedValueOnce(new BrowserPreviewRefreshDeferred());
+    mockRunActive = false;
     jest
       .mocked(getActiveBrowserSessionName)
       .mockResolvedValueOnce("default")
@@ -1173,7 +1171,7 @@ it.each(["", "read-active"])(
           ? new BrowserPreviewUnavailable("loading")
           : new Error("PRIVATE verification"),
       );
-    const response = await preview(true, undefined, "deferWait=1");
+    const response = await preview(false);
     expect(response.status).toBe(503);
     expect(mockCapture).toHaveBeenCalledTimes(1);
     expect(phLogger.info).toHaveBeenCalledWith(
@@ -1181,7 +1179,7 @@ it.each(["", "read-active"])(
       expect.objectContaining({
         failure_stage: "verify_active_session",
         preview_state: failure === "read-active" ? "loading" : "disconnected",
-        run_active: true,
+        run_active: false,
         ...(failure === "read-active" && {
           active_session_read_diagnostic_version: 1,
           active_session_read_error_kind: "file_not_found",
@@ -1192,7 +1190,7 @@ it.each(["", "read-active"])(
   },
 );
 
-describe("GET active-session dedup, ETag 304, ifFrameHash, and single-capture POST", () => {
+describe("GET ETag 304, ifFrameHash, completion verification, and single-capture POST", () => {
   const bigImage = `data:image/jpeg;base64,${"A".repeat(120_000)}`;
   const fullFrame = {
     image: bigImage,
@@ -1202,14 +1200,14 @@ describe("GET active-session dedup, ETag 304, ifFrameHash, and single-capture PO
     browserSessionName: "default",
   };
 
-  it("reads active-session once on normal GET and emits ETag + frameHash", async () => {
+  it("verifies active-session after capture and emits ETag + frameHash", async () => {
     mockFailure = "";
     mockState = "agent";
     mockCapture.mockResolvedValueOnce(fullFrame);
 
     const response = await preview(false);
     expect(response.status).toBe(200);
-    expect(getActiveBrowserSessionName).toHaveBeenCalledTimes(1);
+    expect(getActiveBrowserSessionName).toHaveBeenCalledTimes(2);
     expect(response.headers.get("etag")).toMatch(/^"[a-f0-9]{32}"$/);
     expect(response.headers.get("cache-control")).toBe("private, no-cache");
     const body = await response.json();
@@ -1219,6 +1217,29 @@ describe("GET active-session dedup, ETag 304, ifFrameHash, and single-capture PO
       frameHash: expect.stringMatching(/^[a-f0-9]{64}$/),
       now: expect.any(Number),
     });
+  });
+
+  it("returns 409 stale instead of 200/304 if active-session switches during capture", async () => {
+    mockFailure = "";
+    mockState = "agent";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+    const first = await preview(false);
+    const etag = first.headers.get("etag")!;
+    const firstBody = await first.json();
+
+    mockCapture.mockResolvedValueOnce(fullFrame);
+    jest
+      .mocked(getActiveBrowserSessionName)
+      .mockResolvedValueOnce("default")
+      .mockResolvedValueOnce("another-browser");
+    const stale = await preview(
+      false,
+      previewRequestId,
+      `ifFrameHash=${firstBody.frameHash}`,
+      { "if-none-match": etag },
+    );
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toEqual({ state: "stale" });
   });
 
   it("returns 304 Not Modified on matching If-None-Match (strong or weak) with 0 body bytes", async () => {

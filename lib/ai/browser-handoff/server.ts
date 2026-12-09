@@ -403,6 +403,12 @@ const SESSION_NAME_RE = /^[^/\u0000\r\n]{1,80}$/;
 // instead of 53.6–95.1 KB of inline JavaScript on every E2B command.
 const STAGED_SCRIPT_MISSING_EXIT = 86;
 const MAX_STAGED_SCRIPT_ENTRIES = 512;
+// Keep combined staging upload attempts well below the 8s preview client abort
+// deadline so inline fallback still completes within the same request.
+const STAGING_TOTAL_BUDGET_MS = 1_500;
+const STAGING_PRIMARY_CAP_MS = 1_000;
+const STAGING_MIN_ATTEMPT_TIMEOUT_MS = 250;
+const STAGING_FAILURE_COOLDOWN_MS = 60_000;
 
 const STAGED_DAEMON_SOURCE = `process.argv.splice(1, 1);\n${BROWSER_DAEMON_PROGRAM}`;
 const STAGED_BRIDGE_SOURCE = `process.argv.splice(1, 1);\n${BROWSER_BRIDGE_PROGRAM}`;
@@ -436,11 +442,13 @@ const STAGED_SCRIPTS: Record<
 
 const stagedScriptPaths = new Map<string, string>();
 const stagingScriptPromises = new Map<string, Promise<string | null>>();
+const stagingFailureUntil = new Map<string, number>();
 
 /** Reset in-process staged script cache (for isolated unit tests). */
 export function clearStagedBrowserScriptsForTesting() {
   stagedScriptPaths.clear();
   stagingScriptPromises.clear();
+  stagingFailureUntil.clear();
 }
 
 function rememberStagedPath(key: string, filePath: string) {
@@ -452,6 +460,35 @@ function rememberStagedPath(key: string, filePath: string) {
   stagedScriptPaths.set(key, filePath);
 }
 
+function rememberStagingFailure(sandboxId: string, untilMs: number) {
+  stagingFailureUntil.delete(sandboxId);
+  if (stagingFailureUntil.size >= MAX_STAGED_SCRIPT_ENTRIES) {
+    const oldest = stagingFailureUntil.keys().next().value;
+    if (oldest !== undefined) stagingFailureUntil.delete(oldest);
+  }
+  stagingFailureUntil.set(sandboxId, untilMs);
+}
+
+async function withStagingTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("Script staging timed out")),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 async function ensureStagedScript(
   sandbox: Sandbox,
   sandboxId: string,
@@ -459,6 +496,11 @@ async function ensureStagedScript(
   forceRewrite = false,
 ): Promise<string | null> {
   if (typeof sandbox.files?.write !== "function") return null;
+  const failedUntil = stagingFailureUntil.get(sandboxId);
+  if (failedUntil !== undefined) {
+    if (Date.now() < failedUntil) return null;
+    stagingFailureUntil.delete(sandboxId);
+  }
   const key = `${sandboxId}:${kind}`;
   if (!forceRewrite) {
     const cached = stagedScriptPaths.get(key);
@@ -473,18 +515,30 @@ async function ensureStagedScript(
   }
   const spec = STAGED_SCRIPTS[kind];
   const task = (async () => {
-    for (const targetPath of [spec.primaryPath, spec.fallbackPath]) {
+    const deadline = Date.now() + STAGING_TOTAL_BUDGET_MS;
+    const targets = [spec.primaryPath, spec.fallbackPath] as const;
+    for (let index = 0; index < targets.length; index++) {
+      const remaining = deadline - Date.now();
+      if (remaining < STAGING_MIN_ATTEMPT_TIMEOUT_MS) break;
+      const attemptTimeoutMs =
+        index === 0 ? Math.min(remaining, STAGING_PRIMARY_CAP_MS) : remaining;
+      const targetPath = targets[index];
       try {
-        await sandbox.files.write(targetPath, spec.source, {
+        const writePromise = sandbox.files.write(targetPath, spec.source, {
           user: "root",
-          requestTimeoutMs: 5_000,
+          requestTimeoutMs: attemptTimeoutMs,
         });
+        // Suppress unhandled rejection if the local deadline wins the race.
+        writePromise.catch(() => undefined);
+        await withStagingTimeout(writePromise, attemptTimeoutMs);
+        stagingFailureUntil.delete(sandboxId);
         rememberStagedPath(key, targetPath);
         return targetPath;
       } catch {
         // Fall back from /dev/shm to /tmp, then inline execution if unavailable.
       }
     }
+    rememberStagingFailure(sandboxId, Date.now() + STAGING_FAILURE_COOLDOWN_MS);
     return null;
   })();
   stagingScriptPromises.set(key, task);

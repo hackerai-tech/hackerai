@@ -323,3 +323,56 @@ it("executes the actual staged daemon and bridge files on disk with identical pr
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it("caps combined staging upload time well below the 8s preview deadline and caches failures for 60s", async () => {
+  jest.useFakeTimers();
+  try {
+    const { sandbox, run, write } = createStagingSandbox();
+    const session = location("sbx-slow-staging");
+    // Simulate hanging uploads that ignore requestTimeoutMs.
+    write.mockImplementation(() => new Promise(() => {}));
+
+    const capturePromise = captureBrowserFrame(
+      sandbox,
+      session,
+      "default",
+      false,
+    );
+    // Advance 1,600 ms: both /dev/shm (1,000 ms cap) and /tmp (500 ms remaining)
+    // must time out within the 1,500 ms total budget and immediately run inline.
+    await jest.advanceTimersByTimeAsync(1_600);
+    const frame = await capturePromise;
+    expect(frame.width).toBe(800);
+    // Only daemon attempted /dev/shm + /tmp; bridge in the same poll skipped staging immediately!
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write.mock.calls[0][2]).toMatchObject({ requestTimeoutMs: 1_000 });
+    expect(write.mock.calls[1][2].requestTimeoutMs).toBeLessThanOrEqual(500);
+    expect(run.mock.calls[0][0]).toBe(
+      browserDaemonCommand(session.directory, "default", {
+        action: "stream_status",
+        owned_port: true,
+      }),
+    );
+    expect(run.mock.calls[1][0]).toBe(browserBridgeCommand(1234, "frame"));
+
+    // Subsequent poll within 60s cooldown skips staging with 0 write calls.
+    await captureBrowserFrame(sandbox, session, "default", false);
+    expect(write).toHaveBeenCalledTimes(2);
+
+    // After 60s cooldown expires, staging recovers cleanly when writes succeed again.
+    await jest.advanceTimersByTimeAsync(60_001);
+    const recovered = createStagingSandbox();
+    write.mockImplementation(recovered.write);
+    run.mockImplementation(recovered.run);
+    await captureBrowserFrame(sandbox, session, "default", false);
+    expect(write).toHaveBeenCalledTimes(4);
+    expect(run.mock.calls[4][0]).toContain(
+      `/dev/shm/hackerai-bh-daemon-${BROWSER_DAEMON_SCRIPT_HASH}.js`,
+    );
+    expect(run.mock.calls[5][0]).toContain(
+      `/dev/shm/hackerai-bh-bridge-${BROWSER_BRIDGE_SCRIPT_HASH}.js`,
+    );
+  } finally {
+    jest.useRealTimers();
+  }
+});

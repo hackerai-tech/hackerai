@@ -168,7 +168,6 @@ export function AgentBrowserPreview({
   const frameEpoch = useRef(0);
   const lastFrameHashRef = useRef<string | null>(null);
   const lastEtagRef = useRef<string | null>(null);
-  const relayHealthyRef = useRef(false);
   const pausedForHiddenRef = useRef(false);
   const resumedFromHiddenAtRef = useRef(-Infinity);
   const acceptFrame = useCallback(
@@ -190,7 +189,11 @@ export function AgentBrowserPreview({
         ) {
           if (
             cache !== undefined &&
-            displayedFrameRef.current?.image === next.image
+            displayedFrameRef.current?.image === next.image &&
+            displayedFrameRef.current?.width === next.width &&
+            displayedFrameRef.current?.height === next.height &&
+            displayedFrameRef.current?.browserSessionName ===
+              next.browserSessionName
           ) {
             lastFrameHashRef.current = cache.frameHash ?? null;
             lastEtagRef.current = cache.etag ?? null;
@@ -403,7 +406,6 @@ export function AgentBrowserPreview({
     lastFreshFrameAt.current = 0;
     lastFrameHashRef.current = null;
     lastEtagRef.current = null;
-    relayHealthyRef.current = false;
     pausedForHiddenRef.current = false;
     frameEpoch.current++;
     setPreviewState("loading");
@@ -523,9 +525,10 @@ export function AgentBrowserPreview({
         lastObservedFrame.current !== null &&
         (Date.now() - lastFreshFrameAt.current >= FRAME_REFRESH_MS ||
           previewHealthRef.current.previewState !== "ready");
-      // While the direct SSE relay is connected and healthy, it pushes changed
-      // frames and liveness heartbeats directly; skip redundant ?fresh=1 polls.
-      if (relayActive && (relayHealthyRef.current || !fresh)) {
+      // A quiet page or stalled screencast may emit heartbeats without frames.
+      // Only actual frames advance freshness; verify with a conditional ?fresh=1
+      // screenshot (carrying ifFrameHash / If-None-Match) once the window expires.
+      if (relayActive && !fresh) {
         timer = setTimeout(poll, nextPollDelay());
         return;
       }
@@ -758,10 +761,7 @@ export function AgentBrowserPreview({
   }, [showPreview]);
 
   useEffect(() => {
-    if (!relayUrl || !grant || !activeSessionId) {
-      relayHealthyRef.current = false;
-      return;
-    }
+    if (!relayUrl || !grant || !activeSessionId) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stream = async () => {
@@ -772,30 +772,19 @@ export function AgentBrowserPreview({
           controller.signal,
           (nextFrame) => {
             if (controller.signal.aborted) return;
-            relayHealthyRef.current = true;
             acceptFrame(nextFrame);
           },
-          () => {
-            if (controller.signal.aborted) return;
-            relayHealthyRef.current = true;
-            if (displayedFrameRef.current !== null) {
-              const nowAt = Date.now();
-              lastFreshFrameAt.current = nowAt;
-              setFrameSeenAt(nowAt);
-              setPreviewState("ready");
-            }
-          },
+          // Heartbeats prove transport health, not image freshness.
+          () => undefined,
         );
       } catch {
         if (controller.signal.aborted) return;
-        relayHealthyRef.current = false;
         setPreviewState("disconnected");
         timer = setTimeout(stream, 500);
       }
     };
     void stream();
     return () => {
-      relayHealthyRef.current = false;
       controller.abort();
       if (timer) clearTimeout(timer);
     };
@@ -1933,7 +1922,6 @@ export function AgentBrowserPreview({
               lastFreshFrameAt.current = 0;
               lastFrameHashRef.current = null;
               lastEtagRef.current = null;
-              relayHealthyRef.current = false;
               setFrameSeenAt(0);
               setPreviewState("loading");
               setRelayReconnect((value) => value + 1);

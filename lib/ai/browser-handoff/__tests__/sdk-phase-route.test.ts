@@ -824,13 +824,11 @@ const connectFreshRead = ({
   bytes,
   activeName = () => "default\n",
   remove = jest.fn(async () => undefined),
-  statusOutcome,
 }: {
   stat?: () => Promise<unknown>;
   bytes: () => unknown;
   activeName?: () => string;
   remove?: jest.Mock;
-  statusOutcome?: () => Promise<unknown>;
 }) => {
   const frame = JSON.stringify({
     data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64"),
@@ -848,9 +846,7 @@ const connectFreshRead = ({
             pid: 1,
             wait: async () =>
               command.includes('"action":')
-                ? statusOutcome
-                  ? statusOutcome()
-                  : port
+                ? port
                 : { exitCode: 0, stdout: frame },
           }
         : { exitCode: 0, stdout: frame },
@@ -1213,8 +1209,8 @@ describe("passive fresh Agent GET screenshot", () => {
     });
     expect(body.frame.capturedAt).toBeGreaterThanOrEqual(before);
     expect(body.frame.capturedAt).toBeLessThanOrEqual(body.now);
-    // Single selection read on frame capture, one screenshot, no bridge, one cleanup.
-    expect(nameReads()).toBe(1);
+    // Initial and final selection reads, one screenshot, no bridge, one cleanup.
+    expect(nameReads()).toBe(2);
     expect(screenshots).toBe(1);
     expect(bridges).toBe(0);
     expect(remove).toHaveBeenCalledTimes(1);
@@ -1241,13 +1237,14 @@ describe("passive fresh Agent GET screenshot", () => {
     expect(JSON.stringify(fields)).not.toMatch(/\/dev\/shm/);
   });
 
-  it("deduplicates active-session reads on a successful fresh screenshot", async () => {
+  it("returns stale when the selection changed during the screenshot", async () => {
     const { response, remove, nameReads, screenshots } = await passiveGet({
       names: ["default\n", "other\n"],
     });
 
-    expect(response.status).toBe(200);
-    expect(nameReads()).toBe(1);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ state: "stale" });
+    expect(nameReads()).toBe(2);
     expect(screenshots).toBe(1);
     expect(remove).toHaveBeenCalledTimes(1);
   });
@@ -1308,8 +1305,6 @@ describe("Browser Preview FileNotFound close confirmation", () => {
     stat,
     activeName,
     fresh = true,
-    query = "",
-    statusOutcome,
     controller = new AbortController(),
   }: {
     initial?: Record<string, unknown>;
@@ -1318,8 +1313,6 @@ describe("Browser Preview FileNotFound close confirmation", () => {
     stat?: () => Promise<unknown>;
     activeName?: () => string;
     fresh?: boolean;
-    query?: string;
-    statusOutcome?: () => Promise<unknown>;
     controller?: AbortController;
   } = {}) {
     const confirm = jest.fn(
@@ -1338,20 +1331,10 @@ describe("Browser Preview FileNotFound close confirmation", () => {
               : sessionRow(initial),
         }) as never,
     );
-    const sandbox = connectFreshRead({
-      bytes,
-      stat,
-      activeName,
-      statusOutcome,
-    });
-    const search = [fresh ? "fresh=1" : "", query].filter(Boolean).join("&");
-    const request = {
-      headers: new Headers(),
-      nextUrl: new URL(
-        `${ORIGIN}/api/agent/browser/${SESSION_ID}${search ? `?${search}` : ""}`,
-      ),
-      signal: controller.signal,
-    } as NextRequest;
+    const sandbox = connectFreshRead({ bytes, stat, activeName });
+    const request = fresh
+      ? freshRequest(controller.signal)
+      : getRequest(controller.signal);
     const response = await get(request, routeContext());
     return { ...sandbox, response, confirm };
   }
@@ -1446,43 +1429,13 @@ describe("Browser Preview FileNotFound close confirmation", () => {
       },
     };
   };
-  // Frameless 202 outcomes still re-verify active-session before acknowledging pending/deferred.
-  const waitDeferredStatus = async () => ({
-    exitCode: 0,
-    stdout: '{"wait_deferred":1}',
-    stderr: "",
-  });
-  const setupOnlyStatus = async () => {
-    const Exit = CommandExitError as unknown as new (message: string) => Error;
-    throw Object.assign(new Exit("PRIVATE status exit"), {
-      result: {
-        exitCode: 2,
-        stdout: JSON.stringify({
-          diagnostic_reason: "socket_stat",
-          diagnostic_error: "missing",
-          wrapper_receipt_version: 1,
-          wrapper_action: "version",
-          wrapper_phase: "completed",
-          wrapper_exit: 0,
-          wrapper_session_matches: true,
-          wrapper_age: "lt10s",
-          h1: 0,
-          open_receipt_version: 1,
-          open_receipt_status: "not_observed",
-          close_receipt: [1, "not_observed"],
-        }),
-        stderr: "",
-      },
-    });
-  };
+  // A passive Agent GET returns the screenshot itself, so it must be a real JPEG.
+  const capturedJpeg = () => generatedJpeg(37, 23);
 
-  it("returns 410 when the post-deferral verification read loses its file to confirmed closure", async () => {
+  it("returns 410 when the post-capture verification read loses its file to confirmed closure", async () => {
     const { activeName, activeNameReads } = missingAfterCapture();
-    const { response, confirm } = await freshGet({
-      activeName,
-      query: "deferWait=1",
-      statusOutcome: waitDeferredStatus,
-    });
+    const { response, confirm, screenshots, bytesReads, remove } =
+      await freshGet({ activeName, bytes: capturedJpeg });
 
     expect(response.status).toBe(410);
     expect(await response.json()).toEqual({ state: "closed" });
@@ -1498,15 +1451,17 @@ describe("Browser Preview FileNotFound close confirmation", () => {
       },
       expect.any(AbortSignal),
     );
+    expect(screenshots()).toBe(1);
+    expect(bytesReads()).toBe(1);
+    expect(remove).toHaveBeenCalledTimes(1);
     expect(phLogger.info).not.toHaveBeenCalled();
   });
 
   it("keeps loading at verification when the owner is still active after one guarded proof", async () => {
     const { activeName, activeNameReads } = missingAfterCapture();
-    const { response, confirm } = await freshGet({
+    const { response, confirm, screenshots, bytesReads } = await freshGet({
       activeName,
-      query: "deferWait=1",
-      statusOutcome: waitDeferredStatus,
+      bytes: capturedJpeg,
       reread: async () => sessionRow({ state: "agent", runActive: true }),
     });
 
@@ -1514,6 +1469,8 @@ describe("Browser Preview FileNotFound close confirmation", () => {
     expect(await response.json()).toEqual({ state: "loading" });
     expect(activeNameReads()).toBe(2);
     expect(confirm).toHaveBeenCalledTimes(1);
+    expect(screenshots()).toBe(1);
+    expect(bytesReads()).toBe(1);
     const { event, fields } = loggedEvent();
     expect(event).toBe("agent_browser_preview_get_unavailable");
     expect(fields).toMatchObject({
@@ -1527,13 +1484,9 @@ describe("Browser Preview FileNotFound close confirmation", () => {
     expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|\/dev\/shm/);
   });
 
-  it("does not recheck closure during nonfresh post-setup verification", async () => {
+  it("does not recheck closure during nonfresh post-capture verification", async () => {
     const { activeName, activeNameReads } = missingAfterCapture();
-    const { response, confirm } = await freshGet({
-      fresh: false,
-      activeName,
-      statusOutcome: setupOnlyStatus,
-    });
+    const { response, confirm } = await freshGet({ fresh: false, activeName });
 
     expect(response.status).toBe(503);
     expect(await response.json()).toEqual({ state: "loading" });

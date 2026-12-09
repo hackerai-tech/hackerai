@@ -791,13 +791,13 @@ export const GET = withServiceQueryRecovery(async function GET(
         if (!setupCondition) throw error;
       }
     }
+    stage = "verify_active_session";
+    if (
+      (await getActiveBrowserSessionName(sandbox, resolved.session)) !==
+      browserSessionName
+    )
+      return json({ state: "stale" }, 409);
     if (frame === undefined) {
-      stage = "verify_active_session";
-      if (
-        (await getActiveBrowserSessionName(sandbox, resolved.session)) !==
-        browserSessionName
-      )
-        return json({ state: "stale" }, 409);
       if (setupCondition) {
         recordPreviewPending(request, "setup_only", setupCondition);
         return json({ state: "loading" }, 202);

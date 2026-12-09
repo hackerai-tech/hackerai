@@ -1179,63 +1179,8 @@ it("sends ordered takeover input directly to the relay instead of the command AP
   expect(actions.some((body) => body.action === "input")).toBe(false);
 });
 
-it("skips periodic ?fresh=1 polls while the direct SSE relay is connected and healthy", async () => {
-  handleAction = async (body) =>
-    response(
-      body.action === "take"
-        ? { grant: "grant-a", frame, relayUrl: "https://relay.example" }
-        : { frame },
-    );
-  const defaultFetch = (global.fetch as jest.Mock).getMockImplementation()!;
-  let stream!: ReadableStreamDefaultController<Uint8Array>;
-  global.fetch = jest.fn(async (url, options) => {
-    if (url === "https://relay.example/frames")
-      return {
-        ok: true,
-        body: new ReadableStream<Uint8Array>({
-          start(controller) {
-            stream = controller;
-            options.signal.addEventListener("abort", () => controller.close());
-          },
-        }),
-      };
-    if (url === "https://relay.example/input") return response({ ok: true });
-    return defaultFetch(url, options);
-  });
-  await mount();
-  await takeControl();
-  // Quiet page: relay emits heartbeats every second with no new frames.
-  for (let second = 0; second < 30; second++) {
-    await act(async () => {
-      stream.enqueue(new TextEncoder().encode('data: {"type":"ready"}\n\n'));
-      await jest.advanceTimersByTimeAsync(1000);
-    });
-  }
-  expect(
-    (global.fetch as jest.Mock).mock.calls.filter(([url]) =>
-      isFreshCapture(url),
-    ),
-  ).toHaveLength(0);
-  expect(
-    screen.queryByText(/Browser preview disconnected/),
-  ).not.toBeInTheDocument();
-  const sent = (global.fetch as jest.Mock).mock.calls.filter(
-    ([url]) => url === "https://relay.example/input",
-  ).length;
-  await act(async () => {
-    fireEvent.keyDown(screen.getByRole("application", { hidden: true }), {
-      key: "y",
-    });
-  });
-  expect(
-    (global.fetch as jest.Mock).mock.calls.filter(
-      ([url]) => url === "https://relay.example/input",
-    ),
-  ).toHaveLength(sent + 1);
-});
-
 it.each(["changed", "unchanged", "failed", "transient"])(
-  "falls back to ?fresh=1 refreshes when the SSE relay is not healthy (capture: %s)",
+  "refreshes a quiet takeover image despite relay heartbeats (capture: %s)",
   async (capture) => {
     const captureFails = capture === "failed";
     handleAction = async (body) =>
@@ -1245,6 +1190,7 @@ it.each(["changed", "unchanged", "failed", "transient"])(
           : { frame },
       );
     const defaultFetch = (global.fetch as jest.Mock).getMockImplementation()!;
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
     const refreshed =
       capture === "unchanged"
         ? frame
@@ -1252,8 +1198,17 @@ it.each(["changed", "unchanged", "failed", "transient"])(
     let transientAttempts = 0;
     global.fetch = jest.fn(async (url, options) => {
       if (url === "https://relay.example/frames")
-        // Relay never emits a ready event (e.g. blocked or stalled stream).
-        return new Promise<Response>(() => {});
+        return {
+          ok: true,
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              stream = controller;
+              options.signal.addEventListener("abort", () =>
+                controller.close(),
+              );
+            },
+          }),
+        };
       if (url === "https://relay.example/input") return response({ ok: true });
       if (isFreshCapture(url)) {
         if (capture === "transient" && transientAttempts++ === 0)
@@ -1275,8 +1230,12 @@ it.each(["changed", "unchanged", "failed", "transient"])(
         key: "x",
       });
     });
+    // The stream stays connected but never produces an image after the action
+    // (e.g. a quiet page or stalled CDP screencast). Watchdog ?fresh=1 probes
+    // must still verify freshness instead of trusting heartbeats alone.
     for (let second = 0; second < 30; second++) {
       await act(async () => {
+        stream.enqueue(new TextEncoder().encode('data: {"type":"ready"}\n\n'));
         await jest.advanceTimersByTimeAsync(1000);
       });
       if (capture === "transient")
@@ -1335,6 +1294,84 @@ it.each(["changed", "unchanged", "failed", "transient"])(
   },
 );
 
+it("uses conditional If-None-Match/ifFrameHash 304 probes on a quiet heartbeat-only relay", async () => {
+  const hash = "b".repeat(64);
+  const etag = '"aaaa1111bbbb2222cccc3333dddd4444"';
+  handleAction = async (body) =>
+    response(
+      body.action === "take"
+        ? { grant: "grant-a", frame, relayUrl: "https://relay.example" }
+        : { frame },
+    );
+  const defaultFetch = (global.fetch as jest.Mock).getMockImplementation()!;
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const freshProbes: Array<{
+    ifFrameHash: string | null;
+    ifNoneMatch: string | null;
+  }> = [];
+  global.fetch = jest.fn(async (url, options) => {
+    if (url === "https://relay.example/frames")
+      return {
+        ok: true,
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            stream = controller;
+            options.signal.addEventListener("abort", () => controller.close());
+          },
+        }),
+      };
+    if (url === "https://relay.example/input") return response({ ok: true });
+    if (isFreshCapture(url)) {
+      const parsed = captureUrl(url);
+      const headers = new Headers(options?.headers as HeadersInit | undefined);
+      freshProbes.push({
+        ifFrameHash: parsed.searchParams.get("ifFrameHash"),
+        ifNoneMatch: headers.get("if-none-match"),
+      });
+      if (freshProbes.length === 1) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: etag }),
+          json: async () => ({
+            state: "human",
+            frame,
+            frameHash: hash,
+            now: Date.now(),
+          }),
+        } as Response;
+      }
+      return {
+        ok: false,
+        status: 304,
+        headers: new Headers({ ETag: etag }),
+        json: async () => {
+          throw new Error("304 has no body");
+        },
+      } as Response;
+    }
+    return defaultFetch(url, options);
+  });
+  await mount();
+  await takeControl();
+  for (let second = 0; second < 15; second++) {
+    await act(async () => {
+      stream.enqueue(new TextEncoder().encode('data: {"type":"ready"}\n\n'));
+      await jest.advanceTimersByTimeAsync(1000);
+    });
+  }
+  expect(freshProbes.length).toBeGreaterThanOrEqual(3);
+  expect(freshProbes[1]).toEqual({ ifFrameHash: hash, ifNoneMatch: etag });
+  expect(freshProbes[2]).toEqual({ ifFrameHash: hash, ifNoneMatch: etag });
+  expect(
+    screen.queryByText(/Browser preview disconnected/),
+  ).not.toBeInTheDocument();
+  expect(screen.getByAltText("Current Agent browser viewport")).toHaveAttribute(
+    "src",
+    frame.image,
+  );
+});
+
 it("does not overwrite a newer streamed image with a delayed refresh", async () => {
   handleAction = async (body) =>
     response(
@@ -1364,11 +1401,12 @@ it("does not overwrite a newer streamed image with a delayed refresh", async () 
   });
   await mount();
   await takeControl();
-  // Before the relay emits its first heartbeat/frame (and before its 5s idle abort),
-  // a fallback ?fresh=1 starts at 4s.
-  await act(async () => {
-    await jest.advanceTimersByTimeAsync(4500);
-  });
+  for (let second = 0; second < 6; second++) {
+    await act(async () => {
+      stream.enqueue(new TextEncoder().encode('data: {"type":"ready"}\n\n'));
+      await jest.advanceTimersByTimeAsync(1000);
+    });
+  }
   expect(finish).toBeDefined();
   const newest = { ...frame, image: "data:image/png;base64,newest" };
   await act(async () => {
@@ -3568,5 +3606,73 @@ describe("wire-byte polling optimizations", () => {
     expect(
       screen.queryByText(/Browser preview disconnected/),
     ).not.toBeInTheDocument();
+  });
+
+  it("does not store validators from a replayed cached session over a different displayed browserSessionName with identical pixels", async () => {
+    const blankImage = "data:image/png;base64,identical-blank";
+    const sessionAFrame = {
+      ...frame,
+      image: blankImage,
+      browserSessionName: "session-a",
+    };
+    const sessionBFrame = {
+      ...frame,
+      image: blankImage,
+      browserSessionName: "session-b",
+    };
+    const etagA = '"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"';
+    const etagB = '"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"';
+    const hashBlank = "c".repeat(64);
+    const seenIfNoneMatch: Array<string | null> = [];
+    let nonFreshCalls = 0;
+    let freshCalls = 0;
+
+    global.fetch = jest.fn(async (url, options) => {
+      if (options?.body) return response({ ok: true });
+      const headers = new Headers(options?.headers as HeadersInit | undefined);
+      seenIfNoneMatch.push(headers.get("if-none-match"));
+      if (isFreshCapture(url)) {
+        freshCalls++;
+        // At 4s authoritative fresh screenshot returns session-b with identical blank image.
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: etagB }),
+          json: async () => ({
+            state: "agent",
+            frame: sessionBFrame,
+            frameHash: hashBlank,
+            now: Date.now(),
+          }),
+        } as Response;
+      }
+      nonFreshCalls++;
+      // Ordinary cached GETs replay session-a with the identical blank image.
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: etagA }),
+        json: async () => ({
+          state: "agent",
+          frame: sessionAFrame,
+          frameHash: hashBlank,
+          now: Date.now(),
+        }),
+      } as Response;
+    });
+
+    await mount();
+    // Advance past the 4s fresh poll (switches displayed frame to session-b + etagB),
+    // then through two more 1.6s non-fresh polls that replay session-a + etagA.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(7_500);
+    });
+
+    expect(freshCalls).toBeGreaterThanOrEqual(1);
+    expect(nonFreshCalls).toBeGreaterThanOrEqual(3);
+    // After session-b is displayed, replaying session-a's cached frame must NEVER
+    // overwrite etagB with etagA!
+    const lastTwo = seenIfNoneMatch.slice(-2);
+    expect(lastTwo).toEqual([etagB, etagB]);
   });
 });
