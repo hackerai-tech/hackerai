@@ -92,10 +92,11 @@ function renewalNeedsReconciliation(
 }
 
 /**
- * Processing/settled payments still need reconciliation. For automatic
- * cancellations, Stripe can retire its default authentication attempt by
- * voiding the invoice. Never cancel that PaymentIntent directly: it is owned
- * by Billing, and an attached external payment may outlive the invoice.
+ * Processing/settled payments still need reconciliation. Once the subscription
+ * is canceled, Stripe can retire its default authentication attempt by voiding
+ * the invoice, whether the customer asked to cancel or payment failure did.
+ * Never cancel that PaymentIntent directly: it is owned by Billing, and an
+ * attached external payment may outlive the invoice.
  *
  * Returns the authentication attempts that voiding retires, or `undefined`
  * when a payment means the invoice must not be voided.
@@ -103,7 +104,6 @@ function renewalNeedsReconciliation(
 async function renewalAuthenticationIntentsToRetire(
   stripe: Stripe,
   invoice: Stripe.Invoice,
-  automaticCancellation: boolean,
 ): Promise<string[] | undefined> {
   const authenticationIntents: string[] = [];
   const payments = await stripe.invoicePayments.list({
@@ -122,7 +122,7 @@ async function renewalAuthenticationIntentsToRetire(
     const intentId = stripeObjectId(payment.payment.payment_intent);
     if (!intentId) return undefined;
     const intent = await stripe.paymentIntents.retrieve(intentId);
-    if (automaticCancellation && intent.status === "requires_action") {
+    if (intent.status === "requires_action") {
       if (
         !payment.is_default ||
         stripeObjectId(payment.invoice) !== invoice.id ||
@@ -146,7 +146,7 @@ async function renewalAuthenticationIntentsToRetire(
 /**
  * Read-only: would cancelling this past-due or unpaid subscription at the
  * customer's request let `voidUnpaidCanceledRenewalInvoice` retire its unpaid
- * renewal? Anything that cleanup leaves open (an authentication or processing
+ * renewal? Anything that cleanup leaves open (a processing or external
  * payment, written-off debt, credits, unfamiliar lines) keeps a new checkout
  * blocked until it is reconciled, so callers that cancel in order to start a
  * new subscription must check this first.
@@ -174,8 +174,7 @@ export async function canRetireRenewalOnRequestedCancellation(
     return false;
   }
   return (
-    (await renewalAuthenticationIntentsToRetire(stripe, invoice, false)) !==
-    undefined
+    (await renewalAuthenticationIntentsToRetire(stripe, invoice)) !== undefined
   );
 }
 
@@ -228,7 +227,6 @@ export async function voidUnpaidCanceledRenewalInvoice(
   const authenticationIntents = await renewalAuthenticationIntentsToRetire(
     stripe,
     invoice,
-    automaticCancellation,
   );
   if (!authenticationIntents) return "not_applicable";
 

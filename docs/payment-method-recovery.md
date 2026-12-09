@@ -101,12 +101,14 @@ instead of collecting money for a subscription that cannot be restarted. It
 does not grant access or usage; the customer starts a new subscription normally.
 Team, metered, unfamiliar, partial-payment, prior-debt, proration, mixed-item, credit-note,
 and support-adjusted cases remain for review. Pending payment processing still
-prevents cleanup. For automatic payment-failure cancellations only, an unfunded
+prevents cleanup. For both automatic and requested cancellations, an unfunded
 `requires_action` attempt can be retired when it is Stripe's default invoice
-payment and its invoice, customer and currency match. Billing-owned PaymentIntents
-cannot be canceled directly: void the invoice, then verify its terminal status,
-all invoice payments canceled, and each authentication PaymentIntent canceled.
-External authentication allocations and voluntary-cancellation authentication
+payment and its invoice, customer and currency match. A customer who cancels
+instead of completing bank authentication should not be left with a payable
+renewal for a subscription that no longer exists, or blocked from starting a new
+one. Billing-owned PaymentIntents cannot be canceled directly: void the invoice,
+then verify its terminal status, all invoice payments canceled, and each
+authentication PaymentIntent canceled. External authentication allocations
 remain for review. Cleanup failures retry the deletion
 webhook before it is marked processed. Cleanup runs even if customer-user lookup
 fails or finds no users. A concurrent paid invoice stays under
