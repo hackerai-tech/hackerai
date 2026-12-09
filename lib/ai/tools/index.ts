@@ -79,7 +79,8 @@ import {
 } from "./utils/sandbox-types";
 import { getSandboxWithFallbackGuard } from "./utils/sandbox-fallback";
 import { createE2BResourcePressureObserver } from "@/lib/analytics/sandbox-resource-pressure";
-import { E2B_COST_PER_MS } from "./utils/e2b-cost";
+import { e2bCostPerMs } from "./utils/e2b-cost";
+import { getE2BSandboxBilledResources } from "./utils/e2b-workspace-size";
 import { phLogger } from "@/lib/posthog/server";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import type { CloudSandboxAcquisitionContext } from "./utils/cloud-sandbox";
@@ -577,7 +578,10 @@ export const createTools = (
       runtimeMs[sandboxCostProvider] +=
         performance.now() - sandboxCostSegmentStartedAt;
     }
-    const e2bCostDollars = runtimeMs.e2b * E2B_COST_PER_MS;
+    // One workspace per run; its size changes only when it is created or resumed.
+    const e2bCostDollars =
+      runtimeMs.e2b *
+      e2bCostPerMs(getE2BSandboxBilledResources(lastE2BSandbox));
     return {
       totalCostDollars: e2bCostDollars,
       e2bRuntimeMs: runtimeMs.e2b,

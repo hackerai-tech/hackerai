@@ -75,13 +75,38 @@ plus 128 MiB, without removing files. It also prepares the workspace so the
 next cold reboot keeps `/tmp` on disk. A full mount then reports "No space
 left on device" instead of freezing the workspace.
 
+## Workspace size
+
+Builds are resizable: a workspace starts at 4 vCPU and 4096 MiB and can run at
+up to 8 vCPU and 8192 MiB (`CLOUD_WORKSPACE_TEMPLATE_RESOURCES`). E2B applies a
+size only when it creates or resumes a workspace. CPU can go up or down; memory
+only grows. A workspace created from an earlier, fixed-size build keeps its size
+for life, and E2B refuses a new size with HTTP 400 before resuming anything.
+
+With the `cloud-workspace-resizing` flag on, a paid user can choose Standard
+(4 vCPU, 4 GB) or Performance (8 vCPU, 8 GB) in Settings → Agents. A paused
+workspace resumes at the chosen size, and a new one is created at it. After
+Linux kills a process for lack of memory (`oom_kill` in `/proc/vmstat`), the
+workspace's next resume grows its memory to 8192 MiB. Sandbox time is charged
+for what runs, capped at the chosen size, so grown memory is not charged. A
+refused size is remembered per workspace in Redis
+(`cloud_workspace_size:v1:<sandboxId>`) and not requested again. PostHog
+events: `cloud_workspace_resized`, `cloud_workspace_resize_refused` and
+`cloud_workspace_memory_observed` (peak memory after a kill, and daily for
+workspaces larger than Standard).
+
+Resizing requires resizable templates to be enabled for the E2B team, whose
+limit is 8 vCPU and 8 GiB per sandbox. Rebuild and promote each template before turning the
+flag on; until then every workspace is fixed-size and the flag has no effect
+beyond the refusals.
+
 ## Upgrading envd and existing workspaces
 
 E2B provisions the guest agent, envd, during a template rebuild. The installed
 SDK recommends rebuilding to obtain the latest sandbox agent; it does not expose
 an envd version option on `Template.build`. Keep the provider-managed agent out
 of the Dockerfile. All builds here use whole-build `skipCache: true` with the
-existing 4 vCPU / 4096 MiB allocation. A rebuild is the upgrade mechanism, but
+resizable allocation described under [Workspace size](#workspace-size). A rebuild is the upgrade mechanism, but
 does not prove which agent the hosted regional service supplied. Record and
 verify its actual version before accepting the build. Do not infer an automatic
 update minimum from the SDK package version or the application's `sandboxVersion`.

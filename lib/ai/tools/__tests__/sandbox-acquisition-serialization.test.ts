@@ -100,7 +100,10 @@ import {
   getPostHogBooleanFlagDecisionForUser,
   phLogger,
 } from "@/lib/posthog/server";
-import { E2B_COST_PER_MS } from "../utils/e2b-cost";
+import { e2bCostPerMs } from "../utils/e2b-cost";
+import { CLOUD_WORKSPACE_SIZES } from "../utils/e2b-workspace-size";
+
+const E2B_COST_PER_MS = e2bCostPerMs(CLOUD_WORKSPACE_SIZES.standard);
 
 describe("sandbox acquisition serialization", () => {
   beforeEach(() => {

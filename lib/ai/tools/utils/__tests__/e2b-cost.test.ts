@@ -1,7 +1,19 @@
-import { E2B_COST_PER_MS } from "../e2b-cost";
+import { e2bCostPerMs } from "../e2b-cost";
+import { CLOUD_WORKSPACE_SIZES } from "../e2b-workspace-size";
 
-describe("E2B sandbox cost", () => {
-  it("uses the 4 vCPU and 4 GiB hourly rate", () => {
-    expect(E2B_COST_PER_MS * 60 * 60 * 1000).toBeCloseTo(0.2664, 10);
+const perHour = (costPerMs: number) => costPerMs * 60 * 60 * 1000;
+
+describe("E2B runtime cost", () => {
+  it("charges the standard 4 vCPU / 4 GiB workspace at E2B's rate", () => {
+    expect(perHour(e2bCostPerMs(CLOUD_WORKSPACE_SIZES.standard))).toBeCloseTo(
+      0.2664,
+      10,
+    );
+  });
+
+  it("charges the performance 8 vCPU / 8 GiB workspace twice that", () => {
+    expect(
+      perHour(e2bCostPerMs(CLOUD_WORKSPACE_SIZES.performance)),
+    ).toBeCloseTo(0.5328, 10);
   });
 });

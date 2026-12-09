@@ -1417,6 +1417,10 @@ export default defineSchema({
     // A saved product preference, not consent or eligibility for a data export.
     predictions_enabled: v.optional(v.boolean()),
     require_manual_desktop_resume: v.optional(v.boolean()),
+    // Applies when a cloud workspace is created or resumes; missing is standard.
+    cloud_workspace_size: v.optional(
+      v.union(v.literal("standard"), v.literal("performance")),
+    ),
     model_improvement_enabled: v.optional(v.boolean()),
     model_improvement_updated_at: v.optional(v.number()),
     // Legacy MAX Mode flag retained on historical rows. The feature was
