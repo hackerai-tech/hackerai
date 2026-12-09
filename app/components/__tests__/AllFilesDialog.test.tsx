@@ -278,6 +278,27 @@ describe("AllFilesDialog", () => {
       await act(async () => finish(response("private artifact")));
       expect(saved).toHaveLength(0);
     });
+
+    it("loads jszip dynamically only during batch archive downloads, not on mount or single-file download", async () => {
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const source = fs.readFileSync(
+        path.resolve(__dirname, "../AllFilesDialog.tsx"),
+        "utf8",
+      );
+      expect(source).not.toMatch(/^import\s+.*from\s+["']jszip["']/m);
+      expect(source).toMatch(/import\(["']jszip["']\)/);
+
+      (fetch as jest.Mock).mockResolvedValue(response("single artifact"));
+      renderWithCache(files.slice(0, 1));
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Download file" }),
+      );
+      await waitFor(() => expect(saved).toHaveLength(1));
+      expect(Buffer.from(await bytes(saved[0])).toString()).toBe(
+        "single artifact",
+      );
+    });
   });
 
   it("fetches dialog file URLs in 50-file batches instead of per-file actions", async () => {

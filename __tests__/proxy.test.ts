@@ -2595,4 +2595,22 @@ describe("proxy", () => {
       }
     });
   });
+
+  describe("static asset matcher", () => {
+    it("excludes .avif, .webp, .png, and .woff2 static assets from auth middleware", async () => {
+      const { config } = await import("../proxy");
+      const staticPattern = new RegExp(`^${config.matcher[0]}$`);
+      expect(staticPattern.test("/images/hackerai-product-agent.avif")).toBe(
+        false,
+      );
+      expect(staticPattern.test("/images/hackerai-product-agent.webp")).toBe(
+        false,
+      );
+      expect(staticPattern.test("/images/hackerai-product-agent.png")).toBe(
+        false,
+      );
+      expect(staticPattern.test("/fonts/inter.woff2")).toBe(false);
+      expect(staticPattern.test("/product")).toBe(true);
+    });
+  });
 });

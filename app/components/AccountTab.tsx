@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useLayoutEffect, useRef } from "react";
+import dynamic from "next/dynamic";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { Button } from "@/components/ui/button";
 import { useGlobalState } from "@/app/contexts/GlobalState";
@@ -34,10 +35,19 @@ import {
   ultraFeatures,
   teamFeatures,
 } from "@/lib/pricing/features";
-import UpgradeConfirmationDialog from "./UpgradeConfirmationDialog";
 import { PRICING } from "@/lib/pricing/config";
-import DeleteAccountDialog from "./DeleteAccountDialog";
-import CancelSubscriptionDialog from "./CancelSubscriptionDialog";
+
+const UpgradeConfirmationDialog = dynamic(
+  () => import("./UpgradeConfirmationDialog"),
+  { ssr: false },
+);
+const DeleteAccountDialog = dynamic(() => import("./DeleteAccountDialog"), {
+  ssr: false,
+});
+const CancelSubscriptionDialog = dynamic(
+  () => import("./CancelSubscriptionDialog"),
+  { ssr: false },
+);
 import {
   getSubscriptionCancellationStatus,
   keepSubscription,
@@ -117,13 +127,20 @@ function formatRenewalPrice(status: AccountCancellationStatus | null) {
   return `${amount} every ${interval}`;
 }
 
-const AccountTab = () => {
-  const { user, organizationId } = useAuth();
+interface AccountTabProps {
+  /** Pre-resolved team admin status from SettingsDialog to avoid a duplicate role check. */
+  teamAdminOverride?: boolean;
+}
+
+const AccountTab = ({ teamAdminOverride }: AccountTabProps = {}) => {
+  const { user, organizationId, role, roles } = useAuth();
   const billingScope = `${user?.id ?? ""}:${organizationId ?? ""}`;
   const { subscription, setMigrateFromPentestgptDialogOpen } = useGlobalState();
   const [showAnnualSwitch, setShowAnnualSwitch] = useState(false);
   const [showDeleteAccount, setShowDeleteAccount] = useState(false);
+  const [hasOpenedDeleteAccount, setHasOpenedDeleteAccount] = useState(false);
   const [showCancelDialog, setShowCancelDialog] = useState(false);
+  const [hasOpenedCancelDialog, setHasOpenedCancelDialog] = useState(false);
   const [isKeepingPlan, setIsKeepingPlan] = useState(false);
   // The billing scope whose "Resume now" request is outstanding, so another
   // account or organization never sees that button as pending.
@@ -137,20 +154,44 @@ const AccountTab = () => {
     api.subscriptionPauses.getMyActivePause,
     subscription === "free" ? {} : "skip",
   );
-  const [isTeamAdmin, setIsTeamAdmin] = useState<boolean | null>(null);
+  const roleIsAdmin =
+    subscription === "team" &&
+    (role === "admin" || Boolean(roles?.includes("admin")));
+  const [refreshedTeamAdmin, setRefreshedTeamAdmin] = useState<{
+    scope: string;
+    isAdmin: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (teamAdminOverride !== undefined || subscription !== "team") return;
+    const controller = new AbortController();
+
+    fetch("/api/team/role", { signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!controller.signal.aborted && typeof data?.isAdmin === "boolean") {
+          setRefreshedTeamAdmin({
+            scope: billingScope,
+            isAdmin: data.isAdmin,
+          });
+        }
+      })
+      .catch(() => {
+        // Keep seeded session role on transient error; server routes enforce admin.
+      });
+
+    return () => controller.abort();
+  }, [teamAdminOverride, subscription, billingScope]);
+
+  const isTeamAdmin =
+    subscription === "team" &&
+    (teamAdminOverride ??
+      (refreshedTeamAdmin?.scope === billingScope
+        ? refreshedTeamAdmin.isAdmin
+        : roleIsAdmin));
   const [cancellationStatus, setCancellationStatus] =
     useState<AccountCancellationStatus | null>(null);
   const { isMigrating } = usePentestgptMigration();
-
-  // Fetch admin status for team subscriptions
-  useEffect(() => {
-    if (subscription === "team") {
-      fetch("/api/team/members")
-        .then((res) => res.json())
-        .then((data) => setIsTeamAdmin(data.isAdmin ?? false))
-        .catch(() => setIsTeamAdmin(false));
-    }
-  }, [subscription]);
 
   // For individual plans (pro/pro-plus/ultra), user always has billing access
   // For team plans, only admins can manage billing
@@ -162,7 +203,7 @@ const AccountTab = () => {
       subscription === "pro" ||
       subscription === "pro-plus" ||
       subscription === "ultra" ||
-      (subscription === "team" && isTeamAdmin === true));
+      (subscription === "team" && isTeamAdmin));
 
   const currentPlanFeatures =
     subscription === "team"
@@ -274,6 +315,7 @@ const AccountTab = () => {
   };
 
   const handleCancelSubscription = () => {
+    setHasOpenedCancelDialog(true);
     setShowCancelDialog(true);
   };
 
@@ -867,7 +909,10 @@ const AccountTab = () => {
             data-testid="delete-account-button"
             variant="destructive"
             size="sm"
-            onClick={() => setShowDeleteAccount(true)}
+            onClick={() => {
+              setHasOpenedDeleteAccount(true);
+              setShowDeleteAccount(true);
+            }}
             aria-label="Delete account"
           >
             Delete
@@ -875,18 +920,22 @@ const AccountTab = () => {
         </div>
       </div>
 
-      <DeleteAccountDialog
-        open={showDeleteAccount}
-        onOpenChange={setShowDeleteAccount}
-      />
+      {hasOpenedDeleteAccount && (
+        <DeleteAccountDialog
+          open={showDeleteAccount}
+          onOpenChange={setShowDeleteAccount}
+        />
+      )}
 
-      <CancelSubscriptionDialog
-        open={showCancelDialog}
-        onOpenChange={setShowCancelDialog}
-        onCancellationCompleted={handleCancellationCompleted}
-        onPauseScheduled={handlePauseScheduled}
-        onDowngradeApplied={handleDowngradeScheduled}
-      />
+      {hasOpenedCancelDialog && (
+        <CancelSubscriptionDialog
+          open={showCancelDialog}
+          onOpenChange={setShowCancelDialog}
+          onCancellationCompleted={handleCancellationCompleted}
+          onPauseScheduled={handlePauseScheduled}
+          onDowngradeApplied={handleDowngradeScheduled}
+        />
+      )}
     </div>
   );
 };

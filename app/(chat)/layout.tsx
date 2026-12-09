@@ -1,14 +1,14 @@
 "use client";
 
+import { useState } from "react";
+import dynamic from "next/dynamic";
 import { useConvexAuth } from "convex/react";
-import { ChatLayout } from "@/app/components/ChatLayout";
 import Loading from "@/components/ui/loading";
 import { SlowLoadingNotice } from "@/app/components/SlowLoadingNotice";
 import { useHasAuthenticatedBefore } from "@/app/hooks/useHasAuthenticatedBefore";
 import { ChatRoutePresentationProvider } from "@/app/contexts/ChatRoutePresentationContext";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
-import TeamPricingDialog from "@/app/components/TeamPricingDialog";
 
 const fullWidthShell = (
   <div className="h-dvh min-h-0 flex flex-col bg-background overflow-hidden">
@@ -17,6 +17,26 @@ const fullWidthShell = (
       <SlowLoadingNotice label="Connecting…" />
     </div>
   </div>
+);
+
+// Keep the authenticated chat sidebar/shell and team pricing modal out of
+// unauthenticated / bundles while preserving the hasAuthHint returning-user shell.
+const ChatLayout = dynamic(
+  () =>
+    import("@/app/components/ChatLayout").then((module) => module.ChatLayout),
+  {
+    loading: () => (
+      <div className="flex-1 flex flex-col items-center justify-center min-h-0">
+        <Loading />
+        <SlowLoadingNotice label="Connecting…" />
+      </div>
+    ),
+  },
+);
+
+const TeamPricingDialog = dynamic(
+  () => import("@/app/components/TeamPricingDialog"),
+  { ssr: false },
 );
 
 /**
@@ -34,13 +54,19 @@ export default function ChatRouteLayout({
   const hasAuthHint = useHasAuthenticatedBefore();
   const { teamPricingDialogOpen, setTeamPricingDialogOpen } = useGlobalState();
   const billingEnabled = useBillingEnabled();
+  const [hasOpenedTeamPricing, setHasOpenedTeamPricing] = useState(
+    teamPricingDialogOpen,
+  );
+  if (teamPricingDialogOpen && !hasOpenedTeamPricing) {
+    setHasOpenedTeamPricing(true);
+  }
 
   if (isAuthenticated || (isLoading && hasAuthHint)) {
     return (
       <div className="h-dvh min-h-0 flex flex-col bg-background overflow-hidden">
         <ChatRoutePresentationProvider>
           <ChatLayout>{children}</ChatLayout>
-          {billingEnabled && (
+          {billingEnabled && hasOpenedTeamPricing && (
             <TeamPricingDialog
               isOpen={teamPricingDialogOpen}
               onClose={() => setTeamPricingDialogOpen(false)}
