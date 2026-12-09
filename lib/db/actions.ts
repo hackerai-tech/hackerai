@@ -1948,22 +1948,41 @@ export async function getMessagesByChatId({
     chat = await getChatById({ id: chatId });
     isNewChat = !chat;
 
-    const shouldUseClientMessagesForRegenerate =
+    const shouldMergeClientMessagesForRegenerate =
       !!regenerate &&
       !!useClientMessagesForRegenerate &&
       Array.isArray(newMessages) &&
       newMessages.length > 0 &&
       hasRestageableLocalDesktopAttachments(newMessages);
 
-    if (!isNewChat && shouldUseClientMessagesForRegenerate) {
-      // Persisted local desktop attachments are saved without source paths.
-      // When the current client still has those paths, use that trimmed
-      // history for this regenerate so the files can be staged again.
-      existingMessages = newMessages;
-    }
+    // Persisted local desktop attachments are saved without source paths.
+    // Keep Convex history authoritative and merge only the restageable client
+    // user message(s) by ID so regenerate does not require uploading full
+    // conversation history.
+    const mergeRestageableClientMessages = (
+      history: UIMessage[],
+    ): UIMessage[] => {
+      if (!shouldMergeClientMessagesForRegenerate) return history;
+      const restageableById = new Map<string, UIMessage>();
+      for (const message of newMessages) {
+        if (
+          message.role === "user" &&
+          hasRestageableLocalDesktopAttachments([message])
+        ) {
+          restageableById.set(message.id, message);
+        }
+      }
+      if (restageableById.size === 0) return history;
+      if (history.length === 0) return newMessages;
+      return history.map((stored) =>
+        stored.role === "user"
+          ? (restageableById.get(stored.id) ?? stored)
+          : stored,
+      );
+    };
 
     // Only fetch existing messages if chat exists
-    if (!isNewChat && !shouldUseClientMessagesForRegenerate) {
+    if (!isNewChat) {
       try {
         // Fetch latest summary only if chat has a summary ID
         const latestSummary =
@@ -2034,7 +2053,7 @@ export async function getMessagesByChatId({
               existingChrono.pop();
           }
           const candidate = regenerate
-            ? existingChrono
+            ? mergeRestageableClientMessages(existingChrono)
             : appendNewClientMessages(existingChrono);
 
           // Incrementally fetch file tokens only for new file IDs not yet cached
@@ -2194,7 +2213,9 @@ export async function getMessagesByChatId({
           existingMessages = [];
         } else if (!truncatedFromLoop) {
           // Use all fetched messages chronologically as existing
-          existingMessages = [...fetchedDesc].reverse();
+          existingMessages = mergeRestageableClientMessages(
+            [...fetchedDesc].reverse(),
+          );
         } else {
           // Apply summary if it exists, except during regeneration where the
           // deleted assistant response must not leak back into the new run.
@@ -2352,7 +2373,10 @@ export async function getMessagesByChatId({
           db_error_data: getErrorData(error),
         });
 
-        if (newMessages.length === 0) {
+        if (
+          newMessages.length === 0 ||
+          shouldMergeClientMessagesForRegenerate
+        ) {
           throw databaseError("messages.getMessagesPageForBackend", error, {
             chat_id: chatId,
             user_id: userId,

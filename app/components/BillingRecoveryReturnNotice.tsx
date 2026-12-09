@@ -103,7 +103,7 @@ export function BillingRecoveryReturnNotice() {
     const checkPayment = async () => {
       const checkId = ++latestCheck.current;
       try {
-        const status = await getSubscriptionCancellationStatus();
+        const status = await getSubscriptionCancellationStatus({ fresh: true });
         if (!isCurrent(checkId)) return;
         trace(returnPaymentState(status), status);
         if (status.checkoutRequiresReview) {

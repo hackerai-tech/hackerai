@@ -656,7 +656,7 @@ describe("web request correlation at Agent dispatch", () => {
       expect(mockTriggerTask).not.toHaveBeenCalled();
     });
 
-    it("keeps the client task list in ordinary full_access payloads", async () => {
+    it("omits the client task list in ordinary full_access payloads too (worker hydrates from Convex)", async () => {
       const response = await start("/api/agent", "full_access", requestId, {
         todos,
       });
@@ -665,7 +665,7 @@ describe("web request correlation at Agent dispatch", () => {
       expect(sessions.start).not.toHaveBeenCalled();
       expect(mockTriggerTask.mock.calls[0][1]).toMatchObject({
         agentPermissionMode: "full_access",
-        baseTodos: todos,
+        baseTodos: [],
       });
     });
 
@@ -3435,9 +3435,9 @@ describe("goal reservations on oversized dispatch", () => {
         }),
       );
       const oversizedText = "x".repeat(AGENT_TRIGGER_PAYLOAD_MAX_BYTES);
-      if (path === "ask_approval") {
-        // Approval sessions omit the client task list, so prepared Desktop
-        // messages (still sent inline) exceed the app's payload guard.
+      if (path === "full_access" || path === "ask_approval") {
+        // Both full_access and ask_approval omit client todos from Trigger
+        // payloads, so prepared Desktop messages exceed the app's payload guard.
         const {
           hasLocalDesktopSourcePaths,
           prepareLocalDesktopAttachmentsForTrigger,
@@ -3476,13 +3476,10 @@ describe("goal reservations on oversized dispatch", () => {
             },
             agentPermissionMode:
               path === "ask_approval" ? "ask_approval" : "full_access",
-            ...(path === "ask_approval"
+            ...(path === "full_access" || path === "ask_approval"
               ? { sandboxPreference: "desktop" }
               : {}),
-            todos:
-              path === "full_access"
-                ? [{ id: "todo", content: oversizedText, status: "pending" }]
-                : [],
+            todos: [],
           }),
         } as any,
       );
