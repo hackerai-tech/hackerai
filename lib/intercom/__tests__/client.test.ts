@@ -116,6 +116,7 @@ describe("lib/intercom/client", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/intercom/identity", {
       credentials: "same-origin",
       cache: "no-store",
+      signal: expect.any(AbortSignal),
     });
     expect(initialize).toHaveBeenCalledTimes(1);
     expect(initialize).toHaveBeenCalledWith({
@@ -252,5 +253,136 @@ describe("lib/intercom/client", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(intercom.default).not.toHaveBeenCalled();
     expect(intercom.showNewMessage).not.toHaveBeenCalled();
+  });
+
+  it("never boots a stale userJwt if shutdownIntercomSession runs while identity fetch is in flight", async () => {
+    const intercom = jest.requireMock<
+      typeof import("@intercom/messenger-js-sdk")
+    >("@intercom/messenger-js-sdk");
+    let resolveFetch!: (value: unknown) => void;
+    let capturedSignal: AbortSignal | undefined;
+    global.fetch = jest.fn((_url: unknown, init?: { signal?: AbortSignal }) => {
+      capturedSignal = init?.signal;
+      return new Promise((resolve) => {
+        resolveFetch = resolve;
+      });
+    }) as unknown as typeof fetch;
+
+    const { openIntercomSupportMessage, shutdownIntercomSession } =
+      await import("../client");
+
+    const pending = openIntercomSupportMessage("Old user draft");
+    await waitFor(() => expect(capturedSignal).toBeDefined());
+
+    shutdownIntercomSession();
+    expect(capturedSignal?.aborted).toBe(true);
+
+    // Even if a late response resolves after shutdown, Messenger must not boot.
+    resolveFetch({
+      ok: true,
+      json: async () => ({ identity: firstIdentity }),
+    });
+
+    await expect(pending).resolves.toBe(false);
+    expect(intercom.default).not.toHaveBeenCalled();
+    expect(intercom.boot).not.toHaveBeenCalled();
+    expect(intercom.showNewMessage).not.toHaveBeenCalled();
+  });
+
+  it("aborts and returns false when /api/intercom/identity fetch or body read stalls past the deadline", async () => {
+    jest.useFakeTimers();
+    try {
+      const intercom = jest.requireMock<
+        typeof import("@intercom/messenger-js-sdk")
+      >("@intercom/messenger-js-sdk");
+      let firstSignal: AbortSignal | undefined;
+      let secondSignal: AbortSignal | undefined;
+      global.fetch = jest
+        .fn()
+        .mockImplementationOnce(
+          (_url: unknown, init?: { signal?: AbortSignal }) => {
+            firstSignal = init?.signal;
+            return new Promise(() => {});
+          },
+        )
+        .mockImplementationOnce(
+          (_url: unknown, init?: { signal?: AbortSignal }) => {
+            secondSignal = init?.signal;
+            return Promise.resolve({
+              ok: true,
+              json: () => new Promise(() => {}),
+            });
+          },
+        ) as unknown as typeof fetch;
+
+      const { openIntercomSupportMessage } = await import("../client");
+
+      const stalledFetch = openIntercomSupportMessage("Stalled fetch", {
+        identityTimeoutMs: 1_000,
+      });
+      await jest.advanceTimersByTimeAsync(1_000);
+      await expect(stalledFetch).resolves.toBe(false);
+      expect(firstSignal?.aborted).toBe(true);
+
+      const stalledBody = openIntercomSupportMessage("Stalled json", {
+        identityTimeoutMs: 1_000,
+      });
+      await jest.advanceTimersByTimeAsync(1_000);
+      await expect(stalledBody).resolves.toBe(false);
+      expect(secondSignal?.aborted).toBe(true);
+      expect(intercom.default).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("cancels pending readiness wait on shutdown and does not let a stale attempt clobber a newer loader", async () => {
+    const intercom = jest.requireMock<
+      typeof import("@intercom/messenger-js-sdk")
+    >("@intercom/messenger-js-sdk");
+    const initialize = intercom.default as jest.Mock;
+    let firstScript: HTMLScriptElement | null = null;
+    initialize.mockImplementationOnce(() => {
+      firstScript = installPlaceholderLoader().script;
+    });
+
+    global.fetch = jest.fn(async () => ({
+      ok: true,
+      json: async () => ({ identity: firstIdentity }),
+    })) as unknown as typeof fetch;
+
+    const { openIntercomSupportMessage, shutdownIntercomSession } =
+      await import("../client");
+
+    const firstAttempt = openIntercomSupportMessage("First attempt", {
+      timeoutMs: 10_000,
+    });
+    await waitFor(() => expect(firstScript).not.toBeNull());
+
+    // Shutdown cancels the pending readiness wait immediately without waiting for timeoutMs.
+    shutdownIntercomSession();
+    await expect(firstAttempt).resolves.toBe(false);
+    expect(document.getElementById("_intercom_npm_loader")).toBeNull();
+
+    // Start a fresh attempt right after shutdown; its loader must remain intact.
+    let secondScript: HTMLScriptElement | null = null;
+    initialize.mockImplementationOnce(() => {
+      secondScript = installPlaceholderLoader().script;
+    });
+    const secondAttempt = openIntercomSupportMessage("Second attempt", {
+      timeoutMs: 10_000,
+    });
+    await waitFor(() => expect(secondScript).not.toBeNull());
+
+    // Simulate widget finishing load for the second attempt.
+    Object.defineProperty(window, "Intercom", {
+      configurable: true,
+      writable: true,
+      value: jest.fn(),
+    });
+    secondScript!.dispatchEvent(new Event("load"));
+
+    await expect(secondAttempt).resolves.toBe(true);
+    expect(document.getElementById("_intercom_npm_loader")).toBe(secondScript);
   });
 });

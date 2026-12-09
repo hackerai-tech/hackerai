@@ -11,11 +11,15 @@ type IntercomWindow = Window & {
 };
 
 const INTERCOM_LOADER_SCRIPT_ID = "_intercom_npm_loader";
+export const INTERCOM_IDENTITY_TIMEOUT_MS = 5_000;
 export const INTERCOM_READY_TIMEOUT_MS = 4_000;
 const INTERCOM_READY_POLL_MS = 50;
 
 let activeUserId: string | null = null;
 let hasInitializedMessenger = false;
+let sessionGeneration = 0;
+let activeOpenAttemptId = 0;
+const pendingCancellers = new Set<() => void>();
 
 function isValidIntercomIdentity(
   value: unknown,
@@ -67,6 +71,49 @@ function cleanupUnloadedIntercomLoader(): void {
   }
 }
 
+async function fetchIntercomIdentity(
+  timeoutMs: number,
+): Promise<IntercomMessengerIdentity | null> {
+  const controller = new AbortController();
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  let onAbortCancel: (() => void) | undefined;
+
+  const cancel = () => {
+    controller.abort();
+    onAbortCancel?.();
+  };
+  pendingCancellers.add(cancel);
+
+  try {
+    const abortPromise = new Promise<never>((_, reject) => {
+      onAbortCancel = () =>
+        reject(new Error("Intercom identity request aborted"));
+      timeoutId = setTimeout(() => {
+        controller.abort();
+        reject(new Error("Intercom identity request timed out"));
+      }, timeoutMs);
+    });
+
+    const response = await Promise.race([
+      fetch("/api/intercom/identity", {
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: controller.signal,
+      }),
+      abortPromise,
+    ]);
+    if (!response.ok) return null;
+
+    const payload = (await Promise.race([response.json(), abortPromise])) as {
+      identity?: unknown;
+    };
+    return isValidIntercomIdentity(payload?.identity) ? payload.identity : null;
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+    pendingCancellers.delete(cancel);
+  }
+}
+
 /**
  * Waits for the external Intercom widget to actually load (or signal `onShow`)
  * rather than treating the SDK's offline command queue as success.
@@ -86,11 +133,14 @@ function waitForIntercomReadiness(
         ? document.getElementById(INTERCOM_LOADER_SCRIPT_ID)
         : null;
 
+    const cancel = () => settle(false);
+
     const cleanup = () => {
       clearTimeout(timeoutTimer);
       clearInterval(pollTimer);
       script?.removeEventListener("error", onScriptError);
       script?.removeEventListener("load", onScriptLoad);
+      pendingCancellers.delete(cancel);
     };
 
     const settle = (ready: boolean) => {
@@ -114,6 +164,7 @@ function waitForIntercomReadiness(
       }
     }, INTERCOM_READY_POLL_MS);
 
+    pendingCancellers.add(cancel);
     script?.addEventListener("error", onScriptError, { once: true });
     script?.addEventListener("load", onScriptLoad, { once: true });
 
@@ -133,24 +184,28 @@ function waitForIntercomReadiness(
  */
 export async function openIntercomSupportMessage(
   message: string,
-  { timeoutMs = INTERCOM_READY_TIMEOUT_MS }: { timeoutMs?: number } = {},
+  {
+    timeoutMs = INTERCOM_READY_TIMEOUT_MS,
+    identityTimeoutMs = INTERCOM_IDENTITY_TIMEOUT_MS,
+  }: { timeoutMs?: number; identityTimeoutMs?: number } = {},
 ): Promise<boolean> {
   if (typeof window === "undefined") return false;
   if (isAbuseReportingPath(window.location.pathname)) return false;
 
+  const generation = sessionGeneration;
+  const attemptId = ++activeOpenAttemptId;
+  const isCurrentAttempt = () =>
+    generation === sessionGeneration && attemptId === activeOpenAttemptId;
+
   try {
-    const response = await fetch("/api/intercom/identity", {
-      credentials: "same-origin",
-      cache: "no-store",
-    });
-    if (!response.ok) return false;
+    const identity = await fetchIntercomIdentity(identityTimeoutMs);
+    if (!identity || !isCurrentAttempt()) return false;
 
-    const payload = (await response.json()) as { identity?: unknown };
-    if (!isValidIntercomIdentity(payload?.identity)) return false;
-
-    const identity = payload.identity;
     const intercom = await import("@intercom/messenger-js-sdk");
-    if (isAbuseReportingPath(window.location.pathname)) return false;
+    if (!isCurrentAttempt() || isAbuseReportingPath(window.location.pathname)) {
+      return false;
+    }
+
     const settings = {
       app_id: identity.appId,
       api_base: identity.apiBase,
@@ -179,6 +234,9 @@ export async function openIntercomSupportMessage(
     intercom.showNewMessage(message);
 
     const ready = await readiness;
+    if (!isCurrentAttempt()) {
+      return false;
+    }
     if (!ready) {
       cleanupUnloadedIntercomLoader();
       return false;
@@ -186,7 +244,7 @@ export async function openIntercomSupportMessage(
 
     return true;
   } catch {
-    if (!isLoadedIntercomRuntime()) {
+    if (isCurrentAttempt() && !isLoadedIntercomRuntime()) {
       cleanupUnloadedIntercomLoader();
     }
     return false;
@@ -204,7 +262,11 @@ function expireCookie(name: string, domain?: string) {
 
 /** Clears Messenger state so another person on a shared browser cannot inherit it. */
 export function shutdownIntercomSession() {
+  sessionGeneration += 1;
   activeUserId = null;
+  for (const cancel of Array.from(pendingCancellers)) {
+    cancel();
+  }
   if (typeof window === "undefined") return;
 
   const win = window as IntercomWindow;
