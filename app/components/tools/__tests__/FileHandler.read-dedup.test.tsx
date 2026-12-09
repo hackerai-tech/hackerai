@@ -221,5 +221,19 @@ describe("FileHandler & file read deduplication", () => {
     expect(extractFileReadContent(completeTailOutput)).toBe(
       `123|literal 1${marker}123|literal 696\n123|literal 697`,
     );
+
+    // When a token cut lands inside the leading spaces of the previous line's
+    // padded prefix (e.g. " 746|" before line 747), still strip that prefix.
+    const partialPaddingTailOutput = {
+      content:
+        "Text file: x.txt\nLatest content with line numbers:\n" +
+        "     1|literal 1" +
+        marker +
+        " 746|literal 746\n   747|literal 747",
+    };
+
+    expect(extractFileReadContent(partialPaddingTailOutput)).toBe(
+      `literal 1${marker}literal 746\nliteral 747`,
+    );
   });
 });

@@ -48,8 +48,18 @@ function stripNumberedReadBody(body: string): string {
         ? `${String(nextLineNumber - 1).padStart(6)}|`
         : null;
 
-    if (expectedPrevPrefix && tailLines[0].startsWith(expectedPrevPrefix)) {
-      tailLines[0] = tailLines[0].slice(expectedPrevPrefix.length);
+    if (expectedPrevPrefix) {
+      // Match the full padded prefix or any trailing suffix left by a token cut
+      // inside leading spaces (e.g. " 746|" or "746|" for line 746), while
+      // leaving unrelated digit-pipe source text such as "123|literal" intact.
+      const partialPrefixMatch = /^ *(\d+)\|/.exec(tailLines[0]);
+      if (
+        partialPrefixMatch &&
+        partialPrefixMatch[1] === String(nextLineNumber - 1) &&
+        expectedPrevPrefix.endsWith(partialPrefixMatch[0])
+      ) {
+        tailLines[0] = tailLines[0].slice(partialPrefixMatch[0].length);
+      }
     }
 
     for (let i = 1; i < tailLines.length; i += 1) {
