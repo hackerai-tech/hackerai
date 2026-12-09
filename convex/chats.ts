@@ -34,6 +34,7 @@ import {
 import {
   parseEntitlements,
   resolveSubscriptionTier,
+  selfHostedPlan,
 } from "../lib/auth/entitlements";
 import { parseSandboxScopedAgentApprovalTargetPrefix } from "../types/agent";
 import { convexLogger } from "./lib/logger";
@@ -131,6 +132,14 @@ const activeAgentApprovalRequestValidator = v.object({
       ),
     }),
   ),
+  runPermissionMode: v.optional(
+    v.union(
+      v.literal("ask_approval"),
+      v.literal("auto_review"),
+      v.literal("full_access"),
+    ),
+  ),
+  isHostSafetyCheck: v.optional(v.boolean()),
 });
 
 const agentApprovalTargetGrantValidator = v.union(
@@ -1011,9 +1020,11 @@ export const updateChatPreferences = mutation({
       // with a value the load path will silently rewrite later. Unknown ids
       // are dropped (skipped) rather than written verbatim.
       const coerced = coerceSelectedModel(args.selectedModel);
-      const subscription = resolveSubscriptionTier(
+      const tokenTier = resolveSubscriptionTier(
         parseEntitlements(user.entitlements),
       );
+      const subscription =
+        tokenTier === "free" ? (selfHostedPlan() ?? tokenTier) : tokenTier;
       if (coerced !== null || subscription === "free") {
         patch.selected_model = normalizeSelectedModelForSubscription(
           coerced,

@@ -12,6 +12,7 @@ import {
 } from "@/lib/auth/entitlement-recovery-record";
 import { logger } from "@/lib/logger";
 import { createRedisClient } from "@/lib/rate-limit/redis";
+import { selfHostedPlan } from "@/lib/auth/entitlements";
 import type { SubscriptionTier } from "@/types";
 
 /**
@@ -308,6 +309,11 @@ async function resolveAuthorization(
   }: AuthorizationInput,
   deps: EntitlementRecoveryDeps,
 ): Promise<AuthorizedSubscription> {
+  if (tokenSubscription === "free") {
+    // A deployment without Stripe has no billing to look up.
+    const selfHostedTier = selfHostedPlan();
+    if (selfHostedTier) return { tier: selfHostedTier };
+  }
   if (tokenSubscription !== "free" || !organizationId) {
     return { tier: tokenSubscription };
   }
@@ -355,10 +361,12 @@ async function resolveAuthorization(
 
 /**
  * Resolve the tier both the UI and server authorization act on. A paid token
- * is used as issued. A Free token with an organization uses the shared
- * billing-backed record, looking it up only when it is missing or older than
- * `maxRecordAgeMs`. Without a shared store, or when it fails, the token tier
- * stands so a store outage cannot fan out to WorkOS and Stripe.
+ * is used as issued. On a self-hosted install without Stripe that set
+ * SELF_HOSTED_PLAN, a Free token gets that plan. A Free token with an organization
+ * uses the shared billing-backed record, looking it up only when it is
+ * missing or older than `maxRecordAgeMs`. Without a shared store, or when it
+ * fails, the token tier stands so a store outage cannot fan out to WorkOS and
+ * Stripe.
  */
 export async function resolveAuthorizedSubscription(
   input: AuthorizationInput,

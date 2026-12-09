@@ -103,6 +103,15 @@ const APPROVAL_SLOT_RELEASE_FAILED_REASON =
 /** Delays between attempts to compare-clear one decided approval's slot. */
 const APPROVAL_SLOT_RELEASE_RETRY_DELAYS_MS = [250, 1_000];
 
+/** Busy-slot retries start short so a freed slot is claimed promptly. */
+const APPROVAL_SLOT_CLAIM_INITIAL_DELAY_MS = 1_000;
+/**
+ * Trigger runs `wait.for` of 5s or less as an in-process timer that counts as
+ * compute. Sustained contention uses duration waitpoints so the sleep
+ * intervals stay outside the run's compute budget.
+ */
+const APPROVAL_SLOT_CLAIM_MAX_DELAY_MS = 6_000;
+
 export class AgentAutoReviewEntitlementRevalidationUnavailableError extends Error {
   constructor() {
     super("The current entitlement context could not be verified.");
@@ -160,11 +169,15 @@ const buildPendingApprovalRequest = ({
   request,
   autoReview,
   source,
+  runPermissionMode,
+  isHostSafetyCheck,
 }: {
   approvalId: string;
   request: AgentToolApprovalRequest;
   autoReview?: AgentAutoReviewDecisionWithPhase;
   source: AgentApprovalRequesterSource;
+  runPermissionMode: AgentPermissionMode;
+  isHostSafetyCheck: boolean;
 }): AgentToolApprovalPendingRequest => {
   const autoReviewSummary: AgentAutoReviewSummary | undefined =
     autoReview?.rolloutPhase === "enforce"
@@ -190,6 +203,8 @@ const buildPendingApprovalRequest = ({
         : {}),
     ...(request.prefixRule ? { prefixRule: request.prefixRule } : {}),
     ...(autoReviewSummary ? { autoReview: autoReviewSummary } : {}),
+    runPermissionMode,
+    ...(isHostSafetyCheck ? { isHostSafetyCheck: true } : {}),
     createdAt: Date.now(),
   };
 };
@@ -215,6 +230,8 @@ const restoreSandboxScopedAgentApprovalTargetGrant = (
 
 export const buildAgentToolApprovalRequester = ({
   agentPermissionMode,
+  runPermissionMode = agentPermissionMode,
+  isHostSafetyCheck = false,
   approvalSessionId,
   approvalSessionWaits,
   writer,
@@ -241,6 +258,14 @@ export const buildAgentToolApprovalRequester = ({
   onApprovalWait,
 }: {
   agentPermissionMode: AgentPermissionMode;
+  /**
+   * The mode the run started with, shown on its pending approvals. Differs
+   * from `agentPermissionMode` only for Full access's host-guard requester,
+   * which asks like Ask for approval. Display only; it changes no decision.
+   */
+  runPermissionMode?: AgentPermissionMode;
+  /** Marks the separate host-guard requester used by Full access runs. */
+  isHostSafetyCheck?: boolean;
   approvalSessionId?: string;
   /** Task-owned waits; the task awaits `finish()` before it returns. */
   approvalSessionWaits: AgentApprovalSessionWaits;
@@ -297,7 +322,7 @@ export const buildAgentToolApprovalRequester = ({
     // The parent and its children share one durable Session inbox. Convex owns
     // the compare-and-set slot so only the action shown in the composer can
     // consume the next approval response.
-    let retryDelaySeconds = 1;
+    let retryDelayMs = APPROVAL_SLOT_CLAIM_INITIAL_DELAY_MS;
     while (!signal.aborted && !approvalSessionWaits.isFinished()) {
       // Waiting behind another approval counts toward this request's deadline.
       if (Date.now() >= deadline) return "expired";
@@ -321,19 +346,32 @@ export const buildAgentToolApprovalRequester = ({
         return "unavailable";
       }
 
+      // The busy response can arrive at or after the deadline. Never start a
+      // wait then, and never wait past it; Stop still takes precedence.
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        return signal.aborted || approvalSessionWaits.isFinished()
+          ? "unavailable"
+          : "expired";
+      }
+      const delayMs = Math.min(retryDelayMs, remainingMs);
+
       activeRuntimeBudget.pause();
       let delayed: boolean;
       try {
         // The busy response can arrive after Stop or task cleanup began.
         delayed = await approvalSessionWaits.waitForApprovalSlot(
-          () => wait.for({ seconds: retryDelaySeconds }),
+          () => wait.for({ seconds: delayMs / 1_000 }),
           signal,
         );
       } finally {
         activeRuntimeBudget.resume();
       }
       if (!delayed) return "unavailable";
-      retryDelaySeconds = Math.min(5, retryDelaySeconds * 2);
+      retryDelayMs = Math.min(
+        APPROVAL_SLOT_CLAIM_MAX_DELAY_MS,
+        retryDelayMs * 2,
+      );
     }
     return "unavailable";
   };
@@ -780,6 +818,8 @@ export const buildAgentToolApprovalRequester = ({
           request,
           autoReview: autoReviewDecision,
           source,
+          runPermissionMode,
+          isHostSafetyCheck,
         }),
         approvalDeadline,
       );
@@ -1143,6 +1183,8 @@ export const buildAgentApprovalRequesters = (
         ? buildAgentToolApprovalRequester({
             ...options,
             agentPermissionMode: "ask_approval",
+            runPermissionMode: options.agentPermissionMode,
+            isHostSafetyCheck: true,
           })
         : undefined),
   };

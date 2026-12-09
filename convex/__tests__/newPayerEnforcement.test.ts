@@ -782,7 +782,7 @@ describe("new payer review receipts", () => {
   const receipt = {
     ...identity,
     runId: RUN,
-    version: "new-payer-review-v6",
+    version: "new-payer-review-v8",
     status: "labeled",
     verdict: "legitimate",
     categories: [],
@@ -914,13 +914,15 @@ describe("new payer review receipts", () => {
       truncated: false,
       decisions: [],
       reviewsTruncated: false,
+      supportBans: [],
+      supportBansTruncated: false,
       reviews: [
         {
           userId: USER,
           stripeInvoiceId: INVOICE,
           reviewedAt: REVIEWED_AT,
           paidAt: PAID_AT,
-          version: "new-payer-review-v6",
+          version: "new-payer-review-v8",
           verdict: "legitimate",
           status: "labeled",
           categories: [],
@@ -956,7 +958,7 @@ describe("new payer review receipts", () => {
         paid_at: PAID_AT,
         reviewed_at: REVIEWED_AT,
         trigger_run_id: RUN,
-        version: "new-payer-review-v6",
+        version: "new-payer-review-v8",
         status: "unavailable",
         verdict: "insufficient_evidence",
         categories: [],
@@ -1008,7 +1010,7 @@ describe("new payer shadow comparisons", () => {
   const receipt = {
     ...identity,
     runId: RUN,
-    version: "new-payer-review-v6",
+    version: "new-payer-review-v8",
     status: "labeled",
     verdict: "abuse",
     categories: ["crypto_theft_or_fraud"],
@@ -1197,5 +1199,187 @@ describe("new payer shadow comparisons", () => {
     await expect(
       compare(await reviewed(), { serviceKey: "report-key" }),
     ).rejects.toThrow("Unauthorized");
+  });
+});
+
+describe("new payer automatic explanations", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const REVIEWED_AT = PAID_AT + DAY + 60_000;
+  const receipt = {
+    ...identity,
+    runId: RUN,
+    version: "new-payer-review-v8",
+    status: "labeled",
+    verdict: "suspicious",
+    categories: ["phishing"],
+    coverage: "partial",
+  };
+  const b64 = (chars: number) => "A".repeat(chars - 2) + "==";
+  const report_ = {
+    version: "sealed-report-v1",
+    wrappedKey: b64(344),
+    iv: b64(16),
+    tag: b64(24),
+    ciphertext: b64(4_000),
+  };
+  const sealed = {
+    version: "new-payer-review-explain-v6",
+    status: "sealed",
+    coverage: "complete",
+    providerReportedUsd: 0.03,
+    report: report_,
+  };
+  const explain = (
+    ctx: any,
+    fields: Record<string, unknown> = {},
+    overrides: Record<string, unknown> = {},
+  ) =>
+    run(reviews.recordExplanation, ctx, {
+      ...identity,
+      runId: RUN,
+      explanation: { ...sealed, ...fields },
+      ...overrides,
+    });
+  const reviewed = async (overrides: Record<string, unknown> = {}) => {
+    const ctx = database() as any;
+    await run(reviews.record, ctx, { ...receipt, ...overrides });
+    return ctx;
+  };
+  const reviewReport = (ctx: any) =>
+    run(report.daily, ctx, {
+      serviceKey: "report-key",
+      from: REVIEWED_AT - 60_000,
+      to: REVIEWED_AT + 60 * 60_000,
+      includeReviews: true,
+    });
+  beforeEach(() => {
+    clock.mockReturnValue(REVIEWED_AT);
+  });
+
+  it("attaches one sealed explanation to a flagged receipt and reports it", async () => {
+    const ctx = await reviewed();
+    clock.mockReturnValue(REVIEWED_AT + 30 * 60_000);
+    await expect(explain(ctx)).resolves.toEqual({ status: "recorded" });
+    await expect(
+      explain(ctx, { status: "unavailable", report: undefined }),
+    ).resolves.toEqual({ status: "existing" });
+    const expected = {
+      version: "new-payer-review-explain-v6",
+      status: "sealed",
+      coverage: "complete",
+      report: report_,
+      cost: { status: "reported", usd: 0.03 },
+      explainedAt: REVIEWED_AT + 30 * 60_000,
+    };
+    const { reviews: rows } = await reviewReport(ctx);
+    expect(rows[0]).toMatchObject({
+      verdict: "suspicious",
+      categories: ["phishing"],
+      explanation: expected,
+    });
+  });
+
+  it("records a failed explanation's closed status without a report", async () => {
+    const ctx = await reviewed();
+    await expect(
+      explain(ctx, {
+        status: "content_filter",
+        report: undefined,
+        providerReportedUsd: 99,
+      }),
+    ).resolves.toEqual({ status: "recorded" });
+    expect(ctx.tables.new_payer_reviews[0].explanation).toMatchObject({
+      status: "content_filter",
+      cost: { status: "unknown" },
+    });
+    expect(ctx.tables.new_payer_reviews[0].explanation).not.toHaveProperty(
+      "report",
+    );
+  });
+
+  it.each([
+    ["an unflagged receipt", {}, {}, { verdict: "legitimate", categories: [] }],
+    [
+      "a flag outside the shadow categories",
+      {},
+      {},
+      { categories: ["malware"] },
+    ],
+    ["another run", {}, { runId: "run_other1" }, {}],
+    ["a sealed status without a report", { report: undefined }, {}, {}],
+    ["a report beside a failure", { status: "unavailable" }, {}, {}],
+    ["a malformed envelope", { report: { ...report_, iv: "short" } }, {}, {}],
+    [
+      "an oversized ciphertext",
+      { report: { ...report_, ciphertext: b64(64 * 1024 + 4) } },
+      {},
+      {},
+    ],
+    ["an unknown version", { version: "other-v1" }, {}, {}],
+  ])("writes nothing for %s", async (_name, fields, overrides, recorded) => {
+    const ctx = await reviewed(recorded);
+    await expect(explain(ctx, fields, overrides)).resolves.toEqual({
+      status: "ineligible",
+    });
+    expect(ctx.tables.new_payer_reviews[0]).not.toHaveProperty("explanation");
+  });
+
+  it("writes nothing a day after the review", async () => {
+    const ctx = await reviewed();
+    clock.mockReturnValue(REVIEWED_AT + DAY + 1);
+    await expect(explain(ctx)).resolves.toEqual({ status: "ineligible" });
+  });
+
+  it("lists other support bans made in the window, without their reasons", async () => {
+    const ctx = await reviewed();
+    const ban = (userId: string, sourceId: string, extra = {}) =>
+      ctx.db.insert("user_suspensions", {
+        user_id: userId,
+        status: "active",
+        category: "security_abuse",
+        source: "support",
+        source_id: sourceId,
+        source_reason: "synthetic operator reason",
+        created_at: REVIEWED_AT,
+        updated_at: REVIEWED_AT,
+        _creationTime: REVIEWED_AT,
+        ...extra,
+      });
+    await ban(USER, "support:security-abuse:2026-12-02:phishing", {
+      notice_status: "sent",
+    });
+    await ban("user_case", "abuse-case:synthetic");
+    // This policy's own restriction is already a decision row.
+    await ban("user_policy", SOURCE);
+    await ban("user_stripe", "efw_synthetic", {
+      category: "early_fraud_warning",
+      source: "stripe",
+    });
+    await ban("user_old", "support:security-abuse:2026-11-01:phishing", {
+      _creationTime: REVIEWED_AT - DAY,
+    });
+
+    const result = await reviewReport(ctx);
+    expect(result.supportBans).toEqual([
+      {
+        userId: USER,
+        createdAt: REVIEWED_AT,
+        origin: "manual",
+        restriction: "active",
+        notice: "sent",
+        reviewed: true,
+      },
+      {
+        userId: "user_case",
+        createdAt: REVIEWED_AT,
+        origin: "other_support",
+        restriction: "active",
+        notice: "not_queued",
+        reviewed: false,
+      },
+    ]);
+    expect(result.supportBansTruncated).toBe(false);
+    expect(JSON.stringify(result)).not.toContain("synthetic operator reason");
+    expect(JSON.stringify(result)).not.toContain("abuse-case:synthetic");
   });
 });

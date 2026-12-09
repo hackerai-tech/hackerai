@@ -6,6 +6,7 @@ import Loading from "@/components/ui/loading";
 import PricingDialog from "../../../components/PricingDialog";
 import { usePricingDialog } from "../../../hooks/usePricingDialog";
 import { useGlobalState } from "../../../contexts/GlobalState";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { use, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useHasAuthenticatedBefore } from "@/app/hooks/useHasAuthenticatedBefore";
@@ -15,6 +16,7 @@ export default function Page(props: { params: Promise<{ id: string }> }) {
   const chatId = params.id;
   const router = useRouter();
   const { subscription } = useGlobalState();
+  const billingEnabled = useBillingEnabled();
   const { showPricing, handleClosePricing, pricingContext } =
     usePricingDialog(subscription);
   const { isLoading, isAuthenticated } = useConvexAuth();
@@ -40,11 +42,13 @@ export default function Page(props: { params: Promise<{ id: string }> }) {
         </div>
       )}
 
-      <PricingDialog
-        isOpen={showPricing}
-        onClose={handleClosePricing}
-        context={pricingContext}
-      />
+      {billingEnabled && (
+        <PricingDialog
+          isOpen={showPricing}
+          onClose={handleClosePricing}
+          context={pricingContext}
+        />
+      )}
     </>
   );
 }

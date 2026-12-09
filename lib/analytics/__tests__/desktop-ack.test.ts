@@ -32,6 +32,7 @@ import {
   NATIVE_AUTHORIZATION_RESPONSE_READ_PROPERTIES,
   NATIVE_AUTHORIZATION_RESPONSE_READ_TIMING_PROPERTIES,
   NATIVE_AUTHORIZATION_TRANSPORT_PROPERTIES,
+  parseNativeAuthorizationSendConnector,
   type NativeAuthorizationCauseDiagnostic,
   type NativeAuthorizationConnectorDiagnostic,
   type NativeAuthorizationDiagnostic,
@@ -1652,6 +1653,191 @@ describe("native authorization send receipt", () => {
         expect(connectorKeys(enriched.properties)).toEqual([]);
         expect(JSON.stringify(enriched)).not.toContain("PRIVATE");
       }
+    });
+
+    it("parses a native lease settlement only as the exact closed v4 shape", () => {
+      const pooled = {
+        version: 3,
+        phase: "not_started",
+        attempts: 0,
+        elapsedMs: null,
+        poolCheckout: "observed",
+      };
+      for (const clientRetirement of [
+        "retired",
+        "already_replaced",
+        "already_empty",
+      ])
+        expect(
+          parseNativeAuthorizationSendConnector(
+            { ...pooled, version: 4, clientRetirement },
+            "windows",
+          ),
+        ).toEqual({
+          phase: "not_started",
+          attempts: 0,
+          elapsedMs: null,
+          poolCheckout: "observed",
+          clientRetirement,
+        });
+      // The legacy v3 still parses unchanged.
+      expect(parseNativeAuthorizationSendConnector(pooled, "windows")).toEqual({
+        phase: "not_started",
+        attempts: 0,
+        elapsedMs: null,
+        poolCheckout: "observed",
+      });
+      const settled = { ...pooled, version: 4, clientRetirement: "retired" };
+      for (const [value, platform] of [
+        [settled, "linux"],
+        [settled, null],
+        [{ ...settled, version: 3 }, "windows"],
+        [{ ...pooled, version: 4 }, "windows"],
+        [{ ...settled, clientRetirement: "PRIVATE" }, "windows"],
+        [{ ...settled, clientRetirement: 7 }, "windows"],
+        [{ ...settled, clientRetirement: null }, "windows"],
+        [{ ...settled, generation: 7 }, "windows"],
+        [{ ...settled, poolCheckout: "not_observed" }, "windows"],
+        [
+          { ...settled, phase: "pending", attempts: 1, elapsedMs: 9 },
+          "windows",
+        ],
+        [
+          Object.defineProperty({ ...pooled, version: 4 }, "clientRetirement", {
+            enumerable: true,
+            get: () => "retired",
+          }),
+          "windows",
+        ],
+      ] as const)
+        expect(
+          parseNativeAuthorizationSendConnector(value, platform),
+        ).toBeNull();
+    });
+
+    it("keeps a lease settlement only beside a Windows send timeout's pooled checkout", () => {
+      const timeout = {
+        ...group,
+        native_platform: "windows",
+        native_authorization_send_timeout: true,
+        native_authorization_send_connect: false,
+      };
+      const pooled = {
+        native_authorization_connector_version: 3,
+        native_authorization_connector_phase: "not_started",
+        native_authorization_connector_attempts: 0,
+        native_authorization_connector_elapsed_ms: null,
+        native_authorization_connector_pool_checkout: "observed",
+      };
+      for (const retirement of [
+        "retired",
+        "already_replaced",
+        "already_empty",
+      ]) {
+        const settled = {
+          ...pooled,
+          native_authorization_connector_version: 4,
+          native_authorization_connector_client_retirement: retirement,
+        };
+        expect(
+          settle({
+            ...terminalError,
+            nativeAuthorization: timeout,
+            nativeAuthorizationConnector: settled,
+          })?.properties,
+        ).toMatchObject({ ...timeout, ...settled });
+        expect(
+          enrich({ terminalType: "error", ...timeout, ...settled }).properties,
+        ).toEqual({ terminalType: "error", ...timeout, ...settled });
+      }
+      const settled = {
+        ...pooled,
+        native_authorization_connector_version: 4,
+        native_authorization_connector_client_retirement: "retired",
+      };
+      for (const [diagnostic, snapshot] of [
+        // Retirement requires a Windows timeout outside the connect phase.
+        [{ ...timeout, native_platform: "linux" }, settled],
+        [{ ...timeout, native_authorization_send_timeout: false }, settled],
+        [{ ...timeout, native_authorization_send_connect: true }, settled],
+        // v4 without its settlement, or any other version with one.
+        [
+          timeout,
+          {
+            ...pooled,
+            native_authorization_connector_version: 4,
+          },
+        ],
+        [
+          timeout,
+          {
+            ...pooled,
+            native_authorization_connector_client_retirement: "retired",
+          },
+        ],
+        [timeout, { ...settled, native_authorization_connector_version: 5 }],
+        // A settlement without a pooled checkout, beside a call or progress.
+        [
+          timeout,
+          {
+            ...settled,
+            native_authorization_connector_pool_checkout: undefined,
+          },
+        ],
+        [
+          timeout,
+          {
+            ...settled,
+            native_authorization_connector_phase: "pending",
+            native_authorization_connector_attempts: 1,
+            native_authorization_connector_elapsed_ms: 9,
+          },
+        ],
+        [
+          timeout,
+          {
+            ...settled,
+            native_authorization_connector_tcp_progress:
+              "no_tcp_attempt_observed",
+          },
+        ],
+        // Only the closed values: never a generation or other text.
+        [
+          timeout,
+          {
+            ...settled,
+            native_authorization_connector_client_retirement: "PRIVATE",
+          },
+        ],
+        [
+          timeout,
+          { ...settled, native_authorization_connector_client_retirement: 7 },
+        ],
+      ] as const) {
+        expect(
+          connectorKeys(
+            settle({
+              ...terminalError,
+              nativeAuthorization: diagnostic,
+              nativeAuthorizationConnector: snapshot,
+            })?.properties,
+          ),
+        ).toEqual([]);
+        const enriched = enrich({
+          terminalType: "error",
+          ...diagnostic,
+          ...snapshot,
+        });
+        expect(connectorKeys(enriched.properties)).toEqual([]);
+        expect(JSON.stringify(enriched)).not.toContain("PRIVATE");
+      }
+      // A v3 group still reads exactly as before, without the new key.
+      const legacy = enrich({ terminalType: "error", ...timeout, ...pooled });
+      expect(legacy.properties).toEqual({
+        terminalType: "error",
+        ...timeout,
+        ...pooled,
+      });
     });
 
     it("never admits Windows TCP progress from an accessor terminal type", () => {

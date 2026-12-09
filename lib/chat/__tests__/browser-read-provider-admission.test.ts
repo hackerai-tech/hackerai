@@ -195,6 +195,10 @@ const agentBedrockRecoveryFailed = compile(
   agent,
   declaration(agent, "bedrockRecoveryFailed").initializer!,
 );
+const agentPaidProviderSkipFailed = compile(
+  agent,
+  declaration(agent, "paidProviderSkipFailed").initializer!,
+);
 const isTerminalProviderStreamError = compile(
   agent,
   declaration(agent, "isTerminalProviderStreamError").initializer!,
@@ -423,7 +427,7 @@ const publishThroughDeferral = async (
 
 describe.each([
   ["Ask", ask, 1],
-  ["Agent", agent, 2],
+  ["Agent", agent, 3],
 ] as const)("%s provider error deferral", (_name, source, attempts) => {
   const predicates = immediatePublication(source);
 
@@ -548,6 +552,7 @@ describe("Agent onFinish provider recovery admission", () => {
     finishContinuation: undefined,
     shouldContinueAfterProviderDisconnect: false,
     isAutoModel: false,
+    paidProviderSkip: false,
     providerContentBlocked: false,
     shouldRetryInterruptedToolInput: false,
     shouldRetryExplicitDeepSeekProReasoning: false,
@@ -559,6 +564,10 @@ describe("Agent onFinish provider recovery admission", () => {
   it.each([
     ["Abliteration", { shouldRecoverAbliterationStreamError: true }],
     ["Auto generic", { shouldRetryWithFallback: true, isAutoModel: true }],
+    [
+      "paid provider skip",
+      { shouldRetryWithFallback: true, paidProviderSkip: true },
+    ],
     [
       "disconnect continuation",
       { shouldContinueAfterProviderDisconnect: true },
@@ -678,13 +687,27 @@ describe("Agent onFinish provider recovery admission", () => {
       }
       return false;
     };
+    // Upstream exclusions are set only by the leg routing helper.
+    const routingHelper = declaration(agent, "setRecoveryLegProviderRouting");
+    const exclusions = collect(
+      agent,
+      (node): node is ts.BinaryExpression =>
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        node.left.getText(agent) === "streamCtx.ignoredProviderSlugs",
+    );
+    expect(exclusions.length).toBeGreaterThan(0);
+    for (const node of exclusions)
+      expect(
+        node.getStart(agent) >= routingHelper.getStart(agent) &&
+          node.getEnd() <= routingHelper.getEnd(),
+      ).toBe(true);
     const sensitive = [
       ...collect(
         agent,
-        (node): node is ts.BinaryExpression =>
-          ts.isBinaryExpression(node) &&
-          node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-          node.left.getText(agent) === "streamCtx.ignoredProviderSlugs",
+        (node): node is ts.CallExpression =>
+          ts.isCallExpression(node) &&
+          node.expression.getText(agent) === "setRecoveryLegProviderRouting",
       ),
       declaration(agent, "retryModel"),
     ];
@@ -732,6 +755,7 @@ describe("Agent final Pro/Max disconnect continuation", () => {
     const bedrockRecoveryFailed = agentBedrockRecoveryFailed({
       retryModel: "model-deepseek-v4.1-flash-1017-pro",
       GROK_4_6_BEDROCK_MODEL_KEY: "model-grok-4.6-bedrock",
+      MAX_ERGO_MODEL_KEY: "model-ergo-1.0-bedrock",
       isTerminalProviderStreamError,
       isTerminalEmptyAssistantResponse,
       state,
@@ -739,6 +763,13 @@ describe("Agent final Pro/Max disconnect continuation", () => {
       retryContentBlocked: isProviderContentFilterFinishReason(
         state.streamFinishReason,
       ),
+      ...overrides,
+    });
+    const paidProviderSkipFailed = agentPaidProviderSkipFailed({
+      paidProviderSkip: false,
+      recoveryLeg: 1,
+      isTerminalProviderStreamError,
+      state,
       ...overrides,
     });
     return agentFinalContinuation({
@@ -752,8 +783,10 @@ describe("Agent final Pro/Max disconnect continuation", () => {
       normalizedRetryMessages: retryMessages(),
       retryAssistantParts,
       bedrockRecoveryFailed,
+      paidProviderSkipFailed,
       retryAborted: false,
       selectedModelOverride: "hackerai-max",
+      paidDeepSeekRoute: false,
       ...overrides,
     }) as ReturnType<typeof prepareProviderDisconnectContinuation>;
   };
@@ -782,33 +815,70 @@ describe("Agent final Pro/Max disconnect continuation", () => {
     },
   );
 
-  it("hands a refused or failed Bedrock leg to the next attempt, never a local read", () => {
-    const bedrock = { retryModel: "model-grok-4.6-bedrock" };
-    // A content filter is not a disconnect, so only the Bedrock leg admits it.
+  it.each(["model-grok-4.6-bedrock", "model-ergo-1.0-bedrock"])(
+    "hands a refused or failed %s leg to the next attempt, never a local read",
+    (retryModel) => {
+      const bedrock = { retryModel };
+      // A content filter is not a disconnect, so only the Bedrock leg admits it.
+      expect(
+        continuation({ streamFinishReason: "content-filter" }, bedrock)
+          ?.preservedCompletedToolCount,
+      ).toBe(1);
+      expect(
+        continuation({ streamFinishReason: "content-filter" }),
+      ).toBeUndefined();
+      expect(
+        continuation(
+          {
+            providerError: new Error("Bad request"),
+            streamFinishReason: "error",
+          },
+          bedrock,
+        )?.preservedCompletedToolCount,
+      ).toBe(1);
+      for (const failure of [local, wrappedLocal])
+        expect(
+          continuation({ providerError: failure }, bedrock),
+        ).toBeUndefined();
+      expect(
+        continuation(
+          { streamFinishReason: "content-filter" },
+          { ...bedrock, retryAborted: true },
+        ),
+      ).toBeUndefined();
+    },
+  );
+
+  // Ignoring the failed upstream can leave no endpoint or a rate limit.
+  it("hands any provider failure of the first paid skip leg to the model switch", () => {
+    const rejected = {
+      providerError: new Error("No endpoints found"),
+      streamFinishReason: "error",
+    };
+    const skipLeg = { paidProviderSkip: true, recoveryLeg: 1 };
+    expect(continuation(rejected, skipLeg)?.preservedCompletedToolCount).toBe(
+      1,
+    );
+    expect(continuation(rejected)).toBeUndefined();
     expect(
-      continuation({ streamFinishReason: "content-filter" }, bedrock)
-        ?.preservedCompletedToolCount,
-    ).toBe(1);
-    expect(
-      continuation({ streamFinishReason: "content-filter" }),
+      continuation(rejected, { ...skipLeg, recoveryLeg: 2 }),
     ).toBeUndefined();
-    expect(
-      continuation(
-        {
-          providerError: new Error("Bad request"),
-          streamFinishReason: "error",
-        },
-        bedrock,
-      )?.preservedCompletedToolCount,
-    ).toBe(1);
     for (const failure of [local, wrappedLocal])
-      expect(continuation({ providerError: failure }, bedrock)).toBeUndefined();
+      expect(continuation({ providerError: failure }, skipLeg)).toBeUndefined();
+  });
+
+  // A paid leg that fails before any output still continues down the chain.
+  it("continues an empty paid DeepSeek leg only on a paid route", () => {
+    const empty = {
+      normalizedRetryMessages: [],
+      retryAssistantParts: [],
+      selectedModelOverride: "hackerai-pro",
+    };
+    const failure = { providerError: providerFailures.provider_disconnect };
     expect(
-      continuation(
-        { streamFinishReason: "content-filter" },
-        { ...bedrock, retryAborted: true },
-      ),
-    ).toBeUndefined();
+      continuation(failure, { ...empty, paidDeepSeekRoute: true }),
+    ).toEqual(expect.objectContaining({ messages: [] }));
+    expect(continuation(failure, empty)).toBeUndefined();
   });
 
   it("keeps Stop terminal for a genuine disconnect", () => {

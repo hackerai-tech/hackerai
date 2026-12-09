@@ -308,13 +308,26 @@ describe("saving a login from a takeover", () => {
       () => {
         delete process.env.SAVED_LOGIN_KEYS;
       },
+      REQUEST,
+      "failed",
       { stage: "keys" },
       "(stage: keys)",
+    ],
+    [
+      "the browser had already exited",
+      () => Promise.reject(new SavedLoginStateError("unavailable", 3)),
+      () => {},
+      REQUEST,
+      "unavailable",
+      { stage: "export", exit_code: 3 },
+      "(stage: export, exit 3)",
     ],
     [
       "the export command exits non-zero",
       () => Promise.reject(new SavedLoginStateError("failed", 4)),
       () => {},
+      REQUEST,
+      "failed",
       { stage: "export", exit_code: 4 },
       "(stage: export, exit 4)",
     ],
@@ -322,36 +335,48 @@ describe("saving a login from a takeover", () => {
       "the exported file cannot be opened",
       () => Promise.reject(new SavedLoginStateError("failed")),
       () => {},
+      REQUEST,
+      "failed",
       { stage: "export" },
       "(stage: export)",
     ],
+    [
+      "sealing refuses the binding",
+      async () => DAEMON_STATE,
+      () => {},
+      // An id the AAD would read ambiguously: refused by the cipher, not the keyring.
+      { ...REQUEST, scope: "project", project_id: "personal:alice" },
+      "failed",
+      { stage: "seal" },
+      "(stage: seal)",
+    ],
   ] as const)(
     "names the failing stage when %s",
-    async (_case, exportState, arrange, detail, suffix) => {
+    async (_case, exportState, arrange, request, code, detail, suffix) => {
       const keys = process.env.SAVED_LOGIN_KEYS;
       arrange();
       try {
         const convex = fakeConvex({
-          "browserHandoffs:takeLoginSaveForWorker": () => REQUEST,
+          "browserHandoffs:takeLoginSaveForWorker": () => request,
           "browserHandoffs:finishLoginSaveForWorker": () => true,
         });
         await new runtime.SavedLoginRun(scope, convex.client).saveFromHandoff(
           "session_1",
           exportState as () => Promise<unknown>,
         );
-        // The user still sees the generic code; only operators get the stage.
+        // The user sees only the code; operators also get the stage.
         expect(convex.calls.at(-1)?.args.result).toEqual({
           status: "failed",
-          code: "failed",
+          code,
         });
+        expect(convex.calls.map((c) => c.name)).not.toContain(
+          "savedLogins:createForWorker",
+        );
         expect(events()).toEqual([
-          [
-            "saved_login_save_failed",
-            { userId: "user_1", code: "failed", ...detail },
-          ],
+          ["saved_login_save_failed", { userId: "user_1", code, ...detail }],
         ]);
         expect(logged).toContain(
-          `[saved-logins] save failed: failed ${suffix}`,
+          `[saved-logins] save failed: ${code} ${suffix}`,
         );
         expectNoValueLogged();
       } finally {
@@ -507,11 +532,77 @@ describe("loading the chat's logins", () => {
     );
     expect(fake.loads).toEqual([]);
     expect(events()).toEqual([
-      ["saved_login_load_failed", { userId: "user_1", code: "not_found" }],
-      ["saved_login_load_failed", { userId: "user_1", code: "failed" }],
+      [
+        "saved_login_load_failed",
+        { userId: "user_1", code: "not_found", stage: "fetch" },
+      ],
+      [
+        "saved_login_load_failed",
+        { userId: "user_1", code: "failed", stage: "open" },
+      ],
     ]);
+    expect(logged).toContain(
+      "[saved-logins] load skipped: failed (stage: open)",
+    );
     expectNoValueLogged();
   });
+
+  // Same diagnostics as a save: a worker without its keyring must not look
+  // like a tampered envelope in the run log.
+  it.each([
+    [
+      "the worker has no keyring",
+      () => {
+        delete process.env.SAVED_LOGIN_KEYS;
+      },
+      async () => {},
+      { stage: "keys" },
+      "(stage: keys)",
+    ],
+    [
+      "the load command exits non-zero",
+      () => {},
+      async () => {
+        throw new SavedLoginStateError("failed", 2);
+      },
+      { stage: "load", exit_code: 2 },
+      "(stage: load, exit 2)",
+    ],
+  ] as const)(
+    "names the failing load stage when %s",
+    async (_case, arrange, loadSessionState, detail, suffix) => {
+      const stored = row("a", "alice");
+      const keys = process.env.SAVED_LOGIN_KEYS;
+      arrange();
+      try {
+        const convex = fakeConvex({
+          "savedLogins:getForWorker": () => stored,
+        });
+        const run = new runtime.SavedLoginRun<string>(
+          { ...scope, savedLoginIds: ["a"] },
+          convex.client,
+        );
+        const fake = fakeBrowser(`${ORIGIN}/account`, true);
+        fake.browser.loadSessionState = loadSessionState;
+        fake.bind(run);
+        expect(await run.load(fake.browser, "sandbox")).toContain(
+          "1 selected login(s) could not be loaded",
+        );
+        expect(events()).toEqual([
+          [
+            "saved_login_load_failed",
+            { userId: "user_1", code: "failed", ...detail },
+          ],
+        ]);
+        expect(logged).toContain(
+          `[saved-logins] load skipped: failed ${suffix}`,
+        );
+        expectNoValueLogged();
+      } finally {
+        process.env.SAVED_LOGIN_KEYS = keys;
+      }
+    },
+  );
 
   it("adds no context when nothing was selected", () => {
     expect(runtime.savedLoginRunContext([], [], 0)).toBeUndefined();

@@ -10,7 +10,11 @@ import {
 export const AGENT_RUN_SPEND_CAP_REASON = "agent_run_spend_cap" as const;
 export const AGENT_RUN_SPEND_CAP_FINISH_REASON = "agent-run-spend-cap" as const;
 
-export const AGENT_RUN_SPEND_CAP_BASES = ["fixed_5_dollars"] as const;
+export const AGENT_RUN_SPEND_CAP_BASES = [
+  "fixed_5_dollars",
+  // A run a schedule started; see SCHEDULED_RUN_CAP_DOLLARS.
+  "scheduled_run",
+] as const;
 
 export type AgentRunSpendCapBasis = (typeof AGENT_RUN_SPEND_CAP_BASES)[number];
 
@@ -49,6 +53,7 @@ export function resolveAgentRunSpendCapContinuationModel(args: {
   subscription: SubscriptionTier;
   selectedModelOverride: SelectedModel | undefined;
   extraUsageConfig: ExtraUsageConfig | undefined;
+  maxIncluded?: boolean;
 }): SelectedModel | undefined {
   return (
     normalizeMaxModelForSubscription(
@@ -58,6 +63,7 @@ export function resolveAgentRunSpendCapContinuationModel(args: {
         extraUsageAvailable: canContinueProAgentRunWithPremium(
           args.extraUsageConfig,
         ),
+        maxIncluded: args.maxIncluded,
       },
     ) ?? undefined
   );

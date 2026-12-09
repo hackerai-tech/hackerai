@@ -11,8 +11,13 @@ export type ReportRun = ReportSchedule["runs"][number];
 export type ReportsPayload = {
   visible: boolean;
   enabled: boolean;
+  /** Whether this user can create Agent tasks. */
+  agentEnabled?: boolean;
   schedules: ReportSchedule[];
 };
+
+/** A schedule's definition plus, for an Agent task, its prompt. */
+export type ScheduleDraft = ScheduleDefinition & { prompt?: string };
 type ReportEntry = NonNullable<
   FunctionReturnType<typeof api.findingReports.readRun>
 >[number];
@@ -46,13 +51,23 @@ export function useFindingReportRun(id: string, at: number) {
 export async function updateFindingReport(
   action: "save" | "pause" | "resume" | "run" | "archive" | "delete",
   id?: string,
-  definition?: ScheduleDefinition,
+  definition?: ScheduleDraft,
   /** Saves a retest reminder for this finding instead of a report. */
   findingId?: string,
 ) {
-  return request<{ at?: number; posted?: boolean }>("/api/schedules", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action, id, definition, findingId }),
-  });
+  const { prompt, ...schedule } = definition ?? {};
+  return request<{ at?: number; posted?: boolean; chatId?: string }>(
+    "/api/schedules",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action,
+        id,
+        definition: definition && schedule,
+        findingId,
+        ...(prompt !== undefined && { prompt }),
+      }),
+    },
+  );
 }

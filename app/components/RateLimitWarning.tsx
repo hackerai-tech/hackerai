@@ -5,6 +5,7 @@ import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { Button } from "@/components/ui/button";
 import { redirectToPricing } from "../hooks/usePricingDialog";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
 import type { ChatMode, SubscriptionTier } from "@/types";
 import type { LimitCapReason } from "@/lib/limit-pressure";
@@ -113,20 +114,34 @@ const formatTimeUntil = (resetTime: Date): string => {
   return `in ${hoursUntil}h ${minutesUntil}m`;
 };
 
-const getMessage = (data: RateLimitWarningData, timeString: string): string => {
+const getMessage = (
+  data: RateLimitWarningData,
+  timeString: string,
+  billingEnabled: boolean,
+): string => {
+  // Without billing there is no plan or credit to buy, so skip that advice.
+  const purchase = (sentence: string) => (billingEnabled ? `${sentence} ` : "");
   // Paid monthly usage refills only when the renewal invoice is paid, never
   // on a timer. A reset time already past means that renewal is pending, so
-  // "resets now" would be wrong. Free and daily allowances reset on a timer.
+  // "resets now" would be wrong. Free and daily allowances reset on a timer,
+  // as do all plans on a deployment without billing.
   const paidRenewalPending =
-    data.subscription !== "free" && data.resetTime.getTime() <= Date.now();
+    billingEnabled &&
+    data.subscription !== "free" &&
+    data.resetTime.getTime() <= Date.now();
   const monthlyReset = (sentence: string) =>
     paidRenewalPending ? "Your usage refills when your plan renews." : sentence;
 
   if (data.warningType === "sliding-window") {
     if (data.remaining === 0) {
+      const used =
+        data.mode === "agent"
+          ? "You've used today's free Agent requests."
+          : "You've used all your daily free requests.";
+      if (!billingEnabled) return `${used} They reset at midnight UTC.`;
       return data.mode === "agent"
-        ? "You've used today's free Agent requests. Upgrade to keep running Agent today, or wait for the reset at midnight UTC."
-        : "You've used all your daily free requests. Upgrade to keep going today, or wait for the reset at midnight UTC.";
+        ? `${used} Upgrade to keep running Agent today, or wait for the reset at midnight UTC.`
+        : `${used} Upgrade to keep going today, or wait for the reset at midnight UTC.`;
     }
 
     return `You have ${data.remaining} daily ${data.remaining === 1 ? "request" : "requests"} remaining today.`;
@@ -145,12 +160,14 @@ const getMessage = (data: RateLimitWarningData, timeString: string): string => {
   }
 
   if (data.warningType === "agent-run-spend-cap") {
+    if (data.capBasis === "scheduled_run")
+      return `This scheduled run paused after using $${data.runCostDollars.toFixed(2)} of its $${data.runCapDollars.toFixed(2)} per-run budget. Continue to keep working.`;
     return `This Pro Agent run paused after using $${data.runCostDollars.toFixed(2)} of the $${data.runCapDollars.toFixed(2)} legacy per-run safety cap. Continue to keep working.`;
   }
 
   if (data.subscription === "free" && data.bucketType === "daily") {
     if (data.remainingPercent === 0) {
-      return `You've used today's free Agent allowance${data.cutOff ? " and this response was cut off" : ""}. Upgrade to continue. Resets ${timeString} at midnight UTC.`;
+      return `You've used today's free Agent allowance${data.cutOff ? " and this response was cut off" : ""}. ${purchase("Upgrade to continue.")}Resets ${timeString} at midnight UTC.`;
     }
     return `You've used $${(data.usedDollars ?? 0).toFixed(2)} of today's $${(data.limitDollars ?? 0.1).toFixed(2)} free Agent allowance. Resets ${timeString} at midnight UTC.`;
   }
@@ -163,15 +180,15 @@ const getMessage = (data: RateLimitWarningData, timeString: string): string => {
     }
     if (data.cutOff) {
       if (data.subscription === "free") {
-        return `You've reached your free ${freePeriod} usage limit and this response was cut off. Upgrade for higher limits. Resets ${timeString}.`;
+        return `You've reached your free ${freePeriod} usage limit and this response was cut off. ${purchase("Upgrade for higher limits.")}Resets ${timeString}.`;
       }
       if (data.capReason === "paid_daily_free_allowance_cut_off") {
-        return `Today's free allowance was used up and this response was cut off. Add credits to continue. Resets ${timeString}.`;
+        return `Today's free allowance was used up and this response was cut off. ${purchase("Add credits to continue.")}Resets ${timeString}.`;
       }
-      return `You've reached your monthly limit and this response was cut off. Add credits or upgrade to continue. ${monthlyReset(`Resets ${timeString}.`)}`;
+      return `You've reached your monthly limit and this response was cut off. ${purchase("Add credits or upgrade to continue.")}${monthlyReset(`Resets ${timeString}.`)}`;
     }
     if (data.subscription === "free") {
-      return `You've reached your free ${freePeriod} usage limit. Upgrade for higher limits. Resets ${timeString}.`;
+      return `You've reached your free ${freePeriod} usage limit. ${purchase("Upgrade for higher limits.")}Resets ${timeString}.`;
     }
 
     return `You've reached your monthly usage limit. ${monthlyReset(`It resets ${timeString}.`)}`;
@@ -217,7 +234,10 @@ const getUpgradeCtaText = (
 const WARNING_STYLES = "bg-input-chat border-black/8 dark:border-border";
 
 export const RateLimitWarning = (props: RateLimitWarningProps) => {
+  // Billing recovery needs billing; without it, show the limit notice itself.
+  const billingEnabled = useBillingEnabled();
   const isBlocked =
+    billingEnabled &&
     props.data.warningType === "token-bucket" &&
     props.data.remainingPercent === 0;
   return isBlocked ? (
@@ -250,10 +270,11 @@ const RateLimitWarningContent = ({
     isPersonalMonthlyWarning &&
     (extraUsage === undefined ||
       (extraUsage?.extraUsageAvailable === true && extraUsage.hasBalance));
+  const billingEnabled = useBillingEnabled();
   const capturedUpgradeImpressionRef = useRef(false);
   const capturedAddCreditImpressionRef = useRef(false);
   const timeString = formatTimeUntil(data.resetTime);
-  const message = getMessage(data, timeString);
+  const message = getMessage(data, timeString, billingEnabled);
   const capReason =
     data.warningType === "sliding-window" ||
     data.warningType === "agent-run-spend-cap" ||
@@ -263,6 +284,7 @@ const RateLimitWarningContent = ({
   // Credits are the way past a used-up monthly plan, so the daily-allowance
   // banner offers them too.
   const extraUsageCta =
+    billingEnabled &&
     (data.warningType === "token-bucket" ||
       data.warningType === "paid-daily-free-allowance") &&
     !hideMonthlyWarning
@@ -275,6 +297,7 @@ const RateLimitWarningContent = ({
     data.warningType === "extra-usage-active" ||
     data.warningType === "paid-daily-free-allowance";
   const showUpgrade =
+    billingEnabled &&
     !hideMonthlyWarning &&
     data.warningType !== "agent-run-spend-cap" &&
     data.warningType !== "extra-usage-active" &&

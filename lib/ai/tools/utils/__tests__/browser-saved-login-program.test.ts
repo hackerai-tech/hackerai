@@ -163,6 +163,7 @@ export function verifySavedLoginExport() {
     const missing = h.shell(savedLoginCommand("save-login", h.root, "admin"));
     assert.equal(missing.status, 3);
     assert.deepEqual(h.calls(), []);
+    assert.deepEqual(h.protectedSessions(), []);
 
     // A socket left by an exited daemon is not a live browser. The CLI would
     // start a new blank one and export it, so nothing may run.
@@ -173,6 +174,8 @@ export function verifySavedLoginExport() {
     assert.equal(stale.status, 3);
     assert.equal(stale.stdout, "");
     assert.deepEqual(h.calls(), []);
+    // Nothing was saved, so the session must not stay protected for the run.
+    assert.deepEqual(h.protectedSessions(), []);
     rmSync(`${h.root}/sockets/admin.sock`);
 
     h.liveSocket("admin");

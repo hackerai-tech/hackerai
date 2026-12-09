@@ -138,6 +138,28 @@ function priceTier(
   );
 }
 
+/** Whether WorkOS reports the user as an active member of the organization. */
+export async function hasActiveOrganizationMembership(
+  { userId, organizationId }: { userId: string; organizationId: string },
+  clients: Pick<BillingEntitlementClients, "workos">,
+  verification: BillingRecordVerification = "exact",
+): Promise<boolean> {
+  const memberships =
+    await clients.workos.userManagement.listOrganizationMemberships({
+      userId,
+      organizationId,
+      statuses: ["active"],
+    });
+  return memberships.data.some((membership) =>
+    isRequestedActiveMembership(
+      membership,
+      userId,
+      organizationId,
+      verification,
+    ),
+  );
+}
+
 /**
  * Resolves the paid tier from billing truth: an active WorkOS membership in the
  * organization, that organization's linked Stripe customer and its current
@@ -150,21 +172,12 @@ export async function resolveBillingBackedEntitlement(
 ): Promise<BillingBackedEntitlement> {
   if (!organizationId) return { subscription: "free" };
 
-  const memberships =
-    await clients.workos.userManagement.listOrganizationMemberships({
-      userId,
-      organizationId,
-      statuses: ["active"],
-    });
   if (
-    !memberships.data.some((membership) =>
-      isRequestedActiveMembership(
-        membership,
-        userId,
-        organizationId,
-        verification,
-      ),
-    )
+    !(await hasActiveOrganizationMembership(
+      { userId, organizationId },
+      clients,
+      verification,
+    ))
   ) {
     return { subscription: "free" };
   }

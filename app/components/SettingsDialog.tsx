@@ -31,6 +31,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import { useSavedLogins } from "@/app/hooks/useSavedLogins";
 import { SavedLoginsTab } from "@/app/components/saved-logins/SavedLoginsTab";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 
 // Keep the widget runtime and its vendor styles out of the initial app bundle.
 const SecurityTab = dynamic(
@@ -86,6 +87,7 @@ const SettingsDialog = ({
     return () => controller.abort();
   }, [open, subscription]);
 
+  const billingEnabled = useBillingEnabled();
   // Base tabs visible to all users
   const baseTabs = [
     { id: "Personalization", label: "Personalization", icon: Settings },
@@ -115,6 +117,7 @@ const SettingsDialog = ({
   const membersTab = { id: "Members", label: "Members", icon: Users };
   const accountTab = { id: "Account", label: "Account", icon: CircleUserRound };
 
+  // Extra Usage sells credits, so it needs a deployment that can bill.
   const tabs =
     subscription === "team"
       ? [
@@ -123,7 +126,7 @@ const SettingsDialog = ({
           ...savedLoginsTabs,
           localSandboxTab,
           usageTab,
-          ...(isTeamAdmin ? [extraUsageTab] : []),
+          ...(isTeamAdmin && billingEnabled ? [extraUsageTab] : []),
           membersTab,
           accountTab,
         ]
@@ -134,7 +137,7 @@ const SettingsDialog = ({
             ...savedLoginsTabs,
             localSandboxTab,
             usageTab,
-            extraUsageTab,
+            ...(billingEnabled ? [extraUsageTab] : []),
             accountTab,
           ]
         : [

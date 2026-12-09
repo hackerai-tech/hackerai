@@ -56,6 +56,7 @@ import { generateCentrifugoToken } from "@/lib/centrifugo/jwt";
 import { sandboxConnectionChannel } from "@/lib/centrifugo/types";
 import {
   LOCAL_SANDBOX_PRESENCE_GRACE_MS,
+  LOCAL_SANDBOX_RETIRE_AFTER_MS,
   presenceHasConnectionId,
 } from "@/lib/centrifugo/presence";
 import { isExpectedAlreadyGoneCleanupError } from "@/lib/utils/cleanup-errors";
@@ -120,7 +121,10 @@ interface PresenceProbeResult {
 
 interface PresenceFilterResult {
   availableConnections: ConnectionInfo[];
+  /** Absent from presence and unheard within the presence grace. */
   staleConnections: ConnectionInfo[];
+  /** Stale and silent long enough that no run can still be waiting for it. */
+  retiredConnections: ConnectionInfo[];
 }
 
 /** Requires a full local host identity match before changing connection IDs. */
@@ -215,22 +219,34 @@ export function filterConnectionsByPresence(
   connections: ConnectionInfo[],
   onlineConnectionIds: Set<string>,
   now = Date.now(),
+  { watchedConnectionId }: { watchedConnectionId?: string | null } = {},
 ): PresenceFilterResult {
   const availableConnections: ConnectionInfo[] = [];
   const staleConnections: ConnectionInfo[] = [];
+  const retiredConnections: ConnectionInfo[] = [];
 
   for (const connection of connections) {
-    const recentlySeen =
-      connection.lastSeen != null &&
-      now - connection.lastSeen <= LOCAL_SANDBOX_PRESENCE_GRACE_MS;
-    if (onlineConnectionIds.has(connection.connectionId) || recentlySeen) {
+    const silentMs =
+      connection.lastSeen == null
+        ? Number.POSITIVE_INFINITY
+        : now - connection.lastSeen;
+    if (
+      onlineConnectionIds.has(connection.connectionId) ||
+      silentMs <= LOCAL_SANDBOX_PRESENCE_GRACE_MS ||
+      // The run's watcher owns its host's recovery window; a sweep must not
+      // end it early. A disconnected row is never listed, so this stays closed.
+      connection.connectionId === watchedConnectionId
+    ) {
       availableConnections.push(connection);
     } else {
       staleConnections.push(connection);
+      // Another run may still be waiting for this host to return.
+      if (silentMs > LOCAL_SANDBOX_RETIRE_AFTER_MS)
+        retiredConnections.push(connection);
     }
   }
 
-  return { availableConnections, staleConnections };
+  return { availableConnections, staleConnections, retiredConnections };
 }
 
 async function queryLiveSandboxConnectionIds(
@@ -940,8 +956,13 @@ export class HybridSandboxManager implements SandboxManager {
         return connections;
       }
 
-      const { availableConnections, staleConnections } =
-        filterConnectionsByPresence(connections, presence.onlineConnectionIds);
+      const { availableConnections, staleConnections, retiredConnections } =
+        filterConnectionsByPresence(
+          connections,
+          presence.onlineConnectionIds,
+          Date.now(),
+          { watchedConnectionId: this.watchedConnectionId },
+        );
       lookup.presence = "reliable";
       lookup.staleMatch = staleConnections.some(matchesSelection);
       lookup.otherAvailable = availableConnections.some(
@@ -959,10 +980,11 @@ export class HybridSandboxManager implements SandboxManager {
           stale_connection_ids: staleConnections.map(
             (connection) => connection.connectionId,
           ),
+          retired_connection_count: retiredConnections.length,
         });
 
         const disconnectResults = await Promise.allSettled(
-          staleConnections.map((connection) =>
+          retiredConnections.map((connection) =>
             getConvexClient().mutation(api.localSandbox.disconnectByBackend, {
               serviceKey: this.serviceKey,
               connectionId: connection.connectionId,

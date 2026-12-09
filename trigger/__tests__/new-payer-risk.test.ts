@@ -2,6 +2,10 @@
 jest.mock("@trigger.dev/sdk", () => ({
   schemaTask: (config: unknown) => config,
   logger: { info: jest.fn() },
+  tasks: { trigger: jest.fn() },
+  idempotencyKeys: {
+    create: jest.fn(async (key: string, options: object) => ({ key, options })),
+  },
 }));
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: jest.fn(), flush: jest.fn(async () => undefined) },
@@ -19,7 +23,7 @@ jest.mock("@/lib/db/convex-client", () => ({
   setConvexUrl: jest.fn(),
 }));
 import { getFunctionName } from "convex/server";
-import { logger } from "@trigger.dev/sdk";
+import { logger, tasks } from "@trigger.dev/sdk";
 import {
   getPostHogBooleanFlagDecisionForUser,
   phLogger,
@@ -85,6 +89,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   process.env.CONVEX_SERVICE_ROLE_KEY = "synthetic-service-key";
   process.env.NEXT_PUBLIC_CONVEX_URL = CONVEX;
+  delete process.env.NEW_PAYER_EXPLAIN_REPORT_PUBLIC_KEY;
   convex.query.mockImplementation(async (reference) =>
     getFunctionName(reference) === "newPayerRisk:usageSummary"
       ? {
@@ -154,7 +159,7 @@ describe("new payer risk task review receipt", () => {
       stripeInvoiceId: "in_synthetic1",
       paidAt: PAID_AT,
       runId: "run_scheduled1",
-      version: "new-payer-review-v6",
+      version: "new-payer-review-v8",
       status: "labeled",
       verdict: "abuse",
       categories: ["crypto_theft_or_fraud"],
@@ -422,5 +427,72 @@ describe("new payer risk task shadow comparison", () => {
       shadowComparison: "record_unavailable",
     });
     expect(shadowClassify).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("new payer risk task automatic explanation", () => {
+  beforeEach(() => {
+    process.env.NEW_PAYER_EXPLAIN_REPORT_PUBLIC_KEY = "synthetic-operator-key";
+    jest
+      .mocked(tasks.trigger)
+      .mockResolvedValue({ id: "run_explain1" } as never);
+  });
+
+  it("queues one explanation bound to the recorded receipt's run", async () => {
+    await expect(task.run(payload, options())).resolves.toMatchObject({
+      reviewReceipt: "recorded",
+      explanation: "queued",
+    });
+    expect(tasks.trigger).toHaveBeenCalledTimes(1);
+    expect(tasks.trigger).toHaveBeenCalledWith(
+      "new-payer-review-auto-explain",
+      {
+        convexUrl: CONVEX,
+        userId: "user_subject",
+        stripeInvoiceId: "in_synthetic1",
+        paidAt: PAID_AT,
+        reviewRunId: "run_scheduled1",
+      },
+      {
+        idempotencyKey: {
+          key: "new-payer-explain:in_synthetic1:new-payer-review-explain-v6",
+          options: { scope: "global" },
+        },
+      },
+    );
+  });
+
+  it("queues nothing for a retry, an unflagged review or a missing key", async () => {
+    convex.mutation.mockImplementation(async (reference) =>
+      getFunctionName(reference) === "newPayerReviews:record"
+        ? { status: "existing" }
+        : { outcome: "already_reserved" },
+    );
+    await task.run(payload, options());
+
+    convex.mutation.mockResolvedValue({ status: "recorded" });
+    jest.mocked(classifyNewPayerReview).mockResolvedValue({
+      route: "ergo",
+      answer: { ...flag, verdict: "legitimate", categories: [] },
+    });
+    await task.run(payload, options());
+    expect(tasks.trigger).not.toHaveBeenCalled();
+
+    jest
+      .mocked(classifyNewPayerReview)
+      .mockResolvedValue({ route: "ergo", answer: flag });
+    delete process.env.NEW_PAYER_EXPLAIN_REPORT_PUBLIC_KEY;
+    await expect(task.run(payload, options())).resolves.toMatchObject({
+      explanation: "not_configured",
+    });
+    expect(tasks.trigger).not.toHaveBeenCalled();
+  });
+
+  it("keeps the run's results when queueing fails", async () => {
+    jest.mocked(tasks.trigger).mockRejectedValue(new Error("queue down"));
+    await expect(task.run(payload, options())).resolves.toMatchObject({
+      reviewReceipt: "recorded",
+      explanation: "unavailable",
+    });
   });
 });

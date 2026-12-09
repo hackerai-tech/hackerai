@@ -59,6 +59,53 @@ function saveFailureCode(error: unknown): SaveFailureCode {
   return "failed";
 }
 
+/*
+ * Reading a failed save or load in the worker's run log. Each failure writes
+ * `[saved-logins] save failed: <code> (stage: <stage>[, exit <n>])` (or
+ * `load skipped: ...`) and the matching saved_login_save_failed or
+ * saved_login_load_failed event with the same code, stage and exit_code. Neither
+ * carries names, sites or values, and the user sees only the code.
+ *
+ *   keys    SAVED_LOGIN_KEYS is missing or invalid on this worker (keyring.ts).
+ *   export  The live browser could not be exported. Code `unavailable` (exit 3)
+ *           means its daemon had already exited; another exit code means the
+ *           export command refused or failed; no exit code means the exported
+ *           file could not be opened.
+ *   fetch   The saved login is gone or not usable in this chat (not_found).
+ *   open    The stored envelope could not be read.
+ *   filter  The state held nothing for the login's sites, or was too large.
+ *   seal    Encryption refused the state for a reason other than the keyring.
+ *   store   Convex refused the write, for example the limit or a duplicate name.
+ *   load    The browser command that loads the state failed.
+ *   check   Checking the loaded session on its page failed.
+ */
+type FailureStage =
+  "export" | "filter" | "seal" | "store" | "fetch" | "open" | "load" | "check";
+
+function reportFailure(
+  kind: "save" | "load",
+  userId: string,
+  code: string,
+  stage: FailureStage,
+  error?: unknown,
+) {
+  const at = error instanceof SavedLoginKeysError ? "keys" : stage;
+  const exitCode =
+    error instanceof SavedLoginStateError ? error.exitCode : undefined;
+  console.warn(
+    `[saved-logins] ${kind === "save" ? "save failed" : "load skipped"}: ${code} (stage: ${at}${exitCode === undefined ? "" : `, exit ${exitCode}`})`,
+  );
+  phLogger.event(
+    kind === "save" ? "saved_login_save_failed" : "saved_login_load_failed",
+    {
+      userId,
+      code,
+      stage: at,
+      ...(exitCode === undefined ? {} : { exit_code: exitCode }),
+    },
+  );
+}
+
 /** Raw cookie values from any state shape, so the whole saved session is masked. */
 const quoteName = (value: string) => JSON.stringify(value);
 
@@ -135,8 +182,7 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
     let result:
       | { status: "saved"; savedLoginId: Id<"saved_logins"> }
       | { status: "failed"; code: SaveFailureCode };
-    // Operators only: the user-facing code stays generic for most failures.
-    let stage: "export" | "filter" | "seal" | "store" = "export";
+    let stage: FailureStage = "export";
     try {
       const raw = await exportState(request.session_name);
       // The live session stays open for the rest of the run and holds every
@@ -193,18 +239,7 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
       });
     } catch (error) {
       result = { status: "failed", code: saveFailureCode(error) };
-      const failedAt = error instanceof SavedLoginKeysError ? "keys" : stage;
-      const exitCode =
-        error instanceof SavedLoginStateError ? error.exitCode : undefined;
-      console.warn(
-        `[saved-logins] save failed: ${result.code} (stage: ${failedAt}${exitCode === undefined ? "" : `, exit ${exitCode}`})`,
-      );
-      phLogger.event("saved_login_save_failed", {
-        userId,
-        code: result.code,
-        stage: failedAt,
-        ...(exitCode === undefined ? {} : { exit_code: exitCode }),
-      });
+      reportFailure("save", userId, result.code, stage, error);
     }
     try {
       await this.convex().mutation(
@@ -230,6 +265,7 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
     let unavailable = 0;
     const taken = new Set<string>();
     for (const savedLoginId of this.scope.savedLoginIds) {
+      let stage: FailureStage = "fetch";
       try {
         const row = await this.convex().query(api.savedLogins.getForWorker, {
           serviceKey,
@@ -239,12 +275,10 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         });
         if (!row) {
           unavailable++;
-          phLogger.event("saved_login_load_failed", {
-            userId,
-            code: "not_found",
-          });
+          reportFailure("load", userId, "not_found", stage);
           continue;
         }
+        stage = "open";
         const plaintext = decryptSavedLogin(
           {
             userId,
@@ -254,15 +288,16 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
           },
           row.envelope,
         );
+        const parsed: unknown = JSON.parse(plaintext);
+        stage = "filter";
         // Re-filter what was stored, in case the rules tightened since.
-        const { state } = filterBrowserState(
-          JSON.parse(plaintext),
-          row.origins,
-        );
+        const { state } = filterBrowserState(parsed, row.origins);
         // Mask the values before the browser can show them anywhere.
         this.redactor.add(savedLoginValues(state));
         const sessionName = sessionNameFor(row.name, taken);
+        stage = "load";
         await browser.loadSessionState(sandbox, sessionName, state);
+        stage = "check";
         const target = savedLoginCheckUrl(row.origins, row.check_path);
         const check = await browser.checkSession(
           sandbox,
@@ -299,8 +334,7 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         unavailable++;
         const code =
           error instanceof SavedLoginStateError ? error.code : "failed";
-        console.warn(`[saved-logins] load skipped: ${code}`);
-        phLogger.event("saved_login_load_failed", { userId, code });
+        reportFailure("load", userId, code, stage, error);
       }
     }
     return savedLoginRunContext(loaded, loggedOut, unavailable);

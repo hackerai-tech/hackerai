@@ -674,6 +674,91 @@ describe("AgentApprovalPrompt", () => {
     ).toBeInTheDocument();
   });
 
+  describe("run permission mode", () => {
+    const renderWithModes = (
+      runPermissionMode: "ask_approval" | "auto_review" | "full_access",
+      selectedPermissionMode: "ask_approval" | "auto_review" | "full_access",
+      overrides: Partial<typeof request> & {
+        isHostSafetyCheck?: boolean;
+      } = {},
+    ) =>
+      render(
+        <AgentApprovalPrompt
+          request={{ ...request, ...overrides, runPermissionMode }}
+          selectedPermissionMode={selectedPermissionMode}
+          onRetryConnection={mockOnRetryConnection}
+          onStop={mockOnStop}
+        />,
+      );
+
+    it("explains that a running Ask for approval run ignores a later Full access selection", async () => {
+      const user = userEvent.setup();
+      renderWithModes("ask_approval", "full_access");
+
+      const notice = screen.getByRole("note", {
+        name: "This run is using Ask for approval",
+      });
+      expect(notice).toHaveTextContent(
+        "Full access applies to new messages. Stop the agent and resend to use it.",
+      );
+
+      await user.click(
+        within(notice).getByRole("button", { name: "Stop agent" }),
+      );
+
+      expect(mockOnStop).toHaveBeenCalledTimes(1);
+      expect(mockSendToolApproval).not.toHaveBeenCalled();
+    });
+
+    it("uses the selector's label for Approve for me", () => {
+      renderWithModes("auto_review", "full_access");
+
+      expect(
+        screen.getByRole("note", { name: "This run is using Approve for me" }),
+      ).toBeInTheDocument();
+    });
+
+    it("keeps a Full access safety check free of a mismatch notice when the selector differs", () => {
+      const safetyCheck =
+        "Safety check: this command involves access to SSH keys and config (~/.ssh).";
+      renderWithModes("full_access", "ask_approval", {
+        target: "cat ~/.ssh/config",
+        justification: safetyCheck,
+        isHostSafetyCheck: true,
+      });
+
+      expect(screen.getByText(safetyCheck)).toBeInTheDocument();
+      expect(screen.queryByRole("note")).not.toBeInTheDocument();
+    });
+
+    it("shows no notice for an approval saved before run modes were recorded", () => {
+      render(
+        <AgentApprovalPrompt
+          request={request}
+          selectedPermissionMode="full_access"
+          onRetryConnection={mockOnRetryConnection}
+          onStop={mockOnStop}
+        />,
+      );
+
+      expect(screen.queryByRole("note")).not.toBeInTheDocument();
+    });
+
+    it("leaves a single Stop agent action while reconnecting", () => {
+      mockSession = null;
+      renderWithModes("ask_approval", "full_access");
+
+      expect(
+        screen.getByRole("note", {
+          name: "This run is using Ask for approval",
+        }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getAllByRole("button", { name: "Stop agent" }),
+      ).toHaveLength(1);
+    });
+  });
+
   it("does not submit modified Enter shortcuts", () => {
     renderPrompt();
 

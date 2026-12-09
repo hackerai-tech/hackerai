@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
 import { redirectToPricing } from "@/app/hooks/usePricingDialog";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { captureUpgradeCtaImpression } from "@/lib/analytics/client";
 import type { DesktopBridgeStatus } from "@/app/hooks/useSandboxPreference";
 import { useDetectedPlatform } from "@/app/download/DownloadSection";
@@ -57,6 +58,7 @@ export function AgentUpgradeDialog({
   onUseConnectedDesktop,
   activation,
 }: AgentUpgradeDialogProps) {
+  const billingEnabled = useBillingEnabled();
   const capturedImpressionRef = useRef(false);
   const isActivation = activation !== undefined;
 
@@ -206,40 +208,46 @@ export function AgentUpgradeDialog({
           </div>
 
           {/* Separator with upgrade path */}
-          <div className="relative">
-            <div className="absolute inset-0 flex items-center">
-              <span className="w-full border-t" />
-            </div>
-            <div className="relative flex justify-center text-xs uppercase">
-              <span className="bg-background px-2 text-muted-foreground">
-                or
-              </span>
-            </div>
-          </div>
-
-          <button
-            onClick={() => {
-              onOpenChange(false);
-              redirectToPricing({
-                surface: "agent_upgrade_dialog",
-                source: "agent_mode_gate",
-                from_tier: "free",
-                cta_text: "Upgrade for cloud Agent",
-              });
-            }}
-            className="w-full flex items-center gap-3 p-3 rounded-lg border text-left hover:bg-muted/50 transition-colors"
-            data-testid="agent-upgrade-button"
-          >
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md">
-              <Cloud className="h-4 w-4 text-white" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="text-sm font-medium">Upgrade for cloud Agent</div>
-              <div className="text-xs text-muted-foreground">
-                No local setup, stronger models, higher limits
+          {billingEnabled && (
+            <>
+              <div className="relative">
+                <div className="absolute inset-0 flex items-center">
+                  <span className="w-full border-t" />
+                </div>
+                <div className="relative flex justify-center text-xs uppercase">
+                  <span className="bg-background px-2 text-muted-foreground">
+                    or
+                  </span>
+                </div>
               </div>
-            </div>
-          </button>
+
+              <button
+                onClick={() => {
+                  onOpenChange(false);
+                  redirectToPricing({
+                    surface: "agent_upgrade_dialog",
+                    source: "agent_mode_gate",
+                    from_tier: "free",
+                    cta_text: "Upgrade for cloud Agent",
+                  });
+                }}
+                className="w-full flex items-center gap-3 p-3 rounded-lg border text-left hover:bg-muted/50 transition-colors"
+                data-testid="agent-upgrade-button"
+              >
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md">
+                  <Cloud className="h-4 w-4 text-white" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="text-sm font-medium">
+                    Upgrade for cloud Agent
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    No local setup, stronger models, higher limits
+                  </div>
+                </div>
+              </button>
+            </>
+          )}
         </div>
       </DialogContent>
     </Dialog>
@@ -298,6 +306,7 @@ function ActivationSetup({
   connectedComputerName: string | null;
   onClose: () => void;
 }) {
+  const billingEnabled = useBillingEnabled();
   const [step, setStep] = useState<"choose" | "waiting">("choose");
   const detected = useDetectedPlatform();
   const directDownload =
@@ -478,21 +487,23 @@ function ActivationSetup({
             openSettingsDialog("Remote Control");
           }}
         />
-        <SetupRow
-          label="Upgrade for Cloud Agent"
-          hint="Paid plans"
-          testId="free-agent-upgrade"
-          onClick={() => {
-            track("upgrade");
-            onClose();
-            redirectToPricing({
-              surface: ACTIVATION_SURFACE,
-              source: ACTIVATION_SOURCE,
-              from_tier: "free",
-              cta_text: "Upgrade for Cloud Agent",
-            });
-          }}
-        />
+        {billingEnabled && (
+          <SetupRow
+            label="Upgrade for Cloud Agent"
+            hint="Paid plans"
+            testId="free-agent-upgrade"
+            onClick={() => {
+              track("upgrade");
+              onClose();
+              redirectToPricing({
+                surface: ACTIVATION_SURFACE,
+                source: ACTIVATION_SOURCE,
+                from_tier: "free",
+                cta_text: "Upgrade for Cloud Agent",
+              });
+            }}
+          />
+        )}
       </div>
     </>
   );

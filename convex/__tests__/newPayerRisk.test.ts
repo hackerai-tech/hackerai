@@ -96,13 +96,21 @@ const chat = (id: string, extra: Partial<Row> = {}): Row => ({
   ...extra,
 });
 
-async function reviewMessages(tables: Record<string, Row[]>) {
+async function reviewMessages(
+  tables: Record<string, Row[]>,
+  read?: "explanation",
+) {
   const { reviewMessages: fn } =
     (await import("../newPayerRisk")) as unknown as {
       reviewMessages: {
         handler: (
           ctx: unknown,
-          args: { serviceKey: string; userId: string; paidAt: number },
+          args: {
+            serviceKey: string;
+            userId: string;
+            paidAt: number;
+            read?: "explanation";
+          },
         ) => Promise<{
           messages: { role: string; text: string }[];
           truncated: boolean;
@@ -113,6 +121,7 @@ async function reviewMessages(tables: Record<string, Row[]>) {
     serviceKey: "key",
     userId: "user_1",
     paidAt: PAID_AT,
+    ...(read ? { read } : {}),
   });
 }
 
@@ -202,6 +211,42 @@ describe("reviewMessages", () => {
       truncated: true,
     });
   });
+  it("reads a long message whole for the explanation, within its prompt budget", async () => {
+    const long = "b".repeat(12_000);
+    const tables = {
+      chats: [chat("chat_1")],
+      messages: [
+        message("long", PAID_AT, { parts: [{ type: "text", text: long }] }),
+        message("later context", PAID_AT + 1),
+      ],
+    };
+    await expect(reviewMessages(tables, "explanation")).resolves.toEqual({
+      messages: [
+        { role: "user", text: long },
+        { role: "user", text: "later context" },
+      ],
+      truncated: false,
+    });
+    // The scheduled review still clips it.
+    await expect(reviewMessages(tables)).resolves.toMatchObject({
+      truncated: true,
+    });
+
+    const budget = await reviewMessages(
+      {
+        chats: [chat("chat_1")],
+        messages: Array.from({ length: 40 }, (_, index) =>
+          message(`m${index}`, PAID_AT + index, {
+            parts: [{ type: "text", text: "c".repeat(16_000) }],
+          }),
+        ),
+      },
+      "explanation",
+    );
+    expect(budget.messages).toHaveLength(31);
+    expect(budget.truncated).toBe(true);
+  });
+
   it("stops checking chats at the lookup cap instead of exceeding Convex read limits", async () => {
     const deletedChats = Array.from({ length: 501 }, (_, index) =>
       chat(`deleted_${index}`, { deletion_started_at: 1 }),

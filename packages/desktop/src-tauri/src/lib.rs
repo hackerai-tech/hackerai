@@ -1124,6 +1124,7 @@ async fn redeem_authorized_message<R: tauri::Runtime>(
         false,
         false,
         false,
+        false,
     )
     .await
 }
@@ -1133,7 +1134,8 @@ async fn redeem_authorized_message<R: tauri::Runtime>(
 /// `include_connector_tcp_progress` is honored only on Windows beside the
 /// connector observer, and only for the send failure's snapshot.
 /// `include_connector_pool_checkout` likewise, only for the shared Windows
-/// stream client.
+/// stream client. `include_connector_client_retirement`, only beside it, sends
+/// that send's v3 snapshot after its lease settles, as v4 with the outcome.
 #[allow(clippy::too_many_arguments)]
 async fn redeem_authorized_message_observed<R: tauri::Runtime, F, G, H, I, J>(
     authorization_id: &str,
@@ -1148,6 +1150,7 @@ async fn redeem_authorized_message_observed<R: tauri::Runtime, F, G, H, I, J>(
     include_read_timing_connector: bool,
     include_connector_tcp_progress: bool,
     include_connector_pool_checkout: bool,
+    include_connector_client_retirement: bool,
 ) -> Result<serde_json::Value, String>
 where
     F: FnOnce(
@@ -1185,12 +1188,13 @@ where
     let origin_class = authorization_origin_class(&loaded_url);
 
     // Without a connector observer a per-POST client stays unlayered.
-    let (client, connector_phase) = authorization_client::client(
+    let (client, connector_phase, shared_lease) = authorization_client::client(
         operation,
         &endpoint,
         connector_phase_observer,
         include_connector_tcp_progress,
         include_connector_pool_checkout,
+        include_connector_client_retirement,
     )
     .map_err(|_| "Desktop authorization client unavailable".to_string())?;
     let request = client
@@ -1200,6 +1204,11 @@ where
     let send_scope = connector_phase
         .as_ref()
         .map(authorization_connector_diagnostics::ConnectorPhaseReport::scope);
+    // Only with the retirement opt-in: sends a held v3 snapshot once this
+    // POST's own lease has settled below.
+    let lease_settled_connector = connector_phase
+        .as_ref()
+        .and_then(authorization_connector_diagnostics::ConnectorPhaseReport::after_lease);
     // The same connector record, read again only at the response headers.
     let read_timing_connector = connector_phase
         .as_ref()
@@ -1221,8 +1230,14 @@ where
         send_scope,
         authorization_send_diagnostics::observed_send(request, origin_class, send_failure_observer),
     )
-    .await
-    .map_err(|_| "Desktop operation authorization unavailable".to_string())?;
+    .await;
+    let retirement = shared_lease.and_then(|lease| lease.after_send(&response));
+    // In the same poll as the failure, before the result is returned.
+    if let Some(connector) = lease_settled_connector {
+        connector.settle(retirement);
+    }
+    let response =
+        response.map_err(|_| "Desktop operation authorization unavailable".to_string())?;
     // Only a successful send has headers to time; the connector record is
     // copied here, before the body is read or any observer runs.
     let read_timing = read_clock.map(ResponseReadClock::headers_received);
@@ -1485,6 +1500,11 @@ struct AuthorizedStreamRequest<R: tauri::Runtime> {
     // v3 when that send was seen checking out a pooled connection. Anything
     // else keeps the exact v1 or v2.
     include_connector_pool_checkout: Option<serde_json::Value>,
+    // Only literal `true`, beside the pool checkout opt-in and only on
+    // Windows, sends that v3 snapshot after the same send's shared client
+    // lease settles, as v4 with what it found under the slot's lock.
+    // Anything else keeps the exact v1 to v3.
+    include_connector_client_retirement: Option<serde_json::Value>,
     // Only literal `true` opts in to the fence origin beside the exact fence
     // rejection; anything else keeps every rejection an exact string.
     include_stream_fence_origin: Option<serde_json::Value>,
@@ -1578,6 +1598,9 @@ impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
             ))?,
             include_connector_pool_checkout: CommandArg::from_command(item(
                 "includeConnectorPoolCheckout",
+            ))?,
+            include_connector_client_retirement: CommandArg::from_command(item(
+                "includeConnectorClientRetirement",
             ))?,
             include_stream_fence_origin: CommandArg::from_command(item(
                 "includeStreamFenceOrigin",
@@ -1777,6 +1800,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_response_read_timing_connector,
         include_connector_tcp_progress,
         include_connector_pool_checkout,
+        include_connector_client_retirement,
         include_stream_fence_origin,
         include_stream_fence_cleanup,
         include_stream_fence_windows_taskkill,
@@ -1894,6 +1918,8 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         // Likewise; v3 only for a send timeout seen checking out a pooled
         // connection.
         cfg!(windows) && include_connector_pool_checkout == Some(serde_json::Value::Bool(true)),
+        // Likewise; v4 only for that v3 snapshot, once its lease settled.
+        cfg!(windows) && include_connector_client_retirement == Some(serde_json::Value::Bool(true)),
     )
     .await?;
     authorized_operation_type(&message, &["command"])?;
@@ -3151,6 +3177,7 @@ mod tests {
                                 body["includeResponseReadTimingConnector"] = value.clone();
                                 body["includeConnectorTcpProgress"] = value.clone();
                                 body["includeConnectorPoolCheckout"] = value.clone();
+                                body["includeConnectorClientRetirement"] = value.clone();
                             }
                         }
                         let response = get_ipc_response(

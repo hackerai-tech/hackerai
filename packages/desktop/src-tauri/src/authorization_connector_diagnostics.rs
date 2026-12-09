@@ -39,6 +39,14 @@
 //! was polled. That proves a checkout of an idle pooled connection for this
 //! send, never that the request was written, sent or arrived. Without the
 //! observation the snapshot stays exactly as before.
+//!
+//! With one more literal opt-in beside that one, a v3 snapshot is held until
+//! the same send's shared client lease has settled, then sent once as v4 with
+//! what that settlement found under the slot's lock: it retired the client
+//! this send used, or another client had already replaced it, or the slot was
+//! already empty. Every other snapshot, and v3 without a settlement, is sent
+//! exactly as before. The settlement says nothing about any connection or
+//! request.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -91,6 +99,50 @@ pub struct ConnectorPhaseSnapshot {
     #[cfg(windows)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pool_checkout: Option<tcp_progress::PoolCheckout>,
+    /// Only in v4, beside v3's checkout: how this send's own shared client
+    /// lease settled. Absent from v1 to v3.
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_retirement: Option<ClientRetirement>,
+}
+
+/// What a timed-out send's shared client lease found when it settled, under
+/// the slot's lock. Never a connection or request state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRetirement {
+    /// The slot still held the client this send used, and was emptied.
+    Retired,
+    /// Another client was already in the slot; it was kept.
+    AlreadyReplaced,
+    /// The slot was already empty.
+    AlreadyEmpty,
+}
+
+impl ConnectorPhaseSnapshot {
+    /// Only a v3 pooled checkout waits for its send's lease settlement.
+    fn awaits_client_retirement(&self) -> bool {
+        #[cfg(windows)]
+        return self.version == 3 && self.pool_checkout.is_some();
+        #[cfg(not(windows))]
+        false
+    }
+
+    /// v4 when this is a v3 pooled checkout and the lease settled; otherwise
+    /// exactly this snapshot.
+    fn with_client_retirement(self, retirement: Option<ClientRetirement>) -> Self {
+        #[cfg(windows)]
+        if let Some(retirement) = retirement.filter(|_| self.awaits_client_retirement()) {
+            return Self {
+                version: 4,
+                client_retirement: Some(retirement),
+                ..self
+            };
+        }
+        #[cfg(not(windows))]
+        let _ = retirement;
+        self
+    }
 }
 
 fn bounded_elapsed_ms(elapsed: Duration) -> u64 {
@@ -259,6 +311,8 @@ impl ConnectorPhaseTracker {
                 tcp_progress: None,
                 #[cfg(windows)]
                 pool_checkout: None,
+                #[cfg(windows)]
+                client_retirement: None,
             })
         });
         // Read after the attempt: a failed snapshot also marks the record lost.
@@ -416,6 +470,56 @@ where
 pub struct ConnectorPhaseReport<H> {
     tracker: ConnectorPhaseTracker,
     observer: H,
+    /// Only with the client retirement opt-in: where a v3 failure snapshot
+    /// and its observer wait for the lease settlement.
+    held: Option<HeldSnapshot<H>>,
+}
+
+/// A failure snapshot taken at the send failure, with its observer.
+type HeldSnapshot<H> = Arc<Mutex<Option<(ConnectorPhaseSnapshot, H)>>>;
+
+impl<H: FnOnce(ConnectorPhaseSnapshot)> ConnectorPhaseReport<H> {
+    /// The handle that sends a held v3 snapshot once this send's lease has
+    /// settled; `None` without the opt-in.
+    pub fn after_lease(&self) -> Option<LeaseSettledSnapshot<H>> {
+        self.held
+            .clone()
+            .map(|held| LeaseSettledSnapshot(Some(held)))
+    }
+}
+
+/// Sends a held snapshot exactly once: as v4 with the settlement passed to
+/// `settle`, or unchanged when no settlement is given or the handle is
+/// dropped first. A send that held nothing sends nothing.
+pub struct LeaseSettledSnapshot<H: FnOnce(ConnectorPhaseSnapshot)>(Option<HeldSnapshot<H>>);
+
+impl<H: FnOnce(ConnectorPhaseSnapshot)> LeaseSettledSnapshot<H> {
+    /// `retirement` must come from this same send's own lease.
+    pub fn settle(mut self, retirement: Option<ClientRetirement>) {
+        self.send(retirement);
+    }
+
+    fn send(&mut self, retirement: Option<ClientRetirement>) {
+        let Some(pending) = self.0.take() else {
+            return;
+        };
+        let held = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((snapshot, observer)) = held {
+            let snapshot = snapshot.with_client_retirement(retirement);
+            // As the failure observers: a panicking observer never reaches
+            // the authorization result.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer(snapshot)));
+        }
+    }
+}
+
+impl<H: FnOnce(ConnectorPhaseSnapshot)> Drop for LeaseSettledSnapshot<H> {
+    fn drop(&mut self) {
+        self.send(None);
+    }
 }
 
 impl<H> ConnectorPhaseReport<H> {
@@ -497,7 +601,12 @@ where
     };
     let tracker = ConnectorPhaseTracker::for_send(tcp_progress, false, false);
     let builder = builder.connector_layer(ConnectorPhaseLayer(Some(tracker.clone())));
-    (builder, Some(ConnectorPhaseReport { tracker, observer }))
+    let report = ConnectorPhaseReport {
+        tracker,
+        observer,
+        held: None,
+    };
+    (builder, Some(report))
 }
 
 /// For a client that several sends share: the pass-through layer always
@@ -510,17 +619,22 @@ pub fn shared_connector_layer(builder: reqwest::ClientBuilder) -> reqwest::Clien
 /// with `shared_connector_layer`. Its calls are recorded only while that send
 /// runs inside `within` its own `scope`. `pool_checkout`, honored only on
 /// Windows beside an observer, also reads that send's own pool checkout.
+/// `client_retirement`, honored only beside `pool_checkout`, holds that
+/// send's v3 snapshot for `after_lease`.
 pub fn observe_shared_send<H>(
     observer: Option<H>,
     tcp_progress: bool,
     pool_checkout: bool,
+    client_retirement: bool,
 ) -> Option<ConnectorPhaseReport<H>>
 where
     H: FnOnce(ConnectorPhaseSnapshot),
 {
+    let held = cfg!(windows) && pool_checkout && client_retirement;
     observer.map(|observer| ConnectorPhaseReport {
         tracker: ConnectorPhaseTracker::for_send(tcp_progress, pool_checkout, true),
         observer,
+        held: held.then(HeldSnapshot::default),
     })
 }
 
@@ -555,7 +669,8 @@ pub trait SendFailureTimeout {
 /// original send failure, never for an answered POST. The snapshot is taken
 /// before either observer runs, and the existing observer is called first.
 /// A lost record omits only the snapshot. Without either observer this is
-/// `None`, keeping the direct send.
+/// `None`, keeping the direct send. With the client retirement opt-in, only a
+/// v3 snapshot is held, unchanged, for `after_lease`; any other is sent here.
 pub fn with_connector_phase<F, H, A, B, C>(
     send_failure_observer: Option<F>,
     report: Option<ConnectorPhaseReport<H>>,
@@ -570,13 +685,25 @@ where
     }
     Some(move |receipt: A, cause: B, detail: C| {
         let timeout = receipt.is_timeout();
-        let snapshot =
-            report.map(|report| (report.tracker.failure_snapshot(timeout), report.observer));
+        let snapshot = report.map(|report| {
+            (
+                report.tracker.failure_snapshot(timeout),
+                report.observer,
+                report.held,
+            )
+        });
         if let Some(observer) = send_failure_observer {
             observer(receipt, cause, detail);
         }
-        if let Some((Some(snapshot), observer)) = snapshot {
-            observer(snapshot);
+        match snapshot {
+            Some((Some(snapshot), observer, Some(held))) if snapshot.awaits_client_retirement() => {
+                *held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((snapshot, observer));
+            }
+            Some((Some(snapshot), observer, _)) => observer(snapshot),
+            _ => {}
         }
     })
 }
@@ -1048,6 +1175,7 @@ mod tests {
             observer: move |snapshot: ConnectorPhaseSnapshot| {
                 delivered.lock().unwrap().push(snapshot);
             },
+            held: None,
         };
         let observer = with_connector_phase(
             Some(move |_: u8, _: u8, _: u8| {
@@ -1203,6 +1331,7 @@ mod tests {
             observer: move |snapshot: ConnectorPhaseSnapshot| {
                 delivered.lock().unwrap().push(Err(snapshot));
             },
+            held: None,
         };
         let observer = with_connector_phase(
             Some(move |receipt: u8, _: (), _: ()| sent.lock().unwrap().push(Ok(receipt))),
@@ -1225,6 +1354,127 @@ mod tests {
             (snapshot.phase, snapshot.attempts),
             (ConnectorPhase::Pending, 1)
         );
+    }
+
+    /// A scripted send failure that is reqwest's own timeout or not.
+    impl SendFailureTimeout for bool {
+        fn is_timeout(&self) -> bool {
+            *self
+        }
+    }
+
+    type HeldSink = Arc<Mutex<Vec<serde_json::Value>>>;
+
+    /// One shared send's report with the pool checkout and client retirement
+    /// opt-ins, as `observe_shared_send` builds it, after a scripted failure
+    /// composed as the native send composes it. A `pooled` send's checkout
+    /// was seen. Returns its lease handle (only on Windows, where the opt-in
+    /// is honored) and every snapshot sent, as they are sent.
+    fn held_failure(
+        pooled: bool,
+        timeout: bool,
+    ) -> (
+        Option<LeaseSettledSnapshot<impl FnOnce(ConnectorPhaseSnapshot)>>,
+        HeldSink,
+    ) {
+        let sent = HeldSink::default();
+        let sink = sent.clone();
+        let report = observe_shared_send(
+            Some(move |snapshot: ConnectorPhaseSnapshot| {
+                sink.lock()
+                    .unwrap()
+                    .push(serde_json::to_value(snapshot).unwrap());
+            }),
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        #[cfg(windows)]
+        report.tracker.0.pool.seen.store(pooled, Ordering::SeqCst);
+        #[cfg(not(windows))]
+        let _ = pooled;
+        let after_lease = report.after_lease();
+        let observer = with_connector_phase(None::<fn(bool, (), ())>, Some(report)).unwrap();
+        observer(timeout, (), ());
+        (after_lease, sent)
+    }
+
+    #[test]
+    fn authorization_connector_client_retirement_is_sent_once_only_for_a_pooled_timeout() {
+        let read = |sent: &HeldSink| sent.lock().unwrap().clone();
+        let not_started = serde_json::json!({
+            "version": 1, "phase": "not_started", "attempts": 0, "elapsedMs": null
+        });
+        let pooled = serde_json::json!({
+            "version": 3, "phase": "not_started", "attempts": 0, "elapsedMs": null,
+            "poolCheckout": "observed"
+        });
+        // Off Windows nothing is held and the exact v1 is sent at the failure.
+        let legacy = if cfg!(windows) { &pooled } else { &not_started };
+        // A pooled timeout's snapshot is held until its lease settles, then
+        // sent once with exactly that settlement and no other new key.
+        use ClientRetirement::*;
+        for (retirement, wire) in [
+            (Retired, "retired"),
+            (AlreadyReplaced, "already_replaced"),
+            (AlreadyEmpty, "already_empty"),
+        ] {
+            let (after_lease, snapshots) = held_failure(true, true);
+            assert_eq!(after_lease.is_some(), cfg!(windows));
+            let at_failure = read(&snapshots);
+            if let Some(after_lease) = after_lease {
+                assert_eq!(at_failure, Vec::<serde_json::Value>::new());
+                after_lease.settle(Some(retirement));
+                let mut settled = pooled.clone();
+                settled["version"] = 4.into();
+                settled["clientRetirement"] = wire.into();
+                assert_eq!(read(&snapshots), vec![settled]);
+            } else {
+                assert_eq!(at_failure, vec![legacy.clone()]);
+            }
+        }
+        // Without a settlement, or dropped before one, the held snapshot is
+        // still sent once, as the exact v3.
+        let (after_lease, snapshots) = held_failure(true, true);
+        if let Some(after_lease) = after_lease {
+            after_lease.settle(None);
+        }
+        assert_eq!(read(&snapshots), vec![legacy.clone()]);
+        let (after_lease, snapshots) = held_failure(true, true);
+        drop(after_lease);
+        assert_eq!(read(&snapshots), vec![legacy.clone()]);
+        // A failure other than a timeout, or a timeout without a seen
+        // checkout, is sent at the failure as before and never upgraded.
+        for (pooled_checkout, timeout) in [(true, false), (false, true)] {
+            let (after_lease, snapshots) = held_failure(pooled_checkout, timeout);
+            assert_eq!(read(&snapshots), vec![not_started.clone()]);
+            if let Some(after_lease) = after_lease {
+                after_lease.settle(Some(Retired));
+            }
+            assert_eq!(read(&snapshots), vec![not_started.clone()]);
+        }
+        // An answered send held nothing and sends nothing.
+        let (after_lease, snapshots) = {
+            let sent = HeldSink::default();
+            let sink = sent.clone();
+            let report = observe_shared_send(
+                Some(move |snapshot: ConnectorPhaseSnapshot| {
+                    sink.lock()
+                        .unwrap()
+                        .push(serde_json::to_value(snapshot).unwrap());
+                }),
+                false,
+                true,
+                true,
+            )
+            .unwrap();
+            (report.after_lease(), sent)
+        };
+        if let Some(after_lease) = after_lease {
+            after_lease.settle(Some(Retired));
+        }
+        assert_eq!(read(&snapshots), Vec::<serde_json::Value>::new());
     }
 
     #[test]

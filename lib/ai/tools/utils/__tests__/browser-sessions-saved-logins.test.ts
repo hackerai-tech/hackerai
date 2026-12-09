@@ -213,6 +213,18 @@ describe("saved logins in the browser owner", () => {
     await owner.cleanup();
   });
 
+  it("keeps the load command's exit code for the run log", async () => {
+    const { owner, sandbox } = await preparedOwner(async () =>
+      Promise.reject({ name: "CommandExitError", exitCode: 2 }),
+    );
+    const error = await owner
+      .loadSessionState(sandbox, "saved-alice", STATE)
+      .catch((caught: SavedLoginStateError) => caught);
+    expect(error).toBeInstanceOf(SavedLoginStateError);
+    expect(error).toMatchObject({ code: "failed", exitCode: 2 });
+    await owner.cleanup();
+  });
+
   it("reads a check result and treats any failure as unmeasured", async () => {
     let reply: () => Promise<{
       exitCode: number;

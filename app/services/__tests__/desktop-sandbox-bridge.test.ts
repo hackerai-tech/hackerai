@@ -7987,7 +7987,7 @@ describe("desktop lifecycle recovery", () => {
     }
   });
 
-  it("re-registers once the run's recovery window has passed", async () => {
+  it("re-registers once a waiting run's recovery window has surely ended", async () => {
     jest.useFakeTimers();
     const onTerminated = jest.fn();
     const bridge = new DesktopSandboxBridge(buildConfig({ onTerminated }));
@@ -7995,13 +7995,68 @@ describe("desktop lifecycle recovery", () => {
       await bridge.start();
       challengeFromRun();
       getClientHandler("connecting")({ code: 1, reason: "offline" });
-      await jest.advanceTimersByTimeAsync(119_999);
+      // The run notices the departure up to a minute late, then waits two.
+      await jest.advanceTimersByTimeAsync(179_999);
       expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
       await jest.advanceTimersByTimeAsync(1);
       expect(onTerminated).toHaveBeenCalledWith("transport_disconnected");
     } finally {
       await bridge.stop();
       jest.useRealTimers();
+    }
+  });
+
+  it("reconnects the same connection after a late handshake instead of registering anew", async () => {
+    const onTerminated = jest.fn();
+    const config = buildConfig({ onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      mockClient.connect.mockClear();
+      getClientHandler("connecting")({ code: 1, reason: "woke from sleep" });
+      getClientHandler("disconnected")({ code: 3502, reason: "stale" });
+
+      expect(mockClient.connect).toHaveBeenCalledTimes(1);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+      expect(config.connectDesktop).toHaveBeenCalledTimes(1);
+      expect(captureAuthenticatedEvent).toHaveBeenCalledWith(
+        "desktop_bridge_relay_state_changed",
+        expect.objectContaining({
+          state: "disconnected",
+          code: 3502,
+          sameConnectionRetry: true,
+        }),
+      );
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("gives up on repeated late handshakes until a subscription is ready", async () => {
+    const onTerminated = jest.fn();
+    const bridge = new DesktopSandboxBridge(buildConfig({ onTerminated }));
+    try {
+      await bridge.start();
+      mockClient.connect.mockClear();
+      const disconnected = getClientHandler("disconnected");
+      for (let i = 0; i < 3; i++) disconnected({ code: 3502, reason: "stale" });
+      // A ready subscription resets the allowance.
+      getSubscriptionHandler("subscribed")({
+        recovered: true,
+        wasRecovering: true,
+      });
+      for (let i = 0; i < 3; i++) disconnected({ code: 3502, reason: "stale" });
+      expect(mockClient.connect).toHaveBeenCalledTimes(6);
+      expect(onTerminated).not.toHaveBeenCalled();
+
+      disconnected({ code: 3502, reason: "stale" });
+      expect(mockClient.connect).toHaveBeenCalledTimes(6);
+      expect(onTerminated).toHaveBeenCalledWith("transport_disconnected");
+      expect(bridge.getConnectionId()).toBeNull();
+    } finally {
+      await bridge.stop();
     }
   });
 
@@ -10888,6 +10943,138 @@ describe("native authorization send receipt", () => {
       },
     );
 
+    it.each(["retired", "already_replaced", "already_empty"])(
+      "offers and records a Windows pooled timeout's lease settlement %s",
+      async (clientRetirement) => {
+        const { calls } = await run(
+          (call) => {
+            channels(call).receipt.onmessage!(windowsTimeout);
+            channels(call).connector.onmessage!({
+              ...pooledSnapshot,
+              version: 4,
+              clientRetirement,
+            });
+            return reject(unavailable);
+          },
+          { nativeOs: "windows" },
+        );
+        expect(calls[0].includeConnectorClientRetirement).toBe(true);
+        const expected = {
+          native_authorization_connector_version: 4,
+          native_authorization_connector_phase: "not_started",
+          native_authorization_connector_attempts: 0,
+          native_authorization_connector_elapsed_ms: null,
+          native_authorization_connector_pool_checkout: "observed",
+          native_authorization_connector_client_retirement: clientRetirement,
+        };
+        const final = finals()[0];
+        expect(final.properties).toMatchObject(expected);
+        expect(connectorKeys(final.properties)).toHaveLength(6);
+        expect(sanitizeDesktopAckEvent(final).properties).toMatchObject(
+          expected,
+        );
+        // One settled event: the lease settlement is not reported twice.
+        expect(finals()).toHaveLength(1);
+      },
+    );
+
+    it("keeps an older Windows build's v3 after offering the lease settlement", async () => {
+      const { calls } = await run(
+        (call) => {
+          channels(call).receipt.onmessage!(windowsTimeout);
+          channels(call).connector.onmessage!(pooledSnapshot);
+          return reject(unavailable);
+        },
+        { nativeOs: "windows" },
+      );
+      expect(calls[0].includeConnectorClientRetirement).toBe(true);
+      expect(connectorKeys(finals()[0].properties)).toHaveLength(5);
+      expect(finals()[0].properties).toMatchObject({
+        native_authorization_connector_version: 3,
+        native_authorization_connector_pool_checkout: "observed",
+      });
+    });
+
+    it.each<[string, string, Record<string, unknown>, () => unknown]>([
+      [
+        "unsupported platform",
+        "linux",
+        timedOut,
+        () => ({ ...pooledSnapshot, version: 4, clientRetirement: "retired" }),
+      ],
+      [
+        "a send that did not time out",
+        "windows",
+        { ...windowsTimeout, timeout: false },
+        () => ({ ...pooledSnapshot, version: 4, clientRetirement: "retired" }),
+      ],
+      [
+        "v3 with a settlement",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, clientRetirement: "retired" }),
+      ],
+      [
+        "v4 without a settlement",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, version: 4 }),
+      ],
+      [
+        "no pooled checkout",
+        "windows",
+        windowsTimeout,
+        () => ({
+          version: 4,
+          phase: "not_started",
+          attempts: 0,
+          elapsedMs: null,
+          clientRetirement: "retired",
+        }),
+      ],
+      [
+        "an unknown value",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, version: 4, clientRetirement: "PRIVATE" }),
+      ],
+      [
+        "a generation",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, version: 4, clientRetirement: 7 }),
+      ],
+      [
+        "an extra key",
+        "windows",
+        windowsTimeout,
+        () => ({
+          ...pooledSnapshot,
+          version: 4,
+          clientRetirement: "retired",
+          generation: 7,
+        }),
+      ],
+    ])(
+      "drops a lease settlement snapshot with %s",
+      async (_case, nativeOs, sendReceipt, snapshot) => {
+        const { calls } = await run(
+          (call) => {
+            channels(call).receipt.onmessage!(sendReceipt);
+            channels(call).connector.onmessage!(snapshot());
+            return reject(unavailable);
+          },
+          { nativeOs },
+        );
+        expect(calls[0].includeConnectorClientRetirement).toBe(
+          nativeOs === "windows" ? true : undefined,
+        );
+        expect(connectorKeys(finals()[0].properties)).toEqual([]);
+        expect(nativeKeys(finals()[0].properties)).toHaveLength(8);
+        expect(JSON.stringify(finals())).not.toContain("PRIVATE");
+      },
+    );
+
     const tcpSnapshot = {
       ...connector,
       version: 2,
@@ -11225,6 +11412,7 @@ describe("native authorization send receipt", () => {
       expect(calls[0]).not.toHaveProperty("onAuthorizationConnectorDiagnostic");
       expect(calls[0]).not.toHaveProperty("includeConnectorTcpProgress");
       expect(calls[0]).not.toHaveProperty("includeConnectorPoolCheckout");
+      expect(calls[0]).not.toHaveProperty("includeConnectorClientRetirement");
     });
   });
 

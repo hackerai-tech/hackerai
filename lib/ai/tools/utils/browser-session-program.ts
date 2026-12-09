@@ -770,7 +770,6 @@ elif action == 'save-login':
     # stdout, which only the worker reads.
     validate()
     name = session_name(sys.argv[3])
-    protect(name)
     socket_path = root / 'sockets' / (name + '.sock')
     try:
         info = socket_path.lstat()
@@ -779,13 +778,18 @@ elif action == 'save-login':
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
         sys.exit(3)
     # A socket left by an exited daemon is not a live browser: the CLI would
-    # start a blank one and export it. Only a daemon that answers counts.
+    # start a blank one and export it. Only a daemon that answers counts. A
+    # daemon that exits between this probe and the CLI call can still be
+    # relaunched blank; its export then fails (exit 4) rather than saving.
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
         probe.settimeout(2)
         try:
             probe.connect(str(socket_path))
         except OSError:
             sys.exit(3)
+    # Protect only a live session about to be exported: an unavailable save
+    # leaves nothing behind that the gate must guard for the rest of the run.
+    protect(name)
     directory = transfer_directory()
     try:
         cli(name, 'state', 'save', str(directory / 'state.json'))

@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { PanelLeft, Sparkle, SquarePen, Split, Share } from "lucide-react";
 import { useGlobalState } from "../contexts/GlobalState";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { redirectToPricing } from "../hooks/usePricingDialog";
 import { useRouter } from "next/navigation";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -78,8 +79,13 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
   // Check if this is a branched chat
   const isBranchedChat = !!chatData?.branched_from_chat_id;
   const showEmptyStateHeader = !hasMessages && !hasActiveChat;
+  const billingEnabled = useBillingEnabled();
   const showUpgradeCta = Boolean(
-    !loading && user && !isCheckingProPlan && subscription === "free",
+    billingEnabled &&
+    !loading &&
+    user &&
+    !isCheckingProPlan &&
+    subscription === "free",
   );
   const showVisibleUpgradeCta = showEmptyStateHeader && showUpgradeCta;
 

@@ -49,6 +49,7 @@ import {
 } from "./finding-hunts";
 import { createComposeBountyReport } from "./finding-bounty-report";
 import { createManageSchedules } from "./schedules";
+import type { ScheduledAgentRunTemplate } from "@/lib/schedules/agent-run";
 // match tool removed — usage analytics showed it wasn't being used enough to justify
 // the added complexity. The agent should use run_terminal_cmd with rg instead.
 // import { createMatch } from "./match";
@@ -132,7 +133,11 @@ export type CreateToolsRuntimePolicy = {
   /** Present only when the caller already found Schedules available for this
    * user; carries the request's organization for saved schedules. The tool
    * re-checks access on every call. */
-  scheduleTools?: { organizationId?: string };
+  scheduleTools?: {
+    organizationId?: string;
+    /** Present when this run can create Agent tasks; see createManageSchedules. */
+    agentRun?: ScheduledAgentRunTemplate;
+  };
   /** Durable Agent runs only: keep run-minted file-view preview URLs fresh
    * across tool rebuilds and provider requests (`renewProviderImageUrls`). */
   renewFileViewPreviewUrls?: boolean;
@@ -466,6 +471,7 @@ export const createTools = (
         manage_schedules: createManageSchedules(
           context,
           runtimePolicy.scheduleTools.organizationId,
+          runtimePolicy.scheduleTools.agentRun,
         ),
       }),
       ...(notesEnabled && {

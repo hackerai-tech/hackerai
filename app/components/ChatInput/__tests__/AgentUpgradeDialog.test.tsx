@@ -20,6 +20,8 @@ jest.mock("@/lib/utils/settings-dialog", () => ({
 
 const { AgentUpgradeDialog } =
   require("../AgentUpgradeDialog") as typeof import("../AgentUpgradeDialog");
+const { BillingAvailabilityProvider } =
+  require("@/app/contexts/BillingAvailability") as typeof import("@/app/contexts/BillingAvailability");
 
 describe("AgentUpgradeDialog", () => {
   beforeEach(() => {
@@ -90,6 +92,28 @@ describe("AgentUpgradeDialog", () => {
     await user.click(screen.getByTestId("agent-use-desktop-button"));
 
     expect(onUseConnectedDesktop).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers only local setup where plans cannot be bought", () => {
+    render(
+      <BillingAvailabilityProvider billingEnabled={false}>
+        <AgentUpgradeDialog
+          open
+          onOpenChange={jest.fn()}
+          isDesktopEnvironment={false}
+          desktopBridgeStatus="idle"
+          onRetryDesktopBridge={jest.fn()}
+          onUseConnectedDesktop={jest.fn()}
+        />
+      </BillingAvailabilityProvider>,
+    );
+
+    expect(
+      screen.getByTestId("agent-install-desktop-button"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("agent-upgrade-button"),
+    ).not.toBeInTheDocument();
   });
 
   it("keeps the Desktop download option on the web", () => {

@@ -51,7 +51,7 @@ describe("parseSealedReportPublicKey", () => {
 describe("sealed reports", () => {
   it("opens by the documented contract without this module", () => {
     const sealed = seal();
-    // docs/abuse-response.md: unwrap with RSA-OAEP-SHA256, then AES-256-GCM
+    // Contract in sealed-report.ts: unwrap with RSA-OAEP-SHA256, then AES-256-GCM
     // with the version string as additional authenticated data.
     const key = privateDecrypt(
       {

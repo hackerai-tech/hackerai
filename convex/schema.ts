@@ -1,4 +1,8 @@
-import { reportRun, reportTiming } from "./findingReportValidators";
+import {
+  agentRunTemplate,
+  reportRun,
+  reportTiming,
+} from "./findingReportValidators";
 import { userInputQuestionsValidator } from "./lib/userInputQuestions";
 import { queuedMessageSettingsValidator } from "./lib/queuedMessageSettings";
 import {
@@ -45,6 +49,7 @@ import {
   newPayerReviewStatusValidator,
   newPayerReviewVerdictValidator,
   newPayerStatedAuthorizationValidator,
+  newPayerReviewExplanationValidator,
   newPayerShadowComparisonValidator,
 } from "./lib/newPayerEnforcementValidators";
 import {
@@ -143,6 +148,14 @@ const activeAgentApprovalRequestValidator = v.object({
       ),
     }),
   ),
+  runPermissionMode: v.optional(
+    v.union(
+      v.literal("ask_approval"),
+      v.literal("auto_review"),
+      v.literal("full_access"),
+    ),
+  ),
+  isHostSafetyCheck: v.optional(v.boolean()),
 });
 
 const agentApprovalTargetGrantValidator = v.union(
@@ -699,6 +712,10 @@ export default defineSchema({
     // Set on a retest reminder: runs post the prepared retest request into
     // this finding's source chat instead of a Findings report.
     finding_id: v.optional(v.string()),
+    // Set on an Agent task: each run sends this prompt to chat_id (created on
+    // the first run when absent) and starts an Agent run there.
+    prompt: v.optional(v.string()),
+    agent_run: v.optional(agentRunTemplate),
   })
     .index("by_user_and_state", ["user_id", "state"])
     .index("by_state_and_next_at", ["state", "next_at"]),
@@ -1883,6 +1900,9 @@ export default defineSchema({
     ),
     // Paired shadow comparison, written at most once by the same run.
     shadow_comparison: v.optional(newPayerShadowComparisonValidator),
+    // Automatic explanation of a flagged review, sealed to the operator key
+    // and written at most once.
+    explanation: v.optional(newPayerReviewExplanationValidator),
   })
     .index("by_invoice", ["stripe_invoice_id"])
     .index("by_user", ["user_id"])

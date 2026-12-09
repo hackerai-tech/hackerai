@@ -8,7 +8,7 @@ import {
   SAVED_LOGIN_ENVELOPE_VERSION,
   SAVED_LOGIN_MAX_PLAINTEXT_BYTES,
 } from "../../convex/lib/savedLoginEnvelope";
-import { savedLoginKeyring } from "./keyring";
+import { SavedLoginKeysError, savedLoginKeyring } from "./keyring";
 
 /**
  * Where a saved login belongs and where it may be used. The AAD binds all of
@@ -129,7 +129,9 @@ export function decryptSavedLogin(
     return Buffer.concat([decipher.update(data), decipher.final()]).toString(
       "utf8",
     );
-  } catch {
+  } catch (error) {
+    // A missing keyring is the worker's setup, not this envelope.
+    if (error instanceof SavedLoginKeysError) throw error;
     throw new Error("Saved login could not be read");
   }
 }

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
+import { openCreditCheckout } from "@/app/hooks/useTauri";
 import {
   AdjustSpendingLimitDialog,
   AutoReloadDialog,
@@ -66,27 +67,75 @@ export const TeamExtraUsageSection = () => {
   const [showAutoReloadDialog, setShowAutoReloadDialog] = useState(false);
   const [memberDialog, setMemberDialog] = useState<Member | null>(null);
   const capturedBuyCtaImpressionRef = useRef(false);
+  const checkoutOpenedInBrowserRef = useRef(false);
+  const latestLoadRef = useRef(0);
+  const loadsInFlightRef = useRef(0);
+  const quietRefreshPendingRef = useRef(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setLoadError(false);
+  const load = useCallback(async ({ quiet = false } = {}): Promise<void> => {
+    // A quiet refresh waits for a running load rather than superseding it, so
+    // its failure can't discard a save's reload. It runs once that finishes.
+    if (quiet && loadsInFlightRef.current > 0) {
+      quietRefreshPendingRef.current = true;
+      return;
+    }
+    // A save's reload can overlap a quiet refresh; only the newest applies.
+    const loadId = ++latestLoadRef.current;
+    const isLatest = () => loadId === latestLoadRef.current;
+    loadsInFlightRef.current += 1;
+    if (!quiet) {
+      setLoading(true);
+      setLoadError(false);
+    }
     try {
       const res = await fetch("/api/team/extra-usage");
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json();
+      if (!isLatest()) return;
       setPool(data.pool);
       setMembers(data.members);
+      setLoadError(false);
     } catch (err) {
       console.error("Failed to load team extra usage:", err);
-      toast.error("Failed to load team extra usage");
-      setLoadError(true);
+      if (!quiet && isLatest()) {
+        toast.error("Failed to load team extra usage");
+        setLoadError(true);
+      }
     } finally {
-      setLoading(false);
+      loadsInFlightRef.current -= 1;
+      // The newest load ends any spinner a superseded one started.
+      if (isLatest()) setLoading(false);
+      if (loadsInFlightRef.current === 0 && quietRefreshPendingRef.current) {
+        quietRefreshPendingRef.current = false;
+        void load({ quiet: true });
+      }
     }
   }, []);
 
   useEffect(() => {
     void load();
+  }, [load]);
+
+  // Desktop finishes checkout in the system browser. Refresh the pool when
+  // the admin returns so the purchased balance shows without a reload.
+  useEffect(() => {
+    const refreshAfterBrowserCheckout = () => {
+      if (
+        checkoutOpenedInBrowserRef.current &&
+        document.visibilityState === "visible"
+      ) {
+        void load({ quiet: true });
+      }
+    };
+    window.addEventListener("focus", refreshAfterBrowserCheckout);
+    document.addEventListener("visibilitychange", refreshAfterBrowserCheckout);
+    return () => {
+      window.removeEventListener("focus", refreshAfterBrowserCheckout);
+      document.removeEventListener(
+        "visibilitychange",
+        refreshAfterBrowserCheckout,
+      );
+    };
   }, [load]);
 
   useEffect(() => {
@@ -190,7 +239,10 @@ export const TeamExtraUsageSection = () => {
           stripe_checkout_session_id: data.checkoutSessionId,
         }),
       );
-      window.location.href = data.url;
+      if (await openCreditCheckout(data.url)) {
+        checkoutOpenedInBrowserRef.current = true;
+        setShowBuyDialog(false);
+      }
     } catch (err) {
       console.error("Failed to start checkout:", err);
       toast.error(

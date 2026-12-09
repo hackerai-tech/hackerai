@@ -13,7 +13,7 @@ import { parseSealedReportPublicKey } from "@/lib/abuse/sealed-report";
  * new payer's review from the same message window and model routes as
  * `new-payer-risk-score`, and returns the explanation sealed to the
  * operator's public key with a coarse status. It records no analytics and
- * changes nothing on the account. See docs/abuse-response.md.
+ * changes nothing on the account.
  */
 export const newPayerReviewExplainTask = schemaTask({
   id: "new-payer-review-explain",
@@ -29,7 +29,12 @@ export const newPayerReviewExplainTask = schemaTask({
 
     const excerpt = await createServiceConvexClient(convexUrl).query(
       api.newPayerRisk.reviewMessages,
-      { serviceKey, userId: payload.userId, paidAt: payload.paidAt },
+      {
+        serviceKey,
+        userId: payload.userId,
+        paidAt: payload.paidAt,
+        read: "explanation",
+      },
     );
     return explainNewPayer({
       messages: excerpt.messages,

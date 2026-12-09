@@ -7,6 +7,8 @@ import "./globals.css";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Toaster } from "@/components/ui/sonner";
 import { GlobalStateProvider } from "./contexts/GlobalState";
+import { BillingAvailabilityProvider } from "./contexts/BillingAvailability";
+import { isBillingConfigured } from "@/lib/auth/entitlements";
 import { AgentAutoReviewAvailabilityProvider } from "./contexts/AgentAutoReviewAvailabilityContext";
 import { ConvexClientProvider } from "@/components/ConvexClientProvider";
 import { TodoBlockProvider } from "./contexts/TodoBlockContext";
@@ -15,6 +17,7 @@ import { AnalyticsConsentManager } from "./components/AnalyticsConsentManager";
 import { DataStreamProvider } from "./components/DataStreamProvider";
 import { ChunkLoadRecovery } from "./components/ChunkLoadRecovery";
 import { BillingRecoveryReturnNotice } from "./components/BillingRecoveryReturnNotice";
+import { DesktopUpdateRequired } from "./components/DesktopUpdateRequired";
 import { resolveClientInitialAuth } from "@/lib/auth/initial-auth";
 import { FIRST_TOUCH_ATTRIBUTION_COOKIE_NAME } from "@/lib/analytics/acquisition";
 import { parseFirstTouchAttributionCookie } from "@/lib/analytics/acquisition-cookie";
@@ -155,29 +158,32 @@ export default async function RootLayout({
   });
 
   const content = (
-    <GlobalStateProvider>
-      <AnalyticsConsentManager
-        consentRequired={analyticsConsent.consentRequired}
-        firstTouchAttribution={firstTouchAttribution}
-        initialConsent={analyticsConsent.consent}
-        initialDecisionResolved={countryCode !== null}
-      >
-        <AgentAutoReviewAvailabilityProvider>
-          <ChunkLoadRecovery />
-          <DataStreamProvider>
-            <TodoBlockProvider>
-              <AgentApprovalProvider>
-                <TooltipProvider>
-                  {children}
-                  <Toaster />
-                  <BillingRecoveryReturnNotice />
-                </TooltipProvider>
-              </AgentApprovalProvider>
-            </TodoBlockProvider>
-          </DataStreamProvider>
-        </AgentAutoReviewAvailabilityProvider>
-      </AnalyticsConsentManager>
-    </GlobalStateProvider>
+    <BillingAvailabilityProvider billingEnabled={isBillingConfigured()}>
+      <GlobalStateProvider>
+        <AnalyticsConsentManager
+          consentRequired={analyticsConsent.consentRequired}
+          firstTouchAttribution={firstTouchAttribution}
+          initialConsent={analyticsConsent.consent}
+          initialDecisionResolved={countryCode !== null}
+        >
+          <AgentAutoReviewAvailabilityProvider>
+            <ChunkLoadRecovery />
+            <DataStreamProvider>
+              <TodoBlockProvider>
+                <AgentApprovalProvider>
+                  <TooltipProvider>
+                    {children}
+                    <Toaster />
+                    <BillingRecoveryReturnNotice />
+                    <DesktopUpdateRequired />
+                  </TooltipProvider>
+                </AgentApprovalProvider>
+              </TodoBlockProvider>
+            </DataStreamProvider>
+          </AgentAutoReviewAvailabilityProvider>
+        </AnalyticsConsentManager>
+      </GlobalStateProvider>
+    </BillingAvailabilityProvider>
   );
 
   return (

@@ -14,7 +14,6 @@ import { stripeObjectId } from "./subscription-payment-failure";
  * negative pending invoice item on the subscription cancels exactly that
  * amount on the invoice that bills it, so the customer pays nothing now and
  * the regular price at the new renewal date.
- * See docs/payment-method-recovery.md.
  */
 export const LATE_RENEWAL_RESTART_FLAG = "late-renewal-period-restart";
 

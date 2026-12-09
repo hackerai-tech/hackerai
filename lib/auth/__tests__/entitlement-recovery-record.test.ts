@@ -44,6 +44,38 @@ const resolve = (
   reader: { get(key: string): Promise<unknown> } | null,
 ) => resolveSignedIdentityEntitlements(identity, { reader, now: () => NOW });
 
+describe("resolveSignedIdentityEntitlements on a deployment without Stripe", () => {
+  const billedKey = process.env.STRIPE_SECRET_KEY;
+  afterEach(() => {
+    process.env.STRIPE_SECRET_KEY = billedKey;
+    delete process.env.SELF_HOSTED_PLAN;
+  });
+
+  it("keeps a Free token Free when only the Stripe key is missing", async () => {
+    delete process.env.STRIPE_SECRET_KEY;
+
+    await expect(resolve(freeIdentity(), readerWith({}))).resolves.toEqual([]);
+  });
+
+  it("lets a Free token use Pro features without reading billing records", async () => {
+    delete process.env.STRIPE_SECRET_KEY;
+    process.env.SELF_HOSTED_PLAN = "pro";
+    const reader = readerWith({});
+
+    await expect(resolve(freeIdentity(), reader)).resolves.toEqual([
+      "pro-plan",
+    ]);
+    expect(reader.get).not.toHaveBeenCalled();
+  });
+
+  it("keeps a Free token Free when SELF_HOSTED_PLAN is free", async () => {
+    delete process.env.STRIPE_SECRET_KEY;
+    process.env.SELF_HOSTED_PLAN = "free";
+
+    await expect(resolve(freeIdentity(), readerWith({}))).resolves.toEqual([]);
+  });
+});
+
 describe("resolveSignedIdentityEntitlements", () => {
   const originalUrl = process.env.UPSTASH_REDIS_REST_URL;
   const originalToken = process.env.UPSTASH_REDIS_REST_TOKEN;

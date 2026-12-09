@@ -50,12 +50,41 @@ type FirstDayUsage = {
 };
 
 /**
- * Record the private receipt for one scheduled review, only from an
+ * Why a run may not write a review record, or null when it may: only an
  * explicitly non-test, non-replay run on a Production or Preview Trigger
  * environment whose configured Convex deployment is the payload's, with
- * well-formed identifiers (so manual `:test` invoices are skipped). Every
- * failure becomes a closed status: the caller never retries, repeats the
- * model call, or lets this affect enforcement.
+ * well-formed identifiers (so manual `:test` invoices are skipped). Shared
+ * by the receipt and its automatic explanation.
+ */
+export function newPayerReviewWriteSkip(args: {
+  payloadConvexUrl: string;
+  workerConvexUrl: string | undefined;
+  run: { id: unknown; isTest: unknown; isReplay: unknown };
+  environmentType: unknown;
+  userId: string;
+  stripeInvoiceId: string;
+}): NewPayerReviewReceiptSkip | null {
+  if (args.run.isTest !== false || args.run.isReplay !== false)
+    return "test_or_replay_run";
+  if (!SUPPORTED_ENVIRONMENTS.has(args.environmentType))
+    return "unsupported_environment";
+  const worker = args.workerConvexUrl?.trim();
+  if (!worker || worker !== args.payloadConvexUrl)
+    return "convex_target_mismatch";
+  if (
+    !isNewPayerIdentifier("run", args.run.id) ||
+    !isNewPayerIdentifier("user", args.userId) ||
+    !isNewPayerIdentifier("invoice", args.stripeInvoiceId)
+  )
+    return "invalid_identity";
+  return null;
+}
+
+/**
+ * Record the private receipt for one scheduled review when
+ * `newPayerReviewWriteSkip` allows it. Every failure becomes a closed
+ * status: the caller never retries, repeats the model call, or lets this
+ * affect enforcement.
  */
 export async function recordNewPayerReviewReceipt(args: {
   payloadConvexUrl: string;
@@ -76,19 +105,8 @@ export async function recordNewPayerReviewReceipt(args: {
     receipt: NewPayerReviewReceipt,
   ) => Promise<{ status: "recorded" | "existing" | "ineligible" }>;
 }): Promise<NewPayerReviewReceiptStatus> {
-  if (args.run.isTest !== false || args.run.isReplay !== false)
-    return "test_or_replay_run";
-  if (!SUPPORTED_ENVIRONMENTS.has(args.environmentType))
-    return "unsupported_environment";
-  const worker = args.workerConvexUrl?.trim();
-  if (!worker || worker !== args.payloadConvexUrl)
-    return "convex_target_mismatch";
-  if (
-    !isNewPayerIdentifier("run", args.run.id) ||
-    !isNewPayerIdentifier("user", args.userId) ||
-    !isNewPayerIdentifier("invoice", args.stripeInvoiceId)
-  )
-    return "invalid_identity";
+  const skip = newPayerReviewWriteSkip(args);
+  if (skip) return skip;
 
   const { result, coverage, facts } = args.review;
   const records = args.usage.firstDayRecords;
@@ -96,7 +114,7 @@ export async function recordNewPayerReviewReceipt(args: {
     userId: args.userId,
     stripeInvoiceId: args.stripeInvoiceId,
     paidAt: args.paidAt,
-    runId: args.run.id,
+    runId: args.run.id as string,
     version: args.version,
     status: result.status,
     ...(result.status === "labeled"

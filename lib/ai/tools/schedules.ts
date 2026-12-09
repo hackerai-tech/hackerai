@@ -6,7 +6,16 @@ import type { Id } from "@/convex/_generated/dataModel";
 import { getCurrentAgentEntitlementContext } from "@/lib/db/actions";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { phLogger } from "@/lib/posthog/server";
-import { canAgentUseSchedules } from "@/lib/schedules/access";
+import {
+  canAgentUseSchedules,
+  canUseScheduledAgentRuns,
+} from "@/lib/schedules/access";
+import {
+  MAX_AGENT_PROMPT_LENGTH,
+  SCHEDULED_RUN_CAP_DOLLARS,
+  validateAgentPrompt,
+  type ScheduledAgentRunTemplate,
+} from "@/lib/schedules/agent-run";
 import {
   describeTiming,
   MIN_INTERVAL_MINUTES,
@@ -53,6 +62,15 @@ const manageSchedulesInputSchema = z
       .max(80)
       .optional()
       .describe("Short schedule name. Required for create."),
+    prompt: z
+      .string()
+      .trim()
+      .min(1)
+      .max(MAX_AGENT_PROMPT_LENGTH)
+      .optional()
+      .describe(
+        "Makes the schedule an Agent task: each run sends this prompt to this chat and starts a full Agent run, as if the user sent it. Write it as the user's self-contained request, naming the exact targets. Omit for a read-only Findings report. On update, give it only to change an Agent task's prompt.",
+      ),
     cadence: z
       .enum(["once", "interval", "weekly"])
       .optional()
@@ -98,7 +116,10 @@ const manageSchedulesInputSchema = z
 export type ManageSchedulesInput = z.infer<typeof manageSchedulesInputSchema>;
 
 const manageSchedulesTool = {
-  description: `Manage the user's scheduled Findings reports. A schedule periodically reads the user's saved Findings (vulnerability reports) and posts a read-only summary of new and repeated Findings into its own report chat. It runs no scans, commands or Agent work, and it never contacts targets. Use it only when the user asks to see, create, change, pause or resume a report schedule. Call list first to get schedule ids. The user can also manage schedules at /schedules.`,
+  description: `Manage the user's schedules. Two kinds:
+- Agent task (with prompt): each run sends the prompt to this chat and starts a full, unattended Agent run in the cloud sandbox with Full access. It costs usage like any run and stops at a $${SCHEDULED_RUN_CAP_DOLLARS} per-run cap. Repeats at most every 6 hours; at most 3 can be active. Before creating one, confirm with the user the exact targets, that they are authorized to test them on that schedule, and the timing.
+- Findings report (no prompt): periodically posts a read-only summary of the user's saved Findings into its own chat. It runs no Agent work and never contacts targets.
+Use it only when the user asks to see, create, change, pause or resume a schedule. Call list first to get schedule ids. The user can also manage schedules at /schedules.`,
   inputSchema: manageSchedulesInputSchema,
 };
 
@@ -149,6 +170,7 @@ export function timingFromInput(
 type ListedSchedule = {
   id: string;
   name: string;
+  prompt?: string;
   timing: ScheduleTiming;
   nextAt: number | null;
   state: "active" | "paused" | "archived";
@@ -162,6 +184,8 @@ const iso = (at: number | null | undefined) =>
 const describeSchedule = (row: ListedSchedule) => ({
   schedule_id: row.id,
   name: row.name,
+  kind: row.prompt !== undefined ? "agent_task" : "findings_report",
+  ...(row.prompt !== undefined && { prompt: row.prompt }),
   state: row.state,
   cadence: describeTiming(row.timing),
   timing: row.timing,
@@ -183,6 +207,11 @@ const OPERATION: Record<
 export const createManageSchedules = (
   context: ToolContext,
   organizationId?: string,
+  /**
+   * This run's settings, present only when the run needs nobody's approval
+   * (cloud sandbox, Full access): only such a run can create Agent tasks.
+   */
+  agentRun?: ScheduledAgentRunTemplate,
 ) =>
   tool({
     ...manageSchedulesTool,
@@ -241,6 +270,37 @@ export const createManageSchedules = (
           return failure("not_found", "Schedule not found.");
         }
         let id = existing?.id as Id<"finding_report_schedules"> | undefined;
+        const isAgent =
+          action === "create"
+            ? input.prompt !== undefined
+            : existing?.prompt !== undefined;
+        if (isAgent && action !== "pause") {
+          // Resuming changes no run settings, so any run may do it.
+          if (action !== "resume" && !agentRun) {
+            outcome = "rejected";
+            return failure(
+              "unavailable",
+              "Agent tasks run unattended, so they need Agent mode with the cloud sandbox and Full access. Ask the user to switch, then try again.",
+            );
+          }
+          if (
+            !(await canUseScheduledAgentRuns(
+              context.userID,
+              (
+                await getCurrentAgentEntitlementContext({
+                  userId: context.userID,
+                  organizationId,
+                })
+              ).subscription,
+            ))
+          ) {
+            outcome = "rejected";
+            return failure(
+              "unavailable",
+              "Agent tasks aren't available for this account yet. A Findings report (no prompt) is.",
+            );
+          }
+        }
         if (action === "pause" || action === "resume") {
           await db.mutation(api.findingReports.setState, {
             ...owner,
@@ -256,6 +316,11 @@ export const createManageSchedules = (
               name: input.name ?? existing?.name,
               timing,
             });
+            if (input.prompt !== undefined && !isAgent)
+              throw new Error(
+                "This schedule is a Findings report. Create a new schedule with a prompt instead.",
+              );
+            if (isAgent) validateAgentPrompt(input.prompt ?? existing?.prompt);
           } catch (error) {
             outcome = "rejected";
             return failure(
@@ -268,6 +333,12 @@ export const createManageSchedules = (
             ...definition,
             ...(action === "update" && id && { id }),
             ...(organizationId && { organizationId }),
+            ...(isAgent && {
+              ...(input.prompt !== undefined && { prompt: input.prompt }),
+              agentRun,
+              // A new task continues this chat.
+              ...(action === "create" && { chatId: context.chatId }),
+            }),
           });
         }
         outcome = "success";
@@ -286,6 +357,9 @@ export const createManageSchedules = (
           action,
           schedule_id: id,
           ...(saved && { schedule: describeSchedule(saved) }),
+          ...(isAgent && {
+            note: `Each run posts here as a new message and starts an Agent run, capped at $${SCHEDULED_RUN_CAP_DOLLARS}.`,
+          }),
           manage_url: "/schedules",
         };
       } catch (error) {
@@ -311,6 +385,7 @@ export const createManageSchedules = (
               outcome,
               source: "agent",
               ...(action === "create" && { created: true }),
+              ...(input.prompt !== undefined && { kind: "agent" as const }),
               ...(action === "update" && { created: false }),
               ...(cadence && { cadence }),
             }),

@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/popover";
 import { useDetectedPlatform } from "@/app/download/DownloadSection";
 import { redirectToPricing } from "@/app/hooks/usePricingDialog";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { useTauri } from "@/app/hooks/useTauri";
 import {
   captureAuthenticatedEvent,
@@ -26,6 +27,7 @@ export function FreeAskComputerActivation() {
   const capturedUpgradeImpressionRef = useRef(false);
   const detectedPlatform = useDetectedPlatform();
   const { isTauri } = useTauri();
+  const billingEnabled = useBillingEnabled();
 
   useEffect(() => {
     if (isTauri || capturedImpressionRef.current) return;
@@ -176,16 +178,18 @@ export function FreeAskComputerActivation() {
               </p>
             </div>
           </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="w-full"
-            onClick={handleCloudUpgrade}
-            data-testid="free-ask-cloud-upgrade"
-          >
-            Upgrade for Cloud Agent
-          </Button>
+          {billingEnabled && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="w-full"
+              onClick={handleCloudUpgrade}
+              data-testid="free-ask-cloud-upgrade"
+            >
+              Upgrade for Cloud Agent
+            </Button>
+          )}
         </div>
       </PopoverContent>
     </Popover>

@@ -7,6 +7,7 @@ import { SlowLoadingNotice } from "@/app/components/SlowLoadingNotice";
 import { useHasAuthenticatedBefore } from "@/app/hooks/useHasAuthenticatedBefore";
 import { ChatRoutePresentationProvider } from "@/app/contexts/ChatRoutePresentationContext";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import TeamPricingDialog from "@/app/components/TeamPricingDialog";
 
 const fullWidthShell = (
@@ -32,16 +33,19 @@ export default function ChatRouteLayout({
   const { isLoading, isAuthenticated } = useConvexAuth();
   const hasAuthHint = useHasAuthenticatedBefore();
   const { teamPricingDialogOpen, setTeamPricingDialogOpen } = useGlobalState();
+  const billingEnabled = useBillingEnabled();
 
   if (isAuthenticated || (isLoading && hasAuthHint)) {
     return (
       <div className="h-dvh min-h-0 flex flex-col bg-background overflow-hidden">
         <ChatRoutePresentationProvider>
           <ChatLayout>{children}</ChatLayout>
-          <TeamPricingDialog
-            isOpen={teamPricingDialogOpen}
-            onClose={() => setTeamPricingDialogOpen(false)}
-          />
+          {billingEnabled && (
+            <TeamPricingDialog
+              isOpen={teamPricingDialogOpen}
+              onClose={() => setTeamPricingDialogOpen(false)}
+            />
+          )}
         </ChatRoutePresentationProvider>
       </div>
     );

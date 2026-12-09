@@ -15,6 +15,11 @@ import {
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
 import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
 import { canUseSchedules } from "@/lib/schedules/access";
+import {
+  scheduledRunModel,
+  scheduledRunTemplate,
+} from "@/lib/schedules/agent-run";
+import { agentRunNeedsApprovalSession } from "@/lib/chat/agent-approval-session-policy";
 import { captureGoalLifecycle } from "@/lib/goals/analytics";
 import { goalExecutionInstructions } from "@/lib/goals/commands";
 import { judgeGoalCompletion, retainGoalRunMessages } from "@/lib/goals/judge";
@@ -155,6 +160,7 @@ import {
   isProviderApiError,
   injectNotesIntoMessages,
   getContentFilterRetryModel,
+  getFallbackSlugs,
   getRetryFallbackModel,
   isAutoModelSelectionForRetry,
   isExplicitDeepSeekProSelectionForRetry,
@@ -269,6 +275,11 @@ import {
 } from "@/lib/experiments/flash-routing";
 import { isEligibleForDirectGlmVision } from "@/lib/chat/auxiliary-vision-eligibility";
 import type { AgentAutoReviewAssignment } from "@/lib/experiments/agent-auto-review";
+import {
+  evaluateProPlusMaxIncluded,
+  includesMaxForProPlus,
+  type ProPlusMaxIncludedAssignment,
+} from "@/lib/experiments/pro-plus-max-included";
 import type { ExperimentAnalyticsContext } from "@/lib/analytics/experiment-context";
 import { PAID_FUNNEL_EVENTS } from "@/lib/analytics/paid-funnel";
 import type { AnalyticsRequestContext } from "@/lib/analytics/request-context";
@@ -371,6 +382,7 @@ import {
   isConfirmedToolFailureLoopStop,
   isTerminalEmptyAssistantResponse,
   prepareAgentFinishContinuation,
+  fitsAgentRecoveryContext,
   getMaxAgentFirstRecoveryModel,
   getNextProviderDisconnectRetryModel,
   prepareGrokBedrockContextRecovery,
@@ -385,9 +397,14 @@ import {
   shouldRetryAgentLongWithFallback,
 } from "@/lib/chat/agent-long-provider-retry";
 import { markLoopRecoveryCheckpoint } from "@/lib/chat/message-reconciliation";
+import {
+  getPaidRecoveryBillingRateCap,
+  isPaidDeepSeekRecoveryModel,
+} from "@/lib/chat/paid-deepseek-recovery";
 import { getProviderRequestSizeRecoveryDiagnostics } from "@/lib/chat/provider-request-size-recovery";
 import {
   ProviderTerminalError,
+  getFailedOpenRouterProviderSlug,
   getProviderDisconnectIgnoredSlugs,
   wrapProviderTerminalError,
   getTerminalProviderStreamError,
@@ -1653,6 +1670,8 @@ export type AgentLongPayload = {
   approvalSessionId?: string;
   approvalProtocolVersion?: number;
   selectedModel?: SelectedModel;
+  /** Route-evaluated `pro_plus_max_included_v1` assignment, when Max was requested. */
+  proPlusMaxIncluded?: ProPlusMaxIncludedAssignment;
   autoReviewAssignment?: AgentAutoReviewAssignment;
   userLocation: Geo;
   /** Actual Trigger.dev execution and generated-file storage region. */
@@ -1678,6 +1697,8 @@ export type AgentLongPayload = {
     routeStartedAt: number;
     triggerRequestedAt: number;
   };
+  /** Set when a schedule started this run: it stops at the cap. */
+  scheduledRun?: { capDollars: number };
 };
 
 export const agentLongTask = task({
@@ -1839,6 +1860,7 @@ export const agentLongTask = task({
       approvalSessionId,
       approvalProtocolVersion,
       selectedModel: rawSelectedModelOverride,
+      proPlusMaxIncluded: payloadProPlusMaxIncluded,
       autoReviewAssignment,
       userLocation,
       isAutoContinue,
@@ -2237,6 +2259,16 @@ export const agentLongTask = task({
           isHidden: true,
         });
       }
+      // Goal and queue dispatches start runs without the route's assignment.
+      const proPlusMaxIncluded =
+        payloadProPlusMaxIncluded ??
+        (selectedModelOverride === "hackerai-max"
+          ? await evaluateProPlusMaxIncluded({ posthog, userId, subscription })
+          : undefined);
+      const maxIncluded = includesMaxForProPlus(
+        proPlusMaxIncluded,
+        subscription,
+      );
       const userCustomizationPromise = getUserCustomization({ userId });
       const maxExtraUsageConfig =
         selectedModelOverride === "hackerai-max"
@@ -2253,7 +2285,10 @@ export const agentLongTask = task({
           normalizeMaxModelForSubscription(
             selectedModelOverride,
             subscription,
-            { extraUsageAvailable: canUseExtraUsage(maxExtraUsageConfig!) },
+            {
+              extraUsageAvailable: canUseExtraUsage(maxExtraUsageConfig!),
+              maxIncluded,
+            },
           ) ?? undefined;
       }
       // Re-fetch from DB so we have fileTokens for summarization.
@@ -2330,11 +2365,13 @@ export const agentLongTask = task({
       selectedModelOverride =
         normalizeMaxModelForSubscription(selectedModelOverride, subscription, {
           extraUsageAvailable,
+          maxIncluded,
         }) ?? undefined;
       const extraUsageConfig = withExtraUsageBillingForModel(
         baseExtraUsageConfig,
         selectedModelOverride,
         subscription,
+        { maxIncluded },
       );
       const directGlmVisionEnabled = isEligibleForDirectGlmVision({
         subscription,
@@ -2398,6 +2435,7 @@ export const agentLongTask = task({
         uploadBasePath,
         modelOverride: selectedModelOverride,
         extraUsageAvailable,
+        maxIncluded,
         allowLocalDesktopFiles: isDesktopPreference(sandboxPreference ?? "e2b"),
         directGlmVisionEnabled,
         chatId,
@@ -3056,7 +3094,14 @@ export const agentLongTask = task({
               const currentlyAllowedModel = normalizeMaxModelForSubscription(
                 selectedModelOverride,
                 authorization.subscription,
-                { extraUsageConfig: currentExtraUsageConfig },
+                {
+                  extraUsageConfig: currentExtraUsageConfig,
+                  // Re-checked against the current plan: a downgrade ends it.
+                  maxIncluded: includesMaxForProPlus(
+                    proPlusMaxIncluded,
+                    authorization.subscription,
+                  ),
+                },
               );
               if (currentlyAllowedModel !== selectedModelOverride) {
                 throw new AgentApprovalAuthorizationError(
@@ -3069,6 +3114,12 @@ export const agentLongTask = task({
                   currentExtraUsageConfig,
                   currentlyAllowedModel,
                   authorization.subscription,
+                  {
+                    maxIncluded: includesMaxForProPlus(
+                      proPlusMaxIncluded,
+                      authorization.subscription,
+                    ),
+                  },
                 );
 
               await assertResumedAgentRunCapacity({
@@ -3141,7 +3192,14 @@ export const agentLongTask = task({
               const currentlyAllowedModel = normalizeMaxModelForSubscription(
                 selectedModelOverride,
                 currentEntitlement.subscription,
-                { extraUsageConfig: currentExtraUsageConfig },
+                {
+                  extraUsageConfig: currentExtraUsageConfig,
+                  // Re-checked against the current plan: a downgrade ends it.
+                  maxIncluded: includesMaxForProPlus(
+                    proPlusMaxIncluded,
+                    currentEntitlement.subscription,
+                  ),
+                },
               );
               if (currentlyAllowedModel !== selectedModelOverride) {
                 throw new AgentApprovalAuthorizationError(
@@ -3154,6 +3212,12 @@ export const agentLongTask = task({
                   currentExtraUsageConfig,
                   currentlyAllowedModel,
                   currentEntitlement.subscription,
+                  {
+                    maxIncluded: includesMaxForProPlus(
+                      proPlusMaxIncluded,
+                      currentEntitlement.subscription,
+                    ),
+                  },
                 );
               await assertResumedAgentRunCapacity({
                 userId,
@@ -3238,7 +3302,14 @@ export const agentLongTask = task({
               const currentlyAllowedModel = normalizeMaxModelForSubscription(
                 selectedModelOverride,
                 currentEntitlement.subscription,
-                { extraUsageConfig: currentExtraUsageConfig },
+                {
+                  extraUsageConfig: currentExtraUsageConfig,
+                  // Re-checked against the current plan: a downgrade ends it.
+                  maxIncluded: includesMaxForProPlus(
+                    proPlusMaxIncluded,
+                    currentEntitlement.subscription,
+                  ),
+                },
               );
               if (currentlyAllowedModel !== selectedModelOverride) {
                 throw new AgentApprovalAuthorizationError(
@@ -3251,6 +3322,12 @@ export const agentLongTask = task({
                   currentExtraUsageConfig,
                   currentlyAllowedModel,
                   currentEntitlement.subscription,
+                  {
+                    maxIncluded: includesMaxForProPlus(
+                      proPlusMaxIncluded,
+                      currentEntitlement.subscription,
+                    ),
+                  },
                 );
               await assertResumedAgentRunCapacity({
                 userId,
@@ -3441,7 +3518,22 @@ export const agentLongTask = task({
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
                 ...(scheduleToolsEnabled && {
-                  scheduleTools: { organizationId },
+                  scheduleTools: {
+                    organizationId,
+                    // Only a run that needs nobody's approval can repeat
+                    // unattended, so only it can schedule Agent tasks.
+                    ...(!agentRunNeedsApprovalSession(
+                      agentPermissionMode,
+                      sandboxPreference,
+                    ) && {
+                      agentRun: scheduledRunTemplate({
+                        model: scheduledRunModel(rawSelectedModelOverride),
+                        region: triggerRegion,
+                        region_class: requestRegionClass,
+                        country: userLocation?.country,
+                      }),
+                    }),
+                  },
                 }),
                 signal: userStopSignal.signal,
                 requestHostCommandApproval,
@@ -3869,6 +3961,12 @@ export const agentLongTask = task({
                   subscription,
                   {
                     extraUsageConfig,
+                    ...(payload.scheduledRun && {
+                      agentRunSpendCap: {
+                        capDollars: payload.scheduledRun.capDollars,
+                        basis: "scheduled_run" as const,
+                      },
+                    }),
                   },
                 )
               : null;
@@ -3879,6 +3977,10 @@ export const agentLongTask = task({
             let providerRecoveryAttempts = 0;
             const providerRecoveryModels: string[] = [];
             let lastProviderRecoveryError: ProviderTerminalError | undefined;
+            // Paid DeepSeek recovery: one same-model leg without the failed
+            // upstream, then Bedrock, then Kimi K3.
+            const providerRecoveryIgnoredProviders = new Set<string>();
+            let providerRecoverySessionReset = false;
             const retrySelectionModel =
               abliteratedExperiment &&
               isInferenceCyberModel(abliteratedExperiment.modelKey)
@@ -3902,8 +4004,28 @@ export const agentLongTask = task({
                     maxBaselineModel ?? selectedModel,
                     mode,
                     selectedModelOverride,
+                    {
+                      subscription,
+                      // Ergo reads neither images nor PDFs.
+                      hasImageInputs:
+                        requestHasImages ||
+                        messagesNeedMaxVisionModel(messagesForProcessing) ||
+                        messagesNeedMaxVisionModel(processedMessages),
+                    },
                   ));
             let activeModelName = selectedModel;
+            const paidDeepSeekRoute =
+              selectedModelOverride !== "hackerai-max" &&
+              isPaidDeepSeekRecoveryModel(retrySelectionModel, subscription);
+            // A recovery model the user did not pick bills at no more than
+            // DeepSeek 1017's rates.
+            usageTracker.setModelBillingRateCap(
+              getPaidRecoveryBillingRateCap({
+                routeModel: selectedModel,
+                subscription,
+                selectedModelOverride,
+              }),
+            );
 
             let hasRecordedUsage = false;
             let preFallbackCacheRead = 0;
@@ -4581,6 +4703,9 @@ export const agentLongTask = task({
                     mode,
                     selectedModelOverride,
                   );
+                // Ergo cannot read images, so paid recovery uses Grok.
+                else if (hasImageInputs && fallbackModel === MAX_ERGO_MODEL_KEY)
+                  fallbackModel = GROK_4_6_BEDROCK_MODEL_KEY;
               },
               trackedProvider,
               currentSystemPrompt,
@@ -4757,7 +4882,60 @@ export const agentLongTask = task({
                 providerRecoveryModels,
                 providerRecoverySucceeded:
                   providerRecoveryAttempts > 0 && outcome === "success",
+                providerRecoveryIgnoredProviders: [
+                  ...providerRecoveryIgnoredProviders,
+                ],
+                providerRecoverySessionReset,
+                providerRecoveryServedModel:
+                  providerRecoveryAttempts > 0 && outcome === "success"
+                    ? activeModelName
+                    : undefined,
               };
+            };
+
+            // Upstream routing for the next recovery leg. Transport
+            // recoveries keep avoiding Together. On a paid DeepSeek route,
+            // each identified failed upstream stays ignored for the rest of
+            // the run's recovery: Ergo and Kimi share OpenRouter upstreams
+            // with DeepSeek. A paid provider skip with an unknown upstream
+            // starts a fresh OpenRouter session instead. Call before
+            // resetAgentStreamStateForRetry.
+            let recoveryIgnoredSlugs: string[] = [];
+            const setRecoveryLegProviderRouting = ({
+              transportFailure,
+              providerSkip,
+            }: {
+              transportFailure: boolean;
+              providerSkip: boolean;
+            }) => {
+              const failedSlug = paidDeepSeekRoute
+                ? getFailedOpenRouterProviderSlug(
+                    state.providerError,
+                    state.providerErrorMetadata,
+                  )
+                : undefined;
+              recoveryIgnoredSlugs = [
+                ...new Set([
+                  ...recoveryIgnoredSlugs,
+                  ...(transportFailure
+                    ? getProviderDisconnectIgnoredSlugs(
+                        state.providerError,
+                        state.providerErrorMetadata,
+                      )
+                    : []),
+                  ...(failedSlug ? [failedSlug] : []),
+                ]),
+              ];
+              streamCtx.ignoredProviderSlugs = recoveryIgnoredSlugs;
+              streamCtx.cacheSessionRecoveryKey =
+                providerSkip && !failedSlug
+                  ? `${ctx.run.id}:provider-skip`
+                  : undefined;
+              providerRecoverySessionReset ||= Boolean(
+                streamCtx.cacheSessionRecoveryKey,
+              );
+              for (const slug of streamCtx.ignoredProviderSlugs)
+                providerRecoveryIgnoredProviders.add(slug);
             };
 
             // Call before resetAgentStreamStateForRetry: it reads the failed
@@ -4875,7 +5053,9 @@ export const agentLongTask = task({
                 failed_model: failedModel,
                 retry_model: retryModel,
                 retry_attempt: providerRecoveryAttempts,
-                max_retry_attempts: 2,
+                max_retry_attempts: paidDeepSeekRoute ? 3 : 2,
+                ignored_providers: streamCtx.ignoredProviderSlugs ?? [],
+                session_reset: Boolean(streamCtx.cacheSessionRecoveryKey),
                 provider: failure.provider,
                 error_category: failure.category,
                 error_status_code: failure.statusCode,
@@ -5188,7 +5368,7 @@ export const agentLongTask = task({
                         selectedModelOverride,
                         false,
                         false,
-                        { extraUsageAvailable },
+                        { extraUsageAvailable, maxIncluded },
                       )
                     : fallbackModel;
                 phLogger.error(
@@ -5423,6 +5603,17 @@ export const agentLongTask = task({
                             message.role !== "assistant" ||
                             (message.parts?.length ?? 0) > 0,
                         );
+                      // Ergo cannot read images or PDFs, so paid recovery
+                      // switches to Grok once this run has media.
+                      if (
+                        paidDeepSeekRoute &&
+                        fallbackModel === MAX_ERGO_MODEL_KEY &&
+                        messagesNeedMaxVisionModel([
+                          ...state.finalMessages,
+                          ...normalizedFinishedMessages,
+                        ])
+                      )
+                        fallbackModel = GROK_4_6_BEDROCK_MODEL_KEY;
                       const loopTriggeredRetry =
                         stoppedDueToAssistantContentLoop ||
                         state.stoppedDueToDoomLoop;
@@ -5468,7 +5659,24 @@ export const agentLongTask = task({
                         uiMessagesContainImageViewResult(
                           loopRecoveryMessages ?? state.finalMessages,
                         );
+                      // A paid DeepSeek transport failure first retries the
+                      // failed step's model without the failed upstream,
+                      // before vision-summary or model-switch recovery.
+                      const paidProviderSkip =
+                        paidDeepSeekRoute &&
+                        hasTerminalProviderStreamError &&
+                        !providerContentBlocked &&
+                        !shouldRecoverAbliterationStreamError &&
+                        !loopTriggeredRetry &&
+                        isPaidDeepSeekRecoveryModel(
+                          activeModelName,
+                          subscription,
+                        ) &&
+                        isRetriableProviderStreamDisconnectError(
+                          state.providerError,
+                        );
                       const shouldRetryWithVisionSummary =
+                        !paidProviderSkip &&
                         directGlmVisionEnabled &&
                         !shouldRecoverAbliterationStreamError &&
                         !visionSummaryRecovery.isEnabled() &&
@@ -5663,6 +5871,7 @@ export const agentLongTask = task({
                             shouldContinueAfterProviderDisconnect),
                         modelEligible:
                           isAutoModel ||
+                          paidProviderSkip ||
                           shouldRecoverAbliterationStreamError ||
                           shouldRetryWithVisionSummary ||
                           providerContentBlocked ||
@@ -5858,37 +6067,37 @@ export const agentLongTask = task({
                           ? DEEPSEEK_1017_MODEL_KEY
                           : shouldRecoverAbliterationStreamError
                             ? fallbackModel
-                            : finishContinuation
-                              ? selectedModel
-                              : shouldRetryWithVisionSummary
-                                ? selectModel(
-                                    mode,
-                                    subscription,
-                                    selectedModelOverride,
-                                    false,
-                                    false,
-                                    { extraUsageAvailable },
-                                  )
-                                : shouldRetryWithoutImageToolResults
-                                  ? selectedModel
-                                  : providerContentBlocked &&
-                                      selectedModelOverride !== "hackerai-max"
-                                    ? getContentFilterRetryModel(
-                                        selectedModel,
-                                        mode,
-                                        blockedProviderModel,
-                                        fallbackModel,
-                                      )
-                                    : fallbackModel;
+                            : paidProviderSkip
+                              ? activeModelName
+                              : finishContinuation
+                                ? selectedModel
+                                : shouldRetryWithVisionSummary
+                                  ? selectModel(
+                                      mode,
+                                      subscription,
+                                      selectedModelOverride,
+                                      false,
+                                      false,
+                                      { extraUsageAvailable, maxIncluded },
+                                    )
+                                  : shouldRetryWithoutImageToolResults
+                                    ? selectedModel
+                                    : providerContentBlocked &&
+                                        selectedModelOverride !== "hackerai-max"
+                                      ? getContentFilterRetryModel(
+                                          selectedModel,
+                                          mode,
+                                          blockedProviderModel,
+                                          fallbackModel,
+                                          { subscription },
+                                        )
+                                      : fallbackModel;
                         const retryModelSlug =
                           trackedProvider.languageModel(retryModel).modelId;
-                        streamCtx.ignoredProviderSlugs =
-                          hasTerminalProviderStreamError
-                            ? getProviderDisconnectIgnoredSlugs(
-                                state.providerError,
-                                state.providerErrorMetadata,
-                              )
-                            : [];
+                        setRecoveryLegProviderRouting({
+                          transportFailure: hasTerminalProviderStreamError,
+                          providerSkip: paidProviderSkip,
+                        });
                         phLogger.warn(
                           "[agent-long] Provider output triggered fallback retry",
                           {
@@ -5936,7 +6145,8 @@ export const agentLongTask = task({
                             // A rejection is attributed to its own step.
                             failedModel:
                               grokContextContinuation ||
-                              requestRejectionContinuation
+                              requestRejectionContinuation ||
+                              paidProviderSkip
                                 ? activeModelName
                                 : selectedModel,
                             retryModel,
@@ -6117,6 +6327,315 @@ export const agentLongTask = task({
                           },
                         );
 
+                        // Settles a recovery leg: starts the next leg the
+                        // recovery policy allows, or finalizes the run and
+                        // releases the free-run lock.
+                        const settleRecoveryLeg = async ({
+                          retryModel,
+                          retryMessages,
+                          retryAborted,
+                          retryMessageId,
+                          fallbackStartTime,
+                          retryProviderErrors,
+                          recoveryLeg,
+                        }: {
+                          retryModel: string;
+                          retryMessages: UIMessage[];
+                          retryAborted: boolean;
+                          retryMessageId: string;
+                          fallbackStartTime: number;
+                          retryProviderErrors: ReturnType<
+                            typeof createProviderErrorDeferral
+                          >;
+                          /** 1 for the first leg after the primary stream. */
+                          recoveryLeg: number;
+                        }) => {
+                          // Capture this attempt before it can schedule another retry.
+                          goalFinalMessages = retainGoalRunMessages(
+                            goalFinalMessages,
+                            retryMessages,
+                            goalRunMessageIds,
+                          );
+                          let finalRetryScheduled = false;
+                          try {
+                            const normalizedRetryMessages = retryMessages
+                              .map((message) =>
+                                message.role === "assistant"
+                                  ? stripAgentLongHeartbeatParts(message)
+                                  : message,
+                              )
+                              .filter(
+                                (message) =>
+                                  message.role !== "assistant" ||
+                                  (message.parts?.length ?? 0) > 0,
+                              );
+                            const retryAssistantParts =
+                              normalizedRetryMessages.findLast(
+                                (message) => message.role === "assistant",
+                              )?.parts ?? [];
+                            const retryContentBlocked =
+                              isProviderContentFilterFinishReason(
+                                state.streamFinishReason,
+                              );
+                            // A Bedrock leg hands any failure to the next
+                            // model, not only retriable disconnects: Max Grok
+                            // to DeepSeek, paid Ergo or Grok to Kimi K3.
+                            const bedrockRecoveryFailed =
+                              (retryModel === GROK_4_6_BEDROCK_MODEL_KEY ||
+                                retryModel === MAX_ERGO_MODEL_KEY) &&
+                              (isTerminalProviderStreamError(state) ||
+                                retryContentBlocked ||
+                                isTerminalEmptyAssistantResponse(
+                                  retryAssistantParts,
+                                  state.streamFinishReason,
+                                ));
+                            // Ignoring the upstream can leave no endpoint
+                            // (404) or a rate-limited one; any provider
+                            // failure of the skip leg moves to the switch.
+                            const paidProviderSkipFailed =
+                              paidProviderSkip &&
+                              recoveryLeg === 1 &&
+                              isTerminalProviderStreamError(state);
+                            const nextContinuation =
+                              !isTrustedBrowserHandoffReadFailure(
+                                streamError,
+                                state.providerError,
+                              ) &&
+                              ((isTerminalProviderStreamError(state) &&
+                                isRetriableProviderStreamDisconnectError(
+                                  state.providerError,
+                                )) ||
+                                bedrockRecoveryFailed ||
+                                paidProviderSkipFailed) &&
+                              !hasUncertainProviderToolOutcome(
+                                retryAssistantParts,
+                              ) &&
+                              !retryAborted
+                                ? prepareProviderDisconnectContinuation(
+                                    normalizedRetryMessages,
+                                    {
+                                      allowEmptyResponse:
+                                        selectedModelOverride ===
+                                          "hackerai-max" || paidDeepSeekRoute,
+                                    },
+                                  )
+                                : undefined;
+                            const nextRecoveryMessages:
+                              UIMessage[] | undefined = nextContinuation
+                              ? withProviderDisconnectContinuationPrompt(
+                                  nextContinuation.messages,
+                                )
+                              : undefined;
+                            const requiredContextTokens =
+                              (selectedModelOverride === "hackerai-max" ||
+                                paidDeepSeekRoute) &&
+                              nextRecoveryMessages &&
+                              !grokContextContinuation
+                                ? await estimateRecoveryContextTokens(
+                                    nextRecoveryMessages,
+                                    streamCtx.tools,
+                                  )
+                                : undefined;
+                            const finalRetryModel = nextRecoveryMessages
+                              ? getNextProviderDisconnectRetryModel({
+                                  failedModel: retryModel,
+                                  completedRetryCount: providerRecoveryAttempts,
+                                  recoveryLeg,
+                                  selectedModelOverride,
+                                  agentModelContextEnabled,
+                                  subscription,
+                                  requiredContextTokens,
+                                  afterPromptContextRecovery: Boolean(
+                                    grokContextContinuation,
+                                  ),
+                                  paidDeepSeekRecovery: paidDeepSeekRoute
+                                    ? {
+                                        // Only the first leg can skip an
+                                        // upstream; later legs switch model,
+                                        // which bounds paid recovery at three
+                                        // legs.
+                                        providerSkipAvailable: false,
+                                        needsVision:
+                                          requestHasImages ||
+                                          messagesNeedMaxVisionModel(
+                                            nextRecoveryMessages,
+                                          ),
+                                        fits: (model) =>
+                                          fitsAgentRecoveryContext({
+                                            requiredContextTokens,
+                                            policy: agentContextPolicy,
+                                            subscription,
+                                            modelId:
+                                              trackedProvider.languageModel(
+                                                model,
+                                              ).modelId,
+                                            fallbackModelIds: getFallbackSlugs(
+                                              model,
+                                              mode,
+                                              {
+                                                selectedModelOverride,
+                                                subscription,
+                                              },
+                                            ),
+                                          }),
+                                      }
+                                    : undefined,
+                                })
+                              : undefined;
+
+                            if (nextContinuation && finalRetryModel) {
+                              setRecoveryLegProviderRouting({
+                                transportFailure: true,
+                                providerSkip: false,
+                              });
+                              recordProviderDisconnectRecoveryAttempt({
+                                failedModel: retryModel,
+                                retryModel: finalRetryModel,
+                                continuation: nextContinuation,
+                              });
+                              recordModelRecovery(
+                                retryContentBlocked
+                                  ? "content_filter"
+                                  : "provider_disconnect_continuation",
+                                finalRetryModel,
+                              );
+                              // A refused Bedrock leg follows the refusal
+                              // billing policy: only its own model usage is
+                              // discarded. Earlier legs and disconnects stay
+                              // billed.
+                              if (retryContentBlocked) {
+                                usageTracker.discardModelLeg();
+                              }
+                              streamError = undefined;
+                              resetAgentStreamStateForRetry(state);
+                              retryUsedFallbackModel ||=
+                                retryUsesDifferentModel(
+                                  selectedModel,
+                                  finalRetryModel,
+                                );
+                              state.finalMessages = nextRecoveryMessages!;
+                              const finalRetryStartTime = Date.now();
+                              const preservedFileIds = getFileAccumulator()
+                                .getAll()
+                                .map((file) => file.fileId);
+                              for (const message of nextContinuation.messages) {
+                                if (message.role !== "assistant") continue;
+                                await saveMessage({
+                                  chatId,
+                                  userId,
+                                  triggerRunId: ctx.run.id,
+                                  message:
+                                    summarizationTracker.withSteerParts(
+                                      message,
+                                    ),
+                                  extraFileIds: preservedFileIds,
+                                  model:
+                                    trackedProvider.languageModel(retryModel)
+                                      .modelId,
+                                  mode,
+                                  generationStartedAt: fallbackStartTime,
+                                  generationTimeMs:
+                                    finalRetryStartTime - fallbackStartTime,
+                                });
+                              }
+                              preFallbackCacheRead =
+                                usageTracker.cacheReadTokens;
+                              preFallbackCacheWrite =
+                                usageTracker.cacheWriteTokens;
+                              // A later refusal of this leg discards only its usage.
+                              usageTracker.beginModelLeg();
+                              const finalRetryMessageId = generateId();
+                              goalRunMessageIds.add(finalRetryMessageId);
+                              abliteratedTelemetry?.setMessageId(
+                                finalRetryMessageId,
+                              );
+                              await taskOutcomeSurvey?.linkMessage(
+                                finalRetryMessageId,
+                              );
+                              if (userStopSignal.signal.aborted) {
+                                await finalizeRetryStream({
+                                  retryMessages,
+                                  retryAborted: true,
+                                  retryMessageId,
+                                  retryStartTime: fallbackStartTime,
+                                });
+                                return;
+                              }
+                              const finalRetryResult =
+                                await createStream(finalRetryModel);
+                              const finalRetryProviderErrors =
+                                createProviderErrorDeferral({
+                                  publishImmediately: () =>
+                                    isTrustedBrowserHandoffReadFailure(
+                                      state.providerError,
+                                    ),
+                                });
+                              writer.merge(
+                                withAgentLongStreamHeartbeat(
+                                  finalRetryResult.toUIMessageStream({
+                                    onError: formatToolStreamError,
+                                    generateMessageId: () =>
+                                      finalRetryMessageId,
+                                    sendReasoning: true,
+                                    messageMetadata: ({ part }) => {
+                                      if (part.type === "start") {
+                                        return {
+                                          mode,
+                                          createdAt: finalRetryStartTime,
+                                          generationStartedAt:
+                                            finalRetryStartTime,
+                                        };
+                                      }
+                                      if (part.type === "finish") {
+                                        return {
+                                          mode,
+                                          createdAt: finalRetryStartTime,
+                                          generationStartedAt:
+                                            finalRetryStartTime,
+                                          generationTimeMs:
+                                            Date.now() - finalRetryStartTime,
+                                        };
+                                      }
+                                    },
+                                    onFinish: ({
+                                      messages: finalRetryMessages,
+                                      isAborted: finalRetryAborted,
+                                    }) =>
+                                      settleRecoveryLeg({
+                                        retryModel: finalRetryModel,
+                                        retryMessages: finalRetryMessages,
+                                        retryAborted: finalRetryAborted,
+                                        retryMessageId: finalRetryMessageId,
+                                        fallbackStartTime: finalRetryStartTime,
+                                        retryProviderErrors:
+                                          finalRetryProviderErrors,
+                                        recoveryLeg: recoveryLeg + 1,
+                                      }),
+                                  }),
+                                  userStopSignal.signal,
+                                ).pipeThrough(
+                                  finalRetryProviderErrors.filter(),
+                                ),
+                              );
+                              retryProviderErrors.discard();
+                              finalRetryScheduled = true;
+                              return;
+                            }
+
+                            retryProviderErrors.release();
+                            await finalizeRetryStream({
+                              retryMessages,
+                              retryAborted,
+                              retryMessageId,
+                              retryStartTime: fallbackStartTime,
+                            });
+                          } finally {
+                            if (!finalRetryScheduled) {
+                              await releaseFreeRunLockOnce();
+                            }
+                          }
+                        };
+
                         writer.merge(
                           withAgentLongStreamHeartbeat(
                             retryResult.toUIMessageStream({
@@ -6146,254 +6665,19 @@ export const agentLongTask = task({
                                   };
                                 }
                               },
-                              onFinish: async ({
+                              onFinish: ({
                                 messages: retryMessages,
                                 isAborted: retryAborted,
-                              }) => {
-                                // Capture this attempt before it can schedule another retry.
-                                goalFinalMessages = retainGoalRunMessages(
-                                  goalFinalMessages,
+                              }) =>
+                                settleRecoveryLeg({
+                                  retryModel,
                                   retryMessages,
-                                  goalRunMessageIds,
-                                );
-                                let finalRetryScheduled = false;
-                                try {
-                                  const normalizedRetryMessages = retryMessages
-                                    .map((message) =>
-                                      message.role === "assistant"
-                                        ? stripAgentLongHeartbeatParts(message)
-                                        : message,
-                                    )
-                                    .filter(
-                                      (message) =>
-                                        message.role !== "assistant" ||
-                                        (message.parts?.length ?? 0) > 0,
-                                    );
-                                  const retryAssistantParts =
-                                    normalizedRetryMessages.findLast(
-                                      (message) => message.role === "assistant",
-                                    )?.parts ?? [];
-                                  const retryContentBlocked =
-                                    isProviderContentFilterFinishReason(
-                                      state.streamFinishReason,
-                                    );
-                                  // Max Grok on Bedrock hands any failure to
-                                  // DeepSeek, not only retriable disconnects.
-                                  const bedrockRecoveryFailed =
-                                    retryModel === GROK_4_6_BEDROCK_MODEL_KEY &&
-                                    (isTerminalProviderStreamError(state) ||
-                                      retryContentBlocked ||
-                                      isTerminalEmptyAssistantResponse(
-                                        retryAssistantParts,
-                                        state.streamFinishReason,
-                                      ));
-                                  const nextContinuation =
-                                    !isTrustedBrowserHandoffReadFailure(
-                                      streamError,
-                                      state.providerError,
-                                    ) &&
-                                    ((isTerminalProviderStreamError(state) &&
-                                      isRetriableProviderStreamDisconnectError(
-                                        state.providerError,
-                                      )) ||
-                                      bedrockRecoveryFailed) &&
-                                    !hasUncertainProviderToolOutcome(
-                                      retryAssistantParts,
-                                    ) &&
-                                    !retryAborted
-                                      ? prepareProviderDisconnectContinuation(
-                                          normalizedRetryMessages,
-                                          {
-                                            allowEmptyResponse:
-                                              selectedModelOverride ===
-                                              "hackerai-max",
-                                          },
-                                        )
-                                      : undefined;
-                                  const nextRecoveryMessages:
-                                    UIMessage[] | undefined = nextContinuation
-                                    ? withProviderDisconnectContinuationPrompt(
-                                        nextContinuation.messages,
-                                      )
-                                    : undefined;
-                                  const requiredContextTokens =
-                                    selectedModelOverride === "hackerai-max" &&
-                                    nextRecoveryMessages &&
-                                    !grokContextContinuation
-                                      ? await estimateRecoveryContextTokens(
-                                          nextRecoveryMessages,
-                                          streamCtx.tools,
-                                        )
-                                      : undefined;
-                                  const finalRetryModel = nextContinuation
-                                    ? getNextProviderDisconnectRetryModel({
-                                        originalModel:
-                                          maxBaselineModel ?? selectedModel,
-                                        failedModel: retryModel,
-                                        completedRetryCount:
-                                          providerRecoveryAttempts,
-                                        selectedModelOverride,
-                                        agentModelContextEnabled,
-                                        subscription,
-                                        requiredContextTokens,
-                                        afterPromptContextRecovery: Boolean(
-                                          grokContextContinuation,
-                                        ),
-                                      })
-                                    : undefined;
-
-                                  if (nextContinuation && finalRetryModel) {
-                                    streamCtx.ignoredProviderSlugs = [
-                                      ...new Set([
-                                        ...(streamCtx.ignoredProviderSlugs ??
-                                          []),
-                                        ...getProviderDisconnectIgnoredSlugs(
-                                          state.providerError,
-                                          state.providerErrorMetadata,
-                                        ),
-                                      ]),
-                                    ];
-                                    recordProviderDisconnectRecoveryAttempt({
-                                      failedModel: retryModel,
-                                      retryModel: finalRetryModel,
-                                      continuation: nextContinuation,
-                                    });
-                                    recordModelRecovery(
-                                      retryContentBlocked
-                                        ? "content_filter"
-                                        : "provider_disconnect_continuation",
-                                      finalRetryModel,
-                                    );
-                                    // A refused Bedrock leg follows the
-                                    // refusal billing policy: only its own
-                                    // model usage is discarded. Earlier legs
-                                    // and disconnects stay billed.
-                                    if (retryContentBlocked) {
-                                      usageTracker.discardModelLeg();
-                                    }
-                                    streamError = undefined;
-                                    resetAgentStreamStateForRetry(state);
-                                    retryUsedFallbackModel = true;
-                                    state.finalMessages = nextRecoveryMessages!;
-                                    const finalRetryStartTime = Date.now();
-                                    const preservedFileIds =
-                                      getFileAccumulator()
-                                        .getAll()
-                                        .map((file) => file.fileId);
-                                    for (const message of nextContinuation.messages) {
-                                      if (message.role !== "assistant")
-                                        continue;
-                                      await saveMessage({
-                                        chatId,
-                                        userId,
-                                        triggerRunId: ctx.run.id,
-                                        message:
-                                          summarizationTracker.withSteerParts(
-                                            message,
-                                          ),
-                                        extraFileIds: preservedFileIds,
-                                        model:
-                                          trackedProvider.languageModel(
-                                            retryModel,
-                                          ).modelId,
-                                        mode,
-                                        generationStartedAt: fallbackStartTime,
-                                        generationTimeMs:
-                                          finalRetryStartTime -
-                                          fallbackStartTime,
-                                      });
-                                    }
-                                    preFallbackCacheRead =
-                                      usageTracker.cacheReadTokens;
-                                    preFallbackCacheWrite =
-                                      usageTracker.cacheWriteTokens;
-                                    const finalRetryMessageId = generateId();
-                                    goalRunMessageIds.add(finalRetryMessageId);
-                                    abliteratedTelemetry?.setMessageId(
-                                      finalRetryMessageId,
-                                    );
-                                    await taskOutcomeSurvey?.linkMessage(
-                                      finalRetryMessageId,
-                                    );
-                                    if (userStopSignal.signal.aborted) {
-                                      await finalizeRetryStream({
-                                        retryMessages,
-                                        retryAborted: true,
-                                        retryMessageId,
-                                        retryStartTime: fallbackStartTime,
-                                      });
-                                      return;
-                                    }
-                                    const finalRetryResult =
-                                      await createStream(finalRetryModel);
-                                    writer.merge(
-                                      withAgentLongStreamHeartbeat(
-                                        finalRetryResult.toUIMessageStream({
-                                          onError: formatToolStreamError,
-                                          generateMessageId: () =>
-                                            finalRetryMessageId,
-                                          sendReasoning: true,
-                                          messageMetadata: ({ part }) => {
-                                            if (part.type === "start") {
-                                              return {
-                                                mode,
-                                                createdAt: finalRetryStartTime,
-                                                generationStartedAt:
-                                                  finalRetryStartTime,
-                                              };
-                                            }
-                                            if (part.type === "finish") {
-                                              return {
-                                                mode,
-                                                createdAt: finalRetryStartTime,
-                                                generationStartedAt:
-                                                  finalRetryStartTime,
-                                                generationTimeMs:
-                                                  Date.now() -
-                                                  finalRetryStartTime,
-                                              };
-                                            }
-                                          },
-                                          onFinish: async ({
-                                            messages: finalRetryMessages,
-                                            isAborted: finalRetryAborted,
-                                          }) => {
-                                            try {
-                                              await finalizeRetryStream({
-                                                retryMessages:
-                                                  finalRetryMessages,
-                                                retryAborted: finalRetryAborted,
-                                                retryMessageId:
-                                                  finalRetryMessageId,
-                                                retryStartTime:
-                                                  finalRetryStartTime,
-                                              });
-                                            } finally {
-                                              await releaseFreeRunLockOnce();
-                                            }
-                                          },
-                                        }),
-                                        userStopSignal.signal,
-                                      ),
-                                    );
-                                    retryProviderErrors.discard();
-                                    finalRetryScheduled = true;
-                                    return;
-                                  }
-
-                                  retryProviderErrors.release();
-                                  await finalizeRetryStream({
-                                    retryMessages,
-                                    retryAborted,
-                                    retryMessageId,
-                                    retryStartTime: fallbackStartTime,
-                                  });
-                                } finally {
-                                  if (!finalRetryScheduled) {
-                                    await releaseFreeRunLockOnce();
-                                  }
-                                }
-                              },
+                                  retryAborted,
+                                  retryMessageId,
+                                  fallbackStartTime,
+                                  retryProviderErrors,
+                                  recoveryLeg: 1,
+                                }),
                             }),
                             userStopSignal.signal,
                           ).pipeThrough(retryProviderErrors.filter()),

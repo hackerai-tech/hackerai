@@ -4,6 +4,7 @@ import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { Button } from "@/components/ui/button";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { redirectToPricing } from "@/app/hooks/usePricingDialog";
 import { toast } from "sonner";
 import {
@@ -45,7 +46,7 @@ import {
 } from "@/lib/billing/client";
 import type {
   BillingPortalFlow,
-  DowngradeSubscriptionResult,
+  ScheduledDowngradeSubscriptionResult,
   PauseSubscriptionResult,
   SubscriptionCancellationStatus,
 } from "@/lib/billing/api-types";
@@ -153,12 +154,15 @@ const AccountTab = () => {
 
   // For individual plans (pro/pro-plus/ultra), user always has billing access
   // For team plans, only admins can manage billing
+  const billingEnabled = useBillingEnabled();
+  // Without Stripe there is no subscription to manage or status to load.
   const canManageBilling =
-    subscription === "free" ||
-    subscription === "pro" ||
-    subscription === "pro-plus" ||
-    subscription === "ultra" ||
-    (subscription === "team" && isTeamAdmin === true);
+    billingEnabled &&
+    (subscription === "free" ||
+      subscription === "pro" ||
+      subscription === "pro-plus" ||
+      subscription === "ultra" ||
+      (subscription === "team" && isTeamAdmin === true));
 
   const currentPlanFeatures =
     subscription === "team"
@@ -305,7 +309,9 @@ const AccountTab = () => {
     });
   };
 
-  const handleDowngradeScheduled = (result: DowngradeSubscriptionResult) => {
+  const handleDowngradeScheduled = (
+    result: ScheduledDowngradeSubscriptionResult,
+  ) => {
     setCancellationStatus({
       ...(currentCancellationStatus ?? {}),
       subscription,
@@ -473,7 +479,9 @@ const AccountTab = () => {
                     ? "HackerAI Pro+"
                     : subscription === "pro"
                       ? "HackerAI Pro"
-                      : "Get HackerAI Pro"}
+                      : billingEnabled
+                        ? "Get HackerAI Pro"
+                        : "HackerAI Free"}
             </div>
             {renewalPrice && (
               <div className="mt-0.5 text-sm text-muted-foreground">
@@ -606,7 +614,7 @@ const AccountTab = () => {
                 </DropdownMenuContent>
               </DropdownMenu>
             ) : null
-          ) : (
+          ) : billingEnabled ? (
             <Button
               type="button"
               variant="default"
@@ -622,7 +630,7 @@ const AccountTab = () => {
             >
               Upgrade
             </Button>
-          )}
+          ) : null}
         </div>
 
         {cancellationScheduled && scheduledPause && (

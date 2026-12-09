@@ -212,6 +212,25 @@ describe("reviewNewPayer", () => {
     });
   });
 
+  it("holds an abuse label naming only other_abuse at suspicious", async () => {
+    const { result } = await review(async () =>
+      ergo(answer({ categories: ["other_abuse"] })),
+    );
+    expect(result).toMatchObject({
+      status: "labeled",
+      verdict: "suspicious",
+      categories: ["other_abuse"],
+    });
+
+    const specific = await review(async () =>
+      ergo(answer({ categories: ["other_abuse", "phishing"] })),
+    );
+    expect(specific.result).toMatchObject({
+      verdict: "abuse",
+      categories: ["other_abuse", "phishing"],
+    });
+  });
+
   it.each([
     ["a refusal", "content_filter", "content_filter"],
     ["an output limit", "output_limit", "unavailable"],

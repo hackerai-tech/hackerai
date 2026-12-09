@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "@jest/globals";
 import { decryptSavedLogin, encryptSavedLogin } from "../crypto";
+import { SavedLoginKeysError } from "../keyring";
 import {
   SAVED_LOGIN_MAX_ENVELOPE_LENGTH,
   SAVED_LOGIN_MAX_PLAINTEXT_BYTES,
@@ -223,6 +224,13 @@ describe("saved login envelope", () => {
     expect(() => encryptSavedLogin(project, STATE)).toThrow(
       "Saved login storage is unavailable",
     );
-    expect(readError(project, envelope)).toBe("Saved login could not be read");
+    // A missing keyring is a worker setup fault, reported apart from a bad
+    // envelope so the run log can say which one it was.
+    expect(() => decryptSavedLogin(project, envelope)).toThrow(
+      SavedLoginKeysError,
+    );
+    expect(readError(project, envelope)).toBe(
+      "Saved login storage is unavailable",
+    );
   });
 });

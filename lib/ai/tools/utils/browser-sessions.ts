@@ -804,8 +804,8 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
           timeoutMs: 60_000,
         },
       );
-    } catch {
-      throw new SavedLoginStateError("failed");
+    } catch (error) {
+      throw new SavedLoginStateError("failed", commandExitCode(error));
     }
   }
 

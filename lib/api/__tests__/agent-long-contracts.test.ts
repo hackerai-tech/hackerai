@@ -1875,9 +1875,13 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(taskSrc).toMatch(
       /const retryAssistantParts\s*=\s*normalizedRetryMessages\.findLast\(/,
     );
-    // Only a retriable disconnect or a failed Max Bedrock leg continues.
+    // Only a retriable disconnect, a failed Bedrock leg, or a failed first
+    // paid provider-skip leg continues.
     expect(taskSrc).toMatch(
-      /const nextContinuation\s*=\s*!isTrustedBrowserHandoffReadFailure\(\s*streamError,\s*state\.providerError,\s*\) &&\s*\(\(isTerminalProviderStreamError\(state\) &&[\s\S]{0,200}\|\|\s*bedrockRecoveryFailed\) &&\s*!hasUncertainProviderToolOutcome\(\s*retryAssistantParts/,
+      /const nextContinuation\s*=\s*!isTrustedBrowserHandoffReadFailure\(\s*streamError,\s*state\.providerError,\s*\) &&\s*\(\(isTerminalProviderStreamError\(state\) &&[\s\S]{0,200}\|\|\s*bedrockRecoveryFailed \|\|\s*paidProviderSkipFailed\) &&\s*!hasUncertainProviderToolOutcome\(\s*retryAssistantParts/,
+    );
+    expect(taskSrc).toMatch(
+      /const paidProviderSkipFailed\s*=\s*paidProviderSkip &&\s*recoveryLeg === 1 &&\s*isTerminalProviderStreamError\(state\);/,
     );
     expect(taskSrc).toMatch(
       /isRetriableProviderStreamDisconnectError\(\s*state\.providerError/,

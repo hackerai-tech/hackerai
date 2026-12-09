@@ -10,6 +10,7 @@ import {
   PAID_FUNNEL_EVENTS,
   cancellationCompletionInsertId,
 } from "@/lib/analytics/paid-funnel";
+import { BILLING_ERRORS } from "@/lib/billing/billing-errors";
 
 const mockListSubscriptions = jest.fn();
 const mockUpdateSubscription = jest.fn();
@@ -326,6 +327,110 @@ describe("cancelSubscriptionAction", () => {
         cancel_at_period_end: false,
       }),
     );
+  });
+
+  it("labels a failed-renewal cancellation that leads to a cheaper plan", async () => {
+    mockListSubscriptions.mockResolvedValue({
+      data: [
+        {
+          id: "sub_past_due",
+          status: "unpaid",
+          cancel_at_period_end: false,
+          items: {
+            data: [
+              {
+                price: {
+                  id: "price_ultra",
+                  lookup_key: "ultra-monthly-plan",
+                },
+              },
+            ],
+          },
+        },
+      ],
+    } as never);
+    mockCancelSubscription.mockResolvedValue({
+      id: "sub_past_due",
+      status: "canceled",
+      cancel_at_period_end: false,
+      canceled_at: 1_752_537_600,
+      cancellation_details: {},
+    } as never);
+    const { default: cancelSubscriptionAction } =
+      await import("../cancel-subscription");
+
+    await expect(
+      cancelSubscriptionAction(
+        {
+          cancellationReason: {
+            reasonCategory: "too_slow_or_unreliable",
+            reasonSubcategory: "slow_or_disconnected_agent",
+            reasonDetails: "Keeps disconnecting",
+          },
+        },
+        { immediateRetentionDowngrade: true },
+      ),
+    ).resolves.toMatchObject({ canceled: true, cancelAtPeriodEnd: false });
+
+    expect(mockCancelSubscription).toHaveBeenCalledWith(
+      "sub_past_due",
+      expect.objectContaining({ invoice_now: false, prorate: false }),
+      undefined,
+    );
+    for (const event of [
+      PAID_FUNNEL_EVENTS.cancellationReasonSubmitted,
+      PAID_FUNNEL_EVENTS.cancellationCompleted,
+    ]) {
+      expect(mockPostHogEvent).toHaveBeenCalledWith(
+        event,
+        expect.objectContaining({
+          retention_offer: "downgrade",
+          downgrade_offer_timing: "now",
+        }),
+      );
+    }
+  });
+
+  it("leaves a subscription alone when its renewal was paid before the switch", async () => {
+    mockListSubscriptions.mockResolvedValue({
+      data: [
+        {
+          id: "sub_recovered",
+          status: "active",
+          cancel_at_period_end: false,
+          current_period_end: 1_782_444_800,
+          items: {
+            data: [
+              {
+                price: {
+                  id: "price_ultra",
+                  lookup_key: "ultra-monthly-plan",
+                },
+              },
+            ],
+          },
+        },
+      ],
+    } as never);
+    const { default: cancelSubscriptionAction } =
+      await import("../cancel-subscription");
+
+    await expect(
+      cancelSubscriptionAction(
+        {
+          cancellationReason: {
+            reasonCategory: "too_expensive",
+            reasonSubcategory: "too_expensive_low_frequency",
+            reasonDetails: "Too much for how often I use it",
+          },
+        },
+        { immediateRetentionDowngrade: true },
+      ),
+    ).rejects.toThrow(BILLING_ERRORS.retentionOfferUnavailable);
+    expect(mockCancelSubscription).not.toHaveBeenCalled();
+    expect(mockUpdateSubscription).not.toHaveBeenCalled();
+    expect(mockConvexMutation).not.toHaveBeenCalled();
+    expect(mockPostHogEvent).not.toHaveBeenCalled();
   });
 
   it("voids the open renewal invoice after an immediate cancellation", async () => {

@@ -43,9 +43,10 @@ export type ClassifyNewPayerPrompt = (
 ) => Promise<NewPayerModelCompletion>;
 
 /**
- * Used only after Ergo's content filter ends a request: zero data retention,
- * and only providers that honor the structured-output request. No reasoning
- * or sampling settings, so the parameter requirement stays satisfiable.
+ * Used only after an Ergo request ends without a usable answer: zero data
+ * retention, and only providers that honor the structured-output request. No
+ * reasoning or sampling settings, so the parameter requirement stays
+ * satisfiable.
  */
 export const NEW_PAYER_FALLBACK_PROVIDER_OPTIONS = {
   openrouter: {
@@ -65,6 +66,14 @@ type ClassificationOptions = {
   acceptParsedLength?: boolean;
   abortSignal?: AbortSignal;
 };
+
+/**
+ * Which Ergo failures send the prompt on to DeepSeek: any failure for the
+ * scheduled review and the explanation, so a provider error, output limit or
+ * malformed answer still yields a label; only a content-filter refusal for
+ * the enforcement confirmation, whose routing the enforcement policy fixes.
+ */
+type FallbackPolicy = "any_failure" | "content_filter";
 
 async function attempt(
   prompt: string,
@@ -134,21 +143,28 @@ function sumCharges(...charges: Array<number | undefined>) {
 }
 
 /**
- * One Bedrock-only Ergo request. Only when Ergo's content filter ends it,
- * by finish status or a structured-output error carrying that status, the
- * same prompt goes once to DeepSeek V4.1 Flash with SDK retries disabled.
- * Every other outcome, including a second refusal, is final.
+ * One Ergo request. When it ends without a usable answer and
+ * `fallbackOn` covers that failure (see `FallbackPolicy`), the same prompt
+ * goes once to DeepSeek V4.1 Flash with SDK retries disabled. A content
+ * filter counts by finish status or a structured-output error carrying that
+ * status. Every other outcome, including a failed fallback, is final.
  */
 async function classifyWithFallback(
   prompt: string,
-  options: ClassificationOptions,
+  {
+    fallbackOn,
+    ...options
+  }: ClassificationOptions & { fallbackOn: FallbackPolicy },
 ): Promise<NewPayerModelCompletion> {
   const primary = await attempt(prompt, {
     ...options,
     modelKey: ABUSE_REVIEW_MODEL_KEY,
     providerOptions: NEW_PAYER_REVIEW_PROVIDER_OPTIONS,
   });
-  if (!("failure" in primary) || primary.failure !== "content_filter")
+  if (
+    !("failure" in primary) ||
+    (fallbackOn === "content_filter" && primary.failure !== "content_filter")
+  )
     return withRoute(primary, "ergo");
 
   const fallback = await attempt(prompt, {
@@ -176,13 +192,14 @@ function withRoute(
     : { route, answer: result.answer, ...charge };
 }
 
-/** Scheduled shadow review: Ergo keeps one SDK retry. */
+/** Scheduled shadow review: Ergo keeps one SDK retry before any fallback. */
 export const classifyNewPayerReview: ClassifyNewPayerPrompt = (prompt) =>
   classifyWithFallback(prompt, {
     schema: newPayerReviewSchema,
     maxOutputTokens: NEW_PAYER_REVIEW_MAX_OUTPUT_TOKENS,
     maxRetries: 1,
     acceptParsedLength: true,
+    fallbackOn: "any_failure",
   });
 
 /**
@@ -212,21 +229,24 @@ export const createNewPayerShadowReviewClassifier =
 // these tokens are shared by reasoning and the longer structured answer.
 const EXPLANATION_MAX_OUTPUT_TOKENS = 16_384;
 
-/** Manual sealed explanation: no SDK retries on either model. */
+/** Sealed explanation: no SDK retries on either model. */
 export const classifyNewPayerExplanation: ClassifyNewPayerPrompt = (prompt) =>
   classifyWithFallback(prompt, {
     schema: newPayerExplainSchema,
     maxOutputTokens: EXPLANATION_MAX_OUTPUT_TOKENS,
     maxRetries: 0,
+    fallbackOn: "any_failure",
   });
 
 /**
- * Enforcement confirmation: the manual explanation's models, token limit and
- * retries, with the confirmation's added request-details field.
+ * Enforcement confirmation: the explanation's models, token limit and
+ * retries, with the confirmation's added request-details field. It falls
+ * back only after a content-filter refusal.
  */
 export const classifyNewPayerConfirmation: ClassifyNewPayerPrompt = (prompt) =>
   classifyWithFallback(prompt, {
     schema: newPayerConfirmSchema,
     maxOutputTokens: EXPLANATION_MAX_OUTPUT_TOKENS,
     maxRetries: 0,
+    fallbackOn: "content_filter",
   });

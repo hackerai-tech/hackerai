@@ -16,6 +16,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useGlobalState } from "../contexts/GlobalState";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { useEffect, useId, useRef, useState } from "react";
 import { redirectToPricing } from "../hooks/usePricingDialog";
 import {
@@ -42,6 +43,7 @@ export const AttachmentButton = ({
   disabled = false,
 }: AttachmentButtonProps) => {
   const { subscription, isCheckingProPlan } = useGlobalState();
+  const billingEnabled = useBillingEnabled();
   const [popoverOpen, setPopoverOpen] = useState(false);
   const capturedImpressionRef = useRef(false);
   const goalExposureRef = useRef(new Set<string>());
@@ -257,6 +259,9 @@ export const AttachmentButton = ({
       </TooltipPrimitive.Root>
     );
   }
+
+  // Free plans cannot attach files; offer an upgrade only where one exists.
+  if (!billingEnabled) return null;
 
   // If user doesn't have pro plan, show popover with upgrade option
   return (
