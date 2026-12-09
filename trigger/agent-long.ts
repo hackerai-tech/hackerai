@@ -197,6 +197,7 @@ import {
   UsageRefundTracker,
 } from "@/lib/rate-limit";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
+import { runWithStartupSuspensionReadRecovery } from "@/lib/db/service-query-recovery.node";
 import {
   parseCloudAcquisitionStage,
   type CloudAcquisitionStage,
@@ -2193,7 +2194,12 @@ export const agentLongTask = task({
     let activeGoal: Awaited<ReturnType<typeof getGoal>> = null;
     try {
       // Check inside the cleanup boundary, before sandbox reconnect can resume work.
-      await assertUserCanMakeCostIncurringRequest(userId);
+      // Only this first check may recover an unmeasured transport failure, from
+      // the run's shared recovery budget. Later checks keep their existing policy.
+      await runWithStartupSuspensionReadRecovery(
+        () => assertUserCanMakeCostIncurringRequest(userId),
+        userStopSignal.signal,
+      );
       if (payload.goalGeneration !== undefined) {
         activeGoal = await goalConvex().mutation(goalApi.agentGoals.claimRun, {
           serviceKey: goalServiceKey(),
