@@ -30,7 +30,7 @@ export type ProviderRequestSizeRecoveryState = {
     | "committing_replacement"
     | "retry_stream_returned"
     | "retry_rejected";
-  /** Separate one-shot budget for DeepSeek 1017's downloaded-image rejection. */
+  /** One shared retry budget for supported downloaded-image rejections. */
   imageDownload?: {
     stage:
       | "declined_media_shape"
@@ -40,6 +40,8 @@ export type ProviderRequestSizeRecoveryState = {
       | "retry_rejected";
     /** Omitted parts in the one retry. Also marks that the run spent its retry. */
     omittedCount?: number;
+    /** Set only for Agent GLM Flash; absent (including older state) means DeepSeek 1017. */
+    model?: typeof GLM_FLASH_IMAGE_DOWNLOAD_MODEL;
   };
 };
 
@@ -64,6 +66,9 @@ export function getProviderRequestSizeRecoveryDiagnostics(
       request_size_image_download_stage: state.imageDownload.stage,
       request_size_image_download_omitted_count:
         state.imageDownload.omittedCount ?? 0,
+      ...(state.imageDownload.model && {
+        request_size_image_download_model: state.imageDownload.model,
+      }),
     }),
   };
 }
@@ -90,8 +95,26 @@ const isDeepSeek1017OpenRouter = (model: {
   modelId: string;
 }) => model.provider === "openrouter" && model.modelId === DEEPSEEK_1017_SLUG;
 
+/** Agent's configured GLM Flash key; Pro and auto-review share the slug but not this opt-in. */
+export const GLM_FLASH_IMAGE_DOWNLOAD_MODEL = "model-glm-5.3-flash";
+/** Mirrors providers' GLM_5_3_FLASH_SLUG; that module cannot be imported here (cycle). */
+export const GLM_FLASH_IMAGE_DOWNLOAD_SLUG = "z-ai/glm-5.3-flash";
+/** The URL the OpenRouter SDK posts to before it returns a stream. */
+const OPENROUTER_CHAT_COMPLETIONS_URL =
+  "https://openrouter.ai/api/v1/chat/completions";
+
+const isGlmFlashAgentOpenRouter = (
+  model: { provider: string; modelId: string },
+  configuredModelName: string | undefined,
+) =>
+  configuredModelName === GLM_FLASH_IMAGE_DOWNLOAD_MODEL &&
+  model.provider === "openrouter" &&
+  model.modelId === GLM_FLASH_IMAGE_DOWNLOAD_SLUG;
+
 /** An OpenRouter HTTP 413 whose bounded body or message carries the fixed marker. */
-const isDeepSeekImageDownloadRejection = (error: unknown): boolean => {
+const isMarkedImageDownloadRejection = (
+  error: unknown,
+): error is APICallError => {
   if (!APICallError.isInstance(error) || error.statusCode !== 413) return false;
   if (isLocalOpenRouterRequestSizeGuardError(error)) return false;
   const body =
@@ -180,6 +203,8 @@ export function withProviderRequestSizeRecovery(
   options: {
     state: ProviderRequestSizeRecoveryState;
     abortSignal: AbortSignal;
+    /** Configured model key for this wrapped attempt; opts Agent GLM Flash into image recovery. */
+    configuredModelName?: string;
     compact: () => Promise<string | undefined>;
     commit: (summary: string, retryParams: ProviderRequestRetryParams) => void;
   },
@@ -193,11 +218,19 @@ export function withProviderRequestSizeRecovery(
       wrapStream: async ({ params: requestedParams }) => {
         const state = options.state;
         const deepSeek = isDeepSeek1017OpenRouter(model);
-        const priorImageRetry = state.imageDownload?.omittedCount !== undefined;
+        const glm = isGlmFlashAgentOpenRouter(
+          model,
+          options.configuredModelName,
+        );
+        // Only the model that spent the run's retry keeps its allocation.
+        const priorImageRetry =
+          state.imageDownload?.omittedCount !== undefined &&
+          state.imageDownload.model ===
+            (glm ? GLM_FLASH_IMAGE_DOWNLOAD_MODEL : undefined);
         // Initial retry eligibility excludes mixed media. Later tool images
         // must not bring back user images the retry already left out.
         const currentImageCount =
-          deepSeek && priorImageRetry
+          (deepSeek || glm) && priorImageRetry
             ? (countUserHttpsImages(requestedParams.prompt, {
                 allowMixedMedia: true,
               }) ?? 0)
@@ -220,7 +253,14 @@ export function withProviderRequestSizeRecovery(
           return result;
         } catch (error) {
           state.lastStreamBoundary = "do_stream_rejected";
-          if (deepSeek && isDeepSeekImageDownloadRejection(error)) {
+          if (
+            (deepSeek || glm) &&
+            isMarkedImageDownloadRejection(error) &&
+            (!glm || error.url === OPENROUTER_CHAT_COMPLETIONS_URL)
+          ) {
+            const imageModel = glm
+              ? ({ model: GLM_FLASH_IMAGE_DOWNLOAD_MODEL } as const)
+              : undefined;
             // Never routed to generic compaction, which declines media errors.
             if (
               state.imageDownload?.omittedCount !== undefined ||
@@ -238,6 +278,7 @@ export function withProviderRequestSizeRecovery(
                   imageCount === undefined
                     ? "declined_media_shape"
                     : "declined_not_reducible",
+                ...imageModel,
               };
               throw error;
             }
@@ -246,7 +287,7 @@ export function withProviderRequestSizeRecovery(
             // Spend the run budget before starting the second HTTP request.
             const imageDownload: NonNullable<
               ProviderRequestSizeRecoveryState["imageDownload"]
-            > = { stage: "retrying", omittedCount };
+            > = { stage: "retrying", omittedCount, ...imageModel };
             state.imageDownload = imageDownload;
             const retryParams = {
               ...params,

@@ -3,6 +3,10 @@ jest.mock("server-only", () => ({}), { virtual: true });
 import type { UIMessage } from "ai";
 import { prepareLocalDesktopAttachmentsForTrigger } from "@/lib/utils/sandbox-file-utils";
 import {
+  GLM_FLASH_IMAGE_DOWNLOAD_MODEL,
+  GLM_FLASH_IMAGE_DOWNLOAD_SLUG,
+} from "@/lib/chat/provider-request-size-recovery";
+import {
   AUXILIARY_VISION_SLUG,
   DEEPSEEK_V4_FLASH_VISION_SLUG,
   GLM_5_3_FLASH_SLUG,
@@ -211,6 +215,15 @@ describe("provider registry", () => {
     ).toBe("minimax/minimax-m3");
     expect(AUXILIARY_VISION_SLUG).toBe("minimax/minimax-m3");
     expect(GLM_5_3_FLASH_SLUG).toBe("z-ai/glm-5.3-flash");
+    // The Agent image-download recovery mirrors this route without importing it.
+    expect(
+      (
+        myProvider.languageModel(GLM_FLASH_IMAGE_DOWNLOAD_MODEL) as {
+          modelId: string;
+        }
+      ).modelId,
+    ).toBe(GLM_FLASH_IMAGE_DOWNLOAD_SLUG);
+    expect(GLM_FLASH_IMAGE_DOWNLOAD_SLUG).toBe(GLM_5_3_FLASH_SLUG);
     expect(DEEPSEEK_V4_FLASH_VISION_SLUG).toBe(
       "deepseek/deepseek-v4.1-flash-1017",
     );

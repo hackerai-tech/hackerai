@@ -1296,6 +1296,7 @@ export async function createAgentStream(
         ? withProviderRequestSizeRecovery(recoveryModel, {
             state: (state.requestSizeRecovery ??= { attempted: false }),
             abortSignal,
+            configuredModelName: activeStepModelName,
             compact: compactRejectedRequest,
             commit: commitRejectedRequestSummary,
           })
