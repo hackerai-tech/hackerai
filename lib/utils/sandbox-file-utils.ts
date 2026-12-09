@@ -331,20 +331,67 @@ const classifySandboxUploadReadinessFailure = (
 ): SandboxReadinessFailureReason =>
   classifySandboxReadinessFailureSignal(error) ?? "unknown";
 
+const PROCESS_START_OPEN_SEPARATOR = ": open ";
+const PROCESS_START_MISSING_SUFFIX = ": no such file or directory";
+
+const isProcessStartMissingPathMessage = (message: string): boolean =>
+  message.startsWith("[invalid_argument] error starting process ") &&
+  message.includes(PROCESS_START_OPEN_SEPARATOR) &&
+  message.endsWith(PROCESS_START_MISSING_SUFFIX) &&
+  !/[\r\n]/.test(message);
+
 // Diagnostic only: acquisition/retry policy keeps the shared classification.
 const classifySandboxUploadReadinessProbeFailure = (
   error: unknown,
 ): SandboxUploadReadinessProbeReason => {
   const reason = classifySandboxUploadReadinessFailure(error);
   if (reason !== "unknown") return reason;
-  const message = errorMessage(error);
-  return message.startsWith("[invalid_argument] error starting process ") &&
-    message.includes(": open ") &&
-    message.endsWith(": no such file or directory") &&
-    !/[\r\n]/.test(message)
+  return isProcessStartMissingPathMessage(errorMessage(error))
     ? "process_start_missing_path"
     : "unknown";
 };
+
+/** Which operand the E2B start rejection could not open. Callers pass only
+ * the object the adapter recorded as the SDK's `start` rejection; like
+ * classifyE2BReadinessStartError, identity is the SDK's own name, since loading
+ * the SDK here is not needed. Only the error's own one-line message is read;
+ * the path and message never leave this function, and anything ambiguous,
+ * wrapped or foreign is omitted rather than guessed. */
+function classifyE2BReadinessMissingPath(
+  error: unknown,
+): "dev_null" | "other_path" | undefined {
+  try {
+    if (
+      !(error instanceof Error) ||
+      Object.getOwnPropertyDescriptor(error, "name")?.value !==
+        "InvalidArgumentError"
+    )
+      return;
+    const message = Object.getOwnPropertyDescriptor(error, "message")?.value;
+    if (
+      typeof message !== "string" ||
+      !isProcessStartMissingPathMessage(message) ||
+      /[\u0000-\u001f\u007f]/.test(message)
+    )
+      return;
+
+    const openSeparatorAt = message.indexOf(PROCESS_START_OPEN_SEPARATOR);
+    const operandStart = openSeparatorAt + PROCESS_START_OPEN_SEPARATOR.length;
+    const operandEnd = message.length - PROCESS_START_MISSING_SUFFIX.length;
+    // Another separator or suffix can come from the embedded command text.
+    if (
+      message.indexOf(PROCESS_START_OPEN_SEPARATOR, operandStart) !== -1 ||
+      message.indexOf(PROCESS_START_MISSING_SUFFIX) !== operandEnd
+    )
+      return;
+
+    const operand = message.slice(operandStart, operandEnd);
+    if (!operand || operand.trim() !== operand) return;
+    return operand === "/dev/null" ? "dev_null" : "other_path";
+  } catch {
+    return;
+  }
+}
 
 /** E2B maps envd RPC errors to these own names before rejecting the command. */
 function classifyE2BReadinessStartError(error: unknown) {
@@ -1808,6 +1855,14 @@ const uploadSandboxFilesOnce = async (
               classifyE2BReadinessStartError(readinessFailure),
           }
         : {};
+    const readinessMissingPath =
+      readinessFailed &&
+      primaryFailure.readinessProbeReason === "process_start_missing_path" &&
+      primaryFailure.sandboxProvider === "e2b" &&
+      commandFailure?.attachment_command_stage === "start" &&
+      commandFailure.attachment_command_error_kind === "other"
+        ? classifyE2BReadinessMissingPath(readinessFailure)
+        : undefined;
     logSandboxUploadEvent(
       "sandbox_attachment_failure_diagnostics",
       sandbox,
@@ -1822,6 +1877,9 @@ const uploadSandboxFilesOnce = async (
           primaryFailure.localCopyFailureReason ?? null,
         readiness_probe_reason: primaryFailure.readinessProbeReason ?? null,
         ...readinessStartDiagnostics,
+        ...(readinessMissingPath && {
+          e2b_readiness_missing_path_v1: readinessMissingPath,
+        }),
         ...primaryFailure.commandFailureContext,
         ...primaryFailure.downloadFailureContext,
         ...primaryFailure.localCopyFailureContext,
