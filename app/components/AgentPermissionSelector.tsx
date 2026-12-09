@@ -41,26 +41,34 @@ type PermissionOption = {
   icon: typeof ShieldAlert;
 };
 
+/** The selector's user-facing names, shared by surfaces that name a mode. */
+export const AGENT_PERMISSION_MODE_LABELS: Record<AgentPermissionMode, string> =
+  {
+    ask_approval: "Ask for approval",
+    auto_review: "Approve for me",
+    full_access: "Full access",
+  };
+
 const baseOptions: PermissionOption[] = [
   {
     id: "ask_approval",
-    label: "Ask for approval",
+    label: AGENT_PERMISSION_MODE_LABELS.ask_approval,
     description: "Always ask before commands and file changes.",
-    shortLabel: "Ask for approval",
+    shortLabel: AGENT_PERMISSION_MODE_LABELS.ask_approval,
     icon: Hand,
   },
   {
     id: "auto_review",
-    label: "Approve for me",
+    label: AGENT_PERMISSION_MODE_LABELS.auto_review,
     description: "Only ask for actions detected as potentially unsafe.",
-    shortLabel: "Approve for me",
+    shortLabel: AGENT_PERMISSION_MODE_LABELS.auto_review,
     icon: ShieldCheck,
   },
   {
     id: "full_access",
-    label: "Full access",
+    label: AGENT_PERMISSION_MODE_LABELS.full_access,
     description: "Run commands and edit files without asking.",
-    shortLabel: "Full access",
+    shortLabel: AGENT_PERMISSION_MODE_LABELS.full_access,
     icon: ShieldAlert,
   },
 ];

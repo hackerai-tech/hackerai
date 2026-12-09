@@ -399,6 +399,7 @@ const ChatInputContent = ({
     sidebarOpen,
     freeAgentActivationStatus,
     freeAgentGateActive = false,
+    agentPermissionMode,
   } = useGlobalState();
   const { user } = useAuth();
   const input = useComposerInput();
@@ -440,6 +441,13 @@ const ChatInputContent = ({
               : {}),
             ...(storedApprovalRequest.autoReview
               ? { autoReview: storedApprovalRequest.autoReview }
+              : {}),
+            // Only the server record knows the mode the run started with.
+            ...(storedApprovalRequest.runPermissionMode
+              ? { runPermissionMode: storedApprovalRequest.runPermissionMode }
+              : {}),
+            ...(storedApprovalRequest.isHostSafetyCheck
+              ? { isHostSafetyCheck: true }
               : {}),
           }
         : (activeToolApprovalRequest ?? storedApprovalRequest),
@@ -1729,6 +1737,7 @@ const ChatInputContent = ({
         {showAgentApprovalPrompt && (
           <AgentApprovalPrompt
             request={approvalRequest}
+            selectedPermissionMode={agentPermissionMode}
             hasConnectionError={status === "error"}
             onRetryConnection={onReconnect}
             onStop={() => void handleAgentStop()}
