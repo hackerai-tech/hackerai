@@ -87,6 +87,7 @@ interface RenderNoticeProps {
   finishReason?: string;
   continueDisabledReason?: string;
   stoppedComputerReconnected?: boolean;
+  stoppedRunAutoContinues?: boolean;
   mode?: ChatMode;
   lastSavedStep?: "request" | "agent-progress" | "conversation";
   agentRunSpendCapPremiumContinuationAllowed?: boolean;
@@ -230,6 +231,46 @@ describe("FinishReasonNotice", () => {
     expect(onContinue).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Resume" }));
     expect(onContinue).toHaveBeenCalledTimes(1);
+  });
+
+  it("says a waiting stop continues by itself until its computer is back", () => {
+    const onContinue = jest.fn();
+    const props = {
+      finishReason: "local-connection-lost",
+      mode: "agent" as const,
+      onContinue,
+      stoppedRunAutoContinues: true,
+    };
+    const view = renderNotice({
+      ...props,
+      continueDisabledReason:
+        "Reconnect your computer or choose another environment",
+    });
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Lost connection to the selected computer. This run continues automatically when it reconnects.",
+    );
+
+    // Back: Resume stays the user's choice while the server claims it.
+    view.rerender(
+      <DataStreamProvider>
+        <FinishReasonNotice {...props} stoppedComputerReconnected />
+      </DataStreamProvider>,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Your computer is back. Resume to continue this run.",
+    );
+  });
+
+  it("never promises an automatic continuation for another manual stop", () => {
+    renderNotice({
+      finishReason: "browser-handoff-abandoned",
+      mode: "agent",
+      stoppedRunAutoContinues: true,
+      onContinue: jest.fn(),
+    });
+    expect(screen.getByRole("status")).not.toHaveTextContent(
+      /continues automatically/i,
+    );
   });
 
   it("never announces a returning computer for another manual stop", () => {

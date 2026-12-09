@@ -28,10 +28,19 @@ const signedInConvexAuth = (): ConvexAuthState => ({
   isAuthenticated: true,
 });
 let mockConvexAuth = signedInConvexAuth;
+/** Stops waiting for a computer, by its environment ID. */
+const mockAwaitingStops = new Map<string, string | null>();
 jest.mock("convex/react", () => ({
   useMutation: () => jest.fn(),
-  useQuery: (_query: unknown, args: "skip" | { preference: string }) =>
-    args === "skip" ? undefined : mockResolvedPreferences.get(args.preference),
+  useQuery: (
+    _query: unknown,
+    args: "skip" | { preference: string } | { environmentId: string },
+  ) =>
+    args === "skip"
+      ? undefined
+      : "environmentId" in args
+        ? mockAwaitingStops.get(args.environmentId)
+        : mockResolvedPreferences.get(args.preference),
   useConvexAuth: () => mockConvexAuth(),
 }));
 
@@ -1599,6 +1608,55 @@ describe("useSandboxPreference", () => {
     await act(async () => rerender({ authenticated: false }));
   });
 
+  it("reports this computer's return when the server lists a stop waiting for it", async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchMock = jest.fn(async () => ({ ok: true }) as Response);
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    // The run's stop was recorded after this page had already reconnected.
+    mockAwaitingStops.set("this-installation", "run-1");
+    let config!: BridgeConfig;
+    (DesktopSandboxBridge as jest.Mock).mockImplementation(
+      (value: BridgeConfig) => {
+        config = value;
+        return {
+          start: jest.fn().mockResolvedValue("connection-1"),
+          stop: jest.fn().mockResolvedValue(undefined),
+          getConnectionId: jest.fn().mockReturnValue("connection-1"),
+          getEnvironmentId: jest.fn().mockReturnValue("this-installation"),
+        };
+      },
+    );
+    const { result, rerender } = renderHook(
+      ({ authenticated }) => useSandboxPreference(authenticated),
+      { initialProps: { authenticated: true } },
+    );
+    try {
+      await waitFor(() => expect(config).toBeDefined());
+      act(() => config.onConnectionState?.("connecting", "this-installation"));
+      // Not connected: nothing is reported while the computer is away.
+      expect(fetchMock).not.toHaveBeenCalled();
+      act(() => config.onConnectionState?.("connected"));
+      await waitFor(() =>
+        expect(result.current.desktopBridgeStatus).toBe("connected"),
+      );
+      await waitFor(() =>
+        expect(fetchMock).toHaveBeenCalledWith(
+          "/api/agent/local-auto-continue",
+          expect.objectContaining({
+            body: JSON.stringify({
+              action: "return",
+              connectionId: "connection-1",
+            }),
+          }),
+        ),
+      );
+    } finally {
+      await act(async () => rerender({ authenticated: false }));
+      mockAwaitingStops.clear();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("recognizes a saved native computer before startup completes, including in StrictMode", async () => {
     localStorage.setItem(
       "sandbox-preference",
@@ -2202,9 +2260,11 @@ describe("useSandboxPreference", () => {
       );
       expect(configs).toHaveLength(2);
       act(() => window.dispatchEvent(new Event("beforeunload")));
-      expect(
-        (DesktopSandboxBridge as jest.Mock).mock.results[1].value.stop,
-      ).toHaveBeenCalledTimes(1);
+      const unloadStop = (DesktopSandboxBridge as jest.Mock).mock.results[1]
+        .value.stop;
+      expect(unloadStop).toHaveBeenCalledTimes(1);
+      // A reload is a departure the next page may continue, not a quit.
+      expect(unloadStop).toHaveBeenCalledWith({ pageUnloading: true });
     } finally {
       second.rerender({ authenticated: false });
       second.unmount();

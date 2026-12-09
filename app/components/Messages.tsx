@@ -227,6 +227,8 @@ interface MessagesProps {
   continueDisabledReason?: string;
   /** The stopped run's own computer is connected again. */
   stoppedComputerReconnected?: boolean;
+  /** The stopped run continues by itself once its computer is back. */
+  stoppedRunAutoContinues?: boolean;
   uploadStatus?: { message: string; isUploading: boolean } | null;
   summarizationStatus?: {
     status: "started" | "completed";
@@ -270,6 +272,7 @@ export const Messages = ({
   finishReason,
   continueDisabledReason,
   stoppedComputerReconnected,
+  stoppedRunAutoContinues,
   uploadStatus,
   summarizationStatus,
   mode,
@@ -762,6 +765,7 @@ export const Messages = ({
       finishReason,
       continueDisabledReason,
       stoppedComputerReconnected,
+      stoppedRunAutoContinues,
       onContinue,
     }),
     [
@@ -770,6 +774,7 @@ export const Messages = ({
       finishReason,
       continueDisabledReason,
       stoppedComputerReconnected,
+      stoppedRunAutoContinues,
       onContinue,
     ],
   );
@@ -863,6 +868,7 @@ export const Messages = ({
               finishReason={finishReason}
               continueDisabledReason={continueDisabledReason}
               stoppedComputerReconnected={stoppedComputerReconnected}
+              stoppedRunAutoContinues={stoppedRunAutoContinues}
               mode={mode}
               agentRunSpendCapWarning={agentRunSpendCapWarning}
               branchedFromChatId={branchedFromChatId}
@@ -942,6 +948,7 @@ export const Messages = ({
       finishReason,
       continueDisabledReason,
       stoppedComputerReconnected,
+      stoppedRunAutoContinues,
       captureScrollPosition,
       getCachedUrl,
       handleBranchMessage,
@@ -1003,6 +1010,7 @@ export const Messages = ({
             status={status}
             continueDisabledReason={continueDisabledReason}
             stoppedComputerReconnected={stoppedComputerReconnected}
+            stoppedRunAutoContinues={stoppedRunAutoContinues}
             onContinue={onContinue}
           />
         )}

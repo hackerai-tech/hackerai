@@ -480,6 +480,18 @@ export function useSandboxPreference(
       ? { preference: sandboxPreference }
       : "skip",
   );
+  // A stop waiting for this computer. It can be recorded after this page is
+  // already connected, so the reporter reports again whenever it changes.
+  const awaitingReturnStop = useQuery(
+    api.agentLocalAutoContinues.getAwaitingReturn,
+    isAuthenticated && desktopEnvironmentId
+      ? { environmentId: desktopEnvironmentId }
+      : "skip",
+  );
+  useEffect(() => {
+    if (awaitingReturnStop !== undefined)
+      desktopReturnReporter.onAwaitingStop(awaitingReturnStop);
+  }, [awaitingReturnStop]);
   const upgradedPreference =
     sandboxPreference === "desktop" && desktopEnvironmentId
       ? `desktop-environment:${desktopEnvironmentId}`
@@ -655,7 +667,8 @@ export function useSandboxPreference(
       bridgeRetryListener = null;
       bridgeStatus = "idle";
       bridgeEnvironmentId = undefined;
-      void activeBridge?.stop();
+      // A reload is not a quit: the run it stops may continue on the next page.
+      void activeBridge?.stop({ pageUnloading: true });
       activeBridge = null;
     };
     window.addEventListener("beforeunload", handleBeforeUnload);

@@ -1159,6 +1159,32 @@ describe("a Desktop session proof", () => {
     expect(cause()?.reason).toBe("selected_host_ended");
   });
 
+  test("an unloading page of the selected host ends the run at once as a departure", async () => {
+    const { controller, cause, onLost } = await start({
+      publishedCommands: () => [],
+    });
+    const [baseline] = challenges();
+    mockSubscription.emit("publication", {
+      data: proof(baseline.nonce),
+      info: fromHost,
+    });
+    const unloaded = { type: "desktop_page_unloaded", connectionId: SELECTED };
+    // Only the relay's record of the selected publisher counts.
+    mockSubscription.emit("publication", {
+      data: unloaded,
+      info: { connInfo: { connectionId: "other" } },
+    });
+    mockSubscription.emit("publication", {
+      data: { ...unloaded, connectionId: "other" },
+      info: fromHost,
+    });
+    expect(onLost).not.toHaveBeenCalled();
+    expect(controller.isReady()).toBe(true);
+
+    mockSubscription.emit("publication", { data: unloaded, info: fromHost });
+    expect(cause()?.reason).toBe("selected_host_page_unloaded");
+  });
+
   const uncertain = {
     cause: "receiver_deadline",
     operation: "command",

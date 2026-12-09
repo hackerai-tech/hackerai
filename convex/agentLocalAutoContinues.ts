@@ -197,10 +197,27 @@ async function userBlock(
     : undefined;
 }
 
-const sameSession = (row: Row, connection: Doc<"local_sandbox_connections">) =>
-  row.native_launch_id === connection.native_launch_id &&
-  row.native_page_generation === connection.native_page_generation &&
-  row.environment_id === connection.environment_id;
+/**
+ * How a reporting connection relates to the stopped run's Desktop session.
+ * The same launch returns on the stopped page or a later one (a reload); a
+ * new launch (a restart) never does. An earlier page of the same launch is
+ * stale, not a replacement, so it settles nothing.
+ */
+const returnMatch = (
+  row: Row,
+  connection: Doc<"local_sandbox_connections">,
+): "same_launch" | "replaced" | "stale" => {
+  if (
+    row.environment_id !== connection.environment_id ||
+    row.native_launch_id !== connection.native_launch_id ||
+    row.native_page_generation === undefined ||
+    connection.native_page_generation === undefined
+  )
+    return "replaced";
+  return connection.native_page_generation >= row.native_page_generation
+    ? "same_launch"
+    : "stale";
+};
 
 const finish = (
   ctx: MutationCtx,
@@ -375,12 +392,12 @@ const RETURN_BATCH = 50;
 
 /**
  * A Desktop connection reported that it is connected again. Returns one page
- * of the user's waiting stops from that same native session, newest first;
+ * of the user's waiting stops from that same native launch, newest first;
  * pass `continueCursor` and `stoppedAfter` back for the next. A cursor is
  * valid only for the index range it was read from, so every page of a report
  * keeps its first page's range while the clock moves. Candidates the caller
  * cannot claim yet stay waiting, so a page never hides the older stops behind
- * them. The same computer under a new launch or page can never be the stopped
+ * them. The same computer under a new launch can never be the stopped
  * session again, so its waiting stops become ineligible here, as do stops too
  * old to continue. Only this computer's recent stops are read, so stops
  * elsewhere cannot crowd them out.
@@ -437,9 +454,10 @@ export const observeReturn = mutation({
     const candidates = [];
     const settled = [];
     for (const row of recent.page) {
-      if (sameSession(row, connection)) {
+      const match = returnMatch(row, connection);
+      if (match === "same_launch") {
         candidates.push({ stoppedRunId: row.stopped_run_id });
-      } else {
+      } else if (match === "replaced") {
         await finish(ctx, row, "ineligible", "session_replaced", now);
         settled.push(
           decision(row, { state: "ineligible", reason: "session_replaced" }),
@@ -467,7 +485,7 @@ export const observeReturn = mutation({
 });
 
 /**
- * The eligible moment: the stopped run's own Desktop session is back. Exactly
+ * The eligible moment: the stopped run's own Desktop launch is back. Exactly
  * one caller moves the row out of `awaiting_return`; everyone else gets
  * `claimed: false`. `exposed` is true only for that caller, and only when the
  * stop was still eligible, so exposure is counted once per stop.
@@ -507,7 +525,7 @@ export const claimReturn = mutation({
     if (
       !connection ||
       connection.status !== "connected" ||
-      !sameSession(row, connection)
+      returnMatch(row, connection) !== "same_launch"
     )
       return { claimed: false as const, pending: false };
     const now = Date.now();
@@ -758,16 +776,20 @@ export const getClaim = query({
 });
 
 /**
- * The chat's automatic continuation while it is starting or running, for the
- * "Your computer is back — continuing" notice. Nothing else is exposed, so a
- * stop that is still waiting looks the same in both arms.
+ * The chat's automatic continuation: waiting for its computer, starting, or
+ * running. A waiting stop is shown only while it is still the chat's current
+ * stop and could continue, so the notice never promises what cannot happen.
  */
 export const getForChat = query({
   args: { chatId: v.string() },
   returns: v.union(
     v.null(),
     v.object({
-      state: v.union(v.literal("starting"), v.literal("started")),
+      state: v.union(
+        v.literal("awaiting_return"),
+        v.literal("starting"),
+        v.literal("started"),
+      ),
       stoppedRunId: v.string(),
       continuedRunId: v.optional(v.string()),
     }),
@@ -793,18 +815,64 @@ export const getForChat = query({
     // can land while a continuation starts. A claim is made within its stop's
     // age limit, so a start still in its lease belongs to a recent stop.
     const now = Date.now();
-    const starting = (await recentRowsForChat(ctx, args.chatId, now)).find(
+    const rows = await recentRowsForChat(ctx, args.chatId, now);
+    const starting = rows.find(
       (row) =>
         row.user_id === identity.subject &&
         row.state === "starting" &&
         row.claimed_at !== undefined &&
         now - row.claimed_at <= LOCAL_AUTO_CONTINUE_START_LEASE_MS,
     );
-    if (!starting || (await requiresManualResume(ctx, identity.subject)))
+    // The chat's own stop still waiting for its computer to come back, under
+    // the chat conditions `claimReturn` requires.
+    const chatWaits =
+      chat.active_trigger_run_id === undefined &&
+      chat.active_agent_user_wait === undefined &&
+      chat.canceled_at === undefined &&
+      chat.finish_reason === LOCAL_CONNECTION_LOST_FINISH_REASON;
+    const waiting =
+      starting || !chatWaits
+        ? undefined
+        : rows.find(
+            (row) =>
+              row.user_id === identity.subject &&
+              row.state === "awaiting_return" &&
+              now - row.stopped_at <= LOCAL_AUTO_CONTINUE_MAX_STOP_AGE_MS &&
+              (row.chat_finished_at === undefined ||
+                row.chat_finished_at === chat.last_run_finished_at),
+          );
+    const shown = starting ?? waiting;
+    if (!shown || (await requiresManualResume(ctx, identity.subject)))
       return null;
     return {
-      state: "starting" as const,
-      stoppedRunId: starting.stopped_run_id,
+      state: starting ? ("starting" as const) : ("awaiting_return" as const),
+      stoppedRunId: shown.stopped_run_id,
     };
+  },
+});
+
+/**
+ * The newest stop waiting for this computer, for the Desktop to report its
+ * return. A computer can be back before its run's stop is recorded (the stop
+ * waits out the recovery window), so the Desktop asks again whenever this
+ * changes. Reporting only nudges: `claimReturn` decides.
+ */
+export const getAwaitingReturn = query({
+  args: { environmentId: v.string() },
+  returns: v.union(v.null(), v.string()),
+  handler: async (ctx, args) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return null;
+    const row = await ctx.db
+      .query("agent_local_auto_continues")
+      .withIndex("by_user_environment_state_stopped_at", (q) =>
+        q
+          .eq("user_id", identity.subject)
+          .eq("environment_id", args.environmentId)
+          .eq("state", "awaiting_return"),
+      )
+      .order("desc")
+      .first();
+    return row?.stopped_run_id ?? null;
   },
 });

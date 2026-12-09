@@ -6,6 +6,7 @@ import {
 import { AcknowledgedCommandOutput } from "@/packages/local/src/acknowledged-command-output";
 import {
   DESKTOP_SESSION_CHALLENGE,
+  DESKTOP_PAGE_UNLOADED,
   DESKTOP_SESSION_ENDED,
   answerDesktopSessionChallenge,
   parseDesktopSessionChallenge,
@@ -4767,7 +4768,14 @@ export class DesktopSandboxBridge {
     }
   }
 
-  async stop(): Promise<void> {
+  /**
+   * Ends this bridge. `pageUnloading` is for a page that is going away (a
+   * reload, a navigation, or a window closing): its run ends as a departure
+   * the same launch's next page may continue, not as an intentional stop.
+   */
+  async stop({
+    pageUnloading = false,
+  }: { pageUnloading?: boolean } = {}): Promise<void> {
     this.startupGeneration += 1;
     this.commandOutputStopSource = "bridge_stop";
     this.isStoppingOrStopped = true;
@@ -4808,7 +4816,12 @@ export class DesktopSandboxBridge {
         try {
           await Promise.race([
             subscription
-              .publish({ type: DESKTOP_SESSION_ENDED, connectionId })
+              .publish({
+                type: pageUnloading
+                  ? DESKTOP_PAGE_UNLOADED
+                  : DESKTOP_SESSION_ENDED,
+                connectionId,
+              })
               .catch(() => {}),
             new Promise<void>((resolve) => {
               timer = setTimeout(resolve, SESSION_ENDED_PUBLISH_TIMEOUT_MS);

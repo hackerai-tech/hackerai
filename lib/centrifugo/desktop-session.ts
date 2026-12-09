@@ -36,11 +36,18 @@ export { MAX_RECONCILED_COMMANDS };
 export const DESKTOP_SESSION_CHALLENGE = SESSION_CHALLENGE;
 export const DESKTOP_SESSION_PROOF = SESSION_PROOF;
 /**
- * Published by a host that is stopping on purpose (sign-out, quit, switch
- * off, or a CLI shutting down). It can only end a run sooner, never keep or
- * revive one.
+ * Published by a host that is stopping on purpose (sign-out, switch off, or
+ * a CLI shutting down). It can only end a run sooner, never keep or revive
+ * one.
  */
 export const DESKTOP_SESSION_ENDED = SESSION_ENDED;
+/**
+ * Published by a Desktop page that is unloading (a reload, a navigation, or a
+ * window closing) rather than stopping on purpose. The page's commands are
+ * fenced and its connection will not return, so the run ends now, but as a
+ * departure: the same launch's next page may continue it.
+ */
+export const DESKTOP_PAGE_UNLOADED = "desktop_page_unloaded";
 /** The host's bound on its native identity read. */
 export const NATIVE_SESSION_READ_TIMEOUT_MS = 2_000;
 
@@ -306,18 +313,22 @@ export async function answerDesktopSessionChallenge(
 }
 
 /**
- * Whether a publication is the selected connection's own end notice. Only the
- * relay's record of the publisher counts as authority, as for proofs.
+ * The selected connection's own notice that it is going away: an intentional
+ * end, or its page unloading. Only the relay's record of the publisher counts
+ * as authority, as for proofs.
  */
-export function isDesktopSessionEnded(
+export function readDesktopDepartureNotice(
   data: unknown,
   info: unknown,
   connectionId: string,
-): boolean {
+): "ended" | "page_unloaded" | undefined {
   const message = record(data);
-  return (
-    message?.type === DESKTOP_SESSION_ENDED &&
-    message.connectionId === connectionId &&
-    readPublisherConnectionId(info) === connectionId
-  );
+  if (
+    message?.connectionId !== connectionId ||
+    readPublisherConnectionId(info) !== connectionId
+  )
+    return undefined;
+  if (message.type === DESKTOP_SESSION_ENDED) return "ended";
+  if (message.type === DESKTOP_PAGE_UNLOADED) return "page_unloaded";
+  return undefined;
 }

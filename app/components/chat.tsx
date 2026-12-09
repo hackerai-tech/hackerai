@@ -996,7 +996,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     api.agentGoals.get,
     chatDataForCurrentChat ? { chatId } : "skip",
   );
-  // Starting or running only; a waiting stop looks the same in both arms.
+  // Waiting for its computer, starting, or running.
   const localAutoContinue = useQuery(
     api.agentLocalAutoContinues.getForChat,
     isConvexAuthenticated && chatDataForCurrentChat ? { chatId } : "skip",
@@ -3685,6 +3685,9 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                           sandboxPreference,
                           computerUnavailableReason: computerSendDisabledReason,
                         })}
+                        stoppedRunAutoContinues={
+                          localAutoContinue?.state === "awaiting_return"
+                        }
                         agentRunSpendCapWarning={agentRunSpendCapWarning}
                         uploadStatus={uploadStatus}
                         summarizationStatus={summarizationStatus}

@@ -8,7 +8,7 @@ import type { AgentLongPayload } from "./agent-long";
 
 /**
  * Records a Desktop run's lost-connection stop after the run released its
- * chat, so the server can continue it once when the same Desktop session
+ * chat, so the server can continue it once when the same Desktop launch
  * comes back (HAC-275). Never throws: a failure leaves the manual Resume
  * prompt.
  */

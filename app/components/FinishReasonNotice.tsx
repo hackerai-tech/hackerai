@@ -57,6 +57,11 @@ interface FinishReasonNoticeProps {
    * (HAC-275, test arm) shows its own notice and disables this button.
    */
   stoppedComputerReconnected?: boolean;
+  /**
+   * The server will continue this stop by itself once its computer is back,
+   * unless the user acts first.
+   */
+  stoppedRunAutoContinues?: boolean;
   status?: ChatStatus;
   mode?: ChatMode;
   lastSavedStep?: LastSavedStep;
@@ -73,6 +78,7 @@ export const FinishReasonNotice = ({
   onContinue,
   continueDisabledReason,
   stoppedComputerReconnected,
+  stoppedRunAutoContinues,
   status,
   lastSavedStep = "conversation",
 }: FinishReasonNoticeProps) => {
@@ -107,10 +113,12 @@ export const FinishReasonNotice = ({
       continueDisabledReason ||
       (mode === "ask" ? "Switch to Agent to resume." : undefined);
     const resuming = pending || status === "submitted";
+    const lostConnection = finishReason === LOCAL_CONNECTION_LOST_FINISH_REASON;
     const computerBack =
-      finishReason === LOCAL_CONNECTION_LOST_FINISH_REASON &&
-      stoppedComputerReconnected === true &&
-      !disabledReason;
+      lostConnection && stoppedComputerReconnected === true && !disabledReason;
+    // Until its computer returns, this stop continues without the user.
+    const continuesWhenBack =
+      lostConnection && !computerBack && stoppedRunAutoContinues === true;
     return (
       <div className="mt-2 w-full" role="status" aria-live="polite">
         <div className="bg-muted text-muted-foreground rounded-lg px-3 py-2 border border-border flex items-center justify-between gap-3 flex-wrap">
@@ -118,7 +126,9 @@ export const FinishReasonNotice = ({
             <p className="font-medium text-foreground">
               {computerBack
                 ? "Your computer is back. Resume to continue this run."
-                : copy.reason}
+                : continuesWhenBack
+                  ? "Lost connection to the selected computer. This run continues automatically when it reconnects."
+                  : copy.reason}
             </p>
             <p className="mt-0.5 text-sm">
               {LAST_SAVED_STEP_COPY[lastSavedStep]} Only work still visible

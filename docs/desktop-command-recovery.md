@@ -78,12 +78,17 @@ bridge still renegotiates its transport after 30 seconds. When the relay
 closes a late connect handshake (code 3502, common on wake from sleep), the
 bridge reconnects the same connection up to three times before a subscription
 is ready. Any other terminal SDK disconnect still re-registers at once, and a
-run stopped this way waits for the user to resume it. A bridge
-stopping on purpose (sign-out, page unload, switching Desktop off) first
-publishes an end notice on its own connection, so its run stops at once; a
-force quit or crash that runs no page code is bounded by the window instead.
-The notice can only end a run, and only the relay's publisher record makes it
-authoritative.
+run stopped this way continues automatically once its stop is recorded: the
+Desktop watches for stops waiting on its computer and reports its return then,
+even if it reconnected earlier. A bridge stopping on purpose (sign-out,
+switching Desktop off) first publishes an end notice on its own connection, so
+its run stops at once and never continues automatically. An unloading page (a
+reload, a navigation, or a window closing) publishes a page-unloaded notice
+instead: its run also stops at once, but the same launch's next page continues
+it. A force quit or crash that runs no page code is bounded by the window
+instead. Either notice can only end a run, and only the relay's publisher
+record makes it authoritative. Automatic continuation needs the same native
+launch on the same or a later page; a relaunch keeps the manual Resume.
 
 ## CLI hosts
 
