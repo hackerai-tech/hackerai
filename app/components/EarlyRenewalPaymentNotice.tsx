@@ -3,7 +3,10 @@
 import { useState } from "react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { useGlobalState } from "@/app/contexts/GlobalState";
-import { useChatBillingRecoveryStatus } from "@/app/hooks/useBillingRecoveryStatus";
+import {
+  HEALTHY_BILLING_FOCUS_THROTTLE_MS,
+  useChatBillingRecoveryStatus,
+} from "@/app/hooks/useBillingRecoveryStatus";
 import {
   parseEntitlements,
   resolveSubscriptionTier,
@@ -11,8 +14,8 @@ import {
 import { getEarlyRenewalNotice } from "@/lib/billing/early-renewal-notice";
 import { BillingRecoveryPanel } from "./BillingRecoveryPanel";
 
-/** Checks billing at most once per five minutes, on entry or focus only. */
-const STATUS_MIN_INTERVAL_MS = 5 * 60_000;
+/** Checks healthy billing at most once per 30 minutes on entry/focus; active payment issues refresh promptly. */
+const STATUS_MIN_INTERVAL_MS = HEALTHY_BILLING_FOCUS_THROTTLE_MS;
 const HIDDEN_KEY_PREFIX = "hackerai:early-renewal-notice:hidden:";
 
 function isHidden(key: string) {
@@ -55,9 +58,12 @@ export function EarlyRenewalPaymentNotice({
     chatModeAccessResolved &&
     (!team || (!!organizationId && (role === "admin" || role === "owner")));
   // The shared hook adds the signed-in user and organization scope.
-  const { data, mutate, scopeKey } = useChatBillingRecoveryStatus(eligible, {
-    minIntervalMs: STATUS_MIN_INTERVAL_MS,
-  });
+  const { data, checkFresh, scopeKey } = useChatBillingRecoveryStatus(
+    eligible,
+    {
+      minIntervalMs: STATUS_MIN_INTERVAL_MS,
+    },
+  );
   // Hidden in memory even when session storage is unavailable or throws.
   const [hiddenKeys, setHiddenKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -81,7 +87,7 @@ export function EarlyRenewalPaymentNotice({
       planTier={notice.tier}
       actionDisabled={actionDisabled}
       scopeKey={scopeKey}
-      onCheck={() => mutate()}
+      onCheck={() => checkFresh()}
       onDismiss={() => {
         // Hidden for this tab session only; the next app entry shows it again.
         try {

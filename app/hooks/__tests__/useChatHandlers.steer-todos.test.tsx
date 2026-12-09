@@ -2553,7 +2553,9 @@ describe("useChatHandlers steer todo handoff", () => {
       );
       expect(mockSendMessage).toHaveBeenCalledWith(
         expect.objectContaining({ text: "Change direction" }),
-        expect.objectContaining({ body: expect.objectContaining({ todos }) }),
+        expect.objectContaining({
+          body: expect.not.objectContaining({ todos: expect.anything() }),
+        }),
       );
     },
   );
@@ -2586,9 +2588,10 @@ describe("useChatHandlers steer todo handoff", () => {
     expect(mockSendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ metadata: { isAutoContinue: true } }),
       expect.objectContaining({
-        body: expect.objectContaining({ todos, isAutoContinue: true }),
+        body: expect.objectContaining({ isAutoContinue: true }),
       }),
     );
+    expect(mockSendMessage.mock.calls[0][1].body).not.toHaveProperty("todos");
   });
 
   it("queues a manual message while an automatic continuation is submitted", async () => {
@@ -2734,11 +2737,11 @@ describe("useChatHandlers steer todo handoff", () => {
     expect(regenerate).toHaveBeenCalledWith(
       expect.objectContaining({
         body: expect.objectContaining({
-          todos: [],
           regenerate: true,
         }),
       }),
     );
+    expect(regenerate.mock.calls[0][0].body).not.toHaveProperty("todos");
   });
 
   it.each(["achieved", "paused", "settling", "cleared", "stale"])(
@@ -4593,11 +4596,11 @@ describe("Agent recovery ordering", () => {
       expect.objectContaining({
         body: expect.objectContaining({
           selectedModel: "auto",
-          todos,
           sandboxPreference: "e2b",
         }),
       }),
     );
+    expect(mockSendMessage.mock.calls[0][1].body).not.toHaveProperty("todos");
     expect(props.regenerate).not.toHaveBeenCalled();
   });
 

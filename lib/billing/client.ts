@@ -75,8 +75,8 @@ async function billingFetchJson<T>(
 
   try {
     response = await fetch(path, {
-      ...init,
       cache: "no-store",
+      ...init,
       signal: billingRequestSignal(init.signal),
       headers: {
         ...(init.body ? { "content-type": "application/json" } : {}),
@@ -101,10 +101,15 @@ async function billingFetchJson<T>(
   return (await response.json()) as T;
 }
 
-export async function getSubscriptionCancellationStatus(): Promise<SubscriptionCancellationStatus> {
-  return billingFetchJson<SubscriptionCancellationStatus>(
-    "/api/billing/subscription-status",
-  );
+export async function getSubscriptionCancellationStatus(options?: {
+  fresh?: boolean;
+}): Promise<SubscriptionCancellationStatus> {
+  const path = options?.fresh
+    ? "/api/billing/subscription-status?fresh=1"
+    : "/api/billing/subscription-status";
+  return billingFetchJson<SubscriptionCancellationStatus>(path, {
+    cache: options?.fresh ? "no-store" : "default",
+  });
 }
 
 export async function redirectToBillingPortal(

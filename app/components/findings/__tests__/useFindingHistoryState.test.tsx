@@ -26,6 +26,7 @@ const ok = (body: unknown) =>
 
 let fetchMock: jest.Mock;
 let visibility: DocumentVisibilityState;
+let isDocumentHidden: boolean;
 
 /** Resolves the next read on demand, to observe in-flight behavior. */
 const deferredRead = () => {
@@ -41,6 +42,7 @@ const deferredRead = () => {
 const setVisibility = (next: DocumentVisibilityState) =>
   act(() => {
     visibility = next;
+    isDocumentHidden = next === "hidden";
     document.dispatchEvent(new Event("visibilitychange"));
   });
 
@@ -54,35 +56,47 @@ beforeEach(() => {
   fetchMock = jest.fn();
   (global as any).fetch = fetchMock;
   visibility = "visible";
+  isDocumentHidden = false;
   Object.defineProperty(document, "visibilityState", {
     configurable: true,
     get: () => visibility,
+  });
+  Object.defineProperty(document, "hidden", {
+    configurable: true,
+    get: () => isDocumentHidden,
   });
 });
 afterEach(() => {
   jest.useRealTimers();
   delete (global as any).fetch;
   delete (document as any).visibilityState;
+  delete (document as any).hidden;
 });
 
 describe.each(CALLERS)("%s history", (_name, useHistory, idle, running) => {
-  it("shows a change from another tab on focus, visible return or reconnect, with one read at a time", async () => {
+  it("throttles idle focus/visibility refreshes to >=60s, catches up after hidden return or reconnect, with one read at a time", async () => {
     fetchMock.mockResolvedValueOnce(ok(idle));
     const { result } = renderHook(() => useHistory("finding-1"));
     await act(async () => {});
     expect(result.current).toEqual(idle);
 
+    // Idle focus/visibility within 60s does not hammer the endpoint.
+    await advance(59_999);
+    act(() => window.dispatchEvent(new Event("focus")));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // After 60s, returning focus triggers one read; concurrent visibility/online join it.
+    await advance(1);
     const finishFocusRead = deferredRead();
     act(() => window.dispatchEvent(new Event("focus")));
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    // Switching back fires visibility and focus together; they join one read.
     setVisibility("visible");
     act(() => window.dispatchEvent(new Event("online")));
     expect(fetchMock).toHaveBeenCalledTimes(2);
     await finishFocusRead(running);
     expect(result.current).toEqual(running);
 
-    // A hidden tab makes no requests, then catches up when shown again.
+    // A hidden tab makes no requests (even while running), then catches up immediately on return.
     setVisibility("hidden");
     act(() => window.dispatchEvent(new Event("online")));
     await advance(120_000);
@@ -93,6 +107,7 @@ describe.each(CALLERS)("%s history", (_name, useHistory, idle, running) => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(result.current).toEqual(idle);
 
+    // Reconnect refreshes immediately even when idle.
     fetchMock.mockResolvedValueOnce(ok(running));
     await act(async () => {
       window.dispatchEvent(new Event("online"));
@@ -100,14 +115,20 @@ describe.each(CALLERS)("%s history", (_name, useHistory, idle, running) => {
     expect(result.current).toEqual(running);
   });
 
-  it("polls a visible idle view within 30s and a running one every 5s", async () => {
+  it("does not schedule periodic idle polls when no run is active, while polling a running check every 5s", async () => {
     fetchMock.mockResolvedValue(ok(idle));
     renderHook(() => useHistory("finding-1"));
     await act(async () => {});
-    await advance(29_999);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Even after 5 minutes visible and idle, zero periodic idle polls fire.
+    await advance(5 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Becoming visible / focusing after >=60s picks up an active run and resumes 5s polling.
     fetchMock.mockResolvedValue(ok(running));
-    await advance(1);
+    act(() => window.dispatchEvent(new Event("focus")));
+    await act(async () => {});
     expect(fetchMock).toHaveBeenCalledTimes(2);
     await advance(5_000);
     expect(fetchMock).toHaveBeenCalledTimes(3);

@@ -1067,10 +1067,10 @@ export const createAgentTriggerPost = ({
         regionalSubscriptionCountry,
         messages: messagesForPayload,
         localDesktopAttachmentsPrepared,
-        // Trigger's sessions.start() caps the entire inline body at 32 KiB.
-        // The Agent worker loads todos from Convex, so the session doesn't need
-        // the client's duplicate list. Keep the field's array shape.
-        baseTodos: approvalSessionId || !Array.isArray(todos) ? [] : todos,
+        // The Agent worker always hydrates todos from Convex (trigger/agent-long.ts),
+        // so neither approval sessions nor tasks.trigger payloads need the client's
+        // duplicate list. Keep the field's array shape for payload compatibility.
+        baseTodos: [],
         sandboxPreference,
         agentPermissionMode: permissionSnapshot.mode,
         approvalSessionId,

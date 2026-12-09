@@ -1709,4 +1709,100 @@ describe("failed local attachment admission", () => {
       body: expect.objectContaining({ regenerate: true }),
     });
   });
+
+  it("uploads only minimal user message(s) on multi-turn local-desktop regenerate and unpersisted retry, omitting assistant history and todos", async () => {
+    mockRegenerate.mockClear();
+    const multiTurnMessages = [
+      {
+        id: "user-1",
+        role: "user",
+        parts: [{ type: "text", text: "Initial scan" }],
+      },
+      {
+        id: "assistant-1",
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-run_terminal_cmd",
+            toolCallId: "call-1",
+            state: "output-available",
+            input: { command: "nmap" },
+            output: { result: { stdout: "H".repeat(250_000) } },
+          },
+        ],
+      },
+      localMessages[0],
+      {
+        id: "assistant-2",
+        role: "assistant",
+        parts: [{ type: "text", text: "Answer to replace" }],
+      },
+    ] as ChatMessage[];
+
+    const { result: regenHook } = renderHook(() =>
+      useChatHandlers({
+        chatId: "multi-turn-desktop",
+        messages: multiTurnMessages,
+        sendMessage: mockSendMessage,
+        stop: jest.fn(),
+        regenerate: mockRegenerate,
+        setMessages: mockSetMessages,
+        isExistingChat: true,
+        status: "ready",
+        isSendingNowRef: { current: false },
+        hasManuallyStoppedRef: { current: false },
+      }),
+    );
+
+    await act(async () => {
+      await regenHook.current.handleRegenerate();
+    });
+
+    expect(mockRegenerate).toHaveBeenCalledTimes(1);
+    const regenBody = mockRegenerate.mock.calls[0][0].body;
+    expect(regenBody.messages).toEqual([localMessages[0]]);
+    expect(regenBody.useClientMessagesForRegenerate).toBe(true);
+    expect(regenBody).not.toHaveProperty("todos");
+    expect(Buffer.byteLength(JSON.stringify(regenBody), "utf8")).toBeLessThan(
+      2_000,
+    );
+
+    // Unpersisted retry on a multi-turn plain chat sends only the single unpersisted user turn.
+    mockRegenerate.mockClear();
+    const plainUnpersistedHistory = [
+      multiTurnMessages[0],
+      multiTurnMessages[1],
+      {
+        id: "unsaved-plain-user",
+        role: "user",
+        parts: [{ type: "text", text: "Retry this plain prompt" }],
+      },
+    ] as ChatMessage[];
+
+    const { result: retryHook } = renderHook(() =>
+      useChatHandlers({
+        chatId: "multi-turn-retry",
+        messages: plainUnpersistedHistory,
+        sendMessage: mockSendMessage,
+        stop: jest.fn(),
+        regenerate: mockRegenerate,
+        setMessages: mockSetMessages,
+        isExistingChat: true,
+        isUserMessagePersisted: async () => false,
+        status: "error",
+        isSendingNowRef: { current: false },
+        hasManuallyStoppedRef: { current: false },
+      }),
+    );
+
+    await act(async () => {
+      await retryHook.current.handleRetry();
+    });
+
+    expect(mockRegenerate).toHaveBeenCalledTimes(1);
+    const retryBody = mockRegenerate.mock.calls[0][0].body;
+    expect(retryBody.regenerate).toBe(false);
+    expect(retryBody.messages).toEqual([plainUnpersistedHistory[2]]);
+    expect(retryBody).not.toHaveProperty("todos");
+  });
 });

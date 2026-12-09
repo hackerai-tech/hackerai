@@ -3258,6 +3258,77 @@ describe("getMessagesByChatId", () => {
     },
   );
 
+  it("merges slim restageable local-desktop user messages into authoritative Convex history on regenerate", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const oldUser = {
+      id: "old-user",
+      role: "user" as const,
+      parts: [{ type: "text" as const, text: "earlier turn" }],
+    };
+    const oldAssistant = {
+      id: "old-assistant",
+      role: "assistant" as const,
+      parts: [{ type: "text" as const, text: "earlier tool output" }],
+    };
+    const storedUser2 = {
+      id: "user-2",
+      role: "user" as const,
+      parts: [
+        { type: "text" as const, text: "analyze fixture" },
+        {
+          type: "file" as const,
+          mediaType: "text/plain",
+          url: "",
+          storage: "local-desktop",
+          localAttachmentId: "fixture",
+        },
+      ],
+    };
+    const clientUser2WithLocalPath = {
+      ...storedUser2,
+      parts: [
+        { type: "text" as const, text: "analyze fixture" },
+        {
+          type: "file" as const,
+          mediaType: "text/plain",
+          url: "",
+          storage: "local-desktop",
+          localAttachmentId: "fixture",
+          localPath: "/fixtures/notes.txt",
+        },
+      ],
+    };
+    const staleTrailingAssistant = {
+      id: "assistant-2",
+      role: "assistant" as const,
+      parts: [{ type: "text" as const, text: "answer being regenerated" }],
+    };
+
+    mockQuery
+      .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" })
+      .mockResolvedValueOnce({
+        page: [staleTrailingAssistant, storedUser2, oldAssistant, oldUser],
+        isDone: true,
+        continueCursor: null,
+      });
+
+    const result = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      mode: "agent",
+      regenerate: true,
+      newMessages: [clientUser2WithLocalPath],
+      useClientMessagesForRegenerate: true,
+    });
+
+    expect(result.truncatedMessages).toEqual([
+      oldUser,
+      oldAssistant,
+      clientUser2WithLocalPath,
+    ]);
+  });
+
   it("does not append client history older than the fetched page", async () => {
     const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
     const message = (id: string) => ({

@@ -2,9 +2,11 @@ import { useEffect, useState } from "react";
 
 /** Cadence while an Agent run is recorded running. */
 export const RUNNING_POLL_MS = 5_000;
-/** A visible idle view picks up changes from another tab or device within this. */
-export const IDLE_POLL_MS = 30_000;
-/** A failed first read retries once quickly, then at the idle cadence. */
+/** Minimum interval between idle focus/visibility refreshes. */
+export const IDLE_FOCUS_THROTTLE_MS = 60_000;
+/** Retry cadence when the initial read keeps failing before any good snapshot. */
+export const INITIAL_RETRY_BACKOFF_MS = 30_000;
+/** A failed first read retries once quickly, then backs off. */
 export const FIRST_RETRY_MS = 2_000;
 
 type Disabled = { enabled: false };
@@ -25,11 +27,12 @@ export type FindingHistorySource<T extends { enabled: true }> = {
  * the last good state.
  *
  * Reads never overlap, and the next poll is scheduled only after a read
- * settles: every 5s while running, every 30s while idle. A visible view also
- * refreshes on window focus, on becoming visible and on reconnecting, so a
- * check started in another tab or device appears without a reload. Hidden tabs
- * and disabled rollouts don't poll. Responses for a previously viewed finding
- * or after unmount are discarded.
+ * settles: every 5s while an Agent check is running, with no periodic timer
+ * when idle. Returning to a visible idle view refreshes on focus/visibility
+ * return at most once per minute (immediately while running or on reconnect),
+ * so a check started in another tab or device appears without hammering idle
+ * endpoints. Hidden tabs and disabled rollouts don't poll. Responses for a
+ * previously viewed finding or after unmount are discarded.
  */
 export function useFindingHistoryState<T extends { enabled: true }>(
   source: FindingHistorySource<T>,
@@ -48,8 +51,12 @@ export function useFindingHistoryState<T extends { enabled: true }>(
     let timer: ReturnType<typeof setTimeout> | undefined;
     let good: T | Disabled | undefined;
     let failures = 0;
+    let lastReadAt = 0;
 
-    const hidden = () => document.visibilityState === "hidden";
+    const hidden = () =>
+      document.hidden === true || document.visibilityState === "hidden";
+    const isRunning = () =>
+      Boolean(good && good.enabled && source.isRunning(good));
     const stopTimer = () => {
       clearTimeout(timer);
       timer = undefined;
@@ -61,6 +68,7 @@ export function useFindingHistoryState<T extends { enabled: true }>(
       const next = await source.load(findingId);
       inFlight = false;
       if (!active) return;
+      lastReadAt = Date.now();
       if (next) {
         good = next;
         failures = 0;
@@ -82,30 +90,42 @@ export function useFindingHistoryState<T extends { enabled: true }>(
     };
 
     // Polls, focus, visibility and reconnects join a read already in flight.
-    const refresh = () => {
+    const refresh = (options?: { throttleIdle?: boolean }) => {
       if (inFlight || hidden() || good?.enabled === false) return;
+      if (
+        options?.throttleIdle &&
+        good?.enabled === true &&
+        !source.isRunning(good) &&
+        Date.now() - lastReadAt < IDLE_FOCUS_THROTTLE_MS
+      ) {
+        return;
+      }
       void read();
     };
 
     const schedule = () => {
       if (hidden() || good?.enabled === false) return;
-      const delay =
-        good && source.isRunning(good)
-          ? RUNNING_POLL_MS
-          : !good && failures === 1
-            ? FIRST_RETRY_MS
-            : IDLE_POLL_MS;
-      timer = setTimeout(refresh, delay);
+      if (isRunning()) {
+        timer = setTimeout(() => refresh(), RUNNING_POLL_MS);
+        return;
+      }
+      if (!good) {
+        const delay =
+          failures === 1 ? FIRST_RETRY_MS : INITIAL_RETRY_BACKOFF_MS;
+        timer = setTimeout(() => refresh(), delay);
+      }
     };
 
+    const onFocusOrVisible = () => refresh({ throttleIdle: true });
+    const onOnline = () => refresh();
     const onVisibilityChange = () => {
       if (hidden()) stopTimer();
-      else refresh();
+      else onFocusOrVisible();
     };
 
     void read();
-    window.addEventListener("focus", refresh);
-    window.addEventListener("online", refresh);
+    window.addEventListener("focus", onFocusOrVisible);
+    window.addEventListener("online", onOnline);
     document.addEventListener("visibilitychange", onVisibilityChange);
     const unsubscribe = source.subscribe?.((changed) => {
       if (changed !== findingId) return;
@@ -116,8 +136,8 @@ export function useFindingHistoryState<T extends { enabled: true }>(
     return () => {
       active = false;
       stopTimer();
-      window.removeEventListener("focus", refresh);
-      window.removeEventListener("online", refresh);
+      window.removeEventListener("focus", onFocusOrVisible);
+      window.removeEventListener("online", onOnline);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       unsubscribe?.();
     };

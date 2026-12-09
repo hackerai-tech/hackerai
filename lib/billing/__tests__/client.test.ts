@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, jest } from "@jest/globals";
 
 import {
   cancelSubscription,
+  getSubscriptionCancellationStatus,
   redirectToBillingPortal,
 } from "@/lib/billing/client";
 
@@ -96,6 +97,30 @@ describe("billing client", () => {
           "content-type": "application/json",
         }),
       }),
+    );
+  });
+
+  it("honors browser private cache on normal status checks and bypasses cache with ?fresh=1", async () => {
+    const fetchMock = installFetchMock().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        hasActiveSubscription: true,
+        cancelAtPeriodEnd: false,
+      }),
+    } as Response);
+
+    await getSubscriptionCancellationStatus();
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/billing/subscription-status",
+      expect.objectContaining({ cache: "default" }),
+    );
+
+    await getSubscriptionCancellationStatus({ fresh: true });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/billing/subscription-status?fresh=1",
+      expect.objectContaining({ cache: "no-store" }),
     );
   });
 });

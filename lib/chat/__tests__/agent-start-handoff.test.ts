@@ -248,6 +248,13 @@ it("keeps the original run after a temporary status 503 and polls again on its c
     const onRunClosed = jest.fn();
     const response = await fetchAgentLongStream(init(), undefined, onRunClosed);
     await jest.advanceTimersByTimeAsync(0);
+    // Stream just opened: skip immediate t=0 poll and start on the 10s cadence.
+    expect(retrieveTriggerRunStatus).not.toHaveBeenCalled();
+    expect(onRunClosed).not.toHaveBeenCalled();
+
+    await jest.advanceTimersByTimeAsync(9_999);
+    expect(retrieveTriggerRunStatus).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
     expect(retrieveTriggerRunStatus).toHaveBeenCalledTimes(1);
     expect(onRunClosed).not.toHaveBeenCalled();
 

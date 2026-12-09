@@ -268,7 +268,7 @@ const AccountTab = () => {
   };
 
   const checkBilling = async () => {
-    const status = await getSubscriptionCancellationStatus();
+    const status = await getSubscriptionCancellationStatus({ fresh: true });
     setCancellationStatus({ ...status, subscription, billingScope });
     return status;
   };
