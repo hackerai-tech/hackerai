@@ -1314,6 +1314,98 @@ describe("SubagentsSidebar", () => {
     expect(loadMore).toHaveBeenCalledWith(20);
   });
 
+  it("keeps mounted feedback drafts intact while hiding a viewed tab with zero active queries", async () => {
+    const persistedMessage = {
+      message_id: "subagent-message-1",
+      sequence: 1,
+      role: "assistant",
+      parts: [{ type: "text", text: "Subagent final finding." }],
+      created_at: persistedAssistantCreatedAt,
+      updated_at: persistedAssistantCreatedAt,
+    };
+    mockUseQuery.mockImplementation((query, args) => {
+      if (args === "skip") return undefined;
+      if (query === "getOwned") return doneChild;
+      if (query === "getMessagesOwnedPaginated") return [persistedMessage];
+      return [];
+    });
+    const content = {
+      kind: "subagents" as const,
+      parentMessageId: "parent-message",
+      toolCallId: "tool-1",
+    };
+
+    const { rerender } = render(
+      <SubagentTabPanel
+        subagentId="sa_done"
+        content={content}
+        computerOpen={true}
+        shown={true}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Poor response" }));
+    const draftInput = await screen.findByPlaceholderText("What went wrong?");
+    fireEvent.change(draftInput, {
+      target: { value: "Missed secondary endpoint." },
+    });
+    expect(draftInput).toHaveValue("Missed secondary endpoint.");
+
+    // Switch away to another Computer tab: all queries and realtime must stop,
+    // while the transcript and unsent feedback draft stay mounted.
+    mockUseQuery.mockClear();
+    mockUseSubagentRealtime.mockClear();
+    rerender(
+      <SubagentTabPanel
+        subagentId="sa_done"
+        content={content}
+        computerOpen={true}
+        shown={false}
+      />,
+    );
+
+    expect(mockUseQuery).toHaveBeenCalledWith("getOwned", "skip");
+    expect(mockUseQuery).toHaveBeenCalledWith("listForParentMessage", "skip");
+    expect(mockUseQuery).toHaveBeenCalledWith(
+      "getMessagesOwnedPaginated",
+      "skip",
+    );
+    expect(mockUseQuery).not.toHaveBeenCalledWith(
+      "getOwned",
+      expect.objectContaining({ subagentId: "sa_done" }),
+    );
+    expect(mockUseQuery).not.toHaveBeenCalledWith(
+      "getMessagesOwnedPaginated",
+      expect.objectContaining({ subagentId: "sa_done" }),
+    );
+    expect(mockUseSubagentRealtime).not.toHaveBeenCalledWith(
+      expect.objectContaining({ enabled: true }),
+    );
+    expect(screen.getByPlaceholderText("What went wrong?")).toHaveValue(
+      "Missed secondary endpoint.",
+    );
+
+    // Returning to the tab re-subscribes without losing the unsent draft.
+    mockUseQuery.mockClear();
+    rerender(
+      <SubagentTabPanel
+        subagentId="sa_done"
+        content={content}
+        computerOpen={true}
+        shown={true}
+      />,
+    );
+    expect(mockUseQuery).toHaveBeenCalledWith("getOwned", {
+      subagentId: "sa_done",
+    });
+    expect(mockUseQuery).toHaveBeenCalledWith("getMessagesOwnedPaginated", {
+      subagentId: "sa_done",
+    });
+    expect(screen.getByPlaceholderText("What went wrong?")).toHaveValue(
+      "Missed secondary endpoint.",
+    );
+  });
+
   it("does not record abandonment when the resolved parent id changes", () => {
     let selectedChild = {
       ...activeChild,

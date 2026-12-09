@@ -91,7 +91,9 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
   >(null);
   const [continueCursor, setContinueCursor] = useState<string | null>(null);
   const loaderRef = useRef<HTMLDivElement>(null);
-  const chatsLoaderRef = useRef<HTMLDivElement>(null);
+  const [chatsLoaderEl, setChatsLoaderEl] = useState<HTMLDivElement | null>(
+    null,
+  );
   const observerRef = useRef<IntersectionObserver | null>(null);
   const chatsObserverRef = useRef<IntersectionObserver | null>(null);
   const searchGenerationRef = useRef(0);
@@ -265,6 +267,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
 
     // Only set up observer if we have chats and can load more, and no search query
     if (
+      chatsLoaderEl &&
       chatsQuery.status === "CanLoadMore" &&
       !debouncedQuery.trim() &&
       chats.length > 0
@@ -287,10 +290,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
         }
       }, options);
 
-      const currentLoader = chatsLoaderRef.current;
-      if (currentLoader) {
-        chatsObserverRef.current.observe(currentLoader);
-      }
+      chatsObserverRef.current.observe(chatsLoaderEl);
     }
 
     return () => {
@@ -305,6 +305,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
     chatsQuery.loadMore,
     chatsQuery.isLoading,
     chats.length,
+    chatsLoaderEl,
   ]);
 
   const handleChatClick = (chatId: string) => {
@@ -485,7 +486,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
                     chats.length > 0 &&
                     !chatsQuery.isLoading && (
                       <div
-                        ref={chatsLoaderRef}
+                        ref={setChatsLoaderEl}
                         className="flex justify-center py-4 text-muted-foreground"
                       >
                         <div className="text-sm">Scroll for more tasks...</div>

@@ -500,6 +500,44 @@ const SubagentTranscriptParts = memo(function SubagentTranscriptParts({
 
 const SUBAGENT_TRANSCRIPT_PAGE_SIZE = 20;
 
+const sameChildSummary = (a: ChildSummary, b: ChildSummary): boolean =>
+  a === b ||
+  (a.subagent_id === b.subagent_id &&
+    a.status === b.status &&
+    a.title === b.title &&
+    a.name === b.name &&
+    a.subtitle === b.subtitle &&
+    a.summary === b.summary &&
+    a.failure_reason === b.failure_reason &&
+    a.cancel_reason === b.cancel_reason &&
+    a.completed_at === b.completed_at &&
+    a.step_count === b.step_count &&
+    a.trigger_run_id === b.trigger_run_id &&
+    a.parent_message_id === b.parent_message_id);
+
+const samePersistedMessages = <
+  T extends {
+    message_id: Id<"subagent_messages">;
+    sequence: number;
+    updated_at: number;
+    feedback_type?: "positive" | "negative";
+    parts: unknown[];
+  },
+>(
+  a: T[],
+  b: T[],
+): boolean =>
+  a === b ||
+  (a.length === b.length &&
+    a.every(
+      (msg, index) =>
+        msg.message_id === b[index].message_id &&
+        msg.sequence === b[index].sequence &&
+        msg.updated_at === b[index].updated_at &&
+        msg.feedback_type === b[index].feedback_type &&
+        msg.parts.length === b[index].parts.length,
+    ));
+
 const Transcript = memo(function Transcript({
   child,
   sidebarContent,
@@ -517,7 +555,7 @@ const Transcript = memo(function Transcript({
     shown ? { subagentId: child.subagent_id } : "skip",
     { initialNumItems: SUBAGENT_TRANSCRIPT_PAGE_SIZE },
   );
-  const persisted = useMemo(
+  const livePersisted = useMemo(
     () =>
       !shown || persistedQuery.status === "LoadingFirstPage"
         ? undefined
@@ -526,13 +564,34 @@ const Transcript = memo(function Transcript({
           ),
     [persistedQuery.results, persistedQuery.status, shown],
   );
+  const [retainedPersisted, setRetainedPersisted] = useState<{
+    subagentId: string;
+    messages: NonNullable<typeof livePersisted>;
+  } | null>(null);
+  if (
+    livePersisted !== undefined &&
+    (retainedPersisted?.subagentId !== child.subagent_id ||
+      !samePersistedMessages(retainedPersisted.messages, livePersisted))
+  ) {
+    setRetainedPersisted({
+      subagentId: child.subagent_id,
+      messages: livePersisted,
+    });
+  }
+  const cachedPersisted =
+    retainedPersisted?.subagentId === child.subagent_id
+      ? retainedPersisted.messages
+      : undefined;
+  // Retain the last loaded transcript while hidden or re-subscribing so mounted
+  // feedback drafts survive tab switches with zero active WS subscriptions.
+  const persisted = livePersisted ?? cachedPersisted;
   const active = isActive(child.status);
   const hasPersistedAssistant = persisted?.some(
     (message) => message.role === "assistant",
   );
   const shouldReplayTerminalStream =
     child.status !== "canceled" &&
-    persisted !== undefined &&
+    livePersisted !== undefined &&
     !hasPersistedAssistant;
   const {
     message: liveMessage,
@@ -677,7 +736,7 @@ const Transcript = memo(function Transcript({
   ]);
 
   useEffect(() => {
-    if (!shown || persisted === undefined || resolvedTelemetrySent.current)
+    if (!shown || livePersisted === undefined || resolvedTelemetrySent.current)
       return;
     const hasActivity = visibleMessages.length > 0;
     const source = hasActivity
@@ -725,15 +784,11 @@ const Transcript = memo(function Transcript({
     child.subagent_id,
     hasPersistedAssistant,
     liveMessage,
-    persisted,
+    livePersisted,
     shown,
     state,
     visibleMessages.length,
   ]);
-
-  if (!shown) {
-    return null;
-  }
 
   if (persisted === undefined) {
     return (
@@ -1303,7 +1358,24 @@ export const SubagentTabPanel = ({
       ? { parentMessageId: content.parentMessageId }
       : "skip",
   ) as ChildSummary[] | undefined;
-  const selected = owned ?? matchRun(runs, subagentId) ?? null;
+  const liveSelected = owned ?? matchRun(runs, subagentId) ?? null;
+  const [retainedChild, setRetainedChild] = useState<{
+    subagentId: string;
+    child: ChildSummary;
+  } | null>(null);
+  if (
+    liveSelected &&
+    (retainedChild?.subagentId !== subagentId ||
+      !sameChildSummary(retainedChild.child, liveSelected))
+  ) {
+    setRetainedChild({ subagentId, child: liveSelected });
+  }
+  const cachedSelected =
+    retainedChild?.subagentId === subagentId ? retainedChild.child : null;
+  // Keep an already-viewed tab mounted while hidden or re-subscribing so
+  // unsent FeedbackInput drafts survive tab switches with zero WS traffic.
+  const selected =
+    liveSelected ?? (owned === undefined ? cachedSelected : null);
   useSubagentDetailTelemetry(selected, shown, computerOpen);
   const resolvedId = selected?.subagent_id;
   const resolvedParentId = selected?.parent_message_id;
@@ -1335,7 +1407,7 @@ export const SubagentTabPanel = ({
       Close tab
     </button>
   );
-  if (!shown) {
+  if (!shown && !cachedSelected) {
     return null;
   }
   if (!selected) {

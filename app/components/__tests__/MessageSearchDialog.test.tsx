@@ -329,4 +329,59 @@ describe("MessageSearchDialog", () => {
     expect(mockUseChats).toHaveBeenCalledWith(false);
     expect(mockUseChats).not.toHaveBeenCalledWith(true);
   });
+
+  it("attaches the chat pagination observer when a closed dialog opens with a shared CanLoadMore list", async () => {
+    const observe = jest.fn();
+    let intersectionCallback: IntersectionObserverCallback | undefined;
+    global.IntersectionObserver = jest.fn(
+      (callback: IntersectionObserverCallback) => {
+        intersectionCallback = callback;
+        return {
+          disconnect: jest.fn(),
+          observe,
+          unobserve: jest.fn(),
+        } as unknown as IntersectionObserver;
+      },
+    ) as unknown as typeof IntersectionObserver;
+
+    const loadMore = jest.fn();
+    const sharedChatList = {
+      results: [
+        {
+          _id: "doc-shared",
+          id: "chat-shared",
+          title: "Shared layout task",
+          update_time: Date.now(),
+        },
+      ],
+      status: "CanLoadMore" as const,
+      loadMore,
+      isLoading: false,
+    };
+
+    const { rerender } = render(
+      <ChatLayoutListsProvider chatListData={sharedChatList as any}>
+        <MessageSearchDialog isOpen={false} onClose={jest.fn()} />
+      </ChatLayoutListsProvider>,
+    );
+    expect(observe).not.toHaveBeenCalled();
+
+    rerender(
+      <ChatLayoutListsProvider chatListData={sharedChatList as any}>
+        <MessageSearchDialog isOpen={true} onClose={jest.fn()} />
+      </ChatLayoutListsProvider>,
+    );
+
+    const loader = screen.getByText("Scroll for more tasks...").parentElement;
+    expect(loader).not.toBeNull();
+    expect(observe).toHaveBeenCalledWith(loader);
+
+    await act(async () => {
+      intersectionCallback?.(
+        [{ isIntersecting: true } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+    });
+    expect(loadMore).toHaveBeenCalledWith(8);
+  });
 });
