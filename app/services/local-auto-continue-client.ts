@@ -39,23 +39,19 @@ export function createDesktopReturnReporter({
   let awaiting: string | null = null;
   // The waiting stop and connection last reported, so each is reported once.
   let reportedFor: string | null = null;
-  const timers = new Set<Timer>();
+  let timers: Timer[] = [];
   const stopReporting = () => {
     for (const timer of timers) cancel(timer);
-    timers.clear();
-  };
-  const scheduleReport = (connectionId: string, delay: number) => {
-    const timer = schedule(() => {
-      timers.delete(timer);
-      void report(connectionId).catch(() => undefined);
-    }, delay);
-    timers.add(timer);
+    timers = [];
   };
   const reportReturn = (connectionId: string) => {
     if (awaiting) reportedFor = `${awaiting}\n${connectionId}`;
     stopReporting();
-    for (const delay of DESKTOP_RETURN_REPORT_DELAYS_MS)
-      scheduleReport(connectionId, delay);
+    timers = DESKTOP_RETURN_REPORT_DELAYS_MS.map((delay) =>
+      schedule(() => {
+        void report(connectionId).catch(() => undefined);
+      }, delay),
+    );
   };
   const reportWaitingStop = () => {
     if (!awaiting || !connected) return;
@@ -91,8 +87,8 @@ export function createDesktopReturnReporter({
       if (connected !== connectionId || readyConnection === connectionId)
         return;
       readyConnection = connectionId;
-      // The earlier reports may have run before the backend was ready.
-      if (awaiting && timers.size === 0) scheduleReport(connectionId, 0);
+      // Give this stop one full report window after registration is ready.
+      if (awaiting) reportReturn(connectionId);
     },
     /** The server's newest stop waiting for this computer, or none. */
     onAwaitingStop(stoppedRunId: string | null) {
