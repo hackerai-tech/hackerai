@@ -160,6 +160,91 @@ it("strips data-terminal parts and providerMetadata (incl. openrouter.reasoning_
   });
 });
 
+it("preserves streamed data-terminal stdout on completed tools with empty output without altering non-empty outputs", () => {
+  const message = {
+    id: "run_current",
+    role: "assistant",
+    parts: [
+      {
+        type: "tool-run_terminal_cmd",
+        toolCallId: "call-empty-error",
+        state: "output-available",
+        input: { command: "nmap -sV target" },
+        output: {
+          result: {
+            exitCode: 1,
+            output: "",
+            error: "Command wait timed out",
+            executionOutcome: "unknown",
+          },
+        },
+      },
+      {
+        type: "data-terminal",
+        data: { toolCallId: "call-empty-error", terminal: "80/tcp open\n" },
+      },
+      {
+        type: "data-terminal",
+        data: { toolCallId: "call-empty-error", terminal: "443/tcp open\n" },
+      },
+      {
+        type: "tool-shell",
+        toolCallId: "call-shell-empty",
+        state: "output-error",
+        input: { action: "exec", command: "id" },
+        output: { output: "", exitCode: 1 },
+        errorText: "wait failed",
+      },
+      {
+        type: "data-terminal",
+        data: { toolCallId: "call-shell-empty", terminal: "uid=0(root)\n" },
+      },
+      {
+        type: "tool-run_terminal_cmd",
+        toolCallId: "call-authoritative",
+        state: "output-available",
+        input: { command: "echo ok" },
+        output: { result: { exitCode: 0, output: "authoritative output\n" } },
+      },
+      {
+        type: "data-terminal",
+        data: { toolCallId: "call-authoritative", terminal: "stale chunk\n" },
+      },
+    ],
+  } as unknown as ChatMessage;
+
+  const result = snapshot([message], "run_current");
+  expect(result).toBeDefined();
+  expect(JSON.stringify(result)).not.toContain("data-terminal");
+
+  const emptyErrorTool = result!.parts.find(
+    (part: any) => part.toolCallId === "call-empty-error",
+  ) as any;
+  expect(emptyErrorTool.output).toEqual({
+    result: {
+      exitCode: 1,
+      output: "80/tcp open\n443/tcp open\n",
+      error: "Command wait timed out",
+      executionOutcome: "unknown",
+    },
+  });
+
+  const emptyShellTool = result!.parts.find(
+    (part: any) => part.toolCallId === "call-shell-empty",
+  ) as any;
+  expect(emptyShellTool.output).toEqual({
+    output: "uid=0(root)\n",
+    exitCode: 1,
+  });
+
+  const authoritativeTool = result!.parts.find(
+    (part: any) => part.toolCallId === "call-authoritative",
+  ) as any;
+  expect(authoritativeTool.output).toEqual({
+    result: { exitCode: 0, output: "authoritative output\n" },
+  });
+});
+
 describe("persisted-message partial-save gating", () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());

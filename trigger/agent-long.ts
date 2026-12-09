@@ -2329,12 +2329,48 @@ export const agentLongTask = task({
         sandboxPreference,
       });
       const truncatedMessages = fetched.truncatedMessages;
-      let messagesForProcessing =
-        localDesktopAttachmentsPrepared && messages.length > 0
-          ? messages
-          : truncatedMessages.length
-            ? truncatedMessages
-            : messages;
+      let messagesForProcessing: UIMessage[];
+      if (localDesktopAttachmentsPrepared && messages.length > 0) {
+        if (truncatedMessages.length > 0) {
+          // Prepared payloads may contain only the user message(s) carrying
+          // restageable local-desktop paths. Merge prepared user messages into
+          // authoritative fetched history by ID so earlier turns are preserved,
+          // and append only an unseen trailing user message if not yet fetched.
+          const preparedUserById = new Map<string, UIMessage>();
+          for (const message of messages) {
+            if (message.role === "user") {
+              preparedUserById.set(message.id, message);
+            }
+          }
+          const storedIds = new Set(truncatedMessages.map((m) => m.id));
+          let lastMatchedIndex = -1;
+          messages.forEach((message, index) => {
+            if (storedIds.has(message.id)) lastMatchedIndex = index;
+          });
+          const mergedHistory = truncatedMessages.map((stored) =>
+            stored.role === "user"
+              ? (preparedUserById.get(stored.id) ?? stored)
+              : stored,
+          );
+          const unseenTail = messages
+            .slice(lastMatchedIndex + 1)
+            .filter((message) => {
+              if (storedIds.has(message.id)) return false;
+              storedIds.add(message.id);
+              return true;
+            });
+          messagesForProcessing =
+            unseenTail.length > 0
+              ? [...mergedHistory, ...unseenTail]
+              : mergedHistory;
+        } else {
+          messagesForProcessing = messages;
+        }
+      } else {
+        messagesForProcessing = truncatedMessages.length
+          ? truncatedMessages
+          : messages;
+      }
       if (
         goalContinuationMessage &&
         !messagesForProcessing.some((m) => m.id === goalContinuationMessage.id)

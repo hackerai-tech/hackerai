@@ -13,6 +13,129 @@ type AgentLongPartialSaveMessage = {
   generationTimeMs?: number;
 };
 
+const TERMINAL_TOOL_TYPES = new Set([
+  "tool-run_terminal_cmd",
+  "tool-interact_terminal_session",
+  "tool-shell",
+]);
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value && typeof value === "object" && !Array.isArray(value));
+
+const hasCapturedTerminalOutput = (output: unknown): boolean => {
+  if (typeof output === "string") return output.length > 0;
+  if (!isRecord(output)) return false;
+  if (typeof output.output === "string" && output.output.length > 0) {
+    return true;
+  }
+  const result = output.result;
+  if (!isRecord(result)) return false;
+  if (typeof result.output === "string" && result.output.length > 0) {
+    return true;
+  }
+  const stdout = typeof result.stdout === "string" ? result.stdout : "";
+  const stderr = typeof result.stderr === "string" ? result.stderr : "";
+  return (stdout + stderr).length > 0;
+};
+
+/**
+ * Backfills streamed `data-terminal` stdout into completed/errored terminal
+ * tool parts that have no captured output (e.g. a cloud wait failure returning
+ * `output: ""`) before `normalizeMessages` strips the `data-terminal` chunks.
+ * Non-empty completed tool outputs remain authoritative and untouched.
+ */
+const backfillEmptyCompletedTerminalOutputs = (
+  message: ChatMessage,
+): ChatMessage => {
+  if (!message.parts || message.parts.length === 0) return message;
+
+  const terminalDataMap = new Map<string, string>();
+  for (const part of message.parts) {
+    if (!isRecord(part)) continue;
+    const record = part as Record<string, unknown>;
+    if (record.type !== "data-terminal") continue;
+    const data = record.data;
+    if (!isRecord(data) || typeof data.toolCallId !== "string") continue;
+    const chunk = typeof data.terminal === "string" ? data.terminal : "";
+    if (!chunk) continue;
+    terminalDataMap.set(
+      data.toolCallId,
+      (terminalDataMap.get(data.toolCallId) ?? "") + chunk,
+    );
+  }
+  if (terminalDataMap.size === 0) return message;
+
+  let changed = false;
+  const nextParts = message.parts.map((part) => {
+    if (!isRecord(part)) return part;
+    const record = part as Record<string, unknown>;
+    if (
+      typeof record.type !== "string" ||
+      !TERMINAL_TOOL_TYPES.has(record.type) ||
+      typeof record.toolCallId !== "string"
+    ) {
+      return part;
+    }
+    if (
+      record.state !== "output-available" &&
+      record.state !== "output-error"
+    ) {
+      return part;
+    }
+    if (hasCapturedTerminalOutput(record.output)) return part;
+    const streamedOutput = terminalDataMap.get(record.toolCallId);
+    if (!streamedOutput) return part;
+
+    changed = true;
+    if (record.type === "tool-shell") {
+      return {
+        ...record,
+        output: {
+          ...(isRecord(record.output) ? record.output : {}),
+          output: streamedOutput,
+        },
+      };
+    }
+
+    if (isRecord(record.output) && isRecord(record.output.result)) {
+      return {
+        ...record,
+        output: {
+          ...record.output,
+          result: {
+            ...record.output.result,
+            output: streamedOutput,
+          },
+        },
+      };
+    }
+
+    if (isRecord(record.output) && "output" in record.output) {
+      return {
+        ...record,
+        output: {
+          ...record.output,
+          output: streamedOutput,
+        },
+      };
+    }
+
+    return {
+      ...record,
+      output: {
+        ...(isRecord(record.output) ? record.output : {}),
+        result: {
+          output: streamedOutput,
+        },
+      },
+    };
+  });
+
+  return changed
+    ? { ...message, parts: nextParts as ChatMessage["parts"] }
+    : message;
+};
+
 const stripProviderMetadataFromParts = (
   parts: ChatMessage["parts"],
 ): ChatMessage["parts"] => {
@@ -97,11 +220,15 @@ export const getLatestAgentLongAssistantMessageForPartialSave = (
     return undefined;
   }
 
-  // Merge streaming data-terminal chunks into any incomplete terminal tool
-  // and remove redundant data-terminal parts and provider metadata
-  // (including openrouter.reasoning_details) before uploading a fallback save.
+  // Preserve streamed data-terminal stdout for completed/errored terminal
+  // tools that returned empty output (e.g. cloud wait failure), then merge
+  // remaining chunks into incomplete terminal tools and strip data-terminal
+  // parts and provider metadata (including openrouter.reasoning_details).
+  const withTerminalFallback =
+    backfillEmptyCompletedTerminalOutputs(withoutHeartbeats);
   const normalized =
-    normalizeMessages([withoutHeartbeats]).messages[0] ?? withoutHeartbeats;
+    normalizeMessages([withTerminalFallback]).messages[0] ??
+    withTerminalFallback;
   const cleanedParts = stripProviderMetadataFromParts(normalized.parts ?? []);
   if (cleanedParts.length === 0) return undefined;
 

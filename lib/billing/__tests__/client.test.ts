@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
 
 import {
+  SUBSCRIPTION_STATUS_CACHE_TTL_MS,
   cancelSubscription,
   getSubscriptionCancellationStatus,
+  invalidateSubscriptionStatusCache,
+  keepSubscription,
   redirectToBillingPortal,
 } from "@/lib/billing/client";
 
@@ -32,6 +35,7 @@ describe("billing client", () => {
       Reflect.deleteProperty(globalThis, "fetch");
     }
 
+    invalidateSubscriptionStatusCache(0);
     jest.restoreAllMocks();
   });
 
@@ -121,6 +125,68 @@ describe("billing client", () => {
       2,
       "/api/billing/subscription-status?fresh=1",
       expect.objectContaining({ cache: "no-store" }),
+    );
+  });
+
+  it("forces fresh no-store status checks for the cache TTL after a billing mutation", async () => {
+    let now = 1_700_000_000_000;
+    jest.spyOn(Date, "now").mockImplementation(() => now);
+    const fetchMock = installFetchMock().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        hasActiveSubscription: true,
+        cancelAtPeriodEnd: true,
+      }),
+    } as Response);
+
+    // Ordinary read uses browser cache.
+    await getSubscriptionCancellationStatus();
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/billing/subscription-status",
+      expect.objectContaining({ cache: "default" }),
+    );
+
+    // Failed mutation must not invalidate the cache window.
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: "temporary error" }),
+    } as Response);
+    await expect(keepSubscription()).rejects.toThrow("temporary error");
+    await getSubscriptionCancellationStatus();
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      "/api/billing/subscription-status",
+      expect.objectContaining({ cache: "default" }),
+    );
+
+    // Successful mutation bypasses private cache for the full 180s TTL.
+    await keepSubscription();
+    now += 30_000;
+    await getSubscriptionCancellationStatus();
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      5,
+      "/api/billing/subscription-status?fresh=1",
+      expect.objectContaining({ cache: "no-store" }),
+    );
+
+    // A second read within the TTL still bypasses the pre-mutation cache entry.
+    now += 60_000;
+    await getSubscriptionCancellationStatus();
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      6,
+      "/api/billing/subscription-status?fresh=1",
+      expect.objectContaining({ cache: "no-store" }),
+    );
+
+    // Once the TTL elapses, ordinary unchanged reads resume private caching.
+    now += SUBSCRIPTION_STATUS_CACHE_TTL_MS;
+    await getSubscriptionCancellationStatus();
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      7,
+      "/api/billing/subscription-status",
+      expect.objectContaining({ cache: "default" }),
     );
   });
 });

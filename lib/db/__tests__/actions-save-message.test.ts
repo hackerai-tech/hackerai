@@ -3329,6 +3329,46 @@ describe("getMessagesByChatId", () => {
     ]);
   });
 
+  it("rejects minimal-payload local-desktop regeneration when authoritative Convex history cannot be read", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const user1WithLocalPath = {
+      id: "user-1",
+      role: "user" as const,
+      parts: [
+        { type: "text" as const, text: "scan target" },
+        {
+          type: "file" as const,
+          mediaType: "text/plain",
+          url: "",
+          storage: "local-desktop",
+          localAttachmentId: "fixture",
+          localPath: "/fixtures/notes.txt",
+        },
+      ],
+    };
+    const user2 = {
+      id: "user-2",
+      role: "user" as const,
+      parts: [{ type: "text" as const, text: "summarize the findings above" }],
+    };
+
+    mockQuery
+      .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" })
+      .mockRejectedValue(new Error("Convex backend unavailable"));
+
+    await expect(
+      getMessagesByChatId({
+        chatId: "chat-1",
+        userId: "user-1",
+        subscription: "pro",
+        mode: "ask",
+        regenerate: true,
+        newMessages: [user1WithLocalPath, user2],
+        useClientMessagesForRegenerate: true,
+      }),
+    ).rejects.toThrow(/messages\.getMessagesPageForBackend|database/i);
+  });
+
   it("does not append client history older than the fetched page", async () => {
     const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
     const message = (id: string) => ({

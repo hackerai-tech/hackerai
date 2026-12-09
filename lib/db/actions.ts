@@ -2228,7 +2228,10 @@ export async function getMessagesByChatId({
           db_error_data: getErrorData(error),
         });
 
-        if (newMessages.length === 0) {
+        if (
+          newMessages.length === 0 ||
+          shouldMergeClientMessagesForRegenerate
+        ) {
           throw databaseError("messages.getMessagesPageForBackend", error, {
             chat_id: chatId,
             user_id: userId,
@@ -2236,9 +2239,6 @@ export async function getMessagesByChatId({
             regenerate: !!regenerate,
             new_messages_count: newMessages.length,
           });
-        }
-        if (shouldMergeClientMessagesForRegenerate) {
-          existingMessages = newMessages;
         }
       }
     }

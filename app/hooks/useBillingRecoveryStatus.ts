@@ -24,6 +24,15 @@ export function hasActiveBillingRecoveryIssue(
   );
 }
 
+function isConfirmedHealthyBillingStatus(
+  status: SubscriptionCancellationStatus | undefined,
+  error: unknown,
+): boolean {
+  return (
+    status !== undefined && !error && !hasActiveBillingRecoveryIssue(status)
+  );
+}
+
 function hasImmediateBillingRefreshQueryParam(): boolean {
   if (typeof window === "undefined") return false;
   try {
@@ -94,31 +103,35 @@ export function useBillingRecoveryStatus(enabled: boolean) {
   );
 
   const dataRef = useLatestRef(swr.data);
+  const errorRef = useLatestRef(swr.error);
   const mutateRef = useLatestRef(swr.mutate);
 
   useEffect(() => {
     if (!trackingKey || typeof window === "undefined") return;
     const onFocus = () => {
       const immediate = hasImmediateBillingRefreshQueryParam();
-      const activeIssue = hasActiveBillingRecoveryIssue(dataRef.current);
+      const confirmedHealthy = isConfirmedHealthyBillingStatus(
+        dataRef.current,
+        errorRef.current,
+      );
       const throttleMs = immediate
         ? 0
-        : activeIssue
-          ? ACTIVE_BILLING_ISSUE_FOCUS_THROTTLE_MS
-          : HEALTHY_BILLING_FOCUS_THROTTLE_MS;
+        : confirmedHealthy
+          ? HEALTHY_BILLING_FOCUS_THROTTLE_MS
+          : ACTIVE_BILLING_ISSUE_FOCUS_THROTTLE_MS;
       const timestamps = getScopeTimestampMap(cache);
       const now = Date.now();
       const lastCheckedAt = timestamps.get(trackingKey) ?? 0;
       if (now - lastCheckedAt < throttleMs) return;
       timestamps.set(trackingKey, now);
-      if (immediate || activeIssue) {
+      if (immediate || !confirmedHealthy) {
         getFreshBypassSet(cache).add(trackingKey);
       }
       void mutateRef.current();
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [cache, dataRef, mutateRef, trackingKey]);
+  }, [cache, dataRef, errorRef, mutateRef, trackingKey]);
 
   return swr;
 }
@@ -174,7 +187,13 @@ export function useChatBillingRecoveryStatus(
       return getChatRecoveryStatus(forceFresh ? { fresh: true } : undefined);
     },
     {
-      dedupingInterval: immediateRefresh ? 0 : minIntervalMs,
+      // Keep SWR's internal deduping window bounded to the active recovery
+      // interval so a first fetch that resolves to an active payment issue or
+      // error never pins FETCH[key] for 30 minutes across remounts.
+      dedupingInterval: immediateRefresh
+        ? 0
+        : Math.min(minIntervalMs, ACTIVE_BILLING_ISSUE_FOCUS_THROTTLE_MS),
+      revalidateIfStale: false,
       refreshInterval: 0,
       shouldRetryOnError: false,
       revalidateOnFocus: false,
@@ -183,6 +202,7 @@ export function useChatBillingRecoveryStatus(
   );
 
   const dataRef = useLatestRef(swr.data);
+  const errorRef = useLatestRef(swr.error);
   const mutateRef = useLatestRef(swr.mutate);
 
   const checkFresh = useCallback(() => {
@@ -195,27 +215,38 @@ export function useChatBillingRecoveryStatus(
 
   useEffect(() => {
     if (!trackingKey || typeof window === "undefined") return;
-    const onFocus = () => {
+    const maybeRevalidate = () => {
       const immediate = hasImmediateBillingRefreshQueryParam();
-      const activeIssue = hasActiveBillingRecoveryIssue(dataRef.current);
+      const confirmedHealthy = isConfirmedHealthyBillingStatus(
+        dataRef.current,
+        errorRef.current,
+      );
       const throttleMs = immediate
         ? 0
-        : activeIssue
-          ? Math.min(minIntervalMs, ACTIVE_BILLING_ISSUE_FOCUS_THROTTLE_MS)
-          : minIntervalMs;
+        : confirmedHealthy
+          ? minIntervalMs
+          : Math.min(minIntervalMs, ACTIVE_BILLING_ISSUE_FOCUS_THROTTLE_MS);
       const timestamps = getScopeTimestampMap(cache);
       const now = Date.now();
       const lastCheckedAt = timestamps.get(trackingKey) ?? 0;
       if (now - lastCheckedAt < throttleMs) return;
       timestamps.set(trackingKey, now);
-      if (immediate || activeIssue) {
+      if (immediate || !confirmedHealthy) {
         getFreshBypassSet(cache).add(trackingKey);
       }
       void mutateRef.current();
     };
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [cache, dataRef, minIntervalMs, mutateRef, trackingKey]);
+
+    // SWR already runs the initial fetch when cached data is undefined; for
+    // remounts with cached data, enforce the confirmed-healthy vs active-issue
+    // interval so active payment notices refresh within 30s on route return.
+    if (dataRef.current !== undefined) {
+      maybeRevalidate();
+    }
+
+    window.addEventListener("focus", maybeRevalidate);
+    return () => window.removeEventListener("focus", maybeRevalidate);
+  }, [cache, dataRef, errorRef, minIntervalMs, mutateRef, trackingKey]);
 
   return {
     ...swr,

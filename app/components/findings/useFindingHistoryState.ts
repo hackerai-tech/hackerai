@@ -95,10 +95,20 @@ export function useFindingHistoryState<T extends { enabled: true }>(
       if (
         options?.throttleIdle &&
         good?.enabled === true &&
-        !source.isRunning(good) &&
-        Date.now() - lastReadAt < IDLE_FOCUS_THROTTLE_MS
+        !source.isRunning(good)
       ) {
-        return;
+        const remaining = IDLE_FOCUS_THROTTLE_MS - (Date.now() - lastReadAt);
+        if (remaining > 0) {
+          // Defer a throttled visibility/focus return once for the remaining
+          // window instead of discarding it, cancelled on hide or cleanup.
+          if (!timer) {
+            timer = setTimeout(() => {
+              timer = undefined;
+              refresh();
+            }, remaining);
+          }
+          return;
+        }
       }
       void read();
     };
