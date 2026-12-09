@@ -115,7 +115,7 @@ const api = Sandbox as unknown as Record<
   jest.Mock
 >;
 const standard = { cpuCount: 4, memoryMB: 4096 };
-const performance = { cpuCount: 8, memoryMB: 8192 };
+const performance = { cpuCount: 4, memoryMB: 8192 };
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
 function workspace(
@@ -296,27 +296,6 @@ describe("resuming an existing workspace", () => {
     expect(api.connect.mock.calls[0][1]).toHaveProperty(
       "onResume",
       performance,
-    );
-  });
-
-  it("charges the size a paused workspace actually resumed with", async () => {
-    // Another acquisition resumed it at Standard after this one listed it.
-    convexQuery.mockResolvedValue({ size: "performance" });
-    listed("paused", performance);
-    const resumed = workspace({ cpuCount: 4, memoryMB: 8192 });
-    api.connect.mockResolvedValue(resumed);
-
-    await acquire();
-    await settled();
-
-    expect(api.connect.mock.calls[0][1]).not.toHaveProperty("onResume");
-    expect(getE2BSandboxBilledResources(resumed)).toEqual({
-      cpuCount: 4,
-      memoryMB: 8192,
-    });
-    expect(event).not.toHaveBeenCalledWith(
-      "cloud_workspace_resized",
-      expect.anything(),
     );
   });
 

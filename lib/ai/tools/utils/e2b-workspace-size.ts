@@ -1,8 +1,8 @@
 /**
- * Cloud workspace sizes. Templates are built at the standard size with the
- * performance size as their ceiling. E2B applies a new size only when it
- * creates or resumes a workspace: CPU can go up or down, memory only up.
- * Workspaces from older fixed-size builds keep their size.
+ * Cloud workspace sizes. Templates are built at the standard size and can
+ * grow to the ceiling. E2B applies a new size only when it creates or resumes
+ * a workspace: CPU can go up or down, memory only up. Workspaces from older
+ * fixed-size builds keep their size.
  */
 export type CloudWorkspaceSize = "standard" | "performance";
 
@@ -12,11 +12,19 @@ export type WorkspaceResources = { cpuCount: number; memoryMB: number };
 
 export const CLOUD_WORKSPACE_SIZES = {
   standard: { cpuCount: 4, memoryMB: 4096 },
-  performance: { cpuCount: 8, memoryMB: 8192 },
+  // Failures are memory, not CPU, so Performance adds only memory.
+  performance: { cpuCount: 4, memoryMB: 8192 },
 } as const satisfies Record<CloudWorkspaceSize, WorkspaceResources>;
 
-/** The template ceiling: the largest size any workspace can reach. */
-export const CLOUD_WORKSPACE_MAX_RESOURCES = CLOUD_WORKSPACE_SIZES.performance;
+/**
+ * The template ceiling: the largest size any workspace can reach. CPU keeps
+ * headroom beyond the offered sizes, since only workspaces created from a
+ * template can use its ceiling.
+ */
+export const CLOUD_WORKSPACE_MAX_RESOURCES = {
+  cpuCount: 8,
+  memoryMB: 8192,
+} as const satisfies WorkspaceResources;
 
 /** Template build sizes: workspaces start standard and can grow to the ceiling. */
 export const CLOUD_WORKSPACE_TEMPLATE_RESOURCES = {

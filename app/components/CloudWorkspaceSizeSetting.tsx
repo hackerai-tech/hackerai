@@ -98,10 +98,8 @@ export function CloudWorkspaceSizeSetting() {
             Cloud workspace size
           </div>
           <div id={descriptionId} className="text-sm text-muted-foreground">
-            Performance doubles CPU and memory for heavy builds and scans, and
-            sandbox time counts about twice as much toward your usage. Applies
-            the next time your workspace starts or resumes. Older workspaces
-            keep their size and are charged as Standard.
+            Performance doubles memory, and workspace time counts about 25% more
+            toward usage. Applies when your workspace next starts.
           </div>
         </div>
         <Select

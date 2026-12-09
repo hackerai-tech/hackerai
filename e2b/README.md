@@ -84,7 +84,7 @@ only grows. A workspace created from an earlier, fixed-size build keeps its size
 for life, and E2B refuses a new size with HTTP 400 before resuming anything.
 
 With the `cloud-workspace-resizing` flag on, a paid user can choose Standard
-(4 vCPU, 4 GB) or Performance (8 vCPU, 8 GB) in Settings → Agents. A paused
+(4 vCPU, 4 GB) or Performance (4 vCPU, 8 GB) in Settings → Agents. A paused
 workspace resumes at the chosen size, and a new one is created at it. After
 Linux kills a process for lack of memory (`oom_kill` in `/proc/vmstat`), the
 workspace's next resume grows its memory to 8192 MiB. Sandbox time is charged

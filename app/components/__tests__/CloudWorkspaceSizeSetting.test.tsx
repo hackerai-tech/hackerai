@@ -51,7 +51,7 @@ it("saves Performance and explains when it applies", async () => {
   fireEvent.keyDown(select, { key: "Enter" });
   fireEvent.click(
     await screen.findByRole("option", {
-      name: "Performance · 8 vCPU, 8 GB",
+      name: "Performance · 4 vCPU, 8 GB",
     }),
   );
   expect(save).toHaveBeenCalledWith({ size: "performance" });
@@ -74,7 +74,7 @@ it("returns to the saved size when saving fails", async () => {
   });
   fireEvent.keyDown(select, { key: "Enter" });
   fireEvent.click(
-    await screen.findByRole("option", { name: "Performance · 8 vCPU, 8 GB" }),
+    await screen.findByRole("option", { name: "Performance · 4 vCPU, 8 GB" }),
   );
   await waitFor(() => expect(toast.error).toHaveBeenCalled());
   await waitFor(() => expect(select).toBeEnabled());

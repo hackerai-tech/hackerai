@@ -11,9 +11,9 @@ describe("E2B runtime cost", () => {
     );
   });
 
-  it("charges the performance 8 vCPU / 8 GiB workspace twice that", () => {
+  it("charges the performance 4 vCPU / 8 GiB workspace about a quarter more", () => {
     expect(
       perHour(e2bCostPerMs(CLOUD_WORKSPACE_SIZES.performance)),
-    ).toBeCloseTo(0.5328, 10);
+    ).toBeCloseTo(0.3312, 10);
   });
 });
