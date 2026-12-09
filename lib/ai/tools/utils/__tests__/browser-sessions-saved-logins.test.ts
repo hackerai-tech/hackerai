@@ -302,4 +302,155 @@ describe("saved logins in the browser owner", () => {
     ).resolves.toEqual({ url: null, marker: null });
     await owner.cleanup();
   });
+
+  it("re-reads handoff ownership after a pending login save so a takeover during save blocks tools", async () => {
+    let phase: "save_pending" | "human_during_save" | "agent_resumed" =
+      "save_pending";
+    const query = jest.fn(async () => {
+      if (phase === "save_pending") {
+        return { runActive: true, state: "agent", loginSavePending: true };
+      }
+      if (phase === "human_during_save") {
+        return { runActive: true, state: "human", loginSavePending: false };
+      }
+      return { runActive: true, state: "agent", loginSavePending: false };
+    });
+    jest.mocked(getConvexClient).mockReturnValue({
+      query,
+      mutation: jest.fn(async () => true),
+    } as never);
+    const owner = new BrowserSessions(scope);
+    const sandbox = {
+      sandboxId: "sandbox_takeover",
+      commands: {
+        run: jest.fn(async () => ({ exitCode: 0, stdout: "/usr/bin" })),
+      },
+    } as unknown as AnySandbox;
+    await owner.prepare(sandbox, "internal");
+
+    let finishSave!: () => void;
+    const saveStarted = new Promise<void>((resolve) => {
+      owner.setLoginSaveHandler(async () => {
+        resolve();
+        await new Promise<void>((done) => (finishSave = done));
+        phase = "human_during_save";
+        return "settled";
+      });
+    });
+
+    let admitted = false;
+    const gatePromise = owner.waitForAgentControl().then(() => {
+      admitted = true;
+    });
+    await saveStarted;
+    finishSave();
+    // Flush microtasks: after the save finishes, waitForAgentControl must
+    // re-read Convex, see state === "human", and NOT admit work yet.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(admitted).toBe(false);
+    expect(query.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    phase = "agent_resumed";
+    await gatePromise;
+    expect(admitted).toBe(true);
+    await owner.cleanup();
+  });
+
+  it("does not claim or export a pending login save while the user still controls the browser", async () => {
+    let state: "human" | "resuming" | "agent" = "human";
+    let pending = true;
+    jest.mocked(getConvexClient).mockReturnValue({
+      query: jest.fn(async () => {
+        const current = {
+          runActive: true,
+          state,
+          loginSavePending: pending,
+        };
+        if (state === "human") state = "resuming";
+        else if (state === "resuming") state = "agent";
+        return current;
+      }),
+      mutation: jest.fn(async () => true),
+    } as never);
+    const owner = new BrowserSessions(scope);
+    const sandbox = {
+      sandboxId: "sandbox_human_wait",
+      commands: {
+        run: jest.fn(async () => ({ exitCode: 0, stdout: "/usr/bin" })),
+      },
+    } as unknown as AnySandbox;
+    await owner.prepare(sandbox, "internal");
+    const statesAtSave: string[] = [];
+    owner.setLoginSaveHandler(async () => {
+      statesAtSave.push(state);
+      pending = false;
+      return "settled";
+    });
+    await owner.waitForAgentControl();
+    expect(statesAtSave).toEqual(["agent"]);
+    await owner.cleanup();
+  });
+
+  it("runs a replacement browser session's pending save even when an earlier session's save is in flight", async () => {
+    const activeBySession = new Map<string, boolean>();
+    const pendingBySession = new Map<string, boolean>();
+    const registeredIds: string[] = [];
+    jest.mocked(getConvexClient).mockReturnValue({
+      query: jest.fn(async (_ref, args: { sessionId: string }) => ({
+        runActive: activeBySession.get(args.sessionId) ?? false,
+        state: "agent",
+        loginSavePending: pendingBySession.get(args.sessionId) ?? false,
+      })),
+      mutation: jest.fn(async (ref, args: { sessionId?: string }) => {
+        if (
+          getFunctionName(ref as never) ===
+            "browserHandoffs:registerForBackend" &&
+          args.sessionId
+        ) {
+          registeredIds.push(args.sessionId);
+        }
+        return true;
+      }),
+    } as never);
+    const owner = new BrowserSessions(scope);
+    const makeSandbox = (sandboxId: string) =>
+      ({
+        sandboxId,
+        commands: {
+          run: jest.fn(async () => ({ exitCode: 0, stdout: "/usr/bin" })),
+        },
+      }) as unknown as AnySandbox;
+    await owner.prepare(makeSandbox("sandbox_a"), "internal");
+    await owner.prepare(makeSandbox("sandbox_b"), "internal");
+    const [sessionA, sessionB] = registeredIds;
+    activeBySession.set(sessionA, true);
+    pendingBySession.set(sessionA, true);
+
+    let finishA!: () => void;
+    const savedOrder: string[] = [];
+    const startedA = new Promise<void>((resolve) => {
+      owner.setLoginSaveHandler(async (sessionId) => {
+        savedOrder.push(sessionId);
+        if (sessionId === sessionA) {
+          resolve();
+          await new Promise<void>((done) => (finishA = done));
+        }
+        pendingBySession.set(sessionId, false);
+        return "settled";
+      });
+    });
+
+    const wait1 = owner.waitForAgentControl();
+    await startedA;
+    // Session B replaces session A and has its own pending save while A's save is still in flight.
+    activeBySession.set(sessionA, false);
+    activeBySession.set(sessionB, true);
+    pendingBySession.set(sessionB, true);
+    const wait2 = owner.waitForAgentControl();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    finishA();
+    await Promise.all([wait1, wait2]);
+    expect(savedOrder).toEqual([sessionA, sessionB]);
+    await owner.cleanup();
+  });
 });

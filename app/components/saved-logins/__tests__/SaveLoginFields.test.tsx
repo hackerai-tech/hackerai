@@ -311,6 +311,27 @@ describe("SaveLoginFields", () => {
     expect(value.replaceSavedLoginId).toBeUndefined();
   });
 
+  it("clears a manually chosen replacement when that login is deleted in another tab", async () => {
+    const user = userEvent.setup();
+    const only = savedLogin();
+    mockLogins = [only];
+    const { rerender } = render(<Harness chatId="chat-manual" />);
+    await user.click(screen.getByLabelText(/Save this login/));
+    await user.selectOptions(screen.getByLabelText("Save to"), only._id);
+    expect(
+      JSON.parse(screen.getByTestId("draft").textContent!).replaceSavedLoginId,
+    ).toBe(only._id);
+
+    // Deleting the only login in another tab empties mockLogins; SaveLoginFields
+    // must clear replaceSavedLoginId so the next save cannot submit a deleted ID.
+    mockLogins = [];
+    rerender(<Harness chatId="chat-manual" />);
+    await waitFor(() => {
+      const value = JSON.parse(screen.getByTestId("draft").textContent!);
+      expect(value.replaceSavedLoginId).toBeUndefined();
+    });
+  });
+
   it("does not auto-check Save this login in an unrelated chat once bound or after TTL expiry", () => {
     const target = savedLogin();
     mockLogins = [target];

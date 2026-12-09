@@ -508,8 +508,6 @@ export default defineSchema({
     ])
     .index("by_user_and_pinned", ["user_id", "pinned_at"])
     .index("by_share_id", ["share_id"])
-    // Chats with a saved login selection, so a deleted login leaves none.
-    .index("by_user_and_saved_logins", ["user_id", "saved_login_ids"])
     .searchIndex("search_title", {
       searchField: "title",
       filterFields: ["user_id"],
@@ -585,6 +583,9 @@ export default defineSchema({
     dropped_cookie_domains: v.optional(v.array(v.string())),
     last_verified_at: v.optional(v.number()),
     last_used_at: v.optional(v.number()),
+    // Durable per-save-request idempotency key so retrying an accepted save
+    // after a lost finish mutation never creates a duplicate or fails.
+    save_request_id: v.optional(v.string()),
     created_at: v.number(),
     updated_at: v.number(),
   })

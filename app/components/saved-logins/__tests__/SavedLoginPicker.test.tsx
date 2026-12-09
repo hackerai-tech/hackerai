@@ -107,12 +107,65 @@ it("writes an existing chat's choice to the chat", async () => {
       savedLoginIds: [admin._id, otherProject._id],
     }),
   );
+  // Consecutive click before the subscription updates builds on optimistic
+  // state, keeping Other project selected when Admin is unchecked.
   await user.click(screen.getByLabelText(/Admin/));
   await waitFor(() =>
     expect(mockSetForChat).toHaveBeenLastCalledWith({
       chatId: "chat-1",
-      savedLoginIds: [],
+      savedLoginIds: [otherProject._id],
     }),
+  );
+  expect((screen.getByLabelText(/Admin/) as HTMLInputElement).checked).toBe(
+    false,
+  );
+  expect(
+    (screen.getByLabelText(/Other project/) as HTMLInputElement).checked,
+  ).toBe(true);
+});
+
+it("preserves consecutive selections on an empty existing chat and reverts on failure", async () => {
+  setMockQueryResult({
+    id: "chat-2",
+    project_id: "projects:other",
+    sandbox_type: "e2b",
+    saved_login_ids: [],
+  });
+  let resolveFirst!: () => void;
+  mockSetForChat.mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        resolveFirst = resolve;
+      }),
+  );
+  render(<SavedLoginPicker chatId="chat-2" />);
+  const user = await open();
+  await user.click(screen.getByLabelText(/Admin/));
+  await user.click(screen.getByLabelText(/Other project/));
+  expect((screen.getByLabelText(/Admin/) as HTMLInputElement).checked).toBe(
+    true,
+  );
+  expect(
+    (screen.getByLabelText(/Other project/) as HTMLInputElement).checked,
+  ).toBe(true);
+  resolveFirst();
+  await waitFor(() => expect(mockSetForChat).toHaveBeenCalledTimes(2));
+  expect(mockSetForChat).toHaveBeenNthCalledWith(1, {
+    chatId: "chat-2",
+    savedLoginIds: [admin._id],
+  });
+  expect(mockSetForChat).toHaveBeenNthCalledWith(2, {
+    chatId: "chat-2",
+    savedLoginIds: [admin._id, otherProject._id],
+  });
+
+  // On mutation failure, optimistic selection rolls back to the last confirmed server state.
+  mockSetForChat.mockRejectedValueOnce(new Error("boom"));
+  await user.click(screen.getByLabelText(/Admin/));
+  await waitFor(() =>
+    expect((screen.getByLabelText(/Admin/) as HTMLInputElement).checked).toBe(
+      false,
+    ),
   );
 });
 
@@ -200,7 +253,7 @@ it("never shows or sends a deleted or out-of-scope login stored on a chat", asyn
   await waitFor(() =>
     expect(mockSetForChat).toHaveBeenLastCalledWith({
       chatId: "chat-1",
-      savedLoginIds: [],
+      savedLoginIds: [support._id],
     }),
   );
 });

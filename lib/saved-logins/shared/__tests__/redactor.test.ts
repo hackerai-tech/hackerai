@@ -136,4 +136,19 @@ describe("saved login redaction", () => {
       `aXbbbc(d) ${SAVED_LOGIN_REDACTION}`,
     );
   });
+
+  it("streams short unrelated progress lines immediately even when a large value is tracked", () => {
+    const huge = `eyJ_${"Z".repeat(4000)}`;
+    const redactor = withValues(huge);
+    const stream = redactor.stream();
+    expect(stream.push("Scanning port 443...\n")).toBe(
+      "Scanning port 443...\n",
+    );
+    // A genuine prefix of the large value is still held and masked across chunks.
+    expect(stream.push(`tok=${huge.slice(0, 50)}`)).toBe("tok=");
+    expect(stream.push(`${huge.slice(50)} done\n`)).toBe(
+      `${SAVED_LOGIN_REDACTION} done\n`,
+    );
+    expect(stream.flush()).toBe("");
+  });
 });

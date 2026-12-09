@@ -840,7 +840,7 @@ export const requestLoginSaveForBackend = mutation({
   },
 });
 
-/** The pending save for the running worker, claimed so only one pass runs it. */
+/** The pending save for the running worker, claimed only once handoff ends. */
 export const takeLoginSaveForWorker = mutation({
   args: serviceSessionArgs,
   returns: v.union(browserLoginSaveRequestValidator, v.null()),
@@ -849,6 +849,7 @@ export const takeLoginSaveForWorker = mutation({
     const row = await getSession(ctx, args.sessionId, args.userId);
     if (
       !row?.login_save_request ||
+      row.state !== "agent" ||
       (row.login_save_claimed_at ?? 0) + LOGIN_SAVE_CLAIM_MS > Date.now()
     )
       return null;

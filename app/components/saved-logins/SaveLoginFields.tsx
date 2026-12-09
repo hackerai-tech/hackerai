@@ -163,6 +163,35 @@ export function SaveLoginFields({
     (logins === undefined ||
       replaceable.some((login) => login._id === reauth.savedLoginId));
 
+  // Clear any selected replacement target that disappeared (from Settings or
+  // another tab) even when no Sign in again reauth target is active, so the
+  // next save cannot submit a deleted ID and fail with not_found.
+  useEffect(() => {
+    if (enabled !== true || logins === undefined) return;
+    if (
+      value.replaceSavedLoginId &&
+      !replaceable.some((login) => login._id === value.replaceSavedLoginId)
+    ) {
+      if (reauthInScope && reauth?.savedLoginId === value.replaceSavedLoginId) {
+        clearSavedLoginReauth();
+      }
+      onChange({
+        ...value,
+        replaceSavedLoginId: undefined,
+        scope: projectId ? "project" : "personal",
+      });
+    }
+  }, [
+    enabled,
+    logins,
+    replaceable,
+    value,
+    reauth,
+    reauthInScope,
+    projectId,
+    onChange,
+  ]);
+
   // Prefill once when the user started "Sign in again" from Settings and opened
   // takeover exit in a matching-scope chat.
   useEffect(() => {
@@ -257,7 +286,9 @@ export function SaveLoginFields({
       </label>
       {value.save && (
         <div className="space-y-3">
-          {(replaceable.length > 0 || replacing) && (
+          {(replaceable.length > 0 ||
+            replacing ||
+            Boolean(value.replaceSavedLoginId)) && (
             <label className="block space-y-1 text-sm">
               <span className="font-medium">Save to</span>
               <select

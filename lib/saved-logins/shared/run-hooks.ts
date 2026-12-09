@@ -28,11 +28,15 @@ export interface SavedLoginBrowser<Sandbox> {
  */
 export interface SavedLoginRunHooks<Sandbox> {
   readonly redactor: SavedLoginRedactor;
-  /** Runs a pending "Save this login" for one browser session. Never throws. */
+  /**
+   * Runs a pending "Save this login" for one browser session. Never throws.
+   * Returns "retryable" when a transient backend mutation prevented claiming
+   * or publishing the result so the admission gate can retry.
+   */
   saveFromHandoff(
     sessionId: string,
     exportState: (sessionName: string) => Promise<unknown>,
-  ): Promise<void>;
+  ): Promise<"settled" | "retryable" | void>;
   /** Loads the chat's selected logins; returns the run context for the model. */
   load(
     browser: SavedLoginBrowser<Sandbox>,

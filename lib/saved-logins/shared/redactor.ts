@@ -43,6 +43,7 @@ export type RedactionStream = {
 
 export class SavedLoginRedactor {
   private readonly values = new Set<string>();
+  private readonly byFirstChar = new Map<string, string[]>();
   private pattern?: RegExp;
   private longest = 0;
 
@@ -61,6 +62,14 @@ export class SavedLoginRedactor {
     if (this.values.size === before) return;
     const sorted = [...this.values].sort((a, b) => b.length - a.length);
     this.longest = sorted[0].length;
+    this.byFirstChar.clear();
+    for (const item of sorted) {
+      const first = item[0];
+      if (!first) continue;
+      const bucket = this.byFirstChar.get(first);
+      if (bucket) bucket.push(item);
+      else this.byFirstChar.set(first, [item]);
+    }
     this.pattern = new RegExp(sorted.map(escapeRegExp).join("|"), "g");
   }
 
@@ -90,9 +99,36 @@ export class SavedLoginRedactor {
     return value;
   }
 
+  /** True when `suffix` is a strict prefix of at least one saved value. */
+  private hasLongerPrefix(suffix: string): boolean {
+    if (!suffix || suffix.length >= this.longest) return false;
+    const candidates = this.byFirstChar.get(suffix[0]);
+    if (!candidates) return false;
+    for (const value of candidates) {
+      if (value.length > suffix.length && value.startsWith(suffix)) return true;
+    }
+    return false;
+  }
+
   /**
-   * One per output stream. Holds back up to longest-1 characters so a value
-   * split across chunks is still masked; flush() at the end of the stream.
+   * Length of the longest non-empty trailing suffix of `text` that could still
+   * complete a known saved value on a later chunk (at most `longest - 1`).
+   */
+  private trailingPrefixLength(text: string): number {
+    const maxHold = Math.min(text.length, this.longest - 1);
+    const start = text.length - maxHold;
+    for (let index = start; index < text.length; index++) {
+      if (this.hasLongerPrefix(text.slice(index))) {
+        return text.length - index;
+      }
+    }
+    return 0;
+  }
+
+  /**
+   * One per output stream. Holds back only a trailing prefix that could still
+   * complete a saved value across chunks so unrelated output streams promptly;
+   * flush() at the end of the stream.
    */
   stream(): RedactionStream {
     let carry = "";
@@ -105,21 +141,22 @@ export class SavedLoginRedactor {
           return out;
         }
         const text = carry + chunk;
-        // A partial value at the end is at most longest-1 characters, so it
-        // starts at or after the cut and stays in the carry.
-        const cut = Math.max(0, text.length - (this.longest - 1));
         let out = "";
         let position = 0;
         for (const match of text.matchAll(pattern)) {
-          if (match.index >= cut) break;
+          if (this.hasLongerPrefix(text.slice(match.index))) {
+            out += text.slice(position, match.index);
+            carry = text.slice(match.index);
+            return out;
+          }
           out += text.slice(position, match.index) + SAVED_LOGIN_REDACTION;
           position = match.index + match[0].length;
         }
-        if (position < cut) {
-          out += text.slice(position, cut);
-          position = cut;
-        }
-        carry = text.slice(position);
+        const tail = text.slice(position);
+        const hold = this.trailingPrefixLength(tail);
+        const safeEnd = tail.length - hold;
+        if (safeEnd > 0) out += tail.slice(0, safeEnd);
+        carry = hold > 0 ? tail.slice(safeEnd) : "";
         return out;
       },
       flush: () => {

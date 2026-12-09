@@ -1,6 +1,10 @@
 import { describe, expect, it, jest } from "@jest/globals";
 import { inspect } from "node:util";
 import type { ToolSet, UIMessageStreamWriter } from "ai";
+import {
+  isBrowserHandoffReadError,
+  rethrowBrowserHandoffReadError,
+} from "@/lib/ai/browser-handoff/read-error";
 import { guardSavedLoginOutput } from "../output-guard";
 import { SAVED_LOGIN_REDACTION, SavedLoginRedactor } from "../redactor";
 
@@ -59,13 +63,114 @@ describe("saved login output guard", () => {
     expect(result).toEqual({ result: { output: masked } });
   });
 
-  it("keeps separate carries per tool call", async () => {
-    const { parts, writer } = setup();
-    writer.write(terminal(TOKEN.slice(0, 10), "a") as never);
-    writer.write(terminal(TOKEN.slice(0, 10), "b") as never);
-    writer.write(terminal(TOKEN.slice(10), "a") as never);
-    writer.write(terminal(" done", "a") as never);
-    expect(terminalText(parts, "a")).not.toContain(TOKEN.slice(10));
+  it("keeps separate carries per tool call and asserts exact masked output for both", async () => {
+    const { parts, writer, guardTools } = setup();
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    const waitA = new Promise<void>((resolve) => (releaseA = resolve));
+    const waitB = new Promise<void>((resolve) => (releaseB = resolve));
+    const tools = guardTools({
+      call_a: {
+        execute: async () => {
+          writer.write(terminal(TOKEN.slice(0, 10), "a") as never);
+          await waitA;
+          writer.write(terminal(TOKEN.slice(10) + " done", "a") as never);
+          return "ok-a";
+        },
+      },
+      call_b: {
+        execute: async () => {
+          writer.write(terminal(TOKEN.slice(0, 10), "b") as never);
+          await waitB;
+          writer.write(terminal(" plain", "b") as never);
+          return "ok-b";
+        },
+      },
+    } as unknown as ToolSet);
+    const promiseA = tools.call_a.execute!(...toolCall("a"));
+    const promiseB = tools.call_b.execute!(...toolCall("b"));
+    releaseA();
+    releaseB();
+    await Promise.all([promiseA, promiseB]);
+    expect(terminalText(parts, "a")).toBe(`${SAVED_LOGIN_REDACTION} done`);
+    expect(terminalText(parts, "b")).toBe(`${TOKEN.slice(0, 10)} plain`);
+  });
+
+  it("preserves terminal protocol keys and toolCallId even when saved values match them", async () => {
+    const parts: unknown[] = [];
+    const writer = {
+      write: (part: unknown) => parts.push(part),
+    } as unknown as UIMessageStreamWriter;
+    const redactor = new SavedLoginRedactor();
+    redactor.add(["toolCallId", "call", TOKEN]);
+    const guarded = guardSavedLoginOutput(writer, redactor);
+    const tools = guarded.guardTools({
+      run: {
+        execute: async () => {
+          guarded.writer.write({
+            type: "data-terminal",
+            id: "chunk-1",
+            data: {
+              terminal: `secret=${TOKEN} ok\n`,
+              toolCallId: "call_123",
+              extraNote: `note=${TOKEN}`,
+            },
+          } as never);
+          return "done";
+        },
+      },
+    } as unknown as ToolSet);
+    await tools.run.execute!(...toolCall("call_123"));
+    const terminalParts = parts.filter(
+      (part) => (part as { type?: string }).type === "data-terminal",
+    ) as Array<{ data: Record<string, unknown> }>;
+    expect(terminalParts.length).toBeGreaterThan(0);
+    for (const part of terminalParts) {
+      expect(part.data.toolCallId).toBe("call_123");
+      expect("toolCallId" in part.data).toBe(true);
+    }
+    expect(terminalText(parts, "call_123")).toBe(
+      `secret=${SAVED_LOGIN_REDACTION} ok\n`,
+    );
+    expect(terminalParts[0].data.extraNote).toBe(
+      `note=${SAVED_LOGIN_REDACTION}`,
+    );
+  });
+
+  it("preserves browser-handoff read error provenance on redacted error clones", async () => {
+    const { guardTools } = setup();
+    const tools = guardTools({
+      branded: {
+        execute: async () => {
+          rethrowBrowserHandoffReadError(
+            new Error(`convex read failed with ${TOKEN}`),
+          );
+        },
+      },
+      plain: {
+        execute: async () => {
+          throw new Error(`ordinary error with ${TOKEN}`);
+        },
+      },
+    } as unknown as ToolSet);
+
+    const brandedCaught = await tools.branded.execute!(
+      ...toolCall("c-brand"),
+    ).catch((error: unknown) => error);
+    expect(brandedCaught).toBeInstanceOf(Error);
+    expect((brandedCaught as Error).message).toBe(
+      `convex read failed with ${SAVED_LOGIN_REDACTION}`,
+    );
+    expect(isBrowserHandoffReadError(brandedCaught)).toBe(true);
+
+    const plainCaught = await tools.plain.execute!(
+      ...toolCall("c-plain"),
+    ).catch((error: unknown) => error);
+    expect(plainCaught).toBeInstanceOf(Error);
+    expect((plainCaught as Error).message).toBe(
+      `ordinary error with ${SAVED_LOGIN_REDACTION}`,
+    );
+    expect(isBrowserHandoffReadError(plainCaught)).toBe(false);
   });
 
   it("masks other tool parts and streamed results", async () => {

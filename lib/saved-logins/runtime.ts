@@ -39,16 +39,26 @@ type ConvexClient = Pick<
   "query" | "mutation"
 >;
 
+// /dev/shm/hackerai-browser-<24hex>/sockets/<name>.sock must stay <= 107 bytes
+// (Linux AF_UNIX sun_path limit minus NUL). 64 fixed bytes + <= 38 alias <= 102.
+const MAX_SESSION_ALIAS_BYTES = 38;
+const SESSION_PREFIX = "saved-";
+
 /** A stable, CLI-safe session name per login, unique within the run. */
-function sessionNameFor(name: string, taken: Set<string>) {
-  const slug =
+export function sessionNameFor(name: string, taken: Set<string>) {
+  const baseSlug =
     name
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 40) || "login";
-  let candidate = `saved-${slug}`;
-  for (let n = 2; taken.has(candidate); n++) candidate = `saved-${slug}-${n}`;
+      .replace(/^-+|-+$/g, "") || "login";
+  const makeCandidate = (suffix: string) => {
+    const maxSlug =
+      MAX_SESSION_ALIAS_BYTES - SESSION_PREFIX.length - suffix.length;
+    const trimmed = baseSlug.slice(0, maxSlug).replace(/-+$/, "") || "login";
+    return `${SESSION_PREFIX}${trimmed}${suffix}`;
+  };
+  let candidate = makeCandidate("");
+  for (let n = 2; taken.has(candidate); n++) candidate = makeCandidate(`-${n}`);
   taken.add(candidate);
   return candidate;
 }
@@ -85,7 +95,35 @@ function saveFailureCode(error: unknown): SaveFailureCode {
  *   check   Checking the loaded session on its page failed.
  */
 type FailureStage =
-  "export" | "filter" | "seal" | "store" | "fetch" | "open" | "load" | "check";
+  | "export"
+  | "filter"
+  | "seal"
+  | "store"
+  | "fetch"
+  | "open"
+  | "load"
+  | "check"
+  | "close";
+
+const SAVE_MUTATION_ATTEMPTS = 3;
+const SAVE_MUTATION_BACKOFF_MS = 100;
+
+async function retryMutation<T>(fn: () => Promise<T>): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= SAVE_MUTATION_ATTEMPTS; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      if (attempt < SAVE_MUTATION_ATTEMPTS) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, SAVE_MUTATION_BACKOFF_MS * attempt),
+        );
+      }
+    }
+  }
+  throw lastError;
+}
 
 function reportFailure(
   kind: "save" | "load",
@@ -153,8 +191,13 @@ export function savedLoginRunContext(
  * The Trigger worker's saved logins for one Agent run. Holds the only copy of
  * decrypted values (inside the redactor) and never logs them.
  */
+type SaveOutcome =
+  | { status: "saved"; savedLoginId: Id<"saved_logins"> }
+  | { status: "failed"; code: SaveFailureCode };
+
 export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
   readonly redactor = new SavedLoginRedactor();
+  private readonly settledSaves = new Map<string, SaveOutcome>();
 
   constructor(
     private readonly scope: {
@@ -170,93 +213,101 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
   async saveFromHandoff(
     sessionId: string,
     exportState: (sessionName: string) => Promise<unknown>,
-  ): Promise<void> {
+  ): Promise<"settled" | "retryable"> {
     const { userId, serviceKey } = this.scope;
     const args = { serviceKey, userId, sessionId };
     let request;
     try {
-      request = await this.convex().mutation(
-        api.browserHandoffs.takeLoginSaveForWorker,
-        args,
+      request = await retryMutation(() =>
+        this.convex().mutation(
+          api.browserHandoffs.takeLoginSaveForWorker,
+          args,
+        ),
       );
     } catch {
       console.warn("[saved-logins] save request unavailable");
-      return;
+      return "retryable";
     }
-    if (!request) return;
-    let result:
-      | { status: "saved"; savedLoginId: Id<"saved_logins"> }
-      | { status: "failed"; code: SaveFailureCode };
-    let stage: FailureStage = "export";
-    try {
-      const raw = await exportState(request.session_name);
-      // The live session stays open for the rest of the run and holds every
-      // value read here, saved or dropped, so all of them are masked first.
-      this.redactor.add(browserStateValues(raw));
-      stage = "filter";
-      const filtered = filterBrowserState(raw, request.origins);
-      stage = "seal";
-      const envelope = encryptSavedLogin(
-        {
-          userId,
-          ...(request.project_id ? { projectId: request.project_id } : {}),
-          name: request.name,
-          origins: request.origins,
-        },
-        filtered.plaintext,
-      );
-      stage = "store";
-      const { savedLoginId } = await this.convex().mutation(
-        api.savedLogins.createForWorker,
-        {
-          serviceKey,
+    if (!request) return "settled";
+    const saveKey = `${sessionId}:${request.requested_at}`;
+    let result = this.settledSaves.get(saveKey);
+    if (!result) {
+      let stage: FailureStage = "export";
+      try {
+        const raw = await exportState(request.session_name);
+        // The live session stays open for the rest of the run and holds every
+        // value read here, saved or dropped, so all of them are masked first.
+        this.redactor.add(browserStateValues(raw));
+        stage = "filter";
+        const filtered = filterBrowserState(raw, request.origins);
+        stage = "seal";
+        const envelope = encryptSavedLogin(
+          {
+            userId,
+            ...(request.project_id ? { projectId: request.project_id } : {}),
+            name: request.name,
+            origins: request.origins,
+          },
+          filtered.plaintext,
+        );
+        stage = "store";
+        const { savedLoginId } = await this.convex().mutation(
+          api.savedLogins.createForWorker,
+          {
+            serviceKey,
+            userId,
+            scope: request.scope,
+            ...(request.project_id ? { projectId: request.project_id } : {}),
+            name: request.name,
+            accountRole: request.account_role,
+            origins: request.origins,
+            envelope,
+            ...(request.check_path ? { checkPath: request.check_path } : {}),
+            ...(request.identity_marker
+              ? { identityMarker: request.identity_marker }
+              : {}),
+            cookieCount: filtered.cookieCount,
+            storageOriginCount: filtered.storageOriginCount,
+            stateBytes: filtered.stateBytes,
+            ...(filtered.droppedCookieDomains.length
+              ? { droppedCookieDomains: filtered.droppedCookieDomains }
+              : {}),
+            ...(request.replace_saved_login_id
+              ? { replaceSavedLoginId: request.replace_saved_login_id }
+              : {}),
+            saveRequestId: saveKey,
+          },
+        );
+        result = { status: "saved", savedLoginId };
+        phLogger.event("saved_login_saved", {
           userId,
           scope: request.scope,
-          ...(request.project_id ? { projectId: request.project_id } : {}),
-          name: request.name,
-          accountRole: request.account_role,
-          origins: request.origins,
-          envelope,
-          ...(request.check_path ? { checkPath: request.check_path } : {}),
-          ...(request.identity_marker
-            ? { identityMarker: request.identity_marker }
-            : {}),
-          cookieCount: filtered.cookieCount,
-          storageOriginCount: filtered.storageOriginCount,
-          stateBytes: filtered.stateBytes,
-          ...(filtered.droppedCookieDomains.length
-            ? { droppedCookieDomains: filtered.droppedCookieDomains }
-            : {}),
-          ...(request.replace_saved_login_id
-            ? { replaceSavedLoginId: request.replace_saved_login_id }
-            : {}),
-        },
-      );
-      result = { status: "saved", savedLoginId };
-      phLogger.event("saved_login_saved", {
-        userId,
-        scope: request.scope,
-        replaced: !!request.replace_saved_login_id,
-        cookie_count: filtered.cookieCount,
-        storage_origin_count: filtered.storageOriginCount,
-        state_bytes: filtered.stateBytes,
-        dropped_cookie_domain_count: filtered.droppedCookieDomains.length,
-      });
-    } catch (error) {
-      result = { status: "failed", code: saveFailureCode(error) };
-      reportFailure("save", userId, result.code, stage, error);
+          replaced: !!request.replace_saved_login_id,
+          cookie_count: filtered.cookieCount,
+          storage_origin_count: filtered.storageOriginCount,
+          state_bytes: filtered.stateBytes,
+          dropped_cookie_domain_count: filtered.droppedCookieDomains.length,
+        });
+      } catch (error) {
+        result = { status: "failed", code: saveFailureCode(error) };
+        reportFailure("save", userId, result.code, stage, error);
+      }
+      this.settledSaves.set(saveKey, result);
     }
     try {
-      await this.convex().mutation(
-        api.browserHandoffs.finishLoginSaveForWorker,
-        {
+      await retryMutation(() =>
+        this.convex().mutation(api.browserHandoffs.finishLoginSaveForWorker, {
           ...args,
           result,
-        },
+        }),
       );
+      this.settledSaves.delete(saveKey);
+      return "settled";
     } catch {
-      // The claim expires and the request becomes visible to a later pass.
+      // Keep the settled result cached so the next pass publishes it without
+      // re-exporting or hitting duplicate_name on an already-created login.
       console.warn("[saved-logins] save result unavailable");
+      return "retryable";
     }
   }
 
@@ -321,12 +372,20 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
             userId,
             savedLoginId: row._id,
             status,
+            ...(row.updated_at !== undefined
+              ? { expectedUpdatedAt: row.updated_at }
+              : {}),
           })
           .catch(() => console.warn("[saved-logins] status unavailable"));
         phLogger.event("saved_login_loaded", { userId, status });
         if (status === "logged_out") {
-          await browser.closeSession(sandbox, sessionName).catch(() => {});
-          loggedOut.push(row.name);
+          try {
+            await browser.closeSession(sandbox, sessionName);
+            loggedOut.push(row.name);
+          } catch (closeError) {
+            unavailable++;
+            reportFailure("load", userId, "close_failed", "close", closeError);
+          }
         } else {
           loaded.push({
             sessionName,

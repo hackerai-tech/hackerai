@@ -48,8 +48,8 @@ const INDEXES: Record<string, string[]> = {
   by_user_and_saved_login: ["user_id", "saved_login_id"],
   by_user_id: ["user_id"],
   by_chat_id: ["id"],
+  by_user_and_updated: ["user_id", "update_time"],
   by_user_project_and_updated: ["user_id", "project_id"],
-  by_user_and_saved_logins: ["user_id", "saved_login_ids"],
 };
 
 // Convex orders undefined first and arrays after strings and numbers,
@@ -763,18 +763,125 @@ describe("saved logins", () => {
       );
 
     it("records the check status and when the login was used and verified", async () => {
-      const row = loginRow({ last_verified_at: 7 });
-      const db = createDb(withEnvelopes([row]));
-      await record(db, { savedLoginId: row._id, status: "verified" });
-      const verified = await db.get(row._id);
-      expect(verified).toMatchObject({ status: "verified" });
-      expect(verified!.last_used_at).toBeGreaterThan(1);
-      expect(verified!.last_verified_at).toBe(verified!.last_used_at);
-      await record(db, { savedLoginId: row._id, status: "logged_out" });
-      expect(await db.get(row._id)).toMatchObject({
-        status: "logged_out",
-        last_verified_at: verified!.last_verified_at,
+      const now = jest.spyOn(Date, "now").mockReturnValue(10_000);
+      try {
+        const row = loginRow({ last_verified_at: 7, updated_at: 500 });
+        const db = createDb(withEnvelopes([row]));
+        await record(db, {
+          savedLoginId: row._id,
+          status: "verified",
+          expectedUpdatedAt: 500,
+        });
+        const verified = await db.get(row._id);
+        // Capture primitive before the second write because the fake db mutates rows in place.
+        const verifiedAt = verified!.last_verified_at;
+        expect(verified).toMatchObject({ status: "verified" });
+        expect(verified!.last_used_at).toBe(10_000);
+        expect(verifiedAt).toBe(10_000);
+
+        now.mockReturnValue(20_000);
+        await record(db, {
+          savedLoginId: row._id,
+          status: "logged_out",
+          expectedUpdatedAt: 500,
+        });
+        expect(await db.get(row._id)).toMatchObject({
+          status: "logged_out",
+          last_used_at: 20_000,
+          last_verified_at: verifiedAt,
+        });
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it("rejects check results from a stale generation after in-place replacement", async () => {
+      const row = loginRow({ updated_at: 500 });
+      const db = createDb({ projects: projects(), ...withEnvelopes([row]) });
+      const loaded = await savedLogins.getForWorker.handler(
+        { db } as any,
+        {
+          serviceKey: "service-key",
+          userId: "user-1",
+          savedLoginId: row._id,
+          chatProjectId: PROJECT_A,
+        } as any,
+      );
+      expect(loaded?.updated_at).toBe(500);
+      await create(db, {
+        ...personal,
+        scope: "project",
+        projectId: PROJECT_A,
+        name: "replaced",
+        replaceSavedLoginId: row._id,
       });
+      const afterReplace = await db.get(row._id);
+      expect(afterReplace!.updated_at).toBeGreaterThan(500);
+      expect(afterReplace!.status).toBe("unknown");
+
+      // Old run reports logged_out using its pre-replace updated_at -> ignored.
+      await record(db, {
+        savedLoginId: row._id,
+        status: "logged_out",
+        expectedUpdatedAt: loaded!.updated_at,
+      });
+      const unchanged = await db.get(row._id);
+      expect(unchanged!.status).toBe("unknown");
+      expect(unchanged!.last_used_at).toBeUndefined();
+      expect(unchanged!.last_verified_at).toBeUndefined();
+    });
+
+    it("makes createForWorker idempotent by saveRequestId without false duplicate_name", async () => {
+      const db = createDb({ projects: projects() });
+      const first = await create(db, {
+        ...personal,
+        name: "idempotent-login",
+        saveRequestId: "session-1:12345",
+      });
+      const second = await create(db, {
+        ...personal,
+        name: "idempotent-login",
+        saveRequestId: "session-1:12345",
+      });
+      expect(second).toEqual(first);
+      expect(db.tables.saved_logins).toHaveLength(1);
+    });
+
+    it("lists all permitted logins past 200 rows across projects and personal", async () => {
+      const manyProjects = Array.from({ length: 40 }, (_, i) => ({
+        _id: `projects:p-${i}`,
+        user_id: "user-1",
+      }));
+      const manyLogins = [
+        ...Array.from({ length: 20 }, (_, i) =>
+          loginRow({
+            _id: `saved_logins:pers-${i}`,
+            scope: "personal",
+            project_id: undefined,
+            name: `personal-${i}`,
+          }),
+        ),
+        ...manyProjects.flatMap((project, p) =>
+          Array.from({ length: 5 }, (_, j) =>
+            loginRow({
+              _id: `saved_logins:proj-${p}-${j}`,
+              scope: "project",
+              project_id: project._id,
+              name: `proj-${p}-${j}`,
+            }),
+          ),
+        ),
+      ];
+      expect(manyLogins).toHaveLength(220);
+      const db = createDb({
+        projects: manyProjects,
+        ...withEnvelopes(manyLogins),
+      });
+      const listed = await savedLogins.list.handler(
+        { db, auth: asUser("user-1") } as any,
+        {} as any,
+      );
+      expect(listed).toHaveLength(220);
     });
 
     it("ignores another user's login and a deleted one", async () => {
@@ -999,6 +1106,57 @@ describe("saved logins", () => {
       expect(db.tables.saved_logins).toEqual([]);
       for (const chat of db.tables.chats)
         expect(chat).not.toHaveProperty("saved_login_ids");
+    });
+
+    it("does not skip chats when two deletion cleanups interleave across page boundaries", async () => {
+      // Arrange > 1 page of chats so A's first page ends before a later [B, A] chat.
+      // With a mutable index on saved_login_ids, B's cleanup turning [B, A] into [A]
+      // would move it behind A's cursor. With by_user_and_updated (unaffected by
+      // saved_login_ids patches), both cleanups visit every chat cleanly.
+      const rows: Row[] = [
+        ...Array.from({ length: 105 }, (_, i) => ({
+          _id: `chats:ac-${i}`,
+          id: `ac-${i}`,
+          user_id: "user-1",
+          saved_login_ids: [personalA._id, personalC._id],
+        })),
+        {
+          _id: "chats:ba-tail",
+          id: "ba-tail",
+          user_id: "user-1",
+          saved_login_ids: [personalB._id, personalA._id],
+        },
+      ];
+      const db = createDb({
+        projects: projects(),
+        chats: rows,
+        ...withEnvelopes([personalA, personalB, personalC]),
+      });
+      const { ctx, jobs } = ctxFor(db, "user-1");
+      await savedLogins.remove.handler(ctx, {
+        savedLoginId: personalA._id as any,
+      });
+      await savedLogins.remove.handler(ctx, {
+        savedLoginId: personalB._id as any,
+      });
+      // Run one page of A, then all of B (rewriting [B, A] -> [A]), then finish A.
+      const firstA = jobs.shift()!;
+      await savedLogins.clearDeletedSavedLoginFromChats.handler(
+        ctx,
+        firstA.args as any,
+      );
+      while (jobs.length) {
+        const next = jobs.shift()!;
+        await savedLogins.clearDeletedSavedLoginFromChats.handler(
+          ctx,
+          next.args as any,
+        );
+      }
+      expect(ids(db, "ba-tail")).toBeUndefined();
+      for (const chat of db.tables.chats) {
+        expect(chat.saved_login_ids ?? []).not.toContain(personalA._id);
+        expect(chat.saved_login_ids ?? []).not.toContain(personalB._id);
+      }
     });
 
     it("keeps chats on a replaced login without reading any chat", async () => {

@@ -11,6 +11,14 @@ export function rethrowBrowserHandoffReadError(error: unknown): never {
 export const isBrowserHandoffReadError = (error: unknown): boolean =>
   typeof error === "object" && error !== null && readErrors.has(error);
 
+/** Transfer read provenance onto a sanitized clone without retaining the original error. */
+export function copyBrowserHandoffReadBrand(
+  source: unknown,
+  target: object,
+): void {
+  if (isBrowserHandoffReadError(source)) readErrors.add(target);
+}
+
 // Same reach as extractErrorDetails: error/cause and the first five aggregate
 // errors, with branded sources accepted up to four links from the failure.
 const MAX_CAUSAL_DEPTH = 4;

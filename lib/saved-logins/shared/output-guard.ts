@@ -1,4 +1,5 @@
 import type { ToolSet, UIMessageStreamWriter } from "ai";
+import { copyBrowserHandoffReadBrand } from "@/lib/ai/browser-handoff/read-error";
 import type { RedactionStream, SavedLoginRedactor } from "./redactor";
 
 type TerminalPart = {
@@ -45,9 +46,18 @@ export function guardSavedLoginOutput(
         }
         const terminal = stream.push(part.data.terminal);
         if (!terminal) return;
+        const {
+          terminal: _rawTerminal,
+          toolCallId: _rawToolCallId,
+          ...extra
+        } = part.data;
         return writer.write({
           ...part,
-          data: { ...redactor.redactValue(part.data), terminal },
+          data: {
+            ...(Object.keys(extra).length ? redactor.redactValue(extra) : {}),
+            terminal,
+            toolCallId,
+          },
         } as typeof part);
       }
       return writer.write(redactor.redactValue(part));
@@ -91,6 +101,7 @@ export function guardSavedLoginOutput(
     const prototype = Object.getPrototypeOf(value);
     if (value instanceof Error) {
       const copy = Object.create(prototype) as Error;
+      copyBrowserHandoffReadBrand(value, copy);
       seen.set(value, copy);
       const keys = new Set<string | symbol>(Reflect.ownKeys(value));
       // A class may define these on its prototype; the copy holds its own.

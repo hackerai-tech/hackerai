@@ -23,12 +23,15 @@ import {
   validateSavedLoginOrigins,
 } from "./lib/savedLoginFields";
 
+import { MAX_PROJECTS_PER_USER } from "./projects";
+
 export const MAX_PERSONAL_SAVED_LOGINS = 20;
 export const MAX_PROJECT_SAVED_LOGINS = 5;
 export const MAX_CHAT_SAVED_LOGINS = 2;
-// Personal logins plus 5 per project: far above any real account, and it
-// bounds the list read. Metadata rows are small (no envelope).
-const MAX_LISTED_SAVED_LOGINS = 200;
+// Complete bound derived from the enforced account limits (20 personal +
+// 5 per project across up to 100 projects = 520 small metadata rows).
+export const MAX_LISTED_SAVED_LOGINS =
+  MAX_PERSONAL_SAVED_LOGINS + MAX_PROJECTS_PER_USER * MAX_PROJECT_SAVED_LOGINS;
 export const SAVED_LOGIN_STALE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 // Each purged login reads its envelope once to delete it; 50 envelopes at the
 // maximum size stay well under the 16 MiB transaction limit.
@@ -78,6 +81,7 @@ const savedLoginForWorker = v.object({
   check_path: v.optional(v.string()),
   identity_marker: v.optional(v.string()),
   status: statusValidator,
+  updated_at: v.number(),
   envelope: v.string(),
 });
 
@@ -294,6 +298,7 @@ export const createForWorker = mutation({
     stateBytes: v.number(),
     droppedCookieDomains: v.optional(v.array(v.string())),
     replaceSavedLoginId: v.optional(v.string()),
+    saveRequestId: v.optional(v.string()),
   },
   returns: v.object({ savedLoginId: v.id("saved_logins") }),
   handler: async (ctx, args) => {
@@ -343,6 +348,13 @@ export const createForWorker = mutation({
       ) {
         notFound();
       }
+      if (
+        replaced &&
+        args.saveRequestId &&
+        replaced.save_request_id === args.saveRequestId
+      ) {
+        return { savedLoginId: replaced._id };
+      }
     }
 
     const limit =
@@ -357,6 +369,12 @@ export const createForWorker = mutation({
         )
         .take(limit + 1)
     ).filter((row) => row._id !== replaced?._id);
+    if (!replaced && args.saveRequestId) {
+      const committed = existing.find(
+        (row) => row.save_request_id === args.saveRequestId,
+      );
+      if (committed) return { savedLoginId: committed._id };
+    }
     if (existing.some((row) => row.name === name)) {
       throw new ConvexError({
         code: "SAVED_LOGIN_DUPLICATE_NAME",
@@ -387,8 +405,9 @@ export const createForWorker = mutation({
       ...(args.droppedCookieDomains?.length
         ? { dropped_cookie_domains: args.droppedCookieDomains }
         : {}),
+      ...(args.saveRequestId ? { save_request_id: args.saveRequestId } : {}),
       created_at: replaced?.created_at ?? now,
-      updated_at: now,
+      updated_at: replaced ? Math.max(now, replaced.updated_at + 1) : now,
     };
     let savedLoginId: Id<"saved_logins">;
     if (replaced) {
@@ -454,6 +473,7 @@ export const getForWorker = query({
       ...(row.check_path ? { check_path: row.check_path } : {}),
       ...(row.identity_marker ? { identity_marker: row.identity_marker } : {}),
       status: row.status,
+      updated_at: row.updated_at,
       envelope: envelope.envelope,
     };
   },
@@ -466,14 +486,21 @@ export const recordUseForWorker = mutation({
     userId: v.string(),
     savedLoginId: v.string(),
     status: statusValidator,
+    expectedUpdatedAt: v.optional(v.number()),
   },
   returns: v.null(),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
     const id = ctx.db.normalizeId("saved_logins", args.savedLoginId);
     const row = id ? await ctx.db.get(id) : null;
-    // A login deleted during the run is not an error.
-    if (!row || row.user_id !== args.userId) return null;
+    // A login deleted or replaced in place during the run is not an error.
+    if (
+      !row ||
+      row.user_id !== args.userId ||
+      (args.expectedUpdatedAt !== undefined &&
+        row.updated_at !== args.expectedUpdatedAt)
+    )
+      return null;
     const now = Date.now();
     await ctx.db.patch(row._id, {
       status: args.status,
@@ -529,13 +556,13 @@ export const clearDeletedSavedLoginFromChats = internalMutation({
   },
   returns: v.null(),
   handler: async (ctx, args) => {
-    // Every array sorts after undefined, so this range is exactly the user's
-    // chats with a selection.
+    // Paginate by user_id + ascending update_time (existing index): concurrent
+    // deletion cleanups only patch saved_login_ids (never update_time), and
+    // normal chat updates only advance update_time forward, so no chat can
+    // jump behind an active cursor.
     const { page, isDone, continueCursor } = await ctx.db
       .query("chats")
-      .withIndex("by_user_and_saved_logins", (q) =>
-        q.eq("user_id", args.userId).gte("saved_login_ids", []),
-      )
+      .withIndex("by_user_and_updated", (q) => q.eq("user_id", args.userId))
       .paginate({
         numItems: SAVED_LOGIN_CHAT_CLEANUP_PAGE_SIZE,
         cursor: args.cursor,

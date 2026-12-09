@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "convex/react";
 import { toast } from "sonner";
 import { KeyRound } from "lucide-react";
@@ -32,19 +32,38 @@ export function SavedLoginPicker({ chatId }: { chatId: string }) {
   const chat = useQuery(api.chats.getChatByIdFromClient, { id: chatId });
   const pending = usePendingSavedLoginIds(chatId);
   const setForChat = useSetChatSavedLogins();
+  const [optimistic, setOptimistic] = useState<{
+    chatId: string;
+    ids: string[];
+  } | null>(null);
+  const optimisticRef = useRef<{ chatId: string; ids: string[] } | null>(null);
+  const mutationSeqRef = useRef(0);
+  const mutationQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const inFlightRef = useRef(0);
 
   const existing = chat ?? null;
   // Once the chat exists its row holds the choice; drop the first-message copy.
   useEffect(() => {
     if (existing) setPendingSavedLoginIds(chatId, []);
   }, [chatId, existing]);
+  const serverIdsKey = existing
+    ? (existing.saved_login_ids ?? []).join(",")
+    : "";
+  useEffect(() => {
+    if (inFlightRef.current === 0 && optimisticRef.current?.chatId === chatId) {
+      optimisticRef.current = null;
+      setOptimistic(null);
+    }
+  }, [chatId, serverIdsKey]);
   const projectId = existing ? existing.project_id : activeProjectId;
   const cloud = (existing?.sandbox_type ?? sandboxPreference) === "e2b";
   const inScope = (logins ?? []).filter(
     (login) => !login.project_id || login.project_id === projectId,
   );
+  const activeOptimistic =
+    existing && optimistic?.chatId === chatId ? optimistic.ids : null;
   const stored: string[] = existing
-    ? (existing.saved_login_ids ?? [])
+    ? (activeOptimistic ?? existing.saved_login_ids ?? [])
     : pending;
   // Only logins usable in this chat now: a deleted or out-of-scope id is
   // never shown, counted or sent back.
@@ -62,26 +81,47 @@ export function SavedLoginPicker({ chatId }: { chatId: string }) {
   useSavedLoginsExposure("composer", shown);
   if (!shown) return null;
 
-  const choose = async (ids: string[]) => {
+  const choose = (ids: string[]) => {
     if (!existing) {
       setPendingSavedLoginIds(chatId, ids);
       return;
     }
-    try {
-      await setForChat({
-        chatId,
-        savedLoginIds: ids as Id<"saved_logins">[],
-      });
-    } catch {
-      toast.error("Could not update saved logins. Please try again.");
-    }
+    const nextState = { chatId, ids };
+    optimisticRef.current = nextState;
+    setOptimistic(nextState);
+    const seq = ++mutationSeqRef.current;
+    inFlightRef.current += 1;
+    mutationQueueRef.current = mutationQueueRef.current.then(async () => {
+      try {
+        await setForChat({
+          chatId,
+          savedLoginIds: ids as Id<"saved_logins">[],
+        });
+      } catch {
+        toast.error("Could not update saved logins. Please try again.");
+        if (seq === mutationSeqRef.current) {
+          optimisticRef.current = null;
+          setOptimistic(null);
+        }
+      } finally {
+        inFlightRef.current -= 1;
+      }
+    });
   };
-  const toggle = (id: string) =>
-    void choose(
-      selected.includes(id)
-        ? selected.filter((value) => value !== id)
-        : [...selected, id],
-    );
+  const toggle = (id: string) => {
+    const currentBase =
+      existing && optimisticRef.current?.chatId === chatId
+        ? optimisticRef.current.ids.filter((value) =>
+            inScope.some((login) => login._id === value),
+          )
+        : selected;
+    const next = currentBase.includes(id)
+      ? currentBase.filter((value) => value !== id)
+      : currentBase.length >= MAX_SELECTED
+        ? currentBase
+        : [...currentBase, id];
+    choose(next);
+  };
   const count = selected.length;
 
   return (

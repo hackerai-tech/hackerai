@@ -1028,14 +1028,22 @@ describe("saving a login after takeover", () => {
     expect((await publicState())?.loginSave).toEqual({ status: "pending" });
   });
 
-  it("tells the worker a save is pending until it finishes", async () => {
-    const { request, take, finish, scope, ctx } = await takeOver();
+  it("tells the worker a save is pending until it finishes, and refuses to claim before handoff ends", async () => {
+    const { request, take, finish, scope, ctx, row } = await takeOver();
     const pending = async () =>
       (await browser.getForBackend.handler(ctx as never, scope))
         ?.loginSavePending;
     expect(await pending()).toBeUndefined();
     expect(await request()).toBe("requested");
     expect(await pending()).toBe(true);
+    // While takeover is still active or resuming/in recovery, the worker must
+    // never claim or export the browser state.
+    expect(await take()).toBeNull();
+    row.state = "resuming";
+    expect(await take()).toBeNull();
+    row.state = "recovery";
+    expect(await take()).toBeNull();
+    row.state = "agent";
     expect(await take()).toMatchObject({ session_name: "shop" });
     expect(await finish({ status: "failed", code: "nothing_to_save" })).toBe(
       true,
@@ -1101,6 +1109,7 @@ describe("saving a login after takeover", () => {
     expect(await take()).toBeNull();
     await request();
     expect(await request()).toBe("pending");
+    row.state = "agent";
     expect(await take()).toMatchObject({ session_name: "shop", name: "alice" });
     // A second worker pass while the first save runs gets nothing.
     expect(await take()).toBeNull();
@@ -1113,8 +1122,9 @@ describe("saving a login after takeover", () => {
   });
 
   it("lets a later pass retake a request whose claim went stale", async () => {
-    const { request, take, finish, publicState } = await takeOver();
+    const { request, take, finish, publicState, row } = await takeOver();
     await request();
+    row.state = "agent";
     await take();
     jest.useFakeTimers({ now: Date.now() + 3 * 60_000 });
     expect(await take()).toMatchObject({ name: "alice" });

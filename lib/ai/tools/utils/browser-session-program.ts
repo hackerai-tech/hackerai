@@ -309,6 +309,9 @@ if protected.exists() and name in protected.read_text().split('\\n'):
         # Part of the daemon's fingerprint: a changed value restarts it.
         if os.environ.get(key, '').isdigit():
             child_env[key] = os.environ[key]
+    if os.environ.get('AGENT_BROWSER_NO_AUTO_DIALOG', '').lower() in ('0', '1', 'true', 'false'):
+        # Non-routing daemon fingerprint boolean: stripping it restarts the daemon.
+        child_env['AGENT_BROWSER_NO_AUTO_DIALOG'] = os.environ['AGENT_BROWSER_NO_AUTO_DIALOG']
     if os.environ.get('AGENT_BROWSER_ENCRYPTION_KEY'):
         child_env['AGENT_BROWSER_ENCRYPTION_KEY'] = os.environ['AGENT_BROWSER_ENCRYPTION_KEY']
     child_env['AGENT_BROWSER_SOCKET_DIR'] = str(root / 'sockets')
@@ -650,7 +653,26 @@ if verify.exists():
         print('Browser handoff resumed; this command was not executed. Run agent-browser snapshot -i first in this same session with its original environment. Only interactive, compact and JSON output flags are supported until verification finishes. This is a handoff verification gate, not a socket failure; do not reload, switch sessions, or repair the browser.', file=sys.stderr)
         record_wrapper('completed', 75)
         sys.exit(75)
+    def existing_daemon_identity():
+        sock_path = root / 'sockets' / (name + '.sock')
+        pid_path = root / 'sockets' / (name + '.pid')
+        try:
+            st = sock_path.lstat()
+            sock_id = (st.st_dev, st.st_ino, getattr(st, 'st_ctime_ns', st.st_ctime))
+        except OSError:
+            sock_id = None
+        try:
+            pid_text = pid_path.read_text().strip()
+        except OSError:
+            pid_text = None
+        return (sock_id, pid_text)
+    daemon_before = existing_daemon_identity()
     result = __import__('subprocess').run([%r, *args], close_fds=True, env=child_env)
+    daemon_after = existing_daemon_identity()
+    if result.returncode == 0 and daemon_before[0] is not None and daemon_after != daemon_before:
+        print('Browser handoff verification detected a restarted browser daemon; refusing to clear verification.', file=sys.stderr)
+        record_wrapper('completed', 75, True)
+        sys.exit(75)
     if result.returncode == 0:
         verify.unlink(missing_ok=True)
     record_wrapper('completed', result.returncode, True)
@@ -827,9 +849,6 @@ elif action == 'save-login':
                 except OSError:
                     pass
                 sys.exit(3)
-            # Protect only a live browser that actually exported state: an
-            # unavailable save leaves nothing for the gate to guard.
-            protect(name)
             sealed = directory / 'state.json.enc'
             # A daemon started without a key writes plaintext; never export that.
             if (directory / 'state.json').exists() or not sealed.exists():
@@ -837,6 +856,9 @@ elif action == 'save-login':
             info = sealed.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_size > 4194304:
                 sys.exit(4)
+            # Protect only after the sealed export checks pass, so a rejected
+            # plaintext export never registers the session.
+            protect(name)
             print(__import__('base64').b64encode(sealed.read_bytes()).decode())
         finally:
             shutil.rmtree(directory, ignore_errors=True)
@@ -868,18 +890,31 @@ elif action == 'check-login':
         cli(name, 'open', url)
         deadline = time.monotonic() + 5
         while True:
-            current = cli(name, 'get', 'url', capture=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
-            parts = parse(current)
-            landed = parts.scheme + '://' + parts.netloc + parts.path
+            before = cli(name, 'get', 'url', capture=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
+            parts = parse(before)
+            candidate_url = parts.scheme + '://' + parts.netloc + parts.path
             if not marker:
+                landed = candidate_url
                 break
             text = cli(name, 'get', 'text', 'body', capture=True, timeout=10).stdout.decode('utf-8', 'replace')
+            after = cli(name, 'get', 'url', capture=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
+            after_parts = parse(after)
+            after_url = after_parts.scheme + '://' + after_parts.netloc + after_parts.path
+            if after_url != candidate_url:
+                # Document navigated between reads; discard the split pair.
+                landed, found = None, None
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.5)
+                continue
+            landed = candidate_url
             found = marker in text
             if found or time.monotonic() >= deadline:
                 break
             time.sleep(1)
     except Exception:
-        pass  # Reported as unmeasured; the worker treats it as unknown.
+        # Never pair an updated URL with a stale marker from an earlier poll.
+        landed, found = None, None
     print(json.dumps({'url': landed, 'marker': found}))
 elif action == 'close-login':
     validate()

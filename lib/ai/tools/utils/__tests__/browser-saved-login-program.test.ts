@@ -37,8 +37,28 @@ if (state >= 0) {
   }
 }
 fs.appendFileSync(path.join(bin, 'calls'), JSON.stringify(record) + '\n');
-if (args.includes('get') && args.includes('url')) process.stdout.write((process.env.FAKE_URL || '') + '\n');
-if (args.includes('get') && args.includes('text')) process.stdout.write(process.env.FAKE_TEXT || '');
+if (args.includes('get') && args.includes('url')) {
+  const counterFile = path.join(bin, 'url-calls');
+  const index = fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8')) : 0;
+  fs.writeFileSync(counterFile, String(index + 1));
+  const seq = process.env.FAKE_URL_SEQ ? JSON.parse(process.env.FAKE_URL_SEQ) : null;
+  const out = seq ? (seq[Math.min(index, seq.length - 1)] || '') : (process.env.FAKE_URL || '');
+  process.stdout.write(out + '\n');
+}
+if (args.includes('get') && args.includes('text')) {
+  const counterFile = path.join(bin, 'text-calls');
+  const index = fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8')) : 0;
+  fs.writeFileSync(counterFile, String(index + 1));
+  if (process.env.FAKE_TEXT_FAIL_ON && Number(process.env.FAKE_TEXT_FAIL_ON) === index) {
+    process.exit(1);
+  }
+  process.stdout.write(process.env.FAKE_TEXT || '');
+}
+const replacePidMarker = path.join(bin, 'replace-pid-file');
+if (fs.existsSync(replacePidMarker)) {
+  const target = fs.readFileSync(replacePidMarker, 'utf8').trim();
+  if (target) fs.writeFileSync(target, '999999');
+}
 process.exit(Number(process.env.FAKE_EXIT || 0));
 `;
 
@@ -51,8 +71,15 @@ function createHarness() {
   writeFileSync(`${bin}/agent-browser`, `#!${process.execPath}\n${FAKE_CLI}`, {
     mode: 0o700,
   });
+  // Strip ambient AGENT_BROWSER_* variables so developer shell settings never
+  // leak into exact child-environment assertions.
+  const baseEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([key]) => !key.startsWith("AGENT_BROWSER_"),
+    ),
+  );
   const env = {
-    ...process.env,
+    ...baseEnv,
     PATH: `${bin}:${process.env.PATH}`,
     AGENT_BROWSER_SESSION: "default",
     AGENT_BROWSER_SOCKET_DIR: `${root}/sockets`,
@@ -283,13 +310,14 @@ export function verifySavedLoginExport() {
     assert.deepEqual(h.transferDirectories(), []);
     assert.deepEqual(h.protectedSessions(), ["admin"]);
 
-    // A daemon without a key writes plaintext: refused (exit 4) and removed.
+    // A daemon without a key writes plaintext: refused (exit 4), removed, and not protected.
     h.liveDaemon("plain", { plaintext: true });
     const plain = h.shell(savedLoginCommand("save-login", h.root, "plain"));
     assert.equal(plain.status, 4);
     assert.equal(plain.stdout, "");
     assert.deepEqual(h.calls(), []);
     assert.deepEqual(h.transferDirectories(), []);
+    assert.deepEqual(h.protectedSessions(), ["admin"]);
 
     // A daemon error fails (exit 5) and still leaves no transfer file behind.
     h.liveDaemon("broken", { error: "CDP disconnected" });
@@ -364,6 +392,43 @@ export function verifySavedLoginCheck() {
       url: null,
       marker: null,
     });
+    // A navigation between `get url` and `get text body` discards the split pair
+    // until both URL reads agree on the same document.
+    rmSync(`${h.bin}/url-calls`, { force: true });
+    rmSync(`${h.bin}/text-calls`, { force: true });
+    assert.deepEqual(
+      check(
+        {
+          FAKE_URL_SEQ: JSON.stringify([
+            "https://app.example.test/account",
+            "https://app.example.test/login",
+            "https://app.example.test/login",
+            "https://app.example.test/login",
+          ]),
+          FAKE_TEXT: "Signed in as alice",
+        },
+        "as alice",
+      ),
+      { url: "https://app.example.test/login", marker: true },
+    );
+    // An error mid-poll after an earlier poll must not reuse a stale marker.
+    rmSync(`${h.bin}/url-calls`, { force: true });
+    rmSync(`${h.bin}/text-calls`, { force: true });
+    assert.deepEqual(
+      check(
+        {
+          FAKE_URL_SEQ: JSON.stringify([
+            "https://app.example.test/account",
+            "https://app.example.test/account",
+            "https://app.example.test/login",
+          ]),
+          FAKE_TEXT: "Loading...",
+          FAKE_TEXT_FAIL_ON: "1",
+        },
+        "as alice",
+      ),
+      { url: null, marker: null },
+    );
   });
 }
 
@@ -671,6 +736,41 @@ export function verifyProtectedSessionRefusals() {
       AGENT_BROWSER_CONFIG: `${h.root}/config.json`,
       AGENT_BROWSER_RESTORE_SAVE: "never",
     });
+    // Safe non-routing daemon fingerprint boolean AGENT_BROWSER_NO_AUTO_DIALOG
+    // is preserved so post-handoff snapshot -i does not restart the daemon;
+    // and if a daemon PID changes during verify-required, verification refuses to clear.
+    h.resetCalls();
+    assert.equal(
+      protectedCall(["snapshot", "-i"], {
+        AGENT_BROWSER_NO_AUTO_DIALOG: "true",
+      }).status,
+      0,
+    );
+    assert.equal(h.calls()[0].env.AGENT_BROWSER_NO_AUTO_DIALOG, "true");
+    h.liveDaemon("saved-admin", { sealed: SEALED });
+    const pidFile = `${h.root}/sockets/saved-admin.pid`;
+    writeFileSync(pidFile, "111111");
+    assert.equal(
+      h.shell(browserSessionCommand("resume", h.root, Date.now() + 60_000))
+        .status,
+      0,
+    );
+    assert.equal(existsSync(`${h.root}/verify-required`), true);
+    writeFileSync(`${h.bin}/replace-pid-file`, pidFile);
+    const restarted = protectedCall(["snapshot", "-i"], {
+      AGENT_BROWSER_NO_AUTO_DIALOG: "true",
+    });
+    assert.equal(restarted.status, 75);
+    assert.equal(existsSync(`${h.root}/verify-required`), true);
+    rmSync(`${h.bin}/replace-pid-file`, { force: true });
+    // Once the daemon stays intact, snapshot -i clears verify-required.
+    assert.equal(
+      protectedCall(["snapshot", "-i"], {
+        AGENT_BROWSER_NO_AUTO_DIALOG: "true",
+      }).status,
+      0,
+    );
+    assert.equal(existsSync(`${h.root}/verify-required`), false);
     // A rewritten config would replace every default, so it is refused.
     writeFileSync(`${h.root}/config.json`, '{"proxy":"http://x.test:8080"}');
     h.resetCalls();

@@ -147,6 +147,8 @@ export type CreateToolsRuntimePolicy = {
   /** Durable parent Agent runs with saved logins enabled for this user:
    * saving from a takeover, loading the chat's logins, and redaction. */
   savedLogins?: SavedLoginRunHooks<AnySandbox>;
+  /** Scheduled runs load selected logins unattended and never accept saves. */
+  allowSavedLoginSaves?: boolean;
 };
 
 export type SandboxSessionUsage = {
@@ -349,7 +351,11 @@ export const createTools = (
   const savedLoginOutput = savedLogins
     ? guardSavedLoginOutput(writer, savedLogins.redactor)
     : undefined;
-  if (savedLogins && browserSessions) {
+  if (
+    savedLogins &&
+    browserSessions &&
+    runtimePolicy.allowSavedLoginSaves !== false
+  ) {
     browserSessions.setLoginSaveHandler((sessionId, exportState) =>
       savedLogins.saveFromHandoff(sessionId, exportState),
     );

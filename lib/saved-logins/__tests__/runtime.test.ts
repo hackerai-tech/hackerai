@@ -393,6 +393,46 @@ describe("saving a login from a takeover", () => {
       }
     },
   );
+
+  it("retries transient claim/finish failures and avoids duplicate_name after a committed save", async () => {
+    let takeAttempts = 0;
+    let createCalls = 0;
+    let finishAttempts = 0;
+    const convex = fakeConvex({
+      "browserHandoffs:takeLoginSaveForWorker": () => {
+        takeAttempts += 1;
+        if (takeAttempts === 1) throw new Error("transient take error");
+        return REQUEST;
+      },
+      "savedLogins:createForWorker": (args: { saveRequestId?: string }) => {
+        createCalls += 1;
+        expect(args.saveRequestId).toBe(`session_1:${REQUEST.requested_at}`);
+        return { savedLoginId: "saved_logins:committed" };
+      },
+      "browserHandoffs:finishLoginSaveForWorker": () => {
+        finishAttempts += 1;
+        if (finishAttempts <= 3) throw new Error("transient finish error");
+        return true;
+      },
+    });
+    const run = new runtime.SavedLoginRun(scope, convex.client);
+    const exportState = jest.fn(async () => DAEMON_STATE);
+
+    const firstOutcome = await run.saveFromHandoff("session_1", exportState);
+    expect(firstOutcome).toBe("retryable");
+    expect(takeAttempts).toBe(2);
+    expect(createCalls).toBe(1);
+    expect(finishAttempts).toBe(3);
+
+    const secondOutcome = await run.saveFromHandoff("session_1", exportState);
+    expect(secondOutcome).toBe("settled");
+    expect(exportState).toHaveBeenCalledTimes(1);
+    expect(createCalls).toBe(1);
+    expect(convex.calls.at(-1)?.args.result).toEqual({
+      status: "saved",
+      savedLoginId: "saved_logins:committed",
+    });
+  });
 });
 
 describe("loading the chat's logins", () => {
@@ -420,6 +460,7 @@ describe("loading the chat's logins", () => {
     check_path: "/account",
     identity_marker: "Signed in",
     status: "unknown",
+    updated_at: 777,
     envelope: encryptSavedLogin(
       { userId: "user_1", name, origins: [ORIGIN] },
       JSON.stringify(STORED),
@@ -479,6 +520,11 @@ describe("loading the chat's logins", () => {
         .filter((c) => c.name === "savedLogins:getForWorker")
         .map((c) => c.args.chatProjectId),
     ).toEqual(["proj_1", "proj_1"]);
+    expect(
+      convex.calls
+        .filter((c) => c.name === "savedLogins:recordUseForWorker")
+        .map((c) => c.args.expectedUpdatedAt),
+    ).toEqual([777, 777]);
     expect(
       convex.calls
         .filter((c) => c.name === "savedLogins:recordUseForWorker")
@@ -615,5 +661,45 @@ describe("loading the chat's logins", () => {
 
   it("adds no context when nothing was selected", () => {
     expect(runtime.savedLoginRunContext([], [], 0)).toBeUndefined();
+  });
+
+  it("keeps generated session aliases within Linux's 107-byte socket path limit", () => {
+    const taken = new Set<string>();
+    const longName = "a".repeat(60);
+    const first = runtime.sessionNameFor(longName, taken);
+    const second = runtime.sessionNameFor(longName, taken);
+    expect(first).not.toBe(second);
+    const socketDir = `/dev/shm/hackerai-browser-${"a".repeat(24)}/sockets`;
+    for (const alias of [first, second]) {
+      const fullPath = `${socketDir}/${alias}.sock`;
+      expect(Buffer.byteLength(fullPath, "utf8")).toBeLessThanOrEqual(107);
+    }
+  });
+
+  it("reports close failure separately when a logged_out browser cannot be closed", async () => {
+    const convex = fakeConvex({
+      "savedLogins:getForWorker": () => row("a", "Expired Admin"),
+      "savedLogins:recordUseForWorker": () => null,
+    });
+    const run = new runtime.SavedLoginRun<string>(
+      { ...scope, savedLoginIds: ["a"] },
+      convex.client,
+    );
+    const fake = fakeBrowser(`${ORIGIN}/login`, false);
+    fake.browser.closeSession = async () => {
+      throw new Error("close timed out");
+    };
+    fake.bind(run);
+    const context = await run.load(fake.browser, "sandbox");
+    expect(context).toContain("could not be loaded");
+    expect(context).not.toContain("was not loaded: the site asked");
+    expect(context).not.toContain("saved-expired-admin");
+    expect(events()).toContainEqual([
+      "saved_login_load_failed",
+      { userId: "user_1", code: "close_failed", stage: "close" },
+    ]);
+    expect(logged).toContain(
+      "[saved-logins] load skipped: close_failed (stage: close)",
+    );
   });
 });

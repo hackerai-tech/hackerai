@@ -3514,6 +3514,7 @@ export const agentLongTask = task({
                         chatProjectId: chat.project_id,
                       }),
                     }),
+                    allowSavedLoginSaves: !payload.scheduledRun,
                   }),
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,

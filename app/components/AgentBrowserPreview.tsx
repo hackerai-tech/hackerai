@@ -1002,7 +1002,18 @@ export function AgentBrowserPreview({
     } catch (cause) {
       if (!mountedRef.current || sessionIdRef.current !== sessionId) return;
       if (cause instanceof BrowserRequestError && cause.saveLoginRejected) {
-        // Nothing was resumed or saved: keep control so the form can change.
+        // Nothing was resumed or saved: keep control and note, but remove this
+        // attempt's persisted retry key so reopening the sidebar does not
+        // restore a stale resume retry state.
+        try {
+          if (noteStorageKey) {
+            sessionStorage.removeItem(`${noteStorageKey}:request`);
+          }
+        } catch {
+          // Storage may be unavailable; in-memory retry state is cleared below.
+        }
+        exitRequestId.current = null;
+        continuing.current = null;
         setExitRetryAvailable(false);
         setError(cause.message);
         return;

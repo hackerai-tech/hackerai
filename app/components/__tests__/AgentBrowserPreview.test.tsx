@@ -3723,6 +3723,16 @@ describe("saving the login on exit", () => {
       "This Agent run cannot save logins. Save it during a new run.",
     );
     expect(screen.getByLabelText("Name")).toBeEnabled();
+    // Explicit save rejection clears the persisted :request retry key while
+    // keeping the user's note, so reopening the sidebar does not restore retry
+    // and the subsequent resume uses a fresh requestId.
+    const rejectedRequestId = actions.at(-1)?.requestId;
+    expect(rejectedRequestId).toEqual(expect.any(String));
+    expect(
+      sessionStorage.getItem(
+        "hackerai:browser-handoff-note:chat:parent:session-a:request",
+      ),
+    ).toBeNull();
     handleAction = async () => response({ state: "agent", frame });
     fireEvent.click(screen.getByRole("checkbox", { name: /Save this login/ }));
     await act(async () => {
@@ -3731,5 +3741,6 @@ describe("saving the login on exit", () => {
       );
     });
     expect(actions.at(-1)).not.toHaveProperty("saveLogin");
+    expect(actions.at(-1)?.requestId).not.toBe(rejectedRequestId);
   });
 });

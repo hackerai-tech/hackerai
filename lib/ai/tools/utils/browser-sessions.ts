@@ -59,7 +59,7 @@ type AbandonResult = "abandoned" | "not_due" | null | "unknown";
 type LoginSaveHandler = (
   sessionId: string,
   exportState: (sessionName: string) => Promise<unknown>,
-) => Promise<void>;
+) => Promise<"settled" | "retryable" | void>;
 
 /** The nonzero exit code of a failed sandbox command, read without getters. */
 function commandExitCode(error: unknown): number | undefined {
@@ -176,7 +176,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   private abandonment?: Promise<AbandonResult>;
   private abandonNotBefore = 0;
   private loginSaveHandler?: LoginSaveHandler;
-  private loginSave?: Promise<void>;
+  private loginSave?: { sessionId: string; promise: Promise<boolean> };
 
   /**
    * `onHandoffAbandoned` opts a parent run into the backend abandonment
@@ -732,19 +732,37 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
 
   /**
    * Run a pending "Save this login" before admitting the next action. One at
-   * a time; the handler reports its own result and never throws.
+   * a time; each requested session runs its own save before returning.
    */
-  private async runPendingLoginSaves(sessions: BrowserSession[]) {
+  private async runPendingLoginSaves(
+    sessions: BrowserSession[],
+  ): Promise<{ ran: boolean; retryable: boolean }> {
     const handler = this.loginSaveHandler;
-    if (!handler) return;
+    if (!handler || !sessions.length) return { ran: false, retryable: false };
+    let ran = false;
+    let retryable = false;
     for (const session of sessions) {
-      this.loginSave ??= handler(session.sessionId, (name) =>
-        this.exportSessionState(session, name),
-      ).finally(() => {
-        this.loginSave = undefined;
-      });
-      await this.loginSave;
+      while (this.loginSave && this.loginSave.sessionId !== session.sessionId) {
+        await this.loginSave.promise;
+      }
+      if (!this.loginSave) {
+        const entry = {
+          sessionId: session.sessionId,
+          promise: handler(session.sessionId, (name) =>
+            this.exportSessionState(session, name),
+          )
+            .then((outcome) => outcome !== "retryable")
+            .finally(() => {
+              if (this.loginSave === entry) this.loginSave = undefined;
+            }),
+        };
+        this.loginSave = entry;
+      }
+      const settled = await this.loginSave.promise;
+      ran = true;
+      if (!settled) retryable = true;
     }
+    return { ran, retryable };
   }
 
   /** The live session's state, decrypted in worker memory only. */
@@ -860,6 +878,8 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   /** Hold the owning Agent at model, tool and normal-completion boundaries. */
   async waitForAgentControl(signal?: AbortSignal): Promise<boolean> {
     let waited = false;
+    let retryableSaveAttempts = 0;
+    const settledSaves = new Set<string>();
     while (true) {
       signal?.throwIfAborted();
       if (this.closed) throw new Error("Browser session ownership has ended.");
@@ -913,15 +933,41 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
         signal?.throwIfAborted();
         throw new Error("Browser session ownership has ended.");
       }
-      await withCancellation(
-        this.runPendingLoginSaves(
-          current.flatMap(({ session, state }) =>
-            state.loginSavePending ? [session] : [],
-          ),
-        ),
-        signal,
+      const pendingSaves = current.flatMap(({ session, state }) =>
+        state.state === "agent" &&
+        state.loginSavePending &&
+        !settledSaves.has(session.sessionId)
+          ? [session]
+          : [],
       );
+      if (pendingSaves.length) {
+        const { ran, retryable } = await withCancellation(
+          this.runPendingLoginSaves(pendingSaves),
+          signal,
+        );
+        if (ran) {
+          if (retryable) {
+            retryableSaveAttempts += 1;
+            if (retryableSaveAttempts < 3) {
+              await abortableDelay(1000, signal);
+              continue;
+            }
+          } else {
+            retryableSaveAttempts = 0;
+            for (const session of pendingSaves) {
+              settledSaves.add(session.sessionId);
+            }
+            // Re-read ownership after the save completes so a takeover that
+            // started during the save or a newly pending replacement browser is
+            // never bypassed by the pre-save snapshot.
+            continue;
+          }
+        }
+      }
       if (current.every(({ state }) => state.state === "agent")) return waited;
+      // A non-agent state means a new handoff is underway; allow future saves
+      // on these sessions once handoff finishes.
+      settledSaves.clear();
       // Expired grants become recovery, which still requires an explicit resume.
       waited = true;
       // Older backends omit the deadline and keep holding the run. Each poll
