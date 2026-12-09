@@ -123,6 +123,7 @@ jest.mock("@/lib/ai/browser-handoff/server", () => ({
   browserRelayStopFailureContext: (error: unknown) => mockStopContext(error),
   browserRelayRenewFailureContext: (error: unknown) => mockRenewContext(error),
   browserSandboxIdentityFailureContext: () => undefined,
+  browserSandboxLookupFailureContext: () => undefined,
   browserSessionReadFailureContext: () =>
     mockFailure === "read-active"
       ? {

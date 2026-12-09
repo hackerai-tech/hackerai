@@ -414,8 +414,38 @@ export function browserSandboxIdentityFailureContext(error: unknown) {
   } as const;
 }
 
+// Keyed only by an opted-in caller's own lookup rejection; holds the existing
+// bounded SDK projection, never the original error or the sandbox identifier.
+const sandboxLookupFailures = new WeakMap<
+  object,
+  ReturnType<typeof checkpointCloudErrorContext>
+>();
+
+/** The opted-in info lookup's bounded SDK labels for this rejection, else nothing. */
+export function browserSandboxLookupFailureContext(error: unknown) {
+  const context =
+    typeof error === "object" && error !== null
+      ? sandboxLookupFailures.get(error)
+      : undefined;
+  if (!context) return undefined;
+  return {
+    sandbox_lookup_error_diagnostic_version: 1,
+    sandbox_lookup_error_kind: context.cloud_error_kind,
+    sandbox_lookup_http_status: context.cloud_http_status,
+    ...(context.cloud_type_error_signal === undefined
+      ? {}
+      : {
+          sandbox_lookup_type_error_signal: context.cloud_type_error_signal,
+          sandbox_lookup_transport_code: context.cloud_transport_code,
+        }),
+  };
+}
+
 /** Connect only to the exact running, user-owned cloud workspace. */
-export async function connectBrowserSandbox(session: BrowserSessionLocation) {
+export async function connectBrowserSandbox(
+  session: BrowserSessionLocation,
+  diagnostics?: { observeLookupFailure?: boolean },
+) {
   const region = session.triggerRegion as TriggerRunRegion | null;
   const cluster = getE2BClusterRouting(region ?? undefined).createCluster;
   const options = cluster.connectionOptions ?? {};
@@ -425,9 +455,20 @@ export async function connectBrowserSandbox(session: BrowserSessionLocation) {
       ...options,
       requestTimeoutMs: 8_000,
     });
-  } catch {
+  } catch (error) {
     console.warn("[browser-preview] sandbox lookup unavailable");
-    throw new BrowserPreviewUnavailable("disconnected");
+    const unavailable = new BrowserPreviewUnavailable("disconnected");
+    if (diagnostics?.observeLookupFailure === true) {
+      try {
+        sandboxLookupFailures.set(
+          unavailable,
+          checkpointCloudErrorContext(error),
+        );
+      } catch {
+        // Optional diagnostics cannot change the existing rejection.
+      }
+    }
+    throw unavailable;
   }
   // The first failing guard in the original short-circuit order, with the same reads.
   const mismatch: SandboxIdentityGuardReason | undefined =

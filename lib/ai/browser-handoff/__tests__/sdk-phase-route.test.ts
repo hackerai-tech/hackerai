@@ -17,6 +17,7 @@ import {
 import {
   BrowserPreviewUnavailable,
   browserSandboxIdentityFailureContext,
+  browserSandboxLookupFailureContext,
 } from "@/lib/ai/browser-handoff/server";
 import { browserBridgeCommand } from "@/lib/ai/browser-handoff/bridge-program";
 import sharp from "sharp";
@@ -430,6 +431,331 @@ describe("sandbox identity guard diagnostic", () => {
       hostile,
     ])
       expect(browserSandboxIdentityFailureContext(value)).toBeUndefined();
+  });
+});
+
+describe("sandbox lookup error diagnostic", () => {
+  const LOOKUP_WARNING = "[browser-preview] sandbox lookup unavailable";
+  const lookupFields = (fields: Record<string, unknown>) =>
+    Object.fromEntries(
+      Object.entries(fields).filter(([key]) =>
+        key.startsWith("sandbox_lookup_"),
+      ),
+    );
+  const fetchFailed = (code: unknown) =>
+    new TypeError("fetch failed", {
+      cause: Object.assign(new Error("PRIVATE cause"), { code }),
+    });
+
+  it.each<[string, () => unknown, Record<string, unknown>]>([
+    [
+      "a busy E2B API",
+      () =>
+        Object.assign(new Error("PRIVATE busy"), {
+          name: "ServiceBusyError",
+          statusCode: 503,
+        }),
+      {
+        sandbox_lookup_error_kind: "service_busy",
+        sandbox_lookup_http_status: 503,
+      },
+    ],
+    [
+      "an SDK timeout",
+      () =>
+        Object.assign(new TimeoutError("PRIVATE lookup"), {
+          name: "TimeoutError",
+        }),
+      {
+        sandbox_lookup_error_kind: "timeout",
+        sandbox_lookup_http_status: "none",
+      },
+    ],
+    [
+      "a missing sandbox",
+      () =>
+        Object.assign(new Error("PRIVATE_SANDBOX_ID"), {
+          name: "SandboxNotFoundError",
+          statusCode: 404,
+        }),
+      {
+        sandbox_lookup_error_kind: "sandbox_not_found",
+        sandbox_lookup_http_status: 404,
+      },
+    ],
+    [
+      "a fetch transport failure",
+      () => fetchFailed("ECONNRESET"),
+      {
+        sandbox_lookup_error_kind: "other_error",
+        sandbox_lookup_http_status: "none",
+        sandbox_lookup_type_error_signal: "fetch_failed",
+        sandbox_lookup_transport_code: "ECONNRESET",
+      },
+    ],
+    [
+      "an unlisted transport code",
+      () => fetchFailed("PRIVATE_CODE"),
+      {
+        sandbox_lookup_error_kind: "other_error",
+        sandbox_lookup_http_status: "none",
+        sandbox_lookup_type_error_signal: "fetch_failed",
+        sandbox_lookup_transport_code: "other",
+      },
+    ],
+    [
+      "an unknown name and out-of-range status",
+      () =>
+        Object.assign(new Error("PRIVATE"), {
+          name: "PRIVATE_NAME",
+          statusCode: 600,
+        }),
+      {
+        sandbox_lookup_error_kind: "other_error",
+        sandbox_lookup_http_status: "other",
+      },
+    ],
+    [
+      "a thrown value",
+      () => "PRIVATE thrown",
+      {
+        sandbox_lookup_error_kind: "thrown_value",
+        sandbox_lookup_http_status: "none",
+      },
+    ],
+  ])(
+    "GET labels %s at its existing connect event without connecting",
+    async (_case, thrown, expected) => {
+      jest.mocked(Sandbox.getInfo).mockRejectedValue(thrown());
+
+      const response = await get(getRequest(), routeContext());
+
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ state: "disconnected" });
+      expect(Sandbox.getInfo).toHaveBeenCalledTimes(1);
+      expect(Sandbox.getInfo).toHaveBeenCalledWith("PRIVATE_SANDBOX_ID", {
+        requestTimeoutMs: 8_000,
+      });
+      expect(Sandbox.connect).not.toHaveBeenCalled();
+      expect(console.warn).toHaveBeenCalledTimes(1);
+      expect(console.warn).toHaveBeenCalledWith(LOOKUP_WARNING);
+      const { event, fields } = loggedEvent();
+      expect(event).toBe("agent_browser_preview_get_unavailable");
+      expect(lookupFields(fields)).toEqual({
+        sandbox_lookup_error_diagnostic_version: 1,
+        ...expected,
+      });
+      expect(identityFields(fields)).toEqual({});
+      expect(JSON.stringify(fields)).not.toContain("PRIVATE");
+    },
+  );
+
+  it("appends the whole group after every existing GET field", async () => {
+    jest.mocked(Sandbox.getInfo).mockRejectedValue(fetchFailed("ETIMEDOUT"));
+
+    await get(getRequest(), routeContext());
+
+    const { fields } = loggedEvent();
+    // The complete event: existing fields unchanged, then only the new group.
+    expect(Object.entries(fields)).toEqual([
+      ["diagnostic_version", 1],
+      ["failure_stage", "connect_sandbox"],
+      ["preview_state", "disconnected"],
+      ["failure_kind", "preview_unavailable"],
+      ["fresh_requested", false],
+      ["web_build_commit", "unknown"],
+      ["browser_session_id", SESSION_ID],
+      ["handoff_state", "recovery"],
+      ["run_active", true],
+      ["trigger_run_id", `run_${"a".repeat(26)}`],
+      ["sandbox_lookup_error_diagnostic_version", 1],
+      ["sandbox_lookup_error_kind", "other_error"],
+      ["sandbox_lookup_http_status", "none"],
+      ["sandbox_lookup_type_error_signal", "fetch_failed"],
+      ["sandbox_lookup_transport_code", "ETIMEDOUT"],
+    ]);
+  });
+
+  it.each([
+    [
+      "an identity mismatch",
+      () =>
+        jest.mocked(Sandbox.getInfo).mockResolvedValue({
+          state: "running",
+          metadata: { ...VALID, userID: "PRIVATE_USER" },
+        } as never),
+      0,
+      {
+        sandbox_identity_guard_version: 1,
+        sandbox_identity_guard_reason: "user_mismatch",
+      },
+    ],
+    [
+      "a connect failure",
+      () => {
+        jest
+          .mocked(Sandbox.getInfo)
+          .mockResolvedValue({ state: "running", metadata: VALID } as never);
+        jest
+          .mocked(Sandbox.connect)
+          .mockRejectedValue(fetchFailed("ECONNRESET"));
+      },
+      1,
+      {},
+    ],
+    [
+      "a forged preview error",
+      () => {
+        jest
+          .mocked(Sandbox.getInfo)
+          .mockResolvedValue({ state: "running", metadata: VALID } as never);
+        jest.mocked(Sandbox.connect).mockRejectedValue(
+          Object.assign(new BrowserPreviewUnavailable("disconnected"), {
+            sandbox_lookup_error_diagnostic_version: 1,
+            sandbox_lookup_error_kind: "PRIVATE",
+          }),
+        );
+      },
+      1,
+      {},
+    ],
+  ] as const)(
+    "omits the group for %s at the same stage",
+    async (_case, arrange, connects, identity) => {
+      arrange();
+
+      const response = await get(getRequest(), routeContext());
+
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ state: "disconnected" });
+      expect(Sandbox.connect).toHaveBeenCalledTimes(connects);
+      expect(console.warn).not.toHaveBeenCalledWith(LOOKUP_WARNING);
+      const { fields } = loggedEvent();
+      expect(fields).toMatchObject({ failure_stage: "connect_sandbox" });
+      expect(lookupFields(fields)).toEqual({});
+      expect(identityFields(fields)).toEqual(identity);
+      expect(JSON.stringify(fields)).not.toContain("PRIVATE");
+    },
+  );
+
+  it("connects once and logs nothing when the lookup succeeds", async () => {
+    jest
+      .mocked(Sandbox.getInfo)
+      .mockResolvedValue({ state: "running", metadata: VALID } as never);
+    jest.mocked(Sandbox.connect).mockResolvedValue({
+      files: { read: jest.fn(async () => "PRIVATE_SELECTION/") },
+    } as never);
+
+    const response = await get(getRequest(), routeContext());
+
+    // The invalid selection fails later as closed; the connect itself succeeded.
+    expect(response.status).toBe(410);
+    expect(Sandbox.connect).toHaveBeenCalledTimes(1);
+    expect(Sandbox.connect).toHaveBeenCalledWith("PRIVATE_SANDBOX_ID", {
+      timeoutMs: 60_000,
+      requestTimeoutMs: 8_000,
+    });
+    expect(console.warn).not.toHaveBeenCalled();
+    expect(phLogger.info).not.toHaveBeenCalled();
+  });
+
+  /** A rejection that records every reflective read of it. */
+  const observedRejection = (reads: string[]) =>
+    new Proxy(Object.assign(new Error("PRIVATE"), { statusCode: 503 }), {
+      get(target, key, receiver) {
+        reads.push(`get:${String(key)}`);
+        return Reflect.get(target, key, receiver);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        reads.push(`own:${String(key)}`);
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+      getPrototypeOf(target) {
+        reads.push("prototype");
+        return Reflect.getPrototypeOf(target);
+      },
+    });
+
+  it("GET reads only through the existing bounded classifier", async () => {
+    const reads: string[] = [];
+    jest.mocked(Sandbox.getInfo).mockRejectedValue(observedRejection(reads));
+
+    await get(getRequest(), routeContext());
+
+    expect(reads).not.toEqual([]);
+    expect(reads.filter((read) => read.startsWith("get:"))).toEqual([]);
+    expect(lookupFields(loggedEvent().fields)).toEqual({
+      sandbox_lookup_error_diagnostic_version: 1,
+      sandbox_lookup_error_kind: "other_error",
+      sandbox_lookup_http_status: 503,
+    });
+  });
+
+  const grant = "g".repeat(32);
+  it.each([
+    ["take", { browserSessionName: "default" }, "disconnected"],
+    [
+      "resume",
+      { browserSessionName: "default", requestId: "a".repeat(36) },
+      "disconnected",
+    ],
+    ["release", { grant }, "recovery"],
+    ["heartbeat", { grant }, "recovery"],
+    [
+      "input",
+      { grant, input: { kind: "click", x: 10, y: 10 } },
+      "disconnected",
+    ],
+    ["viewport", { grant, width: 800, height: 600 }, "disconnected"],
+  ] as const)(
+    "POST %s keeps its connect event and never inspects the lookup error",
+    async (action, body, previewState) => {
+      const reads: string[] = [];
+      jest.mocked(Sandbox.getInfo).mockRejectedValue(observedRejection(reads));
+
+      const response = await post(
+        postRequest({ action, ...body }),
+        routeContext(),
+      );
+
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ state: previewState });
+      expect(Sandbox.connect).not.toHaveBeenCalled();
+      expect(console.warn).toHaveBeenCalledWith(LOOKUP_WARNING);
+      expect(reads).toEqual([]);
+      const { event, fields } = loggedEvent();
+      expect(event).toBe("agent_browser_preview_post_unavailable");
+      expect(fields).toMatchObject({
+        action,
+        failure_stage: "connect_sandbox",
+        preview_state: previewState,
+      });
+      expect(lookupFields(fields)).toEqual({});
+      expect(JSON.stringify(fields)).not.toContain("PRIVATE");
+    },
+  );
+
+  it("attests only an opted-in lookup rejection and never throws", () => {
+    const hostile = new Proxy(
+      {},
+      {
+        get: () => {
+          throw new Error("PRIVATE trap");
+        },
+        getPrototypeOf: () => {
+          throw new Error("PRIVATE trap");
+        },
+      },
+    );
+    for (const value of [
+      undefined,
+      null,
+      "service_busy",
+      { sandbox_lookup_error_kind: "service_busy" },
+      new BrowserPreviewUnavailable("disconnected"),
+      hostile,
+    ])
+      expect(browserSandboxLookupFailureContext(value)).toBeUndefined();
   });
 });
 

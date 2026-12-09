@@ -29,6 +29,7 @@ import {
   browserRelayStopFailureContext,
   browserSessionReadFailureContext,
   browserSandboxIdentityFailureContext,
+  browserSandboxLookupFailureContext,
   getPrivateStreamPort,
   sendBrowserInput,
   resizeBrowserViewport,
@@ -451,11 +452,21 @@ const unavailableGet = (
     };
     const bridgeSdk =
       stage === "capture_frame" ? frameBridgeSdkFields(captureContext) : {};
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const bridgeFields = {
       ...statFields,
       // After fresh_stat (a disjoint stage), whole, only in slots still left.
       ...(Object.keys(statFields).length + Object.keys(bridgeSdk).length <=
         MAX_BROWSER_PREVIEW_LOG_FIELDS && bridgeSdk),
+    };
+    const lookup =
+      (stage === "connect_sandbox" &&
+        browserSandboxLookupFailureContext(error)) ||
+      {};
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...bridgeFields,
+      // Last and whole: only this GET's own lookup rejection, in slots still left.
+      ...(Object.keys(bridgeFields).length + Object.keys(lookup).length <=
+        MAX_BROWSER_PREVIEW_LOG_FIELDS && lookup),
     });
     after(async () => {
       try {
@@ -681,7 +692,9 @@ export const GET = withServiceQueryRecovery(async function GET(
   if (!resolved) return json({ state: "expired" }, 404);
   try {
     stage = "connect_sandbox";
-    const sandbox = await connectBrowserSandbox(resolved.session);
+    const sandbox = await connectBrowserSandbox(resolved.session, {
+      observeLookupFailure: true,
+    });
     stage = "read_active_session";
     const browserSessionName = await getActiveBrowserSessionName(
       sandbox,
