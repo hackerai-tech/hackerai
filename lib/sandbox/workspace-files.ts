@@ -1,8 +1,11 @@
 import { z } from "zod";
 import type { E2BTimeoutOrigin } from "@/lib/ai/tools/utils/e2b-timeout-origin";
+import {
+  WORKSPACE_DOWNLOAD_LIMIT,
+  WORKSPACE_PREVIEW_LIMIT,
+} from "./workspace-limits";
 
-export const WORKSPACE_DOWNLOAD_LIMIT = 50 * 1024 * 1024;
-export const WORKSPACE_PREVIEW_LIMIT = 256 * 1024;
+export { WORKSPACE_DOWNLOAD_LIMIT, WORKSPACE_PREVIEW_LIMIT };
 
 // Paths are relative to the server-selected root. Never normalize away traversal.
 export const workspacePath = z

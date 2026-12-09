@@ -4079,7 +4079,7 @@ describe("useChatHandlers steer todo handoff", () => {
       }),
     );
     await act(async () => {
-      await import("@/lib/chat/compaction/prune-tool-outputs");
+      await import("@/lib/chat/compaction/storage-compaction");
     });
     await act(async () => {
       expect(
@@ -4176,7 +4176,7 @@ describe("useChatHandlers steer todo handoff", () => {
       }),
     );
     await act(async () => {
-      await import("@/lib/chat/compaction/prune-tool-outputs");
+      await import("@/lib/chat/compaction/storage-compaction");
     });
     await act(async () => {
       expect(
@@ -4268,7 +4268,7 @@ describe("useChatHandlers steer todo handoff", () => {
           }),
         );
         await act(async () => {
-          await import("@/lib/chat/compaction/prune-tool-outputs");
+          await import("@/lib/chat/compaction/storage-compaction");
         });
         await act(async () => {
           expect(
@@ -4351,7 +4351,7 @@ describe("useChatHandlers steer todo handoff", () => {
       );
       if (preloaded)
         await act(async () => {
-          await import("@/lib/chat/compaction/prune-tool-outputs");
+          await import("@/lib/chat/compaction/storage-compaction");
         });
       let stopped!: Promise<boolean>;
       act(() => {

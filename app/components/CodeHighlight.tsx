@@ -1,11 +1,13 @@
 import type { ReactNode } from "react";
 import { memo, useState, useMemo } from "react";
-import ShikiHighlighter, { isInlineCode, type Element } from "react-shiki";
 import { useIsCodeFenceIncomplete } from "streamdown";
 import { CodeActionButtons } from "@/components/ui/code-action-buttons";
 import {
+  isInlineCode,
   isLanguageSupported as isShikiLanguageSupported,
+  ShikiCodeHighlighter,
   ShikiErrorBoundary,
+  type HastElementLike,
 } from "@/lib/utils/shiki";
 
 interface CodeHighlightProps {
@@ -40,7 +42,7 @@ const CodeHighlightImpl = ({
   const isIncomplete = useIsCodeFenceIncomplete();
 
   const isInline: boolean | undefined = node
-    ? isInlineCode(node as Element)
+    ? isInlineCode(node as HastElementLike)
     : undefined;
 
   const isLanguageSupported = useMemo(() => {
@@ -128,13 +130,9 @@ const CodeHighlightImpl = ({
               </pre>
             }
           >
-            <ShikiHighlighter
+            <ShikiCodeHighlighter
               language={language}
-              theme="houston"
               delay={150}
-              engine="javascript"
-              addDefaultStyles={false}
-              showLanguage={false}
               className={`shiki not-prose relative bg-card text-sm font-[450] text-card-foreground [&_pre]:!bg-transparent [&_pre]:px-[1em] [&_pre]:py-[1em] [&_pre]:rounded-none [&_pre]:m-0 ${
                 isWrapped
                   ? "[&_pre]:whitespace-pre-wrap [&_pre]:break-words [&_pre]:overflow-visible"
@@ -143,7 +141,7 @@ const CodeHighlightImpl = ({
               {...props}
             >
               {codeContent}
-            </ShikiHighlighter>
+            </ShikiCodeHighlighter>
           </ShikiErrorBoundary>
         )}
       </div>

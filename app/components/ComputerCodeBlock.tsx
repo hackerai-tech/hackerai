@@ -1,9 +1,9 @@
 import type { ReactNode } from "react";
 import { useState, useMemo } from "react";
 import { Download, Copy, Check, WrapText } from "lucide-react";
-import ShikiHighlighter from "react-shiki";
 import {
   shouldUseShikiHighlighter,
+  ShikiCodeHighlighter,
   ShikiErrorBoundary,
 } from "@/lib/utils/shiki";
 import {
@@ -139,12 +139,9 @@ export const ComputerCodeBlock = ({
               </pre>
             }
           >
-            <ShikiHighlighter
+            <ShikiCodeHighlighter
               language={language}
-              theme="houston"
               delay={150}
-              addDefaultStyles={false}
-              showLanguage={false}
               className={`shiki not-prose relative bg-transparent text-sm font-[450] text-card-foreground h-full w-full [&_pre]:!bg-transparent [&_pre]:px-[0.5em] [&_pre]:py-[0.5em] [&_pre]:rounded-none [&_pre]:m-0 [&_pre]:h-full [&_pre]:w-full [&_pre]:min-h-full [&_pre]:min-w-0 [&_code]:bg-transparent [&_span]:bg-transparent ${
                 isWrapped
                   ? "[&_pre]:whitespace-pre-wrap [&_pre]:break-words [&_pre]:word-break-break-word"
@@ -152,7 +149,7 @@ export const ComputerCodeBlock = ({
               }`}
             >
               {codeContent}
-            </ShikiHighlighter>
+            </ShikiCodeHighlighter>
           </ShikiErrorBoundary>
         )}
       </div>

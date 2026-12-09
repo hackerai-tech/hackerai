@@ -1,6 +1,9 @@
 import "@testing-library/jest-dom";
 import { act, render, screen } from "@testing-library/react";
-import { codeToHtml } from "shiki";
+import {
+  HOUSTON_ANSI_PALETTE,
+  renderAnsiToHtml,
+} from "@/lib/utils/ansi-to-html";
 import { TerminalCodeBlock } from "../TerminalCodeBlock";
 
 jest.mock("next/dynamic", () => ({
@@ -8,35 +11,40 @@ jest.mock("next/dynamic", () => ({
   default: () => () => null,
 }));
 
-jest.mock("shiki", () => ({
-  codeToHtml: jest.fn(
-    async (code: string) => `<pre><code>${code}</code></pre>`,
-  ),
-}));
+jest.mock("@/lib/utils/ansi-to-html", () => {
+  const actual = jest.requireActual("@/lib/utils/ansi-to-html");
+  return {
+    ...actual,
+    renderAnsiToHtml: jest.fn((input: string) =>
+      actual.renderAnsiToHtml(input),
+    ),
+  };
+});
 
-jest.mock("@/lib/utils/shiki", () => ({
-  isWebAssemblyAvailable: () => true,
-}));
-
-const terminal = (output: string) => (
+const terminal = (
+  output: string,
+  overrides: Partial<React.ComponentProps<typeof TerminalCodeBlock>> = {},
+) => (
   <TerminalCodeBlock
     command="synthetic-stream"
     output={output}
     isExecuting
     status="streaming"
     variant="sidebar"
+    {...overrides}
   />
 );
 
 const advance = (ms: number) => act(() => jest.advanceTimersByTimeAsync(ms));
 
-describe("TerminalCodeBlock streaming progress", () => {
+describe("TerminalCodeBlock streaming progress and pure-JS ANSI rendering", () => {
   beforeEach(() => {
     jest.useFakeTimers();
     jest.clearAllMocks();
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     jest.useRealTimers();
   });
 
@@ -63,64 +71,118 @@ describe("TerminalCodeBlock streaming progress", () => {
     await advance(50);
     unmount();
     await advance(200);
-    expect(codeToHtml).not.toHaveBeenCalled();
+    expect(renderAnsiToHtml).not.toHaveBeenCalled();
   });
 
-  it("does not replace newer output when an earlier highlight finishes late", async () => {
-    let finishOldRender!: (html: string) => void;
-    jest.mocked(codeToHtml).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finishOldRender = resolve;
-        }),
-    );
-    const { container, rerender } = render(terminal("old pending chunk"));
-    await advance(150);
-    rerender(terminal("new visible chunk"));
-    await advance(150);
-    expect(container.querySelector("code")).toHaveTextContent(
-      "new visible chunk",
-    );
-
-    await act(async () => {
-      finishOldRender("<pre><code>old pending chunk</code></pre>");
+  it("renders ANSI colors with Houston palette and escapes XSS without WebAssembly", () => {
+    const originalWasm = globalThis.WebAssembly;
+    Object.defineProperty(globalThis, "WebAssembly", {
+      configurable: true,
+      value: undefined,
+      writable: true,
     });
+
+    try {
+      const { container } = render(
+        terminal("\x1b[32mPASS\x1b[0m <script>alert(1)</script>", {
+          isExecuting: false,
+          status: "ready",
+        }),
+      );
+
+      const code = container.querySelector("code");
+      expect(code).not.toBeNull();
+      expect(code?.innerHTML).toContain(`color:${HOUSTON_ANSI_PALETTE[2]}`);
+      expect(code?.innerHTML).not.toContain("<script>");
+      expect(code).toHaveTextContent("PASS <script>alert(1)</script>");
+    } finally {
+      Object.defineProperty(globalThis, "WebAssembly", {
+        configurable: true,
+        value: originalWasm,
+        writable: true,
+      });
+    }
+  });
+
+  it("updates cleanly when output is replaced between streaming batches", async () => {
+    const { container, rerender } = render(terminal("initial line"));
+    await advance(150);
+    expect(container.querySelector("code")).toHaveTextContent("initial line");
+
+    rerender(terminal("replacement line"));
+    await advance(150);
     expect(container.querySelector("code")).toHaveTextContent(
-      "new visible chunk",
+      "replacement line",
+    );
+    expect(container.querySelector("code")).not.toHaveTextContent(
+      "initial line",
     );
   });
 
-  it.each([
-    ["replacement", false],
-    ["appended chunks", true],
-  ])(
-    "handles a pending highlight when the next batch contains %s",
-    async (kind, retainPartialOutput) => {
-      const prefix = `pending output for ${kind}`;
-      const nextOutput = retainPartialOutput
-        ? `${prefix} plus another chunk`
-        : "replacement output";
-      let finishRender!: (html: string) => void;
-      jest.mocked(codeToHtml).mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            finishRender = resolve;
-          }),
-      );
-      const { container, rerender } = render(terminal(prefix));
-      await advance(150);
-      rerender(terminal(nextOutput));
+  it("retains rendered output when switching from immediate mode back to streaming with unchanged text", async () => {
+    // 1. Stream output A so streamedHtml holds A.
+    const { container, rerender } = render(terminal("output A"));
+    await advance(150);
+    expect(container.querySelector("code")).toHaveTextContent("output A");
 
-      // Resolve before the next batch fires. Appended chunks must not starve
-      // an in-flight snapshot, but replacement content must invalidate it.
-      await act(async () => {
-        finishRender(`<pre><code>${prefix}</code></pre>`);
-      });
-      expect(container.querySelector("code")?.textContent ?? "").toBe(
-        retainPartialOutput ? prefix : "",
+    // 2. Switch to immediate (completed) mode with output B.
+    rerender(
+      terminal("output B", {
+        isExecuting: false,
+        status: "ready",
+      }),
+    );
+    expect(container.querySelector("code")).toHaveTextContent("output B");
+
+    // 3. Switch back to streaming mode with identical output B.
+    rerender(
+      terminal("output B", {
+        isExecuting: true,
+        status: "streaming",
+      }),
+    );
+    expect(container.querySelector("code")).toHaveTextContent("output B");
+    expect(container.querySelector("code")).not.toHaveTextContent("output A");
+    expect(screen.queryByText("Processing output...")).not.toBeInTheDocument();
+
+    await advance(150);
+    expect(container.querySelector("code")).toHaveTextContent("output B");
+  });
+
+  it("recovers output B when switching immediate -> streaming even after cache eviction", async () => {
+    const { container, rerender } = render(
+      terminal("evictable output B", {
+        isExecuting: false,
+        status: "ready",
+      }),
+    );
+    expect(container.querySelector("code")).toHaveTextContent(
+      "evictable output B",
+    );
+
+    // Evict "evictable output B" from the 100-entry FIFO cache via separate renders.
+    for (let i = 0; i < 105; i++) {
+      const filler = render(
+        terminal(`cache-filler-${i}`, {
+          isExecuting: false,
+          status: "ready",
+        }),
       );
-      await advance(150);
-      expect(container.querySelector("code")).toHaveTextContent(nextOutput);
-    },
-  );
+      filler.unmount();
+    }
+
+    // Switching the mounted block to streaming mode with the same text must not
+    // stall on shimmer because lastRenderedCodeRef did not claim streamedHtml had it.
+    rerender(
+      terminal("evictable output B", {
+        isExecuting: true,
+        status: "streaming",
+      }),
+    );
+    await advance(150);
+    expect(container.querySelector("code")).toHaveTextContent(
+      "evictable output B",
+    );
+    expect(screen.queryByText("Processing output...")).not.toBeInTheDocument();
+  });
 });

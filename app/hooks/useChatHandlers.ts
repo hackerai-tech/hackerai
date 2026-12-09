@@ -88,7 +88,7 @@ import {
 } from "@/lib/analytics/agent-cancellation";
 
 type StopCompactor =
-  typeof import("@/lib/chat/compaction/prune-tool-outputs").compactMessageForStorage;
+  typeof import("@/lib/chat/compaction/storage-compaction").compactMessageForStorage;
 
 // A prepared retest request is not a goal, so the admission-aware sender
 // gets this wording for failures that carry no server reason.
@@ -347,7 +347,7 @@ export const useChatHandlers = ({
     // Start the optional chunk while generating. Stop must never wait for its
     // network load, including Ask where stream cancellation owns backend Stop.
     stopCompactorLoadingRef.current = true;
-    void import("@/lib/chat/compaction/prune-tool-outputs")
+    void import("@/lib/chat/compaction/storage-compaction")
       .then(({ compactMessageForStorage }) => {
         stopCompactorRef.current = compactMessageForStorage;
       })
