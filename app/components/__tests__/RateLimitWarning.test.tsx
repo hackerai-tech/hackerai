@@ -3,7 +3,12 @@ jest.mock("../BlockedChatBillingRecovery", () => ({
     children,
   }: {
     children: import("react").ReactNode;
-  }) => children,
+  }) =>
+    require("react").createElement(
+      "div",
+      { "data-testid": "billing-recovery" },
+      children,
+    ),
 }));
 import "@testing-library/jest-dom";
 import { describe, expect, it, jest, beforeEach } from "@jest/globals";
@@ -173,6 +178,52 @@ describe("RateLimitWarning", () => {
     expect(
       screen.getByRole("button", { name: /keep going/i }),
     ).toBeInTheDocument();
+  });
+
+  it("keeps limit and reset copy but drops purchase advice without billing", () => {
+    const {
+      BillingAvailabilityProvider,
+    } = require("@/app/contexts/BillingAvailability");
+    const { rerender } = render(
+      <BillingAvailabilityProvider billingEnabled={false}>
+        <RateLimitWarning
+          data={{
+            warningType: "token-bucket",
+            bucketType: "monthly",
+            remainingPercent: 0,
+            resetTime: new Date(Date.now() + 60_000),
+            subscription: "free",
+            capReason: "free_monthly_exhausted",
+          }}
+          onDismiss={jest.fn()}
+        />
+      </BillingAvailabilityProvider>,
+    );
+    // Billing recovery would replace the notice for organization members.
+    expect(screen.queryByTestId("billing-recovery")).not.toBeInTheDocument();
+    const freeLimit = screen.getByText(
+      /You've reached your free monthly usage limit/i,
+    );
+    expect(freeLimit).toHaveTextContent(/Resets in/);
+    expect(freeLimit).not.toHaveTextContent(/upgrade/i);
+
+    rerender(
+      <BillingAvailabilityProvider billingEnabled={false}>
+        <RateLimitWarning
+          data={{
+            ...monthlyWarning,
+            subscription: "pro",
+            remainingPercent: 0,
+            cutOff: true,
+            capReason: "monthly_exhausted",
+          }}
+          onDismiss={jest.fn()}
+        />
+      </BillingAvailabilityProvider>,
+    );
+    const paidLimit = screen.getByText(/You've reached your monthly limit/i);
+    expect(paidLimit).toHaveTextContent(/Resets in/);
+    expect(paidLimit).not.toHaveTextContent(/credits|upgrade/i);
   });
 
   it("names the weekly Free allowance when that week is exhausted", () => {
@@ -442,6 +493,31 @@ describe("RateLimitWarning", () => {
       "You're now using extra usage credits. Your usage refills when your plan renews.",
     );
     expect(warning).not.toHaveTextContent(/resets now/i);
+  });
+
+  it("keeps timed reset copy for a paid plan on a deployment without billing", () => {
+    // Without billing there is no renewal invoice; buckets refill on a timer.
+    const {
+      BillingAvailabilityProvider,
+    } = require("@/app/contexts/BillingAvailability");
+    render(
+      <BillingAvailabilityProvider billingEnabled={false}>
+        <RateLimitWarning
+          data={{
+            ...monthlyWarning,
+            subscription: "pro",
+            remainingPercent: 0,
+            resetTime: new Date(Date.now() - 60_000),
+            capReason: "monthly_exhausted",
+          }}
+          onDismiss={jest.fn()}
+        />
+      </BillingAvailabilityProvider>,
+    );
+
+    const warning = screen.getByTestId("rate-limit-warning");
+    expect(warning).toHaveTextContent(/It resets/);
+    expect(warning).not.toHaveTextContent(/when your plan renews/i);
   });
 
   it("uses extra usage copy when paid overflow credits are active", () => {

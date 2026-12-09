@@ -5,6 +5,12 @@ import { ReadableStream, TransformStream } from "stream/web";
 
 // Mock environment variables
 process.env.NEXT_PUBLIC_CONVEX_URL = "https://test.convex.cloud";
+// Model a billed deployment. Without a Stripe key, Free accounts can resolve to
+// SELF_HOSTED_PLAN (lib/auth/entitlements.ts selfHostedPlan); tests of
+// that behavior remove this key themselves.
+process.env.STRIPE_SECRET_KEY = "sk_test_jest_billed_deployment";
+// Ignore a SELF_HOSTED_PLAN exported in the developer's shell.
+delete process.env.SELF_HOSTED_PLAN;
 
 // Polyfill TextEncoder/TextDecoder for gpt-tokenizer
 global.TextEncoder = TextEncoder;

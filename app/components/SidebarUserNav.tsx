@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { getUserInitials } from "./user-initials";
 import { redirectToPricing } from "../hooks/usePricingDialog";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -80,10 +81,11 @@ const XIcon = ({ className, ...props }: React.SVGProps<SVGSVGElement>) => (
 // Upgrade banner component
 const UpgradeBanner = ({ isCollapsed }: { isCollapsed: boolean }) => {
   const { isCheckingProPlan, subscription } = useGlobalState();
+  const billingEnabled = useBillingEnabled();
   const isProUser = subscription !== "free";
 
-  // Don't show for pro users or while checking
-  if (isCheckingProPlan || isProUser) {
+  // Don't show for pro users, while checking, or where plans cannot be bought
+  if (!billingEnabled || isCheckingProPlan || isProUser) {
     return null;
   }
 
@@ -150,6 +152,7 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
   const { user } = useAuth();
   const isMac = useShortcutPlatform();
   const { subscription } = useGlobalState();
+  const billingEnabled = useBillingEnabled();
   const [rateLimitsExpanded, setRateLimitsExpanded] = useState(false);
   const [referralDialogOpen, setReferralDialogOpen] = useState(false);
   const [tokenUsage, setTokenUsage] = useState<{
@@ -395,23 +398,24 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
 
           <DropdownMenuSeparator />
 
-          {(subscription === "pro" || subscription === "pro-plus") && (
-            <DropdownMenuItem
-              data-testid="upgrade-menu-item"
-              onClick={() =>
-                redirectToPricing({
-                  surface: "sidebar_user_menu",
-                  source: "account_menu",
-                  from_tier: subscription,
-                  cta_text: "Upgrade Plan",
-                })
-              }
-              className="py-1.5"
-            >
-              <Sparkle className="mr-2 h-4 w-4 text-foreground" />
-              <span>Upgrade Plan</span>
-            </DropdownMenuItem>
-          )}
+          {billingEnabled &&
+            (subscription === "pro" || subscription === "pro-plus") && (
+              <DropdownMenuItem
+                data-testid="upgrade-menu-item"
+                onClick={() =>
+                  redirectToPricing({
+                    surface: "sidebar_user_menu",
+                    source: "account_menu",
+                    from_tier: subscription,
+                    cta_text: "Upgrade Plan",
+                  })
+                }
+                className="py-1.5"
+              >
+                <Sparkle className="mr-2 h-4 w-4 text-foreground" />
+                <span>Upgrade Plan</span>
+              </DropdownMenuItem>
+            )}
 
           {isPaidUser && (
             <DropdownMenuItem
@@ -499,15 +503,17 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
                       Unable to load usage
                     </div>
                   )}
-                  <button
-                    onClick={() => openSettingsDialog("Extra Usage")}
-                    className="-mx-3 px-3 w-[calc(100%+1.5rem)] flex items-center gap-2.5 py-1.5 rounded-md text-left text-sm hover:bg-muted transition-colors"
-                    aria-label="Open extra usage settings"
-                    tabIndex={0}
-                  >
-                    <span className="flex-1">Extra usage</span>
-                    <ExternalLink className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                  </button>
+                  {billingEnabled && (
+                    <button
+                      onClick={() => openSettingsDialog("Extra Usage")}
+                      className="-mx-3 px-3 w-[calc(100%+1.5rem)] flex items-center gap-2.5 py-1.5 rounded-md text-left text-sm hover:bg-muted transition-colors"
+                      aria-label="Open extra usage settings"
+                      tabIndex={0}
+                    >
+                      <span className="flex-1">Extra usage</span>
+                      <ExternalLink className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    </button>
+                  )}
                 </div>
               )}
             </div>

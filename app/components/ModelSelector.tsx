@@ -46,6 +46,7 @@ import {
 } from "@/types/chat";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { redirectToPricing } from "@/app/hooks/usePricingDialog";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
@@ -468,6 +469,7 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
   const [open, setOpen] = useState(false);
   const [maxAccessDialogOpen, setMaxAccessDialogOpen] = useState(false);
   const { subscription } = useGlobalState();
+  const billingEnabled = useBillingEnabled();
   const isMobile = Boolean(useIsMobile());
 
   const isFreeUser = subscription === "free";
@@ -506,6 +508,18 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
 
   // Free users see the paid Agent tiers as locked upgrade options.
   const options = AGENT_MODEL_OPTIONS;
+  // Where plans cannot be bought, list only models this plan can use.
+  const listedOptions = billingEnabled
+    ? options
+    : options.filter(
+        (option) =>
+          !isModelLockedForSubscription(
+            subscription,
+            option.id,
+            maxModelAvailable,
+          ),
+      );
+  const showPaidModelsUpsell = isFreeUser && billingEnabled;
 
   const effectiveValue = isAuto ? options[0].id : displayValue;
   const selected =
@@ -630,10 +644,10 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
               </SheetDescription>
             </SheetHeader>
             <ModelOptionList
-              options={options}
+              options={listedOptions}
               value={displayValue}
               isAuto={isAuto}
-              isFreeUser={isFreeUser}
+              isFreeUser={showPaidModelsUpsell}
               subscription={subscription}
               maxModelAvailable={maxModelAvailable}
               maxModelEntitlementLoading={maxModelEntitlementLoading}
@@ -655,10 +669,10 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
         <PopoverTrigger asChild>{trigger}</PopoverTrigger>
         <PopoverContent className="w-[270px] p-1.5 rounded-xl" align="start">
           <ModelOptionList
-            options={options}
+            options={listedOptions}
             value={displayValue}
             isAuto={isAuto}
-            isFreeUser={isFreeUser}
+            isFreeUser={showPaidModelsUpsell}
             subscription={subscription}
             maxModelAvailable={maxModelAvailable}
             maxModelEntitlementLoading={maxModelEntitlementLoading}

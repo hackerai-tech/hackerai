@@ -7,6 +7,8 @@ import "./globals.css";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Toaster } from "@/components/ui/sonner";
 import { GlobalStateProvider } from "./contexts/GlobalState";
+import { BillingAvailabilityProvider } from "./contexts/BillingAvailability";
+import { isBillingConfigured } from "@/lib/auth/entitlements";
 import { AgentAutoReviewAvailabilityProvider } from "./contexts/AgentAutoReviewAvailabilityContext";
 import { ConvexClientProvider } from "@/components/ConvexClientProvider";
 import { TodoBlockProvider } from "./contexts/TodoBlockContext";
@@ -156,30 +158,32 @@ export default async function RootLayout({
   });
 
   const content = (
-    <GlobalStateProvider>
-      <AnalyticsConsentManager
-        consentRequired={analyticsConsent.consentRequired}
-        firstTouchAttribution={firstTouchAttribution}
-        initialConsent={analyticsConsent.consent}
-        initialDecisionResolved={countryCode !== null}
-      >
-        <AgentAutoReviewAvailabilityProvider>
-          <ChunkLoadRecovery />
-          <DataStreamProvider>
-            <TodoBlockProvider>
-              <AgentApprovalProvider>
-                <TooltipProvider>
-                  {children}
-                  <Toaster />
-                  <BillingRecoveryReturnNotice />
-                  <DesktopUpdateRequired />
-                </TooltipProvider>
-              </AgentApprovalProvider>
-            </TodoBlockProvider>
-          </DataStreamProvider>
-        </AgentAutoReviewAvailabilityProvider>
-      </AnalyticsConsentManager>
-    </GlobalStateProvider>
+    <BillingAvailabilityProvider billingEnabled={isBillingConfigured()}>
+      <GlobalStateProvider>
+        <AnalyticsConsentManager
+          consentRequired={analyticsConsent.consentRequired}
+          firstTouchAttribution={firstTouchAttribution}
+          initialConsent={analyticsConsent.consent}
+          initialDecisionResolved={countryCode !== null}
+        >
+          <AgentAutoReviewAvailabilityProvider>
+            <ChunkLoadRecovery />
+            <DataStreamProvider>
+              <TodoBlockProvider>
+                <AgentApprovalProvider>
+                  <TooltipProvider>
+                    {children}
+                    <Toaster />
+                    <BillingRecoveryReturnNotice />
+                    <DesktopUpdateRequired />
+                  </TooltipProvider>
+                </AgentApprovalProvider>
+              </TodoBlockProvider>
+            </DataStreamProvider>
+          </AgentAutoReviewAvailabilityProvider>
+        </AnalyticsConsentManager>
+      </GlobalStateProvider>
+    </BillingAvailabilityProvider>
   );
 
   return (

@@ -17,6 +17,7 @@ import {
   isNetworkStreamError,
 } from "@/lib/errors";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { redirectToPricing } from "@/app/hooks/usePricingDialog";
 import { useStartNewChat } from "@/app/hooks/useStartNewChat";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
@@ -103,6 +104,7 @@ const MessageErrorContent = ({
   mode,
 }: MessageErrorStateProps) => {
   const { subscription, setSelectedModel } = useGlobalState();
+  const billingEnabled = useBillingEnabled();
   const startNewChat = useStartNewChat();
   const structuredStreamError = useMemo(
     () => deserializeChatSDKErrorFromStream(error),
@@ -175,8 +177,11 @@ const MessageErrorContent = ({
   // while the spending limit resets each calendar month.
   const isSpendingLimitBlock =
     isRateLimitError && isPaidUser && capReason === "extra_usage_cap";
-  const canUpgrade = shouldShowUpgradeCta({ subscription, capReason });
-  const extraUsageCta = getExtraUsageLimitCta({ subscription, capReason });
+  const canUpgrade =
+    billingEnabled && shouldShowUpgradeCta({ subscription, capReason });
+  const extraUsageCta = billingEnabled
+    ? getExtraUsageLimitCta({ subscription, capReason })
+    : null;
   const limitType = getLimitTypeForCapReason(capReason);
   const isConcurrencyLimit = limitType === "concurrency";
   const upgradeCtaText =

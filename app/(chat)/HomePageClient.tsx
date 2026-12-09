@@ -12,6 +12,7 @@ import MigratePentestgptDialog from "../components/MigratePentestgptDialog";
 import { ExtraUsagePurchaseToast } from "../components/extra-usage";
 import { usePricingDialog } from "../hooks/usePricingDialog";
 import { useGlobalState } from "../contexts/GlobalState";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { useComposerInput } from "../contexts/ComposerState";
 import { usePentestgptMigration } from "../hooks/usePentestgptMigration";
 import { navigateToAuth } from "../hooks/useTauri";
@@ -131,6 +132,7 @@ export default function HomePageClient() {
   } = useGlobalState();
   const { showPricing, handleClosePricing, pricingContext } =
     usePricingDialog(subscription);
+  const billingEnabled = useBillingEnabled();
   const { isLoading, isAuthenticated } = useConvexAuth();
   const hasAuthHint = useHasAuthenticatedBefore();
 
@@ -140,11 +142,13 @@ export default function HomePageClient() {
       <>
         <AuthenticatedContent />
         <ExtraUsagePurchaseToast />
-        <PricingDialog
-          isOpen={showPricing}
-          onClose={handleClosePricing}
-          context={pricingContext}
-        />
+        {billingEnabled && (
+          <PricingDialog
+            isOpen={showPricing}
+            onClose={handleClosePricing}
+            context={pricingContext}
+          />
+        )}
         <TeamWelcomeDialog
           open={teamWelcomeDialogOpen}
           onOpenChange={setTeamWelcomeDialogOpen}

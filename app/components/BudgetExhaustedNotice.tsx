@@ -6,6 +6,7 @@ import useSWR from "swr";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { api } from "@/convex/_generated/api";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { redirectToPricing } from "@/app/hooks/usePricingDialog";
 import { Button } from "@/components/ui/button";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
@@ -34,6 +35,7 @@ const UsageBudgetExhaustedNotice = ({
   mode,
 }: BudgetExhaustedNoticeProps) => {
   const { subscription, isCheckingProPlan } = useGlobalState();
+  const billingEnabled = useBillingEnabled();
   const { user, organizationId } = useAuth();
   const isPersonalPaid = subscription !== "free" && subscription !== "team";
   const getAgentRateLimitStatus = useAction(
@@ -189,15 +191,17 @@ const UsageBudgetExhaustedNotice = ({
               {pending ? "Resuming…" : "Continue with daily allowance"}
             </Button>
           )}
-          <Button
-            type="button"
-            size="sm"
-            variant={canContinue ? "outline" : "default"}
-            disabled={isLoading}
-            onClick={openRecovery}
-          >
-            {isLoading ? "Checking usage…" : recoveryLabel}
-          </Button>
+          {(billingEnabled || recoveryLabel === "Manage usage") && (
+            <Button
+              type="button"
+              size="sm"
+              variant={canContinue ? "outline" : "default"}
+              disabled={isLoading}
+              onClick={openRecovery}
+            >
+              {isLoading ? "Checking usage…" : recoveryLabel}
+            </Button>
+          )}
           {onContinue && (
             <Button
               type="button"
