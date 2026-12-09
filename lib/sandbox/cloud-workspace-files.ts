@@ -1,8 +1,9 @@
-import { Sandbox } from "@e2b/code-interpreter";
+import { Sandbox, type CommandHandle } from "@e2b/code-interpreter";
 import { NotFoundError } from "e2b";
 import { z } from "zod";
 import { getE2BClusterRouting } from "@/lib/ai/tools/utils/e2b-cluster";
 import { fingerprintE2BTarget } from "@/lib/ai/tools/utils/e2b-target-fingerprint";
+import { e2bTimeoutOrigin } from "@/lib/ai/tools/utils/e2b-timeout-origin";
 import {
   readCloudWorkspaceState,
   assertCloudWorkspaceAvailable,
@@ -31,6 +32,44 @@ export const listingSchema = z.object({
   total: z.number().int().min(0).max(5000),
   nextOffset: z.number().int().min(0).max(5000).nullable(),
 });
+
+/** The pinned SDK's foreground run is exactly this start (background is read
+ * only by run) then one wait on the same handle: one request, deadline and
+ * signal, no new timer. Only an SDK TimeoutError records which call rejected;
+ * the original rejection is always rethrown unchanged. */
+async function runCloudListReader(
+  sandbox: Sandbox,
+  command: string,
+  options: { user: "root"; cwd: string; timeoutMs: number },
+  progress: WorkspaceAccessProgress,
+) {
+  const mark = (error: unknown, phase: "start" | "wait") => {
+    try {
+      const timeoutOrigin = e2bTimeoutOrigin(error);
+      if (timeoutOrigin !== undefined)
+        progress.cloudReaderTimeout = (rejection) =>
+          rejection === error ? { phase, timeoutOrigin } : undefined;
+    } catch {
+      /* An uninspectable rejection omits only this hint. */
+    }
+  };
+  let handle: CommandHandle;
+  try {
+    handle = await sandbox.commands.run(command, {
+      ...options,
+      background: true,
+    });
+  } catch (error) {
+    mark(error, "start");
+    throw error;
+  }
+  try {
+    return await handle.wait();
+  } catch (error) {
+    mark(error, "wait");
+    throw error;
+  }
+}
 
 /** Discover only existing owner workspaces. Never invoke acquisition/create or
  * fall back to a different sandbox after the client has pinned its identity. */
@@ -123,11 +162,18 @@ export async function accessCloudWorkspaceFiles(
   const request =
     input.action === "resume" ? { ...input, action: "list" as const } : input;
   progress.step = "run_reader";
-  const result = await sandbox.commands.run(workspaceReaderCommand(request), {
-    user: "root",
+  // List and resume split the same foreground run to label an SDK timeout;
+  // read and download keep the single foreground call.
+  const command = workspaceReaderCommand(request);
+  const commandOptions = {
+    user: "root" as const,
     cwd: "/home/user",
     timeoutMs: 15_000,
-  });
+  };
+  const result =
+    request.action === "list"
+      ? await runCloudListReader(sandbox, command, commandOptions, progress)
+      : await sandbox.commands.run(command, commandOptions);
   if (result.exitCode !== 0)
     throw new WorkspaceFileError("workspace_unavailable", 503);
   progress.step = "decode";
