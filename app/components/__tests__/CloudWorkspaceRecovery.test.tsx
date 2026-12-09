@@ -468,7 +468,7 @@ it("offers actionable support and a reference without transmitting customer cont
   delete (window as Window & { Intercom?: unknown }).Intercom;
 });
 
-it("falls back to the help center when Intercom identity is unavailable", async () => {
+it("falls back to the help center and shows a clickable link when popup opening is blocked", async () => {
   const openSpy = jest.spyOn(window, "open").mockImplementation(() => null);
   try {
     fetchMock.mockImplementation((url: string) =>
@@ -491,6 +491,10 @@ it("falls back to the help center when Intercom identity is unavailable", async 
         "noopener,noreferrer",
       ),
     );
+    const fallbackLink = await screen.findByRole("link", {
+      name: "Open help center",
+    });
+    expect(fallbackLink).toHaveAttribute("href", "https://help.hackerai.co/");
   } finally {
     openSpy.mockRestore();
   }

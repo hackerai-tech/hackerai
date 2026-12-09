@@ -221,7 +221,6 @@ describe("useFreeAgentActivationStatus", () => {
         requiresAgent: false,
       },
     ],
-    ["already gated", gated],
   ])(
     "stops focus and visibility refetching once in terminal state (%s)",
     async (_, terminalStatus) => {
@@ -249,34 +248,53 @@ describe("useFreeAgentActivationStatus", () => {
     },
   );
 
-  it("still refetches on focus while in a non-terminal test state", async () => {
-    let now = 1_000_000;
-    const nowSpy = jest.spyOn(Date, "now").mockImplementation(() => now);
-    try {
-      const activeTestStatus: FreeAgentActivationStatus = {
+  it.each<[string, FreeAgentActivationStatus]>([
+    [
+      "active test state before limit",
+      {
         variant: "test",
         completedAskResponses: 1,
         introLimit: 3,
         requiresAgent: false,
-      };
-      global.fetch = jest.fn(() =>
-        jsonResponse({ status: activeTestStatus }),
-      ) as unknown as typeof fetch;
-      const { result } = renderHook(() =>
-        useFreeAgentActivationStatus({ userId: "user_a", enabled: true }),
-      );
-      await waitFor(() => expect(result.current.statusKnown).toBe(true));
-      expect(global.fetch).toHaveBeenCalledTimes(1);
+      },
+    ],
+    [
+      "gated test state whose eligibility can change on consent revocation",
+      gated,
+    ],
+  ])(
+    "keeps throttled focus revalidation for %s",
+    async (_, revalidatingStatus) => {
+      let now = 1_000_000;
+      const nowSpy = jest.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        global.fetch = jest
+          .fn()
+          .mockImplementationOnce(() =>
+            jsonResponse({ status: revalidatingStatus }),
+          )
+          .mockImplementationOnce(() =>
+            jsonResponse({ status: null }),
+          ) as unknown as typeof fetch;
+        const { result } = renderHook(() =>
+          useFreeAgentActivationStatus({ userId: "user_a", enabled: true }),
+        );
+        await waitFor(() =>
+          expect(result.current.status).toEqual(revalidatingStatus),
+        );
+        expect(global.fetch).toHaveBeenCalledTimes(1);
 
-      now += 15_000;
-      act(() => {
-        window.dispatchEvent(new Event("focus"));
-      });
-      await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(2));
-    } finally {
-      nowSpy.mockRestore();
-    }
-  });
+        now += 15_000;
+        act(() => {
+          window.dispatchEvent(new Event("focus"));
+        });
+        await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(2));
+        await waitFor(() => expect(result.current.status).toBeNull());
+      } finally {
+        nowSpy.mockRestore();
+      }
+    },
+  );
 });
 
 describe("useFreeAgentActivationExposure", () => {

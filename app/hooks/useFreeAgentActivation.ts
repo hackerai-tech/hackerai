@@ -124,13 +124,12 @@ export function useFreeAgentActivationStatus({
 
   const current =
     enabled && userId && result?.userId === userId ? result : null;
-  // Excluded/off (`null`), control, and already-gated accounts are terminal:
-  // focusing the tab cannot change them, while explicit `refresh()` still works.
+  // Excluded/off (`null`) and `control` are terminal for this account; gated
+  // (`requiresAgent`) keeps throttled focus revalidation because server
+  // eligibility can change (e.g., if analytics consent is revoked).
   const isTerminalState =
     current?.known === true &&
-    (current.status === null ||
-      current.status.variant === "control" ||
-      current.status.requiresAgent);
+    (current.status === null || current.status.variant === "control");
 
   useEffect(() => {
     if (!enabled || !userId || isTerminalState) return;

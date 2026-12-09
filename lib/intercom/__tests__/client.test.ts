@@ -1,3 +1,5 @@
+import { waitFor } from "@testing-library/react";
+
 jest.mock("@intercom/messenger-js-sdk", () => ({
   __esModule: true,
   default: jest.fn(),
@@ -5,6 +7,7 @@ jest.mock("@intercom/messenger-js-sdk", () => ({
   shutdown: jest.fn(),
   update: jest.fn(),
   showNewMessage: jest.fn(),
+  onShow: jest.fn(),
 }));
 
 const firstIdentity = {
@@ -14,11 +17,29 @@ const firstIdentity = {
   userJwt: "first.jwt",
 };
 
+function installPlaceholderLoader() {
+  const queueHolder = Object.assign(jest.fn(), {
+    loaderQueue: jest.fn(),
+    q: [] as unknown[],
+  });
+  Object.defineProperty(window, "Intercom", {
+    configurable: true,
+    writable: true,
+    value: queueHolder,
+  });
+  const script = document.createElement("script");
+  script.id = "_intercom_npm_loader";
+  document.head.appendChild(script);
+  return { queueHolder, script };
+}
+
 describe("lib/intercom/client", () => {
   beforeEach(() => {
     jest.resetModules();
     jest.clearAllMocks();
     window.history.pushState({}, "", "/c/chat-1");
+    document.getElementById("_intercom_npm_loader")?.remove();
+    delete (window as Window & { Intercom?: unknown }).Intercom;
   });
 
   it("shuts down Messenger and removes Intercom cookies", async () => {
@@ -26,6 +47,7 @@ describe("lib/intercom/client", () => {
     const shutdown = jest.fn();
     Object.defineProperty(window, "Intercom", {
       configurable: true,
+      writable: true,
       value: shutdown,
     });
     document.cookie = "intercom-session-wjc8uwt3=session; path=/";
@@ -47,6 +69,17 @@ describe("lib/intercom/client", () => {
     const shutdown = intercom.shutdown as jest.Mock;
     const update = intercom.update as jest.Mock;
     const showNewMessage = intercom.showNewMessage as jest.Mock;
+    const onShow = intercom.onShow as jest.Mock;
+
+    initialize.mockImplementation(() => {
+      // Simulate the loaded Intercom widget replacing the placeholder queue.
+      Object.defineProperty(window, "Intercom", {
+        configurable: true,
+        writable: true,
+        value: jest.fn(),
+      });
+    });
+    onShow.mockImplementation((cb: () => void) => cb());
 
     const fetchMock = jest
       .fn()
@@ -123,6 +156,76 @@ describe("lib/intercom/client", () => {
     expect(boot).toHaveBeenLastCalledWith(
       expect.objectContaining({ intercom_user_jwt: "first.jwt" }),
     );
+  });
+
+  it("returns false and resets unloaded state when the widget script is blocked", async () => {
+    const intercom = jest.requireMock<
+      typeof import("@intercom/messenger-js-sdk")
+    >("@intercom/messenger-js-sdk");
+    const initialize = intercom.default as jest.Mock;
+    let loaderScript: HTMLScriptElement | null = null;
+    initialize.mockImplementation(() => {
+      loaderScript = installPlaceholderLoader().script;
+    });
+
+    global.fetch = jest.fn(async () => ({
+      ok: true,
+      json: async () => ({ identity: firstIdentity }),
+    })) as unknown as typeof fetch;
+
+    const { openIntercomSupportMessage } = await import("../client");
+
+    const pending = openIntercomSupportMessage("Blocked draft");
+    await waitFor(() => expect(loaderScript).not.toBeNull());
+    loaderScript!.dispatchEvent(new Event("error"));
+
+    await expect(pending).resolves.toBe(false);
+    expect(document.getElementById("_intercom_npm_loader")).toBeNull();
+    expect(
+      (window as Window & { Intercom?: unknown }).Intercom,
+    ).toBeUndefined();
+
+    // A later retry re-initializes cleanly instead of pushing to a dead queue.
+    initialize.mockImplementationOnce(() => {
+      Object.defineProperty(window, "Intercom", {
+        configurable: true,
+        writable: true,
+        value: jest.fn(),
+      });
+    });
+    await expect(openIntercomSupportMessage("Retry draft")).resolves.toBe(true);
+    expect(initialize).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns false after the readiness timeout if the widget never finishes loading", async () => {
+    jest.useFakeTimers();
+    try {
+      const intercom = jest.requireMock<
+        typeof import("@intercom/messenger-js-sdk")
+      >("@intercom/messenger-js-sdk");
+      (intercom.default as jest.Mock).mockImplementation(() => {
+        installPlaceholderLoader();
+      });
+      global.fetch = jest.fn(async () => ({
+        ok: true,
+        json: async () => ({ identity: firstIdentity }),
+      })) as unknown as typeof fetch;
+
+      const { openIntercomSupportMessage } = await import("../client");
+
+      const pending = openIntercomSupportMessage("Stalled draft", {
+        timeoutMs: 1_000,
+      });
+      await jest.advanceTimersByTimeAsync(1_000);
+
+      await expect(pending).resolves.toBe(false);
+      expect(document.getElementById("_intercom_npm_loader")).toBeNull();
+      expect(
+        (window as Window & { Intercom?: unknown }).Intercom,
+      ).toBeUndefined();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("returns false without loading Messenger when identity is null, request fails, or on abuse path", async () => {

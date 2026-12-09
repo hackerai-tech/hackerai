@@ -36,6 +36,7 @@ import {
 } from "@/lib/privacy/analytics-consent";
 import { INFLUENCER_COOKIE } from "@/lib/influencers/policy";
 import { REFERRAL_COOKIE_NAME } from "@/lib/referrals/config";
+import { IntercomSessionCleanup } from "./components/IntercomSessionCleanup";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -207,6 +208,7 @@ export default async function RootLayout({
       <body className="antialiased h-full">
         <ConvexClientProvider initialAuth={initialAuth}>
           {content}
+          <IntercomSessionCleanup />
         </ConvexClientProvider>
       </body>
     </html>

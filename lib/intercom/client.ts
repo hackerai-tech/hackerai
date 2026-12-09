@@ -1,9 +1,18 @@
 import { isAbuseReportingPath } from "@/lib/abuse/privacy";
 import type { IntercomMessengerIdentity } from "@/lib/intercom/messenger";
 
-type IntercomWindow = Window & {
-  Intercom?: (command: string, ...args: unknown[]) => void;
+type IntercomFunction = ((command: string, ...args: unknown[]) => void) & {
+  loaderQueue?: unknown;
+  q?: unknown[];
 };
+
+type IntercomWindow = Window & {
+  Intercom?: IntercomFunction;
+};
+
+const INTERCOM_LOADER_SCRIPT_ID = "_intercom_npm_loader";
+export const INTERCOM_READY_TIMEOUT_MS = 4_000;
+const INTERCOM_READY_POLL_MS = 50;
 
 let activeUserId: string | null = null;
 let hasInitializedMessenger = false;
@@ -26,12 +35,105 @@ function isValidIntercomIdentity(
 }
 
 /**
+ * `@intercom/messenger-js-sdk` installs a placeholder `queueHolder` function
+ * (`loaderQueue` + `q`) before the external widget script loads.
+ */
+function isPlaceholderIntercomQueue(fn: IntercomFunction | undefined): boolean {
+  return (
+    typeof fn === "function" &&
+    typeof fn.loaderQueue === "function" &&
+    Array.isArray(fn.q)
+  );
+}
+
+function isLoadedIntercomRuntime(): boolean {
+  const intercom = (window as IntercomWindow).Intercom;
+  return (
+    typeof intercom === "function" && !isPlaceholderIntercomQueue(intercom)
+  );
+}
+
+function cleanupUnloadedIntercomLoader(): void {
+  activeUserId = null;
+  hasInitializedMessenger = false;
+  if (typeof document !== "undefined") {
+    document.getElementById(INTERCOM_LOADER_SCRIPT_ID)?.remove();
+  }
+  if (typeof window !== "undefined") {
+    const win = window as IntercomWindow;
+    if (isPlaceholderIntercomQueue(win.Intercom)) {
+      delete win.Intercom;
+    }
+  }
+}
+
+/**
+ * Waits for the external Intercom widget to actually load (or signal `onShow`)
+ * rather than treating the SDK's offline command queue as success.
+ */
+function waitForIntercomReadiness(
+  registerOnShow: (callback: () => void) => void,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (isLoadedIntercomRuntime()) {
+    return Promise.resolve(true);
+  }
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const script =
+      typeof document !== "undefined"
+        ? document.getElementById(INTERCOM_LOADER_SCRIPT_ID)
+        : null;
+
+    const cleanup = () => {
+      clearTimeout(timeoutTimer);
+      clearInterval(pollTimer);
+      script?.removeEventListener("error", onScriptError);
+      script?.removeEventListener("load", onScriptLoad);
+    };
+
+    const settle = (ready: boolean) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(ready);
+    };
+
+    const onScriptError = () => settle(false);
+    const onScriptLoad = () => {
+      if (isLoadedIntercomRuntime()) {
+        settle(true);
+      }
+    };
+
+    const timeoutTimer = setTimeout(() => settle(false), timeoutMs);
+    const pollTimer = setInterval(() => {
+      if (isLoadedIntercomRuntime()) {
+        settle(true);
+      }
+    }, INTERCOM_READY_POLL_MS);
+
+    script?.addEventListener("error", onScriptError, { once: true });
+    script?.addEventListener("load", onScriptLoad, { once: true });
+
+    try {
+      registerOnShow(() => settle(true));
+    } catch {
+      // Fall back to runtime/script readiness detection.
+    }
+  });
+}
+
+/**
  * Lazily fetches a signed Messenger identity, loads `@intercom/messenger-js-sdk`
- * on demand, boots or updates the user's hidden session, and opens a support draft.
- * Returns `false` when Messenger is unavailable so callers can fall back cleanly.
+ * on demand, boots or updates the user's hidden session, opens a support draft,
+ * and confirms the external widget actually became ready within a bounded window.
+ * Returns `false` when Messenger is unavailable or blocked so callers can fall back.
  */
 export async function openIntercomSupportMessage(
   message: string,
+  { timeoutMs = INTERCOM_READY_TIMEOUT_MS }: { timeoutMs?: number } = {},
 ): Promise<boolean> {
   if (typeof window === "undefined") return false;
   if (isAbuseReportingPath(window.location.pathname)) return false;
@@ -48,6 +150,7 @@ export async function openIntercomSupportMessage(
 
     const identity = payload.identity;
     const intercom = await import("@intercom/messenger-js-sdk");
+    if (isAbuseReportingPath(window.location.pathname)) return false;
     const settings = {
       app_id: identity.appId,
       api_base: identity.apiBase,
@@ -69,9 +172,23 @@ export async function openIntercomSupportMessage(
     }
 
     activeUserId = identity.userId;
+    const readiness = waitForIntercomReadiness(
+      (callback) => intercom.onShow(callback),
+      timeoutMs,
+    );
     intercom.showNewMessage(message);
+
+    const ready = await readiness;
+    if (!ready) {
+      cleanupUnloadedIntercomLoader();
+      return false;
+    }
+
     return true;
   } catch {
+    if (!isLoadedIntercomRuntime()) {
+      cleanupUnloadedIntercomLoader();
+    }
     return false;
   }
 }
@@ -90,10 +207,15 @@ export function shutdownIntercomSession() {
   activeUserId = null;
   if (typeof window === "undefined") return;
 
-  try {
-    (window as IntercomWindow).Intercom?.("shutdown");
-  } catch {
-    // Cookie cleanup below is the fallback when the widget is unavailable.
+  const win = window as IntercomWindow;
+  if (isPlaceholderIntercomQueue(win.Intercom)) {
+    cleanupUnloadedIntercomLoader();
+  } else {
+    try {
+      win.Intercom?.("shutdown");
+    } catch {
+      // Cookie cleanup below is the fallback when the widget is unavailable.
+    }
   }
 
   const intercomCookies = document.cookie
