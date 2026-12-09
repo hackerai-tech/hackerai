@@ -5,6 +5,7 @@ import {
   recordRequestedModelFallback,
 } from "@/convex/lib/usageModelSelection";
 import { BudgetMonitor } from "@/lib/chat/budget-monitor";
+import { getPaidRecoveryBillingRateCap } from "@/lib/chat/paid-deepseek-recovery";
 import {
   billableCostDollarsToPoints,
   POINTS_PER_DOLLAR,
@@ -1388,4 +1389,80 @@ describe("UsageTracker", () => {
       expect(usage.extraUsageCostDollars).toBeCloseTo(0.25);
     });
   });
+});
+
+describe("paid recovery billing rate cap", () => {
+  const DEEPSEEK_1017 = "model-deepseek-v4.1-flash-1017-pro";
+  const paidCap = getPaidRecoveryBillingRateCap({
+    routeModel: DEEPSEEK_1017,
+    subscription: "pro",
+  });
+  // 1M input and 100K output tokens: $0.42 at DeepSeek 1017's rates.
+  const tokens = { inputTokens: 1_000_000, outputTokens: 100_000 };
+  const kimiCost = 4.5;
+
+  it("bills an unpicked Kimi or Bedrock leg at most at DeepSeek 1017 rates", () => {
+    const tracker = new UsageTracker();
+    tracker.setModelBillingRateCap(paidCap);
+    tracker.accumulateStep({ ...tokens, raw: { cost: 0.5 } }, DEEPSEEK_1017);
+    tracker.accumulateStep(
+      { ...tokens, raw: { cost: kimiCost } },
+      "model-kimi-k3",
+    );
+    tracker.accumulateStep(
+      { ...tokens, raw: { cost: 1.5 } },
+      "amazon/ergo-1.0",
+    );
+    tracker.accumulateSummarization({
+      inputTokens: 1000,
+      outputTokens: 100,
+      cost: 0.2,
+      model: "model-kimi-k3",
+    });
+
+    // DeepSeek's own reported cost and summarization stay as charged.
+    expect(tracker.computeModelCostDollars(DEEPSEEK_1017)).toBeCloseTo(
+      0.5 + 0.42 + 0.42 + 0.2,
+      6,
+    );
+    expect(
+      tracker.measurementProperties(DEEPSEEK_1017)
+        .usage_observed_model_cost_dollars,
+    ).toBeCloseTo(0.5 + kimiCost + 1.5 + 0.2, 6);
+  });
+
+  it("keeps a cheaper actual cost and leaves uncapped runs unchanged", () => {
+    const capped = new UsageTracker();
+    capped.setModelBillingRateCap(paidCap);
+    capped.accumulateStep({ ...tokens, raw: { cost: 0.1 } }, "model-kimi-k3");
+    expect(capped.computeModelCostDollars(DEEPSEEK_1017)).toBeCloseTo(0.1, 6);
+
+    const uncapped = new UsageTracker();
+    uncapped.accumulateStep(
+      { ...tokens, raw: { cost: kimiCost } },
+      "model-kimi-k3",
+    );
+    expect(uncapped.computeModelCostDollars(DEEPSEEK_1017)).toBeCloseTo(
+      kimiCost,
+      6,
+    );
+  });
+
+  it.each([
+    ["free", undefined, DEEPSEEK_1017],
+    ["ultra", "hackerai-max", DEEPSEEK_1017],
+    ["pro", undefined, "model-kimi-k3"],
+    [undefined, undefined, DEEPSEEK_1017],
+  ] as const)(
+    "applies no cap for %s / %s / %s",
+    (subscription, selectedModelOverride, routeModel) => {
+      expect(
+        getPaidRecoveryBillingRateCap({
+          routeModel,
+          subscription,
+          selectedModelOverride,
+        }),
+      ).toBeUndefined();
+    },
+  );
 });

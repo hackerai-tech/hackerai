@@ -83,8 +83,9 @@ const GROK_4_6_LONG_CONTEXT_PRICING: ModelPricing = {
   cacheWrite: 4.0,
 };
 const GROK_4_6_LONG_CONTEXT_PROMPT_TOKENS = 200_000;
-// Amazon Bedrock US rate, the higher of Ergo's Bedrock endpoints, as a
-// ceiling. Provider-reported actual costs remain authoritative.
+// Amazon Bedrock US rate, the highest input and output rate among Ergo's
+// OpenRouter providers; a few charge more for cache reads. Provider-reported
+// actual costs remain authoritative.
 const ERGO_1_PRICING: ModelPricing = {
   input: 1.1,
   output: 3.3,

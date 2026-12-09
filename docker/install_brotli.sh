@@ -2,7 +2,8 @@
 set -eu
 
 # Debian's backport fixes CVE-2026-111497 while Kali's rolling packages lag.
-# Hashes are from packages.debian.org/sid/<arch>/<package>/download.
+# Hashes are from packages.debian.org/sid/<arch>/<package>/download. Debian's
+# mirrors drop superseded versions, so download from the snapshot archive.
 version=1.2.0-4.1
 arch=$(dpkg --print-architecture)
 case "$arch" in
@@ -37,7 +38,7 @@ for package in libbrotli1 python3-brotli libbrotli-dev; do
     esac
     archive="$download_dir/$package.deb"
     curl --fail --silent --show-error --location --retry 3 \
-        "https://deb.debian.org/debian/pool/main/b/brotli/${package}_${version}_${arch}.deb" \
+        "https://snapshot.debian.org/archive/debian/20261025T202701Z/pool/main/b/brotli/${package}_${version}_${arch}.deb" \
         -o "$archive"
     echo "$checksum  $archive" | sha256sum -c -
     test "$(dpkg-deb -f "$archive" Package)" = "$package"

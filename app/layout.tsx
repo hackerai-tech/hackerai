@@ -17,6 +17,7 @@ import { AnalyticsConsentManager } from "./components/AnalyticsConsentManager";
 import { DataStreamProvider } from "./components/DataStreamProvider";
 import { ChunkLoadRecovery } from "./components/ChunkLoadRecovery";
 import { BillingRecoveryReturnNotice } from "./components/BillingRecoveryReturnNotice";
+import { DesktopUpdateRequired } from "./components/DesktopUpdateRequired";
 import { resolveClientInitialAuth } from "@/lib/auth/initial-auth";
 import { FIRST_TOUCH_ATTRIBUTION_COOKIE_NAME } from "@/lib/analytics/acquisition";
 import { parseFirstTouchAttributionCookie } from "@/lib/analytics/acquisition-cookie";
@@ -174,6 +175,7 @@ export default async function RootLayout({
                     {children}
                     <Toaster />
                     <BillingRecoveryReturnNotice />
+                    <DesktopUpdateRequired />
                   </TooltipProvider>
                 </AgentApprovalProvider>
               </TodoBlockProvider>

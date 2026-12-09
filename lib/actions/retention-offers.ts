@@ -58,8 +58,11 @@ export default async function getRetentionOffersAction(
     reasonCategory,
     reasonSubcategory,
   });
+  // An immediate switch has no renewal to preview: checkout shows the charge.
   const renewalPreview =
-    evaluation.downgrade.eligible && evaluation.downgradeTarget
+    evaluation.downgrade.eligible &&
+    evaluation.downgrade.timing === "period_end" &&
+    evaluation.downgradeTarget
       ? await previewDowngradeRenewalCharge({
           stripeCustomerId,
           subscription: evaluation.subscription,

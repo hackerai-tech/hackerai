@@ -46,7 +46,7 @@ import {
 } from "@/lib/billing/client";
 import type {
   BillingPortalFlow,
-  DowngradeSubscriptionResult,
+  ScheduledDowngradeSubscriptionResult,
   PauseSubscriptionResult,
   SubscriptionCancellationStatus,
 } from "@/lib/billing/api-types";
@@ -309,7 +309,9 @@ const AccountTab = () => {
     });
   };
 
-  const handleDowngradeScheduled = (result: DowngradeSubscriptionResult) => {
+  const handleDowngradeScheduled = (
+    result: ScheduledDowngradeSubscriptionResult,
+  ) => {
     setCancellationStatus({
       ...(currentCancellationStatus ?? {}),
       subscription,

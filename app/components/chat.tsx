@@ -127,6 +127,7 @@ import {
   getPostHogRequestHeaders,
 } from "@/lib/analytics/client";
 import {
+  isAgentPermissionMode,
   normalizeSelectedModelForSubscription,
   parseAgentAutoReviewSummary,
   type Todo,
@@ -244,6 +245,12 @@ export const getStoredAgentApprovalRequest = (
       ? { createdAt: approvalRequest.createdAt }
       : {}),
     ...(autoReview ? { autoReview } : {}),
+    ...(isAgentPermissionMode(approvalRequest.runPermissionMode)
+      ? { runPermissionMode: approvalRequest.runPermissionMode }
+      : {}),
+    ...(approvalRequest.isHostSafetyCheck === true
+      ? { isHostSafetyCheck: true }
+      : {}),
   };
 };
 

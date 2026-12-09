@@ -1,3 +1,4 @@
+import { geolocation } from "@vercel/functions";
 import { after, NextRequest, NextResponse } from "next/server";
 import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
@@ -6,7 +7,18 @@ import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { ChatSDKError } from "@/lib/errors";
 import { phLogger } from "@/lib/posthog/server";
-import { canUseRetestReminders, canUseSchedules } from "@/lib/schedules/access";
+import { getRegionalExecutionContextForVercelRequest } from "@/lib/api/trigger-region";
+import {
+  canUseRetestReminders,
+  canUseScheduledAgentRuns,
+  canUseSchedules,
+} from "@/lib/schedules/access";
+import {
+  scheduledRunTemplate,
+  validateAgentPrompt,
+  type ScheduledAgentRunTemplate,
+} from "@/lib/schedules/agent-run";
+import { enqueueScheduledAgentRun } from "@/lib/schedules/agent-run-dispatch";
 import {
   RETEST_REMINDER_EVENTS,
   RETEST_REMINDERS_TEST_VARIANT,
@@ -60,7 +72,7 @@ function handleError(error: unknown) {
 
 export async function GET(req: NextRequest) {
   try {
-    const { enabled, owner } = await context(req);
+    const { enabled, owner, subscription, userId } = await context(req);
     const db = getConvexClient();
     const { searchParams } = req.nextUrl;
     const id = searchParams.get("id") as Id<"finding_report_schedules"> | null;
@@ -78,9 +90,19 @@ export async function GET(req: NextRequest) {
         ? failure("Report not found.", 404)
         : NextResponse.json({ entries }, { headers: privateHeaders });
     }
-    const schedules = await db.query(api.findingReports.list, owner);
+    const [schedules, agentEnabled] = await Promise.all([
+      db.query(api.findingReports.list, owner),
+      enabled
+        ? canUseScheduledAgentRuns(userId, subscription)
+        : Promise.resolve(false),
+    ]);
     return NextResponse.json(
-      { enabled, visible: enabled || schedules.length > 0, schedules },
+      {
+        enabled,
+        agentEnabled,
+        visible: enabled || schedules.length > 0,
+        schedules,
+      },
       { headers: privateHeaders },
     );
   } catch (error) {
@@ -166,6 +188,7 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
         ...(action === "save" && {
           created: !id,
           ...(["once", "interval", "weekly"].includes(cadence) && { cadence }),
+          ...(typeof body.prompt === "string" && { kind: "agent" as const }),
         }),
       });
     }
@@ -183,6 +206,33 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
           error instanceof Error ? error.message : "Check your schedule.",
           400,
         );
+      }
+      // A schedule with a task is an Agent task: each run starts Agent work.
+      // An edit sends the task too; the stored kind decides.
+      let prompt: string | undefined;
+      let agentRun: ScheduledAgentRunTemplate | undefined;
+      if (body.prompt !== undefined) {
+        try {
+          prompt = validateAgentPrompt(body.prompt);
+        } catch (error) {
+          return failure(
+            error instanceof Error ? error.message : "Check the task.",
+            400,
+          );
+        }
+        if (!(await canUseScheduledAgentRuns(userId, subscription)))
+          return failure("Agent tasks are unavailable for this account.", 403);
+        const userLocation = geolocation(req);
+        const placement = getRegionalExecutionContextForVercelRequest(
+          req,
+          userLocation,
+        );
+        agentRun = scheduledRunTemplate({
+          model: undefined,
+          region: placement.triggerRegion,
+          region_class: placement.requestRegionClass,
+          country: userLocation.country,
+        });
       }
       // A new schedule for a finding is a retest reminder.
       const findingId =
@@ -204,6 +254,7 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
         ...(id ? { id } : {}),
         ...(organizationId ? { organizationId } : {}),
         ...(findingId !== undefined && { findingId }),
+        ...(prompt !== undefined && { prompt, agentRun }),
       });
       if (findingId !== undefined && definition.timing.type !== "interval")
         captureRetestReminder(userId, RETEST_REMINDER_EVENTS.scheduleCreated, {
@@ -215,18 +266,38 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
     if (action === "run") {
       // A reminder also needs its experiment arm, so the flag gates a manual
       // run as it gates a due one. Report runs keep the check above.
-      const isReminder = (await db.query(api.findingReports.list, owner)).some(
-        (schedule) => schedule.id === id && schedule.findingId !== undefined,
+      const schedule = (await db.query(api.findingReports.list, owner)).find(
+        (row) => row.id === id,
       );
+      const isReminder = schedule?.findingId !== undefined;
+      const isAgent = schedule?.prompt !== undefined;
       const reminderAccess =
         isReminder && (await canUseRetestReminders(userId, subscription));
+      const agentAccess =
+        isAgent && (await canUseScheduledAgentRuns(userId, subscription));
       const result = await db.mutation(api.findingReports.generate, {
         ...owner,
         id,
         ...(isReminder && { reminderAccess }),
+        ...(isAgent && { agentAccess }),
       });
       if (result === null) return failure("This schedule is unavailable.", 409);
       if (typeof result === "number") return NextResponse.json({ at: result });
+      if ("agentChatId" in result) {
+        // The run was recorded as skipped and nothing started.
+        if (result.agentChatId === null)
+          return failure("Agent tasks are unavailable for this account.", 403);
+        await enqueueScheduledAgentRun({
+          scheduleId: id,
+          userId,
+          at: result.at,
+          trigger: "manual",
+          ...(process.env.NEXT_PUBLIC_CONVEX_URL && {
+            convexUrl: process.env.NEXT_PUBLIC_CONVEX_URL,
+          }),
+        });
+        return NextResponse.json({ chatId: result.agentChatId });
+      }
       // The run was recorded as skipped and nothing was posted.
       if (!reminderAccess)
         return failure(

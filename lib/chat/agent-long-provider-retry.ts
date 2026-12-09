@@ -4,7 +4,11 @@ import {
   DEEPSEEK_1017_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
-import { getAgentContextBudget } from "@/lib/ai/agent-context-budget";
+import {
+  getAgentContextBudget,
+  type AgentContextPolicy,
+} from "@/lib/ai/agent-context-budget";
+import { getNextPaidDeepSeekRecoveryModel } from "@/lib/chat/paid-deepseek-recovery";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import type { ToolResultCycle } from "@/lib/chat/tool-loop-observer";
@@ -183,9 +187,6 @@ export type ProviderDisconnectContinuation = {
 export type ProviderDisconnectContinuationRejection =
   "missing_assistant" | "missing_step_boundary";
 
-const DEEPSEEK_PRO_MODEL = "model-deepseek-v4-pro-0813";
-const DEEPSEEK_PRO_RECOVERY_CHAIN = ["model-glm-5.3", "model-kimi-k3"] as const;
-
 /**
  * First recovery for a durable Max Agent run: Grok 4.6 on Amazon Bedrock
  * before DeepSeek 1017. It serves legacy xAI-direct Grok runs, since Bedrock
@@ -207,17 +208,22 @@ export const getMaxAgentFirstRecoveryModel = ({
     : undefined;
 
 /**
- * Admit a DeepSeek 1017 recovery input only within the compaction threshold
- * its own Agent budget would enforce. An unknown size cannot be admitted.
+ * Admit a recovery input only within the compaction threshold the recovery
+ * model's own Agent budget would enforce, including its transparent
+ * fallbacks. An unknown size cannot be admitted.
  */
-export const fitsDeepSeek1017RecoveryContext = ({
+export const fitsAgentRecoveryContext = ({
   requiredContextTokens,
-  agentModelContextEnabled,
+  policy,
   subscription,
+  modelId,
+  fallbackModelIds,
 }: {
   requiredContextTokens?: number;
-  agentModelContextEnabled?: boolean;
+  policy: AgentContextPolicy;
   subscription?: SubscriptionTier;
+  modelId: string;
+  fallbackModelIds?: readonly string[];
 }): boolean => {
   if (
     requiredContextTokens === undefined ||
@@ -226,46 +232,70 @@ export const fitsDeepSeek1017RecoveryContext = ({
   )
     return false;
   const budget = getAgentContextBudget({
-    enabled: agentModelContextEnabled,
+    policy,
     mode: "agent",
     subscription,
-    modelId: DEEPSEEK_1017_SLUG,
+    modelId,
+    fallbackModelIds,
   });
   return requiredContextTokens <= getSummarizationThresholdTokens(budget);
 };
 
+/** {@link fitsAgentRecoveryContext} for a Max DeepSeek 1017 recovery. */
+export const fitsDeepSeek1017RecoveryContext = ({
+  requiredContextTokens,
+  agentModelContextEnabled,
+  subscription,
+}: {
+  requiredContextTokens?: number;
+  agentModelContextEnabled?: boolean;
+  subscription?: SubscriptionTier;
+}): boolean =>
+  fitsAgentRecoveryContext({
+    requiredContextTokens,
+    policy: agentModelContextEnabled ? "expanded" : "baseline",
+    subscription,
+    modelId: DEEPSEEK_1017_SLUG,
+  });
+
 /**
- * Return the next bounded app-side recovery after a failed recovery attempt.
- * A Max Bedrock recovery can continue on DeepSeek when its context fits.
- * Existing Pro recovery remains DeepSeek Pro -> GLM -> Kimi.
+ * Return the next bounded app-side recovery after a failed recovery leg.
+ * A Max Bedrock recovery can continue on DeepSeek when its context fits, and
+ * only after the first recovery leg. A paid DeepSeek route follows the paid
+ * chain in lib/chat/paid-deepseek-recovery.ts; other routes stop.
  */
 export const getNextProviderDisconnectRetryModel = ({
-  originalModel,
   failedModel,
   completedRetryCount,
+  recoveryLeg,
   selectedModelOverride,
   agentModelContextEnabled,
   subscription,
   requiredContextTokens,
   afterPromptContextRecovery = false,
+  paidDeepSeekRecovery,
 }: {
-  originalModel: string;
   failedModel: string;
   completedRetryCount: number;
+  /** 1 for the first recovery leg after the primary stream. */
+  recoveryLeg: number;
   selectedModelOverride?: string;
   agentModelContextEnabled?: boolean;
   subscription?: SubscriptionTier;
   requiredContextTokens?: number;
   /** The failed attempt was the single Grok prompt-context recovery. */
   afterPromptContextRecovery?: boolean;
-}):
-  | (typeof DEEPSEEK_PRO_RECOVERY_CHAIN)[number]
-  | typeof DEEPSEEK_1017_MODEL_KEY
-  | undefined => {
+  /** Present only for a paid, non-Max DeepSeek route. */
+  paidDeepSeekRecovery?: Omit<
+    Parameters<typeof getNextPaidDeepSeekRecoveryModel>[0],
+    "failedModel"
+  >;
+}): string | undefined => {
   // That recovery already used the run's one DeepSeek attempt; a failure
   // there is terminal rather than the first of a disconnect chain.
   if (afterPromptContextRecovery) return undefined;
   if (selectedModelOverride === "hackerai-max") {
+    if (recoveryLeg !== 1) return undefined;
     // Only the first Bedrock or DeepSeek recovery may be followed by one more
     // attempt. Bedrock is never a later attempt, so its failure needs no count
     // (a content-filter retry records no disconnect attempt).
@@ -281,20 +311,9 @@ export const getNextProviderDisconnectRetryModel = ({
       ? DEEPSEEK_1017_MODEL_KEY
       : undefined;
   }
-  if (originalModel !== DEEPSEEK_PRO_MODEL) return undefined;
-
-  if (completedRetryCount === 0 && failedModel === DEEPSEEK_PRO_MODEL) {
-    return DEEPSEEK_PRO_RECOVERY_CHAIN[0];
-  }
-
-  if (
-    completedRetryCount === 1 &&
-    failedModel === DEEPSEEK_PRO_RECOVERY_CHAIN[0]
-  ) {
-    return DEEPSEEK_PRO_RECOVERY_CHAIN[1];
-  }
-
-  return undefined;
+  return paidDeepSeekRecovery
+    ? getNextPaidDeepSeekRecoveryModel({ failedModel, ...paidDeepSeekRecovery })
+    : undefined;
 };
 
 /**
@@ -438,8 +457,8 @@ export const prepareProviderPromptRejectionContinuation = (
 };
 
 /**
- * Ergo has its own limited Bedrock capacity. A rate limit on an Ergo step is
- * not a reason to stop the run, because its Grok fallback has separate capacity.
+ * A rate limit on an Ergo step is not a reason to stop the run, because its
+ * Grok fallback on Bedrock has separate capacity.
  */
 const isMaxErgoCapacityError = (failedModel: string, error: unknown) =>
   failedModel === MAX_ERGO_MODEL_KEY &&

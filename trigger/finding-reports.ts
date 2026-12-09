@@ -2,7 +2,12 @@ import { schedules, logger } from "@trigger.dev/sdk";
 import { api } from "@/convex/_generated/api";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { getCurrentAgentEntitlementContext } from "@/lib/db/actions";
-import { canUseRetestReminders, canUseSchedules } from "@/lib/schedules/access";
+import {
+  canUseRetestReminders,
+  canUseScheduledAgentRuns,
+  canUseSchedules,
+} from "@/lib/schedules/access";
+import { enqueueScheduledAgentRun } from "@/lib/schedules/agent-run-dispatch";
 import {
   RETEST_REMINDER_EVENTS,
   RETEST_REMINDERS_TEST_VARIANT,
@@ -23,7 +28,7 @@ const RUN_STATUS = {
 
 function captureScheduledRun(
   userId: string,
-  event: Pick<ScheduleEvent, "outcome" | "run_status">,
+  event: Pick<ScheduleEvent, "outcome" | "run_status" | "kind">,
 ) {
   try {
     phLogger.event(SCHEDULE_EVENT, {
@@ -75,8 +80,9 @@ export const dispatchFindingReports = schedules.task({
           try {
             const { subscription } =
               await getCurrentAgentEntitlementContext(row);
-            const eligible =
-              row.findingId === undefined
+            const eligible = row.agent
+              ? await canUseScheduledAgentRuns(row.userId, subscription)
+              : row.findingId === undefined
                 ? canUseSchedules(subscription)
                 : await canUseRetestReminders(row.userId, subscription);
             access = eligible ? "eligible" : "ineligible";
@@ -90,11 +96,28 @@ export const dispatchFindingReports = schedules.task({
               userId: row.userId,
               tick: { dueAt: row.dueAt, revision: row.revision, access },
             });
-            // A fenced (stale) tick, or a reminder deferred because its task
-            // is running, returns null and recorded nothing.
+            // A fenced (stale) tick, or a reminder or Agent task deferred
+            // because its chat is running, returns null and recorded nothing.
             if (result === null) return;
+            if (typeof result === "object" && "agentChatId" in result) {
+              // A failed hand-off marks the entry failed and is reported below.
+              if (result.agentChatId !== null)
+                await enqueueScheduledAgentRun({
+                  scheduleId: row.id,
+                  userId: row.userId,
+                  at: result.at,
+                  trigger: "scheduled",
+                });
+              captureScheduledRun(row.userId, {
+                outcome: "success",
+                kind: "agent",
+                run_status: RUN_STATUS[access],
+              });
+              return;
+            }
             const reminder = typeof result === "object" ? result : null;
             captureScheduledRun(row.userId, {
+              kind: reminder ? "retest" : "report",
               outcome: "success",
               // An eligible reminder that did not post lost its finding.
               run_status:

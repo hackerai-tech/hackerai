@@ -1514,11 +1514,9 @@ export const getOpenRouterProviderRoutingForModel = (
   | { sort: "latency"; data_collection: "deny" }
   | typeof AMAZON_BEDROCK_ONLY_ROUTING
   | undefined => {
-  // Max pins both Grok and Ergo to Amazon Bedrock.
-  if (
-    modelName === GROK_4_6_BEDROCK_MODEL_KEY ||
-    modelName === MAX_ERGO_MODEL_KEY
-  ) {
+  // Max pins Grok 4.6 to Amazon Bedrock. Ergo uses every OpenRouter
+  // provider; the shared transport keeps each request zero-data-retention.
+  if (modelName === GROK_4_6_BEDROCK_MODEL_KEY) {
     return AMAZON_BEDROCK_ONLY_ROUTING;
   }
   if (modelSlug === GLM_5_3_FLASH_SLUG) {
@@ -1555,7 +1553,7 @@ const buildProviderMap = (
     "model-deepseek-v4-flash-vision": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
     "model-deepseek-v4-flash-vision-pro": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
     "model-kimi-k3": or(KIMI_K3_SLUG),
-    // Text-only Max experiment arm; Bedrock routing is keyed by this name.
+    // Text-only Max model and paid recovery; any ZDR provider serves it.
     [MAX_ERGO_MODEL_KEY]: or(ERGO_1_SLUG),
     "fallback-agent-model": or(GROK_4_6_SLUG),
     "fallback-ask-model": or(GROK_4_6_SLUG),

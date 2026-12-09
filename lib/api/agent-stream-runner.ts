@@ -4,6 +4,7 @@ import {
 } from "@/lib/ai/inference";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
+import { PAID_KIMI_RECOVERY_MODEL } from "@/lib/chat/paid-deepseek-recovery";
 import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-messages";
 import { getSandboxBrowserGuidance } from "@/lib/ai/browser-guidance";
 import { createBrowserHandoffNoteProjector } from "@/lib/ai/browser-handoff/context";
@@ -397,6 +398,14 @@ export const resolveAgentModelForImageToolResults = (
     if (modelName === MAX_ERGO_MODEL_KEY) return GROK_4_6_BEDROCK_MODEL_KEY;
     return modelName === "model-glm-5.3" ? DEEPSEEK_1017_MODEL_KEY : modelName;
   }
+  // Paid recovery legs stay off the failed DeepSeek route; text-only Ergo
+  // continues on Grok 4.6 on Bedrock.
+  if (modelName === MAX_ERGO_MODEL_KEY) return GROK_4_6_BEDROCK_MODEL_KEY;
+  if (
+    modelName === GROK_4_6_BEDROCK_MODEL_KEY ||
+    modelName === PAID_KIMI_RECOVERY_MODEL
+  )
+    return modelName;
   // Native Fast and Pro vision need no promotion. The dedicated Standard vision
   // alias also stays on GLM after compaction removes images from the context.
   if (
@@ -942,6 +951,8 @@ export type AgentStreamContext = {
   excludedProviderModelSlugs?: readonly string[];
   /** Upstream exclusions apply only to the current recovery model leg. */
   ignoredProviderSlugs?: readonly string[];
+  /** Starts a new OpenRouter sticky session when the failed upstream is unknown. */
+  cacheSessionRecoveryKey?: string;
   /** elapsedTimeExceeds threshold; callers supply their platform ceiling. */
   maxDurationMs: number;
   getActiveElapsedTimeMs?: () => number;
@@ -1376,6 +1387,7 @@ export async function createAgentStream(
       fallbackModels: getFallbackSlugs(activeStepModelName, ctx.mode, {
         hasMultimodalToolResults: streamHasImageViewResults,
         selectedModelOverride: ctx.selectedModelOverride,
+        subscription: ctx.subscription,
       }),
     });
     if (state.fallbackServed) {
@@ -1555,6 +1567,7 @@ export async function createAgentStream(
       fallbackModels: getFallbackSlugs(effectiveModelName, ctx.mode, {
         hasMultimodalToolResults: streamHasImageViewResults,
         selectedModelOverride: ctx.selectedModelOverride,
+        subscription: ctx.subscription,
       }),
     };
     ctx.onModelStepSelected?.(effectiveModelName);
@@ -1588,6 +1601,7 @@ export async function createAgentStream(
       chatId: ctx.chatId,
       mode: ctx.mode,
       requestedModelSlug,
+      recoveryKey: ctx.cacheSessionRecoveryKey,
     });
     return buildProviderOptions(
       ctx.isReasoningModel,
@@ -1597,6 +1611,7 @@ export async function createAgentStream(
       {
         requestedModelSlug,
         selectedModelOverride: ctx.selectedModelOverride,
+        subscription: ctx.subscription,
         cacheSessionId,
         isPaidAutoAgentRequest:
           ctx.mode === "agent" &&
@@ -3461,6 +3476,7 @@ export async function createAgentStream(
               fallbackModels: getFallbackSlugs(activeStepModelName, ctx.mode, {
                 hasMultimodalToolResults: streamHasImageViewResults,
                 selectedModelOverride: ctx.selectedModelOverride,
+                subscription: ctx.subscription,
               }),
             }) === true,
         },
@@ -3806,6 +3822,7 @@ export async function createAgentStream(
       const fallbackSlugs = getFallbackSlugs(activeStepModelName, ctx.mode, {
         hasMultimodalToolResults: streamHasImageViewResults,
         selectedModelOverride: ctx.selectedModelOverride,
+        subscription: ctx.subscription,
       });
       state.fallbackServed = resolveFallbackServedTelemetry({
         requestedModel: lastRequestedSlug,
@@ -3956,6 +3973,7 @@ export async function createAgentStream(
         const fallbackSlugs = getFallbackSlugs(activeStepModelName, ctx.mode, {
           hasMultimodalToolResults: streamHasImageViewResults,
           selectedModelOverride: ctx.selectedModelOverride,
+          subscription: ctx.subscription,
         });
         ctx.chatLogger?.recordProviderError(error, {
           mode: ctx.mode,

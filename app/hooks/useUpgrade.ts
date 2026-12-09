@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createCheckoutNavigationDiagnostics } from "@/lib/billing/checkout-navigation-diagnostics";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { toast } from "sonner";
@@ -36,6 +36,20 @@ export const useUpgrade = () => {
   );
   const billingScope = `${user?.id ?? ""}:${organizationId ?? ""}`;
   const billingReviewRequired = billingReviewScope === billingScope;
+
+  // Returning from Stripe with the back button can restore this page from the
+  // back/forward cache with the finished navigation's lock still held, which
+  // would ignore every later click. The recent-navigation guard still stops
+  // an immediate duplicate redirect.
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      upgradeInFlight = false;
+      setUpgradeLoading(false);
+    };
+    window.addEventListener("pageshow", handlePageShow);
+    return () => window.removeEventListener("pageshow", handlePageShow);
+  }, []);
 
   const handleUpgrade = async (
     planKey?: PaidFunnelPlan,

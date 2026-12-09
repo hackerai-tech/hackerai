@@ -3,6 +3,7 @@
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { getBillingActionContext } from "@/lib/actions/billing-context";
+import cancelSubscriptionAction from "@/lib/actions/cancel-subscription";
 import {
   PAID_FUNNEL_EVENTS,
   paidFunnelProperties,
@@ -28,6 +29,8 @@ type DowngradeSubscriptionInput = {
   cancellationReason?: CancellationReasonInputLike;
   /** Client UUID of the accepted offer impression. Analytics only. */
   offerImpressionId?: unknown;
+  /** Timing of the offer the customer saw; anything but "now" is period end. */
+  offerTiming?: unknown;
 };
 
 function parseCreatedAtMs(value: unknown): number | undefined {
@@ -42,11 +45,18 @@ function parseCreatedAtMs(value: unknown): number | undefined {
 }
 
 /**
- * Accept the "switch to a cheaper plan" retention offer. The change is
- * scheduled for the end of the paid period through a Stripe Subscription
- * Schedule: the user keeps the current plan until then, the next renewal is
- * at the cheaper price, and no credit or proration is involved. The webhook
- * treats the phase transition like any other plan change.
+ * Accept the "switch to a cheaper plan" retention offer.
+ *
+ * Healthy subscription: the change is scheduled for the end of the paid
+ * period through a Stripe Subscription Schedule. The user keeps the current
+ * plan until then, the next renewal is at the cheaper price, and no credit or
+ * proration is involved. The webhook treats the phase transition like any
+ * other plan change.
+ *
+ * Failed renewal (past_due/unpaid): there is no paid period to keep, and the
+ * saved card just failed. The unpaid plan is canceled the same way a plain
+ * cancellation would (retries stop, the renewal invoice is voided) and the
+ * client sends the customer to checkout for the cheaper plan.
  */
 export default async function downgradeSubscriptionAction(
   input: DowngradeSubscriptionInput,
@@ -57,6 +67,7 @@ export default async function downgradeSubscriptionAction(
   const offerImpressionId = parseRetentionOfferImpressionId(
     input.offerImpressionId,
   );
+  const acceptedTiming = input.offerTiming === "now" ? "now" : "period_end";
   const { organizationId, user, stripeCustomerId } =
     await getBillingActionContext();
   const evaluation = await evaluateRetentionOffersForUser({
@@ -76,7 +87,7 @@ export default async function downgradeSubscriptionAction(
   if (
     !downgrade.eligible ||
     !downgradeTarget ||
-    !subscription.currentPeriodEndMs
+    (downgrade.timing === "period_end" && !subscription.currentPeriodEndMs)
   ) {
     phLogger.warn("retention_downgrade_rejected", {
       ...billingFields,
@@ -85,6 +96,78 @@ export default async function downgradeSubscriptionAction(
         : downgrade.reason,
     });
     throw new Error(BILLING_ERRORS.retentionOfferUnavailable);
+  }
+  // The renewal was paid, or failed, after the offer was shown. Never turn
+  // "nothing changes today" into an immediate cancellation, or the reverse.
+  if (downgrade.timing !== acceptedTiming) {
+    phLogger.warn("retention_downgrade_rejected", {
+      ...billingFields,
+      reason: "offer_timing_changed",
+      accepted_timing: acceptedTiming,
+      current_timing: downgrade.timing,
+    });
+    throw new Error(BILLING_ERRORS.retentionOfferUnavailable);
+  }
+
+  const sharedOfferProperties = {
+    userId: user.id,
+    org_id: organizationId,
+    subscription_tier: subscription.tier,
+    plan: subscription.plan,
+    stripe_price_lookup_key: subscription.plan,
+    billing_interval: subscription.billingInterval,
+    subscription_status: subscription.status,
+    reason_category: cancellationReason.reasonCategory,
+    reason_subcategory: cancellationReason.reasonSubcategory,
+    retention_offer: "downgrade",
+    downgrade_offer_variant: evaluation.downgradeReasonPolicy,
+    downgrade_offer_timing: downgrade.timing,
+    from_tier: subscription.tier,
+    to_tier: downgrade.target.tier,
+    to_plan: downgradeTarget.lookupKey,
+    current_amount_dollars:
+      subscription.unitAmountDollars === undefined
+        ? undefined
+        : subscription.unitAmountDollars * subscription.quantity,
+    target_amount_dollars: downgradeTarget.unitAmountDollars,
+    currency: downgradeTarget.currency,
+    surface: "cancel_subscription_dialog",
+    source: "account_settings",
+    stripe_customer_id: stripeCustomerId,
+    stripe_subscription_id: subscription.id,
+    stripe_price_id: subscription.priceId,
+    target_stripe_price_id: downgradeTarget.priceId,
+    downgrade_offer_impression_id: offerImpressionId,
+    ...proMonthlyPricingExperimentProperties(subscription.pricingExperiment),
+  };
+  const target = {
+    fromTier: subscription.tier,
+    toTier: downgrade.target.tier,
+    toPlan: downgradeTarget.lookupKey,
+    ...(downgradeTarget.unitAmountDollars !== undefined && {
+      targetAmountDollars: downgradeTarget.unitAmountDollars,
+    }),
+    ...(downgradeTarget.currency && { currency: downgradeTarget.currency }),
+  };
+
+  if (downgrade.timing === "now") {
+    // Records the reason and completes it as a cancellation: the unpaid plan
+    // really ends here, and the cheaper plan is a new subscription.
+    await cancelSubscriptionAction(
+      { cancellationReason },
+      { immediateRetentionDowngrade: true },
+    );
+    phLogger.event(PAID_FUNNEL_EVENTS.retentionOfferAccepted, {
+      ...paidFunnelProperties(sharedOfferProperties),
+      // One unpaid subscription can be canceled only once.
+      $insert_id: `${PAID_FUNNEL_EVENTS.retentionOfferAccepted}:downgrade:now:${subscription.id}`,
+    });
+    return {
+      scheduled: false,
+      timing: "now",
+      checkoutRequired: true,
+      ...target,
+    };
   }
 
   const now = Date.now();
@@ -184,35 +267,9 @@ export default async function downgradeSubscriptionAction(
   }
 
   const offerProperties = paidFunnelProperties({
-    userId: user.id,
-    org_id: organizationId,
-    subscription_tier: subscription.tier,
-    plan: subscription.plan,
-    stripe_price_lookup_key: subscription.plan,
-    billing_interval: subscription.billingInterval,
-    reason_category: cancellationReason.reasonCategory,
-    reason_subcategory: cancellationReason.reasonSubcategory,
-    retention_offer: "downgrade",
-    downgrade_offer_variant: evaluation.downgradeReasonPolicy,
-    from_tier: subscription.tier,
-    to_tier: downgrade.target.tier,
-    to_plan: downgradeTarget.lookupKey,
-    current_amount_dollars:
-      subscription.unitAmountDollars === undefined
-        ? undefined
-        : subscription.unitAmountDollars * subscription.quantity,
-    target_amount_dollars: downgradeTarget.unitAmountDollars,
-    currency: downgradeTarget.currency,
+    ...sharedOfferProperties,
     effective_at: new Date(scheduled.effectiveAtMs).toISOString(),
-    surface: "cancel_subscription_dialog",
-    source: "account_settings",
-    stripe_customer_id: stripeCustomerId,
-    stripe_subscription_id: subscription.id,
     stripe_subscription_schedule_id: scheduled.scheduleId,
-    stripe_price_id: subscription.priceId,
-    target_stripe_price_id: downgradeTarget.priceId,
-    downgrade_offer_impression_id: offerImpressionId,
-    ...proMonthlyPricingExperimentProperties(subscription.pricingExperiment),
   });
 
   phLogger.event(PAID_FUNNEL_EVENTS.retentionOfferAccepted, {
@@ -229,13 +286,8 @@ export default async function downgradeSubscriptionAction(
 
   return {
     scheduled: true,
+    timing: "period_end",
     effectiveAt: scheduled.effectiveAtMs,
-    fromTier: subscription.tier,
-    toTier: downgrade.target.tier,
-    toPlan: downgradeTarget.lookupKey,
-    ...(downgradeTarget.unitAmountDollars !== undefined && {
-      targetAmountDollars: downgradeTarget.unitAmountDollars,
-    }),
-    ...(downgradeTarget.currency && { currency: downgradeTarget.currency }),
+    ...target,
   };
 }

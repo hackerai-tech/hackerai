@@ -9,19 +9,31 @@ const CACHE_SESSION_VERSION = "v1";
  * model without pinning unrelated model selections to the same provider.
  * Also used by direct Abliteration. Keep the existing version/prefix so
  * deployed OpenRouter sessions retain their routing identity.
+ *
+ * OpenRouter keeps a session on the provider that served it. `recoveryKey`
+ * starts a separate session so a retry can leave an unidentified failing
+ * provider; without it the key is unchanged.
  */
 export function createOpenRouterCacheSessionId({
   chatId,
   mode,
   requestedModelSlug,
+  recoveryKey,
 }: {
   chatId: string;
   mode: string;
   requestedModelSlug: string;
+  recoveryKey?: string;
 }): string {
   const digest = createHash("sha256")
     .update(
-      [CACHE_SESSION_VERSION, chatId, mode, requestedModelSlug].join("\u0000"),
+      [
+        CACHE_SESSION_VERSION,
+        chatId,
+        mode,
+        requestedModelSlug,
+        ...(recoveryKey ? [recoveryKey] : []),
+      ].join("\u0000"),
     )
     .digest("base64url");
 

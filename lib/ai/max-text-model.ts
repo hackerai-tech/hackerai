@@ -22,8 +22,9 @@ export function messagesNeedMaxVisionModel(messages: UIMessage[]): boolean {
 }
 
 /**
- * Max Agent serves text on Amazon Ergo through Bedrock. Media requests stay on
- * Grok 4.6, which is also Ergo's recovery model. Routes that already replaced
+ * Max Agent serves text on Amazon Ergo through OpenRouter's zero-data-retention
+ * providers. Media requests stay on Grok 4.6, which is also Ergo's recovery
+ * model. Routes that already replaced
  * the Max Grok baseline, such as moderation or limit rescue, are kept.
  */
 export function resolveMaxAgentTextModel(args: {

@@ -28,7 +28,7 @@ const sealed = {
   ciphertext: "c",
 } as const;
 const output: NewPayerExplainOutput = {
-  version: "new-payer-review-explain-v5",
+  version: "new-payer-review-explain-v6",
   status: "sealed",
   coverage: "complete",
   providerReportedUsd: 0.03,
@@ -68,7 +68,7 @@ describe("automatic new payer explanation", () => {
       expect.objectContaining({ readLimitReached: false }),
     );
     expect(record).toHaveBeenCalledWith({
-      version: "new-payer-review-explain-v5",
+      version: "new-payer-review-explain-v6",
       status: "sealed",
       coverage: "complete",
       providerReportedUsd: 0.03,

@@ -33,4 +33,19 @@ describe("createOpenRouterCacheSessionId", () => {
       }),
     ).not.toBe(baseline);
   });
+
+  // Deployed sessions keep their routing identity; only a recovery request
+  // leaves the provider its session is pinned to.
+  it("starts a separate session only for a recovery key", () => {
+    const baseline = createOpenRouterCacheSessionId(input);
+    expect(
+      createOpenRouterCacheSessionId({ ...input, recoveryKey: undefined }),
+    ).toBe(baseline);
+    const recovery = createOpenRouterCacheSessionId({
+      ...input,
+      recoveryKey: "run:provider-skip",
+    });
+    expect(recovery).not.toBe(baseline);
+    expect(recovery).toMatch(/^hackerai-cache-v1-[A-Za-z0-9_-]{43}$/);
+  });
 });
