@@ -157,7 +157,7 @@ beforeEach(() => {
 });
 
 describe("new payer model routing", () => {
-  it("uses only Ergo on Bedrock when it answers", async () => {
+  it("uses only Ergo when it answers", async () => {
     steps({ finishReason: "stop", output: abuseLabel });
 
     await expect(review()).resolves.toMatchObject({
@@ -171,6 +171,12 @@ describe("new payer model routing", () => {
         maxOutputTokens: 8_192,
       }),
     ]);
+    // Any ZDR provider may serve Ergo, but only one that honors the
+    // structured-output and reasoning requests.
+    expect(NEW_PAYER_REVIEW_PROVIDER_OPTIONS.openrouter.provider).toEqual({
+      zdr: true,
+      require_parameters: true,
+    });
   });
 
   it("keeps a valid scheduled label returned at the output limit", async () => {

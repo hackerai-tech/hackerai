@@ -420,8 +420,9 @@ credential check fails. Numbered messages are included oldest first. If the
 next message would exceed the 60,000-character conversation budget, the event
 marks the excerpt truncated.
 
-The task requests zero-data-retention routing and pins Amazon Ergo 1.0 to
-Amazon Bedrock. It uses medium reasoning with a combined reasoning and output
+The task requests zero-data-retention routing for Amazon Ergo 1.0 on any
+OpenRouter provider that supports every requested parameter, including
+structured output. It uses medium reasoning with a combined reasoning and output
 limit of 8,192 tokens. The model returns a verdict,
 abuse categories, a confidence and the numbers of the messages that support an
 `abuse` verdict. An `abuse` label is kept only with a category and in-range
@@ -585,7 +586,7 @@ It reads the automatic review's message window with a longer explanation read:
 up to 120 messages of up to 16,000 characters each, stopping at the
 500,000-character explanation budget, so one long request does not leave the
 explanation's coverage partial. It applies the same credential
-redaction and abuse policy and makes one Bedrock-only Ergo request with
+redaction and abuse policy and makes one Ergo request with
 zero-data-retention requested and SDK retries disabled. It falls back to
 DeepSeek after any Ergo failure, as the automatic review does, also without
 SDK retries. The

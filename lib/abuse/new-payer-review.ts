@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { AMAZON_BEDROCK_ONLY_ROUTING } from "@/lib/ai/grok-bedrock";
 import {
   assertResearchPromptIsSafe,
   redactResearchSecrets,
@@ -155,16 +154,17 @@ const neutralizeMessageTags = (text: string): string =>
   text.replace(/<(\/?)(message)\b/gi, "<$1$2_");
 
 /**
- * Zero data retention, pinned to Amazon Bedrock (Ergo's full-precision
- * first-party host) with no OpenRouter fallback provider or model; the
- * DeepSeek fallback lives in new-payer-model.ts. Bedrock does not
- * accept temperature. Shared by every Ergo request about a new payer.
+ * Zero data retention on any OpenRouter provider that honors every requested
+ * parameter, so the structured-output and reasoning requests are never
+ * dropped. No fallback model here; the DeepSeek fallback lives in
+ * new-payer-model.ts. No temperature, which Bedrock does not accept. Shared
+ * by every Ergo request about a new payer.
  */
 export const NEW_PAYER_REVIEW_PROVIDER_OPTIONS = {
   openrouter: {
     reasoning: { enabled: true, effort: "medium" },
     usage: { include: true },
-    provider: { zdr: true, ...AMAZON_BEDROCK_ONLY_ROUTING },
+    provider: { zdr: true, require_parameters: true },
   },
 } as const;
 
