@@ -1230,7 +1230,9 @@ it.each(["changed", "unchanged", "failed", "transient"])(
         key: "x",
       });
     });
-    // The stream stays connected but never produces an image after the action.
+    // The stream stays connected but never produces an image after the action
+    // (e.g. a quiet page or stalled CDP screencast). Watchdog ?fresh=1 probes
+    // must still verify freshness instead of trusting heartbeats alone.
     for (let second = 0; second < 30; second++) {
       await act(async () => {
         stream.enqueue(new TextEncoder().encode('data: {"type":"ready"}\n\n'));
@@ -1291,6 +1293,84 @@ it.each(["changed", "unchanged", "failed", "transient"])(
     }
   },
 );
+
+it("uses conditional If-None-Match/ifFrameHash 304 probes on a quiet heartbeat-only relay", async () => {
+  const hash = "b".repeat(64);
+  const etag = '"aaaa1111bbbb2222cccc3333dddd4444"';
+  handleAction = async (body) =>
+    response(
+      body.action === "take"
+        ? { grant: "grant-a", frame, relayUrl: "https://relay.example" }
+        : { frame },
+    );
+  const defaultFetch = (global.fetch as jest.Mock).getMockImplementation()!;
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const freshProbes: Array<{
+    ifFrameHash: string | null;
+    ifNoneMatch: string | null;
+  }> = [];
+  global.fetch = jest.fn(async (url, options) => {
+    if (url === "https://relay.example/frames")
+      return {
+        ok: true,
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            stream = controller;
+            options.signal.addEventListener("abort", () => controller.close());
+          },
+        }),
+      };
+    if (url === "https://relay.example/input") return response({ ok: true });
+    if (isFreshCapture(url)) {
+      const parsed = captureUrl(url);
+      const headers = new Headers(options?.headers as HeadersInit | undefined);
+      freshProbes.push({
+        ifFrameHash: parsed.searchParams.get("ifFrameHash"),
+        ifNoneMatch: headers.get("if-none-match"),
+      });
+      if (freshProbes.length === 1) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: etag }),
+          json: async () => ({
+            state: "human",
+            frame,
+            frameHash: hash,
+            now: Date.now(),
+          }),
+        } as Response;
+      }
+      return {
+        ok: false,
+        status: 304,
+        headers: new Headers({ ETag: etag }),
+        json: async () => {
+          throw new Error("304 has no body");
+        },
+      } as Response;
+    }
+    return defaultFetch(url, options);
+  });
+  await mount();
+  await takeControl();
+  for (let second = 0; second < 15; second++) {
+    await act(async () => {
+      stream.enqueue(new TextEncoder().encode('data: {"type":"ready"}\n\n'));
+      await jest.advanceTimersByTimeAsync(1000);
+    });
+  }
+  expect(freshProbes.length).toBeGreaterThanOrEqual(3);
+  expect(freshProbes[1]).toEqual({ ifFrameHash: hash, ifNoneMatch: etag });
+  expect(freshProbes[2]).toEqual({ ifFrameHash: hash, ifNoneMatch: etag });
+  expect(
+    screen.queryByText(/Browser preview disconnected/),
+  ).not.toBeInTheDocument();
+  expect(screen.getByAltText("Current Agent browser viewport")).toHaveAttribute(
+    "src",
+    frame.image,
+  );
+});
 
 it("does not overwrite a newer streamed image with a delayed refresh", async () => {
   handleAction = async (body) =>
@@ -3373,5 +3453,358 @@ describe("capture GET activation diagnostics", () => {
       await jest.advanceTimersByTimeAsync(1600);
     });
     expect(urls.map(activation)).toEqual(["1", "64"]);
+  });
+});
+
+describe("wire-byte polling optimizations", () => {
+  let hiddenValue = false;
+  const originalHidden = Object.getOwnPropertyDescriptor(document, "hidden");
+
+  beforeEach(() => {
+    hiddenValue = false;
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => hiddenValue,
+    });
+  });
+
+  afterEach(() => {
+    if (originalHidden) {
+      Object.defineProperty(document, "hidden", originalHidden);
+    } else {
+      delete (document as unknown as Record<string, unknown>).hidden;
+    }
+  });
+
+  it("pauses polling while document.hidden is true and immediately refreshes once when visible again", async () => {
+    const updated = { ...frame, image: "data:image/png;base64,after-return" };
+    let pollCount = 0;
+    global.fetch = jest.fn(async (_url, options) => {
+      if (options?.body) return response({ ok: true });
+      pollCount++;
+      return response({ frame: pollCount === 1 ? frame : updated });
+    });
+
+    await mount();
+    expect(pollCount).toBe(1);
+
+    // Hide the tab: polling must completely stop across 30 seconds.
+    hiddenValue = true;
+    await act(async () => {
+      fireEvent(document, new Event("visibilitychange"));
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(30_000);
+    });
+    expect(pollCount).toBe(1);
+
+    // Return to the tab: immediately triggers one refresh without waiting for the interval.
+    hiddenValue = false;
+    await act(async () => {
+      fireEvent(document, new Event("visibilitychange"));
+    });
+    expect(pollCount).toBe(2);
+    expect(
+      screen.getByAltText("Current Agent browser viewport"),
+    ).toHaveAttribute("src", updated.image);
+  });
+
+  it("passes ifFrameHash and If-None-Match on polls and retains the frame across 304 and frameUnchanged responses", async () => {
+    const hash = "a".repeat(64);
+    const etag = '"11112222333344445555666677778888"';
+    const nextEtag = '"88887777666655554444333322221111"';
+    const seenRequests: Array<{ url: URL; ifNoneMatch: string | null }> = [];
+    let call = 0;
+
+    global.fetch = jest.fn(async (url, options) => {
+      if (options?.body) return response({ ok: true });
+      const parsed = captureUrl(url);
+      const headers = new Headers(options?.headers as HeadersInit | undefined);
+      seenRequests.push({
+        url: parsed,
+        ifNoneMatch: headers.get("if-none-match"),
+      });
+      call++;
+      if (call === 1) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: etag }),
+          json: async () => ({
+            state: "agent",
+            frame,
+            frameHash: hash,
+            now: Date.now(),
+          }),
+        } as Response;
+      }
+      if (call === 2) {
+        // Non-fresh poll: 304 Not Modified (empty body, never calls json()).
+        return {
+          ok: false,
+          status: 304,
+          headers: new Headers({ ETag: etag }),
+          json: async () => {
+            throw new Error("304 has no body");
+          },
+        } as Response;
+      }
+      if (call === 3) {
+        // Non-fresh poll: frameUnchanged: true without image (e.g. metadata/state changed).
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: nextEtag }),
+          json: async () => ({
+            state: "waiting",
+            frame: {
+              width: frame.width,
+              height: frame.height,
+              capturedAt: Date.now(),
+              browserSessionName: frame.browserSessionName,
+            },
+            frameHash: hash,
+            frameUnchanged: true,
+            now: Date.now(),
+          }),
+        } as Response;
+      }
+      // Fresh authoritative polls return 304 Not Modified and must renew image freshness past 10s.
+      return {
+        ok: false,
+        status: 304,
+        headers: new Headers({ ETag: nextEtag }),
+        json: async () => {
+          throw new Error("304 has no body");
+        },
+      } as Response;
+    });
+
+    await mount();
+    expect(seenRequests[0].url.searchParams.get("ifFrameHash")).toBeNull();
+    expect(seenRequests[0].ifNoneMatch).toBeNull();
+    expect(
+      screen.getByAltText("Current Agent browser viewport"),
+    ).toHaveAttribute("src", frame.image);
+
+    // Advance past FRAME_STALE_MS (10s) with 304 + frameUnchanged responses:
+    // the rendered image stays intact and authoritative fresh=1 304s keep the preview live.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(12_000);
+    });
+
+    expect(seenRequests.length).toBeGreaterThanOrEqual(4);
+    expect(seenRequests[1].url.searchParams.get("ifFrameHash")).toBe(hash);
+    expect(seenRequests[1].ifNoneMatch).toBe(etag);
+    expect(seenRequests[2].url.searchParams.get("ifFrameHash")).toBe(hash);
+    expect(seenRequests[2].ifNoneMatch).toBe(etag);
+    expect(seenRequests[3].url.searchParams.get("ifFrameHash")).toBe(hash);
+    expect(seenRequests[3].ifNoneMatch).toBe(nextEtag);
+    expect(
+      screen.getByAltText("Current Agent browser viewport"),
+    ).toHaveAttribute("src", frame.image);
+    expect(
+      screen.queryByText(/Browser preview disconnected/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps separate validators for cached ordinary GETs and authoritative fresh GETs across sessions with identical pixels", async () => {
+    const blankImage = "data:image/png;base64,identical-blank";
+    const sessionAFrame = {
+      ...frame,
+      image: blankImage,
+      browserSessionName: "session-a",
+    };
+    const sessionBFrame = {
+      ...frame,
+      image: blankImage,
+      browserSessionName: "session-b",
+    };
+    const etagA = '"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"';
+    const etagB = '"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"';
+    const hashA = "a".repeat(64);
+    const hashB = "b".repeat(64);
+    const seenOrdinaryIfNoneMatch: Array<string | null> = [];
+    const seenFreshIfNoneMatch: Array<string | null> = [];
+
+    global.fetch = jest.fn(async (url, options) => {
+      if (options?.body) return response({ ok: true });
+      const headers = new Headers(options?.headers as HeadersInit | undefined);
+      const ifNoneMatch = headers.get("if-none-match");
+      if (isFreshCapture(url)) {
+        seenFreshIfNoneMatch.push(ifNoneMatch);
+        // Authoritative fresh screenshot returns session-b (etagB).
+        if (ifNoneMatch === etagB) {
+          return {
+            ok: false,
+            status: 304,
+            headers: new Headers({ ETag: etagB }),
+            json: async () => {
+              throw new Error("304 has no body");
+            },
+          } as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: etagB }),
+          json: async () => ({
+            state: "agent",
+            frame: sessionBFrame,
+            frameHash: hashB,
+            now: Date.now(),
+          }),
+        } as Response;
+      }
+      seenOrdinaryIfNoneMatch.push(ifNoneMatch);
+      // Ordinary cached GETs replay session-a (etagA). Once ordinary GET sends
+      // etagA, the server returns 304 (0 B) instead of re-sending cached bytes.
+      if (ifNoneMatch === etagA) {
+        return {
+          ok: false,
+          status: 304,
+          headers: new Headers({ ETag: etagA }),
+          json: async () => {
+            throw new Error("304 has no body");
+          },
+        } as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: etagA }),
+        json: async () => ({
+          state: "agent",
+          frame: sessionAFrame,
+          frameHash: hashA,
+          now: Date.now(),
+        }),
+      } as Response;
+    });
+
+    await mount();
+    // Advance past two 4s fresh polls (t=4s sets session-b + etagB, t=8s revalidates
+    // with etagB) with ordinary cached polls in between revalidating with etagA.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(9_500);
+    });
+
+    expect(seenFreshIfNoneMatch.length).toBeGreaterThanOrEqual(2);
+    expect(seenOrdinaryIfNoneMatch.length).toBeGreaterThanOrEqual(4);
+    // Subsequent authoritative fresh polls must send etagB (never clobbered by etagA).
+    expect(seenFreshIfNoneMatch.at(-1)).toBe(etagB);
+    // Ordinary cached polls after fresh takeover keep sending etagA so cached replays hit 304.
+    expect(seenOrdinaryIfNoneMatch.slice(-2)).toEqual([etagA, etagA]);
+  });
+
+  it("does not clobber fresh validators from a metadata-only frameUnchanged replay of the previous session, and resets fresh validators when a new ordinary frame arrives", async () => {
+    const blankImage = "data:image/png;base64,identical-blank";
+    const updatedImage = "data:image/png;base64,new-ordinary-frame";
+    const etagA = '"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"';
+    const etagB = '"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"';
+    const etagC = '"cccccccccccccccccccccccccccccccc"';
+    const hashA = "a".repeat(64);
+    const hashB = "b".repeat(64);
+    const hashC = "c".repeat(64);
+    const seenOrdinary: Array<{
+      ifFrameHash: string | null;
+      ifNoneMatch: string | null;
+    }> = [];
+    const seenFresh: Array<{
+      ifFrameHash: string | null;
+      ifNoneMatch: string | null;
+    }> = [];
+    let nonFreshCalls = 0;
+    let switchOrdinaryToC = false;
+    const ok = (etag: string, body: Record<string, unknown>) =>
+      ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: etag }),
+        json: async () => ({ state: "agent", now: Date.now(), ...body }),
+      }) as Response;
+
+    global.fetch = jest.fn(async (url, options) => {
+      if (options?.body) return response({ ok: true });
+      const headers = new Headers(options?.headers as HeadersInit | undefined);
+      const entry = {
+        ifFrameHash: captureUrl(url).searchParams.get("ifFrameHash"),
+        ifNoneMatch: headers.get("if-none-match"),
+      };
+      if (isFreshCapture(url)) {
+        seenFresh.push(entry);
+        return ok(etagB, {
+          frame: {
+            ...frame,
+            image: blankImage,
+            browserSessionName: "session-b",
+          },
+          frameHash: hashB,
+        });
+      }
+      seenOrdinary.push(entry);
+      nonFreshCalls++;
+      if (switchOrdinaryToC) {
+        return ok(etagC, {
+          frame: {
+            ...frame,
+            image: updatedImage,
+            browserSessionName: "session-b",
+          },
+          frameHash: hashC,
+        });
+      }
+      // Ordinary GET A displays session-a once; later ordinary GETs replay it
+      // as metadata-only frameUnchanged responses carrying A's validators.
+      if (nonFreshCalls === 1)
+        return ok(etagA, {
+          frame: {
+            ...frame,
+            image: blankImage,
+            browserSessionName: "session-a",
+          },
+          frameHash: hashA,
+        });
+      return ok(etagA, {
+        frame: {
+          width: frame.width,
+          height: frame.height,
+          capturedAt: Date.now(),
+          browserSessionName: "session-a",
+        },
+        frameHash: hashA,
+        frameUnchanged: true,
+      });
+    });
+
+    await mount();
+    // Fresh GET B at 4s displays session-b, ordinary GET A replays as frameUnchanged,
+    // and the next Fresh GET at 8s must still send B's validators.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(9_000);
+    });
+
+    expect(seenFresh.length).toBeGreaterThanOrEqual(2);
+    expect(seenFresh.at(-1)).toEqual({
+      ifFrameHash: hashB,
+      ifNoneMatch: etagB,
+    });
+    expect(seenOrdinary.at(-1)).toEqual({
+      ifFrameHash: hashA,
+      ifNoneMatch: etagA,
+    });
+
+    // Now a genuinely new ordinary frame C arrives: displayed frame updates to C
+    // and fresh validators must reset (using C, never stale B).
+    switchOrdinaryToC = true;
+    const freshCountBeforeC = seenFresh.length;
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(6_000);
+    });
+    expect(seenFresh.length).toBeGreaterThan(freshCountBeforeC);
+    expect(seenFresh.at(-1)).toEqual({
+      ifFrameHash: hashC,
+      ifNoneMatch: etagC,
+    });
   });
 });

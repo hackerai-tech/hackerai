@@ -447,3 +447,103 @@ it("recovers a relay that crashed before opening its public port", async () => {
   expect(await stopRelay(second)).toBe(0);
   expect(await readFile(join(second, "closed"), "utf8")).toBe("1");
 });
+
+it("suppresses identical consecutive frames over SSE and broadcasts when pixels or dimensions change", async () => {
+  const controller = new AbortController();
+  const response = await fetch(`${url}/frames`, {
+    headers,
+    signal: controller.signal,
+  });
+  expect(response.status).toBe(200);
+
+  const frames: Array<{ sequence: number; image: string; width: number }> = [];
+  let buffer = "";
+  const collect = (async () => {
+    try {
+      for await (const chunk of response.body) {
+        buffer += String(chunk);
+        let idx: number;
+        while ((idx = buffer.indexOf("\n\n")) >= 0) {
+          const line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          if (!line.startsWith("data: ")) continue;
+          const msg = JSON.parse(line.slice(6));
+          if (msg.type === "frame") {
+            frames.push({
+              sequence: msg.sequence,
+              image: msg.frame.image,
+              width: msg.frame.width,
+            });
+          }
+        }
+      }
+    } catch {
+      // Stream aborted cleanly at end of test.
+    }
+  })();
+
+  // Wait for initial frame (sent once, not duplicated by the 50ms flush tick)
+  for (let i = 0; i < 40 && frames.length < 1; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  expect(frames).toHaveLength(1);
+  expect(frames[0].sequence).toBe(1);
+
+  const [socket] = [...upstream.clients];
+  const initialBase64 = Buffer.from([255, 216, 255, 217]).toString("base64");
+  const changedBase64 = Buffer.from([255, 216, 1, 2, 255, 217]).toString(
+    "base64",
+  );
+
+  // Send 5 identical frames — all must be suppressed (0 extra SSE frame broadcasts)
+  for (let i = 0; i < 5; i++) {
+    socket.send(
+      JSON.stringify({
+        type: "frame",
+        data: initialBase64,
+        metadata: { deviceWidth: 800, deviceHeight: 600, timestamp: 200 + i },
+      }),
+    );
+  }
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(frames).toHaveLength(1);
+
+  // Send a genuinely different frame — must broadcast with sequence 2
+  socket.send(
+    JSON.stringify({
+      type: "frame",
+      data: changedBase64,
+      metadata: { deviceWidth: 800, deviceHeight: 600, timestamp: 300 },
+    }),
+  );
+  for (let i = 0; i < 40 && frames.length < 2; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  expect(frames).toHaveLength(2);
+  expect(frames[1]).toEqual({
+    sequence: 2,
+    image: `data:image/jpeg;base64,${changedBase64}`,
+    width: 800,
+  });
+
+  // Same pixels but changed dimensions must also broadcast (sequence 3)
+  socket.send(
+    JSON.stringify({
+      type: "frame",
+      data: changedBase64,
+      metadata: { deviceWidth: 1024, deviceHeight: 600, timestamp: 400 },
+    }),
+  );
+  for (let i = 0; i < 40 && frames.length < 3; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  expect(frames).toHaveLength(3);
+  expect(frames[2]).toEqual({
+    sequence: 3,
+    image: `data:image/jpeg;base64,${changedBase64}`,
+    width: 1024,
+  });
+
+  controller.abort();
+  await collect;
+});

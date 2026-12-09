@@ -14,6 +14,7 @@ const { normalizeBrowserInputBatch } = NORMALIZER_FACTORY();
 let stopped = false;
 let viewer;
 let latest;
+let lastFrameKey = '';
 let sequence = 0;
 let expectedInput = 1;
 let lastInputBody = '';
@@ -64,6 +65,10 @@ socket.addEventListener('message', event => {
     const mime = bytes[0] === 255 && bytes[1] === 216 ? 'image/jpeg' :
       bytes[0] === 137 && bytes[1] === 80 ? 'image/png' : null;
     if (!mime || bytes.length > 675000) return;
+    const frameKey = crypto.createHash('sha256').update(bytes).digest('hex') +
+      ':' + mime + ':' + meta.deviceWidth + 'x' + meta.deviceHeight;
+    if (frameKey === lastFrameKey) return;
+    lastFrameKey = frameKey;
     latest = { type: 'frame', sequence: ++sequence, frame: {
       image: 'data:' + mime + ';base64,' + message.data,
       width: meta.deviceWidth, height: meta.deviceHeight,
@@ -97,7 +102,10 @@ const server = http.createServer(async (req, res) => {
     viewer = res;
     res.writeHead(200, {'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no'});
     res.write('data: {"type":"ready"}\n\n');
-    if (latest) res.write('data: ' + JSON.stringify(latest) + '\n\n');
+    if (latest) {
+      res.write('data: ' + JSON.stringify(latest) + '\n\n');
+      lastSent = latest.sequence;
+    }
     res.on('close', () => { if (viewer === res) viewer = undefined; });
     return;
   }

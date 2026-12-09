@@ -1204,6 +1204,7 @@ describe("passive fresh Agent GET screenshot", () => {
         capturedAt: expect.any(Number),
         browserSessionName: "default",
       },
+      frameHash: expect.stringMatching(/^[a-f0-9]{64}$/),
       now: expect.any(Number),
     });
     expect(body.frame.capturedAt).toBeGreaterThanOrEqual(before);
@@ -3023,7 +3024,7 @@ describe("GET status wait progress", () => {
       expect(bridgePair(fields)).toEqual([]);
     });
 
-    it("leaves the POST resume bridge run and its timeout unopted", async () => {
+    it("skips the frame bridge on POST resume and leaves POST viewport bridge timeouts unopted", async () => {
       const bridgeOptions: Array<Record<string, unknown> | undefined> = [];
       const input = {
         pid: 2,
@@ -3054,7 +3055,8 @@ describe("GET status wait progress", () => {
         };
       });
 
-      const response = await post(
+      // POST resume passes freshScreenshotOnly: true, so it never calls frame_bridge.
+      const resumeResponse = await post(
         postRequest({
           action: "resume",
           browserSessionName: "default",
@@ -3062,16 +3064,31 @@ describe("GET status wait progress", () => {
         }),
         routeContext(),
       );
+      expect(resumeResponse.status).toBe(503);
+      expect(bridgeOptions).toHaveLength(0);
 
-      expect(response.status).toBe(503);
+      // POST viewport still uses frame_bridge unopted without emitting the GET-only pair.
+      jest.mocked(phLogger.info).mockClear();
+      const viewportResponse = await post(
+        postRequest({
+          action: "viewport",
+          grant: "g".repeat(32),
+          width: 800,
+          height: 600,
+        }),
+        routeContext(),
+      );
+      expect(viewportResponse.status).toBe(503);
       expect(bridgeOptions.length).toBeGreaterThan(0);
       for (const options of bridgeOptions)
         expect(options).toEqual({ user: "root", timeoutMs: 8_000 });
       const { event, fields } = loggedEvent();
       expect(event).toBe("agent_browser_preview_post_unavailable");
       expect(fields).toMatchObject({
-        capture_stage: "frame_bridge",
-        capture_error_kind: "timeout",
+        action: "viewport",
+        failure_stage: "resize_viewport",
+        viewport_failure_phase: "capture_frame",
+        viewport_error_kind: "timeout",
       });
       expect(bridgePair(fields)).toEqual([]);
       expect(JSON.stringify(fields)).not.toMatch(LEAKED);
