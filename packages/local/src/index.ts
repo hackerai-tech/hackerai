@@ -13,7 +13,7 @@
  */
 
 import { OperationChannelRouter } from "./operation-channels";
-import { ConvexHttpClient } from "./convex-http-client";
+import { ConvexError, ConvexHttpClient } from "./convex-http-client";
 import {
   Centrifuge,
   Subscription,
@@ -377,6 +377,15 @@ function isInvalidTokenError(error: unknown): boolean {
   return (data as { code?: string }).code === "UNAUTHORIZED";
 }
 
+// `ready` rejects with exactly this ConvexError data, before any update, once
+// the registration can no longer be refreshed (token, row, owner or status).
+function isConnectionInactiveError(error: unknown): boolean {
+  return (
+    error instanceof ConvexError &&
+    error.data === "Connection is no longer active"
+  );
+}
+
 type LocalSandboxClientOptions = {
   onExitRequested?: (code: number, error: Error) => void;
 };
@@ -410,6 +419,8 @@ export class LocalSandboxClient {
   private heartbeatInFlight = false;
   private heartbeatRequested = false;
   private heartbeatFailing = false;
+  /** The server rejected this registration; reset by the next registration. */
+  private heartbeatInactive = false;
 
   constructor(
     private config: Config,
@@ -589,6 +600,7 @@ export class LocalSandboxClient {
 
       this.userId = result.userId;
       this.connectionId = result.connectionId;
+      this.heartbeatInactive = false;
 
       console.log(chalk.green("✓ Authenticated"));
       console.log(chalk.blue("Connecting to command relay..."));
@@ -1488,7 +1500,7 @@ export class LocalSandboxClient {
   }
 
   private scheduleHeartbeat(): void {
-    if (this.isShuttingDown) return;
+    if (this.isShuttingDown || this.heartbeatInactive) return;
     if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
     this.heartbeatTimer = setTimeout(() => {
       this.heartbeatTimer = undefined;
@@ -1499,7 +1511,7 @@ export class LocalSandboxClient {
   // Serialized: at most one heartbeat in flight; a request that arrives
   // meanwhile runs once after it settles.
   private requestHeartbeat(): void {
-    if (this.isShuttingDown) return;
+    if (this.isShuttingDown || this.heartbeatInactive) return;
     if (this.heartbeatInFlight) {
       this.heartbeatRequested = true;
       return;
@@ -1515,6 +1527,7 @@ export class LocalSandboxClient {
       return;
     }
     this.heartbeatInFlight = true;
+    const connectionId = this.connectionId;
     void this.markReady()
       .then(
         () => {
@@ -1524,7 +1537,16 @@ export class LocalSandboxClient {
           this.heartbeatFailing = false;
         },
         (error: unknown) => {
-          if (this.isShuttingDown || this.heartbeatFailing) return;
+          if (this.isShuttingDown) return;
+          if (isConnectionInactiveError(error)) {
+            // Retrying cannot succeed and only repeats the server error.
+            // Keep the process and its commands running; a restart
+            // registers a new connection.
+            if (connectionId === this.connectionId)
+              this.stopInactiveHeartbeat();
+            return;
+          }
+          if (this.heartbeatFailing) return;
           this.heartbeatFailing = true;
           const message =
             error instanceof Error ? error.message : String(error);
@@ -1546,6 +1568,21 @@ export class LocalSandboxClient {
     if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
     this.heartbeatTimer = undefined;
     this.heartbeatRequested = false;
+  }
+
+  private stopInactiveHeartbeat(): void {
+    this.heartbeatInactive = true;
+    this.stopHeartbeat();
+    console.error(
+      chalk.red(
+        "\n❌ HackerAI no longer accepts this connection. Relay heartbeats stopped.",
+      ),
+    );
+    console.error(
+      chalk.yellow(
+        "Restart HackerAI Local to reconnect. If you regenerated your token, rerun with the new token.",
+      ),
+    );
   }
 
   private startIdleCheck(): void {
