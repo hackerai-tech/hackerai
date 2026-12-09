@@ -9,6 +9,8 @@ import { PROBE_TIMEOUT_MS } from "@/lib/health/trigger-probe";
 import { MAX_REPORT_AGE_MS } from "@/lib/health/trigger-report";
 
 const TRIGGER_HEALTH_INTERVAL_MS = 120_000;
+/** Worst-case delay from a 60s refresh lease skip before the next cron tick. */
+const REFRESH_LEASE_SKIP_MS = 60_000;
 /** Cron start jitter plus Redis publication after the probe settles. */
 const COLLECTION_MARGIN_MS = 30_000;
 
@@ -27,11 +29,12 @@ describe("vercel.json background cron schedules", () => {
     expect(
       TRIGGER_HEALTH_INTERVAL_MS + PROBE_TIMEOUT_MS + COLLECTION_MARGIN_MS,
     ).toBeLessThanOrEqual(MAX_PROBE_AGE_MS);
-    // A healthy report reused just under REPORT_REFRESH_MIN_AGE_MS is replaced
-    // by the next tick only after its probe finishes; that publication must
-    // land before MAX_REPORT_AGE_MS marks the stored report stale.
+    // A healthy report reused just under REPORT_REFRESH_MIN_AGE_MS must still
+    // be replaced before MAX_REPORT_AGE_MS even if one 60s lease skip precedes
+    // the next cron tick and its probe runs to PROBE_TIMEOUT_MS.
     expect(
       REPORT_REFRESH_MIN_AGE_MS +
+        REFRESH_LEASE_SKIP_MS +
         TRIGGER_HEALTH_INTERVAL_MS +
         PROBE_TIMEOUT_MS +
         COLLECTION_MARGIN_MS,

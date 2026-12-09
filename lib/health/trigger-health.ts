@@ -13,12 +13,12 @@ import { runProbe, type ProbeResult } from "./trigger-probe";
 export const MAX_PROBE_AGE_MS = 210_000;
 /**
  * Reuse a cached healthy 1h Trigger report younger than this instead of
- * re-fetching it. A reused report must still be replaced before it passes
- * MAX_REPORT_AGE_MS (300s): the next collection runs one cron interval (120s)
- * later and publishes only after the probe finishes (up to PROBE_TIMEOUT_MS,
- * 40s). 110s + 120s + 40s = 270s leaves 30s for cron jitter and publication.
+ * re-fetching it. Even if a lease-contended tick is skipped (60s) before the
+ * next 2-minute cron (120s) runs and waits up to PROBE_TIMEOUT_MS (40s),
+ * 50s + 60s + 120s + 40s = 270s still leaves 30s of jitter/publication margin
+ * under MAX_REPORT_AGE_MS (300s).
  */
-export const REPORT_REFRESH_MIN_AGE_MS = 110_000;
+export const REPORT_REFRESH_MIN_AGE_MS = 50_000;
 const statusSchema = z.enum(["healthy", "degraded", "failing", "unknown"]);
 const timestamp = z.iso.datetime({ offset: true });
 const snapshotSchema = z.object({
