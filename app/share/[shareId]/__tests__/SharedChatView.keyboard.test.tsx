@@ -4,12 +4,10 @@ import userEvent from "@testing-library/user-event";
 import { SharedChatView } from "../SharedChatView";
 
 const mockClient = {
-  query: jest
-    .fn()
-    .mockResolvedValue({
-      chat: { id: "task", title: "Shared task", share_date: 1 },
-      messages: [],
-    }),
+  query: jest.fn().mockResolvedValue({
+    chat: { id: "task", title: "Shared task", share_date: 1 },
+    messages: [],
+  }),
 };
 jest.mock("convex/react", () => ({
   useConvex: () => mockClient,
@@ -81,8 +79,10 @@ it("focuses and contains shared mobile navigation, dismisses Help first, and res
   const opener = screen.getByRole("button", { name: "Opener" });
   opener.focus();
   fireEvent.keyDown(opener, { key: "S", ctrlKey: true, shiftKey: true });
-  const sidebar = screen.getByRole("dialog", { name: "Task sidebar" });
-  const help = screen.getByRole("button", { name: "Keyboard shortcuts" });
+  const sidebar = await screen.findByRole("dialog", { name: "Task sidebar" });
+  const help = await screen.findByRole("button", {
+    name: "Keyboard shortcuts",
+  });
   await waitFor(() => expect(help).toHaveFocus());
   await user.tab({ shift: true });
   expect(sidebar).toContainElement(document.activeElement as HTMLElement);

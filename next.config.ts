@@ -50,6 +50,12 @@ const nextConfig: NextConfig = {
         value: "public, max-age=86400, stale-while-revalidate=604800",
       },
     ];
+    const staticAssetCacheHeaders = [
+      {
+        key: "Cache-Control",
+        value: "public, max-age=604800, stale-while-revalidate=2592000",
+      },
+    ];
 
     return [
       {
@@ -66,10 +72,19 @@ const nextConfig: NextConfig = {
       { source: "/icon-192x192.png", headers: iconCacheHeaders },
       { source: "/icon-256x256.png", headers: iconCacheHeaders },
       { source: "/icon-512x512.png", headers: iconCacheHeaders },
+      { source: "/images/:path*", headers: staticAssetCacheHeaders },
+      { source: "/fonts/:path*", headers: staticAssetCacheHeaders },
     ];
   },
   experimental: {
-    optimizePackageImports: ["lucide-react", "date-fns"],
+    optimizePackageImports: [
+      "lucide-react",
+      "date-fns",
+      "radix-ui",
+      "@dnd-kit/core",
+      "react-day-picker",
+      "@workos-inc/widgets",
+    ],
   },
   ...(process.env.NODE_ENV === "development" && {
     logging: {

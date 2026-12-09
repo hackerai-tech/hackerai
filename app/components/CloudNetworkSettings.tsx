@@ -16,7 +16,7 @@ import {
   type NetworkSettings,
   type NetworkPolicy,
 } from "@/lib/cloud-network/policy";
-import { usePostHog } from "posthog-js/react";
+import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 import { toast } from "sonner";
 
 export function CloudNetworkSettings() {
@@ -26,7 +26,6 @@ export function CloudNetworkSettings() {
   const [operation, setOperation] = useState<"save" | "reload" | null>(null);
   const busy = operation !== null;
   const [error, setError] = useState("");
-  const posthog = usePostHog();
   function adopt(value: NetworkSettings) {
     setSaved(value);
     setMode(value.policy.mode);
@@ -46,9 +45,9 @@ export function CloudNetworkSettings() {
         if (!controller.signal.aborted)
           setError("Could not load cloud network settings. Reload to retry.");
       });
-    posthog?.capture("cloud_network_settings_viewed");
+    captureAuthenticatedEvent("cloud_network_settings_viewed");
     return () => controller.abort();
-  }, [posthog]);
+  }, []);
   // Only poll while the server owns an update. Keep edits locked so refreshing
   // its status cannot replace an unsaved draft, and bound abandoned updates.
   useEffect(() => {

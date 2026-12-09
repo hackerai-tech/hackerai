@@ -2,6 +2,7 @@
 
 import { useDeletionConfirmation } from "@/app/hooks/useDeletionConfirmation";
 import React, { useEffect, useId, useState, useRef } from "react";
+import dynamic from "next/dynamic";
 import { useRouter, usePathname } from "next/navigation";
 import { ConvexError } from "convex/values";
 import { useGlobalState } from "../contexts/GlobalState";
@@ -70,7 +71,6 @@ import {
   removeDraft,
 } from "@/lib/utils/client-storage";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
-import { ShareDialog } from "./ShareDialog";
 import { MoveChatToProjectDialog } from "./MoveChatToProjectDialog";
 import { ProjectCreateDialog } from "./ProjectCreateDialog";
 import { usePinChat, useUnpinChat } from "../hooks/useChats";
@@ -81,6 +81,11 @@ import { useSidebarProjectList } from "@/app/contexts/SidebarProjectList";
 import { useSidebarTaskUnreadCompletion } from "@/app/hooks/useSidebarTaskUnreadCompletion";
 import type { SidebarInputReason } from "./sidebar-chat-status";
 import { getRouteChatIdFromPathname } from "./chat-route";
+
+const ShareDialog = dynamic(
+  () => import("./ShareDialog").then((module) => module.ShareDialog),
+  { ssr: false },
+);
 
 interface ChatItemProps {
   id: string;

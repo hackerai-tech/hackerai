@@ -8,10 +8,11 @@ import {
 import { CloudNetworkSettings } from "../CloudNetworkSettings";
 import { toast } from "sonner";
 jest.mock("sonner", () => ({ toast: { success: jest.fn() } }));
-const capture = jest.fn();
-// Stable provider identity prevents an unrelated provider replacement from remounting the effect.
-const posthog = { capture };
-jest.mock("posthog-js/react", () => ({ usePostHog: () => posthog }));
+const captureAuthenticatedEvent = jest.fn();
+jest.mock("@/lib/analytics/client", () => ({
+  captureAuthenticatedEvent: (...args: unknown[]) =>
+    captureAuthenticatedEvent(...args),
+}));
 const fetchMock = jest.fn();
 const saved = {
   policy: { mode: "restricted", allow: ["api.example.test"] },
@@ -26,6 +27,15 @@ beforeEach(() => {
   fetchMock.mockResolvedValue(response(saved));
 });
 afterEach(() => jest.useRealTimers());
+it("captures cloud_network_settings_viewed via captureAuthenticatedEvent on mount", async () => {
+  render(<CloudNetworkSettings />);
+  await screen.findByLabelText("Allowed destinations");
+  expect(captureAuthenticatedEvent).toHaveBeenCalledTimes(1);
+  expect(captureAuthenticatedEvent).toHaveBeenCalledWith(
+    "cloud_network_settings_viewed",
+  );
+});
+
 it("loads and edits the workspace allowlist and only reports applied after server verification", async () => {
   render(<CloudNetworkSettings />);
   const field = await screen.findByLabelText("Allowed destinations");

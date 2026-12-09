@@ -26,13 +26,21 @@ let mockOnCancellationCompleted:
     }) => void)
   | undefined;
 
+let mockAuthState: {
+  user: { id: string } | null;
+  loading: boolean;
+  role?: string;
+  roles?: string[];
+} = { user: { id: "user_test" }, loading: false };
+let mockSubscription: "free" | "pro" | "pro-plus" | "ultra" | "team" = "pro";
+
 jest.mock("@workos-inc/authkit-nextjs/components", () => ({
-  useAuth: () => ({ user: { id: "user_test" }, loading: false }),
+  useAuth: () => mockAuthState,
 }));
 
 jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({
-    subscription: "pro",
+    subscription: mockSubscription,
     setMigrateFromPentestgptDialogOpen: mockSetMigrateFromPentestgptDialogOpen,
   }),
 }));
@@ -93,6 +101,8 @@ describe("AccountTab", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockOnCancellationCompleted = undefined;
+    mockAuthState = { user: { id: "user_test" }, loading: false };
+    mockSubscription = "pro";
     window.history.replaceState(null, "", "/");
   });
 
@@ -349,6 +359,14 @@ describe("AccountTab", () => {
     await waitFor(() => {
       expect(mockGetSubscriptionCancellationStatus).toHaveBeenCalledTimes(1);
     });
+    expect(mockOnCancellationCompleted).toBeUndefined();
+
+    const user = userEvent.setup();
+    await user.click(screen.getAllByRole("button", { name: /manage/i })[0]);
+    await user.click(screen.getByText("Cancel subscription"));
+    await waitFor(() => {
+      expect(mockOnCancellationCompleted).toBeDefined();
+    });
 
     act(() => {
       mockOnCancellationCompleted?.({
@@ -362,7 +380,6 @@ describe("AccountTab", () => {
       screen.getByText(`Your plan stays active until ${expectedPeriodEnd}.`),
     ).toBeVisible();
 
-    const user = userEvent.setup();
     await user.click(screen.getAllByRole("button", { name: /manage/i })[0]);
 
     expect(screen.getByText("Cancellation scheduled")).toBeVisible();
@@ -382,11 +399,17 @@ describe("AccountTab", () => {
       expect(mockGetSubscriptionCancellationStatus).toHaveBeenCalledTimes(1);
     });
 
+    const user = userEvent.setup();
+    await user.click(screen.getAllByRole("button", { name: /manage/i })[0]);
+    await user.click(screen.getByText("Cancel subscription"));
+    await waitFor(() => {
+      expect(mockOnCancellationCompleted).toBeDefined();
+    });
+
     act(() => {
       mockOnCancellationCompleted?.({ cancelAtPeriodEnd: false });
     });
 
-    const user = userEvent.setup();
     await user.click(screen.getAllByRole("button", { name: /manage/i })[0]);
 
     expect(screen.getByText("No active subscription")).toBeVisible();
@@ -550,6 +573,47 @@ describe("AccountTab", () => {
     await waitFor(() => {
       expect(screen.queryByText("Pause scheduled.")).not.toBeInTheDocument();
     });
+  });
+
+  it("grants team billing controls from useAuth role without fetching /api/team/members", async () => {
+    const fetchSpy = jest.fn();
+    const originalFetch = global.fetch;
+    global.fetch = fetchSpy as unknown as typeof fetch;
+    try {
+      mockSubscription = "team";
+      mockAuthState = {
+        user: { id: "user_team_admin" },
+        loading: false,
+        role: "admin",
+      };
+      mockGetSubscriptionCancellationStatus.mockResolvedValue({
+        hasActiveSubscription: true,
+        cancelAtPeriodEnd: false,
+      } as never);
+
+      const { rerender } = render(<AccountTab />);
+
+      await waitFor(() => {
+        expect(mockGetSubscriptionCancellationStatus).toHaveBeenCalledTimes(1);
+      });
+      expect(screen.getAllByRole("button", { name: /manage/i }).length).toBe(2);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      mockAuthState = {
+        user: { id: "user_team_member" },
+        loading: false,
+        role: "member",
+      };
+      rerender(<AccountTab />);
+      expect(
+        screen.queryByRole("button", { name: /manage/i }),
+      ).not.toBeInTheDocument();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      global.fetch = originalFetch;
+      mockSubscription = "pro";
+      mockAuthState = { user: { id: "user_test" }, loading: false };
+    }
   });
 });
 

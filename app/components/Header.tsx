@@ -86,11 +86,10 @@ const Header: React.FC<HeaderProps> = ({
         menuOpen && "relative z-[70]",
       )}
     >
-      {/* Desktop header */}
       <div
         className={cn(
-          "flex items-center justify-between max-md:hidden",
-          publicRedesign ? "h-16 gap-6" : "gap-10 py-[10px]",
+          "flex items-center justify-between",
+          publicRedesign ? "h-16 md:gap-6" : "py-3 md:gap-10 md:py-[10px]",
         )}
       >
         <Link
@@ -98,19 +97,29 @@ const Header: React.FC<HeaderProps> = ({
           className="flex items-center gap-2 rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
           aria-label="HackerAI home"
         >
-          <HackerAISVG theme="dark" scale={publicRedesign ? 0.12 : 0.15} />
+          <HackerAISVG
+            theme="dark"
+            scale={publicRedesign ? 0.12 : 0.15}
+            className={
+              publicRedesign
+                ? undefined
+                : "max-md:h-[23.28px] max-md:w-[22.68px]"
+            }
+          />
           <span
             className={cn(
-              "text-foreground font-semibold",
-              publicRedesign ? "text-lg" : "text-xl",
+              "text-foreground font-semibold max-[359px]:hidden text-lg",
+              !publicRedesign && "md:text-xl",
             )}
           >
             HackerAI
           </span>
         </Link>
+
+        {/* Desktop navigation and actions */}
         <div
           className={cn(
-            "flex flex-1 justify-between items-center",
+            "hidden md:flex flex-1 justify-between items-center",
             publicRedesign ? "gap-4" : "gap-2",
           )}
         >
@@ -196,27 +205,10 @@ const Header: React.FC<HeaderProps> = ({
             </div>
           )}
         </div>
-      </div>
 
-      {/* Mobile header */}
-      <div
-        className={cn(
-          "flex items-center justify-between md:hidden",
-          publicRedesign ? "h-16" : "py-3",
-        )}
-      >
-        <Link
-          href="/"
-          className="flex items-center gap-2 rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-          aria-label="HackerAI home"
-        >
-          <HackerAISVG theme="dark" scale={0.12} />
-          <span className="text-foreground text-lg font-semibold max-[359px]:hidden">
-            HackerAI
-          </span>
-        </Link>
+        {/* Mobile actions */}
         {!loading && (!user || publicRedesign) && (
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 md:hidden">
             {!user && !publicRedesign && (
               <Button
                 data-testid="sign-in-button-mobile"
