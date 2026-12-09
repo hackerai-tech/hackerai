@@ -377,15 +377,18 @@ function classifyE2BReadinessMissingPath(
 
     const openSeparatorAt = message.indexOf(PROCESS_START_OPEN_SEPARATOR);
     const operandStart = openSeparatorAt + PROCESS_START_OPEN_SEPARATOR.length;
-    const operandEnd = message.length - PROCESS_START_MISSING_SUFFIX.length;
     // Another separator or suffix can come from the embedded command text.
     if (
       message.indexOf(PROCESS_START_OPEN_SEPARATOR, operandStart) !== -1 ||
-      message.indexOf(PROCESS_START_MISSING_SUFFIX) !== operandEnd
+      message.indexOf(PROCESS_START_MISSING_SUFFIX) !==
+        message.lastIndexOf(PROCESS_START_MISSING_SUFFIX)
     )
       return;
 
-    const operand = message.slice(operandStart, operandEnd);
+    const operand = message.slice(
+      operandStart,
+      -PROCESS_START_MISSING_SUFFIX.length,
+    );
     if (!operand || operand.trim() !== operand) return;
     return operand === "/dev/null" ? "dev_null" : "other_path";
   } catch {
