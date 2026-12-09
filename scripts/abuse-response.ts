@@ -39,7 +39,7 @@ const USAGE = `Usage: tsx scripts/abuse-response.ts <import|plan|apply|status|re
 Reads one JSON object from stdin: a pipe, or a regular file readable only by its owner (chmod 600).
 Environment: NEXT_PUBLIC_CONVEX_URL, CONVEX_SERVICE_ROLE_KEY; ABUSE_EVIDENCE_KEYS for import/apply;
 TRIGGER_SECRET_KEY plus --expect-trigger-env for plan/apply/retry (TRIGGER_PREVIEW_BRANCH for preview,
-optional TRIGGER_API_URL). See docs/abuse-response.md.`;
+optional TRIGGER_API_URL).`;
 
 const MESSAGES: Record<string, string> = {
   usage: USAGE,

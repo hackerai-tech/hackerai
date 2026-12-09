@@ -1,8 +1,6 @@
 # Egress attribution on the regional proxies
 
-Source for the proxy-side half of per-workspace SOCKS attribution. The
-application side, configuration and rollout are described in
-[Cloud network access](../../docs/cloud-network-access.md#per-workspace-attribution).
+Source for the proxy-side half of per-workspace SOCKS attribution.
 
 - `pam_hackerai_egress.c`: PAM module for Dante's native `pam.username`
   method. It validates attributed credentials with the region's HMAC key and
@@ -121,5 +119,4 @@ fails on any reported dropped events or batches.
 
 The collector logs a fixed-field line to its own journal at startup, on each
 deferred upload and once when uploads recover, with the oldest pending minute
-and its age. See
-[Missing heartbeat](../../docs/cloud-network-access.md#missing-heartbeat).
+and its age.

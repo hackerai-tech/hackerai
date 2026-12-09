@@ -14,7 +14,14 @@ import {
  * Hybrid envelope for reports only an operator may read: a random AES-256-GCM
  * key encrypts the JSON report, and RSA-OAEP with SHA-256 wraps that key for
  * the operator's 2048-bit public key. The private key never reaches the task.
- * docs/abuse-response.md describes how to open it without this code.
+ *
+ * To open a report without this code: `report` is
+ * `{ version, wrappedKey, iv, tag, ciphertext }`, each value after `version`
+ * standard base64. Decrypt `wrappedKey` with RSA-OAEP using SHA-256 for both
+ * the hash and MGF1, with no label, to get a 32-byte key. Decrypt `ciphertext`
+ * with AES-256-GCM using that key, the 12-byte `iv`, the 16-byte `tag` and the
+ * UTF-8 additional authenticated data `sealed-report-v1`. The plaintext is
+ * UTF-8 JSON. Reject the report if any step fails.
  */
 export const SEALED_REPORT_VERSION = "sealed-report-v1";
 

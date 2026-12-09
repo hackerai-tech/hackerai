@@ -66,7 +66,7 @@ const noticeStatus = v.union(
   v.literal("canceled"),
 );
 
-/** Source IDs of owner-approved manual bans (docs/abuse-response.md). */
+/** Source IDs of owner-approved manual bans. */
 const MANUAL_BAN_SOURCE = "support:security-abuse:";
 /** This policy's own restrictions, already reported as decisions. */
 const NEW_PAYER_ENFORCEMENT_SOURCE = newPayerEnforcementSourceId("");

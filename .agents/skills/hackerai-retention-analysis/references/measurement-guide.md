@@ -45,8 +45,6 @@ Inspect billing source identity, availability, and freshness read-only before
 proposing a repair. Catalog presence alone does not prove a table is queryable
 or current. An inaccessible or empty source is not permission to reconnect,
 seed, or copy credentials. Follow the repository's environment boundaries.
-Use [payment recovery verification](../../../../docs/payment-method-recovery.md) for the
-card-update, payment, and restored-access journey.
 
 Keep analytics content-free. Never add prompts, targets, findings, payloads,
 code, card details, or customer conversation content. Any content-based

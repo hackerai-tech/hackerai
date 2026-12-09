@@ -2,7 +2,7 @@
  * Closed values and identity checks shared by the web intake, the Trigger
  * worker and Convex for automatic new-payer suspensions. Convex imports this
  * file, so it has no dependencies. Deployment configuration and the decision
- * rules live with their callers; see docs/abuse-response.md.
+ * rules live with their callers.
  */
 
 export const NEW_PAYER_ENFORCEMENT_TARGETS = ["production", "preview"] as const;

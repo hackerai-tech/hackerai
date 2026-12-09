@@ -1,7 +1,8 @@
 /**
  * Operator-only recovery. Reads the authorization record from stdin so no
  * customer identity or configuration is placed in shell arguments/history.
- * Run only after following docs/e2b-disk-recovery.md.
+ * Run only for one known paused sandbox whose memory restore fails, after the
+ * owner confirms that running processes and unflushed writes will be lost.
  */
 import {
   DiskRecoveryError,
