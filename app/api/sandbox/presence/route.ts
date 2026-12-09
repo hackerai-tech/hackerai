@@ -148,9 +148,12 @@ async function handlePresence(request: NextRequest) {
 
   // Disconnect stale connections in Convex (connected in DB but not in presence).
   // Skip rows heard from recently — covers the race where a client has just
-  // inserted its row but hasn't finished subscribing to Centrifugo, brief
+  // inserted its row but hasn't finished subscribing to Centrifugo and brief
   // WebSocket reconnects on healthy clients (last_heartbeat is bumped on a
-  // lightweight client heartbeat), and a run still waiting for its host.
+  // lightweight client heartbeat). The threshold outlasts a waiting run's
+  // recovery after a timely last heartbeat; this sweep doesn't know about
+  // runs, so a host whose heartbeats stalled before the outage can still be
+  // retired early.
   if (presenceReliable) {
     const now = Date.now();
     const stale = connections.filter(
