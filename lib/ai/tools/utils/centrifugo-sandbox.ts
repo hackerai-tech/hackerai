@@ -2486,10 +2486,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
   // Linux per-argument and Windows Git Bash process command-line limits.
   private static readonly MAX_POSIX_FILE_COMMAND_BYTES = 16 * 1024;
 
-  // Keep native file relay messages comfortably below MAX_DIRECT_MESSAGE_BYTES
-  // (32 KiB) after JSON envelope overhead so fragmentCentrifugoMessage sends
-  // them directly without a second base64 encoding pass. Divisible by 4.
-  private static readonly MAX_NATIVE_FILE_MESSAGE_CHARS = 24 * 1024;
+  // Keep native file relay messages comfortably below common WebSocket frame
+  // limits after JSON overhead. Base64 chunks must stay divisible by 4.
+  private static readonly MAX_NATIVE_FILE_MESSAGE_CHARS = 48 * 1024;
 
   // cmd.exe has an ~8191 character command line limit. Reserve room for
   // `echo `, redirect operator, and file path — keep data under 7000 chars.
@@ -3311,8 +3310,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
   ): Promise<void> {
     if (
       typeof content === "string" &&
-      content.length <= CentrifugoSandbox.MAX_NATIVE_FILE_MESSAGE_CHARS &&
-      Buffer.byteLength(JSON.stringify(content), "utf8") - 2 <=
+      Buffer.byteLength(content, "utf8") <=
         CentrifugoSandbox.MAX_NATIVE_FILE_MESSAGE_CHARS
     ) {
       await this.runFileRequest<FileOkMessage>(
@@ -3404,9 +3402,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     content: string,
   ): Promise<void> {
     if (
-      content.length <= CentrifugoSandbox.MAX_NATIVE_FILE_MESSAGE_CHARS &&
-      Buffer.byteLength(JSON.stringify(content), "utf8") - 2 <=
-        CentrifugoSandbox.MAX_NATIVE_FILE_MESSAGE_CHARS
+      Buffer.byteLength(content, "utf8") <=
+      CentrifugoSandbox.MAX_NATIVE_FILE_MESSAGE_CHARS
     ) {
       await this.runFileRequest<FileOkMessage>(
         {
