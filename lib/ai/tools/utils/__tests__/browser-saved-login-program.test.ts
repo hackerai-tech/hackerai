@@ -95,12 +95,13 @@ function createHarness() {
           timeout: 5000,
         },
       ),
-    /** A fake daemon socket that speaks agent-browser's JSON state_save protocol. */
+    /** A fake daemon socket that models agent-browser 0.39.3's JSON protocol. */
     liveDaemon: (
       name: string,
       options: {
         sealed?: string;
         plaintext?: boolean;
+        relaunched?: boolean;
         error?: string;
       } = {},
     ) => {
@@ -117,22 +118,39 @@ function createHarness() {
         "while True:",
         "    conn, _ = s.accept()",
         "    with conn:",
-        "        line = conn.makefile('rb').readline(65537)",
-        "        if not line: continue",
-        "        cmd = json.loads(line)",
-        "        target = cmd.get('path', '')",
-        "        mode = oct(os.stat(os.path.dirname(target)).st_mode & 0o777)[2:] if target else ''",
-        "        with open(log_path, 'a') as f:",
-        "            f.write(json.dumps({'cmd': cmd, 'directoryMode': mode}) + '\\n')",
-        "        if cfg.get('error'):",
-        "            resp = {'id': cmd.get('id'), 'success': False, 'error': cfg['error']}",
-        "        elif cfg.get('plaintext'):",
-        "            pathlib.Path(target).write_text('{}')",
-        "            resp = {'id': cmd.get('id'), 'success': True, 'data': {'saved': True, 'path': target}}",
-        "        else:",
-        "            pathlib.Path(target + '.enc').write_bytes(base64.b64decode(cfg.get('sealed', '')))",
-        "            resp = {'id': cmd.get('id'), 'success': True, 'data': {'saved': True, 'path': target + '.enc'}}",
-        "        conn.sendall((json.dumps(resp) + '\\n').encode('utf-8'))",
+        "        reader = conn.makefile('rb')",
+        "        while True:",
+        "            line = reader.readline(65537)",
+        "            if not line: break",
+        "            cmd = json.loads(line)",
+        "            action = cmd.get('action', '')",
+        "            target = cmd.get('path', '')",
+        "            mode = oct(os.stat(os.path.dirname(target)).st_mode & 0o777)[2:] if target else ''",
+        "            with open(log_path, 'a') as f:",
+        "                f.write(json.dumps({'cmd': cmd, 'directoryMode': mode}) + '\\n')",
+        "            if action == 'close':",
+        "                resp = {'id': cmd.get('id'), 'success': True, 'data': {'closed': True}}",
+        "                conn.sendall((json.dumps(resp) + '\\n').encode('utf-8'))",
+        "                break",
+        "            if cfg.get('error'):",
+        "                resp = {'id': cmd.get('id'), 'success': False, 'error': cfg['error']}",
+        "            else:",
+        "                relaunched = bool(cfg.get('relaunched'))",
+        "                lifecycle = {",
+        "                    'reused': not relaunched,",
+        "                    'launched': relaunched,",
+        "                    'relaunchedBrowser': relaunched,",
+        "                    'restartedBackground': False,",
+        "                    'effectiveLaunch': {'browserLaunched': True},",
+        "                }",
+        "                if cfg.get('plaintext'):",
+        "                    pathlib.Path(target).write_text('{}')",
+        "                    saved_path = target",
+        "                else:",
+        "                    pathlib.Path(target + '.enc').write_bytes(base64.b64decode(cfg.get('sealed', '')))",
+        "                    saved_path = target + '.enc'",
+        "                resp = {'id': cmd.get('id'), 'success': True, 'data': {'saved': True, 'path': saved_path, 'lifecycle': lifecycle}}",
+        "            conn.sendall((json.dumps(resp) + '\\n').encode('utf-8'))",
       ].join("\n");
       listeners.push(
         spawn(
@@ -229,6 +247,26 @@ export function verifySavedLoginExport() {
     assert.equal(unlaunched.status, 3);
     assert.equal(unlaunched.stdout, "");
     assert.deepEqual(h.calls(), []);
+    assert.deepEqual(h.protectedSessions(), []);
+    assert.deepEqual(h.transferDirectories(), []);
+
+    // A daemon whose Chrome died auto-launches a blank browser on state_save
+    // (lifecycle.launched = true). Treat that as unavailable (exit 3), close
+    // the blank browser, do not protect the session, and remove the file.
+    const relaunchedDaemon = h.liveDaemon("relaunched", {
+      sealed: SEALED,
+      relaunched: true,
+    });
+    const relaunched = h.shell(
+      savedLoginCommand("save-login", h.root, "relaunched"),
+    );
+    assert.equal(relaunched.status, 3);
+    assert.equal(relaunched.stdout, "");
+    assert.deepEqual(h.calls(), []);
+    assert.deepEqual(
+      relaunchedDaemon.requests().map((entry) => entry.cmd.action),
+      ["state_save", "close"],
+    );
     assert.deepEqual(h.protectedSessions(), []);
     assert.deepEqual(h.transferDirectories(), []);
 

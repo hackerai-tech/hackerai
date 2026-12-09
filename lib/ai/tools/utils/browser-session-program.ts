@@ -808,6 +808,25 @@ elif action == 'save-login':
                 if isinstance(reply, dict) and reply.get('error') == 'Browser not launched':
                     sys.exit(3)
                 sys.exit(5)
+            # agent-browser 0.39.3 auto-launches a blank Chrome when the page
+            # process died while the daemon stayed up. Never treat a relaunch as
+            # a valid export, and close the blank browser before exiting 3.
+            data = reply.get('data')
+            lifecycle = data.get('lifecycle') if isinstance(data, dict) else None
+            if (
+                not isinstance(lifecycle, dict)
+                or lifecycle.get('launched') is True
+                or lifecycle.get('relaunchedBrowser') is True
+                or lifecycle.get('reused') is not True
+            ):
+                try:
+                    connection.settimeout(5)
+                    connection.sendall(b'{"id":"saved-login-close-blank","action":"close"}\n')
+                    with connection.makefile('rb') as close_response:
+                        close_response.readline(65537)
+                except OSError:
+                    pass
+                sys.exit(3)
             # Protect only a live browser that actually exported state: an
             # unavailable save leaves nothing for the gate to guard.
             protect(name)

@@ -211,10 +211,13 @@ it("starts Sign in again for a personal login in a new Cloud Agent chat", async 
     origins: ["https://staging.example.test"],
     checkPath: "/secure",
     identityMarker: "Welcome to the Secure Area",
+    startedAt: expect.any(Number),
   });
   expect(mockGlobal.initializeNewChat).toHaveBeenCalledTimes(1);
   expect(mockGlobal.setChatMode).toHaveBeenCalledWith("agent");
-  expect(mockGlobal.setSandboxPreference).toHaveBeenCalledWith("e2b");
+  expect(mockGlobal.setSandboxPreference).toHaveBeenCalledWith("e2b", {
+    remember: false,
+  });
   expect(mockGlobal.setActiveProjectId).not.toHaveBeenCalled();
   expect(mockPush).toHaveBeenCalledWith("/");
   expect(mockSetInput).toHaveBeenCalledWith(
@@ -243,6 +246,10 @@ it("starts Sign in again for a project login inside that project's scope", async
     name: "Viewer",
     accountRole: "viewer",
     origins: ["https://staging.example.test"],
+    startedAt: expect.any(Number),
+  });
+  expect(mockGlobal.setSandboxPreference).toHaveBeenCalledWith("e2b", {
+    remember: false,
   });
   expect(mockGlobal.setActiveProjectId).toHaveBeenCalledWith("projects:a");
   expect(mockPush).toHaveBeenCalledWith("/?project=projects%3Aa");

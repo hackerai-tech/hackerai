@@ -22,7 +22,13 @@ export type SavedLoginReauthTarget = {
   origins: string[];
   checkPath?: string;
   identityMarker?: string;
+  startedAt: number;
+  /** Bound when the Sign in again chat sends its first Agent message. */
+  chatId?: string;
 };
+
+/** Maximum lifetime for a pending Sign in again target before it expires. */
+export const SAVED_LOGIN_REAUTH_TTL_MS = 30 * 60 * 1000;
 
 export type SavedLoginSurface = "settings" | "composer" | "takeover_exit";
 
@@ -122,6 +128,9 @@ export function usePendingSavedLoginIds(chatId: string) {
 
 /** Request fields for a send: the pending choice, on Agent requests only. */
 export function savedLoginRequestFields(chatId: string, mode: unknown) {
+  if (isAgentMode(mode as ChatMode)) {
+    bindSavedLoginReauthChat(chatId);
+  }
   const ids = getPendingSavedLoginIds(chatId);
   return ids.length && isAgentMode(mode as ChatMode)
     ? { savedLoginIds: ids }
@@ -133,6 +142,13 @@ export function savedLoginRequestFields(chatId: string, mode: unknown) {
 const REAUTH_STORAGE_KEY = "hackerai:saved-login-reauth";
 let reauthTarget: SavedLoginReauthTarget | null | undefined = undefined;
 const reauthListeners = new Set<() => void>();
+
+function isReauthExpired(target: SavedLoginReauthTarget, now = Date.now()) {
+  return (
+    !Number.isFinite(target.startedAt) ||
+    now - target.startedAt > SAVED_LOGIN_REAUTH_TTL_MS
+  );
+}
 
 function parseReauthTarget(raw: unknown): SavedLoginReauthTarget | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -147,14 +163,16 @@ function parseReauthTarget(raw: unknown): SavedLoginReauthTarget | null {
     !record.accountRole ||
     !Array.isArray(record.origins) ||
     !record.origins.length ||
-    !record.origins.every((origin) => typeof origin === "string" && origin)
+    !record.origins.every((origin) => typeof origin === "string" && origin) ||
+    typeof record.startedAt !== "number" ||
+    !Number.isFinite(record.startedAt)
   ) {
     return null;
   }
   if (record.scope === "project" && typeof record.projectId !== "string") {
     return null;
   }
-  return {
+  const parsed: SavedLoginReauthTarget = {
     savedLoginId: record.savedLoginId as Id<"saved_logins">,
     scope: record.scope,
     ...(record.scope === "project" && {
@@ -169,16 +187,42 @@ function parseReauthTarget(raw: unknown): SavedLoginReauthTarget | null {
     ...(typeof record.identityMarker === "string" && record.identityMarker
       ? { identityMarker: record.identityMarker }
       : {}),
+    startedAt: record.startedAt,
+    ...(typeof record.chatId === "string" && record.chatId
+      ? { chatId: record.chatId }
+      : {}),
   };
+  return isReauthExpired(parsed) ? null : parsed;
+}
+
+function persistReauthTarget(target: SavedLoginReauthTarget | null) {
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      if (target) {
+        sessionStorage.setItem(REAUTH_STORAGE_KEY, JSON.stringify(target));
+      } else {
+        sessionStorage.removeItem(REAUTH_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // Keep the in-memory target if sessionStorage is unavailable.
+  }
 }
 
 function loadReauthTarget(): SavedLoginReauthTarget | null {
-  if (reauthTarget !== undefined) return reauthTarget;
+  if (reauthTarget !== undefined) {
+    if (reauthTarget && isReauthExpired(reauthTarget)) {
+      reauthTarget = null;
+      persistReauthTarget(null);
+    }
+    return reauthTarget;
+  }
   try {
     if (typeof sessionStorage !== "undefined") {
       const stored = sessionStorage.getItem(REAUTH_STORAGE_KEY);
       if (stored) {
         reauthTarget = parseReauthTarget(JSON.parse(stored));
+        if (!reauthTarget) persistReauthTarget(null);
         return reauthTarget;
       }
     }
@@ -208,27 +252,30 @@ export function startSavedLoginReauth(login: SavedLoginSummary) {
     origins: [...login.origins],
     ...(login.check_path ? { checkPath: login.check_path } : {}),
     ...(login.identity_marker ? { identityMarker: login.identity_marker } : {}),
+    startedAt: Date.now(),
   };
   reauthTarget = next;
-  try {
-    if (typeof sessionStorage !== "undefined") {
-      sessionStorage.setItem(REAUTH_STORAGE_KEY, JSON.stringify(next));
-    }
-  } catch {
-    // Keep the in-memory target if sessionStorage is unavailable.
-  }
+  persistReauthTarget(next);
+  notifyReauth();
+}
+
+/** Binds an unbound Sign in again target to the chat that sends its prompt. */
+export function bindSavedLoginReauthChat(chatId: string) {
+  if (!chatId) return;
+  const current = loadReauthTarget();
+  if (!current || current.chatId) return;
+  reauthTarget = { ...current, chatId };
+  persistReauthTarget(reauthTarget);
   notifyReauth();
 }
 
 export function clearSavedLoginReauth() {
-  reauthTarget = null;
-  try {
-    if (typeof sessionStorage !== "undefined") {
-      sessionStorage.removeItem(REAUTH_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage errors when clearing.
+  if (reauthTarget === null) {
+    persistReauthTarget(null);
+    return;
   }
+  reauthTarget = null;
+  persistReauthTarget(null);
   notifyReauth();
 }
 

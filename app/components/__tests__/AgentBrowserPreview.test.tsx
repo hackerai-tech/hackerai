@@ -3494,7 +3494,7 @@ describe("saving the login on exit", () => {
     expect(screen.getByText(/already uses that name/)).toBeVisible();
   });
 
-  it("sends replaceSavedLoginId and clears reauth when finishing Sign in again", async () => {
+  it("sends replaceSavedLoginId and clears reauth only on save success, keeping it retryable after failed saves", async () => {
     mockSavedLoginsEnabled = true;
     startSavedLoginReauth({
       _id: "saved_logins:1" as SavedLoginSummary["_id"],
@@ -3512,7 +3512,7 @@ describe("saving the login on exit", () => {
       updated_at: 1,
     });
     try {
-      render(
+      const view = render(
         <AgentBrowserPreview
           chatId="chat"
           agentId="parent"
@@ -3546,6 +3546,74 @@ describe("saving the login on exit", () => {
           replaceSavedLoginId: "saved_logins:1",
         },
       });
+      // Resume only enqueued the save; reauth stays set until the worker saves.
+      expect(getSavedLoginReauth()?.savedLoginId).toBe("saved_logins:1");
+
+      // A transient save failure keeps reauth alive so the user can retry.
+      mockSession = {
+        sessionId: "session-a",
+        state: "agent",
+        loginSave: { status: "failed", code: "unavailable" },
+      };
+      view.rerender(
+        <AgentBrowserPreview
+          chatId="chat"
+          agentId="parent"
+          liveSelection
+          browserRequested
+          runActive
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()?.savedLoginId).toBe("saved_logins:1");
+
+      // Once the worker reports saved, reauth clears.
+      mockSession = {
+        sessionId: "session-a",
+        state: "agent",
+        loginSave: { status: "saved" },
+      };
+      view.rerender(
+        <AgentBrowserPreview
+          chatId="chat"
+          agentId="parent"
+          liveSelection
+          browserRequested
+          runActive
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()).toBeNull();
+    } finally {
+      act(() => {
+        clearSavedLoginReauth();
+      });
+    }
+  });
+
+  it("clears reauth and explains when the target login was deleted before the worker wrote", async () => {
+    startSavedLoginReauth({
+      _id: "saved_logins:1" as SavedLoginSummary["_id"],
+      scope: "personal",
+      name: "Staging admin",
+      account_role: "admin",
+      origins: ["https://staging.example.test"],
+      status: "logged_out",
+      cookie_count: 1,
+      storage_origin_count: 0,
+      state_bytes: 100,
+      created_at: 1,
+      updated_at: 1,
+    });
+    try {
+      mockSession = {
+        sessionId: "session-a",
+        state: "agent",
+        loginSave: { status: "failed", code: "not_found" },
+      };
+      await mount();
+      expect(screen.getByText(/that saved login was deleted/)).toBeVisible();
+      expect(screen.queryByText(/Please try again/)).toBeNull();
       expect(getSavedLoginReauth()).toBeNull();
     } finally {
       act(() => {

@@ -136,6 +136,7 @@ export const loginSaveFailureCodeValidator = v.union(
   v.literal("too_large"),
   v.literal("limit"),
   v.literal("duplicate_name"),
+  v.literal("not_found"),
   v.literal("unavailable"),
   v.literal("failed"),
 );

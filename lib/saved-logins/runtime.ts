@@ -21,7 +21,11 @@ import { SavedLoginRedactor } from "./shared/redactor";
 import type { SavedLoginBrowser, SavedLoginRunHooks } from "./shared/run-hooks";
 
 type SaveFailureCode =
-  SavedLoginStateErrorCode | "limit" | "duplicate_name" | "unavailable";
+  | SavedLoginStateErrorCode
+  | "limit"
+  | "duplicate_name"
+  | "not_found"
+  | "unavailable";
 
 type LoadedLogin = {
   sessionName: string;
@@ -55,6 +59,7 @@ function saveFailureCode(error: unknown): SaveFailureCode {
     const code = (error.data as { code?: unknown } | undefined)?.code;
     if (code === "SAVED_LOGIN_LIMIT") return "limit";
     if (code === "SAVED_LOGIN_DUPLICATE_NAME") return "duplicate_name";
+    if (code === "SAVED_LOGIN_NOT_FOUND") return "not_found";
   }
   return "failed";
 }

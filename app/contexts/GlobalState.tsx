@@ -34,6 +34,10 @@ import type { UploadedFileState } from "@/types/file";
 import type { FileMessagePart } from "@/types/file";
 import { useIsMobile } from "@/hooks/use-mobile";
 import {
+  clearSavedLoginReauth,
+  getSavedLoginReauth,
+} from "@/app/hooks/useSavedLogins";
+import {
   useSandboxPreference,
   type SetSandboxPreference,
   type DesktopBridgeStatus,
@@ -2116,6 +2120,12 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     (chatId: string, _fromRoute?: boolean) => {
       markChatNavigationStarted();
       chatNavigationHandlerRef.current?.(chatId);
+      // Drop any Sign in again target that does not belong to this chat so an
+      // unrelated takeover cannot auto-check Save this login as an update.
+      const reauth = getSavedLoginReauth();
+      if (reauth && reauth.chatId !== chatId) {
+        clearSavedLoginReauth();
+      }
       // Let ChatInput restore the draft for the destination.
       setTodos([]);
       setIsTodoPanelExpanded(false);
@@ -2126,6 +2136,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
 
   const initializeNewChat = useCallback(() => {
     markChatNavigationStarted();
+    clearSavedLoginReauth();
     // Allow chat component to reset its local state immediately
     if (chatResetRef.current) {
       chatResetRef.current();

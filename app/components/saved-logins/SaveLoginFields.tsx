@@ -153,8 +153,10 @@ export function SaveLoginFields({
       login.scope === "personal" ||
       (projectId !== undefined && login.project_id === projectId),
   );
+  const reauthMatchesChat =
+    reauth !== null && (!reauth.chatId || reauth.chatId === chatId);
   const reauthInScope =
-    reauth !== null &&
+    reauthMatchesChat &&
     (reauth.scope === "personal" ||
       (projectId !== undefined && reauth.projectId === projectId));
   const reauthLive =
@@ -376,6 +378,7 @@ type SaveResult = {
     | "too_large"
     | "limit"
     | "duplicate_name"
+    | "not_found"
     | "unavailable"
     | "failed";
 };
@@ -387,6 +390,8 @@ const FAILURE: Record<NonNullable<SaveResult["code"]>, string> = {
   limit:
     "Login not saved: you have reached the saved login limit. Delete one in Settings.",
   duplicate_name: "Login not saved: a saved login already uses that name.",
+  not_found:
+    "Login not saved: that saved login was deleted. Save it as a new login.",
   unavailable: "Login not saved: the browser session was no longer available.",
   failed: "Login not saved. Please try again.",
 };

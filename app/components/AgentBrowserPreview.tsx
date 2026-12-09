@@ -796,6 +796,18 @@ export function AgentBrowserPreview({
   // Saving needs this tab's live grant and a run whose worker takes the save.
   const offerSaveLogin = !!session && runActive && human;
 
+  // Clear Sign in again only once the worker finishes saving (or reports the
+  // target was deleted), so a transient export/filter failure can be retried.
+  const loginSave = session?.loginSave;
+  const loginSaveStatus = loginSave?.status;
+  const loginSaveCode =
+    loginSave && "code" in loginSave ? loginSave.code : undefined;
+  useEffect(() => {
+    if (loginSaveStatus === "saved" || loginSaveCode === "not_found") {
+      clearSavedLoginReauth();
+    }
+  }, [loginSaveStatus, loginSaveCode]);
+
   useLayoutEffect(() => {
     if (grant && fullScreen) inputRef.current?.focus({ preventScroll: true });
   }, [grant, fullScreen]);
@@ -966,9 +978,6 @@ export function AgentBrowserPreview({
       setExitOpen(false);
       setNote("");
       setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
-      if (saveLogin.request?.replaceSavedLoginId) {
-        clearSavedLoginReauth();
-      }
       try {
         if (noteStorageKey) {
           sessionStorage.removeItem(noteStorageKey);

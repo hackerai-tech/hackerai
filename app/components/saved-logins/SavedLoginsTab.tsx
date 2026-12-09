@@ -115,17 +115,18 @@ export function SavedLoginsTab({ onClose }: { onClose?: () => void } = {}) {
 
   const startSignInAgain = (login: SavedLoginSummary) => {
     if (enabled !== true) return;
-    startSavedLoginReauth(login);
     const prompt = savedLoginReauthPrompt(login);
     initializeNewChat();
     setChatMode("agent");
-    setSandboxPreference("e2b");
+    // Run only this chat in Cloud without overwriting the user's saved default.
+    setSandboxPreference("e2b", { remember: false });
     if (login.scope === "project" && login.project_id) {
       setActiveProjectId(login.project_id);
       router.push(`/?project=${encodeURIComponent(login.project_id)}`);
     } else {
       router.push("/");
     }
+    startSavedLoginReauth(login);
     try {
       upsertDraft("new", prompt);
     } catch {

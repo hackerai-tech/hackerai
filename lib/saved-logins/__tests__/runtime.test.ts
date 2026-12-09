@@ -270,6 +270,15 @@ describe("saving a login from a takeover", () => {
       async () => DAEMON_STATE,
       new ConvexError({ code: "SAVED_LOGIN_DUPLICATE_NAME", message: "dup" }),
     ],
+    [
+      "not_found",
+      "store",
+      async () => DAEMON_STATE,
+      new ConvexError({
+        code: "SAVED_LOGIN_NOT_FOUND",
+        message: "Saved login not found",
+      }),
+    ],
     ["failed", "store", async () => DAEMON_STATE, new Error(`boom ${COOKIE}`)],
   ] as const)(
     "reports %s from the %s stage without a value",

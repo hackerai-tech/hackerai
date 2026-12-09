@@ -3,8 +3,11 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { setMockQueryResult } from "@/__mocks__/convex-react";
 import {
+  SAVED_LOGIN_REAUTH_TTL_MS,
+  bindSavedLoginReauthChat,
   clearSavedLoginReauth,
   getSavedLoginReauth,
+  savedLoginRequestFields,
   startSavedLoginReauth,
   type SavedLoginSummary,
 } from "@/app/hooks/useSavedLogins";
@@ -304,6 +307,37 @@ describe("SaveLoginFields", () => {
     const value = JSON.parse(screen.getByTestId("draft").textContent!);
     expect(value.replaceSavedLoginId).toBeUndefined();
   });
+
+  it("does not auto-check Save this login in an unrelated chat once bound or after TTL expiry", () => {
+    const target = savedLogin();
+    mockLogins = [target];
+    startSavedLoginReauth(target);
+    savedLoginRequestFields("chat-reauth", "agent");
+    expect(getSavedLoginReauth()?.chatId).toBe("chat-reauth");
+
+    // A later unrelated takeover in another chat must stay unchecked.
+    const { unmount } = render(<Harness chatId="chat-other" />);
+    const unrelated = JSON.parse(screen.getByTestId("draft").textContent!);
+    expect(unrelated.save).toBe(false);
+    expect(unrelated.replaceSavedLoginId).toBeUndefined();
+    unmount();
+
+    // Expired target is dropped and never prefills even in the bound chat.
+    const nowSpy = jest
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.now() + SAVED_LOGIN_REAUTH_TTL_MS + 1000);
+    try {
+      expect(getSavedLoginReauth()).toBeNull();
+      render(<Harness chatId="chat-reauth" />);
+      const expired = JSON.parse(screen.getByTestId("draft").textContent!);
+      expect(expired.save).toBe(false);
+      expect(expired.replaceSavedLoginId).toBeUndefined();
+    } finally {
+      nowSpy.mockRestore();
+      // Keep bindSavedLoginReauthChat exercised for no-op on empty chatId.
+      bindSavedLoginReauthChat("");
+    }
+  });
 });
 
 describe("SavedLoginSaveResult", () => {
@@ -313,9 +347,15 @@ describe("SavedLoginSaveResult", () => {
     [{ status: "failed", code: "nothing_to_save" }, "Check the site list"],
     [{ status: "failed", code: "limit" }, "Delete one in Settings"],
     [{ status: "failed", code: "duplicate_name" }, "already uses that name"],
+    [{ status: "failed", code: "not_found" }, "that saved login was deleted"],
     [{ status: "failed" }, "Please try again"],
   ] as const)("reports %j", (result, text) => {
     render(<SavedLoginSaveResult result={result} />);
     expect(screen.getByRole("status").textContent).toContain(text);
+    if (result.status === "failed" && result.code === "not_found") {
+      expect(screen.getByRole("status").textContent).not.toContain(
+        "Please try again",
+      );
+    }
   });
 });
