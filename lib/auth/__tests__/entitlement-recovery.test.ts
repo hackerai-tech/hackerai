@@ -141,8 +141,27 @@ describe("resolveAuthorizedSubscription on a deployment without Stripe", () => {
     delete process.env.SELF_HOSTED_PLAN;
   });
 
+  it("keeps a Free token Free when only the Stripe key is missing", async () => {
+    // A hosted deployment that loses STRIPE_SECRET_KEY has no SELF_HOSTED_PLAN.
+    delete process.env.STRIPE_SECRET_KEY;
+    const { deps } = setup({
+      clients: createClients({ status: "canceled" }),
+    });
+
+    await expect(
+      resolveAuthorizedSubscription(freeToken("user_lost_key"), deps),
+    ).resolves.toBe("free");
+    await expect(
+      resolveAuthorizedSubscriptionWithin(
+        { ...freeToken("user_lost_key"), responseBudgetMs: 1_000 },
+        deps,
+      ),
+    ).resolves.toEqual({ tier: "free" });
+  });
+
   it("gives a Free token Pro without billing or store access", async () => {
     delete process.env.STRIPE_SECRET_KEY;
+    process.env.SELF_HOSTED_PLAN = "pro";
     const { deps, store, clients } = setup();
 
     await expect(

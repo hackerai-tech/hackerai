@@ -51,8 +51,15 @@ describe("resolveSignedIdentityEntitlements on a deployment without Stripe", () 
     delete process.env.SELF_HOSTED_PLAN;
   });
 
+  it("keeps a Free token Free when only the Stripe key is missing", async () => {
+    delete process.env.STRIPE_SECRET_KEY;
+
+    await expect(resolve(freeIdentity(), readerWith({}))).resolves.toEqual([]);
+  });
+
   it("lets a Free token use Pro features without reading billing records", async () => {
     delete process.env.STRIPE_SECRET_KEY;
+    process.env.SELF_HOSTED_PLAN = "pro";
     const reader = readerWith({});
 
     await expect(resolve(freeIdentity(), reader)).resolves.toEqual([

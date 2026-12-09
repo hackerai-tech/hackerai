@@ -361,8 +361,8 @@ async function resolveAuthorization(
 
 /**
  * Resolve the tier both the UI and server authorization act on. A paid token
- * is used as issued. On a deployment without Stripe, a Free token gets the
- * self-hosted plan (see selfHostedPlan). A Free token with an organization
+ * is used as issued. On a self-hosted install without Stripe that set
+ * SELF_HOSTED_PLAN, a Free token gets that plan. A Free token with an organization
  * uses the shared billing-backed record, looking it up only when it is
  * missing or older than `maxRecordAgeMs`. Without a shared store, or when it
  * fails, the token tier stands so a store outage cannot fan out to WorkOS and

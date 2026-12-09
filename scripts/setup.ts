@@ -434,6 +434,9 @@ async function main() {
     WORKOS_CLIENT_ID,
     WORKOS_AUTH_DOMAIN,
     CONVEX_SERVICE_ROLE_KEY,
+    // Matches the .env.local.example default, so uploads and model choices
+    // on Convex get the same plan as the app.
+    SELF_HOSTED_PLAN: "pro",
     ...s3Config,
   };
 
@@ -479,7 +482,7 @@ async function main() {
   console.log(`2. Start the development server: ${chalk.bold(devCommand)}`);
   console.log(`3. Visit: ${chalk.bold("http://localhost:3000")}`);
   console.log(
-    "\nWithout Stripe, every account gets the Pro plan (set SELF_HOSTED_PLAN to change it).",
+    "\nEvery account gets the Pro plan (SELF_HOSTED_PLAN=pro; change it in .env.local and on Convex).",
   );
   console.log(
     `Ask mode works now. To add Agent mode, file uploads or search, fill in section 3 of ${chalk.bold(".env.local")}.`,

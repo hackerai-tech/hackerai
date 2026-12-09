@@ -22,8 +22,9 @@ Coding agents should start with [AGENTS.md](AGENTS.md).
 ### Prerequisites
 
 The required services below run HackerAI in Ask mode. Everything else is
-optional and can be added later. Without Stripe, every account gets the Pro
-plan, so each feature works as soon as you configure the service it needs. [`.env.local.example`](.env.local.example)
+optional and can be added later. Without Stripe, `SELF_HOSTED_PLAN=pro` gives
+every account the Pro plan, so each feature works as soon as you configure the
+service it needs. [`.env.local.example`](.env.local.example)
 groups every variable the same way.
 
 **Required:**
@@ -63,9 +64,12 @@ still works, but expect more refused or watered-down answers.
 
 #### Plans
 
-Without `STRIPE_SECRET_KEY`, nobody can buy a plan, so every account gets Pro
-and upgrade, Extra Usage and billing controls are hidden. To try another plan, set `SELF_HOSTED_PLAN` to `free`, `pro`, `pro-plus` or
-`ultra` in `.env.local` and on your Convex deployment.
+Without `STRIPE_SECRET_KEY`, nobody can buy a plan, so upgrade, Extra Usage and
+billing controls are hidden and every account gets the plan `SELF_HOSTED_PLAN`
+names: `free`, `pro`, `pro-plus` or `ultra`. `pnpm run setup` and
+`.env.local.example` set it to `pro` in `.env.local` and on your Convex
+deployment. If it is unset, accounts stay Free, so a hosted deployment that
+loses its Stripe key never gives paid plans away.
 
 Once `STRIPE_SECRET_KEY` is set, `SELF_HOSTED_PLAN` is ignored and plans come
 only from WorkOS entitlements that WorkOS syncs from Stripe. Set this up only

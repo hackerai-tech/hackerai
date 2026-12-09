@@ -77,11 +77,14 @@ const SELF_HOSTED_TIERS: readonly SubscriptionTier[] = [
 ];
 
 /**
- * The plan for accounts whose token has no paid entitlement, on a deployment
- * that cannot bill. Without STRIPE_SECRET_KEY nobody can buy a plan, so self-
- * hosted installs get Pro, or the tier SELF_HOSTED_PLAN names. Returns null
- * when Stripe is configured: billed deployments grant paid access only from
- * WorkOS/Stripe entitlements.
+ * The plan for accounts whose token has no paid entitlement, on a self-hosted
+ * install that opted in with SELF_HOSTED_PLAN (setup and .env.local.example
+ * set it to pro; an unrecognized value also means pro).
+ *
+ * Both conditions are required so one lost variable cannot hand out paid
+ * plans: a hosted deployment whose STRIPE_SECRET_KEY goes missing still has no
+ * SELF_HOSTED_PLAN, so its Free accounts stay Free. Returns null when Stripe
+ * is configured, where paid access comes only from WorkOS/Stripe entitlements.
  *
  * Call this only from server and Convex code. Browser bundles never contain
  * STRIPE_SECRET_KEY, so a client call would always see an unbilled deployment.
@@ -91,5 +94,6 @@ export function selfHostedPlan(
 ): SubscriptionTier | null {
   if (isBillingConfigured(env)) return null;
   const requested = env.SELF_HOSTED_PLAN?.trim();
+  if (!requested) return null;
   return SELF_HOSTED_TIERS.find((tier) => tier === requested) ?? "pro";
 }
