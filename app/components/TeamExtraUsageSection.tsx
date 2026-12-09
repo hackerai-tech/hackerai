@@ -68,8 +68,12 @@ export const TeamExtraUsageSection = () => {
   const [memberDialog, setMemberDialog] = useState<Member | null>(null);
   const capturedBuyCtaImpressionRef = useRef(false);
   const checkoutOpenedInBrowserRef = useRef(false);
+  const latestLoadRef = useRef(0);
 
   const load = useCallback(async ({ quiet = false } = {}) => {
+    // A quiet refresh can overlap a save's reload; only the newest applies.
+    const loadId = ++latestLoadRef.current;
+    const isLatest = () => loadId === latestLoadRef.current;
     if (!quiet) {
       setLoading(true);
       setLoadError(false);
@@ -78,16 +82,19 @@ export const TeamExtraUsageSection = () => {
       const res = await fetch("/api/team/extra-usage");
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json();
+      if (!isLatest()) return;
       setPool(data.pool);
       setMembers(data.members);
+      setLoadError(false);
     } catch (err) {
       console.error("Failed to load team extra usage:", err);
-      if (!quiet) {
+      if (!quiet && isLatest()) {
         toast.error("Failed to load team extra usage");
         setLoadError(true);
       }
     } finally {
-      if (!quiet) setLoading(false);
+      // The newest load ends any spinner a superseded one started.
+      if (isLatest()) setLoading(false);
     }
   }, []);
 

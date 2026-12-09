@@ -1,5 +1,11 @@
 import "@testing-library/jest-dom";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { TeamExtraUsageSection } from "../TeamExtraUsageSection";
 
@@ -110,5 +116,47 @@ describe("TeamExtraUsageSection Desktop checkout", () => {
     fireEvent.focus(window);
 
     expect(await screen.findByText("$35.00")).toBeInTheDocument();
+  });
+
+  it("keeps a newer save's pool when an earlier refresh finishes last", async () => {
+    const user = userEvent.setup();
+    let resolveStaleRefresh: (response: Response) => void = () => {};
+    let poolReads = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/purchase"))
+        return {
+          ok: true,
+          json: async () => ({ url: CHECKOUT_URL, checkoutSessionId: "cs" }),
+        } as Response;
+      if (init?.method === "POST") return { ok: true } as Response;
+      poolReads += 1;
+      if (poolReads === 2)
+        return new Promise<Response>((resolve) => {
+          resolveStaleRefresh = resolve;
+        });
+      return poolReads === 1 ? poolResponse(5) : poolResponse(40);
+    });
+
+    render(<TeamExtraUsageSection />);
+    expect(await screen.findByText("$5.00")).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Buy team extra usage" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Purchase $30" }));
+    await waitFor(() => expect(mockOpenUrl).toHaveBeenCalled());
+
+    // The admin returns: a quiet refresh starts and stalls.
+    fireEvent.focus(window);
+    await waitFor(() => expect(poolReads).toBe(2));
+    // A save reloads the pool and finishes first.
+    await user.click(screen.getByRole("switch"));
+    expect(await screen.findByText("$40.00")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveStaleRefresh(poolResponse(5));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.getByText("$40.00")).toBeInTheDocument();
+    expect(screen.queryByText("$5.00")).not.toBeInTheDocument();
   });
 });

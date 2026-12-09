@@ -402,6 +402,11 @@ describe("MessageErrorState", () => {
           "https://checkout.stripe.com/c/pay/cs_test",
         ),
       );
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("button", { name: "Purchase" }),
+        ).not.toBeInTheDocument(),
+      );
       expect(mockConvexAction).toHaveBeenCalledWith(
         expect.objectContaining({
           amountDollars: 30,

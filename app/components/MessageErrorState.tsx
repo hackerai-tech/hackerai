@@ -286,7 +286,7 @@ const MessageErrorContent = ({
           stripe_checkout_session_id: result.checkoutSessionId,
         }),
       );
-      await openCreditCheckout(result.url);
+      if (await openCreditCheckout(result.url)) setShowBuyDialog(false);
     } catch (error) {
       console.error("Failed to purchase credits:", error);
       toast.error("Failed to purchase credits");
