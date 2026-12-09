@@ -6,8 +6,6 @@ import {
   renderHook,
   screen,
 } from "@testing-library/react";
-import { SWRConfig } from "swr";
-import type { ReactNode } from "react";
 import {
   useWorkspaceFilesEnabled,
   WorkspaceFilesShortcut,
@@ -16,32 +14,16 @@ import { useGlobalState } from "../../contexts/GlobalState";
 
 jest.mock("../../contexts/GlobalState", () => ({ useGlobalState: jest.fn() }));
 const mockConvex = { query: jest.fn() };
+let mockConvexAuthenticated = true;
 jest.mock("convex/react", () => ({
   useConvex: () => mockConvex,
-  useConvexAuth: () => ({ isLoading: false, isAuthenticated: true }),
+  useConvexAuth: () => ({
+    isLoading: false,
+    isAuthenticated: mockConvexAuthenticated,
+  }),
 }));
 
 const fetchMock = jest.fn();
-const response = (status: number, enabled = false) => ({
-  ok: status === 200,
-  status,
-  json: async () => ({ enabled }),
-});
-function swrWrapper() {
-  const cache = new Map();
-  return function IsolatedSWR({ children }: { children: ReactNode }) {
-    return (
-      <SWRConfig value={{ provider: () => cache, dedupingInterval: 0 }}>
-        {children}
-      </SWRConfig>
-    );
-  };
-}
-function mountAvailability() {
-  return renderHook(() => useWorkspaceFilesEnabled("chat"), {
-    wrapper: swrWrapper(),
-  });
-}
 
 const openSidebar = jest.fn();
 const closeSidebar = jest.fn();
@@ -99,6 +81,7 @@ async function settle() {
 
 beforeEach(() => {
   jest.useFakeTimers();
+  mockConvexAuthenticated = true;
   fetchMock.mockReset();
   global.fetch = fetchMock;
   openSidebar.mockClear();
@@ -112,47 +95,27 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
-it.each([503, 429, "network"])(
-  "recovers availability after a transient %s failure",
-  async (failure) => {
-    if (failure === "network")
-      fetchMock.mockRejectedValueOnce(new Error("offline"));
-    else fetchMock.mockResolvedValueOnce(response(failure as number));
-    fetchMock.mockResolvedValue(response(200, true));
-    const { result } = mountAvailability();
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(0);
-    });
-    expect(result.current).toBe(false);
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(60_000);
-    });
-    expect(result.current).toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  },
-);
+it("derives workspace files availability from chatId and auth without issuing GET probes", () => {
+  const { result: enabledResult } = renderHook(() =>
+    useWorkspaceFilesEnabled("chat"),
+  );
+  expect(enabledResult.current).toBe(true);
 
-it.each([200, 403])(
-  "keeps a valid disabled or unauthorized response (%s) hidden without retrying",
-  async (status) => {
-    fetchMock.mockResolvedValue(response(status));
-    const { result } = mountAvailability();
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(60_000);
-    });
-    expect(result.current).toBe(false);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  },
-);
+  const { result: missingChat } = renderHook(() =>
+    useWorkspaceFilesEnabled(undefined),
+  );
+  expect(missingChat.current).toBe(false);
+
+  mockConvexAuthenticated = false;
+  const { result: signedOut } = renderHook(() =>
+    useWorkspaceFilesEnabled("chat"),
+  );
+  expect(signedOut.current).toBe(false);
+  expect(fetchMock).not.toHaveBeenCalled();
+});
 
 it("opens Files from the header every time, never closing the open panel", async () => {
-  fetchMock.mockResolvedValue(response(200, true));
-  const { rerender } = render(<WorkspaceFilesShortcut chatId="chat" />, {
-    wrapper: swrWrapper(),
-  });
-  await act(async () => {
-    await jest.advanceTimersByTimeAsync(0);
-  });
+  const { rerender } = render(<WorkspaceFilesShortcut chatId="chat" />);
   const files = screen.getByRole("button", { name: "Open files" });
   expect(files).toHaveTextContent("Files");
 
@@ -171,48 +134,26 @@ it("opens Files from the header every time, never closing the open panel", async
   expect(openSidebar).toHaveBeenLastCalledWith(filesSelection);
   expect(closeSidebar).not.toHaveBeenCalled();
   expect(setSidebarOpen).not.toHaveBeenCalled();
+  expect(fetchMock).not.toHaveBeenCalled();
 });
 
-it.each([
-  [200, "pro"],
-  [403, "pro"],
-  [403, "free"],
-])(
-  "keeps the header shortcut hidden for a disabled or unauthorized chat (%s, %s)",
-  async (status, subscription) => {
-    fetchMock.mockResolvedValue(response(status));
+it.each(["pro", "free"])(
+  "keeps the header shortcut hidden when unauthenticated (%s)",
+  (subscription) => {
+    mockConvexAuthenticated = false;
     mockPanel(false, { subscription });
-    render(
-      <WorkspaceFilesShortcut chatId="chat" messages={withWrittenFile} />,
-      {
-        wrapper: swrWrapper(),
-      },
-    );
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(0);
-    });
+    render(<WorkspaceFilesShortcut chatId="chat" messages={withWrittenFile} />);
     expect(
       screen.queryByRole("button", { name: "Open files" }),
     ).not.toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
   },
 );
 
-it("stops retrying a persistent failure after two retries", async () => {
-  fetchMock.mockResolvedValue(response(503));
-  const { result } = mountAvailability();
-  await act(async () => {
-    await jest.advanceTimersByTimeAsync(120_000);
-  });
-  expect(result.current).toBe(false);
-  expect(fetchMock).toHaveBeenCalledTimes(3);
-});
-
 it("hides Files for a Free text-only chat until the chat produces a file", async () => {
-  fetchMock.mockResolvedValue(response(200, true));
   mockPanel(false, { subscription: "free" });
   const { rerender } = render(
     <WorkspaceFilesShortcut chatId="chat" messages={textOnly} />,
-    { wrapper: swrWrapper() },
   );
   await settle();
   // The entire conversation is loaded, so no separate lookup is needed.
@@ -230,7 +171,6 @@ it("hides Files for a Free text-only chat until the chat produces a file", async
 });
 
 it("shows Files when a reopened Free chat has a saved file outside the loaded messages", async () => {
-  fetchMock.mockResolvedValue(response(200, true));
   mockPanel(false, { subscription: "free" });
   mockConvex.query
     .mockResolvedValueOnce({ page: [], continueCursor: "next", isDone: false })
@@ -245,7 +185,6 @@ it("shows Files when a reopened Free chat has a saved file outside the loaded me
       messages={textOnly}
       hasOlderMessages
     />,
-    { wrapper: swrWrapper() },
   );
   await settle();
   expect(filesButton()).toBeInTheDocument();
@@ -255,7 +194,6 @@ it("shows Files when a reopened Free chat has a saved file outside the loaded me
 });
 
 it("keeps the shortcut usable when the optional saved-file lookup fails", async () => {
-  fetchMock.mockResolvedValue(response(200, true));
   mockPanel(false, { subscription: "free" });
   mockConvex.query.mockRejectedValueOnce(new Error("temporarily unavailable"));
   const { rerender } = render(
@@ -264,7 +202,6 @@ it("keeps the shortcut usable when the optional saved-file lookup fails", async 
       messages={textOnly}
       hasOlderMessages
     />,
-    { wrapper: swrWrapper() },
   );
   await settle();
   expect(mockConvex.query).toHaveBeenCalledTimes(1);
@@ -298,31 +235,27 @@ it.each([
 ])(
   "uses %s to decide Files for a Free text-only chat",
   async (_case, localConnections, sandboxPreference, visible) => {
-    fetchMock.mockResolvedValue(response(200, true));
     mockPanel(false, {
       subscription: "free",
       localConnections,
       sandboxPreference,
     });
-    render(<WorkspaceFilesShortcut chatId="chat" messages={textOnly} />, {
-      wrapper: swrWrapper(),
-    });
+    render(<WorkspaceFilesShortcut chatId="chat" messages={textOnly} />);
     await settle();
     expect(!!filesButton()).toBe(visible);
   },
 );
 
 it("keeps Files visible for a paid text-only chat without a saved-file lookup", async () => {
-  fetchMock.mockResolvedValue(response(200, true));
   render(
     <WorkspaceFilesShortcut
       chatId="chat"
       messages={textOnly}
       hasOlderMessages
     />,
-    { wrapper: swrWrapper() },
   );
   await settle();
   expect(filesButton()).toBeInTheDocument();
   expect(mockConvex.query).not.toHaveBeenCalled();
+  expect(fetchMock).not.toHaveBeenCalled();
 });

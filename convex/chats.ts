@@ -9,7 +9,7 @@ import { deleteAgentSteersForChat } from "./lib/agentSteers";
 import { deleteQueuedMessagesForChat } from "./lib/queuedMessages";
 import { goalTimingForState } from "../lib/goals/timing";
 import { scheduleFileDeletion } from "./lib/fileDeletion";
-import { deleteModelHistory } from "./modelHistory";
+import { deleteModelHistory } from "./lib/modelHistoryHelpers";
 import { deleteFindingRetestsForChatBatch } from "./findingRetests";
 import { deleteFindingAgentRetestsForChatBatch } from "./findingAgentRetests";
 import { deleteFindingHuntsForChatBatch } from "./findingHunts";
@@ -44,7 +44,11 @@ import {
 } from "./lib/suspensionGuards";
 import { resolveBranchedFromTitle } from "./lib/branchedChatTitle";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
-import { getSidebarChatAttention } from "./lib/sidebarChatAttention";
+import {
+  getSidebarChatAttention,
+  projectSidebarChat,
+  sidebarChatsPageValidator,
+} from "./lib/sidebarChatAttention";
 import { deleteScopeBatch } from "./lib/legacyEngagementScope";
 
 const DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE = 10;
@@ -839,6 +843,133 @@ export const getChatById = query({
 });
 
 /**
+ * Backend: Lightweight chat status/ownership projection (~300-450 B vs 12-25 KB
+ * for full `getChatById`). Omits `todos`, `agent_approval_grants`, full approval
+ * command/rationale details, user-wait question arrays, `objective_checkpoint`,
+ * `next_actions`, and sidebar/UI metadata.
+ */
+export const getChatStatusForBackend = query({
+  args: { serviceKey: v.string(), id: v.string() },
+  returns: v.union(
+    v.object({
+      id: v.string(),
+      user_id: v.string(),
+      finish_reason: v.optional(v.string()),
+      last_run_finished_at: v.optional(v.number()),
+      active_stream_id: v.optional(v.string()),
+      active_trigger_run_id: v.optional(v.string()),
+      active_agent_approval_session_id: v.optional(v.string()),
+      active_agent_approval_pending: v.optional(v.boolean()),
+      active_agent_approval_request: v.optional(
+        v.object({
+          approvalId: v.string(),
+          toolCallId: v.string(),
+          sourceRunId: v.optional(v.string()),
+          sourceAgentId: v.optional(v.string()),
+        }),
+      ),
+      active_agent_user_wait: v.optional(
+        v.object({
+          runId: v.string(),
+          toolCallId: v.string(),
+          tokenId: v.string(),
+          status: v.union(v.literal("waiting"), v.literal("submitting")),
+        }),
+      ),
+      canceled_at: v.optional(v.number()),
+      deletion_started_at: v.optional(v.number()),
+      default_model_slug: v.optional(
+        v.union(v.literal("ask"), v.literal("agent"), v.literal("agent-long")),
+      ),
+    }),
+    v.null(),
+  ),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+
+    try {
+      const chat = await ctx.db
+        .query("chats")
+        .withIndex("by_chat_id", (q) => q.eq("id", args.id))
+        .first();
+
+      if (!chat) return null;
+
+      return {
+        id: chat.id,
+        user_id: chat.user_id,
+        ...(chat.finish_reason !== undefined
+          ? { finish_reason: chat.finish_reason }
+          : {}),
+        ...(chat.last_run_finished_at !== undefined
+          ? { last_run_finished_at: chat.last_run_finished_at }
+          : {}),
+        ...(chat.active_stream_id !== undefined
+          ? { active_stream_id: chat.active_stream_id }
+          : {}),
+        ...(chat.active_trigger_run_id !== undefined
+          ? { active_trigger_run_id: chat.active_trigger_run_id }
+          : {}),
+        ...(chat.active_agent_approval_session_id !== undefined
+          ? {
+              active_agent_approval_session_id:
+                chat.active_agent_approval_session_id,
+            }
+          : {}),
+        ...(chat.active_agent_approval_pending !== undefined
+          ? {
+              active_agent_approval_pending: chat.active_agent_approval_pending,
+            }
+          : {}),
+        ...(chat.active_agent_approval_request
+          ? {
+              active_agent_approval_request: {
+                approvalId: chat.active_agent_approval_request.approvalId,
+                toolCallId: chat.active_agent_approval_request.toolCallId,
+                ...(chat.active_agent_approval_request.sourceRunId !== undefined
+                  ? {
+                      sourceRunId:
+                        chat.active_agent_approval_request.sourceRunId,
+                    }
+                  : {}),
+                ...(chat.active_agent_approval_request.sourceAgentId !==
+                undefined
+                  ? {
+                      sourceAgentId:
+                        chat.active_agent_approval_request.sourceAgentId,
+                    }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(chat.active_agent_user_wait
+          ? {
+              active_agent_user_wait: {
+                runId: chat.active_agent_user_wait.runId,
+                toolCallId: chat.active_agent_user_wait.toolCallId,
+                tokenId: chat.active_agent_user_wait.tokenId,
+                status: chat.active_agent_user_wait.status,
+              },
+            }
+          : {}),
+        ...(chat.canceled_at !== undefined
+          ? { canceled_at: chat.canceled_at }
+          : {}),
+        ...(chat.deletion_started_at !== undefined
+          ? { deletion_started_at: chat.deletion_started_at }
+          : {}),
+        ...(chat.default_model_slug !== undefined
+          ? { default_model_slug: chat.default_model_slug }
+          : {}),
+      };
+    } catch (error) {
+      console.error("Failed to get chat status by id (backend):", error);
+      return null;
+    }
+  },
+});
+
+/**
  * Save a new chat
  */
 export const saveChat = mutation({
@@ -1080,6 +1211,7 @@ export const updateChatTitle = mutation({
       title,
       update_time: Date.now(),
     });
+    await syncFindingSourceChatTitle(ctx, chat.user_id, chat.id, title);
 
     return null;
   },
@@ -1146,10 +1278,10 @@ export const updateChat = mutation({
         return null;
 
       // Prepare update object with only provided fields.
-      // update_time is only bumped for user-visible changes (title, model,
-      // sandbox) so that background writes (todos, stream-state cleanup,
-      // finish_reason) don't invalidate the sidebar's by_user_and_updated
-      // query on every agent turn.
+      // update_time is only bumped when the sidebar-visible title changes so
+      // background writes (todos, stream-state cleanup, finish_reason) and
+      // repeated model/sandbox metadata don't invalidate the sidebar's
+      // by_user_project_and_updated query on every agent turn.
       const updateData: {
         title?: string;
         finish_reason?: string;
@@ -1178,8 +1310,11 @@ export const updateChat = mutation({
 
       // A generated title never replaces the owner's rename.
       const title = chat.title_manually_edited ? undefined : args.title;
+      const titleChanged = title !== undefined && title !== chat.title;
       if (title !== undefined) {
-        updateData.title = title;
+        if (titleChanged) {
+          updateData.title = title;
+        }
         await syncFindingSourceChatTitle(ctx, chat.user_id, chat.id, title);
       }
 
@@ -1187,7 +1322,10 @@ export const updateChat = mutation({
         updateData.finish_reason = args.finishReason;
       }
 
-      if (args.defaultModelSlug !== undefined) {
+      if (
+        args.defaultModelSlug !== undefined &&
+        args.defaultModelSlug !== chat.default_model_slug
+      ) {
         updateData.default_model_slug = args.defaultModelSlug;
       }
 
@@ -1195,21 +1333,25 @@ export const updateChat = mutation({
         updateData.todos = args.todos;
       }
 
-      if (args.sandboxType !== undefined) {
+      if (
+        args.sandboxType !== undefined &&
+        args.sandboxType !== chat.sandbox_type
+      ) {
         updateData.sandbox_type = args.sandboxType;
       }
 
-      if (args.selectedModel !== undefined) {
+      if (
+        args.selectedModel !== undefined &&
+        args.selectedModel !== chat.selected_model
+      ) {
         updateData.selected_model = args.selectedModel;
       }
 
-      // Bump update_time only when a sidebar-visible field actually changed.
-      if (
-        title !== undefined ||
-        args.defaultModelSlug !== undefined ||
-        args.sandboxType !== undefined ||
-        args.selectedModel !== undefined
-      ) {
+      // Bump update_time only when the sidebar-visible title actually changed.
+      // Model/sandbox preferences are not shown in the sidebar (and message
+      // saves already advance update_time on conversation activity), so
+      // passing unchanged preferences on every turn must not churn update_time.
+      if (titleChanged) {
         updateData.update_time = Date.now();
       }
 
@@ -1231,6 +1373,7 @@ export const getUserChats = query({
   args: {
     paginationOpts: paginationOptsValidator,
   },
+  returns: sidebarChatsPageValidator,
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) {
@@ -1320,42 +1463,18 @@ export const getUserChats = query({
           .map((chat) => [chat.id, chat]),
       );
 
-      // Step 4: Enhance chats using the map
+      // Step 4: Project only sidebar-rendered fields using the map
       const attention = await getSidebarChatAttention(ctx, combinedPage);
-      const enhancedChats = combinedPage.map(
-        (
-          {
-            objective_checkpoint: _privateObjectiveCheckpoint,
-            next_actions: _privateNextActions,
-            agent_compaction_tally: _privateCompactionTally,
-            active_agent_user_wait: privateUserWait,
-            ...chat
-          },
-          index,
-        ) => {
-          const sidebarChat = {
-            ...chat,
-            ...(privateUserWait
-              ? { active_agent_user_wait: { status: privateUserWait.status } }
-              : {}),
-            ...attention[index],
-          };
-          if (chat.branched_from_chat_id) {
-            const branchedFromChat = branchedChatMap.get(
-              chat.branched_from_chat_id,
-            );
-            return {
-              ...sidebarChat,
-              branched_from_title: resolveBranchedFromTitle(
-                chat,
-                branchedFromChat,
-                identity.subject,
-              ),
-            };
-          }
-          return sidebarChat;
-        },
-      );
+      const enhancedChats = combinedPage.map((chat, index) => {
+        const branchedFromTitle = chat.branched_from_chat_id
+          ? resolveBranchedFromTitle(
+              chat,
+              branchedChatMap.get(chat.branched_from_chat_id),
+              identity.subject,
+            )
+          : undefined;
+        return projectSidebarChat(chat, attention[index], branchedFromTitle);
+      });
 
       return {
         ...result,

@@ -10,32 +10,41 @@ type Scope = {
   lifetime: AbortController;
 };
 
+/** The Agent worker's first access check, inside its run's scope. */
+type StartupScope = {
+  run: Scope;
+  stop: AbortSignal;
+  lifetime: AbortController;
+  retries: AbortSignal[];
+};
+
 // Share a scope across independently bundled server entries, not across requests.
 const scopeKey = Symbol.for("hackerai.serviceQueryRecoveryScope.v1");
 const runtime = globalThis as typeof globalThis & {
-  [scopeKey]?: AsyncLocalStorage<Scope>;
+  [scopeKey]?: AsyncLocalStorage<Scope | StartupScope>;
 };
-const scopes = (runtime[scopeKey] ??= new AsyncLocalStorage<Scope>());
+const scopes = (runtime[scopeKey] ??= new AsyncLocalStorage<
+  Scope | StartupScope
+>());
 
-serviceQueryRecoveryRuntime[serviceQueryRecoveryKey] = () => {
-  const scope = scopes.getStore();
-  if (
-    !scope ||
-    scope.remaining === 0 ||
-    scope.signal?.aborted ||
-    scope.lifetime.signal.aborted
-  )
-    return;
+serviceQueryRecoveryRuntime[serviceQueryRecoveryKey] = (admission) => {
+  const store = scopes.getStore();
+  if (!store) return;
+  const startup = "run" in store ? store : undefined;
+  const scope = "run" in store ? store.run : store;
+  if (admission && !startup) return;
+  // A startup check's retries also end at its stop or when the check returns.
+  const signals = [
+    scope.lifetime.signal,
+    ...(scope.signal ? [scope.signal] : []),
+    ...(startup ? [startup.lifetime.signal, startup.stop] : []),
+  ];
+  if (scope.remaining === 0 || signals.some((signal) => signal.aborted)) return;
   // Reserve synchronously before any await, including concurrent query failures.
   scope.remaining--;
-  return {
-    remaining: scope.remaining,
-    signal: AbortSignal.any([
-      scope.lifetime.signal,
-      ...(scope.signal ? [scope.signal] : []),
-      AbortSignal.timeout(1_500),
-    ]),
-  };
+  const signal = AbortSignal.any([...signals, AbortSignal.timeout(1_500)]);
+  startup?.retries.push(signal);
+  return { remaining: scope.remaining, signal };
 };
 
 /** Two extra read attempts for the entire request/run, never per helper or tool. */
@@ -57,6 +66,47 @@ export async function runWithServiceQueryRecovery<T>(
       scope.lifetime.abort();
     }
   });
+}
+
+/**
+ * Only for the Agent worker's first access check. Inside the run's scope, the
+ * signed suspension read may also recover one pre-response "fetch failed" with
+ * no measured cause, from the run's shared budget. Retries here also end at
+ * `stop` or when the check returns; one canceled by `stop` rethrows its reason.
+ * Outside a run scope, nothing new is retried.
+ */
+export async function runWithStartupSuspensionReadRecovery<T>(
+  operation: () => Promise<T>,
+  stop: AbortSignal,
+): Promise<T> {
+  const run = scopes.getStore();
+  if (!run || "run" in run) return operation();
+  const startup: StartupScope = {
+    run,
+    stop,
+    lifetime: new AbortController(),
+    retries: [],
+  };
+  try {
+    const result = await scopes.run(startup, operation);
+    // A response can finish just as Stop fires. Do not hand startup a result
+    // from that retry after the run has already stopped.
+    if (startup.retries.length > 0) stop.throwIfAborted();
+    return result;
+  } catch (error) {
+    // The service client rewraps a string reason, such as Trigger's
+    // "run cancelled", in a new Error. Keep the stop's own reason.
+    if (
+      stop.aborted &&
+      startup.retries.some(
+        (signal) => signal.aborted && signal.reason === stop.reason,
+      )
+    )
+      throw stop.reason;
+    throw error;
+  } finally {
+    startup.lifetime.abort();
+  }
 }
 
 export function withServiceQueryRecovery<

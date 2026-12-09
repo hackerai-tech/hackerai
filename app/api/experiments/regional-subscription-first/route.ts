@@ -1,4 +1,5 @@
 import type { NextRequest } from "next/server";
+import { PRIVATE_SHORT_CACHE_CONTROL } from "@/lib/api/http-cache";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { ChatSDKError } from "@/lib/errors";
 import {
@@ -18,7 +19,10 @@ export async function GET(req: NextRequest) {
     return Response.json(
       { assignment: assignment ?? null },
       {
-        headers: { "Cache-Control": "private, no-store" },
+        headers: {
+          "Cache-Control": PRIVATE_SHORT_CACHE_CONTROL,
+          Vary: "Cookie",
+        },
       },
     );
   } catch (error) {

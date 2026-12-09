@@ -124,6 +124,7 @@ const createFixtureDeployment = () => {
     const chat = chats.get(args.chatId ?? args.id);
     switch (path) {
       case "chats:getChatById":
+      case "chats:getChatStatusForBackend":
         return chat ? { ...chat } : null;
       case "userCustomization:getUserCustomizationForBackend":
         return null;
@@ -407,14 +408,16 @@ describe("Agent status ownership read deadline", () => {
         active_agent_approval_session_id: "session-1",
       });
       fixture.setPlan(({ path }) =>
-        path === "chats:getChatById" ? "stall" : undefined,
+        path === "chats:getChatStatusForBackend" ? "stall" : undefined,
       );
       useDeadlineClock();
       let settled = false;
       const pending = routes[route](
         post(`http://localhost${url}`, { chatId: "chat-1", runId: "run-1" }),
       ).finally(() => (settled = true));
-      await fixture.arrived(({ path }) => path === "chats:getChatById");
+      await fixture.arrived(
+        ({ path }) => path === "chats:getChatStatusForBackend",
+      );
 
       await jest.advanceTimersByTimeAsync(4_999);
       expect(settled).toBe(false);

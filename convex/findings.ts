@@ -913,21 +913,51 @@ export const listFindings = query({
         .paginate(args.paginationOpts);
     }
 
-    const summaries = await Promise.all(
-      result.page.map(async (finding) => {
-        const chat = await getChat(ctx, finding.chat_id);
+    const uniqueChatIds = Array.from(
+      new Set(result.page.map((finding) => finding.chat_id)),
+    );
+    let summaries: Array<ReturnType<typeof toFindingSummary> | null>;
+
+    if (args.projectId) {
+      const chatsById = new Map(
+        await Promise.all(
+          uniqueChatIds.map(
+            async (chatId) => [chatId, await getChat(ctx, chatId)] as const,
+          ),
+        ),
+      );
+      summaries = result.page.map((finding) => {
+        const chat = chatsById.get(finding.chat_id);
         // Membership synchronization is batched. Never show a stale old-project
         // result while a move/detach is still catching up.
         if (
-          args.projectId &&
-          (!chat ||
-            chat.project_id !== args.projectId ||
-            chat.user_id !== identity.subject)
-        )
+          !chat ||
+          chat.project_id !== args.projectId ||
+          chat.user_id !== identity.subject
+        ) {
           return null;
-        return toFindingSummary(finding, chat?.title ?? "Deleted chat");
-      }),
-    );
+        }
+        return toFindingSummary(finding, chat.title);
+      });
+    } else {
+      // Read synced chat titles from compact finding_sources rows so
+      // listFindings avoids subscribing to full chats docs on every page.
+      const sourcesByChatId = new Map(
+        await Promise.all(
+          uniqueChatIds.map(
+            async (chatId) =>
+              [
+                chatId,
+                await getFindingSource(ctx, identity.subject, chatId),
+              ] as const,
+          ),
+        ),
+      );
+      summaries = result.page.map((finding) => {
+        const source = sourcesByChatId.get(finding.chat_id);
+        return toFindingSummary(finding, source?.chat_title ?? "Deleted chat");
+      });
+    }
 
     // Keep splitCursor and pageStatus with the cursors: usePaginatedQuery
     // splits a page that outgrew its read budget only when it is told to.

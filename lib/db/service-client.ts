@@ -293,6 +293,7 @@ export function createServiceFetch(
           functionName,
           error,
           statusCode,
+          "serviceKey" in args,
         );
         if (!recovery) throw error;
         const retrySignal = AbortSignal.any([

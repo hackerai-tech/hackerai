@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { PRIVATE_SHORT_CACHE_CONTROL } from "@/lib/api/http-cache";
 import { getExecutionRegionForVercelRequest } from "@/lib/api/trigger-region";
 
 export const dynamic = "force-dynamic";
@@ -11,7 +12,8 @@ export async function GET(request: NextRequest) {
     { region },
     {
       headers: {
-        "Cache-Control": "private, no-store",
+        "Cache-Control": PRIVATE_SHORT_CACHE_CONTROL,
+        Vary: "Cookie",
       },
     },
   );

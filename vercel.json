@@ -23,11 +23,11 @@
     },
     {
       "path": "/api/cron/trigger-health",
-      "schedule": "* * * * *"
+      "schedule": "*/2 * * * *"
     },
     {
       "path": "/api/cron/influencer-analytics",
-      "schedule": "* * * * *"
+      "schedule": "*/10 * * * *"
     }
   ]
 }

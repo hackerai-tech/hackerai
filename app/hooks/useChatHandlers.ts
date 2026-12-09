@@ -64,7 +64,7 @@ import {
   createFileMessagePartFromUploadedFile,
   getMaxFilesLimitForMode,
 } from "@/lib/utils/file-utils";
-import { hasRestageableLocalDesktopAttachments } from "@/lib/utils/local-attachment-messages";
+import { selectMinimalClientMessagesForRegenerate } from "@/lib/utils/local-attachment-messages";
 import { isPastedTextAttachmentAvailableInMode } from "@/lib/utils/pasted-text-attachments";
 import { sanitizeForConvexValue } from "@/lib/db/convex-value-sanitizer";
 import { reconcileSidebarContentAfterRegeneration } from "@/lib/utils/sidebar-utils";
@@ -88,7 +88,7 @@ import {
 } from "@/lib/analytics/agent-cancellation";
 
 type StopCompactor =
-  typeof import("@/lib/chat/compaction/prune-tool-outputs").compactMessageForStorage;
+  typeof import("@/lib/chat/compaction/storage-compaction").compactMessageForStorage;
 
 // A prepared retest request is not a goal, so the admission-aware sender
 // gets this wording for failures that carry no server reason.
@@ -347,7 +347,7 @@ export const useChatHandlers = ({
     // Start the optional chunk while generating. Stop must never wait for its
     // network load, including Ask where stream cancellation owns backend Stop.
     stopCompactorLoadingRef.current = true;
-    void import("@/lib/chat/compaction/prune-tool-outputs")
+    void import("@/lib/chat/compaction/storage-compaction")
       .then(({ compactMessageForStorage }) => {
         stopCompactorRef.current = compactMessageForStorage;
       })
@@ -1484,7 +1484,6 @@ export const useChatHandlers = ({
     const outgoingOptions = {
       body: {
         mode: currentChatMode,
-        todos,
         sandboxPreference,
         agentPermissionMode: agentPermissionModeRef.current,
         selectedModel: requestSelectedModel,
@@ -1955,16 +1954,14 @@ export const useChatHandlers = ({
       setMessages(trimmedMessages);
     }
 
+    const persistentRegenerateMessages =
+      selectMinimalClientMessagesForRegenerate(trimmedMessages);
     const shouldSendClientMessagesForRegenerate =
-      hasRestageableLocalDesktopAttachments(trimmedMessages);
-    const persistentRegenerateMessages = shouldSendClientMessagesForRegenerate
-      ? trimmedMessages
-      : [];
+      persistentRegenerateMessages.length > 0;
 
     const body = {
       mode: action.mode,
       messages: persistentRegenerateMessages,
-      todos: cleanedTodos,
       regenerate: true,
       agentRunRequestId,
       useClientMessagesForRegenerate: shouldSendClientMessagesForRegenerate,
@@ -1975,7 +1972,11 @@ export const useChatHandlers = ({
     if (deferDeletion) {
       if (sendDisabledReasonRef.current || !action.ownsChat()) return;
       await regenerateWithDeferredDeletion(
-        { ...body, deferredRegenerateAssistantIds: chainAssistantIds },
+        {
+          ...body,
+          todos: cleanedTodos,
+          deferredRegenerateAssistantIds: chainAssistantIds,
+        },
         {
           snapshot: messages,
           trimmedMessages,
@@ -2086,17 +2087,16 @@ export const useChatHandlers = ({
 
       // Admission may fail before the user message is persisted. Retrying that
       // turn must save the same message ID instead of regenerating absent history.
+      const persistentRegenerateMessages =
+        selectMinimalClientMessagesForRegenerate(messagesToLastUser, {
+          includeLastUserMessage: retryUnpersistedMessage,
+        });
       const shouldSendClientMessagesForRegenerate =
-        retryUnpersistedMessage ||
-        hasRestageableLocalDesktopAttachments(messagesToLastUser);
-      const persistentRegenerateMessages = shouldSendClientMessagesForRegenerate
-        ? messagesToLastUser
-        : [];
+        persistentRegenerateMessages.length > 0;
 
       const body = {
         mode: action.mode,
         messages: persistentRegenerateMessages,
-        todos: cleanedTodos,
         regenerate: !retryUnpersistedMessage,
         agentRunRequestId,
         useClientMessagesForRegenerate: shouldSendClientMessagesForRegenerate,
@@ -2108,7 +2108,11 @@ export const useChatHandlers = ({
       if (deferDeletion) {
         if (sendDisabledReasonRef.current || !action.ownsChat()) return;
         await regenerateWithDeferredDeletion(
-          { ...body, deferredRegenerateAssistantIds: chainAssistantIds },
+          {
+            ...body,
+            todos: cleanedTodos,
+            deferredRegenerateAssistantIds: chainAssistantIds,
+          },
           {
             snapshot: messages,
             trimmedMessages: messagesToLastUser,
@@ -2330,7 +2334,6 @@ export const useChatHandlers = ({
         body: {
           mode: action.mode,
           messages: [],
-          todos: cleanedTodosForEdit,
           regenerate: true,
           agentRunRequestId,
           sandboxPreference: action.sandboxPreference,
@@ -2415,7 +2418,6 @@ export const useChatHandlers = ({
           body: {
             mode: settings.mode,
             isAutoContinue: true,
-            todos: todosRef.current,
             sandboxPreference: settings.sandboxPreference,
             desktopEnvironmentId: settings.desktopEnvironmentId,
             agentPermissionMode: settings.agentPermissionMode,
@@ -2563,7 +2565,6 @@ export const useChatHandlers = ({
         };
         await sendQueuedMessage(messageId, {
           mode: settings.mode,
-          todos,
           sandboxPreference: settings.sandboxPreference,
           agentPermissionMode: settings.agentPermissionMode,
           selectedModel: options.selectedModel ?? settings.selectedModel,
@@ -2589,7 +2590,6 @@ export const useChatHandlers = ({
       messagePayload.metadata = { createdAt: message.timestamp };
       const body = {
         mode: chatModeRef.current,
-        todos,
         sandboxPreference,
         agentPermissionMode: agentPermissionModeRef.current,
         selectedModel: requestSelectedModel,

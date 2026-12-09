@@ -1,4 +1,4 @@
-import { WORKSPACE_DOWNLOAD_LIMIT } from "@/lib/sandbox/workspace-files";
+import { WORKSPACE_DOWNLOAD_LIMIT } from "@/lib/sandbox/workspace-limits";
 
 /**
  * Desktop `save_binary_file_with_dialog` rejects base64 longer than 24 MiB

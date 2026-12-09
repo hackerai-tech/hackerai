@@ -2,7 +2,6 @@ import { useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { useAction, useConvexAuth } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { Id } from "@/convex/_generated/dataModel";
-import { isSupportedImageMediaType } from "@/lib/utils/file-utils";
 import type { ChatMessage } from "@/types";
 import { useS3ActionDiagnostics } from "./useS3ActionDiagnostics";
 
@@ -85,45 +84,20 @@ function createRequest(): UrlRequest {
   return request;
 }
 
-function imageFileIds(messages: ChatMessage[]): string[] {
-  const ids = new Set<string>();
-  for (const message of messages) {
-    for (const file of message.fileDetails ?? []) {
-      if (
-        file.s3Key &&
-        file.mediaType &&
-        isSupportedImageMediaType(file.mediaType)
-      )
-        ids.add(file.fileId);
-    }
-    for (const part of message.parts) {
-      // Uploaded parts carry only their file ID; the server signs what exists.
-      if (
-        part.type === "file" &&
-        "fileId" in part &&
-        typeof part.fileId === "string" &&
-        !("storage" in part && part.storage === "local-desktop") &&
-        part.mediaType &&
-        isSupportedImageMediaType(part.mediaType)
-      )
-        ids.add(part.fileId);
-    }
-  }
-  return [...ids];
-}
-
 /**
  * Owns signed URLs for a chat's files.
  *
  * - `loadImageUrl` shares one request per file: everything asked for in the
- *   same tick, by mounted images or by the history prefetch, goes out in
- *   batches of up to 50. A file the batch cannot sign is asked for once on its
- *   own. Later ticks are sent without waiting for earlier batches.
- * - Images in the messages are requested as soon as authentication is ready.
+ *   same tick by mounted near-viewport images goes out in batches of up to 50.
+ *   A file the batch cannot sign is asked for once on its own. Later ticks are
+ *   sent without waiting for earlier batches.
+ * - Image URLs are signed lazily on demand as images approach the viewport
+ *   rather than eagerly prefetching the entire chat history.
  * - Fresh URLs are cached for at most 50 minutes, shortened for their signed
  *   lifetime, and expired entries are cleaned up periodically.
  */
-export function useFileUrlCache(messages: ChatMessage[]) {
+export function useFileUrlCache(_messages?: ChatMessage[]) {
+  void _messages;
   const { isAuthenticated, isLoading, isRefreshing } = useConvexAuth();
   const authReady = isAuthenticated && !isLoading && !isRefreshing;
   const getFileUrlsBatchAction = useAction(
@@ -260,14 +234,6 @@ export function useFileUrlCache(messages: ChatMessage[]) {
     (fileId: string) => requestImageUrl(fileId, true),
     [requestImageUrl],
   );
-
-  // Request every image in the history; mounted images share these requests.
-  // Settled failures are left alone so streamed renders do not repeat them.
-  useEffect(() => {
-    if (!authReady) return;
-    for (const fileId of imageFileIds(messages))
-      requestImageUrl(fileId, false).catch(() => {});
-  }, [messages, authReady, requestImageUrl]);
 
   // Cleanup expired URLs periodically
   useEffect(() => {

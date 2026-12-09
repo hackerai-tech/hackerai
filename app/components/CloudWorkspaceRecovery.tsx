@@ -2,6 +2,7 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
+import { openIntercomSupportMessage } from "@/lib/intercom/client";
 import type { RecoveryView } from "@/lib/cloud-recovery/service";
 import { CloudRecoveryAdmissionContext } from "@/app/hooks/useCloudRecoveryAdmission";
 const steps: Record<string, string> = {
@@ -36,6 +37,8 @@ export function CloudWorkspaceRecovery({
   const [view, setView] = useState<RecoveryView>({ status: "hidden" });
   const [observedRecovery, setObservedRecovery] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [contactingSupport, setContactingSupport] = useState(false);
+  const [supportFallbackVisible, setSupportFallbackVisible] = useState(false);
   const [error, setError] = useState(false);
   const [checked, setChecked] = useState(false);
   const [checksStopped, setChecksStopped] = useState(false);
@@ -223,18 +226,27 @@ export function CloudWorkspaceRecovery({
     }
   }
   async function contactSupport() {
+    if (contactingSupport) return;
     const message = `My cloud workspace needs help recovering. Reference: ${view.reference ?? "unavailable"}. Status: ${view.status}.`;
+    setContactingSupport(true);
+    setSupportFallbackVisible(false);
     try {
-      if (
-        typeof (window as Window & { Intercom?: unknown }).Intercom !==
-        "function"
-      )
-        throw new Error("Messenger unavailable");
-      const intercom = await import("@intercom/messenger-js-sdk");
-      // Opens a draft. Only the customer can send it.
-      intercom.showNewMessage(message);
+      // Boots Messenger on demand and opens a draft. Only the customer can send it.
+      const result = await openIntercomSupportMessage(message);
+      if (result === "opened" || result === "cancelled") return;
+      throw new Error("Messenger unavailable");
     } catch {
-      window.open("https://help.hackerai.co/", "_blank", "noopener,noreferrer");
+      const popup = window.open(
+        "https://help.hackerai.co/",
+        "_blank",
+        "noopener,noreferrer",
+      );
+      // If transient user activation expired during async boot, surface a fresh clickable link.
+      if (!popup) {
+        setSupportFallbackVisible(true);
+      }
+    } finally {
+      setContactingSupport(false);
     }
   }
   async function checkStatus() {
@@ -321,6 +333,7 @@ export function CloudWorkspaceRecovery({
           <Button
             className="mt-3"
             size="sm"
+            disabled={contactingSupport}
             onClick={() => void contactSupport()}
           >
             Contact support
@@ -333,6 +346,20 @@ export function CloudWorkspaceRecovery({
           >
             Help center
           </a>
+          {supportFallbackVisible && (
+            <p className="mt-2 text-muted-foreground" role="status">
+              Couldn&apos;t open support chat.{" "}
+              <a
+                className="underline text-foreground"
+                href="https://help.hackerai.co/"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Open help center
+              </a>{" "}
+              if it didn&apos;t open in a new tab.
+            </p>
+          )}
         </>
       ) : (
         <p role="status">

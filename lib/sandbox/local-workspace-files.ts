@@ -42,6 +42,7 @@ const resultSchema = z.object({
     .string()
     .regex(/^[a-f0-9]{64}$/)
     .optional(),
+  unchanged: z.literal(true).optional(),
   nextByteOffset: z
     .number()
     .int()
@@ -62,13 +63,19 @@ const fileResultSchema = resultSchema.required({
   revision: true,
   nextByteOffset: true,
 });
+const unchangedPreviewResultSchema = resultSchema.required({
+  unchanged: true,
+  size: true,
+  revision: true,
+});
 
-/** Resolve an authenticated owner connection, then pin every read to its session.
- * This path never acquires a sandbox or chooses a different environment.
+/** Resolve an authenticated owner connection using the already-normalized
+ * environment preference, then pin every read to its session. This path never
+ * acquires a sandbox or chooses a different environment.
  */
 export async function accessLocalWorkspaceFiles(
   userId: string,
-  preference: string,
+  resolvedPreference: string,
   input: WorkspaceRequest,
   root?: string,
   progress: WorkspaceAccessProgress = {},
@@ -80,10 +87,6 @@ export async function accessLocalWorkspaceFiles(
   if (!serviceKey || !wsUrl || !tokenSecret)
     throw new WorkspaceFileError("workspace_unavailable", 503);
   const client = getConvexClient();
-  const resolvedPreference = await client.query(
-    api.localSandbox.resolveEnvironmentPreferenceForBackend,
-    { serviceKey, userId, preference },
-  );
   const connections = await client.query(
     api.localSandbox.listConnectionsForBackend,
     { serviceKey, userId },
@@ -156,12 +159,23 @@ export async function accessLocalWorkspaceFiles(
         filesystemListDiagnostics("local", input.action, parsed),
       );
     }
-    const validated = (
+    const isListAction =
       input.action === "list" ||
       input.action === "status" ||
-      input.action === "resume"
+      input.action === "resume";
+    const isUnchangedPreview =
+      input.action === "preview" &&
+      Boolean(input.knownRevision) &&
+      parsed &&
+      typeof parsed === "object" &&
+      parsed.unchanged === true &&
+      parsed.revision === input.knownRevision;
+    const validated = (
+      isListAction
         ? listResultSchema
-        : fileResultSchema
+        : isUnchangedPreview
+          ? unchangedPreviewResultSchema
+          : fileResultSchema
     ).parse(parsed);
     return {
       ...validated,

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
-import { getChatById, setActiveTriggerRun } from "@/lib/db/actions";
+import { getChatStatusForBackend, setActiveTriggerRun } from "@/lib/db/actions";
 import { handleAgentRouteError } from "@/lib/api/agent-route-errors";
 import type { AgentApiEndpoint } from "@/lib/api/agent-endpoints";
 import {
@@ -119,7 +119,7 @@ export const createAgentCancelPost =
       userId = authContext.userId;
 
       stage = "get_chat";
-      const chat = await getChatById({ id: chatId });
+      const chat = await getChatStatusForBackend({ id: chatId });
       if (chat && chat.user_id !== userId) {
         logAgentCancelRejection({
           req,

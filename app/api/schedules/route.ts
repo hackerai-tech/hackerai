@@ -8,6 +8,7 @@ import { getConvexClient } from "@/lib/db/convex-client";
 import { ChatSDKError } from "@/lib/errors";
 import { phLogger } from "@/lib/posthog/server";
 import { getRegionalExecutionContextForVercelRequest } from "@/lib/api/trigger-region";
+import { privateConditionalJsonResponse } from "@/lib/api/http-cache";
 import {
   canUseRetestReminders,
   canUseScheduledAgentRuns,
@@ -97,7 +98,7 @@ export async function GET(req: NextRequest) {
       });
       return entries === null
         ? failure("Report not found.", 404)
-        : NextResponse.json({ entries }, { headers: privateHeaders });
+        : privateConditionalJsonResponse(req, { entries });
     }
     const [schedules, agentEnabled] = await Promise.all([
       db.query(api.findingReports.list, owner),
@@ -105,15 +106,12 @@ export async function GET(req: NextRequest) {
         ? canUseScheduledAgentRuns(userId, subscription)
         : Promise.resolve(false),
     ]);
-    return NextResponse.json(
-      {
-        enabled,
-        agentEnabled,
-        visible: enabled || schedules.length > 0,
-        schedules,
-      },
-      { headers: privateHeaders },
-    );
+    return privateConditionalJsonResponse(req, {
+      enabled,
+      agentEnabled,
+      visible: enabled || schedules.length > 0,
+      schedules,
+    });
   } catch (error) {
     return handleError(error);
   }

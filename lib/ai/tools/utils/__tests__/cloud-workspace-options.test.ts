@@ -51,6 +51,7 @@ jest.mock("@/lib/db/actions", () => ({
     hasMore: false,
   }),
   getChatById: async () => ({ ...mockChat }),
+  getChatStatusForBackend: async () => ({ ...mockChat }),
   setActiveTriggerRun: async ({ expectedRunId }: { expectedRunId: string }) => {
     if (mockChat.active_trigger_run_id !== expectedRunId) return "stale";
     mockChat.active_trigger_run_id = undefined;

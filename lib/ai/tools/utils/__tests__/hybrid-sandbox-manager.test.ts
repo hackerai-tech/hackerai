@@ -2491,3 +2491,66 @@ describe("HybridSandboxManager cached cloud re-check", () => {
     }
   });
 });
+
+describe("a run pinned to its admitted connection", () => {
+  const environmentConnection = (connectionId: string, createdAt: number) =>
+    makeConnection({
+      connectionId,
+      name: connectionId,
+      isDesktop: true,
+      environmentId: "env-1",
+      createdAt,
+      osInfo: {
+        platform: "darwin",
+        arch: "arm64",
+        release: "25.0",
+        hostname: connectionId,
+      },
+      capabilities: { commands: true, pty: true, files: true },
+    });
+  // The connection an automatic continuation was admitted for, and a newer
+  // registration of the same computer (for example another sign-in session).
+  const admitted = environmentConnection("conn-admitted", 1);
+  const newer = environmentConnection("conn-newer", 2);
+  const manager = (pin?: { connectionId: string | null }) =>
+    new HybridSandboxManager(
+      "user-1",
+      jest.fn(),
+      "desktop-environment:env-1",
+      "service-key",
+      null,
+      "pro",
+      undefined,
+      undefined,
+      "run-1",
+      "chat-1",
+      undefined,
+      pin,
+    );
+
+  beforeEach(() => mockConvexQuery.mockReset());
+
+  it("uses that exact connection, while an unpinned run uses the environment's newest", async () => {
+    mockConvexQuery.mockResolvedValue([admitted, newer]);
+
+    await expect(
+      manager({ connectionId: "conn-admitted" }).getSandboxContextForPrompt(),
+    ).resolves.toContain("Hostname: conn-admitted");
+    await expect(manager().getSandboxContextForPrompt()).resolves.toContain(
+      "Hostname: conn-newer",
+    );
+  });
+
+  it.each([
+    ["its admitted connection is gone", "conn-admitted"],
+    ["no connection was admitted", null],
+  ] as const)("fails closed when %s", async (_case, connectionId) => {
+    mockConvexQuery.mockResolvedValue([newer]);
+    const pinned = manager({ connectionId });
+
+    await expect(pinned.getSandboxContextForPrompt()).rejects.toBeInstanceOf(
+      ChatSDKError,
+    );
+    await expect(pinned.listConnections()).resolves.toEqual([]);
+  });
+});

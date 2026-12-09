@@ -208,9 +208,18 @@ describe("selectModel", () => {
     (mode) => {
       for (const selection of selections) {
         for (const [hasImage, hasPdf] of attachments) {
-          expect(selectModel(mode, "free", selection, hasImage, hasPdf)).toBe(
-            mode === "ask" ? "ask-model-free-glm" : "model-glm-5.3-flash-agent",
-          );
+          // Free Agent ignores the vision routing options as well.
+          for (const options of mode === "agent"
+            ? [
+                {},
+                { directGlmVisionEnabled: true },
+                { auxiliaryVisionEnabled: true },
+              ]
+            : [{}]) {
+            expect(
+              selectModel(mode, "free", selection, hasImage, hasPdf, options),
+            ).toBe(mode === "ask" ? "ask-model-free-glm" : "agent-model-free");
+          }
         }
       }
     },

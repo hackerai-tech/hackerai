@@ -65,14 +65,20 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
   const subscriptions: Awaited<
     ReturnType<typeof stripe.subscriptions.list>
   >["data"] = [];
+  const currentSubscriptions: Array<
+    (typeof subscriptions)[number] & { status: CurrentSubscriptionStatus }
+  > = [];
   try {
     let startingAfter: string | undefined;
-    // Use the same bounded complete history as canceled-renewal recovery.
+    // Omitting `status` makes Stripe return only non-canceled subscriptions
+    // (active, trialing, past_due, unpaid, incomplete, paused), avoiding
+    // downloading and deep-expanding canceled subscription history on every
+    // billing check. Canceled renewal risk is checked separately below only
+    // when no current subscription exists.
     for (let page = 0; page < 10; page += 1) {
       const history = await stripe.subscriptions.list({
         customer: stripeCustomerId,
-        status: "all",
-        limit: 100,
+        limit: 10,
         ...(startingAfter && { starting_after: startingAfter }),
         expand: [
           "data.items.data.price",
@@ -82,6 +88,14 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
         ],
       });
       subscriptions.push(...history.data);
+      for (const subscription of history.data) {
+        if (hasCurrentSubscriptionStatus(subscription)) {
+          currentSubscriptions.push(subscription);
+        }
+      }
+      if (currentSubscriptions.length > 1) {
+        break;
+      }
       if (!history.has_more) break;
       startingAfter = history.data.at(-1)?.id;
       if (!startingAfter || page === 9) {
@@ -98,9 +112,6 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
     });
     throw error;
   }
-  const currentSubscriptions = subscriptions.filter(
-    hasCurrentSubscriptionStatus,
-  );
   // A customer can temporarily retain overlapping subscriptions after checkout
   // or migration. Never choose a card-recovery target from ambiguous or partial
   // history; both Account settings and blocked chat must request billing review.

@@ -234,15 +234,8 @@ describe("GlobalStateProvider agent defaults", () => {
   });
 
   it.each(["succeeds", "fails"] as const)(
-    "protects a follow-up adopted from another chat when its write %s",
+    "protects a follow-up from another chat when its server write %s",
     async (outcome) => {
-      let enableSteering!: (response: Response) => void;
-      global.fetch = jest.fn((input) =>
-        String(input) === "/api/experiments/agent-steering"
-          ? new Promise<Response>((resolve) => (enableSteering = resolve))
-          : Promise.resolve({ ok: false }),
-      ) as unknown as typeof fetch;
-
       let finishWrite!: () => void;
       const enqueue = jest.mocked(useMutation(api.queuedMessages.enqueue));
       enqueue.mockImplementationOnce(
@@ -281,16 +274,10 @@ describe("GlobalStateProvider agent defaults", () => {
         );
       });
       fireEvent.click(screen.getByRole("button", { name: "Queue follow-up" }));
-      fireEvent.click(
-        screen.getByRole("button", { name: "Open another chat" }),
-      );
-      expect(mockHasPendingComposerWork?.()).toBe(true);
-
       await act(async () => {
-        enableSteering({
-          ok: true,
-          json: async () => ({ enabled: true }),
-        } as Response);
+        fireEvent.click(
+          screen.getByRole("button", { name: "Open another chat" }),
+        );
       });
       expect(enqueue).toHaveBeenCalledWith(
         expect.objectContaining({

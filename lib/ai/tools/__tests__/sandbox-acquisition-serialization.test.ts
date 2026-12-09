@@ -100,7 +100,13 @@ import {
   getPostHogBooleanFlagDecisionForUser,
   phLogger,
 } from "@/lib/posthog/server";
-import { E2B_COST_PER_MS } from "../utils/e2b-cost";
+import { e2bCostPerMs } from "../utils/e2b-cost";
+import {
+  CLOUD_WORKSPACE_SIZES,
+  rememberE2BSandboxBilledResources,
+} from "../utils/e2b-workspace-size";
+
+const E2B_COST_PER_MS = e2bCostPerMs(CLOUD_WORKSPACE_SIZES.standard);
 
 describe("sandbox acquisition serialization", () => {
   beforeEach(() => {
@@ -561,6 +567,45 @@ describe("sandbox acquisition serialization", () => {
       e2bRuntimeMs: 5_000,
       e2bCostDollars: 5_000 * E2B_COST_PER_MS,
     });
+  });
+
+  it("charges each reconnected workspace client at its own size", async () => {
+    jest.useFakeTimers();
+    mockIsE2BSandbox.mockImplementation(
+      (sandbox: { provider?: string } | null) => sandbox?.provider === "e2b",
+    );
+    const { getSandboxSessionUsage } = createTools(
+      "user-1",
+      "chat-1",
+      {} as never,
+      "agent",
+      {} as never,
+      undefined,
+      true,
+      undefined,
+      "e2b",
+      "service-key",
+    );
+    const standard = { provider: "e2b", sandboxId: "e2b-1" };
+    const performance = { provider: "e2b", sandboxId: "e2b-1" };
+    rememberE2BSandboxBilledResources(standard, CLOUD_WORKSPACE_SIZES.standard);
+    rememberE2BSandboxBilledResources(
+      performance,
+      CLOUD_WORKSPACE_SIZES.performance,
+    );
+
+    mockTrackSandboxUsage?.(standard);
+    jest.advanceTimersByTime(2_000);
+    mockTrackSandboxUsage?.(performance);
+    jest.advanceTimersByTime(3_000);
+
+    const usage = await getSandboxSessionUsage();
+    expect(usage.e2bRuntimeMs).toBe(5_000);
+    expect(usage.e2bCostDollars).toBeCloseTo(
+      2_000 * E2B_COST_PER_MS +
+        3_000 * e2bCostPerMs(CLOUD_WORKSPACE_SIZES.performance),
+      12,
+    );
   });
 
   it("stops cloud runtime billing while a non-cloud sandbox is active", async () => {

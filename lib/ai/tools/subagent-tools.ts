@@ -40,6 +40,7 @@ import {
 } from "@/lib/ai/subagents/model-routing";
 import { getSubagentRecoveryErrorDiagnostics } from "@/lib/ai/subagents/runtime-recovery";
 import { getSandboxWithFallbackGuard } from "@/lib/ai/tools/utils/sandbox-fallback";
+import type { LocalConnectionPin } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
 import {
   claimNextTerminalSubagentForParent,
   failUnattachedSubagent,
@@ -78,6 +79,8 @@ import type { SubagentBillingPolicy } from "@/lib/ai/subagents/billing";
 export type SubagentToolsRuntimeConfig = {
   organizationId?: string;
   sandboxPreference?: SandboxPreference;
+  localConnectionPin?: LocalConnectionPin;
+  localConnectionWorkerVersion?: string;
   permissionMode: AgentPermissionMode;
   subscription: SubscriptionTier;
   /** The parent run's resolved model; new children run on it. */
@@ -344,6 +347,9 @@ export const createDelegateTaskTool = (
               subagentId,
               convexUrl: getConvexUrl(),
               triggerRegion: config.triggerRegion,
+              ...(config.localConnectionPin && {
+                localConnectionPin: config.localConnectionPin,
+              }),
               ...(config.freeAllowance && {
                 freeAllowance: config.freeAllowance,
               }),
@@ -370,6 +376,9 @@ export const createDelegateTaskTool = (
                 profile,
               },
               region: config.triggerRegion,
+              ...(config.localConnectionWorkerVersion && {
+                version: config.localConnectionWorkerVersion,
+              }),
             },
           );
         } catch {
@@ -500,6 +509,9 @@ export const createContinueAgentTool = (
             subagentId: row.subagent_id,
             convexUrl: getConvexUrl(),
             triggerRegion: config.triggerRegion,
+            ...(config.localConnectionPin && {
+              localConnectionPin: config.localConnectionPin,
+            }),
             ...(config.freeAllowance && {
               freeAllowance: config.freeAllowance,
             }),
@@ -527,6 +539,9 @@ export const createContinueAgentTool = (
               continuationCount: row.continuation_count ?? 1,
             },
             region: config.triggerRegion,
+            ...(config.localConnectionWorkerVersion && {
+              version: config.localConnectionWorkerVersion,
+            }),
           },
         );
       } catch {

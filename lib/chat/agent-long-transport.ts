@@ -185,11 +185,31 @@ const STREAM_TIMEOUT_MS = 5 * 60 * 1000;
 const STREAM_IDLE_TIMEOUT_SECONDS = STREAM_TIMEOUT_MS / 1000;
 const POST_FINISH_DRAIN_TIMEOUT_MS = 2_000;
 const COMPLETED_RUN_DRAIN_TIMEOUT_MS = 5_000;
-// The task emits a hidden heartbeat every 25 seconds. Poll at most once during
-// that quiet window so fallback status checks cannot exhaust Trigger's shared
-// API token bucket when many Agent runs are active at the same time.
-const QUIET_STREAM_STATUS_POLL_INTERVAL_MS = 10_000;
-const QUIET_STREAM_STATUS_POLL_AFTER_MS = 15_000;
+// The task emits a hidden heartbeat every 25 seconds. Pause periodic status
+// polling while live SSE chunks or heartbeats arrived within that window so
+// healthy streaming runs do not duplicate status requests across the transport
+// and chat watchdogs while keeping stall/disconnect recovery intact.
+export const QUIET_STREAM_STATUS_POLL_INTERVAL_MS = 10_000;
+export const QUIET_STREAM_STATUS_POLL_AFTER_MS = 25_000;
+
+const activeAgentLongStreamLiveness = new Map<
+  string,
+  { lastChunkAt: number }
+>();
+
+/**
+ * Returns true when an active Trigger UI stream for `runId` has delivered an
+ * SSE chunk within `withinMs`. Returns false before the first chunk arrives or
+ * after the stream closes so silent-start and post-close watchdogs stay active.
+ */
+export const hasRecentAgentLongStreamChunk = (
+  runId: string | null | undefined,
+  withinMs = QUIET_STREAM_STATUS_POLL_AFTER_MS,
+): boolean => {
+  if (!runId) return false;
+  const entry = activeAgentLongStreamLiveness.get(runId);
+  return entry !== undefined && Date.now() - entry.lastChunkAt < withinMs;
+};
 
 const getChatIdFromRequestInit = (
   init: RequestInit | undefined,
@@ -261,6 +281,7 @@ const buildSSEResponseFromRun = (
       let statusMonitorInterval: ReturnType<typeof setInterval> | undefined;
       let statusPollInterval: ReturnType<typeof setInterval> | undefined;
       let streamIterator: AsyncIterator<unknown> | undefined;
+      let livenessEntry: { lastChunkAt: number } | undefined;
       let userAborted = false;
       const isControllerErrored = () => controller.desiredSize === null;
       const enqueueAgentApprovalSessionPart = () => {
@@ -485,11 +506,12 @@ const buildSSEResponseFromRun = (
         // Monitor run failure separately from the UI stream. Reading the
         // stream directly avoids a race where the mixed run+stream
         // subscription can discover the stream late and replay chunks only
-        // at completion.
+        // at completion. Skip an immediate t=0 poll since the stream just
+        // opened; poll after QUIET_STREAM_STATUS_POLL_INTERVAL_MS if no first
+        // event arrives.
         statusMonitorInterval = setInterval(() => {
           void pollRunStatusWhenIdle({ beforeFirstEvent: true });
         }, QUIET_STREAM_STATUS_POLL_INTERVAL_MS);
-        void pollRunStatusWhenIdle({ beforeFirstEvent: true });
 
         const resumeUrl = options?.resumeUrl;
         const streamSignal = readAbortController.signal;
@@ -621,13 +643,23 @@ const buildSSEResponseFromRun = (
           if (next.done) break;
           const chunk = next.value;
           lastEventReceivedAt = Date.now();
+          if (!livenessEntry) {
+            livenessEntry = { lastChunkAt: lastEventReceivedAt };
+            activeAgentLongStreamLiveness.set(runId, livenessEntry);
+          } else {
+            livenessEntry.lastChunkAt = lastEventReceivedAt;
+          }
 
-          // Disarm the "no first event" timeout once the UI stream is
-          // proven live. Without this, a run longer than STREAM_TIMEOUT_MS
-          // would have its stream force-closed mid-execution.
+          // Disarm the "no first event" timeout and pre-first-event monitor
+          // once the UI stream is proven live. Without this, a run longer than
+          // STREAM_TIMEOUT_MS would have its stream force-closed mid-execution.
           if (!firstEventReceived) {
             firstEventReceived = true;
             clearTimeout(timeoutId);
+            if (statusMonitorInterval !== undefined) {
+              clearInterval(statusMonitorInterval);
+              statusMonitorInterval = undefined;
+            }
           }
 
           if (
@@ -749,6 +781,12 @@ const buildSSEResponseFromRun = (
         }
         if (statusPollInterval !== undefined) {
           clearInterval(statusPollInterval);
+        }
+        if (
+          livenessEntry &&
+          activeAgentLongStreamLiveness.get(runId) === livenessEntry
+        ) {
+          activeAgentLongStreamLiveness.delete(runId);
         }
         cancelRealtimeSubscriptions = undefined;
         closeConsumerStream = undefined;

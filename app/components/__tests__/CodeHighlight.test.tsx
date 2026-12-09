@@ -11,15 +11,18 @@ let mockInlineCode = true;
 let mockCodeFenceIncomplete = false;
 let mockShikiRenderCount = 0;
 
-jest.mock("react-shiki", () => ({
-  __esModule: true,
-  default: ({ children }: { children?: React.ReactNode }) => {
-    const React = require("react");
-    mockShikiRenderCount += 1;
-    return React.createElement("div", { "data-testid": "shiki" }, children);
-  },
-  isInlineCode: () => mockInlineCode,
-}));
+jest.mock("@/lib/utils/shiki", () => {
+  const actual = jest.requireActual("@/lib/utils/shiki");
+  return {
+    ...actual,
+    ShikiCodeHighlighter: ({ children }: { children?: React.ReactNode }) => {
+      const React = require("react");
+      mockShikiRenderCount += 1;
+      return React.createElement("div", { "data-testid": "shiki" }, children);
+    },
+    isInlineCode: () => mockInlineCode,
+  };
+});
 
 jest.mock("streamdown", () => ({
   useIsCodeFenceIncomplete: () => mockCodeFenceIncomplete,
@@ -117,6 +120,26 @@ describe("CodeHighlight", () => {
       container.querySelector('[data-highlight-mode="highlighted"]'),
     ).toBeInTheDocument();
     expect(screen.getByTestId("shiki")).toHaveTextContent(code);
+  });
+
+  it("falls back to plain code for unmapped languages without invoking Shiki", () => {
+    mockInlineCode = false;
+    const code = "custom-dsl-token = 123";
+
+    const { container } = render(
+      <CodeHighlight
+        className="language-unknownlang"
+        node={{ type: "element", tagName: "code" } as any}
+      >
+        {code}
+      </CodeHighlight>,
+    );
+
+    expect(
+      container.querySelector('[data-highlight-mode="plain-unsupported"]'),
+    ).toBeInTheDocument();
+    expect(container.querySelector("pre > code")).toHaveTextContent(code);
+    expect(mockShikiRenderCount).toBe(0);
   });
 
   it("keeps oversized completed blocks plain without a highlighting override", () => {

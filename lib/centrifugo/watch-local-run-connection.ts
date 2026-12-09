@@ -8,7 +8,7 @@ import {
 } from "./presence";
 import {
   DESKTOP_SESSION_CHALLENGE,
-  isDesktopSessionEnded,
+  readDesktopDepartureNotice,
   MAX_RECONCILED_COMMANDS,
   newDesktopSessionNonce,
   parseDesktopSessionProof,
@@ -34,7 +34,12 @@ import {
 
 // This lease belongs to one run and one connection incarnation. A new Desktop
 // session may restore availability, but must never revive the interrupted run.
-const PRESENCE_INTERVAL_MS = 5_000;
+// joinLeave: true delivers immediate departure notifications; steady-state
+// presence polling is a 30s safety fallback (still well below
+// LOCAL_HOST_DEPARTURE_DETECTION_MS = 60s), while active recovery windows keep
+// a 5s retry cadence so observer/session recovery SLAs stay tight.
+const PRESENCE_INTERVAL_MS = 30_000;
+const RECOVERY_PRESENCE_INTERVAL_MS = 5_000;
 const PRESENCE_TIMEOUT_MS = 10_000;
 // Once the selected host is verified, an outage may recover. The window is
 // fixed at its first interruption: neither SDK retries, failed lookups nor
@@ -332,7 +337,7 @@ export function watchLocalRunConnection({
   const sessionRecoveryCheckDelay = () => {
     const elapsed = recovery && recoveryElapsed(recovery);
     return elapsed !== undefined && elapsed >= OBSERVER_RECOVERY_MS
-      ? PRESENCE_INTERVAL_MS
+      ? RECOVERY_PRESENCE_INTERVAL_MS
       : SESSION_RECOVERY_CHECK_MS;
   };
   // Either clock passing the deadline ends it, even if its timer is late.
@@ -386,7 +391,7 @@ export function watchLocalRunConnection({
     // A subscription that is still current is looked up again.
     if (subscribed)
       scheduleCheck(
-        baseline ? sessionRecoveryCheckDelay() : PRESENCE_INTERVAL_MS,
+        baseline ? sessionRecoveryCheckDelay() : RECOVERY_PRESENCE_INTERVAL_MS,
       );
   };
   // Before verification any observer failure still stops the run.
@@ -467,6 +472,9 @@ export function watchLocalRunConnection({
           launchId: proof.launchId,
           pageGeneration: proof.pageGeneration,
         });
+      // Baseline is now settled; switch from the 5s pending-baseline retry
+      // cadence to the 30s steady-state presence fallback immediately.
+      if (subscribed) scheduleCheck(PRESENCE_INTERVAL_MS);
       return;
     }
     if (!recovery) return;
@@ -581,7 +589,20 @@ export function watchLocalRunConnection({
       baselineAttempts < MAX_BASELINE_ATTEMPTS
     )
       challengeSession();
-    scheduleCheck(PRESENCE_INTERVAL_MS);
+    // While an initial session baseline is still pending and retries remain,
+    // keep the 5s retry cadence so a failed/dropped challenge recovers quickly;
+    // once settled, unsupported, or exhausted, drop to the 30s steady cadence.
+    const baselineRetryPending = Boolean(
+      desktopSession &&
+      !baseline &&
+      !baselineUnsupported &&
+      baselineAttempts < MAX_BASELINE_ATTEMPTS,
+    );
+    scheduleCheck(
+      baselineRetryPending
+        ? RECOVERY_PRESENCE_INTERVAL_MS
+        : PRESENCE_INTERVAL_MS,
+    );
   };
   // The SDK's own reconnect or resubscribe: during setup its retries are
   // bounded by the setup deadline, and before verification they still stop.
@@ -662,9 +683,16 @@ export function watchLocalRunConnection({
           void check();
       });
       subscription.on("publication", (context) => {
-        // An intentional stop ends the run now rather than at the window.
-        if (isDesktopSessionEnded(context.data, context.info, connectionId))
-          lost("selected_host_ended");
+        // A notice ends the run now rather than at the window. Only an
+        // intentional stop is final; an unloading page's launch may return.
+        const notice = readDesktopDepartureNotice(
+          context.data,
+          context.info,
+          connectionId,
+        );
+        if (notice === "ended") lost("selected_host_ended");
+        else if (notice === "page_unloaded")
+          lost("selected_host_page_unloaded");
         else acceptProof(context.data, context.info);
       });
     }

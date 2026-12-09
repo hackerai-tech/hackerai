@@ -613,3 +613,146 @@ describe("a relay that rejected the request before dispatch", () => {
     expect(downloadFile).not.toHaveBeenCalled();
   });
 });
+
+it("sends knownRevision on cached preview revisit and reuses cached bytes on unchanged response", async () => {
+  const revision = "a".repeat(64);
+  const previewRequests: Record<string, unknown>[] = [];
+  fetchMock.mockImplementation(async (_url, options) => {
+    const body = JSON.parse(options.body);
+    if (body.action === "preview") {
+      previewRequests.push(body);
+      if (body.knownRevision === revision) {
+        return response({
+          state: "running",
+          sandboxId: "owned",
+          unchanged: true,
+          size: 12,
+          revision,
+        });
+      }
+      return response({
+        state: "running",
+        sandboxId: "owned",
+        data: btoa("cached notes"),
+        size: 12,
+        revision,
+        nextByteOffset: null,
+      });
+    }
+    return response(listing([file]));
+  });
+
+  render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Preview report.txt" }),
+  );
+  expect(await screen.findByText("cached notes")).toBeVisible();
+  expect(previewRequests[0].knownRevision).toBeUndefined();
+
+  // Close and reopen the same file: must send knownRevision and reuse cached bytes.
+  fireEvent.click(screen.getByLabelText("Close file preview"));
+  fireEvent.click(screen.getByRole("button", { name: "Preview report.txt" }));
+  expect(await screen.findByText("cached notes")).toBeVisible();
+  expect(previewRequests).toHaveLength(2);
+  expect(previewRequests[1].knownRevision).toBe(revision);
+});
+
+it("consumes raw binary application/octet-stream Cloud downloads in a single request without base64 chunking", async () => {
+  mockNative = true;
+  const payload = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff]);
+  (downloadFile as jest.Mock).mockResolvedValue({ outcome: "saved" });
+  fetchMock.mockImplementation(async (_url, options) => {
+    const body = JSON.parse(options.body);
+    if (body.action === "download") {
+      expect(options.headers.Accept).toBe(
+        "application/octet-stream, application/json",
+      );
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({
+          "content-type": "application/octet-stream",
+          "content-length": String(payload.byteLength),
+          "x-workspace-size": String(payload.byteLength),
+          "x-workspace-sandbox-id": "owned",
+        }),
+        body: {
+          getReader: () => {
+            let sent = false;
+            return {
+              read: async () =>
+                sent
+                  ? { done: true }
+                  : ((sent = true), { done: false, value: payload }),
+              cancel: async () => {},
+            };
+          },
+        },
+      };
+    }
+    return response(
+      listing([{ ...file, name: "archive.zip", size: payload.byteLength }]),
+    );
+  });
+
+  render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Download archive.zip" }),
+  );
+
+  await waitFor(() =>
+    expect(downloadFile).toHaveBeenCalledWith({
+      filename: "archive.zip",
+      content: payload,
+    }),
+  );
+  // Only 1 list + 1 binary download request (no multi-chunk JSON polling).
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
+
+it("maps mid-stream binary download read rejections to the file_changed error message", async () => {
+  mockNative = true;
+  fetchMock.mockImplementation(async (_url, options) => {
+    const body = JSON.parse(options.body);
+    if (body.action === "download") {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({
+          "content-type": "application/octet-stream",
+          "content-length": "6",
+          "x-workspace-size": "6",
+          "x-workspace-sandbox-id": "owned",
+        }),
+        body: {
+          getReader: () => {
+            let step = 0;
+            return {
+              read: async () => {
+                if (step === 0) {
+                  step = 1;
+                  return { done: false, value: new Uint8Array([1, 2]) };
+                }
+                throw new TypeError("stream terminated unexpectedly");
+              },
+              cancel: async () => {},
+            };
+          },
+        },
+      };
+    }
+    return response(listing([{ ...file, name: "archive.zip", size: 6 }]));
+  });
+
+  render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Download archive.zip" }),
+  );
+
+  expect(
+    await screen.findByText(
+      "The file changed during download. Try again after it finishes writing.",
+    ),
+  ).toBeVisible();
+  expect(downloadFile).not.toHaveBeenCalled();
+});

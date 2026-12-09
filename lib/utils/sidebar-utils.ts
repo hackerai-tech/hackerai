@@ -24,6 +24,7 @@ import {
   isToolInputValidationError,
 } from "@/lib/chat/tool-error-display";
 import { parseAgentAutoReviewLifecycle } from "@/types";
+import { extractFileReadContent } from "@/lib/utils/file-read-content";
 
 interface MessagePart {
   type: string;
@@ -283,8 +284,9 @@ export function extractSidebarContentFromMessage(
       const rawSnapshot = result?.rawSnapshot || "";
       const isComplete = part.state === "output-available";
       const effectiveRawBytes = isInteractive
-        ? isComplete && rawSnapshot
-          ? rawSnapshot
+        ? isComplete
+          ? rawSnapshot ||
+            (sessionSnapshot ? undefined : streamingOutput || undefined)
           : streamingOutput || rawSnapshot || undefined
         : undefined;
       contentList.push({
@@ -578,15 +580,7 @@ export function extractSidebarContentFromMessage(
                 : "Viewed multimodal file.";
           }
         } else if (fileAction === "read") {
-          // Output is an object with originalContent (raw content without line numbers)
-          const output = part.output;
-          if (
-            typeof output === "object" &&
-            output !== null &&
-            "originalContent" in output
-          ) {
-            content = (output.originalContent as string) || "";
-          }
+          content = extractFileReadContent(part.output) ?? "";
 
           if (fileInput.range) {
             const [start, end] = fileInput.range;

@@ -11,6 +11,35 @@ import type { Doc } from "./_generated/dataModel";
 import { SignJWT } from "jose";
 import { isEnvironmentPreference } from "../lib/sandbox/environment";
 import { readDesktopSessionIdentity } from "../lib/centrifugo/desktop-session";
+import type { UserIdentity } from "convex/server";
+import {
+  authSessionBinding,
+  sameAuthSession,
+} from "../lib/auth/session-binding";
+
+/** The verified access token's WorkOS session, as a one-way binding. */
+const identitySessionBinding = (identity: UserIdentity) =>
+  authSessionBinding((identity as { sid?: unknown }).sid);
+
+/**
+ * Whether this signed-in session may keep using a Desktop registration. A
+ * registration made under one sign-in session stays with it: a later session
+ * of the same account (after a sign-out the page never relayed) registers its
+ * own connection instead of renewing this one. Older rows carry no binding and
+ * keep the owner-only rule.
+ */
+async function sessionMayUseConnection(
+  identity: UserIdentity,
+  connection: Doc<"local_sandbox_connections">,
+) {
+  return (
+    connection.auth_session_binding === undefined ||
+    sameAuthSession(
+      connection.auth_session_binding,
+      await identitySessionBinding(identity),
+    )
+  );
+}
 
 function validatePrivateArtifactNamespace(
   capabilities:
@@ -633,6 +662,7 @@ export const connectDesktop = mutation({
     const userId = identity.subject;
     validateEnvironmentId(args.environmentId);
     if (await isLocalAccessRevoked(ctx.db, userId)) localAccessRevoked();
+    const authSession = await identitySessionBinding(identity);
 
     // Disconnect stale desktop connections for this user (page reload, etc.)
     const existingDesktop = await ctx.db
@@ -676,6 +706,7 @@ export const connectDesktop = mutation({
         native_launch_id: nativeSession.launchId,
         native_page_generation: nativeSession.pageGeneration,
       }),
+      ...(authSession !== undefined && { auth_session_binding: authSession }),
     });
 
     const centrifugoToken = await generateCentrifugoToken(userId, connectionId);
@@ -717,7 +748,10 @@ export const refreshCentrifugoTokenDesktop = mutation({
       return terminatedResult("connection_not_found", connectionId, null);
     }
 
-    if (connection.user_id !== userId) {
+    if (
+      connection.user_id !== userId ||
+      !(await sessionMayUseConnection(identity, connection))
+    ) {
       return terminatedResult("ownership_mismatch", connectionId, null);
     }
 
@@ -762,6 +796,7 @@ export const heartbeatDesktop = mutation({
       connection.user_id !== identity.subject ||
       connection.registration_origin !== "desktop" ||
       connection.status !== "connected" ||
+      !(await sessionMayUseConnection(identity, connection)) ||
       (await disconnectIfRevoked(ctx, connection)).status !== "connected"
     ) {
       return { success: false };

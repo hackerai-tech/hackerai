@@ -29,7 +29,10 @@ jest.mock("@trigger.dev/sdk", () => ({
   wait: { retrieveToken, completeToken },
 }));
 jest.mock("@/lib/auth/get-user-id", () => ({ getUserIDAndPro }));
-jest.mock("@/lib/db/actions", () => ({ getChatById }));
+jest.mock("@/lib/db/actions", () => ({
+  getChatById,
+  getChatStatusForBackend: getChatById,
+}));
 jest.mock("@/lib/db/agent-user-wait", () => ({
   claimAgentUserWaitReply: claimReply,
 }));
@@ -155,6 +158,10 @@ describe("Agent wait_for_user reply", () => {
     claimReply.mockResolvedValue("duplicate");
     retrieveToken.mockResolvedValue({ status: "COMPLETED", output: delivered });
     expect((await post()).status).toBe(200);
+    expect(retrieveRun).toHaveBeenCalledWith(
+      "run-1",
+      expect.objectContaining({ prepareData: expect.any(Function) }),
+    );
     expect(completeToken).toHaveBeenCalledTimes(1);
   });
 
@@ -179,6 +186,10 @@ describe("Agent wait_for_user reply", () => {
     claimReply.mockResolvedValue("duplicate");
     retrieveToken.mockResolvedValue({ status: "COMPLETED", output: delivered });
     expect((await post()).status).toBe(200);
+    expect(retrieveRun).toHaveBeenCalledWith(
+      "run-1",
+      expect.objectContaining({ prepareData: expect.any(Function) }),
+    );
     expect(completeToken).toHaveBeenCalledTimes(1);
 
     claimReply.mockResolvedValue("busy");

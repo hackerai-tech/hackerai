@@ -1,4 +1,6 @@
 jest.mock("server-only", () => ({}), { virtual: true });
+// The SDK's template builder imports an ESM parser unused by error handling.
+jest.mock("dockerfile-ast", () => ({}), { virtual: true });
 
 import {
   uploadSandboxFiles,
@@ -10,6 +12,8 @@ import {
   sampleAttachmentFailureMetrics,
 } from "../sandbox-upload-readiness";
 import { phLogger } from "@/lib/posthog/server";
+import { realpathSync } from "node:fs";
+import { InvalidArgumentError, Sandbox } from "@e2b/code-interpreter";
 
 const files = [1, 2, 3].map((index) => ({
   kind: "url" as const,
@@ -298,6 +302,251 @@ it("omits the E2B start class for a foreground readiness rejection", async () =>
     .mocked(phLogger.event)
     .mock.calls.find(([name]) => name === "sandbox_attachment_staging_failed")!;
   expect(failed).not.toHaveProperty("e2b_readiness_start_error_kind");
+});
+
+describe("E2B readiness missing-path operand", () => {
+  // Mirrors envd's InvalidArgument start rejection; the paths are canaries.
+  const startRejection = (operand: string) =>
+    `[invalid_argument] error starting process '/bin/bash -l -c true private-cmd-canary': open ${operand}: no such file or directory`;
+  const devNull = startRejection("/dev/null");
+  const PRIVACY_CANARY =
+    /\/dev\/null|canary|\[invalid_argument\]|error starting process|no such file|private-[0-9]|token=secret/;
+
+  // A caller signal selects the adapter's background start stage.
+  const stageWithStartRejection = async (
+    sandbox: object,
+    foreground = false,
+  ) => {
+    const ensure = jest.fn(async () => sandbox);
+    const result = await uploadSandboxFiles(files, ensure, {
+      ...(!foreground && { signal: new AbortController().signal }),
+      retryAfterReconnectOnTransientFailure: true,
+      logContext: context,
+    });
+    const events = (name: string) =>
+      jest
+        .mocked(phLogger.event)
+        .mock.calls.filter(([event]) => event === name)
+        .map(([, fields]) => fields);
+    const logs = [console.warn, console.error]
+      .flatMap((logger) => jest.mocked(logger).mock.calls)
+      .map(([payload]) => JSON.parse(payload));
+    return { ensure, result, events, logs };
+  };
+
+  it("projects a genuine SDK start rejection for the null device", async () => {
+    // Drive the pinned SDK's own Commands.start -> handleRpcError mapping,
+    // replacing only the envd RPC stream; no request leaves the test.
+    const { ConnectError, Code } = jest.requireActual(
+      require.resolve("@connectrpc/connect", {
+        paths: [realpathSync(require.resolve("e2b"))],
+      }),
+    );
+    const sandbox = new Sandbox({
+      sandboxId: "workspace-test",
+      envdVersion: "0.4.0",
+      apiKey: "e2b_test_offline",
+    });
+    const start = jest.fn(() => ({
+      [Symbol.asyncIterator]: () => ({
+        next: () =>
+          Promise.reject(
+            new ConnectError(
+              devNull.replace(/^\[invalid_argument\] /, ""),
+              Code.InvalidArgument,
+            ),
+          ),
+      }),
+    }));
+    (sandbox.commands as unknown as { rpc: unknown }).rpc = { start };
+    sandbox.getMetrics = jest.fn().mockResolvedValue([]);
+    await expect(
+      sandbox.commands.run("true", { background: true }),
+    ).rejects.toBeInstanceOf(InvalidArgumentError);
+    start.mockClear();
+
+    const { ensure, result, events, logs } =
+      await stageWithStartRejection(sandbox);
+
+    expect(ensure).toHaveBeenCalledTimes(1);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(start.mock.calls[0][0]).toMatchObject({
+      process: { args: ["-l", "-c", "true"] },
+    });
+    expect(result.failedCount).toBe(files.length);
+    expect(getSandboxUploadFailureMetadata(result)).toMatchObject({
+      upload_failure_phase: "readiness",
+      upload_failure_readiness_probe_reason: "process_start_missing_path",
+      attachment_command_stage: "start",
+      attachment_command_error_kind: "other",
+    });
+    expect(getSandboxUploadFailureMetadata(result)).not.toHaveProperty(
+      "e2b_readiness_missing_path_v1",
+    );
+    expect(getSandboxUploadUserMessage(result)).toBe(
+      "Failed to upload 3 attachments to the computer. Please try again.",
+    );
+    const [diagnostics] = events("sandbox_attachment_failure_diagnostics");
+    expect(diagnostics).toMatchObject({
+      readiness_probe_reason: "process_start_missing_path",
+      e2b_readiness_missing_path_v1: "dev_null",
+    });
+    expect(diagnostics).not.toHaveProperty("e2b_readiness_start_error_kind");
+    expect(logs).toEqual([
+      expect.objectContaining({
+        event: "sandbox_attachment_failure_diagnostics",
+        e2b_readiness_missing_path_v1: "dev_null",
+      }),
+      expect.not.objectContaining({
+        e2b_readiness_missing_path_v1: expect.anything(),
+      }),
+    ]);
+    const [failed] = events("sandbox_attachment_staging_failed");
+    expect(failed).not.toHaveProperty("e2b_readiness_missing_path_v1");
+    expect(
+      JSON.stringify([logs, jest.mocked(phLogger.event).mock.calls]),
+    ).not.toMatch(PRIVACY_CANARY);
+  });
+
+  it.each([
+    ["another operand", startRejection("/private-0-canary/dev"), "other_path"],
+    ["a null-device prefix", startRejection("/dev/null.canary"), "other_path"],
+    ["a null-device suffix", startRejection("/canary/dev/null"), "other_path"],
+    [
+      "a repeated operand",
+      startRejection("/canary: open /dev/null"),
+      undefined,
+    ],
+    [
+      "a repeated terminal cause",
+      startRejection("/dev/null: no such file or directory"),
+      undefined,
+    ],
+    ["an empty operand", startRejection(""), undefined],
+    ["a padded operand", startRejection(" /dev/null"), undefined],
+    ["a control character", startRejection("/dev\u0000/null"), undefined],
+  ])("bounds %s from a genuine SDK error", async (_case, message, expected) => {
+    const run = jest.fn().mockRejectedValue(new InvalidArgumentError(message));
+    const { events, logs, result } = await stageWithStartRejection({
+      commands: { run },
+    });
+
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(getSandboxUploadFailureMetadata(result)).toMatchObject({
+      upload_failure_readiness_probe_reason: "process_start_missing_path",
+      attachment_command_stage: "start",
+    });
+    const [diagnostics] = events("sandbox_attachment_failure_diagnostics");
+    if (expected) {
+      expect(diagnostics.e2b_readiness_missing_path_v1).toBe(expected);
+    } else {
+      expect(diagnostics).not.toHaveProperty("e2b_readiness_missing_path_v1");
+    }
+    expect(
+      JSON.stringify([logs, jest.mocked(phLogger.event).mock.calls]),
+    ).not.toMatch(PRIVACY_CANARY);
+  });
+
+  const accessorMessage = () => {
+    const error = new InvalidArgumentError("fixture");
+    Object.defineProperty(error, "message", { get: () => devNull });
+    return error;
+  };
+  const inheritedMessage = () => {
+    const error = new InvalidArgumentError("fixture");
+    delete (error as { message?: string }).message;
+    return Object.setPrototypeOf(
+      error,
+      Object.create(InvalidArgumentError.prototype, {
+        message: { value: devNull },
+      }),
+    );
+  };
+  const inheritedName = () => {
+    class ForeignError extends Error {}
+    ForeignError.prototype.name = "InvalidArgumentError";
+    return new ForeignError(devNull);
+  };
+
+  it.each([
+    ["a foreign error class", () => new Error(devNull)],
+    ["an inherited SDK name", inheritedName],
+    [
+      "a forged SDK prototype",
+      () =>
+        Object.assign(Object.create(InvalidArgumentError.prototype), {
+          message: devNull,
+        }),
+    ],
+    [
+      "a wrapper around a genuine SDK error",
+      () => new Error(devNull, { cause: new InvalidArgumentError(devNull) }),
+    ],
+    ["an accessor message", accessorMessage],
+    ["an inherited message", inheritedMessage],
+  ])("omits the operand for %s", async (_case, createError) => {
+    const run = jest.fn().mockRejectedValue(createError());
+    const { events, logs, result } = await stageWithStartRejection({
+      commands: { run },
+    });
+
+    expect(getSandboxUploadFailureMetadata(result)).toMatchObject({
+      upload_failure_readiness_probe_reason: "process_start_missing_path",
+      attachment_command_stage: "start",
+    });
+    const [diagnostics] = events("sandbox_attachment_failure_diagnostics");
+    expect(diagnostics).not.toHaveProperty("e2b_readiness_missing_path_v1");
+    expect(
+      JSON.stringify([logs, jest.mocked(phLogger.event).mock.calls]),
+    ).not.toMatch(PRIVACY_CANARY);
+  });
+
+  it.each([
+    [
+      "a prefixed message",
+      false,
+      () => new InvalidArgumentError(`wrapped ${devNull}`),
+      {
+        readiness_probe_reason: "unknown",
+        attachment_command_stage: "start",
+        e2b_readiness_start_error_kind: "invalid_argument",
+      },
+    ],
+    [
+      "a non-Error object",
+      false,
+      () => ({ name: "InvalidArgumentError", message: devNull }),
+      {
+        readiness_probe_reason: "unknown",
+        attachment_command_stage: "start",
+        e2b_readiness_start_error_kind: "invalid_argument",
+      },
+    ],
+    [
+      "a foreground rejection",
+      true,
+      () => new InvalidArgumentError(devNull),
+      {
+        readiness_probe_reason: "process_start_missing_path",
+        attachment_command_stage: "foreground",
+      },
+    ],
+  ])(
+    "omits the operand for %s",
+    async (_case, foreground, createError, existing) => {
+      const run = jest.fn().mockRejectedValue(createError());
+      const { events, logs } = await stageWithStartRejection(
+        { commands: { run } },
+        foreground,
+      );
+      const [diagnostics] = events("sandbox_attachment_failure_diagnostics");
+      expect(diagnostics).toMatchObject(existing);
+      expect(diagnostics).not.toHaveProperty("e2b_readiness_missing_path_v1");
+      expect(
+        JSON.stringify([logs, jest.mocked(phLogger.event).mock.calls]),
+      ).not.toMatch(PRIVACY_CANARY);
+    },
+  );
 });
 
 it("does not grant an extra reconnect after acquisition consumed the batch budget", async () => {

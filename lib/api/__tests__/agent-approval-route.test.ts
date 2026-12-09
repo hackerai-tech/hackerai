@@ -60,6 +60,7 @@ jest.mock("@/lib/auth/get-user-id", () => ({
 
 jest.mock("@/lib/db/actions", () => ({
   getChatById: mockGetChatById,
+  getChatStatusForBackend: mockGetChatById,
 }));
 
 jest.mock("@/lib/chat/agent-approval-authorization", () => ({
@@ -243,6 +244,10 @@ describe("agent approval route", () => {
       request(),
     );
     expect(response.status).toBe(409);
+    expect(mockRunsRetrieve).toHaveBeenCalledWith(
+      "run-1",
+      expect.objectContaining({ prepareData: expect.any(Function) }),
+    );
     expect(mockSignApprovalInput).not.toHaveBeenCalled();
   });
 });

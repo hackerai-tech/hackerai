@@ -1532,4 +1532,93 @@ describe("interact_terminal_session — PTY action dispatch", () => {
       expect(output.result.error).not.toMatch(/may still be running/);
     }
   });
+
+  test("omits rawSnapshot when output has no ANSI codes and caps ANSI rawSnapshot to 32 KiB", async () => {
+    const e2b = makeFakeE2BSandbox();
+    const handle = makeFakeHandle();
+    const { context } = makeContext({ sandbox: e2b });
+    const sessionId = await createSession(context, handle);
+    const tool = createInteractTerminalSession(context);
+
+    // Plain ANSI-free output should omit rawSnapshot entirely (identical to sessionSnapshot).
+    handle.emit(new TextEncoder().encode("plain line 1\nplain line 2\n"));
+    await new Promise((r) => setTimeout(r, 10));
+
+    const plainView = (await runTool(tool, {
+      action: "view",
+      session: sessionId,
+    })) as { result: Record<string, unknown> };
+    expect(plainView.result.sessionSnapshot).toContain("plain line 1");
+    expect(plainView.result).not.toHaveProperty("rawSnapshot");
+
+    const plainWait = (await runTool(tool, {
+      action: "wait",
+      session: sessionId,
+      timeout: 0.05,
+    })) as { result: Record<string, unknown> };
+    expect(plainWait.result).not.toHaveProperty("rawSnapshot");
+
+    // Large ANSI-colored output (> 64 KiB) should retain rawSnapshot capped at <= 32 KiB UTF-8.
+    const ansiChunk =
+      "\x1b[32m✓ scan-result-😀-line-padding-0123456789\x1b[0m\n".repeat(1_500);
+    expect(Buffer.byteLength(ansiChunk, "utf8")).toBeGreaterThan(64 * 1024);
+    handle.emit(new TextEncoder().encode(ansiChunk));
+    await new Promise((r) => setTimeout(r, 10));
+
+    const ansiView = (await runTool(tool, {
+      action: "view",
+      session: sessionId,
+    })) as { result: { rawSnapshot?: string; sessionSnapshot: string } };
+    expect(typeof ansiView.result.rawSnapshot).toBe("string");
+    expect(
+      Buffer.byteLength(ansiView.result.rawSnapshot!, "utf8"),
+    ).toBeLessThanOrEqual(32 * 1024);
+    expect(ansiView.result.rawSnapshot).toContain("\x1b[32m");
+    expect(ansiView.result.rawSnapshot).not.toContain("\uFFFD");
+
+    // Model output must still omit rawSnapshot.
+    const modelOutput = await (tool.toModelOutput as any)({ output: ansiView });
+    expect(JSON.parse(modelOutput.value).result).not.toHaveProperty(
+      "rawSnapshot",
+    );
+  });
+
+  test("does not re-stream full prior ring buffer as data-terminal on repeated send/wait/view calls", async () => {
+    const e2b = makeFakeE2BSandbox();
+    const handle = makeFakeHandle();
+    const { context, writerWrites } = makeContext({ sandbox: e2b });
+    const sessionId = await createSession(context, handle);
+    const tool = createInteractTerminalSession(context);
+
+    // Fill buffer with 64 KiB and consume via an initial wait.
+    const initialBulk = "initial-output-line-0123456789abcdef\n".repeat(2_000);
+    handle.emit(new TextEncoder().encode(initialBulk));
+    await new Promise((r) => setTimeout(r, 10));
+    await runTool(tool, { action: "wait", session: sessionId, timeout: 0.05 });
+
+    // Clear recorded stream writes; subsequent view/wait/send must NOT replay the 64 KiB buffer.
+    writerWrites.length = 0;
+
+    await runTool(tool, { action: "view", session: sessionId });
+    const viewTerminalWrites = writerWrites.filter(
+      (w: any) => w?.type === "data-terminal",
+    );
+    expect(viewTerminalWrites).toHaveLength(0);
+
+    await runTool(tool, { action: "wait", session: sessionId, timeout: 0.05 });
+    const waitTerminalBytes = writerWrites
+      .filter((w: any) => w?.type === "data-terminal")
+      .reduce((sum, w: any) => sum + String(w.data?.terminal ?? "").length, 0);
+    expect(waitTerminalBytes).toBe(0);
+
+    await runTool(tool, {
+      action: "send",
+      session: sessionId,
+      input: "whoami\n",
+    });
+    const sendTerminalBytes = writerWrites
+      .filter((w: any) => w?.type === "data-terminal")
+      .reduce((sum, w: any) => sum + String(w.data?.terminal ?? "").length, 0);
+    expect(sendTerminalBytes).toBe(0);
+  });
 });

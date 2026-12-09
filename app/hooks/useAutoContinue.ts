@@ -40,7 +40,6 @@ export function useAutoContinue({
   chatMode,
   sendMessage,
   hasManuallyStoppedRef,
-  todos,
   sandboxPreference,
   agentPermissionMode,
   selectedModel,
@@ -59,7 +58,6 @@ export function useAutoContinue({
   );
   const lastProcessedIndexRef = useRef(0);
 
-  const todosRef = useLatestRef(todos);
   const sendMessageRef = useLatestRef(sendMessage);
   const sandboxPreferenceRef = useLatestRef(sandboxPreference);
   const agentPermissionModeRef = useLatestRef(agentPermissionMode);
@@ -189,7 +187,6 @@ export function useAutoContinue({
               mode: chatMode,
               isAutoContinue: true,
               isAutomaticContinuation: true,
-              todos: todosRef.current,
               sandboxPreference: sandboxPreferenceRef.current,
               agentPermissionMode: agentPermissionModeRef.current,
               selectedModel: selectedModelRef.current,
@@ -216,7 +213,6 @@ export function useAutoContinue({
     setIsAutoContinuing,
     setIsAutoResuming,
     sendMessageRef,
-    todosRef,
     sandboxPreferenceRef,
     agentPermissionModeRef,
     selectedModelRef,

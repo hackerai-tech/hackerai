@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -16,8 +16,27 @@ import {
   type NetworkSettings,
   type NetworkPolicy,
 } from "@/lib/cloud-network/policy";
-import { usePostHog } from "posthog-js/react";
+import {
+  captureQueuedAuthenticatedEvent,
+  getIdentifiedAnalyticsUserId,
+  getPermittedAnalyticsUserId,
+  subscribeAuthenticatedAnalytics,
+} from "@/lib/analytics/client";
 import { toast } from "sonner";
+
+// The dedupe key feeds a deterministic PostHog event UUID, so it must be unique
+// per mount across page loads and tabs while staying stable for retries.
+function createViewKey(): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  if (uuid) return `view-${uuid}`;
+  return `view-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function getAnalyticsReadinessSnapshot() {
+  const permitted = getPermittedAnalyticsUserId();
+  if (!permitted) return "";
+  return `${permitted}:${getIdentifiedAnalyticsUserId() ?? ""}`;
+}
 
 export function CloudNetworkSettings() {
   const [saved, setSaved] = useState<NetworkSettings | null>(null);
@@ -26,7 +45,14 @@ export function CloudNetworkSettings() {
   const [operation, setOperation] = useState<"save" | "reload" | null>(null);
   const busy = operation !== null;
   const [error, setError] = useState("");
-  const posthog = usePostHog();
+  const analyticsReadiness = useSyncExternalStore(
+    subscribeAuthenticatedAnalytics,
+    getAnalyticsReadinessSnapshot,
+    () => "",
+  );
+  const viewKeyRef = useRef<string | null>(null);
+  const capturedViewRef = useRef(false);
+
   function adopt(value: NetworkSettings) {
     setSaved(value);
     setMode(value.policy.mode);
@@ -46,9 +72,22 @@ export function CloudNetworkSettings() {
         if (!controller.signal.aborted)
           setError("Could not load cloud network settings. Reload to retry.");
       });
-    posthog?.capture("cloud_network_settings_viewed");
     return () => controller.abort();
-  }, [posthog]);
+  }, []);
+  // Retain the view event until authenticated analytics is permitted/ready so
+  // opening Agents while PostHog is still initializing does not drop the view.
+  useEffect(() => {
+    if (!analyticsReadiness || capturedViewRef.current) return;
+    viewKeyRef.current ??= createViewKey();
+    if (
+      captureQueuedAuthenticatedEvent({
+        event: "cloud_network_settings_viewed",
+        dedupeKey: viewKeyRef.current,
+      })
+    ) {
+      capturedViewRef.current = true;
+    }
+  }, [analyticsReadiness]);
   // Only poll while the server owns an update. Keep edits locked so refreshing
   // its status cannot replace an unsaved draft, and bound abandoned updates.
   useEffect(() => {

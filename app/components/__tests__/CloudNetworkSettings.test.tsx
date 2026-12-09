@@ -5,13 +5,33 @@ import {
   waitFor,
   act,
 } from "@testing-library/react";
+import React from "react";
 import { CloudNetworkSettings } from "../CloudNetworkSettings";
 import { toast } from "sonner";
 jest.mock("sonner", () => ({ toast: { success: jest.fn() } }));
-const capture = jest.fn();
-// Stable provider identity prevents an unrelated provider replacement from remounting the effect.
-const posthog = { capture };
-jest.mock("posthog-js/react", () => ({ usePostHog: () => posthog }));
+const captureQueuedAuthenticatedEvent = jest.fn(() => true);
+let permittedAnalyticsUserId: string | null = "user_1";
+let identifiedAnalyticsUserId: string | null = "user_1";
+const analyticsListeners = new Set<() => void>();
+const notifyAnalyticsListeners = () => {
+  analyticsListeners.forEach((listener) => listener());
+};
+
+jest.mock("@/lib/analytics/client", () => ({
+  captureQueuedAuthenticatedEvent: (
+    ...args: Parameters<
+      typeof import("@/lib/analytics/client").captureQueuedAuthenticatedEvent
+    >
+  ) => captureQueuedAuthenticatedEvent(...args),
+  getPermittedAnalyticsUserId: () => permittedAnalyticsUserId,
+  getIdentifiedAnalyticsUserId: () => identifiedAnalyticsUserId,
+  subscribeAuthenticatedAnalytics: (listener: () => void) => {
+    analyticsListeners.add(listener);
+    return () => {
+      analyticsListeners.delete(listener);
+    };
+  },
+}));
 const fetchMock = jest.fn();
 const saved = {
   policy: { mode: "restricted", allow: ["api.example.test"] },
@@ -21,11 +41,104 @@ const saved = {
 const response = (body: unknown, ok = true) => ({ ok, json: async () => body });
 beforeEach(() => {
   jest.clearAllMocks();
+  captureQueuedAuthenticatedEvent.mockReset();
+  captureQueuedAuthenticatedEvent.mockReturnValue(true);
+  permittedAnalyticsUserId = "user_1";
+  identifiedAnalyticsUserId = "user_1";
+  analyticsListeners.clear();
   fetchMock.mockReset();
   global.fetch = fetchMock;
   fetchMock.mockResolvedValue(response(saved));
 });
 afterEach(() => jest.useRealTimers());
+it("captures cloud_network_settings_viewed via captureQueuedAuthenticatedEvent on mount", async () => {
+  render(<CloudNetworkSettings />);
+  await screen.findByLabelText("Allowed destinations");
+  expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledTimes(1);
+  expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledWith(
+    expect.objectContaining({
+      event: "cloud_network_settings_viewed",
+      dedupeKey: expect.any(String),
+    }),
+  );
+});
+
+it("retains the view event until analytics becomes permitted and captures once without leaking on unmount", async () => {
+  permittedAnalyticsUserId = null;
+  identifiedAnalyticsUserId = null;
+
+  const first = render(<CloudNetworkSettings />);
+  await screen.findByLabelText("Allowed destinations");
+  expect(captureQueuedAuthenticatedEvent).not.toHaveBeenCalled();
+
+  act(() => {
+    permittedAnalyticsUserId = "user_1";
+    notifyAnalyticsListeners();
+  });
+
+  expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledTimes(1);
+  expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledWith(
+    expect.objectContaining({
+      event: "cloud_network_settings_viewed",
+      dedupeKey: expect.any(String),
+    }),
+  );
+
+  // Subsequent readiness notifications (e.g. after PostHog identify completes) do not duplicate the view.
+  act(() => {
+    identifiedAnalyticsUserId = "user_1";
+    notifyAnalyticsListeners();
+  });
+  expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledTimes(1);
+  first.unmount();
+
+  // Unmounting before analytics becomes permitted never emits a stale view.
+  captureQueuedAuthenticatedEvent.mockClear();
+  permittedAnalyticsUserId = null;
+  identifiedAnalyticsUserId = null;
+  const second = render(<CloudNetworkSettings />);
+  await screen.findByLabelText("Allowed destinations");
+  second.unmount();
+  act(() => {
+    permittedAnalyticsUserId = "user_1";
+    notifyAnalyticsListeners();
+  });
+  expect(captureQueuedAuthenticatedEvent).not.toHaveBeenCalled();
+});
+
+it("uses a distinct view dedupe key per mount and keeps it stable across retries", async () => {
+  captureQueuedAuthenticatedEvent.mockReturnValueOnce(false);
+  const first = render(<CloudNetworkSettings />);
+  await screen.findByLabelText("Allowed destinations");
+  act(() => {
+    identifiedAnalyticsUserId = "user_1:identified";
+    notifyAnalyticsListeners();
+  });
+  expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledTimes(2);
+  const [firstAttempt, retry] = captureQueuedAuthenticatedEvent.mock
+    .calls as unknown as [{ dedupeKey: string }][];
+  expect(retry[0].dedupeKey).toBe(firstAttempt[0].dedupeKey);
+  first.unmount();
+
+  // A fresh module instance (another page load or tab) must not reuse the
+  // earlier key, which would collapse both views into one PostHog UUID.
+  let FreshCloudNetworkSettings!: typeof CloudNetworkSettings;
+  jest.isolateModules(() => {
+    // Share the renderer's React so hooks work in the fresh module registry.
+    jest.doMock("react", () => React);
+    FreshCloudNetworkSettings = (
+      require("../CloudNetworkSettings") as typeof import("../CloudNetworkSettings")
+    ).CloudNetworkSettings;
+  });
+  render(<FreshCloudNetworkSettings />);
+  await screen.findByLabelText("Allowed destinations");
+  const calls = captureQueuedAuthenticatedEvent.mock.calls as unknown as [
+    { dedupeKey: string },
+  ][];
+  expect(calls).toHaveLength(3);
+  expect(calls[2][0].dedupeKey).not.toBe(firstAttempt[0].dedupeKey);
+});
+
 it("loads and edits the workspace allowlist and only reports applied after server verification", async () => {
   render(<CloudNetworkSettings />);
   const field = await screen.findByLabelText("Allowed destinations");

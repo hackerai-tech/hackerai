@@ -117,3 +117,71 @@ it("shows progress only while streaming and nothing for a stopped call", () => {
   expect(screen.queryByText("Saving Agent assessment")).toBeNull();
   expect(screen.queryByText("Agent assessment saved")).toBeNull();
 });
+
+it("notifies mounted finding views only when a retest start or completion actually saves", () => {
+  const {
+    subscribeFindingRetestChanges,
+  } = require("@/lib/findings/retest-events");
+  const changed = jest.fn();
+  const unsubscribe = subscribeFindingRetestChanges(changed);
+  try {
+    const part = (state: string, toolCallId: string, output?: unknown) => ({
+      toolCallId,
+      state,
+      input: completeInput,
+      output,
+    });
+    const { rerender } = render(
+      <FindingRetestToolHandler
+        status="streaming"
+        toolName="start_finding_retest"
+        part={part("input-available", "t-start")}
+      />,
+    );
+    expect(changed).not.toHaveBeenCalled();
+
+    rerender(
+      <FindingRetestToolHandler
+        status="ready"
+        toolName="start_finding_retest"
+        part={part("output-available", "t-start", {
+          success: true,
+          retest_id: "r1",
+        })}
+      />,
+    );
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(changed).toHaveBeenLastCalledWith("finding-1");
+
+    render(
+      <FindingRetestToolHandler
+        status="ready"
+        toolName="complete_finding_retest"
+        part={part("output-available", "t-complete", {
+          success: true,
+          retest_id: "r1",
+        })}
+      />,
+    );
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(changed).toHaveBeenLastCalledWith("finding-1");
+
+    changed.mockClear();
+    for (const [toolName, output] of [
+      ["start_finding_retest", { success: false, error: "busy" }],
+      ["complete_finding_retest", { success: false, error: "validation" }],
+      ["get_finding_retests", { success: true, retests: [] }],
+    ] as const) {
+      render(
+        <FindingRetestToolHandler
+          status="ready"
+          toolName={toolName}
+          part={part("output-available", `t-${toolName}`, output)}
+        />,
+      );
+    }
+    expect(changed).not.toHaveBeenCalled();
+  } finally {
+    unsubscribe();
+  }
+});

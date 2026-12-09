@@ -1204,6 +1204,7 @@ describe("passive fresh Agent GET screenshot", () => {
         capturedAt: expect.any(Number),
         browserSessionName: "default",
       },
+      frameHash: expect.stringMatching(/^[a-f0-9]{64}$/),
       now: expect.any(Number),
     });
     expect(body.frame.capturedAt).toBeGreaterThanOrEqual(before);
@@ -1954,7 +1955,7 @@ describe("GET status wait progress", () => {
   };
   const timeout = () =>
     new TimeoutError("PRIVATE deadline https://private.invalid/?token=PRIVATE");
-  // Literal copies of the texts pinned e2b 2.52.1 appends after its private
+  // Literal copies of the texts pinned e2b 2.67.1 appends after its private
   // transport message as `${message}: ${text}` when it builds a TimeoutError.
   const SDK_TEXTS = {
     rpc_deadline:
@@ -1962,7 +1963,7 @@ describe("GET status wait progress", () => {
     rpc_canceled:
       "This error is likely due to exceeding 'requestTimeoutMs'. You can pass the request timeout value as an option when making the request.",
     sandbox_unavailable:
-      "This error is likely due to sandbox timeout. You can modify the sandbox timeout by passing 'timeoutMs' when starting the sandbox or calling '.setTimeout' on the sandbox with the desired timeout.",
+      "The sandbox was killed or reached its timeout. You can modify the sandbox timeout by passing 'timeoutMs' when starting the sandbox or calling '.setTimeout' on the sandbox with the desired timeout.",
     sandbox_gone:
       "The sandbox was killed or reached its end of life while the request was in flight.",
   } as const;
@@ -2030,6 +2031,13 @@ describe("GET status wait progress", () => {
       expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|hp1|\/dev\/shm/);
     },
   );
+
+  it("copies texts the installed SDK still produces", () => {
+    const { readFileSync } = require("node:fs") as typeof import("node:fs");
+    const sdk = readFileSync(require.resolve("e2b"), "utf8");
+    for (const text of Object.values(SDK_TEXTS))
+      expect(sdk).toContain(JSON.stringify(text).slice(1, -1));
+  });
 
   describe("SDK timeout origin", () => {
     const originOf = (fields: Record<string, unknown>) =>
@@ -3016,7 +3024,7 @@ describe("GET status wait progress", () => {
       expect(bridgePair(fields)).toEqual([]);
     });
 
-    it("leaves the POST resume bridge run and its timeout unopted", async () => {
+    it("skips the frame bridge on POST resume and leaves POST viewport bridge timeouts unopted", async () => {
       const bridgeOptions: Array<Record<string, unknown> | undefined> = [];
       const input = {
         pid: 2,
@@ -3047,7 +3055,8 @@ describe("GET status wait progress", () => {
         };
       });
 
-      const response = await post(
+      // POST resume passes freshScreenshotOnly: true, so it never calls frame_bridge.
+      const resumeResponse = await post(
         postRequest({
           action: "resume",
           browserSessionName: "default",
@@ -3055,16 +3064,31 @@ describe("GET status wait progress", () => {
         }),
         routeContext(),
       );
+      expect(resumeResponse.status).toBe(503);
+      expect(bridgeOptions).toHaveLength(0);
 
-      expect(response.status).toBe(503);
+      // POST viewport still uses frame_bridge unopted without emitting the GET-only pair.
+      jest.mocked(phLogger.info).mockClear();
+      const viewportResponse = await post(
+        postRequest({
+          action: "viewport",
+          grant: "g".repeat(32),
+          width: 800,
+          height: 600,
+        }),
+        routeContext(),
+      );
+      expect(viewportResponse.status).toBe(503);
       expect(bridgeOptions.length).toBeGreaterThan(0);
       for (const options of bridgeOptions)
         expect(options).toEqual({ user: "root", timeoutMs: 8_000 });
       const { event, fields } = loggedEvent();
       expect(event).toBe("agent_browser_preview_post_unavailable");
       expect(fields).toMatchObject({
-        capture_stage: "frame_bridge",
-        capture_error_kind: "timeout",
+        action: "viewport",
+        failure_stage: "resize_viewport",
+        viewport_failure_phase: "capture_frame",
+        viewport_error_kind: "timeout",
       });
       expect(bridgePair(fields)).toEqual([]);
       expect(JSON.stringify(fields)).not.toMatch(LEAKED);

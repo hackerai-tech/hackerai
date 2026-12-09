@@ -91,7 +91,10 @@ describe("reconcileGoal step observation", () => {
     const { steps, outcome } = await observe();
     expect(outcome).toEqual({ status: "fulfilled", value: activeGoal });
     expect(steps).toEqual(["get_goal", "retrieve_run"]);
-    expect(retrieve).toHaveBeenCalledWith("run-1");
+    expect(retrieve).toHaveBeenCalledWith(
+      "run-1",
+      expect.objectContaining({ prepareData: expect.any(Function) }),
+    );
     expect(mutation).not.toHaveBeenCalled();
     expect(clear).not.toHaveBeenCalled();
   });

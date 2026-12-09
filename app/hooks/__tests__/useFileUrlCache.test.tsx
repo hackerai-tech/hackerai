@@ -73,27 +73,27 @@ describe("signed URL cache lifetime", () => {
     expect(result.current.getCachedUrl("file-0")).toBeNull();
   });
 
-  it("also expires prefetched image URLs and permits refetching them", async () => {
+  it("also expires loaded image URLs and permits refetching them", async () => {
     const now = jest.spyOn(Date, "now").mockReturnValue(receivedAt);
     const url = "https://files.example/image?X-Amz-Expires=2400";
     mockFetch.mockResolvedValue({ "file-0": url });
-    const { result, rerender } = renderHook(
-      ({ messages }) => useFileUrlCache(messages),
-      { initialProps: { messages: images(1) } },
-    );
-    await waitFor(() =>
-      expect(result.current.getCachedUrl("file-0")).toBe(url),
-    );
+    const { result } = renderHook(() => useFileUrlCache(images(1)));
+    await act(async () => {
+      await expect(result.current.loadImageUrl("file-0")).resolves.toBe(url);
+    });
+    expect(result.current.getCachedUrl("file-0")).toBe(url);
     now.mockReturnValue(receivedAt + 39 * 60_000);
     expect(result.current.getCachedUrl("file-0")).toBeNull();
     mockFetch.mockResolvedValue({
       "file-0": "https://files.example/refreshed",
     });
-    rerender({ messages: images(1) });
-    await waitFor(() =>
-      expect(result.current.getCachedUrl("file-0")).toBe(
+    await act(async () => {
+      await expect(result.current.loadImageUrl("file-0")).resolves.toBe(
         "https://files.example/refreshed",
-      ),
+      );
+    });
+    expect(result.current.getCachedUrl("file-0")).toBe(
+      "https://files.example/refreshed",
     );
   });
 
@@ -110,11 +110,21 @@ describe("signed URL cache lifetime", () => {
   );
 });
 
-describe("image URL prefetching", () => {
+describe("on-demand image URL loading", () => {
   beforeEach(() => {
     mockFetch.mockReset();
     mockFetchOne.mockReset();
     mockAuth = { isAuthenticated: true, isLoading: false };
+  });
+
+  it("does not eagerly prefetch image URLs across chat history on mount", async () => {
+    mockFetch.mockImplementation(async (args: { fileIds: string[] }) =>
+      urlsFor(args, "https://example.com"),
+    );
+    renderHook(() => useFileUrlCache(images(101)));
+    await flush();
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(mockFetchOne).not.toHaveBeenCalled();
   });
 
   it.each([false, true])(
@@ -136,34 +146,40 @@ describe("image URL prefetching", () => {
       );
       mockAuth = { isAuthenticated: true, isLoading: false };
       rerender({ messages: images(1) });
-      await waitFor(() =>
-        expect(result.current.getCachedUrl("file-0")).toBe(
+      await act(async () => {
+        await expect(result.current.loadImageUrl("file-0")).resolves.toBe(
           "https://example.com/image",
-        ),
+        );
+      });
+      expect(result.current.getCachedUrl("file-0")).toBe(
+        "https://example.com/image",
       );
     },
   );
 
   it("pauses reads while an authenticated session refreshes its rejected token", async () => {
     mockAuth = { isAuthenticated: true, isLoading: false, isRefreshing: true };
-    const { rerender } = renderHook(
-      ({ messages }) => useFileUrlCache(messages),
-      { initialProps: { messages: images(1) } },
+    const { result } = renderHook(() => useFileUrlCache(images(2)));
+    await expect(result.current.loadImageUrl("file-0")).rejects.toThrow(
+      expect.objectContaining({ name: "AbortError" }),
     );
-    rerender({ messages: images(2) });
     await flush();
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it("requests each image once under StrictMode effect replay", async () => {
+  it("requests each image once under StrictMode when loaded in the same tick", async () => {
     mockFetch.mockResolvedValue({ "file-0": "https://example.com/current" });
     const { result } = renderHook(() => useFileUrlCache(images(1)), {
       reactStrictMode: true,
     });
-    await waitFor(() =>
-      expect(result.current.getCachedUrl("file-0")).toBe(
-        "https://example.com/current",
-      ),
+    await act(async () => {
+      await Promise.all([
+        result.current.loadImageUrl("file-0"),
+        result.current.loadImageUrl("file-0"),
+      ]);
+    });
+    expect(result.current.getCachedUrl("file-0")).toBe(
+      "https://example.com/current",
     );
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
@@ -177,6 +193,12 @@ describe("image URL prefetching", () => {
       ({ messages }) => useFileUrlCache(messages),
       { initialProps: { messages: images(101) } },
     );
+    const requestAll = () => {
+      for (let i = 0; i < 101; i++) {
+        void result.current.loadImageUrl(`file-${i}`).catch(() => {});
+      }
+    };
+    requestAll();
     await flush();
     expect(mockFetch).toHaveBeenCalledTimes(3);
     const old = mockFetch.mock.calls.map(([args]) => args);
@@ -184,6 +206,7 @@ describe("image URL prefetching", () => {
     rerender({ messages: images(101) });
     mockAuth = { isAuthenticated: true, isLoading: false };
     rerender({ messages: images(101) });
+    requestAll();
     await flush();
     expect(mockFetch).toHaveBeenCalledTimes(6);
 
@@ -191,7 +214,7 @@ describe("image URL prefetching", () => {
       old.forEach((args, i) => held[i](urlsFor(args, "https://old"))),
     );
     expect(result.current.getCachedUrl("file-0")).toBeNull();
-    rerender({ messages: images(101) });
+    requestAll();
     await flush();
     expect(mockFetch).toHaveBeenCalledTimes(6);
 
@@ -208,10 +231,13 @@ describe("image URL prefetching", () => {
   });
 
   it("drops requests that have not left yet when authentication is lost", async () => {
-    const { rerender } = renderHook(
+    const { result, rerender } = renderHook(
       ({ messages }) => useFileUrlCache(messages),
       { initialProps: { messages: images(3) } },
     );
+    void result.current.loadImageUrl("file-0").catch(() => {});
+    void result.current.loadImageUrl("file-1").catch(() => {});
+    void result.current.loadImageUrl("file-2").catch(() => {});
     mockAuth = { isAuthenticated: false, isLoading: false };
     rerender({ messages: images(3) });
     await flush();
@@ -224,13 +250,11 @@ describe("image URL prefetching", () => {
       .mockImplementation(async (args: { fileIds: string[] }) =>
         urlsFor(args, "https://example.com"),
       );
-    const { result, rerender } = renderHook(
-      ({ messages }) => useFileUrlCache(messages),
-      { initialProps: { messages: images(1) } },
-    );
+    const { result } = renderHook(() => useFileUrlCache(images(3)));
+    void result.current.loadImageUrl("file-0").catch(() => {});
     await flush();
-    for (const count of [2, 3, 3, 3]) {
-      rerender({ messages: images(count) });
+    for (const id of ["file-1", "file-2", "file-2"]) {
+      void result.current.loadImageUrl(id).catch(() => {});
       await flush();
     }
     expect(mockFetch.mock.calls.map(([args]) => args.fileIds)).toEqual([
@@ -244,31 +268,31 @@ describe("image URL prefetching", () => {
     expect(result.current.getCachedUrl("file-0")).toBeNull();
   });
 
-  it("deduplicates pending images across streaming updates", async () => {
+  it("deduplicates pending images across repeated requests", async () => {
     let resolve!: (value: Record<string, string>) => void;
     mockFetch.mockReturnValue(
       new Promise((r) => {
         resolve = r;
       }),
     );
-    const { result, rerender } = renderHook(
-      ({ messages }) => useFileUrlCache(messages),
-      { initialProps: { messages: images(1) } },
-    );
+    const { result } = renderHook(() => useFileUrlCache(images(1)));
+    void result.current.loadImageUrl("file-0").catch(() => {});
     await flush();
-    for (let i = 0; i < 50; i++) rerender({ messages: images(1) });
+    for (let i = 0; i < 50; i++) {
+      void result.current.loadImageUrl("file-0").catch(() => {});
+    }
     await flush();
     expect(mockFetch).toHaveBeenCalledTimes(1);
     await act(async () => resolve({ "file-0": "https://example.com/image" }));
     expect(result.current.getCachedUrl("file-0")).toBe(
       "https://example.com/image",
     );
-    rerender({ messages: images(1) });
+    void result.current.loadImageUrl("file-0").catch(() => {});
     await flush();
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
-  it("splits large histories into batches of 50 and recovers a failed batch file by file", async () => {
+  it("splits large batches of 101 IDs into batches of 50 and recovers a failed batch file by file", async () => {
     mockFetch
       .mockImplementationOnce(async (args: { fileIds: string[] }) =>
         urlsFor(args, "https://batch"),
@@ -282,10 +306,10 @@ describe("image URL prefetching", () => {
     );
     const log = jest.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const { result, rerender } = renderHook(
-        ({ messages }) => useFileUrlCache(messages),
-        { initialProps: { messages: images(101) } },
-      );
+      const { result } = renderHook(() => useFileUrlCache(images(101)));
+      for (let i = 0; i < 101; i++) {
+        void result.current.loadImageUrl(`file-${i}`).catch(() => {});
+      }
       await waitFor(() =>
         expect(result.current.getCachedUrl("file-99")).toBe(
           "https://single/file-99",
@@ -303,38 +327,14 @@ describe("image URL prefetching", () => {
       expect(mockFetchOne.mock.calls.map(([args]) => args.fileId)).toEqual(
         Array.from({ length: 50 }, (_, i) => `file-${50 + i}`),
       );
-      rerender({ messages: images(101) });
+      for (let i = 0; i < 101; i++) {
+        void result.current.loadImageUrl(`file-${i}`).catch(() => {});
+      }
       await flush();
       expect(mockFetch).toHaveBeenCalledTimes(3);
       expect(mockFetchOne).toHaveBeenCalledTimes(50);
     } finally {
       log.mockRestore();
     }
-  });
-
-  it("prefetches uploaded images that carry only a file ID, but not local Desktop files", async () => {
-    mockFetch.mockImplementation(async (args: { fileIds: string[] }) =>
-      urlsFor(args, "https://example.com"),
-    );
-    const messages = [
-      {
-        id: "msg",
-        role: "user",
-        parts: [
-          { type: "file", fileId: "upload", mediaType: "image/png" },
-          {
-            type: "file",
-            fileId: "local",
-            storage: "local-desktop",
-            mediaType: "image/png",
-          },
-        ],
-      },
-    ] as unknown as ChatMessage[];
-    renderHook(() => useFileUrlCache(messages));
-    await flush();
-    expect(mockFetch.mock.calls.map(([args]) => args.fileIds)).toEqual([
-      ["upload"],
-    ]);
   });
 });

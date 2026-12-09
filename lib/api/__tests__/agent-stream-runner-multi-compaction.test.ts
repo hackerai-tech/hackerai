@@ -73,6 +73,7 @@ jest.mock("@/lib/chat/auxiliary-vision", () => ({
 
 jest.mock("server-only", () => ({}));
 jest.mock("ai", () => ({
+  APICallError: jest.requireActual("ai").APICallError,
   asSchema: jest.requireActual("ai").asSchema,
   convertToModelMessages: jest.fn(async (messages: UIMessage[]) =>
     messages.map((message) => ({
@@ -496,10 +497,10 @@ describe("resolveAgentModelForImageToolResults", () => {
     ).toBe("model-glm-5.3");
   });
 
-  it("promotes free Agent DeepSeek to its vision route for image tool results", () => {
+  it("keeps free Agent on native DeepSeek 1017 for image tool results", () => {
     expect(
       resolveAgentModelForImageToolResults("agent-model-free", "agent", true),
-    ).toBe("model-deepseek-v4-flash-vision");
+    ).toBe("agent-model-free");
   });
 
   it("does not change Ask routes or multimodal Agent models", () => {
@@ -1857,6 +1858,113 @@ describe("createAgentStream repeated compaction", () => {
         }
         expect(state.finalMessages).toEqual([saved]);
         expect(state.sourceUiMessages).toEqual([saved]);
+      } finally {
+        wrap.mockImplementation(({ model }: any) => model);
+      }
+    },
+  );
+
+  it.each([
+    { mode: "agent", modelName: "model-glm-5.3-flash", recovers: true },
+    { mode: "agent", modelName: "model-glm-5.3-flash-pro", recovers: false },
+    { mode: "ask", modelName: "model-glm-5.3-flash", recovers: false },
+  ])(
+    "admits GLM Flash downloaded-image recovery only for Agent's configured key: $mode/$modelName",
+    async ({ mode, modelName, recovers }) => {
+      const sdk = jest.requireActual("ai");
+      const wrap = jest.mocked(require("ai").wrapLanguageModel);
+      wrap.mockImplementation(sdk.wrapLanguageModel);
+      try {
+        mockGetProviderPromptPressure.mockReturnValue(null);
+        // Declines generic compaction where this file's error mocks admit it.
+        mockCompactModelMessagesInRun.mockResolvedValue(null);
+        const original = uiMessage("original", "Review these screenshots.");
+        const state = initAgentStreamState([original], {
+          usedTokens: 4000,
+          maxTokens: 128000,
+        });
+        const rejected = new sdk.APICallError({
+          message: "Downloaded image content cannot exceed 30 MB",
+          url: "https://openrouter.ai/api/v1/chat/completions",
+          requestBodyValues: {},
+          statusCode: 413,
+        });
+        const doStream = jest
+          .fn()
+          .mockRejectedValueOnce(rejected)
+          .mockImplementation(async () => ({
+            stream: new ReadableStream({
+              start(controller) {
+                controller.close();
+              },
+            }),
+          }));
+        const model = {
+          specificationVersion: "v3",
+          provider: "openrouter",
+          modelId: "z-ai/glm-5.3-flash",
+          supportedUrls: {},
+          doGenerate: jest.fn(),
+          doStream,
+        };
+        const stream = (await createAgentStream(
+          modelName,
+          createTestStreamContext({
+            mode,
+            trackedProvider: { languageModel: () => model },
+            usageTracker: {},
+            summarizationTracker: {
+              hasSummarized: false,
+              summarizationCount: 0,
+              recordSummarization: jest.fn(),
+              recordSummarizationUsage: jest.fn(),
+            },
+          }) as any,
+          state,
+        )) as any;
+        const prepared = await stream.prepareStep({
+          steps: [],
+          messages: [{ role: "user", content: "Review these screenshots." }],
+        });
+        const images = Array.from({ length: 14 }, (_, i) => ({
+          type: "file",
+          mediaType: "image/png",
+          data: new URL(`https://files.example.test/u/img-${i + 1}.png`),
+        }));
+        const params = {
+          prompt: [
+            { role: "system", content: "system" },
+            {
+              role: "user",
+              content: [{ type: "text", text: "Review these." }, ...images],
+            },
+          ],
+        };
+        const urls = (call: number) =>
+          doStream.mock.calls[call][0].prompt[1].content
+            .filter((part: { type: string }) => part.type === "file")
+            .map((part: { data: URL }) => part.data.href);
+        const wrapped = prepared.model ?? stream.model;
+        if (!recovers) {
+          await expect(wrapped.doStream(params)).rejects.toBe(rejected);
+          expect(doStream).toHaveBeenCalledTimes(1);
+          expect(state.requestSizeRecovery?.imageDownload).toBeUndefined();
+          return;
+        }
+        await wrapped.doStream(params);
+        expect(doStream).toHaveBeenCalledTimes(2);
+        expect(urls(1)).toEqual(images.slice(10).map((part) => part.data.href));
+        expect(state.requestSizeRecovery?.imageDownload).toEqual({
+          stage: "retry_stream_returned",
+          omittedCount: 10,
+          model: "model-glm-5.3-flash",
+        });
+        expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+        // The transcript keeps the originals; later same-model calls keep the cap.
+        expect(state.finalMessages).toEqual([original]);
+        await wrapped.doStream(params);
+        expect(doStream).toHaveBeenCalledTimes(3);
+        expect(urls(2)).toEqual(urls(1));
       } finally {
         wrap.mockImplementation(({ model }: any) => model);
       }

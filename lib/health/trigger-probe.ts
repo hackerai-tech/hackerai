@@ -9,7 +9,7 @@ export type ProbeResult = {
   error?: string;
 };
 const TASK_ID = "agent-health-probe";
-const TIMEOUT_MS = 40_000;
+export const PROBE_TIMEOUT_MS = 40_000;
 const runSchema = z.object({
   id: z.string(),
   taskIdentifier: z.literal(TASK_ID),
@@ -45,7 +45,7 @@ export async function runProbe(
   config: TriggerHealthConfig,
 ): Promise<ProbeResult> {
   const checkedAt = new Date().toISOString();
-  const signal = AbortSignal.timeout(TIMEOUT_MS);
+  const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
   const nonce = randomUUID();
   const headers: Record<string, string> = {
     authorization: `Bearer ${config.token}`,

@@ -29,10 +29,10 @@ const isLocalDesktopFilePart = (part: unknown) => {
   return fields?.type === "file" && fields.storage === "local-desktop";
 };
 
-export const hasRestageableLocalDesktopAttachments = (
-  messages: MessageWithParts[],
+export const hasRestageableLocalDesktopAttachmentsInMessage = (
+  message: MessageWithParts,
 ): boolean =>
-  messages.some((message) =>
+  Boolean(
     message.parts?.some(
       (part) =>
         isLocalDesktopFilePart(part) &&
@@ -40,6 +40,47 @@ export const hasRestageableLocalDesktopAttachments = (
         (getPartFields(part)?.localPath as string).length > 0,
     ),
   );
+
+export const hasRestageableLocalDesktopAttachments = (
+  messages: MessageWithParts[],
+): boolean => messages.some(hasRestageableLocalDesktopAttachmentsInMessage);
+
+/**
+ * Selects only the minimal user message(s) needed on regenerate/retry:
+ * user messages carrying restageable `local-desktop` source paths, plus the
+ * last user message when retrying an unpersisted turn (or when an earlier turn
+ * carries a restageable path so the last user turn stays last). Never uploads
+ * historical assistant messages or tool outputs.
+ */
+export const selectMinimalClientMessagesForRegenerate = <
+  T extends MessageWithParts,
+>(
+  messages: T[],
+  options: { includeLastUserMessage?: boolean } = {},
+): T[] => {
+  let lastUserIndex = -1;
+  let hasRestageableUserMessage = false;
+
+  for (let i = 0; i < messages.length; i += 1) {
+    const message = messages[i];
+    if (message?.role !== "user") continue;
+    lastUserIndex = i;
+    if (hasRestageableLocalDesktopAttachmentsInMessage(message)) {
+      hasRestageableUserMessage = true;
+    }
+  }
+
+  if (!hasRestageableUserMessage && !options.includeLastUserMessage) {
+    return [];
+  }
+
+  return messages.filter(
+    (message, index) =>
+      message?.role === "user" &&
+      (index === lastUserIndex ||
+        hasRestageableLocalDesktopAttachmentsInMessage(message)),
+  );
+};
 
 export const hasUnrestageableLocalDesktopAttachments = (
   messages: MessageWithParts[],

@@ -1,4 +1,19 @@
-import { emitPostHogLog, flushPostHogLogs } from "../logs";
+import { gunzipSync } from "node:zlib";
+import {
+  emitPostHogLog,
+  flushPostHogLogs,
+  prepareOtlpRequestBody,
+} from "../logs";
+
+function decodeOtlpRequestBody(init: RequestInit | undefined): string {
+  const headers = (init?.headers ?? {}) as Record<string, string>;
+  const body = init?.body;
+  if (headers["Content-Encoding"] === "gzip") {
+    expect(body).toBeInstanceOf(Uint8Array);
+    return gunzipSync(body as Uint8Array).toString("utf8");
+  }
+  return String(body);
+}
 
 describe("bounded diagnostic export", () => {
   const originalFetch = global.fetch;
@@ -25,8 +40,8 @@ describe("bounded diagnostic export", () => {
       }),
     ).toBe(true);
     await flushPostHogLogs();
-    return JSON.parse(fetchMock.mock.calls[0][1].body).resourceLogs[0]
-      .scopeLogs[0].logRecords[0].attributes as Array<{
+    return JSON.parse(decodeOtlpRequestBody(fetchMock.mock.calls[0][1]))
+      .resourceLogs[0].scopeLogs[0].logRecords[0].attributes as Array<{
       key: string;
       value: Record<string, unknown>;
     }>;
@@ -114,5 +129,80 @@ describe("bounded diagnostic export", () => {
     expect(
       result.find(({ key }) => key === "throwing")?.value.stringValue,
     ).toContain("unavailable");
+  });
+
+  it("gzips outbound OTLP batches over 512 B with >=70% reduction and exact JSON round-trip", async () => {
+    for (let i = 0; i < 25; i++) {
+      expect(
+        emitPostHogLog({
+          level: i % 5 === 0 ? "warn" : "info",
+          event: "agent_step_completed",
+          body: `Completed step ${i} for chat execution`,
+          attributes: {
+            chatId: `chat_${i}`,
+            mode: "agent",
+            sandboxType: "cloud",
+            region: "us-east-1",
+            durationMs: 120 + i,
+            tokenCount: 1500 + i * 10,
+            posthogDistinctId: "user_bench",
+          },
+        }),
+      ).toBe(true);
+    }
+
+    await flushPostHogLogs();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const headers = init.headers as Record<string, string>;
+    expect(headers["Content-Type"]).toBe("application/json");
+    expect(headers["Content-Encoding"]).toBe("gzip");
+    expect(init.body).toBeInstanceOf(Uint8Array);
+
+    const compressedBytes = (init.body as Uint8Array).byteLength;
+    const rawJson = gunzipSync(init.body as Uint8Array).toString("utf8");
+    const rawBytes = Buffer.byteLength(rawJson, "utf8");
+    const reductionPct = ((rawBytes - compressedBytes) / rawBytes) * 100;
+
+    expect(compressedBytes).toBeLessThan(rawBytes);
+    expect(reductionPct).toBeGreaterThanOrEqual(70);
+
+    const parsed = JSON.parse(rawJson);
+    const records = parsed.resourceLogs[0].scopeLogs[0].logRecords;
+    expect(records).toHaveLength(25);
+    expect(records[0].body.stringValue).toBe(
+      "Completed step 0 for chat execution",
+    );
+    expect(records[24].body.stringValue).toBe(
+      "Completed step 24 for chat execution",
+    );
+  });
+
+  it("leaves payloads at or below 512 B uncompressed and gzips payloads above 512 B", async () => {
+    const atBoundary = "a".repeat(512);
+    const smallResult = await prepareOtlpRequestBody(atBoundary);
+    expect(smallResult).toEqual({ body: atBoundary, gzipped: false });
+
+    const aboveBoundary = JSON.stringify({
+      resourceLogs: [
+        {
+          logRecords: Array.from({ length: 20 }, (_, i) => ({
+            i,
+            msg: "repeated log entry",
+          })),
+        },
+      ],
+    });
+    expect(Buffer.byteLength(aboveBoundary, "utf8")).toBeGreaterThan(512);
+    const largeResult = await prepareOtlpRequestBody(aboveBoundary);
+    expect(largeResult.gzipped).toBe(true);
+    expect(largeResult.body).toBeInstanceOf(Uint8Array);
+    expect((largeResult.body as Uint8Array).byteLength).toBeLessThan(
+      Buffer.byteLength(aboveBoundary, "utf8"),
+    );
+    expect(gunzipSync(largeResult.body as Uint8Array).toString("utf8")).toBe(
+      aboveBoundary,
+    );
   });
 });

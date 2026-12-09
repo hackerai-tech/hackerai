@@ -36,6 +36,8 @@ type FileRecord = {
   size: number;
   auxiliary_vision_description?: string;
   auxiliary_vision_model?: string;
+  image_validated?: boolean;
+  validated_media_type?: string;
 } | null;
 
 const s3StorageRegionValidator = v.union(
@@ -74,6 +76,8 @@ const serviceFileUrlInfoValidator = v.object({
   name: v.string(),
   auxiliaryVisionDescription: v.optional(v.string()),
   auxiliaryVisionModel: v.optional(v.string()),
+  imageValidated: v.optional(v.boolean()),
+  validatedMediaType: v.optional(v.string()),
 });
 
 type ServiceFileUrlInfo = {
@@ -83,6 +87,8 @@ type ServiceFileUrlInfo = {
   name: string;
   auxiliaryVisionDescription?: string;
   auxiliaryVisionModel?: string;
+  imageValidated?: boolean;
+  validatedMediaType?: string;
 };
 
 const MAX_SERVICE_FILE_URL_BATCH_SIZE = 50;
@@ -463,6 +469,12 @@ export const getFileUrlInfosByFileIdsAction = action({
                 name: file.name,
                 auxiliaryVisionDescription: file.auxiliary_vision_description,
                 auxiliaryVisionModel: file.auxiliary_vision_model,
+                ...(file.image_validated !== undefined
+                  ? { imageValidated: file.image_validated }
+                  : {}),
+                ...(file.validated_media_type !== undefined
+                  ? { validatedMediaType: file.validated_media_type }
+                  : {}),
               };
             }
 

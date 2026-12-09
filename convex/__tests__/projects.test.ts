@@ -16,8 +16,13 @@ jest.mock("convex/values", () => ({
     id: jest.fn(() => "id"),
     null: jest.fn(() => "null"),
     string: jest.fn(() => "string"),
+    number: jest.fn(() => "number"),
+    boolean: jest.fn(() => "boolean"),
     optional: jest.fn(() => "optional"),
+    object: jest.fn(() => "object"),
     union: jest.fn(() => "union"),
+    array: jest.fn(() => "array"),
+    literal: jest.fn(() => "literal"),
   },
   ConvexError: class ConvexError extends Error {
     data: unknown;
@@ -37,6 +42,10 @@ jest.mock("../lib/suspensionGuards", () => ({
   assertUserCanAccessChatHistory: jest.fn().mockResolvedValue(undefined),
 }));
 jest.mock("../lib/sidebarChatAttention", () => ({
+  ...(jest.requireActual("../lib/sidebarChatAttention") as Record<
+    string,
+    unknown
+  >),
   getSidebarChatAttention: jest.fn(async (_ctx: unknown, chats: unknown[]) =>
     chats.map(() => ({})),
   ),
@@ -289,27 +298,51 @@ describe("projects", () => {
     expect(projectEq).toHaveBeenNthCalledWith(2, "project_id", "project-1");
   });
 
-  it("paginates project tasks without exposing private chat state", async () => {
-    const page = {
-      page: [{ _id: "task-1", user_id: "user-1", project_id: "project-1" }],
-      isDone: true,
-      continueCursor: "",
+  it("paginates project tasks with strict sidebar projection without exposing private or bulky chat state", async () => {
+    const rawChat = {
+      _id: "task-1",
+      _creationTime: 1,
+      id: "chat-1",
+      title: "Project task",
+      user_id: "user-1",
+      project_id: "project-1",
+      update_time: 100,
+      active_trigger_run_id: "run-1",
+      finish_reason: "stop",
+      default_model_slug: "agent",
+      sandbox_type: "desktop",
+      selected_model: "auto",
+      objective_checkpoint: "private checkpoint",
+      agent_compaction_tally: {
+        total: 2,
+        runId: "finished-run",
+        runCount: 1,
+      },
+      next_actions: {
+        consumed: false,
+        batch: { suggestions: ["Private suggestion"] },
+      },
+      todos: Array.from({ length: 10 }, (_, idx) => ({
+        id: `t-${idx}`,
+        content: `Task step ${idx} verifying access control`,
+        status: "pending",
+      })),
+      agent_approval_grants: Array.from({ length: 15 }, (_, idx) => ({
+        kind: "terminal_command",
+        targetPrefix: `["curl","https://internal.test/${idx}"]`,
+        executable: "curl",
+        argv: ["curl", `https://internal.test/${idx}`],
+      })),
+      active_agent_approval_request: {
+        approvalId: "appr-1",
+        toolCallId: "tool-1",
+        detail: "secret command details",
+      },
     };
     const paginate = jest.fn<any>().mockResolvedValue({
-      ...page,
-      page: page.page.map((chat) => ({
-        ...chat,
-        objective_checkpoint: "private checkpoint",
-        agent_compaction_tally: {
-          total: 2,
-          runId: "finished-run",
-          runCount: 1,
-        },
-        next_actions: {
-          consumed: false,
-          batch: { suggestions: ["Private suggestion"] },
-        },
-      })),
+      page: [rawChat],
+      isDone: true,
+      continueCursor: "",
     });
     const order = jest.fn<any>().mockReturnValue({ paginate });
     const projectEq = jest.fn<any>().mockReturnThis();
@@ -326,12 +359,31 @@ describe("projects", () => {
       },
     };
 
-    await expect(
-      getProjectThreads.handler(ctx as any, {
-        projectId: "project-1" as any,
-        paginationOpts: { cursor: null, numItems: 5 },
-      }),
-    ).resolves.toEqual(page);
+    const result = await getProjectThreads.handler(ctx as any, {
+      projectId: "project-1" as any,
+      paginationOpts: { cursor: null, numItems: 5 },
+    });
+
+    expect(result).toEqual({
+      page: [
+        {
+          _id: "task-1",
+          id: "chat-1",
+          title: "Project task",
+          project_id: "project-1",
+          update_time: 100,
+          active_trigger_run_id: "run-1",
+        },
+      ],
+      isDone: true,
+      continueCursor: "",
+    });
+    const rawBytes = Buffer.byteLength(JSON.stringify(rawChat), "utf8");
+    const projectedBytes = Buffer.byteLength(
+      JSON.stringify(result.page[0]),
+      "utf8",
+    );
+    expect(1 - projectedBytes / rawBytes).toBeGreaterThanOrEqual(0.85);
 
     expect(projectEq).toHaveBeenNthCalledWith(1, "user_id", "user-1");
     expect(projectEq).toHaveBeenNthCalledWith(2, "project_id", "project-1");

@@ -62,6 +62,47 @@ export const saveAuxiliaryVisionDescription = mutation({
   },
 });
 
+/** Mark an owned S3 image as validated so later turns skip re-downloading S3 bytes. */
+export const markImageValidated = mutation({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    fileId: v.id("files"),
+    validatedMediaType: v.string(),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const file = await ctx.db.get(args.fileId);
+    if (!file || file.user_id !== args.userId) {
+      throw new ConvexError({
+        code: "UNAUTHORIZED",
+        message: "File does not belong to user",
+      });
+    }
+    if (!file.s3_key) {
+      throw new ConvexError({
+        code: "INVALID_REQUEST",
+        message: "Only S3-backed files can be marked image-validated",
+      });
+    }
+    const lower = args.validatedMediaType.trim().toLowerCase();
+    const canonicalMediaType = lower === "image/jpg" ? "image/jpeg" : lower;
+    if (!isSupportedImageMediaType(canonicalMediaType)) {
+      throw new ConvexError({
+        code: "INVALID_FILE_TYPE",
+        message: "Validated media type must be a supported image format",
+      });
+    }
+
+    await ctx.db.patch(file._id, {
+      image_validated: true,
+      validated_media_type: canonicalMediaType,
+    });
+    return null;
+  },
+});
+
 /**
  * Delete file from storage by file ID
  */
@@ -353,6 +394,8 @@ const fileForStorageLookupValidator = v.union(
     size: v.number(),
     auxiliary_vision_description: v.optional(v.string()),
     auxiliary_vision_model: v.optional(v.string()),
+    image_validated: v.optional(v.boolean()),
+    validated_media_type: v.optional(v.string()),
   }),
   v.null(),
 );
@@ -376,6 +419,12 @@ const toFileForStorageLookup = (file: Doc<"files"> | null) => {
       : {}),
     ...(file.auxiliary_vision_model !== undefined
       ? { auxiliary_vision_model: file.auxiliary_vision_model }
+      : {}),
+    ...(file.image_validated !== undefined
+      ? { image_validated: file.image_validated }
+      : {}),
+    ...(file.validated_media_type !== undefined
+      ? { validated_media_type: file.validated_media_type }
       : {}),
   };
 };
@@ -498,6 +547,8 @@ export const saveFileToDb = internalMutation({
     trustedServiceGenerated: v.optional(v.boolean()),
     s3Region: v.optional(v.string()),
     s3Bucket: v.optional(v.string()),
+    imageValidated: v.optional(v.boolean()),
+    validatedMediaType: v.optional(v.string()),
   },
   returns: v.id("files"),
   handler: async (ctx, args) => {
@@ -532,6 +583,12 @@ export const saveFileToDb = internalMutation({
         file_token_size: args.fileTokenSize,
         content: args.content,
         is_attached: false,
+        ...(args.imageValidated !== undefined
+          ? { image_validated: args.imageValidated }
+          : {}),
+        ...(args.validatedMediaType !== undefined
+          ? { validated_media_type: args.validatedMediaType }
+          : {}),
       });
       return existing._id;
     }
@@ -565,6 +622,12 @@ export const saveFileToDb = internalMutation({
       file_token_size: args.fileTokenSize,
       content: args.content,
       is_attached: false,
+      ...(args.imageValidated !== undefined
+        ? { image_validated: args.imageValidated }
+        : {}),
+      ...(args.validatedMediaType !== undefined
+        ? { validated_media_type: args.validatedMediaType }
+        : {}),
     });
 
     const doc = await ctx.db.get(fileId);

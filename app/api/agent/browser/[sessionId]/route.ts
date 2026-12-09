@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { after, NextRequest, NextResponse } from "next/server";
 import { api } from "@/convex/_generated/api";
 import { getConvexClient } from "@/lib/db/convex-client";
@@ -43,8 +43,27 @@ export const maxDuration = 30;
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-const json = (body: unknown, status = 200) =>
-  NextResponse.json(body, { status, headers: { "Cache-Control": "no-store" } });
+const json = (
+  body: unknown,
+  status = 200,
+  headers: Record<string, string> = { "Cache-Control": "no-store" },
+) => NextResponse.json(body, { status, headers });
+const FRAME_HASH_RE = /^[a-f0-9]{16,64}$/i;
+
+function parseIfFrameHash(params: URLSearchParams): string | null {
+  const values = params.getAll("ifFrameHash");
+  if (values.length !== 1) return null;
+  const value = values[0];
+  return FRAME_HASH_RE.test(value) ? value.toLowerCase() : null;
+}
+
+function etagMatches(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const normalizedTarget = etag.replace(/^W\//, "");
+  return header
+    .split(",")
+    .some((tag) => tag.trim().replace(/^W\//, "") === normalizedTarget);
+}
 const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
 class BrowserAuthenticationError extends Error {}
 
@@ -218,6 +237,35 @@ function isFailedOpenStatusDeadline(context?: BrowserCaptureFailureContext) {
   );
 }
 
+/**
+ * A fresh status lookup's delivered helper deadline awaiting a response with one held
+ * beside at least one pending connection, after the selected session's older sticky OPEN
+ * that completed with exit 0 and its latest wrapper, an older completed other command
+ * that exited 1: the only scope of the completed-OPEN pre-connect code. A diagnostic
+ * scope, never a route decision.
+ */
+function isCompletedOpenStatusDeadline(context?: BrowserCaptureFailureContext) {
+  return (
+    context?.capture_stage === "stream_status" &&
+    context.capture_error_kind === "command_exit" &&
+    context.capture_command_exit_code === 3 &&
+    context.capture_deadline_phase === "awaiting_response" &&
+    context.capture_open_receipt_status === "recorded" &&
+    context.capture_open_phase === "completed" &&
+    context.capture_open_exit_code === 0 &&
+    context.capture_open_session_matches === true &&
+    context.capture_open_age === "older" &&
+    context.capture_wrapper_action === "other" &&
+    context.capture_wrapper_phase === "completed" &&
+    context.capture_wrapper_exit_code === 1 &&
+    context.capture_wrapper_session_matches === true &&
+    context.capture_wrapper_age === "older" &&
+    context.capture_daemon_socket_queue_version === 1 &&
+    (context.capture_daemon_socket_pending_count ?? 0) >= 1 &&
+    context.capture_daemon_socket_held_count === 1
+  );
+}
+
 const FRESH_STAT_OUTCOMES = new Set([
   "sdk_rejected",
   "size_rejected",
@@ -314,6 +362,8 @@ const unavailableGet = (
       capture_close_proof_failure_v1: closeProofFailure,
       capture_close_proof_publication_v1: closeProofPublication,
       capture_failed_open_listener_queue_v1: failedOpenListenerQueue,
+      // Appended after every other field below, in a slot still left.
+      capture_completed_open_preconnect_held_v1: completedOpenPreconnectHeld,
       capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
       capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
       // A route decision input, not part of the unavailable event.
@@ -462,11 +512,25 @@ const unavailableGet = (
       (stage === "connect_sandbox" &&
         browserSandboxLookupFailureContext(error)) ||
       {};
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const lookupFields = {
       ...bridgeFields,
       // Last and whole: only this GET's own lookup rejection, in slots still left.
       ...(Object.keys(bridgeFields).length + Object.keys(lookup).length <=
         MAX_BROWSER_PREVIEW_LOG_FIELDS && lookup),
+    };
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...lookupFields,
+      // Only a fresh GET's completed-OPEN status deadline, with or without a
+      // negotiated deferral, in a slot left after every other field.
+      ...(stage === "capture_frame" &&
+        (completedOpenPreconnectHeld === "present" ||
+          completedOpenPreconnectHeld === "absent") &&
+        request.nextUrl.searchParams.get("fresh") === "1" &&
+        isCompletedOpenStatusDeadline(captureContext) &&
+        Object.keys(lookupFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_completed_open_preconnect_held_v1:
+            completedOpenPreconnectHeld,
+        }),
     });
     after(async () => {
       try {
@@ -778,11 +842,11 @@ export const GET = withServiceQueryRecovery(async function GET(
       browserSessionName
     )
       return json({ state: "stale" }, 409);
-    if (setupCondition) {
-      recordPreviewPending(request, "setup_only", setupCondition);
-      return json({ state: "loading" }, 202);
-    }
     if (frame === undefined) {
+      if (setupCondition) {
+        recordPreviewPending(request, "setup_only", setupCondition);
+        return json({ state: "loading" }, 202);
+      }
       const response = json(
         {
           state: resolved.session.state,
@@ -794,7 +858,53 @@ export const GET = withServiceQueryRecovery(async function GET(
       if (deferralReason) recordPreviewPending(request, deferralReason);
       return response;
     }
-    return json({ state: resolved.session.state, frame, now: Date.now() });
+    const frameImage = typeof frame.image === "string" ? frame.image : "";
+    const frameHash = createHash("sha256").update(frameImage).digest("hex");
+    const etagDigest = createHash("sha256")
+      .update(
+        JSON.stringify([
+          resolved.session.state,
+          browserSessionName,
+          frame.width ?? 0,
+          frame.height ?? 0,
+          frameHash,
+        ]),
+      )
+      .digest("hex")
+      .slice(0, 32);
+    const etag = `"${etagDigest}"`;
+    const frameHeaders = {
+      ETag: etag,
+      "Cache-Control": "private, no-cache",
+    };
+    if (etagMatches(request.headers?.get?.("if-none-match") ?? null, etag)) {
+      return new NextResponse(null, { status: 304, headers: frameHeaders });
+    }
+    const requestedFrameHash = parseIfFrameHash(query);
+    if (requestedFrameHash && requestedFrameHash === frameHash) {
+      const { image: _omitted, ...frameMeta } = frame;
+      return json(
+        {
+          state: resolved.session.state,
+          frame: frameMeta,
+          frameHash,
+          frameUnchanged: true,
+          now: Date.now(),
+        },
+        200,
+        frameHeaders,
+      );
+    }
+    return json(
+      {
+        state: resolved.session.state,
+        frame,
+        frameHash,
+        now: Date.now(),
+      },
+      200,
+      frameHeaders,
+    );
   } catch (error) {
     const session = resolved.session;
     const activeSessionRead =
@@ -1042,6 +1152,7 @@ export async function POST(
           (context) => {
             captureContext = context;
           },
+          { freshScreenshotOnly: true },
         ),
         startBrowserRelay(
           sandbox,
@@ -1199,6 +1310,7 @@ export async function POST(
         (context) => {
           captureContext = context;
         },
+        { freshScreenshotOnly: true },
       );
       if (Date.now() - frame.capturedAt > 15_000) {
         captureFrameAgeExceeded = true;

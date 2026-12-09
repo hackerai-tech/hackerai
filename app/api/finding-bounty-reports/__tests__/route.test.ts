@@ -24,7 +24,9 @@ class MockResponse {
     return this.body;
   }
   async text() {
-    return this.body as string;
+    return this.body === null || this.body === undefined
+      ? ""
+      : (this.body as string);
   }
 }
 Object.defineProperty(globalThis, "Response", {
@@ -50,9 +52,12 @@ const mockEnabled = jest.fn(),
   mockDownload = jest.fn(),
   mockDecide = jest.fn();
 
-const get = (params: Record<string, string>) =>
+const get = (params: Record<string, string>, ifNoneMatch?: string) =>
   ({
     signal: new AbortController().signal,
+    headers: new Headers(
+      ifNoneMatch ? { "if-none-match": ifNoneMatch } : undefined,
+    ),
     nextUrl: { searchParams: new URLSearchParams(params) },
   }) as unknown as NextRequest;
 const post = (body: unknown) =>
@@ -160,7 +165,7 @@ describe("/api/finding-bounty-reports", () => {
     });
   });
 
-  it("returns the owner's redacted view with derived checks, uncached", async () => {
+  it("returns the owner's redacted view with private ETag revalidation and 304 support", async () => {
     const view = {
       version: 1,
       versions: [1],
@@ -175,7 +180,26 @@ describe("/api/finding-bounty-reports", () => {
       get({ findingId: "f1" }),
     )) as unknown as MockResponse;
     expect(await response.json()).toEqual({ enabled: true, ...view });
-    expect(response.headers).toEqual({ "Cache-Control": "no-store" });
+    expect(response.headers).toEqual({
+      "Cache-Control": "private, no-cache",
+      Vary: "Cookie",
+      ETag: expect.stringMatching(/^W\/"/),
+    });
+
+    const cached = (await route.GET(
+      get({ findingId: "f1" }, response.headers.ETag),
+    )) as unknown as MockResponse;
+    expect(cached.status).toBe(304);
+    expect(cached.headers["Cache-Control"]).toBe("private, no-cache");
+    expect(cached.headers.Vary).toBe("Cookie");
+    expect(await cached.text()).toBe("");
+
+    const unauthorized = new ChatSDKError("unauthorized:auth");
+    jest
+      .spyOn(unauthorized, "toResponse")
+      .mockReturnValue({ status: 401 } as Response);
+    mockAuth.mockRejectedValueOnce(unauthorized);
+    expect((await route.GET(get({ findingId: "f1" }, "*"))).status).toBe(401);
   });
 
   it("validates input before calling the service", async () => {

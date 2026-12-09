@@ -10,12 +10,13 @@ import { ChatSDKError } from "@/lib/errors";
 import { handleAgentRouteError } from "@/lib/api/agent-route-errors";
 import type { AgentApiEndpoint } from "@/lib/api/agent-endpoints";
 import { closeAgentApprovalSession } from "@/lib/api/agent-approval-session";
-import { getChatById, setActiveTriggerRun } from "@/lib/db/actions";
+import { getChatStatusForBackend, setActiveTriggerRun } from "@/lib/db/actions";
 import { withAgentConvexScope } from "@/lib/api/agent-convex";
 
 import { recoverCrashedAgentRun } from "./agent-crash-recovery";
 import { AgentCrashRecoveryReplayLimitError } from "./agent-crash-recovery-error";
 import { createTriggerRunReadDiagnostics } from "./trigger-run-read-diagnostics";
+import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "./trigger-run-retrieve";
 
 type AgentStatusRequestBody = {
   chatId?: unknown;
@@ -80,7 +81,7 @@ const clearTerminalAgentRun = async ({
   // A fresh bounded client: the ownership read's budget is already spent, and
   // a stalled cleanup must still end as a retryable failure before Vercel's.
   withAgentConvexScope("statusTerminalCleanup", async (convex) => {
-    const chat = await getChatById({ id: chatId }, convex);
+    const chat = await getChatStatusForBackend({ id: chatId }, convex);
     if (
       !chat ||
       chat.user_id !== userId ||
@@ -199,7 +200,7 @@ export const createAgentStatusPost =
       // polls again, and nothing about the run is read or changed first.
       const ownedChatId = chatId;
       const chat = await withAgentConvexScope("statusOwnershipRead", (convex) =>
-        getChatById({ id: ownedChatId }, convex),
+        getChatStatusForBackend({ id: ownedChatId }, convex),
       );
       if (!chat) {
         return new NextResponse("Chat not found", { status: 404 });
@@ -230,7 +231,7 @@ export const createAgentStatusPost =
         signal: readAbort.signal,
         // Status, tags and metadata are all this route reads. Skip the SDK's
         // presigned payload/output downloads, which this signal cannot stop.
-        prepareData: <T>(data: T) => data,
+        ...SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS,
       };
       try {
         // A late result or rejection is consumed by the race and ignored. The

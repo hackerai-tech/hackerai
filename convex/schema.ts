@@ -501,6 +501,13 @@ export default defineSchema({
       "active_trigger_run_id",
     ])
     .index("by_user_and_pinned", ["user_id", "pinned_at"])
+    // Staged so deploys do not block on backfilling the large chats table.
+    // Enable it (and switch shared-chat queries to it) once the backfill
+    // completes; staged indexes cannot be queried.
+    .index("by_user_and_share_date", {
+      fields: ["user_id", "share_date"],
+      staged: true,
+    })
     .index("by_share_id", ["share_id"])
     .searchIndex("search_title", {
       searchField: "title",
@@ -1088,6 +1095,8 @@ export default defineSchema({
     content: v.optional(v.string()),
     auxiliary_vision_description: v.optional(v.string()),
     auxiliary_vision_model: v.optional(v.string()),
+    image_validated: v.optional(v.boolean()),
+    validated_media_type: v.optional(v.string()),
     is_attached: v.boolean(),
   })
     .index("by_user_id", ["user_id"])
@@ -1417,6 +1426,10 @@ export default defineSchema({
     // A saved product preference, not consent or eligibility for a data export.
     predictions_enabled: v.optional(v.boolean()),
     require_manual_desktop_resume: v.optional(v.boolean()),
+    // Applies when a cloud workspace is created or resumes; missing is standard.
+    cloud_workspace_size: v.optional(
+      v.union(v.literal("standard"), v.literal("performance")),
+    ),
     model_improvement_enabled: v.optional(v.boolean()),
     model_improvement_updated_at: v.optional(v.number()),
     // Legacy MAX Mode flag retained on historical rows. The feature was
@@ -2031,6 +2044,11 @@ export default defineSchema({
     // A reconnect with both unchanged is the same Desktop session.
     native_launch_id: v.optional(v.string()),
     native_page_generation: v.optional(v.number()),
+    // Desktop only, set by `connectDesktop` from the verified token's WorkOS
+    // session (see lib/auth/session-binding.ts). Never the raw session ID and
+    // never returned to clients. Absent on older rows: such a connection can
+    // never continue a stopped run automatically.
+    auth_session_binding: v.optional(v.string()),
   })
     .index("by_user_id", ["user_id"])
     .index("by_connection_id", ["connection_id"])
@@ -2707,6 +2725,14 @@ export default defineSchema({
     environment_id: v.optional(v.string()),
     native_launch_id: v.optional(v.string()),
     native_page_generation: v.optional(v.number()),
+    /**
+     * The stopped run's own connection's sign-in session binding, copied
+     * from that connection only. Server-only. Without it, the stop can only
+     * be resumed manually.
+     */
+    auth_session_binding: v.optional(v.string()),
+    /** The exact ready connection, of that same session, that claimed it. */
+    claimed_connection_id: v.optional(v.string()),
     /** The stopped run's settings, reused by the continuation. */
     sandbox_preference: v.optional(v.string()),
     agent_permission_mode: v.optional(v.string()),
@@ -2726,6 +2752,13 @@ export default defineSchema({
     .index("by_user_environment_state_stopped_at", [
       "user_id",
       "environment_id",
+      "state",
+      "stopped_at",
+    ])
+    .index("by_user_environment_session_state_stopped_at", [
+      "user_id",
+      "environment_id",
+      "auth_session_binding",
       "state",
       "stopped_at",
     ]),

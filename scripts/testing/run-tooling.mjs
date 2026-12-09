@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -140,17 +141,25 @@ export function selectSuites(paths) {
   return suites.filter((suite) => selected.has(suite.name));
 }
 
-/** Run each selected Node suite serially and propagate the first failure. */
+/** Run selected Node tooling suites concurrently across isolated test-file processes. */
 export function runSuites(selected, cwd = root) {
-  for (const suite of selected) {
-    console.log(`Tooling tests: ${suite.name}`);
-    const result = spawnSync(process.execPath, ["--test", ...suite.files], {
+  if (!selected.length) return 0;
+  const files = selected.flatMap((suite) => suite.files);
+  if (!files.length) return 0;
+  console.log(
+    `Tooling tests: ${selected.map((suite) => suite.name).join(", ")}`,
+  );
+  const concurrency = Math.max(1, Math.min(4, availableParallelism()));
+  const result = spawnSync(
+    process.execPath,
+    ["--test", `--test-concurrency=${concurrency}`, ...files],
+    {
       cwd,
       stdio: "inherit",
-    });
-    if (result.error || result.signal || result.status !== 0)
-      return result.status || 1;
-  }
+    },
+  );
+  if (result.error || result.signal || result.status !== 0)
+    return result.status || 1;
   return 0;
 }
 

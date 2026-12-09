@@ -267,7 +267,7 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
       billing.data?.subscriptionStatus === "unpaid"),
   );
   const checkBilling = async () => {
-    const status = await getSubscriptionCancellationStatus();
+    const status = await getSubscriptionCancellationStatus({ fresh: true });
     await billing.mutate(status, { revalidate: false });
     if (status && !status.checkoutRequiresReview) clearBillingReview?.();
     return status;

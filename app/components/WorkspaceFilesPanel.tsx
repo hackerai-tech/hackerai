@@ -46,9 +46,11 @@ import {
 import {
   WORKSPACE_DOWNLOAD_LIMIT,
   WORKSPACE_PREVIEW_LIMIT,
-  type WorkspaceEntry,
-  type WorkspaceListing,
-  type WorkspaceStatus,
+} from "@/lib/sandbox/workspace-limits";
+import type {
+  WorkspaceEntry,
+  WorkspaceListing,
+  WorkspaceStatus,
 } from "@/lib/sandbox/workspace-files";
 import { AllFilesDialog } from "./AllFilesDialog";
 import type { FilePart } from "@/types/file";
@@ -109,6 +111,105 @@ const sizeLabel = (size: number) =>
       ? `${(size / 1024).toFixed(1)} KB`
       : `${(size / 1048576).toFixed(1)} MB`;
 
+/** Bounded in-memory preview cache for `knownRevision` unchanged short-circuiting. */
+const PREVIEW_CACHE_MAX_ENTRIES = 32;
+const PREVIEW_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+const REVISION_PATTERN = /^[a-f0-9]{64}$/;
+
+type CachedWorkspacePreview = {
+  revision: string;
+  bytes: Uint8Array<ArrayBuffer>;
+  size: number;
+};
+
+async function readBinaryDownloadResponse(
+  response: Response,
+  expectedSize: number | null,
+  saveLimit: number,
+  native: boolean,
+  tooLarge: string,
+  fileChangedMessage: string,
+  signal: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (expectedSize !== null) {
+    if (native && expectedSize > saveLimit) {
+      void response.body?.cancel().catch(() => {});
+      throw new FileTooLargeError(tooLarge);
+    }
+    if (expectedSize > WORKSPACE_DOWNLOAD_LIMIT) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error(fileChangedMessage);
+    }
+  }
+
+  const toStreamReadError = (cause: unknown): unknown => {
+    if (
+      signal.aborted ||
+      (cause instanceof Error && cause.name === "AbortError") ||
+      cause instanceof FileTooLargeError ||
+      (cause instanceof Error && cause.message === fileChangedMessage)
+    ) {
+      return cause;
+    }
+    return new Error(fileChangedMessage);
+  };
+
+  if (response.body) {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || value.length === 0) continue;
+        total += value.length;
+        if (native && total > saveLimit) throw new FileTooLargeError(tooLarge);
+        if (
+          total > WORKSPACE_DOWNLOAD_LIMIT ||
+          (expectedSize !== null && total > expectedSize)
+        ) {
+          throw new Error(fileChangedMessage);
+        }
+        chunks.push(value);
+      }
+    } catch (cause) {
+      throw toStreamReadError(cause);
+    } finally {
+      void reader.cancel().catch(() => {});
+    }
+    if (expectedSize !== null && total !== expectedSize) {
+      throw new Error(fileChangedMessage);
+    }
+    const bytes = new Uint8Array(new ArrayBuffer(total));
+    let position = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, position);
+      position += chunk.length;
+    }
+    return bytes;
+  }
+
+  let raw: Uint8Array;
+  try {
+    raw = new Uint8Array(await response.arrayBuffer());
+  } catch (cause) {
+    throw toStreamReadError(cause);
+  }
+  if (native && raw.byteLength > saveLimit) {
+    throw new FileTooLargeError(tooLarge);
+  }
+  if (
+    raw.byteLength > WORKSPACE_DOWNLOAD_LIMIT ||
+    (expectedSize !== null && raw.byteLength !== expectedSize)
+  ) {
+    throw new Error(fileChangedMessage);
+  }
+  const bytes = new Uint8Array(new ArrayBuffer(raw.byteLength));
+  bytes.set(raw);
+  return bytes;
+}
+
 export type LoadedWorkspaceFile = {
   id: string;
   file: WorkspacePreview;
@@ -148,12 +249,47 @@ export function LiveWorkspaceFilesPanel({
   const sandboxId = useRef<string | undefined>(undefined);
   const fileRequest = useRef<AbortController | null>(null);
   const resume = useRef(false);
+  const previewCacheRef = useRef<Map<string, CachedWorkspacePreview>>(
+    new Map(),
+  );
+  const previewCacheBytesRef = useRef(0);
   const savedFiles = messages.flatMap((message) =>
     (message.fileDetails ?? []).map((file: any, index: number) => ({
       part: { ...file, filename: file.name, size: file.sizeBytes } as FilePart,
       partIndex: index,
       messageId: message.id,
     })),
+  );
+
+  useEffect(() => {
+    previewCacheRef.current.clear();
+    previewCacheBytesRef.current = 0;
+  }, [chatId, environment]);
+
+  const setCachedPreview = useCallback(
+    (key: string, entry: CachedWorkspacePreview) => {
+      const cache = previewCacheRef.current;
+      const previous = cache.get(key);
+      if (previous) {
+        previewCacheBytesRef.current -= previous.bytes.byteLength;
+        cache.delete(key);
+      }
+      if (entry.bytes.byteLength > PREVIEW_CACHE_MAX_BYTES) return;
+      while (
+        cache.size >= PREVIEW_CACHE_MAX_ENTRIES ||
+        previewCacheBytesRef.current + entry.bytes.byteLength >
+          PREVIEW_CACHE_MAX_BYTES
+      ) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = cache.get(oldestKey);
+        if (oldest) previewCacheBytesRef.current -= oldest.bytes.byteLength;
+        cache.delete(oldestKey);
+      }
+      cache.set(key, entry);
+      previewCacheBytesRef.current += entry.bytes.byteLength;
+    },
+    [],
   );
 
   const request = useCallback(
@@ -314,56 +450,153 @@ export function LiveWorkspaceFilesPanel({
     try {
       const filePath =
         selectedPath ?? (path ? `${path}/${entry.name}` : entry.name);
-      let data = await request(
-        download ? "download" : "preview",
-        { path: filePath },
-        controller.signal,
-      );
-      if (controller.signal.aborted) return;
-      if (!data.data && data.data !== "") {
-        setStatus(data);
-        setListing(null);
-        return;
-      }
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      const expectedSize = data.size;
-      const revision = data.revision;
-      for (;;) {
-        const chunk = Uint8Array.from(atob(data.data), (c) => c.charCodeAt(0));
-        total += chunk.length;
-        // An absent or stale listed size: stop at the reported size or at the
-        // bytes counted so far, before fetching more chunks.
-        if (
-          download &&
-          native &&
-          (Number(data.size) > saveLimit || total > saveLimit)
-        )
-          throw new FileTooLargeError(tooLarge);
-        if (
-          total > WORKSPACE_DOWNLOAD_LIMIT ||
-          data.size !== expectedSize ||
-          data.revision !== revision
-        )
-          throw new Error(errors.file_changed);
-        chunks.push(chunk);
-        if (!download || data.nextByteOffset == null) break;
-        if (!chunk.length || data.nextByteOffset !== total)
-          throw new Error(errors.file_changed);
-        data = await request(
-          "download",
-          { path: filePath, byteOffset: total, revision },
+      const cacheKey = `${sandboxId.current ?? ""}::${filePath}`;
+      const cachedPreview = !download
+        ? previewCacheRef.current.get(cacheKey)
+        : undefined;
+
+      let bytes: Uint8Array<ArrayBuffer>;
+      let revision: string | undefined;
+
+      if (download) {
+        const initialResponse = await fetch("/api/workspace-files", {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/octet-stream, application/json",
+          },
+          body: JSON.stringify({
+            chatId,
+            environment,
+            action: "download",
+            sandboxId: sandboxId.current,
+            path: filePath,
+          }),
+        });
+        if (controller.signal.aborted) return;
+
+        const isBinaryStream =
+          initialResponse.ok &&
+          initialResponse.headers
+            ?.get("content-type")
+            ?.includes("application/octet-stream") === true;
+
+        if (isBinaryStream) {
+          const responseSandboxId = initialResponse.headers?.get(
+            "x-workspace-sandbox-id",
+          );
+          if (responseSandboxId) sandboxId.current = responseSandboxId;
+          const sizeHeader =
+            initialResponse.headers?.get("x-workspace-size") ??
+            initialResponse.headers?.get("content-length");
+          const parsedSize =
+            sizeHeader && /^\d+$/.test(sizeHeader.trim())
+              ? Number(sizeHeader.trim())
+              : null;
+          bytes = await readBinaryDownloadResponse(
+            initialResponse,
+            parsedSize,
+            saveLimit,
+            native,
+            tooLarge,
+            errors.file_changed,
+            controller.signal,
+          );
+          if (controller.signal.aborted) return;
+        } else {
+          let data = await initialResponse.json();
+          if (!initialResponse.ok) {
+            throw new WorkspaceRequestError(
+              data.error,
+              typeof data.sandboxId === "string" ? data.sandboxId : undefined,
+            );
+          }
+          if (controller.signal.aborted) return;
+          if (!data.data && data.data !== "") {
+            setStatus(data);
+            setListing(null);
+            return;
+          }
+          const chunks: Uint8Array[] = [];
+          let total = 0;
+          const expectedSize = data.size;
+          revision = data.revision;
+          for (;;) {
+            const chunk = Uint8Array.from(atob(data.data), (c) =>
+              c.charCodeAt(0),
+            );
+            total += chunk.length;
+            // An absent or stale listed size: stop at the reported size or at the
+            // bytes counted so far, before fetching more chunks.
+            if (native && (Number(data.size) > saveLimit || total > saveLimit))
+              throw new FileTooLargeError(tooLarge);
+            if (
+              total > WORKSPACE_DOWNLOAD_LIMIT ||
+              data.size !== expectedSize ||
+              data.revision !== revision
+            )
+              throw new Error(errors.file_changed);
+            chunks.push(chunk);
+            if (data.nextByteOffset == null) break;
+            if (!chunk.length || data.nextByteOffset !== total)
+              throw new Error(errors.file_changed);
+            data = await request(
+              "download",
+              { path: filePath, byteOffset: total, revision },
+              controller.signal,
+            );
+            if (controller.signal.aborted) return;
+          }
+          if (total !== expectedSize) throw new Error(errors.file_changed);
+          bytes = new Uint8Array(new ArrayBuffer(total));
+          let position = 0;
+          for (const chunk of chunks) {
+            bytes.set(chunk, position);
+            position += chunk.length;
+          }
+        }
+      } else {
+        const data = await request(
+          "preview",
+          {
+            path: filePath,
+            ...(cachedPreview ? { knownRevision: cachedPreview.revision } : {}),
+          },
           controller.signal,
         );
         if (controller.signal.aborted) return;
-      }
-      if (download && total !== expectedSize)
-        throw new Error(errors.file_changed);
-      const bytes = new Uint8Array(total);
-      let position = 0;
-      for (const chunk of chunks) {
-        bytes.set(chunk, position);
-        position += chunk.length;
+        if (
+          data.unchanged === true &&
+          cachedPreview &&
+          data.revision === cachedPreview.revision
+        ) {
+          bytes = cachedPreview.bytes;
+          revision = cachedPreview.revision;
+        } else {
+          if (!data.data && data.data !== "") {
+            setStatus(data);
+            setListing(null);
+            return;
+          }
+          const chunk = Uint8Array.from(atob(data.data), (c) =>
+            c.charCodeAt(0),
+          );
+          if (chunk.length > WORKSPACE_DOWNLOAD_LIMIT) {
+            throw new Error(errors.file_changed);
+          }
+          bytes = new Uint8Array(new ArrayBuffer(chunk.length));
+          bytes.set(chunk);
+          revision = data.revision;
+          if (typeof revision === "string" && REVISION_PATTERN.test(revision)) {
+            setCachedPreview(cacheKey, {
+              revision,
+              bytes,
+              size:
+                typeof data.size === "number" ? data.size : bytes.byteLength,
+            });
+          }
+        }
       }
       if (download) {
         if (native) {

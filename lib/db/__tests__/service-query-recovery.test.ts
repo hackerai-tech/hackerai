@@ -9,7 +9,14 @@ import {
   createServiceConvexClient,
   createServiceFetch,
 } from "../service-client";
-import { runWithServiceQueryRecovery } from "../service-query-recovery.node";
+import {
+  runWithServiceQueryRecovery,
+  runWithStartupSuspensionReadRecovery,
+} from "../service-query-recovery.node";
+import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
+import { ChatSDKError } from "@/lib/errors";
+import fs from "node:fs";
+import path from "node:path";
 import { verifyServiceArgs } from "../service-proof";
 import * as convexClient from "../convex-client";
 import { BrowserSessions } from "@/lib/ai/tools/utils/browser-sessions";
@@ -1021,7 +1028,7 @@ describe("read-only GET requests that own recovery", () => {
     omitted?: string[];
     value: unknown;
     expected: Record<string, unknown>;
-    noStore?: true;
+    privateRevalidate?: true;
     failureStatus: number;
     deniedValue: unknown;
     deniedStatus: number;
@@ -1070,7 +1077,7 @@ describe("read-only GET requests that own recovery", () => {
         chat_title: "Fixture chat",
         hunts: [huntView],
       },
-      noStore: true,
+      privateRevalidate: true,
       failureStatus: 503,
       deniedValue: { available: false },
       deniedStatus: 404,
@@ -1092,7 +1099,7 @@ describe("read-only GET requests that own recovery", () => {
         chat_title: "Fixture chat",
         retests: [retestView],
       },
-      noStore: true,
+      privateRevalidate: true,
       failureStatus: 503,
       deniedValue: { available: false },
       deniedStatus: 404,
@@ -1148,8 +1155,11 @@ describe("read-only GET requests that own recovery", () => {
       const result = await call(reader);
       expect(result.status).toBe(200);
       expect(await result.json()).toMatchObject(reader.expected);
-      if (reader.noStore)
-        expect(result.headers.get("Cache-Control")).toBe("no-store");
+      if (reader.privateRevalidate) {
+        expect(result.headers.get("Cache-Control")).toBe("private, no-cache");
+        expect(result.headers.get("Vary")).toBe("Cookie");
+        expect(result.headers.get("ETag")).toMatch(/^W\/"/);
+      }
       expect(globalThis.fetch).toHaveBeenCalledTimes(2);
       for (const [_url, init] of (globalThis.fetch as jest.Mock).mock.calls) {
         const body = JSON.parse(init.body);
@@ -1186,6 +1196,13 @@ describe("read-only GET requests that own recovery", () => {
       expect(globalThis.fetch).toHaveBeenCalledTimes(2);
     },
   );
+  it("does not let the recovery status read admit an unmeasured fetch failure", async () => {
+    globalThis.fetch = jest
+      .fn()
+      .mockRejectedValue(new TypeError("fetch failed"));
+    expect((await call(readers[1])).status).toBe(readers[1].failureStatus);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
   it.each(readers)(
     "does not retry the $name after its request is canceled",
     async (reader) => {
@@ -1464,4 +1481,528 @@ describe("finding history tools inside one Agent run", () => {
       ).toEqual(["scheduled", "canceled_or_deadline"]);
     },
   );
+});
+
+describe("the Agent worker's first access check", () => {
+  let assertAccess: typeof import("@/lib/suspensions").assertUserCanMakeCostIncurringRequest;
+  let restoreClientUrl: string;
+  const savedEnv = {
+    url: process.env.NEXT_PUBLIC_CONVEX_URL,
+    key: process.env.CONVEX_SERVICE_ROLE_KEY,
+  };
+  const SUSPENSION_READ = "userSuspensions:getActiveByUser";
+  const suspended = {
+    category: "policy",
+    source: "manual",
+    source_id: "fixture",
+  };
+  // Native undici failure whose cause carries no measured code.
+  const unmeasured = () => new TypeError("fetch failed");
+  const uncodedCause = () =>
+    new TypeError("fetch failed", { cause: new Error("other side closed") });
+  beforeAll(async () => {
+    restoreClientUrl = convexClient.getConvexUrl();
+    process.env.NEXT_PUBLIC_CONVEX_URL = deployment;
+    process.env.CONVEX_SERVICE_ROLE_KEY = secret;
+    assertAccess = (await import("@/lib/suspensions"))
+      .assertUserCanMakeCostIncurringRequest;
+  });
+  afterAll(() => {
+    convexClient.setConvexUrl(restoreClientUrl);
+    for (const [name, value] of Object.entries({
+      NEXT_PUBLIC_CONVEX_URL: savedEnv.url,
+      CONVEX_SERVICE_ROLE_KEY: savedEnv.key,
+    })) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  /** Rebuilds the shared client, as the worker's unscoped check uses it. */
+  const transport = (
+    respond: (
+      path: string,
+      attempt: number,
+      init?: RequestInit,
+    ) => Promise<Response>,
+  ) => {
+    const attempts: Record<string, number> = {};
+    globalThis.fetch = jest.fn(async (_url, init) => {
+      const { path } = JSON.parse(String(init?.body));
+      attempts[path] = (attempts[path] ?? 0) + 1;
+      return respond(path, attempts[path], init);
+    });
+    convexClient.setConvexUrl(deployment);
+    return globalThis.fetch as jest.Mock;
+  };
+  const sends = (fetch: jest.Mock, name = SUSPENSION_READ) =>
+    fetch.mock.calls.filter(
+      ([, init]) => JSON.parse(String(init.body)).path === name,
+    ).length;
+  const recoveryOutcomes = () =>
+    jsonEvents()
+      .filter((entry) => entry.event === "convex_service_query_recovery")
+      .map((entry) => entry.outcome);
+  /** The worker's stop, forwarding the platform's abort as agent-long does. */
+  const workerStop = (platform: AbortController) => {
+    const stop = createAgentStopSignal({
+      onAbort: () => {},
+      getStreamState: () => undefined,
+    });
+    platform.signal.addEventListener(
+      "abort",
+      () => stop.abort("trigger_platform", platform.signal.reason),
+      { once: true },
+    );
+    return stop;
+  };
+  /** Runs `next` through the real agent-long Trigger middleware. */
+  const inRun = (
+    next: (stop: ReturnType<typeof workerStop>) => Promise<void>,
+    platform = new AbortController(),
+  ) => {
+    const stop = workerStop(platform);
+    return registeredMiddleware({
+      task: "agent-long",
+      signal: platform.signal,
+      next: () => next(stop),
+    });
+  };
+  const firstCheck = (stop: AbortSignal) =>
+    runWithStartupSuspensionReadRecovery(() => assertAccess("owner"), stop);
+  const settle = (promise: Promise<unknown>) =>
+    promise.then(
+      () => ({ status: "fulfilled" as const }),
+      (reason: unknown) => ({ status: "rejected" as const, reason }),
+    );
+
+  it("is the worker's one startup check, before goal claim or any setup", () => {
+    const source = fs.readFileSync(
+      path.resolve(__dirname, "../../../trigger/agent-long.ts"),
+      "utf8",
+    );
+    expect(
+      source.match(/runWithStartupSuspensionReadRecovery\(/g),
+    ).toHaveLength(1);
+    expect(source).toMatch(
+      /if \(triggerSignal\.aborted\) forwardTriggerAbort\(\);[\s\S]*?\n    try \{\n(?:\s*\/\/[^\n]*\n)+\s*await runWithStartupSuspensionReadRecovery\(\n\s*\(\) => assertUserCanMakeCostIncurringRequest\(userId\),\n\s*userStopSignal\.signal,\n\s*\);\n\s*if \(payload\.goalGeneration !== undefined\) \{/,
+    );
+  });
+
+  it.each([
+    ["no cause", unmeasured],
+    ["a cause without a code", uncodedCause],
+  ])(
+    "recovers one pre-response fetch failure with %s and allows startup",
+    async (_label, failure) => {
+      const fetch = transport(async (_path, attempt) => {
+        if (attempt === 1) throw failure();
+        return rpcValue(null);
+      });
+      let outcome: unknown;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(outcome).toEqual({ status: "fulfilled" });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      for (const [, init] of fetch.mock.calls) {
+        const body = JSON.parse(String(init.body));
+        expect(body.path).toBe(SUSPENSION_READ);
+        expect(body.args[0]).toMatchObject({ userId: "owner" });
+        expect(
+          await verifyServiceArgs(
+            { deployment, name: SUSPENSION_READ, type: "query" },
+            body.args[0],
+            secret,
+          ),
+        ).toBe(true);
+      }
+      expect(recoveryOutcomes()).toEqual(["scheduled", "response_received"]);
+      expect(
+        JSON.stringify([...warn.mock.calls, ...info.mock.calls]),
+      ).not.toContain(secret);
+    },
+  );
+
+  it("keeps a suspension returned by the recovered read blocked", async () => {
+    const fetch = transport(async (_path, attempt) => {
+      if (attempt === 1) throw unmeasured();
+      return rpcValue(suspended);
+    });
+    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+    await inRun(async (stop) => {
+      outcome = await settle(firstCheck(stop.controller.signal));
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(outcome?.status).toBe("rejected");
+    expect(
+      outcome?.status === "rejected" && outcome.reason instanceof ChatSDKError,
+    ).toBe(true);
+    expect(outcome).toMatchObject({
+      reason: {
+        type: "forbidden",
+        surface: "chat",
+        metadata: { suspensionCategory: "policy", suspensionSource: "manual" },
+      },
+    });
+  });
+
+  it("fails closed with the transport error when the one recovery also fails", async () => {
+    const fetch = transport(async () => {
+      throw unmeasured();
+    });
+    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+    await inRun(async (stop) => {
+      outcome = await settle(firstCheck(stop.controller.signal));
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(outcome).toMatchObject({
+      status: "rejected",
+      reason: { name: "TypeError", message: "fetch failed" },
+    });
+    expect(recoveryOutcomes()).toEqual(["scheduled", "exhausted"]);
+  });
+
+  const bodyFailure = (failure: Error) => async () => {
+    const partial = new Response('{"status":"success","value":');
+    jest.spyOn(partial, "text").mockRejectedValue(failure);
+    return partial;
+  };
+  it.each([
+    ["HTTP 401", async () => new Response("Unauthorized", { status: 401 })],
+    ["HTTP 503", async () => new Response("Unavailable", { status: 503 })],
+    ["an application suspension error", backendError("Account suspended")],
+    ["an application access error", backendError("Access denied")],
+    [
+      "an HTTP 200 body fetch failure without a code",
+      bodyFailure(new TypeError("fetch failed")),
+    ],
+    [
+      "an HTTP 200 body termination without a code",
+      bodyFailure(new TypeError("terminated")),
+    ],
+    [
+      "a measured ECONNREFUSED",
+      throwing(
+        new TypeError("fetch failed", {
+          cause: withTimeoutCause("ECONNREFUSED"),
+        }),
+      ),
+    ],
+    ["a measured ETIMEDOUT", throwing(timedOut())],
+    ["a non-TypeError fetch failure", throwing(new Error("fetch failed"))],
+    ["another TypeError", throwing(new TypeError("Invalid input"))],
+  ] as const)(
+    "sends the first check once after %s",
+    async (_label, respond) => {
+      const fetch = transport(respond);
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(outcome?.status).toBe("rejected");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(recoveryOutcomes()).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["an unsigned suspension read", SUSPENSION_READ, { userId: "owner" }],
+    ["another signed read", "chats:getChatById", { serviceKey: secret }],
+  ])(
+    "does not admit an unmeasured failure for %s",
+    async (_label, name, args) => {
+      globalThis.fetch = jest.fn(throwing(unmeasured()));
+      const client = createServiceConvexClient(deployment);
+      await inRun(async (stop) => {
+        await expect(
+          runWithStartupSuspensionReadRecovery(
+            () => client.query(makeFunctionReference<"query">(name), args),
+            stop.controller.signal,
+          ),
+        ).rejects.toThrow("fetch failed");
+      });
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("does not add a retry after a known reset's own recovery fails", async () => {
+    const fetch = transport(async (_path, attempt) => {
+      throw attempt === 1 ? reset() : unmeasured();
+    });
+    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+    await inRun(async (stop) => {
+      outcome = await settle(firstCheck(stop.controller.signal));
+    });
+    expect(outcome?.status).toBe("rejected");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(recoveryOutcomes()).toEqual(["scheduled", "exhausted"]);
+  });
+
+  it("spends the run's shared budget, leaving one recovery for later reads", async () => {
+    const fetch = transport(async (path, attempt) => {
+      if (path === SUSPENSION_READ)
+        return attempt === 1 ? Promise.reject(unmeasured()) : rpcValue(null);
+      throw reset();
+    });
+    const client = createServiceConvexClient(deployment);
+    const later: PromiseSettledResult<unknown>[] = [];
+    await inRun(async (stop) => {
+      await firstCheck(stop.controller.signal);
+      for (let index = 0; index < 2; index++)
+        later.push(
+          ...(await Promise.allSettled([
+            client.query(reference, { serviceKey: secret }),
+          ])),
+        );
+    });
+    expect(later.map((result) => result.status)).toEqual([
+      "rejected",
+      "rejected",
+    ]);
+    // 2 startup sends, then 2 + 1 for the later reads: two extras in all.
+    expect(sends(fetch)).toBe(2);
+    expect(sends(fetch, "localSandbox:listConnectionsForBackend")).toBe(3);
+    expect(
+      jsonEvents()
+        .filter(
+          (entry) =>
+            entry.event === "convex_service_query_recovery" &&
+            entry.outcome === "scheduled",
+        )
+        .map((entry) => [entry.function_name, entry.remaining_scope_retries]),
+    ).toEqual([
+      [SUSPENSION_READ, 1],
+      ["localSandbox:listConnectionsForBackend", 0],
+    ]);
+  });
+
+  it("does not recover the first check after earlier reads spent the run's budget", async () => {
+    const fetch = transport(async () => {
+      throw unmeasured();
+    });
+    const client = createServiceConvexClient(deployment);
+    (globalThis.fetch as jest.Mock).mockRejectedValueOnce(reset());
+    (globalThis.fetch as jest.Mock).mockRejectedValueOnce(reset());
+    (globalThis.fetch as jest.Mock).mockRejectedValueOnce(reset());
+    (globalThis.fetch as jest.Mock).mockRejectedValueOnce(reset());
+    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+    await inRun(async (stop) => {
+      await Promise.allSettled([
+        client.query(reference, { serviceKey: secret }),
+        client.query(reference, { serviceKey: secret }),
+      ]);
+      outcome = await settle(firstCheck(stop.controller.signal));
+    });
+    expect(fetch).toHaveBeenCalledTimes(5);
+    expect(outcome).toMatchObject({
+      status: "rejected",
+      reason: { message: "fetch failed" },
+    });
+  });
+
+  it("does not extend the opt-in to later checks in the same run", async () => {
+    const fetch = transport(async (_path, attempt) => {
+      if (attempt === 1) return rpcValue(null);
+      throw unmeasured();
+    });
+    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+    await inRun(async (stop) => {
+      await firstCheck(stop.controller.signal);
+      outcome = await settle(assertAccess("owner"));
+    });
+    expect(outcome?.status).toBe("rejected");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(recoveryOutcomes()).toEqual([]);
+  });
+
+  it("does not admit a detached read that fails after the check returned", async () => {
+    let fail!: (error: unknown) => void;
+    let dispatched!: () => void;
+    const sent = new Promise<void>((resolve) => {
+      dispatched = resolve;
+    });
+    const fetch = transport(
+      () =>
+        new Promise<Response>((_resolve, reject) => {
+          fail = reject;
+          dispatched();
+        }),
+    );
+    let detached!: Promise<unknown>;
+    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+    await inRun(async (stop) => {
+      await runWithStartupSuspensionReadRecovery(async () => {
+        detached = assertAccess("owner");
+        await sent;
+      }, stop.controller.signal);
+      fail(unmeasured());
+      outcome = await settle(detached);
+    });
+    expect(outcome?.status).toBe("rejected");
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["without a run scope", (next: () => Promise<void>) => next()],
+    [
+      "in another Trigger task",
+      (next: () => Promise<void>) =>
+        registeredMiddleware({
+          task: "pm-user-research",
+          signal: new AbortController().signal,
+          next,
+        }),
+    ],
+  ])("adds no retry for the opted-in check %s", async (_label, scope) => {
+    const fetch = transport(async () => {
+      throw unmeasured();
+    });
+    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+    await scope(async () => {
+      outcome = await settle(firstCheck(new AbortController().signal));
+    });
+    expect(outcome?.status).toBe("rejected");
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not extend the opt-in to the same check in a web request scope", async () => {
+    const fetch = transport(async () => {
+      throw unmeasured();
+    });
+    await expect(
+      runWithServiceQueryRecovery(() => assertAccess("owner")),
+    ).rejects.toThrow("fetch failed");
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends a platform stop during backoff with the platform's own reason", async () => {
+    const platform = new AbortController();
+    const fetch = transport(async () => {
+      setTimeout(() => platform.abort("run cancelled"), 10);
+      throw unmeasured();
+    });
+    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+    let stopReason: unknown;
+    await inRun(async (stop) => {
+      outcome = await settle(firstCheck(stop.controller.signal));
+      stopReason = stop.controller.signal.reason;
+    }, platform);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    // agent-long classifies a cancel by identity with both reasons.
+    expect(outcome?.status).toBe("rejected");
+    const reason = outcome?.status === "rejected" ? outcome.reason : undefined;
+    expect(reason).toBe("run cancelled");
+    expect(reason).toBe(platform.signal.reason);
+    expect(reason).toBe(stopReason);
+    expect(recoveryOutcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
+  });
+
+  it("aborts a retry in flight at the platform stop and keeps its reason", async () => {
+    const platform = new AbortController();
+    let retrySignal: AbortSignal | undefined;
+    const fetch = transport(async (_path, attempt, init) => {
+      if (attempt === 1) throw unmeasured();
+      retrySignal = init!.signal!;
+      setTimeout(() => platform.abort("run cancelled"), 10);
+      return new Promise<Response>((_resolve, reject) =>
+        retrySignal!.addEventListener(
+          "abort",
+          () => reject(retrySignal!.reason),
+          {
+            once: true,
+          },
+        ),
+      );
+    });
+    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+    await inRun(async (stop) => {
+      outcome = await settle(firstCheck(stop.controller.signal));
+    }, platform);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(retrySignal?.aborted).toBe(true);
+    expect(outcome).toEqual({ status: "rejected", reason: "run cancelled" });
+  });
+
+  it("does not continue startup when the recovered read resolves alongside a platform stop", async () => {
+    const platform = new AbortController();
+    const fetch = transport(async (_path, attempt) => {
+      if (attempt === 1) throw unmeasured();
+      platform.abort("run cancelled");
+      return rpcValue(null);
+    });
+    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+    await inRun(async (stop) => {
+      outcome = await settle(firstCheck(stop.controller.signal));
+    }, platform);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(outcome).toEqual({
+      status: "rejected",
+      reason: platform.signal.reason,
+    });
+  });
+
+  it("observes the worker's own stop, not only the platform signal", async () => {
+    const platform = new AbortController();
+    const stopReason = new Error("fixture stop");
+    const fetch = transport(async () => {
+      throw unmeasured();
+    });
+    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+    await inRun(async (stop) => {
+      (globalThis.fetch as jest.Mock).mockImplementationOnce(async () => {
+        setTimeout(() => stop.abort("wait_for_user", stopReason), 10);
+        throw unmeasured();
+      });
+      outcome = await settle(firstCheck(stop.controller.signal));
+    }, platform);
+    expect(platform.signal.aborted).toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(outcome).toEqual({ status: "rejected", reason: stopReason });
+  });
+
+  it("starts no retry once the stop has fired, and keeps the plain failure", async () => {
+    const platform = new AbortController();
+    const fetch = transport(async () => {
+      platform.abort("run cancelled");
+      throw unmeasured();
+    });
+    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+    await inRun(async (stop) => {
+      outcome = await settle(firstCheck(stop.controller.signal));
+    }, platform);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(outcome).toMatchObject({
+      status: "rejected",
+      reason: { name: "TypeError", message: "fetch failed" },
+    });
+    expect(recoveryOutcomes()).toEqual([]);
+  });
+
+  it("ends a stalled retry at the existing deadline as a plain failure", async () => {
+    const fetch = transport(async (_path, attempt, init) => {
+      if (attempt === 1) throw unmeasured();
+      const signal = init!.signal!;
+      return new Promise<Response>((_resolve, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        }),
+      );
+    });
+    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+    let stopped: boolean | undefined;
+    const startedAt = Date.now();
+    await inRun(async (stop) => {
+      outcome = await settle(firstCheck(stop.controller.signal));
+      stopped = stop.controller.signal.aborted;
+    });
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(1_500);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(stopped).toBe(false);
+    expect(outcome).toMatchObject({
+      status: "rejected",
+      reason: { message: expect.stringMatching(/timeout/i) },
+    });
+    expect(recoveryOutcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
+  });
 });

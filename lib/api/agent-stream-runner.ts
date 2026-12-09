@@ -406,10 +406,12 @@ export const resolveAgentModelForImageToolResults = (
     modelName === PAID_KIMI_RECOVERY_MODEL
   )
     return modelName;
-  // Native Fast and Pro vision need no promotion. The dedicated Standard vision
-  // alias also stays on GLM after compaction removes images from the context.
+  // Native Fast, Pro and free Agent DeepSeek need no promotion. The dedicated
+  // Standard vision alias also stays on GLM after compaction removes images
+  // from the context.
   if (
     modelName === DEEPSEEK_1017_MODEL_KEY ||
+    modelName === "agent-model-free" ||
     modelName === "model-glm-5.3-flash-agent" ||
     modelName === PRO_AGENT_DEEPSEEK_VISION_MODEL
   )
@@ -1294,6 +1296,7 @@ export async function createAgentStream(
         ? withProviderRequestSizeRecovery(recoveryModel, {
             state: (state.requestSizeRecovery ??= { attempted: false }),
             abortSignal,
+            configuredModelName: activeStepModelName,
             compact: compactRejectedRequest,
             commit: commitRejectedRequestSummary,
           })

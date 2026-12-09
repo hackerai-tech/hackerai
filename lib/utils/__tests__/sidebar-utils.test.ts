@@ -812,3 +812,60 @@ it("shows a dedicated edit in the sidebar without an action argument", () => {
     isExecuting: false,
   });
 });
+
+it("renders full sessionSnapshot (not partial streamed rawBytes) when completed PTY result omits rawSnapshot", () => {
+  const streamingMessage = {
+    role: "assistant",
+    parts: [
+      {
+        type: "data-terminal",
+        data: { toolCallId: "wait-1", terminal: "NEW\n" },
+      },
+      {
+        type: "tool-interact_terminal_session",
+        toolCallId: "wait-1",
+        state: "input-available",
+        input: { action: "wait", session: "s1" },
+      },
+    ],
+  };
+
+  // While executing, live delta streams through rawBytes for xterm.
+  const [executing] = extractSidebarContentFromMessage(streamingMessage);
+  expect(executing).toMatchObject({
+    output: "NEW\n",
+    rawBytes: "NEW\n",
+    isExecuting: true,
+  });
+
+  // Once completed without rawSnapshot (plain ANSI-free PTY), drop rawBytes so
+  // TerminalCodeBlock renders the complete cleaned sessionSnapshot ("OLD\nNEW").
+  const completedMessage = {
+    role: "assistant",
+    parts: [
+      {
+        type: "data-terminal",
+        data: { toolCallId: "wait-1", terminal: "NEW\n" },
+      },
+      {
+        type: "tool-interact_terminal_session",
+        toolCallId: "wait-1",
+        state: "output-available",
+        input: { action: "wait", session: "s1" },
+        output: {
+          result: {
+            output: "NEW\n",
+            sessionSnapshot: "OLD\nNEW",
+          },
+        },
+      },
+    ],
+  };
+
+  const [completed] = extractSidebarContentFromMessage(completedMessage);
+  expect(completed).toMatchObject({
+    output: "OLD\nNEW",
+    rawBytes: undefined,
+    isExecuting: false,
+  });
+});

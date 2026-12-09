@@ -237,10 +237,11 @@ export default function ProductPage() {
             <div className="mt-14 hidden md:block lg:mt-16">
               <ZoomableImage
                 src="/images/hackerai-product-agent.png"
+                avifSrc="/images/hackerai-product-agent.avif"
+                webpSrc="/images/hackerai-product-agent.webp"
                 alt={AGENT_SCREENSHOT_ALT}
                 width={3840}
                 height={2160}
-                priority
                 frameClassName="aspect-video rounded-xl border border-border bg-card shadow-2xl shadow-black/40"
               />
               <ol className="mt-8 grid grid-cols-3 gap-8">
@@ -267,6 +268,8 @@ export default function ProductPage() {
             <figure className="mt-10 md:hidden">
               <ZoomableImage
                 src="/images/hackerai-product-finding-mobile.jpg"
+                avifSrc="/images/hackerai-product-finding-mobile.avif"
+                webpSrc="/images/hackerai-product-finding-mobile.webp"
                 alt="HackerAI finding report on a phone: Authentication bypass via SQL injection in POST /rest/user/login (OWASP Juice Shop v20.4.0), High severity, CVSS 3.1 8.2, runtime reproduced"
                 width={390}
                 height={844}
@@ -332,6 +335,8 @@ export default function ProductPage() {
               {/* Crops to the report header; the dialog shows the full capture. */}
               <ZoomableImage
                 src="/images/hackerai-product-finding.jpg"
+                avifSrc="/images/hackerai-product-finding.avif"
+                webpSrc="/images/hackerai-product-finding.webp"
                 alt="HackerAI finding report for the OWASP Juice Shop v20.4.0 lab: Authentication bypass via SQL injection in POST /rest/user/login, High severity, CVSS 3.1 8.2, CWE-89 injection, runtime reproduced, with Export report, Verify, and Retest actions"
                 width={1280}
                 height={800}
@@ -594,6 +599,8 @@ export default function ProductPage() {
               <div className="w-[296px] lg:w-[340px]">
                 <ZoomableImage
                   src="/images/hackerai-product-findings-mobile.jpg"
+                  avifSrc="/images/hackerai-product-findings-mobile.avif"
+                  webpSrc="/images/hackerai-product-findings-mobile.webp"
                   alt="HackerAI Findings list on a phone showing one High 8.2 finding: Authentication bypass via SQL injection in POST /rest/user/login (OWASP Juice Shop v20.4.0), runtime reproduced and active"
                   width={390}
                   height={844}

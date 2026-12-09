@@ -637,4 +637,146 @@ describe("chat history image URLs", () => {
     expect(toast.error).not.toHaveBeenCalled();
     expect(consoleError).not.toHaveBeenCalled();
   });
+
+  describe("viewport-driven lazy image loading", () => {
+    type ObserverRecord = {
+      callback: IntersectionObserverCallback;
+      options: IntersectionObserverInit | undefined;
+      targets: Set<Element>;
+      disconnected: boolean;
+    };
+
+    const originalIntersectionObserver = global.IntersectionObserver;
+    let observers: ObserverRecord[];
+
+    beforeEach(() => {
+      observers = [];
+      class FakeIntersectionObserver implements IntersectionObserver {
+        readonly root = null;
+        readonly rootMargin: string;
+        readonly thresholds: ReadonlyArray<number> = [0];
+        private readonly record: ObserverRecord;
+
+        constructor(
+          callback: IntersectionObserverCallback,
+          options?: IntersectionObserverInit,
+        ) {
+          this.rootMargin = options?.rootMargin ?? "0px";
+          this.record = {
+            callback,
+            options,
+            targets: new Set(),
+            disconnected: false,
+          };
+          observers.push(this.record);
+        }
+
+        observe(target: Element) {
+          this.record.targets.add(target);
+        }
+
+        unobserve(target: Element) {
+          this.record.targets.delete(target);
+        }
+
+        disconnect() {
+          this.record.disconnected = true;
+          this.record.targets.clear();
+        }
+
+        takeRecords(): IntersectionObserverEntry[] {
+          return [];
+        }
+      }
+      global.IntersectionObserver =
+        FakeIntersectionObserver as unknown as typeof IntersectionObserver;
+    });
+
+    afterEach(() => {
+      global.IntersectionObserver = originalIntersectionObserver;
+    });
+
+    async function setIntersecting(indices: number[], isIntersecting: boolean) {
+      await act(async () => {
+        for (const index of indices) {
+          const record = observers[index];
+          const [target] = [...record.targets];
+          if (!target) continue;
+          record.callback(
+            [
+              {
+                target,
+                isIntersecting,
+                intersectionRatio: isIntersecting ? 1 : 0,
+              } as IntersectionObserverEntry,
+            ],
+            {} as IntersectionObserver,
+          );
+        }
+      });
+    }
+
+    it("does not request URLs for off-screen images and batches only images scrolled near the viewport", async () => {
+      const fileIds = ids("lazy", 20);
+      await mount(<ChatHistory messages={[userUploads("m1", fileIds)]} />);
+
+      expect(observers).toHaveLength(20);
+      expect(observers[0].options).toEqual({ rootMargin: "300px" });
+      // Non-intersecting callback leaves every off-screen image unrequested.
+      await setIntersecting([0, 1, 2], false);
+      expect(mockRequests).toHaveLength(0);
+      expect(screen.queryByRole("img")).not.toBeInTheDocument();
+      expect(screen.getAllByRole("status")).toHaveLength(20);
+
+      // Scrolling 3 images near the viewport signs only those 3 in one batch.
+      await setIntersecting([17, 18, 19], true);
+      expect(mockRequests).toHaveLength(1);
+      expect(mockRequests[0]).toMatchObject({
+        endpoint: BATCH,
+        fileIds: ["lazy_17", "lazy_18", "lazy_19"],
+      });
+      expect(observers[17].disconnected).toBe(true);
+      expect(observers[18].disconnected).toBe(true);
+      expect(observers[19].disconnected).toBe(true);
+      expect(observers[0].disconnected).toBe(false);
+
+      await answer();
+
+      for (const id of ["lazy_17", "lazy_18", "lazy_19"]) {
+        const img = screen.getByAltText(`${id}.png`);
+        expect(img).toHaveAttribute("src", signedUrl(id));
+        expect(img).toHaveAttribute("loading", "lazy");
+        expect(img).toHaveAttribute("decoding", "async");
+      }
+      expect(screen.getAllByRole("status")).toHaveLength(17);
+
+      // Scrolling up to 2 older images signs only those 2 in a new batch.
+      await setIntersecting([0, 1], true);
+      expect(mockRequests).toHaveLength(2);
+      expect(mockRequests[1]).toMatchObject({
+        endpoint: BATCH,
+        fileIds: ["lazy_0", "lazy_1"],
+      });
+      await answer();
+      expectImagesShown(["lazy_0", "lazy_1", "lazy_17", "lazy_18", "lazy_19"]);
+      expect(screen.getAllByRole("status")).toHaveLength(15);
+    });
+
+    it("loads an already in-view image immediately when its observer reports intersection", async () => {
+      const fileIds = ids("inview", 2);
+      await mount(<ChatHistory messages={[userUploads("m1", fileIds)]} />);
+      expect(mockRequests).toHaveLength(0);
+
+      await setIntersecting([0, 1], true);
+      expect(mockRequests).toHaveLength(1);
+      expect(mockRequests[0].fileIds).toEqual(fileIds);
+      await answer();
+      expectEveryImageShown(fileIds);
+      for (const id of fileIds) {
+        const img = screen.getByAltText(`${id}.png`);
+        expect(img).toHaveAttribute("loading", "lazy");
+        expect(img).toHaveAttribute("decoding", "async");
+      }
+    });
+  });
 });

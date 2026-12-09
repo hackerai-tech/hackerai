@@ -507,6 +507,11 @@ describe("proxy", () => {
     "/abuse",
     "/api/abuse",
     "/api/analytics-consent",
+    "/api/extra-usage/webhook",
+    "/api/fraud/webhook",
+    "/api/subscription/webhook",
+    "/api/influencers/webhook",
+    "/api/workos/webhook",
     "/api/health/connectivity",
     "/api/health/core",
     "/api/health/trigger-agent-mode",
@@ -516,6 +521,7 @@ describe("proxy", () => {
     "/api/cron/platform-costs/vercel",
     "/api/cron/subscription-pauses",
     "/api/cron/trigger-health",
+    "/manifest.json",
   ])(
     "bypasses AuthKit for the public or independently authenticated endpoint %s",
     async (pathname) => {
@@ -687,7 +693,7 @@ describe("proxy", () => {
     });
   });
 
-  it("does not set optional attribution cookies before EU consent", async () => {
+  it("does not set or emit unnecessary deletion cookies before EU consent when absent", async () => {
     mockAuthkit.mockResolvedValue({
       session: { user: null },
       headers: new Headers(),
@@ -701,6 +707,32 @@ describe("proxy", () => {
         accept: "text/html",
         userAgent: "Mozilla/5.0",
         headers: { "x-vercel-ip-country": "DE" },
+      }),
+    );
+
+    expect(response.cookies.set).not.toHaveBeenCalled();
+    expect(response.cookies.delete).not.toHaveBeenCalled();
+  });
+
+  it("deletes existing optional attribution cookies before EU consent when present on the request", async () => {
+    mockAuthkit.mockResolvedValue({
+      session: { user: null },
+      headers: new Headers(),
+      authorizationUrl: "https://signin.hackerai.co/login",
+    });
+    const { default: proxy } = await import("../proxy");
+
+    const response = await proxy(
+      createRequest({
+        pathname: "/?utm_source=github&referral_code=ABCDEF",
+        accept: "text/html",
+        userAgent: "Mozilla/5.0",
+        headers: { "x-vercel-ip-country": "DE" },
+        cookieValues: {
+          hackerai_first_touch_attribution: "existing",
+          hackerai_ref: "ABCDEF",
+          hackerai_ref_at: "1700000000000",
+        },
       }),
     );
 
@@ -742,7 +774,7 @@ describe("proxy", () => {
     ).toBe(true);
   });
 
-  it("honors an analytics rejection outside the EU", async () => {
+  it("honors an analytics rejection outside the EU and only deletes present cookies", async () => {
     mockAuthkit.mockResolvedValue({
       session: { user: null },
       headers: new Headers(),
@@ -750,7 +782,7 @@ describe("proxy", () => {
     });
     const { default: proxy } = await import("../proxy");
 
-    const response = await proxy(
+    const responseWithoutCookie = await proxy(
       createRequest({
         pathname: "/?utm_source=github",
         accept: "text/html",
@@ -760,10 +792,139 @@ describe("proxy", () => {
       }),
     );
 
-    expect(response.cookies.set).not.toHaveBeenCalled();
-    expect(response.cookies.delete).toHaveBeenCalledWith(
+    expect(responseWithoutCookie.cookies.set).not.toHaveBeenCalled();
+    expect(responseWithoutCookie.cookies.delete).not.toHaveBeenCalled();
+
+    const responseWithCookie = await proxy(
+      createRequest({
+        pathname: "/?utm_source=github",
+        accept: "text/html",
+        userAgent: "Mozilla/5.0",
+        headers: { "x-vercel-ip-country": "US" },
+        cookieValues: {
+          hackerai_analytics_consent: "declined",
+          hackerai_first_touch_attribution: "existing",
+        },
+      }),
+    );
+
+    expect(responseWithCookie.cookies.set).not.toHaveBeenCalled();
+    expect(responseWithCookie.cookies.delete).toHaveBeenCalledTimes(1);
+    expect(responseWithCookie.cookies.delete).toHaveBeenCalledWith(
       "hackerai_first_touch_attribution",
     );
+  });
+
+  it("strips internal AuthKit headers and unsolicited PKCE cookies from non-redirect responses while preserving request headers", async () => {
+    const authkitHeaders = new Headers({
+      "x-workos-middleware": "true",
+      "x-url": "https://hackerai.co/pricing",
+      "x-redirect-uri": "https://hackerai.co/callback",
+      "x-sign-up-paths": "/signup",
+      "x-middleware-cache": "no-cache",
+      "x-workos-session": "internal-sealed-session",
+      "x-workos-authorization-url": "https://auth.hackerai.co/authorize",
+      "x-workos-pkce-state": "sealed-pkce-state",
+      "cache-control": "private, no-store",
+      vary: "Cookie",
+    });
+    authkitHeaders.append(
+      "set-cookie",
+      "wos-auth-verifier-1a2b3c4d=sealed-verifier; Path=/; HttpOnly",
+    );
+    authkitHeaders.append(
+      "set-cookie",
+      "wos-session=refreshed-session; Path=/; HttpOnly",
+    );
+    mockAuthkit.mockResolvedValue({
+      session: { user: null },
+      headers: authkitHeaders,
+      authorizationUrl: "https://auth.hackerai.co/authorize",
+    });
+    const { default: proxy } = await import("../proxy");
+
+    await proxy(
+      createRequest({
+        pathname: "/pricing",
+        accept: "text/html",
+        userAgent: "Mozilla/5.0",
+      }),
+    );
+
+    expect(mockNextResponseNext).toHaveBeenCalledTimes(1);
+    const init = mockNextResponseNext.mock.calls[0]?.[0] as {
+      request: { headers: Headers };
+      headers: Headers;
+    };
+    // Server Components still observe x-workos-middleware on request headers.
+    expect(init.request.headers.get("x-workos-middleware")).toBe("true");
+    expect(init.request.headers.get("x-url")).toBe(
+      "https://hackerai.co/pricing",
+    );
+    expect(init.request.headers.has("x-workos-pkce-state")).toBe(false);
+    expect(init.request.headers.has("x-workos-authorization-url")).toBe(false);
+
+    // Browser response headers must never leak AuthKit internals or unsolicited PKCE cookies.
+    for (const leaked of [
+      "x-workos-middleware",
+      "x-url",
+      "x-redirect-uri",
+      "x-sign-up-paths",
+      "x-middleware-cache",
+      "x-workos-session",
+      "x-workos-authorization-url",
+      "x-workos-pkce-state",
+    ]) {
+      expect(init.headers.has(leaked)).toBe(false);
+    }
+    expect(init.headers.get("vary")).toBe("Cookie");
+    expect(init.headers.get("set-cookie")).toBe(
+      "wos-session=refreshed-session; Path=/; HttpOnly",
+    );
+    expect(init.headers.get("set-cookie")).not.toContain("wos-auth-verifier");
+  });
+
+  it("preserves PKCE verifier cookies on actual sign-in redirects while still stripping internal AuthKit headers", async () => {
+    const authkitHeaders = new Headers({
+      "x-workos-middleware": "true",
+      "x-url": "https://hackerai.co/c/private-chat",
+      "x-workos-authorization-url": "https://auth.hackerai.co/authorize",
+      "x-workos-pkce-state": "sealed-pkce-state",
+    });
+    authkitHeaders.append(
+      "set-cookie",
+      "wos-auth-verifier-deadbeef=sealed-verifier; Path=/; HttpOnly",
+    );
+    mockAuthkit.mockResolvedValue({
+      session: { user: null },
+      headers: authkitHeaders,
+      authorizationUrl: "https://auth.hackerai.co/authorize",
+    });
+    const { default: proxy } = await import("../proxy");
+
+    const response = await proxy(
+      createRequest({
+        pathname: "/c/private-chat",
+        accept: "text/html",
+        userAgent: "Mozilla/5.0",
+      }),
+    );
+
+    expect(response).toMatchObject({ kind: "redirect" });
+    expect(mockNextResponseRedirect).toHaveBeenCalledWith(
+      "https://auth.hackerai.co/authorize",
+      expect.objectContaining({ headers: expect.any(Headers) }),
+    );
+    const redirectInit = mockNextResponseRedirect.mock.calls[0]?.[1] as {
+      headers: Headers;
+    };
+    expect(redirectInit.headers.get("set-cookie")).toContain(
+      "wos-auth-verifier-deadbeef=sealed-verifier",
+    );
+    expect(redirectInit.headers.get("cache-control")).toBe("no-store");
+    expect(redirectInit.headers.has("x-workos-middleware")).toBe(false);
+    expect(redirectInit.headers.has("x-workos-pkce-state")).toBe(false);
+    expect(redirectInit.headers.has("x-workos-authorization-url")).toBe(false);
   });
 
   it("does not store attribution for likely bot traffic", async () => {
@@ -2432,6 +2593,24 @@ describe("proxy", () => {
       } finally {
         warning.mockRestore();
       }
+    });
+  });
+
+  describe("static asset matcher", () => {
+    it("excludes .avif, .webp, .png, and .woff2 static assets from auth middleware", async () => {
+      const { config } = await import("../proxy");
+      const staticPattern = new RegExp(`^${config.matcher[0]}$`);
+      expect(staticPattern.test("/images/hackerai-product-agent.avif")).toBe(
+        false,
+      );
+      expect(staticPattern.test("/images/hackerai-product-agent.webp")).toBe(
+        false,
+      );
+      expect(staticPattern.test("/images/hackerai-product-agent.png")).toBe(
+        false,
+      );
+      expect(staticPattern.test("/fonts/inter.woff2")).toBe(false);
+      expect(staticPattern.test("/product")).toBe(true);
     });
   });
 });

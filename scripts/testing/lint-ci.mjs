@@ -8,12 +8,12 @@ const source = /\.[cm]?[jt]sx?$/;
 const configuration =
   /^(?:eslint\.config\.|\.eslint|\.github\/|scripts\/testing\/|package\.json$|pnpm-|tsconfig)/;
 
-/** Config changes and unavailable history lint every tracked first-party source. */
+/** Config changes, unknown paths, and unavailable history lint every tracked source. */
 export function lintTargets(paths, tracked, root) {
   const full =
     paths === null ||
     paths.some((path) => configuration.test(path)) ||
-    selectPlan(paths, { root }).jest === "full";
+    selectPlan(paths, { root }).lintFull;
   return (full ? tracked : paths).filter(
     (path) =>
       source.test(path) &&

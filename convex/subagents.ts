@@ -1,6 +1,8 @@
 import { objectiveCheckpointSchema } from "../lib/chat/legacy-objective-checkpoint";
+import { paginationOptsValidator } from "convex/server";
 import { ConvexError, v } from "convex/values";
 import { internal } from "./_generated/api";
+import type { Doc } from "./_generated/dataModel";
 import {
   internalMutation,
   mutation,
@@ -208,6 +210,87 @@ const isPendingDeletionCancellation = (row: {
 const deletionCancellationResultValidator = v.object({
   triggerRunIds: v.array(v.string()),
   hasMore: v.boolean(),
+});
+
+const subagentTabSummaryValidator = v.object({
+  subagent_id: v.string(),
+  title: v.string(),
+  status: statusValidator,
+});
+
+const subagentClientMessageValidator = v.object({
+  message_id: v.id("subagent_messages"),
+  sequence: v.number(),
+  role: v.union(v.literal("user"), v.literal("assistant"), v.literal("system")),
+  parts: v.array(v.any()),
+  feedback_type: v.optional(messageFeedbackValidator),
+  message_source: v.optional(v.literal("parent_update")),
+  message_type: v.optional(subagentMessageTypeValidator),
+  priority: v.optional(subagentMessagePriorityValidator),
+  created_at: v.number(),
+  updated_at: v.number(),
+});
+
+const emptySubagentMessagesPage = () => ({
+  page: [],
+  isDone: true,
+  continueCursor: "",
+});
+
+/**
+ * Drop up to 28 KB/row of auto-review prompt snapshots from backend list, poll,
+ * and settlement queries that never evaluate tool approvals. `getForBackend`
+ * retains them for the subagent approval evaluator in `trigger/subagent.ts`.
+ */
+const omitSubagentAutoReviewContext = <
+  T extends {
+    auto_review_authorization_context?: unknown;
+    auto_review_conversation_context?: unknown;
+  },
+>({
+  auto_review_authorization_context: _autoReviewAuthorizationContext,
+  auto_review_conversation_context: _autoReviewConversationContext,
+  ...rest
+}: T): Omit<
+  T,
+  "auto_review_authorization_context" | "auto_review_conversation_context"
+> => rest;
+
+const stripPartProviderMetadata = (part: unknown): unknown => {
+  if (!part || typeof part !== "object" || Array.isArray(part)) {
+    return part;
+  }
+  const record = part as Record<string, unknown>;
+  if (
+    !("providerMetadata" in record) &&
+    !("callProviderMetadata" in record) &&
+    !("resultProviderMetadata" in record)
+  ) {
+    return part;
+  }
+  const {
+    providerMetadata: _providerMetadata,
+    callProviderMetadata: _callProviderMetadata,
+    resultProviderMetadata: _resultProviderMetadata,
+    ...rest
+  } = record;
+  return rest;
+};
+
+const stripMessagePartsProviderMetadata = (parts: unknown[]): unknown[] =>
+  parts.map(stripPartProviderMetadata);
+
+const toClientSubagentMessage = (row: Doc<"subagent_messages">) => ({
+  message_id: row._id,
+  sequence: row.sequence,
+  role: row.role,
+  parts: stripMessagePartsProviderMetadata(row.parts),
+  feedback_type: row.feedback_type,
+  message_source: row.message_source,
+  message_type: row.message_type,
+  priority: row.priority,
+  created_at: row.created_at,
+  updated_at: row.updated_at,
 });
 
 const toSummary = (row: {
@@ -529,7 +612,9 @@ export const listActiveForParentBackend = query({
         q.eq("parent_trigger_run_id", args.parentTriggerRunId),
       )
       .take(MAX_SUBAGENTS_PER_PARENT_RUN);
-    return rows.filter((row) => isActiveStatus(row.status));
+    return rows
+      .filter((row) => isActiveStatus(row.status))
+      .map(omitSubagentAutoReviewContext);
   },
 });
 
@@ -543,7 +628,7 @@ export const listForParentBackend = query({
   returns: v.array(v.any()),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
-    return await ctx.db
+    const rows = await ctx.db
       .query("subagent_runs")
       .withIndex("by_user_chat_and_parent_run", (q) =>
         q
@@ -553,6 +638,7 @@ export const listForParentBackend = query({
       )
       .order("asc")
       .take(MAX_SUBAGENTS_PER_PARENT_RUN);
+    return rows.map(omitSubagentAutoReviewContext);
   },
 });
 
@@ -577,11 +663,13 @@ export const getForParentBackend = query({
       )
       .take(MAX_SUBAGENTS_PER_PARENT_RUN + 1);
     const exact = rows.find((row) => row.subagent_id === args.targetAgentId);
-    if (exact) return exact;
+    if (exact) return omitSubagentAutoReviewContext(exact);
     const matches = rows.filter(
       (row) => toSubagentHandle(row.subagent_id) === args.targetAgentId,
     );
-    return matches.length === 1 ? matches[0] : null;
+    return matches.length === 1
+      ? omitSubagentAutoReviewContext(matches[0])
+      : null;
   },
 });
 
@@ -604,7 +692,7 @@ export const listActiveForUserBackend = query({
       )
     ).flat();
     return {
-      runs: activeRows.slice(0, limit),
+      runs: activeRows.slice(0, limit).map(omitSubagentAutoReviewContext),
       hasMore: activeRows.length > limit,
     };
   },
@@ -815,7 +903,7 @@ export const claimNextTerminalForParentBackend = mutation({
     if (unmatchedTargetAgentIds.length > 0) {
       return {
         terminal: null,
-        active,
+        active: active.map(omitSubagentAutoReviewContext),
         unmatchedTargetAgentIds,
         pendingDeliveryCount: unconsumedTerminalRows.length,
       };
@@ -851,12 +939,8 @@ export const claimNextTerminalForParentBackend = mutation({
       });
     }
     return {
-      terminal: terminal
-        ? {
-            ...terminal,
-          }
-        : null,
-      active,
+      terminal: terminal ? omitSubagentAutoReviewContext(terminal) : null,
+      active: active.map(omitSubagentAutoReviewContext),
       unmatchedTargetAgentIds,
       pendingDeliveryCount: unconsumedTerminalRows.length,
       deliveryClaimId,
@@ -1607,26 +1691,28 @@ export const getOwned = query({
   },
 });
 
+export const getTabSummaryOwned = query({
+  args: { subagentId: v.string() },
+  returns: v.union(subagentTabSummaryValidator, v.null()),
+  handler: async (ctx, args) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return null;
+    const row = await ctx.db
+      .query("subagent_runs")
+      .withIndex("by_subagent_id", (q) => q.eq("subagent_id", args.subagentId))
+      .first();
+    if (!row || row.user_id !== identity.subject) return null;
+    return {
+      subagent_id: row.subagent_id,
+      title: row.name ?? row.candidate?.title ?? "Subagent",
+      status: row.status,
+    };
+  },
+});
+
 export const getMessagesOwned = query({
   args: { subagentId: v.string() },
-  returns: v.array(
-    v.object({
-      message_id: v.id("subagent_messages"),
-      sequence: v.number(),
-      role: v.union(
-        v.literal("user"),
-        v.literal("assistant"),
-        v.literal("system"),
-      ),
-      parts: v.array(v.any()),
-      feedback_type: v.optional(messageFeedbackValidator),
-      message_source: v.optional(v.literal("parent_update")),
-      message_type: v.optional(subagentMessageTypeValidator),
-      priority: v.optional(subagentMessagePriorityValidator),
-      created_at: v.number(),
-      updated_at: v.number(),
-    }),
-  ),
+  returns: v.array(subagentClientMessageValidator),
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return [];
@@ -1642,18 +1728,49 @@ export const getMessagesOwned = query({
       )
       .order("asc")
       .take(200);
-    return rows.map((row) => ({
-      message_id: row._id,
-      sequence: row.sequence,
-      role: row.role,
-      parts: row.parts,
-      feedback_type: row.feedback_type,
-      message_source: row.message_source,
-      message_type: row.message_type,
-      priority: row.priority,
-      created_at: row.created_at,
-      updated_at: row.updated_at,
-    }));
+    return rows.map(toClientSubagentMessage);
+  },
+});
+
+export const getMessagesOwnedPaginated = query({
+  args: {
+    subagentId: v.string(),
+    paginationOpts: paginationOptsValidator,
+  },
+  returns: v.object({
+    page: v.array(subagentClientMessageValidator),
+    isDone: v.boolean(),
+    continueCursor: v.string(),
+    splitCursor: v.optional(v.union(v.string(), v.null())),
+    pageStatus: v.optional(
+      v.union(
+        v.literal("SplitRecommended"),
+        v.literal("SplitRequired"),
+        v.null(),
+      ),
+    ),
+  }),
+  handler: async (ctx, args) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return emptySubagentMessagesPage();
+    const run = await ctx.db
+      .query("subagent_runs")
+      .withIndex("by_subagent_id", (q) => q.eq("subagent_id", args.subagentId))
+      .first();
+    if (!run || run.user_id !== identity.subject) {
+      return emptySubagentMessagesPage();
+    }
+    const result = await ctx.db
+      .query("subagent_messages")
+      .withIndex("by_subagent_and_created_at", (q) =>
+        q.eq("subagent_id", args.subagentId),
+      )
+      .order("desc")
+      .paginate(args.paginationOpts);
+    return {
+      ...result,
+      page: result.page.map(toClientSubagentMessage),
+    };
   },
 });
 
@@ -1713,7 +1830,7 @@ export const requireOwnedForBackend = query({
     if (!row || row.user_id !== args.userId) {
       throw new ConvexError("Subagent not found");
     }
-    return row;
+    return omitSubagentAutoReviewContext(row);
   },
 });
 

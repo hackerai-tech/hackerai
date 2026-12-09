@@ -198,7 +198,6 @@ describe("useAutoContinue", () => {
           mode: "agent",
           isAutoContinue: true,
           isAutomaticContinuation: true,
-          todos,
           sandboxPreference: "local-123",
           agentPermissionMode: "full_access",
           selectedModel: "hackerai-pro",

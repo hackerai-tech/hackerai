@@ -50,6 +50,10 @@ on:
       - "jest.config.js"
       - "jest.setup.js"
 
+concurrency:
+  group: windows-file-metadata-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   windows-file-metadata:
     runs-on: windows-latest
@@ -68,18 +72,20 @@ jobs:
           node-version: 22.23.4
           cache: "pnpm"
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Verify real Windows file metadata commands
-        run: pnpm exec jest lib/ai/tools/utils/__tests__/sandbox-file-uploader.windows.test.ts --runInBand --ci
-      - name: Verify native Windows curl through Git Bash
-        run: pnpm exec jest lib/ai/tools/utils/__tests__/sandbox-upload-response.windows.test.ts --runInBand --ci
-      - name: Verify native Windows TLS connectivity diagnostics
-        run: pnpm exec jest lib/ai/tools/utils/__tests__/sandbox-upload-network-diagnostics.test.ts lib/ai/tools/utils/__tests__/sandbox-upload-network-diagnostics.windows.test.ts --runInBand --ci
-      - name: Verify native Windows curl35 download diagnostics
-        run: pnpm exec jest lib/ai/tools/utils/__tests__/attachment-download-diagnostics.test.ts lib/ai/tools/utils/__tests__/attachment-download-diagnostics.windows.test.ts --runInBand --ci
+        env:
+          HUSKY: "0"
+        run: pnpm install --frozen-lockfile --prefer-offline
+      - name: Verify native Windows metadata, curl, TLS, shell discovery, and terminal checkpoints
+        run: >-
+          pnpm exec jest --runInBand --ci
+          lib/ai/tools/utils/__tests__/sandbox-file-uploader.windows.test.ts
+          lib/ai/tools/utils/__tests__/sandbox-upload-response.windows.test.ts
+          lib/ai/tools/utils/__tests__/sandbox-upload-network-diagnostics.test.ts
+          lib/ai/tools/utils/__tests__/sandbox-upload-network-diagnostics.windows.test.ts
+          lib/ai/tools/utils/__tests__/attachment-download-diagnostics.test.ts
+          lib/ai/tools/utils/__tests__/attachment-download-diagnostics.windows.test.ts
+          packages/local/src/__tests__/windows-shell-discovery.test.ts
+          lib/ai/tools/utils/__tests__/pty-checkpoint-diagnostics.test.ts
+          lib/ai/tools/utils/__tests__/terminal-execution-record.test.ts
       - name: Verify native Windows file paths
         run: pnpm exec jest lib/ai/tools/utils/__tests__/centrifugo-sandbox.test.ts --runInBand --ci -t "Windows file"
-      - name: Verify Windows shell discovery
-        run: pnpm exec jest packages/local/src/__tests__/windows-shell-discovery.test.ts --runInBand --ci
-      - name: Verify bounded terminal checkpoint persistence
-        run: pnpm exec jest lib/ai/tools/utils/__tests__/pty-checkpoint-diagnostics.test.ts lib/ai/tools/utils/__tests__/terminal-execution-record.test.ts --runInBand --ci

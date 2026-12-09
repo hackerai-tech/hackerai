@@ -8,5 +8,7 @@ runs:
       with:
         node-version: 22.23.4
         cache: pnpm
-    - run: pnpm install --frozen-lockfile
+    - run: pnpm install --frozen-lockfile --prefer-offline
       shell: bash
+      env:
+        HUSKY: "0"
