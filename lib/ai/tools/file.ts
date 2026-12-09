@@ -1528,6 +1528,7 @@ function buildNumberedFileContent(args: {
   truncated?: boolean;
 }): {
   content: string;
+  originalContent?: string;
 } {
   const { filename, content, startLineNumber = 1, truncated } = args;
   const lines = content.split("\n");
@@ -1542,11 +1543,20 @@ function buildNumberedFileContent(args: {
   const numberedContent = numberedLines.join("\n");
   const result = `Text file: ${filename}\nLatest content with line numbers:\n${numberedContent}${truncatedNotice}`;
 
+  const truncatedNumbered = truncateOutput({
+    content: result,
+    mode: "read-file",
+  }) as string;
+
+  // Omit duplicate raw text unless line-number framing alone pushed a file
+  // whose raw source fits the read budget over the truncation threshold.
+  const preserveCompleteRaw =
+    truncatedNumbered !== result &&
+    truncateOutput({ content, mode: "read-file" }) === content;
+
   return {
-    content: truncateOutput({
-      content: result,
-      mode: "read-file",
-    }) as string,
+    content: truncatedNumbered,
+    ...(preserveCompleteRaw ? { originalContent: content } : {}),
   };
 }
 

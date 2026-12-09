@@ -284,8 +284,9 @@ export function extractSidebarContentFromMessage(
       const rawSnapshot = result?.rawSnapshot || "";
       const isComplete = part.state === "output-available";
       const effectiveRawBytes = isInteractive
-        ? isComplete && rawSnapshot
-          ? rawSnapshot
+        ? isComplete
+          ? rawSnapshot ||
+            (sessionSnapshot ? undefined : streamingOutput || undefined)
           : streamingOutput || rawSnapshot || undefined
         : undefined;
       contentList.push({

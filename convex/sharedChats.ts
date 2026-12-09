@@ -436,15 +436,18 @@ export const unshareAllChats = mutation({
     }
     await assertUserCanAccessChatHistory(ctx, identity.subject);
 
-    const sharedChats = await ctx.db
+    // Read across all of the user's chats via by_user_and_share_date (without a
+    // > 0 bound) so legacy rows with negative, zero, or missing share_date are
+    // also cleared when revoking every shared link.
+    const userChats = await ctx.db
       .query("chats")
       .withIndex("by_user_and_share_date", (q) =>
-        q.eq("user_id", identity.subject).gt("share_date", 0),
+        q.eq("user_id", identity.subject),
       )
       .collect();
 
-    const updates = sharedChats
-      .filter((chat) => chat.share_id)
+    const updates = userChats
+      .filter((chat) => Boolean(chat.share_id) || chat.share_date !== undefined)
       .map((chat) =>
         ctx.db.patch(chat._id, {
           share_id: undefined,

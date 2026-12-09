@@ -9,6 +9,50 @@ const ELLIPSIS = "...";
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
 const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
 
+/**
+ * Maps a UTF-16 range `[lowerStart, lowerStart + lowerLength)` in
+ * `content.toLowerCase()` back to its exact UTF-16 range in `content`, so
+ * length-changing case folds (such as `"İ"` → `"i\u0307"`) never shift the
+ * snippet window off the matched text.
+ */
+const mapLowerRangeToOriginal = (
+  content: string,
+  lowerStart: number,
+  lowerLength: number,
+): { index: number; length: number } => {
+  if (lowerLength <= 0) return { index: 0, length: 0 };
+
+  let lowerPos = 0;
+  let origStart = -1;
+  const lowerEnd = lowerStart + lowerLength;
+
+  for (let i = 0; i < content.length;) {
+    const code = content.charCodeAt(i);
+    const step =
+      isHighSurrogate(code) &&
+      i + 1 < content.length &&
+      isLowSurrogate(content.charCodeAt(i + 1))
+        ? 2
+        : 1;
+
+    if (origStart === -1 && lowerPos >= lowerStart) {
+      origStart = i;
+    }
+
+    lowerPos += content.slice(i, i + step).toLowerCase().length;
+    i += step;
+
+    if (origStart !== -1 && lowerPos >= lowerEnd) {
+      return { index: origStart, length: i - origStart };
+    }
+  }
+
+  if (origStart !== -1) {
+    return { index: origStart, length: content.length - origStart };
+  }
+  return { index: 0, length: 0 };
+};
+
 const findSnippetMatchRange = (
   content: string,
   searchQuery: string,
@@ -17,9 +61,14 @@ const findSnippetMatchRange = (
   if (!query) return { index: 0, length: 0 };
 
   const lower = content.toLowerCase();
+  const resolveRange = (index: number, length: number) =>
+    lower.length === content.length
+      ? { index, length }
+      : mapLowerRangeToOriginal(content, index, length);
+
   const fullMatch = lower.indexOf(query);
   if (fullMatch !== -1) {
-    return { index: fullMatch, length: query.length };
+    return resolveRange(fullMatch, query.length);
   }
 
   const tokens = query.split(/\s+/).filter(Boolean);
@@ -36,7 +85,7 @@ const findSnippetMatchRange = (
   }
 
   if (bestIndex !== -1) {
-    return { index: bestIndex, length: bestLength };
+    return resolveRange(bestIndex, bestLength);
   }
 
   for (const token of tokens) {
@@ -48,7 +97,7 @@ const findSnippetMatchRange = (
   }
 
   return bestIndex !== -1
-    ? { index: bestIndex, length: bestLength }
+    ? resolveRange(bestIndex, bestLength)
     : { index: 0, length: 0 };
 };
 

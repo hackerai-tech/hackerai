@@ -28,8 +28,12 @@ jest.mock("../lib/suspensionGuards", () => ({
   isUserBlockedFromChatHistory: jest.fn<any>().mockResolvedValue(false),
 }));
 
-const { forkSharedChat, getSharedSnapshot, getUserSharedChats } =
-  require("../sharedChats") as typeof import("../sharedChats");
+const {
+  forkSharedChat,
+  getSharedSnapshot,
+  getUserSharedChats,
+  unshareAllChats,
+} = require("../sharedChats") as typeof import("../sharedChats");
 
 describe("getSharedSnapshot", () => {
   it("returns frozen, anonymous chat data with one shared-chat lookup", async () => {
@@ -415,6 +419,57 @@ describe("getUserSharedChats", () => {
         update_time: 1100,
       },
     ]);
+  });
+});
+
+describe("unshareAllChats", () => {
+  it("clears positive, negative, zero, and missing share_date rows that carry share_id", async () => {
+    const rows = [
+      { _id: "c-pos", user_id: "user-1", share_id: "s-pos", share_date: 2000 },
+      { _id: "c-neg", user_id: "user-1", share_id: "s-neg", share_date: -100 },
+      { _id: "c-zero", user_id: "user-1", share_id: "s-zero", share_date: 0 },
+      { _id: "c-missing-date", user_id: "user-1", share_id: "s-nodate" },
+      { _id: "c-unshared", user_id: "user-1" },
+    ];
+    const gt = jest.fn<any>();
+    const eq = jest.fn<any>().mockReturnValue({ gt });
+    const collect = jest.fn<any>().mockResolvedValue(rows);
+    const withIndex = jest.fn<any>((_indexName: string, applyIndex: any) => {
+      applyIndex({ eq });
+      return { collect };
+    });
+    const patch = jest.fn<any>().mockResolvedValue(undefined);
+    const ctx = {
+      auth: {
+        getUserIdentity: jest
+          .fn<any>()
+          .mockResolvedValue({ subject: "user-1" }),
+      },
+      db: {
+        query: jest.fn<any>(() => ({ withIndex })),
+        patch,
+      },
+    };
+
+    await expect(unshareAllChats.handler(ctx as any, {})).resolves.toBeNull();
+
+    expect(withIndex).toHaveBeenCalledWith(
+      "by_user_and_share_date",
+      expect.any(Function),
+    );
+    expect(eq).toHaveBeenCalledWith("user_id", "user-1");
+    // Must NOT filter gt("share_date", 0) so legacy negative/zero/missing dates are cleared.
+    expect(gt).not.toHaveBeenCalled();
+    expect(patch).toHaveBeenCalledTimes(4);
+    for (const id of ["c-pos", "c-neg", "c-zero", "c-missing-date"]) {
+      expect(patch).toHaveBeenCalledWith(
+        id,
+        expect.objectContaining({
+          share_id: undefined,
+          share_date: undefined,
+        }),
+      );
+    }
   });
 });
 

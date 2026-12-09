@@ -1211,6 +1211,7 @@ export const updateChatTitle = mutation({
       title,
       update_time: Date.now(),
     });
+    await syncFindingSourceChatTitle(ctx, chat.user_id, chat.id, title);
 
     return null;
   },

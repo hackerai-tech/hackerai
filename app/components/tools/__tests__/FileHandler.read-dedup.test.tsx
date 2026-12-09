@@ -135,4 +135,61 @@ describe("FileHandler & file read deduplication", () => {
       extractFileReadContent({ content: "     1|alpha\r\n     2|beta" }),
     ).toBe("alpha\r\nbeta");
   });
+
+  it("splits only on LF so lone CR and Unicode line separators preserve source digit-pipe text", () => {
+    const output = {
+      content: [
+        "Text file: weird.txt",
+        "Latest content with line numbers:",
+        "     1|alpha\r123|beta",
+        "     2|gamma\u2028456|delta",
+        "     3|epsilon\u2029789|zeta",
+      ].join("\n"),
+    };
+
+    expect(extractFileReadContent(output)).toBe(
+      "alpha\r123|beta\ngamma\u2028456|delta\nepsilon\u2029789|zeta",
+    );
+  });
+
+  it("strips unnumbered range-truncation notice while preserving identical numbered lines and partial status", () => {
+    const noticeText =
+      "[Range output truncated at 64.0 KB. Request a narrower line range to continue.]";
+    const rangeTruncatedOutput = {
+      content: [
+        "Text file: doc.md",
+        "Latest content with line numbers:",
+        "     1|first line",
+        `     2|${noticeText}`,
+        "",
+        noticeText,
+      ].join("\n"),
+    };
+
+    expect(extractFileReadContent(rangeTruncatedOutput)).toBe(
+      `first line\n${noticeText}`,
+    );
+
+    const captured = collectChatFiles([
+      {
+        id: "m-range",
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-file",
+            toolCallId: "read-range-trunc",
+            state: "output-available",
+            input: { action: "read", path: "/app/doc.md" },
+            output: rangeTruncatedOutput,
+          },
+        ],
+      } as any,
+    ]);
+    expect(captured).toHaveLength(1);
+    expect(captured[0]).toMatchObject({
+      path: "/app/doc.md",
+      text: `first line\n${noticeText}`,
+      partial: true,
+    });
+  });
 });

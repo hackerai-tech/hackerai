@@ -286,6 +286,25 @@ describe("NBR message wire-byte reductions", () => {
     expect(emojiSnippet).not.toMatch(
       /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/,
     );
+
+    // Length-changing case-folding characters ("İ" -> "i\u0307") must still map
+    // matches back to original-string offsets for both full and token queries.
+    const dottedContent = `${"İ".repeat(80)} needle ${"z".repeat(1_000)}`;
+    const dottedFullSnippet = buildMessageSearchSnippet(
+      dottedContent,
+      "needle",
+      260,
+    );
+    expect(dottedFullSnippet).toContain("needle");
+    expect(dottedFullSnippet.indexOf("needle")).toBeLessThan(120);
+
+    const dottedTokenSnippet = buildMessageSearchSnippet(
+      dottedContent,
+      "unmatched needle",
+      260,
+    );
+    expect(dottedTokenSnippet).toContain("needle");
+    expect(dottedTokenSnippet.indexOf("needle")).toBeLessThan(120);
   });
 
   it("omits duplicated content and strips provider metadata in getPreviewMessages", async () => {

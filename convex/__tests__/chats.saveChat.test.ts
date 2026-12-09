@@ -105,7 +105,13 @@ const makeCtx = ({
               .mockResolvedValue(deletionFenced ? { _id: "fence-1" } : null),
           })),
         }
-      : { withIndex },
+      : table === "finding_sources"
+        ? {
+            withIndex: jest.fn(() => ({
+              unique: jest.fn<any>().mockResolvedValue(null),
+            })),
+          }
+        : { withIndex },
   );
   const insert = jest.fn<any>().mockResolvedValue(insertResult);
   const normalizeId = jest.fn<any>((_table: string, id: string) => id);
@@ -667,6 +673,7 @@ describe("manual chat title ownership", () => {
       title: "Streamed Title",
     });
     expect(chat.title).toBe("Streamed Title");
+    expect(findingSource.chat_title).toBe("Streamed Title");
 
     await updateChat.handler(ctx, {
       serviceKey: SERVICE_KEY,

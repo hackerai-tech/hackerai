@@ -2386,4 +2386,61 @@ describe("file tool image view", () => {
     expect(pureNewOut).toEqual(liveModelOut);
     expect(pureNewOut).toEqual(pureLegacyOut);
   });
+
+  test("preserves complete originalContent for borderline reads where only line-number framing triggers truncation", async () => {
+    const {
+      FILE_READ_TRUNCATION_MESSAGE,
+      TOOL_DEFAULT_MAX_TOKENS,
+      safeCountTokens,
+    } = require("@/lib/token-utils") as typeof import("@/lib/token-utils");
+
+    // Many short lines: raw text fits inside TOOL_DEFAULT_MAX_TOKENS (4096),
+    // but adding "     N|" line prefixes pushes the numbered output over 4096.
+    const borderlineLines = Array.from({ length: 1_200 }, (_, i) => `v${i}`);
+    const borderlineBody = borderlineLines.join("\n");
+    expect(safeCountTokens(borderlineBody)).toBeLessThanOrEqual(
+      TOOL_DEFAULT_MAX_TOKENS,
+    );
+
+    const makeReadResult = async (body: string) => {
+      const commandRun = jest.fn(async () => ({
+        stdout: JSON.stringify({
+          path: "/tmp/borderline.txt",
+          sizeBytes: Buffer.byteLength(body, "utf8"),
+          totalLines: body.split("\n").length,
+          content: body,
+          startLine: 1,
+          truncated: false,
+        }),
+        stderr: "",
+        exitCode: 0,
+      }));
+      const tool = createFile(makeContext(makeSandbox(commandRun)));
+      return (await runTool(tool, {
+        action: "read",
+        path: "/tmp/borderline.txt",
+        brief: "Read borderline file",
+      })) as Record<string, unknown>;
+    };
+
+    const borderlineResult = await makeReadResult(borderlineBody);
+    expect(String(borderlineResult.content)).toContain(
+      FILE_READ_TRUNCATION_MESSAGE,
+    );
+    expect(borderlineResult.originalContent).toBe(borderlineBody);
+
+    // When raw text itself exceeds TOOL_DEFAULT_MAX_TOKENS, omit originalContent.
+    const oversizedBody = Array.from(
+      { length: 2_500 },
+      (_, i) => `entry_${i}_payload_token_word`,
+    ).join("\n");
+    expect(safeCountTokens(oversizedBody)).toBeGreaterThan(
+      TOOL_DEFAULT_MAX_TOKENS,
+    );
+    const oversizedResult = await makeReadResult(oversizedBody);
+    expect(String(oversizedResult.content)).toContain(
+      FILE_READ_TRUNCATION_MESSAGE,
+    );
+    expect(oversizedResult).not.toHaveProperty("originalContent");
+  });
 });

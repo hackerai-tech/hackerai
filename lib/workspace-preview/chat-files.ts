@@ -1,5 +1,8 @@
 import type { FilePart } from "@/types/file";
-import { extractFileReadContent } from "@/lib/utils/file-read-content";
+import {
+  extractFileReadContent,
+  isRangeTruncatedFileReadOutput,
+} from "@/lib/utils/file-read-content";
 
 export type CapturedFile = {
   id: string;
@@ -180,7 +183,9 @@ export function collectChatFiles(
         }
       }
       partial ||=
-        (action !== "write" && truncated(content)) || truncated(originalText);
+        (action !== "write" && truncated(content)) ||
+        (action === "read" && isRangeTruncatedFileReadOutput(output)) ||
+        truncated(originalText);
       const snapshot = output?.fileSnapshot;
       const source = sourceLabel(snapshot?.environment);
       const previews =
