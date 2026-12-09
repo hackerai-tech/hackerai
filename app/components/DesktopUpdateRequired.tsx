@@ -41,12 +41,6 @@ function track(stage: UpdateStage) {
   captureAuthenticatedEvent("desktop_update_required", { stage });
 }
 
-function openExternally(url: string) {
-  void openInBrowser(url).then((opened) => {
-    if (!opened) window.location.href = url;
-  });
-}
-
 /**
  * Blocks native Desktop builds that can't recover a disconnected run until
  * they update. Those builds still grant hackerai.co the updater and process
@@ -56,7 +50,19 @@ function openExternally(url: string) {
 export function DesktopUpdateRequired() {
   const [version, setVersion] = useState<string | null>(null);
   const [phase, setPhase] = useState<Phase>({ kind: "required" });
+  // Shown for copying when the system browser won't open. Navigating this
+  // window instead would either reload this dialog or strand the app on an
+  // external page with no way back.
+  const [unopenedUrl, setUnopenedUrl] = useState<string | null>(null);
   const installing = useRef(false);
+  const updateButton = useRef<HTMLButtonElement>(null);
+
+  const openExternally = useCallback((url: string) => {
+    setUnopenedUrl(null);
+    void openInBrowser(url).then((opened) => {
+      if (!opened) setUnopenedUrl(url);
+    });
+  }, []);
 
   useEffect(() => {
     if (!isTauriEnvironment()) return;
@@ -140,7 +146,14 @@ export function DesktopUpdateRequired() {
 
   return (
     <AlertDialog open>
-      <AlertDialogContent onEscapeKeyDown={(event) => event.preventDefault()}>
+      <AlertDialogContent
+        onEscapeKeyDown={(event) => event.preventDefault()}
+        onOpenAutoFocus={(event) => {
+          // There is no cancel button for Radix to focus by default.
+          event.preventDefault();
+          updateButton.current?.focus();
+        }}
+      >
         <AlertDialogHeader>
           <AlertDialogTitle>Update HackerAI Desktop</AlertDialogTitle>
           <AlertDialogDescription>
@@ -150,18 +163,16 @@ export function DesktopUpdateRequired() {
                 ? "The update didn't finish. Try again, or download the installer and run it. Your chats are saved."
                 : `This version (${version}) stops your local tasks whenever the connection drops and can't pick them back up. Update to keep using HackerAI Desktop. The app restarts when it's done.`}
           </AlertDialogDescription>
+          {unopenedUrl && (
+            <p className="text-muted-foreground text-sm">
+              Couldn&apos;t open your browser. Go to{" "}
+              <span className="text-foreground break-all select-all">
+                {unopenedUrl}
+              </span>
+            </p>
+          )}
         </AlertDialogHeader>
-        <AlertDialogFooter className="sm:items-center">
-          <Button
-            variant="link"
-            className="text-muted-foreground px-0 sm:mr-auto"
-            onClick={() => {
-              track("browser");
-              openExternally(BROWSER_APP_URL);
-            }}
-          >
-            Use HackerAI in your browser
-          </Button>
+        <AlertDialogFooter>
           <Button
             variant="outline"
             onClick={() => {
@@ -172,12 +183,26 @@ export function DesktopUpdateRequired() {
             Download installer
           </Button>
           {phase.kind !== "restart_needed" && (
-            <Button disabled={busy} onClick={() => void installUpdate()}>
+            <Button
+              ref={updateButton}
+              disabled={busy}
+              onClick={() => void installUpdate()}
+            >
               {busy && <Loader2 className="size-4 animate-spin" />}
               {primaryLabel}
             </Button>
           )}
         </AlertDialogFooter>
+        <Button
+          variant="link"
+          className="text-muted-foreground h-auto justify-self-center p-0 sm:justify-self-start"
+          onClick={() => {
+            track("browser");
+            openExternally(BROWSER_APP_URL);
+          }}
+        >
+          Use HackerAI in your browser instead
+        </Button>
       </AlertDialogContent>
     </AlertDialog>
   );

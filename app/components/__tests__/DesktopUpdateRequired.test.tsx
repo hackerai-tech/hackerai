@@ -111,6 +111,12 @@ describe("DesktopUpdateRequired", () => {
 
     const dialog = await screen.findByRole("alertdialog");
     expect(dialog).toHaveTextContent("This version (0.0.75)");
+    // With no cancel button, focus must still land inside the dialog.
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Update and restart" }),
+      ).toHaveFocus(),
+    );
     // Escape must not dismiss the requirement.
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
@@ -182,5 +188,24 @@ describe("DesktopUpdateRequired", () => {
       expect(mockOpenUrl).toHaveBeenCalledWith(DESKTOP_UPDATE_URL),
     );
     expect(stages()).toContain("manual_download");
+  });
+
+  it("shows the address instead of navigating the app when the browser won't open", async () => {
+    nativeVersion("0.0.81");
+    mockOpenUrl.mockRejectedValue(new Error("no browser"));
+    const startingUrl = window.location.href;
+    render(<DesktopUpdateRequired />);
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Use HackerAI in your browser instead",
+      }),
+    );
+
+    expect(
+      await screen.findByText("https://hackerai.co", { exact: true }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Couldn't open your browser/)).toBeInTheDocument();
+    expect(window.location.href).toBe(startingUrl);
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
   });
 });
