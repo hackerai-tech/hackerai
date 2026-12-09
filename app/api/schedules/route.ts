@@ -35,10 +35,15 @@ import {
 import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
 
 const privateHeaders = { "Cache-Control": "private, no-store" };
+// GET reads only. Two bounded history reads plus the gate's 250ms backoff
+// settle within ~8.25s; POST keeps its single read before any writes.
+const SCHEDULES_GET_HISTORY_READ_ATTEMPT_TIMEOUT_MS = 4_000;
 
-async function context(req: NextRequest) {
+type HistoryReadOptions = Parameters<typeof assertUserCanAccessChatHistory>[1];
+
+async function context(req: NextRequest, historyRead?: HistoryReadOptions) {
   const { userId, subscription, organizationId } = await getUserIDAndPro(req);
-  await assertUserCanAccessChatHistory(userId);
+  await assertUserCanAccessChatHistory(userId, historyRead);
   const enabled = canUseSchedules(subscription);
   return {
     enabled,
@@ -72,7 +77,11 @@ function handleError(error: unknown) {
 
 export async function GET(req: NextRequest) {
   try {
-    const { enabled, owner, subscription, userId } = await context(req);
+    const { enabled, owner, subscription, userId } = await context(req, {
+      retryNetworkFailure: true,
+      signal: req.signal,
+      attemptTimeoutMs: SCHEDULES_GET_HISTORY_READ_ATTEMPT_TIMEOUT_MS,
+    });
     const db = getConvexClient();
     const { searchParams } = req.nextUrl;
     const id = searchParams.get("id") as Id<"finding_report_schedules"> | null;
