@@ -6,11 +6,11 @@ import { freshReport, getReport, type HealthResult } from "./trigger-report";
 import { runProbe, type ProbeResult } from "./trigger-probe";
 
 /**
- * Covers one 2-minute cron interval (120s), worst-case probe timeout (40s),
- * and cron jitter/publication margin (30s) = 190s, with extra headroom while
- * staying well under MAX_REPORT_AGE_MS (300s).
+ * Covers one lease-skipped tick (60s), one 2-minute cron interval (120s),
+ * worst-case probe timeout (40s), and cron jitter/publication margin (30s)
+ * = 250s, staying strictly under MAX_REPORT_AGE_MS (300s).
  */
-export const MAX_PROBE_AGE_MS = 210_000;
+export const MAX_PROBE_AGE_MS = 250_000;
 /**
  * Reuse a cached healthy 1h Trigger report younger than this instead of
  * re-fetching it. Even if a lease-contended tick is skipped (60s) before the
