@@ -112,8 +112,8 @@ export type DowngradeOfferIneligibilityReason =
   | "missing_period_end"
   /**
    * The failed renewal cannot be retired by a requested cancellation (for
-   * example a payment awaiting authentication), so a new checkout would be
-   * blocked until it is reconciled.
+   * example a payment still processing), so a new checkout would be blocked
+   * until it is reconciled.
    */
   | "unpaid_renewal_unresolved";
 
