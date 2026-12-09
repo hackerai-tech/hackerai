@@ -269,3 +269,56 @@ describe("POST /api/schedules Agent tasks", () => {
     expect(response.status).toBe(403);
   });
 });
+
+describe("GET /api/schedules conditional ETag caching", () => {
+  const get = (ifNoneMatch?: string) =>
+    ({
+      headers: new Headers(
+        ifNoneMatch ? { "if-none-match": ifNoneMatch } : undefined,
+      ),
+      nextUrl: { searchParams: new URLSearchParams() },
+    }) as unknown as NextRequest;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockAgentRuns.mockResolvedValue(true);
+    mockQuery.mockResolvedValue([{ id: "schedule-1" }]);
+  });
+
+  it("returns private ETag headers and answers 304 with 0 body bytes on matching If-None-Match", async () => {
+    const first = await route.GET(get());
+    expect(first.status).toBe(200);
+    expect(first.headers.get("Cache-Control")).toBe("private, no-cache");
+    expect(first.headers.get("Vary")).toBe("Cookie");
+    const etag = first.headers.get("ETag");
+    expect(etag).toMatch(/^W\/"/);
+    await expect(first.json()).resolves.toEqual({
+      enabled: true,
+      agentEnabled: true,
+      visible: true,
+      schedules: [{ id: "schedule-1" }],
+    });
+
+    const cached = await route.GET(get(etag!));
+    expect(cached.status).toBe(304);
+    expect(cached.headers.get("Cache-Control")).toBe("private, no-cache");
+    expect(cached.headers.get("Vary")).toBe("Cookie");
+    expect(cached.headers.get("ETag")).toBe(etag);
+    expect(await cached.text()).toBe("");
+  });
+
+  it("runs authentication before ETag evaluation even when If-None-Match is *", async () => {
+    const { getUserIDAndPro } = await import("@/lib/auth/get-user-id");
+    const { ChatSDKError } = await import("@/lib/errors");
+    const unauthorized = new ChatSDKError("unauthorized:auth");
+    jest
+      .spyOn(unauthorized, "toResponse")
+      .mockReturnValue(new Response(null, { status: 401 }));
+    jest.mocked(getUserIDAndPro).mockRejectedValueOnce(unauthorized);
+
+    const response = await route.GET(get("*"));
+
+    expect(response.status).toBe(401);
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+});

@@ -34,8 +34,8 @@ import {
   countryCodeFromHeaders,
   getAnalyticsConsentDecision,
 } from "@/lib/privacy/analytics-consent";
-import { IntercomMessenger } from "./components/IntercomMessenger";
-import { createIntercomMessengerIdentity } from "@/lib/intercom/messenger";
+import { INFLUENCER_COOKIE } from "@/lib/influencers/policy";
+import { REFERRAL_COOKIE_NAME } from "@/lib/referrals/config";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -142,9 +142,10 @@ export default async function RootLayout({
     cookies(),
     headers(),
   ]);
-  const intercomIdentity = initialAuth.user
-    ? await createIntercomMessengerIdentity(initialAuth.user)
-    : null;
+  const hasPendingReferralAttribution = Boolean(
+    cookieStore.get(REFERRAL_COOKIE_NAME)?.value ||
+    cookieStore.get(INFLUENCER_COOKIE)?.value,
+  );
   const firstTouchAttribution = parseFirstTouchAttributionCookie(
     cookieStore.get(FIRST_TOUCH_ATTRIBUTION_COOKIE_NAME)?.value,
   );
@@ -159,7 +160,9 @@ export default async function RootLayout({
 
   const content = (
     <BillingAvailabilityProvider billingEnabled={isBillingConfigured()}>
-      <GlobalStateProvider>
+      <GlobalStateProvider
+        hasPendingReferralAttribution={hasPendingReferralAttribution}
+      >
         <AnalyticsConsentManager
           consentRequired={analyticsConsent.consentRequired}
           firstTouchAttribution={firstTouchAttribution}
@@ -204,7 +207,6 @@ export default async function RootLayout({
       <body className="antialiased h-full">
         <ConvexClientProvider initialAuth={initialAuth}>
           {content}
-          <IntercomMessenger identity={intercomIdentity} />
         </ConvexClientProvider>
       </body>
     </html>

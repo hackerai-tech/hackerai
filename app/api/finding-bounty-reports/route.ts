@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
 import { withServiceQueryRecovery } from "@/lib/db/service-query-recovery.node";
+import { privateConditionalJsonResponse } from "@/lib/api/http-cache";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { ChatSDKError } from "@/lib/errors";
 import { phLogger } from "@/lib/posthog/server";
@@ -13,8 +14,9 @@ import {
 } from "@/lib/findings/bounty-report-service";
 
 // Reads, decisions and downloads of already redacted reports. Reports are
-// composed only by the Agent's own tool. Nothing here is cached: a download
-// can hold a value the user chose to keep.
+// composed only by the Agent's own tool. Markdown downloads stay no-store
+// because a download can hold a value the user chose to keep; redacted JSON
+// views use private ETag revalidation (`private, no-cache`, `Vary: Cookie`).
 
 const findingId = z.string().trim().min(1).max(128);
 const version = z.coerce.number().int().min(1);
@@ -64,7 +66,7 @@ export const GET = withServiceQueryRecovery(async (req: NextRequest) => {
       // A download must never succeed with the state body as its text.
       return params.get("format") === "markdown"
         ? json({ message: "Bug bounty reports are not available." }, 404)
-        : json({ enabled: false });
+        : privateConditionalJsonResponse(req, { enabled: false });
     const id = findingId.safeParse(params.get("findingId"));
     const requested = params.has("version")
       ? version.safeParse(params.get("version"))
@@ -93,7 +95,7 @@ export const GET = withServiceQueryRecovery(async (req: NextRequest) => {
     const view = await getBountyReportView(args);
     if (!view.success) return failed(view);
     const { success: _success, ...report } = view;
-    return json({ enabled: true, ...report });
+    return privateConditionalJsonResponse(req, { enabled: true, ...report });
   } catch (error) {
     return unavailable("read", error);
   }

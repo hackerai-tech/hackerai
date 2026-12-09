@@ -122,8 +122,18 @@ export function useFreeAgentActivationStatus({
     };
   }, [enabled, userId, nonce]);
 
+  const current =
+    enabled && userId && result?.userId === userId ? result : null;
+  // Excluded/off (`null`), control, and already-gated accounts are terminal:
+  // focusing the tab cannot change them, while explicit `refresh()` still works.
+  const isTerminalState =
+    current?.known === true &&
+    (current.status === null ||
+      current.status.variant === "control" ||
+      current.status.requiresAgent);
+
   useEffect(() => {
-    if (!enabled || !userId) return;
+    if (!enabled || !userId || isTerminalState) return;
     const refreshOnReturn = () => {
       if (document.visibilityState === "hidden") return;
       if (
@@ -140,10 +150,8 @@ export function useFreeAgentActivationStatus({
       window.removeEventListener("focus", refreshOnReturn);
       document.removeEventListener("visibilitychange", refreshOnReturn);
     };
-  }, [enabled, refresh, userId]);
+  }, [enabled, isTerminalState, refresh, userId]);
 
-  const current =
-    enabled && userId && result?.userId === userId ? result : null;
   // Disabled clients are definitively outside the experiment.
   const statusKnown = !enabled || !userId || (current?.known ?? false);
   return { status: current?.status ?? null, statusKnown, refresh };

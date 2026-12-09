@@ -426,8 +426,21 @@ it("offers actionable support and a reference without transmitting customer cont
     configurable: true,
     value: intercom,
   });
-  fetchMock.mockResolvedValue(
-    respond({ status: "support", reference: "CR-example" }),
+  fetchMock.mockImplementation((url: string) =>
+    Promise.resolve(
+      respond(
+        url === "/api/intercom/identity"
+          ? {
+              identity: {
+                appId: "wjc8uwt3",
+                apiBase: "https://api-iam.intercom.io",
+                userId: "user-1",
+                userJwt: "signed.jwt",
+              },
+            }
+          : { status: "support", reference: "CR-example" },
+      ),
+    ),
   );
   render(<CloudWorkspaceRecovery />);
   expect(await screen.findByText("Reference: CR-example")).toBeInTheDocument();
@@ -435,6 +448,10 @@ it("offers actionable support and a reference without transmitting customer cont
     "href",
     "https://help.hackerai.co/",
   );
+  // Intercom identity is never fetched until the user clicks Contact support.
+  expect(
+    fetchMock.mock.calls.filter(([url]) => url === "/api/intercom/identity"),
+  ).toHaveLength(0);
   fireEvent.click(screen.getByRole("button", { name: "Contact support" }));
   await waitFor(() =>
     expect(intercom).toHaveBeenCalledWith(
@@ -443,9 +460,40 @@ it("offers actionable support and a reference without transmitting customer cont
     ),
   );
   expect(
+    fetchMock.mock.calls.filter(([url]) => url === "/api/intercom/identity"),
+  ).toHaveLength(1);
+  expect(
     fetchMock.mock.calls.filter(([, opts]) => opts?.method === "POST"),
   ).toHaveLength(0);
   delete (window as Window & { Intercom?: unknown }).Intercom;
+});
+
+it("falls back to the help center when Intercom identity is unavailable", async () => {
+  const openSpy = jest.spyOn(window, "open").mockImplementation(() => null);
+  try {
+    fetchMock.mockImplementation((url: string) =>
+      Promise.resolve(
+        respond(
+          url === "/api/intercom/identity"
+            ? { identity: null }
+            : { status: "support", reference: "CR-fallback" },
+        ),
+      ),
+    );
+    render(<CloudWorkspaceRecovery />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Contact support" }),
+    );
+    await waitFor(() =>
+      expect(openSpy).toHaveBeenCalledWith(
+        "https://help.hackerai.co/",
+        "_blank",
+        "noopener,noreferrer",
+      ),
+    );
+  } finally {
+    openSpy.mockRestore();
+  }
 });
 
 it("finds a delayed failure record after the timed-out stream has already closed", async () => {

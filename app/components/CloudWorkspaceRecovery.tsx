@@ -2,6 +2,7 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
+import { openIntercomSupportMessage } from "@/lib/intercom/client";
 import type { RecoveryView } from "@/lib/cloud-recovery/service";
 import { CloudRecoveryAdmissionContext } from "@/app/hooks/useCloudRecoveryAdmission";
 const steps: Record<string, string> = {
@@ -225,14 +226,9 @@ export function CloudWorkspaceRecovery({
   async function contactSupport() {
     const message = `My cloud workspace needs help recovering. Reference: ${view.reference ?? "unavailable"}. Status: ${view.status}.`;
     try {
-      if (
-        typeof (window as Window & { Intercom?: unknown }).Intercom !==
-        "function"
-      )
-        throw new Error("Messenger unavailable");
-      const intercom = await import("@intercom/messenger-js-sdk");
-      // Opens a draft. Only the customer can send it.
-      intercom.showNewMessage(message);
+      // Boots Messenger on demand and opens a draft. Only the customer can send it.
+      const opened = await openIntercomSupportMessage(message);
+      if (!opened) throw new Error("Messenger unavailable");
     } catch {
       window.open("https://help.hackerai.co/", "_blank", "noopener,noreferrer");
     }

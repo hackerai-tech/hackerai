@@ -1271,6 +1271,68 @@ describe("useAuthFromAuthKit", () => {
       expect(mockRefreshAuth).not.toHaveBeenCalled();
     });
 
+    it("should skip refreshAuth on mount when organizationId and entitlements are already resolved", async () => {
+      mockDeps.useAuth = () => ({
+        user: { id: "user-123" },
+        loading: false,
+        organizationId: "org-456",
+        entitlements: ["pro-plus-plan"],
+        refreshAuth: mockRefreshAuth,
+      });
+
+      await act(async () => {
+        renderHook(() => useAuthFromAuthKit(mockDeps));
+      });
+
+      expect(mockRefreshAuth).not.toHaveBeenCalled();
+    });
+
+    it("should call refreshAuth when organizationId changes after an initial resolved token", async () => {
+      let currentOrg = "org-456";
+      mockDeps.useAuth = () => ({
+        user: { id: "user-123" },
+        loading: false,
+        organizationId: currentOrg,
+        entitlements: ["pro-plan"],
+        refreshAuth: mockRefreshAuth,
+      });
+
+      const { rerender } = renderHook(() => useAuthFromAuthKit(mockDeps));
+      await act(async () => {
+        jest.advanceTimersByTime(0);
+      });
+      expect(mockRefreshAuth).not.toHaveBeenCalled();
+
+      currentOrg = "org-789";
+      rerender();
+      await act(async () => {
+        jest.advanceTimersByTime(0);
+      });
+
+      expect(mockRefreshAuth).toHaveBeenCalledTimes(1);
+      expect(mockRefreshAuth).toHaveBeenCalledWith({
+        organizationId: "org-789",
+      });
+    });
+
+    it("should still call refreshAuth on mount when entitlements are empty", async () => {
+      mockDeps.useAuth = () => ({
+        user: { id: "user-123" },
+        loading: false,
+        organizationId: "org-456",
+        entitlements: [],
+        refreshAuth: mockRefreshAuth,
+      });
+
+      await act(async () => {
+        renderHook(() => useAuthFromAuthKit(mockDeps));
+      });
+
+      expect(mockRefreshAuth).toHaveBeenCalledWith({
+        organizationId: "org-456",
+      });
+    });
+
     it("should not break auth flow if refreshAuth fails", async () => {
       mockRefreshAuth.mockRejectedValue(new Error("refresh failed"));
       mockRefresh.mockResolvedValue("refreshed-token");

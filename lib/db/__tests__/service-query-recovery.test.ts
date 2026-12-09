@@ -1021,7 +1021,7 @@ describe("read-only GET requests that own recovery", () => {
     omitted?: string[];
     value: unknown;
     expected: Record<string, unknown>;
-    noStore?: true;
+    privateRevalidate?: true;
     failureStatus: number;
     deniedValue: unknown;
     deniedStatus: number;
@@ -1070,7 +1070,7 @@ describe("read-only GET requests that own recovery", () => {
         chat_title: "Fixture chat",
         hunts: [huntView],
       },
-      noStore: true,
+      privateRevalidate: true,
       failureStatus: 503,
       deniedValue: { available: false },
       deniedStatus: 404,
@@ -1092,7 +1092,7 @@ describe("read-only GET requests that own recovery", () => {
         chat_title: "Fixture chat",
         retests: [retestView],
       },
-      noStore: true,
+      privateRevalidate: true,
       failureStatus: 503,
       deniedValue: { available: false },
       deniedStatus: 404,
@@ -1148,8 +1148,11 @@ describe("read-only GET requests that own recovery", () => {
       const result = await call(reader);
       expect(result.status).toBe(200);
       expect(await result.json()).toMatchObject(reader.expected);
-      if (reader.noStore)
-        expect(result.headers.get("Cache-Control")).toBe("no-store");
+      if (reader.privateRevalidate) {
+        expect(result.headers.get("Cache-Control")).toBe("private, no-cache");
+        expect(result.headers.get("Vary")).toBe("Cookie");
+        expect(result.headers.get("ETag")).toMatch(/^W\/"/);
+      }
       expect(globalThis.fetch).toHaveBeenCalledTimes(2);
       for (const [_url, init] of (globalThis.fetch as jest.Mock).mock.calls) {
         const body = JSON.parse(init.body);

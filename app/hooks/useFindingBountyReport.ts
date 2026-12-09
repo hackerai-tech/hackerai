@@ -67,7 +67,7 @@ export async function loadBountyReport(
   version?: number,
 ): Promise<BountyReportState> {
   const response = await fetch(query(findingId, version), {
-    cache: "no-store",
+    cache: "no-cache",
   });
   if (response.ok) {
     const body = await response.json();

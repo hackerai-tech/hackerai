@@ -46,7 +46,7 @@ const HUNT_HISTORY: FindingHistorySource<EnabledHuntState> = {
     try {
       const response = await fetch(
         `/api/finding-hunts?findingId=${encodeURIComponent(findingId)}`,
-        { cache: "no-store" },
+        { cache: "no-cache" },
       );
       return response.ok ? ((await response.json()) as FindingHuntState) : null;
     } catch {

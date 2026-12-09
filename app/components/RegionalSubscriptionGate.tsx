@@ -26,6 +26,8 @@ import {
 } from "@/lib/pricing/pro-monthly";
 import { PRICING } from "@/lib/pricing/config";
 
+const FOCUS_RECHECK_MIN_INTERVAL_MS = 60_000;
+
 function SubscriptionOffer({
   assignment,
 }: {
@@ -41,7 +43,6 @@ function SubscriptionOffer({
     const timeout = setTimeout(() => controller.abort(), 10_000);
     let active = true;
     void fetch("/api/pricing/pro-monthly-experiment", {
-      cache: "no-store",
       signal: controller.signal,
     })
       .then(async (response) => {
@@ -219,14 +220,15 @@ export function RegionalSubscriptionGate({
     let active = true;
     let controller: AbortController | undefined;
     let timeout: ReturnType<typeof setTimeout> | undefined;
+    let lastFetchAt = 0;
     const refresh = () => {
       controller?.abort();
       clearTimeout(timeout);
+      lastFetchAt = Date.now();
       const request = new AbortController();
       controller = request;
       timeout = setTimeout(() => request.abort(), 5_000);
       void fetch("/api/experiments/regional-subscription-first", {
-        cache: "no-store",
         signal: request.signal,
       })
         .then(async (response) => {
@@ -248,13 +250,17 @@ export function RegionalSubscriptionGate({
           if (controller === request) clearTimeout(timeout);
         });
     };
+    const refreshOnFocus = () => {
+      if (Date.now() - lastFetchAt < FOCUS_RECHECK_MIN_INTERVAL_MS) return;
+      refresh();
+    };
     refresh();
-    window.addEventListener("focus", refresh);
+    window.addEventListener("focus", refreshOnFocus);
     return () => {
       active = false;
       controller?.abort();
       clearTimeout(timeout);
-      window.removeEventListener("focus", refresh);
+      window.removeEventListener("focus", refreshOnFocus);
     };
   }, [eligible, userId]);
 

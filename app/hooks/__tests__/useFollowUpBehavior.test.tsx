@@ -1,74 +1,58 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import { useFollowUpBehavior } from "@/app/hooks/useFollowUpBehavior";
 
-const respond = (enabled: boolean) =>
-  Object.defineProperty(globalThis, "fetch", {
-    configurable: true,
-    value: jest.fn(async () => ({
-      ok: true,
-      json: async () => ({ enabled }),
-    })),
+describe("useFollowUpBehavior", () => {
+  const fetchMock = jest.fn();
+
+  beforeEach(() => {
+    localStorage.clear();
+    fetchMock.mockReset();
+    Object.defineProperty(globalThis, "fetch", {
+      configurable: true,
+      value: fetchMock,
+    });
   });
 
-const settle = async (result: {
-  current: ReturnType<typeof useFollowUpBehavior>;
-}) => {
-  await waitFor(() =>
-    expect(globalThis.fetch).toHaveBeenCalledWith(
-      "/api/experiments/agent-steering",
-      expect.anything(),
-    ),
-  );
-  // A macrotask runs only after the mocked response's promise chain, including
-  // the availability state update, has finished.
-  await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
-  return result.current;
-};
-
-describe("useFollowUpBehavior", () => {
-  beforeEach(() => localStorage.clear());
-
-  it("steers by default once the rollout is on, even with the old default saved", async () => {
+  it("steers by default for signed-in users without issuing a startup flag fetch", () => {
     // Every earlier load wrote "queue" here, so it is not an explicit choice.
     localStorage.setItem("queue-behavior", "queue");
-    respond(true);
     const { result } = renderHook(() => useFollowUpBehavior("user-1"));
-    expect(result.current.queueBehavior).toBe("queue");
-    expect((await settle(result)).queueBehavior).toBe("steer");
+    expect(result.current.agentSteeringEnabled).toBe(true);
+    expect(result.current.queueBehavior).toBe("steer");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("keeps an existing Stop & send choice and later explicit choices", async () => {
+  it("keeps an existing Stop & send choice and later explicit choices", () => {
     localStorage.setItem("queue-behavior", "stop-and-send");
-    respond(true);
     const { result } = renderHook(() => useFollowUpBehavior("user-1"));
-    expect((await settle(result)).queueBehavior).toBe("stop-and-send");
+    expect(result.current.queueBehavior).toBe("stop-and-send");
 
     act(() => result.current.setQueueBehavior("queue"));
     expect(result.current.queueBehavior).toBe("queue");
     const { result: reloaded } = renderHook(() =>
       useFollowUpBehavior("user-1"),
     );
-    expect((await settle(reloaded)).queueBehavior).toBe("queue");
+    expect(reloaded.current.queueBehavior).toBe("queue");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("keeps the previous behavior when the rollout is off", async () => {
+  it("keeps legacy behavior when signed out without issuing a fetch", () => {
     localStorage.setItem("follow-up-behavior", "steer");
-    respond(false);
-    const { result } = renderHook(() => useFollowUpBehavior("user-1"));
-    const settled = await settle(result);
-    expect(settled.agentSteeringEnabled).toBe(false);
-    expect(settled.queueBehavior).toBe("queue");
+    const { result } = renderHook(() => useFollowUpBehavior(undefined));
+    expect(result.current.agentSteeringEnabled).toBe(false);
+    expect(result.current.queueBehavior).toBe("queue");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("keeps a choice made while the rollout is off once it turns on", async () => {
+  it("keeps an explicit choice made while signed out once signed in", () => {
     localStorage.setItem("follow-up-behavior", "queue");
-    respond(false);
-    const { result } = renderHook(() => useFollowUpBehavior("user-1"));
-    await settle(result);
+    const { result } = renderHook(() => useFollowUpBehavior(undefined));
     act(() => result.current.setQueueBehavior("stop-and-send"));
 
-    respond(true);
-    const { result: enabled } = renderHook(() => useFollowUpBehavior("user-1"));
-    expect((await settle(enabled)).queueBehavior).toBe("stop-and-send");
+    const { result: signedIn } = renderHook(() =>
+      useFollowUpBehavior("user-1"),
+    );
+    expect(signedIn.current.queueBehavior).toBe("stop-and-send");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

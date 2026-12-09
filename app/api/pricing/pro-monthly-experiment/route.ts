@@ -1,13 +1,9 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
-import { stripe } from "@/app/api/stripe";
+import { PRIVATE_SHORT_CACHE_CONTROL } from "@/lib/api/http-cache";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
-import {
-  PRO_MONTHLY_PRICE_LOOKUP_KEY,
-  isCurrentProMonthlyPrice,
-  proMonthlyPricePresentation,
-} from "@/lib/pricing/pro-monthly";
+import { getCachedProMonthlyPrice } from "@/lib/pricing/pro-monthly.server";
 
 export const dynamic = "force-dynamic";
 
@@ -16,15 +12,9 @@ export async function GET(req: NextRequest) {
   await getUserIDAndPro(req);
 
   try {
-    const prices = await stripe.prices.list({
-      active: true,
-      lookup_keys: [PRO_MONTHLY_PRICE_LOOKUP_KEY],
-    });
-    const price = prices.data.find(
-      (candidate) => candidate.lookup_key === PRO_MONTHLY_PRICE_LOOKUP_KEY,
-    );
+    const presentation = await getCachedProMonthlyPrice();
 
-    if (!price || !isCurrentProMonthlyPrice(price)) {
+    if (!presentation) {
       return NextResponse.json(
         { error: "Pro monthly price is unavailable" },
         {
@@ -34,8 +24,11 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    return NextResponse.json(proMonthlyPricePresentation(price), {
-      headers: { "Cache-Control": "private, no-store, max-age=0" },
+    return NextResponse.json(presentation, {
+      headers: {
+        "Cache-Control": PRIVATE_SHORT_CACHE_CONTROL,
+        Vary: "Cookie",
+      },
     });
   } catch {
     return NextResponse.json(
