@@ -112,7 +112,9 @@ describe("lib/intercom/client", () => {
     const { openIntercomSupportMessage, shutdownIntercomSession } =
       await import("../client");
 
-    await expect(openIntercomSupportMessage("First draft")).resolves.toBe(true);
+    await expect(openIntercomSupportMessage("First draft")).resolves.toBe(
+      "opened",
+    );
     expect(fetchMock).toHaveBeenCalledWith("/api/intercom/identity", {
       credentials: "same-origin",
       cache: "no-store",
@@ -131,7 +133,7 @@ describe("lib/intercom/client", () => {
     expect(showNewMessage).toHaveBeenCalledWith("First draft");
 
     await expect(openIntercomSupportMessage("Second draft")).resolves.toBe(
-      true,
+      "opened",
     );
     expect(update).toHaveBeenCalledTimes(1);
     expect(update).toHaveBeenCalledWith(
@@ -139,7 +141,7 @@ describe("lib/intercom/client", () => {
     );
 
     await expect(openIntercomSupportMessage("Switched user")).resolves.toBe(
-      true,
+      "opened",
     );
     expect(shutdown).toHaveBeenCalledTimes(1);
     expect(boot).toHaveBeenCalledTimes(1);
@@ -150,7 +152,7 @@ describe("lib/intercom/client", () => {
     shutdownIntercomSession();
 
     await expect(openIntercomSupportMessage("After logout")).resolves.toBe(
-      true,
+      "opened",
     );
     expect(boot).toHaveBeenCalledTimes(2);
     expect(initialize).toHaveBeenCalledTimes(1);
@@ -180,7 +182,7 @@ describe("lib/intercom/client", () => {
     await waitFor(() => expect(loaderScript).not.toBeNull());
     loaderScript!.dispatchEvent(new Event("error"));
 
-    await expect(pending).resolves.toBe(false);
+    await expect(pending).resolves.toBe("failed");
     expect(document.getElementById("_intercom_npm_loader")).toBeNull();
     expect(
       (window as Window & { Intercom?: unknown }).Intercom,
@@ -194,7 +196,9 @@ describe("lib/intercom/client", () => {
         value: jest.fn(),
       });
     });
-    await expect(openIntercomSupportMessage("Retry draft")).resolves.toBe(true);
+    await expect(openIntercomSupportMessage("Retry draft")).resolves.toBe(
+      "opened",
+    );
     expect(initialize).toHaveBeenCalledTimes(2);
   });
 
@@ -219,7 +223,7 @@ describe("lib/intercom/client", () => {
       });
       await jest.advanceTimersByTimeAsync(1_000);
 
-      await expect(pending).resolves.toBe(false);
+      await expect(pending).resolves.toBe("failed");
       expect(document.getElementById("_intercom_npm_loader")).toBeNull();
       expect(
         (window as Window & { Intercom?: unknown }).Intercom,
@@ -229,7 +233,7 @@ describe("lib/intercom/client", () => {
     }
   });
 
-  it("returns false without loading Messenger when identity is null, request fails, or on abuse path", async () => {
+  it("returns failed without loading Messenger when identity is null, request fails, or on abuse path", async () => {
     const intercom = jest.requireMock<
       typeof import("@intercom/messenger-js-sdk")
     >("@intercom/messenger-js-sdk");
@@ -244,11 +248,11 @@ describe("lib/intercom/client", () => {
 
     const { openIntercomSupportMessage } = await import("../client");
 
-    await expect(openIntercomSupportMessage("Help")).resolves.toBe(false);
-    await expect(openIntercomSupportMessage("Help")).resolves.toBe(false);
+    await expect(openIntercomSupportMessage("Help")).resolves.toBe("failed");
+    await expect(openIntercomSupportMessage("Help")).resolves.toBe("failed");
 
     window.history.pushState({}, "", "/abuse");
-    await expect(openIntercomSupportMessage("Help")).resolves.toBe(false);
+    await expect(openIntercomSupportMessage("Help")).resolves.toBe("failed");
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(intercom.default).not.toHaveBeenCalled();
@@ -283,13 +287,13 @@ describe("lib/intercom/client", () => {
       json: async () => ({ identity: firstIdentity }),
     });
 
-    await expect(pending).resolves.toBe(false);
+    await expect(pending).resolves.toBe("cancelled");
     expect(intercom.default).not.toHaveBeenCalled();
     expect(intercom.boot).not.toHaveBeenCalled();
     expect(intercom.showNewMessage).not.toHaveBeenCalled();
   });
 
-  it("aborts and returns false when /api/intercom/identity fetch or body read stalls past the deadline", async () => {
+  it("aborts and returns failed when /api/intercom/identity fetch or body read stalls past the deadline", async () => {
     jest.useFakeTimers();
     try {
       const intercom = jest.requireMock<
@@ -321,14 +325,14 @@ describe("lib/intercom/client", () => {
         identityTimeoutMs: 1_000,
       });
       await jest.advanceTimersByTimeAsync(1_000);
-      await expect(stalledFetch).resolves.toBe(false);
+      await expect(stalledFetch).resolves.toBe("failed");
       expect(firstSignal?.aborted).toBe(true);
 
       const stalledBody = openIntercomSupportMessage("Stalled json", {
         identityTimeoutMs: 1_000,
       });
       await jest.advanceTimersByTimeAsync(1_000);
-      await expect(stalledBody).resolves.toBe(false);
+      await expect(stalledBody).resolves.toBe("failed");
       expect(secondSignal?.aborted).toBe(true);
       expect(intercom.default).not.toHaveBeenCalled();
     } finally {
@@ -361,7 +365,7 @@ describe("lib/intercom/client", () => {
 
     // Shutdown cancels the pending readiness wait immediately without waiting for timeoutMs.
     shutdownIntercomSession();
-    await expect(firstAttempt).resolves.toBe(false);
+    await expect(firstAttempt).resolves.toBe("cancelled");
     expect(document.getElementById("_intercom_npm_loader")).toBeNull();
 
     // Start a fresh attempt right after shutdown; its loader must remain intact.
@@ -382,7 +386,7 @@ describe("lib/intercom/client", () => {
     });
     secondScript!.dispatchEvent(new Event("load"));
 
-    await expect(secondAttempt).resolves.toBe(true);
+    await expect(secondAttempt).resolves.toBe("opened");
     expect(document.getElementById("_intercom_npm_loader")).toBe(secondScript);
   });
 });

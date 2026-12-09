@@ -7,6 +7,7 @@ import {
 } from "@testing-library/react";
 import { CloudWorkspaceRecovery } from "../CloudWorkspaceRecovery";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
+import { shutdownIntercomSession } from "@/lib/intercom/client";
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: jest.fn(),
 }));
@@ -495,6 +496,38 @@ it("falls back to the help center and shows a clickable link when popup opening 
       name: "Open help center",
     });
     expect(fallbackLink).toHaveAttribute("href", "https://help.hackerai.co/");
+  } finally {
+    openSpy.mockRestore();
+  }
+});
+
+it("ignores cancelled support opens without triggering the help-center fallback", async () => {
+  const openSpy = jest.spyOn(window, "open").mockImplementation(() => null);
+  try {
+    let identityPending = false;
+    fetchMock.mockImplementation((url: string) => {
+      if (url === "/api/intercom/identity") {
+        identityPending = true;
+        return new Promise(() => {});
+      }
+      return Promise.resolve(
+        respond({ status: "support", reference: "CR-cancelled" }),
+      );
+    });
+    render(<CloudWorkspaceRecovery />);
+    const supportButton = await screen.findByRole("button", {
+      name: "Contact support",
+    });
+    fireEvent.click(supportButton);
+    await waitFor(() => expect(identityPending).toBe(true));
+
+    shutdownIntercomSession();
+
+    await waitFor(() => expect(supportButton).toBeEnabled());
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("link", { name: "Open help center" }),
+    ).not.toBeInTheDocument();
   } finally {
     openSpy.mockRestore();
   }

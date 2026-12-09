@@ -176,11 +176,15 @@ function waitForIntercomReadiness(
   });
 }
 
+export type OpenIntercomSupportMessageResult =
+  "opened" | "cancelled" | "failed";
+
 /**
  * Lazily fetches a signed Messenger identity, loads `@intercom/messenger-js-sdk`
  * on demand, boots or updates the user's hidden session, opens a support draft,
  * and confirms the external widget actually became ready within a bounded window.
- * Returns `false` when Messenger is unavailable or blocked so callers can fall back.
+ * Returns `"cancelled"` when a session change or shutdown supersedes the attempt,
+ * or `"failed"` when Messenger is unavailable or blocked so callers can fall back.
  */
 export async function openIntercomSupportMessage(
   message: string,
@@ -188,9 +192,9 @@ export async function openIntercomSupportMessage(
     timeoutMs = INTERCOM_READY_TIMEOUT_MS,
     identityTimeoutMs = INTERCOM_IDENTITY_TIMEOUT_MS,
   }: { timeoutMs?: number; identityTimeoutMs?: number } = {},
-): Promise<boolean> {
-  if (typeof window === "undefined") return false;
-  if (isAbuseReportingPath(window.location.pathname)) return false;
+): Promise<OpenIntercomSupportMessageResult> {
+  if (typeof window === "undefined") return "failed";
+  if (isAbuseReportingPath(window.location.pathname)) return "failed";
 
   const generation = sessionGeneration;
   const attemptId = ++activeOpenAttemptId;
@@ -199,11 +203,12 @@ export async function openIntercomSupportMessage(
 
   try {
     const identity = await fetchIntercomIdentity(identityTimeoutMs);
-    if (!identity || !isCurrentAttempt()) return false;
+    if (!isCurrentAttempt()) return "cancelled";
+    if (!identity) return "failed";
 
     const intercom = await import("@intercom/messenger-js-sdk");
     if (!isCurrentAttempt() || isAbuseReportingPath(window.location.pathname)) {
-      return false;
+      return "cancelled";
     }
 
     const settings = {
@@ -235,19 +240,22 @@ export async function openIntercomSupportMessage(
 
     const ready = await readiness;
     if (!isCurrentAttempt()) {
-      return false;
+      return "cancelled";
     }
     if (!ready) {
       cleanupUnloadedIntercomLoader();
-      return false;
+      return "failed";
     }
 
-    return true;
+    return "opened";
   } catch {
-    if (isCurrentAttempt() && !isLoadedIntercomRuntime()) {
+    if (!isCurrentAttempt()) {
+      return "cancelled";
+    }
+    if (!isLoadedIntercomRuntime()) {
       cleanupUnloadedIntercomLoader();
     }
-    return false;
+    return "failed";
   }
 }
 

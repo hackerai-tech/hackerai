@@ -232,8 +232,9 @@ export function CloudWorkspaceRecovery({
     setSupportFallbackVisible(false);
     try {
       // Boots Messenger on demand and opens a draft. Only the customer can send it.
-      const opened = await openIntercomSupportMessage(message);
-      if (!opened) throw new Error("Messenger unavailable");
+      const result = await openIntercomSupportMessage(message);
+      if (result === "opened" || result === "cancelled") return;
+      throw new Error("Messenger unavailable");
     } catch {
       const popup = window.open(
         "https://help.hackerai.co/",
