@@ -59,6 +59,10 @@ import {
   LOCAL_SANDBOX_RETIRE_AFTER_MS,
   presenceHasConnectionId,
 } from "@/lib/centrifugo/presence";
+import {
+  batchPresenceViaCentrifugoServerApi,
+  isCentrifugoServerApiConfigured,
+} from "@/lib/centrifugo/server-api";
 import { isExpectedAlreadyGoneCleanupError } from "@/lib/utils/cleanup-errors";
 import {
   ensureCloudSandboxConnection,
@@ -260,6 +264,40 @@ async function queryLiveSandboxConnectionIds(
       onlineConnectionIds: new Set(),
       durationMs: 0,
     };
+  }
+
+  if (isCentrifugoServerApiConfigured()) {
+    const start = Date.now();
+    try {
+      const channels = connectionIds.map((connectionId) =>
+        sandboxConnectionChannel(userId, connectionId),
+      );
+      const presenceByChannel = await batchPresenceViaCentrifugoServerApi(
+        channels,
+        { timeoutMs: LOCAL_SANDBOX_PRESENCE_TIMEOUT_MS },
+      );
+      const onlineConnectionIds = new Set<string>();
+      for (const connectionId of connectionIds) {
+        const result = presenceByChannel.get(
+          sandboxConnectionChannel(userId, connectionId),
+        );
+        if (result && presenceHasConnectionId(result, connectionId)) {
+          onlineConnectionIds.add(connectionId);
+        }
+      }
+      return {
+        reliable: true,
+        onlineConnectionIds,
+        durationMs: Date.now() - start,
+      };
+    } catch (error) {
+      return {
+        reliable: false,
+        onlineConnectionIds: new Set(),
+        durationMs: Date.now() - start,
+        error,
+      };
+    }
   }
 
   const wsUrl = process.env.CENTRIFUGO_WS_URL;

@@ -97,6 +97,8 @@ sudo docker compose up -d
 
 Command and result streams use per-connection channels in the format `sandbox:connection:connectionId#userId`, where `#` is Centrifugo's user boundary. Combined with `allow_user_limited_channels: true`, only the JWT-authenticated user matching `userId` can subscribe, while the random `connectionId` keeps one authorized local agent from joining another agent's command stream.
 
+> Do **not** enable `websocket_compression` on Centrifugo v5: v5's WebSocket read limit bounds compressed frame bytes rather than decompressed output (decompressed input size limits were introduced in Centrifugo v6.8.4).
+
 ## Environment Variables
 
 Set the same secrets across all three systems:
@@ -104,10 +106,14 @@ Set the same secrets across all three systems:
 **Vercel:**
 
 ```bash
-CENTRIFUGO_API_URL=https://<DOMAIN>
-CENTRIFUGO_API_KEY=<api-key>
 CENTRIFUGO_TOKEN_SECRET=<token-secret>
 CENTRIFUGO_WS_URL=wss://<DOMAIN>/connection/websocket
+# Optional: enable HTTP Server API publish + batch presence only after
+# exposing internal_port (9000) over a private, access-controlled endpoint.
+# Without CENTRIFUGO_SERVER_API_ENABLED=true, the app uses JWT WebSocket calls.
+# CENTRIFUGO_SERVER_API_ENABLED=true
+# CENTRIFUGO_API_URL=https://<PRIVATE_API_ENDPOINT>
+# CENTRIFUGO_API_KEY=<api-key>
 ```
 
 **Convex Dashboard:**
