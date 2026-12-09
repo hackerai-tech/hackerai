@@ -3608,7 +3608,7 @@ describe("wire-byte polling optimizations", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("does not store validators from a replayed cached session over a different displayed browserSessionName with identical pixels", async () => {
+  it("keeps separate validators for cached ordinary GETs and authoritative fresh GETs across sessions with identical pixels", async () => {
     const blankImage = "data:image/png;base64,identical-blank";
     const sessionAFrame = {
       ...frame,
@@ -3622,18 +3622,28 @@ describe("wire-byte polling optimizations", () => {
     };
     const etagA = '"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"';
     const etagB = '"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"';
-    const hashBlank = "c".repeat(64);
-    const seenIfNoneMatch: Array<string | null> = [];
-    let nonFreshCalls = 0;
-    let freshCalls = 0;
+    const hashA = "a".repeat(64);
+    const hashB = "b".repeat(64);
+    const seenOrdinaryIfNoneMatch: Array<string | null> = [];
+    const seenFreshIfNoneMatch: Array<string | null> = [];
 
     global.fetch = jest.fn(async (url, options) => {
       if (options?.body) return response({ ok: true });
       const headers = new Headers(options?.headers as HeadersInit | undefined);
-      seenIfNoneMatch.push(headers.get("if-none-match"));
+      const ifNoneMatch = headers.get("if-none-match");
       if (isFreshCapture(url)) {
-        freshCalls++;
-        // At 4s authoritative fresh screenshot returns session-b with identical blank image.
+        seenFreshIfNoneMatch.push(ifNoneMatch);
+        // Authoritative fresh screenshot returns session-b (etagB).
+        if (ifNoneMatch === etagB) {
+          return {
+            ok: false,
+            status: 304,
+            headers: new Headers({ ETag: etagB }),
+            json: async () => {
+              throw new Error("304 has no body");
+            },
+          } as Response;
+        }
         return {
           ok: true,
           status: 200,
@@ -3641,13 +3651,24 @@ describe("wire-byte polling optimizations", () => {
           json: async () => ({
             state: "agent",
             frame: sessionBFrame,
-            frameHash: hashBlank,
+            frameHash: hashB,
             now: Date.now(),
           }),
         } as Response;
       }
-      nonFreshCalls++;
-      // Ordinary cached GETs replay session-a with the identical blank image.
+      seenOrdinaryIfNoneMatch.push(ifNoneMatch);
+      // Ordinary cached GETs replay session-a (etagA). Once ordinary GET sends
+      // etagA, the server returns 304 (0 B) instead of re-sending cached bytes.
+      if (ifNoneMatch === etagA) {
+        return {
+          ok: false,
+          status: 304,
+          headers: new Headers({ ETag: etagA }),
+          json: async () => {
+            throw new Error("304 has no body");
+          },
+        } as Response;
+      }
       return {
         ok: true,
         status: 200,
@@ -3655,39 +3676,46 @@ describe("wire-byte polling optimizations", () => {
         json: async () => ({
           state: "agent",
           frame: sessionAFrame,
-          frameHash: hashBlank,
+          frameHash: hashA,
           now: Date.now(),
         }),
       } as Response;
     });
 
     await mount();
-    // Advance past the 4s fresh poll (switches displayed frame to session-b + etagB),
-    // then through two more 1.6s non-fresh polls that replay session-a + etagA.
+    // Advance past two 4s fresh polls (t=4s sets session-b + etagB, t=8s revalidates
+    // with etagB) with ordinary cached polls in between revalidating with etagA.
     await act(async () => {
-      await jest.advanceTimersByTimeAsync(7_500);
+      await jest.advanceTimersByTimeAsync(9_500);
     });
 
-    expect(freshCalls).toBeGreaterThanOrEqual(1);
-    expect(nonFreshCalls).toBeGreaterThanOrEqual(3);
-    // After session-b is displayed, replaying session-a's cached frame must NEVER
-    // overwrite etagB with etagA!
-    const lastTwo = seenIfNoneMatch.slice(-2);
-    expect(lastTwo).toEqual([etagB, etagB]);
+    expect(seenFreshIfNoneMatch.length).toBeGreaterThanOrEqual(2);
+    expect(seenOrdinaryIfNoneMatch.length).toBeGreaterThanOrEqual(4);
+    // Subsequent authoritative fresh polls must send etagB (never clobbered by etagA).
+    expect(seenFreshIfNoneMatch.at(-1)).toBe(etagB);
+    // Ordinary cached polls after fresh takeover keep sending etagA so cached replays hit 304.
+    expect(seenOrdinaryIfNoneMatch.slice(-2)).toEqual([etagA, etagA]);
   });
 
-  it("does not store validators from a rejected metadata-only frameUnchanged replay of the previous session", async () => {
+  it("does not clobber fresh validators from a metadata-only frameUnchanged replay of the previous session, and resets fresh validators when a new ordinary frame arrives", async () => {
     const blankImage = "data:image/png;base64,identical-blank";
+    const updatedImage = "data:image/png;base64,new-ordinary-frame";
     const etagA = '"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"';
     const etagB = '"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"';
+    const etagC = '"cccccccccccccccccccccccccccccccc"';
     const hashA = "a".repeat(64);
     const hashB = "b".repeat(64);
-    const seen: Array<{
+    const hashC = "c".repeat(64);
+    const seenOrdinary: Array<{
+      ifFrameHash: string | null;
+      ifNoneMatch: string | null;
+    }> = [];
+    const seenFresh: Array<{
       ifFrameHash: string | null;
       ifNoneMatch: string | null;
     }> = [];
     let nonFreshCalls = 0;
-    let freshCalls = 0;
+    let switchOrdinaryToC = false;
     const ok = (etag: string, body: Record<string, unknown>) =>
       ({
         ok: true,
@@ -3699,12 +3727,12 @@ describe("wire-byte polling optimizations", () => {
     global.fetch = jest.fn(async (url, options) => {
       if (options?.body) return response({ ok: true });
       const headers = new Headers(options?.headers as HeadersInit | undefined);
-      seen.push({
+      const entry = {
         ifFrameHash: captureUrl(url).searchParams.get("ifFrameHash"),
         ifNoneMatch: headers.get("if-none-match"),
-      });
+      };
       if (isFreshCapture(url)) {
-        freshCalls++;
+        seenFresh.push(entry);
         return ok(etagB, {
           frame: {
             ...frame,
@@ -3714,7 +3742,18 @@ describe("wire-byte polling optimizations", () => {
           frameHash: hashB,
         });
       }
+      seenOrdinary.push(entry);
       nonFreshCalls++;
+      if (switchOrdinaryToC) {
+        return ok(etagC, {
+          frame: {
+            ...frame,
+            image: updatedImage,
+            browserSessionName: "session-b",
+          },
+          frameHash: hashC,
+        });
+      }
       // Ordinary GET A displays session-a once; later ordinary GETs replay it
       // as metadata-only frameUnchanged responses carrying A's validators.
       if (nonFreshCalls === 1)
@@ -3739,17 +3778,33 @@ describe("wire-byte polling optimizations", () => {
     });
 
     await mount();
-    // Fresh GET B at 4s displays session-b, then ordinary GET A replays twice.
+    // Fresh GET B at 4s displays session-b, ordinary GET A replays as frameUnchanged,
+    // and the next Fresh GET at 8s must still send B's validators.
     await act(async () => {
-      await jest.advanceTimersByTimeAsync(7_500);
+      await jest.advanceTimersByTimeAsync(9_000);
     });
 
-    expect(freshCalls).toBeGreaterThanOrEqual(1);
-    expect(nonFreshCalls).toBeGreaterThanOrEqual(3);
-    // The rejected duplicate A must not overwrite B's validators.
-    expect(seen.slice(-2)).toEqual([
-      { ifFrameHash: hashB, ifNoneMatch: etagB },
-      { ifFrameHash: hashB, ifNoneMatch: etagB },
-    ]);
+    expect(seenFresh.length).toBeGreaterThanOrEqual(2);
+    expect(seenFresh.at(-1)).toEqual({
+      ifFrameHash: hashB,
+      ifNoneMatch: etagB,
+    });
+    expect(seenOrdinary.at(-1)).toEqual({
+      ifFrameHash: hashA,
+      ifNoneMatch: etagA,
+    });
+
+    // Now a genuinely new ordinary frame C arrives: displayed frame updates to C
+    // and fresh validators must reset (using C, never stale B).
+    switchOrdinaryToC = true;
+    const freshCountBeforeC = seenFresh.length;
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(6_000);
+    });
+    expect(seenFresh.length).toBeGreaterThan(freshCountBeforeC);
+    expect(seenFresh.at(-1)).toEqual({
+      ifFrameHash: hashC,
+      ifNoneMatch: etagC,
+    });
   });
 });

@@ -166,8 +166,14 @@ export function AgentBrowserPreview({
   const displayedFrameRef = useRef<BrowserFrame | null>(null);
   const lastFreshFrameAt = useRef(0);
   const frameEpoch = useRef(0);
-  const lastFrameHashRef = useRef<string | null>(null);
-  const lastEtagRef = useRef<string | null>(null);
+  const lastObservedCacheRef = useRef<{
+    frameHash: string | null;
+    etag: string | null;
+  }>({ frameHash: null, etag: null });
+  const lastFreshCacheRef = useRef<{
+    frameHash: string | null;
+    etag: string | null;
+  }>({ frameHash: null, etag: null });
   const pausedForHiddenRef = useRef(false);
   const resumedFromHiddenAtRef = useRef(-Infinity);
   const acceptFrame = useCallback(
@@ -179,6 +185,13 @@ export function AgentBrowserPreview({
       const previous = lastObservedFrame.current;
       if (!authoritative) {
         lastObservedFrame.current = next;
+        lastObservedCacheRef.current =
+          cache !== undefined
+            ? {
+                frameHash: cache.frameHash ?? null,
+                etag: cache.etag ?? null,
+              }
+            : { frameHash: null, etag: null };
         // Streams and ordinary GETs may replay their cache. Do not let that
         // replace a newer screenshot or renew the age of a frozen image.
         if (
@@ -187,28 +200,22 @@ export function AgentBrowserPreview({
           previous.height === next.height &&
           previous.browserSessionName === next.browserSessionName
         ) {
-          if (
-            cache !== undefined &&
-            displayedFrameRef.current?.image === next.image &&
-            displayedFrameRef.current?.width === next.width &&
-            displayedFrameRef.current?.height === next.height &&
-            displayedFrameRef.current?.browserSessionName ===
-              next.browserSessionName
-          ) {
-            lastFrameHashRef.current = cache.frameHash ?? null;
-            lastEtagRef.current = cache.etag ?? null;
-          }
           return;
         }
+        // Displayed frame changed via ordinary GET / relay; drop any prior
+        // fresh-screenshot validator so the next ?fresh=1 check cannot match a
+        // stale screenshot if the page reverts.
+        lastFreshCacheRef.current = { frameHash: null, etag: null };
+      } else {
+        lastFreshCacheRef.current =
+          cache !== undefined
+            ? {
+                frameHash: cache.frameHash ?? null,
+                etag: cache.etag ?? null,
+              }
+            : { frameHash: null, etag: null };
       }
       displayedFrameRef.current = next;
-      if (cache !== undefined) {
-        lastFrameHashRef.current = cache.frameHash ?? null;
-        lastEtagRef.current = cache.etag ?? null;
-      } else {
-        lastFrameHashRef.current = null;
-        lastEtagRef.current = null;
-      }
       frameEpoch.current++;
       lastFreshFrameAt.current = Date.now();
       setFrame(next);
@@ -404,8 +411,8 @@ export function AgentBrowserPreview({
     lastObservedFrame.current = null;
     displayedFrameRef.current = null;
     lastFreshFrameAt.current = 0;
-    lastFrameHashRef.current = null;
-    lastEtagRef.current = null;
+    lastObservedCacheRef.current = { frameHash: null, etag: null };
+    lastFreshCacheRef.current = { frameHash: null, etag: null };
     pausedForHiddenRef.current = false;
     frameEpoch.current++;
     setPreviewState("loading");
@@ -554,13 +561,39 @@ export function AgentBrowserPreview({
           textSourceRef.current,
           canDeferRefresh,
         );
-        const knownFrameHash =
-          displayedFrameRef.current !== null ? lastFrameHashRef.current : null;
+        // Ordinary GETs read the sandbox stream cache while ?fresh=1 runs a
+        // live screenshot capture whose JPEG encoding can differ even on an
+        // unchanged page. Keep separate validators so neither source invalidates
+        // the other's 304 / ifFrameHash hits.
+        const displayedMatchesObserved =
+          displayedFrameRef.current !== null &&
+          lastObservedFrame.current !== null &&
+          displayedFrameRef.current.image === lastObservedFrame.current.image &&
+          displayedFrameRef.current.width === lastObservedFrame.current.width &&
+          displayedFrameRef.current.height ===
+            lastObservedFrame.current.height &&
+          displayedFrameRef.current.browserSessionName ===
+            lastObservedFrame.current.browserSessionName;
+        const useObservedFallbackForFresh =
+          fresh &&
+          lastFreshCacheRef.current.frameHash === null &&
+          lastFreshCacheRef.current.etag === null &&
+          displayedMatchesObserved;
+        const activeCache =
+          displayedFrameRef.current === null
+            ? { frameHash: null, etag: null }
+            : fresh
+              ? useObservedFallbackForFresh
+                ? lastObservedCacheRef.current
+                : lastFreshCacheRef.current
+              : lastObservedFrame.current !== null
+                ? lastObservedCacheRef.current
+                : { frameHash: null, etag: null };
+        const knownFrameHash = activeCache.frameHash;
         const requestUrl = knownFrameHash
           ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}ifFrameHash=${encodeURIComponent(knownFrameHash)}`
           : baseUrl;
-        const knownEtag =
-          displayedFrameRef.current !== null ? lastEtagRef.current : null;
+        const knownEtag = activeCache.etag;
         const response = await fetch(requestUrl, {
           cache: "no-store",
           credentials: "same-origin",
@@ -570,19 +603,27 @@ export function AgentBrowserPreview({
         if (stopped || frameEpoch.current !== epoch) return;
         const responseEtag = response.headers?.get?.("etag") ?? null;
         if (response.status === 304) {
-          if (responseEtag) lastEtagRef.current = responseEtag;
           captureFailures = 0;
           setRefreshDeferred(null);
           if (displayedFrameRef.current !== null) {
             if (fresh) {
+              lastFreshCacheRef.current = {
+                frameHash: activeCache.frameHash,
+                etag: responseEtag ?? activeCache.etag,
+              };
               const nowAt = Date.now();
               lastFreshFrameAt.current = nowAt;
               setFrameSeenAt(nowAt);
               setPreviewState("ready");
+            } else if (responseEtag) {
+              lastObservedCacheRef.current = {
+                frameHash: lastObservedCacheRef.current.frameHash,
+                etag: responseEtag,
+              };
             }
           } else {
-            lastFrameHashRef.current = null;
-            lastEtagRef.current = null;
+            lastObservedCacheRef.current = { frameHash: null, etag: null };
+            lastFreshCacheRef.current = { frameHash: null, etag: null };
           }
           return;
         }
@@ -603,10 +644,12 @@ export function AgentBrowserPreview({
           data.frameUnchanged === true
         ) {
           // acceptFrame alone records validators, and only when it accepts this
-          // metadata or confirms it matches the displayed frame.
+          // metadata or confirms it matches the tracked frame.
           captureFailures = 0;
-          const existing = displayedFrameRef.current;
-          if (existing !== null) {
+          const existing = fresh
+            ? displayedFrameRef.current
+            : lastObservedFrame.current;
+          if (existing !== null && displayedFrameRef.current !== null) {
             const meta =
               data.frame && typeof data.frame === "object"
                 ? (data.frame as Partial<BrowserFrame>)
@@ -632,12 +675,15 @@ export function AgentBrowserPreview({
               frameHash:
                 typeof data.frameHash === "string"
                   ? data.frameHash
-                  : lastFrameHashRef.current,
-              etag: responseEtag ?? lastEtagRef.current,
+                  : activeCache.frameHash,
+              etag: responseEtag ?? activeCache.etag,
             });
           } else {
-            lastFrameHashRef.current = null;
-            lastEtagRef.current = null;
+            if (fresh) {
+              lastFreshCacheRef.current = { frameHash: null, etag: null };
+            } else {
+              lastObservedCacheRef.current = { frameHash: null, etag: null };
+            }
           }
           return;
         }
@@ -1919,8 +1965,8 @@ export function AgentBrowserPreview({
             type="button"
             onClick={() => {
               lastFreshFrameAt.current = 0;
-              lastFrameHashRef.current = null;
-              lastEtagRef.current = null;
+              lastObservedCacheRef.current = { frameHash: null, etag: null };
+              lastFreshCacheRef.current = { frameHash: null, etag: null };
               setFrameSeenAt(0);
               setPreviewState("loading");
               setRelayReconnect((value) => value + 1);
