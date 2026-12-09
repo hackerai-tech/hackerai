@@ -13,14 +13,12 @@ on:
         edited,
       ]
   check_run:
-    types: [created, completed, rerequested]
+    types: [completed, rerequested]
   workflow_run:
     workflows: [Run Tests]
     types: [completed]
   merge_group:
     types: [checks_requested]
-  issue_comment:
-    types: [created, edited, deleted]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -37,12 +35,7 @@ jobs:
   resolve:
     if: >-
       (github.event_name != 'check_run' ||
-       github.event.check_run.app.id == 347564 ||
        github.event.check_run.app.id == 57789) &&
-      (github.event_name != 'issue_comment' ||
-       (github.event.issue.pull_request &&
-        (github.event.action != 'edited' ||
-         github.event.comment.user.login == 'coderabbitai[bot]'))) &&
       (github.event_name != 'merge_group') &&
       (github.event_name != 'workflow_run' ||
        github.event.workflow_run.event != 'merge_group')
