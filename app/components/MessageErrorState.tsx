@@ -125,6 +125,8 @@ const MessageErrorContent = ({
   const [timeRemaining, setTimeRemaining] = useState<number>(0);
   const [showBuyDialog, setShowBuyDialog] = useState(false);
   const [isPurchasing, setIsPurchasing] = useState(false);
+  // Desktop pays in the system browser and the chat doesn't retry by itself.
+  const [checkoutOpenedInBrowser, setCheckoutOpenedInBrowser] = useState(false);
   const [isUpdatingPayment, setIsUpdatingPayment] = useState(false);
   const createPurchaseSession = useAction(
     api.extraUsageActions.createPurchaseSession,
@@ -286,7 +288,14 @@ const MessageErrorContent = ({
           stripe_checkout_session_id: result.checkoutSessionId,
         }),
       );
-      if (await openCreditCheckout(result.url)) setShowBuyDialog(false);
+      if (
+        await openCreditCheckout(result.url, {
+          nextStep: "Finish paying there, then select Continue here.",
+        })
+      ) {
+        setShowBuyDialog(false);
+        setCheckoutOpenedInBrowser(true);
+      }
     } catch (error) {
       console.error("Failed to purchase credits:", error);
       toast.error("Failed to purchase credits");
@@ -476,17 +485,23 @@ const MessageErrorContent = ({
       <div className="flex gap-2 flex-wrap">
         {isRateLimitError ? (
           <>
-            {showRateLimitRetry && (
-              <Button
-                variant="destructive"
-                size="sm"
-                onClick={() => onRetry()}
-                disabled={timeRemaining > 0 && !isPaidUser}
-              >
-                {timeRemaining > 0 && !isPaidUser
-                  ? `Try again in ${formatCountdown(timeRemaining)}`
-                  : "Try Again"}
+            {checkoutOpenedInBrowser ? (
+              <Button variant="default" size="sm" onClick={() => onRetry()}>
+                Continue
               </Button>
+            ) : (
+              showRateLimitRetry && (
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => onRetry()}
+                  disabled={timeRemaining > 0 && !isPaidUser}
+                >
+                  {timeRemaining > 0 && !isPaidUser
+                    ? `Try again in ${formatCountdown(timeRemaining)}`
+                    : "Try Again"}
+                </Button>
+              )
             )}
             {showRateLimitUsage && (
               <Button
@@ -499,7 +514,11 @@ const MessageErrorContent = ({
             )}
             {extraUsageCta && (
               <Button
-                variant={isDirectAddCredits ? "default" : "outline"}
+                variant={
+                  isDirectAddCredits && !checkoutOpenedInBrowser
+                    ? "default"
+                    : "outline"
+                }
                 size="sm"
                 disabled={isPurchasing || isUpdatingPayment}
                 onClick={() => {
@@ -645,7 +664,11 @@ const MessageErrorContent = ({
         isLoading={isPurchasing}
         recommendedAmountDollars={recommendedPurchaseAmountDollars}
         title="Add credits and continue"
-        description="Choose how much extra usage to add. Your stopped task will retry after payment succeeds."
+        description={
+          isTauriEnvironment()
+            ? "Choose how much extra usage to add. Checkout opens in your browser. Once payment succeeds, select Continue here."
+            : "Choose how much extra usage to add. Your stopped task will retry after payment succeeds."
+        }
       />
     </div>
   );

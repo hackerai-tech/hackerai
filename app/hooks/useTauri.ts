@@ -54,11 +54,15 @@ export async function openInBrowser(url: string): Promise<boolean> {
  * Desktop whose browser won't open, navigates as before. Returns true when the
  * checkout opened in the system browser.
  */
-export async function openCreditCheckout(url: string): Promise<boolean> {
+export async function openCreditCheckout(
+  url: string,
+  {
+    nextStep = "Finish paying there. Your balance updates here automatically.",
+  }: { nextStep?: string } = {},
+): Promise<boolean> {
   if (await openInBrowser(url)) {
     toast.success("Checkout opened in your browser", {
-      description:
-        "Finish paying there. Your balance updates here automatically.",
+      description: nextStep,
     });
     return true;
   }

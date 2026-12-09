@@ -384,14 +384,21 @@ describe("MessageErrorState", () => {
         checkoutSessionId: "cs_test",
       });
 
+      const onRetry = jest.fn();
       render(
         <TestWrapper>
-          <MessageErrorState error={error} onRetry={jest.fn()} />
+          <MessageErrorState error={error} onRetry={onRetry} />
         </TestWrapper>,
       );
+      expect(
+        screen.queryByRole("button", { name: "Continue" }),
+      ).not.toBeInTheDocument();
       await user.click(
         screen.getByRole("button", { name: "Add $15 and continue" }),
       );
+      expect(
+        screen.getByText(/Checkout opens in your browser/),
+      ).toBeInTheDocument();
       await user.click(
         screen.getByRole("button", { name: /^\$30(?: Recommended)?$/ }),
       );
@@ -405,6 +412,10 @@ describe("MessageErrorState", () => {
       await waitFor(() =>
         expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
       );
+      // The chat doesn't retry by itself; the user continues once paid.
+      expect(onRetry).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      expect(onRetry).toHaveBeenCalledTimes(1);
       expect(mockConvexAction).toHaveBeenCalledWith(
         expect.objectContaining({
           amountDollars: 30,
