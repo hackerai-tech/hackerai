@@ -57,6 +57,7 @@ const E2B_IN_SANDBOX_MUTATION_MIN_BYTES = 4096;
 const E2B_IN_SANDBOX_ENV_PAYLOAD_MAX_BYTES = 16 * 1024;
 const E2B_PREVIEW_HEAD_CHARS = 12 * 1024;
 const E2B_PREVIEW_TAIL_CHARS = 36 * 1024;
+const E2B_IMAGE_READ_TIMEOUT_MS = 60_000;
 const RASTER_IMAGE_EXTENSIONS = new Set([
   "gif",
   "jpe",
@@ -401,9 +402,27 @@ def emit(payload, code=0):
     sys.exit(code)
 
 def encode_js_utf8(text):
-    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
-        text = "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
-    return text.encode("utf-8")
+    if not any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        return text.encode("utf-8")
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        code = ord(text[i])
+        if 0xD800 <= code <= 0xDBFF:
+            if i + 1 < n:
+                low = ord(text[i + 1])
+                if 0xDC00 <= low <= 0xDFFF:
+                    out.append(chr(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)))
+                    i += 2
+                    continue
+            out.append("\ufffd")
+        elif 0xDC00 <= code <= 0xDFFF:
+            out.append("\ufffd")
+        else:
+            out.append(text[i])
+        i += 1
+    return "".join(out).encode("utf-8")
 
 try:
     if source_path:
@@ -474,6 +493,7 @@ emit({
 `;
 
 const E2B_IN_SANDBOX_EDIT_SCRIPT = String.raw`
+import difflib
 import json
 import os
 import sys
@@ -491,9 +511,27 @@ def emit(payload, code=0):
     sys.exit(code)
 
 def encode_js_utf8(text):
-    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
-        text = "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
-    return text.encode("utf-8")
+    if not any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        return text.encode("utf-8")
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        code = ord(text[i])
+        if 0xD800 <= code <= 0xDBFF:
+            if i + 1 < n:
+                low = ord(text[i + 1])
+                if 0xDC00 <= low <= 0xDFFF:
+                    out.append(chr(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)))
+                    i += 2
+                    continue
+            out.append("\ufffd")
+        elif 0xDC00 <= code <= 0xDFFF:
+            out.append("\ufffd")
+        else:
+            out.append(text[i])
+        i += 1
+    return "".join(out).encode("utf-8")
 
 try:
     if spec_path:
@@ -635,34 +673,108 @@ else:
     payload["modifiedTailStartLine"] = 1 + content[:tail_start].count("\n")
     payload["modifiedTailStartsLine"] = (tail_start == 0 or content[tail_start - 1] == "\n")
 
-    # When an edit falls strictly between the head and tail preview windows,
-    # include bounded context around the changed region so UI diffs show it.
-    if head_same and tail_same and original != content:
-        min_len = min(len(original), len(content))
-        prefix = 0
-        while prefix < min_len and original[prefix] == content[prefix]:
-            prefix += 1
-        suffix = 0
-        max_suffix = min_len - prefix
-        while suffix < max_suffix and original[len(original) - 1 - suffix] == content[len(content) - 1 - suffix]:
-            suffix += 1
-        orig_ctx_start = avoid_crlf_split_start(original, max(0, prefix - diff_context_pad))
-        orig_ctx_end = avoid_crlf_split_end(original, min(len(original), len(original) - suffix + diff_context_pad))
-        mod_ctx_start = avoid_crlf_split_start(content, max(0, prefix - diff_context_pad))
-        mod_ctx_end = avoid_crlf_split_end(content, min(len(content), len(content) - suffix + diff_context_pad))
-        # Align outer context edges to line boundaries while keeping surrounding lines.
-        nl_before = original.find("\n", orig_ctx_start, prefix)
-        if orig_ctx_start > 0 and nl_before != -1:
-            orig_ctx_start = nl_before + 1
-            mod_ctx_start = nl_before + 1
-        nl_after_orig = original.rfind("\n", len(original) - suffix, orig_ctx_end)
-        if orig_ctx_end < len(original) and nl_after_orig != -1:
-            orig_ctx_end = nl_after_orig + 1
-        nl_after_mod = content.rfind("\n", len(content) - suffix, mod_ctx_end)
-        if mod_ctx_end < len(content) and nl_after_mod != -1:
-            mod_ctx_end = nl_after_mod + 1
-        payload["originalDiffContext"] = bound_span(original, orig_ctx_start, orig_ctx_end)
-        payload["modifiedDiffContext"] = bound_span(content, mod_ctx_start, mod_ctx_end)
+    # Check independently of head_same/tail_same whether ANY changed region
+    # falls outside the head and tail preview windows so mixed edits (e.g.,
+    # middle + EOF) and multiple middle edits are all represented in UI diffs.
+    if "full" not in orig_preview and original != content:
+        orig_head_end = len(original) if "full" in orig_preview else len(orig_preview["head"])
+        orig_tail_start = 0 if "full" in orig_preview else orig_preview["tailStart"]
+        mod_head_end = len(content) if "full" in mod_preview else len(mod_preview["head"])
+        mod_tail_start = 0 if "full" in mod_preview else mod_preview["tailStart"]
+
+        orig_lines = original.splitlines(keepends=True)
+        mod_lines = content.splitlines(keepends=True)
+
+        if len(orig_lines) <= 1 and len(mod_lines) <= 1:
+            min_len = min(len(original), len(content))
+            prefix = 0
+            while prefix < min_len and original[prefix] == content[prefix]:
+                prefix += 1
+            suffix = 0
+            max_suffix = min_len - prefix
+            while suffix < max_suffix and original[len(original) - 1 - suffix] == content[len(content) - 1 - suffix]:
+                suffix += 1
+            orig_mid = (prefix < orig_tail_start and (len(original) - suffix) > orig_head_end)
+            mod_mid = (prefix < mod_tail_start and (len(content) - suffix) > mod_head_end)
+            if orig_mid or mod_mid:
+                o_start = avoid_crlf_split_start(original, max(0, prefix - diff_context_pad))
+                o_end = avoid_crlf_split_end(original, min(len(original), len(original) - suffix + diff_context_pad))
+                m_start = avoid_crlf_split_start(content, max(0, prefix - diff_context_pad))
+                m_end = avoid_crlf_split_end(content, min(len(content), len(content) - suffix + diff_context_pad))
+                payload["originalDiffContext"] = bound_span(original, o_start, o_end)
+                payload["modifiedDiffContext"] = bound_span(content, m_start, m_end)
+        else:
+            orig_offsets = [0]
+            for ln in orig_lines:
+                orig_offsets.append(orig_offsets[-1] + len(ln))
+            mod_offsets = [0]
+            for ln in mod_lines:
+                mod_offsets.append(mod_offsets[-1] + len(ln))
+
+            changed_ops = [
+                (i1, i2, j1, j2)
+                for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+                    None, orig_lines, mod_lines, autojunk=False
+                ).get_opcodes()
+                if tag != "equal"
+            ]
+
+            # Merge nearby changed opcodes (<= 4 unchanged lines apart) into hunks.
+            hunks = []
+            for i1, i2, j1, j2 in changed_ops:
+                if hunks and i1 - hunks[-1][1] <= 4 and j1 - hunks[-1][3] <= 4:
+                    prev = hunks[-1]
+                    hunks[-1] = (prev[0], i2, prev[2], j2)
+                else:
+                    hunks.append((i1, i2, j1, j2))
+
+            def span_outside_windows(start_char, end_char, head_end, tail_start):
+                if start_char == end_char:
+                    return head_end < start_char < tail_start
+                in_head = end_char <= head_end
+                in_tail = start_char >= tail_start
+                return not (in_head or in_tail)
+
+            middle_hunks = [
+                h for h in hunks
+                if span_outside_windows(orig_offsets[h[0]], orig_offsets[h[1]], orig_head_end, orig_tail_start)
+                or span_outside_windows(mod_offsets[h[2]], mod_offsets[h[3]], mod_head_end, mod_tail_start)
+            ]
+
+            if middle_hunks:
+                ctx_lines = 2
+                sep = "\n...\n"
+                per_hunk_max = max(256, diff_context_max // len(middle_hunks))
+                orig_parts = []
+                mod_parts = []
+                used_chars = 0
+                included = 0
+                for i1, i2, j1, j2 in middle_hunks:
+                    oi1 = max(0, i1 - ctx_lines)
+                    oi2 = min(len(orig_lines), i2 + ctx_lines)
+                    mj1 = max(0, j1 - ctx_lines)
+                    mj2 = min(len(mod_lines), j2 + ctx_lines)
+                    o_text = "".join(orig_lines[oi1:oi2])
+                    m_text = "".join(mod_lines[mj1:mj2])
+                    if len(o_text) > per_hunk_max:
+                        o_text = bound_span(o_text, 0, len(o_text))[:per_hunk_max]
+                    if len(m_text) > per_hunk_max:
+                        m_text = bound_span(m_text, 0, len(m_text))[:per_hunk_max]
+                    hunk_cost = max(len(o_text), len(m_text)) + (len(sep) if orig_parts else 0)
+                    if orig_parts and used_chars + hunk_cost > diff_context_max:
+                        break
+                    orig_parts.append(o_text)
+                    mod_parts.append(m_text)
+                    used_chars += hunk_cost
+                    included += 1
+                omitted = len(middle_hunks) - included
+                omission_note = (
+                    f"\n[... {omitted} additional edited region(s) omitted ...]\n"
+                    if omitted > 0
+                    else ""
+                )
+                payload["originalDiffContext"] = sep.join(orig_parts) + omission_note
+                payload["modifiedDiffContext"] = sep.join(mod_parts) + omission_note
 
 emit(payload)
 `;
@@ -1756,72 +1868,98 @@ async function readBoundedE2BImageBytes(
   readPath: string,
   originalPath: string,
   maxBytes: number,
+  timeoutMs = E2B_IMAGE_READ_TIMEOUT_MS,
 ): Promise<Buffer<ArrayBuffer>> {
   const controller = new AbortController();
-  let rawResult: unknown;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    const timeoutError = new Error(
+      `E2B image read timed out after ${timeoutMs}ms`,
+    );
+    timeoutError.name = "TimeoutError";
+    controller.abort(timeoutError);
+  }, timeoutMs);
+
   try {
-    rawResult = await sandbox.files.read(readPath, {
-      format: "stream",
-      user: "root" as const,
-      signal: controller.signal,
-    });
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      (error.name === "NotFoundError" || error.name === "FileNotFoundError")
-    ) {
-      throw new Error(
-        `File not found or is not a regular file: ${originalPath}`,
-      );
-    }
-    throw error;
-  }
-
-  if (
-    rawResult &&
-    typeof rawResult === "object" &&
-    "getReader" in rawResult &&
-    typeof (rawResult as ReadableStream<Uint8Array>).getReader === "function"
-  ) {
-    const reader = (rawResult as ReadableStream<Uint8Array>).getReader();
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
+    let rawResult: unknown;
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
-        totalBytes += value.byteLength;
-        if (totalBytes > maxBytes) {
-          controller.abort();
-          await reader.cancel().catch(() => undefined);
-          throw new Error(
-            `Image is too large for view (${totalBytes} bytes). Maximum supported size is ${maxBytes} bytes.`,
-          );
-        }
-        const chunk = toNodeArrayBuffer(value);
-        if (chunk) chunks.push(chunk);
+      rawResult = await sandbox.files.read(readPath, {
+        format: "stream",
+        user: "root" as const,
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if (timedOut) {
+        const reason = controller.signal.reason;
+        throw reason instanceof Error ? reason : error;
       }
-    } finally {
-      reader.releaseLock();
+      if (
+        error instanceof Error &&
+        (error.name === "NotFoundError" || error.name === "FileNotFoundError")
+      ) {
+        throw new Error(
+          `File not found or is not a regular file: ${originalPath}`,
+        );
+      }
+      throw error;
     }
 
-    if (totalBytes === 0) {
+    if (
+      rawResult &&
+      typeof rawResult === "object" &&
+      "getReader" in rawResult &&
+      typeof (rawResult as ReadableStream<Uint8Array>).getReader === "function"
+    ) {
+      const reader = (rawResult as ReadableStream<Uint8Array>).getReader();
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            controller.abort();
+            await reader.cancel().catch(() => undefined);
+            throw new Error(
+              `Image is too large for view (${totalBytes} bytes). Maximum supported size is ${maxBytes} bytes.`,
+            );
+          }
+          const chunk = toNodeArrayBuffer(value);
+          if (chunk) chunks.push(chunk);
+        }
+      } catch (error) {
+        if (timedOut) {
+          await reader.cancel().catch(() => undefined);
+          const reason = controller.signal.reason;
+          throw reason instanceof Error ? reason : error;
+        }
+        throw error;
+      } finally {
+        reader.releaseLock();
+      }
+
+      if (totalBytes === 0) {
+        throw new Error("View inspection did not return image data.");
+      }
+      return Buffer.concat(chunks, totalBytes) as Buffer<ArrayBuffer>;
+    }
+
+    const directBytes = toNodeArrayBuffer(rawResult);
+    if (!directBytes || directBytes.byteLength === 0) {
       throw new Error("View inspection did not return image data.");
     }
-    return Buffer.concat(chunks, totalBytes) as Buffer<ArrayBuffer>;
+    if (directBytes.byteLength > maxBytes) {
+      throw new Error(
+        `Image is too large for view (${directBytes.byteLength} bytes). Maximum supported size is ${maxBytes} bytes.`,
+      );
+    }
+    return directBytes;
+  } finally {
+    clearTimeout(timer);
   }
-
-  const directBytes = toNodeArrayBuffer(rawResult);
-  if (!directBytes || directBytes.byteLength === 0) {
-    throw new Error("View inspection did not return image data.");
-  }
-  if (directBytes.byteLength > maxBytes) {
-    throw new Error(
-      `Image is too large for view (${directBytes.byteLength} bytes). Maximum supported size is ${maxBytes} bytes.`,
-    );
-  }
-  return directBytes;
 }
 
 function getViewPayloadBase64(payload: SandboxViewPayload): string {

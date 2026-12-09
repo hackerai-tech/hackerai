@@ -14,7 +14,7 @@ export type E2BTextWriteOptions = {
 };
 
 const UNSUPPORTED_ENCODING_ERROR_PATTERN =
-  /\b(gzip|content-encoding|octet-stream|unsupported media type|unsupported encoding)\b/i;
+  /\bunsupported\s+(?:content[- ]?)?(?:encoding|gzip|octet-stream|media type)\b/i;
 
 /**
  * True only when the error explicitly indicates the remote endpoint or SDK

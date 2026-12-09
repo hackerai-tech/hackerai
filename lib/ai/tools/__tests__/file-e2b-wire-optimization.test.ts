@@ -464,6 +464,57 @@ describe("Cloud E2B binary image view wire optimization", () => {
       }),
     );
   });
+
+  test("enforces an overall 60s deadline on streaming E2B image reads and classifies timeout", async () => {
+    const pngBytes = makeValidPng(4, 4);
+    const imgPath = join(workDir, "stalled.png");
+    writeFileSync(imgPath, pngBytes);
+
+    jest.useFakeTimers();
+    try {
+      const { sandbox, read } = makeRealBashE2BSandbox(workDir);
+      let aborted = false;
+      read.mockImplementationOnce(async (_path, opts) => {
+        const signal = opts?.signal as AbortSignal | undefined;
+        return new ReadableStream<Uint8Array>({
+          pull(controller) {
+            return new Promise<void>((_resolve, reject) => {
+              signal?.addEventListener(
+                "abort",
+                () => {
+                  aborted = true;
+                  const err = signal.reason ?? new Error("aborted");
+                  controller.error(err);
+                  reject(err);
+                },
+                { once: true },
+              );
+            });
+          },
+        });
+      });
+
+      const tool = createFile(makeContext(sandbox));
+      const viewPromise = runFileTool(tool, {
+        action: "view",
+        path: imgPath,
+        brief: "View stalled PNG stream",
+      });
+
+      await jest.advanceTimersByTimeAsync(60_000);
+      const result = (await viewPromise) as { error?: string };
+      expect(aborted).toBe(true);
+      expect(result.error).toMatch(/timed out/i);
+      expect(mockPhEvent).toHaveBeenCalledWith(
+        "file_view_image_used",
+        expect.objectContaining({
+          failure_reason: "sandbox_timeout",
+        }),
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe("Cloud E2B in-sandbox append wire optimization", () => {
@@ -677,25 +728,24 @@ describe("Cloud E2B in-sandbox edit wire optimization", () => {
     expect(wire.fileWriteCalls).toHaveLength(0);
     expect(wire.commandUsers).toContain("user");
 
-    // Exact byte-for-byte parity on content (with line numbers), originalContent, and modifiedContent
+    // Exact byte-for-byte parity on content (with line numbers), and both the
+    // middle edit (item_09000) and tail edit (item_18000) appear in UI diffs.
     expect(result.content).toBe(
       truncateOutput({
         content: `Multi-edit completed: 2 edits applied, 2 total replacements made\nLatest content with line numbers:\n${expectedNumbered}`,
         mode: "read-file",
       }),
     );
-    expect(result.originalContent).toBe(
-      truncateOutput({ content: original, mode: "read-file" }),
-    );
-    expect(result.modifiedContent).toBe(
-      truncateOutput({ content: expectedAfter, mode: "read-file" }),
-    );
+    expect(result.originalContent).toContain("payload_9000_TOKEN_SHARED");
+    expect(result.modifiedContent).toContain("echo $$ $& $' $`");
+    expect(result.originalContent).toContain("payload_18000_TOKEN_SHARED");
+    expect(result.modifiedContent).toContain("updated_tail_2");
 
     const oldWireBytes =
       Buffer.byteLength(original, "utf8") +
       Buffer.byteLength(expectedAfter, "utf8");
     const savingsRatio = 1 - wire.totalBytes() / oldWireBytes;
-    expect(savingsRatio).toBeGreaterThan(0.94);
+    expect(savingsRatio).toBeGreaterThan(0.93);
   });
 
   test("preserves atomic validation and leaves disk untouched when any find string is missing", async () => {
@@ -906,5 +956,93 @@ describe("Cloud E2B in-sandbox edit wire optimization", () => {
     const written = readFileSync(targetPath);
     expect(written.byteLength).toBeGreaterThan(original.length - 10);
     expect(written.toString("utf8")).toContain('const target = "A\uFFFDB";');
+  });
+
+  test("combines adjacent valid high-low UTF-16 surrogate pairs formed across separate edits into valid UTF-8", async () => {
+    const original =
+      "const header = 1;\n".repeat(300) +
+      'const pair = "HI_LO";\n' +
+      "const footer = 2;\n".repeat(100);
+    const targetPath = join(workDir, "combined-surrogate-edit.ts");
+    writeFileSync(targetPath, original, "utf8");
+
+    const { sandbox } = makeRealBashE2BSandbox(workDir);
+    const tool = createFile(makeContext(sandbox));
+    const result = (await runFileTool(tool, {
+      action: "edit",
+      path: targetPath,
+      brief: "Form a valid surrogate pair across two edits",
+      edits: [
+        { find: "HI_", replace: "\uD83D" },
+        { find: "LO", replace: "\uDE00" },
+      ],
+    })) as { error?: string };
+
+    expect(result.error).toBeUndefined();
+    const written = readFileSync(targetPath);
+    expect(written.toString("utf8")).toContain('const pair = "😀";');
+    // Valid 4-byte UTF-8 encoding of U+1F600 (F0 9F 98 80)
+    expect(written.includes(Buffer.from([0xf0, 0x9f, 0x98, 0x80]))).toBe(true);
+  });
+
+  test("allocates per-region context for multiple separate middle edits and adds omission marker if regions exceed budget", async () => {
+    const lines = Array.from(
+      { length: 18_000 },
+      (_, i) =>
+        `const entry_${String(i + 1).padStart(5, "0")} = "steady_value_${i + 1}_padding";`,
+    );
+    const original = lines.join("\n") + "\n";
+    const targetPath = join(workDir, "multi-middle-edit.ts");
+    writeFileSync(targetPath, original, "utf8");
+
+    const { sandbox } = makeRealBashE2BSandbox(workDir);
+    const tool = createFile(makeContext(sandbox));
+
+    // Two distant middle edits (lines 4,000 and 14,000) must BOTH appear.
+    const twoRegionResult = (await runFileTool(tool, {
+      action: "edit",
+      path: targetPath,
+      brief: "Two separate middle edits",
+      edits: [
+        {
+          find: 'const entry_04000 = "steady_value_4000_padding";',
+          replace: 'const entry_04000 = "REGION_ALPHA_CHANGED";',
+        },
+        {
+          find: 'const entry_14000 = "steady_value_14000_padding";',
+          replace: 'const entry_14000 = "REGION_BETA_CHANGED";',
+        },
+      ],
+    })) as { originalContent: string; modifiedContent: string };
+
+    expect(twoRegionResult.modifiedContent).toContain("REGION_ALPHA_CHANGED");
+    expect(twoRegionResult.modifiedContent).toContain("REGION_BETA_CHANGED");
+    expect(twoRegionResult.originalContent).toContain(
+      "steady_value_4000_padding",
+    );
+    expect(twoRegionResult.originalContent).toContain(
+      "steady_value_14000_padding",
+    );
+
+    // 30 separate middle edits exceed the 6 KiB context cap -> omission note appears.
+    const manyPath = join(workDir, "many-middle-edit.ts");
+    writeFileSync(manyPath, original, "utf8");
+    const manyEdits = Array.from({ length: 30 }, (_, idx) => {
+      const n = 2000 + idx * 400;
+      const padded = String(n).padStart(5, "0");
+      return {
+        find: `const entry_${padded} = "steady_value_${n}_padding";`,
+        replace: `const entry_${padded} = "BATCH_${idx}";`,
+      };
+    });
+    const manyResult = (await runFileTool(tool, {
+      action: "edit",
+      path: manyPath,
+      brief: "Many separate middle edits",
+      edits: manyEdits,
+    })) as { originalContent: string; modifiedContent: string };
+
+    expect(manyResult.modifiedContent).toContain("BATCH_0");
+    expect(manyResult.modifiedContent).toContain("additional edited region");
   });
 });

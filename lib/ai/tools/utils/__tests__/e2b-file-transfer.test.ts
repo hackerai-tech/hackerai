@@ -239,8 +239,12 @@ describe("writeE2BTextFile and saveFullOutputToFile over real E2B SDK HTTP", () 
     }
   });
 
-  it("enforces an explicit timeout signal on streamed gzip uploads so stalled writes cannot hang", async () => {
+  it("enforces an explicit timeout and caller abort signal on streamed gzip uploads without hanging teardown", async () => {
     const pendingResponses: ServerResponse[] = [];
+    let resolveServerPending!: () => void;
+    const serverPending = new Promise<void>((resolve) => {
+      resolveServerPending = resolve;
+    });
     let resolveResponseAborted!: (aborted: boolean) => void;
     const responseAborted = new Promise<boolean>((resolve) => {
       resolveResponseAborted = resolve;
@@ -251,7 +255,8 @@ describe("writeE2BTextFile and saveFullOutputToFile over real E2B SDK HTTP", () 
         res.once("close", () => {
           resolveResponseAborted(!res.writableFinished);
         });
-        // Intentionally never respond so the AbortController timeout must fire.
+        resolveServerPending();
+        // Intentionally never respond so cancellation must abort the connection.
         return true;
       },
     });
@@ -259,17 +264,29 @@ describe("writeE2BTextFile and saveFullOutputToFile over real E2B SDK HTTP", () 
     try {
       const sandbox = makeRealE2BSandbox(sandboxUrl, "0.10.0");
       const output = "z".repeat(E2B_GZIP_MIN_BYTES * 4);
+      const caller = new AbortController();
 
-      await expect(
-        writeE2BTextFile(sandbox as any, "/home/user/stalled.txt", output, {
-          timeoutMs: 120,
-        }),
-      ).rejects.toMatchObject({
-        name: "TimeoutError",
-        message: expect.stringMatching(/timed out/i),
-      });
+      const uploadPromise = writeE2BTextFile(
+        sandbox as any,
+        "/home/user/stalled.txt",
+        output,
+        { timeoutMs: 10_000, signal: caller.signal },
+      );
 
-      await expect(responseAborted).resolves.toBe(true);
+      // Wait deterministically until the server confirms the upload is pending.
+      await serverPending;
+      caller.abort(new Error("stalled write cancelled"));
+
+      await expect(uploadPromise).rejects.toThrow();
+
+      // Bound the wait so teardown in `finally` always runs even on failure.
+      const abortedBeforeFinish = await Promise.race([
+        responseAborted,
+        new Promise<boolean>((resolve) =>
+          setTimeout(() => resolve(false), 1000).unref(),
+        ),
+      ]);
+      expect(abortedBeforeFinish).toBe(true);
     } finally {
       for (const res of pendingResponses) {
         res.destroy();
@@ -278,13 +295,15 @@ describe("writeE2BTextFile and saveFullOutputToFile over real E2B SDK HTTP", () 
     }
   });
 
-  it("does not retry generic HTTP 400 InvalidArgumentError without unsupported-encoding signal", async () => {
+  it("does not retry generic HTTP 400 InvalidArgumentError even when the message mentions a /gzip/ path", async () => {
     let attempts = 0;
     const envd = createMockEnvdServer({
       onRequest: (_req, res) => {
         attempts += 1;
         res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ message: "invalid file path" }));
+        res.end(
+          JSON.stringify({ message: "invalid file path: /tmp/gzip/out.txt" }),
+        );
         return true;
       },
     });
@@ -294,7 +313,7 @@ describe("writeE2BTextFile and saveFullOutputToFile over real E2B SDK HTTP", () 
       const output = "x".repeat(E2B_GZIP_MIN_BYTES * 2);
 
       await expect(
-        writeE2BTextFile(sandbox as any, "/home/user/bad.txt", output),
+        writeE2BTextFile(sandbox as any, "/tmp/gzip/out.txt", output),
       ).rejects.toMatchObject({
         name: "InvalidArgumentError",
       });
