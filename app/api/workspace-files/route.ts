@@ -524,6 +524,11 @@ export async function POST(req: NextRequest) {
       : {};
     progress.stage = "workspace";
     access = { reader: local ? "local" : "cloud" };
+    const streamCloudDownload =
+      !local &&
+      input.action === "download" &&
+      input.byteOffset === 0 &&
+      req.headers.get("accept")?.includes("application/octet-stream") === true;
     const result = local
       ? await accessLocalWorkspaceFiles(
           userId,
@@ -532,13 +537,42 @@ export async function POST(req: NextRequest) {
           project.workingDirectory,
           access,
         )
-      : await accessCloudWorkspaceFiles(
-          userId,
-          getExecutionRegionForVercelRequest(req),
-          input,
-          access,
-        );
+      : streamCloudDownload
+        ? await accessCloudWorkspaceFiles(
+            userId,
+            getExecutionRegionForVercelRequest(req),
+            input,
+            access,
+            { streamDownload: true, signal: req.signal },
+          )
+        : await accessCloudWorkspaceFiles(
+            userId,
+            getExecutionRegionForVercelRequest(req),
+            input,
+            access,
+          );
     access = undefined;
+    if (
+      result &&
+      typeof result === "object" &&
+      "kind" in result &&
+      result.kind === "binary_stream"
+    ) {
+      const rawFilename = input.path.split("/").pop() || "download";
+      const safeFilename = rawFilename.replace(/["\\\r\n]/g, "_");
+      return new Response(result.stream, {
+        status: 200,
+        headers: {
+          ...headers,
+          "Content-Type": "application/octet-stream",
+          "Content-Disposition": `attachment; filename="${safeFilename}"`,
+          "Content-Length": String(result.size),
+          "X-Workspace-Size": String(result.size),
+          "X-Workspace-Revision": result.revision,
+          "X-Workspace-Sandbox-Id": result.sandboxId,
+        },
+      });
+    }
     return json(result);
   } catch (error) {
     // Only a local reader reached after authorization can return a connection

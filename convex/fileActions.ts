@@ -883,6 +883,8 @@ export const saveFile = action({
     // Calculate token size using the comprehensive file processing logic
     let tokenSize = 0;
     let fileContent: string | undefined = undefined;
+    let imageValidated: boolean | undefined = undefined;
+    let validatedMediaType: string | undefined = undefined;
 
     try {
       if (isAgentUploadMode) {
@@ -919,6 +921,8 @@ export const saveFile = action({
               message: `Image "${args.name}" could not be uploaded because it is not a valid ${normalizedMediaType} file.`,
             });
           }
+          imageValidated = true;
+          validatedMediaType = validation.mediaType;
         }
 
         // Compute file token limit based on subscription (all paid tiers use MAX_TOKENS_PAID)
@@ -1034,6 +1038,8 @@ export const saveFile = action({
         size: verifiedSize,
         fileTokenSize: tokenSize,
         content: fileContent,
+        ...(imageValidated !== undefined ? { imageValidated } : {}),
+        ...(validatedMediaType !== undefined ? { validatedMediaType } : {}),
       })) as Id<"files">;
     } catch (error) {
       const errorCode =

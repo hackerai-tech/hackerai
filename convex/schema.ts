@@ -1088,6 +1088,8 @@ export default defineSchema({
     content: v.optional(v.string()),
     auxiliary_vision_description: v.optional(v.string()),
     auxiliary_vision_model: v.optional(v.string()),
+    image_validated: v.optional(v.boolean()),
+    validated_media_type: v.optional(v.string()),
     is_attached: v.boolean(),
   })
     .index("by_user_id", ["user_id"])

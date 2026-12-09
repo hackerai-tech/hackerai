@@ -38,6 +38,10 @@ export const workspaceRequest = z
       .string()
       .regex(/^[a-f0-9]{64}$/)
       .optional(),
+    knownRevision: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     path: workspacePath.default(""),
     search: z.string().max(100).default(""),
     offset: z.number().int().min(0).max(5000).default(0),
@@ -235,29 +239,34 @@ try:
         if info.st_size > limit:
             raise ValueError('file_too_large')
         revision = hashlib.sha256(json.dumps([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]).encode()).hexdigest()
-        if request.get('revision') and revision != request['revision']:
-            raise ValueError('file_changed')
-        offset = request.get('byteOffset', 0)
-        if offset and not request.get('revision'):
-            raise ValueError('invalid_request')
-        if offset > info.st_size:
-            raise ValueError('file_changed')
-        os.lseek(fd, offset, os.SEEK_SET)
-        chunks = []
-        remaining = min(limit + 1, 1024 * 1024) if request['action'] == 'download' else limit + 1
-        while remaining:
-            chunk = os.read(fd, min(65536, remaining))
-            if not chunk: break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        data = b''.join(chunks)
-        after = os.fstat(fd)
-        if (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-            raise ValueError('file_changed')
-        if len(data) > limit:
-            raise ValueError('file_too_large')
-        next_offset = offset + len(data)
-        print(json.dumps(dict(root=root, data=base64.b64encode(data).decode('ascii'), size=info.st_size, revision=revision, nextByteOffset=next_offset if next_offset < info.st_size else None)))
+        if request['action'] == 'preview' and request.get('knownRevision') and revision == request['knownRevision']:
+            print(json.dumps(dict(root=root, unchanged=True, size=info.st_size, revision=revision)))
+        elif request.get('metadataOnly'):
+            print(json.dumps(dict(root=root, size=info.st_size, revision=revision)))
+        else:
+            if request.get('revision') and revision != request['revision']:
+                raise ValueError('file_changed')
+            offset = request.get('byteOffset', 0)
+            if offset and not request.get('revision'):
+                raise ValueError('invalid_request')
+            if offset > info.st_size:
+                raise ValueError('file_changed')
+            os.lseek(fd, offset, os.SEEK_SET)
+            chunks = []
+            remaining = min(limit + 1, 1024 * 1024) if request['action'] == 'download' else limit + 1
+            while remaining:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk: break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b''.join(chunks)
+            after = os.fstat(fd)
+            if (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                raise ValueError('file_changed')
+            if len(data) > limit:
+                raise ValueError('file_too_large')
+            next_offset = offset + len(data)
+            print(json.dumps(dict(root=root, data=base64.b64encode(data).decode('ascii'), size=info.st_size, revision=revision, nextByteOffset=next_offset if next_offset < info.st_size else None)))
 except ValueError as error:
     print(json.dumps(dict(error=str(error))))
 except OSError as error:
@@ -277,6 +286,7 @@ finally:
 export function workspaceReaderCommand(
   input: WorkspaceRequest,
   root: string | null = "/home/user",
+  options?: { metadataOnly?: boolean },
 ): string {
   const encoded = Buffer.from(
     JSON.stringify({
@@ -286,6 +296,8 @@ export function workspaceReaderCommand(
       offset: input.offset,
       byteOffset: input.byteOffset,
       revision: input.revision,
+      ...(input.knownRevision ? { knownRevision: input.knownRevision } : {}),
+      ...(options?.metadataOnly ? { metadataOnly: true } : {}),
       limit:
         input.action === "preview"
           ? WORKSPACE_PREVIEW_LIMIT

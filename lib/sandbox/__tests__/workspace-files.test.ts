@@ -491,4 +491,62 @@ exec(reader, dict(__name__='__main__'))
         .success,
     ).toBe(false);
   });
+
+  it("short-circuits preview with 0 content bytes when knownRevision matches and re-reads after edit", () => {
+    const filePath = join(root, "notes.txt");
+    writeFileSync(filePath, "initial contents");
+
+    const first = read({ action: "preview", path: "notes.txt" });
+    expect(Buffer.from(first.data, "base64").toString("utf8")).toBe(
+      "initial contents",
+    );
+    expect(first.revision).toMatch(/^[a-f0-9]{64}$/);
+
+    const unchanged = read({
+      action: "preview",
+      path: "notes.txt",
+      knownRevision: first.revision,
+    });
+    expect(unchanged).toEqual({
+      root,
+      unchanged: true,
+      size: 16,
+      revision: first.revision,
+    });
+    expect(unchanged.data).toBeUndefined();
+
+    // After the file changes, knownRevision no longer matches and fresh bytes are returned.
+    writeFileSync(filePath, "updated contents with more bytes");
+    const updated = read({
+      action: "preview",
+      path: "notes.txt",
+      knownRevision: first.revision,
+    });
+    expect(updated.unchanged).toBeUndefined();
+    expect(updated.revision).not.toBe(first.revision);
+    expect(Buffer.from(updated.data, "base64").toString("utf8")).toBe(
+      "updated contents with more bytes",
+    );
+  });
+
+  it("validates regular files and returns metadataOnly without reading or base64-encoding bytes", () => {
+    writeFileSync(join(root, "binary.dat"), Buffer.from([1, 2, 3, 4, 5]));
+    const meta = read({
+      action: "download",
+      path: "binary.dat",
+      metadataOnly: true,
+    });
+    expect(meta).toEqual({
+      root,
+      size: 5,
+      revision: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect(meta.data).toBeUndefined();
+
+    writeFileSync(join(fixture, "secret"), "PRIVATE");
+    symlinkSync(join(fixture, "secret"), join(root, "link.dat"));
+    expect(
+      read({ action: "download", path: "link.dat", metadataOnly: true }),
+    ).toEqual({ error: "unreadable_path" });
+  });
 });

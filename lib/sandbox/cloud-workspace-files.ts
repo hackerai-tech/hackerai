@@ -12,6 +12,7 @@ import {
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import {
   filesystemListDiagnostics,
+  WORKSPACE_DOWNLOAD_LIMIT,
   workspaceReaderCommand,
   WorkspaceFileError,
   type WorkspaceAccessProgress,
@@ -71,6 +72,40 @@ async function runCloudListReader(
   }
 }
 
+function createBoundedBinaryStream(
+  source: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
+  let transferred = 0;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { value, done } = await reader.read();
+      if (done) {
+        controller.close();
+        return;
+      }
+      if (!value || value.byteLength === 0) return;
+      transferred += value.byteLength;
+      if (transferred > maxBytes) {
+        await reader.cancel().catch(() => {});
+        controller.error(new WorkspaceFileError("file_changed", 409));
+        return;
+      }
+      controller.enqueue(value);
+    },
+    async cancel(reason) {
+      await reader.cancel(reason).catch(() => {});
+    },
+  });
+}
+
+export type CloudWorkspaceAccessOptions = {
+  /** Stream raw binary bytes via E2B files.read instead of base64-in-JSON chunks. */
+  streamDownload?: boolean;
+  signal?: AbortSignal;
+};
+
 /** Discover only existing owner workspaces. Never invoke acquisition/create or
  * fall back to a different sandbox after the client has pinned its identity. */
 export async function accessCloudWorkspaceFiles(
@@ -78,6 +113,7 @@ export async function accessCloudWorkspaceFiles(
   region: TriggerRunRegion | undefined,
   input: WorkspaceRequest,
   progress: WorkspaceAccessProgress = {},
+  accessOptions?: CloudWorkspaceAccessOptions,
 ) {
   progress.step = "lookup";
   const state = await readCloudWorkspaceState(userId);
@@ -161,10 +197,21 @@ export async function accessCloudWorkspaceFiles(
   await assertCloudWorkspaceAvailable(userId, sandboxId);
   const request =
     input.action === "resume" ? { ...input, action: "list" as const } : input;
+  const shouldStreamDownload =
+    request.action === "download" &&
+    input.byteOffset === 0 &&
+    accessOptions?.streamDownload === true &&
+    typeof sandbox.files?.read === "function";
   progress.step = "run_reader";
   // List and resume split the same foreground run to label an SDK timeout;
-  // read and download keep the single foreground call.
-  const command = workspaceReaderCommand(request);
+  // read and download keep the single foreground call. Streaming binary
+  // downloads first validate O_NOFOLLOW/regular-file/size metadata via the
+  // reader without base64-encoding the file contents through stdout.
+  const command = workspaceReaderCommand(
+    request,
+    "/home/user",
+    shouldStreamDownload ? { metadataOnly: true } : undefined,
+  );
   const commandOptions = {
     user: "root" as const,
     cwd: "/home/user",
@@ -213,23 +260,71 @@ export async function accessCloudWorkspaceFiles(
       environmentLabel: "Cloud",
       ...listingSchema.parse(parsed),
     };
+  if (shouldStreamDownload) {
+    const metadata = z
+      .object({
+        size: z.number().int().min(0).max(WORKSPACE_DOWNLOAD_LIMIT),
+        revision: z.string().regex(/^[a-f0-9]{64}$/),
+      })
+      .parse(parsed);
+    const rawStream = await sandbox.files.read(`/home/user/${request.path}`, {
+      format: "stream",
+      user: "root",
+      gzip: true,
+      signal: accessOptions?.signal,
+    });
+    return {
+      kind: "binary_stream" as const,
+      state: "running" as const,
+      sandboxId,
+      root: "/home/user",
+      environmentLabel: "Cloud",
+      size: metadata.size,
+      revision: metadata.revision,
+      stream: createBoundedBinaryStream(
+        rawStream,
+        Math.min(metadata.size, WORKSPACE_DOWNLOAD_LIMIT),
+      ),
+    };
+  }
+  if (
+    request.action === "preview" &&
+    input.knownRevision &&
+    parsed &&
+    typeof parsed === "object" &&
+    "unchanged" in parsed &&
+    parsed.unchanged === true &&
+    "revision" in parsed &&
+    parsed.revision === input.knownRevision
+  ) {
+    const unchanged = z
+      .object({
+        unchanged: z.literal(true),
+        size: z.number().int().min(0).max(WORKSPACE_DOWNLOAD_LIMIT),
+        revision: z.string().regex(/^[a-f0-9]{64}$/),
+      })
+      .parse(parsed);
+    return {
+      state: "running" as const,
+      sandboxId,
+      root: "/home/user",
+      environmentLabel: "Cloud",
+      ...unchanged,
+    };
+  }
   const file = z
     .object({
       data: z
         .string()
         .max(2_800_000)
         .regex(/^[A-Za-z0-9+/]*={0,2}$/),
-      size: z
-        .number()
-        .int()
-        .min(0)
-        .max(50 * 1024 * 1024),
+      size: z.number().int().min(0).max(WORKSPACE_DOWNLOAD_LIMIT),
       revision: z.string().regex(/^[a-f0-9]{64}$/),
       nextByteOffset: z
         .number()
         .int()
         .min(0)
-        .max(50 * 1024 * 1024)
+        .max(WORKSPACE_DOWNLOAD_LIMIT)
         .nullable(),
     })
     .parse(parsed);

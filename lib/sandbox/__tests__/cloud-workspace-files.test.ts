@@ -234,3 +234,145 @@ it("reads without changing a running Agent's sandbox timeout", async () => {
     "timeoutMs",
   );
 });
+
+it("returns a 0-byte unchanged preview when knownRevision matches", async () => {
+  const revision = "c".repeat(64);
+  run.mockResolvedValue({
+    exitCode: 0,
+    stdout: JSON.stringify({
+      root: "/home/user",
+      unchanged: true,
+      size: 8192,
+      revision,
+    }),
+  });
+  const result = await accessCloudWorkspaceFiles(
+    "owner",
+    "us-east-1",
+    input({
+      action: "preview",
+      sandboxId: "sandbox",
+      path: "notes.txt",
+      knownRevision: revision,
+    }),
+  );
+  expect(result).toEqual({
+    state: "running",
+    sandboxId: "sandbox",
+    root: "/home/user",
+    environmentLabel: "Cloud",
+    unchanged: true,
+    size: 8192,
+    revision,
+  });
+  expect((result as Record<string, unknown>).data).toBeUndefined();
+});
+
+it("streams raw binary bytes via E2B files.read without base64 JSON chunking when streamDownload is enabled", async () => {
+  const revision = "d".repeat(64);
+  const payload = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0xff, 0x00]);
+  const filesRead = jest.fn(async () => {
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(payload.subarray(0, 3));
+        controller.enqueue(payload.subarray(3));
+        controller.close();
+      },
+    });
+  });
+  jest.mocked(Sandbox.connect).mockResolvedValue({
+    commands,
+    files: { read: filesRead },
+  } as any);
+  run.mockResolvedValue({
+    exitCode: 0,
+    stdout: JSON.stringify({
+      root: "/home/user",
+      size: payload.byteLength,
+      revision,
+    }),
+  });
+
+  const result = await accessCloudWorkspaceFiles(
+    "owner",
+    "us-east-1",
+    input({
+      action: "download",
+      sandboxId: "sandbox",
+      path: "reports/export.zip",
+    }),
+    {},
+    { streamDownload: true },
+  );
+
+  expect(result).toMatchObject({
+    kind: "binary_stream",
+    state: "running",
+    sandboxId: "sandbox",
+    size: payload.byteLength,
+    revision,
+  });
+  expect(filesRead).toHaveBeenCalledWith("/home/user/reports/export.zip", {
+    format: "stream",
+    user: "root",
+    gzip: true,
+    signal: undefined,
+  });
+
+  // Read back exact streamed binary bytes.
+  const reader = (
+    result as { stream: ReadableStream<Uint8Array> }
+  ).stream.getReader();
+  const chunks: Uint8Array[] = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+  }
+  const combined = new Uint8Array(
+    chunks.reduce((acc, c) => acc + c.byteLength, 0),
+  );
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  expect(Array.from(combined)).toEqual(Array.from(payload));
+});
+
+it("errors the binary stream if E2B emits more bytes than validated metadata size", async () => {
+  const revision = "e".repeat(64);
+  const cancel = jest.fn(async () => {});
+  let emitted = false;
+  const filesRead = jest.fn(async () => ({
+    getReader: () => ({
+      read: async () =>
+        emitted
+          ? { done: true, value: undefined }
+          : ((emitted = true),
+            { done: false, value: new Uint8Array([1, 2, 3, 4, 5]) }),
+      cancel,
+    }),
+  }));
+  jest.mocked(Sandbox.connect).mockResolvedValue({
+    commands,
+    files: { read: filesRead },
+  } as any);
+  run.mockResolvedValue({
+    exitCode: 0,
+    stdout: JSON.stringify({ root: "/home/user", size: 3, revision }),
+  });
+
+  const result = await accessCloudWorkspaceFiles(
+    "owner",
+    "us-east-1",
+    input({ action: "download", sandboxId: "sandbox", path: "growing.bin" }),
+    {},
+    { streamDownload: true },
+  );
+  const reader = (
+    result as { stream: ReadableStream<Uint8Array> }
+  ).stream.getReader();
+  await expect(reader.read()).rejects.toMatchObject({ code: "file_changed" });
+  expect(cancel).toHaveBeenCalled();
+});

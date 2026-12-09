@@ -65,6 +65,14 @@ describe("file storage lookup validators", () => {
         fieldType: { type: "string" },
         optional: true,
       });
+      expect(fields.image_validated).toEqual({
+        fieldType: { type: "boolean" },
+        optional: true,
+      });
+      expect(fields.validated_media_type).toEqual({
+        fieldType: { type: "string" },
+        optional: true,
+      });
       expect(fields.content).toBeUndefined();
       expect(fields.file_token_size).toBeUndefined();
     }
@@ -81,6 +89,8 @@ describe("file storage lookup validators", () => {
       content: "private file contents",
       auxiliary_vision_description: "safe cached description",
       auxiliary_vision_model: "vision-model",
+      image_validated: true,
+      validated_media_type: "image/png",
       is_attached: true,
       future_private_field: "must not cross the action boundary",
     };
@@ -99,6 +109,8 @@ describe("file storage lookup validators", () => {
       size: 42,
       auxiliary_vision_description: "safe cached description",
       auxiliary_vision_model: "vision-model",
+      image_validated: true,
+      validated_media_type: "image/png",
     });
 
     await expect(
@@ -115,6 +127,8 @@ describe("file storage lookup validators", () => {
         size: 42,
         auxiliary_vision_description: "safe cached description",
         auxiliary_vision_model: "vision-model",
+        image_validated: true,
+        validated_media_type: "image/png",
       },
     ]);
 
@@ -140,5 +154,98 @@ describe("file storage lookup validators", () => {
       media_type: "text/plain",
       size: 7,
     });
+  });
+
+  it("markImageValidated enforces ownership, S3 backing, and supported media type", async () => {
+    const previousKey = process.env.CONVEX_SERVICE_ROLE_KEY;
+    process.env.CONVEX_SERVICE_ROLE_KEY = "test-service-key";
+    try {
+      const { markImageValidated } = await import("../fileStorage");
+      const handler = (markImageValidated as unknown as { handler: Function })
+        .handler;
+      const patch = jest.fn().mockResolvedValue(undefined);
+      const db = {
+        get: jest.fn(),
+        patch,
+      };
+
+      db.get.mockResolvedValueOnce({
+        _id: "file-1",
+        user_id: "user-1",
+        s3_key: "users/user-1/photo.jpg",
+        media_type: "image/jpeg",
+      });
+      await handler(
+        { db },
+        {
+          serviceKey: "test-service-key",
+          userId: "user-1",
+          fileId: "file-1",
+          validatedMediaType: "IMAGE/JPG",
+        },
+      );
+      expect(patch).toHaveBeenCalledWith("file-1", {
+        image_validated: true,
+        validated_media_type: "image/jpeg",
+      });
+
+      patch.mockClear();
+      db.get.mockResolvedValueOnce({
+        _id: "file-2",
+        user_id: "other-user",
+        s3_key: "users/other-user/photo.png",
+        media_type: "image/png",
+      });
+      await expect(
+        handler(
+          { db },
+          {
+            serviceKey: "test-service-key",
+            userId: "user-1",
+            fileId: "file-2",
+            validatedMediaType: "image/png",
+          },
+        ),
+      ).rejects.toThrow(/File does not belong to user/);
+
+      db.get.mockResolvedValueOnce({
+        _id: "file-3",
+        user_id: "user-1",
+        media_type: "image/png",
+      });
+      await expect(
+        handler(
+          { db },
+          {
+            serviceKey: "test-service-key",
+            userId: "user-1",
+            fileId: "file-3",
+            validatedMediaType: "image/png",
+          },
+        ),
+      ).rejects.toThrow(/Only S3-backed files/);
+
+      db.get.mockResolvedValueOnce({
+        _id: "file-4",
+        user_id: "user-1",
+        s3_key: "users/user-1/doc.pdf",
+        media_type: "application/pdf",
+      });
+      await expect(
+        handler(
+          { db },
+          {
+            serviceKey: "test-service-key",
+            userId: "user-1",
+            fileId: "file-4",
+            validatedMediaType: "application/pdf",
+          },
+        ),
+      ).rejects.toThrow(/supported image format/);
+      expect(patch).not.toHaveBeenCalled();
+    } finally {
+      if (previousKey === undefined) delete process.env.CONVEX_SERVICE_ROLE_KEY;
+      else process.env.CONVEX_SERVICE_ROLE_KEY = previousKey;
+    }
   });
 });

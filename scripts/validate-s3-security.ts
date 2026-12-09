@@ -283,14 +283,36 @@ async function validateCorsConfiguration(): Promise<ValidationResult> {
       const rules = response.CORSRules!;
       const allowedOrigins = rules.flatMap((rule) => rule.AllowedOrigins || []);
       const allowedMethods = rules.flatMap((rule) => rule.AllowedMethods || []);
+      const allowedHeaders = rules.flatMap((rule) => rule.AllowedHeaders || []);
+      const exposeHeaders = rules.flatMap((rule) => rule.ExposeHeaders || []);
+      const allowsRange = allowedHeaders.some(
+        (header) => header === "*" || header.toLowerCase() === "range",
+      );
+      const exposesContentRange = exposeHeaders.some(
+        (header) => header === "*" || header.toLowerCase() === "content-range",
+      );
+      const warnings: string[] = [];
+      if (allowedOrigins.includes("*")) {
+        warnings.push(
+          "CORS allows all origins (*). Consider restricting to specific application domains.",
+        );
+      }
+      if (!allowsRange) {
+        warnings.push(
+          'CORS AllowedHeaders does not include "Range" (or "*"), which is required for HTTP Range previews.',
+        );
+      }
+      if (!exposesContentRange) {
+        warnings.push(
+          'CORS ExposeHeaders does not include "Content-Range", so browser Range previews cannot read total object size from headers.',
+        );
+      }
 
       return {
         name: "CORS Configuration",
         passed: true,
         message: `CORS is configured with ${rules.length} rule(s). Allowed origins: ${allowedOrigins.join(", ")}. Allowed methods: ${allowedMethods.join(", ")}.`,
-        warning: allowedOrigins.includes("*")
-          ? "CORS allows all origins (*). Consider restricting to specific application domains."
-          : undefined,
+        warning: warnings.length > 0 ? warnings.join(" ") : undefined,
       };
     } else {
       return {
