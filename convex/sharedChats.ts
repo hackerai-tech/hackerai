@@ -297,10 +297,12 @@ export const getUserSharedChats = query({
     }
     await assertUserCanAccessChatHistory(ctx, identity.subject);
 
+    // Temporarily query the non-staged by_user_and_updated index while
+    // by_user_and_share_date finishes its staged backfill on large deployments.
     const chats = await ctx.db
       .query("chats")
-      .withIndex("by_user_and_share_date", (q) =>
-        q.eq("user_id", identity.subject).gt("share_date", 0),
+      .withIndex("by_user_and_updated", (q) =>
+        q.eq("user_id", identity.subject),
       )
       .order("desc")
       .collect();
@@ -436,12 +438,13 @@ export const unshareAllChats = mutation({
     }
     await assertUserCanAccessChatHistory(ctx, identity.subject);
 
-    // Read across all of the user's chats via by_user_and_share_date (without a
-    // > 0 bound) so legacy rows with negative, zero, or missing share_date are
-    // also cleared when revoking every shared link.
+    // Temporarily query the non-staged by_user_and_updated index while
+    // by_user_and_share_date finishes its staged backfill on large deployments.
+    // Reads all of the user's chats without a > 0 bound so legacy rows with
+    // negative, zero, or missing share_date are also cleared.
     const userChats = await ctx.db
       .query("chats")
-      .withIndex("by_user_and_share_date", (q) =>
+      .withIndex("by_user_and_updated", (q) =>
         q.eq("user_id", identity.subject),
       )
       .collect();

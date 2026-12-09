@@ -501,7 +501,13 @@ export default defineSchema({
       "active_trigger_run_id",
     ])
     .index("by_user_and_pinned", ["user_id", "pinned_at"])
-    .index("by_user_and_share_date", ["user_id", "share_date"])
+    // Staged so deploys do not block on backfilling the large chats table.
+    // Enable it (and switch shared-chat queries to it) once the backfill
+    // completes; staged indexes cannot be queried.
+    .index("by_user_and_share_date", {
+      fields: ["user_id", "share_date"],
+      staged: true,
+    })
     .index("by_share_id", ["share_id"])
     .searchIndex("search_title", {
       searchField: "title",
