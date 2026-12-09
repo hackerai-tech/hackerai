@@ -46,9 +46,11 @@ import {
 import {
   WORKSPACE_DOWNLOAD_LIMIT,
   WORKSPACE_PREVIEW_LIMIT,
-  type WorkspaceEntry,
-  type WorkspaceListing,
-  type WorkspaceStatus,
+} from "@/lib/sandbox/workspace-limits";
+import type {
+  WorkspaceEntry,
+  WorkspaceListing,
+  WorkspaceStatus,
 } from "@/lib/sandbox/workspace-files";
 import { AllFilesDialog } from "./AllFilesDialog";
 import type { FilePart } from "@/types/file";

@@ -19,7 +19,7 @@ import {
   workspaceImageTypes,
   workspaceTextExtensions,
 } from "@/lib/workspace-preview/format";
-import { WORKSPACE_PREVIEW_LIMIT } from "@/lib/sandbox/workspace-files";
+import { WORKSPACE_PREVIEW_LIMIT } from "@/lib/sandbox/workspace-limits";
 import {
   downloadFile,
   type DownloadFileResult,
