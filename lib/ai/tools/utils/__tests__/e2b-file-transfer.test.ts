@@ -239,7 +239,7 @@ describe("writeE2BTextFile and saveFullOutputToFile over real E2B SDK HTTP", () 
     }
   });
 
-  it("enforces an explicit timeout and caller abort signal on streamed gzip uploads without hanging teardown", async () => {
+  it("cancels stalled streamed gzip uploads when the caller aborts without hanging teardown", async () => {
     const pendingResponses: ServerResponse[] = [];
     let resolveServerPending!: () => void;
     const serverPending = new Promise<void>((resolve) => {
@@ -272,26 +272,93 @@ describe("writeE2BTextFile and saveFullOutputToFile over real E2B SDK HTTP", () 
         output,
         { timeoutMs: 10_000, signal: caller.signal },
       );
+      // Observe rejection immediately so early upload failures cannot trigger
+      // unhandledRejection or deadlock while awaiting serverPending.
+      const uploadSettled = uploadPromise.then(
+        () => ({ ok: true as const }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
 
-      // Wait deterministically until the server confirms the upload is pending.
-      await serverPending;
+      let pendingTimer: ReturnType<typeof setTimeout> | undefined;
+      const reachedServer = await Promise.race([
+        serverPending.then(() => true),
+        uploadSettled.then(() => false),
+        new Promise<boolean>((resolve) => {
+          pendingTimer = setTimeout(() => resolve(false), 2000);
+          pendingTimer.unref();
+        }),
+      ]);
+      clearTimeout(pendingTimer);
+      expect(reachedServer).toBe(true);
+
       caller.abort(new Error("stalled write cancelled"));
 
-      await expect(uploadPromise).rejects.toThrow();
+      const outcome = await uploadSettled;
+      expect(outcome.ok).toBe(false);
 
       // Bound the wait so teardown in `finally` always runs even on failure.
+      let abortTimer: ReturnType<typeof setTimeout> | undefined;
       const abortedBeforeFinish = await Promise.race([
         responseAborted,
-        new Promise<boolean>((resolve) =>
-          setTimeout(() => resolve(false), 1000).unref(),
-        ),
+        new Promise<boolean>((resolve) => {
+          abortTimer = setTimeout(() => resolve(false), 1000);
+          abortTimer.unref();
+        }),
       ]);
+      clearTimeout(abortTimer);
       expect(abortedBeforeFinish).toBe(true);
     } finally {
       for (const res of pendingResponses) {
         res.destroy();
       }
       await envd.close();
+    }
+  });
+
+  it("aborts the request signal and rejects with TimeoutError when timeoutMs expires without caller abort", async () => {
+    jest.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      const mockE2B = {
+        files: {
+          write: jest.fn(
+            (
+              _path: string,
+              _content: string,
+              opts?: { signal?: AbortSignal },
+            ) =>
+              new Promise<void>((_resolve, reject) => {
+                capturedSignal = opts?.signal;
+                opts?.signal?.addEventListener(
+                  "abort",
+                  () => reject(opts.signal?.reason ?? new Error("aborted")),
+                  { once: true },
+                );
+              }),
+          ),
+        },
+      };
+
+      const output = "z".repeat(E2B_GZIP_MIN_BYTES * 2);
+      const writePromise = writeE2BTextFile(
+        mockE2B as any,
+        "/home/user/timed-out.txt",
+        output,
+        { timeoutMs: 250 },
+      );
+
+      expect(capturedSignal).toBeDefined();
+      expect(capturedSignal?.aborted).toBe(false);
+
+      const assertion = expect(writePromise).rejects.toMatchObject({
+        name: "TimeoutError",
+        message: expect.stringContaining("250ms"),
+      });
+      await jest.advanceTimersByTimeAsync(250);
+      await assertion;
+      expect(capturedSignal?.aborted).toBe(true);
+    } finally {
+      jest.useRealTimers();
     }
   });
 

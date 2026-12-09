@@ -12,7 +12,7 @@ jest.mock("@/lib/logger", () => ({
   logger: { error: jest.fn() },
 }));
 
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFile, createFileEdit, createFileWrite } from "../file";
@@ -1174,6 +1174,70 @@ describe("file tool small-file append on a real file", () => {
   function makeFsBackedSandbox() {
     const commandRun = jest.fn(
       async (_command: string, opts: { envs: Record<string, string> }) => {
+        if (opts.envs.HACKERAI_FILE_APPEND_TARGET_PATH) {
+          const appendTarget = opts.envs.HACKERAI_FILE_APPEND_TARGET_PATH;
+          const allowCreate =
+            opts.envs.HACKERAI_FILE_APPEND_ALLOW_CREATE === "1";
+          const appendRaw = opts.envs.HACKERAI_FILE_APPEND_SOURCE_PATH
+            ? await readFile(opts.envs.HACKERAI_FILE_APPEND_SOURCE_PATH, "utf8")
+            : (opts.envs.HACKERAI_FILE_APPEND_TEXT ?? "");
+          if (allowCreate) {
+            try {
+              const handle = await open(appendTarget, "wx", 0o644);
+              try {
+                await handle.writeFile(appendRaw, "utf8");
+              } finally {
+                await handle.close();
+              }
+              return {
+                stdout: JSON.stringify({
+                  ok: true,
+                  lineEnding: "\n",
+                  hadContent: false,
+                  existingFull: "",
+                }),
+                stderr: "",
+                exitCode: 0,
+              };
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+                return {
+                  stdout: JSON.stringify({
+                    errorKind: "create_failed",
+                    message: String(error),
+                  }),
+                  stderr: "",
+                  exitCode: 0,
+                };
+              }
+            }
+          }
+          const rawBytes = await readFile(appendTarget);
+          const lineEnding = rawBytes.includes("\r\n") ? "\r\n" : "\n";
+          const normalized = appendRaw.replace(/\r\n/g, "\n");
+          const appendText =
+            rawBytes.length > 0 && lineEnding === "\r\n"
+              ? normalized.replace(/\n/g, "\r\n")
+              : rawBytes.length > 0
+                ? normalized
+                : appendRaw;
+          const handle = await open(appendTarget, "a");
+          try {
+            await handle.writeFile(appendText, "utf8");
+          } finally {
+            await handle.close();
+          }
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              lineEnding,
+              hadContent: rawBytes.length > 0,
+              existingFull: rawBytes.toString("utf8"),
+            }),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
         const target = opts.envs.HACKERAI_FILE_STATE_PATH;
         try {
           const info = await stat(target);
@@ -1256,7 +1320,9 @@ describe("file tool small-file append on a real file", () => {
     sandbox.commands.run = jest.fn(async (cmd, opts) => {
       const res = await originalRun(cmd, opts);
       // Simulate another writer creating the file right after the missing probe.
-      await writeFile(target, "concurrent line\n", "utf8");
+      if (opts.envs.HACKERAI_FILE_STATE_PATH) {
+        await writeFile(target, "concurrent line\n", "utf8");
+      }
       return res;
     });
     const tool = createFile(makeContext(sandbox));

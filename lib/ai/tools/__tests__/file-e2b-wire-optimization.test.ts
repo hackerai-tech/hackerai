@@ -1045,4 +1045,215 @@ describe("Cloud E2B in-sandbox edit wire optimization", () => {
     expect(manyResult.modifiedContent).toContain("BATCH_0");
     expect(manyResult.modifiedContent).toContain("additional edited region");
   });
+
+  test("handles sequential UTF-16 surrogate pair formation and subsequent emoji replacement identically to JS", async () => {
+    const original =
+      "const header = 1;\n".repeat(300) +
+      'const sample = "HI_LO 😀";\n' +
+      "const footer = 2;\n".repeat(100);
+    const targetPath = join(workDir, "surrogate-seq-edit.ts");
+    writeFileSync(targetPath, original, "utf8");
+
+    const { sandbox } = makeRealBashE2BSandbox(workDir);
+    const tool = createFile(makeContext(sandbox));
+    const result = (await runFileTool(tool, {
+      action: "edit",
+      path: targetPath,
+      brief: "Form surrogate pair then replace first emoji",
+      edits: [
+        { find: "HI_", replace: "\uD83D" },
+        { find: "LO", replace: "\uDE00" },
+        { find: "😀", replace: "X" },
+      ],
+    })) as { error?: string; modifiedContent?: string };
+
+    expect(result.error).toBeUndefined();
+    const written = readFileSync(targetPath, "utf8");
+    // JS string semantics: HI_ -> \uD83D, LO -> \uDE00 forms 😀 before the original 😀,
+    // so replacing the first 😀 produces "X 😀" (not "😀 X").
+    expect(written).toContain('const sample = "X 😀";');
+  });
+
+  test("preserves multiple distinct edited regions in a 100 KiB single-line file without quadratic matching", async () => {
+    const pad = (len: number, ch: string) => ch.repeat(len);
+    const original =
+      pad(24_000, "a") +
+      "TOKEN_ONE" +
+      pad(12_000, "b") +
+      "TOKEN_TWO" +
+      pad(12_000, "c") +
+      "TOKEN_THREE" +
+      pad(52_000, "d");
+    const targetPath = join(workDir, "single-line-multi-edit.txt");
+    writeFileSync(targetPath, original, "utf8");
+
+    const { sandbox } = makeRealBashE2BSandbox(workDir);
+    const tool = createFile(makeContext(sandbox));
+    const result = (await runFileTool(tool, {
+      action: "edit",
+      path: targetPath,
+      brief: "Edit three separate positions in a single-line file",
+      edits: [
+        { find: "TOKEN_ONE", replace: "EDITED_111" },
+        { find: "TOKEN_TWO", replace: "EDITED_222" },
+        { find: "TOKEN_THREE", replace: "EDITED_333" },
+      ],
+    })) as { originalContent: string; modifiedContent: string };
+
+    expect(result.modifiedContent).toContain("EDITED_111");
+    expect(result.modifiedContent).toContain("EDITED_222");
+    expect(result.modifiedContent).toContain("EDITED_333");
+    expect(result.originalContent).toContain("TOKEN_ONE");
+    expect(result.originalContent).toContain("TOKEN_TWO");
+    expect(result.originalContent).toContain("TOKEN_THREE");
+  });
+
+  test("centers each hunk budget on the changed text for long-line middle edits", async () => {
+    const longLine1 = `${"p".repeat(4000)}MID_ALPHA_OLD${"q".repeat(4000)}\n`;
+    const longLine2 = `${"r".repeat(4000)}MID_BETA_OLD${"s".repeat(4000)}\n`;
+    const original =
+      `${"h".repeat(14_000)}\n` +
+      longLine1 +
+      `${"m".repeat(4000)}\n` +
+      longLine2 +
+      `${"t".repeat(40_000)}\n`;
+    const targetPath = join(workDir, "long-line-hunks.txt");
+    writeFileSync(targetPath, original, "utf8");
+
+    const { sandbox } = makeRealBashE2BSandbox(workDir);
+    const tool = createFile(makeContext(sandbox));
+    const result = (await runFileTool(tool, {
+      action: "edit",
+      path: targetPath,
+      brief: "Change center of two 8 KiB lines",
+      edits: [
+        { find: "MID_ALPHA_OLD", replace: "MID_ALPHA_NEW" },
+        { find: "MID_BETA_OLD", replace: "MID_BETA_NEW" },
+      ],
+    })) as { originalContent: string; modifiedContent: string };
+
+    expect(result.originalContent).toContain("MID_ALPHA_OLD");
+    expect(result.modifiedContent).toContain("MID_ALPHA_NEW");
+    expect(result.originalContent).toContain("MID_BETA_OLD");
+    expect(result.modifiedContent).toContain("MID_BETA_NEW");
+  });
+
+  test("edits a 320 KiB repeated-line file in linear time without quadratic difflib blowup", async () => {
+    const repeated = "const same = 1234567890;\n".repeat(13_000);
+    const original =
+      repeated.slice(0, 160_000) +
+      "const unique_target = 'OLD';\n" +
+      repeated.slice(160_000);
+    const targetPath = join(workDir, "repeated-lines-320k.ts");
+    writeFileSync(targetPath, original, "utf8");
+
+    const { sandbox } = makeRealBashE2BSandbox(workDir);
+    const tool = createFile(makeContext(sandbox));
+    const startedAt = Date.now();
+    const result = (await runFileTool(tool, {
+      action: "edit",
+      path: targetPath,
+      brief: "Single edit inside 320 KiB of repeated lines",
+      edits: [
+        {
+          find: "const unique_target = 'OLD';",
+          replace: "const unique_target = 'NEW';",
+        },
+      ],
+    })) as { originalContent: string; modifiedContent: string };
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(5000);
+    expect(result.modifiedContent).toContain("const unique_target = 'NEW';");
+    expect(readFileSync(targetPath, "utf8")).toContain(
+      "const unique_target = 'NEW';",
+    );
+  });
+
+  test("append atomically creates missing E2B files and preserves concurrent creation without clobbering", async () => {
+    const newPath = join(workDir, "newly-created.txt");
+    const { sandbox } = makeRealBashE2BSandbox(workDir);
+    const tool = createFile(makeContext(sandbox));
+
+    // Fresh missing file is created via O_CREAT|O_EXCL in-sandbox.
+    const created = (await runFileTool(tool, {
+      action: "append",
+      path: newPath,
+      brief: "Create missing file via append",
+      text: "first line\n",
+    })) as { content?: string; error?: string };
+    expect(created.error).toBeUndefined();
+    expect(readFileSync(newPath, "utf8")).toBe("first line\n");
+
+    // Simulate concurrent creation between probe (missing) and append execution:
+    // wrap sandbox.commands.run so the second command (append script) sees a
+    // file created by another writer right after the probe returned missing.
+    const racedPath = join(workDir, "raced-append.txt");
+    const realRun = sandbox.commands.run.bind(sandbox.commands);
+    let commandCall = 0;
+    sandbox.commands.run = async (cmd: string, opts?: any) => {
+      commandCall += 1;
+      const res = await realRun(cmd, opts);
+      if (commandCall === 1) {
+        writeFileSync(racedPath, "concurrent writer\n", "utf8");
+      }
+      return res;
+    };
+
+    const raced = (await runFileTool(tool, {
+      action: "append",
+      path: racedPath,
+      brief: "Append while another writer creates the file",
+      text: "our appended line\n",
+    })) as {
+      content?: string;
+      originalContent?: string;
+      modifiedContent?: string;
+    };
+    expect(raced.content).toBe(`File appended: ${racedPath}`);
+    expect(readFileSync(racedPath, "utf8")).toBe(
+      "concurrent writer\nour appended line\n",
+    );
+    expect(raced.originalContent).toContain("concurrent writer");
+    expect(raced.modifiedContent).toContain("our appended line");
+  });
+
+  test("rejects non-ENOENT read errors on fallback append after a missing probe without overwriting", async () => {
+    const write = jest.fn(async () => undefined);
+    const read = jest.fn(async () => {
+      const err = new Error(
+        "EACCES: permission denied",
+      ) as NodeJS.ErrnoException;
+      err.code = "EACCES";
+      throw err;
+    });
+    const localLikeSandbox = {
+      sandboxKind: "centrifugo" as const,
+      isWindows: () => false,
+      getConnectionId: () => "conn-local-1",
+      getConnectionInfo: () => ({}),
+      commands: {
+        run: jest.fn(async () => ({
+          stdout: JSON.stringify({
+            kind: "missing",
+            path: "/tmp/protected.txt",
+          }),
+          stderr: "",
+          exitCode: 0,
+        })),
+      },
+      files: { read, write },
+    };
+    const tool = createFile(makeContext(localLikeSandbox as any));
+    const result = (await runFileTool(tool, {
+      action: "append",
+      path: "/tmp/protected.txt",
+      brief: "Append to file whose read fails with EACCES",
+      text: "should not overwrite\n",
+    })) as { error?: string; executionOutcome?: string };
+
+    expect(result.error).toContain("could not be read");
+    expect(result.executionOutcome).toBe("not_executed");
+    expect(write).not.toHaveBeenCalled();
+  });
 });

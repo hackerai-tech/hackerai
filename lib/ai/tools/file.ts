@@ -393,6 +393,7 @@ import sys
 
 target_path = os.environ["HACKERAI_FILE_APPEND_TARGET_PATH"]
 source_path = os.environ.get("HACKERAI_FILE_APPEND_SOURCE_PATH")
+allow_create = os.environ.get("HACKERAI_FILE_APPEND_ALLOW_CREATE") == "1"
 max_bytes = int(os.environ.get("HACKERAI_FILE_MAX_BYTES", "1048576"))
 preview_head = int(os.environ.get("HACKERAI_FILE_PREVIEW_HEAD_CHARS", "12288"))
 preview_tail = int(os.environ.get("HACKERAI_FILE_PREVIEW_TAIL_CHARS", "36864"))
@@ -436,6 +437,24 @@ finally:
             os.remove(source_path)
         except OSError:
             pass
+
+if allow_create:
+    encoded_new = encode_js_utf8(append_raw)
+    try:
+        fd = os.open(target_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        emit({"errorKind": "create_failed", "message": str(exc)})
+    else:
+        with os.fdopen(fd, "wb") as f:
+            f.write(encoded_new)
+        emit({
+            "ok": True,
+            "lineEnding": "\n",
+            "hadContent": False,
+            "existingFull": "",
+        })
 
 if not os.path.exists(target_path):
     emit({"errorKind": "missing"})
@@ -493,7 +512,6 @@ emit({
 `;
 
 const E2B_IN_SANDBOX_EDIT_SCRIPT = String.raw`
-import difflib
 import json
 import os
 import sys
@@ -510,9 +528,27 @@ def emit(payload, code=0):
     print(json.dumps(payload, separators=(",", ":")))
     sys.exit(code)
 
-def encode_js_utf8(text):
+def to_utf16_units(text):
+    # Expand non-BMP code points into UTF-16 surrogate pairs so sequential
+    # find/replace matches JavaScript UTF-16 string semantics identically.
+    if not any(ord(ch) > 0xFFFF for ch in text):
+        return text
+    out = []
+    for ch in text:
+        cp = ord(ch)
+        if cp > 0xFFFF:
+            cp -= 0x10000
+            out.append(chr(0xD800 + (cp >> 10)))
+            out.append(chr(0xDC00 + (cp & 0x3FF)))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+def from_utf16_units(text):
+    # Recombine valid UTF-16 surrogate pairs into Unicode scalar values and
+    # preserve lone surrogates only if replaced safely for JSON/UTF-8 output.
     if not any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
-        return text.encode("utf-8")
+        return text
     out = []
     i = 0
     n = len(text)
@@ -531,7 +567,103 @@ def encode_js_utf8(text):
         else:
             out.append(text[i])
         i += 1
-    return "".join(out).encode("utf-8")
+    return "".join(out)
+
+def encode_js_utf8(text):
+    return from_utf16_units(text).encode("utf-8")
+
+def apply_edit_with_spans(text, segments, find, replace, replace_all):
+    matches = []
+    start = 0
+    find_len = len(find)
+    while True:
+        idx = text.find(find, start)
+        if idx == -1:
+            break
+        matches.append((idx, idx + find_len))
+        if not replace_all:
+            break
+        start = idx + find_len
+    if not matches:
+        return text, segments, 0
+
+    out_text = []
+    new_segs = []
+
+    def push_seg(kind, o1, o2, length):
+        if kind == "orig" and length == 0:
+            return
+        if kind == "mod" and new_segs and new_segs[-1][0] == "mod":
+            new_segs[-1][1] = min(new_segs[-1][1], o1)
+            new_segs[-1][2] = max(new_segs[-1][2], o2)
+            new_segs[-1][3] += length
+            return
+        if kind == "orig" and new_segs and new_segs[-1][0] == "orig" and new_segs[-1][2] == o1:
+            new_segs[-1][2] = o2
+            new_segs[-1][3] += length
+            return
+        new_segs.append([kind, o1, o2, length])
+
+    seg_idx = 0
+    seg_off = 0
+    cur_pos = 0
+    rep_len = len(replace)
+
+    def emit_unchanged(until_pos):
+        nonlocal seg_idx, seg_off, cur_pos
+        while cur_pos < until_pos:
+            kind, o1, o2, slen = segments[seg_idx]
+            rem = slen - seg_off
+            take = min(rem, until_pos - cur_pos)
+            if kind == "orig":
+                push_seg("orig", o1 + seg_off, o1 + seg_off + take, take)
+            else:
+                slice_o1 = o1 if seg_off == 0 else o2
+                slice_o2 = o2 if take == rem else slice_o1
+                push_seg("mod", slice_o1, slice_o2, take)
+            cur_pos += take
+            seg_off += take
+            if seg_off == slen:
+                seg_idx += 1
+                seg_off = 0
+
+    def consume_replaced(until_pos):
+        nonlocal seg_idx, seg_off, cur_pos
+        orig_lo = None
+        orig_hi = None
+        while cur_pos < until_pos:
+            kind, o1, o2, slen = segments[seg_idx]
+            rem = slen - seg_off
+            take = min(rem, until_pos - cur_pos)
+            if kind == "orig":
+                s_lo = o1 + seg_off
+                s_hi = s_lo + take
+            else:
+                s_lo = o1
+                s_hi = o2
+            orig_lo = s_lo if orig_lo is None else min(orig_lo, s_lo)
+            orig_hi = s_hi if orig_hi is None else max(orig_hi, s_hi)
+            cur_pos += take
+            seg_off += take
+            if seg_off == slen:
+                seg_idx += 1
+                seg_off = 0
+        return (orig_lo if orig_lo is not None else 0, orig_hi if orig_hi is not None else 0)
+
+    prev_text_pos = 0
+    for m_start, m_end in matches:
+        if m_start > prev_text_pos:
+            out_text.append(text[prev_text_pos:m_start])
+            emit_unchanged(m_start)
+        o_lo, o_hi = consume_replaced(m_end)
+        out_text.append(replace)
+        push_seg("mod", o_lo, o_hi, rep_len)
+        prev_text_pos = m_end
+    if prev_text_pos < len(text):
+        out_text.append(text[prev_text_pos:])
+        emit_unchanged(len(text))
+
+    return "".join(out_text), new_segs, len(matches)
 
 try:
     if spec_path:
@@ -559,174 +691,178 @@ if size > max_bytes:
 with open(target_path, "rb") as f:
     raw_bytes = f.read()
 
-original = raw_bytes.decode("utf-8", errors="replace")
-if not original:
+original_decoded = raw_bytes.decode("utf-8", errors="replace")
+if not original_decoded:
     emit({"errorKind": "empty"})
 
-line_ending = "\r\n" if "\r\n" in original else "\n"
+line_ending = "\r\n" if "\r\n" in original_decoded else "\n"
 
 def convert_line_ending(text):
     normalized = text.replace("\r\n", "\n")
     return normalized.replace("\n", "\r\n") if line_ending == "\r\n" else normalized
 
+original_u16 = to_utf16_units(original_decoded)
 normalized_edits = [
     {
-        "find": convert_line_ending(e["find"]),
-        "replace": convert_line_ending(e["replace"]),
+        "find": to_utf16_units(convert_line_ending(e["find"])),
+        "replace": to_utf16_units(convert_line_ending(e["replace"])),
         "all": bool(e.get("all", False)),
     }
     for e in edits
 ]
 
 missing_indices = [
-    i for i, e in enumerate(normalized_edits) if e["find"] not in original
+    i for i, e in enumerate(normalized_edits) if e["find"] not in original_u16
 ]
 if missing_indices:
     emit({"errorKind": "missing_finds", "missingIndices": missing_indices})
 
-content = original
+content_u16 = original_u16
+segments = [["orig", 0, len(original_u16), len(original_u16)]]
 total_replacements = 0
 for e in normalized_edits:
-    find = e["find"]
-    replace = e["replace"]
-    if e["all"]:
-        count = content.count(find)
-        content = content.replace(find, replace)
-        total_replacements += count
-    else:
-        content = content.replace(find, replace, 1)
-        total_replacements += 1
+    content_u16, segments, count = apply_edit_with_spans(
+        content_u16, segments, e["find"], e["replace"], e["all"]
+    )
+    total_replacements += count
 
-encoded_content = encode_js_utf8(content)
-with open(target_path, "wb") as f:
-    f.write(encoded_content)
+def is_high_surrogate(text, idx):
+    return 0 <= idx < len(text) and 0xD800 <= ord(text[idx]) <= 0xDBFF
 
-full_limit = preview_head + preview_tail
+def is_low_surrogate(text, idx):
+    return 0 <= idx < len(text) and 0xDC00 <= ord(text[idx]) <= 0xDFFF
 
-def avoid_crlf_split_start(text, idx):
-    if idx > 0 and idx < len(text) and text[idx - 1] == "\r" and text[idx] == "\n":
-        return idx + 1
+def safe_slice_start(text, idx):
+    if idx > 0 and idx < len(text):
+        if text[idx - 1] == "\r" and text[idx] == "\n":
+            idx += 1
+        elif is_high_surrogate(text, idx - 1) and is_low_surrogate(text, idx):
+            idx += 1
     return idx
 
-def avoid_crlf_split_end(text, idx):
-    if idx > 0 and idx < len(text) and text[idx - 1] == "\r" and text[idx] == "\n":
-        return idx - 1
+def safe_slice_end(text, idx):
+    if idx > 0 and idx < len(text):
+        if text[idx - 1] == "\r" and text[idx] == "\n":
+            idx -= 1
+        elif is_high_surrogate(text, idx - 1) and is_low_surrogate(text, idx):
+            idx -= 1
     return idx
 
 def slice_preview(text):
     if len(text) <= full_limit:
         return {"full": text}
-    head_end = avoid_crlf_split_end(text, preview_head)
-    tail_start = avoid_crlf_split_start(text, len(text) - preview_tail)
+    head_end = safe_slice_end(text, preview_head)
+    tail_start = safe_slice_start(text, len(text) - preview_tail)
     return {
         "head": text[:head_end],
         "tail": text[tail_start:],
         "tailStart": tail_start,
     }
 
-def bound_span(text, start, end):
+def bound_span_to_budget(text, start, end, budget):
     span = text[start:end]
-    if len(span) <= diff_context_max:
+    if len(span) <= budget:
         return span
-    half = diff_context_max // 2
-    left_end = avoid_crlf_split_end(span, half)
-    right_start = avoid_crlf_split_start(span, len(span) - half)
-    return span[:left_end] + "\n...\n" + span[right_start:]
+    ellipsis = "\n...\n"
+    if budget <= len(ellipsis) + 2:
+        return span[: safe_slice_end(span, budget)]
+    avail = budget - len(ellipsis)
+    left_len = avail // 2
+    right_len = avail - left_len
+    left_end = safe_slice_end(span, left_len)
+    right_start = safe_slice_start(span, len(span) - right_len)
+    return span[:left_end] + ellipsis + span[right_start:]
 
-if len(original) <= full_limit and len(content) <= full_limit:
-    emit({
+def build_centered_hunk_slice(text, chg_start, chg_end, budget, max_pad):
+    chg_len = chg_end - chg_start
+    if chg_len >= budget:
+        return bound_span_to_budget(text, chg_start, chg_end, budget)
+    spare = budget - chg_len
+    left_pad = min(max_pad, spare // 2)
+    right_pad = min(max_pad, spare - left_pad)
+    s = max(0, chg_start - left_pad)
+    e = min(len(text), chg_end + right_pad)
+    # Give unused padding from a file boundary to the opposite side when helpful.
+    unused_left = left_pad - (chg_start - s)
+    unused_right = right_pad - (e - chg_end)
+    if unused_left > 0:
+        e = min(len(text), e + min(max_pad - right_pad, unused_left))
+    elif unused_right > 0:
+        s = max(0, s - min(max_pad - left_pad, unused_right))
+    s = safe_slice_start(text, s)
+    e = safe_slice_end(text, e)
+    return text[s:e]
+
+# Build the entire response payload BEFORE writing target_path so any failure
+# or timeout during preview construction leaves target_path untouched.
+full_limit = preview_head + preview_tail
+
+if len(original_u16) <= full_limit and len(content_u16) <= full_limit:
+    payload = {
         "ok": True,
         "totalReplacements": total_replacements,
-        "originalFull": original,
-    })
-
-orig_preview = slice_preview(original)
-mod_preview = slice_preview(content)
-
-payload = {
-    "ok": True,
-    "totalReplacements": total_replacements,
-}
-
-if "full" in orig_preview:
-    payload["originalFull"] = orig_preview["full"]
+        "originalFull": from_utf16_units(original_u16),
+    }
 else:
-    payload["originalHead"] = orig_preview["head"]
-    payload["originalTail"] = orig_preview["tail"]
-    payload["originalTruncated"] = True
+    orig_preview = slice_preview(original_u16)
+    mod_preview = slice_preview(content_u16)
 
-if "full" in mod_preview:
-    payload["modifiedFull"] = mod_preview["full"]
-else:
-    head_same = "full" not in orig_preview and mod_preview["head"] == orig_preview["head"]
-    tail_same = "full" not in orig_preview and mod_preview["tail"] == orig_preview["tail"]
-    if head_same:
-        payload["modifiedHeadSame"] = True
+    payload = {
+        "ok": True,
+        "totalReplacements": total_replacements,
+    }
+
+    if "full" in orig_preview:
+        payload["originalFull"] = from_utf16_units(orig_preview["full"])
     else:
-        payload["modifiedHead"] = mod_preview["head"]
-    if tail_same:
-        payload["modifiedTailSame"] = True
+        payload["originalHead"] = from_utf16_units(orig_preview["head"])
+        payload["originalTail"] = from_utf16_units(orig_preview["tail"])
+        payload["originalTruncated"] = True
+
+    if "full" in mod_preview:
+        payload["modifiedFull"] = from_utf16_units(mod_preview["full"])
     else:
-        payload["modifiedTail"] = mod_preview["tail"]
-    tail_start = mod_preview["tailStart"]
-    payload["modifiedTruncated"] = True
-    payload["modifiedTailStartLine"] = 1 + content[:tail_start].count("\n")
-    payload["modifiedTailStartsLine"] = (tail_start == 0 or content[tail_start - 1] == "\n")
-
-    # Check independently of head_same/tail_same whether ANY changed region
-    # falls outside the head and tail preview windows so mixed edits (e.g.,
-    # middle + EOF) and multiple middle edits are all represented in UI diffs.
-    if "full" not in orig_preview and original != content:
-        orig_head_end = len(original) if "full" in orig_preview else len(orig_preview["head"])
-        orig_tail_start = 0 if "full" in orig_preview else orig_preview["tailStart"]
-        mod_head_end = len(content) if "full" in mod_preview else len(mod_preview["head"])
-        mod_tail_start = 0 if "full" in mod_preview else mod_preview["tailStart"]
-
-        orig_lines = original.splitlines(keepends=True)
-        mod_lines = content.splitlines(keepends=True)
-
-        if len(orig_lines) <= 1 and len(mod_lines) <= 1:
-            min_len = min(len(original), len(content))
-            prefix = 0
-            while prefix < min_len and original[prefix] == content[prefix]:
-                prefix += 1
-            suffix = 0
-            max_suffix = min_len - prefix
-            while suffix < max_suffix and original[len(original) - 1 - suffix] == content[len(content) - 1 - suffix]:
-                suffix += 1
-            orig_mid = (prefix < orig_tail_start and (len(original) - suffix) > orig_head_end)
-            mod_mid = (prefix < mod_tail_start and (len(content) - suffix) > mod_head_end)
-            if orig_mid or mod_mid:
-                o_start = avoid_crlf_split_start(original, max(0, prefix - diff_context_pad))
-                o_end = avoid_crlf_split_end(original, min(len(original), len(original) - suffix + diff_context_pad))
-                m_start = avoid_crlf_split_start(content, max(0, prefix - diff_context_pad))
-                m_end = avoid_crlf_split_end(content, min(len(content), len(content) - suffix + diff_context_pad))
-                payload["originalDiffContext"] = bound_span(original, o_start, o_end)
-                payload["modifiedDiffContext"] = bound_span(content, m_start, m_end)
+        head_same = "full" not in orig_preview and mod_preview["head"] == orig_preview["head"]
+        tail_same = "full" not in orig_preview and mod_preview["tail"] == orig_preview["tail"]
+        if head_same:
+            payload["modifiedHeadSame"] = True
         else:
-            orig_offsets = [0]
-            for ln in orig_lines:
-                orig_offsets.append(orig_offsets[-1] + len(ln))
-            mod_offsets = [0]
-            for ln in mod_lines:
-                mod_offsets.append(mod_offsets[-1] + len(ln))
+            payload["modifiedHead"] = from_utf16_units(mod_preview["head"])
+        if tail_same:
+            payload["modifiedTailSame"] = True
+        else:
+            payload["modifiedTail"] = from_utf16_units(mod_preview["tail"])
+        tail_start = mod_preview["tailStart"]
+        payload["modifiedTruncated"] = True
+        payload["modifiedTailStartLine"] = 1 + content_u16[:tail_start].count("\n")
+        payload["modifiedTailStartsLine"] = (tail_start == 0 or content_u16[tail_start - 1] == "\n")
 
-            changed_ops = [
-                (i1, i2, j1, j2)
-                for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
-                    None, orig_lines, mod_lines, autojunk=False
-                ).get_opcodes()
-                if tag != "equal"
-            ]
+        # Extract exact changed regions in linear time from the tracked edit
+        # segments (works identically for multi-line and single-line files).
+        if "full" not in orig_preview and original_u16 != content_u16:
+            orig_head_end = len(orig_preview["head"])
+            orig_tail_start = orig_preview["tailStart"]
+            mod_head_end = len(mod_preview["head"])
+            mod_tail_start = mod_preview["tailStart"]
 
-            # Merge nearby changed opcodes (<= 4 unchanged lines apart) into hunks.
+            raw_changes = []
+            m_cursor = 0
+            for kind, o1, o2, slen in segments:
+                m1 = m_cursor
+                m2 = m_cursor + slen
+                m_cursor = m2
+                if kind == "mod":
+                    if original_u16[o1:o2] != content_u16[m1:m2]:
+                        raw_changes.append((o1, o2, m1, m2))
+
+            # Merge nearby changed spans (<= 256 chars apart) into hunks.
             hunks = []
-            for i1, i2, j1, j2 in changed_ops:
-                if hunks and i1 - hunks[-1][1] <= 4 and j1 - hunks[-1][3] <= 4:
+            for o1, o2, m1, m2 in raw_changes:
+                if hunks and o1 - hunks[-1][1] <= 256 and m1 - hunks[-1][3] <= 256:
                     prev = hunks[-1]
-                    hunks[-1] = (prev[0], i2, prev[2], j2)
+                    hunks[-1] = (prev[0], o2, prev[2], m2)
                 else:
-                    hunks.append((i1, i2, j1, j2))
+                    hunks.append((o1, o2, m1, m2))
 
             def span_outside_windows(start_char, end_char, head_end, tail_start):
                 if start_char == end_char:
@@ -737,34 +873,35 @@ else:
 
             middle_hunks = [
                 h for h in hunks
-                if span_outside_windows(orig_offsets[h[0]], orig_offsets[h[1]], orig_head_end, orig_tail_start)
-                or span_outside_windows(mod_offsets[h[2]], mod_offsets[h[3]], mod_head_end, mod_tail_start)
+                if span_outside_windows(h[0], h[1], orig_head_end, orig_tail_start)
+                or span_outside_windows(h[2], h[3], mod_head_end, mod_tail_start)
             ]
 
             if middle_hunks:
-                ctx_lines = 2
                 sep = "\n...\n"
-                per_hunk_max = max(256, diff_context_max // len(middle_hunks))
+                avail_for_hunks = max(
+                    256,
+                    diff_context_max - len(sep) * (len(middle_hunks) - 1),
+                )
+                per_hunk_max = max(256, avail_for_hunks // len(middle_hunks))
                 orig_parts = []
                 mod_parts = []
                 used_chars = 0
                 included = 0
-                for i1, i2, j1, j2 in middle_hunks:
-                    oi1 = max(0, i1 - ctx_lines)
-                    oi2 = min(len(orig_lines), i2 + ctx_lines)
-                    mj1 = max(0, j1 - ctx_lines)
-                    mj2 = min(len(mod_lines), j2 + ctx_lines)
-                    o_text = "".join(orig_lines[oi1:oi2])
-                    m_text = "".join(mod_lines[mj1:mj2])
-                    if len(o_text) > per_hunk_max:
-                        o_text = bound_span(o_text, 0, len(o_text))[:per_hunk_max]
-                    if len(m_text) > per_hunk_max:
-                        m_text = bound_span(m_text, 0, len(m_text))[:per_hunk_max]
+                for o1, o2, m1, m2 in middle_hunks:
+                    o_text = build_centered_hunk_slice(
+                        original_u16, o1, o2, per_hunk_max, diff_context_pad
+                    )
+                    m_text = build_centered_hunk_slice(
+                        content_u16, m1, m2, per_hunk_max, diff_context_pad
+                    )
+                    if o_text == m_text:
+                        continue
                     hunk_cost = max(len(o_text), len(m_text)) + (len(sep) if orig_parts else 0)
                     if orig_parts and used_chars + hunk_cost > diff_context_max:
                         break
-                    orig_parts.append(o_text)
-                    mod_parts.append(m_text)
+                    orig_parts.append(from_utf16_units(o_text))
+                    mod_parts.append(from_utf16_units(m_text))
                     used_chars += hunk_cost
                     included += 1
                 omitted = len(middle_hunks) - included
@@ -775,6 +912,10 @@ else:
                 )
                 payload["originalDiffContext"] = sep.join(orig_parts) + omission_note
                 payload["modifiedDiffContext"] = sep.join(mod_parts) + omission_note
+
+encoded_content = encode_js_utf8(content_u16)
+with open(target_path, "wb") as f:
+    f.write(encoded_content)
 
 emit(payload)
 `;
@@ -1597,6 +1738,10 @@ type E2BInSandboxAppendResponse =
       errorKind: "missing" | "not_file" | "read_failed";
     }
   | {
+      errorKind: "create_failed";
+      message: string;
+    }
+  | {
       errorKind: "too_large";
       sizeBytes: number;
     }
@@ -1742,16 +1887,42 @@ function buildMiddleEditDiffPreview(args: {
   });
 }
 
+function isMissingSandboxFileError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return (
+      typeof error === "string" &&
+      /\b(?:enoent|not found|no such file|does not exist)\b/i.test(error)
+    );
+  }
+  const record = error as {
+    name?: unknown;
+    code?: unknown;
+    statusCode?: unknown;
+    message?: unknown;
+  };
+  if (
+    record.code === "ENOENT" ||
+    record.statusCode === 404 ||
+    record.name === "NotFoundError"
+  ) {
+    return true;
+  }
+  const message = typeof record.message === "string" ? record.message : "";
+  return /\b(?:enoent|not found|no such file|does not exist)\b/i.test(message);
+}
+
 async function appendE2BTextFileInSandbox(
   sandbox: AnySandbox,
   path: string,
   text: string,
+  opts?: { allowCreate?: boolean },
 ): Promise<E2BInSandboxAppendResponse> {
   const envVars: Record<string, string> = {
     HACKERAI_FILE_APPEND_TARGET_PATH: path,
     HACKERAI_FILE_MAX_BYTES: String(MAX_TEXT_FILE_READ_BYTES),
     HACKERAI_FILE_PREVIEW_HEAD_CHARS: String(E2B_PREVIEW_HEAD_CHARS),
     HACKERAI_FILE_PREVIEW_TAIL_CHARS: String(E2B_PREVIEW_TAIL_CHARS),
+    ...(opts?.allowCreate ? { HACKERAI_FILE_APPEND_ALLOW_CREATE: "1" } : {}),
   };
 
   let tempPath: string | undefined;
@@ -2590,13 +2761,16 @@ export const createFile = (
 
               if (
                 isE2BSandbox(sandbox) &&
-                existingState.kind === "file" &&
-                existingState.sizeBytes > E2B_IN_SANDBOX_MUTATION_MIN_BYTES
+                (existingState.kind === "missing" ||
+                  (existingState.kind === "file" &&
+                    existingState.sizeBytes >
+                      E2B_IN_SANDBOX_MUTATION_MIN_BYTES))
               ) {
                 const inSandboxResult = await appendE2BTextFileInSandbox(
                   sandbox,
                   path,
                   content,
+                  { allowCreate: existingState.kind === "missing" },
                 );
                 if ("errorKind" in inSandboxResult) {
                   if (inSandboxResult.errorKind === "not_file") {
@@ -2608,6 +2782,12 @@ export const createFile = (
                     await appendSandboxTextFile(sandbox, path, content);
                     return {
                       content: `File appended: ${path}\nExisting file is ${formatBytes(inSandboxResult.sizeBytes)}, so the full diff preview was skipped to avoid loading the entire file into memory.`,
+                    };
+                  }
+                  if (inSandboxResult.errorKind === "create_failed") {
+                    return {
+                      error: `Cannot append to ${path}: ${inSandboxResult.message}`,
+                      executionOutcome: "not_executed" as const,
                     };
                   }
                   return {
@@ -2645,9 +2825,12 @@ export const createFile = (
                   path,
                 );
               } catch (error) {
-                // Only a probe-confirmed missing file may start empty. Writing the
-                // appended text alone over an unread existing file would erase it.
-                if (existingState.kind !== "missing") {
+                // Only a genuine missing-file error after a missing probe may
+                // start empty; permission or I/O errors must never overwrite.
+                if (
+                  existingState.kind !== "missing" ||
+                  !isMissingSandboxFileError(error)
+                ) {
                   if (context.auxiliaryVision?.isAborted?.()) throw error;
                   return {
                     error: `Cannot append to ${path} because its existing content could not be read. No write was attempted.`,
