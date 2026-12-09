@@ -15,6 +15,7 @@ import {
   isExpectedSubscriptionLookupError,
 } from "@/lib/actions/billing-action-errors";
 import { getBillingActionContext } from "@/lib/actions/billing-context";
+import { BILLING_ERRORS } from "@/lib/billing/billing-errors";
 import {
   parseCancellationReasonInput,
   stripeCancellationFeedback,
@@ -51,6 +52,15 @@ import {
 
 type CancelSubscriptionInput = {
   cancellationReason?: CancellationReasonInputLike;
+};
+
+/**
+ * Server-side callers only. It can only narrow what this action does: the
+ * cancellation fails unless it is the immediate cancellation of an unpaid
+ * renewal, and the analytics name the cheaper-plan offer that led to it.
+ */
+type CancelSubscriptionOptions = {
+  immediateRetentionDowngrade?: boolean;
 };
 
 type SubscriptionItemContext = {
@@ -165,6 +175,7 @@ function shouldCancelImmediately(status: Stripe.Subscription.Status) {
  */
 export default async function cancelSubscriptionAction(
   input: CancelSubscriptionInput,
+  options: CancelSubscriptionOptions = {},
 ) {
   const cancellationReason = parseCancellationReasonInput(
     input.cancellationReason,
@@ -187,7 +198,13 @@ export default async function cancelSubscriptionAction(
     context.stripeCustomerId,
     "cancel",
     (guard) =>
-      cancelWithinOperation(context, cancellationReason, startedAt, guard),
+      cancelWithinOperation(
+        context,
+        cancellationReason,
+        startedAt,
+        guard,
+        options.immediateRetentionDowngrade === true,
+      ),
   );
 }
 
@@ -196,6 +213,7 @@ async function cancelWithinOperation(
   cancellationReason: ReturnType<typeof parseCancellationReasonInput>,
   startedAt: number,
   guard: SubscriptionOperation,
+  immediateRetentionDowngrade: boolean,
 ) {
   const { organizationId, user, stripeCustomerId } = context;
   const billingFields = {
@@ -223,6 +241,22 @@ async function cancelWithinOperation(
   }
 
   const cancelImmediately = shouldCancelImmediately(subscriptionContext.status);
+
+  // The renewal was paid (or the subscription changed) after the offer was
+  // checked. Leave the subscription alone rather than schedule a cancellation
+  // the customer did not ask for.
+  if (immediateRetentionDowngrade && !cancelImmediately) {
+    phLogger.warn("retention_downgrade_rejected", {
+      ...billingFields,
+      stripe_subscription_id: subscriptionContext.id,
+      subscription_status: subscriptionContext.status,
+      reason: "renewal_no_longer_unpaid",
+    });
+    throw new Error(BILLING_ERRORS.retentionOfferUnavailable);
+  }
+  const retentionOfferProperties = immediateRetentionDowngrade
+    ? { retention_offer: "downgrade", downgrade_offer_timing: "now" }
+    : {};
 
   if (subscriptionContext.cancelAtPeriodEnd && !cancelImmediately) {
     return {
@@ -440,6 +474,7 @@ async function cancelWithinOperation(
       reason_details_length: cancellationReason.reasonDetails.length,
       stripe_customer_id: stripeCustomerId,
       stripe_subscription_id: subscriptionContext.id,
+      ...retentionOfferProperties,
       ...proMonthlyPricingExperimentProperties(
         subscriptionContext.pricingExperiment,
       ),
@@ -471,6 +506,7 @@ async function cancelWithinOperation(
         stripe_customer_id: stripeCustomerId,
         stripe_subscription_id: subscriptionContext.id,
         stripe_price_id: subscriptionContext.priceId,
+        ...retentionOfferProperties,
         ...proMonthlyPricingExperimentProperties(
           subscriptionContext.pricingExperiment,
         ),

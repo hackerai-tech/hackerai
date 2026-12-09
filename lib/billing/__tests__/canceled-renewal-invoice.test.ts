@@ -1,6 +1,7 @@
 import { describe, expect, it, jest } from "@jest/globals";
 import type Stripe from "stripe";
 import {
+  canRetireRenewalOnRequestedCancellation,
   hasRecentCanceledRenewalAtRisk,
   recoverCanceledRenewalsForCheckout,
   voidUnpaidCanceledRenewalInvoice,
@@ -839,5 +840,76 @@ describe("canceled renewal invoice", () => {
     await expect(
       hasRecentCanceledRenewalAtRisk(stripe, "cus_123", endedAt + 180),
     ).resolves.toBe(true);
+  });
+
+  describe("before a requested cancellation of a failed renewal", () => {
+    const pastDue = {
+      ...subscription,
+      status: "past_due",
+      ended_at: null,
+      cancellation_details: null,
+    } as unknown as Stripe.Subscription;
+
+    function openPayment(intentStatus: string) {
+      const mock = stripeMock(invoice());
+      mock.listInvoicePayments.mockResolvedValue({
+        data: [
+          {
+            status: "open",
+            is_default: true,
+            invoice: "in_old",
+            payment: { type: "payment_intent", payment_intent: "pi_old" },
+          },
+        ],
+        has_more: false,
+      } as never);
+      mock.retrieveIntent.mockResolvedValue({
+        status: intentStatus,
+      } as never);
+      return mock;
+    }
+
+    it("allows a declined renewal that cancellation will void", async () => {
+      const { stripe, voidInvoice } = openPayment("requires_payment_method");
+      await expect(
+        canRetireRenewalOnRequestedCancellation(stripe, pastDue),
+      ).resolves.toBe(true);
+      // Read-only: nothing is voided before the customer's plan is canceled.
+      expect(voidInvoice).not.toHaveBeenCalled();
+    });
+
+    it.each(["requires_action", "processing"])(
+      "refuses a renewal payment that is %s",
+      async (intentStatus) => {
+        const { stripe, voidInvoice } = openPayment(intentStatus);
+        await expect(
+          canRetireRenewalOnRequestedCancellation(stripe, pastDue),
+        ).resolves.toBe(false);
+        expect(voidInvoice).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      { status: "uncollectible" },
+      { amount_paid: 1000 },
+      { post_payment_credit_notes_amount: 1000 },
+      { billing_reason: "subscription_update" },
+    ])("refuses a renewal cleanup would leave open: %j", async (override) => {
+      const { stripe } = stripeMock(invoice(override));
+      await expect(
+        canRetireRenewalOnRequestedCancellation(stripe, pastDue),
+      ).resolves.toBe(false);
+    });
+
+    it("never inspects a subscription whose renewal did not fail", async () => {
+      const { stripe, retrieveInvoice } = stripeMock(invoice());
+      await expect(
+        canRetireRenewalOnRequestedCancellation(stripe, {
+          ...pastDue,
+          status: "active",
+        } as Stripe.Subscription),
+      ).resolves.toBe(false);
+      expect(retrieveInvoice).not.toHaveBeenCalled();
+    });
   });
 });

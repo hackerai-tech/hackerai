@@ -147,13 +147,66 @@ describe("evaluateDowngradeOfferEligibility", () => {
     expect(evaluateDowngradeOfferEligibility(downgradeInput())).toEqual({
       eligible: true,
       target: { tier: "pro", lookupKey: "pro-monthly-plan" },
+      timing: "period_end",
     });
     expect(
       evaluateDowngradeOfferEligibility(downgradeInput({ tier: "ultra" })),
     ).toEqual({
       eligible: true,
       target: { tier: "pro-plus", lookupKey: "pro-plus-monthly-plan" },
+      timing: "period_end",
     });
+  });
+
+  it("offers an immediate switch when the renewal payment failed", () => {
+    for (const subscriptionStatus of ["past_due", "unpaid"] as const) {
+      // There is no paid period to keep, so no paid-through date is needed.
+      expect(
+        evaluateDowngradeOfferEligibility(
+          downgradeInput({
+            tier: "ultra",
+            subscriptionStatus,
+            currentPeriodEndMs: undefined,
+          }),
+        ),
+      ).toEqual({
+        eligible: true,
+        target: { tier: "pro-plus", lookupKey: "pro-plus-monthly-plan" },
+        timing: "now",
+      });
+    }
+    // The other rules still apply to a failed renewal.
+    expect(
+      evaluateDowngradeOfferEligibility(
+        downgradeInput({
+          subscriptionStatus: "past_due",
+          reasonCategory: "hit_usage_limits",
+          reasonPolicy: "all_reasons",
+        }),
+      ),
+    ).toEqual({ eligible: false, reason: "reason_not_applicable" });
+    expect(
+      evaluateDowngradeOfferEligibility(
+        downgradeInput({ subscriptionStatus: "past_due", tier: "pro" }),
+      ),
+    ).toEqual({ eligible: false, reason: "no_downgrade_target" });
+    for (const subscriptionStatus of [
+      "incomplete",
+      "incomplete_expired",
+      "canceled",
+      "paused",
+    ] as const) {
+      expect(
+        evaluateDowngradeOfferEligibility(
+          downgradeInput({ subscriptionStatus }),
+        ),
+      ).toEqual({ eligible: false, reason: "subscription_not_active" });
+    }
+    expect(
+      evaluateDowngradeOfferEligibility(
+        downgradeInput({ currentPeriodEndMs: undefined }),
+      ),
+    ).toEqual({ eligible: false, reason: "missing_period_end" });
   });
 
   it("has no downgrade for Pro, Team, or free", () => {
