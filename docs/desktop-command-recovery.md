@@ -87,13 +87,20 @@ to 1.5 seconds for that notice before the page navigates away, because a
 notice sent while a page unloads may never leave it: WebKit (macOS) closes the
 page's sockets first. An unloading page (a reload, a navigation, or a window
 closing) publishes a page-unloaded notice instead: its run also stops at once,
-but the same launch's next page continues it. Where that notice is lost, the
-watcher sees the same launch register a new connection and stops the run as
-replaced, which continues the same way. A force quit or crash that runs no
-page code is bounded by the window instead. Either notice can only end a run,
-and only the relay's publisher record makes it authoritative. Automatic
-continuation needs the same native launch on the same or a later page; a
-relaunch keeps the manual Resume.
+and may continue on the same launch's next page. Either notice stops the run at
+once only if it is delivered; the bridge waits at most one second for it. A
+lost notice, a force quit, or a crash that runs no page code is a departure
+like any other: the run stops as replaced if it next asks for this computer and
+finds the new connection, or otherwise when its recovery window expires. A
+sign-out whose notice is lost can therefore still continue automatically if
+the same account signs back in on that launch. Either notice can only end a run, and only the relay's publisher
+record makes it authoritative.
+
+Automatic continuation needs the same native launch on the same or a later
+page; a relaunch keeps the manual Resume. It also needs a return within 30
+minutes of the stop, no newer message from the user in the chat, room under
+the chat's cap of three automatic starts in five minutes, and an account that
+has not chosen to resume Desktop runs manually.
 
 ## CLI hosts
 

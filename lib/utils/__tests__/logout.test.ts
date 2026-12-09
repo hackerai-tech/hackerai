@@ -63,6 +63,8 @@ describe("clientLogout", () => {
     });
     expect(isSigningOut()).toBe(false);
     clientLogout("#signed-out");
+    // A second click shares the first sign-out instead of skipping its wait.
+    clientLogout("#signed-out");
 
     expect(seenByHandler).toEqual([{ signingOut: true, cleared: 0 }]);
     await flush();
@@ -70,7 +72,7 @@ describe("clientLogout", () => {
     expect(cleared).toEqual([]);
     release();
     await flush();
-    expect(cleared).toEqual(["token"]);
+    expect(cleared).toEqual(["token", "token"]);
     remove();
   });
 });

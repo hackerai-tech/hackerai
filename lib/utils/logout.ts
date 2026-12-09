@@ -12,13 +12,18 @@ import {
   runSignOutHandlers,
 } from "@/lib/utils/sign-out-intent";
 
+// One sign-out at a time: a repeated call waits for the first one's
+// handlers instead of navigating while they still run.
+let pendingSignOut: Promise<void> | null = null;
+
 export const clientLogout = (redirectPath: string = "/logout"): void => {
   if (typeof window === "undefined") return;
   // The navigation below unloads the page; its Desktop run must end as a
   // sign-out, never as a reload that may continue. Handlers announce that
   // while the page can still send, before anything is cleared.
   markSigningOut();
-  void runSignOutHandlers().finally(() => {
+  pendingSignOut ??= runSignOutHandlers();
+  void pendingSignOut.finally(() => {
     try {
       shutdownIntercomSession();
       clearAllDrafts();
