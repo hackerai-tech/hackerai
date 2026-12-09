@@ -72,4 +72,32 @@ describe("GET /api/team/role", () => {
     const response = await GET({} as never);
     expect(response).toBe(guardResponse);
   });
+
+  it("returns a sanitized 500 without leaking lookup error details", async () => {
+    const consoleError = jest
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    const lookupError = new Error("WorkOS membership org_secret user_secret");
+    mockRequireTeamOrg.mockRejectedValue(lookupError as never);
+
+    try {
+      const response = (await GET({} as never)) as unknown as {
+        status: number;
+        headers: Headers;
+        json: () => Promise<unknown>;
+      };
+
+      expect(response.status).toBe(500);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(await response.json()).toEqual({
+        error: "Failed to check team role",
+      });
+      expect(consoleError).toHaveBeenCalledWith(
+        "Failed to check team role:",
+        lookupError,
+      );
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
 });

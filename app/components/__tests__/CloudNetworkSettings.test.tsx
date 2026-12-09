@@ -5,6 +5,7 @@ import {
   waitFor,
   act,
 } from "@testing-library/react";
+import React from "react";
 import { CloudNetworkSettings } from "../CloudNetworkSettings";
 import { toast } from "sonner";
 jest.mock("sonner", () => ({ toast: { success: jest.fn() } }));
@@ -103,6 +104,39 @@ it("retains the view event until analytics becomes permitted and captures once w
     notifyAnalyticsListeners();
   });
   expect(captureQueuedAuthenticatedEvent).not.toHaveBeenCalled();
+});
+
+it("uses a distinct view dedupe key per mount and keeps it stable across retries", async () => {
+  captureQueuedAuthenticatedEvent.mockReturnValueOnce(false);
+  const first = render(<CloudNetworkSettings />);
+  await screen.findByLabelText("Allowed destinations");
+  act(() => {
+    identifiedAnalyticsUserId = "user_1:identified";
+    notifyAnalyticsListeners();
+  });
+  expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledTimes(2);
+  const [firstAttempt, retry] = captureQueuedAuthenticatedEvent.mock
+    .calls as unknown as [{ dedupeKey: string }][];
+  expect(retry[0].dedupeKey).toBe(firstAttempt[0].dedupeKey);
+  first.unmount();
+
+  // A fresh module instance (another page load or tab) must not reuse the
+  // earlier key, which would collapse both views into one PostHog UUID.
+  let FreshCloudNetworkSettings!: typeof CloudNetworkSettings;
+  jest.isolateModules(() => {
+    // Share the renderer's React so hooks work in the fresh module registry.
+    jest.doMock("react", () => React);
+    FreshCloudNetworkSettings = (
+      require("../CloudNetworkSettings") as typeof import("../CloudNetworkSettings")
+    ).CloudNetworkSettings;
+  });
+  render(<FreshCloudNetworkSettings />);
+  await screen.findByLabelText("Allowed destinations");
+  const calls = captureQueuedAuthenticatedEvent.mock.calls as unknown as [
+    { dedupeKey: string },
+  ][];
+  expect(calls).toHaveLength(3);
+  expect(calls[2][0].dedupeKey).not.toBe(firstAttempt[0].dedupeKey);
 });
 
 it("loads and edits the workspace allowlist and only reports applied after server verification", async () => {

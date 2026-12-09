@@ -12,9 +12,10 @@ export const GET = async (req: NextRequest) => {
       { headers: { "Cache-Control": "private, no-store" } },
     );
   } catch (error: unknown) {
-    const errorMessage =
-      error instanceof Error ? error.message : "An error occurred";
     console.error("Failed to check team role:", error);
-    return NextResponse.json({ error: errorMessage }, { status: 500 });
+    return NextResponse.json(
+      { error: "Failed to check team role" },
+      { status: 500, headers: { "Cache-Control": "private, no-store" } },
+    );
   }
 };

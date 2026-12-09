@@ -24,7 +24,13 @@ import {
 } from "@/lib/analytics/client";
 import { toast } from "sonner";
 
-let nextCloudNetworkViewId = 0;
+// The dedupe key feeds a deterministic PostHog event UUID, so it must be unique
+// per mount across page loads and tabs while staying stable for retries.
+function createViewKey(): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  if (uuid) return `view-${uuid}`;
+  return `view-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
 
 function getAnalyticsReadinessSnapshot() {
   const permitted = getPermittedAnalyticsUserId();
@@ -72,7 +78,7 @@ export function CloudNetworkSettings() {
   // opening Agents while PostHog is still initializing does not drop the view.
   useEffect(() => {
     if (!analyticsReadiness || capturedViewRef.current) return;
-    viewKeyRef.current ??= `view-${++nextCloudNetworkViewId}`;
+    viewKeyRef.current ??= createViewKey();
     if (
       captureQueuedAuthenticatedEvent({
         event: "cloud_network_settings_viewed",
