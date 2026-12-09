@@ -13,7 +13,10 @@ import {
   NotFoundError,
   TimeoutError,
   NotEnoughSpaceError,
+  SandboxNotRunningError,
+  SandboxUnreachableError,
 } from "../e2b-errors";
+import { GuestUnresponsiveError } from "@e2b/code-interpreter";
 
 it.each([
   [new NotFoundError("private provider body"), "not_found"],
@@ -238,6 +241,67 @@ describe("connect conflict message signal", () => {
     ])
       expect(getE2BConnectConflictMessageSignal(error)).toBeUndefined();
     expect(readMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe("errors added by e2b 2.67", () => {
+  const GUEST_REFUSAL =
+    "Sandbox 'i8k2private' cannot be resumed with its memory: its snapshot was taken while the sandbox guest agent was not responding, and resuming the memory would bring that back";
+
+  it("keeps the memory-restore refusal signal for GuestUnresponsiveError", () => {
+    // The SDK builds this class from the API's error_code, not from a 409 body.
+    const error = new GuestUnresponsiveError(
+      `${GUEST_REFUSAL}. Resume the sandbox with \`onResume: 'reboot'\`.`,
+    );
+    expect(getE2BConnectConflictMessageSignal(error)).toBe(
+      "guest_agent_unresponsive",
+    );
+    expect(error.statusCode).toBe(409);
+  });
+
+  // e2b 2.52 raised TimeoutError("<proxy message>: ...sandbox timeout...") for
+  // a sandbox the proxy could not serve, a plain TimeoutError for one that
+  // stopped mid-request, and the raw transport error when the health probe
+  // also failed. Retries and copy must keep those outcomes.
+  it.each([
+    [
+      "proxy reports the sandbox gone",
+      new SandboxNotRunningError("The sandbox was not found: killed"),
+      "permanent",
+      "timeout",
+      /expired/i,
+    ],
+    [
+      "proxy reports the agent port closed",
+      new SandboxUnreachableError("port is not open: unreachable"),
+      "permanent",
+      "timeout",
+      /expired/i,
+    ],
+    [
+      "sandbox stopped while a request was in flight",
+      new SandboxNotRunningError("terminated: end of life", {
+        cause: new TypeError("terminated"),
+      }),
+      "transient",
+      "timeout",
+      /timed out/i,
+    ],
+    [
+      "connection dropped and the health probe failed",
+      new SandboxUnreachableError("fetch failed: probe failed", {
+        cause: new TypeError("fetch failed"),
+      }),
+      "unknown",
+      "other_error",
+      null,
+    ],
+  ])("classifies %s as before", (_case, error, category, kind, userMessage) => {
+    expect(classifyE2BError(error)).toBe(category);
+    expect(getE2BErrorKind(error)).toBe(kind);
+    const message = getUserFacingE2BErrorMessage(error);
+    if (userMessage === null) expect(message).toBeNull();
+    else expect(message).toMatch(userMessage);
   });
 });
 

@@ -147,7 +147,7 @@ it("omits the fingerprint for a route-valid ID outside the hash domain", async (
 describe("Cloud list/resume reader SDK timeout", () => {
   const SANDBOX = "sbx-a1b2c3";
   const PRIVATE = "PRIVATE /home/user/secret-report.txt sbx-a1b2c3";
-  // The pinned SDK's own TimeoutError texts (e2b 2.52.1 handleRpcError and
+  // The pinned SDK's own TimeoutError texts (e2b 2.67.1 handleRpcError and
   // handleRpcErrorWithHealthCheck), appended after the transport message.
   const SDK_TEXT = {
     rpc_deadline:
@@ -155,7 +155,7 @@ describe("Cloud list/resume reader SDK timeout", () => {
     rpc_canceled:
       "This error is likely due to exceeding 'requestTimeoutMs'. You can pass the request timeout value as an option when making the request.",
     sandbox_unavailable:
-      "This error is likely due to sandbox timeout. You can modify the sandbox timeout by passing 'timeoutMs' when starting the sandbox or calling '.setTimeout' on the sandbox with the desired timeout.",
+      "The sandbox was killed or reached its timeout. You can modify the sandbox timeout by passing 'timeoutMs' when starting the sandbox or calling '.setTimeout' on the sandbox with the desired timeout.",
     sandbox_gone:
       "The sandbox was killed or reached its end of life while the request was in flight.",
   } as const;

@@ -42,6 +42,8 @@ import {
   getE2BErrorKind,
   getUserFacingE2BErrorMessage,
   isE2BPermanentError,
+  isE2BSandboxUnavailableError,
+  unwrapE2BUnreachableError,
 } from "./e2b-errors";
 import { retryWithBackoff } from "./retry-with-backoff";
 import { checkpointCloudErrorContext } from "./persistence-failure";
@@ -596,8 +598,8 @@ export const ensureSandboxConnection = async (
           (signal?.aborted
             ? signal.reason instanceof CloudAcquisitionTimeoutError &&
               signal.reason.acquisitionStage === "connect"
-            : error instanceof TimeoutError
-              ? !error.message.includes("sandbox timeout")
+            : unwrapE2BUnreachableError(error) instanceof TimeoutError
+              ? !isE2BSandboxUnavailableError(error)
               : connectGatewayTimeout !== undefined &&
                 error === connectGatewayTimeout),
       }).catch(() => {});

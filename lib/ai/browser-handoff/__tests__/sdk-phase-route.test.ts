@@ -1954,7 +1954,7 @@ describe("GET status wait progress", () => {
   };
   const timeout = () =>
     new TimeoutError("PRIVATE deadline https://private.invalid/?token=PRIVATE");
-  // Literal copies of the texts pinned e2b 2.52.1 appends after its private
+  // Literal copies of the texts pinned e2b 2.67.1 appends after its private
   // transport message as `${message}: ${text}` when it builds a TimeoutError.
   const SDK_TEXTS = {
     rpc_deadline:
@@ -1962,7 +1962,7 @@ describe("GET status wait progress", () => {
     rpc_canceled:
       "This error is likely due to exceeding 'requestTimeoutMs'. You can pass the request timeout value as an option when making the request.",
     sandbox_unavailable:
-      "This error is likely due to sandbox timeout. You can modify the sandbox timeout by passing 'timeoutMs' when starting the sandbox or calling '.setTimeout' on the sandbox with the desired timeout.",
+      "The sandbox was killed or reached its timeout. You can modify the sandbox timeout by passing 'timeoutMs' when starting the sandbox or calling '.setTimeout' on the sandbox with the desired timeout.",
     sandbox_gone:
       "The sandbox was killed or reached its end of life while the request was in flight.",
   } as const;
@@ -2030,6 +2030,14 @@ describe("GET status wait progress", () => {
       expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|hp1|\/dev\/shm/);
     },
   );
+
+  it("copies texts the installed SDK still produces", () => {
+     
+    const { readFileSync } = require("node:fs") as typeof import("node:fs");
+    const sdk = readFileSync(require.resolve("e2b"), "utf8");
+    for (const text of Object.values(SDK_TEXTS))
+      expect(sdk).toContain(JSON.stringify(text).slice(1, -1));
+  });
 
   describe("SDK timeout origin", () => {
     const originOf = (fields: Record<string, unknown>) =>
