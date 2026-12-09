@@ -1890,27 +1890,41 @@ describe("passive fresh screenshot-only capture", () => {
     },
   );
 
-  it.each<[string, boolean, number | undefined]>([
-    ["a nonfresh view", false, undefined],
-    ["a caller-supplied port", true, 1234],
-  ])(
-    "ignores the opt-in for %s and keeps the bridge frame and its size",
-    async (_case, requireFresh, streamPort) => {
-      const sandbox = fixture();
-      sandbox.files.read.mockResolvedValue(await jpeg(37, 23));
-      const result = await captureBrowserFrame(
-        sandbox as unknown as Sandbox,
-        location,
-        "default",
-        requireFresh,
-        streamPort,
-        undefined,
-        { freshScreenshotOnly: true },
-      );
-      expect(bridgeCalls(sandbox.commands.run)).toBe(1);
-      expect(result).toMatchObject({ width: 800, height: 600 });
-    },
-  );
+  it("ignores the opt-in for a nonfresh view and keeps the bridge frame and its size", async () => {
+    const sandbox = fixture();
+    sandbox.files.read.mockResolvedValue(await jpeg(37, 23));
+    const result = await captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      false,
+      undefined,
+      undefined,
+      { freshScreenshotOnly: true },
+    );
+    expect(bridgeCalls(sandbox.commands.run)).toBe(1);
+    expect(result).toMatchObject({ width: 800, height: 600 });
+  });
+
+  it("skips the bridge frame for a caller-supplied port when freshScreenshotOnly is requested", async () => {
+    const screenshot = await jpeg(37, 23);
+    const sandbox = stalledBridgeFixture(screenshot);
+    const result = await captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      true,
+      1234,
+      undefined,
+      { freshScreenshotOnly: true },
+    );
+    expect(bridgeCalls(sandbox.commands.run)).toBe(0);
+    expect(result).toMatchObject({
+      image: `data:image/jpeg;base64,${screenshot.toString("base64")}`,
+      width: 37,
+      height: 23,
+    });
+  });
 
   it("keeps the bridge size for a strict fresh capture without the opt-in", async () => {
     const screenshot = await jpeg(37, 23);

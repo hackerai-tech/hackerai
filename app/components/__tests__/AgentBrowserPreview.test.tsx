@@ -1179,8 +1179,63 @@ it("sends ordered takeover input directly to the relay instead of the command AP
   expect(actions.some((body) => body.action === "input")).toBe(false);
 });
 
+it("skips periodic ?fresh=1 polls while the direct SSE relay is connected and healthy", async () => {
+  handleAction = async (body) =>
+    response(
+      body.action === "take"
+        ? { grant: "grant-a", frame, relayUrl: "https://relay.example" }
+        : { frame },
+    );
+  const defaultFetch = (global.fetch as jest.Mock).getMockImplementation()!;
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  global.fetch = jest.fn(async (url, options) => {
+    if (url === "https://relay.example/frames")
+      return {
+        ok: true,
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            stream = controller;
+            options.signal.addEventListener("abort", () => controller.close());
+          },
+        }),
+      };
+    if (url === "https://relay.example/input") return response({ ok: true });
+    return defaultFetch(url, options);
+  });
+  await mount();
+  await takeControl();
+  // Quiet page: relay emits heartbeats every second with no new frames.
+  for (let second = 0; second < 30; second++) {
+    await act(async () => {
+      stream.enqueue(new TextEncoder().encode('data: {"type":"ready"}\n\n'));
+      await jest.advanceTimersByTimeAsync(1000);
+    });
+  }
+  expect(
+    (global.fetch as jest.Mock).mock.calls.filter(([url]) =>
+      isFreshCapture(url),
+    ),
+  ).toHaveLength(0);
+  expect(
+    screen.queryByText(/Browser preview disconnected/),
+  ).not.toBeInTheDocument();
+  const sent = (global.fetch as jest.Mock).mock.calls.filter(
+    ([url]) => url === "https://relay.example/input",
+  ).length;
+  await act(async () => {
+    fireEvent.keyDown(screen.getByRole("application", { hidden: true }), {
+      key: "y",
+    });
+  });
+  expect(
+    (global.fetch as jest.Mock).mock.calls.filter(
+      ([url]) => url === "https://relay.example/input",
+    ),
+  ).toHaveLength(sent + 1);
+});
+
 it.each(["changed", "unchanged", "failed", "transient"])(
-  "refreshes a quiet takeover image despite relay heartbeats (capture: %s)",
+  "falls back to ?fresh=1 refreshes when the SSE relay is not healthy (capture: %s)",
   async (capture) => {
     const captureFails = capture === "failed";
     handleAction = async (body) =>
@@ -1190,7 +1245,6 @@ it.each(["changed", "unchanged", "failed", "transient"])(
           : { frame },
       );
     const defaultFetch = (global.fetch as jest.Mock).getMockImplementation()!;
-    let stream!: ReadableStreamDefaultController<Uint8Array>;
     const refreshed =
       capture === "unchanged"
         ? frame
@@ -1198,17 +1252,8 @@ it.each(["changed", "unchanged", "failed", "transient"])(
     let transientAttempts = 0;
     global.fetch = jest.fn(async (url, options) => {
       if (url === "https://relay.example/frames")
-        return {
-          ok: true,
-          body: new ReadableStream<Uint8Array>({
-            start(controller) {
-              stream = controller;
-              options.signal.addEventListener("abort", () =>
-                controller.close(),
-              );
-            },
-          }),
-        };
+        // Relay never emits a ready event (e.g. blocked or stalled stream).
+        return new Promise<Response>(() => {});
       if (url === "https://relay.example/input") return response({ ok: true });
       if (isFreshCapture(url)) {
         if (capture === "transient" && transientAttempts++ === 0)
@@ -1230,10 +1275,8 @@ it.each(["changed", "unchanged", "failed", "transient"])(
         key: "x",
       });
     });
-    // The stream stays connected but never produces an image after the action.
     for (let second = 0; second < 30; second++) {
       await act(async () => {
-        stream.enqueue(new TextEncoder().encode('data: {"type":"ready"}\n\n'));
         await jest.advanceTimersByTimeAsync(1000);
       });
       if (capture === "transient")
@@ -1321,12 +1364,11 @@ it("does not overwrite a newer streamed image with a delayed refresh", async () 
   });
   await mount();
   await takeControl();
-  for (let second = 0; second < 6; second++) {
-    await act(async () => {
-      stream.enqueue(new TextEncoder().encode('data: {"type":"ready"}\n\n'));
-      await jest.advanceTimersByTimeAsync(1000);
-    });
-  }
+  // Before the relay emits its first heartbeat/frame (and before its 5s idle abort),
+  // a fallback ?fresh=1 starts at 4s.
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(4500);
+  });
   expect(finish).toBeDefined();
   const newest = { ...frame, image: "data:image/png;base64,newest" };
   await act(async () => {
@@ -3373,5 +3415,158 @@ describe("capture GET activation diagnostics", () => {
       await jest.advanceTimersByTimeAsync(1600);
     });
     expect(urls.map(activation)).toEqual(["1", "64"]);
+  });
+});
+
+describe("wire-byte polling optimizations", () => {
+  let hiddenValue = false;
+  const originalHidden = Object.getOwnPropertyDescriptor(document, "hidden");
+
+  beforeEach(() => {
+    hiddenValue = false;
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => hiddenValue,
+    });
+  });
+
+  afterEach(() => {
+    if (originalHidden) {
+      Object.defineProperty(document, "hidden", originalHidden);
+    } else {
+      delete (document as unknown as Record<string, unknown>).hidden;
+    }
+  });
+
+  it("pauses polling while document.hidden is true and immediately refreshes once when visible again", async () => {
+    const updated = { ...frame, image: "data:image/png;base64,after-return" };
+    let pollCount = 0;
+    global.fetch = jest.fn(async (_url, options) => {
+      if (options?.body) return response({ ok: true });
+      pollCount++;
+      return response({ frame: pollCount === 1 ? frame : updated });
+    });
+
+    await mount();
+    expect(pollCount).toBe(1);
+
+    // Hide the tab: polling must completely stop across 30 seconds.
+    hiddenValue = true;
+    await act(async () => {
+      fireEvent(document, new Event("visibilitychange"));
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(30_000);
+    });
+    expect(pollCount).toBe(1);
+
+    // Return to the tab: immediately triggers one refresh without waiting for the interval.
+    hiddenValue = false;
+    await act(async () => {
+      fireEvent(document, new Event("visibilitychange"));
+    });
+    expect(pollCount).toBe(2);
+    expect(
+      screen.getByAltText("Current Agent browser viewport"),
+    ).toHaveAttribute("src", updated.image);
+  });
+
+  it("passes ifFrameHash and If-None-Match on polls and retains the frame across 304 and frameUnchanged responses", async () => {
+    const hash = "a".repeat(64);
+    const etag = '"11112222333344445555666677778888"';
+    const nextEtag = '"88887777666655554444333322221111"';
+    const seenRequests: Array<{ url: URL; ifNoneMatch: string | null }> = [];
+    let call = 0;
+
+    global.fetch = jest.fn(async (url, options) => {
+      if (options?.body) return response({ ok: true });
+      const parsed = captureUrl(url);
+      const headers = new Headers(options?.headers as HeadersInit | undefined);
+      seenRequests.push({
+        url: parsed,
+        ifNoneMatch: headers.get("if-none-match"),
+      });
+      call++;
+      if (call === 1) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: etag }),
+          json: async () => ({
+            state: "agent",
+            frame,
+            frameHash: hash,
+            now: Date.now(),
+          }),
+        } as Response;
+      }
+      if (call === 2) {
+        // Non-fresh poll: 304 Not Modified (empty body, never calls json()).
+        return {
+          ok: false,
+          status: 304,
+          headers: new Headers({ ETag: etag }),
+          json: async () => {
+            throw new Error("304 has no body");
+          },
+        } as Response;
+      }
+      if (call === 3) {
+        // Non-fresh poll: frameUnchanged: true without image (e.g. metadata/state changed).
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: nextEtag }),
+          json: async () => ({
+            state: "waiting",
+            frame: {
+              width: frame.width,
+              height: frame.height,
+              capturedAt: Date.now(),
+              browserSessionName: frame.browserSessionName,
+            },
+            frameHash: hash,
+            frameUnchanged: true,
+            now: Date.now(),
+          }),
+        } as Response;
+      }
+      // Fresh authoritative polls return 304 Not Modified and must renew image freshness past 10s.
+      return {
+        ok: false,
+        status: 304,
+        headers: new Headers({ ETag: nextEtag }),
+        json: async () => {
+          throw new Error("304 has no body");
+        },
+      } as Response;
+    });
+
+    await mount();
+    expect(seenRequests[0].url.searchParams.get("ifFrameHash")).toBeNull();
+    expect(seenRequests[0].ifNoneMatch).toBeNull();
+    expect(
+      screen.getByAltText("Current Agent browser viewport"),
+    ).toHaveAttribute("src", frame.image);
+
+    // Advance past FRAME_STALE_MS (10s) with 304 + frameUnchanged responses:
+    // the rendered image stays intact and authoritative fresh=1 304s keep the preview live.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(12_000);
+    });
+
+    expect(seenRequests.length).toBeGreaterThanOrEqual(4);
+    expect(seenRequests[1].url.searchParams.get("ifFrameHash")).toBe(hash);
+    expect(seenRequests[1].ifNoneMatch).toBe(etag);
+    expect(seenRequests[2].url.searchParams.get("ifFrameHash")).toBe(hash);
+    expect(seenRequests[2].ifNoneMatch).toBe(etag);
+    expect(seenRequests[3].url.searchParams.get("ifFrameHash")).toBe(hash);
+    expect(seenRequests[3].ifNoneMatch).toBe(nextEtag);
+    expect(
+      screen.getByAltText("Current Agent browser viewport"),
+    ).toHaveAttribute("src", frame.image);
+    expect(
+      screen.queryByText(/Browser preview disconnected/),
+    ).not.toBeInTheDocument();
   });
 });

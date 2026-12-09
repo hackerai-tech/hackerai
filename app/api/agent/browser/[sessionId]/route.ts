@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { after, NextRequest, NextResponse } from "next/server";
 import { api } from "@/convex/_generated/api";
 import { getConvexClient } from "@/lib/db/convex-client";
@@ -43,8 +43,27 @@ export const maxDuration = 30;
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-const json = (body: unknown, status = 200) =>
-  NextResponse.json(body, { status, headers: { "Cache-Control": "no-store" } });
+const json = (
+  body: unknown,
+  status = 200,
+  headers: Record<string, string> = { "Cache-Control": "no-store" },
+) => NextResponse.json(body, { status, headers });
+const FRAME_HASH_RE = /^[a-f0-9]{16,64}$/i;
+
+function parseIfFrameHash(params: URLSearchParams): string | null {
+  const values = params.getAll("ifFrameHash");
+  if (values.length !== 1) return null;
+  const value = values[0];
+  return FRAME_HASH_RE.test(value) ? value.toLowerCase() : null;
+}
+
+function etagMatches(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const normalizedTarget = etag.replace(/^W\//, "");
+  return header
+    .split(",")
+    .some((tag) => tag.trim().replace(/^W\//, "") === normalizedTarget);
+}
 const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
 class BrowserAuthenticationError extends Error {}
 
@@ -772,17 +791,17 @@ export const GET = withServiceQueryRecovery(async function GET(
         if (!setupCondition) throw error;
       }
     }
-    stage = "verify_active_session";
-    if (
-      (await getActiveBrowserSessionName(sandbox, resolved.session)) !==
-      browserSessionName
-    )
-      return json({ state: "stale" }, 409);
-    if (setupCondition) {
-      recordPreviewPending(request, "setup_only", setupCondition);
-      return json({ state: "loading" }, 202);
-    }
     if (frame === undefined) {
+      stage = "verify_active_session";
+      if (
+        (await getActiveBrowserSessionName(sandbox, resolved.session)) !==
+        browserSessionName
+      )
+        return json({ state: "stale" }, 409);
+      if (setupCondition) {
+        recordPreviewPending(request, "setup_only", setupCondition);
+        return json({ state: "loading" }, 202);
+      }
       const response = json(
         {
           state: resolved.session.state,
@@ -794,7 +813,53 @@ export const GET = withServiceQueryRecovery(async function GET(
       if (deferralReason) recordPreviewPending(request, deferralReason);
       return response;
     }
-    return json({ state: resolved.session.state, frame, now: Date.now() });
+    const frameImage = typeof frame.image === "string" ? frame.image : "";
+    const frameHash = createHash("sha256").update(frameImage).digest("hex");
+    const etagDigest = createHash("sha256")
+      .update(
+        JSON.stringify([
+          resolved.session.state,
+          browserSessionName,
+          frame.width ?? 0,
+          frame.height ?? 0,
+          frameHash,
+        ]),
+      )
+      .digest("hex")
+      .slice(0, 32);
+    const etag = `"${etagDigest}"`;
+    const frameHeaders = {
+      ETag: etag,
+      "Cache-Control": "private, no-cache",
+    };
+    if (etagMatches(request.headers?.get?.("if-none-match") ?? null, etag)) {
+      return new NextResponse(null, { status: 304, headers: frameHeaders });
+    }
+    const requestedFrameHash = parseIfFrameHash(query);
+    if (requestedFrameHash && requestedFrameHash === frameHash) {
+      const { image: _omitted, ...frameMeta } = frame;
+      return json(
+        {
+          state: resolved.session.state,
+          frame: frameMeta,
+          frameHash,
+          frameUnchanged: true,
+          now: Date.now(),
+        },
+        200,
+        frameHeaders,
+      );
+    }
+    return json(
+      {
+        state: resolved.session.state,
+        frame,
+        frameHash,
+        now: Date.now(),
+      },
+      200,
+      frameHeaders,
+    );
   } catch (error) {
     const session = resolved.session;
     const activeSessionRead =
@@ -1042,6 +1107,7 @@ export async function POST(
           (context) => {
             captureContext = context;
           },
+          { freshScreenshotOnly: true },
         ),
         startBrowserRelay(
           sandbox,
@@ -1199,6 +1265,7 @@ export async function POST(
         (context) => {
           captureContext = context;
         },
+        { freshScreenshotOnly: true },
       );
       if (Date.now() - frame.capturedAt > 15_000) {
         captureFrameAgeExceeded = true;

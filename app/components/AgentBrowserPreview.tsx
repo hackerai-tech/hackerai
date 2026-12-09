@@ -163,10 +163,20 @@ export function AgentBrowserPreview({
   const [frame, setFrame] = useState<BrowserFrame | null>(null);
   const [frameSeenAt, setFrameSeenAt] = useState(0);
   const lastObservedFrame = useRef<BrowserFrame | null>(null);
+  const displayedFrameRef = useRef<BrowserFrame | null>(null);
   const lastFreshFrameAt = useRef(0);
   const frameEpoch = useRef(0);
+  const lastFrameHashRef = useRef<string | null>(null);
+  const lastEtagRef = useRef<string | null>(null);
+  const relayHealthyRef = useRef(false);
+  const pausedForHiddenRef = useRef(false);
+  const resumedFromHiddenAtRef = useRef(-Infinity);
   const acceptFrame = useCallback(
-    (next: BrowserFrame, authoritative = false) => {
+    (
+      next: BrowserFrame,
+      authoritative = false,
+      cache?: { frameHash?: string | null; etag?: string | null },
+    ) => {
       const previous = lastObservedFrame.current;
       if (!authoritative) {
         lastObservedFrame.current = next;
@@ -177,8 +187,24 @@ export function AgentBrowserPreview({
           previous.width === next.width &&
           previous.height === next.height &&
           previous.browserSessionName === next.browserSessionName
-        )
+        ) {
+          if (
+            cache !== undefined &&
+            displayedFrameRef.current?.image === next.image
+          ) {
+            lastFrameHashRef.current = cache.frameHash ?? null;
+            lastEtagRef.current = cache.etag ?? null;
+          }
           return;
+        }
+      }
+      displayedFrameRef.current = next;
+      if (cache !== undefined) {
+        lastFrameHashRef.current = cache.frameHash ?? null;
+        lastEtagRef.current = cache.etag ?? null;
+      } else {
+        lastFrameHashRef.current = null;
+        lastEtagRef.current = null;
       }
       frameEpoch.current++;
       lastFreshFrameAt.current = Date.now();
@@ -373,7 +399,12 @@ export function AgentBrowserPreview({
     setFrame(null);
     setFrameSeenAt(0);
     lastObservedFrame.current = null;
+    displayedFrameRef.current = null;
     lastFreshFrameAt.current = 0;
+    lastFrameHashRef.current = null;
+    lastEtagRef.current = null;
+    relayHealthyRef.current = false;
+    pausedForHiddenRef.current = false;
     frameEpoch.current++;
     setPreviewState("loading");
     setRefreshDeferred(null);
@@ -471,6 +502,8 @@ export function AgentBrowserPreview({
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let controller: AbortController | undefined;
+    let inFlight = false;
+    let refreshRequested = false;
     const relayActive = !!grant && !!relayUrl;
     let captureFailures = 0;
     const nextPollDelay = () => {
@@ -480,13 +513,19 @@ export function AgentBrowserPreview({
       return untilRefresh > 0 ? Math.min(interval, untilRefresh) : interval;
     };
     const poll = async () => {
+      if (stopped) return;
+      if (document.hidden) {
+        pausedForHiddenRef.current = true;
+        return;
+      }
+      pausedForHiddenRef.current = false;
       const fresh =
         lastObservedFrame.current !== null &&
         (Date.now() - lastFreshFrameAt.current >= FRAME_REFRESH_MS ||
           previewHealthRef.current.previewState !== "ready");
-      // A quiet page need not produce screencast frames. Verify it with an
-      // actual screenshot, even when the relay keeps sending heartbeats.
-      if (relayActive && !fresh) {
+      // While the direct SSE relay is connected and healthy, it pushes changed
+      // frames and liveness heartbeats directly; skip redundant ?fresh=1 polls.
+      if (relayActive && (relayHealthyRef.current || !fresh)) {
         timer = setTimeout(poll, nextPollDelay());
         return;
       }
@@ -499,25 +538,51 @@ export function AgentBrowserPreview({
         !relayActive &&
         !grantRef.current &&
         sessionStateRef.current === "agent";
+      inFlight = true;
       controller = new AbortController();
       const timeout = setTimeout(() => controller?.abort(), 8_000);
       try {
-        const response = await fetch(
-          previewCaptureUrl(
-            endpoint,
-            fresh,
-            activationMaskRef.current,
-            process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT,
-            canDeferRefresh,
-            textSourceRef.current,
-            canDeferRefresh,
-          ),
-          {
-            cache: "no-store",
-            credentials: "same-origin",
-            signal: controller.signal,
-          },
+        const baseUrl = previewCaptureUrl(
+          endpoint,
+          fresh,
+          activationMaskRef.current,
+          process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT,
+          canDeferRefresh,
+          textSourceRef.current,
+          canDeferRefresh,
         );
+        const knownFrameHash =
+          displayedFrameRef.current !== null ? lastFrameHashRef.current : null;
+        const requestUrl = knownFrameHash
+          ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}ifFrameHash=${encodeURIComponent(knownFrameHash)}`
+          : baseUrl;
+        const knownEtag =
+          displayedFrameRef.current !== null ? lastEtagRef.current : null;
+        const response = await fetch(requestUrl, {
+          cache: "no-store",
+          credentials: "same-origin",
+          signal: controller.signal,
+          ...(knownEtag ? { headers: { "If-None-Match": knownEtag } } : {}),
+        });
+        if (stopped || frameEpoch.current !== epoch) return;
+        const responseEtag = response.headers?.get?.("etag") ?? null;
+        if (response.status === 304) {
+          if (responseEtag) lastEtagRef.current = responseEtag;
+          captureFailures = 0;
+          setRefreshDeferred(null);
+          if (displayedFrameRef.current !== null) {
+            if (fresh) {
+              const nowAt = Date.now();
+              lastFreshFrameAt.current = nowAt;
+              setFrameSeenAt(nowAt);
+              setPreviewState("ready");
+            }
+          } else {
+            lastFrameHashRef.current = null;
+            lastEtagRef.current = null;
+          }
+          return;
+        }
         const data = await response.json();
         // A stream/viewport response arriving during capture is newer than
         // this request. Its image and connection state must win.
@@ -529,6 +594,51 @@ export function AgentBrowserPreview({
           : null;
         setRefreshDeferred(deferred);
         if (deferred) return;
+        if (
+          response.ok &&
+          response.status !== 202 &&
+          data.frameUnchanged === true
+        ) {
+          if (typeof data.frameHash === "string")
+            lastFrameHashRef.current = data.frameHash;
+          if (responseEtag) lastEtagRef.current = responseEtag;
+          captureFailures = 0;
+          const existing = displayedFrameRef.current;
+          if (existing !== null) {
+            const meta =
+              data.frame && typeof data.frame === "object"
+                ? (data.frame as Partial<BrowserFrame>)
+                : undefined;
+            const merged: BrowserFrame = {
+              image: existing.image,
+              width:
+                typeof meta?.width === "number" ? meta.width : existing.width,
+              height:
+                typeof meta?.height === "number"
+                  ? meta.height
+                  : existing.height,
+              capturedAt:
+                typeof meta?.capturedAt === "number"
+                  ? meta.capturedAt
+                  : existing.capturedAt,
+              browserSessionName:
+                typeof meta?.browserSessionName === "string"
+                  ? meta.browserSessionName
+                  : existing.browserSessionName,
+            };
+            acceptFrame(merged, fresh, {
+              frameHash:
+                typeof data.frameHash === "string"
+                  ? data.frameHash
+                  : lastFrameHashRef.current,
+              etag: responseEtag ?? lastEtagRef.current,
+            });
+          } else {
+            lastFrameHashRef.current = null;
+            lastEtagRef.current = null;
+          }
+          return;
+        }
         if (!response.ok || response.status === 202 || !data.frame) {
           captureFailed = true;
           const transient =
@@ -541,30 +651,70 @@ export function AgentBrowserPreview({
             setPreviewState(data.state ?? "disconnected");
         } else {
           captureFailures = 0;
-          acceptFrame(data.frame as BrowserFrame, fresh);
+          acceptFrame(data.frame as BrowserFrame, fresh, {
+            frameHash:
+              typeof data.frameHash === "string" ? data.frameHash : null,
+            etag: responseEtag,
+          });
         }
       } catch {
-        if (!stopped && frameEpoch.current === epoch) {
+        if (!stopped && !document.hidden && frameEpoch.current === epoch) {
           captureFailed = true;
           setRefreshDeferred(null);
           if (!relayActive) setPreviewState("disconnected");
         }
       } finally {
+        inFlight = false;
         clearTimeout(timeout);
-        if (!stopped) {
-          // Fast failures must not turn initial polling or the watchdog into
-          // a screenshot loop.
-          // Retry promptly once, then back off without renewing image freshness.
-          const delay = captureFailed
-            ? 1000 * 2 ** Math.min(captureFailures++, 3)
-            : nextPollDelay();
-          timer = setTimeout(poll, delay);
+        if (!stopped && !document.hidden) {
+          if (refreshRequested) {
+            refreshRequested = false;
+            void poll();
+          } else {
+            // Fast failures must not turn initial polling or the watchdog into
+            // a screenshot loop.
+            // Retry promptly once, then back off without renewing image freshness.
+            const delay = captureFailed
+              ? 1000 * 2 ** Math.min(captureFailures++, 3)
+              : nextPollDelay();
+            timer = setTimeout(poll, delay);
+          }
         }
       }
     };
-    void poll();
+    const onVisibilityChange = () => {
+      if (stopped) return;
+      if (document.hidden) {
+        pausedForHiddenRef.current = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        controller?.abort();
+      } else if (pausedForHiddenRef.current) {
+        pausedForHiddenRef.current = false;
+        if (!relayActive) resumedFromHiddenAtRef.current = Date.now();
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (inFlight) {
+          refreshRequested = true;
+        } else {
+          void poll();
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    if (document.hidden) {
+      pausedForHiddenRef.current = true;
+    } else {
+      void poll();
+    }
     return () => {
       stopped = true;
+      pausedForHiddenRef.current = false;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       if (timer) clearTimeout(timer);
       controller?.abort();
     };
@@ -588,6 +738,7 @@ export function AgentBrowserPreview({
       setNow(wokeAt);
       const health = previewHealthRef.current;
       if (
+        wokeAt - resumedFromHiddenAtRef.current < 50 ||
         (health.previewState === "ready" &&
           wokeAt - health.frameSeenAt <= FRAME_STALE_MS) ||
         wokeAt - lastRestartAt < 250
@@ -607,7 +758,10 @@ export function AgentBrowserPreview({
   }, [showPreview]);
 
   useEffect(() => {
-    if (!relayUrl || !grant || !activeSessionId) return;
+    if (!relayUrl || !grant || !activeSessionId) {
+      relayHealthyRef.current = false;
+      return;
+    }
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stream = async () => {
@@ -618,19 +772,30 @@ export function AgentBrowserPreview({
           controller.signal,
           (nextFrame) => {
             if (controller.signal.aborted) return;
+            relayHealthyRef.current = true;
             acceptFrame(nextFrame);
           },
-          // Heartbeats prove transport health, not image freshness.
-          () => undefined,
+          () => {
+            if (controller.signal.aborted) return;
+            relayHealthyRef.current = true;
+            if (displayedFrameRef.current !== null) {
+              const nowAt = Date.now();
+              lastFreshFrameAt.current = nowAt;
+              setFrameSeenAt(nowAt);
+              setPreviewState("ready");
+            }
+          },
         );
       } catch {
         if (controller.signal.aborted) return;
+        relayHealthyRef.current = false;
         setPreviewState("disconnected");
         timer = setTimeout(stream, 500);
       }
     };
     void stream();
     return () => {
+      relayHealthyRef.current = false;
       controller.abort();
       if (timer) clearTimeout(timer);
     };
@@ -1766,6 +1931,9 @@ export function AgentBrowserPreview({
             type="button"
             onClick={() => {
               lastFreshFrameAt.current = 0;
+              lastFrameHashRef.current = null;
+              lastEtagRef.current = null;
+              relayHealthyRef.current = false;
               setFrameSeenAt(0);
               setPreviewState("loading");
               setRelayReconnect((value) => value + 1);

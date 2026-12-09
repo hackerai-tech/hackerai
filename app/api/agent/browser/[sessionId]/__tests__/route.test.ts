@@ -72,15 +72,45 @@ const mockPause = jest.fn(
     mockPaused = paused;
   },
 );
-jest.mock("next/server", () => ({
-  after: jest.fn(),
-  NextResponse: {
-    json: (body: unknown, init: { status: number }) => ({
-      status: init.status,
-      json: async () => body,
-    }),
-  },
-}));
+jest.mock("next/server", () => {
+  class MockNextResponse {
+    status: number;
+    headers: Headers;
+    private readonly bodyText: string;
+
+    constructor(
+      body: BodyInit | null,
+      init?: { status?: number; headers?: Record<string, string> },
+    ) {
+      this.status = init?.status ?? 200;
+      this.headers = new Headers(init?.headers);
+      this.bodyText = typeof body === "string" ? body : "";
+    }
+
+    async text() {
+      return this.bodyText;
+    }
+
+    async json() {
+      return JSON.parse(this.bodyText);
+    }
+
+    static json(
+      body: unknown,
+      init: { status: number; headers?: Record<string, string> },
+    ) {
+      return {
+        status: init.status,
+        headers: new Headers(init.headers),
+        json: async () => body,
+      };
+    }
+  }
+  return {
+    after: jest.fn(),
+    NextResponse: MockNextResponse,
+  };
+});
 jest.mock("@/convex/_generated/api", () => ({
   api: { browserHandoffs: new Proxy({}, { get: (_target, name) => name }) },
 }));
@@ -196,11 +226,13 @@ const preview = (
   fresh: boolean,
   requestId = previewRequestId,
   diagnosticQuery = "",
+  extraHeaders: Record<string, string> = {},
 ) =>
   get(
     {
       headers: new Headers({
         "x-vercel-id": requestId,
+        ...extraHeaders,
       }),
       nextUrl: new URL(
         `https://preview.example/api/agent/browser/test?${fresh ? "fresh=1&" : ""}${diagnosticQuery}`,
@@ -1127,10 +1159,12 @@ it.each([
 );
 
 it.each(["", "read-active"])(
-  "attributes verification failure without replaying a successful capture (%s)",
+  "attributes verification failure without replaying a deferred capture (%s)",
   async (failure) => {
     mockFailure = failure;
-    mockRunActive = false;
+    mockState = "agent";
+    mockRunActive = true;
+    mockCapture.mockRejectedValueOnce(new BrowserPreviewRefreshDeferred());
     jest
       .mocked(getActiveBrowserSessionName)
       .mockResolvedValueOnce("default")
@@ -1139,7 +1173,7 @@ it.each(["", "read-active"])(
           ? new BrowserPreviewUnavailable("loading")
           : new Error("PRIVATE verification"),
       );
-    const response = await preview(false);
+    const response = await preview(true, undefined, "deferWait=1");
     expect(response.status).toBe(503);
     expect(mockCapture).toHaveBeenCalledTimes(1);
     expect(phLogger.info).toHaveBeenCalledWith(
@@ -1147,7 +1181,7 @@ it.each(["", "read-active"])(
       expect.objectContaining({
         failure_stage: "verify_active_session",
         preview_state: failure === "read-active" ? "loading" : "disconnected",
-        run_active: false,
+        run_active: true,
         ...(failure === "read-active" && {
           active_session_read_diagnostic_version: 1,
           active_session_read_error_kind: "file_not_found",
@@ -1157,6 +1191,141 @@ it.each(["", "read-active"])(
     );
   },
 );
+
+describe("GET active-session dedup, ETag 304, ifFrameHash, and single-capture POST", () => {
+  const bigImage = `data:image/jpeg;base64,${"A".repeat(120_000)}`;
+  const fullFrame = {
+    image: bigImage,
+    width: 1280,
+    height: 720,
+    capturedAt: 1_700_000_000_000,
+    browserSessionName: "default",
+  };
+
+  it("reads active-session once on normal GET and emits ETag + frameHash", async () => {
+    mockFailure = "";
+    mockState = "agent";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+
+    const response = await preview(false);
+    expect(response.status).toBe(200);
+    expect(getActiveBrowserSessionName).toHaveBeenCalledTimes(1);
+    expect(response.headers.get("etag")).toMatch(/^"[a-f0-9]{32}"$/);
+    expect(response.headers.get("cache-control")).toBe("private, no-cache");
+    const body = await response.json();
+    expect(body).toMatchObject({
+      state: "agent",
+      frame: fullFrame,
+      frameHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+      now: expect.any(Number),
+    });
+  });
+
+  it("returns 304 Not Modified on matching If-None-Match (strong or weak) with 0 body bytes", async () => {
+    mockFailure = "";
+    mockState = "agent";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+
+    const first = await preview(false);
+    const etag = first.headers.get("etag")!;
+    expect(etag).toBeTruthy();
+
+    for (const headerValue of [etag, `W/${etag}`, `"other", ${etag}`]) {
+      mockCapture.mockResolvedValueOnce(fullFrame);
+      const cached = await preview(false, previewRequestId, "", {
+        "if-none-match": headerValue,
+      });
+      expect(cached.status).toBe(304);
+      expect(cached.headers.get("etag")).toBe(etag);
+      expect(cached.headers.get("cache-control")).toBe("private, no-cache");
+      expect(await cached.text()).toBe("");
+    }
+  });
+
+  it("omits base64 image payload (>95% byte cut) when ?ifFrameHash matches, even if state changed", async () => {
+    mockFailure = "";
+    mockState = "agent";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+
+    const first = await preview(false);
+    const etag = first.headers.get("etag")!;
+    const firstBody = await first.json();
+    const fullBytes = Buffer.byteLength(JSON.stringify(firstBody));
+
+    // State changes from agent -> waiting while pixels stay identical:
+    // ETag no longer matches (no 304), but ifFrameHash matches -> frameUnchanged: true without image!
+    mockState = "waiting";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+    const second = await preview(
+      false,
+      previewRequestId,
+      `ifFrameHash=${firstBody.frameHash}`,
+      { "if-none-match": etag },
+    );
+    expect(second.status).toBe(200);
+    expect(second.headers.get("etag")).not.toBe(etag);
+    const secondBody = await second.json();
+    expect(secondBody).toEqual({
+      state: "waiting",
+      frame: {
+        width: 1280,
+        height: 720,
+        capturedAt: 1_700_000_000_000,
+        browserSessionName: "default",
+      },
+      frameHash: firstBody.frameHash,
+      frameUnchanged: true,
+      now: expect.any(Number),
+    });
+    expect(secondBody.frame).not.toHaveProperty("image");
+
+    const unchangedBytes = Buffer.byteLength(JSON.stringify(secondBody));
+    expect(unchangedBytes).toBeLessThan(fullBytes * 0.05);
+
+    // Mismatched or invalid ifFrameHash still returns the full frame
+    mockCapture.mockResolvedValueOnce(fullFrame);
+    const mismatch = await preview(
+      false,
+      previewRequestId,
+      `ifFrameHash=${"0".repeat(64)}`,
+    );
+    expect(mismatch.status).toBe(200);
+    expect(await mismatch.json()).toMatchObject({
+      frame: fullFrame,
+      frameHash: firstBody.frameHash,
+    });
+  });
+
+  it("passes freshScreenshotOnly: true in POST take and resume for single frame capture", async () => {
+    mockFailure = "";
+    mockState = "waiting";
+    mockCapture.mockResolvedValueOnce({ ...fullFrame, capturedAt: Date.now() });
+
+    expect((await take()).status).toBe(200);
+    expect(mockCapture).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.anything(),
+      "default",
+      true,
+      1234,
+      expect.any(Function),
+      { freshScreenshotOnly: true },
+    );
+
+    mockState = "recovery";
+    mockCapture.mockResolvedValueOnce({ ...fullFrame, capturedAt: Date.now() });
+    expect((await exitTakeover()).status).toBe(200);
+    expect(mockCapture).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.anything(),
+      "default",
+      true,
+      undefined,
+      expect.any(Function),
+      { freshScreenshotOnly: true },
+    );
+  });
+});
 
 it("does not add a failure diagnostic to an already closed browser", async () => {
   mockCapture.mockRejectedValueOnce(new BrowserPreviewUnavailable("closed"));
