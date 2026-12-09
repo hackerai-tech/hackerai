@@ -2032,7 +2032,6 @@ describe("GET status wait progress", () => {
   );
 
   it("copies texts the installed SDK still produces", () => {
-     
     const { readFileSync } = require("node:fs") as typeof import("node:fs");
     const sdk = readFileSync(require.resolve("e2b"), "utf8");
     for (const text of Object.values(SDK_TEXTS))
