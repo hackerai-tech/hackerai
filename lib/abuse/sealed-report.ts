@@ -17,7 +17,8 @@ import {
  *
  * To open a report without this code: `report` is
  * `{ version, wrappedKey, iv, tag, ciphertext }`, each value after `version`
- * standard base64. Decrypt `wrappedKey` with RSA-OAEP using SHA-256 for both
+ * standard base64. Reject the report unless `version` is `sealed-report-v1`.
+ * Decrypt `wrappedKey` with RSA-OAEP using SHA-256 for both
  * the hash and MGF1, with no label, to get a 32-byte key. Decrypt `ciphertext`
  * with AES-256-GCM using that key, the 12-byte `iv`, the 16-byte `tag` and the
  * UTF-8 additional authenticated data `sealed-report-v1`. The plaintext is
