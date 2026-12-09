@@ -74,6 +74,7 @@ import {
 import { FindingRelativeTime } from "@/app/components/findings/FindingTime";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import { useProjects } from "@/app/hooks/useProjects";
+import { useSharedProjectList } from "@/app/contexts/ChatLayoutLists";
 import { navigateToAuth } from "@/app/hooks/useTauri";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 import {
@@ -480,11 +481,16 @@ function FindingsPageContent() {
     captureAuthenticatedEvent("finding_viewed", { surface: "findings_page" });
   }, [selectedFindingId]);
 
+  const sharedProjectList = useSharedProjectList();
+  const fallbackProjects = useProjects(
+    10,
+    isAuthenticated && !sharedProjectList,
+  );
   const {
     results: projectResults,
     status: projectsStatus,
     loadMore: loadMoreProjects,
-  } = useProjects(50, isAuthenticated);
+  } = sharedProjectList ?? fallbackProjects;
   const projectOptions = projectResults ?? [];
   const selectedProject = projectIdFilter
     ? projectOptions.find((item) => item._id === projectIdFilter)

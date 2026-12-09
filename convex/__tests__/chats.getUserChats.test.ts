@@ -52,6 +52,10 @@ jest.mock("../lib/suspensionGuards", () => ({
   assertUserCanAccessChatHistory: jest.fn<any>().mockResolvedValue(undefined),
 }));
 jest.mock("../lib/sidebarChatAttention", () => ({
+  ...(jest.requireActual("../lib/sidebarChatAttention") as Record<
+    string,
+    unknown
+  >),
   getSidebarChatAttention: jest.fn(async (_ctx: unknown, chats: unknown[]) =>
     chats.map(() => ({})),
   ),
@@ -237,7 +241,22 @@ describe("getUserChats", () => {
       }),
     ).resolves.toEqual({
       ...page,
-      page: [pinnedProjectTask, regularTask],
+      page: [
+        {
+          _id: "pinned-doc",
+          id: "pinned-task",
+          title: "Pinned project task",
+          project_id: "project-1",
+          pinned_at: 10,
+          update_time: 10,
+        },
+        {
+          _id: "regular-doc",
+          id: "regular-task",
+          title: "Regular task",
+          update_time: 9,
+        },
+      ],
     });
     expect(pinnedEq).toHaveBeenCalledWith("user_id", "user-123");
     expect(gt).toHaveBeenCalledWith("pinned_at", 0);
@@ -344,6 +363,153 @@ describe("getUserChats", () => {
         branched_from_title: "Title when forked",
       }),
     );
+  });
+
+  it("omits bulky/private fields from sidebar rows and reduces wire bytes by >=85%", async () => {
+    const realisticChats = Array.from({ length: 10 }, (_, index) => ({
+      _id: `chat-doc-${index}`,
+      _creationTime: 1_700_000_000_000 + index,
+      id: `chat-${index}`,
+      title: `Security assessment ${index}`,
+      user_id: "user-123",
+      update_time: 1_700_000_100_000 + index,
+      pinned_at: index === 0 ? 1_700_000_050_000 : undefined,
+      share_id: index === 1 ? "share-1" : undefined,
+      share_date: index === 1 ? 1_700_000_060_000 : undefined,
+      active_stream_id: index === 2 ? "stream-2" : undefined,
+      active_trigger_run_id: index === 3 ? "run-3" : undefined,
+      active_agent_approval_pending: index === 3 ? true : undefined,
+      active_agent_approval_session_id: "approval-session-1",
+      active_agent_approval_request: {
+        approvalId: "appr-1",
+        toolCallId: "tool-1",
+        operation: "terminal_execute",
+        target: "nmap -sV -p- target.internal",
+        justification: "Enumerate open ports across target infrastructure",
+        detail: "d".repeat(600),
+      },
+      active_agent_user_wait:
+        index === 4
+          ? {
+              status: "waiting" as const,
+              runId: "run-4",
+              toolCallId: "ask-4",
+              tokenId: "secret-token-4",
+              replyHash: "hash-4",
+              questions: [
+                {
+                  id: "q1",
+                  header: "Scope",
+                  question: "Confirm staging host?",
+                  options: [{ label: "Yes", description: "Proceed" }],
+                },
+              ],
+            }
+          : undefined,
+      last_run_finished_at: 1_700_000_090_000 + index,
+      finish_reason: "stop",
+      canceled_at: undefined,
+      default_model_slug: "agent",
+      sandbox_type: "desktop",
+      selected_model: "auto",
+      latest_summary_id: `summary-${index}`,
+      title_manually_edited: true,
+      engagement_scope_expected: true,
+      codex_thread_id: "legacy-thread",
+      objective_checkpoint: "checkpoint".repeat(40),
+      next_actions: { consumed: false, batch: { suggestions: ["Follow up"] } },
+      agent_compaction_tally: { total: 3, runId: "run-3", runCount: 1 },
+      todos: Array.from({ length: 12 }, (__, todoIndex) => ({
+        id: `todo-${todoIndex}`,
+        content: `Investigate endpoint /api/v1/resource/${todoIndex} for authorization bypass`,
+        status: todoIndex < 6 ? "completed" : "pending",
+        sourceMessageId: `msg-${todoIndex}`,
+      })),
+      agent_approval_grants: Array.from({ length: 20 }, (__, grantIndex) => ({
+        kind: "terminal_command",
+        targetPrefix: `["curl","-s","https://target.internal/api/${grantIndex}"]`,
+        executable: "curl",
+        argv: ["curl", "-s", `https://target.internal/api/${grantIndex}`],
+      })),
+    }));
+
+    const pinnedTake = jest.fn<any>().mockResolvedValue([realisticChats[0]]);
+    const pinnedOrder = jest.fn<any>().mockReturnValue({ take: pinnedTake });
+    const pinnedWithIndex = jest.fn<any>().mockReturnValue({
+      order: pinnedOrder,
+    });
+    const paginate = jest.fn<any>().mockResolvedValue({
+      page: realisticChats.slice(1),
+      isDone: true,
+      continueCursor: "",
+    });
+    const regularOrder = jest.fn<any>().mockReturnValue({ paginate });
+    const regularWithIndex = jest.fn<any>().mockReturnValue({
+      order: regularOrder,
+    });
+    const ctx = {
+      auth: {
+        getUserIdentity: jest
+          .fn<any>()
+          .mockResolvedValue({ subject: "user-123" }),
+      },
+      db: {
+        query: jest
+          .fn<any>()
+          .mockReturnValueOnce({ withIndex: pinnedWithIndex })
+          .mockReturnValueOnce({ withIndex: regularWithIndex }),
+      },
+    };
+
+    const result = await getUserChats.handler(ctx as any, {
+      paginationOpts: { numItems: 28, cursor: null },
+    });
+
+    expect(result.page).toHaveLength(10);
+    for (const row of result.page) {
+      expect(row).not.toHaveProperty("todos");
+      expect(row).not.toHaveProperty("agent_approval_grants");
+      expect(row).not.toHaveProperty("active_agent_approval_request");
+      expect(row).not.toHaveProperty("active_agent_approval_session_id");
+      expect(row).not.toHaveProperty("user_id");
+      expect(row).not.toHaveProperty("_creationTime");
+      expect(row).not.toHaveProperty("finish_reason");
+      expect(row).not.toHaveProperty("default_model_slug");
+      expect(row).not.toHaveProperty("sandbox_type");
+      expect(row).not.toHaveProperty("selected_model");
+      expect(row).not.toHaveProperty("latest_summary_id");
+      expect(row).not.toHaveProperty("share_date");
+      expect(row).not.toHaveProperty("title_manually_edited");
+      expect(row).not.toHaveProperty("engagement_scope_expected");
+      expect(row).not.toHaveProperty("codex_thread_id");
+      expect(row).not.toHaveProperty("objective_checkpoint");
+      expect(row).not.toHaveProperty("next_actions");
+      expect(row).not.toHaveProperty("agent_compaction_tally");
+    }
+
+    // Sidebar status fields remain intact for rendering and status badges.
+    expect(result.page[0]).toMatchObject({
+      _id: "chat-doc-0",
+      id: "chat-0",
+      title: "Security assessment 0",
+      pinned_at: 1_700_000_050_000,
+    });
+    expect(result.page[2]).toMatchObject({ active_stream_id: "stream-2" });
+    expect(result.page[3]).toMatchObject({
+      active_trigger_run_id: "run-3",
+      active_agent_approval_pending: true,
+    });
+    expect(result.page[4].active_agent_user_wait).toEqual({
+      status: "waiting",
+    });
+
+    const rawBytes = Buffer.byteLength(JSON.stringify(realisticChats), "utf8");
+    const projectedBytes = Buffer.byteLength(
+      JSON.stringify(result.page),
+      "utf8",
+    );
+    const reduction = 1 - projectedBytes / rawBytes;
+    expect(reduction).toBeGreaterThanOrEqual(0.85);
   });
 });
 

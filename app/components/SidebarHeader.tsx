@@ -22,7 +22,6 @@ import {
 import { HackerAISVG } from "@/components/icons/hackerai-svg";
 import { useGlobalState } from "../contexts/GlobalState";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { useChats } from "../hooks/useChats";
 import { useStartNewChat } from "../hooks/useStartNewChat";
 import { MessageSearchDialog } from "./MessageSearchDialog";
 import { useShortcutPlatform } from "@/hooks/use-shortcut-platform";
@@ -102,10 +101,6 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
 
   // Search dialog state
   const [isSearchOpen, setIsSearchOpen] = useState(false);
-
-  // Fetch chats when search dialog is opened to ensure data is available
-  // This handles the case where user opens search without opening sidebar first
-  useChats(isSearchOpen);
 
   const isMac = useShortcutPlatform();
   const searchShortcutLabel = formatShortcut("search", isMac);

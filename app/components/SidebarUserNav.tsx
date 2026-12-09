@@ -153,6 +153,7 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
   const isMac = useShortcutPlatform();
   const { subscription } = useGlobalState();
   const billingEnabled = useBillingEnabled();
+  const [menuOpen, setMenuOpen] = useState(false);
   const [rateLimitsExpanded, setRateLimitsExpanded] = useState(false);
   const [referralDialogOpen, setReferralDialogOpen] = useState(false);
   const [tokenUsage, setTokenUsage] = useState<{
@@ -175,9 +176,16 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
     api.rateLimitStatus.getAgentRateLimitStatus,
   );
 
-  const extraUsageSettings = useQuery(api.extraUsage.getExtraUsageSettings);
+  // Only subscribe to extra-usage balance and customization while a paid user
+  // has the account menu open so closed sidebars receive zero WS updates.
+  const shouldLoadExtraUsage = Boolean(user) && isPaidUser && menuOpen;
+  const extraUsageSettings = useQuery(
+    api.extraUsage.getExtraUsageSettings,
+    shouldLoadExtraUsage ? {} : "skip",
+  );
   const userCustomization = useQuery(
     api.userCustomization.getUserCustomization,
+    shouldLoadExtraUsage ? {} : "skip",
   );
   const extraUsageEnabled = userCustomization?.extra_usage_enabled ?? false;
   const extraUsageBalanceDollars = extraUsageSettings?.balanceDollars ?? 0;
@@ -307,7 +315,9 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
       <UpgradeBanner isCollapsed={isCollapsed} />
 
       <DropdownMenu
+        open={menuOpen}
         onOpenChange={(open) => {
+          setMenuOpen(open);
           if (open) preloadSettingsDialog();
         }}
       >

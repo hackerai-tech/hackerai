@@ -27,6 +27,7 @@ import {
   isThisMonth,
 } from "date-fns";
 import { useGlobalStateActions } from "../contexts/GlobalState";
+import { useSharedChatList } from "../contexts/ChatLayoutLists";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useChats } from "../hooks/useChats";
 import {
@@ -71,9 +72,12 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
   const isMobile = useIsMobile();
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  // Only fetch chats when dialog is open and there's no search query
+  // Reuse the layout's paginated chat subscription when available; only open a
+  // fallback subscription when rendered standalone without ChatLayout.
+  const sharedChatList = useSharedChatList();
   const shouldFetchChats = isOpen && !searchQuery.trim();
-  const chatsQuery = useChats(shouldFetchChats);
+  const fallbackChatsQuery = useChats(shouldFetchChats && !sharedChatList);
+  const chatsQuery = sharedChatList ?? fallbackChatsQuery;
   const chats = chatsQuery.results ?? [];
   const trimmedDebouncedQuery = debouncedQuery.trim();
   const isSearchReady =
@@ -87,7 +91,9 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
   >(null);
   const [continueCursor, setContinueCursor] = useState<string | null>(null);
   const loaderRef = useRef<HTMLDivElement>(null);
-  const chatsLoaderRef = useRef<HTMLDivElement>(null);
+  const [chatsLoaderEl, setChatsLoaderEl] = useState<HTMLDivElement | null>(
+    null,
+  );
   const observerRef = useRef<IntersectionObserver | null>(null);
   const chatsObserverRef = useRef<IntersectionObserver | null>(null);
   const searchGenerationRef = useRef(0);
@@ -261,6 +267,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
 
     // Only set up observer if we have chats and can load more, and no search query
     if (
+      chatsLoaderEl &&
       chatsQuery.status === "CanLoadMore" &&
       !debouncedQuery.trim() &&
       chats.length > 0
@@ -283,10 +290,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
         }
       }, options);
 
-      const currentLoader = chatsLoaderRef.current;
-      if (currentLoader) {
-        chatsObserverRef.current.observe(currentLoader);
-      }
+      chatsObserverRef.current.observe(chatsLoaderEl);
     }
 
     return () => {
@@ -301,6 +305,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
     chatsQuery.loadMore,
     chatsQuery.isLoading,
     chats.length,
+    chatsLoaderEl,
   ]);
 
   const handleChatClick = (chatId: string) => {
@@ -481,7 +486,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
                     chats.length > 0 &&
                     !chatsQuery.isLoading && (
                       <div
-                        ref={chatsLoaderRef}
+                        ref={setChatsLoaderEl}
                         className="flex justify-center py-4 text-muted-foreground"
                       >
                         <div className="text-sm">Scroll for more tasks...</div>
