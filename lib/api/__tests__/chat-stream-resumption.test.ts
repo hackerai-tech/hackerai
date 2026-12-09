@@ -344,4 +344,169 @@ describe("getPooledResumableStreamContext", () => {
     await expect(ctx.hasExistingStream("s1")).resolves.toBe(true);
     expect(createClient).toHaveBeenCalledTimes(2);
   });
+
+  it("never leaves a registered waitUntil promise unsettled when subscriber connect or subscribe fails", async () => {
+    process.env.REDIS_URL = "redis://localhost:6379";
+
+    // Case 1: subscriber.connect() rejects -> rejects before waitUntil is ever called
+    let createdCount = 0;
+    jest.mocked(createClient).mockImplementation((() => {
+      const client = makeFakeRedisClient();
+      if (createdCount++ === 1) {
+        client.connect.mockRejectedValueOnce(
+          new Error("subscriber connect failed"),
+        );
+      }
+      return client;
+    }) as never);
+
+    const waitUntilConnectFail = jest.fn();
+    const ctx1 = getPooledResumableStreamContext({
+      waitUntil: waitUntilConnectFail,
+    })!;
+    await expect(
+      ctx1.createNewResumableStream("stream-fail-connect", ownedStream),
+    ).rejects.toThrow("subscriber connect failed");
+    expect(waitUntilConnectFail).not.toHaveBeenCalled();
+
+    // Case 2: connected, then subscribe() rejects mid-setup -> registered waitUntil promise settles
+    resetPooledResumableStreamClientsForTests();
+    createdClients = [];
+    createdCount = 0;
+    jest.mocked(createClient).mockImplementation((() => {
+      const client = makeFakeRedisClient();
+      if (createdCount++ === 1) {
+        client.subscribe.mockRejectedValueOnce(new Error("subscribe failed"));
+      }
+      return client;
+    }) as never);
+
+    const registeredPromises: Promise<unknown>[] = [];
+    const ctx2 = getPooledResumableStreamContext({
+      waitUntil: (promise) => {
+        registeredPromises.push(promise);
+      },
+    })!;
+    await expect(
+      ctx2.createNewResumableStream("stream-fail-subscribe", ownedStream),
+    ).rejects.toThrow("subscribe failed");
+    expect(registeredPromises).toHaveLength(1);
+    await expect(registeredPromises[0]).resolves.toBeUndefined();
+  });
+
+  it("finishes subscriber connect before starting the 1s resume ACK timer and cleans up canceled in-flight subscribes", async () => {
+    jest.useFakeTimers();
+    try {
+      process.env.REDIS_URL = "redis://localhost:6379";
+
+      // Case 1: Slow subscriber connect (>1s) must NOT burn the 1s ACK timeout window.
+      let releaseSubscriberConnect!: () => void;
+      let subscribedCallback: ((msg: string) => void) | undefined;
+      let createdCount = 0;
+      jest.mocked(createClient).mockImplementation((() => {
+        const client = makeFakeRedisClient();
+        const roleIdx = createdCount++;
+        if (roleIdx === 0) {
+          // publisher: when resume publishes a request, immediately respond on subscriber
+          client.publish.mockImplementation(async () => {
+            subscribedCallback?.('data: {"type":"start"}\n\n');
+            return 1;
+          });
+        } else if (roleIdx === 1) {
+          client.connect.mockImplementation(
+            () =>
+              new Promise<void>((resolve) => {
+                releaseSubscriberConnect = () => {
+                  client.isOpen = true;
+                  resolve();
+                };
+              }),
+          );
+          client.subscribe.mockImplementation(
+            async (_channel: string, cb: (msg: string) => void) => {
+              subscribedCallback = cb;
+            },
+          );
+        }
+        return client;
+      }) as never);
+
+      const ctx1 = getPooledResumableStreamContext({ waitUntil: null })!;
+      const resumePromise = ctx1.resumeExistingStream("stream-slow-connect");
+
+      // Advance >1s while subscriber is still connecting; ACK timer has not started yet.
+      await jest.advanceTimersByTimeAsync(1500);
+      releaseSubscriberConnect();
+
+      const resumed = await resumePromise;
+      expect(resumed).not.toBeNull();
+      const resumedReader = resumed!.getReader();
+      const first = await resumedReader.read();
+      expect(first).toEqual({
+        done: false,
+        value: 'data: {"type":"start"}\n\n',
+      });
+      await resumedReader.cancel();
+
+      // Case 2: If subscribe() itself stalls >1s after connecting and ACK timeout fires
+      // cleanup (unsubscribe), completing subscribe() immediately unsubscribes to avoid
+      // leaking a listener on the shared subscriber.
+      resetPooledResumableStreamClientsForTests();
+      createdClients = [];
+      createdCount = 0;
+      let releaseSlowSubscribe!: () => void;
+      let capturedChannel = "";
+      let leakedCallback: ((msg: string) => void) | undefined;
+      jest.mocked(createClient).mockImplementation((() => {
+        const client = makeFakeRedisClient();
+        if (createdCount++ === 1) {
+          client.subscribe.mockImplementation(
+            (channel: string, cb: (msg: string) => void) =>
+              new Promise<void>((resolve) => {
+                capturedChannel = channel;
+                leakedCallback = cb;
+                releaseSlowSubscribe = resolve;
+              }),
+          );
+          // Match real timer drift so resumable-stream's `Date.now() - start > 1000`
+          // check triggers deterministically under fake timers.
+          client.unsubscribe.mockImplementation(async () => {
+            jest.setSystemTime(Date.now() + 10);
+          });
+        }
+        return client;
+      }) as never);
+
+      const ctx2 = getPooledResumableStreamContext({ waitUntil: null })!;
+      const timedOutResume = ctx2.resumeExistingStream("stream-slow-sub");
+      const rejectionExpectation = expect(timedOutResume).rejects.toThrow(
+        "Timeout waiting for ack",
+      );
+
+      // Trigger the 1s ACK timeout while subscribe() is still pending.
+      await jest.advanceTimersByTimeAsync(1100);
+      await rejectionExpectation;
+
+      const subscriberClient = createdClients[1];
+      const unsubCallsBeforeResolve =
+        subscriberClient.unsubscribe.mock.calls.length;
+
+      // Now the slow subscribe completes: pooled adapter must immediately unsubscribe
+      // the canceled channel so zero listeners remain attached.
+      releaseSlowSubscribe();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(subscriberClient.unsubscribe.mock.calls.length).toBeGreaterThan(
+        unsubCallsBeforeResolve,
+      );
+      expect(subscriberClient.unsubscribe).toHaveBeenLastCalledWith(
+        capturedChannel,
+      );
+      // Late messages delivered to the stale callback are ignored without throwing.
+      expect(() => leakedCallback?.("late-chunk")).not.toThrow();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });

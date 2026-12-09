@@ -182,15 +182,37 @@ const createPooledPair = (url: string): PooledRedisClientPair => {
     },
   };
 
+  const pendingSubscribes = new Map<string, { canceled: boolean }>();
+
   const subscriber: Subscriber = {
     connect: () => ensureSlotConnected("subscriber", subscriberSlot),
     subscribe: async (channel, callback) => {
-      const client = await ensureSlotConnected("subscriber", subscriberSlot);
-      await client.subscribe(channel, (message) => {
-        callback(message);
-      });
+      const token = { canceled: false };
+      pendingSubscribes.set(channel, token);
+      try {
+        const client = await ensureSlotConnected("subscriber", subscriberSlot);
+        if (token.canceled) {
+          return;
+        }
+        await client.subscribe(channel, (message) => {
+          if (!token.canceled) {
+            callback(message);
+          }
+        });
+        if (token.canceled && client.isOpen) {
+          await client.unsubscribe(channel).catch(() => {});
+        }
+      } finally {
+        if (pendingSubscribes.get(channel) === token) {
+          pendingSubscribes.delete(channel);
+        }
+      }
     },
     unsubscribe: async (channel) => {
+      const pending = pendingSubscribes.get(channel);
+      if (pending) {
+        pending.canceled = true;
+      }
       if (!subscriberSlot.client || !subscriberSlot.client.isOpen) {
         return;
       }
@@ -232,12 +254,86 @@ export function getPooledResumableStreamContext(
     return null;
   }
 
-  const { publisher, subscriber } = getPooledRedisClients(redisUrl);
-  return createResumableStreamContext({
+  const { publisherSlot, subscriberSlot, publisher, subscriber } =
+    getPooledRedisClients(redisUrl);
+
+  let activeSetupAbortResolvers: Array<() => void> | null = null;
+  const guardedWaitUntil: CreateResumableStreamContextOptions["waitUntil"] =
+    options.waitUntil
+      ? (promise) => {
+          const resolvers = activeSetupAbortResolvers;
+          if (!resolvers) {
+            options.waitUntil!(promise);
+            return;
+          }
+          let abortWaitUntil!: () => void;
+          const aborted = new Promise<void>((resolve) => {
+            abortWaitUntil = resolve;
+          });
+          resolvers.push(abortWaitUntil);
+          options.waitUntil!(Promise.race([promise, aborted]));
+        }
+      : null;
+
+  const inner = createResumableStreamContext({
     ...options,
+    waitUntil: guardedWaitUntil,
     publisher,
     subscriber,
   });
+
+  // Pre-connect both pooled clients before delegating so:
+  // 1) subscriber connection time does not eat into resumable-stream's 1s ACK timer, and
+  // 2) a failed connect rejects before createNewResumableStream registers waitUntil().
+  const ensureBothConnected = async () => {
+    await Promise.all([
+      ensureSlotConnected("publisher", publisherSlot),
+      ensureSlotConnected("subscriber", subscriberSlot),
+    ]);
+  };
+
+  const runWithWaitUntilCleanup = async <T>(
+    operation: () => Promise<T>,
+  ): Promise<T> => {
+    const setupResolvers: Array<() => void> = [];
+    const previousResolvers = activeSetupAbortResolvers;
+    activeSetupAbortResolvers = setupResolvers;
+    try {
+      return await operation();
+    } catch (error) {
+      for (const resolve of setupResolvers) {
+        resolve();
+      }
+      throw error;
+    } finally {
+      if (activeSetupAbortResolvers === setupResolvers) {
+        activeSetupAbortResolvers = previousResolvers;
+      }
+    }
+  };
+
+  return {
+    createNewResumableStream: async (streamId, makeStream, skipCharacters) => {
+      await ensureBothConnected();
+      return runWithWaitUntilCleanup(() =>
+        inner.createNewResumableStream(streamId, makeStream, skipCharacters),
+      );
+    },
+    resumeExistingStream: async (streamId, skipCharacters) => {
+      await ensureBothConnected();
+      return inner.resumeExistingStream(streamId, skipCharacters);
+    },
+    resumableStream: async (streamId, makeStream, skipCharacters) => {
+      await ensureBothConnected();
+      return runWithWaitUntilCleanup(() =>
+        inner.resumableStream(streamId, makeStream, skipCharacters),
+      );
+    },
+    hasExistingStream: async (streamId) => {
+      await ensureSlotConnected("publisher", publisherSlot);
+      return inner.hasExistingStream(streamId);
+    },
+  };
 }
 
 /** Test-only cleanup hook to destroy cached Redis clients between test cases. */

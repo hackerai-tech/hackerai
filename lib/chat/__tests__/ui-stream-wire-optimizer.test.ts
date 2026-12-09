@@ -216,7 +216,7 @@ describe("createUiStreamWireOptimizer", () => {
       },
       {
         type: "data-terminal",
-        id: "pty-call1-100-aaa",
+        id: expect.stringMatching(/^dt-c-[a-z0-9-]+-1$/),
         data: {
           terminal: "line 1\nline 2\n",
           toolCallId: "call_1",
@@ -271,6 +271,108 @@ describe("createUiStreamWireOptimizer", () => {
     );
 
     expect(result).toEqual(chunks);
+  });
+
+  it("never drops absorbed data-terminal output when an earlier id repeats in an A, B, A sequence", async () => {
+    const readTerminalText = async (chunks: UIMessageChunk[]) => {
+      let latest: any;
+      for await (const msg of readUIMessageStream({
+        stream: streamFromChunks(chunks),
+        terminateOnError: true,
+      })) {
+        latest = msg;
+      }
+      return (latest?.parts ?? [])
+        .filter((p: any) => p.type === "data-terminal")
+        .map((p: any) => p.data?.terminal ?? "")
+        .join("");
+    };
+
+    // Case 1: A, B, A within the same coalescing window
+    const sameWindowChunks = [
+      { type: "start", messageId: "m1" },
+      {
+        type: "data-terminal",
+        id: "A",
+        data: { terminal: "from-A-1\n", toolCallId: "call_1" },
+      },
+      {
+        type: "data-terminal",
+        id: "B",
+        data: { terminal: "from-B\n", toolCallId: "call_1" },
+      },
+      {
+        type: "data-terminal",
+        id: "A",
+        data: { terminal: "from-A-2\n", toolCallId: "call_1" },
+      },
+      { type: "finish", finishReason: "stop" },
+    ] as unknown as UIMessageChunk[];
+
+    const sameWindowOptimized = await collectStream(
+      optimizeUiStreamForWire(streamFromChunks(sameWindowChunks)),
+    );
+    const mergedTerminal = sameWindowOptimized.find(
+      (c) => c.type === "data-terminal",
+    ) as { id?: string; data?: { terminal?: string } } | undefined;
+    expect(mergedTerminal?.id).not.toBe("A");
+    expect(mergedTerminal?.id).not.toBe("B");
+    expect(mergedTerminal?.data?.terminal).toBe("from-A-1\nfrom-B\n");
+
+    const sameWindowText = await readTerminalText(sameWindowOptimized);
+    expect(sameWindowText).toContain("from-B\n");
+    expect(sameWindowText).toContain("from-A-2\n");
+
+    // Case 2: A, B flushed first (boundary between B and second A), then A repeats later
+    const crossFlushChunks = [
+      { type: "start", messageId: "m2" },
+      {
+        type: "data-terminal",
+        id: "A",
+        data: { terminal: "from-A-1\n", toolCallId: "call_1" },
+      },
+      {
+        type: "data-terminal",
+        id: "B",
+        data: { terminal: "from-B\n", toolCallId: "call_1" },
+      },
+      { type: "text-start", id: "t1" },
+      { type: "text-end", id: "t1" },
+      {
+        type: "data-terminal",
+        id: "A",
+        data: { terminal: "from-A-2\n", toolCallId: "call_1" },
+      },
+      { type: "finish", finishReason: "stop" },
+    ] as unknown as UIMessageChunk[];
+
+    const crossFlushOptimized = await collectStream(
+      optimizeUiStreamForWire(streamFromChunks(crossFlushChunks)),
+    );
+    const crossFlushText = await readTerminalText(crossFlushOptimized);
+    expect(crossFlushText).toContain("from-B\n");
+    expect(crossFlushText).toContain("from-A-2\n");
+
+    // Case 3: Single unmerged chunk preserves its original id so direct A -> A replacement still replaces
+    const directReplaceChunks = [
+      { type: "start", messageId: "m3" },
+      {
+        type: "data-terminal",
+        id: "A",
+        data: { terminal: "old-A\n", toolCallId: "call_1" },
+      },
+      {
+        type: "data-terminal",
+        id: "A",
+        data: { terminal: "new-A\n", toolCallId: "call_1" },
+      },
+      { type: "finish", finishReason: "stop" },
+    ] as unknown as UIMessageChunk[];
+
+    const directReplaceOptimized = await collectStream(
+      optimizeUiStreamForWire(streamFromChunks(directReplaceChunks)),
+    );
+    expect(await readTerminalText(directReplaceOptimized)).toBe("new-A\n");
   });
 
   it("flushes immediately when maxBufferedChars is reached and never enlarges already-oversized chunks", async () => {
