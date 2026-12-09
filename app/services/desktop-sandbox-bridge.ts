@@ -140,7 +140,7 @@ import {
 } from "@/packages/local/src/centrifugo-transport";
 import { buildCentrifugoTransportConfig } from "@/packages/local/src/centrifugo-endpoints";
 import {
-  LOCAL_RUN_HOST_RECOVERY_MS,
+  LOCAL_RUN_HOST_HOLD_MS,
   LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
 } from "@/lib/centrifugo/presence";
 import { normalizeSandboxPlatform } from "@/lib/ai/tools/utils/platform-utils";
@@ -199,6 +199,12 @@ const DESKTOP_BRIDGE_RECONNECT_TIMEOUT_MS = 30_000;
 // An Agent run on this connection is evidenced by its session challenge or a
 // dispatched operation. Model steps between operations rarely run this long.
 const DESKTOP_RUN_ACTIVITY_WINDOW_MS = 15 * 60_000;
+// Centrifugo closes a socket whose connect handshake ran late, typically right
+// after waking from sleep. The registration itself is still valid.
+const CENTRIFUGO_STALE_DISCONNECT_CODE = 3502;
+// Reconnects after stale closes before a ready subscription; then fall back
+// to a fresh bridge, which also renegotiates the transport.
+const DESKTOP_STALE_RECONNECT_LIMIT = 3;
 const DESKTOP_FILE_PROBE_TIMEOUT_MS = 3_000;
 
 /** An ACL denial does not establish that a command registration is missing. */
@@ -884,6 +890,7 @@ export class DesktopSandboxBridge {
   private reconnectWaitStartedAt: number | null = null;
   /** Last session challenge or dispatched operation for this connection. */
   private lastRunActivityAt: number | null = null;
+  private staleReconnects = 0;
   private readonly relayTelemetry: DesktopRelayTelemetry;
   private readonly ackTelemetry = new DesktopAckTelemetry();
   constructor(config: DesktopBridgeConfig) {
@@ -1403,10 +1410,11 @@ export class DesktopSandboxBridge {
   }
 
   /**
-   * A run whose watcher proved this native session waits up to
-   * LOCAL_RUN_HOST_RECOVERY_MS for this same connection to return; a new
-   * registration can never satisfy it. Only recent run activity counts, so an
-   * idle bridge still renegotiates its transport after the shorter timeout.
+   * A run whose watcher proved this native session waits for this same
+   * connection to return; a new registration can never satisfy it. Its window
+   * starts when it notices the outage, so hold for LOCAL_RUN_HOST_HOLD_MS.
+   * Only recent run activity counts, so an idle bridge still renegotiates its
+   * transport after the shorter timeout.
    */
   private runMayAwaitConnection(now: number): boolean {
     const outageStartedAt = this.reconnectWaitStartedAt;
@@ -1415,7 +1423,7 @@ export class DesktopSandboxBridge {
       outageStartedAt !== null &&
       activityAt !== null &&
       outageStartedAt - activityAt <= DESKTOP_RUN_ACTIVITY_WINDOW_MS &&
-      now - outageStartedAt < LOCAL_RUN_HOST_RECOVERY_MS
+      now - outageStartedAt < LOCAL_RUN_HOST_HOLD_MS
     );
   }
 
@@ -1659,6 +1667,7 @@ export class DesktopSandboxBridge {
       this.nativeVersionLate.owner = undefined;
 
     const transportConfig = buildCentrifugoTransportConfig(centrifugoWsUrl);
+    this.staleReconnects = 0;
     this.client = new Centrifuge(transportConfig.endpoints, {
       token: centrifugoToken,
       emulationEndpoint: transportConfig.emulationEndpoint,
@@ -1765,10 +1774,23 @@ export class DesktopSandboxBridge {
     client.on("disconnected", (ctx) => {
       // A client replaced by a restart must not tear down its successor.
       if (this.isStoppingOrStopped || this.client !== client) return;
+      // A late handshake doesn't invalidate this connection, and a run may be
+      // waiting for it. Reconnect it: token refresh and heartbeats still end
+      // it if the backend has retired it, and the stuck-relay watchdog stays
+      // armed until a subscription is ready.
+      const reconnectSameConnection =
+        ctx.code === CENTRIFUGO_STALE_DISCONNECT_CODE &&
+        this.staleReconnects < DESKTOP_STALE_RECONNECT_LIMIT;
       this.logRelayState("disconnected", {
         code: ctx.code,
         reason: ctx.reason,
+        ...(reconnectSameConnection && { sameConnectionRetry: true }),
       });
+      if (reconnectSameConnection) {
+        this.staleReconnects += 1;
+        client.connect();
+        return;
+      }
       this.terminateClient("transport_disconnected");
     });
     client.on("error", (ctx) => {
@@ -1798,6 +1820,7 @@ export class DesktopSandboxBridge {
     subscription.on("subscribed", (ctx) => {
       if (this.isStoppingOrStopped || this.subscription !== subscription)
         return;
+      this.staleReconnects = 0;
       this.clearReconnectTimer();
       this.config.onConnectionState?.("connected");
       this.logRelayState("connected", {

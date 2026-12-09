@@ -53,6 +53,7 @@ jest.mock("@/lib/db/convex-client", () => ({
 }));
 jest.mock("@e2b/code-interpreter", () => ({ Sandbox: class {} }));
 import { HybridSandboxManager } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
+import { LOCAL_SANDBOX_RETIRE_AFTER_MS } from "@/lib/centrifugo/presence";
 import { GET } from "../route";
 
 const flush = async () => {
@@ -129,6 +130,32 @@ describe.each(["presence-route", "sandbox-manager"] as const)(
       }
       expect(mockDisconnect).toHaveBeenCalledTimes(1);
       expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("retires an absent connection only after a waiting run's recovery could end", async () => {
+      // A run may still be waiting for "one" to return; nobody can for "two".
+      mockQuery.mockResolvedValue([
+        {
+          connectionId: "one",
+          lastSeen: Date.now() - LOCAL_SANDBOX_RETIRE_AFTER_MS + 1_000,
+        },
+        {
+          connectionId: "two",
+          lastSeen: Date.now() - LOCAL_SANDBOX_RETIRE_AFTER_MS - 1_000,
+        },
+      ]);
+      const { response } = await begin();
+      for (const sub of mockSubs) {
+        sub.presence.mockResolvedValue({ clients: {} });
+        sub.emit("subscribed", {});
+      }
+      expect((await response).status).toBe(200);
+      await flush();
+      expect(mockMutation).toHaveBeenCalledTimes(1);
+      expect(mockMutation).toHaveBeenCalledWith(expect.anything(), {
+        serviceKey: "test-key",
+        connectionId: "two",
+      });
     });
 
     it.each(["timeout", "subscription-error", "presence-error"])(

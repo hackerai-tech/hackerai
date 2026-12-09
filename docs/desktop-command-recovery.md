@@ -60,20 +60,25 @@ interruption. A host that has not proven its session (an older CLI, or an
 older Desktop binary without launch identity) cannot vouch for earlier
 commands, so its departure stops the run; only the observer's own outage may
 recover, within 15 seconds. A host that proved its session may return for the
-presence grace, 120 seconds. The backend keeps an unheard connection for at
-least 120 seconds after its last heartbeat, which can be up to one heartbeat
-interval (30 seconds) before the interruption, so a return late in the window
-can find the connection already disconnected and the run stops. Readiness after any
-outage still requires a fresh proof from the same launch and page. Every
-in-flight command must then be either reconciled or settled as unknown (see
-below), and nothing is re-sent.
+presence grace, 120 seconds. The run notices a silent host up to about a
+minute late (the relay's ping timeout), and that silence can begin up to one
+heartbeat interval (30 seconds) after the last heartbeat. So presence sweeps
+retire an absent connection only 240 seconds after its last heartbeat (one
+more interval absorbs a late heartbeat), and a
+run never sweeps the connection it is watching: its watcher ends that wait.
+Readiness after any outage still requires a fresh proof from the same launch
+and page. Every in-flight command must then be either reconciled or settled
+as unknown (see below), and nothing is re-sent.
 
 Re-registering mints a connection that can never satisfy a waiting run and
 discards retained output. After a session challenge or targeted operation in
 the last 15 minutes, the Desktop bridge therefore keeps reconnecting the same
-connection for the run's window; an idle bridge still renegotiates its
-transport after 30 seconds. A terminal SDK disconnect still re-registers at
-once, and a run stopped this way waits for the user to resume it. A bridge
+connection for 180 seconds, until the run's window has surely ended; an idle
+bridge still renegotiates its transport after 30 seconds. When the relay
+closes a late connect handshake (code 3502, common on wake from sleep), the
+bridge reconnects the same connection up to three times before a subscription
+is ready. Any other terminal SDK disconnect still re-registers at once, and a
+run stopped this way waits for the user to resume it. A bridge
 stopping on purpose (sign-out, page unload, switching Desktop off) first
 publishes an end notice on its own connection, so its run stops at once; a
 force quit or crash that runs no page code is bounded by the window instead.

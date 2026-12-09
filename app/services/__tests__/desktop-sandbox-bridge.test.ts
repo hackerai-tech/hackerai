@@ -7987,7 +7987,7 @@ describe("desktop lifecycle recovery", () => {
     }
   });
 
-  it("re-registers once the run's recovery window has passed", async () => {
+  it("re-registers once a waiting run's recovery window has surely ended", async () => {
     jest.useFakeTimers();
     const onTerminated = jest.fn();
     const bridge = new DesktopSandboxBridge(buildConfig({ onTerminated }));
@@ -7995,13 +7995,68 @@ describe("desktop lifecycle recovery", () => {
       await bridge.start();
       challengeFromRun();
       getClientHandler("connecting")({ code: 1, reason: "offline" });
-      await jest.advanceTimersByTimeAsync(119_999);
+      // The run notices the departure up to a minute late, then waits two.
+      await jest.advanceTimersByTimeAsync(179_999);
       expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
       await jest.advanceTimersByTimeAsync(1);
       expect(onTerminated).toHaveBeenCalledWith("transport_disconnected");
     } finally {
       await bridge.stop();
       jest.useRealTimers();
+    }
+  });
+
+  it("reconnects the same connection after a late handshake instead of registering anew", async () => {
+    const onTerminated = jest.fn();
+    const config = buildConfig({ onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      mockClient.connect.mockClear();
+      getClientHandler("connecting")({ code: 1, reason: "woke from sleep" });
+      getClientHandler("disconnected")({ code: 3502, reason: "stale" });
+
+      expect(mockClient.connect).toHaveBeenCalledTimes(1);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+      expect(config.connectDesktop).toHaveBeenCalledTimes(1);
+      expect(captureAuthenticatedEvent).toHaveBeenCalledWith(
+        "desktop_bridge_relay_state_changed",
+        expect.objectContaining({
+          state: "disconnected",
+          code: 3502,
+          sameConnectionRetry: true,
+        }),
+      );
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("gives up on repeated late handshakes until a subscription is ready", async () => {
+    const onTerminated = jest.fn();
+    const bridge = new DesktopSandboxBridge(buildConfig({ onTerminated }));
+    try {
+      await bridge.start();
+      mockClient.connect.mockClear();
+      const disconnected = getClientHandler("disconnected");
+      for (let i = 0; i < 3; i++) disconnected({ code: 3502, reason: "stale" });
+      // A ready subscription resets the allowance.
+      getSubscriptionHandler("subscribed")({
+        recovered: true,
+        wasRecovering: true,
+      });
+      for (let i = 0; i < 3; i++) disconnected({ code: 3502, reason: "stale" });
+      expect(mockClient.connect).toHaveBeenCalledTimes(6);
+      expect(onTerminated).not.toHaveBeenCalled();
+
+      disconnected({ code: 3502, reason: "stale" });
+      expect(mockClient.connect).toHaveBeenCalledTimes(6);
+      expect(onTerminated).toHaveBeenCalledWith("transport_disconnected");
+      expect(bridge.getConnectionId()).toBeNull();
+    } finally {
+      await bridge.stop();
     }
   });
 
