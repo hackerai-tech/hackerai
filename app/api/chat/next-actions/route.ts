@@ -247,6 +247,20 @@ async function handlePost(req: NextRequest, progress: { stage: PostStage }) {
       Date.now() - chat.last_run_finished_at > 5 * 60_000
     )
       return empty(200, "source_expired");
+    if (enabled) {
+      // Re-check after eligibility awaits so a concurrent dismissal or save in
+      // another tab short-circuits before reserving budget or calling the model.
+      const freshSaved = await convex.query(api.nextActions.getForBackend, {
+        serviceKey,
+        userId,
+        chatId,
+        messageId,
+      });
+      if (freshSaved)
+        return freshSaved.consumed || !freshSaved.batch
+          ? empty(200, "saved_consumed")
+          : batchResponse(freshSaved.batch);
+    }
     const sources = context.sources;
     const properties = {
       definition_version: NEXT_ACTIONS_VERSION,

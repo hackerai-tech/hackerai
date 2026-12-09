@@ -215,6 +215,7 @@ test("generates from owned bounded persisted context and emits no content in ana
   ]);
   expect(query.mock.calls.map(([ref]) => getFunctionName(ref))).toEqual([
     "messages:getNextActionsContextForBackend",
+    "nextActions:getForBackend",
     "messages:isLatestAssistantGoalAchievedForBackend",
   ]);
   expect(query.mock.calls[0][1]).toMatchObject({
@@ -531,6 +532,27 @@ test("does not resurrect a saved batch consumed during eligibility checks", asyn
   ]);
   expect(generateNextActions).not.toHaveBeenCalled();
   expect(reserve).not.toHaveBeenCalled();
+});
+
+test("skips generation when another tab consumes the turn during eligibility checks", async () => {
+  saved = null;
+  jest
+    .mocked(assertUserCanMakeCostIncurringRequest)
+    .mockImplementationOnce(async () => {
+      // Another tab dismisses/consumes the turn while eligibility is awaited.
+      saved = { consumed: true };
+    });
+  const result = await POST(request());
+  expect(await result.json()).toEqual({ suggestions: [] });
+  expect(result.headers.get("X-HackerAI-Next-Actions-Reason")).toBe(
+    "saved_consumed",
+  );
+  expect(query.mock.calls.map(([ref]) => getFunctionName(ref))).toEqual([
+    "messages:getNextActionsContextForBackend",
+    "nextActions:getForBackend",
+  ]);
+  expect(reserve).not.toHaveBeenCalled();
+  expect(generateNextActions).not.toHaveBeenCalled();
 });
 
 test.each([
