@@ -22,7 +22,7 @@ import {
 
 const [first, second, europe] = fixture.vectors;
 const MINUTE = 30_000_000;
-const OLDEST = MINUTE - 4;
+const OLDEST = MINUTE - 5;
 /** Runs two minutes after MINUTE, so MINUTE is the latest settled window. */
 const at = (minute = MINUTE) => new Date((minute + 2) * 60_000);
 const originalEnv = process.env;
@@ -79,7 +79,7 @@ async function uploadQuietMinute(minute: number) {
   await upload("eu", minute);
 }
 function removeEuFixtureHistory() {
-  for (let minute = OLDEST; minute <= MINUTE - 2; minute++)
+  for (let minute = OLDEST; minute <= MINUTE - 3; minute++)
     store.delete(telemetryMinuteKey("eu", minute));
 }
 const count = (vector: typeof first, connections: number) => ({
@@ -112,8 +112,8 @@ beforeEach(async () => {
     E2B_MANAGED_EGRESS_CLUSTERS: "eu",
   };
   fakeRedis();
-  // Quiet coverage at the warning deadline for runs through MINUTE + 2.
-  for (let minute = OLDEST; minute <= MINUTE - 2; minute++)
+  // Quiet coverage at the warning deadline for runs at MINUTE.
+  for (let minute = OLDEST; minute <= MINUTE - 3; minute++)
     await uploadQuietMinute(minute);
 });
 afterAll(() => {
@@ -191,10 +191,9 @@ it("deduplicates a logged minute and warns again for a new minute", async () => 
   expect(afterConcurrent).toBeGreaterThanOrEqual(1);
   expect(afterConcurrent).toBeLessThanOrEqual(2);
 
-  // Three minutes later MINUTE is still in the 5-minute window, not logged again.
+  // Three minutes later MINUTE is still in the 6-minute window, not logged again.
+  await uploadQuietMinute(MINUTE - 2);
   await uploadQuietMinute(MINUTE - 1);
-  await uploadQuietMinute(MINUTE + 1);
-  await uploadQuietMinute(MINUTE + 2);
   await ok(runEgressBurstAlerts(at(MINUTE + 3)));
   expect(volumeWarnings()).toHaveLength(afterConcurrent);
 
@@ -252,8 +251,8 @@ it("logs an expiring warning ahead of stronger warnings that can wait", async ()
     connections: 5,
   });
 
+  await uploadQuietMinute(MINUTE - 2);
   await uploadQuietMinute(MINUTE - 1);
-  await uploadQuietMinute(MINUTE + 1);
   await ok(runEgressBurstAlerts(at(MINUTE + 3)));
   expect(volumeWarnings()).toHaveLength(21);
   expect(volumeWarnings()[20][1]).toMatchObject({
@@ -280,9 +279,9 @@ it("reports incomplete coverage if an expiring warning exceeds the logging limit
     "High connection volume warnings expired before logging",
     { minute: OLDEST, expired: 1 },
   );
+  await uploadQuietMinute(MINUTE - 2);
   await uploadQuietMinute(MINUTE - 1);
   await uploadQuietMinute(MINUTE);
-  await uploadQuietMinute(MINUTE + 1);
   await ok(runEgressBurstAlerts(at(MINUTE + 3)));
   expect(volumeWarnings()).toHaveLength(20);
 });
@@ -323,11 +322,11 @@ it("fails on an uncertain mark after logging and tolerates one duplicate", async
 });
 
 it("evaluates a late upload while its minute is still in the window", async () => {
+  await uploadQuietMinute(MINUTE - 2);
   await upload("eu", MINUTE - 1);
   await ok(runEgressBurstAlerts(at()));
   expect(volumeWarnings()).toHaveLength(0);
   await upload("eu", MINUTE, [count(first, 5)]);
-  await uploadQuietMinute(MINUTE + 1);
   await ok(runEgressBurstAlerts(at(MINUTE + 3)));
   expect(volumeWarnings()).toHaveLength(1);
 });
@@ -358,7 +357,7 @@ it("watches only managed-egress regions, never reading US telemetry", async () =
 it("fails on a missing collector heartbeat rather than reading it as zero", async () => {
   // EU has uploaded nothing in the evaluated minutes; an older minute does not count.
   removeEuFixtureHistory();
-  await upload("eu", MINUTE - 5);
+  await upload("eu", MINUTE - 6);
   const error = await failure(runEgressBurstAlerts(at()));
   expect(error.message).toBe(
     "Egress attribution alert: eu collector heartbeat missing",
@@ -374,9 +373,9 @@ it("fails on a missing collector heartbeat rather than reading it as zero", asyn
       "Egress collector heartbeat missing",
       {
         region: "eu",
-        firstMinute: MINUTE - 4,
+        firstMinute: MINUTE - 5,
         lastMinute: MINUTE,
-        windowStart: new Date((MINUTE - 4) * 60_000).toISOString(),
+        windowStart: new Date((MINUTE - 5) * 60_000).toISOString(),
         windowEnd: new Date((MINUTE + 1) * 60_000).toISOString(),
         scheduledAt: at().toISOString(),
       },
@@ -423,7 +422,7 @@ it.each([false, true])(
 );
 
 it("reports missing minutes anywhere in the 3-minute expiring slice", async () => {
-  store.delete(telemetryMinuteKey("eu", MINUTE - 3));
+  store.delete(telemetryMinuteKey("eu", MINUTE - 4));
   await uploadQuietMinute(MINUTE - 1);
   await uploadQuietMinute(MINUTE);
 
@@ -431,7 +430,7 @@ it("reports missing minutes anywhere in the 3-minute expiring slice", async () =
   expect(error.failures).toEqual([{ kind: "missing_minute", region: "eu" }]);
   expect(logger.warn).toHaveBeenCalledWith("Egress telemetry minute missing", {
     region: "eu",
-    minute: MINUTE - 3,
+    minute: MINUTE - 4,
   });
 });
 
@@ -486,6 +485,36 @@ it("fails when the registry cannot be read, and warns on recovery", async () => 
   redis.mget.mockImplementation(read);
   await ok(runEgressBurstAlerts(at()));
   expect(volumeWarnings()).toHaveLength(1);
+});
+
+it("recovers a failed attribution read for L-2 on the next scheduled run (L+3)", async () => {
+  await upload("eu", MINUTE - 2, [count(first, 5)]);
+  await uploadQuietMinute(MINUTE - 1);
+  await uploadQuietMinute(MINUTE);
+  const read = redis.mget.getMockImplementation()!;
+  redis.mget.mockImplementation(async (...keys: string[]) => {
+    if (keys[0].startsWith("egress-attribution:")) throw new Error("down");
+    return read(...keys);
+  });
+
+  const error = await failure(runEgressBurstAlerts(at()));
+  expect(error.message).toBe(
+    "Egress attribution alert: alert state could not be recorded",
+  );
+  expect(volumeWarnings()).toHaveLength(0);
+
+  redis.mget.mockImplementation(read);
+  await ok(runEgressBurstAlerts(at(MINUTE + 3)));
+  expect(volumeWarnings()).toEqual([
+    [
+      "High connection volume",
+      expect.objectContaining({
+        region: "eu",
+        minute: MINUTE - 2,
+        connections: 5,
+      }),
+    ],
+  ]);
 });
 
 it.each([undefined, "", "false"])(

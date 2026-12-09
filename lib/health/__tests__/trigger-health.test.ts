@@ -100,8 +100,10 @@ it("preserves the original report timestamp for short reporting failures", async
 });
 it("skips re-fetching the 1h report while a cached healthy report is still fresh", async () => {
   const previous = snapshot();
-  const reportGeneratedAt = new Date(NOW.getTime() - 120_000).toISOString();
-  const previousAttemptAt = new Date(NOW.getTime() - 120_000).toISOString();
+  const reportGeneratedAt = new Date(
+    NOW.getTime() - REPORT_REFRESH_MIN_AGE_MS + 1,
+  ).toISOString();
+  const previousAttemptAt = new Date(NOW.getTime() - 100_000).toISOString();
   previous.report.generatedAt = reportGeneratedAt;
   previous.reportAttemptAt = previousAttemptAt;
   mockGet.mockResolvedValue(previous);

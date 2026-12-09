@@ -18,10 +18,15 @@ import { createRedisClient } from "@/lib/rate-limit/redis";
 
 /** Collectors seal a minute after it ends; evaluate settled minutes only. */
 const SETTLE_MINUTES = 2;
-/** Re-read recent minutes so a briefly late upload is still evaluated. */
-const EVALUATED_MINUTES = 5;
-/** Run every 3 minutes to cut Redis read amplification from 5x to ~1.67x. */
+/** Run every 3 minutes instead of every minute. */
 const SCHEDULE_INTERVAL_MINUTES = 3;
+/**
+ * Re-read two runs' worth of minutes, so every minute is evaluated by exactly
+ * two scheduled runs. A briefly late upload is still seen, and a failed
+ * attribution read or warning mark on a minute's first run is retried by the
+ * next. Reads 2 keys per minute instead of the previous 5.
+ */
+const EVALUATED_MINUTES = 2 * SCHEDULE_INTERVAL_MINUTES;
 const WARNING_TTL_S = 60 * 60;
 /** New warnings per run; later runs handle any still within the window. */
 const MAX_WARNINGS = 20;

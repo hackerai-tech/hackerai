@@ -2,7 +2,12 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { REPORT_REFRESH_MIN_AGE_MS } from "@/lib/health/trigger-health";
+import { PROBE_TIMEOUT_MS } from "@/lib/health/trigger-probe";
 import { MAX_REPORT_AGE_MS } from "@/lib/health/trigger-report";
+
+const TRIGGER_HEALTH_INTERVAL_MS = 120_000;
+/** Cron start jitter plus Redis publication after the probe settles. */
+const COLLECTION_MARGIN_MS = 30_000;
 
 describe("vercel.json background cron schedules", () => {
   const config = JSON.parse(
@@ -14,9 +19,15 @@ describe("vercel.json background cron schedules", () => {
 
   it("runs trigger-health every 2 minutes within probe/report freshness SLAs", () => {
     expect(scheduleFor("/api/cron/trigger-health")).toBe("*/2 * * * *");
-    // A healthy report skipped just under REPORT_REFRESH_MIN_AGE_MS still gets
-    // refreshed on the next 2-minute tick before MAX_REPORT_AGE_MS expires.
-    expect(REPORT_REFRESH_MIN_AGE_MS + 120_000).toBeLessThan(MAX_REPORT_AGE_MS);
+    // A healthy report reused just under REPORT_REFRESH_MIN_AGE_MS is replaced
+    // by the next tick only after its probe finishes; that publication must
+    // land before MAX_REPORT_AGE_MS marks the stored report stale.
+    expect(
+      REPORT_REFRESH_MIN_AGE_MS +
+        TRIGGER_HEALTH_INTERVAL_MS +
+        PROBE_TIMEOUT_MS +
+        COLLECTION_MARGIN_MS,
+    ).toBeLessThanOrEqual(MAX_REPORT_AGE_MS);
   });
 
   it("runs influencer-analytics fallback retry every 10 minutes", () => {
