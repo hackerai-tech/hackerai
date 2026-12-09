@@ -5,7 +5,12 @@ import { getTriggerHealthConfig, healthCacheKey } from "./config";
 import { freshReport, getReport, type HealthResult } from "./trigger-report";
 import { runProbe, type ProbeResult } from "./trigger-probe";
 
-const MAX_PROBE_AGE_MS = 180_000;
+/**
+ * Covers one 2-minute cron interval (120s), worst-case probe timeout (40s),
+ * and cron jitter/publication margin (30s) = 190s, with extra headroom while
+ * staying well under MAX_REPORT_AGE_MS (300s).
+ */
+export const MAX_PROBE_AGE_MS = 210_000;
 /**
  * Reuse a cached healthy 1h Trigger report younger than this instead of
  * re-fetching it. A reused report must still be replaced before it passes

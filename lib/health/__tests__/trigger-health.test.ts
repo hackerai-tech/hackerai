@@ -1,4 +1,5 @@
 import {
+  MAX_PROBE_AGE_MS,
   REPORT_REFRESH_MIN_AGE_MS,
   readTriggerHealth,
   refreshTriggerHealth,
@@ -196,7 +197,13 @@ it("does not extend report evidence beyond five minutes", async () => {
   await refreshTriggerHealth();
   expect(published().report.status).toBe("unknown");
 });
-it.each([-180_001, 30_001])(
+it("keeps a healthy probe fresh through cron jitter and a slow next probe (185s)", async () => {
+  const previous = snapshot();
+  previous.probe.checkedAt = new Date(NOW.getTime() - 185_000).toISOString();
+  mockGet.mockResolvedValue(previous);
+  expect((await readTriggerHealth()).probe).toEqual(previous.probe);
+});
+it.each([-(MAX_PROBE_AGE_MS + 1), 30_001])(
   "expires old or future probe timestamps on every read (%i)",
   async (offset) => {
     const previous = snapshot();
