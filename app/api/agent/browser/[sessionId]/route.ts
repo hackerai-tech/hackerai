@@ -247,6 +247,41 @@ function freshStatFields(context?: BrowserCaptureFailureContext) {
   return fields;
 }
 
+const FRAME_BRIDGE_SDK_PHASES = new Set(["start", "wait"]);
+const FRAME_BRIDGE_TIMEOUT_ORIGINS = new Set<
+  BrowserCaptureFailureContext["capture_frame_bridge_timeout_origin_v1"]
+>([
+  "rpc_deadline",
+  "rpc_canceled",
+  "sandbox_unavailable",
+  "sandbox_gone",
+  "unclassified",
+]);
+
+/**
+ * The frame_bridge SDK timeout pair, whole or empty: only beside that stage,
+ * with both closed values the capture recorded.
+ */
+function frameBridgeSdkFields(context?: BrowserCaptureFailureContext) {
+  if (
+    context?.capture_stage !== "frame_bridge" ||
+    context.capture_error_kind !== "timeout" ||
+    !FRAME_BRIDGE_SDK_PHASES.has(
+      context.capture_frame_bridge_sdk_phase_v1 ?? "",
+    ) ||
+    !FRAME_BRIDGE_TIMEOUT_ORIGINS.has(
+      context.capture_frame_bridge_timeout_origin_v1,
+    )
+  )
+    return {};
+  return {
+    capture_frame_bridge_sdk_phase_v1:
+      context.capture_frame_bridge_sdk_phase_v1,
+    capture_frame_bridge_timeout_origin_v1:
+      context.capture_frame_bridge_timeout_origin_v1,
+  };
+}
+
 type PreviewGetStage =
   | "resolve_session"
   | "connect_sandbox"
@@ -288,6 +323,9 @@ const unavailableGet = (
       capture_fresh_stat_http_status: _freshStatHttpStatus,
       capture_fresh_stat_type_error_signal: _freshStatTypeErrorSignal,
       capture_fresh_stat_transport_code: _freshStatTransportCode,
+      // Appended after it, whole or not at all.
+      capture_frame_bridge_sdk_phase_v1: _bridgeSdkPhase,
+      capture_frame_bridge_timeout_origin_v1: _bridgeTimeoutOrigin,
       ...captureFields
     } = captureContext ?? {};
     const fields = {
@@ -405,11 +443,19 @@ const unavailableGet = (
     };
     const freshStat =
       stage === "capture_frame" ? freshStatFields(captureContext) : {};
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const statFields = {
       ...queuedFields,
       // Last and whole: only in slots left after every other field.
       ...(Object.keys(queuedFields).length + Object.keys(freshStat).length <=
         MAX_BROWSER_PREVIEW_LOG_FIELDS && freshStat),
+    };
+    const bridgeSdk =
+      stage === "capture_frame" ? frameBridgeSdkFields(captureContext) : {};
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...statFields,
+      // After fresh_stat (a disjoint stage), whole, only in slots still left.
+      ...(Object.keys(statFields).length + Object.keys(bridgeSdk).length <=
+        MAX_BROWSER_PREVIEW_LOG_FIELDS && bridgeSdk),
     });
     after(async () => {
       try {
@@ -685,6 +731,7 @@ export const GET = withServiceQueryRecovery(async function GET(
           recognizeClosed: true,
           observeStatusProgress: true,
           observeFreshStat: true,
+          observeFrameBridgeSdkPhase: true,
           ...(deferDuringWait && { deferDuringWait: true }),
           ...(deferDuringOpen && { deferDuringOpen: true }),
           // Display-only: input always installs a separate POST take frame first.

@@ -18,6 +18,7 @@ import {
   BrowserPreviewUnavailable,
   browserSandboxIdentityFailureContext,
 } from "@/lib/ai/browser-handoff/server";
+import { browserBridgeCommand } from "@/lib/ai/browser-handoff/bridge-program";
 import sharp from "sharp";
 
 jest.mock("server-only", () => ({}));
@@ -510,11 +511,18 @@ const connectFreshRead = ({
     capturedAt: 0,
   });
   const port = { exitCode: 0, stdout: JSON.stringify({ data: { port: 1 } }) };
-  // Stream status starts in the background; bridge and screenshot succeed.
+  // Stream status (and a nonfresh GET's frame bridge) start in the
+  // background; bridge and screenshot succeed.
   const run = jest.fn(
-    async (_command: string, options?: { background?: boolean }) =>
+    async (command: string, options?: { background?: boolean }) =>
       options?.background
-        ? { pid: 1, wait: async () => port }
+        ? {
+            pid: 1,
+            wait: async () =>
+              command.includes('"action":')
+                ? port
+                : { exitCode: 0, stdout: frame },
+          }
         : { exitCode: 0, stdout: frame },
   );
   const read = jest.fn(async (_path: string, options?: { format?: string }) =>
@@ -812,7 +820,11 @@ describe("passive fresh Agent GET screenshot", () => {
     );
     const run = jest.fn(
       async (command: string, options?: { background?: boolean }) => {
-        if (options?.background) return { pid: 1, wait: status };
+        if (options?.background)
+          return {
+            pid: 1,
+            wait: command.includes('"action":') ? status : bridge,
+          };
         if (command.includes('"action":"screenshot"'))
           return { exitCode: 0, stdout: "" };
         return bridge();
@@ -2066,8 +2078,16 @@ describe("GET status wait progress", () => {
       }),
       () => frames("ecws"),
     );
-    connect(async (_command: string, options?: Record<string, unknown>) =>
-      options?.background ? handle : { exitCode: 0, stdout: frame },
+    const bridge = {
+      pid: 2,
+      wait: async () => ({ exitCode: 0, stdout: frame }),
+    };
+    connect(async (command: string, options?: Record<string, unknown>) =>
+      options?.background
+        ? command.includes('"action":')
+          ? handle
+          : bridge
+        : { exitCode: 0, stdout: frame },
     );
 
     const response = await get(getRequest(), routeContext());
@@ -2540,6 +2560,188 @@ describe("GET status wait progress", () => {
       expect(progressFields(fields)).toEqual({
         capture_sdk_delivered_exit_progress_v1: "write_deadline",
       });
+    });
+  });
+
+  describe("frame-bridge SDK timeout phase", () => {
+    const BridgeExit = CommandExitError as unknown as new (
+      message: string,
+    ) => Error;
+    const isBridge = (command: string) =>
+      command === browserBridgeCommand(1, "frame");
+    const BRIDGE_KEYS = /^capture_frame_bridge_(sdk_phase|timeout_origin)_v1$/;
+    const bridgePair = (fields: Record<string, unknown>) =>
+      Object.entries(fields).filter(([key]) => BRIDGE_KEYS.test(key));
+
+    /** A nonfresh GET whose status answers and whose bridge start or wait rejects. */
+    async function bridgeGet(phase: "start" | "wait", error: unknown) {
+      const bridge = {
+        pid: 2,
+        wait: jest.fn(async () => {
+          throw error;
+        }),
+      };
+      const status = {
+        pid: 1,
+        wait: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ data: { port: 1 } }),
+          stderr: "",
+        }),
+      };
+      const run = jest.fn(
+        async (command: string, options?: Record<string, unknown>) => {
+          if (!isBridge(command)) return status;
+          if (phase === "start") throw error;
+          return bridge;
+        },
+      );
+      connect(run);
+      const response = await get(getRequest(), routeContext());
+      return {
+        response,
+        bridgeCalls: run.mock.calls.filter(([command]) => isBridge(command)),
+        wait: bridge.wait,
+      };
+    }
+
+    it.each(
+      (["start", "wait"] as const).flatMap((phase) =>
+        [...Object.keys(SDK_TEXTS), "unclassified"].map(
+          (origin) => [phase, origin] as const,
+        ),
+      ),
+    )(
+      "appends the %s phase and %s origin last to the GET-unavailable event",
+      async (phase, origin) => {
+        const error =
+          origin === "unclassified"
+            ? timeout()
+            : sdkTimeout(origin as keyof typeof SDK_TEXTS);
+        const { response, bridgeCalls, wait } = await bridgeGet(phase, error);
+
+        expect(response.status).toBe(503);
+        expect(bridgeCalls).toEqual([
+          [
+            expect.any(String),
+            { user: "root", timeoutMs: 8_000, background: true },
+          ],
+        ]);
+        expect(wait).toHaveBeenCalledTimes(phase === "wait" ? 1 : 0);
+        const { event, fields } = loggedEvent();
+        expect(event).toBe("agent_browser_preview_get_unavailable");
+        expect(fields).toMatchObject({
+          failure_stage: "capture_frame",
+          capture_stage: "frame_bridge",
+          capture_error_kind: "timeout",
+        });
+        expect(Object.entries(fields).slice(-2)).toEqual([
+          ["capture_frame_bridge_sdk_phase_v1", phase],
+          ["capture_frame_bridge_timeout_origin_v1", origin],
+        ]);
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
+
+    it.each<[string, () => unknown, string]>([
+      ["another error", () => new Error("PRIVATE bridge"), "other_error"],
+      ["a bridge exit", () => new BridgeExit("PRIVATE exit"), "command_exit"],
+    ])("records no pair for %s at either phase", async (_case, make, kind) => {
+      for (const phase of ["start", "wait"] as const) {
+        jest.mocked(phLogger.info).mockClear();
+        const { response } = await bridgeGet(phase, make());
+        expect(response.status).toBe(503);
+        const { fields } = loggedEvent();
+        expect(fields).toMatchObject({
+          capture_stage: "frame_bridge",
+          capture_error_kind: kind,
+        });
+        expect(bridgePair(fields)).toEqual([]);
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      }
+    });
+
+    it("keeps the fresh GET bridge run in the foreground without the pair", async () => {
+      const bridgeOptions: Array<Record<string, unknown> | undefined> = [];
+      connect(async (command: string, options?: Record<string, unknown>) => {
+        if (!isBridge(command))
+          return {
+            pid: 1,
+            wait: async () => ({
+              exitCode: 0,
+              stdout: JSON.stringify({ data: { port: 1 } }),
+              stderr: "",
+            }),
+          };
+        bridgeOptions.push(options);
+        throw sdkTimeout("rpc_deadline");
+      });
+
+      const response = await get(freshRequest(), routeContext());
+
+      expect(response.status).toBe(503);
+      expect(bridgeOptions).toEqual([{ user: "root", timeoutMs: 8_000 }]);
+      const { fields } = loggedEvent();
+      expect(fields).toMatchObject({
+        fresh_requested: true,
+        capture_stage: "frame_bridge",
+        capture_error_kind: "timeout",
+      });
+      expect(bridgePair(fields)).toEqual([]);
+    });
+
+    it("leaves the POST resume bridge run and its timeout unopted", async () => {
+      const bridgeOptions: Array<Record<string, unknown> | undefined> = [];
+      const input = {
+        pid: 2,
+        sendStdin: jest.fn(async () => undefined),
+        closeStdin: jest.fn(async () => undefined),
+        wait: jest.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+      };
+      const status = {
+        pid: 1,
+        wait: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ data: { port: 1 } }),
+          stderr: "",
+        }),
+      };
+      connect(async (command: string, options?: Record<string, unknown>) => {
+        if (isBridge(command)) {
+          bridgeOptions.push(options);
+          throw sdkTimeout("rpc_deadline");
+        }
+        if (options?.background) return options.stdin ? input : status;
+        return {
+          exitCode: 0,
+          stdout: command.includes("stream_status")
+            ? JSON.stringify({ data: { port: 1 } })
+            : "",
+          stderr: "",
+        };
+      });
+
+      const response = await post(
+        postRequest({
+          action: "resume",
+          browserSessionName: "default",
+          requestId: "a".repeat(36),
+        }),
+        routeContext(),
+      );
+
+      expect(response.status).toBe(503);
+      expect(bridgeOptions.length).toBeGreaterThan(0);
+      for (const options of bridgeOptions)
+        expect(options).toEqual({ user: "root", timeoutMs: 8_000 });
+      const { event, fields } = loggedEvent();
+      expect(event).toBe("agent_browser_preview_post_unavailable");
+      expect(fields).toMatchObject({
+        capture_stage: "frame_bridge",
+        capture_error_kind: "timeout",
+      });
+      expect(bridgePair(fields)).toEqual([]);
+      expect(JSON.stringify(fields)).not.toMatch(LEAKED);
     });
   });
 });
