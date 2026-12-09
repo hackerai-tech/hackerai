@@ -575,36 +575,47 @@ describe("AccountTab", () => {
     });
   });
 
-  it("grants team billing controls from useAuth role without fetching /api/team/members", async () => {
+  it("refreshes team billing controls via lightweight /api/team/role on remount without calling /api/team/members", async () => {
     const fetchSpy = jest.fn();
     const originalFetch = global.fetch;
     global.fetch = fetchSpy as unknown as typeof fetch;
     try {
+      // Cached role says member, but the user was promoted to admin mid-session.
       mockSubscription = "team";
       mockAuthState = {
-        user: { id: "user_team_admin" },
+        user: { id: "user_promoted" },
         loading: false,
-        role: "admin",
+        role: "member",
       };
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ isAdmin: true }),
+      });
       mockGetSubscriptionCancellationStatus.mockResolvedValue({
         hasActiveSubscription: true,
         cancelAtPeriodEnd: false,
       } as never);
 
-      const { rerender } = render(<AccountTab />);
+      const first = render(<AccountTab />);
 
+      await waitFor(() => {
+        expect(fetchSpy).toHaveBeenCalledWith(
+          "/api/team/role",
+          expect.objectContaining({ signal: expect.any(AbortSignal) }),
+        );
+      });
       await waitFor(() => {
         expect(mockGetSubscriptionCancellationStatus).toHaveBeenCalledTimes(1);
       });
       expect(screen.getAllByRole("button", { name: /manage/i }).length).toBe(2);
-      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(
+        fetchSpy.mock.calls.some(([url]) => String(url).includes("/members")),
+      ).toBe(false);
+      first.unmount();
 
-      mockAuthState = {
-        user: { id: "user_team_member" },
-        loading: false,
-        role: "member",
-      };
-      rerender(<AccountTab />);
+      // When SettingsDialog already resolved the role, AccountTab skips duplicate fetch.
+      fetchSpy.mockClear();
+      render(<AccountTab teamAdminOverride={false} />);
       expect(
         screen.queryByRole("button", { name: /manage/i }),
       ).not.toBeInTheDocument();

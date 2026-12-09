@@ -127,7 +127,12 @@ function formatRenewalPrice(status: AccountCancellationStatus | null) {
   return `${amount} every ${interval}`;
 }
 
-const AccountTab = () => {
+interface AccountTabProps {
+  /** Pre-resolved team admin status from SettingsDialog to avoid a duplicate role check. */
+  teamAdminOverride?: boolean;
+}
+
+const AccountTab = ({ teamAdminOverride }: AccountTabProps = {}) => {
   const { user, organizationId, role, roles } = useAuth();
   const billingScope = `${user?.id ?? ""}:${organizationId ?? ""}`;
   const { subscription, setMigrateFromPentestgptDialogOpen } = useGlobalState();
@@ -149,9 +154,41 @@ const AccountTab = () => {
     api.subscriptionPauses.getMyActivePause,
     subscription === "free" ? {} : "skip",
   );
-  const isTeamAdmin =
+  const roleIsAdmin =
     subscription === "team" &&
     (role === "admin" || Boolean(roles?.includes("admin")));
+  const [refreshedTeamAdmin, setRefreshedTeamAdmin] = useState<{
+    scope: string;
+    isAdmin: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (teamAdminOverride !== undefined || subscription !== "team") return;
+    const controller = new AbortController();
+
+    fetch("/api/team/role", { signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!controller.signal.aborted && typeof data?.isAdmin === "boolean") {
+          setRefreshedTeamAdmin({
+            scope: billingScope,
+            isAdmin: data.isAdmin,
+          });
+        }
+      })
+      .catch(() => {
+        // Keep seeded session role on transient error; server routes enforce admin.
+      });
+
+    return () => controller.abort();
+  }, [teamAdminOverride, subscription, billingScope]);
+
+  const isTeamAdmin =
+    subscription === "team" &&
+    (teamAdminOverride ??
+      (refreshedTeamAdmin?.scope === billingScope
+        ? refreshedTeamAdmin.isAdmin
+        : roleIsAdmin));
   const [cancellationStatus, setCancellationStatus] =
     useState<AccountCancellationStatus | null>(null);
   const { isMigrating } = usePentestgptMigration();

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import dynamic from "next/dynamic";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import {
@@ -141,10 +141,42 @@ const SettingsDialog = ({
   const [hasOpenedNotesDialog, setHasOpenedNotesDialog] = useState(false);
   const isMobile = useIsMobile();
   const { subscription } = useGlobalState();
-  const { role, roles } = useAuth();
-  const isTeamAdmin =
+  const { user, organizationId, role, roles } = useAuth();
+  const roleScope = `${user?.id ?? ""}:${organizationId ?? ""}`;
+  const roleIsAdmin =
     subscription === "team" &&
     (role === "admin" || Boolean(roles?.includes("admin")));
+  const [refreshedTeamAdmin, setRefreshedTeamAdmin] = useState<{
+    scope: string;
+    isAdmin: boolean;
+  } | null>(null);
+
+  // Re-check current membership role via lightweight endpoint when Settings
+  // opens for team users so mid-session promotions/demotions take effect
+  // without issuing the heavy /api/team/members roster + Stripe fan-out.
+  useEffect(() => {
+    if (!open || subscription !== "team") return;
+    const controller = new AbortController();
+
+    fetch("/api/team/role", { signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!controller.signal.aborted && typeof data?.isAdmin === "boolean") {
+          setRefreshedTeamAdmin({ scope: roleScope, isAdmin: data.isAdmin });
+        }
+      })
+      .catch(() => {
+        // Keep seeded session role on transient error; server routes enforce admin.
+      });
+
+    return () => controller.abort();
+  }, [open, subscription, roleScope]);
+
+  const isTeamAdmin =
+    subscription === "team" &&
+    (refreshedTeamAdmin?.scope === roleScope
+      ? refreshedTeamAdmin.isAdmin
+      : roleIsAdmin);
 
   const billingEnabled = useBillingEnabled();
   // Base tabs visible to all users
@@ -348,7 +380,9 @@ const SettingsDialog = ({
 
                 {activeTab === "Members" && <TeamTab />}
 
-                {activeTab === "Account" && <AccountTab />}
+                {activeTab === "Account" && (
+                  <AccountTab teamAdminOverride={isTeamAdmin} />
+                )}
               </div>
             </div>
           </div>

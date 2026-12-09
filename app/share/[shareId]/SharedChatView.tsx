@@ -157,6 +157,11 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
   const isMobile = useIsMobile();
   const { user, loading: authLoading } = useAuth();
   const { chatSidebarOpen, setChatSidebarOpen } = useGlobalState();
+  const [hasOpenedMobileSidebar, setHasOpenedMobileSidebar] =
+    useState(chatSidebarOpen);
+  if (chatSidebarOpen && !hasOpenedMobileSidebar) {
+    setHasOpenedMobileSidebar(true);
+  }
   const input = useComposerInput();
   const router = useRouter();
   const convex = useConvex();
@@ -410,7 +415,7 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
               }}
             >
               <SheetTitle className="sr-only">Task sidebar</SheetTitle>
-              {chatSidebarOpen && (
+              {hasOpenedMobileSidebar && (
                 <MainSidebar
                   isMobileOverlay
                   autoFocusOnMount

@@ -1,13 +1,15 @@
 import "@testing-library/jest-dom";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 let mockSubscription: "free" | "pro" | "team" = "team";
 let mockAuth: {
+  user?: { id: string };
+  organizationId?: string;
   role?: string;
   roles?: string[];
-} = { role: "admin" };
+} = { user: { id: "user_1" }, organizationId: "org_1", role: "admin" };
 
 jest.mock("@workos-inc/authkit-nextjs/components", () => ({
   useAuth: () => mockAuth,
@@ -35,45 +37,93 @@ jest.mock("../AgentsTab", () => ({
   AgentsTab: () => <div>Agents content</div>,
 }));
 
+jest.mock("../AccountTab", () => ({
+  AccountTab: ({ teamAdminOverride }: { teamAdminOverride?: boolean }) => (
+    <div data-testid="account-tab-admin">{String(teamAdminOverride)}</div>
+  ),
+}));
+
 const { SettingsDialog } =
   require("../SettingsDialog") as typeof import("../SettingsDialog");
 
 describe("SettingsDialog", () => {
+  const originalFetch = global.fetch;
+  let fetchMock: jest.Mock;
+
   beforeEach(() => {
     jest.clearAllMocks();
     mockSubscription = "team";
-    mockAuth = { role: "admin" };
+    mockAuth = {
+      user: { id: "user_1" },
+      organizationId: "org_1",
+      role: "admin",
+    };
+    fetchMock = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ isAdmin: true }),
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
   });
 
-  it("derives team admin visibility for Extra Usage from useAuth role without fetching /api/team/members", () => {
-    const fetchSpy = jest.fn();
-    const originalFetch = global.fetch;
-    global.fetch = fetchSpy as unknown as typeof fetch;
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
 
-    try {
-      const { rerender } = render(
-        <SettingsDialog open onOpenChange={jest.fn()} />,
-      );
+  it("refreshes current team role via lightweight /api/team/role on reopen without calling /api/team/members", async () => {
+    const user = userEvent.setup();
+    // Cached session still says member, but the user was promoted to admin mid-session.
+    mockAuth = {
+      user: { id: "user_1" },
+      organizationId: "org_1",
+      role: "member",
+    };
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ isAdmin: false }),
+    });
 
-      expect(screen.getByTestId("settings-tab-extra-usage")).toBeVisible();
-      expect(fetchSpy).not.toHaveBeenCalled();
+    const { rerender } = render(
+      <SettingsDialog open onOpenChange={jest.fn()} />,
+    );
 
-      mockAuth = { role: "member" };
-      rerender(<SettingsDialog open onOpenChange={jest.fn()} />);
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/team/role",
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      ),
+    );
+    expect(
+      screen.queryByTestId("settings-tab-extra-usage"),
+    ).not.toBeInTheDocument();
 
-      expect(
-        screen.queryByTestId("settings-tab-extra-usage"),
-      ).not.toBeInTheDocument();
-      expect(fetchSpy).not.toHaveBeenCalled();
+    // Close and reopen after mid-session promotion to admin.
+    rerender(<SettingsDialog open={false} onOpenChange={jest.fn()} />);
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ isAdmin: true }),
+    });
+    rerender(<SettingsDialog open onOpenChange={jest.fn()} />);
 
-      mockAuth = { role: undefined, roles: ["admin"] };
-      rerender(<SettingsDialog open onOpenChange={jest.fn()} />);
+    expect(await screen.findByTestId("settings-tab-extra-usage")).toBeVisible();
 
-      expect(screen.getByTestId("settings-tab-extra-usage")).toBeVisible();
-      expect(fetchSpy).not.toHaveBeenCalled();
-    } finally {
-      global.fetch = originalFetch;
-    }
+    // Switching to Account passes the refreshed admin state to AccountTab.
+    await user.click(screen.getByTestId("settings-tab-account"));
+    expect(await screen.findByTestId("account-tab-admin")).toHaveTextContent(
+      "true",
+    );
+
+    // Never falls back to the heavy N+1 /api/team/members endpoint.
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).includes("/members")),
+    ).toBe(false);
+  });
+
+  it("does not query /api/team/role for non-team subscriptions", () => {
+    mockSubscription = "pro";
+    render(<SettingsDialog open onOpenChange={jest.fn()} />);
+
+    expect(screen.getByTestId("settings-tab-extra-usage")).toBeVisible();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("lazily loads non-default tabs when selected", async () => {

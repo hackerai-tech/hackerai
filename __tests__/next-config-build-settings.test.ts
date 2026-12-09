@@ -105,9 +105,11 @@ describe("Next.js build settings", () => {
     );
   });
 
-  test("keeps /download statically prerendered and ships AVIF/WebP assets without dead images", async () => {
-    const downloadPage = await import("../app/download/page");
-    expect(downloadPage.dynamic).toBe("force-static");
+  test("preserves request-time session resolution on /download and ships AVIF/WebP assets without dead images", async () => {
+    const downloadPage = (await import("../app/download/page")) as {
+      dynamic?: string;
+    };
+    expect(downloadPage.dynamic).not.toBe("force-static");
 
     const repoRoot = path.resolve(__dirname, "..");
     for (const expectedAsset of [

@@ -8,10 +8,28 @@ import {
 import { CloudNetworkSettings } from "../CloudNetworkSettings";
 import { toast } from "sonner";
 jest.mock("sonner", () => ({ toast: { success: jest.fn() } }));
-const captureAuthenticatedEvent = jest.fn();
+const captureQueuedAuthenticatedEvent = jest.fn(() => true);
+let permittedAnalyticsUserId: string | null = "user_1";
+let identifiedAnalyticsUserId: string | null = "user_1";
+const analyticsListeners = new Set<() => void>();
+const notifyAnalyticsListeners = () => {
+  analyticsListeners.forEach((listener) => listener());
+};
+
 jest.mock("@/lib/analytics/client", () => ({
-  captureAuthenticatedEvent: (...args: unknown[]) =>
-    captureAuthenticatedEvent(...args),
+  captureQueuedAuthenticatedEvent: (
+    ...args: Parameters<
+      typeof import("@/lib/analytics/client").captureQueuedAuthenticatedEvent
+    >
+  ) => captureQueuedAuthenticatedEvent(...args),
+  getPermittedAnalyticsUserId: () => permittedAnalyticsUserId,
+  getIdentifiedAnalyticsUserId: () => identifiedAnalyticsUserId,
+  subscribeAuthenticatedAnalytics: (listener: () => void) => {
+    analyticsListeners.add(listener);
+    return () => {
+      analyticsListeners.delete(listener);
+    };
+  },
 }));
 const fetchMock = jest.fn();
 const saved = {
@@ -22,18 +40,69 @@ const saved = {
 const response = (body: unknown, ok = true) => ({ ok, json: async () => body });
 beforeEach(() => {
   jest.clearAllMocks();
+  captureQueuedAuthenticatedEvent.mockReset();
+  captureQueuedAuthenticatedEvent.mockReturnValue(true);
+  permittedAnalyticsUserId = "user_1";
+  identifiedAnalyticsUserId = "user_1";
+  analyticsListeners.clear();
   fetchMock.mockReset();
   global.fetch = fetchMock;
   fetchMock.mockResolvedValue(response(saved));
 });
 afterEach(() => jest.useRealTimers());
-it("captures cloud_network_settings_viewed via captureAuthenticatedEvent on mount", async () => {
+it("captures cloud_network_settings_viewed via captureQueuedAuthenticatedEvent on mount", async () => {
   render(<CloudNetworkSettings />);
   await screen.findByLabelText("Allowed destinations");
-  expect(captureAuthenticatedEvent).toHaveBeenCalledTimes(1);
-  expect(captureAuthenticatedEvent).toHaveBeenCalledWith(
-    "cloud_network_settings_viewed",
+  expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledTimes(1);
+  expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledWith(
+    expect.objectContaining({
+      event: "cloud_network_settings_viewed",
+      dedupeKey: expect.any(String),
+    }),
   );
+});
+
+it("retains the view event until analytics becomes permitted and captures once without leaking on unmount", async () => {
+  permittedAnalyticsUserId = null;
+  identifiedAnalyticsUserId = null;
+
+  const first = render(<CloudNetworkSettings />);
+  await screen.findByLabelText("Allowed destinations");
+  expect(captureQueuedAuthenticatedEvent).not.toHaveBeenCalled();
+
+  act(() => {
+    permittedAnalyticsUserId = "user_1";
+    notifyAnalyticsListeners();
+  });
+
+  expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledTimes(1);
+  expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledWith(
+    expect.objectContaining({
+      event: "cloud_network_settings_viewed",
+      dedupeKey: expect.any(String),
+    }),
+  );
+
+  // Subsequent readiness notifications (e.g. after PostHog identify completes) do not duplicate the view.
+  act(() => {
+    identifiedAnalyticsUserId = "user_1";
+    notifyAnalyticsListeners();
+  });
+  expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledTimes(1);
+  first.unmount();
+
+  // Unmounting before analytics becomes permitted never emits a stale view.
+  captureQueuedAuthenticatedEvent.mockClear();
+  permittedAnalyticsUserId = null;
+  identifiedAnalyticsUserId = null;
+  const second = render(<CloudNetworkSettings />);
+  await screen.findByLabelText("Allowed destinations");
+  second.unmount();
+  act(() => {
+    permittedAnalyticsUserId = "user_1";
+    notifyAnalyticsListeners();
+  });
+  expect(captureQueuedAuthenticatedEvent).not.toHaveBeenCalled();
 });
 
 it("loads and edits the workspace allowlist and only reports applied after server verification", async () => {
