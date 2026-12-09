@@ -156,6 +156,11 @@ export type WorkspaceSizing = {
   requested?: WorkspaceResources;
   /** The requested memory exceeds the selected size after an OOM kill. */
   memoryGrowth?: boolean;
+  /**
+   * Read the size the workspace resumed with: another request may have
+   * resumed it first, at another size.
+   */
+  confirm?: boolean;
   /** Look for out-of-memory kills now that the workspace is connected. */
   observe: boolean;
 };
@@ -212,7 +217,12 @@ export async function connectAtWorkspaceSize<T>(options: {
     };
   }
   const size = await options.size;
-  const sizing: WorkspaceSizing = { size, current, observe: true };
+  const sizing: WorkspaceSizing = {
+    size,
+    current,
+    confirm: true,
+    observe: true,
+  };
   if (!size || !current) return { sandbox: await options.connect(), sizing };
   const state = await readSizeState(options.sandboxId);
   const requested = state.fixedSize
@@ -268,11 +278,18 @@ type SizedSandbox = Pick<Sandbox, "sandboxId" | "commands" | "getMetrics"> & {
   getInfo?: Sandbox["getInfo"];
 };
 
+// The size and resources of each tracked workspace client, for observing it
+// again when its run ends.
+const tracked = new WeakMap<
+  object,
+  { size: CloudWorkspaceSize; resources: WorkspaceResources }
+>();
+
 /**
  * Records the size a connected workspace's time is charged at, then, in the
- * background, confirms a resize and looks for out-of-memory kills. Charging
- * starts at the size before any resize, since E2B ignores a size while
- * another request is already resuming the workspace.
+ * background, confirms the size a paused workspace resumed with and looks for
+ * out-of-memory kills. Charging starts at the size before any resize, since
+ * E2B ignores a size while another request is already resuming the workspace.
  */
 export function trackWorkspaceSize(
   userId: string,
@@ -284,15 +301,20 @@ export function trackWorkspaceSize(
   rememberE2BSandboxBilledResources(sandbox, billedResources(known, selected));
   const size = sizing.size;
   if (!size) return;
+  if (sizing.current) tracked.set(sandbox, { size, resources: sizing.current });
   void (async () => {
-    let actual = sizing.current;
-    if (sizing.requested && sizing.current) {
-      actual = await readResources(sandbox);
-      if (actual)
-        rememberE2BSandboxBilledResources(
-          sandbox,
-          billedResources(actual, selected),
-        );
+    const actual =
+      sizing.confirm && sizing.current
+        ? await readResources(sandbox)
+        : sizing.current;
+    if (actual && sizing.confirm) {
+      rememberE2BSandboxBilledResources(
+        sandbox,
+        billedResources(actual, selected),
+      );
+      tracked.set(sandbox, { size, resources: actual });
+    }
+    if (sizing.requested && sizing.current)
       phLogger.event("cloud_workspace_resized", {
         userId,
         ...sizeFields(
@@ -305,10 +327,37 @@ export function trackWorkspaceSize(
           actual?.cpuCount === sizing.requested.cpuCount &&
           actual.memoryMB === sizing.requested.memoryMB,
       });
-    }
-    if (sizing.observe && actual)
-      await observeWorkspaceMemory(userId, sandbox, size, actual);
+    const resources = actual ?? sizing.current;
+    if (sizing.observe && resources)
+      await observeWorkspaceMemory(userId, sandbox, size, resources);
   })().catch(() => {});
+}
+
+const RUN_END_OBSERVE_WAIT_MS = 5_000;
+
+/**
+ * Looks for out-of-memory kills from the run that is ending, before the
+ * workspace pauses, so its next resume can already grow. Waits at most a few
+ * seconds and never throws.
+ */
+export async function observeWorkspaceMemoryAtRunEnd(
+  userId: string,
+  sandbox: object | null,
+): Promise<void> {
+  const entry = sandbox && tracked.get(sandbox);
+  if (!entry) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    observeWorkspaceMemory(
+      userId,
+      sandbox as SizedSandbox,
+      entry.size,
+      entry.resources,
+    ),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, RUN_END_OBSERVE_WAIT_MS);
+    }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 const OBSERVE_TIMEOUT_MS = 10_000;

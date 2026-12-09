@@ -106,6 +106,7 @@ import { ensureSandboxConnection } from "../sandbox";
 import {
   cloudWorkspaceSizeStateKey,
   observeWorkspaceMemory,
+  observeWorkspaceMemoryAtRunEnd,
 } from "../cloud-workspace-sizing";
 import { getE2BSandboxBilledResources } from "../e2b-workspace-size";
 
@@ -296,6 +297,46 @@ describe("resuming an existing workspace", () => {
       "onResume",
       performance,
     );
+  });
+
+  it("charges the size a paused workspace actually resumed with", async () => {
+    // Another acquisition resumed it at Standard after this one listed it.
+    convexQuery.mockResolvedValue({ size: "performance" });
+    listed("paused", performance);
+    const resumed = workspace({ cpuCount: 4, memoryMB: 8192 });
+    api.connect.mockResolvedValue(resumed);
+
+    await acquire();
+    await settled();
+
+    expect(api.connect.mock.calls[0][1]).not.toHaveProperty("onResume");
+    expect(getE2BSandboxBilledResources(resumed)).toEqual({
+      cpuCount: 4,
+      memoryMB: 8192,
+    });
+    expect(event).not.toHaveBeenCalledWith(
+      "cloud_workspace_resized",
+      expect.anything(),
+    );
+  });
+
+  it("grows memory on the next resume after an out-of-memory kill in the run", async () => {
+    api.list.mockReturnValue({ nextItems: jest.fn(async () => []) });
+    const created = workspace(standard);
+    api.create.mockResolvedValue(created);
+    await acquire();
+    await settled();
+
+    // A process in the run is killed for lack of memory; the run then ends.
+    created.commands.run.mockResolvedValue({ stdout: "1\n" });
+    await observeWorkspaceMemoryAtRunEnd("user-1", created);
+
+    listed("paused");
+    api.connect.mockResolvedValue(workspace({ cpuCount: 4, memoryMB: 8192 }));
+    await acquire();
+    expect(api.connect.mock.calls[0][1]).toMatchObject({
+      onResume: { cpuCount: 4, memoryMB: 8192 },
+    });
   });
 
   it("caps a running workspace's charge at the selected size", async () => {
