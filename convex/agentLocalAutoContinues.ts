@@ -6,6 +6,7 @@ import {
   type QueryCtx,
 } from "./lib/serviceFunctions";
 import type { Doc } from "./_generated/dataModel";
+import type { UserIdentity } from "convex/server";
 import { validateServiceKey } from "./lib/utils";
 import { getOwnedChat } from "./lib/ownedChat";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
@@ -23,12 +24,23 @@ import {
   localAutoContinueStopEligibility,
   type LocalAutoContinueReason,
 } from "../lib/chat/local-auto-continue";
+import {
+  authSessionBinding,
+  sameAuthSession,
+} from "../lib/auth/session-binding";
 
 /**
  * The durable decision record for HAC-275. Each row is keyed by the stopped
  * run's ID; every transition out of `awaiting_return` happens in one Convex
  * mutation, so concurrent reports (retries, reconnect storms, two tabs) can
  * never let more than one caller claim a stop's continuation.
+ *
+ * A stop continues automatically only for the WorkOS sign-in session that ran
+ * it. The stop keeps its own connection's session binding; the returning
+ * connection and the server request that reports, claims and admits it must
+ * each carry that same binding. Equality is required, never inferred from a
+ * missing sign-out notice, so a sign-out the page could not relay still ends
+ * the continuation. A stop without a binding only offers manual Resume.
  */
 
 type Row = Doc<"agent_local_auto_continues">;
@@ -139,6 +151,10 @@ async function activeContinuation(
     : undefined;
 }
 
+/** The caller's verified WorkOS session, as a one-way binding. */
+const callerSession = (identity: UserIdentity) =>
+  authSessionBinding((identity as { sid?: unknown }).sid);
+
 const connectionFor = (ctx: Ctx, connectionId: string) =>
   ctx.db
     .query("local_sandbox_connections")
@@ -158,6 +174,34 @@ async function desktopSession(ctx: Ctx, userId: string, connectionId: string) {
     return undefined;
   return connection;
 }
+
+/**
+ * The user's connected Desktop connection, registered under the same sign-in
+ * session as the request reporting it. `requestSession` comes only from the
+ * server's own validation of the request's session, never from its body.
+ */
+async function returningSession(
+  ctx: Ctx,
+  userId: string,
+  connectionId: string,
+  requestSession: string | undefined,
+) {
+  const connection = await desktopSession(ctx, userId, connectionId);
+  if (
+    !connection ||
+    connection.status !== "connected" ||
+    !connection.environment_id ||
+    !sameAuthSession(connection.auth_session_binding, requestSession)
+  )
+    return undefined;
+  return connection;
+}
+
+/** Whether a stop belongs to the sign-in session of this connection. */
+const sameSignInSession = (
+  row: Row,
+  connection: Doc<"local_sandbox_connections">,
+) => sameAuthSession(row.auth_session_binding, connection.auth_session_binding);
 
 /**
  * Whether the user saved a message (a send, a manual Resume) in the chat
@@ -348,6 +392,8 @@ export const recordStop = mutation({
       : args.usageLimited
         ? "usage_limit"
         : !connection ||
+            // Only the sign-in session that ran it may continue it.
+            connection.auth_session_binding === undefined ||
             // The continuation must be able to target exactly this computer.
             !localAutoContinueSandboxPreference(
               args.sandboxPreference,
@@ -390,6 +436,10 @@ export const recordStop = mutation({
         native_launch_id: connection.native_launch_id,
         native_page_generation: connection.native_page_generation,
       }),
+      // From the stopped run's own connection only, never from a request.
+      ...(connection?.auth_session_binding !== undefined && {
+        auth_session_binding: connection.auth_session_binding,
+      }),
       ...(args.sandboxPreference
         ? { sandbox_preference: args.sandboxPreference }
         : {}),
@@ -423,6 +473,12 @@ export const observeReturn = mutation({
     serviceKey: v.string(),
     userId: v.string(),
     connectionId: v.string(),
+    /**
+     * The reporting request's validated sign-in session binding. Optional
+     * only so an older web deployment's call validates; without it nothing
+     * is returned or settled.
+     */
+    authSessionBinding: v.optional(v.string()),
     cursor: v.optional(v.union(v.string(), v.null())),
     /** The lower bound the cursor's first page returned. */
     stoppedAfter: v.optional(v.number()),
@@ -436,13 +492,14 @@ export const observeReturn = mutation({
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
-    const connection = await desktopSession(
+    const connection = await returningSession(
       ctx,
       args.userId,
       args.connectionId,
+      args.authSessionBinding,
     );
     const environmentId = connection?.environment_id;
-    if (!connection || connection.status !== "connected" || !environmentId)
+    if (!connection || !environmentId)
       return { candidates: [], settled: [], continueCursor: "", isDone: true };
     const now = Date.now();
     // A later page may reach stops that aged past the bound since page one;
@@ -471,8 +528,17 @@ export const observeReturn = mutation({
     const settled = [];
     for (const row of recent.page) {
       const match = returnMatch(row, connection);
-      if (match === "same_launch") {
+      if (match === "same_launch" && sameSignInSession(row, connection)) {
         candidates.push({ stoppedRunId: row.stopped_run_id });
+      } else if (match === "same_launch") {
+        // A newer page of this launch signed in again (or the stop predates
+        // session bindings): the stopped session can never return here.
+        const reason =
+          row.auth_session_binding === undefined
+            ? "session_unproven"
+            : "session_replaced";
+        await finish(ctx, row, "ineligible", reason, now);
+        settled.push(decision(row, { state: "ineligible", reason }));
       } else if (match === "replaced") {
         await finish(ctx, row, "ineligible", "session_replaced", now);
         settled.push(
@@ -512,6 +578,8 @@ export const claimReturn = mutation({
     userId: v.string(),
     stoppedRunId: v.string(),
     connectionId: v.string(),
+    /** The claiming request's validated sign-in session binding. */
+    authSessionBinding: v.optional(v.string()),
     /** Deprecated and ignored. Web deployed before this cleanup still sends it. */
     variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
   },
@@ -533,17 +601,22 @@ export const claimReturn = mutation({
     const row = await rowFor(ctx, args.stoppedRunId);
     if (!row || row.user_id !== args.userId || row.state !== "awaiting_return")
       return { claimed: false as const, pending: false };
-    const connection = await desktopSession(
+    const connection = await returningSession(
       ctx,
       args.userId,
       args.connectionId,
+      args.authSessionBinding,
     );
     if (
       !connection ||
-      connection.status !== "connected" ||
-      returnMatch(row, connection) !== "same_launch"
+      returnMatch(row, connection) !== "same_launch" ||
+      !sameSignInSession(row, connection)
     )
       return { claimed: false as const, pending: false };
+    // The run will be pinned to this exact connection, so it must already
+    // serve commands. The Desktop reports again shortly.
+    if (connection.ready === false)
+      return { claimed: false as const, pending: true };
     const now = Date.now();
     const sandboxPreference = localAutoContinueSandboxPreference(
       row.sandbox_preference,
@@ -604,6 +677,7 @@ export const claimReturn = mutation({
     return settle("starting", undefined, true, {
       returned_at: now,
       claimed_at: now,
+      claimed_connection_id: connection.connection_id,
     });
   },
 });
@@ -742,7 +816,12 @@ export const cancelForChat = mutation({
 
 /** For the start route: whether this stop's continuation is claimed now. */
 export const getClaim = query({
-  args: { serviceKey: v.string(), stoppedRunId: v.string() },
+  args: {
+    serviceKey: v.string(),
+    stoppedRunId: v.string(),
+    /** The admitting request's validated sign-in session binding. */
+    authSessionBinding: v.optional(v.string()),
+  },
   returns: v.union(
     v.null(),
     v.object({
@@ -751,6 +830,8 @@ export const getClaim = query({
       claimedAt: v.number(),
       /** The only sandbox this start may use: the computer that came back. */
       sandboxPreference: v.string(),
+      /** The exact connection that claimed it; the run may use no other. */
+      connectionId: v.string(),
     }),
   ),
   handler: async (ctx, args) => {
@@ -770,12 +851,32 @@ export const getClaim = query({
       Date.now() - row.claimed_at > LOCAL_AUTO_CONTINUE_START_LEASE_MS
     )
       return null;
+    if (
+      !row.claimed_connection_id ||
+      !sameAuthSession(row.auth_session_binding, args.authSessionBinding)
+    )
+      return null;
+    // Still the same session's connected, ready registration of the stopped
+    // computer and launch, as when it claimed.
+    const connection = await returningSession(
+      ctx,
+      row.user_id,
+      row.claimed_connection_id,
+      args.authSessionBinding,
+    );
+    if (
+      !connection ||
+      connection.ready === false ||
+      returnMatch(row, connection) !== "same_launch"
+    )
+      return null;
     if (await requiresManualResume(ctx, row.user_id)) return null;
     return {
       chatId: row.chat_id,
       userId: row.user_id,
       claimedAt: row.claimed_at,
       sandboxPreference,
+      connectionId: connection.connection_id,
     };
   },
 });
@@ -821,6 +922,10 @@ export const getForChat = query({
           ? { continuedRunId: active.continued_run_id }
           : {}),
       };
+    // Waiting and starting stops are this sign-in session's own: another
+    // session's stop can never continue here, so it neither shows nor hides
+    // this session's stop.
+    const session = await callerSession(identity);
     // Any recent row, not only the newest: a late stop report for the chat
     // can land while a continuation starts. A claim is made within its stop's
     // age limit, so a start still in its lease belongs to a recent stop.
@@ -829,6 +934,7 @@ export const getForChat = query({
     const starting = rows.find(
       (row) =>
         row.user_id === identity.subject &&
+        sameAuthSession(row.auth_session_binding, session) &&
         row.state === "starting" &&
         row.claimed_at !== undefined &&
         now - row.claimed_at <= LOCAL_AUTO_CONTINUE_START_LEASE_MS,
@@ -846,6 +952,7 @@ export const getForChat = query({
         : rows.find(
             (row) =>
               row.user_id === identity.subject &&
+              sameAuthSession(row.auth_session_binding, session) &&
               row.state === "awaiting_return" &&
               now - row.stopped_at <= LOCAL_AUTO_CONTINUE_MAX_STOP_AGE_MS &&
               (row.chat_finished_at === undefined ||
@@ -887,12 +994,15 @@ export const getAwaitingReturn = query({
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return null;
+    const session = await callerSession(identity);
+    if (session === undefined) return null;
     const row = await ctx.db
       .query("agent_local_auto_continues")
-      .withIndex("by_user_environment_state_stopped_at", (q) =>
+      .withIndex("by_user_environment_session_state_stopped_at", (q) =>
         q
           .eq("user_id", identity.subject)
           .eq("environment_id", args.environmentId)
+          .eq("auth_session_binding", session)
           .eq("state", "awaiting_return"),
       )
       .order("desc")

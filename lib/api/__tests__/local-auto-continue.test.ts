@@ -11,6 +11,7 @@ import { getFunctionName } from "convex/server";
 import { NextRequest, NextResponse } from "next/server";
 import { v5 as uuidv5 } from "uuid";
 import { api } from "@/convex/_generated/api";
+import { authSessionBinding } from "@/lib/auth/session-binding";
 
 /**
  * HAC-275 end to end on the server: the worker records a lost-connection
@@ -18,6 +19,10 @@ import { api } from "@/convex/_generated/api";
  * real Convex decision record. Only Convex storage, auth, PostHog and the
  * Agent start/cancel handlers are replaced. The fake database runs one
  * mutation at a time, as Convex transactions do.
+ *
+ * Sign-in sessions are synthetic IDs. Convex sees one as the verified token's
+ * `sid`, and the web routes as AuthKit's validated `sessionId`; each side
+ * derives the binding itself, as in production.
  */
 
 jest.mock("@/convex/lib/serviceFunctions", () => ({
@@ -128,6 +133,9 @@ function index(table: string) {
         },
         take: async (count: number) => rows().slice(0, count),
         collect: async () => rows(),
+        async *[Symbol.asyncIterator]() {
+          yield* rows();
+        },
       };
       return result;
     },
@@ -181,7 +189,10 @@ async function call(
     handlers[name].handler(
       {
         db,
-        auth: { getUserIdentity: async () => (subject ? { subject } : null) },
+        auth: {
+          getUserIdentity: async () =>
+            subject ? { subject, sid: mockSessionId() } : null,
+        },
       },
       args,
     ),
@@ -196,8 +207,27 @@ jest.mock("@/lib/db/convex-client", () => ({
 }));
 
 const mockUserId = jest.fn(() => "owner");
+/** The signed-in session of every request and Convex call; none when undefined. */
+const mockSessionId = jest.fn<() => string | undefined>(() => SIGN_IN_A);
 jest.mock("@/lib/auth/get-user-id", () => ({
-  getUserIDAndPro: async () => ({ userId: mockUserId() }),
+  getUserIDAndPro: async (
+    _req: unknown,
+    _onPhase: unknown,
+    _onAuthKitPhase: unknown,
+    options?: { sessionBinding?: boolean },
+  ) => {
+    const binding = options?.sessionBinding
+      ? await (
+          jest.requireActual("@/lib/auth/session-binding") as {
+            authSessionBinding: (id: unknown) => Promise<string | undefined>;
+          }
+        ).authSessionBinding(mockSessionId())
+      : undefined;
+    return {
+      userId: mockUserId(),
+      ...(binding !== undefined && { authSessionBinding: binding }),
+    };
+  },
 }));
 
 const mockCapture = jest.fn();
@@ -221,6 +251,11 @@ const {
   require("@/lib/chat/local-auto-continue") as typeof import("@/lib/chat/local-auto-continue");
 
 const STOPPED_CONNECTION = "0b8a3f2e-6a3c-4c1e-9d3e-0f1a2b3c4d5e";
+// Synthetic WorkOS session IDs: the stopped run's, and a later sign-in.
+const SIGN_IN_A = "session_fixture_a";
+const SIGN_IN_B = "session_fixture_b";
+let BINDING_A: string;
+let BINDING_B: string;
 const LAUNCH = "a".repeat(32);
 const NOW = 1_800_000_000_000;
 let now = NOW;
@@ -238,6 +273,7 @@ function connection(
     native_launch_id: LAUNCH,
     native_page_generation: 0,
     status: "connected",
+    auth_session_binding: BINDING_A,
     ...overrides,
   });
 }
@@ -315,7 +351,15 @@ const chatNotice = () =>
       { handler: (ctx: unknown, args: unknown) => Promise<unknown> }
     >
   ).getForChat.handler(
-    { db, auth: { getUserIdentity: async () => ({ subject: "owner" }) } },
+    {
+      db,
+      auth: {
+        getUserIdentity: async () => ({
+          subject: "owner",
+          sid: mockSessionId(),
+        }),
+      },
+    },
     { chatId: "chat" },
   );
 
@@ -364,7 +408,10 @@ const cancelReport = (
     }),
   );
 
-beforeEach(() => {
+beforeEach(async () => {
+  BINDING_A = (await authSessionBinding(SIGN_IN_A))!;
+  BINDING_B = (await authSessionBinding(SIGN_IN_B))!;
+  mockSessionId.mockReset().mockReturnValue(SIGN_IN_A);
   for (const key of Object.keys(tables)) delete tables[key];
   for (const key of Object.keys(failures)) delete failures[key];
   for (const key of Object.keys(legacyResponses)) delete legacyResponses[key];
@@ -503,7 +550,11 @@ describe("automatic continuation after a Desktop comes back", () => {
 
   it("refuses a claimed start when the user requires manual Resume before admission", async () => {
     const continuation = api.agentLocalAutoContinues;
-    const claim = { serviceKey: "service-key", stoppedRunId: "run_stopped" };
+    const claim = {
+      serviceKey: "service-key",
+      stoppedRunId: "run_stopped",
+      authSessionBinding: BINDING_A,
+    };
     await recordStop();
     await call(continuation.claimReturn, {
       ...claim,
@@ -1149,6 +1200,7 @@ describe("automatic continuation after a Desktop comes back", () => {
         environment_id: "computer-1",
         native_launch_id: LAUNCH,
         native_page_generation: 0,
+        auth_session_binding: BINDING_A,
         sandbox_preference: "desktop",
       });
       // Each stopped run still owns its chat, so its claim must wait.
@@ -1233,7 +1285,12 @@ describe("automatic continuation after a Desktop comes back", () => {
           { handler: (ctx: unknown, args: unknown) => Promise<unknown> }
         >
       ).getAwaitingReturn.handler(
-        { db, auth: { getUserIdentity: async () => ({ subject }) } },
+        {
+          db,
+          auth: {
+            getUserIdentity: async () => ({ subject, sid: mockSessionId() }),
+          },
+        },
         { environmentId },
       );
     expect(await awaiting("computer-1")).toBeNull();
@@ -1323,6 +1380,233 @@ describe("automatic continuation after a Desktop comes back", () => {
       expect(cancelAgent).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("automatic continuation belongs to the sign-in session that ran it", () => {
+  const continuation = api.agentLocalAutoContinues;
+  const stoppedRow = () =>
+    tables.agent_local_auto_continues.find(
+      (row) => row.stopped_run_id === "run_stopped",
+    )!;
+  const returned = () =>
+    tables.local_sandbox_connections.find(
+      (row) => row.connection_id === "returned-connection",
+    )!;
+  const awaiting = () =>
+    (
+      require("@/convex/agentLocalAutoContinues") as Record<
+        string,
+        { handler: (ctx: unknown, args: unknown) => Promise<unknown> }
+      >
+    ).getAwaitingReturn.handler(
+      {
+        db,
+        auth: {
+          getUserIdentity: async () => ({
+            subject: "owner",
+            sid: mockSessionId(),
+          }),
+        },
+      },
+      { environmentId: "computer-1" },
+    );
+  const claimFor = (connectionId: string, binding?: string) =>
+    call(continuation.claimReturn, {
+      serviceKey: "service-key",
+      userId: "owner",
+      stoppedRunId: "run_stopped",
+      connectionId,
+      ...(binding !== undefined && { authSessionBinding: binding }),
+    });
+  const admission = (binding?: string) =>
+    call(continuation.getClaim, {
+      serviceKey: "service-key",
+      stoppedRunId: "run_stopped",
+      ...(binding !== undefined && { authSessionBinding: binding }),
+    });
+
+  it("never continues after a sign-out it never heard about, even when the account signs in again on that launch", async () => {
+    // The sign-out notice was lost; the same launch's next page registered
+    // under a new sign-in session.
+    connection("signed-in-again", {
+      native_page_generation: 1,
+      auth_session_binding: BINDING_B,
+    });
+    await recordStop();
+    expect(await chatNotice()).toEqual(
+      expect.objectContaining({ state: "awaiting_return" }),
+    );
+
+    mockSessionId.mockReturnValue(SIGN_IN_B);
+    // The new session is never promised, or asked to report, that stop.
+    expect(await chatNotice()).toBeNull();
+    expect(await awaiting()).toBeNull();
+    await report("signed-in-again");
+
+    expect(startAgent).not.toHaveBeenCalled();
+    expect(events("agent_local_auto_continue_exposed")).toEqual([]);
+    expect(events("agent_local_auto_continue_outcome")).toEqual([
+      expect.objectContaining({
+        outcome: "ineligible",
+        reason: "session_replaced",
+      }),
+    ]);
+    // The stopped session cannot take it back afterwards either.
+    mockSessionId.mockReturnValue(SIGN_IN_A);
+    await report();
+    expect(startAgent).not.toHaveBeenCalled();
+  });
+
+  it("refuses a report or claim whose session is not its connection's, then continues for the stopped session", async () => {
+    await recordStop();
+    // Another session of the account reuses the stopped session's
+    // connection ID, or the request has no session at all.
+    for (const sessionId of [SIGN_IN_B, undefined]) {
+      mockSessionId.mockReturnValue(sessionId);
+      expect(await (await report()).json()).toEqual({ pending: false });
+    }
+    expect(await claimFor("returned-connection", BINDING_B)).toEqual({
+      claimed: false,
+      pending: false,
+    });
+    expect(await claimFor("returned-connection")).toEqual({
+      claimed: false,
+      pending: false,
+    });
+    expect(startAgent).not.toHaveBeenCalled();
+    expect(events("agent_local_auto_continue_outcome")).toEqual([]);
+    expect(stoppedRow().state).toBe("awaiting_return");
+
+    mockSessionId.mockReturnValue(SIGN_IN_A);
+    await report();
+    expect(startAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps manual Resume for stops without a session binding", async () => {
+    // Registered before connections recorded their sign-in session.
+    delete tables.local_sandbox_connections[0].auth_session_binding;
+    await recordStop();
+    // A stop recorded by an earlier deployment, still waiting.
+    tables.agent_local_auto_continues.push({
+      _id: "legacy-stop",
+      stopped_run_id: "run_legacy",
+      chat_id: "legacy-chat",
+      user_id: "owner",
+      state: "awaiting_return",
+      stopped_at: now - 1_000,
+      environment_id: "computer-1",
+      native_launch_id: LAUNCH,
+      native_page_generation: 0,
+      sandbox_preference: "desktop-environment:computer-1",
+    });
+    expect(await chatNotice()).toBeNull();
+    await report();
+
+    expect(startAgent).not.toHaveBeenCalled();
+    expect(events("agent_local_auto_continue_exposed")).toEqual([]);
+    expect(
+      events("agent_local_auto_continue_outcome").map(({ outcome, reason }) => [
+        outcome,
+        reason,
+      ]),
+    ).toEqual([
+      ["ineligible", "session_unproven"],
+      ["ineligible", "session_unproven"],
+    ]);
+  });
+
+  it("claims only once the returning connection is ready", async () => {
+    returned().ready = false;
+    await recordStop();
+    expect(await (await report()).json()).toEqual({ pending: true });
+    expect(startAgent).not.toHaveBeenCalled();
+
+    returned().ready = true;
+    await report();
+    expect(startAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it("admits a claimed start only for its session and the exact connection that claimed it", async () => {
+    await recordStop();
+    await claimFor("returned-connection", BINDING_A);
+
+    expect(await admission(BINDING_A)).toEqual(
+      expect.objectContaining({
+        userId: "owner",
+        chatId: "chat",
+        sandboxPreference: "desktop-environment:computer-1",
+        connectionId: "returned-connection",
+      }),
+    );
+    expect(await admission(BINDING_B)).toBeNull();
+    expect(await admission()).toBeNull();
+
+    // A newer connection of the same computer and session is not the one
+    // that claimed it.
+    connection("newer-page", { native_page_generation: 1 });
+    returned().status = "disconnected";
+    expect(await admission(BINDING_A)).toBeNull();
+  });
+
+  it("lists and shows this session's waiting stop even behind another session's newer stop", async () => {
+    await recordStop();
+    now += 1_000;
+    tables.agent_local_auto_continues.push(
+      {
+        _id: "other-session-stop",
+        stopped_run_id: "run_other_session",
+        chat_id: "other-chat",
+        user_id: "owner",
+        state: "awaiting_return",
+        stopped_at: now,
+        environment_id: "computer-1",
+        native_launch_id: LAUNCH,
+        native_page_generation: 0,
+        auth_session_binding: BINDING_B,
+      },
+      {
+        _id: "other-session-start",
+        stopped_run_id: "run_other_start",
+        chat_id: "chat",
+        user_id: "owner",
+        state: "starting",
+        stopped_at: now,
+        claimed_at: now,
+        auth_session_binding: BINDING_B,
+      },
+    );
+
+    expect(await awaiting()).toBe("run_stopped");
+    expect(await chatNotice()).toEqual(
+      expect.objectContaining({
+        state: "awaiting_return",
+        stoppedRunId: "run_stopped",
+      }),
+    );
+    mockSessionId.mockReturnValue(SIGN_IN_B);
+    expect(await awaiting()).toBe("run_other_session");
+    expect(await chatNotice()).toEqual(
+      expect.objectContaining({
+        state: "starting",
+        stoppedRunId: "run_other_start",
+      }),
+    );
+    mockSessionId.mockReturnValue(undefined);
+    expect(await awaiting()).toBeNull();
+    expect(await chatNotice()).toBeNull();
+  });
+
+  it("keeps a running continuation visible to Stop from any session", async () => {
+    await recordStop();
+    await report();
+    mockSessionId.mockReturnValue(SIGN_IN_B);
+
+    expect(await chatNotice()).toEqual({
+      state: "started",
+      stoppedRunId: "run_stopped",
+      continuedRunId: "run_continued",
+    });
+  });
 });
 
 describe("auto-continue identifiers and reasons", () => {

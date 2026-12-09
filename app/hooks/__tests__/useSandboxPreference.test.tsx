@@ -8,6 +8,7 @@ import {
   it,
   jest,
 } from "@jest/globals";
+import type { FunctionReference } from "convex/server";
 import { DesktopFileBridgeError } from "@/lib/centrifugo/desktop-file-errors";
 import {
   createConvexAuthTokenDecisionOwner,
@@ -30,8 +31,15 @@ const signedInConvexAuth = (): ConvexAuthState => ({
 let mockConvexAuth = signedInConvexAuth;
 /** Stops waiting for a computer, by its environment ID. */
 const mockAwaitingStops = new Map<string, string | null>();
+const mockHeartbeatDesktop =
+  jest.fn<(args: { connectionId: string }) => Promise<{ success: boolean }>>();
 jest.mock("convex/react", () => ({
-  useMutation: () => jest.fn(),
+  useMutation: (reference: FunctionReference<"mutation">) =>
+    jest
+      .requireActual<typeof import("convex/server")>("convex/server")
+      .getFunctionName(reference) === "localSandbox:heartbeatDesktop"
+      ? mockHeartbeatDesktop
+      : jest.fn(),
   useQuery: (
     _query: unknown,
     args: "skip" | { preference: string } | { environmentId: string },
@@ -107,6 +115,7 @@ const { useSandboxPreference } =
   require("../useSandboxPreference") as typeof import("../useSandboxPreference");
 
 type BridgeConfig = {
+  heartbeatDesktop?: typeof mockHeartbeatDesktop;
   onTerminated?: (
     reason:
       | "unauthenticated"
@@ -1692,6 +1701,96 @@ describe("useSandboxPreference", () => {
       await act(async () => rerender({ authenticated: false }));
     }
   });
+
+  it.each([
+    ["just before the last regular report", 59_000, 4],
+    ["after the regular reports are exhausted", 61_000, 5],
+  ])(
+    "retries a transient return-report failure when readiness arrives %s",
+    async (_scenario, waitMs, regularReports) => {
+      jest.useFakeTimers();
+      const originalFetch = globalThis.fetch;
+      const fetchMock = jest.fn(
+        async () =>
+          ({
+            ok: true,
+            json: async () => ({ pending: true }),
+          }) as Response,
+      );
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+      mockAwaitingStops.set("this-installation", "run-1");
+      mockHeartbeatDesktop.mockResolvedValue({ success: false });
+      let config!: BridgeConfig;
+      (DesktopSandboxBridge as jest.Mock).mockImplementation(
+        (value: BridgeConfig) => {
+          config = value;
+          return {
+            start: jest.fn().mockResolvedValue("connection-1"),
+            stop: jest.fn().mockResolvedValue(undefined),
+            getConnectionId: () => "connection-1",
+            getEnvironmentId: () => "this-installation",
+          };
+        },
+      );
+      const view = renderHook(
+        ({ authenticated }) => useSandboxPreference(authenticated),
+        { initialProps: { authenticated: true } },
+      );
+      try {
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(0);
+        });
+        act(() => config.onConnectionState?.("connected", "this-installation"));
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(waitMs);
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(regularReports);
+        fetchMock.mockClear();
+
+        await config.heartbeatDesktop!({ connectionId: "connection-1" });
+        await jest.advanceTimersByTimeAsync(1);
+        expect(fetchMock).not.toHaveBeenCalled();
+
+        mockHeartbeatDesktop.mockResolvedValue({ success: true });
+        await config.heartbeatDesktop!({
+          connectionId: "displaced-connection",
+        });
+        await jest.advanceTimersByTimeAsync(1);
+        expect(fetchMock).not.toHaveBeenCalled();
+
+        fetchMock.mockResolvedValueOnce({ ok: false, status: 503 } as Response);
+        await config.heartbeatDesktop!({ connectionId: "connection-1" });
+        await jest.advanceTimersByTimeAsync(1);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock).toHaveBeenLastCalledWith(
+          "/api/agent/local-auto-continue",
+          expect.objectContaining({
+            body: JSON.stringify({
+              action: "return",
+              connectionId: "connection-1",
+            }),
+          }),
+        );
+
+        await jest.advanceTimersByTimeAsync(3_000);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        await expect(fetchMock.mock.results[1].value).resolves.toMatchObject({
+          ok: true,
+        });
+
+        await config.heartbeatDesktop!({ connectionId: "connection-1" });
+        await jest.advanceTimersByTimeAsync(61_000);
+        expect(fetchMock).toHaveBeenCalledTimes(5);
+      } finally {
+        view.rerender({ authenticated: false });
+        view.unmount();
+        mockAwaitingStops.clear();
+        mockHeartbeatDesktop.mockReset();
+        globalThis.fetch = originalFetch;
+        jest.useRealTimers();
+      }
+    },
+  );
 
   it("reports this computer's return when the server lists a stop waiting for it", async () => {
     const originalFetch = globalThis.fetch;

@@ -35,6 +35,7 @@ import {
 import { agentUiStream } from "./streams";
 import { waitForAgentUiStream } from "@/lib/chat/consume-agent-ui-stream";
 import { createTools } from "@/lib/ai/tools";
+import type { LocalConnectionPin } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
 import {
   createTrackedProvider,
   supportsMultimodalToolResults,
@@ -220,6 +221,7 @@ type SubagentTaskPayload = {
   subagentId: string;
   convexUrl?: string;
   triggerRegion?: TriggerRunRegion;
+  localConnectionPin?: LocalConnectionPin;
   /** The parent's frozen weekly Free window. Absent (old payloads): monthly. */
   freeAllowance?: FreeAllowancePolicy;
 };
@@ -1375,6 +1377,7 @@ export const subagentTask = task({
                   profile.finalResultTool.name,
                 ],
                 browserAgentId: row.subagent_id,
+                localConnectionPin: payload.localConnectionPin,
                 signal: activeAbort.signal,
                 requestHostCommandApproval,
                 additionalTools: () => ({

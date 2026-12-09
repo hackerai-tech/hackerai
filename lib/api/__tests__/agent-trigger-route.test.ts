@@ -910,6 +910,21 @@ describe("web request correlation at Agent dispatch", () => {
       [...mockGoalQuery.mock.calls, ...mockGoalMutation.mock.calls].filter(
         ([reference]) => getFunctionName(reference) === name,
       );
+    // AuthKit returns the session binding only to a caller that opts in.
+    const signedIn = (binding: string | undefined) =>
+      mockGetUserIDAndPro.mockImplementation(
+        async (
+          _req: unknown,
+          _onPhase: unknown,
+          _onAuthKitPhase: unknown,
+          options?: { sessionBinding?: boolean },
+        ) => ({
+          userId: "user-1",
+          subscription: "pro",
+          ...(options?.sessionBinding &&
+            binding !== undefined && { authSessionBinding: binding }),
+        }),
+      );
     beforeEach(() => {
       getChatById.mockResolvedValue({
         id: "chat-1",
@@ -918,6 +933,7 @@ describe("web request correlation at Agent dispatch", () => {
         update_time: 1,
       });
       mockGoalMutation.mockResolvedValue([]);
+      signedIn("session-binding-a");
     });
     const automatic = {
       isAutoContinue: true,
@@ -929,6 +945,7 @@ describe("web request correlation at Agent dispatch", () => {
       userId: "user-1",
       claimedAt: 1,
       sandboxPreference: "desktop-environment:computer-1",
+      connectionId: "returned-connection",
     };
 
     it("starts an automatic continuation only with the server's claim", async () => {
@@ -944,26 +961,107 @@ describe("web request correlation at Agent dispatch", () => {
       expect(sessions.start).not.toHaveBeenCalled();
 
       mockGoalQuery.mockResolvedValue(claim);
-      const started = await start(
-        "/api/agent",
-        "full_access",
-        requestId,
-        automatic,
-      );
+      const started = await start("/api/agent", "full_access", requestId, {
+        ...automatic,
+        // Never trusted from the request: only the claim names it.
+        localAutoContinueConnectionId: "client-chosen-connection",
+      });
       expect(started.status).toBe(200);
-      // The manual Resume's resume context, labeled as the server's.
+      // Claimed for this request's own validated sign-in session.
+      expect(callsTo("agentLocalAutoContinues:getClaim").at(-1)?.[1]).toEqual(
+        expect.objectContaining({
+          stoppedRunId: "run_stopped",
+          authSessionBinding: "session-binding-a",
+        }),
+      );
+      // The manual Resume's resume context, labeled as the server's, and
+      // pinned to the exact connection that claimed it.
       expect(
         sessions.start.mock.calls[0][0].triggerConfig.basePayload,
       ).toMatchObject({
         resumeFromFinishReason: "local-connection-lost",
         resumeTrigger: "automatic",
         localAutoContinueOfRunId: "run_stopped",
+        localAutoContinueConnectionId: "returned-connection",
       });
       // An automatic start never cancels itself as a user action.
       expect(callsTo("agentLocalAutoContinues:cancelForChat")).toEqual([]);
     });
 
     it.each([
+      ["a matching hosted worker build", "e".repeat(40), undefined, 200],
+      ["missing commit metadata", undefined, undefined, 503],
+      ["a conflicting version override", "e".repeat(40), "20261208.1", 503],
+    ])(
+      "handles %s for hosted automatic starts",
+      async (_scenario, sha, version, status) => {
+        const env = jest.replaceProperty(process, "env", {
+          ...process.env,
+          VERCEL_ENV: "preview",
+          VERCEL_GIT_COMMIT_SHA: sha,
+          TRIGGER_VERSION: version,
+          TRIGGER_EXTERNAL_DEPLOYMENT_ID: "alias-for-an-older-build",
+        });
+        try {
+          mockGoalQuery.mockResolvedValue(claim);
+          const response = await start(
+            "/api/agent",
+            "full_access",
+            requestId,
+            automatic,
+          );
+          expect(response.status).toBe(status);
+          if (status === 200) {
+            expect(sessions.start.mock.calls[0][0].triggerConfig).toMatchObject(
+              {
+                externalDeploymentId: sha,
+              },
+            );
+          } else {
+            expect(sessions.start).not.toHaveBeenCalled();
+            expect(mockTriggerTask).not.toHaveBeenCalled();
+          }
+        } finally {
+          env.restore();
+        }
+      },
+    );
+
+    it("refuses an automatic start from a request without a proven sign-in session", async () => {
+      signedIn(undefined);
+      mockGoalQuery.mockResolvedValue(claim);
+      const response = await start(
+        "/api/agent",
+        "full_access",
+        requestId,
+        automatic,
+      );
+      expect(response.status).toBe(409);
+      expect(callsTo("agentLocalAutoContinues:getClaim")).toEqual([]);
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+      expect(sessions.start).not.toHaveBeenCalled();
+    });
+
+    it("keeps a manual Resume unbound to any session or connection", async () => {
+      signedIn(undefined);
+      const response = await start("/api/agent", "full_access", requestId, {
+        isAutoContinue: true,
+        sandboxPreference: "desktop-environment:computer-1",
+      });
+      expect(response.status).toBe(200);
+      expect(mockGetUserIDAndPro.mock.calls[0][3]).toEqual({
+        sessionBinding: false,
+      });
+      const payload =
+        sessions.start.mock.calls[0]?.[0].triggerConfig.basePayload ??
+        mockTriggerTask.mock.calls[0][1];
+      expect(payload).toMatchObject({ resumeTrigger: "manual" });
+      expect(payload).not.toHaveProperty("localAutoContinueConnectionId");
+    });
+
+    it.each([
+      // A claim from before connection pinning names no connection to pin.
+      ["a claim without its connection", { connectionId: undefined }, {}],
       ["another user's chat", { userId: "someone-else" }, {}],
       // A generic preference could select whichever Desktop is connected.
       ["any connected Desktop", {}, { sandboxPreference: "desktop" }],

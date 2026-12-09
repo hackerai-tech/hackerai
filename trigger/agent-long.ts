@@ -1684,6 +1684,11 @@ export type AgentLongPayload = {
   resumeTrigger?: AgentResumeTrigger;
   /** The stopped run this automatic continuation resumes. */
   localAutoContinueOfRunId?: string;
+  /**
+   * The exact connection its sign-in session returned on and was admitted
+   * for. The run uses no other; absent with the field above, it uses none.
+   */
+  localAutoContinueConnectionId?: string;
   regenerate?: boolean;
   isNewChat?: boolean;
   limitRescue?: LimitRescueRequest;
@@ -1828,6 +1833,10 @@ export const agentLongTask = task({
   run: async (payload: AgentLongPayload, { ctx, signal: triggerSignal }) => {
     if (payload.goalGeneration !== undefined)
       payload.goalWorkerVersion ??= ctx.deployment?.version;
+    const localConnectionPin =
+      payload.localAutoContinueOfRunId === undefined
+        ? undefined
+        : { connectionId: payload.localAutoContinueConnectionId ?? null };
     const triggerRegion = payload.triggerRegion ?? DEFAULT_TRIGGER_RUN_REGION;
     const requestRegionClass =
       payload.requestRegionClass ??
@@ -3507,6 +3516,7 @@ export const agentLongTask = task({
                 findingHuntToolsEnabled: await findingHuntAssignment,
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
+                localConnectionPin,
                 ...(scheduleToolsEnabled && {
                   scheduleTools: {
                     organizationId,
@@ -3560,6 +3570,10 @@ export const agentLongTask = task({
                         delegate_task: createDelegateTaskTool(toolContext, {
                           organizationId,
                           sandboxPreference,
+                          localConnectionPin,
+                          localConnectionWorkerVersion: localConnectionPin
+                            ? ctx.deployment?.version
+                            : undefined,
                           permissionMode: agentPermissionMode,
                           subscription,
                           parentModel: selectedModel,
@@ -3582,6 +3596,10 @@ export const agentLongTask = task({
                         continue_agent: createContinueAgentTool(toolContext, {
                           organizationId,
                           sandboxPreference,
+                          localConnectionPin,
+                          localConnectionWorkerVersion: localConnectionPin
+                            ? ctx.deployment?.version
+                            : undefined,
                           permissionMode: agentPermissionMode,
                           subscription,
                           billingPolicy:

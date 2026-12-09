@@ -34,6 +34,7 @@ export function createDesktopReturnReporter({
   let interrupted = false;
   // This page's connection while it is connected.
   let connected: string | null = null;
+  let readyConnection: string | null = null;
   // The newest stop the server lists as waiting for this computer.
   let awaiting: string | null = null;
   // The waiting stop and connection last reported, so each is reported once.
@@ -81,6 +82,14 @@ export function createDesktopReturnReporter({
       }
       reportWaitingStop();
     },
+    /** The first successful authenticated heartbeat makes this registration ready. */
+    onReady(connectionId: string) {
+      if (connected !== connectionId || readyConnection === connectionId)
+        return;
+      readyConnection = connectionId;
+      // Give this stop one full report window after registration is ready.
+      if (awaiting) reportReturn(connectionId);
+    },
     /** The server's newest stop waiting for this computer, or none. */
     onAwaitingStop(stoppedRunId: string | null) {
       awaiting = stoppedRunId;
@@ -97,6 +106,7 @@ export function createDesktopReturnReporter({
       connectedBefore = false;
       interrupted = false;
       connected = null;
+      readyConnection = null;
       awaiting = null;
       reportedFor = null;
       stopReporting();

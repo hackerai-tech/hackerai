@@ -683,6 +683,7 @@ export function useSandboxPreference(
     // bridge on purpose and waits for that notice before navigating. It also
     // waits for the disconnect, which Convex would otherwise ask to confirm.
     const handleSignOut = async () => {
+      desktopReturnReporter.reset();
       await releaseBridgeForPageExit()?.stop({ awaitDisconnect: true });
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
@@ -738,7 +739,17 @@ export function useSandboxPreference(
                   refreshCentrifugoTokenDesktop: (args) =>
                     refreshTokenRef.current(args),
                   disconnectDesktop: (args) => disconnectRef.current(args),
-                  heartbeatDesktop: (args) => heartbeatRef.current(args),
+                  heartbeatDesktop: async (args) => {
+                    const result = await heartbeatRef.current(args);
+                    if (
+                      result.success &&
+                      generation === bridgeGeneration &&
+                      !isSigningOut()
+                    ) {
+                      desktopReturnReporter.onReady(args.connectionId);
+                    }
+                    return result;
+                  },
                   readNativeAuthFrontendState,
                   readNativeAuthProviderState: readConvexAuthProviderState,
                   registrationAuthGate: createRegistrationAuthGate(
