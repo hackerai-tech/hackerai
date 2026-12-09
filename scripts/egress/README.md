@@ -103,16 +103,19 @@ every credential already issued with it (see Rollback below).
 
 A workspace keeps the egress identity it was given.
 
-- To stop new attribution, clear the pilot list or set
-  `E2B_EGRESS_ATTRIBUTION_ENABLED=false`. Attributed workspaces stay pinned and
-  keep working while the keys remain configured in the web server, the Agent
-  worker and the proxies.
-- Removing or changing a region's key, in the application or on its proxy, or
-  returning Dante to its `username` method, leaves every attributed workspace in
-  that region unable to connect. Nothing is deleted or opened to direct egress;
-  restoring the previous key and configuration restores them. Moving attributed
-  workspaces back to the shared credential needs a deliberate, reviewed
-  migration.
+- To stop new attribution, clear `E2B_EGRESS_ATTRIBUTION_USERS` and set
+  `E2B_EGRESS_ATTRIBUTION_ENABLED=false` (or leave it unset). Either path alone
+  still enrolls users. Attributed workspaces stay pinned and keep working while
+  the keys remain configured in the web server, the Agent worker and the
+  proxies.
+- Removing or changing a region's key, or returning Dante to its `username`
+  method, makes every attributed workspace in that region unusable. A change on
+  the proxy rejects their existing credentials at the next connection. A change
+  only in the application leaves running sandboxes connecting with the proxy's
+  old key until the next workspace acquisition, which rejects the mismatched
+  identity. Nothing is deleted or opened to direct egress; restoring the
+  previous key and configuration restores them. Moving attributed workspaces
+  back to the shared credential needs a deliberate, reviewed migration.
 - To stop alerts, set `E2B_EGRESS_BURST_ALERTS_ENABLED=false`. Stopping the
   collector does not affect traffic.
 
