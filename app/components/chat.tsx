@@ -56,6 +56,10 @@ import { userInputQuestionsSchema } from "@/lib/chat/user-input-questions";
 import { useGlobalState } from "../contexts/GlobalState";
 import { resolveFreeDesktopSandboxPreference } from "@/lib/activation/free-desktop-sandbox";
 import { isFreeAgentActivationRequiredMetadata } from "@/lib/activation/free-agent-activation";
+import {
+  TERMS_ACCEPTANCE_REQUIRED_EVENT,
+  isTermsAcceptanceRequiredMetadata,
+} from "@/lib/legal/terms-acceptance";
 import { FREE_AGENT_GATE_SEND_DISABLED_REASON } from "@/app/hooks/useFreeAgentActivation";
 import { useComposerInput } from "../contexts/ComposerState";
 import { RetestReminderSendContext } from "./RetestReminderCard";
@@ -1723,6 +1727,13 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         // A stale tab sent Ask after the gate closed; fresh status shows the
         // persistent setup notice.
         freeAgentActivationRef.current.refresh?.();
+      }
+      if (
+        displayError instanceof ChatSDKError &&
+        isTermsAcceptanceRequiredMetadata(displayError.metadata)
+      ) {
+        // The account owes Terms acceptance; recheck so the gate opens.
+        window.dispatchEvent(new Event(TERMS_ACCEPTANCE_REQUIRED_EVENT));
       }
       const pendingAdmission = messageAdmissionRef.current;
       const admissionPending =

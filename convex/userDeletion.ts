@@ -86,6 +86,9 @@ export const USER_DELETION_TABLE_POLICY = {
     // users. Per-user profiles and their direct user IDs are deleted above.
     "research_runs",
     "research_reports",
+    // Proof of agreement to the Terms (version and time only), kept to
+    // resolve disputes under the Privacy Policy's retention section.
+    "terms_acceptances",
   ],
 } as const;
 
