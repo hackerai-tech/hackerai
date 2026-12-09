@@ -704,4 +704,41 @@ describe("notes recall backend", () => {
     expect(note.tags).toHaveLength(12);
     expect(note.tags.every((tag: string) => tag.length <= 65)).toBe(true);
   });
+
+  it("omits original and caller-supplied content from updateNote responses to avoid 2x-3x duplication", async () => {
+    const initialBody = "Initial note body ".repeat(200);
+    const updatedBody = "Updated note body ".repeat(200);
+    const { note_id } = await create({
+      title: "Findings",
+      content: initialBody,
+      category: "findings",
+      tags: ["idor"],
+    });
+
+    const contentUpdate = await run(notes.updateNoteForBackend, db.ctx, {
+      userId: "user-1",
+      noteId: note_id,
+      title: "Updated Findings",
+      content: updatedBody,
+    });
+    expect(contentUpdate).toEqual({
+      success: true,
+      modified: {
+        title: "Updated Findings",
+        category: "findings",
+        tags: ["idor"],
+      },
+    });
+    expect(contentUpdate).not.toHaveProperty("original");
+    expect(contentUpdate.modified).not.toHaveProperty("content");
+
+    const metadataOnlyUpdate = await run(notes.updateNoteForBackend, db.ctx, {
+      userId: "user-1",
+      noteId: note_id,
+      tags: ["idor", "verified"],
+    });
+    expect(metadataOnlyUpdate).not.toHaveProperty("original");
+    expect(metadataOnlyUpdate.modified.content.length).toBeLessThanOrEqual(281);
+    expect(metadataOnlyUpdate.modified.content.endsWith("…")).toBe(true);
+  });
 });

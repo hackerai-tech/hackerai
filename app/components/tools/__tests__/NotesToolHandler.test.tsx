@@ -270,4 +270,43 @@ describe("NotesToolHandler", () => {
       }),
     ).toEqual(["Observed 2026-11-01", "Edited 2026-11-02"]);
   });
+
+  it("reconstructs updated note content from input when compact update_note output omits original and content", () => {
+    render(
+      <NotesToolHandler
+        status="ready"
+        toolName="update_note"
+        part={{
+          toolCallId: "call-update-compact",
+          state: "output-available",
+          input: {
+            note_id: "n1",
+            title: "Updated IDOR",
+            content: "  New full body from input  ",
+          },
+          output: {
+            success: true,
+            message: "Note 'Updated IDOR' updated successfully",
+            modified: {
+              title: "Updated IDOR",
+              category: "findings",
+              tags: ["idor"],
+            },
+          },
+        }}
+      />,
+    );
+
+    expect(sidebarContent).toMatchObject({
+      action: "update",
+      affectedTitle: "Updated IDOR",
+      original: undefined,
+      modified: {
+        title: "Updated IDOR",
+        category: "findings",
+        tags: ["idor"],
+        content: "New full body from input",
+      },
+    });
+  });
 });

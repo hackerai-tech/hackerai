@@ -2331,4 +2331,59 @@ describe("file tool image view", () => {
       }),
     );
   });
+
+  test("file read omits duplicate originalContent while keeping toModelOutput and pure prompt serialization byte-identical", async () => {
+    const fileBody = Array.from(
+      { length: 40 },
+      (_, i) => `  const line_${i + 1} = "pipe|value_${i + 1}";`,
+    ).join("\n");
+    const commandRun = jest.fn(async () => ({
+      stdout: JSON.stringify({
+        path: "/tmp/example.ts",
+        sizeBytes: Buffer.byteLength(fileBody, "utf8"),
+        totalLines: 40,
+        content: fileBody,
+        startLine: 1,
+        truncated: false,
+      }),
+      stderr: "",
+      exitCode: 0,
+    }));
+    const sandbox = makeSandbox(commandRun);
+    const tool = createFile(makeContext(sandbox));
+    const { createPromptSerializationTools } =
+      require("../prompt-serialization") as typeof import("../prompt-serialization");
+
+    const result = (await runTool(tool, {
+      action: "read",
+      path: "/tmp/example.ts",
+      brief: "Read example.ts",
+    })) as Record<string, unknown>;
+
+    expect(result).not.toHaveProperty("originalContent");
+    expect(typeof result.content).toBe("string");
+    expect(result.content).toContain(
+      "Text file: example.ts\nLatest content with line numbers:\n",
+    );
+    expect(result.content).toContain('     1|  const line_1 = "pipe|value_1";');
+
+    const legacyResult = { ...result, originalContent: fileBody };
+    const newBytes = Buffer.byteLength(JSON.stringify(result), "utf8");
+    const legacyBytes = Buffer.byteLength(JSON.stringify(legacyResult), "utf8");
+    expect(newBytes).toBeLessThan(legacyBytes * 0.6);
+
+    const liveModelOut = await runToModelOutput(tool, result);
+    const legacyModelOut = await runToModelOutput(tool, legacyResult);
+    expect(liveModelOut).toEqual(legacyModelOut);
+
+    const pureTools = createPromptSerializationTools({ file: tool } as any);
+    const pureNewOut = await (pureTools.file as any).toModelOutput({
+      output: result,
+    });
+    const pureLegacyOut = await (pureTools.file as any).toModelOutput({
+      output: legacyResult,
+    });
+    expect(pureNewOut).toEqual(liveModelOut);
+    expect(pureNewOut).toEqual(pureLegacyOut);
+  });
 });

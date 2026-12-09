@@ -2808,4 +2808,49 @@ describe("finding totals, severity sort and rank backfill", () => {
     await run("20");
     expect(patch).toHaveBeenCalledTimes(22);
   });
+
+  it("reads chat titles from finding_sources without querying chats when projectId is unset", async () => {
+    const { listFindings } = await import("../findings");
+    const tables = seedTables();
+    tables.findings = [
+      finding("f-1", { chat_id: "chat-1", created_at: 30 }),
+      finding("f-2", { chat_id: "chat-1", created_at: 20 }),
+      finding("f-deleted", { chat_id: "chat-deleted", created_at: 10 }),
+    ];
+    tables.finding_sources = [
+      {
+        _id: "source-1",
+        user_id: "user-1",
+        chat_id: "chat-1",
+        chat_title: "Synced Invoice Audit",
+        finding_count: 2,
+        latest_finding_at: 30,
+      },
+    ];
+    const { ctx } = createMockCtx(tables);
+    const queriedTables: string[] = [];
+    const originalQuery = ctx.db.query;
+    ctx.db.query = jest.fn((table: string) => {
+      queriedTables.push(table);
+      return originalQuery(table);
+    });
+
+    const result = await (listFindings as any).handler(ctx, {
+      paginationOpts: { cursor: null, numItems: 25 },
+    });
+
+    expect(
+      result.page.map((row: any) => [row.finding_id, row.chat_title]),
+    ).toEqual([
+      ["f-1", "Synced Invoice Audit"],
+      ["f-2", "Synced Invoice Audit"],
+      ["f-deleted", "Deleted chat"],
+    ]);
+    // Zero chats documents read (no reactive read-set fanout on unrelated chat mutations).
+    expect(queriedTables).not.toContain("chats");
+    // Deduplicated per unique chat_id on the page (chat-1 once + chat-deleted once).
+    expect(queriedTables.filter((t) => t === "finding_sources")).toHaveLength(
+      2,
+    );
+  });
 });

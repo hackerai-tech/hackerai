@@ -17,6 +17,7 @@ import {
   useAgentAutoReviewLifecycleDisplay,
 } from "./ToolApprovalControls";
 import { getFileToolDisplayTarget } from "./file-tool-display";
+import { extractFileReadContent } from "@/lib/utils/file-read-content";
 
 interface FileInput {
   action: "view" | "read" | "write" | "append" | "edit";
@@ -165,13 +166,9 @@ export const FileHandler = memo(function FileHandler({
         : undefined;
 
       if (action === "read") {
-        const cleanContent =
-          !isError &&
-          typeof output === "object" &&
-          output !== null &&
-          "originalContent" in output
-            ? (output as { originalContent: string }).originalContent
-            : "";
+        const cleanContent = !isError
+          ? (extractFileReadContent(output) ?? "")
+          : "";
         const range = input.range
           ? {
               start: input.range[0],

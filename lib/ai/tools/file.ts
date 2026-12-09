@@ -1528,7 +1528,6 @@ function buildNumberedFileContent(args: {
   truncated?: boolean;
 }): {
   content: string;
-  originalContent: string;
 } {
   const { filename, content, startLineNumber = 1, truncated } = args;
   const lines = content.split("\n");
@@ -1548,10 +1547,6 @@ function buildNumberedFileContent(args: {
       content: result,
       mode: "read-file",
     }) as string,
-    originalContent: truncateOutput({
-      content,
-      mode: "read-file",
-    }),
   };
 }
 
@@ -2718,7 +2713,7 @@ export const createFile = (
                 return { error: "File is empty." };
               }
 
-              // Return object with raw content for UI and formatted content for model
+              // Return numbered content once; UI readers strip line prefixes on demand.
               return buildNumberedFileContent({
                 filename,
                 content: readPayload.content,

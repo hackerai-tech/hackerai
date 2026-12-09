@@ -44,6 +44,7 @@ import {
 } from "@/app/components/tools/shell-tool-utils";
 import { PROXY_COMPLETED_LABELS } from "@/app/components/tools/ProxyToolHandler";
 import { isUserStoppedToolError } from "@/lib/chat/tool-abort-utils";
+import { extractFileReadContent } from "@/lib/utils/file-read-content";
 import { FindingCard } from "@/app/components/findings/FindingCard";
 import { ToolErrorBlock } from "@/app/components/tools/ToolErrorHandler";
 import {
@@ -636,7 +637,7 @@ function renderFileTool(
       if (fileAction === "view") {
         content = fileOutput?.content || "";
       } else if (fileAction === "read") {
-        content = fileOutput?.originalContent || "";
+        content = extractFileReadContent(fileOutput) ?? "";
       } else if (fileAction === "write" || fileAction === "append") {
         content = fileInput?.text || "";
       } else {

@@ -844,11 +844,11 @@ export const updateNoteForBackend = mutation({
         tags: v.array(v.string()),
       }),
     ),
-    // Modified note data after update (for before/after comparison)
+    // Modified note metadata after update (content omitted when caller already supplied it)
     modified: v.optional(
       v.object({
         title: v.string(),
-        content: v.string(),
+        content: v.optional(v.string()),
         category: v.string(),
         tags: v.array(v.string()),
       }),
@@ -964,15 +964,11 @@ export const updateNoteForBackend = mutation({
 
       return {
         success: true,
-        original: {
-          title: note.title,
-          content: note.content,
-          category: note.category,
-          tags: note.tags,
-        },
         modified: {
           title: finalTitle,
-          content: finalContent,
+          ...(args.content === undefined
+            ? { content: clipText(finalContent, NOTE_PREVIEW_CHARS).text }
+            : {}),
           category: note.category,
           tags: finalTags,
         },
@@ -1335,7 +1331,7 @@ export const updateUserNote = mutation({
     modified: v.optional(
       v.object({
         title: v.string(),
-        content: v.string(),
+        content: v.optional(v.string()),
         category: v.string(),
         tags: v.array(v.string()),
       }),
@@ -1431,15 +1427,11 @@ export const updateUserNote = mutation({
 
       return {
         success: true,
-        original: {
-          title: note.title,
-          content: note.content,
-          category: note.category,
-          tags: note.tags,
-        },
         modified: {
           title: finalTitle,
-          content: finalContent,
+          ...(args.content === undefined
+            ? { content: clipText(finalContent, NOTE_PREVIEW_CHARS).text }
+            : {}),
           category: note.category,
           tags: finalTags,
         },

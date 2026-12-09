@@ -44,10 +44,11 @@ import {
   listVisibleSharedMessages,
   sharedMessageValidator,
 } from "./lib/sharedChatSnapshot";
-import { stripOpenRouterReasoningMetadataFromParts } from "../lib/chat/provider-metadata-sanitizer";
+import { stripProviderMetadataFromParts } from "../lib/chat/provider-metadata-sanitizer";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { invalidateModelHistory } from "./lib/modelHistoryHelpers";
 import {
+  buildMessageSearchSnippet,
   MAX_MESSAGE_SEARCH_QUERY_LENGTH,
   MIN_MESSAGE_SEARCH_QUERY_LENGTH,
 } from "../lib/utils/message-search";
@@ -1472,7 +1473,7 @@ export const getMessagesByChatId = query({
           id: message.id,
           chat_id: message.chat_id,
           role: message.role,
-          parts: message.parts,
+          parts: stripProviderMetadataFromParts(message.parts),
           created_at: message._creationTime,
           source_message_id: message.source_message_id,
           feedback,
@@ -2889,7 +2890,9 @@ export const searchMessages = query({
         page: paginatedResults.map((result) => ({
           id: result.id,
           chat_id: result.chat_id,
-          content: result.content,
+          content: result.content
+            ? buildMessageSearchSnippet(result.content, searchQuery)
+            : "",
           created_at: result.created_at,
           updated_at: result.updated_at,
           chat_title: result.chat_title,
@@ -3539,11 +3542,19 @@ export const getPreviewMessages = query({
             .filter((detail) => detail !== undefined);
         }
 
+        const parts = stripProviderMetadataFromParts(m.parts);
+        const hasTextPart = parts.some(
+          (part: any) =>
+            part?.type === "text" &&
+            typeof part.text === "string" &&
+            part.text.length > 0,
+        );
+
         return {
           id: m.id,
           role: m.role,
-          content: m.content,
-          parts: stripOpenRouterReasoningMetadataFromParts(m.parts),
+          ...(hasTextPart ? {} : { content: m.content }),
+          parts,
           fileDetails,
         };
       });

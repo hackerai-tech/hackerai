@@ -1,0 +1,138 @@
+import "@testing-library/jest-dom";
+import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import { render } from "@testing-library/react";
+import type { SidebarFile } from "@/types/chat";
+
+let capturedSidebarFile: SidebarFile | null = null;
+jest.mock("@/app/hooks/useToolSidebar", () => ({
+  useToolSidebar: ({ content }: { content: SidebarFile | null }) => {
+    capturedSidebarFile = content;
+    return { handleOpenInSidebar: jest.fn(), handleKeyDown: jest.fn() };
+  },
+}));
+
+const { FileHandler } =
+  require("../FileHandler") as typeof import("../FileHandler");
+const { extractFileReadContent } =
+  require("@/lib/utils/file-read-content") as typeof import("@/lib/utils/file-read-content");
+const { extractSidebarContentFromMessage } =
+  require("@/lib/utils/sidebar-utils") as typeof import("@/lib/utils/sidebar-utils");
+const { collectChatFiles } =
+  require("@/lib/workspace-preview/chat-files") as typeof import("@/lib/workspace-preview/chat-files");
+
+describe("FileHandler & file read deduplication", () => {
+  beforeEach(() => {
+    capturedSidebarFile = null;
+  });
+
+  const rawBody = [
+    "  function check(a: string) {",
+    "",
+    '    return a.includes("1|literal|pipe");',
+    "  }",
+  ].join("\n");
+
+  const numberedOutput = {
+    content: [
+      "Text file: auth.ts",
+      "Latest content with line numbers:",
+      "    10|  function check(a: string) {",
+      "    11|",
+      '    12|    return a.includes("1|literal|pipe");',
+      "    13|  }",
+    ].join("\n"),
+  };
+
+  it("strips line-number prefixes in FileHandler when originalContent is omitted", () => {
+    const part = {
+      type: "tool-file",
+      toolCallId: "read-1",
+      state: "output-available",
+      input: { action: "read", path: "/app/auth.ts", range: [10, 13] },
+      output: numberedOutput,
+    };
+
+    render(
+      <FileHandler
+        message={{ id: "m1", role: "assistant", parts: [part] } as any}
+        part={part}
+        status="ready"
+      />,
+    );
+
+    expect(capturedSidebarFile).toMatchObject({
+      path: "/app/auth.ts",
+      action: "reading",
+      content: rawBody,
+      range: { start: 10, end: 13 },
+    });
+  });
+
+  it("preserves legacy originalContent fallback in FileHandler when present", () => {
+    const part = {
+      type: "tool-file",
+      toolCallId: "read-legacy",
+      state: "output-available",
+      input: { action: "read", path: "/app/legacy.ts" },
+      output: {
+        content:
+          "Text file: legacy.ts\nLatest content with line numbers:\n     1|changed",
+        originalContent: "exact legacy raw content",
+      },
+    };
+
+    render(
+      <FileHandler
+        message={{ id: "m2", role: "assistant", parts: [part] } as any}
+        part={part}
+        status="ready"
+      />,
+    );
+
+    expect(capturedSidebarFile?.content).toBe("exact legacy raw content");
+  });
+
+  it("extracts clean text consistently in sidebar-utils and chat-files while ignoring tooLarge notices", () => {
+    const message = {
+      id: "m3",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-file",
+          toolCallId: "read-new",
+          state: "output-available",
+          input: { action: "read", path: "/app/auth.ts" },
+          output: numberedOutput,
+        },
+        {
+          type: "tool-file",
+          toolCallId: "read-too-large",
+          state: "output-available",
+          input: { action: "read", path: "/app/huge.bin" },
+          output: {
+            content:
+              "Text file: huge.bin\nFile is too large to read in full (5 MB, 200000 lines). Use the range parameter to read a smaller slice, e.g. range [1, 200].",
+          },
+        },
+      ],
+    };
+
+    const sidebarItems = extractSidebarContentFromMessage(
+      message as any,
+    ) as SidebarFile[];
+    expect(sidebarItems[0].content).toBe(rawBody);
+    expect(sidebarItems[1].content).toBe("");
+
+    const captured = collectChatFiles([message as any]);
+    expect(captured).toHaveLength(1);
+    expect(captured[0]).toMatchObject({
+      path: "/app/auth.ts",
+      text: rawBody,
+      partial: false,
+    });
+
+    expect(
+      extractFileReadContent({ content: "     1|alpha\r\n     2|beta" }),
+    ).toBe("alpha\r\nbeta");
+  });
+});

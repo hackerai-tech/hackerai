@@ -211,6 +211,28 @@ describe("shared finding security boundary", () => {
     expect(result).toEqual([
       expect.objectContaining({
         parts: [{ type: "text", text: sharedNote }],
+      }),
+    ]);
+    expect(result[0]).not.toHaveProperty("content");
+    expectNoPrivateFindingData(result);
+  });
+
+  it("scrubs finding links from fallback content when shared message parts carry no text", async () => {
+    const { getSharedMessages } = await import("../messages");
+    const noTextReminder = {
+      ...legacyReminder,
+      id: "reminder-no-text",
+      parts: [{ type: "file", mediaType: "text/plain", name: "proof.txt" }],
+    };
+    const { ctx } = createSharedCtx({ messages: [noTextReminder] });
+
+    const result = await getSharedMessages.handler(ctx, {
+      shareId: sourceChat.share_id,
+    });
+
+    expect(result).toEqual([
+      expect.objectContaining({
+        parts: [{ type: "file", placeholder: true }],
         content: sharedNote,
       }),
     ]);

@@ -299,8 +299,8 @@ export const getUserSharedChats = query({
 
     const chats = await ctx.db
       .query("chats")
-      .withIndex("by_user_and_updated", (q) =>
-        q.eq("user_id", identity.subject),
+      .withIndex("by_user_and_share_date", (q) =>
+        q.eq("user_id", identity.subject).gt("share_date", 0),
       )
       .order("desc")
       .collect();
@@ -438,8 +438,8 @@ export const unshareAllChats = mutation({
 
     const sharedChats = await ctx.db
       .query("chats")
-      .withIndex("by_user_and_updated", (q) =>
-        q.eq("user_id", identity.subject),
+      .withIndex("by_user_and_share_date", (q) =>
+        q.eq("user_id", identity.subject).gt("share_date", 0),
       )
       .collect();
 

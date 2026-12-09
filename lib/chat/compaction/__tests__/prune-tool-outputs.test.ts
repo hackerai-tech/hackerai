@@ -922,6 +922,55 @@ describe("compactMessageForStorage", () => {
     });
   });
 
+  it("strips nested output.result.rawSnapshot from PTY terminal tool outputs before storage", () => {
+    const rawAnsi = `\x1b[32m${"line\n".repeat(4000)}\x1b[0m`;
+    const message = makeAssistantMessage([
+      makeToolPart(
+        "run_terminal_cmd",
+        {
+          result: {
+            output: "cmd output",
+            sessionSnapshot: "cleaned screen",
+            rawSnapshot: rawAnsi,
+          },
+        },
+        { command: "top", interactive: true },
+      ),
+      makeToolPart(
+        "interact_terminal_session",
+        {
+          result: {
+            output: "delta",
+            sessionSnapshot: "cleaned screen 2",
+            rawSnapshot: rawAnsi,
+          },
+        },
+        { action: "wait", session: "s1" },
+      ),
+    ]);
+
+    const result = compactMessageForStorage(message, {
+      softLimitBytes: 1000,
+      toolOutputTokenBudget: 50_000,
+    });
+
+    expect(result.compacted).toBe(true);
+    expect(result.strippedUiOnlyFields).toBe(true);
+    expect((result.message.parts[0] as any).output).toEqual({
+      result: {
+        output: "cmd output",
+        sessionSnapshot: "cleaned screen",
+      },
+    });
+    expect((result.message.parts[1] as any).output).toEqual({
+      result: {
+        output: "delta",
+        sessionSnapshot: "cleaned screen 2",
+      },
+    });
+    expect(result.afterSizeBytes).toBeLessThan(result.beforeSizeBytes);
+  });
+
   it("prunes old tool outputs when stripped parts are still too large", () => {
     const message = makeAssistantMessage([
       makeToolPart(

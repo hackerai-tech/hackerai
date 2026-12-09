@@ -71,6 +71,45 @@ function sanitizeOpenRouterReasoningPartMetadata(
   return changed ? { part: cleanedPart, changed } : { part, changed: false };
 }
 
+function stripAllProviderMetadataFromPart(part: unknown): SanitizePartResult {
+  if (!isRecord(part)) return { part, changed: false };
+
+  let hasMetadata = false;
+  for (const key of PROVIDER_METADATA_KEYS) {
+    if (hasOwn(part, key)) {
+      hasMetadata = true;
+      break;
+    }
+  }
+  if (!hasMetadata) return { part, changed: false };
+
+  const cleanedPart = { ...part };
+  for (const key of PROVIDER_METADATA_KEYS) {
+    delete cleanedPart[key];
+  }
+  return { part: cleanedPart, changed: true };
+}
+
+/**
+ * Strips all client-unused `*ProviderMetadata` fields from message parts.
+ * Use ONLY for client-facing queries — backend model history needs provider
+ * metadata for Anthropic/Gemini/OpenAI multi-turn prompt continuity.
+ */
+export function stripProviderMetadataFromParts<T extends unknown[]>(
+  parts: T,
+): T {
+  let changed = false;
+  const nextParts: unknown[] = [];
+
+  for (const part of parts) {
+    const result = stripAllProviderMetadataFromPart(part);
+    if (result.changed) changed = true;
+    nextParts.push(result.part);
+  }
+
+  return changed ? (nextParts as T) : parts;
+}
+
 export function stripOpenRouterReasoningMetadataFromParts<T extends unknown[]>(
   parts: T,
 ): T {

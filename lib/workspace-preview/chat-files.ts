@@ -1,4 +1,5 @@
 import type { FilePart } from "@/types/file";
+import { extractFileReadContent } from "@/lib/utils/file-read-content";
 
 export type CapturedFile = {
   id: string;
@@ -159,7 +160,7 @@ export function collectChatFiles(
       if (action === "write")
         content = text(input.text ?? input.contents ?? input.content);
       else if (action === "read") {
-        content = text(output?.originalContent);
+        content = extractFileReadContent(output);
         // Older tool output can include formatting and truncation; keep it as captured.
         if (content === undefined) {
           content = text(output?.result?.content ?? output?.result);
