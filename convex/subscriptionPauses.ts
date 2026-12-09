@@ -873,7 +873,7 @@ export const markResumeFailed = mutation({
 /**
  * Operator-only release of an unresolved create after Stripe confirmed that
  * every request under its key ended without creating a subscription or
- * collecting payment (see docs/billing/pause-resume-reconciliation.md).
+ * collecting payment.
  *
  * Applies only to the exact authorized, unexpired claim taken after the
  * key's replay horizon and drain margin, by server time, so no sender can

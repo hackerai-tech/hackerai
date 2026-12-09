@@ -1,8 +1,6 @@
 # Egress attribution on the regional proxies
 
-Source for the proxy-side half of per-workspace SOCKS attribution. The
-application side, configuration and rollout are described in
-[Cloud network access](../../docs/cloud-network-access.md#per-workspace-attribution).
+Source for the proxy-side half of per-workspace SOCKS attribution.
 
 - `pam_hackerai_egress.c`: PAM module for Dante's native `pam.username`
   method. It validates attributed credentials with the region's HMAC key and
@@ -99,7 +97,27 @@ attribution does not replace them.
 
 The module reads its key on each authentication, so replacing the key file
 applies without a restart. Changing a region's key, however, invalidates
-every credential already issued with it (see Rollback in the linked document).
+every credential already issued with it (see Rollback below).
+
+## Rollback
+
+A workspace keeps the egress identity it was given.
+
+- To stop new attribution, clear `E2B_EGRESS_ATTRIBUTION_USERS` and set
+  `E2B_EGRESS_ATTRIBUTION_ENABLED=false` (or leave it unset). Either path alone
+  still enrolls users. Attributed workspaces stay pinned and keep working while
+  the keys remain configured in the web server, the Agent worker and the
+  proxies.
+- Removing or changing a region's key, or returning Dante to its `username`
+  method, makes every attributed workspace in that region unusable. A change on
+  the proxy rejects their existing credentials at the next connection. A change
+  only in the application leaves running sandboxes connecting with the proxy's
+  old key until the next workspace acquisition, which rejects the mismatched
+  identity. Nothing is deleted or opened to direct egress; restoring the
+  previous key and configuration restores them. Moving attributed workspaces
+  back to the shared credential needs a deliberate, reviewed migration.
+- To stop alerts, set `E2B_EGRESS_BURST_ALERTS_ENABLED=false`. Stopping the
+  collector does not affect traffic.
 
 ## Collector guarantees
 
@@ -121,5 +139,4 @@ fails on any reported dropped events or batches.
 
 The collector logs a fixed-field line to its own journal at startup, on each
 deferred upload and once when uploads recover, with the oldest pending minute
-and its age. See
-[Missing heartbeat](../../docs/cloud-network-access.md#missing-heartbeat).
+and its age.

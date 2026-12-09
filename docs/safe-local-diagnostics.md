@@ -60,12 +60,8 @@ content in an exception. The default three-second deadline bounds the returned
 result; it cannot forcibly cancel a browser tool already executing. It never
 starts another browser read after returning, retries, or mutates the page.
 
-The machine-local Production QA bridge can re-export `diagnoseLogin` from a
-reviewed copy installed beside `credentials.mjs` as `login-diagnostics.mjs`.
-Keep that copy independent of disposable worktrees, compare its SHA-256 against
-the reviewed source after installing, and retain the existing credential bridge
-and signed Keychain helper identity. The local Production login skill owns
-sign-in; this module only observes coarse state.
+Sign-in belongs to the caller's login workflow; this module only observes
+coarse state.
 
 ## Verification
 

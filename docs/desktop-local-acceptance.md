@@ -11,8 +11,8 @@ below; starting the runner alone is not acceptance evidence.
 
 ## Prepare an isolated checkout
 
-1. Verify the host and graphical access. On the Mac mini, use the native macOS
-   app. Preserve the installed app, existing changes, and unrelated services.
+1. Verify the host and graphical access, and use the native app. Preserve the
+   installed app, existing changes, and unrelated services.
 2. Read the checkout's AGENTS.md, root README/package scripts, and Desktop
    README/package scripts/Tauri configuration. Scripts and configuration in the
    tested commit are authoritative if documentation disagrees.
@@ -260,10 +260,10 @@ guest `localhost` refers to Windows, not the host. Do not broaden host service
 bindings or substitute Production to make the guest connect.
 
 Before calling the VM reusable, verify a normal shutdown and restart preserve
-the tools and test results. Create backups only with the VM fully shut down,
-keeping disk, TPM and UEFI state together. If the graphics device does not
-support suspend snapshots, use a powered-off backup. Retain task-owned test
-logs and report any installer, service or acceptance step left unfinished.
+the tools and test results. Do not create backups, clones or snapshots of a QA
+VM. If it becomes unusable, rebuild it from official media using this section.
+Retain task-owned test logs and report any installer, service or acceptance
+step left unfinished.
 
 ## Record results and leave a reviewable state
 
