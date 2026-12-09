@@ -3,12 +3,17 @@ import { NextRequest, NextResponse } from "next/server";
 import type { UIMessagePart } from "ai";
 
 import { getUserID } from "@/lib/auth/get-user-id";
-import { getChatById, saveMessage, updateChat } from "@/lib/db/actions";
+import {
+  getChatStatusForBackend,
+  saveMessage,
+  updateChat,
+} from "@/lib/db/actions";
 import { ChatSDKError } from "@/lib/errors";
 import { hasVisibleAssistantContent } from "@/lib/chat/abort-persistence";
 import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import { verifyAgentRunCorrelationToken } from "@/lib/api/agent-run-correlation";
+import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "@/lib/api/trigger-run-retrieve";
 
 import { CLIENT_SAVED_FINISH_REASON } from "@/lib/chat/stop-conditions";
 const MAX_PARTIAL_SAVE_BODY_BYTES = 4 * 1024 * 1024;
@@ -301,7 +306,7 @@ export const createAgentPartialSavePost =
       stage = "parse_request";
       body = await parsePartialSaveBody(req);
       stage = "chat_lookup";
-      const chat = await getChatById({ id: body.chatId });
+      const chat = await getChatStatusForBackend({ id: body.chatId });
       if (!chat || chat.user_id !== userId) {
         throw new ChatSDKError("forbidden:chat");
       }
@@ -325,7 +330,10 @@ export const createAgentPartialSavePost =
       let statusDeadline: ReturnType<typeof setTimeout> | undefined;
       try {
         const run = await Promise.race([
-          runs.retrieve(body.triggerRunId, { retry: { maxAttempts: 1 } }),
+          runs.retrieve(body.triggerRunId, {
+            retry: { maxAttempts: 1 },
+            ...SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS,
+          }),
           new Promise<never>((_, reject) => {
             statusDeadline = setTimeout(
               () => reject(new Error("Run status deadline")),

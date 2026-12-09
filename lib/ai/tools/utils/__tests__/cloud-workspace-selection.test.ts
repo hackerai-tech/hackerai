@@ -6,7 +6,7 @@ import {
 } from "../cloud-workspace-selection";
 import {
   getActiveTriggerRunsForUser,
-  getChatById,
+  getChatStatusForBackend,
   setActiveTriggerRun,
 } from "@/lib/db/actions";
 import { listActiveSubagentsForUser } from "@/lib/db/subagents";
@@ -21,7 +21,7 @@ jest.mock("@e2b/code-interpreter", () => ({
 }));
 jest.mock("@/lib/db/actions", () => ({
   getActiveTriggerRunsForUser: jest.fn(),
-  getChatById: jest.fn(),
+  getChatStatusForBackend: jest.fn(),
   setActiveTriggerRun: jest.fn(),
 }));
 jest.mock("@trigger.dev/sdk", () => ({
@@ -219,7 +219,7 @@ describe("with an attached parent run", () => {
         : [],
       hasMore: false,
     }));
-    jest.mocked(getChatById).mockImplementation(
+    jest.mocked(getChatStatusForBackend).mockImplementation(
       async () =>
         ({
           id: "chat-1",

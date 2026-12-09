@@ -90,6 +90,7 @@ jest.mock("@/lib/db/actions", () => ({
     return { runs: runs.slice(0, 100), hasMore: runs.length > 100 };
   },
   getChatById: (args: { id: string }) => mockGetChat(args),
+  getChatStatusForBackend: (args: { id: string }) => mockGetChat(args),
   setActiveTriggerRun: (args: Parameters<typeof mockSetActiveTriggerRun>[0]) =>
     mockSetActiveTriggerRun(args),
 }));

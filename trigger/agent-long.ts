@@ -208,7 +208,7 @@ import {
   getUserCustomization,
   persistAgentApprovalGrant,
   getMessagesByChatId,
-  getChatById,
+  getChatStatusForBackend,
   getCurrentAgentEntitlementContext,
   prepareForNewStream,
   recordAgentCompactionTally,
@@ -3060,7 +3060,7 @@ export const agentLongTask = task({
 
               await assertUserCanMakeCostIncurringRequest(userId);
 
-              const currentChat = await getChatById({ id: chatId });
+              const currentChat = await getChatStatusForBackend({ id: chatId });
               const pendingRequest = currentChat?.active_agent_approval_request;
               if (
                 !currentChat ||
@@ -3162,7 +3162,7 @@ export const agentLongTask = task({
                   "The current entitlement context differs from the run start.",
                 );
               }
-              const currentChat = await getChatById({ id: chatId });
+              const currentChat = await getChatStatusForBackend({ id: chatId });
               if (
                 !currentChat ||
                 currentChat.user_id !== userId ||
@@ -3271,7 +3271,7 @@ export const agentLongTask = task({
                 );
               }
 
-              const currentChat = await getChatById({ id: chatId });
+              const currentChat = await getChatStatusForBackend({ id: chatId });
               if (
                 !currentChat ||
                 currentChat.user_id !== userId ||

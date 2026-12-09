@@ -11,6 +11,7 @@ import {
 } from "@/lib/experiments/abliteration-history";
 
 import { api } from "@/convex/_generated/api";
+import type { FunctionReturnType } from "convex/server";
 import { ChatSDKError } from "../errors";
 import { abortableDelay } from "@/lib/utils/abortable-delay";
 import { createServiceConvexClient } from "./service-client";
@@ -461,7 +462,8 @@ const getRetryableReasonForDatabaseOperation = (
 ): string | undefined => {
   if (
     operation === "messages.getMessagesPageForBackend" ||
-    operation === "chats.getChatById"
+    operation === "chats.getChatById" ||
+    operation === "chats.getChatStatusForBackend"
   ) {
     return getRetryableReadErrorReason(error);
   }
@@ -707,6 +709,7 @@ const getMessagesPageForBackendWithRetry = async ({
   chatId,
   userId,
   paginationOpts,
+  stopAtMessageId,
   mode,
   regenerate,
   newMessagesCount,
@@ -715,6 +718,7 @@ const getMessagesPageForBackendWithRetry = async ({
   chatId: string;
   userId: string;
   paginationOpts: { numItems: number; cursor: string | null };
+  stopAtMessageId?: string;
   mode?: ChatMode;
   regenerate: boolean;
   newMessagesCount: number;
@@ -725,6 +729,7 @@ const getMessagesPageForBackendWithRetry = async ({
     chatId,
     userId,
     paginationOpts,
+    ...(stopAtMessageId ? { stopAtMessageId } : {}),
   };
 
   for (let attemptIndex = 0; ; attemptIndex++) {
@@ -768,10 +773,13 @@ const getMessagesPageForBackendWithRetry = async ({
   }
 };
 
-export async function getChatById(
-  { id }: { id: string },
+async function queryChatDocumentWithRetry<T>(
+  operation: "chats.getChatById" | "chats.getChatStatusForBackend",
+  queryRef:
+    typeof api.chats.getChatById | typeof api.chats.getChatStatusForBackend,
+  id: string,
   scope?: ConvexCallScope,
-) {
+): Promise<T> {
   let lastRetryReason: string | undefined;
   const reportRetryResult = (
     outcome: "read_succeeded" | "retry_exhausted" | "non_retryable_error",
@@ -787,7 +795,7 @@ export async function getChatById(
           event: "chat_fetch_retry_result",
           service: "chat-handler",
           timestamp: new Date().toISOString(),
-          db_operation: "chats.getChatById",
+          db_operation: operation,
           outcome,
           attempts,
           retry_reason: lastRetryReason,
@@ -811,9 +819,9 @@ export async function getChatById(
     const client = scope?.client ?? getConvexClient();
     for (let attemptIndex = 0; ; attemptIndex++) {
       try {
-        const chat = await client.query(api.chats.getChatById, queryArgs);
+        const chat = await client.query(queryRef, queryArgs);
         reportRetryResult("read_succeeded", attemptIndex + 1);
-        return chat;
+        return chat as T;
       } catch (error) {
         const retryReason = getRetryableReadErrorReason(error);
         const retryDelayMs = GET_CHAT_RETRY_DELAYS_MS[attemptIndex];
@@ -842,7 +850,7 @@ export async function getChatById(
             event: "chat_fetch_retry_scheduled",
             service: "chat-handler",
             timestamp: new Date().toISOString(),
-            db_operation: "chats.getChatById",
+            db_operation: operation,
             retry_reason: retryReason,
             attempt: attemptIndex + 1,
             next_attempt: attemptIndex + 2,
@@ -854,13 +862,32 @@ export async function getChatById(
       }
     }
   } catch (error) {
-    throw databaseError(
-      "chats.getChatById",
-      error,
-      { chat_id: id },
-      scope?.signal,
-    );
+    throw databaseError(operation, error, { chat_id: id }, scope?.signal);
   }
+}
+
+export async function getChatById(
+  { id }: { id: string },
+  scope?: ConvexCallScope,
+): Promise<FunctionReturnType<typeof api.chats.getChatById>> {
+  return queryChatDocumentWithRetry(
+    "chats.getChatById",
+    api.chats.getChatById,
+    id,
+    scope,
+  );
+}
+
+export async function getChatStatusForBackend(
+  { id }: { id: string },
+  scope?: ConvexCallScope,
+): Promise<FunctionReturnType<typeof api.chats.getChatStatusForBackend>> {
+  return queryChatDocumentWithRetry(
+    "chats.getChatStatusForBackend",
+    api.chats.getChatStatusForBackend,
+    id,
+    scope,
+  );
 }
 
 export async function getCurrentAgentEntitlementContext({
@@ -1856,6 +1883,7 @@ export async function getMessagesByChatId({
             chatId,
             userId,
             paginationOpts: { numItems: PAGE_SIZE, cursor },
+            stopAtMessageId: latestSummary?.summary_up_to_message_id,
             mode,
             regenerate: !!regenerate,
             newMessagesCount: newMessages.length,

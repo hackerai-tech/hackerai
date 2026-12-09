@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { runs, auth, ApiError } from "@trigger.dev/sdk";
 
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
-import { getChatById, setActiveTriggerRun } from "@/lib/db/actions";
+import { getChatStatusForBackend, setActiveTriggerRun } from "@/lib/db/actions";
 import { handleAgentRouteError } from "@/lib/api/agent-route-errors";
 import type { AgentApiEndpoint } from "@/lib/api/agent-endpoints";
 import {
@@ -14,6 +14,7 @@ import { createAgentRunCorrelationToken } from "@/lib/api/agent-run-correlation"
 
 import { recoverCrashedAgentRun } from "./agent-crash-recovery";
 import { AgentCrashRecoveryReplayLimitError } from "./agent-crash-recovery-error";
+import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "./trigger-run-retrieve";
 
 const TERMINAL_STATUSES = new Set([
   "COMPLETED",
@@ -69,7 +70,7 @@ export const createAgentResumeGet =
       }
 
       stage = "get_chat";
-      const chat = await getChatById({ id: chatId });
+      const chat = await getChatStatusForBackend({ id: chatId });
       if (!chat || chat.user_id !== userId) {
         return new NextResponse("Forbidden", { status: 403 });
       }
@@ -97,7 +98,10 @@ export const createAgentResumeGet =
       let runMetadata: unknown;
       try {
         stage = "retrieve_trigger_run";
-        const run = await runs.retrieve(runId);
+        const run = await runs.retrieve(
+          runId,
+          SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS,
+        );
         runStatus = run.status;
         runMetadata = run.metadata;
       } catch (err) {
@@ -167,7 +171,7 @@ export const createAgentResumeGet =
           // its terminal status. There is nothing to resume in that case; keep
           // a real replacement run distinct from successful cancellation.
           stage = "reconcile_terminal_trigger_run";
-          const latestChat = await getChatById({ id: chatId });
+          const latestChat = await getChatStatusForBackend({ id: chatId });
           if (!latestChat || latestChat.user_id !== userId) {
             return new NextResponse("Forbidden", { status: 403 });
           }

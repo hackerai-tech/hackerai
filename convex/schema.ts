@@ -580,7 +580,7 @@ export default defineSchema({
     chat_id: v.string(),
     revision: v.number(),
     started_at: v.number(),
-    payload: v.optional(v.string()),
+    payload: v.optional(v.union(v.string(), v.bytes())),
   }).index("by_chat_id", ["chat_id"]),
 
   chat_summaries: defineTable({

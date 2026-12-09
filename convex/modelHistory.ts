@@ -1,40 +1,22 @@
 import { v } from "convex/values";
-import { mutation, type MutationCtx } from "./lib/serviceFunctions";
+import { mutation } from "./lib/serviceFunctions";
 import { validateServiceKey } from "./lib/utils";
 import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
 
-/** Tombstone revisions fence in-flight writes after edits/regeneration. */
-export async function invalidateModelHistory(ctx: MutationCtx, chatId: string) {
-  const row = await ctx.db
-    .query("model_history")
-    .withIndex("by_chat_id", (q) => q.eq("chat_id", chatId))
-    .unique();
-  if (row)
-    await ctx.db.patch(row._id, {
-      revision: row.revision + 1,
-      payload: undefined,
-    });
-}
-
-/** True when it deleted the chat's row. */
-export async function deleteModelHistory(
-  ctx: MutationCtx,
-  chatId: string,
-): Promise<boolean> {
-  const row = await ctx.db
-    .query("model_history")
-    .withIndex("by_chat_id", (q) => q.eq("chat_id", chatId))
-    .unique();
-  if (row) await ctx.db.delete(row._id);
-  return row !== null;
-}
+export {
+  deleteModelHistory,
+  invalidateModelHistory,
+} from "./lib/modelHistoryHelpers";
 
 // Backends use service authentication; no client or shared-chat snapshot exposes payloads.
 export const load = mutation({
   args: { serviceKey: v.string(), chatId: v.string(), userId: v.string() },
   returns: v.union(
     v.null(),
-    v.object({ revision: v.number(), payload: v.union(v.string(), v.null()) }),
+    v.object({
+      revision: v.number(),
+      payload: v.union(v.string(), v.bytes(), v.null()),
+    }),
   ),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
@@ -70,14 +52,17 @@ export const save = mutation({
     userId: v.string(),
     revision: v.number(),
     startedAt: v.number(),
-    payload: v.string(),
+    payload: v.union(v.string(), v.bytes()),
   },
   returns: v.boolean(),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
     await assertUserCanAccessChatHistory(ctx, args.userId);
-    if (new TextEncoder().encode(args.payload).byteLength > 700_000)
-      return false;
+    const payloadByteLength =
+      typeof args.payload === "string"
+        ? new TextEncoder().encode(args.payload).byteLength
+        : args.payload.byteLength;
+    if (payloadByteLength > 700_000) return false;
     const chat = await ctx.db
       .query("chats")
       .withIndex("by_chat_id", (q) => q.eq("id", args.chatId))
