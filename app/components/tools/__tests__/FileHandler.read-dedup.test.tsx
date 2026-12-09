@@ -192,4 +192,34 @@ describe("FileHandler & file read deduplication", () => {
       partial: true,
     });
   });
+
+  it("preserves digit-pipe source text on a partial tail line after the token-truncation marker", () => {
+    const marker =
+      "\n\n[Content truncated due to size limit. Use line ranges to read in chunks]\n\n";
+    // Token cut removed the producer prefix "   696|" and left source text "123|literal 696".
+    const partialTailOutput = {
+      content:
+        "Text file: x.txt\nLatest content with line numbers:\n" +
+        "     1|123|literal 1" +
+        marker +
+        "123|literal 696\n   697|123|literal 697",
+    };
+
+    expect(extractFileReadContent(partialTailOutput)).toBe(
+      `123|literal 1${marker}123|literal 696\n123|literal 697`,
+    );
+
+    // When the tail starts on a complete padded producer line, still strip that line's prefix.
+    const completeTailOutput = {
+      content:
+        "Text file: x.txt\nLatest content with line numbers:\n" +
+        "     1|123|literal 1" +
+        marker +
+        "   696|123|literal 696\n   697|123|literal 697",
+    };
+
+    expect(extractFileReadContent(completeTailOutput)).toBe(
+      `123|literal 1${marker}123|literal 696\n123|literal 697`,
+    );
+  });
 });

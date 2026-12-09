@@ -4,7 +4,10 @@ const TOO_LARGE_FILE_HEADER_RE =
   /^Text file: [^\n]*\nFile is too large to read in full\b/;
 const RANGE_TRUNCATED_NOTICE_RE =
   /\n\n\[Range output truncated at [^\n\]]+\. Request a narrower line range to continue\.\]$/;
+const TOKEN_TRUNCATION_MARKER =
+  "\n\n[Content truncated due to size limit. Use line ranges to read in chunks]\n\n";
 const LINE_NUMBER_PREFIX_RE = /^[ \t]*\d+\|/;
+const PRODUCER_LINE_NUMBER_RE = /^[ \t]*(\d+)\|/;
 
 /**
  * Strips at most one horizontal line-number prefix per LF-delimited line so
@@ -16,6 +19,45 @@ function stripLineNumberPrefixes(body: string): string {
     .split("\n")
     .map((line) => line.replace(LINE_NUMBER_PREFIX_RE, ""))
     .join("\n");
+}
+
+/**
+ * Strips line-number prefixes from a `file` `read` body while preserving the
+ * first partial fragment after a token-truncation marker so source text like
+ * `123|literal` is not misidentified as a line-number prefix.
+ */
+function stripNumberedReadBody(body: string): string {
+  const markerIndex = body.indexOf(TOKEN_TRUNCATION_MARKER);
+  if (markerIndex === -1) {
+    return stripLineNumberPrefixes(body);
+  }
+
+  const head = body.slice(0, markerIndex);
+  const tail = body.slice(markerIndex + TOKEN_TRUNCATION_MARKER.length);
+  const tailLines = tail.split("\n");
+
+  if (tailLines.length > 0) {
+    // Only strip tailLines[0] if it carries the exact padded producer prefix
+    // preceding tailLines[1]; otherwise treat it as a partial tail fragment
+    // whose producer prefix was already removed by the token cut.
+    const nextMatch =
+      tailLines.length >= 2 ? PRODUCER_LINE_NUMBER_RE.exec(tailLines[1]) : null;
+    const nextLineNumber = nextMatch ? Number.parseInt(nextMatch[1], 10) : NaN;
+    const expectedPrevPrefix =
+      Number.isFinite(nextLineNumber) && nextLineNumber > 1
+        ? `${String(nextLineNumber - 1).padStart(6)}|`
+        : null;
+
+    if (expectedPrevPrefix && tailLines[0].startsWith(expectedPrevPrefix)) {
+      tailLines[0] = tailLines[0].slice(expectedPrevPrefix.length);
+    }
+
+    for (let i = 1; i < tailLines.length; i += 1) {
+      tailLines[i] = tailLines[i].replace(LINE_NUMBER_PREFIX_RE, "");
+    }
+  }
+
+  return `${stripLineNumberPrefixes(head)}${TOKEN_TRUNCATION_MARKER}${tailLines.join("\n")}`;
 }
 
 /**
@@ -63,7 +105,7 @@ export function extractFileReadContent(output: unknown): string | undefined {
     const body = content
       .replace(NUMBERED_FILE_HEADER_RE, "")
       .replace(RANGE_TRUNCATED_NOTICE_RE, "");
-    return stripLineNumberPrefixes(body);
+    return stripNumberedReadBody(body);
   }
 
   if (LINE_NUMBER_PREFIX_RE.test(content)) {
