@@ -13,10 +13,7 @@ export const load = mutation({
   args: { serviceKey: v.string(), chatId: v.string(), userId: v.string() },
   returns: v.union(
     v.null(),
-    v.object({
-      revision: v.number(),
-      payload: v.union(v.string(), v.bytes(), v.null()),
-    }),
+    v.object({ revision: v.number(), payload: v.union(v.string(), v.null()) }),
   ),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
@@ -52,17 +49,14 @@ export const save = mutation({
     userId: v.string(),
     revision: v.number(),
     startedAt: v.number(),
-    payload: v.union(v.string(), v.bytes()),
+    payload: v.string(),
   },
   returns: v.boolean(),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
     await assertUserCanAccessChatHistory(ctx, args.userId);
-    const payloadByteLength =
-      typeof args.payload === "string"
-        ? new TextEncoder().encode(args.payload).byteLength
-        : args.payload.byteLength;
-    if (payloadByteLength > 700_000) return false;
+    if (new TextEncoder().encode(args.payload).byteLength > 700_000)
+      return false;
     const chat = await ctx.db
       .query("chats")
       .withIndex("by_chat_id", (q) => q.eq("id", args.chatId))

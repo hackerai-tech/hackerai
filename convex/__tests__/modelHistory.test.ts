@@ -106,33 +106,4 @@ describe("backend model history lifecycle", () => {
       }),
     ).toBe(false);
   });
-
-  it("persists gzipped ArrayBuffer payloads and enforces the 700 KB binary size ceiling", async () => {
-    const db = database();
-    const first = await invoke(load, db.ctx, owner);
-    const compressed = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02])
-      .buffer;
-
-    expect(
-      await invoke(save, db.ctx, {
-        ...owner,
-        revision: first.revision,
-        startedAt: 1,
-        payload: compressed,
-      }),
-    ).toBe(true);
-
-    const loaded = await invoke(load, db.ctx, owner);
-    expect(loaded.payload).toBe(compressed);
-
-    const oversized = new ArrayBuffer(700_001);
-    expect(
-      await invoke(save, db.ctx, {
-        ...owner,
-        revision: loaded.revision,
-        startedAt: 2,
-        payload: oversized,
-      }),
-    ).toBe(false);
-  });
 });

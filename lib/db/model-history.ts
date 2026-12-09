@@ -1,5 +1,4 @@
 import "server-only";
-import { types } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { makeFunctionReference } from "convex/server";
 import { getConvexClient } from "./convex-client";
@@ -9,10 +8,15 @@ import {
 } from "@/lib/chat/model-history";
 
 type Owner = { serviceKey: string; chatId: string; userId: string };
-type StoredModelHistoryPayload = string | ArrayBuffer | null;
+type StoredModelHistoryPayload = string | null;
 
-// Convex JSON-encodes `v.bytes()` over HTTP as `{"$bytes":"<base64>"}`.
-const CONVEX_BYTES_JSON_WRAPPER_BYTES = '{"$bytes":""}'.length;
+/**
+ * Versioned string prefix for gzip+base64 model history stored inside the
+ * existing `v.string()` Convex column. Keeps `convex/schema.ts` unchanged for
+ * instant rollback, stays smaller on the Convex HTTP JSON wire than `v.bytes()`
+ * (`{"$bytes":"..."}`), and degrades to a clean cache miss on older workers.
+ */
+export const MODEL_HISTORY_GZIP_PREFIX = "gz1:";
 
 export const MODEL_HISTORY_DEADLINE_MS = 1500;
 export class ModelHistoryTimeoutError extends Error {
@@ -39,61 +43,44 @@ async function withHistoryDeadline<T>(work: Promise<T>): Promise<T> {
 }
 
 /**
- * Gzip-compresses serialized model history into a standalone `ArrayBuffer` for
- * Convex `v.bytes()` storage whenever the wire-encoded compressed form is
- * smaller than the plain UTF-8 string. Tiny payloads stay plain UTF-8 strings.
+ * Gzip-compresses serialized model history into a `"gz1:<base64>"` string for
+ * Convex storage whenever the encoded string is smaller than the plain UTF-8
+ * JSON payload. Tiny payloads stay plain UTF-8 JSON strings.
  */
-export function encodeModelHistoryPayload(
-  rawJson: string,
-): string | ArrayBuffer {
+export function encodeModelHistoryPayload(rawJson: string): string {
   const rawBuffer = Buffer.from(rawJson, "utf8");
   const compressed = gzipSync(rawBuffer);
-  const wireCompressedBytes =
-    Math.ceil(compressed.byteLength / 3) * 4 + CONVEX_BYTES_JSON_WRAPPER_BYTES;
-  if (
-    compressed.byteLength < rawBuffer.byteLength &&
-    wireCompressedBytes < rawBuffer.byteLength
-  ) {
-    // Copy into a fresh, exact-length current-realm ArrayBuffer so Node's
-    // pooled Buffer backing slab is never exposed and `instanceof ArrayBuffer`
-    // holds in Convex's value serializer.
-    const exact = new Uint8Array(compressed.byteLength);
-    exact.set(compressed);
-    return exact.buffer;
+  const encoded = `${MODEL_HISTORY_GZIP_PREFIX}${compressed.toString("base64")}`;
+  if (encoded.length < rawBuffer.byteLength) {
+    return encoded;
   }
   return rawJson;
 }
 
 /**
- * Transparently decodes either a gzipped `ArrayBuffer` (`v.bytes()`) or a
- * legacy uncompressed UTF-8 JSON string. Fails closed (returns `null`) on
- * corrupt data or decompressed payloads exceeding `MODEL_HISTORY_MAX_BYTES`.
+ * Transparently decodes either a `"gz1:<base64>"` gzip string or a legacy
+ * uncompressed UTF-8 JSON string. Fails closed (returns `null`) on corrupt data
+ * or decompressed payloads exceeding `MODEL_HISTORY_MAX_BYTES`.
  */
 export function decodeModelHistoryPayload(
-  payload: StoredModelHistoryPayload | ArrayBufferView,
+  payload: StoredModelHistoryPayload,
 ): string | null {
   if (payload === null) return null;
-  if (typeof payload === "string") return payload;
-  if (payload instanceof ArrayBuffer || types.isArrayBuffer(payload)) {
-    try {
-      return gunzipSync(new Uint8Array(payload), {
-        maxOutputLength: MODEL_HISTORY_MAX_BYTES,
-      }).toString("utf8");
-    } catch {
-      return null;
-    }
+  if (typeof payload !== "string") return null;
+  if (!payload.startsWith(MODEL_HISTORY_GZIP_PREFIX)) {
+    return payload;
   }
-  if (ArrayBuffer.isView(payload)) {
-    try {
-      return gunzipSync(
-        new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength),
-        { maxOutputLength: MODEL_HISTORY_MAX_BYTES },
-      ).toString("utf8");
-    } catch {
-      return null;
-    }
+  try {
+    const compressed = Buffer.from(
+      payload.slice(MODEL_HISTORY_GZIP_PREFIX.length),
+      "base64",
+    );
+    return gunzipSync(compressed, {
+      maxOutputLength: MODEL_HISTORY_MAX_BYTES,
+    }).toString("utf8");
+  } catch {
+    return null;
   }
-  return null;
 }
 
 const loadReference = makeFunctionReference<
@@ -106,7 +93,7 @@ const saveReference = makeFunctionReference<
   Owner & {
     revision: number;
     startedAt: number;
-    payload: string | ArrayBuffer;
+    payload: string;
   },
   boolean
 >("modelHistory:save");

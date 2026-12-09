@@ -705,6 +705,29 @@ type MessagesPageForBackendResult = {
   continueCursor: string | null;
 };
 
+const isExtraStopAtMessageIdValidationError = (error: unknown): boolean => {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  return (
+    message.includes("stopAtMessageId") &&
+    /ArgumentValidationError|extra field/i.test(message)
+  );
+};
+
+const isMissingConvexFunctionError = (error: unknown): boolean => {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  return /Could not find public function/i.test(message);
+};
+
 const getMessagesPageForBackendWithRetry = async ({
   chatId,
   userId,
@@ -724,21 +747,33 @@ const getMessagesPageForBackendWithRetry = async ({
   newMessagesCount: number;
   retryBudget: { used: number };
 }): Promise<MessagesPageForBackendResult> => {
-  const queryArgs = {
-    serviceKey,
-    chatId,
-    userId,
-    paginationOpts,
-    ...(stopAtMessageId ? { stopAtMessageId } : {}),
-  };
+  let activeStopAtMessageId = stopAtMessageId;
 
   for (let attemptIndex = 0; ; attemptIndex++) {
+    const queryArgs = {
+      serviceKey,
+      chatId,
+      userId,
+      paginationOpts,
+      ...(activeStopAtMessageId
+        ? { stopAtMessageId: activeStopAtMessageId }
+        : {}),
+    };
     try {
       return await getConvexClient().query(
         api.messages.getMessagesPageForBackend,
         queryArgs,
       );
     } catch (error) {
+      if (
+        activeStopAtMessageId &&
+        isExtraStopAtMessageIdValidationError(error)
+      ) {
+        // Deploy-skew guard: if Trigger deploys ahead of Convex, retry without
+        // the optional stopAtMessageId parameter rather than failing the turn.
+        activeStopAtMessageId = undefined;
+        continue;
+      }
       const retryReason = getRetryableReadErrorReason(error);
       const retryDelayMs = GET_MESSAGES_PAGE_RETRY_DELAYS_MS[retryBudget.used];
       if (!retryReason || retryDelayMs === undefined) {
@@ -882,12 +917,94 @@ export async function getChatStatusForBackend(
   { id }: { id: string },
   scope?: ConvexCallScope,
 ): Promise<FunctionReturnType<typeof api.chats.getChatStatusForBackend>> {
-  return queryChatDocumentWithRetry(
-    "chats.getChatStatusForBackend",
-    api.chats.getChatStatusForBackend,
-    id,
-    scope,
-  );
+  try {
+    return await queryChatDocumentWithRetry(
+      "chats.getChatStatusForBackend",
+      api.chats.getChatStatusForBackend,
+      id,
+      scope,
+    );
+  } catch (error) {
+    // Deploy-skew guard: if Trigger deploys ahead of Convex, fall back to
+    // getChatById until chats:getChatStatusForBackend is live.
+    if (
+      isMissingConvexFunctionError(error) ||
+      isMissingConvexFunctionError((error as { cause?: unknown })?.cause)
+    ) {
+      const fullChat = await getChatById({ id }, scope);
+      if (!fullChat) return null;
+      return {
+        id: fullChat.id,
+        user_id: fullChat.user_id,
+        ...(fullChat.finish_reason !== undefined
+          ? { finish_reason: fullChat.finish_reason }
+          : {}),
+        ...(fullChat.last_run_finished_at !== undefined
+          ? { last_run_finished_at: fullChat.last_run_finished_at }
+          : {}),
+        ...(fullChat.active_stream_id !== undefined
+          ? { active_stream_id: fullChat.active_stream_id }
+          : {}),
+        ...(fullChat.active_trigger_run_id !== undefined
+          ? { active_trigger_run_id: fullChat.active_trigger_run_id }
+          : {}),
+        ...(fullChat.active_agent_approval_session_id !== undefined
+          ? {
+              active_agent_approval_session_id:
+                fullChat.active_agent_approval_session_id,
+            }
+          : {}),
+        ...(fullChat.active_agent_approval_pending !== undefined
+          ? {
+              active_agent_approval_pending:
+                fullChat.active_agent_approval_pending,
+            }
+          : {}),
+        ...(fullChat.active_agent_approval_request
+          ? {
+              active_agent_approval_request: {
+                approvalId: fullChat.active_agent_approval_request.approvalId,
+                toolCallId: fullChat.active_agent_approval_request.toolCallId,
+                ...(fullChat.active_agent_approval_request.sourceRunId !==
+                undefined
+                  ? {
+                      sourceRunId:
+                        fullChat.active_agent_approval_request.sourceRunId,
+                    }
+                  : {}),
+                ...(fullChat.active_agent_approval_request.sourceAgentId !==
+                undefined
+                  ? {
+                      sourceAgentId:
+                        fullChat.active_agent_approval_request.sourceAgentId,
+                    }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(fullChat.active_agent_user_wait
+          ? {
+              active_agent_user_wait: {
+                runId: fullChat.active_agent_user_wait.runId,
+                toolCallId: fullChat.active_agent_user_wait.toolCallId,
+                tokenId: fullChat.active_agent_user_wait.tokenId,
+                status: fullChat.active_agent_user_wait.status,
+              },
+            }
+          : {}),
+        ...(fullChat.canceled_at !== undefined
+          ? { canceled_at: fullChat.canceled_at }
+          : {}),
+        ...(fullChat.deletion_started_at !== undefined
+          ? { deletion_started_at: fullChat.deletion_started_at }
+          : {}),
+        ...(fullChat.default_model_slug !== undefined
+          ? { default_model_slug: fullChat.default_model_slug }
+          : {}),
+      };
+    }
+    throw error;
+  }
 }
 
 export async function getCurrentAgentEntitlementContext({

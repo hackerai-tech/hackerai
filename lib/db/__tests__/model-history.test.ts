@@ -10,6 +10,7 @@ import {
   loadModelHistory,
   saveModelHistory,
   MODEL_HISTORY_DEADLINE_MS,
+  MODEL_HISTORY_GZIP_PREFIX,
 } from "../model-history";
 import {
   MODEL_HISTORY_MAX_BYTES,
@@ -90,7 +91,7 @@ it("reports the local size limit without calling storage", async () => {
   expect(mockMutation).not.toHaveBeenCalled();
 });
 
-it("gzip-compresses large snapshots into standalone ArrayBuffers (~75-85%+ wire cut) and round-trips losslessly", async () => {
+it("gzip-compresses large snapshots into gz1:base64 strings (~75-85%+ wire cut) with zero schema change and round-trips losslessly", async () => {
   const snapshot: ModelHistorySnapshot = {
     version: 1,
     identity: "sha256:identity-1",
@@ -116,7 +117,7 @@ it("gzip-compresses large snapshots into standalone ArrayBuffers (~75-85%+ wire 
     ),
   };
 
-  let storedPayload: string | ArrayBuffer | null = null;
+  let storedPayload: string | null = null;
   mockMutation.mockImplementationOnce(async (_ref, args) => {
     storedPayload = args.payload;
     return true;
@@ -126,14 +127,14 @@ it("gzip-compresses large snapshots into standalone ArrayBuffers (~75-85%+ wire 
     saveModelHistory("chat", "user", 2, 100, snapshot),
   ).resolves.toBe("saved");
 
-  expect(storedPayload).toBeInstanceOf(ArrayBuffer);
+  expect(typeof storedPayload).toBe("string");
+  expect(storedPayload!.startsWith(MODEL_HISTORY_GZIP_PREFIX)).toBe(true);
   const rawBytes = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
-  const storedBytes = (storedPayload as unknown as ArrayBuffer).byteLength;
-  const convexWireBytes =
-    Math.ceil(storedBytes / 3) * 4 + '{"$bytes":""}'.length;
+  const wireBytes = Buffer.byteLength(storedPayload!, "utf8");
   // Compressed storage and JSON-wire bytes both cut by >80%.
-  expect(1 - storedBytes / rawBytes).toBeGreaterThan(0.8);
-  expect(1 - convexWireBytes / rawBytes).toBeGreaterThan(0.75);
+  expect(1 - wireBytes / rawBytes).toBeGreaterThan(0.8);
+  // Older workers calling parseModelHistory directly degrade cleanly to undefined (cache miss).
+  expect(parseModelHistory(storedPayload)).toBeUndefined();
 
   mockMutation.mockResolvedValueOnce({ revision: 3, payload: storedPayload });
   const loaded = await loadModelHistory("chat", "user");
@@ -149,8 +150,9 @@ it("keeps tiny snapshots as plain UTF-8 strings when gzip+base64 does not save b
     messages: [],
     system: "s",
   });
-  expect(typeof encodeModelHistoryPayload(tiny)).toBe("string");
-  expect(decodeModelHistoryPayload(tiny)).toBe(tiny);
+  const encoded = encodeModelHistoryPayload(tiny);
+  expect(encoded).toBe(tiny);
+  expect(decodeModelHistoryPayload(encoded)).toBe(tiny);
 });
 
 it("reads legacy uncompressed string rows transparently", async () => {
@@ -169,18 +171,16 @@ it("reads legacy uncompressed string rows transparently", async () => {
   expect(parseModelHistory(loaded?.payload ?? null)).toEqual(legacy);
 });
 
-it("fails closed on corrupt bytes or gzip payloads expanding past MODEL_HISTORY_MAX_BYTES", () => {
-  const corrupt = new Uint8Array([0x1f, 0x8b, 0xff, 0x00, 0xde, 0xad]).buffer;
-  expect(decodeModelHistoryPayload(corrupt)).toBeNull();
+it("fails closed on corrupt gz1 strings or gzip payloads expanding past MODEL_HISTORY_MAX_BYTES", () => {
+  expect(
+    decodeModelHistoryPayload(`${MODEL_HISTORY_GZIP_PREFIX}H4sI/wDe/w==`),
+  ).toBeNull();
 
   // Highly compressible payload exceeding MODEL_HISTORY_MAX_BYTES uncompressed
   const bombBuf = gzipSync(
     Buffer.alloc(MODEL_HISTORY_MAX_BYTES + 10_000, 0x41),
   );
-  const bombArrayBuffer = bombBuf.buffer.slice(
-    bombBuf.byteOffset,
-    bombBuf.byteOffset + bombBuf.byteLength,
-  );
-  expect(bombArrayBuffer.byteLength).toBeLessThan(10_000);
-  expect(decodeModelHistoryPayload(bombArrayBuffer)).toBeNull();
+  const bombEncoded = `${MODEL_HISTORY_GZIP_PREFIX}${bombBuf.toString("base64")}`;
+  expect(bombEncoded.length).toBeLessThan(15_000);
+  expect(decodeModelHistoryPayload(bombEncoded)).toBeNull();
 });
