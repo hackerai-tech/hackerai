@@ -13,7 +13,10 @@ import {
 } from "../DataStreamProvider";
 import { Messages } from "../Messages";
 import type { ChatMessage } from "@/types";
-import { mockLegendListScrollToIndex } from "../../../__mocks__/@legendapp/list-react";
+import {
+  mockLegendListRender,
+  mockLegendListScrollToIndex,
+} from "../../../__mocks__/@legendapp/list-react";
 import { ConvexError } from "convex/values";
 import { toast } from "sonner";
 
@@ -319,6 +322,46 @@ describe("Messages virtualized row invalidation", () => {
       "data-last-user-message-index",
       "2",
     );
+  });
+
+  it("gives each chat its own timeline keyExtractor so a closed chat's row sizes can be released", () => {
+    // LegendList keeps its item-size cache in a WeakMap keyed by keyExtractor.
+    // A function shared by every chat keeps closed chats' rows reachable.
+    const props = {
+      setMessages: jest.fn(),
+      onRegenerate: jest.fn(),
+      onRetry: jest.fn(),
+      onEditMessage: jest.fn(),
+      status: "ready" as const,
+      error: null,
+      scrollRef: createRef<HTMLElement>(),
+      contentRef: createRef<HTMLElement>(),
+      isMobile: true,
+    };
+    const lastKeyExtractor = () =>
+      mockLegendListRender.mock.lastCall?.[0].keyExtractor;
+    const { rerender, unmount } = render(
+      <DataStreamProvider>
+        <Messages {...props} chatId="chat-1" messages={messages} />
+      </DataStreamProvider>,
+    );
+    const firstChatKeyExtractor = lastKeyExtractor();
+    rerender(
+      <DataStreamProvider>
+        <Messages {...props} chatId="chat-1" messages={navigatorMessages} />
+      </DataStreamProvider>,
+    );
+    expect(lastKeyExtractor()).toBe(firstChatKeyExtractor);
+    unmount();
+
+    render(
+      <DataStreamProvider>
+        <Messages {...props} chatId="chat-2" messages={messages} />
+      </DataStreamProvider>,
+    );
+    const secondChatKeyExtractor = lastKeyExtractor();
+    expect(secondChatKeyExtractor).not.toBe(firstChatKeyExtractor);
+    expect(secondChatKeyExtractor({ id: "row-1" })).toBe("row-1");
   });
 
   it.each([false, true])(

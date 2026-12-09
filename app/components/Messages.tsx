@@ -86,8 +86,6 @@ type StickyElementRef =
       current?: HTMLElement | null;
     });
 
-const getTimelineRowKey = (row: ChatTimelineRow) => row.id;
-
 const PendingAgentReasoning = () => (
   <div
     aria-label="Thinking"
@@ -550,6 +548,9 @@ export const Messages = ({
     [onBranchMessage],
   );
 
+  // LegendList keys its item-size cache by keyExtractor. A per-mount function
+  // lets that cache, and the rows it holds, be collected after the chat closes.
+  const [getTimelineRowKey] = useState(() => (row: ChatTimelineRow) => row.id);
   const [timelineInstance, setTimelineInstance] =
     useState<LegendListRef | null>(null);
   const timelineInstanceRef = useRef<LegendListRef | null>(null);
