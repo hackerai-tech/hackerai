@@ -1,0 +1,83 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+
+reviews:
+  profile: "chill"
+  # Keep the CodeRabbit check status and a compact collapsible walkthrough while
+  # disabling extra LLM passes that add minutes of latency without finding bugs.
+  review_progress: true
+  commit_status: true
+  review_status: true
+  review_info: true
+  collapse_walkthrough: true
+  high_level_summary: false
+  changed_files_summary: true
+  sequence_diagrams: false
+  estimate_code_review_effort: false
+  assess_linked_issues: false
+  related_issues: false
+  related_prs: false
+  suggested_labels: false
+  suggested_reviewers: false
+  in_progress_fortune: false
+  poem: false
+  abort_on_close: true
+
+  # Exclude lockfiles, generated Convex types, vendored files, snapshots, and static assets.
+  path_filters:
+    - "!pnpm-lock.yaml"
+    - "!packages/**/pnpm-lock.yaml"
+    - "!packages/**/Cargo.lock"
+    - "!convex/_generated/**"
+    - "!third_party/**"
+    - "!docs/screenshots/**"
+    - "!public/**"
+    - "!**/*.snap"
+
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+
+  # PR title/description release receipts are reviewed directly; skip extra LLM check passes.
+  pre_merge_checks:
+    title:
+      mode: "off"
+    description:
+      mode: "off"
+    issue_assessment:
+      mode: "off"
+
+  # Disable tools that wait on GitHub Actions CI (`github-checks`), duplicate CI
+  # linters/security scans (ESLint, CodeQL), or add slow prose/style checks.
+  # Keep fast, high-signal tools CI does not already run (gitleaks, trufflehog,
+  # actionlint, zizmor, shellcheck, hadolint, clippy, ruff, osvScanner, ast-grep).
+  tools:
+    github-checks:
+      enabled: false
+    eslint:
+      enabled: false
+    biome:
+      enabled: false
+    oxc:
+      enabled: false
+    languagetool:
+      enabled: false
+    markdownlint:
+      enabled: false
+    vale:
+      enabled: false
+    reactDoctor:
+      enabled: false
+    semgrep:
+      enabled: false
+    opengrep:
+      enabled: false
+    presidio:
+      enabled: false
+    trivy:
+      enabled: false
+
+knowledge_base:
+  web_search:
+    enabled: false

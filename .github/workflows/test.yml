@@ -31,6 +31,8 @@ jobs:
       tooling: ${{ steps.plan.outputs.tooling }}
       tooling_suites: ${{ steps.plan.outputs.tooling_suites }}
       integrations: ${{ steps.plan.outputs.integrations }}
+      integration_suites: ${{ steps.plan.outputs.integration_suites }}
+      integration_needs_node: ${{ steps.plan.outputs.integration_needs_node }}
       security: ${{ steps.plan.outputs.security }}
       languages: ${{ steps.plan.outputs.languages }}
       coverage: ${{ steps.plan.outputs.coverage }}
@@ -58,7 +60,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
           persist-credentials: false
       - uses: ./.github/actions/setup-ci-deps
       - name: Lint relevant source without autofix
@@ -77,7 +79,21 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-ci-deps
+      - name: Restore TypeScript incremental cache
+        id: tsbuildinfo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tsconfig.tsbuildinfo
+          key: tsbuildinfo-v1-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json') }}-${{ github.sha }}
+          restore-keys: |
+            tsbuildinfo-v1-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json') }}-
       - run: pnpm typecheck
+      - name: Save TypeScript incremental cache on main
+        if: github.ref == 'refs/heads/main' && steps.tsbuildinfo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tsconfig.tsbuildinfo
+          key: tsbuildinfo-v1-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json') }}-${{ github.sha }}
       - run: pnpm skills:sync:strix:check
 
   jest:
@@ -93,7 +109,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ needs.changes.outputs.jest == 'related' && 0 || 1 }}
           persist-credentials: false
       - uses: ./.github/actions/setup-ci-deps
       - name: Run selected tests
@@ -131,19 +147,25 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-ci-deps
+        if: needs.changes.outputs.integration_needs_node == 'true'
       - name: Test pip bootstrap integrity
+        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'docker')
         run: python3 -B -m unittest discover -s docker -p 'test_pip_bootstrap.py' -v
 
       - name: Test benchmark controller lifecycle fences
+        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'benchmarks')
         run: python3 -B -m unittest discover -s scripts/benchmarks/controller -p 'test_*.py' -v
 
       - name: Test sandbox decoder package integrity
+        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'docker')
         run: python3 -B -m unittest discover -s docker -p 'test_brotli.py' -v
 
       - name: Test sandbox scanner archive integrity
+        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'docker')
         run: python3 -B -m unittest discover -s docker -p 'test_trivy.py' -v
 
       - name: Verify native Linux scanner release and offline finding
+        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'docker')
         run: |
           sudo sh docker/install_trivy.sh
           fixture=$(mktemp -d)
@@ -161,6 +183,7 @@ jobs:
           PYTHON
 
       - name: Verify egress attribution with distro Dante and PAM
+        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'egress')
         timeout-minutes: 8
         # Only scripts/egress is the build context; the test run has no network.
         run: |
@@ -168,24 +191,29 @@ jobs:
           docker run --rm --network none hackerai-egress-attribution-test
 
       - name: Verify build compiler isolation and failure gate
+        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'build')
         run: node --test scripts/build.test.mjs
 
       - name: Verify Debian post-install helpers cannot hang installation
+        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'desktop-linux')
         run: node --test packages/desktop/src-tauri/scripts/deb-postinstall.test.mjs
 
       - name: Test Linux AppImage child library isolation
+        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'desktop-linux')
         run: |
           rustc --edition 2021 --test packages/desktop/src-tauri/src/child_environment.rs -o "$RUNNER_TEMP/appimage-child-environment-tests"
           "$RUNNER_TEMP/appimage-child-environment-tests"
 
       - name: Install Redis
+        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'redis')
         timeout-minutes: 5
         run: |
           bash .github/scripts/prefer-ubuntu-apt-mirror.sh
           sudo apt-get update -qq
-          sudo apt-get install -y redis-server
+          sudo apt-get install -y --no-install-recommends redis-server
 
       - name: Verify usage and Cloud recovery transactions against Redis
+        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'redis')
         run: |
           node scripts/verify-paid-usage-ledger.mjs
           node scripts/verify-cloud-recovery-admission.mjs
@@ -213,6 +241,7 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.language == 'go' && 'autobuild' || 'none' }}
+          config-file: ./.github/codeql/codeql-config.yml
       - uses: github/codeql-action/autobuild@33d7b85da1a04171e211befe2c739303b9a4c066 # v4
         if: matrix.language == 'go'
       - uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4

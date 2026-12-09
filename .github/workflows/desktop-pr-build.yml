@@ -107,7 +107,7 @@ jobs:
           run_install: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 20
+          node-version: 22.23.4
           cache: pnpm
       - name: Install Rust stable (Linux, Windows)
         if: runner.os != 'macOS'
@@ -179,7 +179,9 @@ jobs:
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev xdg-utils patchelf
       - name: Install Desktop dependencies
         working-directory: packages/desktop
-        run: pnpm install --frozen-lockfile
+        env:
+          HUSKY: "0"
+        run: pnpm install --frozen-lockfile --prefer-offline
       # Build the production binary and installers without release credentials.
       # These artifacts are for build validation, never updater publication.
       - name: Compile and package HackerAI Desktop

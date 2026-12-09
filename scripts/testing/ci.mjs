@@ -20,7 +20,7 @@ export function jestArgs({ mode, shard, coverage, paths }) {
     Number(shard[0]) > Number(shard[2])
   )
     throw new Error("Invalid Jest execution plan");
-  const args = ["--ci", "--maxWorkers=2", `--shard=${shard}`];
+  const args = ["--ci", "--maxWorkers=4", `--shard=${shard}`];
   if (coverage) args.push("--coverage");
   if (mode === "related") {
     if (!Array.isArray(paths) || !paths.length)
