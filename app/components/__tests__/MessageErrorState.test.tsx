@@ -403,9 +403,7 @@ describe("MessageErrorState", () => {
         ),
       );
       await waitFor(() =>
-        expect(
-          screen.queryByRole("button", { name: "Purchase" }),
-        ).not.toBeInTheDocument(),
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
       );
       expect(mockConvexAction).toHaveBeenCalledWith(
         expect.objectContaining({

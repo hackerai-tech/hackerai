@@ -159,4 +159,47 @@ describe("TeamExtraUsageSection Desktop checkout", () => {
     expect(screen.getByText("$40.00")).toBeInTheDocument();
     expect(screen.queryByText("$5.00")).not.toBeInTheDocument();
   });
+
+  it("applies a save's reload even when a refresh on return fails", async () => {
+    const user = userEvent.setup();
+    let resolveSaveReload: (response: Response) => void = () => {};
+    let poolReads = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/purchase"))
+        return {
+          ok: true,
+          json: async () => ({ url: CHECKOUT_URL, checkoutSessionId: "cs" }),
+        } as Response;
+      if (init?.method === "POST") return { ok: true } as Response;
+      poolReads += 1;
+      if (poolReads === 2)
+        return new Promise<Response>((resolve) => {
+          resolveSaveReload = resolve;
+        });
+      if (poolReads === 3) throw new Error("offline");
+      return poolResponse(5);
+    });
+
+    render(<TeamExtraUsageSection />);
+    expect(await screen.findByText("$5.00")).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Buy team extra usage" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Purchase $30" }));
+    await waitFor(() => expect(mockOpenUrl).toHaveBeenCalled());
+
+    // A save's reload stalls; the admin returns meanwhile.
+    await user.click(screen.getByRole("switch"));
+    await waitFor(() => expect(poolReads).toBe(2));
+    fireEvent.focus(window);
+    expect(poolReads).toBe(2);
+
+    await act(async () => {
+      resolveSaveReload(poolResponse(40));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // The deferred refresh then runs, fails quietly, and changes nothing.
+    await waitFor(() => expect(poolReads).toBe(3));
+    expect(await screen.findByText("$40.00")).toBeInTheDocument();
+  });
 });

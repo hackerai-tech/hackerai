@@ -69,11 +69,20 @@ export const TeamExtraUsageSection = () => {
   const capturedBuyCtaImpressionRef = useRef(false);
   const checkoutOpenedInBrowserRef = useRef(false);
   const latestLoadRef = useRef(0);
+  const loadsInFlightRef = useRef(0);
+  const quietRefreshPendingRef = useRef(false);
 
-  const load = useCallback(async ({ quiet = false } = {}) => {
-    // A quiet refresh can overlap a save's reload; only the newest applies.
+  const load = useCallback(async ({ quiet = false } = {}): Promise<void> => {
+    // A quiet refresh waits for a running load rather than superseding it, so
+    // its failure can't discard a save's reload. It runs once that finishes.
+    if (quiet && loadsInFlightRef.current > 0) {
+      quietRefreshPendingRef.current = true;
+      return;
+    }
+    // A save's reload can overlap a quiet refresh; only the newest applies.
     const loadId = ++latestLoadRef.current;
     const isLatest = () => loadId === latestLoadRef.current;
+    loadsInFlightRef.current += 1;
     if (!quiet) {
       setLoading(true);
       setLoadError(false);
@@ -93,8 +102,13 @@ export const TeamExtraUsageSection = () => {
         setLoadError(true);
       }
     } finally {
+      loadsInFlightRef.current -= 1;
       // The newest load ends any spinner a superseded one started.
       if (isLatest()) setLoading(false);
+      if (loadsInFlightRef.current === 0 && quietRefreshPendingRef.current) {
+        quietRefreshPendingRef.current = false;
+        void load({ quiet: true });
+      }
     }
   }, []);
 
