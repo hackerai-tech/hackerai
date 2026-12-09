@@ -435,3 +435,53 @@ it.each([
     ).toBeEnabled();
   },
 );
+
+it("sends Range: bytes=0-262143 to preview large saved text files without aborting and trims split UTF-8", async () => {
+  const full = new TextEncoder().encode("log line café");
+  // Split trailing 2-byte UTF-8 sequence at Range boundary.
+  const partial = full.slice(0, full.byteLength - 1);
+  getUrl.mockResolvedValue("https://signed/huge.log");
+  const fetchMock = jest.fn(async () => ({
+    ok: true,
+    status: 206,
+    headers: new Headers({
+      "content-range": `bytes 0-${partial.byteLength - 1}/5242880`,
+      "content-length": String(partial.byteLength),
+    }),
+    body: {
+      getReader: () => {
+        let sent = false;
+        return {
+          read: async () =>
+            sent
+              ? { done: true }
+              : ((sent = true), { done: false, value: partial }),
+          cancel: async () => {},
+        };
+      },
+    },
+  }));
+  global.fetch = fetchMock as unknown as typeof fetch;
+
+  const [saved] = collectChatFiles([
+    {
+      id: "m",
+      role: "assistant",
+      fileDetails: [
+        { fileId: "huge-log", name: "huge.log", sizeBytes: 5 * 1024 * 1024 },
+      ],
+    },
+  ]);
+  render(<CapturedFilePreview file={saved} onClose={() => {}} />);
+
+  expect(await screen.findByText("log line caf")).toBeVisible();
+  expect(
+    screen.getByText(/Preview truncated to the first 256 KB/),
+  ).toBeVisible();
+  expect(fetchMock).toHaveBeenCalledWith(
+    "https://signed/huge.log",
+    expect.objectContaining({
+      headers: { Range: "bytes=0-262143" },
+    }),
+  );
+});

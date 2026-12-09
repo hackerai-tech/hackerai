@@ -3,10 +3,12 @@ import { processMessageFiles } from "../file-transform-utils";
 jest.mock("server-only", () => ({}));
 const mockConvexAction = jest.fn();
 const mockConvexQuery = jest.fn();
+const mockConvexMutation = jest.fn();
 jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: jest.fn(() => ({
     action: mockConvexAction,
     query: mockConvexQuery,
+    mutation: mockConvexMutation,
   })),
 }));
 
@@ -108,6 +110,8 @@ const fileUrlInfo = (
     name: string;
     auxiliaryVisionDescription: string;
     auxiliaryVisionModel: string;
+    imageValidated: boolean;
+    validatedMediaType: string;
   }> = {},
 ) => ({
   url,
@@ -120,6 +124,12 @@ const fileUrlInfo = (
   ...(overrides.auxiliaryVisionModel && {
     auxiliaryVisionModel: overrides.auxiliaryVisionModel,
   }),
+  ...(overrides.imageValidated !== undefined && {
+    imageValidated: overrides.imageValidated,
+  }),
+  ...(overrides.validatedMediaType !== undefined && {
+    validatedMediaType: overrides.validatedMediaType,
+  }),
 });
 
 describe("processMessageFiles image size guards", () => {
@@ -128,8 +138,9 @@ describe("processMessageFiles image size guards", () => {
   let consoleInfoSpy: jest.SpyInstance;
 
   beforeEach(() => {
-    mockConvexAction.mockResolvedValue([]);
-    mockConvexQuery.mockResolvedValue([]);
+    mockConvexAction.mockReset().mockResolvedValue([]);
+    mockConvexQuery.mockReset().mockResolvedValue([]);
+    mockConvexMutation.mockReset().mockResolvedValue(null);
     consoleWarnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
     consoleInfoSpy = jest.spyOn(console, "info").mockImplementation(() => {});
   });
@@ -1092,7 +1103,42 @@ describe("processMessageFiles image size guards", () => {
     expect(JSON.stringify(result.messages)).not.toContain("169.254.169.254");
   });
 
-  it("fetches ask-mode PDFs from the storage-resolved URL, not the client URL", async () => {
+  it("passes ask-mode HTTPS PDFs by storage-resolved signed URL without downloading or trusting the client URL", async () => {
+    mockConvexAction.mockResolvedValue([
+      fileUrlInfo("https://storage.example/trusted.pdf?X-Amz-Signature=sig", {
+        sizeBytes: 3 * 1024 * 1024,
+        mediaType: "application/pdf",
+        name: "trusted.pdf",
+      }),
+    ]);
+    const fetchSpy = jest.fn();
+    global.fetch = fetchSpy as any;
+
+    const result = await processMessageFiles(
+      makeMessage({
+        type: "file",
+        fileId: "file_pdf",
+        mediaType: "application/pdf",
+        name: "trusted.pdf",
+        size: 3 * 1024 * 1024,
+        url: "http://169.254.169.254/latest/meta-data",
+      }),
+      "ask",
+      "user123",
+      undefined,
+      "pro",
+    );
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(result.containsPdfFiles).toBe(true);
+    expect(result.messages[0].parts[1]).toMatchObject({
+      type: "file",
+      url: "https://storage.example/trusted.pdf?X-Amz-Signature=sig",
+    });
+    expect(JSON.stringify(result.messages)).not.toContain("169.254.169.254");
+  });
+
+  it("supports inlineAskPdfs base64 fallback from the storage-resolved URL, never the client URL", async () => {
     mockConvexAction.mockResolvedValue([
       fileUrlInfo("https://storage.example/trusted.pdf", {
         sizeBytes: 100,
@@ -1119,6 +1165,9 @@ describe("processMessageFiles image size guards", () => {
       "user123",
       undefined,
       "pro",
+      false,
+      undefined,
+      { inlineAskPdfs: true },
     );
 
     expect(fetchSpy).toHaveBeenCalledWith(
@@ -1134,6 +1183,219 @@ describe("processMessageFiles image size guards", () => {
       type: "file",
       url: "data:application/pdf;base64,AQID",
     });
+  });
+
+  it("validates unvalidated S3 images once, persists image_validated, and skips S3 downloads on repeat turns", async () => {
+    const previousServiceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
+    process.env.CONVEX_SERVICE_ROLE_KEY = "test-service-key";
+    try {
+      let downloadedBytes = 0;
+      const fetchSpy = jest.fn(async () => {
+        downloadedBytes += VALID_PNG_BYTES.byteLength;
+        return responseLike({ body: streamBody(VALID_PNG_BYTES) });
+      });
+      global.fetch = fetchSpy as any;
+
+      // Turn 1: image has not yet been validated in Convex; must download once and persist flag.
+      mockConvexAction.mockResolvedValueOnce([
+        fileUrlInfo("https://storage.example/photo.jpg", {
+          sizeBytes: 2 * 1024 * 1024,
+          mediaType: "image/jpeg",
+          name: "photo.jpg",
+        }),
+      ]);
+
+      const turn1 = await processMessageFiles(
+        makeMessage({
+          type: "file",
+          fileId: "file_img_1",
+          mediaType: "image/jpeg",
+          name: "photo.jpg",
+          // Client-supplied flag must never bypass server validation.
+          imageValidated: true,
+          validatedMediaType: "image/png",
+        }),
+        "agent",
+        "user123",
+        "/home/user/upload",
+        "pro",
+      );
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(downloadedBytes).toBe(VALID_PNG_BYTES.byteLength);
+      expect(turn1.messages[0].parts[1]).toMatchObject({
+        type: "file",
+        mediaType: "image/png",
+        url: "https://storage.example/photo.jpg",
+      });
+      expect(mockConvexMutation).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          serviceKey: "test-service-key",
+          userId: "user123",
+          fileId: "file_img_1",
+          validatedMediaType: "image/png",
+        }),
+      );
+
+      // Turn 2: Convex record now reports imageValidated === true; skip S3 download (0 bytes).
+      fetchSpy.mockClear();
+      mockConvexMutation.mockClear();
+      downloadedBytes = 0;
+      mockConvexAction.mockResolvedValueOnce([
+        fileUrlInfo("https://storage.example/photo.jpg", {
+          sizeBytes: 2 * 1024 * 1024,
+          mediaType: "image/jpeg",
+          name: "photo.jpg",
+          imageValidated: true,
+          validatedMediaType: "image/png",
+        }),
+      ]);
+
+      const turn2 = await processMessageFiles(
+        makeMessage({
+          type: "file",
+          fileId: "file_img_1",
+          mediaType: "image/jpeg",
+          name: "photo.jpg",
+        }),
+        "agent",
+        "user123",
+        "/home/user/upload",
+        "pro",
+      );
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(downloadedBytes).toBe(0);
+      expect(mockConvexMutation).not.toHaveBeenCalled();
+      expect(turn2.messages[0].parts[1]).toMatchObject({
+        type: "file",
+        mediaType: "image/png",
+        url: "https://storage.example/photo.jpg",
+      });
+      expect(turn2.ownerCheckedUserImageUrls).toEqual([
+        { fileId: "file_img_1", url: "https://storage.example/photo.jpg" },
+      ]);
+    } finally {
+      if (previousServiceKey === undefined) {
+        delete process.env.CONVEX_SERVICE_ROLE_KEY;
+      } else {
+        process.env.CONVEX_SERVICE_ROLE_KEY = previousServiceKey;
+      }
+    }
+  });
+
+  it("never skips image validation for oversized files or unsupported validatedMediaType", async () => {
+    const fetchSpy = jest.fn(async () =>
+      responseLike({ body: streamBody(new TextEncoder().encode("not image")) }),
+    );
+    global.fetch = fetchSpy as any;
+
+    // Oversized image is still omitted in Ask mode even when imageValidated is true.
+    mockConvexAction.mockResolvedValueOnce([
+      fileUrlInfo("https://storage.example/huge.png", {
+        sizeBytes: 6 * 1024 * 1024,
+        mediaType: "image/png",
+        name: "huge.png",
+        imageValidated: true,
+        validatedMediaType: "image/png",
+      }),
+    ]);
+    const oversized = await processMessageFiles(
+      makeMessage({
+        type: "file",
+        fileId: "file_huge",
+        mediaType: "image/png",
+        name: "huge.png",
+      }),
+      "ask",
+      "user123",
+      undefined,
+      "pro",
+    );
+    expect(oversized.messages[0].parts[1]).toMatchObject({
+      type: "text",
+      text: expect.stringContaining("omitted"),
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Unsupported validatedMediaType forces re-validation and rejects invalid bytes.
+    mockConvexAction.mockResolvedValueOnce([
+      fileUrlInfo("https://storage.example/bad.png", {
+        sizeBytes: 1024,
+        mediaType: "image/png",
+        name: "bad.png",
+        imageValidated: true,
+        validatedMediaType: "text/html",
+      }),
+    ]);
+    const unsupported = await processMessageFiles(
+      makeMessage({
+        type: "file",
+        fileId: "file_bad",
+        mediaType: "image/png",
+        name: "bad.png",
+      }),
+      "ask",
+      "user123",
+      undefined,
+      "pro",
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(unsupported.messages[0].parts[1]).toMatchObject({
+      type: "text",
+      text: expect.stringContaining("could not verify valid image bytes"),
+    });
+  });
+
+  it("rejects structurally invalid image bytes even when declared media type disagrees with magic bytes", async () => {
+    const previousServiceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
+    process.env.CONVEX_SERVICE_ROLE_KEY = "test-service-key";
+    try {
+      // PNG magic signature followed by truncated garbage (no IHDR/IDAT/IEND chunks),
+      // misdeclared as image/jpeg to exercise the declared_media_type_mismatch recovery path.
+      const truncatedPng = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00,
+      ]);
+      mockConvexAction.mockResolvedValueOnce([
+        fileUrlInfo("https://storage.example/corrupt.jpg", {
+          sizeBytes: truncatedPng.byteLength,
+          mediaType: "image/jpeg",
+          name: "corrupt.jpg",
+        }),
+      ]);
+      global.fetch = jest.fn(async () =>
+        responseLike({
+          headers: { "content-length": String(truncatedPng.byteLength) },
+          body: streamBody(truncatedPng),
+        }),
+      ) as any;
+
+      const result = await processMessageFiles(
+        makeMessage({
+          type: "file",
+          fileId: "file_corrupt_mislabeled",
+          mediaType: "image/jpeg",
+          name: "corrupt.jpg",
+        }),
+        "ask",
+        "user123",
+        undefined,
+        "pro",
+      );
+
+      expect(result.messages[0].parts[1]).toEqual({
+        type: "text",
+        text: '[Image "corrupt.jpg" omitted: could not verify valid image bytes before sending it to the model. Please reattach or regenerate the image.]',
+      });
+      expect(mockConvexMutation).not.toHaveBeenCalled();
+    } finally {
+      if (previousServiceKey === undefined) {
+        delete process.env.CONVEX_SERVICE_ROLE_KEY;
+      } else {
+        process.env.CONVEX_SERVICE_ROLE_KEY = previousServiceKey;
+      }
+    }
   });
 
   it("strips client URLs from stored ask-mode non-media file parts", async () => {

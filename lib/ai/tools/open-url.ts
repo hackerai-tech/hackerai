@@ -4,9 +4,15 @@ import { stringifyRedactedError } from "@/lib/utils/error-redaction";
 import type { ToolContext } from "@/types";
 import { reportToolFailure } from "./tool-failure";
 import {
-  JINA_CONTENT_HEADERS,
+  JINA_ESCALATED_TOKEN_BUDGET,
+  JINA_ESCALATION_THRESHOLD_TOKENS,
+  JINA_INITIAL_TOKEN_BUDGET,
+  OPEN_URL_OUTPUT_TOKENS,
   formatUrlContentPage,
+  formatUrlContentPageWithStats,
+  getJinaContentHeaders,
   getUrlContentFailure,
+  parseUrlContentCursor,
 } from "./utils/url-content";
 import {
   createOpenUrlToolSchema,
@@ -141,7 +147,17 @@ const toDiagnosticError = (error: unknown, message: string): Error => {
 export const createOpenUrlTool = (context?: OpenUrlLogContext) => {
   // Keep only the latest document, scoped to this tool instance (never global or
   // shared across chats). A rebuilt worker can refetch and verify the cursor.
-  let snapshot: { url: string; content: string; expiresAt: number } | undefined;
+  let snapshot:
+    | {
+        url: string;
+        content: string;
+        digest: string;
+        tokenCount: number;
+        tokenBudget: number;
+        possiblyBudgetTruncated: boolean;
+        expiresAt: number;
+      }
+    | undefined;
   // Cancellation stays out of failure accounting, so record which provider
   // await a stop interrupted. Once per phase per instance; fixed fields only.
   const reportedAbortPhases = new Set<OpenUrlProviderPhase>();
@@ -182,9 +198,47 @@ export const createOpenUrlTool = (context?: OpenUrlLogContext) => {
       try {
         if (abortSignal?.aborted) return "Error: Operation aborted";
         if (snapshot && snapshot.expiresAt <= startedAt) snapshot = undefined;
-        if (cursor && snapshot?.url === url) {
-          return formatUrlContentPage(snapshot.content, url, cursor);
+        const parsedCursor = cursor ? parseUrlContentCursor(cursor) : undefined;
+        if (cursor && !parsedCursor) {
+          return "Error opening URL: Invalid continuation cursor. Read the URL again without a cursor.";
         }
+        const needsSnapshotEscalation = Boolean(
+          parsedCursor &&
+          snapshot?.url === url &&
+          snapshot.tokenBudget < JINA_ESCALATED_TOKEN_BUDGET &&
+          snapshot.possiblyBudgetTruncated &&
+          parsedCursor.digest === snapshot.digest &&
+          parsedCursor.offset + OPEN_URL_OUTPUT_TOKENS >= snapshot.tokenCount,
+        );
+        if (cursor && snapshot?.url === url && !needsSnapshotEscalation) {
+          const verifiedSnapshotEscalation =
+            snapshot.tokenBudget === JINA_ESCALATED_TOKEN_BUDGET &&
+            Boolean(parsedCursor?.prefix) &&
+            parsedCursor?.budget !== JINA_ESCALATED_TOKEN_BUDGET;
+          return formatUrlContentPage(snapshot.content, url, cursor, {
+            tokenBudget: snapshot.tokenBudget,
+            includePrefixHash:
+              snapshot.possiblyBudgetTruncated &&
+              snapshot.tokenBudget < JINA_ESCALATED_TOKEN_BUDGET,
+            verifiedEscalation: verifiedSnapshotEscalation,
+          });
+        }
+        const shouldEscalateWithoutSnapshot = Boolean(
+          parsedCursor &&
+          (parsedCursor.budget === JINA_ESCALATED_TOKEN_BUDGET ||
+            parsedCursor.offset >= JINA_INITIAL_TOKEN_BUDGET ||
+            (parsedCursor.prefix &&
+              parsedCursor.offset + OPEN_URL_OUTPUT_TOKENS >=
+                JINA_ESCALATION_THRESHOLD_TOKENS)),
+        );
+        const tokenBudget =
+          needsSnapshotEscalation || shouldEscalateWithoutSnapshot
+            ? JINA_ESCALATED_TOKEN_BUDGET
+            : JINA_INITIAL_TOKEN_BUDGET;
+        const verifiedEscalation =
+          tokenBudget === JINA_ESCALATED_TOKEN_BUDGET &&
+          Boolean(parsedCursor?.prefix) &&
+          parsedCursor?.budget !== JINA_ESCALATED_TOKEN_BUDGET;
         // Construct the Jina AI reader URL with proper encoding
         const jinaUrl = `https://r.jina.ai/${encodeURIComponent(url)}`;
 
@@ -196,21 +250,21 @@ export const createOpenUrlTool = (context?: OpenUrlLogContext) => {
         );
 
         let response: Response | undefined;
+        let usageTokens: number | undefined;
         try {
           response = await fetch(jinaUrl, {
             method: "GET",
             headers: {
               Authorization: `Bearer ${process.env.JINA_API_KEY}`,
-              ...JINA_CONTENT_HEADERS,
+              ...getJinaContentHeaders(tokenBudget),
             },
             signal: abortSignal,
           });
         } finally {
           // Meter only the fetch attempt, even when headers never arrive.
+          usageTokens = parseReaderUsageTokens(response?.headers);
           try {
-            context?.onReaderUsage?.({
-              usageTokens: parseReaderUsageTokens(response?.headers),
-            });
+            context?.onReaderUsage?.({ usageTokens });
           } catch {
             // Measurement must never change the tool result.
           }
@@ -249,12 +303,34 @@ export const createOpenUrlTool = (context?: OpenUrlLogContext) => {
           });
           return `Error opening URL: ${failure} Do not retry the same URL unless the user asks.`;
         }
+        const includePrefixHash = tokenBudget < JINA_ESCALATED_TOKEN_BUDGET;
+        const page = formatUrlContentPageWithStats(content, url, cursor, {
+          tokenBudget,
+          includePrefixHash,
+          verifiedEscalation,
+        });
+        const possiblyBudgetTruncated =
+          tokenBudget < JINA_ESCALATED_TOKEN_BUDGET &&
+          ((usageTokens !== undefined &&
+            usageTokens >= JINA_ESCALATION_THRESHOLD_TOKENS) ||
+            page.tokenCount >= JINA_ESCALATION_THRESHOLD_TOKENS);
         // Bound retained memory even when Reader returns an unusually large page.
-        snapshot =
-          Buffer.byteLength(content, "utf8") <= 2 * 1024 * 1024
-            ? { url, content, expiresAt: Date.now() + 5 * 60_000 }
-            : undefined;
-        return formatUrlContentPage(content, url, cursor);
+        // Do not overwrite a valid snapshot when cursor validation fails.
+        if (!page.formatted.startsWith("Error opening URL:")) {
+          snapshot =
+            Buffer.byteLength(content, "utf8") <= 2 * 1024 * 1024
+              ? {
+                  url,
+                  content,
+                  digest: page.digest,
+                  tokenCount: page.tokenCount,
+                  tokenBudget,
+                  possiblyBudgetTruncated,
+                  expiresAt: Date.now() + 5 * 60_000,
+                }
+              : undefined;
+        }
+        return page.formatted;
       } catch (error) {
         // Handle abort errors gracefully without logging
         if (isOpenUrlCancellation(error, abortSignal)) {

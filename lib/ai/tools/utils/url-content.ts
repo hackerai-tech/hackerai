@@ -3,17 +3,28 @@ import { decode } from "gpt-tokenizer";
 import { safeCountTokens, safeEncode } from "@/lib/token-utils";
 
 export const OPEN_URL_OUTPUT_TOKENS = 12_000;
+export const JINA_INITIAL_TOKEN_BUDGET = 48_000;
+export const JINA_ESCALATED_TOKEN_BUDGET = 200_000;
+export const JINA_ESCALATION_THRESHOLD_TOKENS =
+  JINA_INITIAL_TOKEN_BUDGET - OPEN_URL_OUTPUT_TOKENS;
 
 // Full Markdown preserves content that Reader's default article filter can omit.
 // Remove navigation, not generic asides/headers that can contain advisory details.
 export const JINA_CONTENT_HEADERS = {
   "X-Timeout": "30",
   "X-Base": "final",
-  "X-Token-Budget": "200000",
+  "X-Token-Budget": String(JINA_INITIAL_TOKEN_BUDGET),
   "X-Respond-With": "markdown",
   "X-Remove-Selector": 'nav, footer, [role="navigation"]',
   "X-Retain-Images": "none",
 } as const;
+
+export const getJinaContentHeaders = (
+  tokenBudget: number = JINA_INITIAL_TOKEN_BUDGET,
+) => ({
+  ...JINA_CONTENT_HEADERS,
+  "X-Token-Budget": String(tokenBudget),
+});
 
 export const getUrlContentFailure = (content: string): string | undefined => {
   // Inspect Reader metadata, not article text that may discuss CAPTCHA or errors.
@@ -33,9 +44,27 @@ export const getUrlContentFailure = (content: string): string | undefined => {
   if (!content.trim()) return "The URL reader returned no page content.";
 };
 
-type ContentCursor = { offset: number; digest: string };
+export type ContentCursor = {
+  offset: number;
+  digest: string;
+  budget?: number;
+  prefix?: string;
+};
 
-const parseCursor = (cursor: string): ContentCursor | undefined => {
+export const hashUrlContent = (url: string, content: string): string =>
+  createHash("sha256").update(url).update("\0").update(content).digest("hex");
+
+export const hashUrlContentPrefix = (url: string, prefixText: string): string =>
+  createHash("sha256")
+    .update(url)
+    .update("\0")
+    .update(prefixText)
+    .digest("hex")
+    .slice(0, 32);
+
+export const parseUrlContentCursor = (
+  cursor: string,
+): ContentCursor | undefined => {
   if (!/^[A-Za-z0-9_-]{1,256}$/.test(cursor)) return;
   try {
     const value = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
@@ -45,10 +74,139 @@ const parseCursor = (cursor: string): ContentCursor | undefined => {
       typeof value.digest === "string" &&
       /^[a-f0-9]{64}$/.test(value.digest)
     ) {
-      return { offset: value.offset, digest: value.digest };
+      const budget =
+        value.budget === undefined
+          ? undefined
+          : value.budget === JINA_INITIAL_TOKEN_BUDGET ||
+              value.budget === JINA_ESCALATED_TOKEN_BUDGET
+            ? value.budget
+            : null;
+      const prefix =
+        value.prefix === undefined
+          ? undefined
+          : typeof value.prefix === "string" &&
+              /^[a-f0-9]{32}$/.test(value.prefix)
+            ? value.prefix
+            : null;
+      if (budget === null || prefix === null) return;
+      return {
+        offset: value.offset,
+        digest: value.digest,
+        ...(budget !== undefined ? { budget } : {}),
+        ...(prefix !== undefined ? { prefix } : {}),
+      };
     }
   } catch {
     return;
+  }
+};
+
+export type FormatUrlContentPageOptions = {
+  tokenBudget?: number;
+  includePrefixHash?: boolean;
+  verifiedEscalation?: boolean;
+};
+
+export const formatUrlContentPageWithStats = (
+  content: string,
+  url: string,
+  cursor?: string,
+  options?: FormatUrlContentPageOptions,
+): { formatted: string; digest: string; tokenCount: number } => {
+  const position = cursor ? parseUrlContentCursor(cursor) : undefined;
+  const digest = hashUrlContent(url, content);
+  if (cursor && !position) {
+    return {
+      formatted:
+        "Error opening URL: Invalid continuation cursor. Read the URL again without a cursor.",
+      digest,
+      tokenCount: 0,
+    };
+  }
+  const tokens = safeEncode(content);
+  if (decode(tokens) !== content) {
+    return {
+      formatted:
+        "Error opening URL: The page text could not be decoded losslessly; no partial content was returned.",
+      digest,
+      tokenCount: tokens.length,
+    };
+  }
+  const start = position?.offset ?? 0;
+  if (position && position.digest !== digest) {
+    const escalatedPrefixMatches =
+      options?.verifiedEscalation === true &&
+      typeof position.prefix === "string" &&
+      start < tokens.length &&
+      content.startsWith(decode(tokens.slice(0, start))) &&
+      hashUrlContentPrefix(url, decode(tokens.slice(0, start))) ===
+        position.prefix;
+    if (!escalatedPrefixMatches) {
+      return {
+        formatted:
+          "Error opening URL: Page content changed since the previous result. Read the URL again without a cursor; do not combine different page versions.",
+        digest,
+        tokenCount: tokens.length,
+      };
+    }
+  }
+  if (
+    position &&
+    (start >= tokens.length ||
+      !content.startsWith(decode(tokens.slice(0, start))))
+  ) {
+    return {
+      formatted:
+        "Error opening URL: Continuation cursor is beyond the page content. Read the URL again without a cursor.",
+      digest,
+      tokenCount: tokens.length,
+    };
+  }
+  if (!position && tokens.length <= OPEN_URL_OUTPUT_TOKENS) {
+    return { formatted: content, digest, tokenCount: tokens.length };
+  }
+
+  // Reserve room for metadata, then enforce the complete result's token budget.
+  let end = Math.min(start + OPEN_URL_OUTPUT_TOKENS - 256, tokens.length);
+  for (;;) {
+    // Token boundaries can split a Unicode code point. Move back to an exact
+    // source prefix so adjacent windows reconstruct the original text losslessly.
+    let prefixText = decode(tokens.slice(0, end));
+    while (end > start && !content.startsWith(prefixText)) {
+      end--;
+      prefixText = decode(tokens.slice(0, end));
+    }
+    if (end <= start) {
+      return {
+        formatted:
+          "Error opening URL: The page could not be split safely; no continuation cursor was returned.",
+        digest,
+        tokenCount: tokens.length,
+      };
+    }
+    const cursorPayload: ContentCursor = {
+      offset: end,
+      digest,
+      ...(options?.tokenBudget !== undefined
+        ? { budget: options.tokenBudget }
+        : {}),
+      ...(options?.includePrefixHash
+        ? { prefix: hashUrlContentPrefix(url, prefixText) }
+        : {}),
+    };
+    const nextCursor = Buffer.from(JSON.stringify(cursorPayload)).toString(
+      "base64url",
+    );
+    const footer =
+      end < tokens.length
+        ? `\n\n[More page content available. Call open_url with the same URL and cursor="${nextCursor}" to continue. Do not treat this partial page as complete.]`
+        : "\n\n[End of page content.]";
+    const result = `[Page content tokens ${start + 1}-${end} of ${tokens.length}]\n\n${decode(tokens.slice(start, end))}${footer}`;
+    const overflow = safeCountTokens(result) - OPEN_URL_OUTPUT_TOKENS;
+    if (overflow <= 0) {
+      return { formatted: result, digest, tokenCount: tokens.length };
+    }
+    end -= overflow + 1;
   }
 };
 
@@ -57,53 +215,6 @@ export const formatUrlContentPage = (
   content: string,
   url: string,
   cursor?: string,
-): string => {
-  const position = cursor ? parseCursor(cursor) : undefined;
-  if (cursor && !position) {
-    return "Error opening URL: Invalid continuation cursor. Read the URL again without a cursor.";
-  }
-  const digest = createHash("sha256")
-    .update(url)
-    .update("\0")
-    .update(content)
-    .digest("hex");
-  if (position && position.digest !== digest) {
-    return "Error opening URL: Page content changed since the previous result. Read the URL again without a cursor; do not combine different page versions.";
-  }
-  const tokens = safeEncode(content);
-  if (decode(tokens) !== content) {
-    return "Error opening URL: The page text could not be decoded losslessly; no partial content was returned.";
-  }
-  const start = position?.offset ?? 0;
-  if (
-    position &&
-    (start >= tokens.length ||
-      !content.startsWith(decode(tokens.slice(0, start))))
-  ) {
-    return "Error opening URL: Continuation cursor is beyond the page content. Read the URL again without a cursor.";
-  }
-  if (!position && tokens.length <= OPEN_URL_OUTPUT_TOKENS) return content;
-
-  // Reserve room for metadata, then enforce the complete result's token budget.
-  let end = Math.min(start + OPEN_URL_OUTPUT_TOKENS - 256, tokens.length);
-  for (;;) {
-    // Token boundaries can split a Unicode code point. Move back to an exact
-    // source prefix so adjacent windows reconstruct the original text losslessly.
-    while (end > start && !content.startsWith(decode(tokens.slice(0, end))))
-      end--;
-    if (end <= start) {
-      return "Error opening URL: The page could not be split safely; no continuation cursor was returned.";
-    }
-    const nextCursor = Buffer.from(
-      JSON.stringify({ offset: end, digest }),
-    ).toString("base64url");
-    const footer =
-      end < tokens.length
-        ? `\n\n[More page content available. Call open_url with the same URL and cursor="${nextCursor}" to continue. Do not treat this partial page as complete.]`
-        : "\n\n[End of page content.]";
-    const result = `[Page content tokens ${start + 1}-${end} of ${tokens.length}]\n\n${decode(tokens.slice(start, end))}${footer}`;
-    const overflow = safeCountTokens(result) - OPEN_URL_OUTPUT_TOKENS;
-    if (overflow <= 0) return result;
-    end -= overflow + 1;
-  }
-};
+  options?: FormatUrlContentPageOptions,
+): string =>
+  formatUrlContentPageWithStats(content, url, cursor, options).formatted;

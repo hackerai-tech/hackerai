@@ -12,6 +12,7 @@ import {
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import {
   filesystemListDiagnostics,
+  WORKSPACE_DOWNLOAD_LIMIT,
   workspaceReaderCommand,
   WorkspaceFileError,
   type WorkspaceAccessProgress,
@@ -71,6 +72,64 @@ async function runCloudListReader(
   }
 }
 
+const STAGED_DOWNLOAD_PATH_PATTERN =
+  /^\/(?:(?!\.\.?\/)[A-Za-z0-9._-]+\/)*hackerai-ws-dl-[A-Za-z0-9_-]+\/payload$/;
+
+function createBoundedBinaryStream(
+  source: ReadableStream<Uint8Array>,
+  expectedSize: number,
+  onFinished?: () => Promise<void>,
+): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
+  const maxBytes = Math.min(expectedSize, WORKSPACE_DOWNLOAD_LIMIT);
+  let transferred = 0;
+  let cleaned = false;
+  const finishCleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    await onFinished?.();
+  };
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { value, done } = await reader.read();
+        if (done) {
+          await finishCleanup();
+          if (transferred !== expectedSize) {
+            controller.error(new WorkspaceFileError("file_changed", 409));
+            return;
+          }
+          controller.close();
+          return;
+        }
+        if (!value || value.byteLength === 0) return;
+        transferred += value.byteLength;
+        if (transferred > maxBytes) {
+          await reader.cancel().catch(() => {});
+          await finishCleanup();
+          controller.error(new WorkspaceFileError("file_changed", 409));
+          return;
+        }
+        controller.enqueue(value);
+      } catch (error) {
+        await reader.cancel().catch(() => {});
+        await finishCleanup();
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      await reader.cancel(reason).catch(() => {});
+      await finishCleanup();
+    },
+  });
+}
+
+export type CloudWorkspaceAccessOptions = {
+  /** Stream raw binary bytes via E2B files.read instead of base64-in-JSON chunks. */
+  streamDownload?: boolean;
+  signal?: AbortSignal;
+};
+
 /** Discover only existing owner workspaces. Never invoke acquisition/create or
  * fall back to a different sandbox after the client has pinned its identity. */
 export async function accessCloudWorkspaceFiles(
@@ -78,6 +137,7 @@ export async function accessCloudWorkspaceFiles(
   region: TriggerRunRegion | undefined,
   input: WorkspaceRequest,
   progress: WorkspaceAccessProgress = {},
+  accessOptions?: CloudWorkspaceAccessOptions,
 ) {
   progress.step = "lookup";
   const state = await readCloudWorkspaceState(userId);
@@ -161,10 +221,22 @@ export async function accessCloudWorkspaceFiles(
   await assertCloudWorkspaceAvailable(userId, sandboxId);
   const request =
     input.action === "resume" ? { ...input, action: "list" as const } : input;
+  const shouldStreamDownload =
+    request.action === "download" &&
+    input.byteOffset === 0 &&
+    accessOptions?.streamDownload === true &&
+    typeof sandbox.files?.read === "function";
   progress.step = "run_reader";
   // List and resume split the same foreground run to label an SDK timeout;
-  // read and download keep the single foreground call.
-  const command = workspaceReaderCommand(request);
+  // read and download keep the single foreground call. Streaming binary
+  // downloads copy directly from the O_NOFOLLOW-validated descriptor into a
+  // root-only 0700 staging file outside /home/user so envd never reopens an
+  // untrusted user pathname (eliminating symlink TOCTOU).
+  const command = workspaceReaderCommand(
+    request,
+    "/home/user",
+    shouldStreamDownload ? { stageForRead: true } : undefined,
+  );
   const commandOptions = {
     user: "root" as const,
     cwd: "/home/user",
@@ -201,9 +273,41 @@ export async function accessCloudWorkspaceFiles(
       filesystemListDiagnostics("cloud", input.action, parsed),
     );
   }
+  const stagedDirFromParsed =
+    shouldStreamDownload &&
+    parsed &&
+    typeof parsed === "object" &&
+    "stagedPath" in parsed &&
+    typeof parsed.stagedPath === "string" &&
+    STAGED_DOWNLOAD_PATH_PATTERN.test(parsed.stagedPath)
+      ? parsed.stagedPath.slice(0, -"/payload".length)
+      : undefined;
+  let stageCleaned = false;
+  const cleanupStaged = async () => {
+    if (stageCleaned || !stagedDirFromParsed) return;
+    stageCleaned = true;
+    try {
+      if (typeof sandbox.files?.remove === "function") {
+        await sandbox.files.remove(stagedDirFromParsed, { user: "root" });
+      } else {
+        const quoted = "'" + stagedDirFromParsed.replaceAll("'", "'\\''") + "'";
+        await sandbox.commands.run(`rm -rf -- ${quoted}`, {
+          user: "root",
+          timeoutMs: 5_000,
+        });
+      }
+    } catch {
+      // Stale staging directories are also swept opportunistically by the reader.
+    }
+  };
   // Recheck the recovery/deletion fence before returning any file bytes.
   progress.step = "fence";
-  await assertCloudWorkspaceAvailable(userId, sandboxId);
+  try {
+    await assertCloudWorkspaceAvailable(userId, sandboxId);
+  } catch (error) {
+    await cleanupStaged();
+    throw error;
+  }
   progress.step = "decode";
   if (request.action === "list")
     return {
@@ -213,23 +317,91 @@ export async function accessCloudWorkspaceFiles(
       environmentLabel: "Cloud",
       ...listingSchema.parse(parsed),
     };
+  if (shouldStreamDownload) {
+    let metadata: { size: number; revision: string; stagedPath: string };
+    let rawStream: ReadableStream<Uint8Array>;
+    try {
+      metadata = z
+        .object({
+          size: z.number().int().min(0).max(WORKSPACE_DOWNLOAD_LIMIT),
+          revision: z.string().regex(/^[a-f0-9]{64}$/),
+          stagedPath: z.string().regex(STAGED_DOWNLOAD_PATH_PATTERN),
+        })
+        .parse(parsed);
+      rawStream = await sandbox.files.read(metadata.stagedPath, {
+        format: "stream",
+        user: "root",
+        gzip: true,
+        signal: accessOptions?.signal,
+      });
+    } catch (error) {
+      await cleanupStaged();
+      throw error;
+    }
+    // Recheck the recovery/deletion fence after opening the stream so a cleanup
+    // claim that arrived while envd opened the file cannot expose its bytes.
+    progress.step = "fence";
+    try {
+      await assertCloudWorkspaceAvailable(userId, sandboxId);
+    } catch (error) {
+      await rawStream.cancel().catch(() => {});
+      await cleanupStaged();
+      throw error;
+    }
+    progress.step = "decode";
+    return {
+      kind: "binary_stream" as const,
+      state: "running" as const,
+      sandboxId,
+      root: "/home/user",
+      environmentLabel: "Cloud",
+      size: metadata.size,
+      revision: metadata.revision,
+      stream: createBoundedBinaryStream(
+        rawStream,
+        metadata.size,
+        cleanupStaged,
+      ),
+    };
+  }
+  if (
+    request.action === "preview" &&
+    input.knownRevision &&
+    parsed &&
+    typeof parsed === "object" &&
+    "unchanged" in parsed &&
+    parsed.unchanged === true &&
+    "revision" in parsed &&
+    parsed.revision === input.knownRevision
+  ) {
+    const unchanged = z
+      .object({
+        unchanged: z.literal(true),
+        size: z.number().int().min(0).max(WORKSPACE_DOWNLOAD_LIMIT),
+        revision: z.string().regex(/^[a-f0-9]{64}$/),
+      })
+      .parse(parsed);
+    return {
+      state: "running" as const,
+      sandboxId,
+      root: "/home/user",
+      environmentLabel: "Cloud",
+      ...unchanged,
+    };
+  }
   const file = z
     .object({
       data: z
         .string()
         .max(2_800_000)
         .regex(/^[A-Za-z0-9+/]*={0,2}$/),
-      size: z
-        .number()
-        .int()
-        .min(0)
-        .max(50 * 1024 * 1024),
+      size: z.number().int().min(0).max(WORKSPACE_DOWNLOAD_LIMIT),
       revision: z.string().regex(/^[a-f0-9]{64}$/),
       nextByteOffset: z
         .number()
         .int()
         .min(0)
-        .max(50 * 1024 * 1024)
+        .max(WORKSPACE_DOWNLOAD_LIMIT)
         .nullable(),
     })
     .parse(parsed);

@@ -1184,3 +1184,205 @@ describe("history guard transport failures", () => {
     expectNoDownstreamAccess();
   });
 });
+
+describe("NBR workspace optimizations", () => {
+  it("calls resolveEnvironmentPreferenceForBackend only once across route + accessLocalWorkspaceFiles", async () => {
+    const previousWs = process.env.CENTRIFUGO_WS_URL;
+    const previousSecret = process.env.CENTRIFUGO_TOKEN_SECRET;
+    process.env.CENTRIFUGO_WS_URL = "wss://test.invalid";
+    process.env.CENTRIFUGO_TOKEN_SECRET = "test";
+    try {
+      jest.mocked(getChatById).mockResolvedValue({
+        user_id: "owner",
+        sandbox_type: "legacy-session",
+      } as any);
+      const { getFunctionName } = await import("convex/server");
+      const query = jest.fn(async (ref) => {
+        if (
+          getFunctionName(ref) ===
+          "localSandbox:resolveEnvironmentPreferenceForBackend"
+        ) {
+          return "desktop-environment:machine";
+        }
+        return [];
+      });
+      jest.mocked(getConvexClient).mockReturnValue({ query } as any);
+      jest
+        .mocked(accessLocalWorkspaceFiles)
+        .mockImplementationOnce(
+          jest.requireActual("@/lib/sandbox/local-workspace-files")
+            .accessLocalWorkspaceFiles,
+        );
+
+      const response = await POST(request());
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        state: "disconnected",
+        environmentLabel: "Local",
+      });
+      const calledFunctions = query.mock.calls.map(([ref]) =>
+        getFunctionName(ref),
+      );
+      expect(
+        calledFunctions.filter(
+          (name) =>
+            name === "localSandbox:resolveEnvironmentPreferenceForBackend",
+        ),
+      ).toHaveLength(1);
+      expect(
+        calledFunctions.filter(
+          (name) => name === "localSandbox:listConnectionsForBackend",
+        ),
+      ).toHaveLength(1);
+    } finally {
+      if (previousWs === undefined) delete process.env.CENTRIFUGO_WS_URL;
+      else process.env.CENTRIFUGO_WS_URL = previousWs;
+      if (previousSecret === undefined)
+        delete process.env.CENTRIFUGO_TOKEN_SECRET;
+      else process.env.CENTRIFUGO_TOKEN_SECRET = previousSecret;
+    }
+  });
+
+  it("streams raw binary bytes with security headers for Cloud downloads accepting application/octet-stream", async () => {
+    const originalResponse = globalThis.Response;
+    if (typeof globalThis.Response !== "function") {
+      const primitives =
+        require("next/dist/compiled/@edge-runtime/primitives/fetch") as {
+          Response: typeof Response;
+        };
+      globalThis.Response = primitives.Response;
+    }
+    try {
+      const payload = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+      const revision = "f".repeat(64);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(payload);
+          controller.close();
+        },
+      });
+      jest.mocked(accessCloudWorkspaceFiles).mockResolvedValueOnce({
+        kind: "binary_stream",
+        state: "running",
+        sandboxId: "sandbox-1",
+        root: "/home/user",
+        environmentLabel: "Cloud",
+        size: payload.byteLength,
+        revision,
+        stream,
+      } as any);
+
+      const binaryRequest = {
+        nextUrl: new URL("https://preview.example/api/workspace-files"),
+        headers: new Headers({
+          origin: "https://preview.example",
+          accept: "application/octet-stream, application/json",
+        }),
+        signal: new AbortController().signal,
+        text: async () =>
+          JSON.stringify({
+            chatId: "chat",
+            action: "download",
+            sandboxId: "sandbox-1",
+            path: "reports/shot.png",
+          }),
+      } as unknown as NextRequest;
+
+      const response = await POST(binaryRequest);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe(
+        "application/octet-stream",
+      );
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(response.headers.get("content-disposition")).toBe(
+        `attachment; filename="shot.png"; filename*=UTF-8''shot.png`,
+      );
+      expect(response.headers.get("x-workspace-size")).toBe("4");
+      expect(response.headers.get("x-workspace-revision")).toBe(revision);
+      expect(response.headers.get("x-workspace-sandbox-id")).toBe("sandbox-1");
+      expect(accessCloudWorkspaceFiles).toHaveBeenCalledWith(
+        "owner",
+        expect.anything(),
+        expect.objectContaining({
+          action: "download",
+          path: "reports/shot.png",
+        }),
+        expect.anything(),
+        expect.objectContaining({ streamDownload: true }),
+      );
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      expect(Array.from(bytes)).toEqual(Array.from(payload));
+    } finally {
+      globalThis.Response = originalResponse;
+    }
+  });
+
+  it.each([
+    [
+      "reports/报告.txt",
+      `attachment; filename="__.txt"; filename*=UTF-8''%E6%8A%A5%E5%91%8A.txt`,
+    ],
+    [
+      "reports/📄.txt",
+      `attachment; filename="_.txt"; filename*=UTF-8''%F0%9F%93%84.txt`,
+    ],
+  ])(
+    "encodes Unicode download filename %s with RFC 5987 Content-Disposition without throwing",
+    async (downloadPath, expectedDisposition) => {
+      const originalResponse = globalThis.Response;
+      if (typeof globalThis.Response !== "function") {
+        const primitives =
+          require("next/dist/compiled/@edge-runtime/primitives/fetch") as {
+            Response: typeof Response;
+          };
+        globalThis.Response = primitives.Response;
+      }
+      try {
+        const payload = new Uint8Array([0x6f, 0x6b]);
+        const revision = "9".repeat(64);
+        jest.mocked(accessCloudWorkspaceFiles).mockResolvedValueOnce({
+          kind: "binary_stream",
+          state: "running",
+          sandboxId: "sandbox-1",
+          root: "/home/user",
+          environmentLabel: "Cloud",
+          size: payload.byteLength,
+          revision,
+          stream: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(payload);
+              controller.close();
+            },
+          }),
+        } as any);
+
+        const response = await POST({
+          nextUrl: new URL("https://preview.example/api/workspace-files"),
+          headers: new Headers({
+            origin: "https://preview.example",
+            accept: "application/octet-stream, application/json",
+          }),
+          signal: new AbortController().signal,
+          text: async () =>
+            JSON.stringify({
+              chatId: "chat",
+              action: "download",
+              sandboxId: "sandbox-1",
+              path: downloadPath,
+            }),
+        } as unknown as NextRequest);
+
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-disposition")).toBe(
+          expectedDisposition,
+        );
+        expect(
+          Array.from(new Uint8Array(await response.arrayBuffer())),
+        ).toEqual(Array.from(payload));
+      } finally {
+        globalThis.Response = originalResponse;
+      }
+    },
+  );
+});

@@ -42,6 +42,8 @@ type FileToProcess = {
   sizeBytes?: number;
   auxiliaryVisionDescription?: string;
   auxiliaryVisionModel?: string;
+  imageValidated?: boolean;
+  validatedMediaType?: string;
   positions: Array<{ messageIndex: number; partIndex: number }>;
 };
 
@@ -52,6 +54,13 @@ type ResolvedFileUrlInfo = {
   name?: string;
   auxiliaryVisionDescription?: string;
   auxiliaryVisionModel?: string;
+  imageValidated?: boolean;
+  validatedMediaType?: string;
+};
+
+export type ProcessMessageFilesOptions = {
+  /** Force downloading and base64-inlining Ask-mode PDFs (for non-URL providers/fallbacks). */
+  inlineAskPdfs?: boolean;
 };
 
 /**
@@ -134,6 +143,11 @@ const validateResolvedFileUrlInfo = (
         typeof info.auxiliaryVisionModel === "string"
           ? info.auxiliaryVisionModel
           : undefined,
+      imageValidated: info.imageValidated === true ? true : undefined,
+      validatedMediaType:
+        typeof info.validatedMediaType === "string"
+          ? info.validatedMediaType
+          : undefined,
     };
   } catch (error) {
     logger.warn("resolved_file_url_rejected", {
@@ -160,6 +174,14 @@ const isMediaFile = (mediaType?: string) =>
 
 const isImageMediaType = (mediaType?: string) =>
   typeof mediaType === "string" && mediaType.toLowerCase().startsWith("image/");
+
+const isHttpsUrl = (value: string): boolean => {
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
+};
 
 const convertUrlToBase64DataUrl = async (
   url: string,
@@ -373,7 +395,9 @@ const validateImageUrl = async (
       validation.detectedMediaType &&
       isSupportedImageMediaType(validation.detectedMediaType)
     ) {
-      return { valid: true, mediaType: validation.detectedMediaType };
+      // Re-validate binary structure against the sniffed image format before
+      // accepting (or persisting image_validated) for a mislabeled file.
+      return validateImageBytes(bytes);
     }
 
     return validation;
@@ -490,10 +514,12 @@ const collectFilesToProcess = (
       if (!isFilePart(part)) return;
 
       const fileId = typeof part.fileId === "string" ? part.fileId : undefined;
-      // Auxiliary descriptions are server-derived cache metadata. Never trust
-      // values supplied in the request, including URL-only/legacy file parts.
+      // Auxiliary descriptions and image-validation cache flags are server-derived
+      // storage metadata. Never trust values supplied in the request.
       delete (part as any).auxiliaryVisionDescription;
       delete (part as any).auxiliaryVisionModel;
+      delete (part as any).imageValidated;
+      delete (part as any).validatedMediaType;
       if (fileId) {
         // File IDs are storage references, not proof that a request-supplied URL
         // is safe. Clear any client URL so every server-side fetch/download uses
@@ -627,8 +653,10 @@ const applyUrlsToFileParts = async (
   userId: string,
   subscription?: SubscriptionTier,
   telemetryContext?: PersistedImageReloadTelemetryContext,
+  options?: ProcessMessageFilesOptions,
 ): Promise<OwnerCheckedUserImageUrl[]> => {
   const ownerCheckedUserImageUrls: OwnerCheckedUserImageUrl[] = [];
+  const pendingValidationPersists: Promise<void>[] = [];
   const filesNeedingUrls = Array.from(filesToProcess.values()).filter(
     (file) => file.fileId && !file.url,
   );
@@ -655,6 +683,10 @@ const applyUrlsToFileParts = async (
       }
       file.auxiliaryVisionDescription = resolved.auxiliaryVisionDescription;
       file.auxiliaryVisionModel = resolved.auxiliaryVisionModel;
+      if (fetchResult?.lookupPath === "metadata") {
+        file.imageValidated = resolved.imageValidated;
+        file.validatedMediaType = resolved.validatedMediaType;
+      }
 
       const resolvedMediaType =
         normalizeImageMediaType(file.mediaType) ?? file.mediaType ?? "";
@@ -702,15 +734,19 @@ const applyUrlsToFileParts = async (
   for (const [fileKey, file] of filesToProcess) {
     if (!file.url) continue;
 
-    // Ask mode keeps its existing base64 representation. Agent mode keeps the
-    // original signed URL so the same PDF can be sent to OpenRouter and staged
-    // in the sandbox without downloading it twice on our server.
-    const finalUrl =
-      mode === "ask" && file.mediaType === "application/pdf"
-        ? await convertUrlToBase64DataUrl(file.url, "application/pdf").catch(
-            () => file.url!,
-          )
-        : file.url;
+    // Ask and Agent modes both pass owner-checked signed HTTPS S3 URLs directly
+    // to OpenRouter's file-parser without re-downloading and base64-encoding the
+    // PDF on every turn. Inline base64 remains available as a fallback when a
+    // caller explicitly requests it or when a URL is not HTTPS.
+    const shouldInlineAskPdf =
+      mode === "ask" &&
+      file.mediaType === "application/pdf" &&
+      (options?.inlineAskPdfs === true || !isHttpsUrl(file.url));
+    const finalUrl = shouldInlineAskPdf
+      ? await convertUrlToBase64DataUrl(file.url, "application/pdf").catch(
+          () => file.url!,
+        )
+      : file.url;
 
     const normalizedMediaType =
       normalizeImageMediaType(file.mediaType) ?? file.mediaType;
@@ -743,18 +779,46 @@ const applyUrlsToFileParts = async (
       mode !== "agent" &&
       !!file.url &&
       effectiveImageSize == null;
+    const normalizedValidatedMediaType =
+      typeof file.validatedMediaType === "string"
+        ? (normalizeImageMediaType(file.validatedMediaType) ??
+          file.validatedMediaType)
+        : undefined;
+    const validatedMediaTypeMatches =
+      normalizedValidatedMediaType !== undefined
+        ? isSupportedImageMediaType(normalizedValidatedMediaType)
+        : isSupportedImageMediaType(normalizedMediaType ?? "");
+    // Only skip re-downloading immutable S3 objects whose Convex record is
+    // already marked image_validated === true with trusted size & media type.
+    const canSkipImageValidation =
+      Boolean(file.fileId) &&
+      file.imageValidated === true &&
+      trustedImageSize !== null &&
+      validatedMediaTypeMatches;
     const shouldValidateImage =
       isSupportedImage &&
       !!file.url &&
       !shouldOmitImage &&
-      !shouldOmitUnverifiedImage;
+      !shouldOmitUnverifiedImage &&
+      !canSkipImageValidation;
     const imageValidation = shouldValidateImage
       ? await validateImageUrl(file.url, normalizedMediaType, imageLimit)
       : null;
     const shouldOmitInvalidImage = imageValidation?.valid === false;
 
-    if (imageValidation?.valid) {
+    if (canSkipImageValidation && normalizedValidatedMediaType) {
+      file.mediaType = normalizedValidatedMediaType;
+    } else if (imageValidation?.valid) {
       file.mediaType = imageValidation.mediaType;
+      if (file.fileId) {
+        pendingValidationPersists.push(
+          markFileImageValidated({
+            userId,
+            fileId: file.fileId,
+            validatedMediaType: imageValidation.mediaType,
+          }),
+        );
+      }
     }
 
     if (
@@ -846,7 +910,42 @@ const applyUrlsToFileParts = async (
       }
     });
   }
+  if (pendingValidationPersists.length > 0) {
+    await Promise.allSettled(pendingValidationPersists);
+  }
   return ownerCheckedUserImageUrls;
+};
+
+const markFileImageValidated = async ({
+  userId,
+  fileId,
+  validatedMediaType,
+}: {
+  userId: string;
+  fileId: string;
+  validatedMediaType: string;
+}): Promise<void> => {
+  const resolvedServiceKey = process.env.CONVEX_SERVICE_ROLE_KEY || serviceKey;
+  if (!resolvedServiceKey) return;
+  const client = getConvexClient();
+  if (typeof client?.mutation !== "function") return;
+  try {
+    await client.mutation(api.fileStorage.markImageValidated, {
+      serviceKey: resolvedServiceKey,
+      userId,
+      fileId: fileId as Id<"files">,
+      validatedMediaType,
+    });
+  } catch (error) {
+    logger.warn("image_validation_cache_failed", {
+      event: "image_validation_cache_failed",
+      service: "chat-handler",
+      user_id: userId,
+      file_id: fileId,
+      media_type: validatedMediaType,
+      error: stringifyRedactedError(error),
+    });
+  }
 };
 
 export const cacheAuxiliaryVisionDescription = async ({
@@ -990,7 +1089,7 @@ const applyModeSpecificTransforms = async (
  *
  * Processing steps:
  * 1. Generates fresh URLs for files (prevents expiration)
- * 2. Converts PDFs to base64 for inline viewing
+ * 2. Keeps signed HTTPS URLs for PDFs (with optional inline base64 fallback)
  * 3. Detects media files (images/PDFs)
  * 4. Applies mode-specific transforms:
  *    - Ask: Injects document content for text files, removes audio
@@ -1010,6 +1109,7 @@ export const processMessageFiles = async (
   subscription?: SubscriptionTier,
   allowLocalDesktopFiles: boolean = false,
   telemetryContext?: PersistedImageReloadTelemetryContext,
+  options?: ProcessMessageFilesOptions,
 ): Promise<{
   messages: UIMessage[];
   hasMediaFiles: boolean;
@@ -1046,6 +1146,7 @@ export const processMessageFiles = async (
           userId,
           subscription,
           telemetryContext,
+          options,
         )
       : [];
 

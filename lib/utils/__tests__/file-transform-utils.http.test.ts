@@ -194,7 +194,26 @@ describe("processMessageFiles attachment downloads over real HTTP", () => {
     });
   });
 
-  it("keeps the signed URL and closes an unavailable Ask PDF response", async () => {
+  it("passes Ask PDFs through by signed HTTPS URL without downloading them", async () => {
+    await withStorageFixture(async (_responseClosed, requestedPaths) => {
+      const result = await processMessageFiles(
+        storedFile("/report.pdf", "application/pdf"),
+        "ask",
+        "user123",
+        undefined,
+        "pro",
+      );
+
+      expect(requestedPaths).toEqual([]);
+      expect(result.messages[0].parts[1]).toMatchObject({
+        type: "file",
+        mediaType: "application/pdf",
+        url: signedUrl("/report.pdf"),
+      });
+    });
+  });
+
+  it("keeps the signed URL and closes an unavailable Ask PDF response when inline fallback is requested", async () => {
     await withStorageFixture(async (responseClosed) => {
       const result = await processMessageFiles(
         storedFile("/unavailable.pdf", "application/pdf"),
@@ -202,6 +221,9 @@ describe("processMessageFiles attachment downloads over real HTTP", () => {
         "user123",
         undefined,
         "pro",
+        false,
+        undefined,
+        { inlineAskPdfs: true },
       );
 
       expect(result.messages[0].parts[1]).toMatchObject({
@@ -213,7 +235,7 @@ describe("processMessageFiles attachment downloads over real HTTP", () => {
     });
   });
 
-  it("inlines a completed Ask PDF download as exact base64 bytes", async () => {
+  it("inlines a completed Ask PDF download as exact base64 bytes when inline fallback is requested", async () => {
     await withStorageFixture(async () => {
       const result = await processMessageFiles(
         storedFile("/report.pdf", "application/pdf"),
@@ -221,6 +243,9 @@ describe("processMessageFiles attachment downloads over real HTTP", () => {
         "user123",
         undefined,
         "pro",
+        false,
+        undefined,
+        { inlineAskPdfs: true },
       );
 
       expect(result.messages[0].parts[1]).toMatchObject({

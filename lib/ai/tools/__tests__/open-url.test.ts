@@ -73,9 +73,147 @@ describe("open_url", () => {
         headers: expect.objectContaining({
           "X-Respond-With": "markdown",
           "X-Retain-Images": "none",
+          "X-Token-Budget": "48000",
         }),
       }),
     );
+  });
+
+  it("starts with X-Token-Budget 48000 and escalates to 200000 only when pagination reaches the 48k boundary", async () => {
+    const unit = "Detailed security finding line.\n";
+    // ~5 tokens per line: 9,000 lines (~45k tokens) for 48k cap, 13,000 lines (~65k tokens) for 200k cap.
+    const initialBody =
+      "Title: Large Report\n\nMarkdown Content:\n" + unit.repeat(9000);
+    const fullBody =
+      initialBody + unit.repeat(4000) + "FINAL_ESCALATED_SENTINEL";
+    const budgetsRequested: string[] = [];
+
+    global.fetch = jest.fn(async (_url: string, init?: RequestInit) => {
+      const headers = init?.headers as Record<string, string>;
+      const budget = headers["X-Token-Budget"];
+      budgetsRequested.push(budget);
+      const isEscalated = budget === "200000";
+      return {
+        ok: true,
+        headers: new Headers({
+          "x-usage-tokens": isEscalated ? "65000" : "48000",
+        }),
+        text: async () => (isEscalated ? fullBody : initialBody),
+      };
+    }) as any;
+
+    const tool = createOpenUrlTool();
+    const collectedBodies: string[] = [];
+    let cursor: string | undefined;
+
+    for (let pageIndex = 0; pageIndex < 10; pageIndex++) {
+      const result = (await runTool(tool, {
+        url: "https://example.com/huge-report",
+        brief: `Read page ${pageIndex + 1}`,
+        ...(cursor ? { cursor } : {}),
+      })) as string;
+      expect(result).not.toContain("Error opening URL");
+      const body = result
+        .replace(/^\[Page content tokens \d+-\d+ of \d+\]\n\n/, "")
+        .replace(
+          /\n\n\[(?:More page content available\.[\s\S]*|End of page content\.)\]$/,
+          "",
+        );
+      collectedBodies.push(body);
+      cursor = result.match(/cursor="([A-Za-z0-9_-]+)"/)?.[1];
+      // Pages 1..3 must stay on the initial 48k fetch without escalating.
+      if (pageIndex < 3) {
+        expect(budgetsRequested).toEqual(["48000"]);
+      }
+      if (!cursor) break;
+    }
+
+    expect(budgetsRequested).toEqual(["48000", "200000"]);
+    expect(collectedBodies.join("")).toBe(fullBody);
+  });
+
+  it("escalates to X-Token-Budget 200000 on a rebuilt tool instance for deep cursors and rejects changed prefixes", async () => {
+    const unit = "Deep advisory content line.\n";
+    const initialBody =
+      "Title: Deep Advisory\n\nMarkdown Content:\n" + unit.repeat(9000);
+    const fullBody = initialBody + unit.repeat(3000) + "DEEP_END_MARKER";
+    const budgetsRequested: string[] = [];
+
+    global.fetch = jest.fn(async (_url: string, init?: RequestInit) => {
+      const headers = init?.headers as Record<string, string>;
+      const budget = headers["X-Token-Budget"];
+      budgetsRequested.push(budget);
+      return {
+        ok: true,
+        headers: new Headers({
+          "x-usage-tokens": budget === "200000" ? "60000" : "48000",
+        }),
+        text: async () => (budget === "200000" ? fullBody : initialBody),
+      };
+    }) as any;
+
+    // Advance on tool instance 1 to a deep cursor near the 48k boundary.
+    const tool1 = createOpenUrlTool();
+    let cursor: string | undefined;
+    for (let i = 0; i < 3; i++) {
+      const page = (await runTool(tool1, {
+        url: "https://example.com/deep",
+        brief: "Read",
+        ...(cursor ? { cursor } : {}),
+      })) as string;
+      cursor = page.match(/cursor="([A-Za-z0-9_-]+)"/)?.[1];
+    }
+    expect(cursor).toBeDefined();
+    expect(budgetsRequested).toEqual(["48000"]);
+
+    // A rebuilt tool instance resumes at the deep cursor directly with budget 200000.
+    const tool2 = createOpenUrlTool();
+    const resumed = (await runTool(tool2, {
+      url: "https://example.com/deep",
+      cursor,
+      brief: "Continue deep",
+    })) as string;
+    expect(budgetsRequested).toEqual(["48000", "200000"]);
+    expect(resumed).toContain("Page content tokens");
+    expect(resumed).not.toContain("Error opening URL");
+
+    // Repeating the same 48k cursor against the cached escalated 200k snapshot
+    // verifies the prefix hash instead of rejecting on the full-document digest.
+    const repeated = (await runTool(tool2, {
+      url: "https://example.com/deep",
+      cursor,
+      brief: "Retry deep cursor",
+    })) as string;
+    expect(budgetsRequested).toEqual(["48000", "200000"]);
+    expect(repeated).toBe(resumed);
+
+    // A 48k cursor with a mismatched prefix against the cached 200k snapshot is rejected.
+    const decodedCursor = JSON.parse(
+      Buffer.from(cursor!, "base64url").toString("utf8"),
+    );
+    const mismatchedPrefixCursor = Buffer.from(
+      JSON.stringify({ ...decodedCursor, prefix: "0".repeat(32) }),
+    ).toString("base64url");
+    const mismatched = (await runTool(tool2, {
+      url: "https://example.com/deep",
+      cursor: mismatchedPrefixCursor,
+      brief: "Mismatched prefix cursor",
+    })) as string;
+    expect(budgetsRequested).toEqual(["48000", "200000"]);
+    expect(mismatched).toContain("Page content changed");
+
+    // If the page prefix changed on the escalated fetch, reject instead of stitching versions.
+    global.fetch = jest.fn(async () => ({
+      ok: true,
+      headers: new Headers({ "x-usage-tokens": "60000" }),
+      text: async () => "MUTATED_PREFIX\n" + fullBody,
+    })) as any;
+    const tampered = (await runTool(createOpenUrlTool(), {
+      url: "https://example.com/deep",
+      cursor,
+      brief: "Continue deep",
+    })) as string;
+    expect(tampered).toContain("Page content changed");
   });
 
   it("reports an upstream error hidden in a successful Reader response without logging page text", async () => {

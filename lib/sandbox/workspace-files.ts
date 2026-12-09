@@ -41,6 +41,10 @@ export const workspaceRequest = z
       .string()
       .regex(/^[a-f0-9]{64}$/)
       .optional(),
+    knownRevision: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     path: workspacePath.default(""),
     search: z.string().max(100).default(""),
     offset: z.number().int().min(0).max(5000).default(0),
@@ -154,7 +158,7 @@ export class WorkspaceFileError extends Error {
  * No shell commands, file content, or filenames are interpolated as Python.
  */
 export const WORKSPACE_READER_PYTHON = String.raw`
-import os, sys, json, base64, stat, hashlib, errno, re
+import os, sys, json, base64, stat, hashlib, errno, re, tempfile, time, shutil
 request = json.loads(base64.b64decode(sys.argv[1]))
 root = sys.argv[2] if len(sys.argv) > 2 else None
 fds = []
@@ -240,27 +244,87 @@ try:
         revision = hashlib.sha256(json.dumps([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]).encode()).hexdigest()
         if request.get('revision') and revision != request['revision']:
             raise ValueError('file_changed')
-        offset = request.get('byteOffset', 0)
-        if offset and not request.get('revision'):
-            raise ValueError('invalid_request')
-        if offset > info.st_size:
-            raise ValueError('file_changed')
-        os.lseek(fd, offset, os.SEEK_SET)
-        chunks = []
-        remaining = min(limit + 1, 1024 * 1024) if request['action'] == 'download' else limit + 1
-        while remaining:
-            chunk = os.read(fd, min(65536, remaining))
-            if not chunk: break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        data = b''.join(chunks)
-        after = os.fstat(fd)
-        if (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-            raise ValueError('file_changed')
-        if len(data) > limit:
-            raise ValueError('file_too_large')
-        next_offset = offset + len(data)
-        print(json.dumps(dict(root=root, data=base64.b64encode(data).decode('ascii'), size=info.st_size, revision=revision, nextByteOffset=next_offset if next_offset < info.st_size else None)))
+        if request['action'] == 'preview' and request.get('knownRevision') and revision == request['knownRevision']:
+            print(json.dumps(dict(root=root, unchanged=True, size=info.st_size, revision=revision)))
+        elif request.get('stageForRead'):
+            stage_base = tempfile.gettempdir()
+            now = time.time()
+            try:
+                with os.scandir(stage_base) as it:
+                    for entry in it:
+                        if not entry.name.startswith('hackerai-ws-dl-'):
+                            continue
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                            if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and now - st.st_mtime > 600:
+                                shutil.rmtree(entry.path, ignore_errors=True)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+            stage_dir = tempfile.mkdtemp(prefix='hackerai-ws-dl-', dir=stage_base)
+            stage_dir_fd = None
+            dst_fd = None
+            try:
+                os.chmod(stage_dir, 0o700)
+                stage_dir_fd = os.open(stage_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                st_dir = os.fstat(stage_dir_fd)
+                if st_dir.st_uid != os.geteuid() or (stat.S_IMODE(st_dir.st_mode) & 0o077) != 0:
+                    raise ValueError('workspace_unavailable')
+                dst_fd = os.open('payload', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=stage_dir_fd)
+                copied = 0
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    copied += len(chunk)
+                    if copied > limit:
+                        raise ValueError('file_too_large')
+                    view = memoryview(chunk)
+                    while view:
+                        written = os.write(dst_fd, view)
+                        if written <= 0:
+                            raise OSError(errno.EIO, 'short write')
+                        view = view[written:]
+                after = os.fstat(fd)
+                if (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns) or copied != info.st_size:
+                    raise ValueError('file_changed')
+                os.close(dst_fd)
+                dst_fd = None
+                os.close(stage_dir_fd)
+                stage_dir_fd = None
+                print(json.dumps(dict(root=root, size=info.st_size, revision=revision, stagedPath=os.path.join(stage_dir, 'payload'))))
+            except Exception:
+                if dst_fd is not None:
+                    os.close(dst_fd)
+                if stage_dir_fd is not None:
+                    os.close(stage_dir_fd)
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                raise
+        elif request.get('metadataOnly'):
+            print(json.dumps(dict(root=root, size=info.st_size, revision=revision)))
+        else:
+            offset = request.get('byteOffset', 0)
+            if offset and not request.get('revision'):
+                raise ValueError('invalid_request')
+            if offset > info.st_size:
+                raise ValueError('file_changed')
+            os.lseek(fd, offset, os.SEEK_SET)
+            chunks = []
+            remaining = min(limit + 1, 1024 * 1024) if request['action'] == 'download' else limit + 1
+            while remaining:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk: break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b''.join(chunks)
+            after = os.fstat(fd)
+            if (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                raise ValueError('file_changed')
+            if len(data) > limit:
+                raise ValueError('file_too_large')
+            next_offset = offset + len(data)
+            print(json.dumps(dict(root=root, data=base64.b64encode(data).decode('ascii'), size=info.st_size, revision=revision, nextByteOffset=next_offset if next_offset < info.st_size else None)))
 except ValueError as error:
     print(json.dumps(dict(error=str(error))))
 except OSError as error:
@@ -280,6 +344,7 @@ finally:
 export function workspaceReaderCommand(
   input: WorkspaceRequest,
   root: string | null = "/home/user",
+  options?: { metadataOnly?: boolean; stageForRead?: boolean },
 ): string {
   const encoded = Buffer.from(
     JSON.stringify({
@@ -289,6 +354,9 @@ export function workspaceReaderCommand(
       offset: input.offset,
       byteOffset: input.byteOffset,
       revision: input.revision,
+      ...(input.knownRevision ? { knownRevision: input.knownRevision } : {}),
+      ...(options?.metadataOnly ? { metadataOnly: true } : {}),
+      ...(options?.stageForRead ? { stageForRead: true } : {}),
       limit:
         input.action === "preview"
           ? WORKSPACE_PREVIEW_LIMIT

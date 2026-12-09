@@ -39,6 +39,35 @@ const headers = {
 const json = (body: unknown, status = 200) =>
   NextResponse.json(body, { status, headers });
 
+function encodeRfc5987Value(value: string): string {
+  const wellFormed = Buffer.from(value, "utf8").toString("utf8");
+  return encodeURIComponent(wellFormed).replace(
+    /[!'()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+/** Build an ASCII-safe RFC 5987 Content-Disposition header so Unicode filenames never fail Response construction. */
+function buildAttachmentContentDisposition(rawFilename: string): string {
+  const cleaned =
+    Array.from(rawFilename, (char) => {
+      const code = char.charCodeAt(0);
+      return code <= 0x1f || code === 0x7f ? "_" : char;
+    })
+      .join("")
+      .trim() || "download";
+  const asciiFallback =
+    Array.from(cleaned, (char) => {
+      const code = char.charCodeAt(0);
+      return code < 0x20 || code > 0x7e || char === '"' || char === "\\"
+        ? "_"
+        : char;
+    })
+      .join("")
+      .trim() || "download";
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeRfc5987Value(cleaned)}`;
+}
+
 type Stage =
   | "request"
   | "auth"
@@ -524,6 +553,11 @@ export async function POST(req: NextRequest) {
       : {};
     progress.stage = "workspace";
     access = { reader: local ? "local" : "cloud" };
+    const streamCloudDownload =
+      !local &&
+      input.action === "download" &&
+      input.byteOffset === 0 &&
+      req.headers.get("accept")?.includes("application/octet-stream") === true;
     const result = local
       ? await accessLocalWorkspaceFiles(
           userId,
@@ -532,13 +566,41 @@ export async function POST(req: NextRequest) {
           project.workingDirectory,
           access,
         )
-      : await accessCloudWorkspaceFiles(
-          userId,
-          getExecutionRegionForVercelRequest(req),
-          input,
-          access,
-        );
+      : streamCloudDownload
+        ? await accessCloudWorkspaceFiles(
+            userId,
+            getExecutionRegionForVercelRequest(req),
+            input,
+            access,
+            { streamDownload: true, signal: req.signal },
+          )
+        : await accessCloudWorkspaceFiles(
+            userId,
+            getExecutionRegionForVercelRequest(req),
+            input,
+            access,
+          );
     access = undefined;
+    if (
+      result &&
+      typeof result === "object" &&
+      "kind" in result &&
+      result.kind === "binary_stream"
+    ) {
+      const rawFilename = input.path.split("/").pop() || "download";
+      return new Response(result.stream, {
+        status: 200,
+        headers: {
+          ...headers,
+          "Content-Type": "application/octet-stream",
+          "Content-Disposition": buildAttachmentContentDisposition(rawFilename),
+          "Content-Length": String(result.size),
+          "X-Workspace-Size": String(result.size),
+          "X-Workspace-Revision": result.revision,
+          "X-Workspace-Sandbox-Id": result.sandboxId,
+        },
+      });
+    }
     return json(result);
   } catch (error) {
     // Only a local reader reached after authorization can return a connection

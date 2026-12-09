@@ -29,17 +29,15 @@ beforeEach(() => {
   process.env.CONVEX_SERVICE_ROLE_KEY = "test";
   process.env.CENTRIFUGO_WS_URL = "wss://test.invalid";
   process.env.CENTRIFUGO_TOKEN_SECRET = "test";
-  query
-    .mockResolvedValueOnce("desktop-environment:machine")
-    .mockResolvedValueOnce([
-      {
-        connectionId: "session",
-        environmentId: "machine",
-        isDesktop: true,
-        name: "Test Mac",
-        osInfo: { platform: "darwin" },
-      },
-    ]);
+  query.mockResolvedValue([
+    {
+      connectionId: "session",
+      environmentId: "machine",
+      isDesktop: true,
+      name: "Test Mac",
+      osInfo: { platform: "darwin" },
+    },
+  ]);
   run.mockResolvedValue({
     exitCode: 0,
     stdout: JSON.stringify({
@@ -50,22 +48,27 @@ beforeEach(() => {
     }),
   });
 });
-it("targets the owner's selected connection and returns its root", async () => {
+it("targets the owner's selected connection with a single listConnections query and returns its root", async () => {
   expect(
-    await accessLocalWorkspaceFiles("owner", "environment:machine", input()),
+    await accessLocalWorkspaceFiles(
+      "owner",
+      "desktop-environment:machine",
+      input(),
+    ),
   ).toMatchObject({
     sandboxId: "session",
     root: "/home/test",
     environmentLabel: "Test Mac",
   });
-  expect(query.mock.calls[1][1]).toMatchObject({ userId: "owner" });
+  expect(query).toHaveBeenCalledTimes(1);
+  expect(query.mock.calls[0][1]).toMatchObject({ userId: "owner" });
   expect(close).toHaveBeenCalled();
 });
 it("rejects a pinned session change without issuing any command", async () => {
   await expect(
     accessLocalWorkspaceFiles(
       "owner",
-      "environment:machine",
+      "desktop-environment:machine",
       input({ sandboxId: "old-session" }),
     ),
   ).rejects.toMatchObject({ code: "workspace_changed" });
@@ -74,12 +77,15 @@ it("rejects a pinned session change without issuing any command", async () => {
 it("never chooses another local computer when the selected one is absent", async () => {
   query
     .mockReset()
-    .mockResolvedValueOnce("environment:missing")
     .mockResolvedValueOnce([
       { connectionId: "session", environmentId: "other", name: "Other" },
     ]);
   expect(
-    await accessLocalWorkspaceFiles("owner", "environment:missing", input()),
+    await accessLocalWorkspaceFiles(
+      "owner",
+      "desktop-environment:missing",
+      input(),
+    ),
   ).toMatchObject({ state: "disconnected" });
   expect(run).not.toHaveBeenCalled();
 });
@@ -89,7 +95,7 @@ it("releases the relay on failures and preserves a file-change error", async () 
     stdout: JSON.stringify({ error: "file_changed" }),
   });
   await expect(
-    accessLocalWorkspaceFiles("owner", "environment:machine", input()),
+    accessLocalWorkspaceFiles("owner", "desktop-environment:machine", input()),
   ).rejects.toMatchObject({ code: "file_changed" });
   expect(close).toHaveBeenCalled();
 });
@@ -106,7 +112,11 @@ it.each([
       (result) => result === failed && stopUnconfirmed,
     );
     await expect(
-      accessLocalWorkspaceFiles("owner", "environment:machine", input()),
+      accessLocalWorkspaceFiles(
+        "owner",
+        "desktop-environment:machine",
+        input(),
+      ),
     ).rejects.toMatchObject({ code, status: 503 });
     expect(close).toHaveBeenCalled();
   },
@@ -124,7 +134,7 @@ it.each([
     await expect(
       accessLocalWorkspaceFiles(
         "owner",
-        "environment:machine",
+        "desktop-environment:machine",
         input(),
         undefined,
         progress,
@@ -151,7 +161,7 @@ it.each(["status", "resume"])(
       }));
       const result = await accessLocalWorkspaceFiles(
         "owner",
-        "environment:machine",
+        "desktop-environment:machine",
         input({ action, sandboxId: "session" }),
         root,
       );
@@ -185,7 +195,7 @@ it("labels an unreadable Local list root as the local reader only for list", asy
     const failure = (action: string) =>
       accessLocalWorkspaceFiles(
         "owner",
-        "environment:machine",
+        "desktop-environment:machine",
         input({ action, sandboxId: "session" }),
         root,
       ).catch((error) => error);
@@ -198,17 +208,6 @@ it("labels an unreadable Local list root as the local reader only for list", asy
         os_error_category: "not_directory_or_symlink",
       },
     });
-    query
-      .mockResolvedValueOnce("desktop-environment:machine")
-      .mockResolvedValueOnce([
-        {
-          connectionId: "session",
-          environmentId: "machine",
-          isDesktop: true,
-          name: "Test Mac",
-          osInfo: { platform: "darwin" },
-        },
-      ]);
     const status = await failure("status");
     expect(status).toMatchObject({ code: "unreadable_path", status: 400 });
     expect(status.diagnostics).toBeUndefined();
@@ -234,7 +233,7 @@ it("lets the reader diagnose a moved linked folder instead of using it as the re
     }));
     const error = await accessLocalWorkspaceFiles(
       "owner",
-      "environment:machine",
+      "desktop-environment:machine",
       input({ sandboxId: "session" }),
       join(fixture, "moved-project"),
     ).catch((failure) => failure);
@@ -260,7 +259,7 @@ it.each(["list", "status", "resume", "preview", "download"])(
     await expect(
       accessLocalWorkspaceFiles(
         "owner",
-        "environment:machine",
+        "desktop-environment:machine",
         input({ action, path: "report.txt", sandboxId: "session" }),
       ),
     ).rejects.toThrow();
@@ -276,7 +275,7 @@ it("preserves invalid_request for a chunk request missing its revision", async (
   await expect(
     accessLocalWorkspaceFiles(
       "owner",
-      "environment:machine",
+      "desktop-environment:machine",
       input({
         action: "download",
         path: "report.txt",
@@ -304,7 +303,7 @@ it.each(["preview", "download"])(
     await expect(
       accessLocalWorkspaceFiles(
         "owner",
-        "environment:machine",
+        "desktop-environment:machine",
         input({ action, path: "empty.txt", sandboxId: "session" }),
       ),
     ).resolves.toMatchObject({
@@ -315,3 +314,34 @@ it.each(["preview", "download"])(
     });
   },
 );
+
+it("accepts a 0-byte unchanged preview response when knownRevision matches", async () => {
+  const revision = "b".repeat(64);
+  run.mockResolvedValue({
+    exitCode: 0,
+    stdout: JSON.stringify({
+      root: "/home/test",
+      unchanged: true,
+      size: 1024,
+      revision,
+    }),
+  });
+  const result = await accessLocalWorkspaceFiles(
+    "owner",
+    "desktop-environment:machine",
+    input({
+      action: "preview",
+      path: "report.txt",
+      sandboxId: "session",
+      knownRevision: revision,
+    }),
+  );
+  expect(result).toMatchObject({
+    state: "running",
+    sandboxId: "session",
+    unchanged: true,
+    size: 1024,
+    revision,
+  });
+  expect((result as Record<string, unknown>).data).toBeUndefined();
+});

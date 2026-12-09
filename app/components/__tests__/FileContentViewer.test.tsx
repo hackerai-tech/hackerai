@@ -173,4 +173,59 @@ describe("FileContentViewer", () => {
     expect(createObjectURL).not.toHaveBeenCalled();
     expect(container.querySelector("iframe")).not.toBeInTheDocument();
   });
+
+  it("fetches restored S3 text drafts with Range: bytes=0-524287 and marks 206 Partial Content truncated", async () => {
+    const originalFetch = global.fetch;
+    const raw = new TextEncoder().encode("prefix café");
+    const splitPrefix = raw.slice(0, raw.byteLength - 1); // Split trailing 2-byte é
+    const fetchMock = jest.fn(async () => ({
+      ok: true,
+      status: 206,
+      headers: new Headers({
+        "content-range": `bytes 0-${splitPrefix.byteLength - 1}/10485760`,
+        "content-length": String(splitPrefix.byteLength),
+      }),
+      arrayBuffer: async () => splitPrefix.slice().buffer,
+    }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    try {
+      render(
+        <FileUrlCacheProvider
+          getCachedUrl={(id) =>
+            id === "file-s3-1" ? "https://s3.example/draft.log?sig=1" : null
+          }
+          setCachedUrl={() => undefined}
+        >
+          <FileContentViewer
+            isOpen
+            onClose={() => undefined}
+            file={{
+              name: "draft.log",
+              type: "text/plain",
+              size: 10 * 1024 * 1024,
+              lastModified: 0,
+            }}
+            fileName="draft.log"
+            fileId="file-s3-1"
+          />
+        </FileUrlCacheProvider>,
+      );
+
+      expect(await screen.findByText("prefix caf")).toBeVisible();
+      expect(
+        screen.getByText(
+          /Preview truncated\. Open the original file to view its full contents\./,
+        ),
+      ).toBeVisible();
+      expect(fetchMock).toHaveBeenCalledWith(
+        "https://s3.example/draft.log?sig=1",
+        expect.objectContaining({
+          headers: { Range: "bytes=0-524287" },
+        }),
+      );
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
 });
