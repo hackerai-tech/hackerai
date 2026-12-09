@@ -33,7 +33,7 @@ export type { NewPayerAbuseCategory };
  * confirmation in new-payer-confirmation.ts. Change NEW_PAYER_REVIEW_VERSION with
  * any prompt, input, model route or label change so recorded reviews stay comparable.
  */
-export const NEW_PAYER_REVIEW_VERSION = "new-payer-review-v7";
+export const NEW_PAYER_REVIEW_VERSION = "new-payer-review-v8";
 
 /**
  * Commercial-fraud categories studied in shadow before any enforcement could

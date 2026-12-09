@@ -48,7 +48,7 @@ import {
  * in memory; the task returns it sealed to an operator key. Nothing is
  * recorded in analytics and nothing acts on the account.
  */
-export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v5";
+export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v6";
 
 /** Broad, closed activity names; never targets or tools. */
 export const NEW_PAYER_ACTIVITY_LABELS = [
