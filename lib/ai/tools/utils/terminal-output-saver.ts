@@ -21,6 +21,7 @@ import {
   usesOwnerOnlyPosixFileTransport,
   writeOwnerOnlyPosixFile,
 } from "./owner-only-posix-file";
+import { writeE2BTextFile } from "./e2b-file-transfer";
 
 export const MAX_SAVED_TERMINAL_OUTPUT_FILES = 10;
 const PERSISTENCE_RETRY_DELAY_MS = 250;
@@ -244,7 +245,7 @@ export async function saveFullOutputToFile(
           );
       }
       failureStage = "write_output";
-      await sandbox.files.write(filePath, fullOutput);
+      await writeE2BTextFile(sandbox, filePath, fullOutput);
     }
 
     try {
