@@ -111,6 +111,8 @@
     "@radix-ui/themes": "3.3.0",
     "@tanstack/react-query": "5.108.6",
     "@tauri-apps/plugin-dialog": "^2.7.3",
+    "@tauri-apps/plugin-process": "^2.3.1",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "@trigger.dev/build": "4.7.7",
     "@trigger.dev/react-hooks": "4.7.7",
     "@trigger.dev/sdk": "4.7.7",

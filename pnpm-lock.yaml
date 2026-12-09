@@ -227,6 +227,12 @@ importers:
       '@tauri-apps/plugin-dialog':
         specifier: ^2.7.3
         version: 2.7.3
+      '@tauri-apps/plugin-process':
+        specifier: ^2.3.1
+        version: 2.3.1
+      '@tauri-apps/plugin-updater':
+        specifier: ^2.14.1
+        version: 2.14.1
       '@trigger.dev/build':
         specifier: 4.7.7
         version: 4.7.7(magicast@0.3.5)(supports-color@10.2.2)(typescript@6.0.3)(zod@4.6.7)
