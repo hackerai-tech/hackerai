@@ -15,6 +15,7 @@ describe("Centrifugo HTTP Server API client", () => {
   const originalFetch = global.fetch;
 
   beforeEach(() => {
+    delete process.env.CENTRIFUGO_SERVER_API_ENABLED;
     delete process.env.CENTRIFUGO_API_URL;
     delete process.env.CENTRIFUGO_API_KEY;
     global.fetch = jest.fn();
@@ -27,18 +28,25 @@ describe("Centrifugo HTTP Server API client", () => {
   });
 
   describe("isCentrifugoServerApiConfigured", () => {
-    it("requires both a valid http/https CENTRIFUGO_API_URL and CENTRIFUGO_API_KEY", () => {
+    it("requires explicit CENTRIFUGO_SERVER_API_ENABLED=true plus valid http/https URL and API key", () => {
       expect(isCentrifugoServerApiConfigured()).toBe(false);
 
-      process.env.CENTRIFUGO_API_URL = "http://localhost:9000";
+      // Legacy deployments that already set URL+KEY pointing at port 443/8000
+      // must stay on WebSocket until operators explicitly opt in.
+      process.env.CENTRIFUGO_API_URL = "https://relay.example.com";
+      process.env.CENTRIFUGO_API_KEY = "secret-key";
       expect(isCentrifugoServerApiConfigured()).toBe(false);
+
+      process.env.CENTRIFUGO_SERVER_API_ENABLED = "false";
+      expect(isCentrifugoServerApiConfigured()).toBe(false);
+
+      process.env.CENTRIFUGO_SERVER_API_ENABLED = "true";
+      expect(isCentrifugoServerApiConfigured()).toBe(true);
 
       process.env.CENTRIFUGO_API_KEY = "   ";
       expect(isCentrifugoServerApiConfigured()).toBe(false);
 
       process.env.CENTRIFUGO_API_KEY = "secret-key";
-      expect(isCentrifugoServerApiConfigured()).toBe(true);
-
       process.env.CENTRIFUGO_API_URL = "wss://relay.example.com";
       expect(isCentrifugoServerApiConfigured()).toBe(false);
 
@@ -49,6 +57,7 @@ describe("Centrifugo HTTP Server API client", () => {
 
   describe("publishViaCentrifugoServerApi", () => {
     beforeEach(() => {
+      process.env.CENTRIFUGO_SERVER_API_ENABLED = "true";
       process.env.CENTRIFUGO_API_URL = "https://relay.example.com/api/";
       process.env.CENTRIFUGO_API_KEY = "test-api-key";
     });
@@ -160,10 +169,121 @@ describe("Centrifugo HTTP Server API client", () => {
       expect(caught).toBe(stopReason);
       expect(isCentrifugoPublishTimeout(caught)).toBe(false);
     });
+
+    it("marks HTTP 200 body/JSON parse failures as uncertain (code 1, timedOut false)", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue({
+        ok: true,
+        json: async () => {
+          throw new SyntaxError("Unexpected end of JSON input");
+        },
+      });
+
+      let caught: unknown;
+      try {
+        await publishViaCentrifugoServerApi("sandbox:connection:c1#u1", {
+          type: "file_write",
+        });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(CentrifugoServerApiError);
+      expect(caught).toMatchObject({ code: 1, timedOut: false });
+      expect(isCentrifugoPublishTimeout(caught)).toBe(true);
+    });
+
+    it.each([
+      [
+        "ECONNRESET after send",
+        new TypeError("fetch failed", {
+          cause: Object.assign(new Error("read ECONNRESET"), {
+            code: "ECONNRESET",
+          }),
+        }),
+      ],
+      [
+        "UND_ERR_SOCKET mid-response",
+        new TypeError("fetch failed", {
+          cause: Object.assign(new Error("other side closed"), {
+            code: "UND_ERR_SOCKET",
+          }),
+        }),
+      ],
+      ["bare fetch failure with unknown cause", new TypeError("fetch failed")],
+    ])(
+      "marks post-send transport rejection (%s) as uncertain (code 1, timedOut false)",
+      async (_label, fetchError) => {
+        (global.fetch as jest.Mock).mockRejectedValue(fetchError);
+
+        let caught: unknown;
+        try {
+          await publishViaCentrifugoServerApi("sandbox:connection:c1#u1", {
+            type: "file_write",
+          });
+        } catch (err) {
+          caught = err;
+        }
+
+        expect(caught).toBeInstanceOf(CentrifugoServerApiError);
+        expect(caught).toMatchObject({ code: 1, timedOut: false });
+        expect(isCentrifugoPublishTimeout(caught)).toBe(true);
+      },
+    );
+
+    it.each([
+      [
+        "ECONNREFUSED",
+        new TypeError("fetch failed", {
+          cause: Object.assign(new Error("connect ECONNREFUSED"), {
+            code: "ECONNREFUSED",
+          }),
+        }),
+      ],
+      [
+        "ENOTFOUND",
+        new TypeError("fetch failed", {
+          cause: Object.assign(new Error("getaddrinfo ENOTFOUND"), {
+            code: "ENOTFOUND",
+          }),
+        }),
+      ],
+      [
+        "dual-stack AggregateError ECONNREFUSED",
+        new TypeError("fetch failed", {
+          cause: new AggregateError([
+            Object.assign(new Error("connect ECONNREFUSED ::1:9000"), {
+              code: "ECONNREFUSED",
+            }),
+            Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:9000"), {
+              code: "ECONNREFUSED",
+            }),
+          ]),
+        }),
+      ],
+    ])(
+      "classifies definite pre-send failure (%s) without code 1 so callers fail fast",
+      async (_label, fetchError) => {
+        (global.fetch as jest.Mock).mockRejectedValue(fetchError);
+
+        let caught: unknown;
+        try {
+          await publishViaCentrifugoServerApi("sandbox:connection:c1#u1", {
+            type: "file_write",
+          });
+        } catch (err) {
+          caught = err;
+        }
+
+        expect(caught).toBeInstanceOf(CentrifugoServerApiError);
+        expect(caught).toMatchObject({ code: undefined, timedOut: false });
+        expect(isCentrifugoPublishTimeout(caught)).toBe(false);
+      },
+    );
   });
 
   describe("presenceViaCentrifugoServerApi", () => {
     beforeEach(() => {
+      process.env.CENTRIFUGO_SERVER_API_ENABLED = "true";
       process.env.CENTRIFUGO_API_URL = "http://127.0.0.1:9000";
       process.env.CENTRIFUGO_API_KEY = "test-api-key";
     });
@@ -195,6 +315,7 @@ describe("Centrifugo HTTP Server API client", () => {
 
   describe("batchPresenceViaCentrifugoServerApi", () => {
     beforeEach(() => {
+      process.env.CENTRIFUGO_SERVER_API_ENABLED = "true";
       process.env.CENTRIFUGO_API_URL = "http://127.0.0.1:9000";
       process.env.CENTRIFUGO_API_KEY = "test-api-key";
     });
@@ -297,8 +418,8 @@ describe("Centrifugo HTTP Server API client", () => {
     });
   });
 
-  describe("docker/centrifugo/config.json compression contract", () => {
-    it("enables WebSocket permessage-deflate compression while keeping API on internal_port", () => {
+  describe("docker/centrifugo/config.json security contract", () => {
+    it("keeps websocket_compression disabled on Centrifugo v5 (no decompressed size limit) and isolates API on internal_port", () => {
       const configPath = path.join(
         process.cwd(),
         "docker",
@@ -310,9 +431,7 @@ describe("Centrifugo HTTP Server API client", () => {
         unknown
       >;
 
-      expect(config.websocket_compression).toBe(true);
-      expect(config.websocket_compression_min_size).toBe(256);
-      expect(config.websocket_compression_level).toBe(1);
+      expect(config.websocket_compression).not.toBe(true);
       expect(config.internal_port).toBe(9000);
     });
   });

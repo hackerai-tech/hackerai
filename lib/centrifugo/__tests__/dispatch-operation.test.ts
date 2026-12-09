@@ -9,6 +9,7 @@ describe("dispatchIsolatedOperation", () => {
   const originalFetch = global.fetch;
 
   beforeEach(() => {
+    delete process.env.CENTRIFUGO_SERVER_API_ENABLED;
     delete process.env.CENTRIFUGO_API_URL;
     delete process.env.CENTRIFUGO_API_KEY;
     global.fetch = jest.fn();
@@ -69,7 +70,47 @@ describe("dispatchIsolatedOperation", () => {
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
+  it("stays on WS fallback when CENTRIFUGO_API_URL and CENTRIFUGO_API_KEY are set without explicit opt-in", async () => {
+    process.env.CENTRIFUGO_API_URL = "https://relay.example.com";
+    process.env.CENTRIFUGO_API_KEY = "legacy-key";
+
+    const reply = new EventEmitter();
+    const control = {
+      on: jest.fn(),
+      subscribe: jest.fn(),
+      ready: jest.fn().mockResolvedValue(undefined),
+      presence: jest.fn().mockResolvedValue({
+        clients: { client: { connInfo: { connectionId: "connection-id" } } },
+      }),
+      publish: jest.fn().mockImplementation(async () => {
+        reply.emit("publication", {
+          data: { type: "operation_ready", commandId: "command-id" },
+        });
+      }),
+      unsubscribe: jest.fn(),
+      removeAllListeners: jest.fn(),
+    };
+    const client = {
+      newSubscription: jest.fn().mockReturnValue(control),
+      removeSubscription: jest.fn(),
+    };
+
+    await dispatchIsolatedOperation(
+      client as unknown as Centrifuge,
+      "user-id",
+      "connection-id",
+      { commandId: "command-id" },
+      () => true,
+      reply as unknown as Subscription,
+    );
+
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(client.newSubscription).toHaveBeenCalledTimes(1);
+    expect(control.publish).toHaveBeenCalledTimes(1);
+  });
+
   it("dispatches via HTTP Server API without subscribing a temporary control WS channel", async () => {
+    process.env.CENTRIFUGO_SERVER_API_ENABLED = "true";
     process.env.CENTRIFUGO_API_URL = "http://127.0.0.1:9000";
     process.env.CENTRIFUGO_API_KEY = "test-api-key";
 
@@ -149,6 +190,7 @@ describe("dispatchIsolatedOperation", () => {
   });
 
   it("rejects without publishing when HTTP Server API presence shows the host absent", async () => {
+    process.env.CENTRIFUGO_SERVER_API_ENABLED = "true";
     process.env.CENTRIFUGO_API_URL = "http://127.0.0.1:9000";
     process.env.CENTRIFUGO_API_KEY = "test-api-key";
 
@@ -183,6 +225,7 @@ describe("dispatchIsolatedOperation", () => {
   });
 
   it("preserves publish-timeout uncertainty semantics when HTTP /api/publish times out", async () => {
+    process.env.CENTRIFUGO_SERVER_API_ENABLED = "true";
     process.env.CENTRIFUGO_API_URL = "http://127.0.0.1:9000";
     process.env.CENTRIFUGO_API_KEY = "test-api-key";
 

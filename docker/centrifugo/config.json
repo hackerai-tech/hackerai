@@ -20,9 +20,6 @@
   "uni_sse": true,
   "uni_http_stream": true,
   "http_stream": true,
-  "websocket_compression": true,
-  "websocket_compression_min_size": 256,
-  "websocket_compression_level": 1,
   "client_connection_limit": 5000,
   "internal_port": 9000
 }

@@ -87,6 +87,7 @@ describe.each(["presence-route", "sandbox-manager"] as const)(
       jest.clearAllMocks();
       jest.useFakeTimers();
       mockSubs.length = 0;
+      delete process.env.CENTRIFUGO_SERVER_API_ENABLED;
       delete process.env.CENTRIFUGO_API_URL;
       delete process.env.CENTRIFUGO_API_KEY;
       process.env.CENTRIFUGO_WS_URL =
@@ -202,6 +203,7 @@ describe("presence short-circuit and HTTP Server API batch probe", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockSubs.length = 0;
+    delete process.env.CENTRIFUGO_SERVER_API_ENABLED;
     delete process.env.CENTRIFUGO_API_URL;
     delete process.env.CENTRIFUGO_API_KEY;
     process.env.CENTRIFUGO_WS_URL =
@@ -219,6 +221,7 @@ describe("presence short-circuit and HTTP Server API batch probe", () => {
   });
 
   it("short-circuits GET /api/sandbox/presence when user has no connections without JWT or Centrifugo I/O", async () => {
+    process.env.CENTRIFUGO_SERVER_API_ENABLED = "true";
     process.env.CENTRIFUGO_API_URL = "http://127.0.0.1:9000";
     process.env.CENTRIFUGO_API_KEY = "test-api-key";
     mockQuery.mockResolvedValue([]);
@@ -235,7 +238,29 @@ describe("presence short-circuit and HTTP Server API batch probe", () => {
     expect(mockMutation).not.toHaveBeenCalled();
   });
 
+  it("stays on WS fallback when CENTRIFUGO_API_URL/KEY are set without CENTRIFUGO_SERVER_API_ENABLED=true", async () => {
+    process.env.CENTRIFUGO_API_URL = "https://relay.example.com";
+    process.env.CENTRIFUGO_API_KEY = "legacy-api-key";
+    mockQuery.mockResolvedValue([
+      { connectionId: "one", lastSeen: Date.now() },
+    ]);
+
+    const responsePromise = GET({} as NextRequest);
+    await flush();
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(Centrifuge).toHaveBeenCalledTimes(1);
+    mockSubs[0].presence.mockResolvedValue({
+      clients: { local: { connInfo: { connectionId: "one" } } },
+    });
+    mockSubs[0].emit("subscribed", {});
+
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
+    expect((await response.json()).onlineCount).toBe(1);
+  });
+
   it("uses one POST /api/batch call in GET /api/sandbox/presence and sweeps only stale offline connections", async () => {
+    process.env.CENTRIFUGO_SERVER_API_ENABLED = "true";
     process.env.CENTRIFUGO_API_URL = "http://127.0.0.1:9000";
     process.env.CENTRIFUGO_API_KEY = "test-api-key";
     const now = Date.now();
@@ -296,6 +321,7 @@ describe("presence short-circuit and HTTP Server API batch probe", () => {
   });
 
   it("skips stale sweep when HTTP batch presence is unavailable", async () => {
+    process.env.CENTRIFUGO_SERVER_API_ENABLED = "true";
     process.env.CENTRIFUGO_API_URL = "http://127.0.0.1:9000";
     process.env.CENTRIFUGO_API_KEY = "test-api-key";
     mockQuery.mockResolvedValue([
@@ -318,6 +344,7 @@ describe("presence short-circuit and HTTP Server API batch probe", () => {
   });
 
   it("uses HTTP Server API batch presence in HybridSandboxManager without opening a WebSocket", async () => {
+    process.env.CENTRIFUGO_SERVER_API_ENABLED = "true";
     process.env.CENTRIFUGO_API_URL = "http://127.0.0.1:9000";
     process.env.CENTRIFUGO_API_KEY = "test-api-key";
     mockQuery.mockResolvedValue([

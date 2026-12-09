@@ -1266,6 +1266,40 @@ describe("a Desktop session proof", () => {
     );
   });
 
+  test("retries a failed initial baseline challenge on the 5s cadence, then drops to 30s once settled", async () => {
+    mockSubscription.publish.mockRejectedValueOnce(
+      new Error("transient publish error"),
+    );
+    const { controller, onLost } = await start({ publishedCommands: () => [] });
+    expect(challenges()).toHaveLength(1);
+    const readsAfterInitial = mockSubscription.presence.mock.calls.length;
+
+    // Retries at 5s (not 30s) while baseline is still pending.
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(challenges()).toHaveLength(2);
+    expect(mockSubscription.presence).toHaveBeenCalledTimes(
+      readsAfterInitial + 1,
+    );
+
+    const retry = challenges().at(-1);
+    mockSubscription.emit("publication", {
+      data: proof(retry.nonce, { retainedCommandIds: [] }),
+      info: fromHost,
+    });
+
+    // Once baseline settles, steady-state polling immediately uses the 30s cadence.
+    const readsAfterBaseline = mockSubscription.presence.mock.calls.length;
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(mockSubscription.presence).toHaveBeenCalledTimes(
+      readsAfterBaseline + 2,
+    );
+
+    // Baseline is established, so a subsequent departure opens recovery instead of stopping.
+    mockSubscription.emit("leave", { info: fromHost });
+    expect(onLost).not.toHaveBeenCalled();
+    expect(controller.isReady()).toBe(false);
+  });
+
   test("a CLI host never receives a challenge and stops on departure", async () => {
     expect(watch().controller.reportUncertainExecution).toBeUndefined();
     const { cause } = await start();

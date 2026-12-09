@@ -472,6 +472,9 @@ export function watchLocalRunConnection({
           launchId: proof.launchId,
           pageGeneration: proof.pageGeneration,
         });
+      // Baseline is now settled; switch from the 5s pending-baseline retry
+      // cadence to the 30s steady-state presence fallback immediately.
+      if (subscribed) scheduleCheck(PRESENCE_INTERVAL_MS);
       return;
     }
     if (!recovery) return;
@@ -586,7 +589,20 @@ export function watchLocalRunConnection({
       baselineAttempts < MAX_BASELINE_ATTEMPTS
     )
       challengeSession();
-    scheduleCheck(PRESENCE_INTERVAL_MS);
+    // While an initial session baseline is still pending and retries remain,
+    // keep the 5s retry cadence so a failed/dropped challenge recovers quickly;
+    // once settled, unsupported, or exhausted, drop to the 30s steady cadence.
+    const baselineRetryPending = Boolean(
+      desktopSession &&
+      !baseline &&
+      !baselineUnsupported &&
+      baselineAttempts < MAX_BASELINE_ATTEMPTS,
+    );
+    scheduleCheck(
+      baselineRetryPending
+        ? RECOVERY_PRESENCE_INTERVAL_MS
+        : PRESENCE_INTERVAL_MS,
+    );
   };
   // The SDK's own reconnect or resubscribe: during setup its retries are
   // bounded by the setup deadline, and before verification they still stop.

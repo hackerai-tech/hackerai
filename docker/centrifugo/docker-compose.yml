@@ -3,6 +3,7 @@ services:
     image: centrifugo/centrifugo:v5
     ports:
       - "8000:8000"
+      - "127.0.0.1:9000:9000"
     volumes:
       - ./config.json:/centrifugo/config.json:ro
     environment:

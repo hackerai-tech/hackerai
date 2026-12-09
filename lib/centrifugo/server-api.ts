@@ -49,9 +49,10 @@ interface CentrifugoServerApiConfig {
 
 /**
  * Error raised by Centrifugo HTTP Server API calls.
- * When a request exceeds its timeout, `code` is set to `1` so downstream
- * publish-uncertainty guards (`isCentrifugoPublishTimeout`) treat an HTTP
- * publish timeout identically to a Centrifuge SDK publish timeout.
+ * When delivery outcome is uncertain (request timeout, post-send transport
+ * failure, or HTTP 200 body/JSON read failure), `code` is set to `1` so
+ * downstream publish-uncertainty guards (`isCentrifugoPublishTimeout`) treat
+ * the publication as uncertain and never replay commands or file writes.
  */
 export class CentrifugoServerApiError extends Error {
   readonly status?: number;
@@ -78,7 +79,76 @@ export class CentrifugoServerApiError extends Error {
   }
 }
 
+/**
+ * Node/undici error codes that prove a fetch failed before any HTTP request
+ * bytes could have been transmitted to Centrifugo (DNS, TCP connect, TLS
+ * handshake, or invalid URL). All other transport rejections are treated as
+ * uncertain delivery (`code: 1`).
+ */
+const DEFINITE_PRE_SEND_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_NODATA",
+  "EAI_NONAME",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "EHOSTDOWN",
+  "ENETDOWN",
+  "EADDRNOTAVAIL",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ERR_INVALID_URL",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+]);
+
+function isDefinitePreSendNetworkError(error: unknown, depth = 0): boolean {
+  let current: unknown = error;
+  const seen = new Set<unknown>();
+  for (
+    let step = depth;
+    step < 6 && current && typeof current === "object";
+    step += 1
+  ) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string") {
+      if (
+        DEFINITE_PRE_SEND_ERROR_CODES.has(code) ||
+        code.startsWith("ERR_SSL_")
+      ) {
+        return true;
+      }
+    }
+    const subErrors = (current as { errors?: unknown }).errors;
+    if (Array.isArray(subErrors) && subErrors.length > 0) {
+      if (
+        subErrors.every((subError) =>
+          isDefinitePreSendNetworkError(subError, step + 1),
+        )
+      ) {
+        return true;
+      }
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 function getCentrifugoServerApiConfig(): CentrifugoServerApiConfig | null {
+  if (
+    process.env.CENTRIFUGO_SERVER_API_ENABLED?.trim().toLowerCase() !== "true"
+  ) {
+    return null;
+  }
+
   const rawUrl = process.env.CENTRIFUGO_API_URL?.trim();
   const apiKey = process.env.CENTRIFUGO_API_KEY?.trim();
   if (!rawUrl || !apiKey) return null;
@@ -102,8 +172,9 @@ function getCentrifugoServerApiConfig(): CentrifugoServerApiConfig | null {
 }
 
 /**
- * True when both `CENTRIFUGO_API_URL` (valid http/https URL) and
- * `CENTRIFUGO_API_KEY` are configured in the environment.
+ * True when operators explicitly enable the Centrifugo HTTP Server API via
+ * `CENTRIFUGO_SERVER_API_ENABLED=true` AND provide both a valid http/https
+ * `CENTRIFUGO_API_URL` and non-empty `CENTRIFUGO_API_KEY`.
  */
 export function isCentrifugoServerApiConfigured(): boolean {
   return getCentrifugoServerApiConfig() !== null;
@@ -154,11 +225,15 @@ async function postCentrifugoServerApi<TResponse>(
         { code: 1, timedOut: true, cause: error },
       );
     }
+    const definitePreSend = isDefinitePreSendNetworkError(error);
     throw new CentrifugoServerApiError(
       `Centrifugo server API ${path} request failed: ${
         error instanceof Error ? error.message : String(error)
       }`,
-      { cause: error },
+      {
+        ...(definitePreSend ? {} : { code: 1 }),
+        cause: error,
+      },
     );
   }
 
@@ -188,7 +263,7 @@ async function postCentrifugoServerApi<TResponse>(
     }
     throw new CentrifugoServerApiError(
       `Centrifugo server API ${path} returned invalid JSON`,
-      { cause: error },
+      { code: 1, cause: error },
     );
   }
 
