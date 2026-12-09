@@ -9,8 +9,13 @@ export interface ServiceQueryRecoveryAttempt {
   remaining: number;
 }
 
+/** Accepted only inside the Agent worker's opted-in first access check. */
+export type ServiceQueryRecoveryAdmission = "unmeasured_suspension_read";
+
 export const serviceQueryRecoveryRuntime = globalThis as typeof globalThis & {
-  [serviceQueryRecoveryKey]?: () => ServiceQueryRecoveryAttempt | undefined;
+  [serviceQueryRecoveryKey]?: (
+    admission?: ServiceQueryRecoveryAdmission,
+  ) => ServiceQueryRecoveryAttempt | undefined;
 };
 
 // Same AsyncLocalStorage the Node module installs; read without reserving.
@@ -44,6 +49,7 @@ export function reserveServiceQueryRecovery(
   functionName: string | undefined,
   error: unknown,
   statusCode: number | undefined,
+  signed = false,
 ): ServiceQueryRecoveryAttempt | undefined {
   // HTTP/application/auth errors and every mutation/action remain unchanged.
   // A body reset after HTTP 200 is eligible; a failed 4xx/5xx body is not.
@@ -64,7 +70,18 @@ export function reserveServiceQueryRecovery(
     functionName === "agentGoals:getForBackend" &&
     statusCode === undefined &&
     error.message === "fetch failed";
-  if (code !== "ECONNRESET" && code !== "UND_ERR_SOCKET" && !goalRequestTimeout)
-    return;
-  return serviceQueryRecoveryRuntime[serviceQueryRecoveryKey]?.();
+  if (code === "ECONNRESET" || code === "UND_ERR_SOCKET" || goalRequestTimeout)
+    return serviceQueryRecoveryRuntime[serviceQueryRecoveryKey]?.();
+  // A pre-response "fetch failed" with no measured cause code, on the signed
+  // suspension read. Only an opted-in startup scope accepts this admission.
+  if (
+    code === undefined &&
+    signed &&
+    functionName === "userSuspensions:getActiveByUser" &&
+    statusCode === undefined &&
+    error.message === "fetch failed"
+  )
+    return serviceQueryRecoveryRuntime[serviceQueryRecoveryKey]?.(
+      "unmeasured_suspension_read",
+    );
 }
