@@ -82,13 +82,18 @@ run stopped this way continues automatically once its stop is recorded: the
 Desktop watches for stops waiting on its computer and reports its return then,
 even if it reconnected earlier. A bridge stopping on purpose (sign-out,
 switching Desktop off) first publishes an end notice on its own connection, so
-its run stops at once and never continues automatically. An unloading page (a
-reload, a navigation, or a window closing) publishes a page-unloaded notice
-instead: its run also stops at once, but the same launch's next page continues
-it. A force quit or crash that runs no page code is bounded by the window
-instead. Either notice can only end a run, and only the relay's publisher
-record makes it authoritative. Automatic continuation needs the same native
-launch on the same or a later page; a relaunch keeps the manual Resume.
+its run stops at once and never continues automatically. A sign-out waits up
+to 1.5 seconds for that notice before the page navigates away, because a
+notice sent while a page unloads may never leave it: WebKit (macOS) closes the
+page's sockets first. An unloading page (a reload, a navigation, or a window
+closing) publishes a page-unloaded notice instead: its run also stops at once,
+but the same launch's next page continues it. Where that notice is lost, the
+watcher sees the same launch register a new connection and stops the run as
+replaced, which continues the same way. A force quit or crash that runs no
+page code is bounded by the window instead. Either notice can only end a run,
+and only the relay's publisher record makes it authoritative. Automatic
+continuation needs the same native launch on the same or a later page; a
+relaunch keeps the manual Resume.
 
 ## CLI hosts
 

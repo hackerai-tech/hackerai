@@ -1,10 +1,14 @@
 import { describe, expect, it, jest } from "@jest/globals";
-import { isSigningOut } from "@/lib/utils/sign-out-intent";
+import {
+  isSigningOut,
+  onSignOut,
+  runSignOutHandlers,
+} from "@/lib/utils/sign-out-intent";
 
-const seenBeforeNavigation: boolean[] = [];
+const cleared: string[] = [];
 jest.mock("@/lib/auth/shared-token", () => ({
   // The last step before clientLogout navigates away.
-  clearSharedToken: () => seenBeforeNavigation.push(isSigningOut()),
+  clearSharedToken: () => cleared.push("token"),
 }));
 jest.mock("@/lib/intercom/client", () => ({
   shutdownIntercomSession: jest.fn(),
@@ -15,14 +19,58 @@ jest.mock("@/lib/utils/client-storage", () => ({
   clearSidebarTaskLastVisitedAt: jest.fn(),
 }));
 
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+describe("sign-out handlers", () => {
+  it("waits for every handler, bounded, and never rejects", async () => {
+    jest.useFakeTimers();
+    try {
+      const removeFailing = onSignOut(async () => {
+        throw new Error("offline");
+      });
+      const removeHanging = onSignOut(() => new Promise<void>(() => {}));
+      let done = false;
+      const run = runSignOutHandlers(1_500).then(() => {
+        done = true;
+      });
+      await jest.advanceTimersByTimeAsync(1_499);
+      expect(done).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      await run;
+      expect(done).toBe(true);
+      removeFailing();
+      removeHanging();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
 describe("clientLogout", () => {
-  it("marks the page as signing out before it navigates away", () => {
+  it("announces the sign-out while the page can still send, then clears and leaves", async () => {
     const { clientLogout } =
       require("@/lib/utils/logout") as typeof import("@/lib/utils/logout");
+    let release!: () => void;
+    const seenByHandler: Array<{ signingOut: boolean; cleared: number }> = [];
+    const remove = onSignOut(() => {
+      seenByHandler.push({
+        signingOut: isSigningOut(),
+        cleared: cleared.length,
+      });
+      return new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    });
     expect(isSigningOut()).toBe(false);
     clientLogout("#signed-out");
-    // Unload handlers run during the navigation and must see a sign-out.
-    expect(seenBeforeNavigation).toEqual([true]);
-    expect(isSigningOut()).toBe(true);
+
+    expect(seenByHandler).toEqual([{ signingOut: true, cleared: 0 }]);
+    await flush();
+    // Nothing is cleared, and the page stays, until the handler finishes.
+    expect(cleared).toEqual([]);
+    release();
+    await flush();
+    expect(cleared).toEqual(["token"]);
+    remove();
   });
 });

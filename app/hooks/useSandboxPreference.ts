@@ -29,7 +29,7 @@ import {
 } from "@/lib/analytics/client";
 import { isEnvironmentPreference } from "@/lib/sandbox/environment";
 import { isUnauthenticatedConvexError } from "@/lib/auth/expected-auth-errors";
-import { isSigningOut } from "@/lib/utils/sign-out-intent";
+import { isSigningOut, onSignOut } from "@/lib/utils/sign-out-intent";
 import { DesktopRelayTelemetry } from "@/lib/analytics/desktop-relay";
 import {
   createDesktopReturnReporter,
@@ -659,7 +659,7 @@ export function useSandboxPreference(
 
     // The singleton survives remounts; its events and timers must target the
     // currently mounted consumer, not the component that first started it.
-    const handleBeforeUnload = () => {
+    const releaseBridgeForPageExit = () => {
       bridgeTelemetry.flush();
       advanceBridgeGeneration();
       clearBridgeRecovery(true);
@@ -668,18 +668,31 @@ export function useSandboxPreference(
       bridgeRetryListener = null;
       bridgeStatus = "idle";
       bridgeEnvironmentId = undefined;
-      // A reload is not a quit: the run it stops may continue on the next
-      // page. Signing out navigates away too, but ends its run on purpose.
-      void activeBridge?.stop({ pageUnloading: !isSigningOut() });
+      const bridge = activeBridge;
       activeBridge = null;
+      return bridge;
+    };
+    const handleBeforeUnload = () => {
+      // A reload is not a quit: the run it stops may continue on the next
+      // page. A sign-out that outran its own stop below still ends on purpose.
+      void releaseBridgeForPageExit()?.stop({
+        pageUnloading: !isSigningOut(),
+      });
+    };
+    // An unloading page's notice may never leave it, so a sign-out ends the
+    // bridge on purpose and waits for that notice before navigating.
+    const handleSignOut = async () => {
+      await releaseBridgeForPageExit()?.stop();
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
+    const removeSignOutHandler = onSignOut(handleSignOut);
     const cleanup = () => {
       cancelled = true;
       if (bridgeStateListener === updateBridgeState) bridgeStateListener = null;
       if (bridgeRetryListener === requestBridgeRetry)
         bridgeRetryListener = null;
       window.removeEventListener("beforeunload", handleBeforeUnload);
+      removeSignOutHandler();
     };
 
     // A connection ID survives transient transport outages. Preserve the

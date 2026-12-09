@@ -45,8 +45,13 @@ jest.mock("convex/react", () => ({
 }));
 
 const mockIsSigningOut = jest.fn(() => false);
+const mockSignOutHandlers = new Set<() => Promise<void>>();
 jest.mock("@/lib/utils/sign-out-intent", () => ({
   isSigningOut: () => mockIsSigningOut(),
+  onSignOut: (handler: () => Promise<void>) => {
+    mockSignOutHandlers.add(handler);
+    return () => mockSignOutHandlers.delete(handler);
+  },
 }));
 
 const mockIsTauriEnvironment = jest.fn(() => true);
@@ -1613,7 +1618,55 @@ describe("useSandboxPreference", () => {
     await act(async () => rerender({ authenticated: false }));
   });
 
-  it("ends a run on purpose when the page unloads to sign out", async () => {
+  it("ends a run on purpose and waits for it before a sign-out navigates", async () => {
+    let finishStop!: () => void;
+    const stop = jest.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishStop = resolve;
+        }),
+    );
+    (DesktopSandboxBridge as jest.Mock).mockImplementation(() => ({
+      start: jest.fn().mockResolvedValue("connection-1"),
+      stop,
+      getConnectionId: jest.fn().mockReturnValue("connection-1"),
+      getEnvironmentId: jest.fn().mockReturnValue("this-installation"),
+    }));
+    const { result, rerender } = renderHook(
+      ({ authenticated }) => useSandboxPreference(authenticated),
+      { initialProps: { authenticated: true } },
+    );
+    try {
+      await waitFor(() =>
+        expect(result.current.desktopBridgeStatus).toBe("connected"),
+      );
+      expect(mockSignOutHandlers.size).toBe(1);
+      let signOutDone = false;
+      const signOut = Promise.all(
+        [...mockSignOutHandlers].map((handler) => handler()),
+      ).then(() => {
+        signOutDone = true;
+      });
+      // The intentional stop, not a page unload, and sign-out waits for it.
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(stop).toHaveBeenCalledWith();
+      await Promise.resolve();
+      expect(signOutDone).toBe(false);
+      finishStop();
+      await signOut;
+      expect(signOutDone).toBe(true);
+
+      // The navigation's unload finds nothing left to stop.
+      mockIsSigningOut.mockReturnValue(true);
+      act(() => window.dispatchEvent(new Event("beforeunload")));
+      expect(stop).toHaveBeenCalledTimes(1);
+    } finally {
+      mockIsSigningOut.mockReturnValue(false);
+      await act(async () => rerender({ authenticated: false }));
+    }
+  });
+
+  it("ends a run on purpose when a sign-out unloads before its own stop ran", async () => {
     const stop = jest.fn().mockResolvedValue(undefined);
     (DesktopSandboxBridge as jest.Mock).mockImplementation(() => ({
       start: jest.fn().mockResolvedValue("connection-1"),
@@ -1629,7 +1682,6 @@ describe("useSandboxPreference", () => {
       await waitFor(() =>
         expect(result.current.desktopBridgeStatus).toBe("connected"),
       );
-      // Signing out navigates away before the app sees it signed out.
       mockIsSigningOut.mockReturnValue(true);
       act(() => window.dispatchEvent(new Event("beforeunload")));
       expect(stop).toHaveBeenCalledTimes(1);
