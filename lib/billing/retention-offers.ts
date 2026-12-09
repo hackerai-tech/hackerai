@@ -109,7 +109,13 @@ export type DowngradeOfferIneligibilityReason =
   | "insufficient_included_usage"
   | "multi_seat"
   | "downgrade_already_scheduled"
-  | "missing_period_end";
+  | "missing_period_end"
+  /**
+   * The failed renewal cannot be retired by a requested cancellation (for
+   * example a payment still processing), so a new checkout would be blocked
+   * until it is reconciled.
+   */
+  | "unpaid_renewal_unresolved";
 
 export type DowngradeOfferEligibilityInput = {
   offersEnabled: boolean;
@@ -130,12 +136,31 @@ export type DowngradeOfferEligibilityInput = {
   downgradeAlreadyScheduled: boolean;
   /** Defaults to the price-related reasons. */
   reasonPolicy?: DowngradeReasonPolicy;
-  /** The paid-through date the switch is scheduled for. */
+  /** The paid-through date a scheduled switch takes effect on. */
   currentPeriodEndMs?: number;
 };
 
+/**
+ * `period_end`: a healthy subscription keeps its plan and renews at the
+ * cheaper price. `now`: the renewal payment failed, so the unpaid plan is
+ * canceled (retries stop, the renewal invoice is voided) and the cheaper plan
+ * starts through a new checkout, where the customer can use a working card.
+ */
+export type DowngradeOfferTiming = "period_end" | "now";
+
+/** Renewal payment failed: Stripe is retrying or has stopped retrying. */
+export function isUnpaidRenewalStatus(
+  status: Stripe.Subscription.Status | string,
+): boolean {
+  return status === "past_due" || status === "unpaid";
+}
+
 export type DowngradeOfferEligibility =
-  | { eligible: true; target: { tier: SubscriptionTier; lookupKey: string } }
+  | {
+      eligible: true;
+      target: { tier: SubscriptionTier; lookupKey: string };
+      timing: DowngradeOfferTiming;
+    }
   | { eligible: false; reason: DowngradeOfferIneligibilityReason };
 
 export function evaluateDowngradeOfferEligibility(
@@ -148,10 +173,14 @@ export function evaluateDowngradeOfferEligibility(
   if (!target) {
     return { eligible: false, reason: "no_downgrade_target" };
   }
-  if (
-    input.subscriptionStatus !== "active" &&
-    input.subscriptionStatus !== "trialing"
-  ) {
+  const timing: DowngradeOfferTiming | undefined =
+    input.subscriptionStatus === "active" ||
+    input.subscriptionStatus === "trialing"
+      ? "period_end"
+      : isUnpaidRenewalStatus(input.subscriptionStatus)
+        ? "now"
+        : undefined;
+  if (!timing) {
     return { eligible: false, reason: "subscription_not_active" };
   }
   if (input.cancelAtPeriodEnd) {
@@ -178,10 +207,11 @@ export function evaluateDowngradeOfferEligibility(
   if (input.downgradeAlreadyScheduled) {
     return { eligible: false, reason: "downgrade_already_scheduled" };
   }
-  if (!input.currentPeriodEndMs) {
+  // Only the scheduled switch needs a paid-through date to switch at.
+  if (timing === "period_end" && !input.currentPeriodEndMs) {
     return { eligible: false, reason: "missing_period_end" };
   }
-  return { eligible: true, target };
+  return { eligible: true, target, timing };
 }
 
 const OFFER_IMPRESSION_ID_PATTERN =

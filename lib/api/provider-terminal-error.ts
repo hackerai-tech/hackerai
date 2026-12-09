@@ -1,3 +1,4 @@
+import { resolveOpenRouterProviderSlug } from "@/lib/ai/openrouter-provider-slugs";
 import {
   extractOpenRouterMetadataFromError,
   mergeOpenRouterMetadata,
@@ -46,10 +47,43 @@ export const getTerminalProviderStreamError = (
 const providerFromModel = (model: string | undefined): string | undefined =>
   model?.includes("/") ? model.split("/", 1)[0] : undefined;
 
+// OpenRouter's SSE failure text: "Upstream error from InferenceNet: ...".
+const OPENROUTER_UPSTREAM_ERROR_PROVIDER =
+  /\bUpstream error from ([A-Za-z0-9][A-Za-z0-9 .&-]{0,40}?):/;
+
+/**
+ * The upstream that failed this request: OpenRouter's attribution on the
+ * failing call or its generation lookup, else the provider its error text
+ * names. Never a model author or an earlier call's provider.
+ */
+export const getFailedOpenRouterProviderSlug = (
+  error: unknown,
+  metadata: OpenRouterModelMetadata = {},
+): string | undefined => {
+  const attributed = resolveOpenRouterProviderSlug(metadata.provider_name);
+  if (attributed) return attributed;
+  const details = extractErrorDetails(error);
+  for (const text of [
+    details.errorMessage,
+    details.providerErrorMessage,
+    details.providerRawError,
+    details.responseBody,
+  ]) {
+    if (typeof text !== "string") continue;
+    const named = resolveOpenRouterProviderSlug(
+      OPENROUTER_UPSTREAM_ERROR_PROVIDER.exec(text)?.[1],
+    );
+    if (named) return named;
+  }
+  return undefined;
+};
+
 /**
  * The observed Together disconnects can recur across different fallback models.
  * Use the verified OpenRouter slug only on recovery requests; never infer an
  * upstream from a model author or turn arbitrary display names into slugs.
+ * A paid same-model retry also skips the upstream that failed; see
+ * getFailedOpenRouterProviderSlug.
  */
 export const getProviderDisconnectIgnoredSlugs = (
   error: unknown,

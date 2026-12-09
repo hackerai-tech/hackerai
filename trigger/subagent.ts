@@ -35,7 +35,10 @@ import {
 import { agentUiStream } from "./streams";
 import { waitForAgentUiStream } from "@/lib/chat/consume-agent-ui-stream";
 import { createTools } from "@/lib/ai/tools";
-import { createTrackedProvider } from "@/lib/ai/providers";
+import {
+  createTrackedProvider,
+  supportsMultimodalToolResults,
+} from "@/lib/ai/providers";
 import { createOpenRouterCacheSessionId } from "@/lib/ai/openrouter-cache-session";
 import {
   buildPromptCacheOptions,
@@ -152,6 +155,7 @@ import {
   buildExtraUsageConfig,
   getContentFilterRetryModel,
 } from "@/lib/api/chat-stream-helpers";
+import { getPaidRecoveryBillingRateCap } from "@/lib/chat/paid-deepseek-recovery";
 import {
   getChatById,
   getCurrentAgentEntitlementContext,
@@ -682,6 +686,14 @@ export const subagentTask = task({
     const selectedModel =
       row.selected_model ?? resolveSubagentTextModel(row.subscription);
     let activeModelName = selectedModel;
+    // A recovery model the user did not pick bills at no more than
+    // DeepSeek 1017's rates.
+    usageTracker.setModelBillingRateCap(
+      getPaidRecoveryBillingRateCap({
+        routeModel: selectedModel,
+        subscription: row.subscription,
+      }),
+    );
     metadata
       .set("selectedModel", selectedModel)
       .set("activeModel", activeModelName);
@@ -2048,6 +2060,13 @@ export const subagentTask = task({
                       activeModelName as ModelName,
                       "agent",
                       attemptResponseModel,
+                      undefined,
+                      {
+                        subscription: row.subscription,
+                        // A vision route keeps a vision-capable switch.
+                        hasImageInputs:
+                          supportsMultimodalToolResults(activeModelName),
+                      },
                     );
                     setCurrentModelName(activeModelName);
                     metadata

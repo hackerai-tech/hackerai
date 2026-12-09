@@ -211,6 +211,10 @@ import {
 } from "@/lib/utils/stream-writer-utils";
 import { Id } from "@/convex/_generated/dataModel";
 import { phLogger } from "@/lib/posthog/server";
+import {
+  evaluateProPlusMaxIncluded,
+  includesMaxForProPlus,
+} from "@/lib/experiments/pro-plus-max-included";
 import type { ExperimentAnalyticsContext } from "@/lib/analytics/experiment-context";
 import { PAID_FUNNEL_EVENTS } from "@/lib/analytics/paid-funnel";
 import { readAnalyticsRequestContext } from "@/lib/analytics/request-context";
@@ -236,7 +240,16 @@ import {
   getProviderStatusCode,
   getUserFriendlyProviderError,
   isProviderContentFilterFinishReason,
+  isRetriableProviderStreamDisconnectError,
 } from "@/lib/utils/error-utils";
+import { getFailedOpenRouterProviderSlug } from "@/lib/api/provider-terminal-error";
+import {
+  getPaidRecoveryBillingRateCap,
+  isPaidDeepSeekRecoveryModel,
+} from "@/lib/chat/paid-deepseek-recovery";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
+import { messagesNeedMaxVisionModel } from "@/lib/ai/max-text-model";
 import {
   requireChatId,
   requireChatMessagesArray,
@@ -582,14 +595,26 @@ export const createChatHandler = () => {
         { regenerate },
       );
       const extraUsageAvailable = canUseExtraUsage(baseExtraUsageConfig);
+      const maxIncluded = includesMaxForProPlus(
+        subscription === "pro-plus" && selectedModelOverride === "hackerai-max"
+          ? await evaluateProPlusMaxIncluded({
+              posthog: (posthog ??= PostHogClient()),
+              userId,
+              subscription,
+            })
+          : undefined,
+        subscription,
+      );
       selectedModelOverride =
         normalizeMaxModelForSubscription(selectedModelOverride, subscription, {
           extraUsageAvailable,
+          maxIncluded,
         }) ?? undefined;
       const extraUsageConfig = withExtraUsageBillingForModel(
         baseExtraUsageConfig,
         selectedModelOverride,
         subscription,
+        { maxIncluded },
       );
       const attachmentCounts = countFileAttachments(truncatedMessages);
       const directGlmVisionEnabled =
@@ -668,6 +693,7 @@ export const createChatHandler = () => {
         uploadBasePath,
         modelOverride: selectedModelOverride,
         extraUsageAvailable,
+        maxIncluded,
         allowLocalDesktopFiles:
           isAgentMode(mode) && isDesktopPreference(sandboxPreference ?? "e2b"),
         directGlmVisionEnabled,
@@ -1484,10 +1510,27 @@ export const createChatHandler = () => {
                     mode,
                     selectedModelOverride,
                     {
-                      hasImageInputs: requestHasImages,
+                      // Ergo reads neither images nor PDFs.
+                      hasImageInputs:
+                        requestHasImages ||
+                        messagesNeedMaxVisionModel(fetched.truncatedMessages) ||
+                        messagesNeedMaxVisionModel(processedMessages),
+                      subscription,
                     },
                   );
             let activeModelName = selectedModel;
+            const paidDeepSeekRoute =
+              selectedModelOverride !== "hackerai-max" &&
+              isPaidDeepSeekRecoveryModel(retrySelectionModel, subscription);
+            // A recovery model the user did not pick bills at no more than
+            // DeepSeek 1017's rates.
+            usageTracker.setModelBillingRateCap(
+              getPaidRecoveryBillingRateCap({
+                routeModel: selectedModel,
+                subscription,
+                selectedModelOverride,
+              }),
+            );
 
             let hasRecordedUsage = false;
             // Snapshot cache tokens before fallback retry so we can isolate fallback-only metrics
@@ -1961,6 +2004,13 @@ export const createChatHandler = () => {
                     { hasImageInputs: true },
                   );
                 }
+                // Ergo cannot read images, so paid recovery uses Grok.
+                else if (
+                  requestHasImages &&
+                  fallbackModel === MAX_ERGO_MODEL_KEY
+                ) {
+                  fallbackModel = GROK_4_6_BEDROCK_MODEL_KEY;
+                }
               },
               trackedProvider,
               currentSystemPrompt,
@@ -2097,7 +2147,7 @@ export const createChatHandler = () => {
                         selectedModelOverride,
                         false,
                         false,
-                        { extraUsageAvailable },
+                        { extraUsageAvailable, maxIncluded },
                       )
                     : fallbackModel;
                 phLogger.error("Provider API error, retrying with fallback", {
@@ -2338,7 +2388,35 @@ export const createChatHandler = () => {
                       uiMessagesContainImageViewResult(
                         loopRecoveryMessages ?? state.finalMessages,
                       );
+                    // A paid DeepSeek transport failure retries the failed
+                    // step's model without the failed upstream, before
+                    // vision-summary or model-switch recovery.
+                    const paidProviderSkip =
+                      paidDeepSeekRoute &&
+                      hasTerminalProviderStreamError &&
+                      !providerContentBlocked &&
+                      !shouldRecoverAbliterationStreamError &&
+                      !loopTriggeredRetry &&
+                      isPaidDeepSeekRecoveryModel(
+                        activeModelName,
+                        subscription,
+                      ) &&
+                      isRetriableProviderStreamDisconnectError(
+                        state.providerError,
+                      );
+                    // Ergo cannot read images or PDFs, so paid recovery
+                    // switches to Grok once this request has media.
+                    if (
+                      paidDeepSeekRoute &&
+                      fallbackModel === MAX_ERGO_MODEL_KEY &&
+                      messagesNeedMaxVisionModel([
+                        ...state.finalMessages,
+                        ...messages,
+                      ])
+                    )
+                      fallbackModel = GROK_4_6_BEDROCK_MODEL_KEY;
                     const shouldRetryWithVisionSummary =
+                      !paidProviderSkip &&
                       directGlmVisionEnabled &&
                       !shouldRecoverAbliterationStreamError &&
                       !visionSummaryRecovery.isEnabled() &&
@@ -2394,25 +2472,28 @@ export const createChatHandler = () => {
                         : undefined;
                       const retryModel = shouldRecoverAbliterationStreamError
                         ? fallbackModel
-                        : shouldRetryWithVisionSummary
-                          ? selectModel(
-                              mode,
-                              subscription,
-                              selectedModelOverride,
-                              false,
-                              false,
-                              { extraUsageAvailable },
-                            )
-                          : shouldRetryWithoutImageToolResults
-                            ? selectedModel
-                            : providerContentBlocked
-                              ? getContentFilterRetryModel(
-                                  selectedModel,
-                                  mode,
-                                  blockedProviderModel,
-                                  fallbackModel,
-                                )
-                              : fallbackModel;
+                        : paidProviderSkip
+                          ? activeModelName
+                          : shouldRetryWithVisionSummary
+                            ? selectModel(
+                                mode,
+                                subscription,
+                                selectedModelOverride,
+                                false,
+                                false,
+                                { extraUsageAvailable, maxIncluded },
+                              )
+                            : shouldRetryWithoutImageToolResults
+                              ? selectedModel
+                              : providerContentBlocked
+                                ? getContentFilterRetryModel(
+                                    selectedModel,
+                                    mode,
+                                    blockedProviderModel,
+                                    fallbackModel,
+                                    { subscription },
+                                  )
+                                : fallbackModel;
                       const retryModelSlug =
                         trackedProvider.languageModel(retryModel).modelId;
                       const shouldAttemptProviderRetry =
@@ -2424,6 +2505,7 @@ export const createChatHandler = () => {
                         (!isAborted || stoppedDueToAssistantContentLoop) &&
                         !userStopSignal.signal.aborted &&
                         (isAutoModel ||
+                          paidProviderSkip ||
                           Boolean(emptyResponseContinuation) ||
                           shouldRecoverAbliterationStreamError ||
                           shouldRetryWithVisionSummary ||
@@ -2552,6 +2634,34 @@ export const createChatHandler = () => {
                         !userStopSignal.signal.aborted
                       ) {
                         isRetryWithFallback = true;
+                        // A paid retry avoids the failed upstream, which
+                        // Ergo and Kimi can share with DeepSeek. A skip with
+                        // an unknown upstream uses a fresh OpenRouter session.
+                        const failedProviderSlug = paidDeepSeekRoute
+                          ? getFailedOpenRouterProviderSlug(
+                              state.providerError,
+                              state.providerErrorMetadata,
+                            )
+                          : undefined;
+                        streamCtx.ignoredProviderSlugs = failedProviderSlug
+                          ? [failedProviderSlug]
+                          : undefined;
+                        streamCtx.cacheSessionRecoveryKey =
+                          paidProviderSkip && !failedProviderSlug
+                            ? `${requestId}:provider-skip`
+                            : undefined;
+                        if (paidProviderSkip)
+                          phLogger.info("Paid provider skip retry", {
+                            event: "ask_paid_provider_skip_retry",
+                            chatId,
+                            mode,
+                            retryModel,
+                            ignoredProviderSlugs:
+                              streamCtx.ignoredProviderSlugs ?? [],
+                            sessionReset: Boolean(
+                              streamCtx.cacheSessionRecoveryKey,
+                            ),
+                          });
                         state.lastStepInputTokens = 0;
                         state.stoppedDueToStepLimit = false;
                         state.streamFinishReason = undefined;

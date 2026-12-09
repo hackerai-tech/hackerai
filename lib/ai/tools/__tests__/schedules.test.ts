@@ -6,8 +6,10 @@ const query = jest.fn<any>();
 const mutation = jest.fn<any>();
 const logEvent = jest.fn<any>();
 const currentPlan = jest.fn<any>();
+const agentRuns = jest.fn<any>();
 jest.mock("@/lib/schedules/access", () => ({
   canAgentUseSchedules: (...args: unknown[]) => enabled(...args),
+  canUseScheduledAgentRuns: (...args: unknown[]) => agentRuns(...args),
 }));
 jest.mock("@/lib/db/actions", () => ({
   getCurrentAgentEntitlementContext: (...args: unknown[]) =>
@@ -24,7 +26,11 @@ jest.mock("@/lib/posthog/server", () => ({
 // above static imports.
 const load = () => import("../schedules");
 
-const context = { userID: "user-1", subscription: "pro" } as any;
+const context = {
+  userID: "user-1",
+  subscription: "pro",
+  chatId: "chat-1",
+} as any;
 const options = { toolCallId: "t", messages: [] } as any;
 const weekly = {
   type: "weekly",
@@ -42,13 +48,26 @@ const row = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
-async function run(input: Record<string, unknown>, organizationId?: string) {
+async function run(
+  input: Record<string, unknown>,
+  organizationId?: string,
+  agentRun?: Record<string, string>,
+) {
   const { createManageSchedules } = await load();
-  return (createManageSchedules(context, organizationId) as any).execute(
-    input,
-    options,
-  );
+  return (
+    createManageSchedules(context, organizationId, agentRun) as any
+  ).execute(input, options);
 }
+
+const agentTask = {
+  action: "create",
+  name: "Weekly recon",
+  prompt: "Re-run recon on example.com and list what's new",
+  cadence: "weekly",
+  time: "09:00",
+  weekdays: [1],
+  timezone: "America/Chicago",
+};
 
 describe("manage_schedules", () => {
   beforeEach(() => {
@@ -221,5 +240,48 @@ describe("manage_schedules", () => {
       cadence: "interval",
     });
     expect(JSON.stringify(properties)).not.toContain("Private target name");
+  });
+
+  it("creates an Agent task that continues this chat with this run's settings", async () => {
+    agentRuns.mockResolvedValue(true);
+    query.mockResolvedValue([row({ prompt: agentTask.prompt })]);
+    const template = { model: "auto", region: "us-east-1" };
+
+    await expect(run(agentTask, undefined, template)).resolves.toMatchObject({
+      success: true,
+      schedule: { kind: "agent_task", prompt: agentTask.prompt },
+    });
+    expect(agentRuns).toHaveBeenCalledWith("user-1", "pro");
+    expect(mutation.mock.calls[0][1]).toMatchObject({
+      prompt: agentTask.prompt,
+      agentRun: template,
+      chatId: "chat-1",
+    });
+  });
+
+  it("refuses an Agent task from a run that needs approvals or when the flag is off", async () => {
+    agentRuns.mockResolvedValue(true);
+    // No template: this run asks for approvals or uses the user's computer.
+    await expect(run(agentTask)).resolves.toMatchObject({
+      success: false,
+      error: "unavailable",
+    });
+    agentRuns.mockResolvedValue(false);
+    await expect(
+      run(agentTask, undefined, { region: "us-east-1" }),
+    ).resolves.toMatchObject({ success: false, error: "unavailable" });
+    expect(mutation).not.toHaveBeenCalled();
+  });
+
+  it("won't turn a Findings report into an Agent task", async () => {
+    agentRuns.mockResolvedValue(true);
+    await expect(
+      run(
+        { action: "update", schedule_id: "schedule-1", prompt: "Scan it" },
+        undefined,
+        { region: "us-east-1" },
+      ),
+    ).resolves.toMatchObject({ success: false, error: "invalid" });
+    expect(mutation).not.toHaveBeenCalled();
   });
 });

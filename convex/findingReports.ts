@@ -13,7 +13,11 @@ import {
   isUserBlockedFromChatHistory,
 } from "./lib/suspensionGuards";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
-import { reportStatus, reportTiming } from "./findingReportValidators";
+import {
+  agentRunTemplate,
+  reportStatus,
+  reportTiming,
+} from "./findingReportValidators";
 import { authorizeFinding } from "./findingAgentRetests";
 import {
   MAX_SCHEDULES,
@@ -36,6 +40,11 @@ import {
   type ReportChatEntry,
 } from "../lib/schedules/report-chat";
 import { retestReminderMessage } from "../lib/schedules/retest-reminder";
+import {
+  MAX_ACTIVE_AGENT_SCHEDULES,
+  validateAgentPrompt,
+  validateAgentTiming,
+} from "../lib/schedules/agent-run";
 
 const ownerArgs = { serviceKey: v.string(), userId: v.string() };
 const idField = { id: v.id("finding_report_schedules") };
@@ -63,6 +72,21 @@ async function requireOwnerAccess(
   await assertUserCanAccessChatHistory(ctx, userId);
 }
 
+/** Each active Agent task can start paid runs, so few may be active at once. */
+function assertAgentCapacity(
+  rows: Doc<"finding_report_schedules">[],
+  except?: Id<"finding_report_schedules">,
+) {
+  const active = rows.filter(
+    (row) =>
+      row.prompt !== undefined && row.state === "active" && row._id !== except,
+  ).length;
+  if (active >= MAX_ACTIVE_AGENT_SCHEDULES)
+    throw new ConvexError(
+      `You can have ${MAX_ACTIVE_AGENT_SCHEDULES} active Agent tasks. Pause or archive one first.`,
+    );
+}
+
 async function getOwnedSchedule(
   ctx: QueryCtx,
   userId: string,
@@ -87,6 +111,7 @@ export const list = query({
       runs: v.array(historyEntry),
       chatId: v.optional(v.string()),
       findingId: v.optional(v.string()),
+      prompt: v.optional(v.string()),
     }),
   ),
   handler: async (ctx, args) => {
@@ -105,6 +130,7 @@ export const list = query({
         state: row.state,
         ...(row.chat_id && { chatId: row.chat_id }),
         ...(row.finding_id !== undefined && { findingId: row.finding_id }),
+        ...(row.prompt !== undefined && { prompt: row.prompt }),
         runs: row.runs.map(({ at, entries, clipped, status }) => {
           const repeatCount = entries.filter((entry) => entry.repeated).length;
           return {
@@ -164,6 +190,14 @@ export const save = mutation({
     organizationId: v.optional(v.string()),
     /** Creates a retest reminder for this finding instead of a report. */
     findingId: v.optional(v.string()),
+    /**
+     * Creates an Agent task instead of a report: each run sends this prompt.
+     * The caller checked that scheduled Agent runs are on for this user.
+     */
+    prompt: v.optional(v.string()),
+    agentRun: v.optional(agentRunTemplate),
+    /** For a new Agent task: the chat its runs continue. */
+    chatId: v.optional(v.string()),
   },
   returns: idField.id,
   handler: async (ctx, args) => {
@@ -175,6 +209,26 @@ export const save = mutation({
       : null;
     if (existing?.state === "archived")
       throw new ConvexError("This schedule is archived.");
+    // The kind is fixed when a schedule is created.
+    const isAgent = existing
+      ? existing.prompt !== undefined
+      : args.prompt !== undefined;
+    if (
+      (existing && !isAgent && args.prompt !== undefined) ||
+      (args.prompt !== undefined && args.findingId !== undefined)
+    )
+      throw new ConvexError("Create a new schedule for an Agent task.");
+    let prompt: string | undefined;
+    if (isAgent) {
+      try {
+        prompt = validateAgentPrompt(args.prompt ?? existing?.prompt);
+        validateAgentTiming(timing);
+      } catch (error) {
+        throw new ConvexError(
+          error instanceof Error ? error.message : "Check the task.",
+        );
+      }
+    }
     // A reminder posts into a task, so it never repeats faster than weekly.
     // The stored kind decides: an edit sends no findingId.
     if (
@@ -190,6 +244,12 @@ export const save = mutation({
       name,
       timing,
       ...(args.organizationId ? { organization_id: args.organizationId } : {}),
+      ...(prompt !== undefined && { prompt }),
+      // A page edit sends placement only, so the model chosen in chat stays.
+      ...(isAgent &&
+        args.agentRun && {
+          agent_run: { ...existing?.agent_run, ...args.agentRun },
+        }),
     };
     if (existing) {
       await ctx.db.patch(existing._id, {
@@ -231,6 +291,23 @@ export const save = mutation({
         "Delete an archived schedule to make room for a new one.",
       );
     }
+    let chatId: string | undefined;
+    if (isAgent) {
+      assertAgentCapacity(rows);
+      if (args.chatId !== undefined) {
+        const chat = await ctx.db
+          .query("chats")
+          .withIndex("by_chat_id", (q) => q.eq("id", args.chatId!))
+          .first();
+        if (
+          !chat ||
+          chat.user_id !== args.userId ||
+          chat.deletion_started_at !== undefined
+        )
+          throw new ConvexError("This chat is no longer available.");
+        chatId = chat.id;
+      }
+    }
     return ctx.db.insert("finding_report_schedules", {
       ...changes,
       user_id: args.userId,
@@ -239,6 +316,7 @@ export const save = mutation({
       revision: 0,
       runs: [],
       ...(args.findingId !== undefined && { finding_id: args.findingId }),
+      ...(chatId !== undefined && { chat_id: chatId }),
     });
   },
 });
@@ -261,6 +339,16 @@ export const setState = mutation({
         "Edit the schedule to choose a future date and time.",
       );
     }
+    if (args.state === "active" && row.prompt !== undefined)
+      assertAgentCapacity(
+        await ctx.db
+          .query("finding_report_schedules")
+          .withIndex("by_user_and_state", (q) =>
+            q.eq("user_id", args.userId).eq("state", "active"),
+          )
+          .take(MAX_SCHEDULES),
+        row._id,
+      );
     await ctx.db.patch(row._id, {
       state: args.state,
       next_at: next,
@@ -293,6 +381,7 @@ export const due = query({
       dueAt: v.number(),
       revision: v.number(),
       findingId: v.optional(v.string()),
+      agent: v.optional(v.literal(true)),
     }),
   ),
   handler: async (ctx, args) => {
@@ -316,6 +405,7 @@ export const due = query({
               ...(row.finding_id !== undefined && {
                 findingId: row.finding_id,
               }),
+              ...(row.prompt !== undefined && { agent: true as const }),
             },
           ],
     );
@@ -464,6 +554,131 @@ async function postRetestReminder(
 }
 
 /**
+ * An Agent task's run. Records the occurrence and picks the chat; the caller
+ * then starts the Agent run there (see `scheduledAgentRun`), which settles
+ * the entry as skipped or failed if the run cannot start. A chat that already
+ * has a run waits, as a sent message would.
+ */
+async function startAgentRun(
+  ctx: MutationCtx,
+  row: Doc<"finding_report_schedules">,
+  run: {
+    at: number;
+    now: number;
+    /** The due time of a dispatcher tick; absent for a manual run. */
+    dueAt?: number;
+    status: "completed" | "skipped" | "failed";
+  },
+): Promise<{ at: number; agentChatId: string | null } | null> {
+  let chatId: string | null = null;
+  if (run.status === "completed") {
+    const existing = row.chat_id
+      ? await ctx.db
+          .query("chats")
+          .withIndex("by_chat_id", (q) => q.eq("id", row.chat_id!))
+          .first()
+      : null;
+    const chat =
+      existing &&
+      existing.user_id === row.user_id &&
+      existing.deletion_started_at === undefined
+        ? existing
+        : null;
+    if (
+      chat &&
+      (chat.active_stream_id !== undefined ||
+        chat.active_trigger_run_id !== undefined)
+    ) {
+      if (run.dueAt === undefined)
+        throw new ConvexError("Wait for this task's current run to finish.");
+      await ctx.db.patch(row._id, { next_at: run.now + DUE_RETRY_DELAY_MS });
+      return null;
+    }
+    // A schedule without a usable chat gets a new one; the run creates it.
+    chatId = chat ? chat.id : crypto.randomUUID();
+  }
+  let next = row.next_at;
+  if (run.dueAt !== undefined) {
+    try {
+      next = nextRunAfterTick(row.timing, run.dueAt, run.now);
+    } catch {
+      next = null;
+    }
+  }
+  await ctx.db.patch(row._id, {
+    ...(run.dueAt !== undefined
+      ? { next_at: next, state: next === null ? "paused" : "active" }
+      : {}),
+    ...(chatId !== null && { chat_id: chatId }),
+    runs: [
+      { at: run.at, entries: [], clipped: false, status: run.status },
+      ...row.runs.slice(0, REPORT_HISTORY_LIMIT - 1),
+    ],
+  });
+  return { at: run.at, agentChatId: chatId };
+}
+
+/** What a recorded Agent task run sends, for the task that starts it. */
+export const agentRunRequest = query({
+  args: { ...ownerArgs, ...idField, at: v.number() },
+  returns: v.union(
+    v.null(),
+    v.object({
+      name: v.string(),
+      prompt: v.string(),
+      chatId: v.string(),
+      organizationId: v.optional(v.string()),
+      agentRun: v.optional(agentRunTemplate),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const row = await ctx.db.get(args.id);
+    if (
+      !row ||
+      row.user_id !== args.userId ||
+      row.state === "archived" ||
+      row.prompt === undefined ||
+      row.chat_id === undefined ||
+      !row.runs.some((run) => run.at === args.at && run.status === "completed")
+    )
+      return null;
+    return {
+      name: row.name,
+      prompt: row.prompt,
+      chatId: row.chat_id,
+      ...(row.organization_id !== undefined && {
+        organizationId: row.organization_id,
+      }),
+      ...(row.agent_run && { agentRun: row.agent_run }),
+    };
+  },
+});
+
+/** Marks a recorded Agent task run that could not start. */
+export const settleAgentRun = mutation({
+  args: {
+    ...ownerArgs,
+    ...idField,
+    at: v.number(),
+    status: v.union(v.literal("skipped"), v.literal("failed")),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const row = await ctx.db.get(args.id);
+    if (!row || row.user_id !== args.userId) return null;
+    if (!row.runs.some((run) => run.at === args.at)) return null;
+    await ctx.db.patch(row._id, {
+      runs: row.runs.map((run) =>
+        run.at === args.at ? { ...run, status: args.status } : run,
+      ),
+    });
+    return null;
+  },
+});
+
+/**
  * Reports and retest reminders posted to the signed-in user's chats, for
  * in-app notifications. The request ID prefix tells the two apart.
  */
@@ -512,12 +727,19 @@ export const generate = mutation({
      * reminder experiment is on for this user. Absent counts as off.
      */
     reminderAccess: v.optional(v.boolean()),
+    /**
+     * For a manual run of an Agent task: the caller checked that scheduled
+     * Agent runs are on for this user. Absent counts as off.
+     */
+    agentAccess: v.optional(v.boolean()),
   },
-  // A retest reminder also says whether it reached the chat.
+  // A retest reminder also says whether it reached the chat, and an Agent
+  // task which chat its run starts in (null when the run was skipped).
   returns: v.union(
     v.number(),
     v.null(),
     v.object({ at: v.number(), posted: v.boolean() }),
+    v.object({ at: v.number(), agentChatId: v.union(v.string(), v.null()) }),
   ),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
@@ -551,11 +773,19 @@ export const generate = mutation({
       blocked ||
       tick?.access === "ineligible" ||
       // A reminder is never posted by hand while its experiment is off.
-      (row.finding_id !== undefined && !tick && args.reminderAccess !== true)
+      (row.finding_id !== undefined && !tick && args.reminderAccess !== true) ||
+      (row.prompt !== undefined && !tick && args.agentAccess !== true)
         ? "skipped"
         : tick?.access === "unavailable"
           ? "failed"
           : "completed";
+    if (row.prompt !== undefined)
+      return startAgentRun(ctx, row, {
+        at,
+        now,
+        dueAt: tick?.dueAt,
+        status,
+      });
     if (row.finding_id !== undefined)
       return postRetestReminder(ctx, row, {
         at,

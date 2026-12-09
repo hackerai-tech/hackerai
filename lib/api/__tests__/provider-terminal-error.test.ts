@@ -1,4 +1,5 @@
 import {
+  getFailedOpenRouterProviderSlug,
   getTerminalProviderStreamError,
   getProviderDisconnectIgnoredSlugs,
   wrapProviderTerminalError,
@@ -55,6 +56,41 @@ describe("getProviderDisconnectIgnoredSlugs", () => {
         { provider_name: "Together" },
       ),
     ).toEqual([]);
+  });
+});
+
+describe("getFailedOpenRouterProviderSlug", () => {
+  // OpenRouter reports a mid-stream upstream failure as an SSE error event.
+  const sseFailure = (provider: string) => ({
+    code: 502,
+    message: `Upstream error from ${provider}: Bad gateway`,
+  });
+
+  it("maps the failing upstream's display name to its routing slug", () => {
+    expect(getFailedOpenRouterProviderSlug(sseFailure("InferenceNet"))).toBe(
+      "inference-net",
+    );
+    expect(
+      getFailedOpenRouterProviderSlug(
+        new Error("Upstream error from Pareto Inference: stream reset"),
+      ),
+    ).toBe("pareto-inference");
+  });
+
+  it("prefers OpenRouter's attribution of the failing call", () => {
+    expect(
+      getFailedOpenRouterProviderSlug(sseFailure("Together"), {
+        provider_name: "InferenceNet",
+      }),
+    ).toBe("inference-net");
+  });
+
+  it.each([
+    [sseFailure("Unlisted Host"), {}],
+    [new Error("socket hang up"), {}],
+    [new Error("terminated"), { provider_name: "deepseek" }],
+  ])("returns no slug for an unverified upstream (%#)", (error, metadata) => {
+    expect(getFailedOpenRouterProviderSlug(error, metadata)).toBeUndefined();
   });
 });
 

@@ -53,6 +53,11 @@ jest.mock("../cloud-workspace-guard", () => ({
   })),
 }));
 
+jest.mock("../e2b-temp-storage-guard", () => ({
+  guardWorkspaceTempStorage: jest.fn(async () => {}),
+}));
+import { guardWorkspaceTempStorage } from "../e2b-temp-storage-guard";
+
 jest.mock("../cloud-workspace-identity", () => ({
   ...jest.requireActual("../cloud-workspace-identity"),
   listWorkspaceInventory: jest.fn(async () => []),
@@ -498,6 +503,10 @@ describe("E2B sandbox lease lifecycle", () => {
       retries: 0,
     });
     expect(setSandbox).toHaveBeenCalledWith(connectedSandbox);
+    expect(guardWorkspaceTempStorage).toHaveBeenCalledWith(
+      "user-1",
+      connectedSandbox,
+    );
   });
 
   it.each(["v12", "v13"])(
@@ -532,6 +541,7 @@ describe("E2B sandbox lease lifecycle", () => {
       expect(setSandbox).toHaveBeenCalledWith(pinned);
       expect(getE2BSandboxVersion(pinned)).toBe(version);
       expect(Template.getTags).not.toHaveBeenCalled();
+      expect(guardWorkspaceTempStorage).toHaveBeenCalledWith("user-1", pinned);
     },
   );
 
@@ -782,6 +792,8 @@ describe("E2B sandbox lease lifecycle", () => {
         metadata: expect.objectContaining({ sandboxVersion: "v12" }),
       }),
     );
+    // A new workspace comes from the current image, so there is nothing to bound.
+    expect(guardWorkspaceTempStorage).not.toHaveBeenCalled();
   });
 
   it("creates a new workspace with its stored network restrictions already applied", async () => {

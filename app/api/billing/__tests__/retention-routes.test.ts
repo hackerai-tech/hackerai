@@ -150,13 +150,18 @@ describe("retention offer API routes", () => {
 
     const offerImpressionId = "3f1c2b9a-6d4e-4a7b-9c2d-1e0f5a6b7c8d";
     const response = await POST(
-      request({ cancellationReason, offerImpressionId }) as never,
+      request({
+        cancellationReason,
+        offerImpressionId,
+        offerTiming: "now",
+      }) as never,
     );
 
     expect(response.status).toBe(200);
     expect(mockDowngradeSubscription).toHaveBeenCalledWith({
       cancellationReason,
       offerImpressionId,
+      offerTiming: "now",
     });
 
     const rejected = await POST(request({}) as never);

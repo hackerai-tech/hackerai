@@ -30,16 +30,152 @@ export async function getCanceledRenewalInvoice(
   }
 
   const invoice = await stripe.invoices.retrieve(invoiceId);
-  if (
-    stripeObjectId(invoice.customer) !== customerId ||
-    invoiceSubscriptionId(invoice) !== subscription.id ||
-    invoice.billing_reason !== "subscription_cycle" ||
-    invoice.collection_method !== "charge_automatically"
-  ) {
-    return undefined;
-  }
+  return isAutomaticRenewalInvoice(invoice, subscription, customerId)
+    ? invoice
+    : undefined;
+}
 
-  return invoice;
+function isAutomaticRenewalInvoice(
+  invoice: Stripe.Invoice,
+  subscription: Stripe.Subscription,
+  customerId: string,
+): boolean {
+  return (
+    stripeObjectId(invoice.customer) === customerId &&
+    invoiceSubscriptionId(invoice) === subscription.id &&
+    invoice.billing_reason === "subscription_cycle" &&
+    invoice.collection_method === "charge_automatically"
+  );
+}
+
+type RenewalRetirementRules = {
+  automaticCancellation: boolean;
+  requireIndividualPlan: boolean;
+};
+
+/** Debt, credits, adjustments or unfamiliar lines that need reconciliation. */
+function renewalNeedsReconciliation(
+  invoice: Stripe.Invoice,
+  subscription: Stripe.Subscription,
+  { automaticCancellation, requireIndividualPlan }: RenewalRetirementRules,
+  alreadyVoided: boolean,
+): boolean {
+  const item = subscription.items?.data[0];
+  return Boolean(
+    (!alreadyVoided &&
+      invoice.status !== "open" &&
+      !(automaticCancellation && invoice.status === "uncollectible")) ||
+    (!alreadyVoided && invoice.amount_remaining <= 0) ||
+    invoice.amount_paid !== 0 ||
+    (requireIndividualPlan && invoice.starting_balance > 0) ||
+    invoice.metadata?.hackeraiLatePaymentResolution ||
+    (invoice.pre_payment_credit_notes_amount ?? 0) > 0 ||
+    (invoice.post_payment_credit_notes_amount ?? 0) > 0 ||
+    invoice.lines?.has_more ||
+    !invoice.lines?.data.length ||
+    (requireIndividualPlan && invoice.lines.data.length !== 1) ||
+    invoice.lines.data.some(
+      (line) =>
+        line.parent?.type !== "subscription_item_details" ||
+        line.parent.subscription_item_details?.subscription !==
+          subscription.id ||
+        line.parent.subscription_item_details?.proration !== false ||
+        (requireIndividualPlan &&
+          (line.quantity !== 1 ||
+            stripeObjectId(
+              line.parent.subscription_item_details?.subscription_item,
+            ) !== item?.id ||
+            stripeObjectId(line.pricing?.price_details?.price) !==
+              item?.price.id)),
+    ),
+  );
+}
+
+/**
+ * Processing/settled payments still need reconciliation. Once the subscription
+ * is canceled, Stripe can retire its default authentication attempt by voiding
+ * the invoice, whether the customer asked to cancel or payment failure did.
+ * Never cancel that PaymentIntent directly: it is owned by Billing, and an
+ * attached external payment may outlive the invoice.
+ *
+ * Returns the authentication attempts that voiding retires, or `undefined`
+ * when a payment means the invoice must not be voided.
+ */
+async function renewalAuthenticationIntentsToRetire(
+  stripe: Stripe,
+  invoice: Stripe.Invoice,
+): Promise<string[] | undefined> {
+  const authenticationIntents: string[] = [];
+  const payments = await stripe.invoicePayments.list({
+    invoice: invoice.id,
+    limit: 100,
+  });
+  if (payments.has_more) return undefined;
+  for (const payment of payments.data) {
+    if (payment.status === "canceled") continue;
+    if (
+      payment.status !== "open" ||
+      payment.payment.type !== "payment_intent"
+    ) {
+      return undefined;
+    }
+    const intentId = stripeObjectId(payment.payment.payment_intent);
+    if (!intentId) return undefined;
+    const intent = await stripe.paymentIntents.retrieve(intentId);
+    if (intent.status === "requires_action") {
+      if (
+        !payment.is_default ||
+        stripeObjectId(payment.invoice) !== invoice.id ||
+        stripeObjectId(intent.customer) !== stripeObjectId(invoice.customer) ||
+        intent.currency !== invoice.currency ||
+        intent.amount_received !== 0 ||
+        intent.amount_capturable !== 0
+      ) {
+        return undefined;
+      }
+      authenticationIntents.push(intentId);
+      continue;
+    }
+    if (!["requires_payment_method", "canceled"].includes(intent.status)) {
+      return undefined;
+    }
+  }
+  return authenticationIntents;
+}
+
+/**
+ * Read-only: would cancelling this past-due or unpaid subscription at the
+ * customer's request let `voidUnpaidCanceledRenewalInvoice` retire its unpaid
+ * renewal? Anything that cleanup leaves open (a processing or external
+ * payment, written-off debt, credits, unfamiliar lines) keeps a new checkout
+ * blocked until it is reconciled, so callers that cancel in order to start a
+ * new subscription must check this first.
+ */
+export async function canRetireRenewalOnRequestedCancellation(
+  stripe: Stripe,
+  subscription: Stripe.Subscription,
+): Promise<boolean> {
+  const invoiceId = stripeObjectId(subscription.latest_invoice);
+  const customerId = stripeObjectId(subscription.customer);
+  if (
+    !["past_due", "unpaid"].includes(subscription.status) ||
+    !invoiceId ||
+    !customerId
+  ) {
+    return false;
+  }
+  const invoice = await stripe.invoices.retrieve(invoiceId);
+  // Same rules `cancelSubscriptionAction` applies after a requested cancel.
+  const rules = { automaticCancellation: false, requireIndividualPlan: false };
+  if (
+    !isAutomaticRenewalInvoice(invoice, subscription, customerId) ||
+    renewalNeedsReconciliation(invoice, subscription, rules, false)
+  ) {
+    return false;
+  }
+  return (
+    (await renewalAuthenticationIntentsToRetire(stripe, invoice)) !== undefined
+  );
 }
 
 /** Retire a safely unpaid renewal without racing payment or support reconciliation. */
@@ -72,33 +208,15 @@ export async function voidUnpaidCanceledRenewalInvoice(
   const invoice = await getCanceledRenewalInvoice(stripe, subscription);
   if (!invoice) return "not_applicable";
   if (invoice.status === "paid") return "paid";
-  const alreadyVoided = automaticCancellation && invoice.status === "void";
+  // A retry after a committed void must still verify that the authentication
+  // attempt was canceled, whichever kind of cancellation retired it.
+  const alreadyVoided = invoice.status === "void";
   if (
-    (!alreadyVoided &&
-      invoice.status !== "open" &&
-      !(automaticCancellation && invoice.status === "uncollectible")) ||
-    (!alreadyVoided && invoice.amount_remaining <= 0) ||
-    invoice.amount_paid !== 0 ||
-    (requireIndividualPlan && invoice.starting_balance > 0) ||
-    invoice.metadata?.hackeraiLatePaymentResolution ||
-    (invoice.pre_payment_credit_notes_amount ?? 0) > 0 ||
-    (invoice.post_payment_credit_notes_amount ?? 0) > 0 ||
-    invoice.lines?.has_more ||
-    !invoice.lines?.data.length ||
-    (requireIndividualPlan && invoice.lines.data.length !== 1) ||
-    invoice.lines.data.some(
-      (line) =>
-        line.parent?.type !== "subscription_item_details" ||
-        line.parent.subscription_item_details?.subscription !==
-          subscription.id ||
-        line.parent.subscription_item_details?.proration !== false ||
-        (requireIndividualPlan &&
-          (line.quantity !== 1 ||
-            stripeObjectId(
-              line.parent.subscription_item_details?.subscription_item,
-            ) !== item?.id ||
-            stripeObjectId(line.pricing?.price_details?.price) !==
-              item?.price.id)),
+    renewalNeedsReconciliation(
+      invoice,
+      subscription,
+      { automaticCancellation, requireIndividualPlan },
+      alreadyVoided,
     )
   ) {
     return "not_applicable";
@@ -108,45 +226,11 @@ export async function voidUnpaidCanceledRenewalInvoice(
     return "voided";
   }
 
-  // Processing/settled payments still need reconciliation. For automatic
-  // cancellations, Stripe can retire its default authentication attempt by
-  // voiding the invoice. Never cancel that PaymentIntent directly: it is owned
-  // by Billing, and an attached external payment may outlive the invoice.
-  const authenticationIntents: string[] = [];
-  const payments = await stripe.invoicePayments.list({
-    invoice: invoice.id,
-    limit: 100,
-  });
-  if (payments.has_more) return "not_applicable";
-  for (const payment of payments.data) {
-    if (payment.status === "canceled") continue;
-    if (
-      payment.status !== "open" ||
-      payment.payment.type !== "payment_intent"
-    ) {
-      return "not_applicable";
-    }
-    const intentId = stripeObjectId(payment.payment.payment_intent);
-    if (!intentId) return "not_applicable";
-    const intent = await stripe.paymentIntents.retrieve(intentId);
-    if (automaticCancellation && intent.status === "requires_action") {
-      if (
-        !payment.is_default ||
-        stripeObjectId(payment.invoice) !== invoice.id ||
-        stripeObjectId(intent.customer) !== stripeObjectId(invoice.customer) ||
-        intent.currency !== invoice.currency ||
-        intent.amount_received !== 0 ||
-        intent.amount_capturable !== 0
-      ) {
-        return "not_applicable";
-      }
-      authenticationIntents.push(intentId);
-      continue;
-    }
-    if (!["requires_payment_method", "canceled"].includes(intent.status)) {
-      return "not_applicable";
-    }
-  }
+  const authenticationIntents = await renewalAuthenticationIntentsToRetire(
+    stripe,
+    invoice,
+  );
+  if (!authenticationIntents) return "not_applicable";
 
   try {
     const voided = await stripe.invoices.voidInvoice(invoice.id);
@@ -184,6 +268,20 @@ async function verifyRetiredRenewal(
   ) {
     throw new Error(`Canceled renewal ${invoice.id} retirement is unverified`);
   }
+  const problem = await liveRenewalPayment(stripe, invoice, originalIntents);
+  if (problem) throw new Error(`Canceled renewal ${invoice.id} ${problem}`);
+}
+
+/**
+ * Voiding cancels a renewal's payment attempts. Until each one is confirmed
+ * canceled, an authentication attempt could still be completed and charge
+ * the old renewal.
+ */
+async function liveRenewalPayment(
+  stripe: Stripe,
+  invoice: Stripe.Invoice,
+  originalIntents: string[] = [],
+): Promise<"still has a payment" | "authentication is unverified" | undefined> {
   const payments = await stripe.invoicePayments.list({
     invoice: invoice.id,
     limit: 100,
@@ -192,7 +290,7 @@ async function verifyRetiredRenewal(
     payments.has_more ||
     payments.data.some((payment) => payment.status !== "canceled")
   ) {
-    throw new Error(`Canceled renewal ${invoice.id} still has a payment`);
+    return "still has a payment";
   }
   const intentIds = new Set(originalIntents);
   for (const payment of payments.data) {
@@ -201,20 +299,15 @@ async function verifyRetiredRenewal(
         ? stripeObjectId(payment.payment.payment_intent)
         : undefined;
     if (stripeObjectId(payment.invoice) !== invoice.id || !intentId) {
-      throw new Error(
-        `Canceled renewal ${invoice.id} authentication is unverified`,
-      );
+      return "authentication is unverified";
     }
     intentIds.add(intentId);
   }
   for (const intentId of intentIds) {
     const intent = await stripe.paymentIntents.retrieve(intentId);
-    if (intent.status !== "canceled") {
-      throw new Error(
-        `Canceled renewal ${invoice.id} authentication is unverified`,
-      );
-    }
+    if (intent.status !== "canceled") return "authentication is unverified";
   }
+  return undefined;
 }
 
 /** Explicit recovery for old cancellations whose deletion webhook already ran.
@@ -352,6 +445,10 @@ export async function hasRecentCanceledRenewalAtRisk(
 
       const invoice = await getCanceledRenewalInvoice(stripe, subscription);
       if (!invoice) continue;
+      if (invoice.status === "void") {
+        if (await liveRenewalPayment(stripe, invoice)) return true;
+        continue;
+      }
       if (
         (invoice.status === "open" || invoice.status === "uncollectible") &&
         invoice.amount_remaining > 0

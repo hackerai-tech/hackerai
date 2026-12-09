@@ -7,8 +7,10 @@ describe("schedule telemetry", () => {
       outcome: "success",
       cadence: "weekly",
       created: true,
+      kind: "agent",
       name: "Acme external perimeter",
       timezone: "America/New_York",
+      prompt: "Re-run recon on acme.example and list new subdomains",
     } as Parameters<typeof scheduleEventProperties>[0];
     expect(scheduleEventProperties(leaked)).toEqual({
       schedule_event_version: 1,
@@ -16,6 +18,7 @@ describe("schedule telemetry", () => {
       outcome: "success",
       cadence: "weekly",
       created: true,
+      kind: "agent",
     });
   });
 

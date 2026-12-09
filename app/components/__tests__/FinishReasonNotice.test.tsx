@@ -470,7 +470,7 @@ describe("FinishReasonNotice", () => {
       );
 
       expect(
-        screen.getByText(/Paused at a legacy Pro Agent per-run safety cap/i),
+        screen.getByText(/Paused at a per-run spending cap/i),
       ).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: /^continue$/i }));
 

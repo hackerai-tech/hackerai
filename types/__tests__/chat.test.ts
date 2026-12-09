@@ -157,4 +157,43 @@ describe("Max model entitlement helpers", () => {
       ),
     ).toBe(extraUsageConfig);
   });
+
+  it("includes Max for the Pro Plus test arm only", () => {
+    const extraUsageConfig = {
+      enabled: true,
+      hasBalance: true,
+      autoReloadEnabled: false,
+    };
+
+    // Test arm: Max is usable without Extra Usage and draws on included usage.
+    expect(
+      normalizeMaxModelForSubscription("hackerai-max", "pro-plus", {
+        extraUsageAvailable: false,
+        maxIncluded: true,
+      }),
+    ).toBe("hackerai-max");
+    expect(
+      withExtraUsageBillingForModel(
+        extraUsageConfig,
+        "hackerai-max",
+        "pro-plus",
+        { maxIncluded: true },
+      ),
+    ).toBe(extraUsageConfig);
+
+    // The assignment never carries over to another plan.
+    for (const subscription of ["free", "pro", "team"] as const) {
+      expect(
+        canUseMaxModel(subscription, {
+          extraUsageAvailable: false,
+          maxIncluded: true,
+        }),
+      ).toBe(false);
+    }
+    expect(
+      withExtraUsageBillingForModel(extraUsageConfig, "hackerai-max", "pro", {
+        maxIncluded: true,
+      }),
+    ).toEqual({ ...extraUsageConfig, chargeAllUsage: true });
+  });
 });

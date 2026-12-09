@@ -9,15 +9,9 @@ import {
 } from "@/lib/db/actions";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
 import { assertFreeAgentGates } from "@/lib/api/chat-stream-helpers";
-import { AGENT_TRIGGER_TASK_ID } from "@/lib/api/agent-endpoints";
-import {
-  buildAgentRunDedupeKeyParts,
-  buildAgentRunIdempotencyKey,
-  finalizeStartedAgentRun,
-  getAgentTriggerMachine,
-  getAgentTriggerPriority,
-} from "@/lib/api/agent-run-start";
-import type { AgentLongPayload, agentLongTask } from "./agent-long";
+import { finalizeStartedAgentRun } from "@/lib/api/agent-run-start";
+import type { AgentLongPayload } from "./agent-long";
+import { triggerServerAgentRun, withRetries } from "./server-agent-run";
 import type { QueuedMessageSettings } from "@/lib/chat/queued-message";
 import { agentRunNeedsApprovalSession } from "@/lib/chat/agent-approval-session-policy";
 import {
@@ -42,18 +36,6 @@ type QueueDispatchPayload = {
 };
 
 const serviceKey = () => process.env.CONVEX_SERVICE_ROLE_KEY!;
-
-const TRIGGER_ATTEMPTS = 3;
-async function withRetries<T>(start: () => Promise<T>): Promise<T> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await start();
-    } catch (error) {
-      if (attempt >= TRIGGER_ATTEMPTS) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** attempt));
-    }
-  }
-}
 
 // Approval sessions need the browser's live approval channel, so a queued
 // message for a run that needs one waits for the user instead of starting
@@ -221,6 +203,8 @@ export const agentQueueDispatch = task({
         resumeFromFinishReason: undefined,
         goalGeneration: undefined,
         goalWorkerVersion: undefined,
+        // A follow-up is the user's own turn, without a schedule's cap.
+        scheduledRun: undefined,
         analyticsRequestContext: undefined,
         requestTiming: { routeStartedAt: now, triggerRequestedAt: now },
         agentPermissionMode: "full_access",
@@ -230,43 +214,12 @@ export const agentQueueDispatch = task({
           run.subscription,
         ),
       };
-      const tags = [
-        `user_${userId}`,
-        `chat_${chatId}`,
-        ...(run.subscription !== "free" ? [`sub_${run.subscription}`] : []),
-        "permission_full_access",
-      ];
-      const priority = getAgentTriggerPriority(run.subscription);
-      const idempotencyKey = await buildAgentRunIdempotencyKey(
-        buildAgentRunDedupeKeyParts({
-          userId,
-          chatId,
-          requestMessages: [userMessage as UIMessage],
-          triggerRequestedAt: now,
-        }),
-      );
-      // The idempotency key makes a retry return the same run, never a second.
-      const handle = await withRetries(() =>
-        tasks.trigger<typeof agentLongTask>(
-          AGENT_TRIGGER_TASK_ID,
-          nextPayload,
-          {
-            ...(priority > 0 ? { priority } : {}),
-            machine: getAgentTriggerMachine(run.subscription),
-            tags,
-            region: run.triggerRegion,
-            idempotencyKey,
-            idempotencyKeyTTL: "6h",
-            metadata: {
-              status: "queued",
-              chatId,
-              userId,
-              subscription: run.subscription,
-              queuedFollowUp: true,
-            },
-          },
-        ),
-      );
+      const handle = await triggerServerAgentRun({
+        payload: nextPayload,
+        userMessage: userMessage as UIMessage,
+        triggerRequestedAt: now,
+        metadata: { queuedFollowUp: true },
+      });
       runStarted = true;
       await finalizeStartedAgentRun({
         chatId,

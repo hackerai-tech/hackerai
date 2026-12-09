@@ -58,6 +58,7 @@ export function selectModel(
   _hasPdfAttachment?: boolean,
   options: {
     extraUsageAvailable?: boolean;
+    maxIncluded?: boolean;
     auxiliaryVisionEnabled?: boolean;
     directGlmVisionEnabled?: boolean;
   } = {},
@@ -675,6 +676,7 @@ export async function processChatMessages({
   uploadBasePath,
   modelOverride,
   extraUsageAvailable = false,
+  maxIncluded = false,
   allowLocalDesktopFiles = false,
   auxiliaryVisionEnabled = false,
   directGlmVisionEnabled = false,
@@ -689,6 +691,7 @@ export async function processChatMessages({
   uploadBasePath?: string;
   modelOverride?: SelectedModel;
   extraUsageAvailable?: boolean;
+  maxIncluded?: boolean;
   allowLocalDesktopFiles?: boolean;
   auxiliaryVisionEnabled?: boolean;
   directGlmVisionEnabled?: boolean;
@@ -779,6 +782,7 @@ export async function processChatMessages({
     mediaAttachmentRouting.hasPdf,
     {
       extraUsageAvailable,
+      maxIncluded,
       auxiliaryVisionEnabled,
       directGlmVisionEnabled,
     },

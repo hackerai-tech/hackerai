@@ -82,6 +82,10 @@ import type {
 } from "@/types";
 import { isLimitRescueRequest } from "@/types";
 import { resolveAgentRunSpendCapContinuationModel } from "@/lib/chat/agent-run-spend-cap";
+import {
+  evaluateProPlusMaxIncluded,
+  includesMaxForProPlus,
+} from "@/lib/experiments/pro-plus-max-included";
 import { HybridSandboxManager } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
 import {
   assertLocalSandboxFallbackAllowed,
@@ -781,6 +785,17 @@ export const createAgentTriggerPost = ({
         agentPermissionMode === "auto_review"
           ? DEFAULT_AGENT_AUTO_REVIEW_ASSIGNMENT
           : undefined;
+      // The worker reuses this assignment for the whole run, including resumes.
+      const maxIncludedPosthog =
+        subscription === "pro-plus" && selectedModelOverride === "hackerai-max"
+          ? PostHogClient()
+          : null;
+      const proPlusMaxIncluded = await evaluateProPlusMaxIncluded({
+        posthog: maxIncludedPosthog,
+        userId,
+        subscription,
+      });
+      void maxIncludedPosthog?.shutdown().catch(() => undefined);
       selectedModelOverride = resolveAgentRunSpendCapContinuationModel({
         finishReason: existingChat?.finish_reason,
         isAutoContinue,
@@ -788,6 +803,7 @@ export const createAgentTriggerPost = ({
         subscription,
         selectedModelOverride,
         extraUsageConfig,
+        maxIncluded: includesMaxForProPlus(proPlusMaxIncluded, subscription),
       });
       let messagesForPersistence =
         stripLocalDesktopSourcePaths(requestMessages);
@@ -1060,6 +1076,7 @@ export const createAgentTriggerPost = ({
         approvalSessionId,
         approvalProtocolVersion: AGENT_APPROVAL_PROTOCOL_VERSION,
         selectedModel: selectedModelOverride,
+        ...(proPlusMaxIncluded && { proPlusMaxIncluded }),
         autoReviewAssignment,
         userLocation,
         triggerRegion,
@@ -1130,6 +1147,9 @@ export const createAgentTriggerPost = ({
         ...(approvalSessionId ? { approvalSessionId } : {}),
         ...(autoReviewAssignment && {
           autoReviewRolloutPhase: autoReviewAssignment.phase,
+        }),
+        ...(proPlusMaxIncluded && {
+          proPlusMaxIncludedVariant: proPlusMaxIncluded.variant,
         }),
       };
       const triggerOptions = {
