@@ -606,6 +606,26 @@ describe("buildAgentToolApprovalRequester approval slot delays", () => {
     });
     expect(revalidateAfterSuspend).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps early busy-slot retries short, then waits past Trigger's compute-billed threshold", async () => {
+    const { requester, writer } = buildRequester();
+    for (let i = 0; i < 6; i++) {
+      mockSetActiveAgentApprovalPending.mockResolvedValueOnce("busy");
+    }
+
+    const result = track(requester(request));
+    await flush();
+
+    // Trigger SDK 4.7.7 runs waits of 5s or less as in-process timers that
+    // count as compute; only longer waits use a durable waitpoint.
+    expect(mockWaitFor.mock.calls.map(([{ seconds }]) => seconds)).toEqual([
+      1, 2, 4, 6, 6, 6,
+    ]);
+    expect(slotClaims()).toBe(7);
+    expect(approvalRequestsWritten(writer)).toBe(1);
+    expect(mockSessionWait).toHaveBeenCalledTimes(1);
+    expect(result.settled).toBe(false);
+  });
 });
 
 describe("buildAgentToolApprovalRequester approval slot release recovery", () => {
@@ -1050,6 +1070,39 @@ describe("buildAgentToolApprovalRequester approval expiry", () => {
     );
     expect(onApprovalExpired).toHaveBeenCalledTimes(1);
     expect(onPostWaitAuthorizationDenied).not.toHaveBeenCalled();
+    expect(mockSessionWait).not.toHaveBeenCalled();
+    expect(approvalRequestsWritten(writer)).toBe(0);
+  });
+
+  it("never waits past the deadline behind a busy slot, even after a slow busy response", async () => {
+    const onApprovalExpired = jest.fn();
+    const { requester, writer } = buildRequester({ onApprovalExpired });
+    mockSetActiveAgentApprovalPending
+      .mockResolvedValueOnce("busy")
+      .mockResolvedValueOnce("busy")
+      // The third claim starts before the deadline; its busy response after.
+      .mockImplementationOnce(async () => {
+        now.mockReturnValue(T0 + 3 * HOUR);
+        return "busy";
+      });
+    mockWaitFor
+      .mockImplementationOnce(async () => {
+        now.mockReturnValue(T0 + 3 * HOUR - 1_500);
+      })
+      .mockImplementationOnce(async () => {
+        now.mockReturnValue(T0 + 3 * HOUR - 1);
+      });
+
+    const result = await requester(request);
+
+    // The 2s retry is cut to the 1.5s left, and no wait follows the deadline.
+    expect(mockWaitFor.mock.calls).toEqual([
+      [{ seconds: 1 }],
+      [{ seconds: 1.5 }],
+    ]);
+    expect(slotClaims()).toBe(3);
+    expect(result).toEqual(expiredDenial());
+    expect(onApprovalExpired).toHaveBeenCalledTimes(1);
     expect(mockSessionWait).not.toHaveBeenCalled();
     expect(approvalRequestsWritten(writer)).toBe(0);
   });
