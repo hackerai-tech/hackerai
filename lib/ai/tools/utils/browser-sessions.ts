@@ -64,8 +64,16 @@ type LoginSaveHandler = (
 /** The nonzero exit code of a failed sandbox command, read without getters. */
 function commandExitCode(error: unknown): number | undefined {
   try {
-    const value = Object.getOwnPropertyDescriptor(error, "exitCode")?.value;
-    return typeof value === "number" ? value : undefined;
+    const own = Object.getOwnPropertyDescriptor(error, "exitCode")?.value;
+    if (typeof own === "number") return own;
+    // E2B's CommandExitError stores CommandResult as own data and exposes
+    // exitCode via a prototype getter.
+    const result = Object.getOwnPropertyDescriptor(error, "result")?.value;
+    const nested =
+      result && typeof result === "object"
+        ? Object.getOwnPropertyDescriptor(result, "exitCode")?.value
+        : undefined;
+    return typeof nested === "number" ? nested : undefined;
   } catch {
     return undefined;
   }
@@ -791,7 +799,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   ): Promise<void> {
     const { session, env } = await this.savedLoginEnv(sandbox);
     try {
-      await sandbox.commands.run(
+      const result = await sandbox.commands.run(
         savedLoginCommand("load-login", session.directory, sessionName),
         {
           ...buildSandboxCommandOptions(sandbox, undefined, {
@@ -804,6 +812,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
           timeoutMs: 60_000,
         },
       );
+      if (result.exitCode !== 0) throw result;
     } catch (error) {
       throw new SavedLoginStateError("failed", commandExitCode(error));
     }

@@ -95,23 +95,65 @@ function createHarness() {
           timeout: 5000,
         },
       ),
-    /** A daemon socket that accepts connections until cleanup. */
-    liveSocket: (name: string) => {
+    /** A fake daemon socket that speaks agent-browser's JSON state_save protocol. */
+    liveDaemon: (
+      name: string,
+      options: {
+        sealed?: string;
+        plaintext?: boolean;
+        error?: string;
+      } = {},
+    ) => {
       const path = `${root}/sockets/${name}.sock`;
+      const logPath = `${bin}/daemon-${name}.jsonl`;
+      if (existsSync(path)) rmSync(path);
+      if (existsSync(logPath)) rmSync(logPath);
+      const serverScript = [
+        "import base64, json, os, pathlib, socket, sys",
+        "sock_path, log_path, cfg = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])",
+        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+        "s.bind(sock_path)",
+        "s.listen(8)",
+        "while True:",
+        "    conn, _ = s.accept()",
+        "    with conn:",
+        "        line = conn.makefile('rb').readline(65537)",
+        "        if not line: continue",
+        "        cmd = json.loads(line)",
+        "        target = cmd.get('path', '')",
+        "        mode = oct(os.stat(os.path.dirname(target)).st_mode & 0o777)[2:] if target else ''",
+        "        with open(log_path, 'a') as f:",
+        "            f.write(json.dumps({'cmd': cmd, 'directoryMode': mode}) + '\\n')",
+        "        if cfg.get('error'):",
+        "            resp = {'id': cmd.get('id'), 'success': False, 'error': cfg['error']}",
+        "        elif cfg.get('plaintext'):",
+        "            pathlib.Path(target).write_text('{}')",
+        "            resp = {'id': cmd.get('id'), 'success': True, 'data': {'saved': True, 'path': target}}",
+        "        else:",
+        "            pathlib.Path(target + '.enc').write_bytes(base64.b64decode(cfg.get('sealed', '')))",
+        "            resp = {'id': cmd.get('id'), 'success': True, 'data': {'saved': True, 'path': target + '.enc'}}",
+        "        conn.sendall((json.dumps(resp) + '\\n').encode('utf-8'))",
+      ].join("\n");
       listeners.push(
         spawn(
           "python3",
-          [
-            "-c",
-            "import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(8); time.sleep(60)",
-            path,
-          ],
+          ["-c", serverScript, path, logPath, JSON.stringify(options)],
           { stdio: "ignore" },
         ),
       );
       for (let i = 0; i < 100 && !existsSync(path); i++)
         spawnSync("sleep", ["0.05"]);
-      assert.ok(existsSync(path), "listener did not start");
+      assert.ok(existsSync(path), "daemon listener did not start");
+      return {
+        requests: () =>
+          existsSync(logPath)
+            ? readFileSync(logPath, "utf8")
+                .trim()
+                .split("\n")
+                .filter(Boolean)
+                .map((line) => JSON.parse(line))
+            : [],
+      };
     },
     /** A socket file left behind by a daemon that has exited. */
     openSocket: (name: string) => {
@@ -178,39 +220,45 @@ export function verifySavedLoginExport() {
     assert.deepEqual(h.protectedSessions(), []);
     rmSync(`${h.root}/sockets/admin.sock`);
 
-    h.liveSocket("admin");
-    const saved = h.shell(savedLoginCommand("save-login", h.root, "admin"), {
-      FAKE_SEALED: SEALED,
-    });
+    // A daemon with no launched browser reports unavailable (exit 3) without
+    // protecting the session or running the CLI.
+    h.liveDaemon("empty", { error: "Browser not launched" });
+    const unlaunched = h.shell(
+      savedLoginCommand("save-login", h.root, "empty"),
+    );
+    assert.equal(unlaunched.status, 3);
+    assert.equal(unlaunched.stdout, "");
+    assert.deepEqual(h.calls(), []);
+    assert.deepEqual(h.protectedSessions(), []);
+    assert.deepEqual(h.transferDirectories(), []);
+
+    // Live daemon export speaks state_save directly over the Unix socket: the
+    // CLI is never invoked, so ensure_daemon() cannot restart a live browser.
+    const daemon = h.liveDaemon("admin", { sealed: SEALED });
+    const saved = h.shell(savedLoginCommand("save-login", h.root, "admin"));
     assert.equal(saved.status, 0, saved.stderr);
     assert.equal(saved.stdout.trim(), SEALED);
-    const [call] = h.calls();
-    assert.deepEqual(call.args.slice(0, 4), [
-      "--session",
-      "admin",
-      "state",
-      "save",
-    ]);
-    assert.equal(call.directoryMode, "700");
-    assert.equal(call.restoreSave, "never");
+    assert.deepEqual(h.calls(), []);
+    const [request] = daemon.requests();
+    assert.equal(request.cmd.action, "state_save");
+    assert.equal(request.directoryMode, "700");
     assert.deepEqual(h.transferDirectories(), []);
     assert.deepEqual(h.protectedSessions(), ["admin"]);
 
-    // A daemon without a key writes plaintext: refused and removed.
-    const plain = h.shell(savedLoginCommand("save-login", h.root, "admin"), {
-      FAKE_PLAINTEXT: "1",
-    });
+    // A daemon without a key writes plaintext: refused (exit 4) and removed.
+    h.liveDaemon("plain", { plaintext: true });
+    const plain = h.shell(savedLoginCommand("save-login", h.root, "plain"));
     assert.equal(plain.status, 4);
     assert.equal(plain.stdout, "");
+    assert.deepEqual(h.calls(), []);
     assert.deepEqual(h.transferDirectories(), []);
 
-    // A failing CLI still leaves no transfer file behind.
-    const failed = h.shell(savedLoginCommand("save-login", h.root, "admin"), {
-      FAKE_SEALED: SEALED,
-      FAKE_EXIT: "1",
-    });
-    assert.notEqual(failed.status, 0);
+    // A daemon error fails (exit 5) and still leaves no transfer file behind.
+    h.liveDaemon("broken", { error: "CDP disconnected" });
+    const failed = h.shell(savedLoginCommand("save-login", h.root, "broken"));
+    assert.equal(failed.status, 5);
     assert.equal(failed.stdout, "");
+    assert.deepEqual(h.calls(), []);
     assert.deepEqual(h.transferDirectories(), []);
   });
 }

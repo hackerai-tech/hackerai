@@ -765,9 +765,11 @@ elif action in ('pause', 'resume'):
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
 elif action == 'save-login':
-    # Worker only: export the live session the user signed in to. The daemon
-    # seals the file with its own run key; the bytes go to this command's
-    # stdout, which only the worker reads.
+    # Worker only: export the live session the user signed in to by talking
+    # directly to its running daemon socket. Never invoke the CLI here:
+    # ensure_daemon() kills and restarts a live browser whenever its config
+    # fingerprint (such as AGENT_BROWSER_IDLE_TIMEOUT_MS) differs from the
+    # caller's environment, and starts a blank browser on a dead socket.
     validate()
     name = session_name(sys.argv[3])
     socket_path = root / 'sockets' / (name + '.sock')
@@ -777,32 +779,48 @@ elif action == 'save-login':
         sys.exit(3)
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
         sys.exit(3)
-    # A socket left by an exited daemon is not a live browser: the CLI would
-    # start a blank one and export it. Only a daemon that answers counts. A
-    # daemon that exits between this probe and the CLI call can still be
-    # relaunched blank; its export then fails (exit 4) rather than saving.
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-        probe.settimeout(2)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(20)
         try:
-            probe.connect(str(socket_path))
+            connection.connect(str(socket_path))
         except OSError:
             sys.exit(3)
-    # Protect only a live session about to be exported: an unavailable save
-    # leaves nothing behind that the gate must guard for the rest of the run.
-    protect(name)
-    directory = transfer_directory()
-    try:
-        cli(name, 'state', 'save', str(directory / 'state.json'))
-        sealed = directory / 'state.json.enc'
-        # A daemon started without a key writes plaintext; never export that.
-        if (directory / 'state.json').exists() or not sealed.exists():
-            sys.exit(4)
-        info = sealed.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 4194304:
-            sys.exit(4)
-        print(__import__('base64').b64encode(sealed.read_bytes()).decode())
-    finally:
-        shutil.rmtree(directory, ignore_errors=True)
+        directory = transfer_directory()
+        try:
+            payload = (json.dumps({
+                'id': 'saved-login-export',
+                'action': 'state_save',
+                'path': str(directory / 'state.json'),
+            }) + '\n').encode('utf-8')
+            try:
+                connection.sendall(payload)
+                with connection.makefile('rb') as response:
+                    line = response.readline(65537)
+            except OSError:
+                sys.exit(5)
+            if not line or len(line) > 65536:
+                sys.exit(5)
+            try:
+                reply = json.loads(line)
+            except ValueError:
+                sys.exit(5)
+            if not isinstance(reply, dict) or reply.get('success') is not True:
+                if isinstance(reply, dict) and reply.get('error') == 'Browser not launched':
+                    sys.exit(3)
+                sys.exit(5)
+            # Protect only a live browser that actually exported state: an
+            # unavailable save leaves nothing for the gate to guard.
+            protect(name)
+            sealed = directory / 'state.json.enc'
+            # A daemon started without a key writes plaintext; never export that.
+            if (directory / 'state.json').exists() or not sealed.exists():
+                sys.exit(4)
+            info = sealed.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 4194304:
+                sys.exit(4)
+            print(__import__('base64').b64encode(sealed.read_bytes()).decode())
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
 elif action == 'load-login':
     # Worker only: the state arrives sealed with the run key in this process's
     # environment and exists on disk only for the load call.

@@ -1,6 +1,7 @@
 /** @jest-environment node */
 import type { AnySandbox } from "@/types";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { CommandExitError } from "e2b";
 import { getFunctionName } from "convex/server";
 import { BrowserSessions } from "../browser-sessions";
 import { getConvexClient } from "@/lib/db/convex-client";
@@ -117,25 +118,41 @@ describe("saved logins in the browser owner", () => {
     await owner.cleanup();
   });
 
-  it("reports a missing live browser as unavailable", async () => {
+  it("reports a missing live browser as unavailable from E2B CommandExitError", async () => {
     const { owner } = await preparedOwner(
-      async () => Promise.reject({ name: "CommandExitError", exitCode: 3 }),
+      async () =>
+        Promise.reject(
+          new CommandExitError({
+            exitCode: 3,
+            stdout: "",
+            stderr: "",
+            error: "exit status 3",
+          }),
+        ),
       { loginSavePending: true },
     );
-    const codes: string[] = [];
+    const errors: SavedLoginStateError[] = [];
     owner.setLoginSaveHandler(async (_id, exportState) => {
-      await exportState("human").catch((error) =>
-        codes.push((error as SavedLoginStateError).code),
-      );
+      await exportState("human").catch((error) => errors.push(error));
     });
     await owner.waitForAgentControl();
-    expect(codes).toEqual(["unavailable"]);
+    expect(errors.map(({ code, exitCode }) => ({ code, exitCode }))).toEqual([
+      { code: "unavailable", exitCode: 3 },
+    ]);
     await owner.cleanup();
   });
 
-  it("keeps the export command's exit code for the run log", async () => {
+  it("keeps the export command's exit code from E2B CommandExitError without invoking getters", async () => {
     const { owner } = await preparedOwner(
-      async () => Promise.reject({ name: "CommandExitError", exitCode: 4 }),
+      async () =>
+        Promise.reject(
+          new CommandExitError({
+            exitCode: 4,
+            stdout: "",
+            stderr: "",
+            error: "exit status 4",
+          }),
+        ),
       { loginSavePending: true },
     );
     const errors: SavedLoginStateError[] = [];
@@ -147,6 +164,23 @@ describe("saved logins in the browser owner", () => {
       { code: "failed", exitCode: 4 },
     ]);
     await owner.cleanup();
+
+    const getter = jest.fn(() => 3);
+    const hostile = Object.defineProperty({}, "exitCode", { get: getter });
+    const { owner: hostileOwner } = await preparedOwner(
+      async () => Promise.reject(hostile),
+      { loginSavePending: true },
+    );
+    const hostileErrors: SavedLoginStateError[] = [];
+    hostileOwner.setLoginSaveHandler(async (_id, exportState) => {
+      await exportState("human").catch((error) => hostileErrors.push(error));
+    });
+    await hostileOwner.waitForAgentControl();
+    expect(getter).not.toHaveBeenCalled();
+    expect(
+      hostileErrors.map(({ code, exitCode }) => ({ code, exitCode })),
+    ).toEqual([{ code: "failed", exitCode: undefined }]);
+    await hostileOwner.cleanup();
   });
 
   it("does not call the handler without a pending save", async () => {
@@ -213,9 +247,16 @@ describe("saved logins in the browser owner", () => {
     await owner.cleanup();
   });
 
-  it("keeps the load command's exit code for the run log", async () => {
+  it("keeps the load command's exit code from E2B CommandExitError and nonzero returns", async () => {
     const { owner, sandbox } = await preparedOwner(async () =>
-      Promise.reject({ name: "CommandExitError", exitCode: 2 }),
+      Promise.reject(
+        new CommandExitError({
+          exitCode: 2,
+          stdout: "",
+          stderr: "",
+          error: "exit status 2",
+        }),
+      ),
     );
     const error = await owner
       .loadSessionState(sandbox, "saved-alice", STATE)
@@ -223,6 +264,15 @@ describe("saved logins in the browser owner", () => {
     expect(error).toBeInstanceOf(SavedLoginStateError);
     expect(error).toMatchObject({ code: "failed", exitCode: 2 });
     await owner.cleanup();
+
+    const { owner: returnedOwner, sandbox: returnedSandbox } =
+      await preparedOwner(async () => ({ exitCode: 5, stdout: "" }));
+    const returnedError = await returnedOwner
+      .loadSessionState(returnedSandbox, "saved-alice", STATE)
+      .catch((caught: SavedLoginStateError) => caught);
+    expect(returnedError).toBeInstanceOf(SavedLoginStateError);
+    expect(returnedError).toMatchObject({ code: "failed", exitCode: 5 });
+    await returnedOwner.cleanup();
   });
 
   it("reads a check result and treats any failure as unmeasured", async () => {
