@@ -106,12 +106,35 @@ async function runToModelOutput(
   return toModelOutput({ output });
 }
 
-// Like E2B's files.read: raw bytes for format "bytes"; otherwise the
-// Response.text() UTF-8 decode, which drops a leading byte-order mark.
+function makeMockByteStream(bytes: Uint8Array) {
+  let emitted = false;
+  return {
+    getReader() {
+      return {
+        async read() {
+          if (emitted) return { done: true as const, value: undefined };
+          emitted = true;
+          return { done: false as const, value: bytes };
+        },
+        async cancel() {
+          emitted = true;
+        },
+        releaseLock() {},
+      };
+    },
+  };
+}
+
+// Like E2B's files.read: raw bytes for format "bytes", byte stream for "stream",
+// otherwise the Response.text() UTF-8 decode, which drops a leading byte-order mark.
 // (jsdom has no Response; TextDecoder's default decode is the same.)
 function cloudFileRead(bytes: Uint8Array) {
   return jest.fn(async (_path: string, opts?: { format?: string }) =>
-    opts?.format === "bytes" ? bytes : new TextDecoder().decode(bytes),
+    opts?.format === "stream"
+      ? makeMockByteStream(bytes)
+      : opts?.format === "bytes"
+        ? bytes
+        : new TextDecoder().decode(bytes),
   );
 }
 
@@ -1226,6 +1249,37 @@ describe("file tool small-file append on a real file", () => {
     expect(await readFile(target, "utf8")).toBe("first line\n");
   });
 
+  test("preserves content written concurrently after a missing state probe", async () => {
+    const target = join(tempDir, "raced.txt");
+    const { sandbox } = makeFsBackedSandbox();
+    const originalRun = sandbox.commands.run;
+    sandbox.commands.run = jest.fn(async (cmd, opts) => {
+      const res = await originalRun(cmd, opts);
+      // Simulate another writer creating the file right after the missing probe.
+      await writeFile(target, "concurrent line\n", "utf8");
+      return res;
+    });
+    const tool = createFile(makeContext(sandbox));
+
+    const result = (await runTool(tool, {
+      action: "append",
+      path: target,
+      brief: "Append without clobbering concurrent writer",
+      text: "appended line\n",
+    })) as {
+      content: string;
+      originalContent: string;
+      modifiedContent: string;
+    };
+
+    expect(result.content).toBe(`File appended: ${target}`);
+    expect(result.originalContent).toBe("concurrent line\n");
+    expect(result.modifiedContent).toBe("concurrent line\nappended line\n");
+    expect(await readFile(target, "utf8")).toBe(
+      "concurrent line\nappended line\n",
+    );
+  });
+
   test("appends after existing CRLF text without changing it", async () => {
     const target = join(tempDir, "crlf.txt");
     await writeFile(target, "alpha\r\nbeta\r\n", "utf8");
@@ -1365,8 +1419,9 @@ describe("file tool image view", () => {
 
     expect(commandRun).toHaveBeenCalledTimes(1);
     expect(fileRead).toHaveBeenCalledWith("/tmp/screenshot.png", {
-      format: "bytes",
+      format: "stream",
       user: "root",
+      signal: expect.any(AbortSignal),
     });
     // The preview stores the validated bytes, not a later read of the path.
     expect(mockUploadSandboxFileToConvex).toHaveBeenCalledWith(

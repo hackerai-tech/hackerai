@@ -24,6 +24,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -178,6 +179,27 @@ function makeRealBashE2BSandbox(cwd: string) {
   const read = jest.fn(async (path: string, opts?: Record<string, unknown>) => {
     wire.fileReadCalls.push({ path, opts });
     const buf = readFileSync(path);
+    if (opts?.format === "stream") {
+      const chunkSize = 64 * 1024;
+      let offset = 0;
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (offset >= buf.byteLength) {
+            controller.close();
+            return;
+          }
+          const next = buf.subarray(
+            offset,
+            Math.min(offset + chunkSize, buf.byteLength),
+          );
+          offset += next.byteLength;
+          wire.fileReadRxBytes += next.byteLength;
+          controller.enqueue(
+            new Uint8Array(next.buffer, next.byteOffset, next.byteLength),
+          );
+        },
+      });
+    }
     wire.fileReadRxBytes += buf.byteLength;
     if (opts?.format === "bytes") {
       return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -278,8 +300,9 @@ describe("Cloud E2B binary image view wire optimization", () => {
     });
     expect(wire.fileReadCalls).toHaveLength(1);
     expect(wire.fileReadCalls[0].opts).toEqual({
-      format: "bytes",
+      format: "stream",
       user: "root",
+      signal: expect.any(AbortSignal),
     });
     expect(mockUploadSandboxFileToConvex).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -345,19 +368,23 @@ describe("Cloud E2B binary image view wire optimization", () => {
       require("node:fs").realpathSync(realPng),
     );
 
-    // SVG, text, broken symlink, and directory must fail BEFORE sandbox.files.read.
+    // SVG, text, broken symlink, directory, and >10 MiB PNG must fail BEFORE sandbox.files.read.
     const svgPath = join(workDir, "vector.svg");
     const txtPath = join(workDir, "notes.txt");
     const brokenLink = join(workDir, "broken.png");
+    const oversizedPng = join(workDir, "oversized.png");
     writeFileSync(svgPath, "<svg xmlns='http://www.w3.org/2000/svg'/>");
     writeFileSync(txtPath, "hello plain text");
     symlinkSync(join(workDir, "does-not-exist.png"), brokenLink);
+    writeFileSync(oversizedPng, pngBytes);
+    truncateSync(oversizedPng, 10 * 1024 * 1024 + 1);
 
     for (const [badPath, expectedError] of [
       [svgPath, "SVG files"],
       [txtPath, "Unsupported media type"],
       [brokenLink, "File not found or is not a regular file"],
       [realDir, "File not found or is not a regular file"],
+      [oversizedPng, "Image is too large for view"],
     ] as const) {
       const countBefore = wire.fileReadCalls.length;
       const errRes = (await runFileTool(tool, {
@@ -370,13 +397,35 @@ describe("Cloud E2B binary image view wire optimization", () => {
     }
   });
 
-  test("rejects TOCTOU growth above 10 MiB and NotFoundError during binary read cleanly", async () => {
+  test("aborts and cancels stream mid-flight on TOCTOU growth above 10 MiB without buffering the full response", async () => {
     const pngBytes = makeValidPng(4, 4);
     const imgPath = join(workDir, "toctou.png");
     writeFileSync(imgPath, pngBytes);
 
     const { sandbox, read } = makeRealBashE2BSandbox(workDir);
-    read.mockResolvedValueOnce(new Uint8Array(10 * 1024 * 1024 + 1));
+    let chunksPulled = 0;
+    let streamCancelled = false;
+    let signalAborted = false;
+    read.mockImplementationOnce(async (_path, opts) => {
+      const signal = opts?.signal as AbortSignal | undefined;
+      signal?.addEventListener("abort", () => {
+        signalAborted = true;
+      });
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          chunksPulled += 1;
+          // Would emit 20 x 2 MiB (40 MiB) if not cancelled at >10 MiB.
+          if (chunksPulled > 20) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(new Uint8Array(2 * 1024 * 1024));
+        },
+        cancel() {
+          streamCancelled = true;
+        },
+      });
+    });
 
     const tool = createFile(makeContext(sandbox));
     const oversizeResult = (await runFileTool(tool, {
@@ -385,6 +434,10 @@ describe("Cloud E2B binary image view wire optimization", () => {
       brief: "Detect TOCTOU growth",
     })) as { error?: string };
     expect(oversizeResult.error).toContain("Image is too large for view");
+    expect(streamCancelled).toBe(true);
+    expect(signalAborted).toBe(true);
+    // Stopped immediately on chunk #6 (12 MiB > 10 MiB), well before chunk #20.
+    expect(chunksPulled).toBeLessThanOrEqual(7);
     expect(mockUploadSandboxFileToConvex).not.toHaveBeenCalled();
     expect(mockPhEvent).toHaveBeenCalledWith(
       "file_view_image_used",
@@ -472,9 +525,10 @@ describe("Cloud E2B in-sandbox append wire optimization", () => {
     expect(savingsRatio).toBeGreaterThan(0.95);
   });
 
-  test("stages >16 KiB append payloads via compressed temp file and cleans up afterward", async () => {
+  test("stages >16 KiB append payloads via compressed temp file, preserves standalone \\r, and cleans up afterward", async () => {
     const baseText = "existing_line\n".repeat(500);
-    const largeAppend = "extra_chunk_data_line\n".repeat(1200); // > 25 KiB
+    const largeAppend =
+      "progress\r100%\n" + "extra_chunk_data_line\n".repeat(1200); // > 25 KiB
     const targetPath = join(workDir, "staged-append.log");
     writeFileSync(targetPath, baseText, "utf8");
 
@@ -483,7 +537,7 @@ describe("Cloud E2B in-sandbox append wire optimization", () => {
     const result = (await runFileTool(tool, {
       action: "append",
       path: targetPath,
-      brief: "Append 26 KiB payload",
+      brief: "Append 26 KiB payload with standalone CR",
       text: largeAppend,
     })) as { content: string };
 
@@ -499,6 +553,35 @@ describe("Cloud E2B in-sandbox append wire optimization", () => {
       gzip: true,
     });
     expect(existsSync(wire.fileWriteCalls[0].path)).toBe(false);
+  });
+
+  test("removes staged temp file even when writeE2BTextFile fails mid-upload without masking the original error", async () => {
+    const baseText = "existing_line\n".repeat(500);
+    const largeAppend = "chunk\n".repeat(4000);
+    const targetPath = join(workDir, "staged-upload-fail.log");
+    writeFileSync(targetPath, baseText, "utf8");
+
+    const { sandbox, write, remove } = makeRealBashE2BSandbox(workDir);
+    write.mockImplementationOnce(async (path, content) => {
+      writeFileSync(path, content, "utf8");
+      throw new Error("upload ack timed out");
+    });
+
+    const tool = createFile(makeContext(sandbox));
+    const result = (await runFileTool(tool, {
+      action: "append",
+      path: targetPath,
+      brief: "Fail during staging upload",
+      text: largeAppend,
+    })) as { error?: string };
+
+    expect(result.error).toContain("upload ack timed out");
+    expect(remove).toHaveBeenCalledWith(
+      expect.stringContaining("/tmp/hackerai_append_payload_"),
+    );
+    const stagedPath = remove.mock.calls[0][0];
+    expect(existsSync(stagedPath)).toBe(false);
+    expect(readFileSync(targetPath, "utf8")).toBe(baseText);
   });
 
   test("fails closed with not_executed when an existing >4 KiB file cannot be read", async () => {
@@ -754,5 +837,74 @@ describe("Cloud E2B in-sandbox edit wire optimization", () => {
       gzip: true,
       signal: expect.any(AbortSignal),
     });
+  });
+
+  test("includes changed middle context in originalContent and modifiedContent when an edit falls between head and tail windows", async () => {
+    const lines = Array.from(
+      { length: 18_000 },
+      (_, i) =>
+        `const entry_${String(i + 1).padStart(5, "0")} = "steady_value_${i + 1}_padding";`,
+    );
+    const original = lines.join("\n") + "\n";
+    const targetPath = join(workDir, "middle-only-edit.ts");
+    writeFileSync(targetPath, original, "utf8");
+
+    const { sandbox, wire } = makeRealBashE2BSandbox(workDir);
+    const tool = createFile(makeContext(sandbox));
+    const result = (await runFileTool(tool, {
+      action: "edit",
+      path: targetPath,
+      brief: "Edit strictly in the middle of a large file",
+      edits: [
+        {
+          find: 'const entry_09000 = "steady_value_9000_padding";',
+          replace: 'const entry_09000 = "CHANGED_MIDDLE_MARKER";',
+        },
+      ],
+    })) as {
+      content: string;
+      originalContent: string;
+      modifiedContent: string;
+    };
+
+    expect(result.originalContent).not.toBe(result.modifiedContent);
+    expect(result.originalContent).toContain("steady_value_9000_padding");
+    expect(result.modifiedContent).toContain("CHANGED_MIDDLE_MARKER");
+    expect(result.modifiedContent).toContain("entry_08999");
+    expect(result.modifiedContent).toContain("entry_09001");
+    expect(result.originalContent).toContain("entry_00001");
+    expect(result.modifiedContent).toContain("entry_18000");
+    expect(wire.fileReadCalls).toHaveLength(0);
+    expect(wire.fileWriteCalls).toHaveLength(0);
+    const oldWireBytes = Buffer.byteLength(original, "utf8") * 2;
+    expect(1 - wire.totalBytes() / oldWireBytes).toBeGreaterThan(0.9);
+  });
+
+  test("encodes unpaired UTF-16 surrogates safely before opening target file for write (never truncating file)", async () => {
+    const original =
+      "const header = 1;\n".repeat(300) +
+      'const target = "OLD";\n' +
+      "const footer = 2;\n".repeat(100);
+    const targetPath = join(workDir, "lone-surrogate-edit.ts");
+    writeFileSync(targetPath, original, "utf8");
+
+    const { sandbox } = makeRealBashE2BSandbox(workDir);
+    const tool = createFile(makeContext(sandbox));
+    const result = (await runFileTool(tool, {
+      action: "edit",
+      path: targetPath,
+      brief: "Replace with unpaired surrogate",
+      edits: [
+        {
+          find: 'const target = "OLD";',
+          replace: 'const target = "A\uD800B";',
+        },
+      ],
+    })) as { error?: string; content?: string };
+
+    expect(result.error).toBeUndefined();
+    const written = readFileSync(targetPath);
+    expect(written.byteLength).toBeGreaterThan(original.length - 10);
+    expect(written.toString("utf8")).toContain('const target = "A\uFFFDB";');
   });
 });

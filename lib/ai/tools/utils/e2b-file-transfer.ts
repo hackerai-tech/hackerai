@@ -13,9 +13,13 @@ export type E2BTextWriteOptions = {
   signal?: AbortSignal;
 };
 
+const UNSUPPORTED_ENCODING_ERROR_PATTERN =
+  /\b(gzip|content-encoding|octet-stream|unsupported media type|unsupported encoding)\b/i;
+
 /**
  * True only when the error explicitly indicates the remote endpoint or SDK
- * rejected compressed octet-stream uploads (never timeouts or network drops).
+ * rejected compressed octet-stream uploads (never timeouts, network drops, or
+ * generic HTTP 400 validation errors).
  */
 export function isUnsupportedGzipWriteError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -24,18 +28,21 @@ export function isUnsupportedGzipWriteError(error: unknown): boolean {
     statusCode?: unknown;
     message?: unknown;
   };
+  if (record.statusCode === 415) {
+    return true;
+  }
+  const message = typeof record.message === "string" ? record.message : "";
+  if (record.name === "SandboxError" && /^415\b/.test(message)) {
+    return true;
+  }
   if (
-    record.name === "InvalidArgumentError" ||
-    record.name === "TemplateError" ||
-    record.statusCode === 415
+    (record.name === "InvalidArgumentError" ||
+      record.name === "TemplateError") &&
+    UNSUPPORTED_ENCODING_ERROR_PATTERN.test(message)
   ) {
     return true;
   }
-  return (
-    record.name === "SandboxError" &&
-    typeof record.message === "string" &&
-    /^415\b/.test(record.message)
-  );
+  return false;
 }
 
 /**
@@ -53,8 +60,13 @@ export async function writeE2BTextFile(
   opts?: E2BTextWriteOptions,
 ): Promise<void> {
   const writeUncompressed = async () => {
-    if (opts?.user) {
-      await sandbox.files.write(path, content, { user: opts.user });
+    const signal = isE2BSandbox(sandbox) ? opts?.signal : undefined;
+    signal?.throwIfAborted();
+    if (opts?.user || signal) {
+      await sandbox.files.write(path, content, {
+        ...(opts?.user ? { user: opts.user } : {}),
+        ...(signal ? { signal } : {}),
+      });
     } else {
       await sandbox.files.write(path, content);
     }

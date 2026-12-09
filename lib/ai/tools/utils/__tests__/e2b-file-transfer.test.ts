@@ -240,13 +240,16 @@ describe("writeE2BTextFile and saveFullOutputToFile over real E2B SDK HTTP", () 
   });
 
   it("enforces an explicit timeout signal on streamed gzip uploads so stalled writes cannot hang", async () => {
-    let abortedOnServer = false;
     const pendingResponses: ServerResponse[] = [];
+    let resolveResponseAborted!: (aborted: boolean) => void;
+    const responseAborted = new Promise<boolean>((resolve) => {
+      resolveResponseAborted = resolve;
+    });
     const envd = createMockEnvdServer({
-      onRequest: (req, res) => {
+      onRequest: (_req, res) => {
         pendingResponses.push(res);
-        req.on("close", () => {
-          abortedOnServer = true;
+        res.once("close", () => {
+          resolveResponseAborted(!res.writableFinished);
         });
         // Intentionally never respond so the AbortController timeout must fire.
         return true;
@@ -266,13 +269,81 @@ describe("writeE2BTextFile and saveFullOutputToFile over real E2B SDK HTTP", () 
         message: expect.stringMatching(/timed out/i),
       });
 
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      expect(abortedOnServer).toBe(true);
+      await expect(responseAborted).resolves.toBe(true);
     } finally {
       for (const res of pendingResponses) {
         res.destroy();
       }
       await envd.close();
     }
+  });
+
+  it("does not retry generic HTTP 400 InvalidArgumentError without unsupported-encoding signal", async () => {
+    let attempts = 0;
+    const envd = createMockEnvdServer({
+      onRequest: (_req, res) => {
+        attempts += 1;
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ message: "invalid file path" }));
+        return true;
+      },
+    });
+    const sandboxUrl = await envd.start();
+    try {
+      const sandbox = makeRealE2BSandbox(sandboxUrl, "0.10.0");
+      const output = "x".repeat(E2B_GZIP_MIN_BYTES * 2);
+
+      await expect(
+        writeE2BTextFile(sandbox as any, "/home/user/bad.txt", output),
+      ).rejects.toMatchObject({
+        name: "InvalidArgumentError",
+      });
+      expect(attempts).toBe(1);
+    } finally {
+      await envd.close();
+    }
+  });
+
+  it("forwards caller abort signal on plain E2B writes and HTTP 415 fallbacks", async () => {
+    const controller = new AbortController();
+    const write = jest.fn(async () => undefined);
+    const mockE2B = { files: { write } };
+
+    // Active signal is forwarded on small (<1 KiB) E2B writes.
+    await writeE2BTextFile(mockE2B as any, "/home/user/small.txt", "tiny", {
+      user: "user",
+      signal: controller.signal,
+    });
+    expect(write).toHaveBeenCalledWith("/home/user/small.txt", "tiny", {
+      user: "user",
+      signal: controller.signal,
+    });
+
+    // HTTP 415 fallback also receives the caller's signal.
+    write.mockReset();
+    const err415 = new Error("415: Unsupported Media Type");
+    err415.name = "SandboxError";
+    write.mockRejectedValueOnce(err415).mockResolvedValueOnce(undefined);
+    const large = "y".repeat(E2B_GZIP_MIN_BYTES * 2);
+    await writeE2BTextFile(mockE2B as any, "/home/user/fallback.txt", large, {
+      user: "user",
+      signal: controller.signal,
+    });
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenNthCalledWith(2, "/home/user/fallback.txt", large, {
+      user: "user",
+      signal: controller.signal,
+    });
+
+    // Pre-aborted signal rejects before invoking sandbox.files.write.
+    write.mockReset();
+    const aborted = new AbortController();
+    aborted.abort(new Error("caller cancelled"));
+    await expect(
+      writeE2BTextFile(mockE2B as any, "/home/user/small.txt", "tiny", {
+        signal: aborted.signal,
+      }),
+    ).rejects.toThrow("caller cancelled");
+    expect(write).not.toHaveBeenCalled();
   });
 });
