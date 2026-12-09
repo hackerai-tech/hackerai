@@ -123,9 +123,11 @@ async function billingMutationJson<T>(
   path: string,
   init: RequestInit = {},
 ): Promise<T> {
-  const result = await billingFetchJson<T>(path, init);
-  invalidateSubscriptionStatusCache();
-  return result;
+  try {
+    return await billingFetchJson<T>(path, init);
+  } finally {
+    invalidateSubscriptionStatusCache();
+  }
 }
 
 export async function getSubscriptionCancellationStatus(options?: {

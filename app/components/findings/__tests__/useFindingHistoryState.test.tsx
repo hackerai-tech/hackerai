@@ -259,5 +259,29 @@ describe.each(CALLERS)(
       expect(fetchMock).toHaveBeenCalledTimes(3);
       expect(result.current).toEqual(running);
     });
+
+    it("retries with backoff when a triggered refresh fails after an idle snapshot", async () => {
+      fetchMock.mockResolvedValueOnce(ok(idle));
+      const { result } = renderHook(() => useHistory("finding-1"));
+      await act(async () => {});
+      expect(result.current).toEqual(idle);
+
+      // A retest-start notification triggers a read that returns 503.
+      fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+      } as Response);
+      act(() => notifyChanged("finding-1"));
+      await act(async () => {});
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(result.current).toEqual(idle);
+
+      // Backoff retry discovers the newly running retest without needing another event.
+      fetchMock.mockResolvedValueOnce(ok(running));
+      await advance(5_000);
+      await act(async () => {});
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(result.current).toEqual(running);
+    });
   },
 );

@@ -147,7 +147,8 @@ describe("billing client", () => {
       expect.objectContaining({ cache: "default" }),
     );
 
-    // Failed mutation must not invalidate the cache window.
+    // A rejected mutation can still have committed upstream (e.g. Stripe update
+    // before persistence error), so settlement must invalidate the cache window.
     fetchMock.mockResolvedValueOnce({
       ok: false,
       status: 500,
@@ -157,9 +158,10 @@ describe("billing client", () => {
     await getSubscriptionCancellationStatus();
     expect(fetchMock).toHaveBeenNthCalledWith(
       3,
-      "/api/billing/subscription-status",
-      expect.objectContaining({ cache: "default" }),
+      "/api/billing/subscription-status?fresh=1",
+      expect.objectContaining({ cache: "no-store" }),
     );
+    now += SUBSCRIPTION_STATUS_CACHE_TTL_MS;
 
     // Successful mutation bypasses private cache for the full 180s TTL.
     await keepSubscription();

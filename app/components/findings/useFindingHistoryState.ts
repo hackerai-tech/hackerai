@@ -119,7 +119,7 @@ export function useFindingHistoryState<T extends { enabled: true }>(
         timer = setTimeout(() => refresh(), RUNNING_POLL_MS);
         return;
       }
-      if (!good) {
+      if (!good || failures > 0) {
         const delay =
           failures === 1 ? FIRST_RETRY_MS : INITIAL_RETRY_BACKOFF_MS;
         timer = setTimeout(() => refresh(), delay);
