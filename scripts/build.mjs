@@ -26,7 +26,7 @@ function run(script, args, env) {
 const env = { ...process.env };
 delete env.HACKERAI_BUILD_TYPECHECKED;
 
-// Preview already has an independent required TypeScript 6 CI check.
+// Preview already has an independent required CI typecheck.
 if (env.VERCEL_ENV !== "preview") {
   run(next, ["typegen"], env);
   mkdirSync(resolve(root, ".next/cache"), { recursive: true });

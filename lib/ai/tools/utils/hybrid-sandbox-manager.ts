@@ -76,7 +76,6 @@ import {
 import {
   connectionMatchesPreference,
   environmentPreference,
-  isEnvironmentPreference,
   isDesktopPreference,
   resolveEnvironmentConnection,
 } from "@/lib/sandbox/environment";
@@ -267,7 +266,7 @@ export function filterConnectionsByPresence(
 async function queryLiveSandboxConnectionIds(
   userId: string,
   connectionIds: string[],
-  chatId?: string,
+  _chatId?: string,
 ): Promise<PresenceProbeResult> {
   if (connectionIds.length === 0) {
     return {
@@ -322,7 +321,6 @@ async function queryLiveSandboxConnectionIds(
   }
 
   const start = Date.now();
-  let presenceReliable = false;
   let client: Centrifuge | null = null;
   const subscriptions: Subscription[] = [];
   const finishTraffic: Array<() => void> = [];
@@ -387,7 +385,6 @@ async function queryLiveSandboxConnectionIds(
 
     client.connect();
     await Promise.all(probes);
-    presenceReliable = true;
 
     return {
       reliable: true,

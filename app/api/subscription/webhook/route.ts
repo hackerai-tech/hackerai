@@ -2783,7 +2783,6 @@ async function handleSubscriptionUpdated(
 
     if (customerId) {
       const currentPrice = subscription.items?.data[0]?.price;
-      const lookupKey = currentPrice?.lookup_key ?? null;
       const tier = subscriptionTierFromPrice(currentPrice) ?? null;
       const { userIds, orgId } = await resolveUserIdsFromCustomer(customerId);
 

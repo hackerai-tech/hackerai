@@ -93,7 +93,6 @@ import {
   generateId,
   type UIMessageStreamWriter,
   UIMessage,
-  type ToolSet,
 } from "ai";
 import type { Geo } from "@vercel/functions";
 import {
@@ -284,7 +283,6 @@ import {
 } from "@/lib/api/paid-daily-free-allowance-rescue";
 import {
   extractErrorDetails,
-  createProviderContentBlockedFinishReasonError,
   getProviderErrorCategory,
   getUserFriendlyProviderError,
   isInvalidImageInputError,

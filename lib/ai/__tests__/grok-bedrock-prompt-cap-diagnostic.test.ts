@@ -41,12 +41,6 @@ const sse = (body: string | ReadableStream<Uint8Array>) =>
   });
 const rejectionStream = (...errors: unknown[]) =>
   sse(errors.map((error) => frame({ error })).join("") + "data: [DONE]\n\n");
-const success = () =>
-  sse(
-    frame({
-      choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
-    }) + "data: [DONE]\n\n",
-  );
 
 let warn: jest.SpyInstance;
 beforeEach(() => {

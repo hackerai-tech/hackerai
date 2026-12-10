@@ -27,7 +27,7 @@ interface SharedMessagesProps {
   shareDate: number;
 }
 
-export function SharedMessages({ messages, shareDate }: SharedMessagesProps) {
+export function SharedMessages({ messages }: SharedMessagesProps) {
   if (messages.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-12 text-center">

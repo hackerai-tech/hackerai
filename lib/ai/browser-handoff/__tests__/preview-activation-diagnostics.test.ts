@@ -1284,23 +1284,23 @@ const OTHER_STAGE_CAPTURE_KEYS = [
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 // Only a stream_status exit-2 missing-socket failure carries these keys, so they
 // never coexist with the exit-3 deadline or exit-5 response groups.
-const MISSING_SOCKET_CAPTURE_KEYS = [
+const _MISSING_SOCKET_CAPTURE_KEYS = [
   "capture_open_socket_directory_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 // The screenshot write order and status socket comparison are exclusive and
 // only a still-started OPEN can carry either field.
-const STARTED_OPEN_CAPTURE_KEYS = [
+const _STARTED_OPEN_CAPTURE_KEYS = [
   "capture_open_start_write_order_v1",
   "capture_open_preconnect_held_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 // This connected-deadline marker is exclusive to completed OPEN and is
 // appended by the route only after negotiation and client context.
-const COMPLETED_OPEN_OPTIONAL_KEYS = [
+const _COMPLETED_OPEN_OPTIONAL_KEYS = [
   "capture_active_other_command_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 // This connected-deadline marker is exclusive to a failed OPEN (so no queue counts)
 // and is appended by the route last, only into a slot left after every other field.
-const FAILED_OPEN_OPTIONAL_KEYS = [
+const _FAILED_OPEN_OPTIONAL_KEYS = [
   "capture_failed_open_listener_queue_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 // This connected-deadline comparison is exclusive to a completed OPEN beside an older
@@ -1337,10 +1337,10 @@ const DEADLINE_CAPTURE_KEYS = COMMAND_EXIT_CAPTURE_KEYS.filter(
 type UnclassifiedCaptureKey = Exclude<
   keyof BrowserCaptureFailureContext,
   | (typeof COMMAND_EXIT_CAPTURE_KEYS)[number]
-  | (typeof MISSING_SOCKET_CAPTURE_KEYS)[number]
-  | (typeof STARTED_OPEN_CAPTURE_KEYS)[number]
-  | (typeof COMPLETED_OPEN_OPTIONAL_KEYS)[number]
-  | (typeof FAILED_OPEN_OPTIONAL_KEYS)[number]
+  | (typeof _MISSING_SOCKET_CAPTURE_KEYS)[number]
+  | (typeof _STARTED_OPEN_CAPTURE_KEYS)[number]
+  | (typeof _COMPLETED_OPEN_OPTIONAL_KEYS)[number]
+  | (typeof _FAILED_OPEN_OPTIONAL_KEYS)[number]
   | (typeof COMPLETED_OPEN_PRECONNECT_KEYS)[number]
   | (typeof LIVE_OTHER_PRECONNECT_KEYS)[number]
   | (typeof OTHER_STAGE_CAPTURE_KEYS)[number]

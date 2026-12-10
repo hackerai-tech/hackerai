@@ -20,7 +20,7 @@ import {
   runEgressBurstAlerts,
 } from "../egress-burst-alerts";
 
-const [first, second, europe] = fixture.vectors;
+const [first, second] = fixture.vectors;
 const MINUTE = 30_000_000;
 const OLDEST = MINUTE - 5;
 /** Runs two minutes after MINUTE, so MINUTE is the latest settled window. */

@@ -121,7 +121,7 @@ test("a crashed or ambiguous send is retained for reconciliation without automat
   expect(row.status).toBe("uncertain");
 });
 test.each(["disabled", "erased"])("does not transmit %s work", async (mode) => {
-  const { row, report, ctx } = fixture();
+  const { row, ctx } = fixture();
   if (mode === "disabled") delete process.env.ABUSE_SMTP_PASSWORD;
   else delete row.ciphertext;
   expect(

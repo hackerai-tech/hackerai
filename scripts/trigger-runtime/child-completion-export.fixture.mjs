@@ -13,7 +13,7 @@ const CORE = path.dirname(
 const req = createRequire(path.join(CORE, "package.json"));
 const load = (rel) => import(pathToFileURL(path.join(CORE, rel)).href);
 const api = req("@opentelemetry/api");
-const { TraceFlags, trace, context } = api;
+const { trace, context } = api;
 const { OTLPTraceExporter } = req("@opentelemetry/exporter-trace-otlp-http");
 const { OTLPLogExporter } = req("@opentelemetry/exporter-logs-otlp-http");
 const { OTLPMetricExporter } = req("@opentelemetry/exporter-metrics-otlp-http");

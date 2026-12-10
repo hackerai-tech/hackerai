@@ -2254,7 +2254,6 @@ export function captureUsageCost({
   sandboxUsage,
   triggerRunUsage,
   analyticsRequestContext,
-  fallbackServed,
   experiment,
   triggerRunId,
   usageSettlementId,

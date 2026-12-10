@@ -16,7 +16,6 @@ import {
   useState,
 } from "react";
 import { useNextActions } from "@/app/hooks/useNextActions";
-import { useLatestRef } from "@/app/hooks/useLatestRef";
 import type { CompletedPredictionTurn } from "@/lib/chat/next-actions/contracts";
 import { RegionalSubscriptionGate } from "../RegionalSubscriptionGate";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
