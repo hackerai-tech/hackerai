@@ -54,6 +54,7 @@ const SERVICE_UNAVAILABLE_STAGES = [
 /** Existing Agent start callsites that may deny a request; not policy reasons. */
 const AGENT_START_GUARD_BOUNDARIES = [
   "account_access_gate",
+  "terms_acceptance_gate",
   "regional_subscription_gate",
   "free_agent_sandbox_gate",
   "persistent_goal_request_gate",

@@ -944,6 +944,17 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
         report: { answerToQuestion: "Cohort-level answer" },
       },
     ],
+    terms_acceptances: [
+      {
+        _id: "terms-acceptance-user",
+        user_id: userId,
+        terms_version: "2026-11-10",
+        kind: "new_account",
+        authorized_testing_confirmed: true,
+        surface: "web",
+        accepted_at: 1,
+      },
+    ],
     research_user_profiles: [
       {
         _id: "research-profile-user",

@@ -9,6 +9,7 @@ import { useHasAuthenticatedBefore } from "@/app/hooks/useHasAuthenticatedBefore
 import { ChatRoutePresentationProvider } from "@/app/contexts/ChatRoutePresentationContext";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
+import { useTermsAcceptance } from "@/app/hooks/useTermsAcceptance";
 
 const fullWidthShell = (
   <div className="h-dvh min-h-0 flex flex-col bg-background overflow-hidden">
@@ -34,6 +35,14 @@ const ChatLayout = dynamic(
   },
 );
 
+const TermsAcceptanceGate = dynamic(
+  () =>
+    import("@/app/components/TermsAcceptanceGate").then(
+      (module) => module.TermsAcceptanceGate,
+    ),
+  { loading: () => fullWidthShell },
+);
+
 const TeamPricingDialog = dynamic(
   () => import("@/app/components/TeamPricingDialog"),
   { ssr: false },
@@ -54,12 +63,25 @@ export default function ChatRouteLayout({
   const hasAuthHint = useHasAuthenticatedBefore();
   const { teamPricingDialogOpen, setTeamPricingDialogOpen } = useGlobalState();
   const billingEnabled = useBillingEnabled();
+  const terms = useTermsAcceptance();
   const [hasOpenedTeamPricing, setHasOpenedTeamPricing] = useState(
     teamPricingDialogOpen,
   );
   if (teamPricingDialogOpen && !hasOpenedTeamPricing) {
     setHasOpenedTeamPricing(true);
   }
+
+  // New accounts accept the Terms before the app mounts.
+  if (terms.state.status === "required") {
+    return (
+      <TermsAcceptanceGate
+        key={terms.state.kind}
+        kind={terms.state.kind}
+        onAccept={terms.accept}
+      />
+    );
+  }
+  if (terms.state.status === "checking") return fullWidthShell;
 
   if (isAuthenticated || (isLoading && hasAuthHint)) {
     return (
