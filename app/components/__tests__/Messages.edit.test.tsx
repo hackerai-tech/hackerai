@@ -1196,3 +1196,92 @@ test("explains a blocked retry and forwards the allowance after reconnecting", a
     type: "paid_daily_free_allowance",
   });
 });
+
+test("renders LegendList once per streaming chunk and ignores dataStream appends", () => {
+  let dispatch!: ReturnType<typeof useDataStreamDispatch>;
+  function DispatchCapture({
+    onDispatch,
+  }: {
+    onDispatch: (value: ReturnType<typeof useDataStreamDispatch>) => void;
+  }) {
+    const value = useDataStreamDispatch();
+    useLayoutEffect(() => {
+      onDispatch(value);
+    }, [onDispatch, value]);
+    return null;
+  }
+
+  const sharedProps = {
+    chatId: "streaming-stability",
+    setMessages: jest.fn(),
+    onRegenerate: jest.fn(),
+    onRetry: jest.fn(),
+    onEditMessage: jest.fn(),
+    status: "streaming" as const,
+    error: null,
+    scrollRef: createRef<HTMLElement>(),
+    contentRef: createRef<HTMLElement>(),
+    isMobile: true,
+  };
+
+  const initialMessages: ChatMessage[] = [
+    messages[0],
+    {
+      id: "assistant-1",
+      role: "assistant",
+      parts: [{ type: "text", text: "chunk 1" }],
+    } as ChatMessage,
+  ];
+
+  const captureDispatch = (value: ReturnType<typeof useDataStreamDispatch>) => {
+    dispatch = value;
+  };
+
+  const { rerender } = render(
+    <DataStreamProvider>
+      <DispatchCapture onDispatch={captureDispatch} />
+      <Messages {...sharedProps} messages={initialMessages} />
+    </DataStreamProvider>,
+  );
+
+  mockLegendListRender.mockClear();
+
+  // Streaming chunk update should render Messages/LegendList exactly once (no
+  // render-time setStableRows double-render).
+  const nextMessages: ChatMessage[] = [
+    initialMessages[0],
+    {
+      id: "assistant-1",
+      role: "assistant",
+      parts: [{ type: "text", text: "chunk 1 chunk 2" }],
+    } as ChatMessage,
+  ];
+  rerender(
+    <DataStreamProvider>
+      <DispatchCapture onDispatch={captureDispatch} />
+      <Messages {...sharedProps} messages={nextMessages} />
+    </DataStreamProvider>,
+  );
+
+  expect(mockLegendListRender).toHaveBeenCalledTimes(1);
+
+  // Appending to DataStreamProvider's dataStream must NOT re-render Messages.
+  mockLegendListRender.mockClear();
+  act(() => {
+    dispatch.setDataStream((prev) => [
+      ...prev,
+      {
+        type: "data-appendMessage",
+        data: "msg",
+        chatId: "streaming-stability",
+      } as never,
+    ]);
+  });
+  expect(mockLegendListRender).not.toHaveBeenCalled();
+
+  // Updating lifecycle status (isAutoResuming) DOES re-render Messages and show loading dots.
+  act(() => {
+    dispatch.setIsAutoResuming(true);
+  });
+  expect(screen.getByRole("status", { name: "Loading" })).toBeInTheDocument();
+});

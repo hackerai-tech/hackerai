@@ -7,13 +7,21 @@ export type ScopedDataUIPart = DataUIPart<any> & {
   __chatId?: string;
 };
 
-// --- State context (changes frequently during streaming) ---
-interface DataStreamStateValue {
+// --- Stream parts context (appended data parts for auto-resume / auto-continue) ---
+interface DataStreamPartsValue {
   dataStream: ScopedDataUIPart[];
+}
+
+// --- Stream status context (low-frequency lifecycle flags) ---
+interface DataStreamStatusValue {
   isAutoResuming: boolean;
   isAutoContinuing: boolean;
   autoContinueCount: number;
 }
+
+// --- Combined state shape (legacy useDataStreamState / useDataStream) ---
+interface DataStreamStateValue
+  extends DataStreamPartsValue, DataStreamStatusValue {}
 
 // --- Dispatch context (stable references, never causes re-renders) ---
 interface DataStreamDispatchValue {
@@ -23,7 +31,10 @@ interface DataStreamDispatchValue {
   setAutoContinueCount: React.Dispatch<React.SetStateAction<number>>;
 }
 
-const DataStreamStateContext = createContext<DataStreamStateValue | null>(null);
+const DataStreamPartsContext = createContext<DataStreamPartsValue | null>(null);
+const DataStreamStatusContext = createContext<DataStreamStatusValue | null>(
+  null,
+);
 const DataStreamDispatchContext = createContext<DataStreamDispatchValue | null>(
   null,
 );
@@ -38,14 +49,15 @@ export function DataStreamProvider({
   const [isAutoContinuing, setIsAutoContinuing] = useState<boolean>(false);
   const [autoContinueCount, setAutoContinueCount] = useState<number>(0);
 
-  const stateValue = useMemo(
+  const partsValue = useMemo(() => ({ dataStream }), [dataStream]);
+
+  const statusValue = useMemo(
     () => ({
-      dataStream,
       isAutoResuming,
       isAutoContinuing,
       autoContinueCount,
     }),
-    [dataStream, isAutoResuming, isAutoContinuing, autoContinueCount],
+    [isAutoResuming, isAutoContinuing, autoContinueCount],
   );
 
   const dispatchValue = useMemo(
@@ -66,23 +78,62 @@ export function DataStreamProvider({
 
   return (
     <DataStreamDispatchContext.Provider value={dispatchValue}>
-      <DataStreamStateContext.Provider value={stateValue}>
-        {children}
-      </DataStreamStateContext.Provider>
+      <DataStreamStatusContext.Provider value={statusValue}>
+        <DataStreamPartsContext.Provider value={partsValue}>
+          {children}
+        </DataStreamPartsContext.Provider>
+      </DataStreamStatusContext.Provider>
     </DataStreamDispatchContext.Provider>
   );
 }
 
-/** Subscribe to stream state (dataStream, resume state, autoContinueCount).
- *  Components using this will re-render on every state change. */
-export function useDataStreamState() {
-  const context = useContext(DataStreamStateContext);
+/** Subscribe only to appended stream parts (`dataStream`). */
+export function useDataStreamParts(): DataStreamPartsValue {
+  const context = useContext(DataStreamPartsContext);
   if (!context) {
+    throw new Error(
+      "useDataStreamParts must be used within a DataStreamProvider",
+    );
+  }
+  return context;
+}
+
+/** Subscribe only to stream lifecycle flags (`isAutoResuming`, `isAutoContinuing`, `autoContinueCount`).
+ *  Components using this will NOT re-render when `dataStream` parts are appended. */
+export function useDataStreamStatus(): DataStreamStatusValue {
+  const context = useContext(DataStreamStatusContext);
+  if (!context) {
+    throw new Error(
+      "useDataStreamStatus must be used within a DataStreamProvider",
+    );
+  }
+  return context;
+}
+
+/** Subscribe to combined stream state (dataStream, resume state, autoContinueCount).
+ *  Prefer `useDataStreamStatus()` or `useDataStreamParts()` when only one slice is needed. */
+export function useDataStreamState(): DataStreamStateValue {
+  const parts = useContext(DataStreamPartsContext);
+  const status = useContext(DataStreamStatusContext);
+  if (!parts || !status) {
     throw new Error(
       "useDataStreamState must be used within a DataStreamProvider",
     );
   }
-  return context;
+  return useMemo(
+    () => ({
+      dataStream: parts.dataStream,
+      isAutoResuming: status.isAutoResuming,
+      isAutoContinuing: status.isAutoContinuing,
+      autoContinueCount: status.autoContinueCount,
+    }),
+    [
+      parts.dataStream,
+      status.isAutoResuming,
+      status.isAutoContinuing,
+      status.autoContinueCount,
+    ],
+  );
 }
 
 /** Subscribe to dispatch functions only (setDataStream, setIsAutoResuming, setAutoContinueCount).

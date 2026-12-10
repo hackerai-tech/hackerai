@@ -416,9 +416,13 @@ const {
   Chat,
   getExistingChatLoadState,
   getStoredAgentApprovalRequest,
+  shouldAppendToSharedDataStream,
   useStreamedChatTitle,
   useServerMessages,
 } = jest.requireActual<typeof import("../chat")>("../chat");
+const { useDataStreamParts } = jest.requireActual<
+  typeof import("../DataStreamProvider")
+>("../DataStreamProvider");
 const { ChatLayout } =
   jest.requireActual<typeof import("../ChatLayout")>("../ChatLayout");
 const { TestWrapper } =
@@ -4567,6 +4571,65 @@ describe("Chat Component Integration", () => {
       });
       expect(trigger).toHaveFocus();
       rects.mockRestore();
+    });
+
+    it("excludes high-volume data-terminal/subagent/file-metadata chunks from DataStreamProvider while forwarding appendMessage and auto-continue", async () => {
+      expect(shouldAppendToSharedDataStream("data-appendMessage")).toBe(true);
+      expect(shouldAppendToSharedDataStream("data-auto-continue")).toBe(true);
+      expect(shouldAppendToSharedDataStream("data-terminal")).toBe(false);
+      expect(shouldAppendToSharedDataStream("data-subagent-lifecycle")).toBe(
+        false,
+      );
+      expect(shouldAppendToSharedDataStream("data-file-metadata")).toBe(false);
+
+      const DataStreamProbe = () => {
+        const { dataStream } = useDataStreamParts();
+        return (
+          <output data-testid="shared-stream-types">
+            {dataStream.map((part: { type: string }) => part.type).join(",")}
+          </output>
+        );
+      };
+
+      render(
+        <TestWrapper>
+          <DataStreamProbe />
+          <Chat autoResume={false} />
+        </TestWrapper>,
+      );
+
+      const options = mockUseChat.mock.calls.at(-1)![0] as {
+        onData: (part: unknown) => void;
+      };
+
+      act(() => {
+        options.onData({
+          type: "data-terminal",
+          data: { toolCallId: "term-1", terminal: "line 1\n" },
+        });
+        options.onData({
+          type: "data-subagent-lifecycle",
+          data: { subagentId: "sa-1", status: "running" },
+        });
+        options.onData({
+          type: "data-file-metadata",
+          data: { messageId: "m-1", fileDetails: [] },
+        });
+        options.onData({
+          type: "data-appendMessage",
+          data: "persisted",
+        });
+        options.onData({
+          type: "data-auto-continue",
+          data: { status: "continuing" },
+        });
+      });
+
+      await waitFor(() =>
+        expect(screen.getByTestId("shared-stream-types")).toHaveTextContent(
+          "data-appendMessage,data-auto-continue",
+        ),
+      );
     });
 
     // Mobile task navigation is covered by ChatLayout accessibility tests.

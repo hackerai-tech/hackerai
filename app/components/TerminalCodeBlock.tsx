@@ -35,27 +35,50 @@ interface AnsiCodeBlockProps {
   delay?: number;
 }
 
-// Cache for rendered ANSI content to avoid re-rendering identical content
+// Bounded LRU cache for settled ANSI content (skip writes while streaming so
+// intermediate prefixes do not accumulate in module memory).
 const ansiCache = new Map<string, string>();
-const MAX_CACHE_SIZE = 100;
+const MAX_CACHE_ENTRIES = 40;
+const MAX_CACHE_CHARS = 2 * 1024 * 1024;
+let ansiCacheTotalChars = 0;
 
-// Clean cache when it gets too large
-const cleanCache = () => {
-  if (ansiCache.size >= MAX_CACHE_SIZE) {
-    const entries = Array.from(ansiCache.entries());
-    // Remove only the overflow count of oldest entries (FIFO)
-    const toRemove = Math.max(0, ansiCache.size - MAX_CACHE_SIZE + 1);
-    for (let i = 0; i < toRemove; i++) {
-      ansiCache.delete(entries[i][0]);
-    }
+const getEntryChars = (key: string, value: string): number =>
+  key.length + value.length;
+
+const getCachedAnsi = (codeToRender: string): string | undefined => {
+  const cached = ansiCache.get(codeToRender);
+  if (cached === undefined) return undefined;
+  // Promote to most-recently-used position.
+  ansiCache.delete(codeToRender);
+  ansiCache.set(codeToRender, cached);
+  return cached;
+};
+
+const evictOldestAnsiCacheEntries = (incomingChars: number) => {
+  while (
+    ansiCache.size > 0 &&
+    (ansiCache.size >= MAX_CACHE_ENTRIES ||
+      ansiCacheTotalChars + incomingChars > MAX_CACHE_CHARS)
+  ) {
+    const oldest = ansiCache.entries().next().value;
+    if (!oldest) break;
+    const [oldestKey, oldestValue] = oldest;
+    ansiCache.delete(oldestKey);
+    ansiCacheTotalChars = Math.max(
+      0,
+      ansiCacheTotalChars - getEntryChars(oldestKey, oldestValue),
+    );
   }
 };
 
 const createPlainTextHtml = (codeToRender: string): string =>
   `<pre><code>${escapeHtml(codeToRender)}</code></pre>`;
 
-const renderCachedAnsi = (codeToRender: string): string => {
-  const cached = ansiCache.get(codeToRender);
+const renderCachedAnsi = (
+  codeToRender: string,
+  { allowCacheWrite = true }: { allowCacheWrite?: boolean } = {},
+): string => {
+  const cached = getCachedAnsi(codeToRender);
   if (cached !== undefined) return cached;
 
   let html: string;
@@ -66,8 +89,14 @@ const renderCachedAnsi = (codeToRender: string): string => {
     html = createPlainTextHtml(codeToRender);
   }
 
-  cleanCache();
-  ansiCache.set(codeToRender, html);
+  if (allowCacheWrite) {
+    const entryChars = getEntryChars(codeToRender, html);
+    if (entryChars <= MAX_CACHE_CHARS) {
+      evictOldestAnsiCacheEntries(entryChars);
+      ansiCache.set(codeToRender, html);
+      ansiCacheTotalChars += entryChars;
+    }
+  }
   return html;
 };
 
@@ -77,7 +106,7 @@ const renderCachedAnsi = (codeToRender: string): string => {
  * Features:
  * - Zero Shiki / WASM downloads; uses Houston's exact 16-color ANSI palette
  * - Bounded rendering batches so continuous streams keep making visible progress
- * - FIFO cache to avoid re-rendering identical output
+ * - Bounded LRU cache (entry + char budget) for settled output; skipped while streaming
  * - Strict HTML escaping against XSS
  */
 const AnsiCodeBlock = ({
@@ -91,9 +120,11 @@ const AnsiCodeBlock = ({
   const effectiveDelay = customDelay ?? (isStreaming ? 150 : 0);
   const immediateOrCachedHtml = useMemo(() => {
     if (!code) return "";
-    if (effectiveDelay === 0) return renderCachedAnsi(code);
-    return ansiCache.get(code) ?? "";
-  }, [code, effectiveDelay]);
+    if (effectiveDelay === 0) {
+      return renderCachedAnsi(code, { allowCacheWrite: !isStreaming });
+    }
+    return getCachedAnsi(code) ?? "";
+  }, [code, effectiveDelay, isStreaming]);
   const [streamedHtml, setStreamedHtml] = useState<string>("");
   const renderTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const pendingCodeRef = useRef("");
@@ -115,11 +146,13 @@ const AnsiCodeBlock = ({
           return;
         }
 
-        setStreamedHtml(renderCachedAnsi(codeToRender));
+        setStreamedHtml(
+          renderCachedAnsi(codeToRender, { allowCacheWrite: !isStreaming }),
+        );
         lastRenderedCodeRef.current = codeToRender;
       }, effectiveDelay);
     },
-    [effectiveDelay],
+    [effectiveDelay, isStreaming],
   );
 
   useEffect(

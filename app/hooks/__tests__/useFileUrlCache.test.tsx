@@ -1,6 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ChatMessage } from "@/types";
-import { useFileUrlCache } from "../useFileUrlCache";
+import { MAX_CACHE_ENTRIES, useFileUrlCache } from "../useFileUrlCache";
 
 const mockFetch = jest.fn();
 const mockFetchOne = jest.fn();
@@ -108,6 +108,45 @@ describe("signed URL cache lifetime", () => {
       expect(result.current.getCachedUrl("file-0")).toBeNull();
     },
   );
+
+  it("does not schedule an idle cleanup interval and bounds entries lazily", () => {
+    const intervalSpy = jest.spyOn(globalThis, "setInterval");
+    const now = jest.spyOn(Date, "now").mockReturnValue(receivedAt);
+    const { result } = renderHook(() => useFileUrlCache([]));
+
+    expect(intervalSpy).not.toHaveBeenCalled();
+
+    // Fill cache to capacity with entries expiring in 39 minutes.
+    for (let i = 0; i < MAX_CACHE_ENTRIES; i += 1) {
+      result.current.setCachedUrl(
+        `file-${i}`,
+        `https://files.example/object-${i}?X-Amz-Expires=2400`,
+      );
+    }
+
+    // Touch file-0 so it is promoted above file-1 in LRU order.
+    expect(result.current.getCachedUrl("file-0")).toContain("object-0");
+
+    // Writing one more entry evicts the least-recently-used active entry (file-1).
+    result.current.setCachedUrl(
+      "file-overflow",
+      "https://files.example/overflow?X-Amz-Expires=3600",
+    );
+    expect(result.current.getCachedUrl("file-1")).toBeNull();
+    expect(result.current.getCachedUrl("file-0")).toContain("object-0");
+    expect(result.current.getCachedUrl("file-overflow")).toContain("overflow");
+
+    // After the 39-minute batch expires, writing a new entry lazily prunes
+    // expired entries instead of evicting the still-valid overflow entry.
+    now.mockReturnValue(receivedAt + 40 * 60_000);
+    result.current.setCachedUrl(
+      "file-fresh",
+      "https://files.example/fresh?X-Amz-Expires=3600",
+    );
+    expect(result.current.getCachedUrl("file-0")).toBeNull();
+    expect(result.current.getCachedUrl("file-overflow")).toContain("overflow");
+    expect(result.current.getCachedUrl("file-fresh")).toContain("fresh");
+  });
 });
 
 describe("on-demand image URL loading", () => {

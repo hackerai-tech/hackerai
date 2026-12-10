@@ -1805,4 +1805,86 @@ describe("failed local attachment admission", () => {
     expect(retryBody.messages).toEqual([plainUnpersistedHistory[2]]);
     expect(retryBody).not.toHaveProperty("todos");
   });
+
+  it("keeps handler identities stable across streaming message chunks without stale closures", async () => {
+    const stop = jest.fn();
+    const isSendingNowRef = { current: false };
+    const hasManuallyStoppedRef = { current: false };
+    const initialHistory: ChatMessage[] = [
+      {
+        id: "user-1",
+        role: "user",
+        parts: [{ type: "text", text: "First prompt" }],
+      } as ChatMessage,
+      {
+        id: "assistant-1",
+        role: "assistant",
+        parts: [{ type: "text", text: "Streaming chunk 1" }],
+      } as ChatMessage,
+    ];
+
+    const { result, rerender } = renderHook(
+      ({ currentMessages, status }) =>
+        useChatHandlers({
+          chatId: "chat-stable",
+          messages: currentMessages,
+          sendMessage: mockSendMessage,
+          stop,
+          regenerate: mockRegenerate,
+          setMessages: mockSetMessages,
+          isExistingChat: true,
+          status,
+          isSendingNowRef,
+          hasManuallyStoppedRef,
+        }),
+      {
+        initialProps: {
+          currentMessages: initialHistory,
+          status: "streaming" as "streaming" | "ready",
+        },
+      },
+    );
+
+    const firstRefs = {
+      handleContinue: result.current.handleContinue,
+      handleRegenerate: result.current.handleRegenerate,
+      handleRetry: result.current.handleRetry,
+      handleEditMessage: result.current.handleEditMessage,
+    };
+
+    const updatedHistory: ChatMessage[] = [
+      ...initialHistory,
+      {
+        id: "user-2",
+        role: "user",
+        parts: [{ type: "text", text: "Latest prompt" }],
+      } as ChatMessage,
+      {
+        id: "assistant-2",
+        role: "assistant",
+        parts: [{ type: "text", text: "Streaming chunk 2" }],
+      } as ChatMessage,
+    ];
+
+    rerender({ currentMessages: updatedHistory, status: "ready" });
+
+    expect(result.current.handleContinue).toBe(firstRefs.handleContinue);
+    expect(result.current.handleRegenerate).toBe(firstRefs.handleRegenerate);
+    expect(result.current.handleRetry).toBe(firstRefs.handleRetry);
+    expect(result.current.handleEditMessage).toBe(firstRefs.handleEditMessage);
+
+    // Invoking the originally captured handleRegenerate operates on the latest messages.
+    await act(async () => {
+      await firstRefs.handleRegenerate();
+    });
+    expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+      "chat_response_regeneration_requested",
+      expect.objectContaining({
+        chat_id: "chat-stable",
+        message_id: "assistant-2",
+      }),
+    );
+    expect(mockSetMessages).toHaveBeenCalledWith(updatedHistory.slice(0, 3));
+    expect(mockRegenerate).toHaveBeenCalledTimes(1);
+  });
 });
