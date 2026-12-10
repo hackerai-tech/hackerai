@@ -183,6 +183,50 @@ describe("operation channels", () => {
     expect(handle).toHaveBeenCalledTimes(1);
   });
 
+  it("backs off presence polling exponentially (5s -> 10s -> 20s -> 30s) while waiting for an absent file receiver", async () => {
+    const start = { ...request("absent", "file_read"), fileResponseAck: true };
+    await router.dispatch(start, jest.fn());
+    const t0 = Date.now();
+    const presenceTimes: number[] = [];
+    let receiverPresent = false;
+    subs[0].presence.mockImplementation(async () => {
+      presenceTimes.push(Date.now() - t0);
+      return receiverPresent
+        ? { clients: { receiver: { user: "user-1" } } }
+        : { clients: {} };
+    });
+    const reply = {
+      type: "file_read_result",
+      requestId: "absent",
+      content: "payload",
+    };
+    await router.publish(reply);
+    const initialPublishes = subs[0].publish.mock.calls.length;
+
+    // 1st check at +1s (absent -> +5s), then +6s (+10s), +16s (+20s),
+    // +36s (+30s cap), +66s (+30s cap), +96s.
+    await jest.advanceTimersByTimeAsync(96_000);
+    expect(presenceTimes).toEqual([
+      1_000, 6_000, 16_000, 36_000, 66_000, 96_000,
+    ]);
+    expect(subs[0].publish).toHaveBeenCalledTimes(initialPublishes);
+
+    // Receiver returns on the next poll and immediately receives the retained reply.
+    receiverPresent = true;
+    await jest.advanceTimersByTimeAsync(30_000);
+    expect(subs[0].publish).toHaveBeenCalledTimes(initialPublishes + 1);
+    expect(subs[0].publish).toHaveBeenLastCalledWith(reply);
+    subs[0].emit("publication", {
+      data: {
+        type: "file_response_ack",
+        requestId: "absent",
+        targetConnectionId: "conn-1",
+      },
+    });
+    expect(subs[0].unsubscribe).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
   it("retains an opted-in terminal reply until acknowledgement and never restarts on resume", async () => {
     const handle = jest.fn();
     await router.dispatch(request("ack"), handle);

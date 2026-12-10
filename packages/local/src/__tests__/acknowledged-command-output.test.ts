@@ -141,7 +141,7 @@ describe("acknowledged command output", () => {
     expect(publish).toHaveBeenCalledTimes(2);
     expect(publish.mock.calls[0][0]).toEqual(publish.mock.calls[1][0]);
     sender.acknowledge(99); // Cannot discard the final result with a fabricated cursor.
-    await jest.advanceTimersByTimeAsync(1000);
+    await jest.advanceTimersByTimeAsync(2000);
     expect(publish).toHaveBeenCalledTimes(3);
     sender.acknowledge(0);
     await expect(sender.delivered).resolves.toBeUndefined();
@@ -190,6 +190,133 @@ describe("acknowledged command output", () => {
     );
     sender.append({ type: "stdout", data: "partial" });
     await jest.advanceTimersByTimeAsync(2000);
+    await expect(sender.delivered).rejects.toThrow("deadline exceeded");
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("wakes zero times while quiet and schedules only the deadline timer", async () => {
+    const isActive = jest.fn(() => true);
+    const publish = jest.fn().mockResolvedValue(undefined);
+    const sender = new AcknowledgedCommandOutput(
+      "quiet",
+      Date.now() + 600_000,
+      publish,
+      isActive,
+    );
+    expect(jest.getTimerCount()).toBe(1);
+    await jest.advanceTimersByTimeAsync(300_000);
+    expect(isActive).not.toHaveBeenCalled();
+
+    sender.append({ type: "stdout", data: "ping" });
+    await jest.advanceTimersByTimeAsync(25);
+    sender.acknowledge(0);
+    await jest.advanceTimersByTimeAsync(0);
+    const callsAfterAck = isActive.mock.calls.length;
+
+    await jest.advanceTimersByTimeAsync(200_000);
+    expect(isActive).toHaveBeenCalledTimes(callsAfterAck);
+    expect(jest.getTimerCount()).toBe(1);
+
+    sender.append({ type: "exit", exitCode: 0 });
+    await jest.advanceTimersByTimeAsync(25);
+    sender.acknowledge(1);
+    await expect(sender.delivered).resolves.toBeUndefined();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("stamps sentAt after slow publish settles so ACKs arrive before replay", async () => {
+    let finishPublish!: () => void;
+    const publish = jest.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishPublish = resolve;
+        }),
+    );
+    const sender = new AcknowledgedCommandOutput(
+      "slow-publish",
+      Date.now() + 30_000,
+      publish,
+      () => true,
+    );
+    sender.append({ type: "stdout", data: "large fragmented chunk" });
+    expect(publish).toHaveBeenCalledTimes(1);
+
+    // Publish takes 1500ms (longer than the 1000ms initial replay interval).
+    await jest.advanceTimersByTimeAsync(1500);
+    finishPublish();
+    await jest.advanceTimersByTimeAsync(0);
+
+    // Receiver ACKs 25ms after publish settles — no duplicate replay fires.
+    await jest.advanceTimersByTimeAsync(25);
+    expect(publish).toHaveBeenCalledTimes(1);
+    sender.acknowledge(0);
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(publish).toHaveBeenCalledTimes(1);
+    sender.stop();
+    await expect(sender.delivered).rejects.toThrow("completion is unknown");
+  });
+
+  it("applies bounded exponential replay backoff and resets immediately on resume", async () => {
+    const start = Date.now();
+    const publishedAt: number[] = [];
+    const publish = jest.fn(async () => {
+      publishedAt.push(Date.now() - start);
+    });
+    const sender = new AcknowledgedCommandOutput(
+      "backoff",
+      start + 60_000,
+      publish,
+      () => true,
+    );
+    sender.append({ type: "stdout", data: "first" });
+    await jest.advanceTimersByTimeAsync(35_000);
+    // Initial at 0, then replays at +1s, +2s, +4s, +8s, +10s, +10s.
+    expect(publishedAt).toEqual([
+      0, 1_000, 3_000, 7_000, 15_000, 25_000, 35_000,
+    ]);
+
+    // Explicit resume mid-backoff replays immediately and resets backoff to 1s.
+    await jest.advanceTimersByTimeAsync(1_000);
+    sender.resume(-1);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(publishedAt.at(-1)).toBe(36_000);
+
+    // Appending after resume must never mutate the already-sent frame.
+    sender.append({ type: "stdout", data: "second" });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(publish.mock.calls.at(-1)?.[0]).toMatchObject({
+      sequence: 1,
+      data: "second",
+    });
+
+    await jest.advanceTimersByTimeAsync(999);
+    const countBeforeResetRetry = publish.mock.calls.length;
+    await jest.advanceTimersByTimeAsync(1);
+    expect(publish.mock.calls.length).toBeGreaterThan(countBeforeResetRetry);
+
+    sender.append({ type: "exit", exitCode: 0 });
+    await jest.advanceTimersByTimeAsync(0);
+    sender.acknowledge(2);
+    await expect(sender.delivered).resolves.toBeUndefined();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("still enforces the deadline when a retry publish hangs indefinitely", async () => {
+    const publish = jest
+      .fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementation(() => new Promise(() => {}));
+    const sender = new AcknowledgedCommandOutput(
+      "hung-retry",
+      Date.now() + 3_000,
+      publish,
+      () => true,
+    );
+    sender.append({ type: "stdout", data: "partial" });
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(publish).toHaveBeenCalledTimes(2);
+
+    await jest.advanceTimersByTimeAsync(2_000);
     await expect(sender.delivered).rejects.toThrow("deadline exceeded");
     expect(jest.getTimerCount()).toBe(0);
   });
